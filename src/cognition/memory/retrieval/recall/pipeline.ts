@@ -609,7 +609,12 @@ export class RecallPipeline {
     }
     const scoredOthers = new Map(
       store
-        .scoreForRecall([...others.values()], input.mood, { neutralMood: options.neutralMood, scoringWeights: options.scoringWeights, now })
+        .scoreForRecall([...others.values()], input.mood, {
+          neutralMood: options.neutralMood,
+          scoringWeights: options.scoringWeights,
+          relationshipSalience: options.relationshipSalience,
+          now,
+        })
         .map((trace) => [trace.id, trace]),
     );
     const asScored = (traces: readonly MemoryTrace[]): ScoredMemoryTrace[] =>

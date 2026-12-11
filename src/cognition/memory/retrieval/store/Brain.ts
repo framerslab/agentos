@@ -47,7 +47,13 @@ import { MigrationRunner, MIGRATIONS, LATEST_SCHEMA_VERSION } from './migrations
 import { ensureScopeIdColumn, fillScopeIds, postgresIndexExists } from './migrations/v2-to-v3.js';
 import { retryLostCreate } from './migrations/lost-create.js';
 import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './conversationScopes.js';
-import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES, PORTABLE_TABLE_PRIMARY_KEYS } from './portable-tables.js';
+import {
+  CONVERSATION_SCOPE_TABLES,
+  LEGACY_OWNER_TABLE,
+  PORTABLE_TABLES,
+  PORTABLE_TABLE_PRIMARY_KEYS,
+  RELATIONSHIP_TABLES,
+} from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
@@ -78,7 +84,12 @@ export { withAdapterTransactionLock };
  */
 const SCOPE_ID_FORM_PASSES = 3;
 
-const BRAIN_COPY_TABLES = [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE] as const;
+const BRAIN_COPY_TABLES = [
+  ...PORTABLE_TABLES,
+  ...CONVERSATION_SCOPE_TABLES,
+  LEGACY_OWNER_TABLE,
+  ...RELATIONSHIP_TABLES,
+] as const;
 
 /**
  * Thrown inside a copy (`exportToSqlite`'s read of this brain, `importFromSqlite`'s transaction) when the scope-id
@@ -392,6 +403,36 @@ function rememberedAdapterCoordinationToken(
   brainId: string,
 ): object | undefined {
   return adapterCoordinationTokens.get(physicalAdapterOf(adapter))?.get(brainId);
+}
+
+interface RelationshipLineageState {
+  replaceGen: number;
+  readonly pairGen: Map<string, number>;
+}
+const relationshipLineages = new WeakMap<object, RelationshipLineageState>();
+function relationshipLineageOf(coordinationToken: object): RelationshipLineageState {
+  let state = relationshipLineages.get(coordinationToken);
+  if (!state) {
+    state = { replaceGen: 0, pairGen: new Map() };
+    relationshipLineages.set(coordinationToken, state);
+  }
+  return state;
+}
+
+function withFreshRelationshipLineage(row: Record<string, unknown>): Record<string, unknown> {
+  let bandsObj: Record<string, unknown> = {};
+  if (typeof row.bands_json === 'string' && row.bands_json.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(row.bands_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        bandsObj = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch {
+      // Fall back to empty bands object carrying only the fresh lineage tag.
+    }
+  }
+  bandsObj._lineage = uuidv4();
+  return { ...row, bands_json: JSON.stringify(bandsObj) };
 }
 
 async function sqliteCoordinationIdentity(
@@ -797,6 +838,20 @@ export class Brain {
    */
   get coordinationToken(): object {
     return this.#coordinationToken;
+  }
+
+  /**
+   * @internal Lineage token for one relationship pair's event history. Changes when
+   * `importFromSqlite` replaces that pair's history and stays stable for unchanged pairs.
+   */
+  getRelationshipHistoryToken(
+    agentId: string,
+    counterpartyKind: string,
+    counterpartyId: string,
+  ): string {
+    const lineage = relationshipLineageOf(this.#coordinationToken);
+    const key = JSON.stringify([agentId, counterpartyKind, counterpartyId]);
+    return `${lineage.replaceGen}:${lineage.pairGen.get(key) ?? 0}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -1705,7 +1760,7 @@ export class Brain {
       // copy reads them whole: a file whose rows of those tables name another brain than its meta is a file of two
       // brains.
       const named = new Set(sourceBrainIds.map((row) => row.brain_id));
-      for (const table of [...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE]) {
+      for (const table of [...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, ...RELATIONSHIP_TABLES]) {
         const columns = await peekAdapter.all<{ name: string }>(`PRAGMA table_info(${table})`);
         if (!columns.some((column) => column.name === 'brain_id')) continue;
         const rows = await peekAdapter.all<{ brain_id: string }>(
@@ -1733,7 +1788,10 @@ export class Brain {
       ? await Brain.openSqlite(sourcePath, { brainId: sourceBrainId, tablePrefix: '' })
       : await Brain.openSqlite(sourcePath, { tablePrefix: '' });
 
-    let tablesImported: Record<string, number> = {};
+    let importResult: { tablesImported: Record<string, number>; replacedRelPairs: 'all' | string[] } = {
+      tablesImported: {},
+      replacedRelPairs: [],
+    };
 
     try {
       // One transaction holds the import: the handshake of this Brain's scope-id form (scopeIdForm.ts), read in it (on
@@ -1748,10 +1806,19 @@ export class Brain {
         withAdapterTransactionLock(this._adapter, () => this._adapter.transaction((trx) => this._importSource(trx, source, strategy)));
       for (let pass = 1; ; pass += 1) {
         try {
-          tablesImported = mayRecordForm ? await inScopeIdFormTurn(this._adapter, copied) : await copied();
+          importResult = mayRecordForm ? await inScopeIdFormTurn(this._adapter, copied) : await copied();
           break;
         } catch (error) {
           if (!(error instanceof ScopeIdFormChangedWhileCopied) || pass >= SCOPE_ID_FORM_PASSES) throw error;
+        }
+      }
+      const lineage = relationshipLineageOf(this.#coordinationToken);
+      if (importResult.replacedRelPairs === 'all') {
+        lineage.replaceGen += 1;
+        lineage.pairGen.clear();
+      } else {
+        for (const key of importResult.replacedRelPairs) {
+          lineage.pairGen.set(key, (lineage.pairGen.get(key) ?? 0) + 1);
         }
       }
     } finally {
@@ -1769,7 +1836,7 @@ export class Brain {
       await this._rebuildFullTextIndex();
     }
 
-    return { tablesImported };
+    return { tablesImported: importResult.tablesImported };
   }
 
   /**
@@ -1781,7 +1848,7 @@ export class Brain {
    * one. Every row of each portable table of the file is then copied under this brain's id, the record but: the
    * handshake writes it where this brain holds the encoded form once the copy is in.
    *
-   * @returns The rows copied per table.
+   * @returns The rows copied per table and which relationship pairs had their history replaced.
    * @throws When the handshake refuses the source, naming the record; or {@link ScopeIdFormChangedWhileCopied} when
    *   the source's record changed while the copy read it.
    */
@@ -1789,7 +1856,7 @@ export class Brain {
     trx: StorageAdapter,
     source: Brain,
     strategy: 'merge' | 'replace',
-  ): Promise<Record<string, number>> {
+  ): Promise<{ tablesImported: Record<string, number>; replacedRelPairs: 'all' | string[] }> {
     const sourceRecord = await brainHoldsScopeIdFormRecord(source);
     // The traces and the knowledge-graph nodes are read first: a source whose user and persona scope ids read the same
     // in both forms is taken as a plain one, so a Brain without the record keeps its plain form.
@@ -1924,6 +1991,203 @@ export class Brain {
     const ownersToCopy = sourceOwners.filter((row) => !heldOwners.has(String(row.agent_id)));
     tablesImported[LEGACY_OWNER_TABLE] = ownersToCopy.length;
     await this._bulkCopy(this, LEGACY_OWNER_TABLE, ownersToCopy, this.#brainId, { upsert: true, db: trx });
+    // Relationship snapshots and zero-PII provenance events: each (agent_id, counterparty_kind, counterparty_id)
+    // pair's snapshot and event stream merge as one coherent unit. When the source snapshot wins over an existing
+    // destination snapshot, destination events for that pair are replaced by the source's events inside the
+    // transaction so supersession history and consolidation drift never drift from the committed snapshot.
+    // When the destination snapshot wins, the source's losing events for that pair are skipped.
+    const relPairKey = (row: Record<string, unknown>): string =>
+      JSON.stringify([
+        String(row.agent_id),
+        String(row.counterparty_kind),
+        String(row.counterparty_id),
+      ]);
+    // Read snapshots and provenance events from one committed source state inside a single source read transaction.
+    const { sourceRelationships, sourceRelEvents } = await source.transaction(async (srcTrx) => ({
+      sourceRelationships: await srcTrx.all<Record<string, unknown>>(
+        'SELECT * FROM agentos_relationships',
+      ),
+      sourceRelEvents: await srcTrx.all<Record<string, unknown>>(
+        'SELECT * FROM agentos_relationship_events',
+      ),
+    }));
+    const winningSourcePairs = new Set<string>();
+    const modifiedRelPairs = new Set<string>();
+    if (strategy === 'replace') {
+      const retaggedRelationships = sourceRelationships.map(withFreshRelationshipLineage);
+      tablesImported['agentos_relationships'] = retaggedRelationships.length;
+      await this._bulkCopy(this, 'agentos_relationships', retaggedRelationships, this.#brainId, {
+        upsert: true,
+        db: trx,
+      });
+      tablesImported['agentos_relationship_events'] = sourceRelEvents.length;
+      await this._bulkCopy(this, 'agentos_relationship_events', sourceRelEvents, this.#brainId, {
+        upsert: true,
+        db: trx,
+      });
+    } else {
+      // Merge each pair atomically: on PostgreSQL (READ COMMITTED), row-lock existing destination
+      // rows (or claim absent pairs via insertOrIgnore + re-read on race) in deterministic sorted
+      // key order before comparing timestamps and replacing snapshot + events together.
+      const lockSuffix = this._features.dialect.name === 'postgres' ? ' FOR UPDATE' : '';
+      const sortedSourceRelationships = [...sourceRelationships].sort((a, b) =>
+        relPairKey(a).localeCompare(relPairKey(b)),
+      );
+      const losingSourcePairs = new Set<string>();
+      const relColumns =
+        sortedSourceRelationships.length > 0
+          ? Object.keys(withFreshRelationshipLineage(sortedSourceRelationships[0]!)).filter(
+              (c) => c !== '_tsv',
+            )
+          : [];
+      const insertRelIgnoreSql =
+        relColumns.length > 0
+          ? this._features.dialect.insertOrIgnore(
+              this.tables.agentos_relationships,
+              relColumns,
+              relColumns.map(() => '?'),
+            )
+          : '';
+      const updateRelCols = relColumns.filter(
+        (c) =>
+          c !== 'brain_id' &&
+          c !== 'agent_id' &&
+          c !== 'counterparty_kind' &&
+          c !== 'counterparty_id',
+      );
+      const updateRelSql =
+        updateRelCols.length > 0
+          ? `UPDATE ${this.tables.agentos_relationships}
+                SET ${updateRelCols.map((c) => `${c} = ?`).join(', ')}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`
+          : '';
+      let relSnapshotsCopied = 0;
+
+      for (const row of sortedSourceRelationships) {
+        const key = relPairKey(row);
+        const agentId = String(row.agent_id);
+        const counterpartyKind = String(row.counterparty_kind);
+        const counterpartyId = String(row.counterparty_id);
+        const retagged = withFreshRelationshipLineage(row);
+
+        let resolved = false;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const existing = await trx.get<{ updated_at: number | string; version: number | string }>(
+            `SELECT updated_at, version FROM ${this.tables.agentos_relationships}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?${lockSuffix}`,
+            [this.#brainId, agentId, counterpartyKind, counterpartyId],
+          );
+          if (!existing) {
+            const values = relColumns.map((c) => (c === 'brain_id' ? this.#brainId : retagged[c]));
+            const inserted = await trx.run(insertRelIgnoreSql, values as never[]);
+            if (inserted.changes > 0) {
+              await trx.run(
+                `DELETE FROM ${this.tables.agentos_relationship_events}
+                  WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+                [this.#brainId, agentId, counterpartyKind, counterpartyId],
+              );
+              winningSourcePairs.add(key);
+              modifiedRelPairs.add(key);
+              relSnapshotsCopied += 1;
+              resolved = true;
+              break;
+            }
+            // Another handle inserted this pair concurrently; re-read with row lock and re-evaluate winner.
+            continue;
+          }
+          const existingUpdatedAt = Number(existing.updated_at);
+          const existingVersion = Number(existing.version);
+          const wins =
+            Number(row.updated_at) > existingUpdatedAt ||
+            (Number(row.updated_at) === existingUpdatedAt && Number(row.version) > existingVersion);
+          if (!wins) {
+            losingSourcePairs.add(key);
+            resolved = true;
+            break;
+          }
+          await trx.run(
+            `DELETE FROM ${this.tables.agentos_relationship_events}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+            [this.#brainId, agentId, counterpartyKind, counterpartyId],
+          );
+          const updateValues = [
+            ...updateRelCols.map((c) => retagged[c]),
+            this.#brainId,
+            agentId,
+            counterpartyKind,
+            counterpartyId,
+          ];
+          await trx.run(updateRelSql, updateValues as never[]);
+          winningSourcePairs.add(key);
+          modifiedRelPairs.add(key);
+          relSnapshotsCopied += 1;
+          resolved = true;
+          break;
+        }
+        if (!resolved) {
+          throw new Error(
+            `Brain.importFromSqlite: relationship pair (${agentId}, ${counterpartyKind}) could not be claimed after 4 concurrent merge attempts`,
+          );
+        }
+      }
+
+      tablesImported['agentos_relationships'] = relSnapshotsCopied;
+
+      const heldOrphanPairs = new Set<string>();
+      const orphanEventPairs = new Set<string>();
+      for (const ev of sourceRelEvents) {
+        const key = relPairKey(ev);
+        if (!winningSourcePairs.has(key) && !losingSourcePairs.has(key)) {
+          orphanEventPairs.add(key);
+        }
+      }
+      for (const key of orphanEventPairs) {
+        const [agentId, counterpartyKind, counterpartyId] = JSON.parse(key) as [
+          string,
+          string,
+          string,
+        ];
+        const exists = await trx.get<{ found: number }>(
+          `SELECT 1 AS found FROM ${this.tables.agentos_relationships}
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?${lockSuffix}`,
+          [this.#brainId, agentId, counterpartyKind, counterpartyId],
+        );
+        if (exists) {
+          heldOrphanPairs.add(key);
+        }
+      }
+      const eventsToCopy = sourceRelEvents.filter((row) => {
+        const key = relPairKey(row);
+        if (winningSourcePairs.has(key)) return true;
+        if (losingSourcePairs.has(key)) return false;
+        return !heldOrphanPairs.has(key);
+      });
+      let relEventsCopied = 0;
+      if (eventsToCopy.length > 0) {
+        const columns = Object.keys(eventsToCopy[0]!).filter((c) => c !== '_tsv');
+        const insertSql = `INSERT INTO ${this.tables.agentos_relationship_events} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`;
+        const insertIgnoreSql = this._features.dialect.insertOrIgnore(
+          this.tables.agentos_relationship_events,
+          columns,
+          columns.map(() => '?'),
+        );
+        for (const row of eventsToCopy) {
+          const key = relPairKey(row);
+          const values = columns.map((c) => (c === 'brain_id' ? this.#brainId : row[c]));
+          // For winning snapshot pairs, every event (including supersessions) must commit atomically
+          // with the snapshot; abort the transaction rather than leaving a snapshot missing its correction.
+          const res = await trx.run(
+            winningSourcePairs.has(key) ? insertSql : insertIgnoreSql,
+            values as never[],
+          );
+          if (res.changes > 0) {
+            relEventsCopied += 1;
+            modifiedRelPairs.add(key);
+          }
+        }
+      }
+      tablesImported['agentos_relationship_events'] = relEventsCopied;
+    }
     await reopenCompiledScopes(trx, this.#brainId, heldScopeIds, tracesAdded, this.tables);
     // This brain holds the encoded form once the copy is in when the handshake encoded the source, gave this brain the
     // source's record, or took an encoded source into an encoded brain; a replace deleted the record with this brain's
@@ -1939,7 +2203,10 @@ export class Brain {
           `${SCOPE_ID_FORM_PASSES} passes`,
       );
     }
-    return tablesImported;
+    return {
+      tablesImported,
+      replacedRelPairs: strategy === 'replace' ? 'all' : [...modifiedRelPairs],
+    };
   }
 
   /**

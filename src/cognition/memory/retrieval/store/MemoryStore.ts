@@ -1799,7 +1799,7 @@ export class MemoryStore {
   scoreForRecall(
     traces: readonly MemoryTrace[],
     currentMood: PADState,
-    options: Pick<CognitiveRetrievalOptions, 'neutralMood' | 'scoringWeights'> & { now?: number } = {},
+    options: Pick<CognitiveRetrievalOptions, 'neutralMood' | 'scoringWeights' | 'relationshipSalience'> & { now?: number } = {},
   ): ScoredMemoryTrace[] {
     if (traces.length === 0) return [];
     const context: ScoringContext = {
@@ -1808,6 +1808,7 @@ export class MemoryStore {
       neutralMood: options.neutralMood,
       decayConfig: this.decay,
       weights: options.scoringWeights ? { ...DEFAULT_SCORING_WEIGHTS, ...options.scoringWeights } : undefined,
+      relationshipSalience: options.relationshipSalience,
     };
     const byId = new Map(
       scoreAndRankTraces(
@@ -2911,6 +2912,7 @@ export class MemoryStore {
       neutralMood: options.neutralMood,
       decayConfig: this.decay,
       weights: effectiveWeights,
+      relationshipSalience: options.relationshipSalience,
     };
 
     const scoringStart = Date.now();

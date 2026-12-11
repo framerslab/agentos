@@ -1674,6 +1674,11 @@ export interface BaseAgentConfig {
   /** Avatar visual presentation configuration. */
   avatar?: AvatarConfig;
   /**
+   * Opt-in per-user and peer-agent relationship tracking configuration.
+   * Disabled by default (`false` / omitted). Bare `true` aliases `'professional'`.
+   */
+  relationship?: import('../cognition/relationship/types.js').RelationshipOption;
+  /**
    * Channel adapter configurations keyed by channel name.
    * Values are channel-specific option objects passed through opaquely.
    */

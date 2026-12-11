@@ -32,7 +32,12 @@ import {
   DEFAULT_PERSONA_DRIFT_CONFIG,
   type PersonalityDriftProposal,
   type PersonaDriftConfig,
+  type RelationshipDriftInput,
 } from './PersonaDriftMechanism.js';
+import {
+  clampDriftInput,
+  filterLearnableDriftProposals,
+} from '../../relationship/transitions.js';
 import { applyReconsolidation } from './retrieval/Reconsolidation.js';
 import { applyRetrievalInducedForgetting } from './retrieval/RetrievalInducedForgetting.js';
 import { selectInvoluntaryMemory } from './retrieval/InvoluntaryRecall.js';
@@ -245,6 +250,7 @@ export class CognitiveMechanismsEngine {
   async onConsolidation(
     traces: MemoryTrace[],
     llmFn?: (prompt: string) => Promise<string>,
+    relationshipDeltas?: RelationshipDriftInput,
   ): Promise<{
     gistedCount: number;
     sourceDecayedCount: number;
@@ -258,7 +264,14 @@ export class CognitiveMechanismsEngine {
     // Optional persona drift pass (heuristic, no LLM call)
     let driftProposals: PersonalityDriftProposal[] = [];
     if (this.personaDriftCfg.enabled && this.hexaco) {
-      driftProposals = analyzePersonaDrift(traces, this.hexaco, this.personaDriftCfg);
+      if (relationshipDeltas !== undefined) {
+        const clamped = clampDriftInput(relationshipDeltas, true);
+        driftProposals = filterLearnableDriftProposals(
+          analyzePersonaDrift(traces, this.hexaco, this.personaDriftCfg, clamped),
+        );
+      } else {
+        driftProposals = analyzePersonaDrift(traces, this.hexaco, this.personaDriftCfg);
+      }
     }
 
     return { gistedCount, sourceDecayedCount, regulatedCount, driftProposals };

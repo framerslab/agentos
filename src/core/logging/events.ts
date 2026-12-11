@@ -169,7 +169,7 @@ export const AGENTOS_EVENTS = {
   // A souled agent could not record in its store the route a call took that its options do not name (a call's own provider or model): the route stays in recipients() for this process, and the next call on it tries again. Written once a failure, with the error's listed type and code.
   'memory.recipient_unrecorded': { type: 'word', code: 'word' },
   // An export of one person's memory could not read one of its stores: that store's part of the export is left empty and named in the export's unread list, and the export still returns. Written once a store a call, with the store and the error's listed type and code, never its text or the person's id.
-  'memory.export_unread': { store: { enum: ['recipients', 'tombstone ledger', 'tombstone copy', 'older traces', 'conversation traces', 'memory graph', 'archived originals', 'older compiled pages', 'compiled pages', 'learning store', 'legacy GMI store'] }, type: 'word', code: 'word' },
+  'memory.export_unread': { store: { enum: ['recipients', 'tombstone ledger', 'tombstone copy', 'older traces', 'conversation traces', 'memory graph', 'archived originals', 'older compiled pages', 'compiled pages', 'learning store', 'legacy GMI store', 'relationship store'] }, type: 'word', code: 'word' },
   // A store of a souled agent's mind left out of its index rows whose stored vector is not the size of its embedding model's, as after the host moved memory.embedding to a model of another size: the rows stay in the store, are recalled by their words (recall.retrieval 'hybrid') and never by meaning, and their text is not embedded again. Never an id or any text. Written once a load that left any out, with their count.
   'memory.vectors_unfit': { rows: 'int' },
   // A recall could not record its access to traces that other recalls recorded accesses to under each of ten writes: those traces keep the accesses the other recalls stored, and the recall still returns them. Never an id or any text. Written once a recall that left any unrecorded, with their count.
@@ -268,6 +268,29 @@ export const AGENTOS_EVENTS = {
   'emergent.forge_trace_hook_failed': { type: 'word', code: 'word' },
   // A host's onForgeTrace was running at its bound; the forge went on.
   'emergent.forge_trace_hook_slow': { boundMs: 'int' },
+  // Per-user or peer-agent relationship state transition committed. Zero user IDs, zero text.
+  'relationship.updated': {
+    source: { enum: ['lexicon', 'system', 'user', 'operator', 'evaluator'] },
+    counterpartyKind: { enum: ['user', 'agent'] },
+    stage: { enum: ['strained', 'guarded', 'neutral', 'warm', 'trusted'] },
+    casRetries: 'int',
+  },
+  // Non-decaying relationship milestone recorded. Zero user IDs, zero milestone labels.
+  'relationship.milestone': {
+    source: { enum: ['lexicon', 'system', 'user', 'operator', 'evaluator'] },
+    counterpartyKind: { enum: ['user', 'agent'] },
+    count: 'int',
+  },
+  // Relationship storage or callback failure. Listed error type and code only; never error messages or user text.
+  'relationship.storage_failed': {
+    operation: { enum: ['read', 'write', 'prune', 'erase', 'export', 'hook'] },
+    type: 'word',
+    code: 'word',
+  },
+  // Pre-scoring crisis signal hook triggered an atomic bypass. Monotonic count only; zero user IDs or text.
+  'relationship.crisis_bypassed': {
+    count: 'int',
+  },
 } as const satisfies EventMap;
 
 /** The type of {@link AGENTOS_EVENTS}, which `lazyLogger`'s handles are typed over. */

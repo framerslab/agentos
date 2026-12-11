@@ -174,7 +174,7 @@ describe('a souled agent with no runtime set', () => {
     await vi.waitFor(async () => expect((await a.exportUserMemory!('u-42')).traces).toHaveLength(2), { timeout: 4_000 });
     const doc = await a.exportUserMemory!('u-42');
     expect(doc.held.traces.map((trace) => trace.filedBy)).toEqual(['soul', 'soul']);
-    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0 });
+    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0, relationship: 'off' });
     // Cognitive memory is off, so nothing was embedded, and no embedding provider is among the recipients.
     expect(s.embedCalls).toBe(0);
     expect((await a.recipients!()).map((recipient) => recipient.role)).not.toContain('embedding');

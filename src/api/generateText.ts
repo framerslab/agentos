@@ -998,6 +998,14 @@ export interface GenerateTextOptions {
    */
   __historyAtStart?: () => Promise<Message[]>;
   /**
+   * Internal — set by a session of the default runtime to prepare per-turn system guidance
+   * (such as relationship posture) once after input guardrails run and before messages,
+   * prompt-emulated tool shims, multi-step native tool rounds, or fallback legs are built.
+   *
+   * @internal
+   */
+  __systemAtStart?: (ctx?: { userText?: string }) => Promise<string | SystemContentBlock[] | undefined>;
+  /**
    * Internal — set by `streamObject()`. `streamText()` calls it each time it
    * counts usage a provider reported into the stream's `usage`: a provider
    * stream's final chunk, a prompt-shim round's response, the planning
@@ -2599,11 +2607,65 @@ function buildHelperToolExecutionContext(
  * console.log(result.text);
  * ```
  */
+/**
+ * @internal Extract the active user turn text from `GenerateTextOptions` after any
+ * input guardrails have rewritten `prompt` or the trailing `user` message.
+ */
+export function extractStartUserText(opts: GenerateTextOptions): string | undefined {
+  if (opts.__emptyPrompt) return '';
+  if (typeof opts.prompt === 'string') return opts.prompt;
+  const last = opts.messages?.[opts.messages.length - 1];
+  if (last && last.role === 'user') {
+    if (typeof last.content === 'string') return last.content;
+    if (!Array.isArray(last.content)) return undefined;
+    return last.content
+      .filter((p): p is { type: 'text'; text: string } => p.type === 'text' && typeof (p as { text?: unknown }).text === 'string')
+      .map((p) => p.text)
+      .join('\n');
+  }
+  return undefined;
+}
+
+/**
+ * @internal Await a startup preparation promise while releasing immediately with the signal's
+ * abort reason if `signal` aborts before preparation finishes.
+ */
+export async function awaitWithAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      try {
+        signal.throwIfAborted();
+      } catch (err) {
+        reject(err);
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  void work.catch(() => undefined);
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function generateText(opts: GenerateTextOptions): Promise<GenerateTextResult> {
   // A call whose signal has already aborted is refused before anything is set up or sent.
   opts.abortSignal?.throwIfAborted();
   // A call with guards runs its input and output stages once, around every leg (runtime/textGuardrails).
   if (opts.guards && !opts.__guardRun) return guardedGenerateText(opts, generateText);
+  if (opts.__systemAtStart) {
+    const startUserText = extractStartUserText(opts);
+    const preparedSystem = await awaitWithAbort(
+      opts.__systemAtStart(startUserText !== undefined ? { userText: startUserText } : undefined),
+      opts.abortSignal,
+    );
+    opts.abortSignal?.throwIfAborted();
+    opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
+  }
   // One budget instance for the whole call: every options object built from
   // `opts` below (a fallback hop, a continuation leg) carries it, so each hop
   // is charged to the same budget.

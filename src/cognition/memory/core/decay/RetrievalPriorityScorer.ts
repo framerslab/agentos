@@ -89,6 +89,8 @@ export interface ScoringContext {
   neutralMood?: boolean;
   decayConfig?: DecayConfig;
   weights?: ScoringWeights;
+  /** Optional clamped [0.85, 1.35] relational salience multiplier (ignored when neutralMood is true). */
+  relationshipSalience?: number;
 }
 
 export interface CandidateTrace {
@@ -108,6 +110,12 @@ export function scoreAndRankTraces(
 ): ScoredMemoryTrace[] {
   const w = context.weights ?? DEFAULT_SCORING_WEIGHTS;
   const config = context.decayConfig ?? DEFAULT_DECAY_CONFIG;
+  const salience =
+    context.neutralMood === true
+      ? 1.0
+      : typeof context.relationshipSalience === 'number' && Number.isFinite(context.relationshipSalience)
+        ? Math.min(1.35, Math.max(0.85, context.relationshipSalience))
+        : 1.0;
 
   const scored: ScoredMemoryTrace[] = candidates.map(({ trace, vectorSimilarity, graphActivation }) => {
     const strengthScore = computeCurrentStrength(trace, context.now);
@@ -123,13 +131,14 @@ export function scoreAndRankTraces(
     const normRecency = (recencyScore - 1.0) / 0.2; // 0 when no boost, 1 when max boost
     const normEmotional = (emotionalCongruenceScore - 1.0) / 0.25;
 
-    const compositeScore =
+    const rawComposite =
       w.strength * strengthScore +
       w.similarity * similarityScore +
       w.recency * normRecency +
       w.emotionalCongruence * normEmotional +
       w.graphActivation * graphActivationScore +
       w.importance * importanceScore;
+    const compositeScore = salience !== 1.0 ? rawComposite * salience : rawComposite;
 
     return {
       ...trace,

@@ -20,10 +20,17 @@ export interface SoulTurnAnswer {
   reconsolidation: boolean;
   /** Whether the person's message is scored for sentiment. */
   sentiment: boolean;
+  /** Whether opt-in relationship state may be read, scored, or injected for this turn. */
+  relationship?: boolean;
 }
 
 /** The answer of a turn whose rules gave none: the policy hook failed, the person is forgotten, or the ask threw. */
-export const SOUL_TURN_NOTHING: Readonly<SoulTurnAnswer> = Object.freeze({ recall: false, reconsolidation: false, sentiment: false });
+export const SOUL_TURN_NOTHING: Readonly<SoulTurnAnswer> = Object.freeze({
+  recall: false,
+  reconsolidation: false,
+  sentiment: false,
+  relationship: false,
+});
 
 /**
  * What the soul's gate hands the mind's writer for one side of a turn: the text to store and embed (the screen's

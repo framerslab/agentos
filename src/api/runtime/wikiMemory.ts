@@ -23,7 +23,10 @@ import type {
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
 import { issueDeletionReceipt, learnerSessionIdsOf, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
-import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
+import { createSoulMind, registerSessionTurnCheck, shareSoulRelationshipContext, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
+import { hasBrainMarker } from '../../cognition/memory/retrieval/store/brain-tables.js';
+import { readBrainRelationshipExport } from '../../cognition/relationship/RelationshipStore.js';
+import type { RelationshipEngine } from '../../cognition/relationship/RelationshipEngine.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
 import { retentionDaysOf, sweepRetention, type RetentionPeriod } from '../../cognition/memory/io/retentionSweep.js';
@@ -118,8 +121,15 @@ function addPart(part: DeletionPart, other: DeletionPart | undefined): DeletionP
  * Whether a deletion left nothing of its subject in the store: no write of theirs running at the deadline, and every
  * part reached but the open sessions, which hold no row of the store.
  */
-function storeHoldsNoMore(report: ForgetMemoryReport): boolean {
-  return report.pendingAtDeadline === 0 && report.parts.every((part) => part.part === 'sessions' || part.reached);
+function storeHoldsNoMore(
+  report: ForgetMemoryReport,
+  hasLeftRows: (report: Pick<ForgetMemoryReport, 'stores' | 'pages'>) => boolean,
+): boolean {
+  return (
+    report.pendingAtDeadline === 0 &&
+    report.parts.every((part) => part.part === 'sessions' || part.reached) &&
+    !hasLeftRows(report)
+  );
 }
 
 /** Characters a token is estimated at, as `estimateTokens` counts them. */
@@ -927,8 +937,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   const soulAnswerOf = (policy: TurnPolicy): SoulTurnAnswer => {
     if (policy === 'failed') return { ...SOUL_TURN_NOTHING };
     const profiled = policy.profiling !== 'off' && policy.minor !== true;
-    if (policy.longTerm === 'off') return { recall: false, reconsolidation: false, sentiment: profiled };
-    return { recall: true, reconsolidation: profiled, sentiment: profiled };
+    if (policy.longTerm === 'off') {
+      return { recall: false, reconsolidation: false, sentiment: profiled, relationship: false };
+    }
+    return { recall: true, reconsolidation: profiled, sentiment: profiled, relationship: profiled };
   };
   /**
    * Whether the tombstone ledger says `subject` is not forgotten, read within the memory hooks' timeout: a read that
@@ -1915,6 +1927,50 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     }
     // A learning layer gmi() builds from these options writes and reads the store's ledger.
     shareForgottenLedger(agentOptions, forgotten);
+    // Share soul Brain, ForgottenLedger, and MemoryPolicy gate with RelationshipEngine on BOTH legacy and GMI runtimes.
+    let relationshipEngine: RelationshipEngine | undefined;
+    const isRelationshipUserAllowed = async (
+      userId: string,
+      context?: MemoryHookContext,
+    ): Promise<boolean> => {
+      const subject: MemorySubject = { kind: 'user', id: userId };
+      if (!(await notForgottenWithin(subject))) return false;
+      let scopeId: string;
+      try {
+        scopeId = conversationScopeKey(agentId, subject);
+      } catch {
+        return false;
+      }
+      const cachedDecision = context
+        ? (mindDecisions.get(context) ?? turnDecisions.get(context))
+        : undefined;
+      const policy = cachedDecision
+        ? await cachedDecision
+        : context
+          ? await turnPolicyOf(context, subject, scopeId, 'mind')
+          : await decide(
+              {
+                sessionId: 'relationship',
+                userId,
+                subject,
+                agentId,
+                call: 'one-shot',
+              },
+              subject,
+              scopeId,
+            );
+      if (!(await notForgottenWithin(subject))) return false;
+      return soulAnswerOf(policy).relationship === true;
+    };
+    shareSoulRelationshipContext(agentOptions, {
+      agentId,
+      brain: soulBrain,
+      ledger: forgotten,
+      isUserAllowed: isRelationshipUserAllowed,
+      attachEngine: (engine) => {
+        relationshipEngine = engine;
+      },
+    });
     const learningReplay: Pick<ReapplyTombstonesOptions, 'listLearningUsers'> = {};
     if (runtime === 'gmi') {
       // The GMI runtime reads the soul's store by the same options object, cognitive memory on or off: each session
@@ -2266,13 +2322,33 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return session;
     };
 
-    /** Waits for a subject's pending writes and compiles, up to the deadline close() waits by. */
+    /** Extracts a user counterparty ID from a conversation scope key, or undefined for non-user keys. */
+    const relationshipUserIdOf = (key: string): string | undefined => {
+      const subject = parseConversationScopeKey(key)?.subject;
+      return subject?.kind === 'user' ? subject.id : undefined;
+    };
+    /** Waits for a subject's pending writes, relationship writes, and compiles, up to the deadline close() waits by. */
     const drainSubject = async (key: string): Promise<{ drained: number; pendingAtDeadline: number }> => {
       const held = pendingBySubject.get(key);
-      if (!held || held.size === 0) return { drained: 0, pendingAtDeadline: 0 };
-      const before = held.size;
-      const left = await waitForWrites(held, waitMs);
-      return { drained: Math.max(before - left, 0), pendingAtDeadline: left };
+      const relUserId = relationshipUserIdOf(key);
+      const memPending = Boolean(held && held.size > 0);
+      const relPending = Boolean(
+        relationshipEngine &&
+          relUserId !== undefined &&
+          relationshipEngine.pendingWritesOf(relUserId).size > 0,
+      );
+      if (!memPending && !relPending) return { drained: 0, pendingAtDeadline: 0 };
+      const memBefore = held?.size ?? 0;
+      const [memLeft, relDrain] = await Promise.all([
+        memPending ? waitForWrites(held!, waitMs) : Promise.resolve(0),
+        relPending
+          ? relationshipEngine!.drain(relUserId!, waitMs)
+          : Promise.resolve({ drained: 0, pendingAtDeadline: 0 }),
+      ]);
+      return {
+        drained: Math.max(memBefore - memLeft, 0) + relDrain.drained,
+        pendingAtDeadline: memLeft + relDrain.pendingAtDeadline,
+      };
     };
     /**
      * Whether the store holds memory from before per-user scope that nobody attributed: traces under the agent's plain
@@ -2394,7 +2470,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       subject: SuppressionSubject,
       extra: ReportExtras,
       replay = false,
-    ): Pick<ForgetUserMemoryOptions, 'drain' | 'onChain' | 'extraStores' | 'alsoIncomplete' | 'sessions' | 'mind'> => {
+    ): Pick<
+      ForgetUserMemoryOptions,
+      'drain' | 'onChain' | 'extraStores' | 'alsoIncomplete' | 'sessions' | 'mind' | 'relationshipActive'
+    > => {
       const key = conversationScopeKey(agentId, subject);
       // The sessions are dealt with once, when the deletion first asks: after the tombstone is written and the deletes
       // are done, so a deletion that cannot write its tombstone leaves them as they are. The `sessions` part and the
@@ -2408,6 +2487,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         extraStores: async () => [...extra.stores, (await historyOf()).entry],
         alsoIncomplete: extra.incomplete,
         mind: soulMind,
+        relationshipActive: Boolean(relationshipEngine && !relationshipEngine.isCustomExternalStore),
       };
     };
     /**
@@ -2599,10 +2679,58 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         capture?.(learned);
         return extra;
       };
+      const deleteExternalRelationship = async (): Promise<ReportExtras> => {
+        if (!relationshipEngine) return empty;
+        if (subject.kind === 'session') {
+          relationshipEngine.clearSessionState(subject.id);
+          return empty;
+        }
+        if (!relationshipEngine.isCustomExternalStore) {
+          relationshipEngine.invalidateUser(subject.id);
+          return empty;
+        }
+        try {
+          const erased = await relationshipEngine.eraseUser(subject.id);
+          return {
+            stores: [
+              {
+                store: 'relationship store',
+                reached: true,
+                deleted: erased.snapshotsDeleted + erased.eventsDeleted,
+              },
+            ],
+            incomplete: false,
+          };
+        } catch (error) {
+          return {
+            stores: [
+              {
+                store: 'relationship store',
+                reached: false,
+                reason: messageOf(error),
+              },
+            ],
+            incomplete: true,
+          };
+        }
+      };
+      if (subject.kind === 'user' && legacyGmi.store) {
+        return {
+          ...deletionPartsOf(subject, empty, replay),
+          afterParts: async () => {
+            const learnerRes = await deleteLearner();
+            const relRes = await deleteExternalRelationship();
+            return {
+              stores: [...learnerRes.stores, ...relRes.stores],
+              incomplete: learnerRes.incomplete || relRes.incomplete,
+            };
+          },
+          legacy: await legacyDeletionOf(),
+        };
+      }
       return {
-        ...(subject.kind === 'user' && legacyGmi.store
-          ? { ...deletionPartsOf(subject, empty, replay), afterParts: deleteLearner }
-          : deletionPartsOf(subject, await deleteLearner(), replay)),
+        ...deletionPartsOf(subject, await deleteLearner(), replay),
+        ...(relationshipEngine ? { afterParts: deleteExternalRelationship } : {}),
         legacy: await legacyDeletionOf(),
       };
     };
@@ -2614,7 +2742,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      */
     const waitForSet = async (key: string): Promise<SetWait> => {
       const { drained } = await drainSubject(key);
-      const left = new Set(pendingBySubject.get(key) ?? []);
+      const relUserId = relationshipUserIdOf(key);
+      const left = new Set<Promise<unknown>>(pendingBySubject.get(key) ?? []);
+      if (relationshipEngine && relUserId !== undefined) {
+        for (const write of relationshipEngine.pendingWritesOf(relUserId)) left.add(write);
+      }
       return { drained, pendingAtDeadline: left.size, left };
     };
     /**
@@ -2641,10 +2773,18 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           ? {
               writtenTombstone: written.tombstone,
               drain: async () => ({ drained: written.waited.drained, pendingAtDeadline: written.waited.pendingAtDeadline }),
-              runningSinceDrain: () =>
-                [...(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? [])].filter(
+              runningSinceDrain: () => {
+                const key = conversationScopeKey(agentId, subject);
+                let extra = [...(pendingBySubject.get(key) ?? [])].filter(
                   (write) => !written.waited.left.has(write),
-                ).length,
+                ).length;
+                if (relationshipEngine && subject.kind === 'user') {
+                  for (const write of relationshipEngine.pendingWritesOf(subject.id)) {
+                    if (!written.waited.left.has(write)) extra += 1;
+                  }
+                }
+                return extra;
+              },
             }
           : {}),
         legacyUnattributed,
@@ -2760,12 +2900,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           // The deletion ends when its last subject's does.
           report.completedAt = ofSession.completedAt;
         }
+        // Loaded on use: the sweep reads Brain files, which stay out of this module's static import graph.
+        const { eraseFromOtherBrains, leavesSubjectRows } = await import('../../cognition/memory/io/wikiDeletion.js');
         // Read from the agent's own Brain alone, before the other Brains' entries join the report.
-        if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
+        if (storeHoldsNoMore(report, leavesSubjectRows)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
         // Every other Brain on the store's adapter: the ledger refuses the person and the linked sessions in all of
         // them, so the deletion erases them there too, each Brain named in the report.
-        // Loaded on use: the sweep reads Brain files, which stay out of this module's static import graph.
-        const { eraseFromOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
         const others = await eraseFromOtherBrains({
           memory,
           ledger: forgotten,
@@ -2860,6 +3000,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         legacyUnattributed,
         ...(legacyGmi.store ? { legacyGmiStore: legacyGmi.store } : {}),
         ...learningReplay,
+        ...(relationshipEngine?.isCustomExternalStore
+          ? {
+              listRelationshipUsers: () =>
+                relationshipEngine!.store.listHeldUserIds(relationshipEngine!.brainId),
+            }
+          : {}),
         // Each subject the re-application deletes again was read as forgotten in the ledger under its barrier: the
         // learning layer's part writes no tombstone of it again.
         forSubject: async (subject) => {
@@ -2879,13 +3025,13 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
         live: liveSubjects,
       });
+      // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
+      const { reapplyInOtherBrains, leavesSubjectRows, stillNames } = await import('../../cognition/memory/io/wikiDeletion.js');
       // A subject the store holds nothing more of no longer counts toward the retention requirement.
       reports.forEach((report, at) => {
         const subject = reapplied[at];
-        if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
+        if (storeHoldsNoMore(report, leavesSubjectRows) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
-      // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
-      const { reapplyInOtherBrains, leavesSubjectRows, stillNames } = await import('../../cognition/memory/io/wikiDeletion.js');
       const others = await reapplyInOtherBrains({ memory, ledger: forgotten, agentId });
       reports.push(...others);
       let leftRows = (others.unsettled ?? 0) > 0 || reports.some((report) => leavesSubjectRows(report));
@@ -2921,6 +3067,33 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         onChain: (scopeId, work) => (closing ? work() : onSubject(scopeId, work)),
         mind: soulMind,
         sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
+        sweepRelationshipEvents: async (cutoffMs, subjectId) => {
+          if (relationshipEngine) {
+            const pruned = await relationshipEngine.pruneExpiredEvents(cutoffMs, subjectId);
+            if (pruned > 0 && !relationshipEngine.isCustomExternalStore) {
+              memory.oweLogCheckpoint();
+            }
+            return pruned;
+          }
+          if (!(await hasBrainMarker(soulBrain.adapter, soulBrain.tables.agentos_relationship_events))) {
+            return 0;
+          }
+          const res =
+            subjectId !== undefined
+              ? await soulBrain.run(
+                  `DELETE FROM ${soulBrain.tables.agentos_relationship_events}
+                    WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ? AND created_at < ?`,
+                  [soulBrain.brainId, agentId, subjectId, cutoffMs],
+                )
+              : await soulBrain.run(
+                  `DELETE FROM ${soulBrain.tables.agentos_relationship_events}
+                    WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND created_at < ?`,
+                  [soulBrain.brainId, agentId, cutoffMs],
+                );
+          const changed = Number(res.changes ?? 0);
+          if (changed > 0) memory.oweLogCheckpoint();
+          return changed;
+        },
       });
     };
     built.sweepRetention = () => awaitedOnClose(sweep());
@@ -2942,6 +3115,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       if (!scoresSentiment) return 'off';
       const latest = latestAnswers.get(scopeId);
       return latest === undefined || soulAnswerOf(latest).sentiment ? 'on' : 'off';
+    };
+    /** Whether relationship scoring is active for the subject under the host's latest policy answer. */
+    const relationshipProfilingOf = (scopeId: string): 'on' | 'off' => {
+      if (!relationshipEngine) return 'off';
+      const latest = latestAnswers.get(scopeId);
+      return latest === undefined || soulAnswerOf(latest).relationship === true ? 'on' : 'off';
     };
     built.exportUserMemory = (userId) => {
       if (typeof userId !== 'string' || userId === '') {
@@ -2969,6 +3148,29 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           recipients: listRecipients,
           retention: { period: retention?.traces ?? 'none', ...(days !== undefined ? { policyDays: days } : {}) },
           profilingOf: sentimentOf,
+          relationshipProfilingOf,
+          relationship: async () => {
+            // Drain already-started relationship writes within the pending-writes deadline; report
+            // a timeout via `unread` rather than blocking the subject chain indefinitely or returning
+            // an incomplete export as complete.
+            if (relationshipEngine) {
+              const { pendingAtDeadline } = await relationshipEngine.drainWrites(
+                userId,
+                closing ? closeWaitLeft() : waitMs,
+              );
+              if (pendingAtDeadline > 0) {
+                throw new Error('Relationship writes did not settle before export deadline.');
+              }
+            }
+            return relationshipEngine?.isCustomExternalStore
+              ? relationshipEngine.exportUser(userId)
+              : readBrainRelationshipExport(
+                  soulBrain,
+                  agentId,
+                  userId,
+                  relationshipEngine?.config.profile,
+                );
+          },
           archive: mindArchive,
           ...(liveGraph ? { liveGraph } : {}),
           ...(exportLearned ? { learner: () => exportLearned.call(built.learning, userId) } : {}),
@@ -3245,6 +3447,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           memoryLog.warn('memory.close_compile_failed', errorFields(err));
         }
       } finally {
+        // Drain any remaining tracked relationship writes before closing the store.
+        await relationshipEngine?.drain(undefined, closeWaitLeft()).catch(() => undefined);
         // A compile above can record a route it took: its write lands before the store closes.
         await waitForWrites(routeWrites, waitMs);
         await closeStore();

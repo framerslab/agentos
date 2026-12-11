@@ -386,6 +386,8 @@ export interface AgentCognitiveMemoryOptions {
    * @internal
    */
   hydration?: 'brain' | 'scopes';
+  /** Optional provider of per-user relationship deltas for consolidation persona drift. */
+  getRelationshipDeltas?: CognitiveMemoryConfig['getRelationshipDeltas'];
 }
 
 export interface AgentCognitiveMemory {
@@ -650,6 +652,7 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
     ...(personaBudget ? { tokenBudget: definedEntries(personaBudget) } : {}),
     ...(opts.mechanisms ? { cognitiveMechanisms: opts.mechanisms } : {}),
     consolidation: { enabled: consolidationEnabled },
+    ...(opts.getRelationshipDeltas ? { getRelationshipDeltas: opts.getRelationshipDeltas } : {}),
     ...(opts.brain ? { brain: opts.brain, archive } : {}),
     ...(opts.rows === 'mind' ? { rows: 'mind' as const } : {}),
     ...(opts.hydration === 'scopes' ? { hydration: 'scopes' as const } : {}),

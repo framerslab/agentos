@@ -39,6 +39,9 @@ const PANEL_DECISION: Record<keyof GenerateTextOptions, 'allow' | 'deny'> = {
   // Added later, and denied: a session sets it to read its own history once its memory check has run; a panel call has
   // no session history.
   __historyAtStart: 'deny',
+  // Added later, and denied: a session sets it to inject per-turn system posture before model calls; a panel call must
+  // not override each seat's system prompt.
+  __systemAtStart: 'deny',
 };
 
 describe('the pooled guard (deny list, presence not value)', () => {

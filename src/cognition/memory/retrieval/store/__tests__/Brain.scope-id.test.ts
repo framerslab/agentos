@@ -138,7 +138,7 @@ describe('memory_traces.scope_id', () => {
   it('is added to a schema-2 Brain on open and filled from each row of every brain', async () => {
     const filePath = await schema2File();
     const b1 = await open(filePath, 'b1');
-    expect(await b1.getMeta('schema_version')).toBe('3');
+    expect(await b1.getMeta('schema_version')).toBe('4');
     expect(await scopeIdsOf(b1)).toEqual({ 't-bad': '', 't-none': '', 't-other': 'bo', 't-persona': 'ana::tutor', 't-user': 'ana' });
     const indexes = await b1.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memory_traces'`);
     expect(indexes.map((i) => i.name)).toContain('idx_memory_traces_brain_scope_id');
@@ -158,7 +158,7 @@ describe('memory_traces.scope_id', () => {
     );
     await raw.close();
     const b2 = await open(filePath, 'b2');
-    expect(await b2.getMeta('schema_version')).toBe('3');
+    expect(await b2.getMeta('schema_version')).toBe('4');
     expect((await scopeIdsOf(b2))['t-late']).toBe('cy');
   });
 
@@ -254,11 +254,11 @@ describe('memory_traces.scope_id', () => {
     }
   });
 
-  it('is part of a fresh Brain, which seeds schema version 3', async () => {
+  it('is part of a fresh Brain, which seeds schema version 4', async () => {
     const brain = await open(tempFile(), 'fresh');
     const columns = await brain.all<{ name: string; notnull: number; dflt_value: string | null }>('PRAGMA table_info(memory_traces)');
     expect(columns.find((c) => c.name === 'scope_id')).toMatchObject({ notnull: 1, dflt_value: "''" });
-    expect(await brain.getMeta('schema_version')).toBe('3');
+    expect(await brain.getMeta('schema_version')).toBe('4');
   });
 
   it("is set by MemoryStore.store() from the trace's scope id", async () => {

@@ -68,6 +68,8 @@ import type { LoaderRegistry } from '../ingestion/LoaderRegistry.js';
 import type { FolderScanner } from '../ingestion/FolderScanner.js';
 
 import { Brain, publishWithoutReplacing } from '../../retrieval/store/Brain.js';
+import { hasBrainMarker } from '../../retrieval/store/brain-tables.js';
+import { isMissingTableError } from '../../retrieval/store/missingTable.js';
 import {
   bindingsFor,
   buildNaturalLanguageFtsQuery,
@@ -2453,6 +2455,25 @@ export class Memory {
       if (subject && subject.kind !== 'operator') hold({ kind: subject.kind, id: subject.id });
     }
     for (const id of await listNamedMemoryUsers(this._brain)) hold({ kind: 'user', id });
+    for (const table of [
+      this._brain.tables.agentos_relationships,
+      this._brain.tables.agentos_relationship_events,
+    ]) {
+      try {
+        if (!(await hasBrainMarker(this._brain.adapter, table))) continue;
+        const rows = await this._brain.all<{ counterparty_id: string | null }>(
+          `SELECT DISTINCT counterparty_id FROM ${table} WHERE brain_id = ? AND counterparty_kind = 'user'`,
+          [brainId],
+        );
+        for (const row of rows) {
+          if (typeof row.counterparty_id === 'string' && row.counterparty_id !== '') {
+            hold({ kind: 'user', id: row.counterparty_id });
+          }
+        }
+      } catch (error) {
+        if (!isMissingTableError(error)) throw error;
+      }
+    }
     return [...held.values()];
   }
 

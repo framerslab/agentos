@@ -12,6 +12,7 @@
  * @see ../nlp/ai_utilities/IUtilityAI.ts for utility functions.
  */
 
+import { v4 as secureUuidV4 } from 'uuid';
 import { uuidv4 } from '../../core/utils/uuid';
 import {
   IGMI,
@@ -82,6 +83,9 @@ import { ConversationHistoryManager } from './ConversationHistoryManager';
 import { scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import { CognitiveMemoryBridge, captureWithoutBlock, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
 import { SentimentTracker } from './SentimentTracker';
+import { createGMIEvent, GMIEventType } from './GMIEvent';
+import type { RelationshipEngine } from '../relationship/RelationshipEngine.js';
+import type { RelationshipTurnPrepResult } from '../relationship/types.js';
 import { MetapromptExecutor } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
@@ -578,6 +582,27 @@ export class GMI implements IGMI {
    */
   private turnSoulMemory: SoulTurnMemory | undefined;
   private turnSoulAnswer: SoulTurnAnswer | undefined;
+  private relationshipEngine: RelationshipEngine | undefined;
+  private activeLogicalRelationshipTurnId = 0;
+  private turnRelationshipState:
+    | {
+        readonly logicalTurnId: number;
+        readonly engine: RelationshipEngine;
+        readonly result: RelationshipTurnPrepResult;
+        readonly userId: string;
+        readonly userText: string;
+        readonly context: unknown;
+        observed: boolean;
+      }
+    | undefined;
+  /** Tracks an in-flight `prepareTurn()` so `forgetPerson()` can invalidate metadata-injected engines too. */
+  private activeRelPrep:
+    | {
+        readonly logicalTurnId: number;
+        readonly engine: RelationshipEngine;
+        readonly userId: string;
+      }
+    | undefined;
 
   /**
    * The gate the turn's tool round asks before each call runs, when the turn
@@ -692,6 +717,10 @@ export class GMI implements IGMI {
     this.llmProviderManager = config.llmProviderManager;
     this.utilityAI = config.utilityAI;
     this.cognitiveMemory = config.cognitiveMemory;
+    this.relationshipEngine = config.relationshipEngine;
+    this.activeLogicalRelationshipTurnId += 1;
+    this.turnRelationshipState = undefined;
+    this.activeRelPrep = undefined;
 
     this.learnerSession = config.learning;
     this.turnLearning = undefined;
@@ -715,6 +744,17 @@ export class GMI implements IGMI {
         () => this.gmiId,
         (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
         () => this.turnWithholdsUserId,
+        () => {
+          const state = this.turnRelationshipState;
+          const rel = state?.result;
+          if (!state || !rel || rel.suppressed || (rel.crisisActive && rel.suppressPrompt)) return null;
+          if (!rel.padOffset && rel.salienceMultiplier === 1) return null;
+          return {
+            userId: state.userId,
+            padOffset: rel.padOffset,
+            salienceMultiplier: rel.salienceMultiplier,
+          };
+        },
       );
     } else {
       this.memoryBridge = null;
@@ -956,6 +996,7 @@ export class GMI implements IGMI {
       sourceType: 'user_statement',
       role: 'user',
       scopeId,
+      ...(scopeId ? { relationshipUserId: scopeId } : {}),
       tags: ['user_feedback', `feedback_${polarity}`, ...(tags ?? [])],
       ...filing,
     });
@@ -967,6 +1008,7 @@ export class GMI implements IGMI {
         sourceType: 'user_statement',
         role: 'user',
         scopeId,
+        ...(scopeId ? { relationshipUserId: scopeId } : {}),
         tags: ['user_feedback', 'user_correction'],
         ...filing,
       });
@@ -1824,6 +1866,27 @@ export class GMI implements IGMI {
     this.lastTurnInput = undefined;
     this.turnRagSources = undefined;
     this.turnRetrievedContext = undefined;
+    const relState = this.turnRelationshipState;
+    const relPrep = this.activeRelPrep;
+    const relEngine = relState?.engine ?? relPrep?.engine ?? this.relationshipEngine;
+    const relUserId =
+      relState?.userId ??
+      relPrep?.userId ??
+      (typeof this.currentUserContext?.userId === 'string' && this.currentUserContext.userId.trim()
+        ? this.currentUserContext.userId
+        : undefined);
+    this.activeLogicalRelationshipTurnId += 1;
+    this.turnRelationshipState = undefined;
+    this.activeRelPrep = undefined;
+    if (relUserId) {
+      relEngine?.invalidateUser(relUserId);
+      if (relPrep?.engine && relPrep.engine !== relEngine) {
+        relPrep.engine.invalidateUser(relPrep.userId);
+      }
+      if (this.relationshipEngine && this.relationshipEngine !== relEngine) {
+        this.relationshipEngine.invalidateUser(relUserId);
+      }
+    }
     this.cognitiveMemory?.getWorkingMemory().clearSlots();
     // After the scrub clearHistory() started, so the tracker's delete is the last write of the two.
     const forgetting = this.historyForgetting.then(async () => {
@@ -1869,6 +1932,8 @@ export class GMI implements IGMI {
         this.turnWithholdsUserId = false;
         this.turnSoulMemory = undefined;
         this.turnSoulAnswer = undefined;
+        this.activeLogicalRelationshipTurnId += 1;
+        this.turnRelationshipState = undefined;
         this.turnToolCallGate = undefined;
         this.turnModelSelection = {};
         this.turnLearning = undefined;
@@ -2092,6 +2157,26 @@ export class GMI implements IGMI {
     }
   }
 
+  private async prepareRelationshipForTurn(
+    engine: RelationshipEngine,
+    input: Parameters<RelationshipEngine['prepareTurn']>[0],
+    stop: AbortSignal,
+  ): Promise<RelationshipTurnPrepResult | undefined> {
+    if (stop.aborted) return undefined;
+    let onStop!: () => void;
+    const stopped = new Promise<undefined>((resolve) => {
+      onStop = () => resolve(undefined);
+      stop.addEventListener('abort', onStop, { once: true });
+    });
+    const prepWork = engine.prepareTurn({ ...input, abortSignal: stop });
+    void prepWork.catch(() => undefined);
+    try {
+      return await Promise.race([prepWork, stopped]);
+    } finally {
+      stop.removeEventListener('abort', onStop);
+    }
+  }
+
   /** @inheritdoc */
 
   public async *processTurnStream(turnInput: GMITurnInput): AsyncGenerator<GMIOutputChunk, GMIOutput, undefined> {
@@ -2107,12 +2192,18 @@ export class GMI implements IGMI {
     const turnNumber = ++this.turnSequence;
     // A user turn starts at the primary hop; a tool continuation stays on the
     // hop that served the step it continues.
+    let streamLogicalRelTurnId: number;
+    let inheritedRelState: typeof this.turnRelationshipState;
     if (turnInput.metadata?.isToolContinuation !== true) {
       this.turnResolution = undefined;
       this.turnMemoryScope = memoryScopeOf(turnInput);
       this.turnWithholdsUserId = turnInput.metadata?.withholdUserId === true;
       this.turnSoulMemory = soulMemoryOf(turnInput);
       this.turnSoulAnswer = undefined;
+      this.activeLogicalRelationshipTurnId += 1;
+      this.turnRelationshipState = undefined;
+      streamLogicalRelTurnId = this.activeLogicalRelationshipTurnId;
+      inheritedRelState = undefined;
       this.turnLearning = undefined;
       this.turnToolCallGate = toolCallGateOf(turnInput);
       this.turnModelSelection = modelSelectionOf(turnInput);
@@ -2120,6 +2211,8 @@ export class GMI implements IGMI {
       this.turnRagSources = undefined;
       this.turnRetrievedContext = undefined;
     } else {
+      streamLogicalRelTurnId = this.activeLogicalRelationshipTurnId;
+      inheritedRelState = this.turnRelationshipState;
       // A continuation that names another model or provider than its turn's (a resume whose host passed others) runs
       // on that pair from here on: the hop of the turn's last step serves another route, so the route is resolved
       // again. One that names the turn's own pair, or none, stays on the hop.
@@ -2161,7 +2254,7 @@ export class GMI implements IGMI {
     // The gateway hop that served this stream's last step; its next step starts there. Kept apart from the turn's
     // (`turnResolution`), which only the newest stream of the GMI writes.
     let streamResolution: CompletionResolution | undefined;
-    const turnId = turnInput.interactionId || `turn-${uuidv4()}`;
+    const turnId = turnInput.interactionId || `turn-${secureUuidV4()}`;
     // Store turnId on reasoningTrace for current turn
     if (this.reasoningTrace) {
       this.reasoningTrace.turnId = turnId;
@@ -2350,6 +2443,102 @@ export class GMI implements IGMI {
       );
       this.turnLearning = turnLearning;
 
+      // Opt-in per-user RelationshipEngine pre-turn preparation (reused across tool continuations).
+      const activeRelEngine =
+        (continuesTurn ? inheritedRelState?.engine : undefined) ??
+        this.relationshipEngine ??
+        (turnInput.metadata?.relationshipEngine as RelationshipEngine | undefined);
+      const namesRelUser =
+        turnInput.metadata?.noTurnUser !== true &&
+        typeof turnInput.userId === 'string' &&
+        turnInput.userId.trim().length > 0;
+      const relUserId = continuesTurn
+        ? (inheritedRelState?.userId ?? (namesRelUser ? turnInput.userId : undefined))
+        : namesRelUser
+          ? turnInput.userId
+          : undefined;
+      const relTurnTime =
+        typeof turnInput.metadata?.turnTime === 'number' && Number.isFinite(turnInput.metadata.turnTime)
+          ? turnInput.metadata.turnTime
+          : undefined;
+      const relTurnContext = continuesTurn
+        ? (inheritedRelState?.context ?? turnInput.metadata?.turnMemoryContext)
+        : turnInput.metadata?.turnMemoryContext;
+      let streamRelState = continuesTurn ? inheritedRelState : undefined;
+      let turnRelResult: RelationshipTurnPrepResult | undefined;
+      if (
+        activeRelEngine &&
+        relUserId &&
+        this.activeLogicalRelationshipTurnId === streamLogicalRelTurnId
+      ) {
+        if (continuesTurn && streamRelState) {
+          turnRelResult = streamRelState.result;
+        } else {
+          const relSessionId =
+            typeof turnInput.sessionId === 'string' && turnInput.sessionId.trim().length > 0
+              ? turnInput.sessionId
+              : typeof this.reasoningTrace.sessionId === 'string' &&
+                  this.reasoningTrace.sessionId.trim().length > 0
+                ? this.reasoningTrace.sessionId
+                : `rel-${secureUuidV4()}`;
+          const activePrepEntry = {
+            logicalTurnId: streamLogicalRelTurnId,
+            engine: activeRelEngine,
+            userId: relUserId,
+          };
+          this.activeRelPrep = activePrepEntry;
+          try {
+            turnRelResult = await this.prepareRelationshipForTurn(
+              activeRelEngine,
+              {
+                counterpartyId: relUserId,
+                userText: currentTurnText,
+                sessionId: relSessionId,
+                ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+                ...(relTurnContext !== undefined ? { turnContext: relTurnContext } : {}),
+                ...(turnSoul !== undefined && soulAnswer?.relationship !== true
+                  ? { policySuppressed: true }
+                  : {}),
+              },
+              stop.signal,
+            );
+          } finally {
+            if (this.activeRelPrep === activePrepEntry) {
+              this.activeRelPrep = undefined;
+            }
+          }
+          if (stop.signal.aborted) {
+            throw new GMIError(
+              'Turn aborted: it was stopped while preparing relationship context.',
+              GMIErrorCode.LLM_PROVIDER_ERROR,
+              { turnId },
+            );
+          }
+          if (
+            !stop.signal.aborted &&
+            ownsState() &&
+            this.activeLogicalRelationshipTurnId === streamLogicalRelTurnId &&
+            turnRelResult
+          ) {
+            streamRelState = {
+              logicalTurnId: streamLogicalRelTurnId,
+              engine: activeRelEngine,
+              result: turnRelResult,
+              userId: relUserId,
+              userText: currentTurnText,
+              context: relTurnContext,
+              // Rebuilt continuations prepare posture/context only; never re-score a user turn
+              // that did not originate on this GMI instance.
+              observed: continuesTurn,
+            };
+            this.turnRelationshipState = streamRelState;
+          } else if (this.activeLogicalRelationshipTurnId !== streamLogicalRelTurnId) {
+            // Intervening forgetPerson() or conversation switch invalidated this turn's preparation.
+            turnRelResult = undefined;
+          }
+        }
+      }
+
       // -------------------------------------------------------------------
       // Main tool-calling loop (ReAct-style).
       //
@@ -2516,6 +2705,13 @@ export class GMI implements IGMI {
             stability: entry.source === 'gmi:personality' ? ('persona' as const) : ('conversation' as const),
           })),
         ];
+        if (turnRelResult?.promptBlock) {
+          systemPrompts.push({
+            content: turnRelResult.promptBlock,
+            priority: 3,
+            stability: 'turn',
+          });
+        }
         const rollingSummaryText = typeof turnInput.metadata?.rollingSummary?.text === 'string'
           ? turnInput.metadata.rollingSummary.text.trim()
           : '';
@@ -3522,6 +3718,58 @@ export class GMI implements IGMI {
         turnInput.metadata?.isToolContinuation !== true &&
         (turnInput.type === GMIInteractionType.TEXT ||
           turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
+      if (
+        (isUserTurn || continuesTurn) &&
+        streamRelState &&
+        !streamRelState.observed &&
+        this.activeLogicalRelationshipTurnId === streamRelState.logicalTurnId
+      ) {
+        streamRelState.observed = true;
+        try {
+          const obs = await streamRelState.engine.observeTurn({
+            counterpartyId: streamRelState.userId,
+            userText: streamRelState.userText,
+            assistantText: aggregatedResponseText,
+            prep: streamRelState.result,
+            ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+            ...(streamRelState.context !== undefined ? { turnContext: streamRelState.context } : {}),
+          });
+          const stillHeld = this.activeLogicalRelationshipTurnId === streamRelState.logicalTurnId;
+          for (const hint of stillHeld ? obs.gmiEvents : []) {
+            const eventType =
+              hint.kind === 'milestone'
+                ? GMIEventType.RELATIONSHIP_MILESTONE
+                : hint.kind === 'trust_milestone'
+                  ? GMIEventType.RELATIONSHIP_TRUST_MILESTONE
+                  : hint.kind === 'tension_spike'
+                    ? GMIEventType.RELATIONSHIP_TENSION_SPIKE
+                    : hint.kind === 'repair'
+                      ? GMIEventType.RELATIONSHIP_REPAIR
+                      : GMIEventType.RELATIONSHIP_THRESHOLD_CROSSED;
+            const severity =
+              hint.kind === 'tension_spike'
+                ? 'high'
+                : hint.kind === 'milestone' ||
+                    hint.kind === 'trust_milestone' ||
+                    hint.kind === 'repair'
+                  ? 'medium'
+                  : 'low';
+            this.sentimentTracker.recordExternalEvent(
+              createGMIEvent(eventType, turnId, severity, {
+                triggeredBy: 'pattern',
+                source: hint.source,
+                nextStage: hint.nextStage,
+                ...(hint.previousStage ? { previousStage: hint.previousStage } : {}),
+                ...(hint.milestoneCount !== undefined ? { milestoneCount: hint.milestoneCount } : {}),
+                ...(hint.trust !== undefined ? { trust: hint.trust } : {}),
+                ...(hint.tension !== undefined ? { tension: hint.tension } : {}),
+              }),
+            );
+          }
+        } catch (err) {
+          streamRelState.engine.reportObservationError(err);
+        }
+      }
       // The check reads the events the turn's sentiment analysis raised: it waits for the rest of the budget, and an
       // analysis that has not answered by then is dropped.
       await settleSentiment(true);
@@ -3630,7 +3878,7 @@ export class GMI implements IGMI {
   /** @inheritdoc */
   public async handleToolResults(
     toolResults: ToolCallResult[],
-    _userId: string,
+    userId: string,
     _userApiKeys?: Record<string, string>, // Not used by the GMI: providers handle keys
     options?: GMIToolResultOptions,
   ): Promise<GMIOutput> {
@@ -3682,9 +3930,13 @@ export class GMI implements IGMI {
     toolResults.forEach((toolResult) => this.conversationHistoryManager.updateWithToolResult(toolResult));
 
     // Construct a system turn input to represent the continuation after tool result
+    const continuationUserId =
+      typeof userId === 'string' && userId.trim().length > 0
+        ? userId
+        : this.currentUserContext.userId;
     const systemTurnInput: GMITurnInput = {
         interactionId,
-        userId: this.currentUserContext.userId, // Use the GMI's current user context
+        userId: continuationUserId,
         sessionId: this.reasoningTrace?.sessionId,
         type: GMIInteractionType.SYSTEM_MESSAGE, // Or a specific type for internal continuation
         content:

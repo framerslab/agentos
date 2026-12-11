@@ -434,6 +434,8 @@ export interface CognitiveRetrievalOptions {
    * `recall.order: 'relevance'` reads it as true in its dense leg.
    */
   neutralMood?: boolean;
+  /** Optional clamped [0.85, 1.35] relationship salience multiplier supplied by RelationshipEngine. */
+  relationshipSalience?: number;
   /**
    * If true, the traces this call reads are not reconsolidated: their emotional context stays as stored and no drift
    * record is written, whatever the `reconsolidation` mechanism is set to. The access is still counted, and strength

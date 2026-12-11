@@ -49,6 +49,16 @@ export const CONVERSATION_SCOPE_TABLES = ['memory_scopes', 'memory_pages'] as co
 export const LEGACY_OWNER_TABLE = 'memory_legacy_owner';
 
 /**
+ * Per-pair relationship state and zero-PII provenance event tables, exported and imported beside
+ * the portable tables. Kept outside `PORTABLE_TABLES` so the v1-to-v2 migration table sanity check
+ * remains unchanged.
+ */
+export const RELATIONSHIP_TABLES = [
+  'agentos_relationships',
+  'agentos_relationship_events',
+] as const;
+
+/**
  * Composite primary key columns for each portable table, used by
  * `dialect.insertOrReplace` as the conflict target during merge import.
  *
@@ -73,6 +83,8 @@ export const PORTABLE_TABLE_PRIMARY_KEYS: Record<string, string> = {
   memory_scopes: 'brain_id, scope, scope_id',
   memory_pages: 'brain_id, scope, scope_id, page_id',
   memory_legacy_owner: 'brain_id, agent_id',
+  agentos_relationships: 'brain_id, agent_id, counterparty_kind, counterparty_id',
+  agentos_relationship_events: 'brain_id, event_id',
 };
 
 export type PortableTable = typeof PORTABLE_TABLES[number];

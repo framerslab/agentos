@@ -58,6 +58,31 @@ export enum GMIEventType {
    * HEXACO traits shifted based on accumulated experience patterns.
    */
   PERSONA_DRIFT = 'persona_drift',
+
+  /**
+   * Non-decaying relationship milestone recorded for the active user.
+   */
+  RELATIONSHIP_MILESTONE = 'relationship_milestone',
+
+  /**
+   * Trust crossed a high-trust milestone threshold for the active user.
+   */
+  RELATIONSHIP_TRUST_MILESTONE = 'relationship_trust_milestone',
+
+  /**
+   * Interpersonal tension spiked sharply or crossed the high-tension threshold.
+   */
+  RELATIONSHIP_TENSION_SPIKE = 'relationship_tension_spike',
+
+  /**
+   * Interpersonal tension dropped significantly alongside constructive positive signals.
+   */
+  RELATIONSHIP_REPAIR = 'relationship_repair',
+
+  /**
+   * Relationship posture crossed a stage hysteresis threshold (e.g. neutral -> warm).
+   */
+  RELATIONSHIP_THRESHOLD_CROSSED = 'relationship_threshold_crossed',
 }
 
 /**
