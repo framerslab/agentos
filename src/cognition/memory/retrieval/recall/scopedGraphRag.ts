@@ -629,7 +629,15 @@ export class ScopedGraphRagManager {
         } finally {
           scopeSignal.removeEventListener('abort', onScopeAbort);
         }
-        if (entry.detached || this.disposed || this.scopes.get(entry.key) !== entry) {
+        if (
+          entry.detached ||
+          this.disposed ||
+          this.scopes.get(entry.key) !== entry ||
+          entry.engine !== engine ||
+          scopeSignal.aborted ||
+          searchAbort.signal.aborted
+        ) {
+          hadError = true;
           continue;
         }
         anyScopeRan = true;
@@ -951,20 +959,23 @@ export class ScopedGraphRagManager {
             !sqlSeenIds.has(row.id)
           ) {
             sqlSeenIds.add(row.id);
+            const sqlCreatedAt =
+              typeof row.created_at === 'number'
+                ? row.created_at
+                : typeof row.created_at === 'string' && row.created_at.trim() !== ''
+                  ? Number(row.created_at)
+                  : Number.NaN;
             const cached = hasGetTrace ? store.getTrace(row.id) : undefined;
             const unchangedInScope =
               entry.ingestedContent.get(row.id) === row.content &&
+              Number.isFinite(sqlCreatedAt) &&
               cached !== undefined &&
               cached.isActive &&
               cached.scope === scope &&
               cached.scopeId === scopeId &&
               cached.content === row.content;
             if (unchangedInScope) {
-              const createdAt =
-                typeof cached.createdAt === 'number' && Number.isFinite(cached.createdAt)
-                  ? cached.createdAt
-                  : Number(row.created_at ?? 0) || 0;
-              verifiedUnchanged.push({ id: row.id, content: row.content, createdAt });
+              verifiedUnchanged.push({ id: row.id, content: row.content, createdAt: sqlCreatedAt });
             } else {
               idsNeedingLoad.add(row.id);
             }
@@ -977,25 +988,13 @@ export class ScopedGraphRagManager {
         offset += rows.length;
       }
 
-      for (const cached of store.listTraces({ activeOnly: true, scope, scopeId })) {
-        if (
-          !sqlSeenIds.has(cached.id) &&
-          !store.isDeleted(cached.id) &&
-          !this.isDeleting(cached.id) &&
-          cached.content.trim().length > 0
-        ) {
-          idsNeedingLoad.add(cached.id);
-        }
-      }
-
-      if (verifiedUnchanged.length === 0 && idsNeedingLoad.size === 0) return [];
-
       const liveTraces: Array<{ id: string; content: string; createdAt: number }> = [...verifiedUnchanged];
-      if (idsNeedingLoad.size > 0) {
+      const appendVerifiedLoaded = async (idsToLoad: string[]): Promise<void> => {
+        if (idsToLoad.length === 0) return;
         if (signal.aborted || entry.detached || this.disposed) {
           throw new Error('ScopedGraphRagManager scope detached');
         }
-        const loaded = await store.loadTracesForRecall([...idsNeedingLoad]);
+        const loaded = await store.loadTracesForRecall(idsToLoad);
         if (loaded.unread > 0) {
           throw new Error(`Durable scope trace load incomplete (${loaded.unread} unread)`);
         }
@@ -1011,7 +1010,51 @@ export class ScopedGraphRagManager {
             liveTraces.push({ id: t.id, content: t.content, createdAt: t.createdAt ?? 0 });
           }
         }
+      };
+
+      // Resolve any new/edited/uncached SQL rows first so we know the exact authoritative cutoff
+      // before checking locally cached traces outside the SQL window.
+      await appendVerifiedLoaded([...idsNeedingLoad]);
+
+      let cutoffCreatedAt: number | null = null;
+      let cutoffId: string | null = null;
+      if (liveTraces.length >= MAX_TRACES_PER_SCOPE) {
+        liveTraces.sort(
+          (a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        );
+        const cutoff = liveTraces[MAX_TRACES_PER_SCOPE - 1];
+        cutoffCreatedAt = cutoff.createdAt ?? 0;
+        cutoffId = cutoff.id;
       }
+
+      const extraCachedIds: string[] = [];
+      for (const cached of store.listTraces({ activeOnly: true, scope, scopeId })) {
+        if (
+          sqlSeenIds.has(cached.id) ||
+          store.isDeleted(cached.id) ||
+          this.isDeleting(cached.id) ||
+          cached.content.trim().length === 0
+        ) {
+          continue;
+        }
+        if (cutoffCreatedAt !== null && cutoffId !== null) {
+          const cachedCreatedAt =
+            typeof cached.createdAt === 'number' && Number.isFinite(cached.createdAt)
+              ? cached.createdAt
+              : 0;
+          if (
+            cachedCreatedAt < cutoffCreatedAt ||
+            (cachedCreatedAt === cutoffCreatedAt && cached.id > cutoffId)
+          ) {
+            continue;
+          }
+        }
+        extraCachedIds.push(cached.id);
+      }
+
+      await appendVerifiedLoaded(extraCachedIds);
+
+      if (liveTraces.length === 0) return [];
 
       liveTraces.sort(
         (a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),

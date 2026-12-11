@@ -281,6 +281,18 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
   ): Promise<GlobalSearchResult> {
     const topK = options?.topK ?? 10;
     const startTime = Date.now();
+    const signal = options?.signal;
+    const emptyGlobal = (): GlobalSearchResult => ({
+      query,
+      answer: '',
+      communitySummaries: [],
+      totalCommunitiesSearched: 0,
+      diagnostics: { searchTimeMs: Date.now() - startTime },
+    });
+
+    if (signal?.aborted) {
+      return emptyGlobal();
+    }
 
     let communitySummaries: GlobalSearchResult['communitySummaries'] = [];
 
@@ -288,6 +300,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
     if (this.deps.embeddingManager) {
       const embStart = Date.now();
       const { embeddings } = await this.deps.embeddingManager.generateEmbeddings({ texts: query });
+      if (signal?.aborted) return emptyGlobal();
       const embTime = Date.now() - embStart;
 
       const searchStart = Date.now();
@@ -308,6 +321,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
          ORDER BY score DESC`,
         { idx: COMMUNITY_VEC_INDEX, topK, queryVec: embeddings[0] },
       );
+      if (signal?.aborted) return emptyGlobal();
       const searchTime = Date.now() - searchStart;
 
       communitySummaries = results.map((r) => ({
@@ -321,15 +335,18 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
       // Synthesize answer from community summaries
       let answer = communitySummaries.map((c) => c.summary).join('\n\n');
       if (this.deps.llmProvider && communitySummaries.length > 0) {
+        if (signal?.aborted) return emptyGlobal();
         const prompt = `Based on the following community summaries from a knowledge graph, answer this question: "${query}"\n\n${communitySummaries.map((c) => `## ${c.title}\n${c.summary}`).join('\n\n')}`;
         try {
           answer = await this.deps.llmProvider.generateText(prompt, { maxTokens: this.config.maxSummaryTokens ?? 500 });
         } catch { /* Use concatenated summaries as fallback */ }
+        if (signal?.aborted) return emptyGlobal();
       }
 
       const totalCommunities = await this.cypher.read<{ count: number }>(
         `MATCH (c:${COMMUNITY_LABEL}) RETURN count(c) AS count`,
       );
+      if (signal?.aborted) return emptyGlobal();
 
       return {
         query,
@@ -358,6 +375,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
        LIMIT $topK`,
       { query, topK },
     );
+    if (signal?.aborted) return emptyGlobal();
 
     return {
       query,
@@ -380,6 +398,22 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
   ): Promise<LocalSearchResult> {
     const topK = options?.topK ?? 10;
     const startTime = Date.now();
+    const signal = options?.signal;
+    const emptyLocal = (): LocalSearchResult => ({
+      query,
+      entities: [],
+      relationships: [],
+      communityContext: [],
+      augmentedContext: '',
+      diagnostics: {
+        searchTimeMs: Date.now() - startTime,
+        graphTraversalTimeMs: 0,
+      },
+    });
+
+    if (signal?.aborted) {
+      return emptyLocal();
+    }
 
     let matchedEntities: Array<GraphEntity & { relevanceScore: number }> = [];
     let relationships: GraphRelationship[] = [];
@@ -388,6 +422,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
     if (this.deps.embeddingManager) {
       const embStart = Date.now();
       const { embeddings } = await this.deps.embeddingManager.generateEmbeddings({ texts: query });
+      if (signal?.aborted) return emptyLocal();
       const embTime = Date.now() - embStart;
 
       // Entity vector search
@@ -419,6 +454,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
          ORDER BY score DESC`,
         { idx: ENTITY_VEC_INDEX, topK, queryVec: embeddings[0] },
       );
+      if (signal?.aborted) return emptyLocal();
       const searchTime = Date.now() - searchStart;
 
       matchedEntities = entityResults.map((r) => ({
@@ -438,6 +474,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
       const graphStart = Date.now();
       const entityIds = matchedEntities.map((e) => e.id);
       if (entityIds.length > 0) {
+        if (signal?.aborted) return emptyLocal();
         const neighborResults = await this.cypher.read<{
           relId: string;
           sourceId: string;
@@ -460,6 +497,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
                   r.createdAt AS createdAt`,
           { entityIds },
         );
+        if (signal?.aborted) return emptyLocal();
 
         relationships = neighborResults.map((r) => ({
           id: r.relId ?? '',
@@ -477,6 +515,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
 
       // Get community context for matched entities
       if (entityIds.length > 0) {
+        if (signal?.aborted) return emptyLocal();
         const comResults = await this.cypher.read<{
           communityId: string;
           title: string;
@@ -491,6 +530,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
                   c.level AS level`,
           { entityIds },
         );
+        if (signal?.aborted) return emptyLocal();
 
         communityContext = comResults.map((r) => ({
           communityId: r.communityId,
@@ -533,6 +573,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
        RETURN e LIMIT $topK`,
       { query, topK },
     );
+    if (signal?.aborted) return emptyLocal();
 
     matchedEntities = textResults.map((r: any) => {
       const props = r.e?.properties ?? r.e ?? {};

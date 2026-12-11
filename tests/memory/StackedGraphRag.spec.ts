@@ -875,8 +875,17 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         }
       }
 
-      // O(E + R) detection + hierarchy should finish well under 5s even on slow CI runners.
+      // O(E + R) full ingest + clustering setup should complete rapidly.
       expect(elapsedMs).toBeLessThan(5_000);
+
+      // Measure an isolated community detection + hierarchy rebuild over all 90+ communities
+      // and 2,566 relationships (excluding bulk 135-doc regex/hash setup).
+      const rebuildStartedAt = performance.now();
+      await engine.ingestDocuments([
+        { id: 'bridge-extra', content: `${memberName(0, 1)} bridges with ${memberName(1, 1)}.` },
+      ]);
+      const rebuildElapsedMs = performance.now() - rebuildStartedAt;
+      expect(rebuildElapsedMs).toBeLessThan(100);
     } finally {
       await engine.shutdown();
     }
@@ -986,15 +995,15 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       const directEmbedder: IEmbeddingManager = {
         ...base,
         generateEmbeddings: async (req) => {
+          if (Array.isArray(req.texts)) {
+            directBatchCalls += 1;
+          }
           if (directEmbedderDown) {
             throw new Error('EmbeddingManager is not initialized.');
           }
-          if (Array.isArray(req.texts)) {
-            directBatchCalls += 1;
-            if (directBatchCalls === 1) {
-              resolveDirectStarted();
-              await directBatch1Gate;
-            }
+          if (Array.isArray(req.texts) && directBatchCalls === 1) {
+            resolveDirectStarted();
+            await directBatch1Gate;
           }
           return base.generateEmbeddings(req);
         },
@@ -1030,6 +1039,7 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
 
       // Part 2: ScopedGraphRagManager timeout detach mid-multi-batch embedding + mem.close().
       let scopedBatchCalls = 0;
+      let blockNextScopedBatch = false;
       let scopedEmbedderDown = false;
       let resolveScopedStarted!: () => void;
       const scopedStarted = new Promise<void>((r) => { resolveScopedStarted = r; });
@@ -1039,15 +1049,15 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       const scopedEmbedder: IEmbeddingManager = {
         ...base,
         generateEmbeddings: async (req) => {
+          if (Array.isArray(req.texts) && blockNextScopedBatch) {
+            scopedBatchCalls += 1;
+          }
           if (scopedEmbedderDown) {
             throw new Error('EmbeddingManager is not initialized.');
           }
-          if (Array.isArray(req.texts)) {
-            scopedBatchCalls += 1;
-            if (scopedBatchCalls === 1) {
-              resolveScopedStarted();
-              await scopedBatch1Gate;
-            }
+          if (Array.isArray(req.texts) && blockNextScopedBatch && scopedBatchCalls === 1) {
+            resolveScopedStarted();
+            await scopedBatch1Gate;
           }
           return base.generateEmbeddings(req);
         },
@@ -1059,12 +1069,24 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       const mem = await createAgentCognitiveMemory({
         persona: PERSONA,
         memory: {
-          graphRag: { enabled: true, queryTimeoutMs: 150 },
+          graphRag: { enabled: true, queryTimeoutMs: 200 },
           recall: { retrieval: 'hybrid', capture: 'metadata' },
         },
         embeddingManager: scopedEmbedder,
       });
       try {
+        // Warm up the scope engine so initialization completes before the timed-out batch starts.
+        await mem.manager.encode('Warmup Anchor links to Warmup Target.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+        await mem.manager.retrieve('Warmup Anchor', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'abort-scope-u1' }],
+          topK: 2,
+        });
+
+        blockNextScopedBatch = true;
         await mem.manager.encode(makeEntityDoc('Scopeda', 35), NEUTRAL, 'neutral', {
           scope: 'user',
           scopeId: 'abort-scope-u1',
@@ -1085,7 +1107,8 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
           scopes: [{ scope: 'user', scopeId: 'abort-scope-u1' }],
           topK: 5,
         });
-        await Promise.race([scopedStarted, retrievePromise]);
+        await scopedStarted;
+        expect(scopedBatchCalls).toBe(1);
         const res = await retrievePromise;
         const leg = res.diagnostics.recall?.legs.find((l) => l.leg === 'graph_rag');
         expect(leg?.ran).toBe(false);
@@ -1189,6 +1212,228 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       } finally {
         await mem.close();
         await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates and regenerates community summaries when a description-only document is removed without changing graph topology', async () => {
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'summary-invalidation-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const llmProvider = {
+      generateText: async (prompt: string) => {
+        if (prompt.startsWith('Extract all entities')) {
+          if (prompt.includes('SECRET4471')) {
+            return JSON.stringify({
+              entities: [{ name: 'Aurora Project', type: 'concept', description: 'Holds SECRET4471 key' }],
+              relationships: [],
+            });
+          }
+          return JSON.stringify({
+            entities: [
+              { name: 'Aurora Project', type: 'concept', description: 'Public indexing service' },
+              { name: 'Zephyr Engine', type: 'concept', description: 'Batch worker runtime' },
+            ],
+            relationships: [
+              { source: 'Aurora Project', target: 'Zephyr Engine', type: 'uses', description: 'Uses batch worker' },
+            ],
+          });
+        }
+        // Summary prompt echoes the entity descriptions supplied in the prompt.
+        const entitiesSection = prompt.split('Entities:')[1]?.split('Relationships:')[0] ?? '';
+        return `Summary: ${entitiesSection.replace(/\s+/g, ' ').trim()}`;
+      },
+    };
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: makeKeywordEmbedder(),
+      llmProvider,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'summary-invalidation-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        minCommunitySize: 2,
+      });
+
+      await engine.ingestDocuments([
+        { id: 'doc-secret', content: 'Aurora Project holds SECRET4471.' },
+        { id: 'doc-public', content: 'Aurora Project uses Zephyr Engine.' },
+      ]);
+      const beforeComms = await engine.getCommunities();
+      expect(beforeComms.length).toBeGreaterThanOrEqual(1);
+      expect(beforeComms.some((c) => c.summary.includes('SECRET4471'))).toBe(true);
+      const beforeIds = beforeComms.map((c) => c.id);
+
+      // Remove doc-secret: Aurora Project and its edge to Zephyr Engine survive (topology unchanged).
+      await engine.removeDocuments(['doc-secret']);
+      const afterComms = await engine.getCommunities();
+      expect(afterComms.map((c) => c.id)).toEqual(beforeIds);
+      expect(afterComms.some((c) => c.summary.includes('SECRET4471'))).toBe(false);
+      expect(afterComms.some((c) => c.summary.includes('Public indexing service'))).toBe(true);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('preserves prior document on cancelled replacement and keeps committed entities pending across cancelled multi-doc ingest', async () => {
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'cancel-recovery-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    let abortOnPromptSubstring: string | null = null;
+    let activeAbortController: AbortController | null = null;
+    const llmProvider = {
+      generateText: async (prompt: string) => {
+        if (abortOnPromptSubstring && prompt.includes(abortOnPromptSubstring)) {
+          activeAbortController?.abort();
+        }
+        if (prompt.includes('Replacement text')) {
+          return JSON.stringify({
+            entities: [{ name: 'Vulcan System', type: 'concept', description: 'Replacement service' }],
+            relationships: [],
+          });
+        }
+        if (prompt.includes('Aurora original')) {
+          return JSON.stringify({
+            entities: [{ name: 'Aurora Project', type: 'concept', description: 'Original Aurora service' }],
+            relationships: [],
+          });
+        }
+        if (prompt.includes('Cobalt second')) {
+          return JSON.stringify({
+            entities: [{ name: 'Cobalt Vault', type: 'concept', description: 'Second doc vault' }],
+            relationships: [],
+          });
+        }
+        return 'Community summary.';
+      },
+    };
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: makeKeywordEmbedder(),
+      llmProvider,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'cancel-recovery-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+      });
+
+      // Part 1: Abort during extraction of doc-2 after doc-1 committed.
+      const c1 = new AbortController();
+      activeAbortController = c1;
+      abortOnPromptSubstring = 'Cobalt second';
+      await engine.ingestDocuments(
+        [
+          { id: 'doc-1', content: 'Aurora original.' },
+          { id: 'doc-2', content: 'Cobalt second.' },
+        ],
+        { signal: c1.signal },
+      );
+
+      // doc-1's committed entity must be pending and immediately repaired on localSearch.
+      abortOnPromptSubstring = null;
+      const searchAfterCancel = await engine.localSearch('Aurora Project', { minRelevance: 0.1, topK: 5 });
+      expect(searchAfterCancel.entities.some((e) => e.name === 'Aurora Project')).toBe(true);
+
+      // Part 2: Abort during replacement extraction of doc-1; original Aurora Project must remain intact.
+      const c2 = new AbortController();
+      activeAbortController = c2;
+      abortOnPromptSubstring = 'Replacement text';
+      await engine.ingestDocuments([{ id: 'doc-1', content: 'Replacement text.' }], { signal: c2.signal });
+
+      abortOnPromptSubstring = null;
+      const entitiesAfterAbortedReplace = await engine.getEntities();
+      expect(entitiesAfterAbortedReplace.some((e) => e.name === 'Aurora Project')).toBe(true);
+      expect(entitiesAfterAbortedReplace.some((e) => e.name === 'Vulcan System')).toBe(false);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('restores SQL-persisted entity vectors into a fresh empty vector store on restart without re-embedding', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-sql-restore-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-restore' });
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({
+        id: 'restore-vs1',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const engine1 = new GraphRAGEngine({
+        vectorStore: vs1,
+        embeddingManager: makeKeywordEmbedder(),
+        persistenceAdapter: brain1,
+      });
+      await engine1.initialize({
+        engineId: 'restore-test',
+        tablePrefix: 'restore_gr_',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+      });
+      await engine1.ingestDocuments([
+        { id: 'doc-1', content: 'Aurora Project stores snapshots inside Cobalt Vault.' },
+      ]);
+      await engine1.shutdown();
+      await vs1.shutdown();
+      await brain1.close();
+
+      // Reopen against the same SQLite database with a brand-new empty InMemoryVectorStore.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-restore' });
+      const vs2 = new InMemoryVectorStore();
+      await vs2.initialize({
+        id: 'restore-vs2',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const base = makeKeywordEmbedder();
+      let batchEmbedCalls = 0;
+      const countingEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          if (Array.isArray(req.texts)) batchEmbedCalls += 1;
+          return base.generateEmbeddings(req);
+        },
+      } as IEmbeddingManager;
+      const engine2 = new GraphRAGEngine({
+        vectorStore: vs2,
+        embeddingManager: countingEmbedder,
+        persistenceAdapter: brain2,
+      });
+      try {
+        await engine2.initialize({
+          engineId: 'restore-test',
+          tablePrefix: 'restore_gr_',
+          embeddingDimension: 8,
+          generateEntityEmbeddings: true,
+        });
+
+        // Restored entities are immediately searchable on the fresh vector store with 0 entity re-embeddings.
+        const search = await engine2.localSearch('Cobalt Vault', { minRelevance: 0.1, topK: 5 });
+        expect(search.entities.some((e) => e.name === 'Cobalt Vault')).toBe(true);
+        expect(batchEmbedCalls).toBe(0);
+      } finally {
+        await engine2.shutdown();
+        await vs2.shutdown();
+        await brain2.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

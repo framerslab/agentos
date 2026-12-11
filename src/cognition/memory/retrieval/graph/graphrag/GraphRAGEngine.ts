@@ -344,6 +344,17 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private entityToCommunities: Map<string, string[]> = new Map();
   /** True whenever graph topology (nodes, edges, or edge weights) changed since last community detection. */
   private communitiesDirty = false;
+  /** Monotonic topology counter preventing `detectCommunities()` from clearing a concurrent topology change. */
+  private topologyVersion = 0;
+  /** Monotonic mutation counter tracking unpersisted in-memory changes for durable retry safety. */
+  private stateVersion = 0;
+  private persistenceDirty = false;
+  /** Community IDs whose LLM summary needs (re-)generation without necessarily reclustering topology. */
+  private communitiesNeedingSummary: Set<string> = new Set();
+  /** Community IDs with generated summaries whose vector upsert has not yet been confirmed. */
+  private communitiesNeedingVector: Set<string> = new Set();
+  /** True after a full community rebuild until the community vector collection has been wiped once. */
+  private communityVectorResetNeeded = false;
   private ingestedDocumentIds: Set<string> = new Set();
   private ingestedDocumentHashes: Map<string, string> = new Map();
   private documentEntityContributions: Map<string, Map<string, DocumentEntityContribution>> = new Map();
@@ -359,10 +370,11 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private entityEmbeddedTexts: Map<string, string> = new Map();
   /** Entities loaded unmodified from disk persistence whose vector store may hold a prior process's version stamp. */
   private loadedUnmodifiedEntityIds: Set<string> = new Set();
-  /** Serializes entity vector-store writes/deletes so concurrent retries and flushes cannot race. */
-  private entityVectorWriteChain: Promise<void> = Promise.resolve();
+  /** Serializes all entity and community vector-store writes/deletes so resets and shutdown drain cleanly. */
+  private vectorWriteChain: Promise<void> = Promise.resolve();
   /** Aborted in `shutdown()` and `clear()` so in-flight embedding/indexing batches stop immediately. */
   private shutdownController: AbortController = new AbortController();
+  private clearing = false;
   private disposed = false;
 
   private static pairKey(a: string, b: string): string {
@@ -389,11 +401,23 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     return typeof message === 'string' && /is not initialized/i.test(message);
   }
 
+  private markTopologyDirty(): void {
+    this.topologyVersion += 1;
+    this.communitiesDirty = true;
+    this.markPersistenceDirty();
+  }
+
+  private markPersistenceDirty(): void {
+    this.stateVersion += 1;
+    this.persistenceDirty = true;
+  }
+
   private isCancelled(externalSignal?: AbortSignal, lifecycleSignal?: AbortSignal): boolean {
     return (
       Boolean(externalSignal?.aborted) ||
       Boolean(lifecycleSignal?.aborted) ||
       this.shutdownController.signal.aborted ||
+      this.clearing ||
       this.disposed ||
       !this.isInitialized
     );
@@ -460,13 +484,229 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     return next;
   }
 
-  private serializeEntityVectorWrite<T>(task: () => Promise<T>): Promise<T> {
-    const next = this.entityVectorWriteChain.then(task, task);
-    this.entityVectorWriteChain = next.then(
+  private serializeVectorWrite<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.vectorWriteChain.then(task, task);
+    this.vectorWriteChain = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
+  }
+
+  /**
+   * Re-populates an empty entity vector collection directly from SQL-restored entity embeddings
+   * without making redundant embedding-provider calls, queuing any unconfirmed entries for retry.
+   */
+  private async restorePersistedEntityVectors(
+    loadedEntitiesWithEmbedding: GraphEntity[],
+    collectionNeedsRestore: boolean,
+  ): Promise<void> {
+    if (loadedEntitiesWithEmbedding.length === 0) return;
+
+    if (!this.vectorStore || !this.config.entityCollectionName || !collectionNeedsRestore) {
+      for (const entity of loadedEntitiesWithEmbedding) {
+        const version = this.entityVersions.get(entity.id) ?? 0;
+        this.indexedEntityVersions.set(entity.id, version);
+        this.loadedUnmodifiedEntityIds.add(entity.id);
+        this.entityEmbeddedTexts.set(entity.id, GraphRAGEngine.entityEmbeddingText(entity));
+      }
+      return;
+    }
+
+    const vectorStore = this.vectorStore;
+    const collection = this.config.entityCollectionName;
+    const batchSize = 32;
+    for (let i = 0; i < loadedEntitiesWithEmbedding.length; i += batchSize) {
+      if (this.disposed || this.clearing || this.shutdownController.signal.aborted) return;
+      const batch = loadedEntitiesWithEmbedding.slice(i, i + batchSize);
+      const vectorDocs: VectorDocument[] = [];
+      const expectedVersions = new Map<string, number>();
+      const expectedTexts = new Map<string, string>();
+      for (const entity of batch) {
+        if (!Array.isArray(entity.embedding) || entity.embedding.length === 0) continue;
+        const version = this.entityVersions.get(entity.id) ?? 0;
+        const text = GraphRAGEngine.entityEmbeddingText(entity);
+        vectorDocs.push({
+          id: entity.id,
+          embedding: entity.embedding,
+          textContent: text,
+          metadata: {
+            entityName: entity.name,
+            entityType: entity.type,
+            frequency: entity.frequency,
+            entityVersion: version,
+          },
+        });
+        expectedVersions.set(entity.id, version);
+        expectedTexts.set(entity.id, text);
+      }
+      if (vectorDocs.length === 0) continue;
+
+      let confirmedIds = new Set<string>();
+      try {
+        await this.serializeVectorWrite(async () => {
+          if (this.disposed || this.clearing || this.shutdownController.signal.aborted) return;
+          const upsertResult = await vectorStore.upsert(collection, vectorDocs);
+          const failedIds = new Set((upsertResult?.errors ?? []).map((e) => e.id));
+          const succeededIds = Array.isArray(upsertResult?.upsertedIds)
+            ? new Set(upsertResult.upsertedIds)
+            : (upsertResult?.failedCount ?? 0) === 0 &&
+                (upsertResult?.upsertedCount ?? vectorDocs.length) >= vectorDocs.length
+              ? new Set(vectorDocs.map((d) => d.id))
+              : new Set<string>();
+          confirmedIds = new Set(
+            vectorDocs
+              .map((d) => d.id)
+              .filter((id) => !failedIds.has(id) && succeededIds.has(id)),
+          );
+        });
+      } catch {
+        confirmedIds = new Set<string>();
+      }
+
+      for (const entity of batch) {
+        if (confirmedIds.has(entity.id)) {
+          const version = expectedVersions.get(entity.id);
+          const text = expectedTexts.get(entity.id);
+          if (version !== undefined && text !== undefined) {
+            this.indexedEntityVersions.set(entity.id, version);
+            this.entityEmbeddedTexts.set(entity.id, text);
+            this.loadedUnmodifiedEntityIds.delete(entity.id);
+            this.pendingEntityEmbeddingIds.delete(entity.id);
+          }
+        } else if (this.config.generateEntityEmbeddings) {
+          entity.embedding = undefined;
+          this.indexedEntityVersions.delete(entity.id);
+          this.entityEmbeddedTexts.delete(entity.id);
+          this.loadedUnmodifiedEntityIds.delete(entity.id);
+          this.pendingEntityEmbeddingIds.add(entity.id);
+        }
+      }
+    }
+  }
+
+  /**
+   * Updates cached community titles/importance on frequency changes and immediately clears
+   * summaries (plus queues vector eviction + regeneration) for any community whose entity
+   * or relationship descriptions changed while graph topology remained unchanged.
+   */
+  private refreshOrInvalidateCommunities(
+    contentChangedEntityIds: Set<string>,
+    frequencyChangedEntityIds: Set<string>,
+  ): string[] {
+    if (this.communitiesDirty || this.communities.size === 0) {
+      return [];
+    }
+
+    const collectWithAncestors = (entityIds: Set<string>): Set<string> => {
+      const affected = new Set<string>();
+      for (const entityId of entityIds) {
+        const commIds = this.entityToCommunities.get(entityId);
+        if (!commIds) continue;
+        for (const commId of commIds) {
+          let cursor: string | null = commId;
+          while (cursor && !affected.has(cursor)) {
+            affected.add(cursor);
+            cursor = this.communities.get(cursor)?.parentCommunityId ?? null;
+          }
+        }
+      }
+      return affected;
+    };
+
+    const freqAffected = collectWithAncestors(frequencyChangedEntityIds);
+    if (freqAffected.size > 0) {
+      const ordered = [...freqAffected]
+        .map((id) => this.communities.get(id))
+        .filter((c): c is GraphCommunity => c !== undefined)
+        .sort((a, b) => a.level - b.level);
+      for (const community of ordered) {
+        if (community.level === 0) {
+          let importance = community.relationshipIds.length;
+          const sortedEntities: GraphEntity[] = [];
+          for (const eId of community.entityIds) {
+            const entity = this.entities.get(eId);
+            if (entity) {
+              importance += entity.frequency;
+              sortedEntities.push(entity);
+            }
+          }
+          sortedEntities.sort((a, b) => b.frequency - a.frequency);
+          const nextTitle = sortedEntities.slice(0, 3).map((e) => e.name).join(', ') || community.title;
+          if (community.importance !== importance || community.title !== nextTitle) {
+            community.importance = importance;
+            community.title = nextTitle;
+            this.markPersistenceDirty();
+          }
+        } else {
+          let totalImportance = 0;
+          const childTitles: string[] = [];
+          for (const childId of community.childCommunityIds) {
+            const child = this.communities.get(childId);
+            if (!child) continue;
+            totalImportance += child.importance;
+            if (child.title) childTitles.push(child.title);
+          }
+          const nextTitle = childTitles.length > 0 ? childTitles.slice(0, 3).join(' + ') : community.title;
+          if (community.importance !== totalImportance || community.title !== nextTitle) {
+            community.importance = totalImportance;
+            community.title = nextTitle;
+            this.markPersistenceDirty();
+          }
+        }
+      }
+    }
+
+    const contentAffected = collectWithAncestors(contentChangedEntityIds);
+    const invalidatedCommunityIds: string[] = [];
+    for (const commId of contentAffected) {
+      const community = this.communities.get(commId);
+      if (!community) continue;
+      if (community.summary || community.findings.length > 0) {
+        community.summary = '';
+        community.findings = [];
+        invalidatedCommunityIds.push(commId);
+        this.markPersistenceDirty();
+      }
+      if (this.llmProvider) {
+        this.communitiesNeedingSummary.add(commId);
+      }
+      this.communitiesNeedingVector.delete(commId);
+    }
+
+    return invalidatedCommunityIds;
+  }
+
+  private async deleteStaleVectors(
+    deletedEntityIds: string[],
+    invalidatedCommunityIds: string[],
+  ): Promise<void> {
+    if (!this.vectorStore || this.disposed || this.clearing || !this.isInitialized) return;
+    const vectorStore = this.vectorStore;
+    if (deletedEntityIds.length > 0 && this.config.entityCollectionName) {
+      const collection = this.config.entityCollectionName;
+      const ids = [...new Set(deletedEntityIds)];
+      await this.serializeVectorWrite(async () => {
+        if (this.disposed || this.clearing || !this.isInitialized) return;
+        try {
+          await vectorStore.delete(collection, ids);
+        } catch {
+          // Best-effort only.
+        }
+      });
+    }
+    if (invalidatedCommunityIds.length > 0 && this.config.communityCollectionName) {
+      const collection = this.config.communityCollectionName;
+      const ids = [...new Set(invalidatedCommunityIds)];
+      await this.serializeVectorWrite(async () => {
+        if (this.disposed || this.clearing || !this.isInitialized) return;
+        try {
+          await vectorStore.delete(collection, ids);
+        } catch {
+          // Best-effort only.
+        }
+      });
+    }
   }
 
   // Graph structure (graphology — lazy-loaded)
@@ -555,8 +795,13 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       await this.clear();
     }
     this.disposed = false;
+    this.clearing = false;
     this.shutdownController = new AbortController();
     this.communitiesDirty = false;
+    this.persistenceDirty = false;
+    this.communitiesNeedingSummary.clear();
+    this.communitiesNeedingVector.clear();
+    this.communityVectorResetNeeded = false;
 
     this.config = {
       entityTypes: ['person', 'organization', 'location', 'event', 'concept', 'technology'],
@@ -575,9 +820,10 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     this.graph = new GraphCtor({ multi: false, type: 'undirected' });
 
     // Initialize persistence schema if adapter available
+    let loadedEntitiesWithEmbedding: GraphEntity[] = [];
     if (this.persistenceAdapter) {
       await this.createPersistenceSchema();
-      await this.loadFromPersistence();
+      loadedEntitiesWithEmbedding = await this.loadFromPersistence();
       if (!this.warnedAboutPrefix && (this.tablePrefix === 'graphrag_' || this.tablePrefix === '')) {
         contentSafeConsole.warn('GraphRAGEngine uses a generic table prefix. Set tablePrefix to separate its tables.');
         this.warnedAboutPrefix = true;
@@ -585,6 +831,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     }
 
     // Initialize vector store collections
+    let entityCollectionNeedsRestore = false;
     if (this.vectorStore && (this.embeddingManager || typeof this.config.embeddingDimension === 'number')) {
       const dim = await this.resolveEmbeddingDimension();
       this.config.embeddingDimension = dim;
@@ -593,6 +840,12 @@ export class GraphRAGEngine implements IGraphRAGEngine {
           const entityColExists = await this.vectorStore.collectionExists?.(this.config.entityCollectionName!);
           if (!entityColExists) {
             await this.vectorStore.createCollection(this.config.entityCollectionName!, dim);
+            entityCollectionNeedsRestore = true;
+          } else if (typeof this.vectorStore.getStats === 'function') {
+            const stats = await this.vectorStore.getStats(this.config.entityCollectionName!);
+            if (typeof stats?.documentCount === 'number' && stats.documentCount === 0) {
+              entityCollectionNeedsRestore = true;
+            }
           }
           const communityColExists = await this.vectorStore.collectionExists?.(this.config.communityCollectionName!);
           if (!communityColExists) {
@@ -602,6 +855,13 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       } catch {
         // Collections may already exist
       }
+    }
+
+    if (loadedEntitiesWithEmbedding.length > 0) {
+      await this.restorePersistedEntityVectors(
+        loadedEntitiesWithEmbedding,
+        entityCollectionNeedsRestore,
+      );
     }
 
     this.isInitialized = true;
@@ -647,10 +907,10 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     let totalEntities = 0;
     let totalRelationships = 0;
     let documentsProcessed = 0;
-    let changedDocuments = 0;
     const touchedEntityIds = new Set<string>();
     const touchedRelationshipIds = new Set<string>();
     const entitiesNeedingEmbedding = new Set<string>();
+    const deletedEntityIdsForVectorStore: string[] = [];
 
     // Step 1: Extract entities and relationships from each document
     for (const doc of documents) {
@@ -668,33 +928,39 @@ export class GraphRAGEngine implements IGraphRAGEngine {
         continue;
       }
 
-      // If this documentId was ingested before but changed, remove prior contributions first.
+      // If this documentId was ingested before, ensure contribution records exist BEFORE
+      // running extraction or mutating the graph so cancellation never discards the old doc.
       if (wasIngested) {
-        try {
-          const removed = await this.removeDocumentContributions(doc.id);
-          this.ingestedDocumentIds.delete(doc.id);
-          for (const id of removed.touchedEntityIds) touchedEntityIds.add(id);
-          for (const id of removed.touchedRelationshipIds) touchedRelationshipIds.add(id);
-          for (const id of removed.entitiesNeedingEmbedding) entitiesNeedingEmbedding.add(id);
-          changedDocuments += 1;
-        } catch (error) {
-          // Safety: do not double-count if we cannot reliably subtract the previous doc's contributions.
+        await this.hydrateDocumentContributionsFromPersistence(doc.id);
+        if (this.isCancelled(signal, lifecycleSignal)) break;
+        if (
+          !this.documentEntityContributions.has(doc.id) &&
+          !this.documentRelationshipContributions.has(doc.id)
+        ) {
           console.warn(
             `[GraphRAGEngine] Skipping update for document '${doc.id}' because previous contribution records are missing. ` +
-              `Rebuild the GraphRAG index to enable updates. Error: ${error instanceof Error ? error.message : String(error)}`,
+              `Rebuild the GraphRAG index to enable updates.`,
           );
           documentsProcessed += 1;
           continue;
         }
       }
 
-      if (this.isCancelled(signal, lifecycleSignal)) break;
-
       const extraction = await this.extractEntitiesAndRelationships(doc.id, doc.content);
       if (this.isCancelled(signal, lifecycleSignal)) break;
 
+      // Commit replacement (subtract prior contributions + install new contributions) synchronously
+      // without any intervening await so cancelled updates never leave a deleted gap.
+      if (wasIngested) {
+        const removed = this.removeDocumentContributionsSync(doc.id);
+        this.ingestedDocumentIds.delete(doc.id);
+        for (const id of removed.touchedEntityIds) touchedEntityIds.add(id);
+        for (const id of removed.touchedRelationshipIds) touchedRelationshipIds.add(id);
+        for (const id of removed.entitiesNeedingEmbedding) entitiesNeedingEmbedding.add(id);
+        for (const id of removed.deletedEntityIds) deletedEntityIdsForVectorStore.push(id);
+      }
+
       documentsProcessed += 1;
-      changedDocuments += 1;
       totalEntities += extraction.entities.length;
       totalRelationships += extraction.relationships.length;
 
@@ -768,15 +1034,31 @@ export class GraphRAGEngine implements IGraphRAGEngine {
 
       this.ingestedDocumentIds.add(doc.id);
       this.ingestedDocumentHashes.set(doc.id, contentHash);
+      this.markPersistenceDirty();
     }
 
-    if (this.isInitialized && !this.disposed) {
+    let invalidatedCommunityIds: string[] = [];
+    if (this.isInitialized && !this.disposed && !this.clearing) {
+      const contentChangedEntityIds = new Set<string>();
       for (const entityId of touchedEntityIds) {
-        this.recomputeEntityAggregates(entityId);
+        const diff = this.recomputeEntityAggregates(entityId);
+        if (diff.contentChanged) contentChangedEntityIds.add(entityId);
       }
       for (const relId of touchedRelationshipIds) {
-        this.recomputeRelationshipAggregates(relId);
+        const relDiff = this.recomputeRelationshipAggregates(relId);
+        if (relDiff?.contentChanged) {
+          contentChangedEntityIds.add(relDiff.sourceEntityId);
+          contentChangedEntityIds.add(relDiff.targetEntityId);
+        }
       }
+      invalidatedCommunityIds = this.refreshOrInvalidateCommunities(
+        contentChangedEntityIds,
+        touchedEntityIds,
+      );
+    }
+
+    if (deletedEntityIdsForVectorStore.length > 0 || invalidatedCommunityIds.length > 0) {
+      await this.deleteStaleVectors(deletedEntityIdsForVectorStore, invalidatedCommunityIds);
     }
 
     if (this.isCancelled(signal, lifecycleSignal)) {
@@ -789,12 +1071,11 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     }
 
     // Step 2: Generate entity embeddings (only for new/changed/pending entities)
-    const hadPendingEmbeddings = this.pendingEntityEmbeddingIds.size > 0;
     if (
       this.embeddingManager &&
       this.vectorStore &&
       this.config.generateEntityEmbeddings &&
-      (entitiesNeedingEmbedding.size > 0 || hadPendingEmbeddings)
+      (entitiesNeedingEmbedding.size > 0 || this.pendingEntityEmbeddingIds.size > 0)
     ) {
       await this.generateEntityEmbeddings(entitiesNeedingEmbedding, false, signal, lifecycleSignal);
     }
@@ -808,21 +1089,13 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       };
     }
 
-    // Step 3 & 4: Re-detect communities and regenerate summaries only when graph topology changed
-    let communitiesDetected = this.communities.size;
-    const ranCommunityRebuild = this.communitiesDirty;
-    if (ranCommunityRebuild) {
-      communitiesDetected = await this.detectCommunities();
+    // Step 3 & 4: Re-detect communities when topology changed and finish any pending summaries/vectors
+    const communitiesDetected = await this.ensureCommunitiesFresh(signal, lifecycleSignal);
 
-      if (this.llmProvider && !this.isCancelled(signal, lifecycleSignal)) {
-        await this.generateCommunitySummaries(signal, lifecycleSignal);
-      }
-    }
-
-    // Step 5: Persist to database
+    // Step 5: Persist to database when unpersisted state exists
     if (
       this.persistenceAdapter &&
-      (changedDocuments > 0 || ranCommunityRebuild || hadPendingEmbeddings) &&
+      this.persistenceDirty &&
       !this.isCancelled(signal, lifecycleSignal)
     ) {
       await this.persistAll();
@@ -854,6 +1127,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     const touchedEntityIds = new Set<string>();
     const touchedRelationshipIds = new Set<string>();
     const entitiesNeedingEmbedding = new Set<string>();
+    const deletedEntityIdsForVectorStore: string[] = [];
     let documentsRemoved = 0;
 
     const seenIds = new Set<string>();
@@ -866,13 +1140,17 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       if (!this.ingestedDocumentIds.has(documentId)) continue;
 
       try {
-        const removed = await this.removeDocumentContributions(documentId);
+        await this.hydrateDocumentContributionsFromPersistence(documentId);
+        if (this.isCancelled(signal, lifecycleSignal)) break;
+        const removed = this.removeDocumentContributionsSync(documentId);
         documentsRemoved += 1;
         for (const id of removed.touchedEntityIds) touchedEntityIds.add(id);
         for (const id of removed.touchedRelationshipIds) touchedRelationshipIds.add(id);
         for (const id of removed.entitiesNeedingEmbedding) entitiesNeedingEmbedding.add(id);
+        for (const id of removed.deletedEntityIds) deletedEntityIdsForVectorStore.push(id);
         this.ingestedDocumentIds.delete(documentId);
         this.ingestedDocumentHashes.delete(documentId);
+        this.markPersistenceDirty();
       } catch (error) {
         console.warn(
           `[GraphRAGEngine] Failed to remove document '${documentId}' contributions: ${
@@ -882,21 +1160,44 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       }
     }
 
-    if (documentsRemoved === 0) {
-      return { documentsRemoved: 0, communitiesDetected: this.communities.size };
-    }
-
-    if (this.isInitialized && !this.disposed) {
+    let invalidatedCommunityIds: string[] = [];
+    if (documentsRemoved > 0 && this.isInitialized && !this.disposed && !this.clearing) {
+      const contentChangedEntityIds = new Set<string>();
       for (const entityId of touchedEntityIds) {
-        this.recomputeEntityAggregates(entityId);
+        const diff = this.recomputeEntityAggregates(entityId);
+        if (diff.contentChanged) contentChangedEntityIds.add(entityId);
       }
       for (const relId of touchedRelationshipIds) {
-        this.recomputeRelationshipAggregates(relId);
+        const relDiff = this.recomputeRelationshipAggregates(relId);
+        if (relDiff?.contentChanged) {
+          contentChangedEntityIds.add(relDiff.sourceEntityId);
+          contentChangedEntityIds.add(relDiff.targetEntityId);
+        }
       }
+      invalidatedCommunityIds = this.refreshOrInvalidateCommunities(
+        contentChangedEntityIds,
+        touchedEntityIds,
+      );
+    }
+
+    if (deletedEntityIdsForVectorStore.length > 0 || invalidatedCommunityIds.length > 0) {
+      await this.deleteStaleVectors(deletedEntityIdsForVectorStore, invalidatedCommunityIds);
     }
 
     if (this.isCancelled(signal, lifecycleSignal)) {
       return { documentsRemoved, communitiesDetected: this.communities.size };
+    }
+
+    if (
+      documentsRemoved === 0 &&
+      !this.communitiesDirty &&
+      this.communitiesNeedingSummary.size === 0 &&
+      this.communitiesNeedingVector.size === 0 &&
+      !this.communityVectorResetNeeded &&
+      this.pendingEntityEmbeddingIds.size === 0 &&
+      !this.persistenceDirty
+    ) {
+      return { documentsRemoved: 0, communitiesDetected: this.communities.size };
     }
 
     if (
@@ -912,14 +1213,12 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       return { documentsRemoved, communitiesDetected: this.communities.size };
     }
 
-    let communitiesDetected = this.communities.size;
-    if (this.communitiesDirty) {
-      communitiesDetected = await this.detectCommunities();
-      if (this.llmProvider && !this.isCancelled(signal, lifecycleSignal)) {
-        await this.generateCommunitySummaries(signal, lifecycleSignal);
-      }
-    }
-    if (this.persistenceAdapter && !this.isCancelled(signal, lifecycleSignal)) {
+    const communitiesDetected = await this.ensureCommunitiesFresh(signal, lifecycleSignal);
+    if (
+      this.persistenceAdapter &&
+      this.persistenceDirty &&
+      !this.isCancelled(signal, lifecycleSignal)
+    ) {
       await this.persistAll();
     }
 
@@ -1121,14 +1420,11 @@ ${content.slice(0, 8000)}`;
           existing.sourceDocumentIds.push(docId);
         }
       }
-      if (existing.type === 'concept' && entity.type && entity.type !== 'concept') {
-        existing.type = entity.type;
-      }
 
       // Update graph node
       if (!this.graph.hasNode(existing.id)) {
         this.graph.addNode(existing.id, { name: existing.name, type: existing.type });
-        this.communitiesDirty = true;
+        this.markTopologyDirty();
       }
       return existing;
     } else {
@@ -1137,7 +1433,7 @@ ${content.slice(0, 8000)}`;
       this.entitiesByNormalizedName.set(normalizedName, entity);
       this.bumpEntityVersion(entity.id);
       this.graph.addNode(entity.id, { name: entity.name, type: entity.type });
-      this.communitiesDirty = true;
+      this.markTopologyDirty();
       return entity;
     }
   }
@@ -1156,7 +1452,7 @@ ${content.slice(0, 8000)}`;
       // Increase weight for repeated relationships
       if (rel.weight !== 0) {
         existing.weight += rel.weight;
-        this.communitiesDirty = true;
+        this.markTopologyDirty();
       }
       for (const docId of rel.sourceDocumentIds) {
         if (!existing.sourceDocumentIds.includes(docId)) {
@@ -1173,7 +1469,7 @@ ${content.slice(0, 8000)}`;
       this.relationships.set(rel.id, rel);
       this.relationshipsByPair.set(pKey, rel);
       this.indexRelationshipForEntities(rel);
-      this.communitiesDirty = true;
+      this.markTopologyDirty();
       try {
         (this.graph as any).addEdgeWithKey?.(
           rel.id,
@@ -1297,7 +1593,7 @@ ${content.slice(0, 8000)}`;
 
         if (this.isCancelled(signal, effectiveLifecycle)) return;
 
-        await this.serializeEntityVectorWrite(async () => {
+        await this.serializeVectorWrite(async () => {
           if (this.isCancelled(signal, effectiveLifecycle) || !this.vectorStore) return;
           const vectorDocs: VectorDocument[] = [];
           const expectedVersions = new Map<string, number>();
@@ -1355,6 +1651,7 @@ ${content.slice(0, 8000)}`;
               this.indexedEntityVersions.set(doc.id, expectedVersion);
               this.entityEmbeddedTexts.set(doc.id, expectedText);
               this.pendingEntityEmbeddingIds.delete(doc.id);
+              this.markPersistenceDirty();
             }
           }
         });
@@ -1362,11 +1659,11 @@ ${content.slice(0, 8000)}`;
         if (this.isCancelled(signal, effectiveLifecycle)) {
           return;
         }
+        console.warn('[GraphRAGEngine] Failed to generate entity embeddings:', error);
         if (GraphRAGEngine.isNotInitializedError(error)) {
-          // Backing embedder or vector store was torn down mid-batch; stop remaining batches cleanly.
+          // Backing dependency is not initialized on a live engine; stop remaining batches after warning once.
           return;
         }
-        console.warn('[GraphRAGEngine] Failed to generate entity embeddings:', error);
       }
     }
   }
@@ -1375,11 +1672,38 @@ ${content.slice(0, 8000)}`;
   // Community Detection (Louvain via graphology)
   // ===========================================================================
 
+  private async ensureCommunitiesFresh(
+    signal?: AbortSignal,
+    lifecycleSignal?: AbortSignal,
+  ): Promise<number> {
+    const effectiveLifecycle = lifecycleSignal ?? this.shutdownController.signal;
+    if (this.communitiesDirty && !this.isCancelled(signal, effectiveLifecycle)) {
+      await this.detectCommunities();
+    }
+    if (
+      this.llmProvider &&
+      !this.isCancelled(signal, effectiveLifecycle) &&
+      (this.communitiesNeedingSummary.size > 0 ||
+        this.communitiesNeedingVector.size > 0 ||
+        this.communityVectorResetNeeded)
+    ) {
+      await this.generateCommunitySummaries(signal, effectiveLifecycle);
+    }
+    return this.communities.size;
+  }
+
   private async detectCommunities(): Promise<number> {
+    const snapshotTopologyVersion = this.topologyVersion;
     this.communities.clear();
     this.entityToCommunities.clear();
+    this.communitiesNeedingSummary.clear();
+    this.communitiesNeedingVector.clear();
+    this.communityVectorResetNeeded = true;
     if (this.graph.order < 2) {
-      this.communitiesDirty = false;
+      if (this.topologyVersion === snapshotTopologyVersion) {
+        this.communitiesDirty = false;
+      }
+      this.markPersistenceDirty();
       return 0;
     }
 
@@ -1470,7 +1794,15 @@ ${content.slice(0, 8000)}`;
     // Build hierarchy: create higher-level communities by merging small ones
     await this.buildCommunityHierarchy();
     this.rebuildEntityCommunityIndex();
-    this.communitiesDirty = false;
+    if (this.llmProvider) {
+      for (const communityId of this.communities.keys()) {
+        this.communitiesNeedingSummary.add(communityId);
+      }
+    }
+    if (this.topologyVersion === snapshotTopologyVersion) {
+      this.communitiesDirty = false;
+    }
+    this.markPersistenceDirty();
 
     return this.communities.size;
   }
@@ -1599,60 +1931,121 @@ ${content.slice(0, 8000)}`;
     const effectiveLifecycle = lifecycleSignal ?? this.shutdownController.signal;
     if (!this.llmProvider || this.isCancelled(signal, effectiveLifecycle)) return;
 
-    // Community IDs are ephemeral (recomputed on each ingest). Keep the vector
-    // collection clean so stale communities don't crowd out new hits.
-    if (this.vectorStore && this.config.communityCollectionName && !this.isCancelled(signal, effectiveLifecycle)) {
-      try {
-        await this.vectorStore.delete(this.config.communityCollectionName, undefined, { deleteAll: true });
-      } catch {
-        // Best-effort only.
+    // Wipe stale ephemeral community vectors ONCE per full community rebuild so
+    // partial retries preserve already-upserted community vectors.
+    if (this.communityVectorResetNeeded) {
+      if (this.vectorStore && this.config.communityCollectionName) {
+        const vectorStore = this.vectorStore;
+        const collection = this.config.communityCollectionName;
+        await this.serializeVectorWrite(async () => {
+          if (this.isCancelled(signal, effectiveLifecycle)) return;
+          try {
+            await vectorStore.delete(collection, undefined, { deleteAll: true });
+          } catch {
+            // Best-effort only.
+          }
+          this.communityVectorResetNeeded = false;
+        });
+      } else {
+        this.communityVectorResetNeeded = false;
       }
     }
 
     if (this.isCancelled(signal, effectiveLifecycle)) return;
 
-    // Summarize from leaf communities upward
+    // Prune stale community IDs that no longer exist.
+    for (const id of [...this.communitiesNeedingSummary]) {
+      if (!this.communities.has(id)) this.communitiesNeedingSummary.delete(id);
+    }
+    for (const id of [...this.communitiesNeedingVector]) {
+      if (!this.communities.has(id)) this.communitiesNeedingVector.delete(id);
+    }
+
+    // Summarize and index unfinished communities from leaf level upward
     const levels = new Set(Array.from(this.communities.values()).map(c => c.level));
     const sortedLevels = Array.from(levels).sort((a, b) => a - b);
 
     for (const level of sortedLevels) {
       if (this.isCancelled(signal, effectiveLifecycle)) return;
-      const levelCommunities = Array.from(this.communities.values())
-        .filter(c => c.level === level && !c.summary);
+      const levelCommunities = Array.from(this.communities.values()).filter(
+        c =>
+          c.level === level &&
+          (!c.summary ||
+            this.communitiesNeedingSummary.has(c.id) ||
+            this.communitiesNeedingVector.has(c.id)),
+      );
 
       for (const community of levelCommunities) {
         if (this.isCancelled(signal, effectiveLifecycle)) return;
         try {
-          community.summary = await this.summarizeCommunity(community);
-          if (this.isCancelled(signal, effectiveLifecycle)) return;
-          community.findings = this.extractFindings(community.summary);
-
-          // Store community summary embedding in vector store
-          if (this.embeddingManager && this.vectorStore && community.summary) {
+          if (!community.summary || this.communitiesNeedingSummary.has(community.id)) {
+            const summary = await this.summarizeCommunity(community);
             if (this.isCancelled(signal, effectiveLifecycle)) return;
+            if (this.communities.get(community.id) !== community) continue;
+            community.summary = summary;
+            community.findings = this.extractFindings(summary);
+            this.communitiesNeedingSummary.delete(community.id);
+            this.markPersistenceDirty();
+            if (this.embeddingManager && this.vectorStore && summary) {
+              this.communitiesNeedingVector.add(community.id);
+            }
+          }
+
+          // Store community summary embedding in vector store inside the serialized write queue
+          if (
+            this.embeddingManager &&
+            this.vectorStore &&
+            community.summary &&
+            this.communitiesNeedingVector.has(community.id)
+          ) {
+            if (this.isCancelled(signal, effectiveLifecycle)) return;
+            const summarySnapshot = community.summary;
+            const titleSnapshot = community.title;
+            const textContent = `${titleSnapshot}: ${summarySnapshot}`;
             const embedResult = await this.embeddingManager.generateEmbeddings({
-              texts: `${community.title}: ${community.summary}`,
+              texts: textContent,
               modelId: this.config.embeddingModelId,
             });
             if (this.isCancelled(signal, effectiveLifecycle) || !this.vectorStore) return;
-            if (embedResult.embeddings[0]) {
-              await this.vectorStore.upsert(this.config.communityCollectionName!, [{
-                id: community.id,
-                embedding: embedResult.embeddings[0],
-                textContent: `${community.title}: ${community.summary}`,
-                metadata: {
-                  communityLevel: community.level,
-                  entityCount: community.entityIds.length,
-                  importance: community.importance,
-                },
-              }]);
+            const vector = embedResult.embeddings[0];
+            if (Array.isArray(vector) && vector.length > 0) {
+              const vectorStore = this.vectorStore;
+              const collection = this.config.communityCollectionName!;
+              await this.serializeVectorWrite(async () => {
+                if (this.isCancelled(signal, effectiveLifecycle)) return;
+                if (this.communities.get(community.id) !== community) return;
+                if (community.summary !== summarySnapshot) return;
+                const upsertResult = await vectorStore.upsert(collection, [{
+                  id: community.id,
+                  embedding: vector,
+                  textContent,
+                  metadata: {
+                    communityLevel: community.level,
+                    entityCount: community.entityIds.length,
+                    importance: community.importance,
+                  },
+                }]);
+                if (this.isCancelled(signal, effectiveLifecycle)) return;
+                const failedIds = new Set((upsertResult?.errors ?? []).map((e) => e.id));
+                const succeeded =
+                  !failedIds.has(community.id) &&
+                  (Array.isArray(upsertResult?.upsertedIds)
+                    ? upsertResult.upsertedIds.includes(community.id)
+                    : (upsertResult?.failedCount ?? 0) === 0 && (upsertResult?.upsertedCount ?? 1) >= 1);
+                if (succeeded) {
+                  this.communitiesNeedingVector.delete(community.id);
+                }
+              });
             }
           }
         } catch (error) {
-          if (this.isCancelled(signal, effectiveLifecycle) || GraphRAGEngine.isNotInitializedError(error)) {
+          if (this.isCancelled(signal, effectiveLifecycle)) {
             return;
           }
           console.warn(`[GraphRAGEngine] Failed to summarize community ${community.id}:`, error);
+          if (GraphRAGEngine.isNotInitializedError(error)) {
+            return;
+          }
         }
       }
     }
@@ -1725,8 +2118,35 @@ Respond with a clear, informative summary of what this group represents and its 
     options?: GraphRAGSearchOptions,
   ): Promise<GlobalSearchResult> {
     this.ensureInitialized();
+    const signal = options?.signal;
+    const lifecycleSignal = this.shutdownController.signal;
 
     const startTime = Date.now();
+    const emptyResult = (): GlobalSearchResult => ({
+      query,
+      answer: '',
+      communitySummaries: [],
+      totalCommunitiesSearched: 0,
+      diagnostics: { searchTimeMs: Date.now() - startTime },
+    });
+
+    if (this.isCancelled(signal, lifecycleSignal)) {
+      return emptyResult();
+    }
+
+    if (
+      this.communitiesDirty ||
+      (this.llmProvider &&
+        (this.communitiesNeedingSummary.size > 0 ||
+          this.communitiesNeedingVector.size > 0 ||
+          this.communityVectorResetNeeded))
+    ) {
+      await this.ensureCommunitiesFresh(signal, lifecycleSignal);
+      if (this.isCancelled(signal, lifecycleSignal)) {
+        return emptyResult();
+      }
+    }
+
     const topK = options?.topK ?? 10;
 
     // Search community summaries via vector similarity
@@ -1740,28 +2160,49 @@ Respond with a clear, informative summary of what this group represents and its 
 
     if (this.embeddingManager && this.vectorStore) {
       const embeddingStart = Date.now();
-      const queryEmbedResult = await this.embeddingManager.generateEmbeddings({
-        texts: query,
-        modelId: this.config.embeddingModelId,
-      });
+      let queryEmbedResult: Awaited<ReturnType<IEmbeddingManager['generateEmbeddings']>>;
+      try {
+        queryEmbedResult = await this.embeddingManager.generateEmbeddings({
+          texts: query,
+          modelId: this.config.embeddingModelId,
+        });
+      } catch (error) {
+        if (this.isCancelled(signal, lifecycleSignal)) return emptyResult();
+        throw error;
+      }
       const _embeddingTimeMs = Date.now() - embeddingStart;
+
+      if (this.isCancelled(signal, lifecycleSignal) || !this.vectorStore) {
+        return emptyResult();
+      }
 
       const queryEmbedding = queryEmbedResult.embeddings[0];
       if (queryEmbedding) {
-        const searchResult = await this.vectorStore.query(
-          this.config.communityCollectionName!,
-          queryEmbedding,
-          {
-            topK: topK * 2,
-            includeTextContent: true,
-            includeMetadata: true,
-            minSimilarityScore: options?.minRelevance,
-          },
-        );
+        let searchResult: Awaited<ReturnType<IVectorStore['query']>>;
+        try {
+          searchResult = await this.vectorStore.query(
+            this.config.communityCollectionName!,
+            queryEmbedding,
+            {
+              topK: topK * 2,
+              includeTextContent: true,
+              includeMetadata: true,
+              minSimilarityScore: options?.minRelevance,
+            },
+          );
+        } catch (error) {
+          if (this.isCancelled(signal, lifecycleSignal)) return emptyResult();
+          throw error;
+        }
+
+        if (this.isCancelled(signal, lifecycleSignal)) {
+          return emptyResult();
+        }
 
         for (const doc of searchResult.documents) {
           const community = this.communities.get(doc.id);
           if (!community) continue;
+          if (!community.summary && this.communitiesNeedingSummary.has(community.id)) continue;
 
           // Filter by community level
           if (options?.communityLevels && !options.communityLevels.includes(community.level)) {
@@ -1801,19 +2242,30 @@ Respond with a clear, informative summary of what this group represents and its 
     // Synthesize answer from community summaries
     let answer = '';
     if (this.llmProvider && matchedCommunities.length > 0) {
+      if (this.isCancelled(signal, lifecycleSignal)) {
+        return emptyResult();
+      }
       const summaryContext = matchedCommunities
         .map(c => `[${c.title}] (relevance: ${c.relevanceScore.toFixed(2)})\n${c.summary}`)
         .join('\n\n');
 
       const synthesisStart = Date.now();
-      answer = await this.llmProvider.generateText(
-        `Based on the following community summaries, answer the question: "${query}"
+      try {
+        answer = await this.llmProvider.generateText(
+          `Based on the following community summaries, answer the question: "${query}"
 
 ${summaryContext}
 
 Provide a comprehensive answer based on the information above.`,
-        { maxTokens: 500, temperature: 0 },
-      );
+          { maxTokens: 500, temperature: 0 },
+        );
+      } catch (error) {
+        if (this.isCancelled(signal, lifecycleSignal)) return emptyResult();
+        throw error;
+      }
+      if (this.isCancelled(signal, lifecycleSignal)) {
+        return emptyResult();
+      }
       const synthesisTimeMs = Date.now() - synthesisStart;
 
       // Audit: record graph global search with LLM synthesis
@@ -1918,6 +2370,13 @@ Provide a comprehensive answer based on the information above.`,
 
     if (this.pendingEntityEmbeddingIds.size > 0) {
       await this.retryPendingEntityEmbeddings(signal);
+      if (this.isCancelled(signal, lifecycleSignal)) {
+        return emptyResult();
+      }
+    }
+
+    if (this.communitiesDirty) {
+      await this.ensureCommunitiesFresh(signal, lifecycleSignal);
       if (this.isCancelled(signal, lifecycleSignal)) {
         return emptyResult();
       }
@@ -2165,6 +2624,9 @@ Provide a comprehensive answer based on the information above.`,
 
   async getCommunities(level?: number): Promise<GraphCommunity[]> {
     this.ensureInitialized();
+    if (this.communitiesDirty && !this.isCancelled()) {
+      await this.detectCommunities();
+    }
     let results = Array.from(this.communities.values());
     if (level !== undefined) {
       results = results.filter(c => c.level === level);
@@ -2191,38 +2653,49 @@ Provide a comprehensive answer based on the information above.`,
   }
 
   async clear(): Promise<void> {
+    this.clearing = true;
     this.shutdownController.abort();
-    this.shutdownController = new AbortController();
-    await this.entityVectorWriteChain.catch(() => undefined);
-    this.entities.clear();
-    this.entitiesByNormalizedName.clear();
-    this.relationships.clear();
-    this.relationshipsByPair.clear();
-    this.relationshipsByEntity.clear();
-    this.communities.clear();
-    this.entityToCommunities.clear();
-    this.communitiesDirty = false;
-    this.ingestedDocumentIds.clear();
-    this.ingestedDocumentHashes.clear();
-    this.documentEntityContributions.clear();
-    this.documentRelationshipContributions.clear();
-    this.pendingEntityEmbeddingIds.clear();
-    this.entityVersions.clear();
-    this.indexedEntityVersions.clear();
-    this.entityEmbeddedTexts.clear();
-    this.loadedUnmodifiedEntityIds.clear();
-    const ClearGraphCtor = await resolveGraph();
-    this.graph = new ClearGraphCtor({ multi: false, type: 'undirected' });
+    try {
+      await this.vectorWriteChain.catch(() => undefined);
+      this.entities.clear();
+      this.entitiesByNormalizedName.clear();
+      this.relationships.clear();
+      this.relationshipsByPair.clear();
+      this.relationshipsByEntity.clear();
+      this.communities.clear();
+      this.entityToCommunities.clear();
+      this.communitiesDirty = false;
+      this.communitiesNeedingSummary.clear();
+      this.communitiesNeedingVector.clear();
+      this.communityVectorResetNeeded = false;
+      this.ingestedDocumentIds.clear();
+      this.ingestedDocumentHashes.clear();
+      this.documentEntityContributions.clear();
+      this.documentRelationshipContributions.clear();
+      this.pendingEntityEmbeddingIds.clear();
+      this.entityVersions.clear();
+      this.indexedEntityVersions.clear();
+      this.entityEmbeddedTexts.clear();
+      this.loadedUnmodifiedEntityIds.clear();
+      const ClearGraphCtor = await resolveGraph();
+      this.graph = new ClearGraphCtor({ multi: false, type: 'undirected' });
 
-    if (this.persistenceAdapter) {
-      await this.persistenceAdapter.exec(`
-        DELETE FROM ${this.tablePrefix}document_relationships;
-        DELETE FROM ${this.tablePrefix}document_entities;
-        DELETE FROM ${this.tablePrefix}entities;
-        DELETE FROM ${this.tablePrefix}relationships;
-        DELETE FROM ${this.tablePrefix}communities;
-        DELETE FROM ${this.tablePrefix}ingested_documents;
-      `);
+      if (this.persistenceAdapter) {
+        await this.persistenceAdapter.exec(`
+          DELETE FROM ${this.tablePrefix}document_relationships;
+          DELETE FROM ${this.tablePrefix}document_entities;
+          DELETE FROM ${this.tablePrefix}entities;
+          DELETE FROM ${this.tablePrefix}relationships;
+          DELETE FROM ${this.tablePrefix}communities;
+          DELETE FROM ${this.tablePrefix}ingested_documents;
+        `);
+      }
+      this.persistenceDirty = false;
+    } finally {
+      this.clearing = false;
+      if (!this.disposed) {
+        this.shutdownController = new AbortController();
+      }
     }
   }
 
@@ -2230,7 +2703,7 @@ Provide a comprehensive answer based on the information above.`,
     const wasInitialized = this.isInitialized;
     this.disposed = true;
     this.shutdownController.abort();
-    await this.entityVectorWriteChain.catch(() => undefined);
+    await this.vectorWriteChain.catch(() => undefined);
     if (wasInitialized && this.persistenceAdapter) {
       await this.persistAll();
     }
@@ -2242,6 +2715,10 @@ Provide a comprehensive answer based on the information above.`,
     this.communities.clear();
     this.entityToCommunities.clear();
     this.communitiesDirty = false;
+    this.communitiesNeedingSummary.clear();
+    this.communitiesNeedingVector.clear();
+    this.communityVectorResetNeeded = false;
+    this.persistenceDirty = false;
     this.pendingEntityEmbeddingIds.clear();
     this.entityVersions.clear();
     this.indexedEntityVersions.clear();
@@ -2368,8 +2845,9 @@ Provide a comprehensive answer based on the information above.`,
     }
   }
 
-  private async loadFromPersistence(): Promise<void> {
-    if (!this.persistenceAdapter) return;
+  private async loadFromPersistence(): Promise<GraphEntity[]> {
+    if (!this.persistenceAdapter) return [];
+    const loadedEntitiesWithEmbedding: GraphEntity[] = [];
 
     // Load entities
     const entityRows = await this.persistenceAdapter.all<any>(
@@ -2390,11 +2868,9 @@ Provide a comprehensive answer based on the information above.`,
       };
       this.entities.set(entity.id, entity);
       this.entitiesByNormalizedName.set(entity.name.toLowerCase().trim(), entity);
-      const loadedVersion = this.bumpEntityVersion(entity.id);
-      if (entity.embedding) {
-        this.indexedEntityVersions.set(entity.id, loadedVersion);
-        this.loadedUnmodifiedEntityIds.add(entity.id);
-        this.entityEmbeddedTexts.set(entity.id, GraphRAGEngine.entityEmbeddingText(entity));
+      this.bumpEntityVersion(entity.id);
+      if (Array.isArray(entity.embedding) && entity.embedding.length > 0) {
+        loadedEntitiesWithEmbedding.push(entity);
       } else if (this.config.generateEntityEmbeddings) {
         this.pendingEntityEmbeddingIds.add(entity.id);
       }
@@ -2524,10 +3000,14 @@ Provide a comprehensive answer based on the information above.`,
     } catch {
       // Older persistence states may not have these tables; updates will require a rebuild.
     }
+
+    this.persistenceDirty = false;
+    return loadedEntitiesWithEmbedding;
   }
 
   private async persistAll(): Promise<void> {
     if (!this.persistenceAdapter) return;
+    const versionBeforePersist = this.stateVersion;
 
     // Keep persistence consistent with in-memory state (communities are recomputed with fresh IDs each ingest).
     await this.persistenceAdapter.exec(`
@@ -2686,13 +3166,21 @@ Provide a comprehensive answer based on the information above.`,
         );
       }
     }
+
+    if (this.stateVersion === versionBeforePersist) {
+      this.persistenceDirty = false;
+    }
   }
 
-  private recomputeEntityAggregates(entityId: string): void {
+  private recomputeEntityAggregates(entityId: string): {
+    contentChanged: boolean;
+  } {
     const entity = this.entities.get(entityId);
-    if (!entity) return;
+    if (!entity) return { contentChanged: false };
 
     const prevText = GraphRAGEngine.entityEmbeddingText(entity);
+    const prevType = entity.type;
+    const prevDescription = entity.description;
 
     // Frequency, type, and description are derived from per-document contributions.
     let frequency = 0;
@@ -2741,13 +3229,26 @@ Provide a comprehensive answer based on the information above.`,
       this.entityEmbeddedTexts.get(entityId) !== nextText
     ) {
       this.bumpEntityVersion(entityId);
+      if (this.config.generateEntityEmbeddings && this.embeddingManager && this.vectorStore) {
+        entity.embedding = undefined;
+        this.pendingEntityEmbeddingIds.add(entityId);
+      }
     }
+
+    return {
+      contentChanged: entity.description !== prevDescription || entity.type !== prevType,
+    };
   }
 
-  private recomputeRelationshipAggregates(relationshipId: string): void {
+  private recomputeRelationshipAggregates(relationshipId: string): {
+    contentChanged: boolean;
+    sourceEntityId: string;
+    targetEntityId: string;
+  } | null {
     const rel = this.relationships.get(relationshipId);
-    if (!rel) return;
+    if (!rel) return null;
 
+    const prevDescription = rel.description;
     const descriptions: string[] = [];
     const seen = new Set<string>();
     for (const docId of rel.sourceDocumentIds) {
@@ -2759,15 +3260,19 @@ Provide a comprehensive answer based on the information above.`,
         descriptions.push(desc);
       }
     }
-    if (descriptions.length > 0) {
-      rel.description = descriptions.slice(0, 5).join(' ').trim();
-    }
+    rel.description = descriptions.length > 0 ? descriptions.slice(0, 5).join(' ').trim() : '';
 
     try {
       (this.graph as any).setEdgeAttribute?.(relationshipId, 'weight', rel.weight);
     } catch {
       // ignore
     }
+
+    return {
+      contentChanged: rel.description !== prevDescription,
+      sourceEntityId: rel.sourceEntityId,
+      targetEntityId: rel.targetEntityId,
+    };
   }
 
   private async hydrateDocumentContributionsFromPersistence(documentId: string): Promise<void> {
@@ -2821,16 +3326,16 @@ Provide a comprehensive answer based on the information above.`,
     }
   }
 
-  private async removeDocumentContributions(documentId: string): Promise<{
+  private removeDocumentContributionsSync(documentId: string): {
     touchedEntityIds: Set<string>;
     touchedRelationshipIds: Set<string>;
     entitiesNeedingEmbedding: Set<string>;
-  }> {
-    await this.hydrateDocumentContributionsFromPersistence(documentId);
-
+    deletedEntityIds: string[];
+  } {
     const touchedEntityIds = new Set<string>();
     const touchedRelationshipIds = new Set<string>();
     const entitiesNeedingEmbedding = new Set<string>();
+    const deletedEntityIds: string[] = [];
 
     const entityContribs = this.documentEntityContributions.get(documentId);
     const relContribs = this.documentRelationshipContributions.get(documentId);
@@ -2849,13 +3354,13 @@ Provide a comprehensive answer based on the information above.`,
         rel.sourceDocumentIds = rel.sourceDocumentIds.filter((id) => id !== documentId);
         touchedRelationshipIds.add(rel.id);
         if (contrib.weight !== 0) {
-          this.communitiesDirty = true;
+          this.markTopologyDirty();
         }
 
         if (rel.weight <= 0 || rel.sourceDocumentIds.length === 0) {
           this.relationships.delete(rel.id);
           this.unindexRelationshipForEntities(rel);
-          this.communitiesDirty = true;
+          this.markTopologyDirty();
           const pKey = GraphRAGEngine.pairKey(rel.sourceEntityId, rel.targetEntityId);
           if (this.relationshipsByPair.get(pKey)?.id === rel.id) {
             this.relationshipsByPair.delete(pKey);
@@ -2899,7 +3404,7 @@ Provide a comprehensive answer based on the information above.`,
                 this.relationshipsByPair.delete(pKey);
               }
               touchedRelationshipIds.add(relId);
-              this.communitiesDirty = true;
+              this.markTopologyDirty();
               try {
                 (this.graph as any).dropEdge?.(relId);
               } catch {
@@ -2918,25 +3423,12 @@ Provide a comprehensive answer based on the information above.`,
           this.indexedEntityVersions.delete(entity.id);
           this.entityEmbeddedTexts.delete(entity.id);
           this.loadedUnmodifiedEntityIds.delete(entity.id);
-          this.communitiesDirty = true;
+          this.markTopologyDirty();
+          deletedEntityIds.push(entity.id);
           try {
             (this.graph as any).dropNode?.(entity.id);
           } catch {
             // ignore
-          }
-
-          if (this.vectorStore && this.config.entityCollectionName && !this.disposed && this.isInitialized) {
-            const vectorStore = this.vectorStore;
-            const collection = this.config.entityCollectionName;
-            const entityId = entity.id;
-            await this.serializeEntityVectorWrite(async () => {
-              if (this.disposed || !this.isInitialized) return;
-              try {
-                await vectorStore.delete(collection, [entityId]);
-              } catch {
-                // Best-effort only.
-              }
-            });
           }
         }
       }
@@ -2946,6 +3438,6 @@ Provide a comprehensive answer based on the information above.`,
     this.documentRelationshipContributions.delete(documentId);
     this.ingestedDocumentHashes.delete(documentId);
 
-    return { touchedEntityIds, touchedRelationshipIds, entitiesNeedingEmbedding };
+    return { touchedEntityIds, touchedRelationshipIds, entitiesNeedingEmbedding, deletedEntityIds };
   }
 }
