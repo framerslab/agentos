@@ -501,6 +501,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       suppliedIds: ReadonlySet<string>;
       /** Explicit scope filter passed at first assembly (empty when omitted), matching `filterRecallableTraceIds`. */
       associationScopes: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>;
+      /** Original trace content snapshot for each Layer 1 association so edited traces are excluded on rerender. */
+      associationContents: ReadonlyMap<string, string>;
       recallEligibility?: GraphRagContextEligibilityQuery;
       /** Original verified GraphRAG provenance items from first assembly. */
       graphRagContextItems?: GraphRagContextItem[];
@@ -1430,6 +1432,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
     // --- Batch 2: Graph associations (Layer 1) + Layer 2 GraphRAG summaries ---
     const graphContext: Array<string | MemoryGraphAssociation> = [];
+    const associationContents = new Map<string, string>();
     // A supplied candidate seeds no walk: it is the caller's data, not a memory the graph holds.
     const seeds = result.retrieved.filter((trace) => !suppliedIds.has(trace.id));
     if (this.graph && seeds.length > 0) {
@@ -1458,6 +1461,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
               traceId: node.memoryId,
               text: `[associated, activation=${node.activation.toFixed(2)}] ${asShownInMemoryBlock(trace).content}`,
             });
+            associationContents.set(node.memoryId, trace.content);
             textTraces?.set(trace.id, trace);
           }
         }
@@ -1587,6 +1591,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(context.shownTexts ? { shownTexts: context.shownTexts } : {}),
       suppliedIds,
       associationScopes: options.scopes ? options.scopes.map((s) => ({ scope: s.scope, scopeId: s.scopeId })) : [],
+      associationContents,
       ...(recallEligibility ? { recallEligibility } : {}),
       ...(verifiedGraphRagItems && verifiedGraphRagItems.length > 0
         ? { graphRagContextItems: verifiedGraphRagItems, graphRagEligibility }
@@ -1701,6 +1706,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       if (loadedById && !current) return false;
       if (!current) return true;
       if (!current.isActive) return false;
+      const expectedContent = kept.associationContents.get(item.traceId);
+      if (expectedContent !== undefined && current.content !== expectedContent) return false;
       if (
         kept.associationScopes.length > 0 &&
         !kept.associationScopes.some((s) => s.scope === current.scope && s.scopeId === current.scopeId)

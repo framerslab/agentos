@@ -1435,7 +1435,11 @@ export class MemoryStore {
       unregisterCoordinationTarget(previousRegistration);
     }
     for (const listener of [...this.brainListeners]) {
-      listener(brain);
+      try {
+        listener(brain);
+      } catch {
+        // A listener never breaks Brain attachment.
+      }
     }
   }
 
@@ -1870,6 +1874,14 @@ export class MemoryStore {
     const durable = await this.reconcileDurableTraceStates(ids, namespace, brain);
     if (!durable.ok) return { traces, unread: ids.length };
     const uncached: MemoryTraceRow[] = [];
+    const copiedRowIds = new Set<string>();
+    const refilesAtRecord = new Map<string, number>();
+    const recordTrace = (id: string, trace: MemoryTrace, isCopiedSnapshot: boolean, refileEpoch: number): void => {
+      traces.set(id, trace);
+      refilesAtRecord.set(id, refileEpoch);
+      if (isCopiedSnapshot) copiedRowIds.add(id);
+      else copiedRowIds.delete(id);
+    };
     let unread = 0;
     const mindOnly = this.mindRowsOnly;
     for (const id of ids) {
@@ -1884,7 +1896,7 @@ export class MemoryStore {
         // with what this process changed on it, stands. A row written since with another policy or statement is the
         // trace's now, so neither a confidence nor a verification of the earlier copy carries over.
         if (!this.rowChangedSince(cached, row)) {
-          traces.set(id, cached);
+          recordTrace(id, cached, false, epochs.refiles);
           continue;
         }
         // The row was read outside the trace's turn, so a store() of this process may have written a newer row and
@@ -1893,19 +1905,20 @@ export class MemoryStore {
         try {
           await withTraceOperation(namespace, id, 'normal', async ({ blockedByDelete }) => {
             if (blockedByDelete) return;
+            const beforeGetRefiles = hydrationEpochs(namespace).refiles;
             const current = await brain.get<MemoryTraceRow>(liveTraceRowSql(this.tables.memory_traces), [brain.brainId, id]);
             const trace = served(id);
             if (!current || !trace || rowFiledElsewhere(current, trace.scope, trace.scopeId)) return;
             if (mindOnly && !isMindRow(current)) return;
             if (!this.rowChangedSince(trace, current)) {
-              traces.set(id, trace);
+              recordTrace(id, trace, false, beforeGetRefiles);
               return;
             }
             if (!sameRowFields(rowFieldsOf(current), this.rowSeen.get(trace) ?? trace)) {
               // Written again with other words, type or creation time (stored again, or edited by `memory_update`):
               // the row's fields and its trust go together, for this call only, so the gate reads what the leg's query
               // selected. The cached copy and its vector hold what this store wrote or read, with the trust it came with.
-              traces.set(id, this.rowToTrace(current));
+              recordTrace(id, this.rowToTrace(current), true, beforeGetRefiles);
               return;
             }
             const statement = rowStatementOf(current);
@@ -1914,7 +1927,7 @@ export class MemoryStore {
             else delete trace.policy;
             if (statement.provenance) trace.provenance = { ...statement.provenance };
             this.rowSeen.set(trace, seenRowOf(rowFieldsOf(current), statement));
-            traces.set(id, trace);
+            recordTrace(id, trace, false, beforeGetRefiles);
           });
         } catch {
           unread += 1;
@@ -1935,7 +1948,7 @@ export class MemoryStore {
     for (const row of uncached) {
       const filed = served(row.id);
       if (filed) {
-        traces.set(row.id, filed);
+        recordTrace(row.id, filed, false, hydrationEpochs(namespace).refiles);
         continue;
       }
       if (this.traceCache.has(row.id)) continue;
@@ -1945,19 +1958,50 @@ export class MemoryStore {
           // A store() of this id that held the turn before this one has filed its own trace and row: that is the trace.
           const stored = served(row.id);
           if (stored) {
-            traces.set(row.id, stored);
+            recordTrace(row.id, stored, false, hydrationEpochs(namespace).refiles);
             return;
           }
           // A delete or a move may have run since the read: the row is read again, as hydration reads one.
           let current: MemoryTraceRow | null = row;
           const now = hydrationEpochs(namespace);
+          let snapshotRefiles = epochs.refiles;
           if (now.deletes !== epochs.deletes || now.refiles !== epochs.refiles) {
+            snapshotRefiles = now.refiles;
             current = await brain.get<MemoryTraceRow>(liveTraceRowSql(this.tables.memory_traces), [brain.brainId, row.id]);
           }
-          if (current && (!mindOnly || isMindRow(current))) traces.set(row.id, this.rowToTrace(current));
+          if (current && (!mindOnly || isMindRow(current))) {
+            recordTrace(row.id, this.rowToTrace(current), true, snapshotRefiles);
+          }
         });
       } catch {
         unread += 1;
+      }
+    }
+    // If a refile ran while this call awaited later IDs in the batch, re-read any affected traces so
+    // an uncached row snapshot copied earlier (or a cross-store moved trace) never returns a stale scope.
+    const latestRefiles = hydrationEpochs(namespace).refiles;
+    const staleRefileIds = [...traces.keys()].filter((id) => refilesAtRecord.get(id) !== latestRefiles);
+    if (staleRefileIds.length > 0) {
+      const durableAfter = await this.getDurableTraceRows(staleRefileIds, brain);
+      for (const id of staleRefileIds) {
+        if (!durableAfter.ok) {
+          traces.delete(id);
+          unread += 1;
+          continue;
+        }
+        const fresh = durableAfter.rows.get(id);
+        if (!fresh || Number(fresh.deleted ?? 0) !== 0 || (mindOnly && !isMindRow(fresh))) {
+          traces.delete(id);
+          continue;
+        }
+        if (copiedRowIds.has(id)) {
+          traces.set(id, this.rowToTrace(fresh));
+        } else {
+          const existing = traces.get(id);
+          if (existing && rowFiledElsewhere(fresh, existing.scope, existing.scopeId)) {
+            traces.delete(id);
+          }
+        }
       }
     }
     // A delete that ran while this call waited on a later id: a trace it took is not returned, whether this call read
@@ -3431,12 +3475,14 @@ export class MemoryStore {
     const held = this.traceCache.get(moved.id);
     if (!held || held.scope !== scope || held.scopeId !== moved.from) return false;
     let rowEmbedding: unknown;
+    let durableRow: MemoryTraceRow | undefined;
     if (this.brain) {
       const durable = await this.getDurableTraceRows([moved.id]);
       // A trace whose row is gone was deleted for good once the re-file committed, by another store or process: none
       // of its words go into the new collection or the graph.
       if (durable.ok && !durable.rows.has(moved.id)) return false;
-      rowEmbedding = durable.rows.get(moved.id)?.embedding;
+      durableRow = durable.rows.get(moved.id);
+      rowEmbedding = durableRow?.embedding;
     }
     const live = held.isActive && !this.tombstonedTraceIds.has(moved.id);
     const trace: MemoryTrace = { ...held, scope, scopeId: moved.to };
@@ -3456,6 +3502,9 @@ export class MemoryStore {
     // The copy moved in place: a listener files it again under the new id.
     this.notifyServing(held);
     if (live) await this.followGraphCopy(trace, embedding);
+    // Remove old-scope `co_occurs` activation edges (e.g. `user:a/b`) and rebuild them under the
+    // migrated scope ID (`user:a%2Fb`) so entity bridge boosts survive scope-ID migration.
+    await this.rebuildEntityGraphEdgesAfterRefile(trace, scopeKey(scope, moved.from), live, held, durableRow);
     return true;
   }
 
@@ -3600,12 +3649,28 @@ export class MemoryStore {
 
     // Always remove old-scope Layer 1 entity `co_occurs` edges (even if activation is disabled on this handle)
     // so persisted rows from earlier runs cannot linger under the source scope; only re-ingest when activation is on.
+    await this.rebuildEntityGraphEdgesAfterRefile(trace, scopeKey(scope, fromScopeId), live, held, read ?? undefined);
+    return true;
+  }
+
+  /**
+   * Removes Layer 1 entity `co_occurs` edges filed under `fromScopeKey` and rebuilds them under
+   * `trace`'s destination scope when graph activation is enabled and the trace is live.
+   * Shared by explicit `refileScope()` and Brain scope-ID migration (`ensureEncodedScopeIds()`).
+   */
+  private async rebuildEntityGraphEdgesAfterRefile(
+    trace: MemoryTrace,
+    fromScopeKey: string,
+    live: boolean,
+    held?: MemoryTrace,
+    read?: Pick<MemoryTraceRow, 'metadata'>,
+  ): Promise<void> {
     const oldEntities = held?.entities ?? trace.entities;
     await this.removeEntityGraphEdgesForTraces([
       {
-        traceId,
+        traceId: trace.id,
         entities: oldEntities.length > 0 ? oldEntities : extractEntities(trace.content),
-        scopeKeys: [scopeKey(scope, fromScopeId)],
+        scopeKeys: [fromScopeKey],
       },
     ]);
     if (this.config.enableGraphActivation && live) {
@@ -3618,7 +3683,6 @@ export class MemoryStore {
       }
       await this.ingestEntityGraph(trace);
     }
-    return true;
   }
 
   /**

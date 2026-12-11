@@ -331,6 +331,8 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private entityVersions: Map<string, number> = new Map();
   /** Highest entity version confirmed written to `vectorStore`, so obsolete vectors are never ranked. */
   private indexedEntityVersions: Map<string, number> = new Map();
+  /** Entities loaded unmodified from disk persistence whose vector store may hold a prior process's version stamp. */
+  private loadedUnmodifiedEntityIds: Set<string> = new Set();
   /** Serializes entity vector-store writes/deletes so concurrent retries and flushes cannot race. */
   private entityVectorWriteChain: Promise<void> = Promise.resolve();
 
@@ -341,6 +343,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private bumpEntityVersion(entityId: string): number {
     const next = ++this.entityVersionSeq;
     this.entityVersions.set(entityId, next);
+    this.loadedUnmodifiedEntityIds.delete(entityId);
     return next;
   }
 
@@ -1652,6 +1655,14 @@ Provide a comprehensive answer based on the information above.`,
           ) {
             continue;
           }
+          const storedVersion = doc.metadata?.entityVersion;
+          if (
+            typeof storedVersion === 'number' &&
+            !this.loadedUnmodifiedEntityIds.has(doc.id) &&
+            storedVersion !== expectedVersion
+          ) {
+            continue;
+          }
           matchedEntities.push({ ...entity, relevanceScore: doc.similarityScore });
         }
       }
@@ -1840,6 +1851,7 @@ Provide a comprehensive answer based on the information above.`,
     this.pendingEntityEmbeddingIds.clear();
     this.entityVersions.clear();
     this.indexedEntityVersions.clear();
+    this.loadedUnmodifiedEntityIds.clear();
     const ClearGraphCtor = await resolveGraph();
     this.graph = new ClearGraphCtor({ multi: false, type: 'undirected' });
 
@@ -1867,6 +1879,7 @@ Provide a comprehensive answer based on the information above.`,
     this.pendingEntityEmbeddingIds.clear();
     this.entityVersions.clear();
     this.indexedEntityVersions.clear();
+    this.loadedUnmodifiedEntityIds.clear();
     this.isInitialized = false;
   }
 
@@ -2013,6 +2026,7 @@ Provide a comprehensive answer based on the information above.`,
       const loadedVersion = this.bumpEntityVersion(entity.id);
       if (entity.embedding) {
         this.indexedEntityVersions.set(entity.id, loadedVersion);
+        this.loadedUnmodifiedEntityIds.add(entity.id);
       } else if (this.config.generateEntityEmbeddings) {
         this.pendingEntityEmbeddingIds.add(entity.id);
       }
@@ -2512,6 +2526,7 @@ Provide a comprehensive answer based on the information above.`,
           this.pendingEntityEmbeddingIds.delete(entity.id);
           this.entityVersions.delete(entity.id);
           this.indexedEntityVersions.delete(entity.id);
+          this.loadedUnmodifiedEntityIds.delete(entity.id);
           try {
             (this.graph as any).dropNode?.(entity.id);
           } catch {
