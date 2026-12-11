@@ -998,6 +998,14 @@ export interface GenerateTextOptions {
    */
   __historyAtStart?: () => Promise<Message[]>;
   /**
+   * Internal — set by a session of the default runtime to prepare per-turn system guidance
+   * (such as relationship posture) once before messages, prompt-emulated tool shims, multi-step
+   * native tool rounds, or fallback legs are built.
+   *
+   * @internal
+   */
+  __systemAtStart?: () => Promise<string | SystemContentBlock[] | undefined>;
+  /**
    * Internal — set by `streamObject()`. `streamText()` calls it each time it
    * counts usage a provider reported into the stream's `usage`: a provider
    * stream's final chunk, a prompt-shim round's response, the planning

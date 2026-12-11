@@ -746,6 +746,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
               `DELETE FROM ${table} WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?`,
               [brain.brainId, subject.id],
             );
+            if (res.changes > 0) memory.oweLogCheckpoint();
             relDeleted += res.changes;
           } catch (error) {
             if (!isMissingTableError(error)) throw error;
@@ -1563,6 +1564,7 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
           addUsers(await options.listRelationshipUsers());
         } catch (error) {
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+          throw error;
         }
       }
       // The subjects this process holds open sessions of, whether or not the stores still hold rows of theirs.

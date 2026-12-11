@@ -768,6 +768,7 @@ export async function* runGmiTurn(
         ...(deps.providerUserId === undefined ? { noTurnUser: true } : {}),
         ...(memoryScope ? { memoryScope } : {}),
         ...(turnSoul ? { soulMemory: turnSoul } : {}),
+        ...(deps.memoryHook ? { turnMemoryContext: deps.memoryHook } : {}),
         ...(turn.launchFrame ? { agencyLaunch: turn.launchFrame } : {}),
         ...(applicationNote ? { applicationNote } : {}),
         // The turn's own time, which the GMI's cognitive memory files and recalls at.

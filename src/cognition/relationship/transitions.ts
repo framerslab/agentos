@@ -262,8 +262,9 @@ export function applyDecay(
 
   const nextTrust = decayToward(snapshot.axes.trust, trustBase, trustRate, dtHours, 0, 100);
   const nextRespect = decayToward(snapshot.axes.respect, respectBase, respectRate, dtHours, 0, 100);
+  const affectionDisabled = config?.axes.affection.enabled === false;
   const nextAffection =
-    snapshot.axes.affection === null
+    affectionDisabled || snapshot.axes.affection === null
       ? null
       : decayToward(snapshot.axes.affection, affectionBase, affectionRate, dtHours, 0, 100);
   const currentTension = safeClamp(snapshot.axes.tension, 0, 100, 0);
@@ -289,6 +290,8 @@ export function applyDecay(
   const warmth = deriveWarmth(nextAxes);
   const bands = deriveBands(nextAxes, warmth, snapshot.bands);
   const stage = deriveStage(nextAxes, bands);
+  const disabledAxes: readonly ('affection')[] =
+    nextAffection === null ? Object.freeze(['affection'] as const) : Object.freeze([]);
 
   return Object.freeze({
     ...snapshot,
@@ -296,6 +299,7 @@ export function applyDecay(
     warmth,
     stage,
     bands: Object.freeze(bands),
+    disabledAxes,
     customAxes: Object.freeze(nextCustomAxes),
   });
 }
@@ -336,10 +340,21 @@ export function applyDelta(
 
   const nextTrust = zeroNeg(safeClamp(decayed.axes.trust + dTrust, 0, 100, 50));
   const nextRespect = zeroNeg(safeClamp(decayed.axes.respect + dRespect, 0, 100, 50));
+  const baseAffection = decayed.axes.affection ?? config.axes.affection.initial ?? 50;
   const nextAffection = config.axes.affection.enabled
-    ? zeroNeg(safeClamp((decayed.axes.affection ?? config.axes.affection.initial ?? 50) + dAffection, 0, 100, 50))
+    ? zeroNeg(safeClamp(baseAffection + dAffection, 0, 100, 50))
     : null;
   const nextTension = zeroNeg(safeClamp(decayed.axes.tension + dTension, 0, 100, 0));
+
+  // Effective post-clamp deltas actually realized on the snapshot so history,
+  // consolidation drift, and later supersession remain algebraically exact near saturation.
+  const effTrust = zeroNeg(nextTrust - decayed.axes.trust);
+  const effRespect = zeroNeg(nextRespect - decayed.axes.respect);
+  const effAffection =
+    config.axes.affection.enabled && nextAffection !== null
+      ? zeroNeg(nextAffection - baseAffection)
+      : 0;
+  const effTension = zeroNeg(nextTension - decayed.axes.tension);
 
   const nextCustomAxes: Record<string, number> = { ...decayed.customAxes };
   const appliedCustom: Record<string, number> = {};
@@ -353,9 +368,10 @@ export function applyDelta(
       const finiteDelta = typeof rawDelta === 'number' && Number.isFinite(rawDelta) ? rawDelta : 0;
       const nextVal = zeroNeg(safeClamp(base + finiteDelta, spec.min, spec.max, spec.initial));
       nextCustomAxes[key] = nextVal;
-      if (finiteDelta !== 0) {
-        appliedCustom[key] = zeroNeg(finiteDelta);
-        maxCustomAbs = Math.max(maxCustomAbs, Math.abs(finiteDelta));
+      const effCustom = zeroNeg(nextVal - base);
+      if (effCustom !== 0) {
+        appliedCustom[key] = effCustom;
+        maxCustomAbs = Math.max(maxCustomAbs, Math.abs(effCustom));
       }
     }
   }
@@ -442,10 +458,10 @@ export function applyDelta(
     : Object.freeze(['affection'] as const);
 
   const maxAbsAxisDelta = Math.max(
-    Math.abs(dTrust),
-    Math.abs(dRespect),
-    Math.abs(dAffection),
-    Math.abs(dTension),
+    Math.abs(effTrust),
+    Math.abs(effRespect),
+    Math.abs(effAffection),
+    Math.abs(effTension),
     maxCustomAbs,
   );
 
@@ -472,10 +488,10 @@ export function applyDelta(
   return {
     next,
     appliedDeltas: {
-      trust: zeroNeg(dTrust),
-      respect: zeroNeg(dRespect),
-      affection: zeroNeg(dAffection),
-      tension: zeroNeg(dTension),
+      trust: effTrust,
+      respect: effRespect,
+      affection: effAffection,
+      tension: effTension,
       customAxes: appliedCustom,
       addedMilestones,
       supersededMilestones,
@@ -585,42 +601,35 @@ export function renderPromptPosture(
   const lines: string[] = [heading];
   let usedChars = heading.length;
 
-  const tryAppend = (line: string, allowTruncate = false): boolean => {
+  const tryAppend = (line: string): boolean => {
     const needed = 1 + line.length;
     if (usedChars + needed <= charBudget) {
       lines.push(line);
       usedChars += needed;
       return true;
     }
-    if (allowTruncate) {
-      const remaining = charBudget - usedChars - 1;
-      if (remaining >= 16) {
-        const clipped = `${line.slice(0, Math.max(1, remaining - 3))}...`;
-        lines.push(clipped);
-        usedChars += 1 + clipped.length;
-        return true;
-      }
-    }
     return false;
   };
 
-  // Priority 1: locked boundaries (NEVER silently dropped before lower-priority items)
+  // Priority 1: locked boundaries (NEVER silently dropped or truncated into incomplete instructions)
   for (const boundary of lockedBoundaries) {
-    tryAppend(`- Boundary (locked): ${boundary.rule}`, true);
+    const line = `- Boundary (locked): ${boundary.rule}`;
+    lines.push(line);
+    usedChars += 1 + line.length;
   }
 
   // Priority 2: neutral, non-manipulative posture line for current stage
   const postureLine = STAGE_POSTURE_LINES[snapshot.stage] ?? STAGE_POSTURE_LINES.neutral;
-  tryAppend(postureLine, false);
+  tryAppend(postureLine);
 
   // Priority 3: non-locked boundaries
   for (const boundary of openBoundaries) {
-    if (!tryAppend(`- Boundary: ${boundary.rule}`, false)) break;
+    if (!tryAppend(`- Boundary: ${boundary.rule}`)) break;
   }
 
   // Priority 4: up to 3 most recent non-superseded milestones
   for (const milestone of activeMilestones) {
-    if (!tryAppend(`- Milestone: ${milestone.label}`, false)) break;
+    if (!tryAppend(`- Milestone: ${milestone.label}`)) break;
   }
 
   return lines.join('\n');

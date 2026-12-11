@@ -12,6 +12,7 @@
  * @see ../nlp/ai_utilities/IUtilityAI.ts for utility functions.
  */
 
+import { v4 as secureUuidV4 } from 'uuid';
 import { uuidv4 } from '../../core/utils/uuid';
 import {
   IGMI,
@@ -584,6 +585,9 @@ export class GMI implements IGMI {
   private relationshipEngine: RelationshipEngine | undefined;
   private turnRelationshipResult: RelationshipTurnPrepResult | undefined;
   private turnRelationshipUserId: string | undefined;
+  private turnRelationshipUserText: string | undefined;
+  private turnRelationshipContext: unknown;
+  private turnRelationshipObserved = false;
 
   /**
    * The gate the turn's tool round asks before each call runs, when the turn
@@ -1844,6 +1848,9 @@ export class GMI implements IGMI {
         : undefined);
     this.turnRelationshipResult = undefined;
     this.turnRelationshipUserId = undefined;
+    this.turnRelationshipUserText = undefined;
+    this.turnRelationshipContext = undefined;
+    this.turnRelationshipObserved = false;
     if (relUserId) {
       this.relationshipEngine?.invalidateUser(relUserId);
     }
@@ -1894,6 +1901,9 @@ export class GMI implements IGMI {
         this.turnSoulAnswer = undefined;
         this.turnRelationshipResult = undefined;
         this.turnRelationshipUserId = undefined;
+        this.turnRelationshipUserText = undefined;
+        this.turnRelationshipContext = undefined;
+        this.turnRelationshipObserved = false;
         this.turnToolCallGate = undefined;
         this.turnModelSelection = {};
         this.turnLearning = undefined;
@@ -2117,6 +2127,26 @@ export class GMI implements IGMI {
     }
   }
 
+  private async prepareRelationshipForTurn(
+    engine: RelationshipEngine,
+    input: Parameters<RelationshipEngine['prepareTurn']>[0],
+    stop: AbortSignal,
+  ): Promise<RelationshipTurnPrepResult | undefined> {
+    if (stop.aborted) return undefined;
+    let onStop!: () => void;
+    const stopped = new Promise<undefined>((resolve) => {
+      onStop = () => resolve(undefined);
+      stop.addEventListener('abort', onStop, { once: true });
+    });
+    const prepWork = engine.prepareTurn(input);
+    void prepWork.catch(() => undefined);
+    try {
+      return await Promise.race([prepWork, stopped]);
+    } finally {
+      stop.removeEventListener('abort', onStop);
+    }
+  }
+
   /** @inheritdoc */
 
   public async *processTurnStream(turnInput: GMITurnInput): AsyncGenerator<GMIOutputChunk, GMIOutput, undefined> {
@@ -2140,6 +2170,9 @@ export class GMI implements IGMI {
       this.turnSoulAnswer = undefined;
       this.turnRelationshipResult = undefined;
       this.turnRelationshipUserId = undefined;
+      this.turnRelationshipUserText = undefined;
+      this.turnRelationshipContext = undefined;
+      this.turnRelationshipObserved = false;
       this.turnLearning = undefined;
       this.turnToolCallGate = toolCallGateOf(turnInput);
       this.turnModelSelection = modelSelectionOf(turnInput);
@@ -2188,7 +2221,7 @@ export class GMI implements IGMI {
     // The gateway hop that served this stream's last step; its next step starts there. Kept apart from the turn's
     // (`turnResolution`), which only the newest stream of the GMI writes.
     let streamResolution: CompletionResolution | undefined;
-    const turnId = turnInput.interactionId || `turn-${uuidv4()}`;
+    const turnId = turnInput.interactionId || `turn-${secureUuidV4()}`;
     // Store turnId on reasoningTrace for current turn
     if (this.reasoningTrace) {
       this.reasoningTrace.turnId = turnId;
@@ -2394,6 +2427,9 @@ export class GMI implements IGMI {
         typeof turnInput.metadata?.turnTime === 'number' && Number.isFinite(turnInput.metadata.turnTime)
           ? turnInput.metadata.turnTime
           : undefined;
+      const relTurnContext = continuesTurn
+        ? this.turnRelationshipContext
+        : turnInput.metadata?.turnMemoryContext;
       let turnRelResult: RelationshipTurnPrepResult | undefined;
       if (activeRelEngine && relUserId) {
         if (continuesTurn && this.turnRelationshipResult) {
@@ -2402,17 +2438,37 @@ export class GMI implements IGMI {
           const relSessionId =
             typeof turnInput.sessionId === 'string' && turnInput.sessionId.trim().length > 0
               ? turnInput.sessionId
-              : this.reasoningTrace.sessionId || turnId;
-          turnRelResult = await activeRelEngine.prepareTurn({
-            counterpartyId: relUserId,
-            userText: currentTurnText,
-            sessionId: relSessionId,
-            ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
-            ...(turnSoul !== undefined ? { policySuppressed: soulAnswer?.relationship !== true } : {}),
-          });
-          if (ownsState()) {
+              : typeof this.reasoningTrace.sessionId === 'string' &&
+                  this.reasoningTrace.sessionId.trim().length > 0
+                ? this.reasoningTrace.sessionId
+                : `rel-${secureUuidV4()}`;
+          turnRelResult = await this.prepareRelationshipForTurn(
+            activeRelEngine,
+            {
+              counterpartyId: relUserId,
+              userText: currentTurnText,
+              sessionId: relSessionId,
+              ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+              ...(relTurnContext !== undefined ? { turnContext: relTurnContext } : {}),
+              ...(turnSoul !== undefined && soulAnswer?.relationship !== true
+                ? { policySuppressed: true }
+                : {}),
+            },
+            stop.signal,
+          );
+          if (stop.signal.aborted) {
+            throw new GMIError(
+              'Turn aborted: it was stopped while preparing relationship context.',
+              GMIErrorCode.LLM_PROVIDER_ERROR,
+              { turnId },
+            );
+          }
+          if (!stop.signal.aborted && ownsState() && turnRelResult) {
             this.turnRelationshipResult = turnRelResult;
             this.turnRelationshipUserId = relUserId;
+            this.turnRelationshipUserText = currentTurnText;
+            this.turnRelationshipContext = relTurnContext;
+            this.turnRelationshipObserved = false;
           }
         }
       }
@@ -3596,31 +3652,53 @@ export class GMI implements IGMI {
         turnInput.metadata?.isToolContinuation !== true &&
         (turnInput.type === GMIInteractionType.TEXT ||
           turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
-      if (isUserTurn && activeRelEngine && relUserId && turnRelResult) {
-        await activeRelEngine.observeTurn({
+      if (
+        (isUserTurn || continuesTurn) &&
+        !this.turnRelationshipObserved &&
+        activeRelEngine &&
+        relUserId &&
+        turnRelResult
+      ) {
+        this.turnRelationshipObserved = true;
+        const obs = await activeRelEngine.observeTurn({
           counterpartyId: relUserId,
-          userText: currentTurnText,
+          userText: continuesTurn ? (this.turnRelationshipUserText ?? '') : currentTurnText,
           assistantText: aggregatedResponseText,
           prep: turnRelResult,
           ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
-          onCommitted: (hints) => {
-            for (const hint of hints) {
-              const eventType =
-                hint.kind === 'milestone'
-                  ? GMIEventType.RELATIONSHIP_MILESTONE
-                  : GMIEventType.RELATIONSHIP_THRESHOLD_CROSSED;
-              this.sentimentTracker.recordExternalEvent(
-                createGMIEvent(eventType, turnId, hint.kind === 'milestone' ? 'medium' : 'low', {
-                  triggeredBy: 'pattern',
-                  source: hint.source,
-                  nextStage: hint.nextStage,
-                  ...(hint.previousStage ? { previousStage: hint.previousStage } : {}),
-                  ...(hint.milestoneCount !== undefined ? { milestoneCount: hint.milestoneCount } : {}),
-                }),
-              );
-            }
-          },
+          ...(relTurnContext !== undefined ? { turnContext: relTurnContext } : {}),
         });
+        for (const hint of obs.gmiEvents) {
+          const eventType =
+            hint.kind === 'milestone'
+              ? GMIEventType.RELATIONSHIP_MILESTONE
+              : hint.kind === 'trust_milestone'
+                ? GMIEventType.RELATIONSHIP_TRUST_MILESTONE
+                : hint.kind === 'tension_spike'
+                  ? GMIEventType.RELATIONSHIP_TENSION_SPIKE
+                  : hint.kind === 'repair'
+                    ? GMIEventType.RELATIONSHIP_REPAIR
+                    : GMIEventType.RELATIONSHIP_THRESHOLD_CROSSED;
+          const severity =
+            hint.kind === 'tension_spike'
+              ? 'high'
+              : hint.kind === 'milestone' ||
+                  hint.kind === 'trust_milestone' ||
+                  hint.kind === 'repair'
+                ? 'medium'
+                : 'low';
+          this.sentimentTracker.recordExternalEvent(
+            createGMIEvent(eventType, turnId, severity, {
+              triggeredBy: 'pattern',
+              source: hint.source,
+              nextStage: hint.nextStage,
+              ...(hint.previousStage ? { previousStage: hint.previousStage } : {}),
+              ...(hint.milestoneCount !== undefined ? { milestoneCount: hint.milestoneCount } : {}),
+              ...(hint.trust !== undefined ? { trust: hint.trust } : {}),
+              ...(hint.tension !== undefined ? { tension: hint.tension } : {}),
+            }),
+          );
+        }
       }
       // The check reads the events the turn's sentiment analysis raised: it waits for the rest of the budget, and an
       // analysis that has not answered by then is dropped.

@@ -20,7 +20,7 @@
  * session.close() ended stays ended across a restart.
  */
 import { randomUUID } from 'node:crypto';
-import type { Agent, AgentLearning, AgentOptions, AgentSession, AgentSessionOptions, SessionSendOptions } from './agent.js';
+import type { Agent, AgentLearning, AgentOptions, AgentSession, AgentSessionOptions, MemoryHookContext, SessionSendOptions } from './agent.js';
 // agent.ts imports this module back; each side calls the other only inside functions.
 import { loadSoulFromOption } from './agent.js';
 import { extractTextFromContent, resolveChainOfThought, type GenerateTextOptions, type GenerateTextResult, type Message, type MessageContent, type TokenUsage } from './generateText.js';
@@ -134,6 +134,7 @@ import {
   sharedSoulStoreOf,
   type SessionEviction,
 } from './runtime/soulStore.js';
+import { parseConversationScopeKey } from '../cognition/memory/retrieval/store/conversationScopeKey.js';
 import type { MemoryTrace } from '../cognition/memory/core/types.js';
 import type { RelationshipDriftInput } from '../cognition/memory/mechanisms/PersonaDriftMechanism.js';
 import {
@@ -844,7 +845,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
           isCustomExternalStore,
           ...(soulRelCtx
             ? {
-                isUserAllowed: (uid) => soulRelCtx.isUserAllowed(uid),
+                isUserAllowed: (uid, ctx) =>
+                  soulRelCtx.isUserAllowed(uid, ctx as MemoryHookContext | undefined),
                 ledger: soulRelCtx.ledger,
               }
             : forgotten
@@ -858,14 +860,32 @@ export function gmi(opts: GmiOptions): GmiHandle {
   const getRelationshipDeltas =
     relationshipEngine && relationshipEngine.config.consumers.driftFeed
       ? async (batch: MemoryTrace[]): Promise<RelationshipDriftInput | undefined> => {
+          if (batch.length === 0) return undefined;
           const userIds = new Set<string>();
           for (const trace of batch) {
-            const uid =
-              (typeof trace.turnUserId === 'string' && trace.turnUserId.trim()) ||
-              (trace.scope === 'user' && typeof trace.scopeId === 'string' && trace.scopeId.trim()
-                ? trace.scopeId
-                : '');
-            if (uid) userIds.add(uid);
+            let uid = '';
+            if (typeof trace.turnUserId === 'string' && trace.turnUserId.trim()) {
+              uid = trace.turnUserId.trim();
+            } else if (
+              trace.filing?.subject.kind === 'user' &&
+              typeof trace.filing.subject.id === 'string' &&
+              trace.filing.subject.id.trim()
+            ) {
+              uid = trace.filing.subject.id.trim();
+            } else if (
+              trace.scope === 'user' &&
+              typeof trace.scopeId === 'string' &&
+              trace.scopeId.trim()
+            ) {
+              uid = trace.scopeId.trim();
+            } else if (trace.scope === 'conversation' && typeof trace.scopeId === 'string') {
+              const parsed = parseConversationScopeKey(trace.scopeId)?.subject;
+              if (parsed?.kind === 'user' && parsed.id.trim()) {
+                uid = parsed.id.trim();
+              }
+            }
+            if (!uid) return undefined;
+            userIds.add(uid);
           }
           if (userIds.size !== 1) return undefined;
           const [onlyUser] = userIds;
@@ -1126,6 +1146,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           brain: soulBrain,
           rows: 'mind',
           hydration: 'scopes',
+          ...(getRelationshipDeltas ? { getRelationshipDeltas } : {}),
         });
         const embedder = embeddingBuiltFor(builtMemory);
         if (embedder) routeObserver?.embedding(embedder);

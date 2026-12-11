@@ -1935,12 +1935,22 @@ export class Brain {
     const ownersToCopy = sourceOwners.filter((row) => !heldOwners.has(String(row.agent_id)));
     tablesImported[LEGACY_OWNER_TABLE] = ownersToCopy.length;
     await this._bulkCopy(this, LEGACY_OWNER_TABLE, ownersToCopy, this.#brainId, { upsert: true, db: trx });
-    // Relationship snapshots and zero-PII provenance events: on merge, snapshots keep the newer
-    // (updated_at, version) tuple and events use dialect-portable insertOrIgnore so existing history
-    // and unique supersession targets stay intact.
+    // Relationship snapshots and zero-PII provenance events: each (agent_id, counterparty_kind, counterparty_id)
+    // pair's snapshot and event stream merge as one coherent unit. When the source snapshot wins over an existing
+    // destination snapshot, destination events for that pair are replaced by the source's events inside the
+    // transaction so supersession history and consolidation drift never drift from the committed snapshot.
+    // When the destination snapshot wins, the source's losing events for that pair are skipped.
+    const relPairKey = (row: Record<string, unknown>): string =>
+      JSON.stringify([
+        String(row.agent_id),
+        String(row.counterparty_kind),
+        String(row.counterparty_id),
+      ]);
     const sourceRelationships = await source.all<Record<string, unknown>>('SELECT * FROM agentos_relationships');
     let relationshipsToCopy: Record<string, unknown>[];
-    if (strategy === 'replace' || sourceRelationships.length === 0) {
+    const heldRelMap = new Map<string, { updatedAt: number; version: number }>();
+    const winningSourcePairs = new Set<string>();
+    if (strategy === 'replace') {
       relationshipsToCopy = sourceRelationships;
     } else {
       const heldRelRows = await trx.all<Record<string, unknown>>(
@@ -1948,57 +1958,79 @@ export class Brain {
            FROM ${this.tables.agentos_relationships} WHERE brain_id = ?`,
         [this.#brainId],
       );
-      const heldRelMap = new Map<string, { updatedAt: number; version: number }>();
       for (const r of heldRelRows) {
-        const key = JSON.stringify([
-          String(r.agent_id),
-          String(r.counterparty_kind),
-          String(r.counterparty_id),
-        ]);
-        heldRelMap.set(key, { updatedAt: Number(r.updated_at), version: Number(r.version) });
+        heldRelMap.set(relPairKey(r), { updatedAt: Number(r.updated_at), version: Number(r.version) });
       }
       relationshipsToCopy = sourceRelationships.filter((row) => {
-        const key = JSON.stringify([
-          String(row.agent_id),
-          String(row.counterparty_kind),
-          String(row.counterparty_id),
-        ]);
+        const key = relPairKey(row);
         const existing = heldRelMap.get(key);
-        if (!existing) return true;
-        const srcUpdated = Number(row.updated_at);
-        const srcVersion = Number(row.version);
-        return (
-          srcUpdated > existing.updatedAt ||
-          (srcUpdated === existing.updatedAt && srcVersion > existing.version)
-        );
+        const wins =
+          !existing ||
+          Number(row.updated_at) > existing.updatedAt ||
+          (Number(row.updated_at) === existing.updatedAt && Number(row.version) > existing.version);
+        if (wins) winningSourcePairs.add(key);
+        return wins;
       });
     }
-    tablesImported['agentos_relationships'] = relationshipsToCopy.length;
-    await this._bulkCopy(this, 'agentos_relationships', relationshipsToCopy, this.#brainId, {
-      upsert: true,
-      db: trx,
-    });
     const sourceRelEvents = await source.all<Record<string, unknown>>(
       'SELECT * FROM agentos_relationship_events',
     );
     if (strategy === 'replace') {
+      tablesImported['agentos_relationships'] = relationshipsToCopy.length;
+      await this._bulkCopy(this, 'agentos_relationships', relationshipsToCopy, this.#brainId, {
+        upsert: true,
+        db: trx,
+      });
       tablesImported['agentos_relationship_events'] = sourceRelEvents.length;
       await this._bulkCopy(this, 'agentos_relationship_events', sourceRelEvents, this.#brainId, {
         upsert: true,
         db: trx,
       });
     } else {
+      // Remove superseded destination events for pairs where the source snapshot won before inserting
+      // the winning pair's snapshot and events, preventing partial unique supersession conflicts and
+      // divergent history blending.
+      for (const row of relationshipsToCopy) {
+        const key = relPairKey(row);
+        if (!heldRelMap.has(key)) continue;
+        await trx.run(
+          `DELETE FROM ${this.tables.agentos_relationship_events}
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+          [
+            this.#brainId,
+            String(row.agent_id),
+            String(row.counterparty_kind),
+            String(row.counterparty_id),
+          ],
+        );
+      }
+      tablesImported['agentos_relationships'] = relationshipsToCopy.length;
+      await this._bulkCopy(this, 'agentos_relationships', relationshipsToCopy, this.#brainId, {
+        upsert: true,
+        db: trx,
+      });
+      const eventsToCopy = sourceRelEvents.filter((row) => {
+        const key = relPairKey(row);
+        return winningSourcePairs.has(key) || !heldRelMap.has(key);
+      });
       let relEventsCopied = 0;
-      if (sourceRelEvents.length > 0) {
-        const columns = Object.keys(sourceRelEvents[0]!).filter((c) => c !== '_tsv');
+      if (eventsToCopy.length > 0) {
+        const columns = Object.keys(eventsToCopy[0]!).filter((c) => c !== '_tsv');
+        const insertSql = `INSERT INTO ${this.tables.agentos_relationship_events} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`;
         const insertIgnoreSql = this._features.dialect.insertOrIgnore(
           this.tables.agentos_relationship_events,
           columns,
           columns.map(() => '?'),
         );
-        for (const row of sourceRelEvents) {
+        for (const row of eventsToCopy) {
+          const key = relPairKey(row);
           const values = columns.map((c) => (c === 'brain_id' ? this.#brainId : row[c]));
-          const res = await trx.run(insertIgnoreSql, values as never[]);
+          // For winning snapshot pairs, every event (including supersessions) must commit atomically
+          // with the snapshot; abort the transaction rather than leaving a snapshot missing its correction.
+          const res = await trx.run(
+            winningSourcePairs.has(key) ? insertSql : insertIgnoreSql,
+            values as never[],
+          );
           if (res.changes > 0) relEventsCopied += 1;
         }
       }

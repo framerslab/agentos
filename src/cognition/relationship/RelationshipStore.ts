@@ -45,6 +45,8 @@ import {
   type ExportedRelationshipState,
   type IRelationshipStore,
   type RelationshipAxes,
+  type RelationshipBand,
+  type RelationshipBands,
   type RelationshipBoundary,
   type RelationshipCounterpartyKind,
   type RelationshipDeltas,
@@ -116,6 +118,7 @@ CREATE TABLE IF NOT EXISTS ${tables.agentos_relationships} (
   affection         REAL    NULL     CHECK (affection IS NULL OR (affection >= 0 AND affection <= 100)),
   tension           REAL    NOT NULL DEFAULT 0  CHECK (tension >= 0 AND tension <= 100),
   custom_axes_json  TEXT    NOT NULL DEFAULT '{}',
+  bands_json        TEXT    NOT NULL DEFAULT '{}',
   milestones_json   TEXT    NOT NULL DEFAULT '[]',
   boundaries_json   TEXT    NOT NULL DEFAULT '[]',
   version           INTEGER NOT NULL DEFAULT 1,
@@ -197,6 +200,7 @@ CREATE TABLE IF NOT EXISTS ${tables.agentos_relationships} (
   affection         REAL    NULL     CHECK (affection IS NULL OR (affection >= 0 AND affection <= 100)),
   tension           REAL    NOT NULL DEFAULT 0  CHECK (tension >= 0 AND tension <= 100),
   custom_axes_json  TEXT    NOT NULL DEFAULT '{}',
+  bands_json        TEXT    NOT NULL DEFAULT '{}',
   milestones_json   TEXT    NOT NULL DEFAULT '[]',
   boundaries_json   TEXT    NOT NULL DEFAULT '[]',
   version           INTEGER NOT NULL DEFAULT 1,
@@ -368,6 +372,37 @@ function parseDeltas(raw: unknown): RelationshipDeltas {
   }
 }
 
+const VALID_BANDS = new Set<string>(['low', 'moderate', 'high']);
+
+function parseBands(raw: unknown): RelationshipBands | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.warmth === 'string' &&
+      VALID_BANDS.has(obj.warmth) &&
+      typeof obj.trust === 'string' &&
+      VALID_BANDS.has(obj.trust) &&
+      typeof obj.respect === 'string' &&
+      VALID_BANDS.has(obj.respect) &&
+      typeof obj.tension === 'string' &&
+      VALID_BANDS.has(obj.tension)
+    ) {
+      return {
+        warmth: obj.warmth as RelationshipBand,
+        trust: obj.trust as RelationshipBand,
+        respect: obj.respect as RelationshipBand,
+        tension: obj.tension as RelationshipBand,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function rowToSnapshot(row: Record<string, unknown>): RelationshipSnapshot {
   const affectionRaw = row.affection;
   const affection =
@@ -381,7 +416,8 @@ function rowToSnapshot(row: Record<string, unknown>): RelationshipSnapshot {
     tension: safeClamp(Number(row.tension), 0, 100, 0),
   };
   const warmth = deriveWarmth(axes);
-  const bands = deriveBands(axes, warmth);
+  const storedBands = parseBands(row.bands_json);
+  const bands = storedBands ? deriveBands(axes, warmth, storedBands) : deriveBands(axes, warmth);
   const stage = deriveStage(axes, bands);
   const lastSource: RelationshipEventSource =
     typeof row.last_source === 'string' && VALID_SOURCES.has(row.last_source)
@@ -603,7 +639,8 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         }
 
         const sanitizedDeltas = validateEventForInsert(computed.event);
-        const eventId = uuidv4();
+        const nextVersion = existingRow ? current.version + 1 : 1;
+        const eventId = `${String(nextVersion).padStart(12, '0')}-${uuidv4()}`;
 
         if (!existingRow) {
           const cols = [
@@ -616,6 +653,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
             'affection',
             'tension',
             'custom_axes_json',
+            'bands_json',
             'milestones_json',
             'boundaries_json',
             'version',
@@ -639,6 +677,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
             computed.next.axes.affection,
             computed.next.axes.tension,
             JSON.stringify(computed.next.customAxes),
+            JSON.stringify(computed.next.bands),
             JSON.stringify(computed.next.milestones),
             JSON.stringify(computed.next.boundaries),
             1,
@@ -654,7 +693,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
           const updateRes = await trx.run(
             `UPDATE ${target.tables.agentos_relationships}
                 SET trust = ?, respect = ?, affection = ?, tension = ?,
-                    custom_axes_json = ?, milestones_json = ?, boundaries_json = ?,
+                    custom_axes_json = ?, bands_json = ?, milestones_json = ?, boundaries_json = ?,
                     version = version + 1, last_source = ?, last_reason_code = ?, updated_at = ?
               WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ? AND version = ?`,
             [
@@ -663,6 +702,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
               computed.next.axes.affection,
               computed.next.axes.tension,
               JSON.stringify(computed.next.customAxes),
+              JSON.stringify(computed.next.bands),
               JSON.stringify(computed.next.milestones),
               JSON.stringify(computed.next.boundaries),
               computed.next.lastSource,
@@ -701,7 +741,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
 
         const persistedSnapshot: RelationshipSnapshot = Object.freeze({
           ...computed.next,
-          version: existingRow ? current.version + 1 : 1,
+          version: nextVersion,
         });
         const persistedEvent: RelationshipEventRecord = Object.freeze({
           ...computed.event,
@@ -730,8 +770,8 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
               const cutoffMs = params.nowMs - params.retentionDays * 86_400_000;
               await target.adapter.run(
                 `DELETE FROM ${target.tables.agentos_relationship_events}
-                  WHERE brain_id = ? AND created_at < ?`,
-                [brainId, cutoffMs],
+                  WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ? AND created_at < ?`,
+                [brainId, agentId, counterpartyKind, counterpartyId, cutoffMs],
               );
             }
             await target.adapter.run(
@@ -817,26 +857,46 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
     counterpartyKind: RelationshipCounterpartyKind,
     counterpartyId: string,
     sinceMs: number,
-  ): Promise<RelationshipDriftInput> {
+    sinceEventId?: string,
+  ): Promise<
+    RelationshipDriftInput & {
+      readonly lastCreatedAtMs: number;
+      readonly lastEventId: string | null;
+    }
+  > {
     const target = await this.resolveTarget();
-    const rows = await target.adapter.all<{ deltas_json: string }>(
-      `SELECT deltas_json FROM ${target.tables.agentos_relationship_events}
-        WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
-          AND created_at > ?`,
-      [brainId, agentId, counterpartyKind, counterpartyId, sinceMs],
-    );
+    const rows =
+      sinceEventId !== undefined
+        ? await target.adapter.all<{ event_id: string; created_at: number | string; deltas_json: string }>(
+            `SELECT event_id, created_at, deltas_json FROM ${target.tables.agentos_relationship_events}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                AND event_id > ?
+              ORDER BY event_id ASC`,
+            [brainId, agentId, counterpartyKind, counterpartyId, sinceEventId],
+          )
+        : await target.adapter.all<{ event_id: string; created_at: number | string; deltas_json: string }>(
+            `SELECT event_id, created_at, deltas_json FROM ${target.tables.agentos_relationship_events}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                AND created_at > ?
+              ORDER BY created_at ASC, event_id ASC`,
+            [brainId, agentId, counterpartyKind, counterpartyId, sinceMs],
+          );
     let trustDelta = 0;
     let affectionDelta = 0;
     let tensionDelta = 0;
     let respectDelta = 0;
+    let lastCreatedAtMs = sinceMs;
+    let lastEventId: string | null = sinceEventId ?? null;
     for (const row of rows) {
       const d = parseDeltas(row.deltas_json);
       trustDelta += d.trust ?? 0;
       affectionDelta += d.affection ?? 0;
       tensionDelta += d.tension ?? 0;
       respectDelta += d.respect ?? 0;
+      lastCreatedAtMs = Number(row.created_at);
+      lastEventId = String(row.event_id);
     }
-    return { trustDelta, affectionDelta, tensionDelta, respectDelta };
+    return { trustDelta, affectionDelta, tensionDelta, respectDelta, lastCreatedAtMs, lastEventId };
   }
 
   async resetPair(
@@ -906,20 +966,25 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
     };
   }
 
-  async pruneExpiredEvents(brainId: string, cutoffMs: number, userId?: string): Promise<number> {
+  async pruneExpiredEvents(
+    brainId: string,
+    agentId: string,
+    cutoffMs: number,
+    userId?: string,
+  ): Promise<number> {
     const target = await this.resolveTarget();
     if (userId !== undefined) {
       const res = await target.adapter.run(
         `DELETE FROM ${target.tables.agentos_relationship_events}
-          WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id = ? AND created_at < ?`,
-        [brainId, userId, cutoffMs],
+          WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ? AND created_at < ?`,
+        [brainId, agentId, userId, cutoffMs],
       );
       return res.changes;
     }
     const res = await target.adapter.run(
       `DELETE FROM ${target.tables.agentos_relationship_events}
-        WHERE brain_id = ? AND created_at < ?`,
-      [brainId, cutoffMs],
+        WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND created_at < ?`,
+      [brainId, agentId, cutoffMs],
     );
     return res.changes;
   }
@@ -1139,13 +1204,14 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     }
 
     const sanitizedDeltas = validateEventForInsert(computed.event);
+    const nextVersion = existing ? existing.version + 1 : 1;
     const persistedSnapshot: RelationshipSnapshot = Object.freeze({
       ...computed.next,
-      version: existing ? existing.version + 1 : 1,
+      version: nextVersion,
     });
     const persistedEvent: RelationshipEventRecord = Object.freeze({
       ...computed.event,
-      eventId: uuidv4(),
+      eventId: `${String(nextVersion).padStart(12, '0')}-${uuidv4()}`,
       deltas: Object.freeze(sanitizedDeltas),
     });
 
@@ -1212,22 +1278,44 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     counterpartyKind: RelationshipCounterpartyKind,
     counterpartyId: string,
     sinceMs: number,
-  ): Promise<RelationshipDriftInput> {
-    const list = await this.listEvents(brainId, agentId, counterpartyKind, counterpartyId, {
-      limit: Number.MAX_SAFE_INTEGER,
-      sinceMs,
-    });
+    sinceEventId?: string,
+  ): Promise<
+    RelationshipDriftInput & {
+      readonly lastCreatedAtMs: number;
+      readonly lastEventId: string | null;
+    }
+  > {
+    const key = pairCounterKey(brainId, agentId, counterpartyKind, counterpartyId);
+    const list = (this.events.get(key) ?? [])
+      .filter((ev) =>
+        sinceEventId !== undefined ? ev.eventId > sinceEventId : ev.createdAtMs > sinceMs,
+      )
+      .slice()
+      .sort((a, b) =>
+        sinceEventId !== undefined
+          ? a.eventId < b.eventId
+            ? -1
+            : a.eventId > b.eventId
+              ? 1
+              : 0
+          : a.createdAtMs - b.createdAtMs ||
+            (a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0),
+      );
     let trustDelta = 0;
     let affectionDelta = 0;
     let tensionDelta = 0;
     let respectDelta = 0;
+    let lastCreatedAtMs = sinceMs;
+    let lastEventId: string | null = sinceEventId ?? null;
     for (const ev of list) {
       trustDelta += ev.deltas.trust ?? 0;
       affectionDelta += ev.deltas.affection ?? 0;
       tensionDelta += ev.deltas.tension ?? 0;
       respectDelta += ev.deltas.respect ?? 0;
+      lastCreatedAtMs = ev.createdAtMs;
+      lastEventId = ev.eventId;
     }
-    return { trustDelta, affectionDelta, tensionDelta, respectDelta };
+    return { trustDelta, affectionDelta, tensionDelta, respectDelta, lastCreatedAtMs, lastEventId };
   }
 
   async resetPair(
@@ -1281,14 +1369,21 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     return { snapshot, events };
   }
 
-  async pruneExpiredEvents(brainId: string, cutoffMs: number, userId?: string): Promise<number> {
+  async pruneExpiredEvents(
+    brainId: string,
+    agentId: string,
+    cutoffMs: number,
+    userId?: string,
+  ): Promise<number> {
     let pruned = 0;
     for (const [key, list] of this.events.entries()) {
       const kept: RelationshipEventRecord[] = [];
       for (const ev of list) {
         const matchesScope =
           ev.brainId === brainId &&
-          (userId === undefined || (ev.counterpartyKind === 'user' && ev.counterpartyId === userId));
+          ev.agentId === agentId &&
+          ev.counterpartyKind === 'user' &&
+          (userId === undefined || ev.counterpartyId === userId);
         if (matchesScope && ev.createdAtMs < cutoffMs) {
           pruned += 1;
         } else {

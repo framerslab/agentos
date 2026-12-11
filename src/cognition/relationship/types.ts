@@ -342,8 +342,11 @@ export interface RelationshipConfig {
   onCrisisSignal?: (ctx: CrisisSignalContext) => CrisisSignalResult | null | undefined | Promise<CrisisSignalResult | null | undefined>;
   /** Optional zero-PII callback invoked whenever onCrisisSignal triggers a bypass. */
   onCrisisBypassed?: (meta: CrisisBypassMeta) => void;
-  /** Loud error hook invoked on any background write failure (never silently dropped). */
-  onError?: (error: Error, context: { operation: 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind }) => void;
+  /** Loud error hook invoked on any background read/write/hook failure (never silently dropped). */
+  onError?: (
+    error: Error,
+    context: { operation: 'read' | 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind },
+  ) => void;
 }
 
 /** Ergonomic option shape accepted by AgentOptions.relationship and BaseAgentConfig.relationship. */
@@ -434,12 +437,19 @@ export interface RelationshipTurnPrepResult {
   readonly salienceMultiplier: number;
 }
 
-/** GMI event hint emitted when a turn crosses a stage threshold or records milestones. */
+/** GMI event hint emitted when a turn crosses a threshold, spikes tension, repairs rapport, or records milestones. */
 export interface RelationshipGmiEventHint {
-  readonly kind: 'milestone' | 'threshold_crossed';
+  readonly kind:
+    | 'milestone'
+    | 'trust_milestone'
+    | 'tension_spike'
+    | 'repair'
+    | 'threshold_crossed';
   readonly previousStage?: RelationshipStage;
   readonly nextStage: RelationshipStage;
   readonly milestoneCount?: number;
+  readonly trust?: number;
+  readonly tension?: number;
   readonly source: RelationshipEventSource;
 }
 
@@ -504,14 +514,23 @@ export interface IRelationshipStore {
     counterpartyId: string,
     eventId: string,
   ): Promise<RelationshipEventRecord | null>;
-  /** Sum event deltas strictly after sinceMs for PersonaDriftMechanism consolidation window. */
+  /**
+   * Sum event deltas strictly after `(sinceMs, sinceEventId)` for PersonaDriftMechanism
+   * consolidation window, returning the exact commit watermark actually read.
+   */
   sumDeltasSince(
     brainId: string,
     agentId: string,
     counterpartyKind: RelationshipCounterpartyKind,
     counterpartyId: string,
     sinceMs: number,
-  ): Promise<RelationshipDriftInput>;
+    sinceEventId?: string,
+  ): Promise<
+    RelationshipDriftInput & {
+      readonly lastCreatedAtMs?: number;
+      readonly lastEventId?: string | null;
+    }
+  >;
   /** Reset a single pair (deletes snapshot + events for that exact (brainId, agentId, kind, id)). */
   resetPair(
     brainId: string,
@@ -530,8 +549,11 @@ export interface IRelationshipStore {
     agentId: string,
     userId: string,
   ): Promise<{ snapshot: RelationshipSnapshot | null; events: RelationshipEventRecord[] }>;
-  /** Prune events older than cutoffMs for retention sweeps (strictly counterparty_kind = 'user' when userId is given). */
-  pruneExpiredEvents(brainId: string, cutoffMs: number, userId?: string): Promise<number>;
+  /**
+   * Prune user events older than cutoffMs scoped strictly to `(brainId, agentId)`
+   * (and optionally one `userId`). Never touches other agents or peer-agent events.
+   */
+  pruneExpiredEvents(brainId: string, agentId: string, cutoffMs: number, userId?: string): Promise<number>;
   /** List distinct user counterparty IDs held in brainId (for tombstone replay). */
   listHeldUserIds(brainId: string): Promise<string[]>;
 }

@@ -437,6 +437,8 @@ export interface GMITurnInput {
      * @internal
      */
     soulMemory?: SoulTurnMemory;
+    /** Turn memory hook context shared across policy and relationship checks for this turn. @internal */
+    turnMemoryContext?: unknown;
     /**
      * The time this turn's words were said, in Unix milliseconds (a session's `send()` and `stream()` set it from
      * their `at`). The GMI's cognitive memory recalls at it before the turn's first model call, dates the memory block's

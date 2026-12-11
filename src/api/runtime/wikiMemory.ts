@@ -1941,19 +1941,24 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       } catch {
         return false;
       }
-      const policy = context
-        ? await turnPolicyOf(context, subject, scopeId, 'mind')
-        : await decide(
-            {
-              sessionId: 'relationship',
-              userId,
+      const cachedDecision = context
+        ? (mindDecisions.get(context) ?? turnDecisions.get(context))
+        : undefined;
+      const policy = cachedDecision
+        ? await cachedDecision
+        : context
+          ? await turnPolicyOf(context, subject, scopeId, 'mind')
+          : await decide(
+              {
+                sessionId: 'relationship',
+                userId,
+                subject,
+                agentId,
+                call: 'one-shot',
+              },
               subject,
-              agentId,
-              call: 'one-shot',
-            },
-            subject,
-            scopeId,
-          );
+              scopeId,
+            );
       if (!(await notForgottenWithin(subject))) return false;
       return soulAnswerOf(policy).relationship === true;
     };
@@ -3064,7 +3069,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
         sweepRelationshipEvents: async (cutoffMs, subjectId) => {
           if (relationshipEngine) {
-            return relationshipEngine.pruneExpiredEvents(cutoffMs, subjectId);
+            const pruned = await relationshipEngine.pruneExpiredEvents(cutoffMs, subjectId);
+            if (pruned > 0 && !relationshipEngine.isCustomExternalStore) {
+              memory.oweLogCheckpoint();
+            }
+            return pruned;
           }
           if (!(await hasBrainMarker(soulBrain.adapter, soulBrain.tables.agentos_relationship_events))) {
             return 0;
@@ -3073,15 +3082,17 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             subjectId !== undefined
               ? await soulBrain.run(
                   `DELETE FROM ${soulBrain.tables.agentos_relationship_events}
-                    WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id = ? AND created_at < ?`,
-                  [soulBrain.brainId, subjectId, cutoffMs],
+                    WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ? AND created_at < ?`,
+                  [soulBrain.brainId, agentId, subjectId, cutoffMs],
                 )
               : await soulBrain.run(
                   `DELETE FROM ${soulBrain.tables.agentos_relationship_events}
-                    WHERE brain_id = ? AND created_at < ?`,
-                  [soulBrain.brainId, cutoffMs],
+                    WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND created_at < ?`,
+                  [soulBrain.brainId, agentId, cutoffMs],
                 );
-          return Number(res.changes ?? 0);
+          const changed = Number(res.changes ?? 0);
+          if (changed > 0) memory.oweLogCheckpoint();
+          return changed;
         },
       });
     };

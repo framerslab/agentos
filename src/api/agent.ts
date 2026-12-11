@@ -1391,7 +1391,8 @@ export function agent(opts: AgentOptions): Agent {
           isCustomExternalStore,
           ...(soulRelCtx
             ? {
-                isUserAllowed: (uid) => soulRelCtx.isUserAllowed(uid),
+                isUserAllowed: (uid, ctx) =>
+                  soulRelCtx.isUserAllowed(uid, ctx as MemoryHookContext | undefined),
                 ledger: soulRelCtx.ledger,
               }
             : {}),
@@ -1415,6 +1416,8 @@ export function agent(opts: AgentOptions): Agent {
     return limits ? withHardLimitsLast(withPosture, hardLimits) : withPosture;
   };
   const sessionBuffers = new Map<string, SessionHistoryBuffer | null>();
+  let agentClosing = false;
+  const abandonedStreamRelFinishers = new Set<() => void>();
   // The user each open session was opened with, `undefined` for none: one session is one user.
   const sessionUsers = new Map<string, string | undefined>();
   // Each open session's opening and when it opened, in epoch milliseconds: every handle of an open id reads the same
@@ -1850,15 +1853,12 @@ export function agent(opts: AgentOptions): Agent {
           }
           let relPrep: RelationshipTurnPrepResult | undefined;
           if (relationshipEngine && handleUser) {
-            const relPolicySuppressed = soulRelCtx
-              ? !(await soulRelCtx.isUserAllowed(handleUser, turn.context))
-              : undefined;
             relPrep = await relationshipEngine.prepareTurn({
               counterpartyId: handleUser,
               userText: textForMemory,
               sessionId,
               ...(at !== undefined ? { nowMs: at } : {}),
-              ...(relPolicySuppressed !== undefined ? { policySuppressed: relPolicySuppressed } : {}),
+              turnContext: turn.context,
             });
             if (relPrep.promptBlock) {
               system = injectRelationshipPrompt(system, relPrep.promptBlock);
@@ -1935,13 +1935,14 @@ export function agent(opts: AgentOptions): Agent {
             if (delta.length > 0) historyBuffer.appendSendDelta(delta, sendOpts?.blockLabel, epochAtStart);
           }
 
-          if (relationshipEngine && handleUser && relPrep && !tookInput) {
+          if (relationshipEngine && handleUser && relPrep && !tookInput && !agentClosing) {
             await relationshipEngine.observeTurn({
               counterpartyId: handleUser,
               userText: textForMemory,
               assistantText: result.text,
               prep: relPrep,
               ...(at !== undefined ? { nowMs: at } : {}),
+              turnContext: turn.context,
             });
           }
 
@@ -2004,47 +2005,48 @@ export function agent(opts: AgentOptions): Agent {
           };
           // Verification after the stream retrieves with the turn as it was sent.
           let streamRelPrepPromise: Promise<RelationshipTurnPrepResult> | undefined;
+          let streamRelStarted = false;
+          let streamRelDone = false;
+          let resolveAbandonedStream!: () => void;
+          const abandonedStream = new Promise<void>((resolve) => {
+            resolveAbandonedStream = resolve;
+          });
+          let streamRelTracked = false;
+          let streamRelWork: Promise<void> | undefined;
+          const trackStreamRelWork = (): void => {
+            if (!relationshipEngine || !handleUser || streamRelTracked || !streamRelWork) return;
+            streamRelTracked = true;
+            const releaseOnClose = (): void => {
+              if (!streamRelDone) resolveAbandonedStream();
+            };
+            abandonedStreamRelFinishers.add(releaseOnClose);
+            const bounded = Promise.race([streamRelWork, abandonedStream]).finally(() => {
+              abandonedStreamRelFinishers.delete(releaseOnClose);
+            });
+            relationshipEngine.trackExternalPending(handleUser, bounded);
+          };
           const streamWithRel: Partial<GenerateTextOptions> =
             relationshipEngine && handleUser
-              ? (() => {
-                  const priorHook = streamBase.onBeforeGeneration;
-                  let injectedPromptBlock: string | null | undefined;
-                  return {
-                    ...streamBase,
-                    onBeforeGeneration: async (ctx: GenerationHookContext) => {
-                      if (!streamRelPrepPromise) {
-                        streamRelPrepPromise = (async () => {
-                          const relPolicySuppressed = soulRelCtx
-                            ? !(await soulRelCtx.isUserAllowed(handleUser, turn.context))
-                            : undefined;
-                          return relationshipEngine.prepareTurn({
-                            counterpartyId: handleUser,
-                            userText: textForMemory,
-                            sessionId,
-                            ...(at !== undefined ? { nowMs: at } : {}),
-                            ...(relPolicySuppressed !== undefined
-                              ? { policySuppressed: relPolicySuppressed }
-                              : {}),
-                          });
-                        })();
-                      }
-                      const prep = await streamRelPrepPromise;
-                      let workingCtx = ctx;
-                      if (prep.promptBlock && injectedPromptBlock === undefined) {
-                        injectedPromptBlock = prep.promptBlock;
-                        const msgs = [...ctx.messages];
-                        if (msgs[0]?.role === 'system' && typeof msgs[0].content === 'string') {
-                          const nextSys = injectRelationshipPrompt(msgs[0].content, prep.promptBlock);
-                          msgs[0] = { ...msgs[0], content: typeof nextSys === 'string' ? nextSys : msgs[0].content };
-                        } else {
-                          msgs.unshift({ role: 'system', content: prep.promptBlock });
-                        }
-                        workingCtx = { ...ctx, messages: msgs };
-                      }
-                      return priorHook ? ((await priorHook(workingCtx)) ?? workingCtx) : workingCtx;
-                    },
-                  };
-                })()
+              ? {
+                  ...streamBase,
+                  __systemAtStart: async () => {
+                    streamRelStarted = true;
+                    trackStreamRelWork();
+                    if (!streamRelPrepPromise) {
+                      streamRelPrepPromise = relationshipEngine.prepareTurn({
+                        counterpartyId: handleUser,
+                        userText: textForMemory,
+                        sessionId,
+                        ...(at !== undefined ? { nowMs: at } : {}),
+                        turnContext: turn.context,
+                      });
+                    }
+                    const prep = await streamRelPrepPromise;
+                    return prep.promptBlock
+                      ? injectRelationshipPrompt(streamBase.system, prep.promptBlock)
+                      : streamBase.system;
+                  },
+                }
               : streamBase;
           const sentTurn = opts.verifyCitations ? keepSentTurn(streamWithRel) : undefined;
           const wrappedOpts = applyMemoryProvider(
@@ -2054,10 +2056,25 @@ export function agent(opts: AgentOptions): Agent {
             memoryProviderOptions,
           );
 
-          const result = observeStreamWhenDone(streamText(wrappedOpts as GenerateTextOptions), opts.memoryProvider, turn, true);
+          const rawStreamResult = observeStreamWhenDone(
+            streamText(wrappedOpts as GenerateTextOptions),
+            opts.memoryProvider,
+            turn,
+            true,
+          );
+          let result: StreamTextResult = rawStreamResult;
           if (relationshipEngine && handleUser) {
-            void Promise.all([result.text, result.finishReason, result.guardReport])
+            streamRelWork = Promise.all([
+              rawStreamResult.text,
+              rawStreamResult.finishReason,
+              rawStreamResult.guardReport,
+            ])
               .then(async ([replyText, finishReason, report]) => {
+                if (agentClosing) {
+                  streamRelDone = true;
+                  return;
+                }
+                streamRelDone = true;
                 if (finishReason === 'error' || guardTookInput(report)) return;
                 const prep = streamRelPrepPromise ? await streamRelPrepPromise : undefined;
                 if (!prep) return;
@@ -2067,9 +2084,19 @@ export function agent(opts: AgentOptions): Agent {
                   assistantText: replyText,
                   prep,
                   ...(at !== undefined ? { nowMs: at } : {}),
+                  turnContext: turn.context,
                 });
               })
-              .catch(() => undefined);
+              .catch(() => {
+                streamRelDone = true;
+              });
+            if (streamRelStarted) trackStreamRelWork();
+            const relText = streamRelWork.then(
+              () => rawStreamResult.text,
+              () => rawStreamResult.text,
+            );
+            void relText.catch(() => undefined);
+            result = { ...rawStreamResult, text: relText };
           }
           if (opts.verifyCitations) {
             const verification = opts.verifyCitations;
@@ -2207,10 +2234,23 @@ export function agent(opts: AgentOptions): Agent {
     },
 
     async close() {
+      // Allow any just-finished stream's microtask continuation to flip streamRelDone
+      // and launch observeTurn before marking agentClosing for abandoned streams.
+      await Promise.resolve();
+      await Promise.resolve();
+      agentClosing = true;
+      for (const release of [...abandonedStreamRelFinishers]) {
+        release();
+      }
       sessionBuffers.clear();
       sessionUsers.clear();
       sessionOpenings.clear();
-      await relationshipEngine?.drain();
+      if (relationshipEngine) {
+        for (let i = 0; i < 5; i += 1) {
+          const { drained, pendingAtDeadline } = await relationshipEngine.drain();
+          if (drained === 0 && pendingAtDeadline === 0) break;
+        }
+      }
     },
 
     /**

@@ -76,7 +76,7 @@ export interface RelationshipEngineOptions {
   /** Explicit store override (defaults to `config.store` or `InMemoryRelationshipStore`). */
   store?: IRelationshipStore;
   /** Optional `MemoryPolicy` / suppression predicate (fail-closed on `false` or throw). */
-  isUserAllowed?: (userId: string) => boolean | Promise<boolean>;
+  isUserAllowed?: (userId: string, turnContext?: unknown) => boolean | Promise<boolean>;
   /** Optional `ForgottenLedger` used to fence every `'user'` write via `guardedWrite`. */
   ledger?: RelationshipLedgerLike;
   /** Whether the store is a custom non-Brain external store needing `afterParts` erasure. */
@@ -96,6 +96,16 @@ interface ObservedEntry {
 interface SessionDisclosureState {
   firstTurnAtMs: number;
   lastDisclosedAtMs: number;
+}
+
+interface ConsolidationCursor {
+  readonly createdAtMs: number;
+  readonly eventId?: string;
+}
+
+interface ReadGeneration {
+  readonly global: number;
+  readonly user: number;
 }
 
 function assertNonEmptyId(value: unknown, field: string): string {
@@ -146,15 +156,20 @@ export class RelationshipEngine {
   readonly isCustomExternalStore: boolean;
 
   private readonly hexaco: Readonly<Record<HexacoTraitKey, number>>;
-  private readonly isUserAllowed?: (userId: string) => boolean | Promise<boolean>;
+  private readonly isUserAllowed?: (
+    userId: string,
+    turnContext?: unknown,
+  ) => boolean | Promise<boolean>;
   private readonly ledger?: RelationshipLedgerLike;
 
   private readonly ttlCache = new Map<string, TtlCacheEntry>();
   private readonly lastObservedSnapshots = new Map<string, ObservedEntry>();
   private readonly sessionDisclosureState = new Map<string, SessionDisclosureState>();
   private readonly pendingWrites = new Map<string, Set<Promise<void>>>();
-  private readonly lastConsolidationAtMs = new Map<string, number>();
-  private mostRecentUserId: string | null = null;
+  private readonly consolidationCursors = new Map<string, ConsolidationCursor>();
+  private readonly consolidationLocks = new Map<string, Promise<unknown>>();
+  private invalidationGen = 0;
+  private readonly userInvalidationGen = new Map<string, number>();
 
   private metricsState = {
     readCount: 0,
@@ -243,15 +258,36 @@ export class RelationshipEngine {
   private setObservedEntry(userId: string, entry: ObservedEntry): void {
     this.lastObservedSnapshots.delete(userId);
     this.lastObservedSnapshots.set(userId, entry);
-    this.mostRecentUserId = userId;
     while (this.lastObservedSnapshots.size > this.config.cacheMaxEntries) {
       const oldest = this.lastObservedSnapshots.keys().next().value;
       if (oldest === undefined) break;
       this.lastObservedSnapshots.delete(oldest);
-      if (this.mostRecentUserId === oldest) {
-        this.mostRecentUserId = null;
-      }
     }
+  }
+
+  private currentReadGen(
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+  ): ReadGeneration {
+    return {
+      global: this.invalidationGen,
+      user: counterpartyKind === 'user' ? (this.userInvalidationGen.get(counterpartyId) ?? 0) : 0,
+    };
+  }
+
+  private isReadGenStale(
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    captured: ReadGeneration,
+  ): boolean {
+    if (this.invalidationGen !== captured.global) return true;
+    if (
+      counterpartyKind === 'user' &&
+      (this.userInvalidationGen.get(counterpartyId) ?? 0) !== captured.user
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private reportHookError(error: unknown, counterpartyKind: RelationshipCounterpartyKind): void {
@@ -268,7 +304,7 @@ export class RelationshipEngine {
     }
   }
 
-  private async checkUserAllowed(userId: string): Promise<boolean> {
+  private async checkUserAllowed(userId: string, turnContext?: unknown): Promise<boolean> {
     if (this.ledger) {
       try {
         if (await this.ledger.isForgotten({ kind: 'user', id: userId })) {
@@ -280,7 +316,7 @@ export class RelationshipEngine {
     }
     if (this.isUserAllowed) {
       try {
-        const allowed = await this.isUserAllowed(userId);
+        const allowed = await this.isUserAllowed(userId, turnContext);
         return allowed === true;
       } catch {
         return false;
@@ -417,12 +453,16 @@ export class RelationshipEngine {
       return cached;
     }
     this.metricsState.cacheMisses += 1;
+    const gen = this.currentReadGen(counterpartyKind, counterpartyId);
     const loaded = await this.store.getSnapshot(
       this.brainId,
       this.agentId,
       counterpartyKind,
       counterpartyId,
     );
+    if (this.isReadGenStale(counterpartyKind, counterpartyId, gen)) {
+      return null;
+    }
     if (loaded) {
       this.setInTtlCache(counterpartyKind, counterpartyId, loaded, now);
     }
@@ -464,7 +504,7 @@ export class RelationshipEngine {
   }
 
   private computeGmiEvents(
-    previousStage: RelationshipSnapshot['stage'] | undefined,
+    previousSnapshot: RelationshipSnapshot | undefined,
     next: RelationshipSnapshot,
     addedMilestoneCount: number,
     source: RelationshipEventSource,
@@ -478,13 +518,55 @@ export class RelationshipEngine {
         source,
       });
     }
-    if (previousStage !== undefined && previousStage !== next.stage) {
-      hints.push({
-        kind: 'threshold_crossed',
-        previousStage,
-        nextStage: next.stage,
-        source,
-      });
+    if (previousSnapshot) {
+      if (previousSnapshot.bands.trust !== 'high' && next.bands.trust === 'high') {
+        hints.push({
+          kind: 'trust_milestone',
+          previousStage: previousSnapshot.stage,
+          nextStage: next.stage,
+          trust: next.axes.trust,
+          source,
+        });
+      }
+      const tensionJump = next.axes.tension - previousSnapshot.axes.tension;
+      if (
+        (previousSnapshot.bands.tension !== 'high' && next.bands.tension === 'high') ||
+        (tensionJump >= 10 && next.axes.tension >= 30)
+      ) {
+        hints.push({
+          kind: 'tension_spike',
+          previousStage: previousSnapshot.stage,
+          nextStage: next.stage,
+          tension: next.axes.tension,
+          source,
+        });
+      }
+      const repairedStage =
+        (previousSnapshot.stage === 'strained' || previousSnapshot.stage === 'guarded') &&
+        (next.stage === 'neutral' || next.stage === 'warm' || next.stage === 'trusted');
+      const repairedTension =
+        previousSnapshot.axes.tension >= 25 &&
+        previousSnapshot.axes.tension - next.axes.tension >= 5 &&
+        (next.axes.trust > previousSnapshot.axes.trust ||
+          next.axes.respect > previousSnapshot.axes.respect);
+      if (repairedStage || repairedTension) {
+        hints.push({
+          kind: 'repair',
+          previousStage: previousSnapshot.stage,
+          nextStage: next.stage,
+          trust: next.axes.trust,
+          tension: next.axes.tension,
+          source,
+        });
+      }
+      if (previousSnapshot.stage !== next.stage) {
+        hints.push({
+          kind: 'threshold_crossed',
+          previousStage: previousSnapshot.stage,
+          nextStage: next.stage,
+          source,
+        });
+      }
     }
     return hints;
   }
@@ -523,19 +605,17 @@ export class RelationshipEngine {
     sessionId: string;
     nowMs?: number;
     policySuppressed?: boolean;
+    turnContext?: unknown;
   }): Promise<RelationshipTurnPrepResult> {
     const counterpartyId = assertNonEmptyId(input.counterpartyId, 'counterpartyId');
     const sessionId = assertNonEmptyId(input.sessionId, 'sessionId');
     const now =
       input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
 
-    // Step 1: Unconditional policy & tombstone kill-switch
+    // Step 1: Unconditional policy & tombstone kill-switch (policySuppressed is strictly deny-only)
     const suppressed =
-      input.policySuppressed === true
-        ? true
-        : input.policySuppressed === false
-          ? false
-          : !(await this.checkUserAllowed(counterpartyId));
+      input.policySuppressed === true ||
+      !(await this.checkUserAllowed(counterpartyId, input.turnContext));
     if (suppressed) {
       this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
       return {
@@ -647,9 +727,54 @@ export class RelationshipEngine {
       }
     }
 
-    // Step 4: Hot-path snapshot read (snapshot table only)
+    // Step 4: Hot-path snapshot read (snapshot table only; fail-open to neutral on storage error)
+    const readGen = this.currentReadGen('user', counterpartyId);
+    let loadedSnapshot: RelationshipSnapshot | null;
+    try {
+      loadedSnapshot = await this.readSnapshotRaw('user', counterpartyId, now);
+    } catch (err) {
+      relationshipLog.warn('relationship.storage_failed', {
+        operation: 'read',
+        ...listedErrorFields(err),
+      });
+      if (this.config.onError) {
+        try {
+          this.config.onError(asError(err), { operation: 'read', counterpartyKind: 'user' });
+        } catch {
+          // Never allow an onError callback failure to crash the turn.
+        }
+      }
+      return {
+        suppressed: false,
+        crisisActive,
+        suppressScoring,
+        suppressPrompt: false,
+        snapshot: null,
+        promptBlock: null,
+        padOffset: null,
+        salienceMultiplier: 1.0,
+      };
+    }
+
+    if (this.isReadGenStale('user', counterpartyId, readGen)) {
+      if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
+        this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
+        return {
+          suppressed: true,
+          crisisActive: false,
+          suppressScoring: true,
+          suppressPrompt: true,
+          snapshot: null,
+          promptBlock: null,
+          padOffset: null,
+          salienceMultiplier: 1.0,
+        };
+      }
+      loadedSnapshot = null;
+    }
+
     const rawSnapshot =
-      (await this.readSnapshotRaw('user', counterpartyId, now)) ??
+      loadedSnapshot ??
       createBaselineSnapshot({
         brainId: this.brainId,
         agentId: this.agentId,
@@ -660,16 +785,30 @@ export class RelationshipEngine {
         version: 0,
       });
 
-    this.setObservedEntry(counterpartyId, { snapshot: rawSnapshot, suppressed: false });
+    if (!this.isReadGenStale('user', counterpartyId, readGen)) {
+      this.setObservedEntry(counterpartyId, { snapshot: rawSnapshot, suppressed: false });
+    }
     const decayed = applyDecay(rawSnapshot, now, this.config, this.hexaco);
 
-    // Step 5: Compute consumer outputs
+    // Step 5: Compute consumer outputs (synchronous lexical turn impact feeds memory salience pre-filing)
+    let turnImpactDelta = 0;
+    if (!suppressScoring && this.config.consumers.memorySalience && input.userText.length > 0) {
+      const lexPreview = scoreTurn(input.userText, this.config, this.hexaco);
+      if (!lexPreview.skipWrite) {
+        turnImpactDelta = Math.max(
+          Math.abs(lexPreview.deltas.trust),
+          Math.abs(lexPreview.deltas.respect),
+          this.config.axes.affection.enabled ? Math.abs(lexPreview.deltas.affection) : 0,
+          Math.abs(lexPreview.deltas.tension),
+        );
+      }
+    }
     const promptBlock = this.config.consumers.promptContext
       ? renderPromptPosture(decayed, this.config)
       : null;
     const padOffset = this.config.consumers.moodCoupling ? derivePadOffset(decayed) : null;
     const salienceMultiplier = this.config.consumers.memorySalience
-      ? deriveMemorySalience(decayed, 0)
+      ? deriveMemorySalience(decayed, turnImpactDelta)
       : 1.0;
 
     return {
@@ -693,12 +832,17 @@ export class RelationshipEngine {
     assistantText?: string;
     prep: RelationshipTurnPrepResult;
     nowMs?: number;
+    turnContext?: unknown;
     onCommitted?: (events: readonly RelationshipGmiEventHint[]) => void;
   }): Promise<RelationshipTurnObserveResult> {
     const counterpartyId = assertNonEmptyId(input.counterpartyId, 'counterpartyId');
     const { prep } = input;
     if (prep.suppressed || (prep.crisisActive && prep.suppressScoring)) {
       return { skipped: true, snapshot: prep.snapshot, event: null, gmiEvents: [] };
+    }
+    if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
+      this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
+      return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
     }
 
     const now =
@@ -786,7 +930,8 @@ export class RelationshipEngine {
     };
 
     const runWrite = async (): Promise<RelationshipTurnObserveResult> => {
-      let previousStage: RelationshipSnapshot['stage'] | undefined;
+      const writeGen = this.currentReadGen('user', counterpartyId);
+      let previousSnapshot: RelationshipSnapshot | undefined;
       let addedMilestoneCount = 0;
 
       const outcome = await this.runStoreTransition('user', counterpartyId, () =>
@@ -806,7 +951,7 @@ export class RelationshipEngine {
               version: 0,
             }),
           compute: (current) => {
-            previousStage = current.stage;
+            previousSnapshot = applyDecay(current, now, this.config, this.hexaco);
             const applied = applyDelta(current, eventInput, this.config, this.hexaco, now);
             addedMilestoneCount = applied.appliedDeltas.addedMilestones.length;
             const deltasPayload: RelationshipDeltas = {};
@@ -852,11 +997,13 @@ export class RelationshipEngine {
         return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
       }
 
-      this.setInTtlCache('user', counterpartyId, outcome.snapshot, now);
-      this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+      if (!this.isReadGenStale('user', counterpartyId, writeGen)) {
+        this.setInTtlCache('user', counterpartyId, outcome.snapshot, now);
+        this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+      }
 
       const gmiEvents = this.computeGmiEvents(
-        previousStage,
+        previousSnapshot,
         outcome.snapshot,
         addedMilestoneCount,
         source,
@@ -879,9 +1026,52 @@ export class RelationshipEngine {
       };
     };
 
+    const reportWriteFailure = (error: unknown): void => {
+      this.metricsState.writeFailureCount += 1;
+      relationshipLog.warn('relationship.storage_failed', {
+        operation: 'write',
+        ...listedErrorFields(error),
+      });
+      if (this.config.onError) {
+        try {
+          this.config.onError(asError(error), {
+            operation: 'score_write',
+            counterpartyKind: 'user',
+          });
+        } catch {
+          // Never allow onError to trigger an unhandled rejection or fail a turn.
+        }
+      }
+    };
+
     if (this.config.writeMode === 'sync') {
-      return runWrite();
+      try {
+        return await runWrite();
+      } catch (error) {
+        reportWriteFailure(error);
+        return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: [] };
+      }
     }
+
+    // Compute immediate turn-scoped GMI event hints synchronously so metaprompts react on this turn.
+    const previewBase =
+      prep.snapshot ??
+      createBaselineSnapshot({
+        brainId: this.brainId,
+        agentId: this.agentId,
+        counterpartyKind: 'user',
+        counterpartyId,
+        config: this.config,
+        nowMs: now,
+        version: 0,
+      });
+    const previewApplied = applyDelta(previewBase, eventInput, this.config, this.hexaco, now);
+    const provisionalGmiEvents = this.computeGmiEvents(
+      previewBase,
+      previewApplied.next,
+      previewApplied.appliedDeltas.addedMilestones.length,
+      source,
+    );
 
     // Tracked-async background write (always tracked for drain() and never silently dropped on failure)
     let bucket = this.pendingWrites.get(counterpartyId);
@@ -892,21 +1082,7 @@ export class RelationshipEngine {
     const tracked: Promise<void> = runWrite()
       .then(() => undefined)
       .catch((error) => {
-        this.metricsState.writeFailureCount += 1;
-        relationshipLog.warn('relationship.storage_failed', {
-          operation: 'write',
-          ...listedErrorFields(error),
-        });
-        if (this.config.onError) {
-          try {
-            this.config.onError(asError(error), {
-              operation: 'score_write',
-              counterpartyKind: 'user',
-            });
-          } catch {
-            // Never allow onError to trigger an unhandled rejection.
-          }
-        }
+        reportWriteFailure(error);
       })
       .finally(() => {
         bucket!.delete(tracked);
@@ -916,7 +1092,7 @@ export class RelationshipEngine {
       });
     bucket.add(tracked);
 
-    return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: [] };
+    return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: provisionalGmiEvents };
   }
 
   /**
@@ -930,8 +1106,9 @@ export class RelationshipEngine {
       return null;
     }
     const now = this.nowMs();
+    const readGen = this.currentReadGen('user', id);
     const raw = await this.readSnapshotRaw('user', id, now);
-    if (!raw) {
+    if (!raw || this.isReadGenStale('user', id, readGen)) {
       return null;
     }
     this.setObservedEntry(id, { snapshot: raw, suppressed: false });
@@ -980,6 +1157,7 @@ export class RelationshipEngine {
         : this.nowMs();
     const source: RelationshipEventSource = replacement.source ?? 'system';
 
+    const writeGen = this.currentReadGen('user', id);
     const outcome = await this.runStoreTransition('user', id, () =>
       this.store.applyTransition({
         brainId: this.brainId,
@@ -1040,18 +1218,14 @@ export class RelationshipEngine {
           );
 
           const netDeltas: RelationshipDeltas = {};
-          if (netTrust !== 0) netDeltas.trust = netTrust;
-          if (netRespect !== 0) netDeltas.respect = netRespect;
-          if (this.config.axes.affection.enabled && netAffection !== 0) {
-            netDeltas.affection = netAffection;
+          if (applied.appliedDeltas.trust !== 0) netDeltas.trust = applied.appliedDeltas.trust;
+          if (applied.appliedDeltas.respect !== 0) netDeltas.respect = applied.appliedDeltas.respect;
+          if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
+            netDeltas.affection = applied.appliedDeltas.affection;
           }
-          if (netTension !== 0) netDeltas.tension = netTension;
-          if (Object.keys(netCustomAxes).length > 0) {
-            const nonZeroCustom: Record<string, number> = {};
-            for (const [k, v] of Object.entries(netCustomAxes)) {
-              if (v !== 0) nonZeroCustom[k] = v;
-            }
-            if (Object.keys(nonZeroCustom).length > 0) netDeltas.customAxes = nonZeroCustom;
+          if (applied.appliedDeltas.tension !== 0) netDeltas.tension = applied.appliedDeltas.tension;
+          if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
+            netDeltas.customAxes = applied.appliedDeltas.customAxes;
           }
           if (applied.appliedDeltas.addedMilestones.length > 0) {
             netDeltas.addedMilestones = applied.appliedDeltas.addedMilestones;
@@ -1089,8 +1263,10 @@ export class RelationshipEngine {
       throw new Error('Relationship updates are suppressed for this user.');
     }
 
-    this.setInTtlCache('user', id, outcome.snapshot, now);
-    this.setObservedEntry(id, { snapshot: outcome.snapshot, suppressed: false });
+    if (!this.isReadGenStale('user', id, writeGen)) {
+      this.setInTtlCache('user', id, outcome.snapshot, now);
+      this.setObservedEntry(id, { snapshot: outcome.snapshot, suppressed: false });
+    }
     if (outcome.event) {
       this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
     }
@@ -1112,9 +1288,12 @@ export class RelationshipEngine {
   /** Reset relationship snapshot and events for a single user on this agent. */
   async resetRelationship(userId: string): Promise<void> {
     const id = assertNonEmptyId(userId, 'userId');
+    for (let i = 0; i < 5 && (this.pendingWrites.get(id)?.size ?? 0) > 0; i += 1) {
+      await this.drain(id);
+    }
     await this.store.resetPair(this.brainId, this.agentId, 'user', id);
     this.invalidateUser(id);
-    this.lastConsolidationAtMs.delete(id);
+    this.consolidationCursors.delete(id);
   }
 
   /** Segregated peer-agent snapshot reader (`counterparty_kind = 'agent'`). */
@@ -1151,6 +1330,7 @@ export class RelationshipEngine {
       input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
     const source: RelationshipEventSource = input.source ?? 'system';
 
+    const writeGen = this.currentReadGen(counterpartyKind, counterpartyId);
     const outcome = await this.runStoreTransition(counterpartyKind, counterpartyId, () =>
       this.store.applyTransition({
         brainId: this.brainId,
@@ -1221,9 +1401,11 @@ export class RelationshipEngine {
       throw new Error('Relationship updates are suppressed for this user.');
     }
 
-    this.setInTtlCache(counterpartyKind, counterpartyId, outcome.snapshot, now);
-    if (counterpartyKind === 'user') {
-      this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+    if (!this.isReadGenStale(counterpartyKind, counterpartyId, writeGen)) {
+      this.setInTtlCache(counterpartyKind, counterpartyId, outcome.snapshot, now);
+      if (counterpartyKind === 'user') {
+        this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+      }
     }
     if (outcome.event) {
       this.emitCommitTelemetry(
@@ -1238,12 +1420,12 @@ export class RelationshipEngine {
 
   /**
    * Synchronous live-decayed snapshot reader for 60fps `getAvatarBindings(userId?)`.
-   * Returns `null` if unobserved, policy-suppressed, crisis-suppressed, or invalidated.
+   * Returns `null` when `userId` is omitted, unobserved, policy-suppressed,
+   * crisis-suppressed, or invalidated so shared agents never leak another user's state.
    */
   getCachedSnapshot(userId?: string): RelationshipSnapshot | null {
-    const targetId = userId ?? this.mostRecentUserId;
-    if (!targetId) return null;
-    const entry = this.lastObservedSnapshots.get(targetId);
+    if (typeof userId !== 'string' || userId.trim().length === 0) return null;
+    const entry = this.lastObservedSnapshots.get(userId);
     if (!entry || entry.suppressed || !entry.snapshot) return null;
     return applyDecay(entry.snapshot, this.nowMs(), this.config, this.hexaco);
   }
@@ -1255,18 +1437,61 @@ export class RelationshipEngine {
     return formatRelationshipExport(snapshot, events, this.config.profile);
   }
 
-  /** Sum and clamp accumulated relationship deltas since the last consolidation cycle for one user. */
-  async consumeConsolidationDriftWindow(userId: string): Promise<RelationshipDriftInput> {
+  /**
+   * Sum and clamp accumulated relationship deltas since the last consolidation cycle for one user.
+   * Serialized per user, gated by MemoryPolicy/ForgottenLedger, and anchored to the commit watermark
+   * of read events rather than post-query wall clock time.
+   */
+  async consumeConsolidationDriftWindow(
+    userId: string,
+  ): Promise<RelationshipDriftInput | undefined> {
     const id = assertNonEmptyId(userId, 'userId');
-    const sinceMs = this.lastConsolidationAtMs.get(id) ?? 0;
-    const raw = await this.store.sumDeltasSince(this.brainId, this.agentId, 'user', id, sinceMs);
-    this.lastConsolidationAtMs.set(id, this.nowMs());
-    return clampDriftInput(raw, this.config.axes.affection.enabled);
+    const prev = this.consolidationLocks.get(id) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(async (): Promise<RelationshipDriftInput | undefined> => {
+        if (!(await this.checkUserAllowed(id))) {
+          this.setObservedEntry(id, { snapshot: null, suppressed: true });
+          return undefined;
+        }
+        await this.drain(id);
+        const gen = this.currentReadGen('user', id);
+        const cursor = this.consolidationCursors.get(id);
+        const raw = await this.store.sumDeltasSince(
+          this.brainId,
+          this.agentId,
+          'user',
+          id,
+          cursor?.createdAtMs ?? 0,
+          cursor?.eventId ?? '',
+        );
+        if (this.isReadGenStale('user', id, gen) || !(await this.checkUserAllowed(id))) {
+          return undefined;
+        }
+        if (raw.lastEventId && raw.lastEventId.length > 0) {
+          this.consolidationCursors.set(id, {
+            createdAtMs: raw.lastCreatedAtMs ?? cursor?.createdAtMs ?? 0,
+            eventId: raw.lastEventId,
+          });
+        }
+        return clampDriftInput(raw, this.config.axes.affection.enabled);
+      });
+    const marker = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.consolidationLocks.set(id, marker);
+    void marker.finally(() => {
+      if (this.consolidationLocks.get(id) === marker) {
+        this.consolidationLocks.delete(id);
+      }
+    });
+    return run;
   }
 
-  /** Prune expired events older than `cutoffMs` (optionally scoped to one user). */
+  /** Prune expired events older than `cutoffMs` for this agent (optionally scoped to one user). */
   async pruneExpiredEvents(cutoffMs: number, userId?: string): Promise<number> {
-    return this.store.pruneExpiredEvents(this.brainId, cutoffMs, userId);
+    return this.store.pruneExpiredEvents(this.brainId, this.agentId, cutoffMs, userId);
   }
 
   /** GDPR Art. 17 erasure for a user on this engine's store + immediate cache invalidation. */
@@ -1274,8 +1499,30 @@ export class RelationshipEngine {
     const id = assertNonEmptyId(userId, 'userId');
     const result = await this.store.eraseUser(this.brainId, id);
     this.invalidateUser(id);
-    this.lastConsolidationAtMs.delete(id);
+    this.consolidationCursors.delete(id);
     return result;
+  }
+
+  /** Track an external post-turn async work item so `drain()` and `close()` wait for it. */
+  trackExternalPending(userId: string, work: Promise<void>): void {
+    const id = assertNonEmptyId(userId, 'userId');
+    let bucket = this.pendingWrites.get(id);
+    if (!bucket) {
+      bucket = new Set<Promise<void>>();
+      this.pendingWrites.set(id, bucket);
+    }
+    const tracked: Promise<void> = work
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        bucket!.delete(tracked);
+        if (bucket!.size === 0) {
+          this.pendingWrites.delete(id);
+        }
+      });
+    bucket.add(tracked);
   }
 
   /** Expose live pending background write promises for a user (used by `waitForSet`/`runningSinceDrain`). */
@@ -1344,6 +1591,7 @@ export class RelationshipEngine {
 
   /** Immediately evict all cached snapshots and avatar projections for a user. */
   invalidateUser(userId: string): void {
+    this.userInvalidationGen.set(userId, (this.userInvalidationGen.get(userId) ?? 0) + 1);
     const suffix = `,${JSON.stringify(['user', userId]).slice(1)}`;
     for (const key of [...this.ttlCache.keys()]) {
       if (key.endsWith(suffix)) {
@@ -1351,16 +1599,14 @@ export class RelationshipEngine {
       }
     }
     this.lastObservedSnapshots.delete(userId);
-    if (this.mostRecentUserId === userId) {
-      this.mostRecentUserId = null;
-    }
   }
 
   /** Immediately evict all cached snapshots and avatar projections (e.g. after `importFromSqlite` or Brain rotation). */
   clearCache(): void {
+    this.invalidationGen += 1;
+    this.userInvalidationGen.clear();
     this.ttlCache.clear();
     this.lastObservedSnapshots.clear();
-    this.mostRecentUserId = null;
   }
 
   /** Zero-PII runtime observability metrics snapshot. */

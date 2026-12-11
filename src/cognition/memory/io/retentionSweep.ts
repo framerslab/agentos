@@ -170,17 +170,17 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
         for (const row of await ledger.keptCorrections(scopeId)) if (row.createdAt < cutoff) stale.add(row.traceId);
         if (stale.size > 0) await ledger.dropCorrections([...stale]);
       }
-      // A scope that holds nothing more is no longer named by the registry.
-      const left = await memory.tracesStoredBefore(CONVERSATION_SCOPE, scopeId, Number.MAX_SAFE_INTEGER);
-      if (left.length === 0 && (await memory.listPageRows(scopeId)).length === 0) {
-        await memory.deleteScope(CONVERSATION_SCOPE, scopeId);
-        swept.scopes += 1;
-      }
       if (row.kind === 'user' && options.sweepRelationshipEvents) {
         const parsed = parseConversationScopeKey(scopeId)?.subject;
         if (parsed && parsed.kind === 'user') {
           await options.sweepRelationshipEvents(cutoff, parsed.id);
         }
+      }
+      // A scope that holds nothing more is no longer named by the registry.
+      const left = await memory.tracesStoredBefore(CONVERSATION_SCOPE, scopeId, Number.MAX_SAFE_INTEGER);
+      if (left.length === 0 && (await memory.listPageRows(scopeId)).length === 0) {
+        await memory.deleteScope(CONVERSATION_SCOPE, scopeId);
+        swept.scopes += 1;
       }
     };
     await (options.onChain ? options.onChain(scopeId, sweepScope) : sweepScope());

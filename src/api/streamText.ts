@@ -554,6 +554,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       const history = await opts.__historyAtStart();
       opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
     }
+    if (opts.__systemAtStart) {
+      const preparedSystem = await opts.__systemAtStart();
+      opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
+    }
     // A tool's error text as the call's mask leaves it (an agency seat's), one
     // redacted string for the call record, the tool-result part and the tool
     // turn. Declared first so the prompt shim and the native loop both see it.
