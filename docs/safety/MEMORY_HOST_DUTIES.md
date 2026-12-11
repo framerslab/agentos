@@ -367,3 +367,4 @@ A host that wires `attachMemoryWiki()` itself calls `forgetUserMemory()`, `reapp
 - [SQLite Brain Storage](../memory/MEMORY_STORAGE.md): the tables, the forgotten-user ledger, `secure_delete`
 - [Memory Operations](../MEMORY_OPERATIONS.md): one person's export and correction
 - [PII Redaction](./PII_REDACTION.md)
+- [RelationshipEngine](../memory/RELATIONSHIP_ENGINE.md): opt-in relational state, minor/profiling suppression, crisis/disclosure hooks, DSAR export, and GDPR erasure
