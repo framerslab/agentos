@@ -1869,7 +1869,7 @@ export function agent(opts: AgentOptions): Agent {
             ...(relationshipEngine && handleUser
               ? {
                   __systemAtStart: async (ctx?: { userText?: string }) => {
-                    if (sendCloseGen < closeGeneration) {
+                    if (sendCloseGen < closeGeneration || sessionOpenings.get(sessionId) !== opening) {
                       return baseSystemForSend;
                     }
                     if (!sendRelPrepPromise) {
@@ -1955,7 +1955,14 @@ export function agent(opts: AgentOptions): Agent {
             if (delta.length > 0) historyBuffer.appendSendDelta(delta, sendOpts?.blockLabel, epochAtStart);
           }
 
-          if (relationshipEngine && handleUser && relPrep && !tookInput && sendCloseGen === closeGeneration) {
+          if (
+            relationshipEngine &&
+            handleUser &&
+            relPrep &&
+            !tookInput &&
+            sendCloseGen === closeGeneration &&
+            sessionOpenings.get(sessionId) === opening
+          ) {
             try {
               await relationshipEngine.observeTurn({
                 counterpartyId: handleUser,
@@ -2043,7 +2050,7 @@ export function agent(opts: AgentOptions): Agent {
           let streamRelWork: Promise<void> | undefined;
           const trackStreamRelWork = (): void => {
             if (!relationshipEngine || !handleUser || streamRelTracked || !streamRelWork) return;
-            if (streamCloseGen < closeGeneration) return;
+            if (streamCloseGen < closeGeneration || sessionOpenings.get(sessionId) !== opening) return;
             streamRelTracked = true;
             const releaseOnClose = (): void => {
               if (!streamRelDone) resolveAbandonedStream();
@@ -2065,7 +2072,7 @@ export function agent(opts: AgentOptions): Agent {
               ? {
                   ...streamBase,
                   __systemAtStart: async (ctx?: { userText?: string }) => {
-                    if (streamCloseGen < closeGeneration) {
+                    if (streamCloseGen < closeGeneration || sessionOpenings.get(sessionId) !== opening) {
                       return streamBase.system;
                     }
                     streamRelStarted = true;

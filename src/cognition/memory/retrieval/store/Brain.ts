@@ -2070,6 +2070,7 @@ export class Brain {
         const counterpartyId = String(row.counterparty_id);
         const retagged = withFreshRelationshipLineage(row);
 
+        let resolved = false;
         for (let attempt = 0; attempt < 4; attempt += 1) {
           const existing = await trx.get<{ updated_at: number | string; version: number | string }>(
             `SELECT updated_at, version FROM ${this.tables.agentos_relationships}
@@ -2088,6 +2089,7 @@ export class Brain {
               winningSourcePairs.add(key);
               modifiedRelPairs.add(key);
               relSnapshotsCopied += 1;
+              resolved = true;
               break;
             }
             // Another handle inserted this pair concurrently; re-read with row lock and re-evaluate winner.
@@ -2100,6 +2102,7 @@ export class Brain {
             (Number(row.updated_at) === existingUpdatedAt && Number(row.version) > existingVersion);
           if (!wins) {
             losingSourcePairs.add(key);
+            resolved = true;
             break;
           }
           await trx.run(
@@ -2118,7 +2121,13 @@ export class Brain {
           winningSourcePairs.add(key);
           modifiedRelPairs.add(key);
           relSnapshotsCopied += 1;
+          resolved = true;
           break;
+        }
+        if (!resolved) {
+          throw new Error(
+            `Brain.importFromSqlite: relationship pair (${agentId}, ${counterpartyKind}) could not be claimed after 4 concurrent merge attempts`,
+          );
         }
       }
 

@@ -690,7 +690,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         const computed = params.compute(current, supersededEvent);
 
         if (computed.skipWrite || !computed.event) {
-          return { conflict: false as const, snapshot: computed.next, event: null };
+          return { conflict: false as const, snapshot: computed.next, event: null, lineage: null };
         }
 
         const sanitizedDeltas = validateEventForInsert(computed.event);
@@ -815,7 +815,12 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
           eventId,
           deltas: Object.freeze(sanitizedDeltas),
         });
-        return { conflict: false as const, snapshot: persistedSnapshot, event: persistedEvent };
+        return {
+          conflict: false as const,
+          snapshot: persistedSnapshot,
+          event: persistedEvent,
+          lineage,
+        };
       });
 
       if (outcome.conflict) {
@@ -827,41 +832,56 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         continue;
       }
 
-      if (outcome.event !== null) {
+      if (outcome.event !== null && outcome.lineage !== null) {
+        const committedLineage = outcome.lineage;
         const key = pairCounterKey(brainId, agentId, counterpartyKind, counterpartyId);
         const count = (this.insertCounts.get(key) ?? 0) + 1;
         this.insertCounts.set(key, count);
         if (count % PRUNE_EVERY_N_INSERTS === 0) {
           try {
-            if (params.retentionDays !== undefined && Number.isFinite(params.retentionDays)) {
-              const cutoffMs = params.nowMs - params.retentionDays * 86_400_000;
-              await target.adapter.run(
-                `DELETE FROM ${target.tables.agentos_relationship_events}
-                  WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ? AND created_at < ?`,
-                [brainId, agentId, counterpartyKind, counterpartyId, cutoffMs],
+            // Run pruning in its own post-commit transaction so a prune failure never rolls back
+            // the committed transition, while locking the snapshot row first (matching merge/reset
+            // lock order) and verifying lineage so imported/reset histories are never pruned.
+            await target.runTransaction(async (pruneTrx) => {
+              const lockSuffix = target.features.dialect.name === 'postgres' ? ' FOR UPDATE' : '';
+              const snapRow = await pruneTrx.get<{ bands_json: unknown }>(
+                `SELECT bands_json FROM ${target.tables.agentos_relationships}
+                  WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?${lockSuffix}`,
+                [brainId, agentId, counterpartyKind, counterpartyId],
               );
-            }
-            await target.adapter.run(
-              `DELETE FROM ${target.tables.agentos_relationship_events}
-                WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
-                  AND event_id NOT IN (
-                    SELECT event_id FROM ${target.tables.agentos_relationship_events}
-                     WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
-                     ORDER BY created_at DESC, event_id DESC
-                     LIMIT ?
-                  )`,
-              [
-                brainId,
-                agentId,
-                counterpartyKind,
-                counterpartyId,
-                brainId,
-                agentId,
-                counterpartyKind,
-                counterpartyId,
-                params.maxEventsPerPair,
-              ],
-            );
+              if (!snapRow || parseLineage(snapRow.bands_json) !== committedLineage) {
+                return;
+              }
+              if (params.retentionDays !== undefined && Number.isFinite(params.retentionDays)) {
+                const cutoffMs = params.nowMs - params.retentionDays * 86_400_000;
+                await pruneTrx.run(
+                  `DELETE FROM ${target.tables.agentos_relationship_events}
+                    WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ? AND created_at < ?`,
+                  [brainId, agentId, counterpartyKind, counterpartyId, cutoffMs],
+                );
+              }
+              await pruneTrx.run(
+                `DELETE FROM ${target.tables.agentos_relationship_events}
+                  WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                    AND event_id NOT IN (
+                      SELECT event_id FROM ${target.tables.agentos_relationship_events}
+                       WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                       ORDER BY created_at DESC, event_id DESC
+                       LIMIT ?
+                    )`,
+                [
+                  brainId,
+                  agentId,
+                  counterpartyKind,
+                  counterpartyId,
+                  brainId,
+                  agentId,
+                  counterpartyKind,
+                  counterpartyId,
+                  params.maxEventsPerPair,
+                ],
+              );
+            });
           } catch (error) {
             relationshipLog.warn('relationship.storage_failed', {
               operation: 'prune',
@@ -1052,6 +1072,14 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
   ): Promise<number> {
     const target = await this.resolveTarget();
     const deleted = await target.runTransaction(async (trx) => {
+      if (target.features.dialect.name === 'postgres') {
+        // Lock snapshot row first to match Brain merge and prune lock order and prevent deadlocks.
+        await trx.get(
+          `SELECT 1 FROM ${target.tables.agentos_relationships}
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ? FOR UPDATE`,
+          [brainId, agentId, counterpartyKind, counterpartyId],
+        );
+      }
       const ev = await trx.run(
         `DELETE FROM ${target.tables.agentos_relationship_events}
           WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
@@ -1074,6 +1102,14 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
   ): Promise<{ snapshotsDeleted: number; eventsDeleted: number }> {
     const target = await this.resolveTarget();
     return target.runTransaction(async (trx) => {
+      if (target.features.dialect.name === 'postgres') {
+        await trx.all(
+          `SELECT 1 FROM ${target.tables.agentos_relationships}
+            WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?
+            ORDER BY agent_id, counterparty_kind, counterparty_id FOR UPDATE`,
+          [brainId, userId],
+        );
+      }
       const ev = await trx.run(
         `DELETE FROM ${target.tables.agentos_relationship_events}
           WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?`,

@@ -1579,11 +1579,12 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       });
       return res;
     });
+    let nowOrd = t0;
     const cacheEng = new RelationshipEngine({
       brainId: 'b-ord',
       agentId: 'a-ord',
       store: cacheStore,
-      config: { profile: 'friendly', cacheTtlMs: 30_000, nowMs: () => t0 },
+      config: { profile: 'friendly', cacheTtlMs: 30_000, nowMs: () => nowOrd },
     });
     const w1 = cacheEng.recordRelationshipEvent('u-ord', {
       source: 'operator',
@@ -1602,9 +1603,10 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     expect(w2.axes.trust).toBe(65);
     releaseFirstWrite();
     await w1;
-    // Version 1 resolving late must NOT clobber version 2 in TTL or observed cache
-    expect((await cacheEng.getRelationship('u-ord'))?.version).toBe(2);
+    // Version 1 resolving late must NOT clobber version 2 in observed/avatar cache OR TTL cache
     expect(cacheEng.getCachedSnapshot('u-ord')?.axes.trust).toBe(65);
+    expect(cacheEng.getCachedSnapshot('u-ord')?.version).toBe(2);
+    expect((await cacheEng.getRelationship('u-ord'))?.version).toBe(2);
     // Reset + write v1 (new lineage) cleanly replaces cached state
     await cacheEng.resetRelationship('u-ord');
     const afterReset = await cacheEng.recordRelationshipEvent('u-ord', {
@@ -1614,7 +1616,50 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       nowMs: t0 + 200,
     });
     expect(afterReset.version).toBe(1);
+    expect(cacheEng.getCachedSnapshot('u-ord')?.axes.trust).toBe(52);
     expect((await cacheEng.getRelationship('u-ord'))?.axes.trust).toBe(52);
+
+    // Retired-lineage write completing after peer reset + new lineage write must NOT overwrite new cached v1
+    const peerCacheEng = new RelationshipEngine({
+      brainId: 'b-ord',
+      agentId: 'a-ord',
+      store: cacheStore,
+      config: { profile: 'friendly', cacheTtlMs: 30_000, nowMs: () => t0 + 300 },
+    });
+    let releaseRetired!: () => void;
+    let markRetiredCommitted!: () => void;
+    const retiredCommitted = new Promise<void>((r) => {
+      markRetiredCommitted = r;
+    });
+    vi.spyOn(cacheStore, 'applyTransition').mockImplementationOnce(async (params) => {
+      const res = await rawApply(params);
+      await new Promise<void>((r) => {
+        releaseRetired = r;
+        markRetiredCommitted();
+      });
+      return res;
+    });
+    const retiredWrite = cacheEng.recordRelationshipEvent('u-ord', {
+      source: 'operator',
+      reasonCode: 'retired_v2',
+      deltas: { trust: 20 },
+      nowMs: t0 + 300,
+    });
+    await retiredCommitted;
+    await peerCacheEng.resetRelationship('u-ord');
+    await peerCacheEng.recordRelationshipEvent('u-ord', {
+      source: 'operator',
+      reasonCode: 'peer_new_v1',
+      deltas: { trust: 3 },
+      nowMs: t0 + 400,
+    });
+    // Advance clock past TTL without calling clearCache() so retiredWrite's writeOp stays live
+    nowOrd = t0 + 40_000;
+    expect((await cacheEng.getRelationship('u-ord'))?.axes.trust).toBe(53);
+    releaseRetired();
+    await retiredWrite;
+    expect(cacheEng.getCachedSnapshot('u-ord')?.axes.trust).toBe(53);
+    expect((await cacheEng.getRelationship('u-ord'))?.axes.trust).toBe(53);
 
     // 2. Failed onDisclosureDue retries on next turn, deduplicates concurrent calls, and respects mid-flight clearSessionState
     let discAttempt = 0;
@@ -1788,5 +1833,91 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     histEng.invalidateUser('u-hist');
     releaseHist();
     expect(await histPromise).toEqual([]);
+
+    // 6. clearCache() invalidates prepared turns before evaluation, while post-clear preps score normally
+    let clearEvalCalls = 0;
+    const clearEng = new RelationshipEngine({
+      brainId: 'b-clr',
+      agentId: 'a-clr',
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        lexiconMode: 'off',
+        evaluator: async () => {
+          clearEvalCalls += 1;
+          return { reasonCode: 'clr_inc', deltas: { trust: 4 } };
+        },
+      },
+    });
+    const prepBeforeClear = await clearEng.prepareTurn({
+      counterpartyId: 'u-clr',
+      userText: 'hi',
+      sessionId: 's-clr',
+      nowMs: t0,
+    });
+    clearEng.clearCache();
+    const obsAfterClear = await clearEng.observeTurn({
+      counterpartyId: 'u-clr',
+      userText: 'hi',
+      assistantText: 'ok',
+      prep: prepBeforeClear,
+      nowMs: t0,
+    });
+    expect(obsAfterClear.skipped).toBe(true);
+    expect(clearEvalCalls).toBe(0);
+    const prepAfterClear = await clearEng.prepareTurn({
+      counterpartyId: 'u-clr',
+      userText: 'hi',
+      sessionId: 's-clr',
+      nowMs: t0 + 1_000,
+    });
+    const obsPostClear = await clearEng.observeTurn({
+      counterpartyId: 'u-clr',
+      userText: 'hi',
+      assistantText: 'ok',
+      prep: prepAfterClear,
+      nowMs: t0 + 1_000,
+    });
+    expect(obsPostClear.skipped).toBe(false);
+    expect(clearEvalCalls).toBe(1);
+
+    // 7. invalidateUser() during suspended checkUserAllowed() stops prepareTurn before disclosure or crisis hooks
+    let releaseAllow!: (allowed: boolean) => void;
+    let markAllowEntered!: () => void;
+    const allowEntered = new Promise<void>((r) => {
+      markAllowEntered = r;
+    });
+    let hooksAfterForget = 0;
+    const suspendPrepEng = new RelationshipEngine({
+      brainId: 'b-sp',
+      agentId: 'a-sp',
+      isUserAllowed: () =>
+        new Promise<boolean>((resolve) => {
+          releaseAllow = resolve;
+          markAllowEntered();
+        }),
+      config: {
+        profile: 'companion',
+        onDisclosureDue: () => {
+          hooksAfterForget += 1;
+        },
+        onCrisisSignal: () => {
+          hooksAfterForget += 1;
+          return { active: false };
+        },
+      },
+    });
+    const suspendedPrep = suspendPrepEng.prepareTurn({
+      counterpartyId: 'u-sp',
+      userText: 'hello',
+      sessionId: 's-sp',
+      nowMs: t0,
+    });
+    await allowEntered;
+    suspendPrepEng.invalidateUser('u-sp');
+    releaseAllow(true);
+    const suspendedResult = await suspendedPrep;
+    expect(suspendedResult.suppressed).toBe(true);
+    expect(hooksAfterForget).toBe(0);
   });
 });

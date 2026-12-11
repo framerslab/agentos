@@ -595,6 +595,14 @@ export class GMI implements IGMI {
         observed: boolean;
       }
     | undefined;
+  /** Tracks an in-flight `prepareTurn()` so `forgetPerson()` can invalidate metadata-injected engines too. */
+  private activeRelPrep:
+    | {
+        readonly logicalTurnId: number;
+        readonly engine: RelationshipEngine;
+        readonly userId: string;
+      }
+    | undefined;
 
   /**
    * The gate the turn's tool round asks before each call runs, when the turn
@@ -712,6 +720,7 @@ export class GMI implements IGMI {
     this.relationshipEngine = config.relationshipEngine;
     this.activeLogicalRelationshipTurnId += 1;
     this.turnRelationshipState = undefined;
+    this.activeRelPrep = undefined;
 
     this.learnerSession = config.learning;
     this.turnLearning = undefined;
@@ -1858,16 +1867,22 @@ export class GMI implements IGMI {
     this.turnRagSources = undefined;
     this.turnRetrievedContext = undefined;
     const relState = this.turnRelationshipState;
-    const relEngine = relState?.engine ?? this.relationshipEngine;
+    const relPrep = this.activeRelPrep;
+    const relEngine = relState?.engine ?? relPrep?.engine ?? this.relationshipEngine;
     const relUserId =
       relState?.userId ??
+      relPrep?.userId ??
       (typeof this.currentUserContext?.userId === 'string' && this.currentUserContext.userId.trim()
         ? this.currentUserContext.userId
         : undefined);
     this.activeLogicalRelationshipTurnId += 1;
     this.turnRelationshipState = undefined;
+    this.activeRelPrep = undefined;
     if (relUserId) {
       relEngine?.invalidateUser(relUserId);
+      if (relPrep?.engine && relPrep.engine !== relEngine) {
+        relPrep.engine.invalidateUser(relPrep.userId);
+      }
       if (this.relationshipEngine && this.relationshipEngine !== relEngine) {
         this.relationshipEngine.invalidateUser(relUserId);
       }
@@ -2466,20 +2481,32 @@ export class GMI implements IGMI {
                   this.reasoningTrace.sessionId.trim().length > 0
                 ? this.reasoningTrace.sessionId
                 : `rel-${secureUuidV4()}`;
-          turnRelResult = await this.prepareRelationshipForTurn(
-            activeRelEngine,
-            {
-              counterpartyId: relUserId,
-              userText: currentTurnText,
-              sessionId: relSessionId,
-              ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
-              ...(relTurnContext !== undefined ? { turnContext: relTurnContext } : {}),
-              ...(turnSoul !== undefined && soulAnswer?.relationship !== true
-                ? { policySuppressed: true }
-                : {}),
-            },
-            stop.signal,
-          );
+          const activePrepEntry = {
+            logicalTurnId: streamLogicalRelTurnId,
+            engine: activeRelEngine,
+            userId: relUserId,
+          };
+          this.activeRelPrep = activePrepEntry;
+          try {
+            turnRelResult = await this.prepareRelationshipForTurn(
+              activeRelEngine,
+              {
+                counterpartyId: relUserId,
+                userText: currentTurnText,
+                sessionId: relSessionId,
+                ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+                ...(relTurnContext !== undefined ? { turnContext: relTurnContext } : {}),
+                ...(turnSoul !== undefined && soulAnswer?.relationship !== true
+                  ? { policySuppressed: true }
+                  : {}),
+              },
+              stop.signal,
+            );
+          } finally {
+            if (this.activeRelPrep === activePrepEntry) {
+              this.activeRelPrep = undefined;
+            }
+          }
           if (stop.signal.aborted) {
             throw new GMIError(
               'Turn aborted: it was stopped while preparing relationship context.',
@@ -3851,7 +3878,7 @@ export class GMI implements IGMI {
   /** @inheritdoc */
   public async handleToolResults(
     toolResults: ToolCallResult[],
-    _userId: string,
+    userId: string,
     _userApiKeys?: Record<string, string>, // Not used by the GMI: providers handle keys
     options?: GMIToolResultOptions,
   ): Promise<GMIOutput> {
@@ -3903,9 +3930,13 @@ export class GMI implements IGMI {
     toolResults.forEach((toolResult) => this.conversationHistoryManager.updateWithToolResult(toolResult));
 
     // Construct a system turn input to represent the continuation after tool result
+    const continuationUserId =
+      typeof userId === 'string' && userId.trim().length > 0
+        ? userId
+        : this.currentUserContext.userId;
     const systemTurnInput: GMITurnInput = {
         interactionId,
-        userId: this.currentUserContext.userId, // Use the GMI's current user context
+        userId: continuationUserId,
         sessionId: this.reasoningTrace?.sessionId,
         type: GMIInteractionType.SYSTEM_MESSAGE, // Or a specific type for internal continuation
         content:

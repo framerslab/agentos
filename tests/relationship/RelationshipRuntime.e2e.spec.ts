@@ -1424,6 +1424,8 @@ describe('Round-3 lifecycle, empty prompt, abort, export timeout, and bridge sco
     await aliceOld.close();
 
     const bobSession = a.session('shared-chat', { userId: 'bob' });
+    // Stale send on Alice's closed handle before Bob's first turn must NOT consume Bob's session_start disclosure
+    await aliceOld.send('Late Alice message');
     await bobSession.send('Hi');
     // Stale close from Alice's old handle must NOT reset Bob's active opening disclosure cadence
     await aliceOld.close();

@@ -105,10 +105,17 @@ interface SessionDisclosureState {
   inFlight: boolean;
 }
 
+interface PrepMarker {
+  invalidated: boolean;
+  refs: number;
+}
+
 interface PrepTurnMetadata {
   readonly counterpartyId: string;
   readonly rawSnapshot: RelationshipSnapshot;
-  readonly invalidationGen: number;
+  readonly marker: PrepMarker;
+  readonly globalGen: number;
+  consumed: boolean;
 }
 
 interface ConsolidationCursor {
@@ -186,10 +193,19 @@ export class RelationshipEngine {
   private readonly pendingWrites = new Map<string, Set<Promise<void>>>();
   private readonly pendingExternal = new Map<string, Set<Promise<void>>>();
   private readonly prepMeta = new WeakMap<RelationshipTurnPrepResult, PrepTurnMetadata>();
+  private readonly userPrepMarkers = new Map<string, PrepMarker>();
+  private readonly prepFinalizer: FinalizationRegistry<{
+    readonly userId: string;
+    readonly marker: PrepMarker;
+  }> | null =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry(({ userId, marker }) => {
+          this.releasePrepMarker(userId, marker);
+        })
+      : null;
   private readonly consolidationCursors = new Map<string, ConsolidationCursor>();
   private readonly consolidationLocks = new Map<string, Promise<unknown>>();
   private invalidationGen = 0;
-  private readonly userInvalidationGen = new Map<string, number>();
   private readonly activeUserOps = new Map<string, Set<InFlightOpMarker>>();
 
   private metricsState = {
@@ -263,16 +279,111 @@ export class RelationshipEngine {
     return entry.snapshot;
   }
 
+  private acquirePrepMarker(userId: string): PrepMarker {
+    let marker = this.userPrepMarkers.get(userId);
+    if (!marker) {
+      marker = { invalidated: false, refs: 0 };
+      this.userPrepMarkers.set(userId, marker);
+    }
+    marker.refs += 1;
+    return marker;
+  }
+
+  private releasePrepMarker(userId: string, marker: PrepMarker): void {
+    marker.refs -= 1;
+    if (marker.refs <= 0 && this.userPrepMarkers.get(userId) === marker) {
+      this.userPrepMarkers.delete(userId);
+    }
+  }
+
+  private async fetchCurrentHistoryToken(
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    snapshot: RelationshipSnapshot | null,
+  ): Promise<string | undefined> {
+    if (!snapshot || historyTokenOfSnapshot(snapshot) === undefined) {
+      return undefined;
+    }
+    if (typeof this.store.getHistoryToken !== 'function') {
+      return undefined;
+    }
+    try {
+      return await this.store.getHistoryToken(
+        this.brainId,
+        this.agentId,
+        counterpartyKind,
+        counterpartyId,
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async publishTtlSnapshot(
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    snapshot: RelationshipSnapshot,
+    now: number,
+    op?: OpGuard,
+  ): Promise<void> {
+    if (this.effectiveCacheTtlMs() <= 0) return;
+    const currentToken = await this.fetchCurrentHistoryToken(
+      counterpartyKind,
+      counterpartyId,
+      snapshot,
+    );
+    if (op && this.isOpStale(op)) return;
+    this.setInTtlCache(counterpartyKind, counterpartyId, snapshot, now, currentToken);
+  }
+
+  private async publishObservedSnapshot(
+    userId: string,
+    snapshot: RelationshipSnapshot,
+    op?: OpGuard,
+  ): Promise<void> {
+    const currentToken = await this.fetchCurrentHistoryToken('user', userId, snapshot);
+    if (op && this.isOpStale(op)) return;
+    this.setObservedEntry(userId, { snapshot, suppressed: false }, currentToken);
+  }
+
+  private async publishCommittedSnapshot(
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    snapshot: RelationshipSnapshot,
+    now: number,
+    op?: OpGuard,
+  ): Promise<void> {
+    const currentToken = await this.fetchCurrentHistoryToken(
+      counterpartyKind,
+      counterpartyId,
+      snapshot,
+    );
+    if (op && this.isOpStale(op)) return;
+    this.setInTtlCache(counterpartyKind, counterpartyId, snapshot, now, currentToken);
+    if (counterpartyKind === 'user') {
+      this.setObservedEntry(counterpartyId, { snapshot, suppressed: false }, currentToken);
+    }
+  }
+
   private setInTtlCache(
     counterpartyKind: RelationshipCounterpartyKind,
     counterpartyId: string,
     snapshot: RelationshipSnapshot,
     now: number,
+    currentHistoryToken?: string,
   ): void {
     const ttl = this.effectiveCacheTtlMs();
     if (ttl <= 0) return;
     const key = this.cacheKey(counterpartyKind, counterpartyId);
     const incomingToken = historyTokenOfSnapshot(snapshot);
+    // Reject snapshots from a retired history so a late completion cannot overwrite a newer lineage.
+    if (
+      currentHistoryToken !== undefined &&
+      incomingToken !== undefined &&
+      currentHistoryToken !== incomingToken
+    ) {
+      return;
+    }
     const existing = this.ttlCache.get(key);
     if (existing && now < existing.expiresAtMs) {
       const sameHistory =
@@ -296,9 +407,21 @@ export class RelationshipEngine {
     }
   }
 
-  private setObservedEntry(userId: string, entry: ObservedEntry): void {
+  private setObservedEntry(
+    userId: string,
+    entry: ObservedEntry,
+    currentHistoryToken?: string,
+  ): void {
     const incomingToken = entry.historyToken ?? historyTokenOfSnapshot(entry.snapshot);
     if (entry.snapshot !== null) {
+      // Reject snapshots from a retired history so a late completion cannot overwrite a newer lineage.
+      if (
+        currentHistoryToken !== undefined &&
+        incomingToken !== undefined &&
+        currentHistoryToken !== incomingToken
+      ) {
+        return;
+      }
       const existing = this.lastObservedSnapshots.get(userId);
       if (existing && !existing.suppressed && existing.snapshot !== null) {
         const sameHistory =
@@ -574,7 +697,7 @@ export class RelationshipEngine {
         return null;
       }
       if (loaded) {
-        this.setInTtlCache(counterpartyKind, counterpartyId, loaded, now);
+        await this.publishTtlSnapshot(counterpartyKind, counterpartyId, loaded, now, op);
       }
       return loaded;
     } finally {
@@ -741,174 +864,173 @@ export class RelationshipEngine {
       return abortedResult();
     }
 
-    // Step 1: Unconditional policy & tombstone kill-switch (policySuppressed is strictly deny-only)
-    const suppressed =
-      input.policySuppressed === true ||
-      !(await this.checkUserAllowed(counterpartyId, input.turnContext));
-    if (input.abortSignal?.aborted) {
-      return abortedResult();
-    }
-    if (suppressed) {
-      this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
-      return {
-        suppressed: true,
-        crisisActive: false,
-        suppressScoring: true,
-        suppressPrompt: true,
-        snapshot: null,
-        promptBlock: null,
-        padOffset: null,
-        salienceMultiplier: 1.0,
-        preparedAtMs: now,
-      };
-    }
-
-    // Step 2: Pure nowMs disclosure cadence check (zero setInterval timers)
-    const prepInvalidationGen = this.userInvalidationGen.get(counterpartyId) ?? 0;
-    if (this.config.onDisclosureDue) {
-      if (input.abortSignal?.aborted) {
+    const prepOp = this.beginOp('user', counterpartyId);
+    try {
+      // Step 1: Unconditional policy & tombstone kill-switch (policySuppressed is strictly deny-only)
+      const suppressed =
+        input.policySuppressed === true ||
+        !(await this.checkUserAllowed(counterpartyId, input.turnContext));
+      if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
         return abortedResult();
       }
-      let disclosureState = this.sessionDisclosureState.get(sessionId);
-      let dueReason: 'session_start' | 'interval_elapsed' | undefined;
-      let dueElapsedMs = 0;
-
-      if (!disclosureState) {
-        disclosureState = {
-          firstTurnAtMs: now,
-          lastDisclosedAtMs: null,
-          inFlight: true,
+      if (suppressed) {
+        this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
+        return {
+          suppressed: true,
+          crisisActive: false,
+          suppressScoring: true,
+          suppressPrompt: true,
+          snapshot: null,
+          promptBlock: null,
+          padOffset: null,
+          salienceMultiplier: 1.0,
+          preparedAtMs: now,
         };
-        this.sessionDisclosureState.set(sessionId, disclosureState);
-        dueReason = 'session_start';
-      } else if (!disclosureState.inFlight) {
-        if (disclosureState.lastDisclosedAtMs === null) {
-          disclosureState.inFlight = true;
-          dueReason = 'session_start';
-        } else {
-          if (now < disclosureState.lastDisclosedAtMs) {
-            disclosureState.lastDisclosedAtMs = now;
-          }
-          const elapsedMs = Math.max(0, now - disclosureState.lastDisclosedAtMs);
-          if (
-            this.config.disclosureIntervalMs !== undefined &&
-            elapsedMs >= this.config.disclosureIntervalMs
-          ) {
-            disclosureState.inFlight = true;
-            dueReason = 'interval_elapsed';
-            dueElapsedMs = elapsedMs;
-          }
-        }
       }
 
-      if (dueReason !== undefined && disclosureState) {
-        const activeDisclosure = disclosureState;
-        this.metricsState.disclosureDueCount += 1;
-        let delivered = false;
-        try {
-          await this.config.onDisclosureDue({
-            agentId: this.agentId,
-            counterpartyId,
-            reason: dueReason,
-            elapsedMs: dueElapsedMs,
-            nowMs: now,
-          });
-          delivered = true;
-        } catch (err) {
-          this.reportHookError(err, 'user');
-        } finally {
-          // Advance cadence only after successful delivery, and never restore state cleared mid-flight.
-          if (this.sessionDisclosureState.get(sessionId) === activeDisclosure) {
-            activeDisclosure.inFlight = false;
-            if (delivered) {
-              activeDisclosure.lastDisclosedAtMs = now;
-            } else if (activeDisclosure.lastDisclosedAtMs === null) {
-              this.sessionDisclosureState.delete(sessionId);
-            }
-          }
-        }
-        if (input.abortSignal?.aborted) {
+      // Step 2: Pure nowMs disclosure cadence check (zero setInterval timers)
+      if (this.config.onDisclosureDue) {
+        if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
           return abortedResult();
         }
-      }
-    }
+        let disclosureState = this.sessionDisclosureState.get(sessionId);
+        let dueReason: 'session_start' | 'interval_elapsed' | undefined;
+        let dueElapsedMs = 0;
 
-    // Step 3: Fail-closed atomic pre-scoring crisis hook
-    let crisisActive = false;
-    let suppressScoring = false;
-    if (this.config.onCrisisSignal) {
-      if (input.abortSignal?.aborted) {
-        return abortedResult();
-      }
-      let result: CrisisSignalResult | null | undefined;
-      try {
-        result = await this.config.onCrisisSignal({
-          text: input.userText,
-          agentId: this.agentId,
-          counterpartyId,
-          nowMs: now,
-        });
-      } catch (err) {
-        this.reportHookError(err, 'user');
-        result = { active: true, suppressScoring: true, suppressPrompt: true };
-      }
-
-      if (input.abortSignal?.aborted) {
-        return abortedResult();
-      }
-
-      if (result?.active === true) {
-        crisisActive = true;
-        suppressScoring = result.suppressScoring ?? true;
-        const suppressPrompt = result.suppressPrompt ?? true;
-        this.metricsState.crisisBypassCount += 1;
-        relationshipLog.info('relationship.crisis_bypassed', {
-          count: this.metricsState.crisisBypassCount,
-        });
-        if (this.config.onCrisisBypassed) {
-          try {
-            const bypassResult: unknown = this.config.onCrisisBypassed({
-              count: this.metricsState.crisisBypassCount,
-              timestampMs: now,
-            });
-            if (bypassResult && typeof (bypassResult as PromiseLike<unknown>).then === 'function') {
-              void Promise.resolve(bypassResult).catch((err) => {
-                this.reportHookError(err, 'user');
-              });
+        if (!disclosureState) {
+          disclosureState = {
+            firstTurnAtMs: now,
+            lastDisclosedAtMs: null,
+            inFlight: true,
+          };
+          this.sessionDisclosureState.set(sessionId, disclosureState);
+          dueReason = 'session_start';
+        } else if (!disclosureState.inFlight) {
+          if (disclosureState.lastDisclosedAtMs === null) {
+            disclosureState.inFlight = true;
+            dueReason = 'session_start';
+          } else {
+            if (now < disclosureState.lastDisclosedAtMs) {
+              disclosureState.lastDisclosedAtMs = now;
             }
-          } catch (err) {
-            this.reportHookError(err, 'user');
+            const elapsedMs = Math.max(0, now - disclosureState.lastDisclosedAtMs);
+            if (
+              this.config.disclosureIntervalMs !== undefined &&
+              elapsedMs >= this.config.disclosureIntervalMs
+            ) {
+              disclosureState.inFlight = true;
+              dueReason = 'interval_elapsed';
+              dueElapsedMs = elapsedMs;
+            }
           }
         }
-        if (suppressPrompt) {
-          this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
-          return {
-            suppressed: false,
-            crisisActive: true,
-            suppressScoring,
-            suppressPrompt: true,
-            snapshot: null,
-            promptBlock: null,
-            padOffset: null,
-            salienceMultiplier: 1.0,
-            preparedAtMs: now,
-          };
+
+        if (dueReason !== undefined && disclosureState) {
+          const activeDisclosure = disclosureState;
+          this.metricsState.disclosureDueCount += 1;
+          let delivered = false;
+          try {
+            await this.config.onDisclosureDue({
+              agentId: this.agentId,
+              counterpartyId,
+              reason: dueReason,
+              elapsedMs: dueElapsedMs,
+              nowMs: now,
+            });
+            delivered = true;
+          } catch (err) {
+            this.reportHookError(err, 'user');
+          } finally {
+            // Advance cadence only after successful delivery, and never restore state cleared mid-flight.
+            if (this.sessionDisclosureState.get(sessionId) === activeDisclosure) {
+              activeDisclosure.inFlight = false;
+              if (delivered) {
+                activeDisclosure.lastDisclosedAtMs = now;
+              } else if (activeDisclosure.lastDisclosedAtMs === null) {
+                this.sessionDisclosureState.delete(sessionId);
+              }
+            }
+          }
+          if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
+            return abortedResult();
+          }
         }
       }
-    }
 
-    if (input.abortSignal?.aborted) {
-      return abortedResult();
-    }
+      // Step 3: Fail-closed atomic pre-scoring crisis hook
+      let crisisActive = false;
+      let suppressScoring = false;
+      if (this.config.onCrisisSignal) {
+        if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
+          return abortedResult();
+        }
+        let result: CrisisSignalResult | null | undefined;
+        try {
+          result = await this.config.onCrisisSignal({
+            text: input.userText,
+            agentId: this.agentId,
+            counterpartyId,
+            nowMs: now,
+          });
+        } catch (err) {
+          this.reportHookError(err, 'user');
+          result = { active: true, suppressScoring: true, suppressPrompt: true };
+        }
 
-    // Step 4: Hot-path snapshot read (snapshot table only; fail-open to neutral on storage error)
-    const readOp = this.beginOp('user', counterpartyId);
-    let loadedSnapshot: RelationshipSnapshot | null;
-    try {
+        if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
+          return abortedResult();
+        }
+
+        if (result?.active === true) {
+          crisisActive = true;
+          suppressScoring = result.suppressScoring ?? true;
+          const suppressPrompt = result.suppressPrompt ?? true;
+          this.metricsState.crisisBypassCount += 1;
+          relationshipLog.info('relationship.crisis_bypassed', {
+            count: this.metricsState.crisisBypassCount,
+          });
+          if (this.config.onCrisisBypassed) {
+            try {
+              const bypassResult: unknown = this.config.onCrisisBypassed({
+                count: this.metricsState.crisisBypassCount,
+                timestampMs: now,
+              });
+              if (bypassResult && typeof (bypassResult as PromiseLike<unknown>).then === 'function') {
+                void Promise.resolve(bypassResult).catch((err) => {
+                  this.reportHookError(err, 'user');
+                });
+              }
+            } catch (err) {
+              this.reportHookError(err, 'user');
+            }
+          }
+          if (suppressPrompt) {
+            this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
+            return {
+              suppressed: false,
+              crisisActive: true,
+              suppressScoring,
+              suppressPrompt: true,
+              snapshot: null,
+              promptBlock: null,
+              padOffset: null,
+              salienceMultiplier: 1.0,
+              preparedAtMs: now,
+            };
+          }
+        }
+      }
+
+      if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
+        return abortedResult();
+      }
+
+      // Step 4: Hot-path snapshot read (snapshot table only; fail-open to neutral on storage error)
+      let loadedSnapshot: RelationshipSnapshot | null;
       try {
         loadedSnapshot = await this.readSnapshotRaw('user', counterpartyId, now);
       } catch (err) {
-        if (input.abortSignal?.aborted) {
+        if (input.abortSignal?.aborted || this.isOpStale(prepOp)) {
           return abortedResult();
         }
         relationshipLog.warn('relationship.storage_failed', {
@@ -933,7 +1055,8 @@ export class RelationshipEngine {
         return abortedResult();
       }
 
-      if (this.isOpStale(readOp)) {
+      const staleAfterRead = this.isOpStale(prepOp);
+      if (staleAfterRead) {
         if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
           if (input.abortSignal?.aborted) {
             return abortedResult();
@@ -969,8 +1092,8 @@ export class RelationshipEngine {
           version: 0,
         });
 
-      if (!this.isOpStale(readOp)) {
-        this.setObservedEntry(counterpartyId, { snapshot: rawSnapshot, suppressed: false });
+      if (!this.isOpStale(prepOp)) {
+        await this.publishObservedSnapshot(counterpartyId, rawSnapshot, prepOp);
       }
       const decayed = applyDecay(rawSnapshot, now, this.config, this.hexaco);
 
@@ -1019,14 +1142,23 @@ export class RelationshipEngine {
         salienceMultiplier,
         preparedAtMs: now,
       };
+      const marker: PrepMarker =
+        staleAfterRead || this.isOpStale(prepOp)
+          ? { invalidated: true, refs: 0 }
+          : this.acquirePrepMarker(counterpartyId);
       this.prepMeta.set(prepResult, {
         counterpartyId,
         rawSnapshot,
-        invalidationGen: prepInvalidationGen,
+        marker,
+        globalGen: prepOp.global,
+        consumed: marker.invalidated,
       });
+      if (!marker.invalidated) {
+        this.prepFinalizer?.register(prepResult, { userId: counterpartyId, marker }, prepResult);
+      }
       return prepResult;
     } finally {
-      readOp.release();
+      prepOp.release();
     }
   }
 
@@ -1048,12 +1180,19 @@ export class RelationshipEngine {
       return { skipped: true, snapshot: prep.snapshot, event: null, gmiEvents: [] };
     }
     const prepInfo = this.prepMeta.get(prep);
-    if (
-      prepInfo &&
-      (prepInfo.counterpartyId !== counterpartyId ||
-        (this.userInvalidationGen.get(counterpartyId) ?? 0) !== prepInfo.invalidationGen)
-    ) {
-      return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+    if (prepInfo) {
+      const isStalePrep =
+        prepInfo.counterpartyId !== counterpartyId ||
+        prepInfo.marker.invalidated ||
+        prepInfo.globalGen !== this.invalidationGen;
+      if (!prepInfo.consumed) {
+        prepInfo.consumed = true;
+        this.prepFinalizer?.unregister(prep);
+        this.releasePrepMarker(prepInfo.counterpartyId, prepInfo.marker);
+      }
+      if (isStalePrep) {
+        return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+      }
     }
 
     const observeOp = this.beginOp('user', counterpartyId);
@@ -1285,8 +1424,10 @@ export class RelationshipEngine {
           if (this.isOpStale(observeOp)) {
             return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
           }
-          this.setInTtlCache('user', counterpartyId, outcome.snapshot, now);
-          this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+          await this.publishCommittedSnapshot('user', counterpartyId, outcome.snapshot, now, observeOp);
+          if (this.isOpStale(observeOp)) {
+            return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+          }
 
           const gmiEvents = this.computeGmiEvents(
             previousSnapshot,
@@ -1389,7 +1530,7 @@ export class RelationshipEngine {
       if (!raw || this.isOpStale(readOp)) {
         return null;
       }
-      this.setObservedEntry(id, { snapshot: raw, suppressed: false });
+      await this.publishObservedSnapshot(id, raw, readOp);
       return applyDecay(raw, now, this.config, this.hexaco);
     } finally {
       readOp.release();
@@ -1556,8 +1697,7 @@ export class RelationshipEngine {
       }
 
       if (!this.isOpStale(writeOp)) {
-        this.setInTtlCache('user', id, outcome.snapshot, now);
-        this.setObservedEntry(id, { snapshot: outcome.snapshot, suppressed: false });
+        await this.publishCommittedSnapshot('user', id, outcome.snapshot, now, writeOp);
       }
       if (outcome.event) {
         this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
@@ -1710,10 +1850,13 @@ export class RelationshipEngine {
       }
 
       if (!this.isOpStale(writeOp)) {
-        this.setInTtlCache(counterpartyKind, counterpartyId, outcome.snapshot, now);
-        if (counterpartyKind === 'user') {
-          this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
-        }
+        await this.publishCommittedSnapshot(
+          counterpartyKind,
+          counterpartyId,
+          outcome.snapshot,
+          now,
+          writeOp,
+        );
       }
       if (outcome.event) {
         this.emitCommitTelemetry(
@@ -1995,7 +2138,11 @@ export class RelationshipEngine {
 
   /** Immediately evict all cached snapshots and avatar projections for a user. */
   invalidateUser(userId: string): void {
-    this.userInvalidationGen.set(userId, (this.userInvalidationGen.get(userId) ?? 0) + 1);
+    const prepMarker = this.userPrepMarkers.get(userId);
+    if (prepMarker) {
+      prepMarker.invalidated = true;
+      this.userPrepMarkers.delete(userId);
+    }
     const active = this.activeUserOps.get(userId);
     if (active) {
       for (const marker of active) {
@@ -2014,6 +2161,10 @@ export class RelationshipEngine {
   /** Immediately evict all cached snapshots and avatar projections (e.g. after `importFromSqlite` or Brain rotation). */
   clearCache(): void {
     this.invalidationGen += 1;
+    for (const prepMarker of this.userPrepMarkers.values()) {
+      prepMarker.invalidated = true;
+    }
+    this.userPrepMarkers.clear();
     for (const active of this.activeUserOps.values()) {
       for (const marker of active) {
         marker.invalidated = true;
