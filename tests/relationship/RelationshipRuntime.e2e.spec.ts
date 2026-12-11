@@ -7,7 +7,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-vi.mock('../../src/core/llm/providers/implementations/OpenAIProvider', async () => ({
+vi.mock('../../src/core/llm/providers/implementations/OpenAIProvider', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   OpenAIProvider: (await import('../../src/api/__tests__/helpers/stubProviders.js')).stubProviderClass('openai'),
 }));
 
@@ -81,6 +82,7 @@ afterEach(async () => {
     }
   }
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   while (dirs.length > 0) {
     try {
       fs.rmSync(dirs.pop()!, { recursive: true, force: true });
@@ -240,7 +242,10 @@ describe('Multi-user isolation, peer-agent segregation, durable persistence, har
 
   it('drains tracked-async writes before closing Brain on gmi() and resolves new Brain after close()', async () => {
     const apiKey = nextKey();
+    const embeddingKey = nextKey();
     script('openai', apiKey, { whole: true, replies: spareReplies() });
+    script('openai', embeddingKey, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', embeddingKey);
     const dbPath = tempFile('gmi-store.sqlite');
 
     const handle = gmi({
@@ -265,6 +270,117 @@ describe('Multi-user isolation, peer-agent segregation, durable persistence, har
 
     await handle.session('s2', { userId: 'alice' }).send('Thanks again, awesome work!');
     await handle.close();
+  });
+
+  it('keeps ## Relationship Context across multi-step legacy stream() tool calls and drains post-stream writes on close()', async () => {
+    const apiKey = nextKey();
+    const s = script('openai', apiKey, {
+      whole: true,
+      replies: [
+        reply.tools([{ id: 'tc-stream-1', name: 'lookup_status', args: {} }]),
+        reply.text('Everything is green.'),
+      ],
+    });
+    const relStore = new InMemoryRelationshipStore();
+
+    const a = agent({
+      runtime: 'legacy',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      systemBlocks: [{ text: 'Base system instructions.', cacheBreakpoint: true }],
+      soul: {
+        content:
+          '---\nname: StreamGuide\nagentId: stream-guide\nhardLimits:\n  - Never share internal secrets.\n---\nYou are a helpful guide.',
+      },
+      tools: [
+        {
+          name: 'lookup_status',
+          description: 'Checks current status',
+          inputSchema: { type: 'object', properties: {} },
+          execute: async () => ({ success: true, output: 'ok' }),
+        },
+      ],
+      relationship: { profile: 'friendly', writeMode: 'tracked-async', store: relStore },
+    });
+
+    // Seed off-neutral so ## Relationship Context renders
+    await a.recordRelationshipEvent!('alice', {
+      source: 'operator',
+      reasonCode: 'stream_seed',
+      deltas: { trust: 30, affection: 25 },
+    });
+
+    const stream = a
+      .session('s-stream', { userId: 'alice' })
+      .stream('Thank you so much, you are wonderful and brilliant! Please check status.');
+    let streamed = '';
+    for await (const chunk of stream.textStream) {
+      streamed += chunk;
+    }
+    expect(streamed).toContain('Everything is green.');
+
+    // Close immediately after stream completes -> must drain post-stream observeTurn write
+    await a.close();
+
+    // Both step 0 and post-tool step 1 must include ## Relationship Context before hardLimits
+    expect(s.seen).toHaveLength(2);
+    for (const call of s.seen) {
+      const sys = systemTextOfCall(call);
+      const relIdx = sys.indexOf('## Relationship Context');
+      const limIdx = sys.indexOf(`## ${HARD_LIMITS_HEADING}`);
+      expect(relIdx).toBeGreaterThan(-1);
+      expect(limIdx).toBeGreaterThan(relIdx);
+    }
+
+    // Post-stream observeTurn committed cleanly before close() returned
+    const afterClose = await relStore.getSnapshot('default', 'stream-guide', 'user', 'alice');
+    expect(afterClose).not.toBeNull();
+    expect(afterClose!.axes.trust).toBeGreaterThan(80);
+  });
+
+  it('prevents cross-user leakage on unscoped getAvatarBindings() across interleaved users on agent() and gmi()', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+
+    const handles: Agent[] = [
+      agent({
+        runtime: 'legacy',
+        provider: 'openai',
+        model: 'stub-model',
+        apiKey,
+        fallbackProviders: [],
+        relationship: { profile: 'friendly', writeMode: 'sync' },
+      }),
+      gmi({
+        provider: 'openai',
+        model: 'stub-model',
+        apiKey,
+        fallbackProviders: [],
+        relationship: { profile: 'friendly', writeMode: 'sync' },
+      }),
+    ];
+    for (const h of handles) {
+      closables.push(h);
+      await h.recordRelationshipEvent!('alice', {
+        source: 'operator',
+        reasonCode: 'warm_alice',
+        deltas: { trust: 35, affection: 30 },
+      });
+      await h.recordRelationshipEvent!('bob', {
+        source: 'operator',
+        reasonCode: 'strain_bob',
+        deltas: { trust: -30, tension: 45 },
+      });
+
+      expect(h.getAvatarBindings('alice').trust).toBeCloseTo(0.85, 5);
+      expect(h.getAvatarBindings('bob').trust).toBeCloseTo(0.20, 5);
+      // Unscoped call MUST return neutral zeros rather than bob's or alice's live state
+      expect(h.getAvatarBindings().trust).toBe(0);
+      expect(h.getAvatarBindings().affection).toBe(0);
+      expect(h.getAvatarBindings().relationshipWarmth).toBe(0);
+    }
   });
 
   it('reuses turnRelationshipResult across tool continuations without double-firing onDisclosureDue or double-scoring', async () => {

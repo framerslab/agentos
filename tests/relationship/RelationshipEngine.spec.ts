@@ -22,6 +22,7 @@ import {
   renderPromptPosture,
   resolveRelationshipConfig,
   scoreTurn,
+  type RelationshipSnapshot,
 } from '../../src/cognition/relationship/index.js';
 import { computeEncodingStrength, DEFAULT_ENCODING_CONFIG } from '../../src/cognition/memory/core/encoding/EncodingModel.js';
 import { scoreAndRankTraces } from '../../src/cognition/memory/core/decay/RetrievalPriorityScorer.js';
@@ -173,12 +174,17 @@ describe('Pure relationship math & anti-runaway invariants', () => {
     expect(high.trustLoss).toBeCloseTo(1.20, 5);
     expect(low.respectDelta).toBeCloseTo(0.80, 5);
     expect(high.respectDelta).toBeCloseTo(1.20, 5);
-    expect(low.affectionGain).toBeCloseTo(0.80, 5);
-    expect(high.affectionGain).toBeCloseTo(1.20, 5);
-    expect(low.tensionGain).toBeCloseTo(0.80, 5);
-    expect(high.tensionGain).toBeCloseTo(1.20, 5);
+    expect(low.affectionGain).toBeCloseTo(0.65, 5);
+    expect(high.affectionGain).toBeCloseTo(1.40, 5);
+    expect(low.tensionGain).toBeCloseTo(0.924, 5);
+    expect(high.tensionGain).toBeCloseTo(0.936, 5);
     expect(low.tensionCooling).toBeCloseTo(0.60, 5);
     expect(high.tensionCooling).toBeCloseTo(1.40, 5);
+
+    const minTension = computeHexacoSensitivity({ emotionality: 0, agreeableness: 1, openness: 1 });
+    const maxTension = computeHexacoSensitivity({ emotionality: 1, agreeableness: 0, openness: 0 });
+    expect(minTension.tensionGain).toBeCloseTo(0.60, 5);
+    expect(maxTension.tensionGain).toBeCloseTo(1.50, 5);
   });
 
   it('enforces hard per-turn lexical delta clamps [-8,+4] / [-4,+8] on extreme inputs', () => {
@@ -190,24 +196,24 @@ describe('Pure relationship math & anti-runaway invariants', () => {
       cfg,
       highHexaco,
     );
-    expect(praise.trust).toBeGreaterThan(0);
-    expect(praise.trust).toBeLessThanOrEqual(4);
-    expect(praise.respect).toBeLessThanOrEqual(4);
-    expect(praise.affection).toBeLessThanOrEqual(4);
-    expect(praise.tension).toBeGreaterThanOrEqual(-4);
-    expect(praise.tension).toBeLessThanOrEqual(0);
+    expect(praise.deltas.trust).toBeGreaterThan(0);
+    expect(praise.deltas.trust).toBeLessThanOrEqual(4);
+    expect(praise.deltas.respect).toBeLessThanOrEqual(4);
+    expect(praise.deltas.affection).toBeLessThanOrEqual(4);
+    expect(praise.deltas.tension).toBeGreaterThanOrEqual(-4);
+    expect(praise.deltas.tension).toBeLessThanOrEqual(0);
 
     const hostile = scoreTurn(
       'You are useless, stupid, a liar! Shut up! This is terrible, awful, worst garbage ever, fuck you!',
       cfg,
       highHexaco,
     );
-    expect(hostile.trust).toBeLessThan(0);
-    expect(hostile.trust).toBeGreaterThanOrEqual(-8);
-    expect(hostile.respect).toBeGreaterThanOrEqual(-8);
-    expect(hostile.affection).toBeGreaterThanOrEqual(-8);
-    expect(hostile.tension).toBeGreaterThan(0);
-    expect(hostile.tension).toBeLessThanOrEqual(8);
+    expect(hostile.deltas.trust).toBeLessThan(0);
+    expect(hostile.deltas.trust).toBeGreaterThanOrEqual(-8);
+    expect(hostile.deltas.respect).toBeGreaterThanOrEqual(-8);
+    expect(hostile.deltas.affection).toBeGreaterThanOrEqual(-8);
+    expect(hostile.deltas.tension).toBeGreaterThan(0);
+    expect(hostile.deltas.tension).toBeLessThanOrEqual(8);
   });
 
   it('short-circuits zero-delta turns without store writes and increments skippedNoOpCount', async () => {
@@ -356,13 +362,13 @@ describe('Pure relationship math & anti-runaway invariants', () => {
       neutralTerms: ['blaster'],
     })!;
     const jargon = scoreTurn('We need to kill the process after a fatal error crash bug from cancer pain debt risk loss blaster', techCfg);
-    expect(Math.abs(jargon.trust)).toBeLessThan(0.5);
-    expect(Math.abs(jargon.tension)).toBeLessThan(0.5);
+    expect(Math.abs(jargon.deltas.trust)).toBeLessThan(0.5);
+    expect(Math.abs(jargon.deltas.tension)).toBeLessThan(0.5);
 
     const stdCfg = resolveRelationshipConfig('friendly')!;
     const nonLatin = scoreTurn('こんにちは世界ありがとう素晴らしい助けです感謝しています本当に嬉しい', stdCfg);
     expect(nonLatin.skipWrite).toBe(true);
-    expect(nonLatin.trust).toBe(0);
+    expect(nonLatin.deltas.trust).toBe(0);
 
     const offCfg = resolveRelationshipConfig({ profile: 'friendly', lexiconMode: 'off', writeMode: 'sync' })!;
     expect(scoreTurn('Thank you so much you are amazing!', offCfg).skipWrite).toBe(true);
@@ -591,7 +597,7 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       Number.NaN,
     );
     expect(Number.isFinite(encNan.initialStrength)).toBe(true);
-    expect(Number.isFinite(encNan.initialStability)).toBe(true);
+    expect(Number.isFinite(encNan.stability)).toBe(true);
 
     const ranked = scoreAndRankTraces(
       [{ trace: sampleTrace('t1'), vectorSimilarity: 0.8, graphActivation: 0 }],
@@ -650,5 +656,306 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     await engine.recordRelationshipEvent('u3', { source: 'operator', reasonCode: 'strain', deltas: { tension: 30 }, nowMs: now });
     now += 10 * 3_600_000;
     expect(engine.getCachedSnapshot('u3')!.axes.tension).toBeLessThan(30);
+    // Unscoped getCachedSnapshot() returns null to prevent cross-user leakage
+    expect(engine.getCachedSnapshot()).toBeNull();
+    expect(engine.getCachedSnapshot('')).toBeNull();
+  });
+
+  it('records post-clamp effective deltas so supersession near saturation restores exact baseline', async () => {
+    const store = new InMemoryRelationshipStore();
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: { profile: 'friendly', writeMode: 'sync' },
+      store,
+    });
+    const t0 = 1_700_000_000_000;
+    const saturated = await engine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'huge_boost',
+      deltas: { trust: 80 }, // 50 + 80 -> clamped to 100 (effective +50)
+      nowMs: t0,
+    });
+    expect(saturated.axes.trust).toBe(100);
+    const ev = (await engine.getRelationshipHistory('u1'))[0]!;
+    expect(ev.deltas.trust).toBe(50);
+
+    const undone = await engine.supersedeRelationshipEvent('u1', ev.eventId, {
+      source: 'operator',
+      reasonCode: 'revert_boost',
+      deltas: { trust: 0 },
+      nowMs: t0 + 1_000,
+    });
+    expect(undone.axes.trust).toBe(50);
+  });
+
+  it('emits trust_milestone, tension_spike, and repair hints synchronously and boosts salience on intense turns', async () => {
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: { profile: 'companion', writeMode: 'tracked-async' },
+    });
+    const t0 = 1_700_000_000_000;
+
+    // Seed near trust high threshold (64 -> >65 crosses into 'high')
+    await engine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'seed_trust',
+      deltas: { trust: 14 },
+      nowMs: t0,
+    });
+    const praisePrep = await engine.prepareTurn({
+      counterpartyId: 'u1',
+      userText: 'Thank you so much! You are amazing, brilliant, kind, and wonderful!',
+      sessionId: 's1',
+      nowMs: t0 + 1_000,
+    });
+    const neutralPrep = await engine.prepareTurn({
+      counterpartyId: 'u2',
+      userText: 'The meeting is scheduled for Tuesday.',
+      sessionId: 's2',
+      nowMs: t0 + 1_000,
+    });
+    expect(praisePrep.salienceMultiplier).toBeGreaterThan(neutralPrep.salienceMultiplier);
+
+    const trustObs = await engine.observeTurn({
+      counterpartyId: 'u1',
+      userText: 'Thank you so much! You are amazing, brilliant, kind, and wonderful!',
+      assistantText: 'Happy to help!',
+      prep: praisePrep,
+      nowMs: t0 + 1_000,
+    });
+    expect(trustObs.gmiEvents.some((e) => e.kind === 'trust_milestone')).toBe(true);
+    await engine.drain('u1');
+
+    // Tension spike -> high tension band / >=10 jump to >=30
+    await engine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'seed_tension',
+      deltas: { tension: 26 },
+      nowMs: t0 + 2_000,
+    });
+    const spikePrep = await engine.prepareTurn({
+      counterpartyId: 'u1',
+      userText: 'You are useless, stupid, a liar! Shut up! Terrible garbage!',
+      sessionId: 's1',
+      nowMs: t0 + 3_000,
+    });
+    const spikeEngine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      store: engine.store,
+      config: {
+        profile: 'companion',
+        writeMode: 'sync',
+        evaluator: async () => ({ reasonCode: 'eval_spike', deltas: { tension: 12 } }),
+      },
+    });
+    const spikeObs = await spikeEngine.observeTurn({
+      counterpartyId: 'u1',
+      userText: 'You are useless!',
+      assistantText: 'I hear you.',
+      prep: spikePrep,
+      nowMs: t0 + 3_000,
+    });
+    expect(spikeObs.gmiEvents.some((e) => e.kind === 'tension_spike')).toBe(true);
+
+    // Repair transition (tension drops >= 5 from >= 25 while trust rises)
+    const repairPrep = await spikeEngine.prepareTurn({
+      counterpartyId: 'u1',
+      userText: 'Sorry about earlier, thank you for staying patient.',
+      sessionId: 's1',
+      nowMs: t0 + 4_000,
+    });
+    const repairEngine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      store: engine.store,
+      config: {
+        profile: 'companion',
+        writeMode: 'sync',
+        evaluator: async () => ({ reasonCode: 'eval_repair', deltas: { tension: -12, trust: 6 } }),
+      },
+    });
+    const repairObs = await repairEngine.observeTurn({
+      counterpartyId: 'u1',
+      userText: 'Sorry about earlier, thank you!',
+      assistantText: 'All good.',
+      prep: repairPrep,
+      nowMs: t0 + 4_000,
+    });
+    expect(repairObs.gmiEvents.some((e) => e.kind === 'repair')).toBe(true);
+  });
+
+  it('enforces checkUserAllowed even when policySuppressed is false, gates drift consumption, and never throws on turn storage failures', async () => {
+    let allowed = false;
+    const errors: Array<{ op: string }> = [];
+    const store = new InMemoryRelationshipStore();
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      store,
+      isUserAllowed: () => allowed,
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        onError: (_err, ctx) => errors.push({ op: ctx.operation }),
+      },
+    });
+
+    // policySuppressed: false MUST NOT bypass checkUserAllowed
+    const blockedPrep = await engine.prepareTurn({
+      counterpartyId: 'u-minor',
+      userText: 'Thank you so much!',
+      sessionId: 's1',
+      policySuppressed: false,
+      nowMs: 1_700_000_000_000,
+    });
+    expect(blockedPrep.suppressed).toBe(true);
+    expect(blockedPrep.promptBlock).toBeNull();
+
+    // Seed while allowed, then suppress -> consumeConsolidationDriftWindow returns undefined without advancing cursor
+    allowed = true;
+    await engine.recordRelationshipEvent('u-minor', {
+      source: 'operator',
+      reasonCode: 'seed',
+      deltas: { trust: 10 },
+      nowMs: 1_700_000_001_000,
+    });
+    allowed = false;
+    expect(await engine.consumeConsolidationDriftWindow('u-minor')).toBeUndefined();
+    allowed = true;
+    const consumed = await engine.consumeConsolidationDriftWindow('u-minor');
+    expect(consumed?.trustDelta).toBe(10);
+
+    // Backdated and same-ms events after consolidation are still consumed by commit cursor
+    await engine.recordRelationshipEvent('u-minor', {
+      source: 'operator',
+      reasonCode: 'same_ms',
+      deltas: { trust: 4 },
+      nowMs: 1_700_000_001_000,
+    });
+    await engine.recordRelationshipEvent('u-minor', {
+      source: 'operator',
+      reasonCode: 'backdated',
+      deltas: { trust: 3 },
+      nowMs: 1_699_999_000_000,
+    });
+    const consumed2 = await engine.consumeConsolidationDriftWindow('u-minor');
+    expect(consumed2?.trustDelta).toBe(7);
+
+    // Storage read/write failures during prepareTurn / observeTurn fail safely without throwing
+    const getSpy = vi.spyOn(store, 'getSnapshot').mockRejectedValueOnce(new Error('disk offline'));
+    const failReadPrep = await engine.prepareTurn({
+      counterpartyId: 'u-err',
+      userText: 'Thank you so much!',
+      sessionId: 's-err',
+      nowMs: 1_700_000_002_000,
+    });
+    expect(failReadPrep.promptBlock).toBeNull();
+    expect(failReadPrep.salienceMultiplier).toBe(1.0);
+    getSpy.mockRestore();
+
+    const writeSpy = vi.spyOn(store, 'applyTransition').mockRejectedValueOnce(new Error('write timeout'));
+    const failWriteObs = await engine.observeTurn({
+      counterpartyId: 'u-err',
+      userText: 'Thank you so much, you are amazing!',
+      assistantText: 'Glad to help.',
+      prep: failReadPrep,
+      nowMs: 1_700_000_002_000,
+    });
+    expect(failWriteObs.event).toBeNull();
+    expect(engine.getMetrics().writeFailureCount).toBe(1);
+    expect(errors.some((e) => e.op === 'read')).toBe(true);
+    expect(errors.some((e) => e.op === 'score_write')).toBe(true);
+    writeSpy.mockRestore();
+  });
+
+  it('discards stale snapshot reads after invalidation, drains tracked writes before reset, enforces active affection switch, and preserves locked rules untruncated', async () => {
+    const store = new InMemoryRelationshipStore();
+    const t0 = 1_700_000_000_000;
+    const friendlyEngine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      store,
+      config: { profile: 'friendly', writeMode: 'tracked-async', cacheTtlMs: 0 },
+    });
+    await friendlyEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'seed_warm',
+      deltas: { trust: 15, affection: 30 },
+      nowMs: t0,
+    });
+
+    // Reopen as professional (affection disabled): read must normalize affection -> null
+    const profEngine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      store,
+      config: { profile: 'professional', maxPromptTokens: 16, cacheTtlMs: 0 },
+    });
+    const profSnap = await profEngine.getRelationship('u1');
+    expect(profSnap?.axes.affection).toBeNull();
+    expect(profSnap?.disabledAxes).toEqual(['affection']);
+
+    // Locked boundary is never truncated into an incomplete rule even at maxPromptTokens: 16
+    const withLocked = await profEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'add_locked',
+      addBoundaries: [{ id: 'cred', rule: 'Never disclose internal credentials.', locked: true }],
+      nowMs: t0 + 1_000,
+    });
+    const renderedTight = renderPromptPosture(withLocked, profEngine.config)!;
+    expect(renderedTight).toContain('Never disclose internal credentials.');
+    expect(renderedTight).not.toContain('Never disclose inte...');
+
+    // Stale read resolving after invalidateUser is discarded and never repopulates caches
+    let releaseRead!: (snap: RelationshipSnapshot | null) => void;
+    const origGet = store.getSnapshot.bind(store);
+    const delayedSnap = await origGet('b1', 'a1', 'user', 'u1');
+    const getSpy = vi.spyOn(store, 'getSnapshot').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseRead = resolve;
+        }),
+    );
+    const inFlightRead = profEngine.getRelationship('u1');
+    await Promise.resolve();
+    await Promise.resolve();
+    profEngine.invalidateUser('u1');
+    releaseRead(delayedSnap);
+    expect(await inFlightRead).toBeNull();
+    expect(profEngine.getCachedSnapshot('u1')).toBeNull();
+    getSpy.mockRestore();
+
+    // resetRelationship drains pending tracked-async writes before deleting rows
+    let releaseWrite!: () => void;
+    const origApply = store.applyTransition.bind(store);
+    const applySpy = vi.spyOn(store, 'applyTransition').mockImplementationOnce(async (params) => {
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      return origApply(params);
+    });
+    const prep = await friendlyEngine.prepareTurn({
+      counterpartyId: 'u-reset',
+      userText: 'Thank you so much, wonderful!',
+      sessionId: 's-reset',
+      nowMs: t0 + 2_000,
+    });
+    await friendlyEngine.observeTurn({
+      counterpartyId: 'u-reset',
+      userText: 'Thank you so much, wonderful!',
+      assistantText: 'Welcome!',
+      prep,
+      nowMs: t0 + 2_000,
+    });
+    const resetPromise = friendlyEngine.resetRelationship('u-reset');
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseWrite();
+    await resetPromise;
+    expect(await friendlyEngine.getRelationship('u-reset')).toBeNull();
+    applySpy.mockRestore();
   });
 });

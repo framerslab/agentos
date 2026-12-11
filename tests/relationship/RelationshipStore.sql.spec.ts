@@ -272,7 +272,7 @@ describe('RelationshipStore SQLite durability, v3->v4 migration, and portability
 
     const imported = await dst.importFromSqlite(dumpPath, { strategy: 'merge' });
     expect(imported.tablesImported.agentos_relationships).toBe(1); // alice copied; bob kept newer
-    expect(imported.tablesImported.agentos_relationship_events).toBe(2);
+    expect(imported.tablesImported.agentos_relationship_events).toBe(1); // only alice's event; bob's losing fork event skipped
 
     dstEngine.clearCache();
     const aliceFork = await dstEngine.getRelationship('alice');
@@ -283,6 +283,9 @@ describe('RelationshipStore SQLite durability, v3->v4 migration, and portability
     const bobFork = await dstEngine.getRelationship('bob');
     expect(bobFork?.axes.trust).toBe(85); // preserved newer target snapshot (50 + 35)
     expect(await dstEngine.getRelationshipHistory('alice')).toHaveLength(1);
+    const bobHistory = await dstEngine.getRelationshipHistory('bob');
+    expect(bobHistory).toHaveLength(1);
+    expect(bobHistory[0]?.reasonCode).toBe('newer_local');
   });
 
   it('retries CAS conflicts up to MAX_CAS_RETRIES and throws RelationshipConcurrencyError on exhaustion', async () => {
@@ -372,17 +375,18 @@ describe('RelationshipStore SQLite durability, v3->v4 migration, and portability
     const brain = await Brain.openSqlite(dbPath, { brainId: 'b-cache' });
     openBrains.push({ brain, dbPath });
 
+    const now = 1_700_000_000_000;
     const engine = new RelationshipEngine({
       brainId: brain.brainId,
       agentId: 'a1',
-      config: 'friendly',
+      config: { profile: 'friendly', nowMs: () => now },
       store: new BrainRelationshipStore(brain),
     });
     await engine.recordRelationshipEvent('u1', {
       source: 'operator',
       reasonCode: 'init',
       deltas: { trust: 10 },
-      nowMs: 1_700_000_000_000,
+      nowMs: now,
     });
     await engine.getRelationship('u1');
     await engine.getRelationship('u1');
@@ -496,6 +500,142 @@ describe('RelationshipStore SQLite durability, v3->v4 migration, and portability
     engine.clearCache();
     const loaded = await engine.getRelationship('u1');
     expect(loaded?.axes.trust).toBe(65);
+  });
+
+  it('persists hysteresis bands across SQLite reload and keeps multi-agent retention & divergent supersession merges isolated', async () => {
+    const dbPath = tempSqlitePath('hysteresis-agents');
+    const brain = await Brain.openSqlite(dbPath, { brainId: 'b-hyst' });
+    openBrains.push({ brain, dbPath });
+
+    const t0 = 1_700_000_000_000;
+    const store = new BrainRelationshipStore(brain);
+    const shortAgent = new RelationshipEngine({
+      brainId: brain.brainId,
+      agentId: 'agent-short',
+      config: { profile: 'friendly', retentionDays: 1, nowMs: () => t0 },
+      store,
+    });
+    const longAgent = new RelationshipEngine({
+      brainId: brain.brainId,
+      agentId: 'agent-long',
+      config: { profile: 'friendly', retentionDays: 30, nowMs: () => t0 },
+      store,
+    });
+
+    // Move trust 50 -> 66 (enters 'high') -> 64 (hysteresis retains 'high' above 63)
+    await shortAgent.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'raise_high',
+      deltas: { trust: 16 },
+      nowMs: t0,
+    });
+    const afterDrop = await shortAgent.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'slight_dip',
+      deltas: { trust: -2 },
+      nowMs: t0 + 1_000,
+    });
+    expect(afterDrop.axes.trust).toBe(64);
+    expect(afterDrop.bands.trust).toBe('high');
+
+    // Fresh engine reading cold from SQLite must retain 'high' band via bands_json
+    const reloaded = new RelationshipEngine({
+      brainId: brain.brainId,
+      agentId: 'agent-short',
+      config: { profile: 'friendly', cacheTtlMs: 0, nowMs: () => t0 + 2_000 },
+      store: new BrainRelationshipStore(brain),
+    });
+    const coldSnap = await reloaded.getRelationship('u1');
+    expect(coldSnap?.axes.trust).toBe(64);
+    expect(coldSnap?.bands.trust).toBe('high');
+
+    // Multi-agent retention isolation: agent-long has 2-day-old events; agent-short prunes with 1-day cutoff + amortized 25th write
+    await longAgent.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'long_old',
+      deltas: { trust: 8 },
+      nowMs: t0 - 2 * 86_400_000,
+    });
+    for (let i = 0; i < 25; i += 1) {
+      await shortAgent.recordRelationshipEvent('u1', {
+        source: 'operator',
+        reasonCode: `short_tick_${i}`,
+        deltas: { trust: 0.1 },
+        nowMs: t0 + 10_000 + i * 1_000,
+      });
+    }
+    await shortAgent.pruneExpiredEvents(t0 - 86_400_000);
+    const longHistory = await longAgent.getRelationshipHistory('u1');
+    expect(longHistory).toHaveLength(1);
+    expect(longHistory[0]?.reasonCode).toBe('long_old');
+
+    // Divergent fork merge where BOTH forks supersede the SAME original event differently
+    const forkBasePath = tempSqlitePath('fork-base');
+    const forkAPath = tempSqlitePath('fork-a');
+    const forkBPath = tempSqlitePath('fork-b');
+    const dumpBase = tempSqlitePath('dump-base');
+    const dumpForkB = tempSqlitePath('dump-fork-b');
+
+    const baseBrain = await Brain.openSqlite(forkBasePath, { brainId: 'b-fork-shared' });
+    openBrains.push({ brain: baseBrain, dbPath: forkBasePath });
+    const baseEngine = new RelationshipEngine({
+      brainId: baseBrain.brainId,
+      agentId: 'a-merge',
+      config: 'friendly',
+      store: new BrainRelationshipStore(baseBrain),
+    });
+    await baseEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'orig_evt',
+      deltas: { trust: 20 },
+      nowMs: t0,
+    });
+    const origEventId = (await baseEngine.getRelationshipHistory('u1'))[0]!.eventId;
+    await baseBrain.exportToSqlite(dumpBase);
+
+    const forkA = await Brain.openSqlite(forkAPath, { brainId: 'b-fork-a' });
+    const forkB = await Brain.openSqlite(forkBPath, { brainId: 'b-fork-b' });
+    openBrains.push({ brain: forkA, dbPath: forkAPath }, { brain: forkB, dbPath: forkBPath });
+    await forkA.importFromSqlite(dumpBase, { strategy: 'replace' });
+    await forkB.importFromSqlite(dumpBase, { strategy: 'replace' });
+
+    const engA = new RelationshipEngine({
+      brainId: forkA.brainId,
+      agentId: 'a-merge',
+      config: 'friendly',
+      store: new BrainRelationshipStore(forkA),
+    });
+    const engB = new RelationshipEngine({
+      brainId: forkB.brainId,
+      agentId: 'a-merge',
+      config: 'friendly',
+      store: new BrainRelationshipStore(forkB),
+    });
+    // Fork A supersedes earlier (+5); Fork B supersedes later (+12) -> Fork B must win coherently
+    await engA.supersedeRelationshipEvent('u1', origEventId, {
+      source: 'operator',
+      reasonCode: 'fix_fork_a',
+      deltas: { trust: 5 },
+      nowMs: t0 + 10_000,
+    });
+    await engB.supersedeRelationshipEvent('u1', origEventId, {
+      source: 'operator',
+      reasonCode: 'fix_fork_b',
+      deltas: { trust: 12 },
+      nowMs: t0 + 20_000,
+    });
+    await forkB.exportToSqlite(dumpForkB);
+
+    await forkA.importFromSqlite(dumpForkB, { strategy: 'merge' });
+    engA.clearCache();
+    const mergedSnap = await engA.getRelationship('u1');
+    expect(mergedSnap?.axes.trust).toBe(62); // 50 + 12
+    const mergedHistory = await engA.getRelationshipHistory('u1');
+    expect(mergedHistory).toHaveLength(2);
+    expect(mergedHistory.some((e) => e.reasonCode === 'fix_fork_b')).toBe(true);
+    expect(mergedHistory.some((e) => e.reasonCode === 'fix_fork_a')).toBe(false);
+    const mergedSum = await engA.store.sumDeltasSince(forkA.brainId, 'a-merge', 'user', 'u1', 0);
+    expect(mergedSum.trustDelta).toBeCloseTo(12, 5);
   });
 });
 
