@@ -1,0 +1,654 @@
+/**
+ * @fileoverview Unit tests for the opt-in RelationshipEngine core:
+ * config normalization, fail-loud validation, pure HEXACO/decay/warmth/hysteresis/
+ * PAD/salience/prompt/scoring math, crisis & disclosure hooks, supersession
+ * algebra, finite-number guards, and LRU cache semantics.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import {
+  applyDecay,
+  clampDriftInput,
+  computeHexacoSensitivity,
+  createBaselineSnapshot,
+  deriveHysteresisBand,
+  deriveMemorySalience,
+  derivePadOffset,
+  deriveWarmth,
+  filterLearnableDriftProposals,
+  InMemoryRelationshipStore,
+  RELATIONSHIP_PRESETS,
+  RelationshipEngine,
+  renderPromptPosture,
+  resolveRelationshipConfig,
+  scoreTurn,
+} from '../../src/cognition/relationship/index.js';
+import { computeEncodingStrength, DEFAULT_ENCODING_CONFIG } from '../../src/cognition/memory/core/encoding/EncodingModel.js';
+import { scoreAndRankTraces } from '../../src/cognition/memory/core/decay/RetrievalPriorityScorer.js';
+import type { MemoryTrace } from '../../src/cognition/memory/core/types.js';
+import type { PersonalityDriftProposal } from '../../src/cognition/memory/mechanisms/PersonaDriftMechanism.js';
+
+function sampleTrace(id: string): MemoryTrace {
+  const now = 1_700_000_000_000;
+  return {
+    id,
+    type: 'episodic',
+    scope: 'user',
+    scopeId: 'u-1',
+    content: 'sample memory trace',
+    entities: [],
+    tags: [],
+    provenance: {
+      sourceType: 'user_statement',
+      sourceTimestamp: now - 10_000,
+      confidence: 0.9,
+      verificationCount: 1,
+    },
+    emotionalContext: {
+      valence: 0.4,
+      arousal: 0.5,
+      dominance: 0.2,
+      intensity: 0.4,
+      gmiMood: 'positive',
+    },
+    encodingStrength: 0.7,
+    stability: 3_600_000,
+    retrievalCount: 1,
+    lastAccessedAt: now - 10_000,
+    accessCount: 1,
+    reinforcementInterval: 3_600_000,
+    associatedTraceIds: [],
+    createdAt: now - 10_000,
+    updatedAt: now - 10_000,
+    isActive: true,
+  };
+}
+
+describe('RelationshipEngine configuration & fail-loud validation', () => {
+  it('returns null for omitted, false, or { enabled: false }', () => {
+    expect(resolveRelationshipConfig(undefined)).toBeNull();
+    expect(resolveRelationshipConfig(false)).toBeNull();
+    expect(resolveRelationshipConfig({ enabled: false })).toBeNull();
+    expect(resolveRelationshipConfig({ enabled: false, profile: 'companion' })).toBeNull();
+  });
+
+  it('normalizes bare true identically to professional preset', () => {
+    const fromTrue = resolveRelationshipConfig(true)!;
+    const fromProf = resolveRelationshipConfig('professional')!;
+    expect(fromTrue).not.toBeNull();
+    expect(fromTrue.profile).toBe('professional');
+    expect(fromTrue.axes.affection.enabled).toBe(false);
+    expect(fromTrue.lexiconMode).toBe('technical');
+    expect(fromTrue.consumers).toEqual({
+      promptContext: true,
+      moodCoupling: false,
+      memorySalience: false,
+      avatarBindings: true,
+      driftFeed: false,
+    });
+    expect({ ...fromTrue, neutralTerms: [...fromTrue.neutralTerms] }).toEqual({
+      ...fromProf,
+      neutralTerms: [...fromProf.neutralTerms],
+    });
+  });
+
+  it('configures friendly and companion presets with all 5 consumers and deep-frozen presets', () => {
+    const friendly = resolveRelationshipConfig('friendly')!;
+    const companion = resolveRelationshipConfig('companion')!;
+
+    expect(friendly.axes.affection.enabled).toBe(true);
+    expect(friendly.lexiconMode).toBe('standard');
+    expect(friendly.consumers).toEqual({
+      promptContext: true,
+      moodCoupling: true,
+      memorySalience: true,
+      avatarBindings: true,
+      driftFeed: true,
+    });
+    expect(friendly.disclosureIntervalMs).toBeUndefined();
+
+    expect(companion.axes.affection.enabled).toBe(true);
+    expect(companion.lexiconMode).toBe('standard');
+    expect(companion.consumers).toEqual(friendly.consumers);
+    expect(companion.disclosureIntervalMs).toBe(10_800_000);
+
+    expect(Object.isFrozen(RELATIONSHIP_PRESETS)).toBe(true);
+    expect(Object.isFrozen(RELATIONSHIP_PRESETS.professional)).toBe(true);
+    expect(Object.isFrozen(RELATIONSHIP_PRESETS.professional.axes)).toBe(true);
+    expect(Object.isFrozen(RELATIONSHIP_PRESETS.companion.consumers)).toBe(true);
+  });
+
+  it('fails loudly on invalid presets, out-of-range axes, bounds, customAxes, and blank IDs', async () => {
+    expect(() => resolveRelationshipConfig('invalid' as unknown as 'friendly')).toThrow(TypeError);
+    expect(() => resolveRelationshipConfig({ axes: { trust: { initial: -1 } } })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ axes: { trust: { initial: 101 } } })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ axes: { respect: { initial: Number.NaN } } })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ axes: { tension: { initial: Number.POSITIVE_INFINITY } } })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ maxPromptTokens: 121 })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ maxPromptTokens: 15 })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ maxEventsPerPair: 0 })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ retentionDays: 0 })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ disclosureIntervalMs: 0 })).toThrow(RangeError);
+    expect(() => resolveRelationshipConfig({ disclosureIntervalMs: -100 })).toThrow(RangeError);
+    expect(() =>
+      resolveRelationshipConfig({
+        customAxes: { mastery: { initial: 50, min: 100, max: 100 } },
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveRelationshipConfig({
+        customAxes: { trust: { initial: 50, min: 0, max: 100 } },
+      }),
+    ).toThrow(TypeError);
+
+    expect(() => new RelationshipEngine({ brainId: '   ', agentId: 'a1', config: 'friendly' })).toThrow(TypeError);
+    expect(() => new RelationshipEngine({ brainId: 'b1', agentId: '', config: 'friendly' })).toThrow(TypeError);
+    const engine = new RelationshipEngine({ brainId: 'b1', agentId: 'a1', config: 'friendly' });
+    await expect(engine.getRelationship('   ')).rejects.toThrow(TypeError);
+  });
+});
+
+describe('Pure relationship math & anti-runaway invariants', () => {
+  it('scales sensitivity directionally via HEXACO traits', () => {
+    const low = computeHexacoSensitivity({
+      honesty: 0,
+      emotionality: 0,
+      extraversion: 0,
+      agreeableness: 0,
+      conscientiousness: 0,
+      openness: 0,
+    });
+    const high = computeHexacoSensitivity({
+      honesty: 1,
+      emotionality: 1,
+      extraversion: 1,
+      agreeableness: 1,
+      conscientiousness: 1,
+      openness: 1,
+    });
+
+    expect(low.trustGain).toBeCloseTo(0.85, 5);
+    expect(high.trustGain).toBeCloseTo(1.15, 5);
+    expect(low.trustLoss).toBeCloseTo(0.80, 5);
+    expect(high.trustLoss).toBeCloseTo(1.20, 5);
+    expect(low.respectDelta).toBeCloseTo(0.80, 5);
+    expect(high.respectDelta).toBeCloseTo(1.20, 5);
+    expect(low.affectionGain).toBeCloseTo(0.80, 5);
+    expect(high.affectionGain).toBeCloseTo(1.20, 5);
+    expect(low.tensionGain).toBeCloseTo(0.80, 5);
+    expect(high.tensionGain).toBeCloseTo(1.20, 5);
+    expect(low.tensionCooling).toBeCloseTo(0.60, 5);
+    expect(high.tensionCooling).toBeCloseTo(1.40, 5);
+  });
+
+  it('enforces hard per-turn lexical delta clamps [-8,+4] / [-4,+8] on extreme inputs', () => {
+    const cfg = resolveRelationshipConfig('companion')!;
+    const highHexaco = { honesty: 1, emotionality: 1, extraversion: 1, agreeableness: 1, conscientiousness: 1, openness: 1 };
+
+    const praise = scoreTurn(
+      'Thank you so much! You are amazing, wonderful, brilliant, helpful, kind, awesome, love this, appreciate everything!',
+      cfg,
+      highHexaco,
+    );
+    expect(praise.trust).toBeGreaterThan(0);
+    expect(praise.trust).toBeLessThanOrEqual(4);
+    expect(praise.respect).toBeLessThanOrEqual(4);
+    expect(praise.affection).toBeLessThanOrEqual(4);
+    expect(praise.tension).toBeGreaterThanOrEqual(-4);
+    expect(praise.tension).toBeLessThanOrEqual(0);
+
+    const hostile = scoreTurn(
+      'You are useless, stupid, a liar! Shut up! This is terrible, awful, worst garbage ever, fuck you!',
+      cfg,
+      highHexaco,
+    );
+    expect(hostile.trust).toBeLessThan(0);
+    expect(hostile.trust).toBeGreaterThanOrEqual(-8);
+    expect(hostile.respect).toBeGreaterThanOrEqual(-8);
+    expect(hostile.affection).toBeGreaterThanOrEqual(-8);
+    expect(hostile.tension).toBeGreaterThan(0);
+    expect(hostile.tension).toBeLessThanOrEqual(8);
+  });
+
+  it('short-circuits zero-delta turns without store writes and increments skippedNoOpCount', async () => {
+    const store = new InMemoryRelationshipStore();
+    const spy = vi.spyOn(store, 'applyTransition');
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: { profile: 'friendly', writeMode: 'sync' },
+      store,
+    });
+    const prep = await engine.prepareTurn({
+      counterpartyId: 'u1',
+      userText: 'The meeting is scheduled for Tuesday at 3pm in room 4.',
+      sessionId: 's1',
+      nowMs: 1_700_000_000_000,
+    });
+    const obs = await engine.observeTurn({
+      counterpartyId: 'u1',
+      userText: 'The meeting is scheduled for Tuesday at 3pm in room 4.',
+      assistantText: 'Noted.',
+      prep,
+      nowMs: 1_700_000_000_000,
+    });
+
+    expect(obs.skipped).toBe(true);
+    expect(spy).not.toHaveBeenCalled();
+    expect(engine.getMetrics().skippedNoOpCount).toBe(1);
+    expect(engine.getMetrics().persistence).toBe('memory');
+  });
+
+  it('cools tension linearly with applyDecay, ignores clock skew, keeps plateaus, and never decays milestones/boundaries', () => {
+    const cfg = resolveRelationshipConfig({
+      profile: 'friendly',
+      customAxes: { familiarity: { initial: 10, min: 0, max: 100, decayPerHour: 2, baseline: 10 } },
+    })!;
+    const t0 = 1_700_000_000_000;
+    const base = createBaselineSnapshot({
+      brainId: 'b1',
+      agentId: 'a1',
+      counterpartyKind: 'user',
+      counterpartyId: 'u1',
+      config: cfg,
+      nowMs: t0,
+    });
+    const elevated = {
+      ...base,
+      axes: { trust: 80, respect: 75, affection: 70, tension: 40 },
+      customAxes: { familiarity: 50 },
+      milestones: [{ id: 'm1', label: 'First milestone', setAtMs: t0 }],
+      boundaries: [{ id: 'b1', rule: 'Stay factual', locked: true, setAtMs: t0 }],
+    };
+
+    // High agreeableness (A=1): cooling = 0.5 * (0.6 + 0.8 * 1) = 0.7 / hr -> 10 hrs = -7 tension
+    const after10h = applyDecay(elevated, t0 + 10 * 3_600_000, cfg, { agreeableness: 1 });
+    expect(after10h.axes.tension).toBeCloseTo(33, 5);
+    expect(after10h.axes.trust).toBe(80);
+    expect(after10h.axes.respect).toBe(75);
+    expect(after10h.axes.affection).toBe(70);
+    expect(after10h.customAxes.familiarity).toBeCloseTo(30, 5);
+    expect(after10h.milestones).toEqual(elevated.milestones);
+    expect(after10h.boundaries).toEqual(elevated.boundaries);
+
+    // Backward clock skew -> dtHours = 0
+    const skewed = applyDecay(elevated, t0 - 3_600_000, cfg, { agreeableness: 1 });
+    expect(skewed.axes.tension).toBe(40);
+    expect(skewed.customAxes.familiarity).toBe(50);
+  });
+
+  it('computes warmth over [0,1] for both enabled and null affection and enforces hysteresis deadbands', () => {
+    expect(deriveWarmth({ trust: 50, respect: 50, affection: 50, tension: 0 })).toBeCloseTo(0.5, 5);
+    expect(deriveWarmth({ trust: 50, respect: 50, affection: null, tension: 0 })).toBeCloseTo(0.5, 5);
+    expect(deriveWarmth({ trust: 100, respect: 100, affection: 100, tension: 0 })).toBe(1);
+    expect(deriveWarmth({ trust: 100, respect: 100, affection: null, tension: 0 })).toBe(1);
+    expect(deriveWarmth({ trust: 0, respect: 0, affection: 0, tension: 100 })).toBe(0);
+    expect(deriveWarmth({ trust: 0, respect: 0, affection: null, tension: 100 })).toBe(0);
+
+    // Hysteresis around 0.64 and 0.36
+    expect(deriveHysteresisBand(0.64, 'moderate')).toBe('moderate');
+    expect(deriveHysteresisBand(0.66, 'moderate')).toBe('high');
+    expect(deriveHysteresisBand(0.64, 'high')).toBe('high');
+    expect(deriveHysteresisBand(0.62, 'high')).toBe('moderate');
+
+    expect(deriveHysteresisBand(0.36, 'moderate')).toBe('moderate');
+    expect(deriveHysteresisBand(0.34, 'moderate')).toBe('low');
+    expect(deriveHysteresisBand(0.36, 'low')).toBe('low');
+    expect(deriveHysteresisBand(0.38, 'low')).toBe('moderate');
+  });
+
+  it('clamps derivePadOffset to [-0.25,+0.25] and deriveMemorySalience to [0.85,1.35]', () => {
+    const neutral = { axes: { trust: 50, respect: 50, affection: null, tension: 0 }, warmth: 0.5 };
+    expect(derivePadOffset(neutral)).toEqual({ valence: 0, arousal: 0, dominance: 0 });
+    expect(deriveMemorySalience(neutral, 0)).toBe(1);
+
+    const extremeHigh = { axes: { trust: 100, respect: 100, affection: 100, tension: 100 }, warmth: 1 };
+    const padHigh = derivePadOffset(extremeHigh);
+    expect(padHigh.valence).toBeGreaterThanOrEqual(-0.25);
+    expect(padHigh.valence).toBeLessThanOrEqual(0.25);
+    expect(padHigh.arousal).toBe(0.25);
+    expect(padHigh.dominance).toBeGreaterThanOrEqual(-0.25);
+    expect(padHigh.dominance).toBeLessThanOrEqual(0.25);
+    expect(deriveMemorySalience(extremeHigh, 10)).toBe(1.35);
+
+    const extremeLow = { axes: { trust: 0, respect: 0, affection: 0, tension: 0 }, warmth: 0 };
+    expect(deriveMemorySalience(extremeLow, 0)).toBe(0.85);
+  });
+
+  it('renders bounded prompt posture <=480 chars, prioritizes locked boundaries, omits affection when disabled', () => {
+    const profCfg = resolveRelationshipConfig({ profile: 'professional', maxPromptTokens: 40 })!;
+    const t0 = 1_700_000_000_000;
+    const base = createBaselineSnapshot({
+      brainId: 'b1',
+      agentId: 'a1',
+      counterpartyKind: 'user',
+      counterpartyId: 'u1',
+      config: profCfg,
+      nowMs: t0,
+    });
+    // Neutral with no milestones/boundaries -> null
+    expect(renderPromptPosture(base, profCfg)).toBeNull();
+
+    const rich = {
+      ...base,
+      axes: { trust: 85, respect: 80, affection: null, tension: 5 },
+      warmth: 0.8125,
+      stage: 'trusted' as const,
+      boundaries: [
+        { id: 'unlocked_1', rule: 'Unlocked filler rule that takes up extra characters in the budget.', locked: false, setAtMs: t0 },
+        { id: 'locked_1', rule: 'Never disclose internal credentials.', locked: true, setAtMs: t0 },
+      ],
+      milestones: [
+        { id: 'm1', label: 'Completed onboarding audit successfully.', setAtMs: t0 },
+      ],
+    };
+    const rendered = renderPromptPosture(rich, profCfg)!;
+    expect(rendered).not.toBeNull();
+    expect(rendered.startsWith('## Relationship Context')).toBe(true);
+    expect(rendered.length).toBeLessThanOrEqual(160);
+    expect(rendered).toContain('Never disclose internal credentials.');
+    expect(rendered.toLowerCase()).not.toContain('affection');
+  });
+
+  it('neutralizes technical/domain jargon, attenuates non-Latin text, and respects lexiconMode off', async () => {
+    const techCfg = resolveRelationshipConfig({
+      profile: 'professional',
+      neutralTerms: ['blaster'],
+    })!;
+    const jargon = scoreTurn('We need to kill the process after a fatal error crash bug from cancer pain debt risk loss blaster', techCfg);
+    expect(Math.abs(jargon.trust)).toBeLessThan(0.5);
+    expect(Math.abs(jargon.tension)).toBeLessThan(0.5);
+
+    const stdCfg = resolveRelationshipConfig('friendly')!;
+    const nonLatin = scoreTurn('こんにちは世界ありがとう素晴らしい助けです感謝しています本当に嬉しい', stdCfg);
+    expect(nonLatin.skipWrite).toBe(true);
+    expect(nonLatin.trust).toBe(0);
+
+    const offCfg = resolveRelationshipConfig({ profile: 'friendly', lexiconMode: 'off', writeMode: 'sync' })!;
+    expect(scoreTurn('Thank you so much you are amazing!', offCfg).skipWrite).toBe(true);
+
+    const engine = new RelationshipEngine({ brainId: 'b1', agentId: 'a1', config: offCfg });
+    const updated = await engine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'manual_boost',
+      deltas: { trust: 12 },
+      nowMs: 1_700_000_000_000,
+    });
+    expect(updated.axes.trust).toBe(62);
+  });
+});
+
+describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
+  it('fails closed atomically on onCrisisSignal active or throwing, with zero-PII onCrisisBypassed and hook error routing', async () => {
+    const errors: Array<{ op: string }> = [];
+    const bypassMetas: Array<Record<string, unknown>> = [];
+    const evaluator = vi.fn(async () => ({ deltas: { trust: 4 }, reasonCode: 'eval.positive' }));
+
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: {
+        profile: 'companion',
+        writeMode: 'sync',
+        evaluator,
+        onCrisisSignal: ({ text }) => {
+          if (text.includes('THROW')) throw new Error('classifier unavailable');
+          return { active: text.includes('CRISIS') };
+        },
+        onCrisisBypassed: (meta) => {
+          bypassMetas.push({ ...meta });
+          if (meta.count === 2) throw new Error('telemetry sink offline');
+        },
+        onError: (_err, ctx) => {
+          errors.push({ op: ctx.operation });
+        },
+      },
+    });
+
+    // Seed an initial warm state so we verify crisis zeroes live avatar cache
+    await engine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'seed_warm',
+      deltas: { trust: 30, affection: 30 },
+      nowMs: 1_700_000_000_000,
+    });
+    expect(engine.getCachedSnapshot('u1')?.axes.trust).toBe(80);
+
+    // Case 1: explicit active crisis
+    const prep1 = await engine.prepareTurn({
+      counterpartyId: 'u1',
+      userText: 'CRISIS help me right now',
+      sessionId: 's1',
+      nowMs: 1_700_000_001_000,
+    });
+    expect(prep1.crisisActive).toBe(true);
+    expect(prep1.promptBlock).toBeNull();
+    expect(prep1.padOffset).toBeNull();
+    expect(prep1.salienceMultiplier).toBe(1);
+    expect(engine.getCachedSnapshot('u1')).toBeNull();
+    const obs1 = await engine.observeTurn({
+      counterpartyId: 'u1',
+      userText: 'CRISIS help me right now',
+      assistantText: 'Support resources',
+      prep: prep1,
+      nowMs: 1_700_000_001_000,
+    });
+    expect(obs1.skipped).toBe(true);
+    expect(evaluator).not.toHaveBeenCalled();
+
+    // Case 2: onCrisisSignal throws AND onCrisisBypassed throws -> still fails closed safely
+    const prep2 = await engine.prepareTurn({
+      counterpartyId: 'u1',
+      userText: 'THROW trigger',
+      sessionId: 's1',
+      nowMs: 1_700_000_002_000,
+    });
+    expect(prep2.crisisActive).toBe(true);
+    expect(prep2.suppressScoring).toBe(true);
+    expect(prep2.suppressPrompt).toBe(true);
+    expect(engine.getMetrics().crisisBypassCount).toBe(2);
+    expect(bypassMetas).toHaveLength(2);
+    expect(Object.keys(bypassMetas[0]!).sort()).toEqual(['count', 'timestampMs']);
+    expect(errors.every((e) => e.op === 'hook')).toBe(true);
+    expect(errors.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('tracks onDisclosureDue purely via nowMs with backward skew protection and clearSessionState reset', async () => {
+    const calls: Array<{ reason: string; elapsedMs: number }> = [];
+    let t = 1_700_000_000_000;
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: {
+        profile: 'companion',
+        disclosureIntervalMs: 3_600_000,
+        nowMs: () => t,
+        onDisclosureDue: (ctx) => {
+          calls.push({ reason: ctx.reason, elapsedMs: ctx.elapsedMs });
+        },
+      },
+    });
+
+    await engine.prepareTurn({ counterpartyId: 'u1', userText: 'hi', sessionId: 's1', nowMs: t });
+    expect(calls).toEqual([{ reason: 'session_start', elapsedMs: 0 }]);
+
+    // Below interval -> silent
+    t += 1_800_000;
+    await engine.prepareTurn({ counterpartyId: 'u1', userText: 'hi', sessionId: 's1', nowMs: t });
+    expect(calls).toHaveLength(1);
+
+    // Backward clock skew -> never negative elapsedMs, never fires spuriously
+    t -= 3_600_000;
+    await engine.prepareTurn({ counterpartyId: 'u1', userText: 'hi', sessionId: 's1', nowMs: t });
+    expect(calls).toHaveLength(1);
+
+    // Advance >= interval from skewed anchor -> fires interval_elapsed
+    t += 3_600_000;
+    await engine.prepareTurn({ counterpartyId: 'u1', userText: 'hi', sessionId: 's1', nowMs: t });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual({ reason: 'interval_elapsed', elapsedMs: 3_600_000 });
+
+    // Clearing session state triggers fresh session_start
+    engine.clearSessionState('s1');
+    t += 1_000;
+    await engine.prepareTurn({ counterpartyId: 'u1', userText: 'hi', sessionId: 's1', nowMs: t });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.reason).toBe('session_start');
+  });
+
+  it('supersedes events algebraically without mutating original event, clamps customAxes, and blocks double-supersession', async () => {
+    const store = new InMemoryRelationshipStore();
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: {
+        profile: 'professional', // affection disabled -> must stay null
+        customAxes: { mastery: { initial: 10, min: 0, max: 20 } },
+      },
+      store,
+    });
+
+    const t0 = 1_700_000_000_000;
+    await engine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'initial_credit',
+      deltas: { trust: 20, customAxes: { mastery: 8 } }, // 10 + 8 = 18
+      nowMs: t0,
+    });
+    const history1 = await engine.getRelationshipHistory('u1');
+    expect(history1).toHaveLength(1);
+    const origEventId = history1[0]!.eventId;
+
+    const afterSupersede = await engine.supersedeRelationshipEvent('u1', origEventId, {
+      source: 'operator',
+      reasonCode: 'correction_down',
+      deltas: { trust: 5, affection: 15, customAxes: { mastery: -20 } }, // net -28 -> clamped to min 0
+      nowMs: t0 + 1_000,
+    });
+
+    expect(afterSupersede.axes.trust).toBe(55); // 50 + 20 + (5 - 20) = 55
+    expect(afterSupersede.axes.affection).toBeNull();
+    expect(afterSupersede.customAxes.mastery).toBe(0); // clamped to [0, 20]
+
+    // Algebraic sumDeltasSince matches replacement directly: 20 + (-15) = 5
+    const sum = await store.sumDeltasSince('b1', 'a1', 'user', 'u1', 0);
+    expect(sum.trustDelta).toBeCloseTo(5, 5);
+    expect(sum.affectionDelta).toBe(0);
+
+    // Original event remains untouched
+    const history2 = await engine.getRelationshipHistory('u1');
+    expect(history2).toHaveLength(2);
+    expect(history2.find((e) => e.eventId === origEventId)?.deltas.trust).toBe(20);
+    expect(history2.find((e) => e.supersedesEventId === origEventId)?.deltas.trust).toBe(-15);
+
+    // Double supersession & missing eventId rejected
+    await expect(
+      engine.supersedeRelationshipEvent('u1', origEventId, {
+        source: 'operator',
+        reasonCode: 'duplicate_fix',
+        deltas: { trust: 0 },
+      }),
+    ).rejects.toThrow(/already been superseded/i);
+    await expect(
+      engine.supersedeRelationshipEvent('u1', 'nonexistent-evt', {
+        source: 'operator',
+        reasonCode: 'missing_fix',
+        deltas: { trust: 0 },
+      }),
+    ).rejects.toThrow(/not found/i);
+  });
+
+  it('guards NaN/Infinity across all math, EncodingModel, RetrievalPriorityScorer, explicit APIs, and buggy evaluators', async () => {
+    expect(Number.isFinite(deriveWarmth({ trust: Number.NaN, respect: Number.POSITIVE_INFINITY, affection: Number.NaN, tension: Number.NaN }))).toBe(true);
+    expect(derivePadOffset({ axes: { trust: Number.NaN, respect: Number.NaN, affection: Number.NaN, tension: Number.NaN }, warmth: Number.NaN })).toEqual({
+      valence: 0,
+      arousal: 0,
+      dominance: 0,
+    });
+    expect(deriveMemorySalience({ axes: { trust: Number.NaN, respect: Number.NaN, affection: null, tension: Number.NaN }, warmth: Number.NaN }, Number.NaN)).toBe(1);
+    expect(clampDriftInput({ trustDelta: Number.NaN, respectDelta: 999, affectionDelta: -999, tensionDelta: Number.POSITIVE_INFINITY }, false)).toEqual({
+      trustDelta: 0,
+      respectDelta: 25,
+      affectionDelta: 0,
+      tensionDelta: 0,
+    });
+
+    // OPERATOR_ONLY_TRAITS locked
+    const proposals: PersonalityDriftProposal[] = [
+      { trait: 'honesty', currentValue: 0.7, proposedDelta: -0.05, reason: 'rel', confidence: 0.9 },
+      { trait: 'emotionality', currentValue: 0.5, proposedDelta: 0.05, reason: 'rel', confidence: 0.9 },
+      { trait: 'agreeableness', currentValue: 0.5, proposedDelta: 0.05, reason: 'rel', confidence: 0.9 },
+    ];
+    expect(filterLearnableDriftProposals(proposals).map((p) => p.trait)).toEqual(['agreeableness']);
+
+    // EncodingModel & RetrievalPriorityScorer NaN safety
+    const encNan = computeEncodingStrength(
+      { valence: 0.2, arousal: 0.3, dominance: 0.1 },
+      { honesty: 0.5, emotionality: 0.5, extraversion: 0.5, agreeableness: 0.5, conscientiousness: 0.5, openness: 0.5 },
+      { hasNovelty: false, hasProcedure: false, hasEmotion: false, hasSocialContent: false, hasCooperation: false, hasEthicalContent: false, hasContradiction: false, topicRelevance: 0.5 },
+      0,
+      DEFAULT_ENCODING_CONFIG,
+      Number.NaN,
+    );
+    expect(Number.isFinite(encNan.initialStrength)).toBe(true);
+    expect(Number.isFinite(encNan.initialStability)).toBe(true);
+
+    const ranked = scoreAndRankTraces(
+      [{ trace: sampleTrace('t1'), vectorSimilarity: 0.8, graphActivation: 0 }],
+      { currentMood: { valence: 0, arousal: 0, dominance: 0 }, now: 1_700_000_000_000, relationshipSalience: Number.NaN },
+    );
+    expect(Number.isFinite(ranked[0]!.retrievalScore)).toBe(true);
+
+    // Explicit APIs reject NaN and undeclared customAxes; buggy evaluator routes to onError safely
+    const hookErrors: Error[] = [];
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        evaluator: async () => ({ deltas: { trust: Number.NaN }, reasonCode: 'bad_eval' }),
+        onError: (err) => hookErrors.push(err),
+      },
+    });
+    await expect(
+      engine.recordRelationshipEvent('u1', { source: 'operator', reasonCode: 'bad_num', deltas: { trust: Number.NaN } }),
+    ).rejects.toThrow(RangeError);
+    await expect(
+      engine.recordRelationshipEvent('u1', { source: 'operator', reasonCode: 'bad_custom', deltas: { customAxes: { undeclared: 5 } } }),
+    ).rejects.toThrow(TypeError);
+
+    const prep = await engine.prepareTurn({ counterpartyId: 'u1', userText: 'hello', sessionId: 's1', nowMs: 1_700_000_000_000 });
+    await expect(
+      engine.observeTurn({ counterpartyId: 'u1', userText: 'hello', assistantText: 'hi', prep, nowMs: 1_700_000_000_000 }),
+    ).resolves.toBeDefined();
+    expect(hookErrors.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('enforces LRU cacheMaxEntries on lastObservedSnapshots and applies live decay on getCachedSnapshot()', async () => {
+    let now = 1_700_000_000_000;
+    const engine = new RelationshipEngine({
+      brainId: 'b1',
+      agentId: 'a1',
+      config: {
+        profile: 'friendly',
+        cacheMaxEntries: 2,
+        nowMs: () => now,
+      },
+    });
+
+    await engine.recordRelationshipEvent('u1', { source: 'operator', reasonCode: 'seed', deltas: { tension: 40 }, nowMs: now });
+    await engine.recordRelationshipEvent('u2', { source: 'operator', reasonCode: 'seed', deltas: { trust: 10 }, nowMs: now });
+    await engine.recordRelationshipEvent('u3', { source: 'operator', reasonCode: 'seed', deltas: { trust: 20 }, nowMs: now });
+
+    // u1 evicted due to cacheMaxEntries: 2
+    expect(engine.getCachedSnapshot('u1')).toBeNull();
+    expect(engine.getCachedSnapshot('u2')?.axes.trust).toBe(60);
+    expect(engine.getCachedSnapshot('u3')?.axes.trust).toBe(70);
+
+    // Live decay on getCachedSnapshot() for u3
+    await engine.recordRelationshipEvent('u3', { source: 'operator', reasonCode: 'strain', deltas: { tension: 30 }, nowMs: now });
+    now += 10 * 3_600_000;
+    expect(engine.getCachedSnapshot('u3')!.axes.tension).toBeLessThan(30);
+  });
+});

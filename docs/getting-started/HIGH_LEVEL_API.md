@@ -1719,7 +1719,7 @@ const snapshot = await assistant.getRelationship?.('alice');
 await assistant.recordRelationshipEvent?.('alice', {
   source: 'operator',
   reasonCode: 'onboarding_verified',
-  trust: 10,
+  deltas: { trust: 10 },
 });
 ```
 
