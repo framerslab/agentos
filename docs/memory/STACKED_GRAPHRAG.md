@@ -24,7 +24,7 @@ flowchart TD
     Q --> L1["Layer 1: Entity-graph spreading activation (co_occurs bridges)"]
     Q --> L2["Layer 2: Per-scope GraphRAGEngine localSearch"]
 
-    L1 -->|"graphActivation signal (weight 0.10) + Related Context associations"| D
+    L1 -->|"graphActivation signal (weight 0.10)"| D
     L2 -->|"graph_rag leg (1-hop trace IDs, RRF weight 0.25)"| F["RRF fusion + optional cross-encoder rerank"]
     D --> F
     L --> F
@@ -38,7 +38,7 @@ flowchart TD
 
 | Stack level | What runs | Extra LLM calls | Best suited for |
 |---|---|---|---|
-| **Baseline dense** | Dense cognitive vector recall + Ebbinghaus decay + 6-signal composite (`graphActivation` = 0) | `0` | Short histories, lowest latency |
+| **Baseline dense** | Dense cognitive vector recall + Ebbinghaus decay + 6-signal composite (entity-graph activation disabled; default trace co-activation graph still active unless `graph.disabled: true`) | `0` | Short histories, lowest latency |
 | **+ Layer 1 (`graphActivation: true`)** | Baseline + heuristic entity extraction + scoped `co_occurs` bridge edges + ACT-R spreading activation | `0` | Multi-entity recall across turns where names/projects link separate episodes |
 | **+ Hybrid (`recall: { retrieval: 'hybrid' }`)** | Dense + lexical/BM25 exact-words leg fused by RRF | `0` | Exact codes, names, dates, identifiers, and mixed semantic + keyword recall |
 | **+ Layer 2 (`graphRag: true`)** | Isolated per-scope `GraphRAGEngine` with pattern extraction + entity embeddings + community clustering + `graph_rag` RRF leg + verified summaries | `0` (uses embeddings only) | Multi-hop relational queries across long per-user or per-thread histories |
@@ -103,7 +103,7 @@ const assistant = gmi({
 ### On `CognitiveMemoryManager` directly
 
 ```ts
-import { CognitiveMemoryManager } from '@framers/agentos';
+import { CognitiveMemoryManager } from '@framers/agentos/memory';
 
 const manager = new CognitiveMemoryManager();
 await manager.initialize({
@@ -135,7 +135,7 @@ When `memory.graphActivation: true` (or `CognitiveMemoryConfig.enableGraphActiva
 
 1. **Encode-time entity extraction (zero LLM cost):** When a trace is encoded without explicit `trace.entities`, `CognitiveMemoryManager` extracts heuristic entity mentions from the trace content and records them on the trace.
 2. **Scoped `co_occurs` bridge edges:** `MemoryStore` upserts entity nodes into the `KnowledgeGraph` and writes scoped `related_to:co_occurs` relations connecting co-occurring entities with their originating trace IDs. Edges remain bound to their `(scope, scopeId)` so entities from one user or thread never activate traces in another.
-3. **Query-time spreading activation:** At recall time, query entities seed Anderson ACT-R spreading activation (`SpreadingActivation.ts`). Activation propagates across linked entities and episodic memory nodes, feeding the `graphActivation` composite scoring signal (default weight `0.10`) and optional 1-hop related associations rendered in `Related Context`.
+3. **Query-time spreading activation:** At recall time, query entities seed Anderson ACT-R spreading activation (`SpreadingActivation.ts`). Activation propagates across linked entities and episodic memory nodes, feeding the `graphActivation` composite scoring signal (default weight `0.10`). (Separate trace-seeded 1-hop associations in `Related Context` start from retrieved trace IDs rather than query-entity walks.)
 4. **Refile & migration consistency:** When a trace moves scopes via `refileScope()` or migrates legacy scope keys via `ensureEncodedScopeIds()`, `MemoryStore` sweeps stale trace-scoped co-occurrence edges and rebuilds activation edges under the destination scope so bridge boosts survive migrations while actual deletions leave no orphan edges behind.
 
 ---
@@ -180,8 +180,8 @@ Because reranking, prompt assembly, and budget rerenders can await asynchronous 
 5. **Deletion fencing & timeout detachment:**
    - `beginDeleting()` / `endDeleting()` fences trace IDs while `forgetUserMemory` or soft-deletes execute so concurrent recalls cannot re-ingest tombstoned rows.
    - `forgetTraces()` skips unrelated scopes, verifies complete removal on affected scopes, and resets the scope's GraphRAG index if removal fails or is incomplete.
-   - Every scope flush and search enforces `queryTimeoutMs` (default `15000`, capped at Node's 32-bit timer max `2_147_483_647`) with an unref'd timer. Timed-out scope queues detach cleanly from the active scope map so shutdown and GDPR erasure never deadlock on a hung `llmInvoker`.
-   - Non-fatal failures log error names/codes via `contentSafeConsole` (never user text, query text, or memory contents) and degrade cleanly to baseline recall.
+   - Every scope flush and search enforces `queryTimeoutMs` (default `15000`, maximum accepted value `2_147_483_647`; values above the maximum throw a `TypeError`) with an unref'd timer. Timed-out scope queues detach cleanly from the active scope map so shutdown and GDPR erasure never deadlock on a hung `llmInvoker`.
+   - Non-fatal failures degrade cleanly to baseline recall and log compact error labels (`name`/`code`, omitting raw message bodies and prompt/memory text) via `contentSafeConsole`.
 
 ---
 
@@ -206,7 +206,7 @@ Because reranking, prompt assembly, and budget rerenders can await asynchronous 
 | `weight` | `number` | `0.25` | RRF weight assigned to the `graph_rag` recall leg under `retrieval: 'hybrid'`. |
 | `minRelevance` | `number` | `0.25` | Minimum entity similarity threshold in `localSearch()`. |
 | `includeContext` | `boolean` | `true` | Appends verified entity/relationship/community summary lines into `Related Context` during prompt assembly. |
-| `queryTimeoutMs` | `number` | `15000` | Wall-clock timeout in milliseconds for one GraphRAG flush + search pass (capped at `2_147_483_647`). Timed-out scopes degrade cleanly without hanging deletion or shutdown. |
+| `queryTimeoutMs` | `number` | `15000` | Wall-clock timeout in milliseconds for one GraphRAG flush + search pass (maximum accepted value `2_147_483_647`; larger values throw a `TypeError`). Timed-out scopes degrade cleanly without hanging deletion or shutdown. |
 
 ---
 
