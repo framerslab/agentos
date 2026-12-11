@@ -86,18 +86,43 @@ describe('MiniMax Chat Completions transport', () => {
     return instance;
   }
 
+  it('rejects inline reasoning for M4 before any HTTP request', async () => {
+    const instance = await provider();
+    await expect(instance.generateCompletion('MiniMax-M4', [], {
+      customModelParams: { reasoning_split: false },
+    })).rejects.toThrow(RangeError);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('caps an oversized M4 output budget and preserves smaller budgets', async () => {
+    const instance = await provider();
+    for (const [requested, expected] of [[262_145, 262_144], [128, 128]]) {
+      await instance.generateCompletion('MiniMax-M4', [], { maxTokens: requested });
+      expect(requests.at(-1)?.body.max_tokens).toBe(expected);
+    }
+  });
+
   it('defaults to Flash and lists current models without requesting a /models endpoint', async () => {
     const instance = await provider();
     expect(instance.defaultModelId).toBe(FLASH);
-    expect((await instance.listAvailableModels()).map(model => model.modelId)).toEqual([FLASH, 'MiniMax-M3']);
-    expect((await instance.listAvailableModels({ capability: 'vision_input' })).length).toBe(2);
+    expect((await instance.listAvailableModels()).map(model => model.modelId)).toEqual([FLASH, 'MiniMax-M4', 'MiniMax-M3']);
+    expect((await instance.listAvailableModels({ capability: 'vision_input' })).length).toBe(3);
     expect(await instance.listAvailableModels({ capability: 'embeddings' })).toEqual([]);
+    expect(await instance.getModelInfo('MiniMax-M4')).toMatchObject({ contextWindowSize: 1_000_000, outputTokenLimit: 262_144, isDefaultModel: false });
     expect(await instance.getModelInfo(FLASH)).toMatchObject({ contextWindowSize: 1_000_000, isDefaultModel: true });
     expect(requests).toEqual([]);
     expect(PROVIDER_DEFAULTS.minimax).toMatchObject({ text: FLASH, cheap: FLASH, image: 'image-01' });
     expect(PROVIDER_DEFAULTS.openai.text).toBe('gpt-4o');
     const assignments = new ProviderAssignmentEngine(['minimax']).assign([{ id: 'work', type: 'agent' } as any], { strategy: 'best' });
     expect(assignments[0]).toMatchObject({ provider: 'minimax', model: FLASH });
+  });
+
+  it.each(['low', 'medium', 'high', 'xhigh', 'max'] as const)('sends M4 effort %s over Chat Completions', async effort => {
+    const instance = await provider();
+    await instance.generateCompletion('MiniMax-M4', [{ role: 'user', content: 'Hello' }], { effort });
+    expect(requests[0].body).toMatchObject({ model: 'MiniMax-M4', reasoning_effort: effort });
+    await expect(instance.generateCompletion('MiniMax-M4', [], { thinking: false })).rejects.toThrow(RangeError);
+    expect(requests).toHaveLength(1);
   });
 
   it('guards catalog access before initialization', async () => {
@@ -186,7 +211,7 @@ describe('MiniMax Chat Completions transport', () => {
     { customModelParams: { service_tier: 'fast' } },
   ])('rejects unsupported Flash controls before HTTP: %j', async options => {
     const instance = await provider();
-    await expect(instance.generateCompletion(FLASH, [], options as any)).rejects.toThrow(/MiniMax-M3.1-Flash/);
+    await expect(instance.generateCompletion(FLASH, [], options as any)).rejects.toThrow(RangeError);
     expect(requests).toEqual([]);
   });
 

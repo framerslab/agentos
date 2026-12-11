@@ -120,7 +120,7 @@ When neither `provider` nor `model` is given, AgentOS checks configured runtimes
 (`OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` → `OPPER_API_KEY` → `which claude` → `which gemini` → `OLLAMA_BASE_URL`). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset, as the call reads it, so detection goes on to the next runtime. Or call `setDefaultProvider({ provider, apiKey })` once at boot to skip env vars entirely; every subsequent function inherits that default while still letting inline `apiKey` win when supplied.
 
 MiniMax text requests default to `MiniMax-M3.1-Flash`; the current catalog also includes
-`MiniMax-M3`. Both accept image input and tools. Explicit model IDs, including saved
+`MiniMax-M4` and `MiniMax-M3`. All three accept image input and tools. Explicit model IDs, including saved
 legacy or custom IDs, remain unchanged. Set `MINIMAX_API_KEY` and optionally
 `MINIMAX_BASE_URL` (`https://api.minimax.io/v1` by default, or `https://api.minimax.cn/v1` for
 China, the root [MiniMax's China documentation](https://platform.minimax.cn/docs/api-reference/text-openai-api)
@@ -128,12 +128,12 @@ names; the older China root `https://api.minimaxi.com/v1` is accepted too). For 
 
 ```ts
 await generateText({ provider: 'minimax', prompt: 'Explain this briefly.', effort: 'high' });
-await generateText({ model: 'minimax:MiniMax-M3', prompt: 'Explain this briefly.' });
+await generateText({ model: 'minimax:MiniMax-M4', prompt: 'Explain this briefly.', effort: 'high' });
 ```
 
-Flash always uses adaptive thinking. Its allowed `effort` values are `low`, `medium`,
+M4 and Flash always use adaptive thinking. Their allowed `effort` values are `low`, `medium`,
 `high`, `xhigh`, and `max`; omitting effort leaves the server default in place.
-`thinking: false`, `service_tier`, and `reasoning_split: false` are rejected for Flash.
+M4 and Flash reject `thinking: false` and `reasoning_split: false`. Flash also rejects `service_tier`.
 Tool continuations preserve separate reasoning content, and image URL/data-URL parts
 are forwarded through the Chat Completions API. See the
 [MiniMax OpenAI API reference](https://platform.minimax.io/docs/api-reference/text-openai-api).

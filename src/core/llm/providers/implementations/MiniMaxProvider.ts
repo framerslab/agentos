@@ -12,8 +12,9 @@ import { keyPoolStrategyFromEnv } from '../../../providers/ApiKeyPool';
 /** Configuration for MiniMax's OpenAI-compatible Chat Completions transport. */
 export type MiniMaxProviderConfig = OpenAIProviderConfig;
 
-const CURRENT_MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M3'];
-const FLASH_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CURRENT_MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'];
+const M4_OUTPUT_TOKEN_LIMIT = 262_144;
+const ADAPTIVE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /**
  * MiniMax's text models over its OpenAI-compatible Chat Completions API.
@@ -61,6 +62,7 @@ export class MiniMaxProvider extends OpenAIProvider {
       capabilities: ['chat', 'tool_use', 'vision_input'],
       contextWindowSize: 1_000_000,
       ...(modelId === 'MiniMax-M3.1-Flash' ? { outputTokenLimit: 524_288 } : {}),
+      ...(modelId === 'MiniMax-M4' ? { outputTokenLimit: M4_OUTPUT_TOKEN_LIMIT } : {}),
       supportsStreaming: true,
       isDefaultModel: modelId === this.defaultModelId,
       status: 'active',
@@ -95,6 +97,9 @@ export class MiniMaxProvider extends OpenAIProvider {
     stream: boolean,
   ): Record<string, unknown> {
     const payload = super.buildChatCompletionPayload(modelId, messages, withoutOpenAiStore(options), stream);
+    if (modelId === 'MiniMax-M4' && typeof payload.max_tokens === 'number') {
+      payload.max_tokens = Math.min(payload.max_tokens, M4_OUTPUT_TOKEN_LIMIT);
+    }
     const wireMessages = payload.messages as Record<string, unknown>[];
     // Raw custom messages retain their own fields through the existing escape hatch.
     if (!options.customModelParams?.messages) {
@@ -108,14 +113,17 @@ export class MiniMaxProvider extends OpenAIProvider {
       if (options.thinking !== undefined && payload.thinking === undefined) {
         payload.thinking = { type: options.thinking === false ? 'disabled' : 'adaptive' };
       }
-      if (modelId === 'MiniMax-M3.1-Flash') {
+      if (modelId === 'MiniMax-M3.1-Flash' || modelId === 'MiniMax-M4') {
         const thinking = payload.thinking as { type?: string } | undefined;
         const effort = payload.reasoning_effort ?? options.effort;
-        if ((thinking?.type !== undefined && thinking.type !== 'adaptive') || (effort !== undefined && !FLASH_EFFORTS.includes(String(effort)))) {
-          throw new Error('MiniMax-M3.1-Flash requires adaptive thinking and effort low, medium, high, xhigh, or max.');
+        if ((thinking?.type !== undefined && thinking.type !== 'adaptive') || (effort !== undefined && !ADAPTIVE_EFFORTS.includes(String(effort)))) {
+          throw new RangeError(`${modelId} requires adaptive thinking and effort low, medium, high, xhigh, or max.`);
         }
-        if (payload.service_tier !== undefined || payload.reasoning_split === false) {
-          throw new Error('MiniMax-M3.1-Flash does not support service_tier or reasoning_split=false.');
+        if (payload.reasoning_split === false) {
+          throw new RangeError(`${modelId} does not support reasoning_split=false.`);
+        }
+        if (modelId === 'MiniMax-M3.1-Flash' && payload.service_tier !== undefined) {
+          throw new RangeError('MiniMax-M3.1-Flash does not support service_tier.');
         }
         if (effort !== undefined) payload.reasoning_effort = effort;
       }
