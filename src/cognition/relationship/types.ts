@@ -396,7 +396,10 @@ export interface ResolvedRelationshipConfig {
   readonly onDisclosureDue?: (ctx: DisclosureDueContext) => void | Promise<void>;
   readonly onCrisisSignal?: (ctx: CrisisSignalContext) => CrisisSignalResult | null | undefined | Promise<CrisisSignalResult | null | undefined>;
   readonly onCrisisBypassed?: (meta: CrisisBypassMeta) => void;
-  readonly onError?: (error: Error, context: { operation: 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind }) => void;
+  readonly onError?: (
+    error: Error,
+    context: { operation: 'read' | 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind },
+  ) => void;
 }
 
 /** HEXACO-derived sensitivity multipliers for relationship transitions. */
