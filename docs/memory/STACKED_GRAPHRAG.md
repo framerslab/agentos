@@ -180,7 +180,7 @@ Because reranking, prompt assembly, and budget rerenders can await asynchronous 
 5. **Deletion fencing & timeout detachment:**
    - `beginDeleting()` / `endDeleting()` fences trace IDs while `forgetUserMemory` or soft-deletes execute so concurrent recalls cannot re-ingest tombstoned rows.
    - `forgetTraces()` skips unrelated scopes, verifies complete removal on affected scopes, and resets the scope's GraphRAG index if removal fails or is incomplete.
-   - A single shared `queryTimeoutMs` deadline (default `15000`, maximum accepted value `2_147_483_647`; larger values throw a `TypeError`) bounds the full multi-scope GraphRAG recall pass with an unref'd timer; if earlier scopes exhaust the budget, remaining scopes are skipped. Timed-out queued scope flushes detach cleanly from the active scope map so shutdown and GDPR erasure never deadlock on a hung `llmInvoker`.
+   - A single shared `queryTimeoutMs` deadline (default `15000`, maximum accepted value `2_147_483_647`; larger values throw a `TypeError`) bounds the full multi-scope GraphRAG recall pass with an unref'd timer; if the shared deadline expires during any scope, remaining scopes are skipped and the `graph_rag` recall pass degrades as absent (dropping any partial earlier-scope GraphRAG matches while leaving baseline recall intact). Timed-out queued scope flushes detach cleanly from the active scope map so shutdown and GDPR erasure never deadlock on a hung `llmInvoker`.
    - Non-fatal failures degrade cleanly to baseline recall and log compact error labels (`name`/`code`, omitting raw message bodies and prompt/memory text) via `contentSafeConsole`.
 
 ---
@@ -206,7 +206,7 @@ Because reranking, prompt assembly, and budget rerenders can await asynchronous 
 | `weight` | `number` | `0.25` | RRF weight assigned to the `graph_rag` recall leg under `retrieval: 'hybrid'`. |
 | `minRelevance` | `number` | `0.25` | Minimum entity similarity threshold in `localSearch()`. |
 | `includeContext` | `boolean` | `true` | Appends verified entity/relationship/community summary lines into `Related Context` during prompt assembly. |
-| `queryTimeoutMs` | `number` | `15000` | Shared wall-clock deadline in milliseconds across all requested scopes for one GraphRAG recall pass (maximum accepted value `2_147_483_647`; larger values throw a `TypeError`). Remaining scopes are skipped once the deadline expires, and timed-out queued flushes detach cleanly without hanging deletion or shutdown. |
+| `queryTimeoutMs` | `number` | `15000` | Shared wall-clock deadline in milliseconds across all requested scopes for one GraphRAG recall pass (maximum accepted value `2_147_483_647`; larger values throw a `TypeError`). If the deadline expires before all scopes finish, remaining scopes are skipped, the `graph_rag` leg degrades as absent (dropping partial earlier-scope GraphRAG matches), and timed-out queued flushes detach cleanly without hanging deletion or shutdown. |
 
 ---
 
