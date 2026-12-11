@@ -398,3 +398,4 @@ Full citations are in the [Cognitive Memory page](./COGNITIVE_MEMORY.md#referenc
 - [Cognitive Memory — Mechanism Implementation Reference](./COGNITIVE_MEMORY.md#mechanism-implementation-reference) — The eight (plus persona drift) optional neuroscience-grounded mechanisms layered on top of the substrate.
 - [Working Memory](./WORKING_MEMORY.md) — Slot-based attention buffer.
 - [Emergent Capabilities](../architecture/EMERGENT_CAPABILITIES.md) — Self-modification gates including `adapt_personality`.
+- [RelationshipEngine](./RELATIONSHIP_ENGINE.md) — Opt-in per-user trust, respect, affection, and tension dynamics modulated by HEXACO traits.
