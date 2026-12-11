@@ -403,6 +403,22 @@ function parseBands(raw: unknown): RelationshipBands | null {
   }
 }
 
+const snapshotHistoryTokens = new WeakMap<RelationshipSnapshot, string>();
+
+function tagSnapshotHistory(snapshot: RelationshipSnapshot, token: string): RelationshipSnapshot {
+  snapshotHistoryTokens.set(snapshot, token);
+  return snapshot;
+}
+
+/**
+ * @internal Returns the lineage history token captured when a store produced `snapshot`,
+ * allowing caches to order writes by commit version within the same history while still
+ * exposing legitimate lower versions after a reset or import.
+ */
+export function historyTokenOfSnapshot(snapshot: RelationshipSnapshot | null | undefined): string | undefined {
+  return snapshot ? snapshotHistoryTokens.get(snapshot) : undefined;
+}
+
 function parseLineage(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || raw.length === 0) return undefined;
   try {
@@ -607,7 +623,11 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
       [brainId, agentId, counterpartyKind, counterpartyId],
     );
-    return row ? rowToSnapshot(row) : null;
+    if (!row) return null;
+    const snap = rowToSnapshot(row);
+    const brainToken = target.getHistoryToken?.(agentId, counterpartyKind, counterpartyId) ?? '';
+    const rowLineage = parseLineage(row.bands_json) ?? '';
+    return tagSnapshotHistory(snap, `${brainToken}|${rowLineage}`);
   }
 
   async applyTransition(params: {
@@ -634,9 +654,10 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
 
     for (let attempt = 0; attempt <= MAX_CAS_RETRIES; attempt += 1) {
       const outcome = await target.runTransaction(async (trx) => {
+        const lockSuffix = target.features.dialect.name === 'postgres' ? ' FOR UPDATE' : '';
         const existingRow = await trx.get<Record<string, unknown>>(
           `SELECT * FROM ${target.tables.agentos_relationships}
-            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?${lockSuffix}`,
           [brainId, agentId, counterpartyKind, counterpartyId],
         );
 
@@ -726,12 +747,17 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
             return { conflict: true as const };
           }
         } else {
+          // Match both version and raw bands_json (which carries _lineage) so a concurrent import
+          // or external rewrite at the same version triggers CAS retry rather than being overwritten.
+          const existingBandsRaw =
+            typeof existingRow.bands_json === 'string' ? existingRow.bands_json : null;
           const updateRes = await trx.run(
             `UPDATE ${target.tables.agentos_relationships}
                 SET trust = ?, respect = ?, affection = ?, tension = ?,
                     custom_axes_json = ?, bands_json = ?, milestones_json = ?, boundaries_json = ?,
                     version = version + 1, last_source = ?, last_reason_code = ?, updated_at = ?
-              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ? AND version = ?`,
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                AND version = ? AND ${existingBandsRaw !== null ? 'bands_json = ?' : 'bands_json IS NULL'}`,
             [
               computed.next.axes.trust,
               computed.next.axes.respect,
@@ -749,6 +775,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
               counterpartyKind,
               counterpartyId,
               current.version,
+              ...(existingBandsRaw !== null ? [existingBandsRaw] : []),
             ],
           );
           if (updateRes.changes === 0) {
@@ -775,10 +802,14 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
           ],
         );
 
-        const persistedSnapshot: RelationshipSnapshot = Object.freeze({
-          ...computed.next,
-          version: nextVersion,
-        });
+        const brainToken = target.getHistoryToken?.(agentId, counterpartyKind, counterpartyId) ?? '';
+        const persistedSnapshot: RelationshipSnapshot = tagSnapshotHistory(
+          Object.freeze({
+            ...computed.next,
+            version: nextVersion,
+          }),
+          `${brainToken}|${lineage}`,
+        );
         const persistedEvent: RelationshipEventRecord = Object.freeze({
           ...computed.event,
           eventId,
@@ -1332,9 +1363,11 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
       deltas: Object.freeze(sanitizedDeltas),
     });
 
-    if (!existing) {
-      this.pairLineages.set(key, uuidv4());
+    const lineage = existing ? (this.pairLineages.get(key) ?? uuidv4()) : uuidv4();
+    if (!existing || !this.pairLineages.has(key)) {
+      this.pairLineages.set(key, lineage);
     }
+    tagSnapshotHistory(persistedSnapshot, lineage);
     this.snapshots.set(key, persistedSnapshot);
     const updatedEvents = [...pairEvents, persistedEvent];
     this.events.set(key, updatedEvents);

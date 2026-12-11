@@ -1365,4 +1365,82 @@ describe('Round-3 lifecycle, empty prompt, abort, export timeout, and bridge sco
     expect(recorded[1]!.pad).toEqual({ valence: 0, arousal: 0, dominance: 0 });
     expect(recorded[1]!.salience).toBeUndefined();
   });
+
+  it('returns the committed reply when observeTurn clock fails on both legacy and gmi, and scopes session disclosure cleanup to openings and agent.close()', async () => {
+    for (const runtime of ['legacy', 'gmi'] as const) {
+      const apiKey = nextKey();
+      script('openai', apiKey, { whole: true, replies: spareReplies() });
+      let clockCalls = 0;
+      const errors: Error[] = [];
+      const a = agent({
+        runtime,
+        provider: 'openai',
+        model: 'stub-model',
+        apiKey,
+        fallbackProviders: [],
+        relationship: {
+          profile: 'friendly',
+          writeMode: 'sync',
+          nowMs: () => {
+            clockCalls += 1;
+            if (clockCalls > 1) {
+              throw new Error('post-commit clock fault');
+            }
+            return 1_700_000_000_000;
+          },
+          onError: (err) => errors.push(err),
+        },
+      });
+      closables.push(a);
+
+      const res = await a.session(`s-obs-err-${runtime}`, { userId: 'u-obs-err' }).send('Thank you so much!');
+      expect(res.text).toBe('Response 0.');
+      expect(errors.some((e) => e.message.includes('post-commit clock fault'))).toBe(true);
+    }
+
+    // Stale session.close() does not clear a reopened session's disclosure cadence, while agent.close() clears open sessions
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+    const disclosures: Array<{ user: string; reason: string }> = [];
+    const a = agent({
+      runtime: 'legacy',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: {
+        profile: 'companion',
+        writeMode: 'sync',
+        nowMs: () => 1_700_000_000_000,
+        onDisclosureDue: ({ counterpartyId, reason }) => {
+          disclosures.push({ user: counterpartyId, reason });
+        },
+      },
+    });
+    closables.push(a);
+
+    const aliceOld = a.session('shared-chat', { userId: 'alice' });
+    await aliceOld.send('Hi');
+    await aliceOld.close();
+
+    const bobSession = a.session('shared-chat', { userId: 'bob' });
+    await bobSession.send('Hi');
+    // Stale close from Alice's old handle must NOT reset Bob's active opening disclosure cadence
+    await aliceOld.close();
+    await bobSession.send('Still Bob');
+    expect(disclosures).toEqual([
+      { user: 'alice', reason: 'session_start' },
+      { user: 'bob', reason: 'session_start' },
+    ]);
+
+    // agent.close() resets open sessions' disclosure cadence so reopening the same ID fires session_start
+    await a.close();
+    const carolSession = a.session('shared-chat', { userId: 'carol' });
+    await carolSession.send('Hello Carol');
+    expect(disclosures).toEqual([
+      { user: 'alice', reason: 'session_start' },
+      { user: 'bob', reason: 'session_start' },
+      { user: 'carol', reason: 'session_start' },
+    ]);
+  });
 });

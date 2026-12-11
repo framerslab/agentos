@@ -1857,15 +1857,20 @@ export class GMI implements IGMI {
     this.lastTurnInput = undefined;
     this.turnRagSources = undefined;
     this.turnRetrievedContext = undefined;
+    const relState = this.turnRelationshipState;
+    const relEngine = relState?.engine ?? this.relationshipEngine;
     const relUserId =
-      this.turnRelationshipState?.userId ??
+      relState?.userId ??
       (typeof this.currentUserContext?.userId === 'string' && this.currentUserContext.userId.trim()
         ? this.currentUserContext.userId
         : undefined);
     this.activeLogicalRelationshipTurnId += 1;
     this.turnRelationshipState = undefined;
     if (relUserId) {
-      this.relationshipEngine?.invalidateUser(relUserId);
+      relEngine?.invalidateUser(relUserId);
+      if (this.relationshipEngine && this.relationshipEngine !== relEngine) {
+        this.relationshipEngine.invalidateUser(relUserId);
+      }
     }
     this.cognitiveMemory?.getWorkingMemory().clearSlots();
     // After the scrub clearHistory() started, so the tracker's delete is the last write of the two.
@@ -2433,7 +2438,7 @@ export class GMI implements IGMI {
         typeof turnInput.userId === 'string' &&
         turnInput.userId.trim().length > 0;
       const relUserId = continuesTurn
-        ? inheritedRelState?.userId
+        ? (inheritedRelState?.userId ?? (namesRelUser ? turnInput.userId : undefined))
         : namesRelUser
           ? turnInput.userId
           : undefined;
@@ -2442,11 +2447,15 @@ export class GMI implements IGMI {
           ? turnInput.metadata.turnTime
           : undefined;
       const relTurnContext = continuesTurn
-        ? inheritedRelState?.context
+        ? (inheritedRelState?.context ?? turnInput.metadata?.turnMemoryContext)
         : turnInput.metadata?.turnMemoryContext;
       let streamRelState = continuesTurn ? inheritedRelState : undefined;
       let turnRelResult: RelationshipTurnPrepResult | undefined;
-      if (activeRelEngine && relUserId) {
+      if (
+        activeRelEngine &&
+        relUserId &&
+        this.activeLogicalRelationshipTurnId === streamLogicalRelTurnId
+      ) {
         if (continuesTurn && streamRelState) {
           turnRelResult = streamRelState.result;
         } else {
@@ -2491,7 +2500,9 @@ export class GMI implements IGMI {
               userId: relUserId,
               userText: currentTurnText,
               context: relTurnContext,
-              observed: false,
+              // Rebuilt continuations prepare posture/context only; never re-score a user turn
+              // that did not originate on this GMI instance.
+              observed: continuesTurn,
             };
             this.turnRelationshipState = streamRelState;
           } else if (this.activeLogicalRelationshipTurnId !== streamLogicalRelTurnId) {
@@ -3687,45 +3698,49 @@ export class GMI implements IGMI {
         this.activeLogicalRelationshipTurnId === streamRelState.logicalTurnId
       ) {
         streamRelState.observed = true;
-        const obs = await streamRelState.engine.observeTurn({
-          counterpartyId: streamRelState.userId,
-          userText: streamRelState.userText,
-          assistantText: aggregatedResponseText,
-          prep: streamRelState.result,
-          ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
-          ...(streamRelState.context !== undefined ? { turnContext: streamRelState.context } : {}),
-        });
-        const stillHeld = this.activeLogicalRelationshipTurnId === streamRelState.logicalTurnId;
-        for (const hint of stillHeld ? obs.gmiEvents : []) {
-          const eventType =
-            hint.kind === 'milestone'
-              ? GMIEventType.RELATIONSHIP_MILESTONE
-              : hint.kind === 'trust_milestone'
-                ? GMIEventType.RELATIONSHIP_TRUST_MILESTONE
-                : hint.kind === 'tension_spike'
-                  ? GMIEventType.RELATIONSHIP_TENSION_SPIKE
-                  : hint.kind === 'repair'
-                    ? GMIEventType.RELATIONSHIP_REPAIR
-                    : GMIEventType.RELATIONSHIP_THRESHOLD_CROSSED;
-          const severity =
-            hint.kind === 'tension_spike'
-              ? 'high'
-              : hint.kind === 'milestone' ||
-                  hint.kind === 'trust_milestone' ||
-                  hint.kind === 'repair'
-                ? 'medium'
-                : 'low';
-          this.sentimentTracker.recordExternalEvent(
-            createGMIEvent(eventType, turnId, severity, {
-              triggeredBy: 'pattern',
-              source: hint.source,
-              nextStage: hint.nextStage,
-              ...(hint.previousStage ? { previousStage: hint.previousStage } : {}),
-              ...(hint.milestoneCount !== undefined ? { milestoneCount: hint.milestoneCount } : {}),
-              ...(hint.trust !== undefined ? { trust: hint.trust } : {}),
-              ...(hint.tension !== undefined ? { tension: hint.tension } : {}),
-            }),
-          );
+        try {
+          const obs = await streamRelState.engine.observeTurn({
+            counterpartyId: streamRelState.userId,
+            userText: streamRelState.userText,
+            assistantText: aggregatedResponseText,
+            prep: streamRelState.result,
+            ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+            ...(streamRelState.context !== undefined ? { turnContext: streamRelState.context } : {}),
+          });
+          const stillHeld = this.activeLogicalRelationshipTurnId === streamRelState.logicalTurnId;
+          for (const hint of stillHeld ? obs.gmiEvents : []) {
+            const eventType =
+              hint.kind === 'milestone'
+                ? GMIEventType.RELATIONSHIP_MILESTONE
+                : hint.kind === 'trust_milestone'
+                  ? GMIEventType.RELATIONSHIP_TRUST_MILESTONE
+                  : hint.kind === 'tension_spike'
+                    ? GMIEventType.RELATIONSHIP_TENSION_SPIKE
+                    : hint.kind === 'repair'
+                      ? GMIEventType.RELATIONSHIP_REPAIR
+                      : GMIEventType.RELATIONSHIP_THRESHOLD_CROSSED;
+            const severity =
+              hint.kind === 'tension_spike'
+                ? 'high'
+                : hint.kind === 'milestone' ||
+                    hint.kind === 'trust_milestone' ||
+                    hint.kind === 'repair'
+                  ? 'medium'
+                  : 'low';
+            this.sentimentTracker.recordExternalEvent(
+              createGMIEvent(eventType, turnId, severity, {
+                triggeredBy: 'pattern',
+                source: hint.source,
+                nextStage: hint.nextStage,
+                ...(hint.previousStage ? { previousStage: hint.previousStage } : {}),
+                ...(hint.milestoneCount !== undefined ? { milestoneCount: hint.milestoneCount } : {}),
+                ...(hint.trust !== undefined ? { trust: hint.trust } : {}),
+                ...(hint.tension !== undefined ? { tension: hint.tension } : {}),
+              }),
+            );
+          }
+        } catch (err) {
+          streamRelState.engine.reportObservationError(err);
         }
       }
       // The check reads the events the turn's sentiment analysis raised: it waits for the rest of the budget, and an

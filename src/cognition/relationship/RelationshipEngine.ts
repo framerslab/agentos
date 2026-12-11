@@ -32,6 +32,7 @@ import {
 } from './transitions.js';
 import {
   formatRelationshipExport,
+  historyTokenOfSnapshot,
   InMemoryRelationshipStore,
   relationshipLog,
 } from './RelationshipStore.js';
@@ -89,16 +90,25 @@ export interface RelationshipEngineOptions {
 interface TtlCacheEntry {
   readonly snapshot: RelationshipSnapshot;
   readonly expiresAtMs: number;
+  readonly historyToken?: string;
 }
 
 interface ObservedEntry {
   readonly snapshot: RelationshipSnapshot | null;
   readonly suppressed: boolean;
+  readonly historyToken?: string;
 }
 
 interface SessionDisclosureState {
   firstTurnAtMs: number;
-  lastDisclosedAtMs: number;
+  lastDisclosedAtMs: number | null;
+  inFlight: boolean;
+}
+
+interface PrepTurnMetadata {
+  readonly counterpartyId: string;
+  readonly rawSnapshot: RelationshipSnapshot;
+  readonly invalidationGen: number;
 }
 
 interface ConsolidationCursor {
@@ -175,10 +185,11 @@ export class RelationshipEngine {
   private readonly sessionDisclosureState = new Map<string, SessionDisclosureState>();
   private readonly pendingWrites = new Map<string, Set<Promise<void>>>();
   private readonly pendingExternal = new Map<string, Set<Promise<void>>>();
-  private readonly prepRawSnapshots = new WeakMap<RelationshipTurnPrepResult, RelationshipSnapshot>();
+  private readonly prepMeta = new WeakMap<RelationshipTurnPrepResult, PrepTurnMetadata>();
   private readonly consolidationCursors = new Map<string, ConsolidationCursor>();
   private readonly consolidationLocks = new Map<string, Promise<unknown>>();
   private invalidationGen = 0;
+  private readonly userInvalidationGen = new Map<string, number>();
   private readonly activeUserOps = new Map<string, Set<InFlightOpMarker>>();
 
   private metricsState = {
@@ -261,8 +272,23 @@ export class RelationshipEngine {
     const ttl = this.effectiveCacheTtlMs();
     if (ttl <= 0) return;
     const key = this.cacheKey(counterpartyKind, counterpartyId);
+    const incomingToken = historyTokenOfSnapshot(snapshot);
+    const existing = this.ttlCache.get(key);
+    if (existing && now < existing.expiresAtMs) {
+      const sameHistory =
+        incomingToken === undefined ||
+        existing.historyToken === undefined ||
+        existing.historyToken === incomingToken;
+      if (sameHistory && existing.snapshot.version > snapshot.version) {
+        return;
+      }
+    }
     this.ttlCache.delete(key);
-    this.ttlCache.set(key, { snapshot, expiresAtMs: now + ttl });
+    this.ttlCache.set(key, {
+      snapshot,
+      expiresAtMs: now + ttl,
+      ...(incomingToken !== undefined ? { historyToken: incomingToken } : {}),
+    });
     while (this.ttlCache.size > this.config.cacheMaxEntries) {
       const oldest = this.ttlCache.keys().next().value;
       if (oldest === undefined) break;
@@ -271,8 +297,24 @@ export class RelationshipEngine {
   }
 
   private setObservedEntry(userId: string, entry: ObservedEntry): void {
+    const incomingToken = entry.historyToken ?? historyTokenOfSnapshot(entry.snapshot);
+    if (entry.snapshot !== null) {
+      const existing = this.lastObservedSnapshots.get(userId);
+      if (existing && !existing.suppressed && existing.snapshot !== null) {
+        const sameHistory =
+          incomingToken === undefined ||
+          existing.historyToken === undefined ||
+          existing.historyToken === incomingToken;
+        if (sameHistory && existing.snapshot.version > entry.snapshot.version) {
+          return;
+        }
+      }
+    }
     this.lastObservedSnapshots.delete(userId);
-    this.lastObservedSnapshots.set(userId, entry);
+    this.lastObservedSnapshots.set(
+      userId,
+      incomingToken !== undefined ? { ...entry, historyToken: incomingToken } : entry,
+    );
     while (this.lastObservedSnapshots.size > this.config.cacheMaxEntries) {
       const oldest = this.lastObservedSnapshots.keys().next().value;
       if (oldest === undefined) break;
@@ -353,6 +395,22 @@ export class RelationshipEngine {
       ...listedErrorFields(error),
     });
     this.invokeOnError(error, { operation: 'hook', counterpartyKind });
+  }
+
+  /**
+   * @internal Report an unexpected post-turn observation failure (e.g. a throwing clock)
+   * without causing a committed reply to reject.
+   */
+  reportObservationError(error: unknown): void {
+    this.metricsState.writeFailureCount += 1;
+    relationshipLog.warn('relationship.storage_failed', {
+      operation: 'write',
+      ...listedErrorFields(error),
+    });
+    this.invokeOnError(error, {
+      operation: 'score_write',
+      counterpartyKind: 'user',
+    });
   }
 
   private async checkUserAllowed(userId: string, turnContext?: unknown): Promise<boolean> {
@@ -706,56 +764,71 @@ export class RelationshipEngine {
     }
 
     // Step 2: Pure nowMs disclosure cadence check (zero setInterval timers)
+    const prepInvalidationGen = this.userInvalidationGen.get(counterpartyId) ?? 0;
     if (this.config.onDisclosureDue) {
       if (input.abortSignal?.aborted) {
         return abortedResult();
       }
-      const existing = this.sessionDisclosureState.get(sessionId);
-      if (!existing) {
-        this.sessionDisclosureState.set(sessionId, {
+      let disclosureState = this.sessionDisclosureState.get(sessionId);
+      let dueReason: 'session_start' | 'interval_elapsed' | undefined;
+      let dueElapsedMs = 0;
+
+      if (!disclosureState) {
+        disclosureState = {
           firstTurnAtMs: now,
-          lastDisclosedAtMs: now,
-        });
+          lastDisclosedAtMs: null,
+          inFlight: true,
+        };
+        this.sessionDisclosureState.set(sessionId, disclosureState);
+        dueReason = 'session_start';
+      } else if (!disclosureState.inFlight) {
+        if (disclosureState.lastDisclosedAtMs === null) {
+          disclosureState.inFlight = true;
+          dueReason = 'session_start';
+        } else {
+          if (now < disclosureState.lastDisclosedAtMs) {
+            disclosureState.lastDisclosedAtMs = now;
+          }
+          const elapsedMs = Math.max(0, now - disclosureState.lastDisclosedAtMs);
+          if (
+            this.config.disclosureIntervalMs !== undefined &&
+            elapsedMs >= this.config.disclosureIntervalMs
+          ) {
+            disclosureState.inFlight = true;
+            dueReason = 'interval_elapsed';
+            dueElapsedMs = elapsedMs;
+          }
+        }
+      }
+
+      if (dueReason !== undefined && disclosureState) {
+        const activeDisclosure = disclosureState;
         this.metricsState.disclosureDueCount += 1;
+        let delivered = false;
         try {
           await this.config.onDisclosureDue({
             agentId: this.agentId,
             counterpartyId,
-            reason: 'session_start',
-            elapsedMs: 0,
+            reason: dueReason,
+            elapsedMs: dueElapsedMs,
             nowMs: now,
           });
+          delivered = true;
         } catch (err) {
           this.reportHookError(err, 'user');
+        } finally {
+          // Advance cadence only after successful delivery, and never restore state cleared mid-flight.
+          if (this.sessionDisclosureState.get(sessionId) === activeDisclosure) {
+            activeDisclosure.inFlight = false;
+            if (delivered) {
+              activeDisclosure.lastDisclosedAtMs = now;
+            } else if (activeDisclosure.lastDisclosedAtMs === null) {
+              this.sessionDisclosureState.delete(sessionId);
+            }
+          }
         }
         if (input.abortSignal?.aborted) {
           return abortedResult();
-        }
-      } else {
-        if (now < existing.lastDisclosedAtMs) {
-          existing.lastDisclosedAtMs = now;
-        }
-        const elapsedMs = Math.max(0, now - existing.lastDisclosedAtMs);
-        if (
-          this.config.disclosureIntervalMs !== undefined &&
-          elapsedMs >= this.config.disclosureIntervalMs
-        ) {
-          existing.lastDisclosedAtMs = now;
-          this.metricsState.disclosureDueCount += 1;
-          try {
-            await this.config.onDisclosureDue({
-              agentId: this.agentId,
-              counterpartyId,
-              reason: 'interval_elapsed',
-              elapsedMs,
-              nowMs: now,
-            });
-          } catch (err) {
-            this.reportHookError(err, 'user');
-          }
-          if (input.abortSignal?.aborted) {
-            return abortedResult();
-          }
         }
       }
     }
@@ -794,10 +867,15 @@ export class RelationshipEngine {
         });
         if (this.config.onCrisisBypassed) {
           try {
-            this.config.onCrisisBypassed({
+            const bypassResult: unknown = this.config.onCrisisBypassed({
               count: this.metricsState.crisisBypassCount,
               timestampMs: now,
             });
+            if (bypassResult && typeof (bypassResult as PromiseLike<unknown>).then === 'function') {
+              void Promise.resolve(bypassResult).catch((err) => {
+                this.reportHookError(err, 'user');
+              });
+            }
           } catch (err) {
             this.reportHookError(err, 'user');
           }
@@ -941,7 +1019,11 @@ export class RelationshipEngine {
         salienceMultiplier,
         preparedAtMs: now,
       };
-      this.prepRawSnapshots.set(prepResult, rawSnapshot);
+      this.prepMeta.set(prepResult, {
+        counterpartyId,
+        rawSnapshot,
+        invalidationGen: prepInvalidationGen,
+      });
       return prepResult;
     } finally {
       readOp.release();
@@ -965,6 +1047,14 @@ export class RelationshipEngine {
     if (prep.suppressed || (prep.crisisActive && prep.suppressScoring)) {
       return { skipped: true, snapshot: prep.snapshot, event: null, gmiEvents: [] };
     }
+    const prepInfo = this.prepMeta.get(prep);
+    if (
+      prepInfo &&
+      (prepInfo.counterpartyId !== counterpartyId ||
+        (this.userInvalidationGen.get(counterpartyId) ?? 0) !== prepInfo.invalidationGen)
+    ) {
+      return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+    }
 
     const observeOp = this.beginOp('user', counterpartyId);
     let opTransferred = false;
@@ -985,7 +1075,7 @@ export class RelationshipEngine {
 
       // Anchor preview and evaluator reads to the raw undecayed snapshot (or prep.preparedAtMs for
       // synthetic preps) so time decay is applied exactly once up to `now`.
-      const rawFromPrep = this.prepRawSnapshots.get(prep);
+      const rawFromPrep = prepInfo?.rawSnapshot;
       const previewSource =
         rawFromPrep ??
         (prep.snapshot
@@ -1484,10 +1574,19 @@ export class RelationshipEngine {
     opts?: { limit?: number; sinceMs?: number },
   ): Promise<RelationshipEventRecord[]> {
     const id = assertNonEmptyId(userId, 'userId');
-    if (!(await this.checkUserAllowed(id))) {
-      return [];
+    const readOp = this.beginOp('user', id);
+    try {
+      if (!(await this.checkUserAllowed(id)) || this.isOpStale(readOp)) {
+        return [];
+      }
+      const events = await this.store.listEvents(this.brainId, this.agentId, 'user', id, opts);
+      if (this.isOpStale(readOp)) {
+        return [];
+      }
+      return events;
+    } finally {
+      readOp.release();
     }
-    return this.store.listEvents(this.brainId, this.agentId, 'user', id, opts);
   }
 
   /** Reset relationship snapshot and events for a single user on this agent. */
@@ -1896,6 +1995,7 @@ export class RelationshipEngine {
 
   /** Immediately evict all cached snapshots and avatar projections for a user. */
   invalidateUser(userId: string): void {
+    this.userInvalidationGen.set(userId, (this.userInvalidationGen.get(userId) ?? 0) + 1);
     const active = this.activeUserOps.get(userId);
     if (active) {
       for (const marker of active) {

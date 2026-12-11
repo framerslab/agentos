@@ -1558,4 +1558,235 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     expect(budgetErrors).toHaveLength(1);
     expect(budgetErrors[0]).toBeInstanceOf(RangeError);
   });
+
+  it('orders cache publication by commit version within one history, retries failed disclosures, catches async onCrisisBypassed rejections, invalidates pre-reset preps, and discards invalidated history reads', async () => {
+    const t0 = 1_700_000_000_000;
+
+    // 1. Out-of-order write completion does not overwrite a newer cached version in the same history,
+    //    while a reset + lower version in a new history becomes visible.
+    const cacheStore = new InMemoryRelationshipStore();
+    const rawApply = cacheStore.applyTransition.bind(cacheStore);
+    let releaseFirstWrite!: () => void;
+    let markFirstCommitted!: () => void;
+    const firstCommitted = new Promise<void>((r) => {
+      markFirstCommitted = r;
+    });
+    vi.spyOn(cacheStore, 'applyTransition').mockImplementationOnce(async (params) => {
+      const res = await rawApply(params);
+      await new Promise<void>((r) => {
+        releaseFirstWrite = r;
+        markFirstCommitted();
+      });
+      return res;
+    });
+    const cacheEng = new RelationshipEngine({
+      brainId: 'b-ord',
+      agentId: 'a-ord',
+      store: cacheStore,
+      config: { profile: 'friendly', cacheTtlMs: 30_000, nowMs: () => t0 },
+    });
+    const w1 = cacheEng.recordRelationshipEvent('u-ord', {
+      source: 'operator',
+      reasonCode: 'w1',
+      deltas: { trust: 5 },
+      nowMs: t0,
+    });
+    await firstCommitted;
+    const w2 = await cacheEng.recordRelationshipEvent('u-ord', {
+      source: 'operator',
+      reasonCode: 'w2',
+      deltas: { trust: 10 },
+      nowMs: t0 + 100,
+    });
+    expect(w2.version).toBe(2);
+    expect(w2.axes.trust).toBe(65);
+    releaseFirstWrite();
+    await w1;
+    // Version 1 resolving late must NOT clobber version 2 in TTL or observed cache
+    expect((await cacheEng.getRelationship('u-ord'))?.version).toBe(2);
+    expect(cacheEng.getCachedSnapshot('u-ord')?.axes.trust).toBe(65);
+    // Reset + write v1 (new lineage) cleanly replaces cached state
+    await cacheEng.resetRelationship('u-ord');
+    const afterReset = await cacheEng.recordRelationshipEvent('u-ord', {
+      source: 'operator',
+      reasonCode: 'fresh_v1',
+      deltas: { trust: 2 },
+      nowMs: t0 + 200,
+    });
+    expect(afterReset.version).toBe(1);
+    expect((await cacheEng.getRelationship('u-ord'))?.axes.trust).toBe(52);
+
+    // 2. Failed onDisclosureDue retries on next turn, deduplicates concurrent calls, and respects mid-flight clearSessionState
+    let discAttempt = 0;
+    const discReasons: string[] = [];
+    const discErrors: Error[] = [];
+    let releaseConcurrentDisc!: () => void;
+    let markConcurrentDiscEntered!: () => void;
+    const concurrentDiscEntered = new Promise<void>((r) => {
+      markConcurrentDiscEntered = r;
+    });
+    const discEng = new RelationshipEngine({
+      brainId: 'b-disc',
+      agentId: 'a-disc',
+      config: {
+        profile: 'friendly',
+        disclosureIntervalMs: 60_000,
+        onError: (err) => discErrors.push(err),
+        onDisclosureDue: async ({ reason }) => {
+          discAttempt += 1;
+          discReasons.push(reason);
+          if (discAttempt === 1) {
+            throw new Error('transient disclosure failure');
+          }
+          if (discAttempt === 2) {
+            await new Promise<void>((r) => {
+              releaseConcurrentDisc = r;
+              markConcurrentDiscEntered();
+            });
+          }
+        },
+      },
+    });
+    await discEng.prepareTurn({ counterpartyId: 'u-d', userText: 'hi', sessionId: 's-d', nowMs: t0 });
+    expect(discErrors).toHaveLength(1);
+    // Second turn retries session_start; concurrent third turn does not duplicate; clearSessionState mid-flight stops restoring state
+    const turn2 = discEng.prepareTurn({
+      counterpartyId: 'u-d',
+      userText: 'hi2',
+      sessionId: 's-d',
+      nowMs: t0 + 1_000,
+    });
+    await concurrentDiscEntered;
+    await discEng.prepareTurn({
+      counterpartyId: 'u-d',
+      userText: 'hi3',
+      sessionId: 's-d',
+      nowMs: t0 + 2_000,
+    });
+    expect(discReasons).toEqual(['session_start', 'session_start']);
+    discEng.clearSessionState('s-d');
+    releaseConcurrentDisc();
+    await turn2;
+    // Because clearSessionState ran mid-flight, next turn fires session_start again
+    await discEng.prepareTurn({
+      counterpartyId: 'u-d',
+      userText: 'hi4',
+      sessionId: 's-d',
+      nowMs: t0 + 3_000,
+    });
+    expect(discReasons).toEqual(['session_start', 'session_start', 'session_start']);
+
+    // 3. Async rejecting onCrisisBypassed is caught via onError without unhandled rejection
+    const bypassErrors: Error[] = [];
+    const bypassEng = new RelationshipEngine({
+      brainId: 'b-bp',
+      agentId: 'a-bp',
+      config: {
+        profile: 'friendly',
+        onError: (err) => bypassErrors.push(err),
+        onCrisisSignal: () => ({ active: true, suppressPrompt: true, suppressScoring: true }),
+        onCrisisBypassed: (() => Promise.reject(new Error('telemetry sink down'))) as unknown as () => void,
+      },
+    });
+    const bpPrep = await bypassEng.prepareTurn({
+      counterpartyId: 'u-bp',
+      userText: 'help',
+      sessionId: 's-bp',
+      nowMs: t0,
+    });
+    expect(bpPrep.crisisActive).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(bypassErrors).toHaveLength(1);
+    expect(bypassErrors[0]?.message).toContain('telemetry sink down');
+
+    // 4. Turn prepared before resetRelationship is rejected before evaluation; turn prepared after reset writes normally
+    let preResetEvalCalls = 0;
+    const preResetEng = new RelationshipEngine({
+      brainId: 'b-pr',
+      agentId: 'a-pr',
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        lexiconMode: 'off',
+        evaluator: async () => {
+          preResetEvalCalls += 1;
+          return { reasonCode: 'eval_inc', deltas: { trust: 1 } };
+        },
+      },
+    });
+    await preResetEng.recordRelationshipEvent('u-pr', {
+      source: 'operator',
+      reasonCode: 'seed',
+      deltas: { trust: 30 },
+      nowMs: t0,
+    });
+    const stalePrep = await preResetEng.prepareTurn({
+      counterpartyId: 'u-pr',
+      userText: 'hi',
+      sessionId: 's-pr',
+      nowMs: t0 + 1_000,
+    });
+    await preResetEng.resetRelationship('u-pr');
+    const staleObs = await preResetEng.observeTurn({
+      counterpartyId: 'u-pr',
+      userText: 'hi',
+      assistantText: 'ok',
+      prep: stalePrep,
+      nowMs: t0 + 1_000,
+    });
+    expect(staleObs.skipped).toBe(true);
+    expect(preResetEvalCalls).toBe(0);
+    expect(await preResetEng.getRelationship('u-pr')).toBeNull();
+    // Fresh turn prepared after reset can create a new relationship
+    const freshPrep = await preResetEng.prepareTurn({
+      counterpartyId: 'u-pr',
+      userText: 'hi again',
+      sessionId: 's-pr',
+      nowMs: t0 + 2_000,
+    });
+    const freshObs = await preResetEng.observeTurn({
+      counterpartyId: 'u-pr',
+      userText: 'hi again',
+      assistantText: 'welcome',
+      prep: freshPrep,
+      nowMs: t0 + 2_000,
+    });
+    expect(freshObs.skipped).toBe(false);
+    expect(preResetEvalCalls).toBe(1);
+    expect((await preResetEng.getRelationship('u-pr'))?.axes.trust).toBe(51);
+
+    // 5. In-flight getRelationshipHistory invalidated before resolving returns []
+    const histStore = new InMemoryRelationshipStore();
+    const histEng = new RelationshipEngine({
+      brainId: 'b-hist',
+      agentId: 'a-hist',
+      store: histStore,
+      config: 'friendly',
+    });
+    await histEng.recordRelationshipEvent('u-hist', {
+      source: 'operator',
+      reasonCode: 'h1',
+      deltas: { trust: 5 },
+      nowMs: t0,
+    });
+    const origList = histStore.listEvents.bind(histStore);
+    let releaseHist!: () => void;
+    let markHistEntered!: () => void;
+    const histEntered = new Promise<void>((r) => {
+      markHistEntered = r;
+    });
+    vi.spyOn(histStore, 'listEvents').mockImplementationOnce(async (...args) => {
+      const rows = await origList(...args);
+      await new Promise<void>((r) => {
+        releaseHist = r;
+        markHistEntered();
+      });
+      return rows;
+    });
+    const histPromise = histEng.getRelationshipHistory('u-hist');
+    await histEntered;
+    histEng.invalidateUser('u-hist');
+    releaseHist();
+    expect(await histPromise).toEqual([]);
+  });
 });

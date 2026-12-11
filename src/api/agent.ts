@@ -1956,14 +1956,18 @@ export function agent(opts: AgentOptions): Agent {
           }
 
           if (relationshipEngine && handleUser && relPrep && !tookInput && sendCloseGen === closeGeneration) {
-            await relationshipEngine.observeTurn({
-              counterpartyId: handleUser,
-              userText: textForMemory,
-              assistantText: result.text,
-              prep: relPrep,
-              ...(at !== undefined ? { nowMs: at } : {}),
-              turnContext: turn.context,
-            });
+            try {
+              await relationshipEngine.observeTurn({
+                counterpartyId: handleUser,
+                userText: textForMemory,
+                assistantText: result.text,
+                prep: relPrep,
+                ...(at !== undefined ? { nowMs: at } : {}),
+                turnContext: turn.context,
+              });
+            } catch (err) {
+              relationshipEngine.reportObservationError(err);
+            }
           }
 
           // Backwards-compat: when no schema, return plain GenerateTextResult.
@@ -2044,16 +2048,16 @@ export function agent(opts: AgentOptions): Agent {
             const releaseOnClose = (): void => {
               if (!streamRelDone) resolveAbandonedStream();
             };
-            let finisher!: {
-              readonly release: () => void;
-              readonly generation: number;
-              readonly bounded: Promise<void>;
+            const bounded = Promise.race([streamRelWork, abandonedStream]);
+            const finisher = {
+              release: releaseOnClose,
+              generation: streamCloseGen,
+              bounded,
             };
-            const bounded = Promise.race([streamRelWork, abandonedStream]).finally(() => {
+            abandonedStreamRelFinishers.add(finisher);
+            void bounded.finally(() => {
               abandonedStreamRelFinishers.delete(finisher);
             });
-            finisher = { release: releaseOnClose, generation: streamCloseGen, bounded };
-            abandonedStreamRelFinishers.add(finisher);
             relationshipEngine.trackExternalPending(handleUser, bounded);
           };
           const streamWithRel: Partial<GenerateTextOptions> =
@@ -2114,14 +2118,18 @@ export function agent(opts: AgentOptions): Agent {
                 if (finishReason === 'error' || guardTookInput(report)) return;
                 const prep = streamRelPrepPromise ? await streamRelPrepPromise : undefined;
                 if (!prep) return;
-                await relationshipEngine.observeTurn({
-                  counterpartyId: handleUser,
-                  userText: textForMemory,
-                  assistantText: replyText,
-                  prep,
-                  ...(at !== undefined ? { nowMs: at } : {}),
-                  turnContext: turn.context,
-                });
+                try {
+                  await relationshipEngine.observeTurn({
+                    counterpartyId: handleUser,
+                    userText: textForMemory,
+                    assistantText: replyText,
+                    prep,
+                    ...(at !== undefined ? { nowMs: at } : {}),
+                    turnContext: turn.context,
+                  });
+                } catch (err) {
+                  relationshipEngine.reportObservationError(err);
+                }
               })
               .catch(() => {
                 streamRelDone = true;
@@ -2235,8 +2243,8 @@ export function agent(opts: AgentOptions): Agent {
           // append; the next session(id) builds a new buffer. The usage tally
           // stays, as agent.close() keeps it, so agent.usage(id) still counts.
           historyBuffer?.reseed([]);
-          relationshipEngine?.clearSessionState(sessionId);
           if (sessionOpenings.get(sessionId) === opening) {
+            relationshipEngine?.clearSessionState(sessionId);
             sessionBuffers.delete(sessionId);
             sessionUsers.delete(sessionId);
             sessionOpenings.delete(sessionId);
@@ -2271,6 +2279,11 @@ export function agent(opts: AgentOptions): Agent {
 
     async close() {
       const targetCloseGen = ++closeGeneration;
+      if (relationshipEngine) {
+        for (const openSessionId of sessionOpenings.keys()) {
+          relationshipEngine.clearSessionState(openSessionId);
+        }
+      }
       sessionBuffers.clear();
       sessionUsers.clear();
       sessionOpenings.clear();

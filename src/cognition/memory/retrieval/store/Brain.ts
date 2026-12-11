@@ -2011,37 +2011,10 @@ export class Brain {
         'SELECT * FROM agentos_relationship_events',
       ),
     }));
-    let relationshipsToCopy: Record<string, unknown>[];
-    const heldRelMap = new Map<string, { updatedAt: number; version: number }>();
     const winningSourcePairs = new Set<string>();
     const modifiedRelPairs = new Set<string>();
     if (strategy === 'replace') {
-      relationshipsToCopy = sourceRelationships;
-    } else {
-      const heldRelRows = await trx.all<Record<string, unknown>>(
-        `SELECT agent_id, counterparty_kind, counterparty_id, updated_at, version
-           FROM ${this.tables.agentos_relationships} WHERE brain_id = ?`,
-        [this.#brainId],
-      );
-      for (const r of heldRelRows) {
-        heldRelMap.set(relPairKey(r), { updatedAt: Number(r.updated_at), version: Number(r.version) });
-      }
-      relationshipsToCopy = sourceRelationships.filter((row) => {
-        const key = relPairKey(row);
-        const existing = heldRelMap.get(key);
-        const wins =
-          !existing ||
-          Number(row.updated_at) > existing.updatedAt ||
-          (Number(row.updated_at) === existing.updatedAt && Number(row.version) > existing.version);
-        if (wins) {
-          winningSourcePairs.add(key);
-          modifiedRelPairs.add(key);
-        }
-        return wins;
-      });
-    }
-    if (strategy === 'replace') {
-      const retaggedRelationships = relationshipsToCopy.map(withFreshRelationshipLineage);
+      const retaggedRelationships = sourceRelationships.map(withFreshRelationshipLineage);
       tablesImported['agentos_relationships'] = retaggedRelationships.length;
       await this._bulkCopy(this, 'agentos_relationships', retaggedRelationships, this.#brainId, {
         upsert: true,
@@ -2053,32 +2026,132 @@ export class Brain {
         db: trx,
       });
     } else {
-      // Remove superseded destination events for pairs where the source snapshot won before inserting
-      // the winning pair's snapshot and events, preventing partial unique supersession conflicts and
-      // divergent history blending.
-      for (const row of relationshipsToCopy) {
+      // Merge each pair atomically: on PostgreSQL (READ COMMITTED), row-lock existing destination
+      // rows (or claim absent pairs via insertOrIgnore + re-read on race) in deterministic sorted
+      // key order before comparing timestamps and replacing snapshot + events together.
+      const lockSuffix = this._features.dialect.name === 'postgres' ? ' FOR UPDATE' : '';
+      const sortedSourceRelationships = [...sourceRelationships].sort((a, b) =>
+        relPairKey(a).localeCompare(relPairKey(b)),
+      );
+      const losingSourcePairs = new Set<string>();
+      const relColumns =
+        sortedSourceRelationships.length > 0
+          ? Object.keys(withFreshRelationshipLineage(sortedSourceRelationships[0]!)).filter(
+              (c) => c !== '_tsv',
+            )
+          : [];
+      const insertRelIgnoreSql =
+        relColumns.length > 0
+          ? this._features.dialect.insertOrIgnore(
+              this.tables.agentos_relationships,
+              relColumns,
+              relColumns.map(() => '?'),
+            )
+          : '';
+      const updateRelCols = relColumns.filter(
+        (c) =>
+          c !== 'brain_id' &&
+          c !== 'agent_id' &&
+          c !== 'counterparty_kind' &&
+          c !== 'counterparty_id',
+      );
+      const updateRelSql =
+        updateRelCols.length > 0
+          ? `UPDATE ${this.tables.agentos_relationships}
+                SET ${updateRelCols.map((c) => `${c} = ?`).join(', ')}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`
+          : '';
+      let relSnapshotsCopied = 0;
+
+      for (const row of sortedSourceRelationships) {
         const key = relPairKey(row);
-        if (!heldRelMap.has(key)) continue;
-        await trx.run(
-          `DELETE FROM ${this.tables.agentos_relationship_events}
-            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
-          [
+        const agentId = String(row.agent_id);
+        const counterpartyKind = String(row.counterparty_kind);
+        const counterpartyId = String(row.counterparty_id);
+        const retagged = withFreshRelationshipLineage(row);
+
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const existing = await trx.get<{ updated_at: number | string; version: number | string }>(
+            `SELECT updated_at, version FROM ${this.tables.agentos_relationships}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?${lockSuffix}`,
+            [this.#brainId, agentId, counterpartyKind, counterpartyId],
+          );
+          if (!existing) {
+            const values = relColumns.map((c) => (c === 'brain_id' ? this.#brainId : retagged[c]));
+            const inserted = await trx.run(insertRelIgnoreSql, values as never[]);
+            if (inserted.changes > 0) {
+              await trx.run(
+                `DELETE FROM ${this.tables.agentos_relationship_events}
+                  WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+                [this.#brainId, agentId, counterpartyKind, counterpartyId],
+              );
+              winningSourcePairs.add(key);
+              modifiedRelPairs.add(key);
+              relSnapshotsCopied += 1;
+              break;
+            }
+            // Another handle inserted this pair concurrently; re-read with row lock and re-evaluate winner.
+            continue;
+          }
+          const existingUpdatedAt = Number(existing.updated_at);
+          const existingVersion = Number(existing.version);
+          const wins =
+            Number(row.updated_at) > existingUpdatedAt ||
+            (Number(row.updated_at) === existingUpdatedAt && Number(row.version) > existingVersion);
+          if (!wins) {
+            losingSourcePairs.add(key);
+            break;
+          }
+          await trx.run(
+            `DELETE FROM ${this.tables.agentos_relationship_events}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+            [this.#brainId, agentId, counterpartyKind, counterpartyId],
+          );
+          const updateValues = [
+            ...updateRelCols.map((c) => retagged[c]),
             this.#brainId,
-            String(row.agent_id),
-            String(row.counterparty_kind),
-            String(row.counterparty_id),
-          ],
-        );
+            agentId,
+            counterpartyKind,
+            counterpartyId,
+          ];
+          await trx.run(updateRelSql, updateValues as never[]);
+          winningSourcePairs.add(key);
+          modifiedRelPairs.add(key);
+          relSnapshotsCopied += 1;
+          break;
+        }
       }
-      const retaggedRelationships = relationshipsToCopy.map(withFreshRelationshipLineage);
-      tablesImported['agentos_relationships'] = retaggedRelationships.length;
-      await this._bulkCopy(this, 'agentos_relationships', retaggedRelationships, this.#brainId, {
-        upsert: true,
-        db: trx,
-      });
+
+      tablesImported['agentos_relationships'] = relSnapshotsCopied;
+
+      const heldOrphanPairs = new Set<string>();
+      const orphanEventPairs = new Set<string>();
+      for (const ev of sourceRelEvents) {
+        const key = relPairKey(ev);
+        if (!winningSourcePairs.has(key) && !losingSourcePairs.has(key)) {
+          orphanEventPairs.add(key);
+        }
+      }
+      for (const key of orphanEventPairs) {
+        const [agentId, counterpartyKind, counterpartyId] = JSON.parse(key) as [
+          string,
+          string,
+          string,
+        ];
+        const exists = await trx.get<{ found: number }>(
+          `SELECT 1 AS found FROM ${this.tables.agentos_relationships}
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?${lockSuffix}`,
+          [this.#brainId, agentId, counterpartyKind, counterpartyId],
+        );
+        if (exists) {
+          heldOrphanPairs.add(key);
+        }
+      }
       const eventsToCopy = sourceRelEvents.filter((row) => {
         const key = relPairKey(row);
-        return winningSourcePairs.has(key) || !heldRelMap.has(key);
+        if (winningSourcePairs.has(key)) return true;
+        if (losingSourcePairs.has(key)) return false;
+        return !heldOrphanPairs.has(key);
       });
       let relEventsCopied = 0;
       if (eventsToCopy.length > 0) {
