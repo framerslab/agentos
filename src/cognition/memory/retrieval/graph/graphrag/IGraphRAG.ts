@@ -103,6 +103,8 @@ export interface GraphRAGSearchOptions {
   metadataFilter?: Record<string, MetadataValue>;
   /** Optional audit collector for transparent RAG operation tracking. */
   auditCollector?: RAGAuditCollector;
+  /** Optional abort signal to cancel pending search or retry work cleanly. */
+  signal?: AbortSignal;
 }
 
 export interface GlobalSearchResult {

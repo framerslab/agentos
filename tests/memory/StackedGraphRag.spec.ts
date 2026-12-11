@@ -3,7 +3,7 @@
  * (`graphRag` per-scope GraphRAGEngine) stacked cleanly inside CognitiveMemoryManager
  * and `createAgentCognitiveMemory`, with zero external `graphology` dependency required.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -806,6 +806,389 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         await mgr2.shutdown();
         await vs2.shutdown();
         await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects 80+ communities and builds hierarchy over 2,000+ relationships in linear time', async () => {
+    const engine = new GraphRAGEngine();
+    await engine.initialize({
+      engineId: 'scale-community-test',
+      generateEntityEmbeddings: false,
+      minCommunitySize: 2,
+      maxCommunityLevels: 3,
+      communityResolution: 1.0,
+    });
+    try {
+      const letters = 'abcdefghijklmnopqrstuvwxyz';
+      const numCliques = 90;
+      const cliqueSize = 8;
+      const memberName = (cliqueIdx: number, memberIdx: number): string => {
+        const c1 = letters[Math.floor(cliqueIdx / 26)];
+        const c2 = letters[cliqueIdx % 26];
+        const m = letters[memberIdx];
+        return `Node${c1}${c2}${m}`;
+      };
+
+      const docs: Array<{ id: string; content: string }> = [];
+      // 90 tight 8-node cliques (weight 5 on each of 28 internal pairs => 2,520 internal edges).
+      for (let c = 0; c < numCliques; c++) {
+        const members = Array.from({ length: cliqueSize }, (_, m) => memberName(c, m));
+        const sentence = `${members.join(', ')} collaborate closely.`;
+        docs.push({
+          id: `clique-${c}`,
+          content: Array.from({ length: 5 }, () => sentence).join(' '),
+        });
+      }
+      // 45 weak cross-clique bridges linking clique 2k <-> clique 2k+1 (weight 1 => 2,565 total edges).
+      for (let k = 0; k < numCliques / 2; k++) {
+        docs.push({
+          id: `bridge-${k}`,
+          content: `${memberName(2 * k, 0)} bridges with ${memberName(2 * k + 1, 0)}.`,
+        });
+      }
+
+      const startedAt = performance.now();
+      const result = await engine.ingestDocuments(docs);
+      const elapsedMs = performance.now() - startedAt;
+
+      const stats = await engine.getStats();
+      expect(stats.totalEntities).toBe(numCliques * cliqueSize);
+      expect(stats.totalRelationships).toBeGreaterThanOrEqual(2000);
+
+      const level0 = await engine.getCommunities(0);
+      const level1 = await engine.getCommunities(1);
+      expect(level0.length).toBeGreaterThanOrEqual(80);
+      expect(level1.length).toBeGreaterThanOrEqual(40);
+      expect(result.communitiesDetected).toBe(stats.totalCommunities);
+
+      // Verify parent/child hierarchy links and entity coverage are consistent.
+      const level0ById = new Map(level0.map((c) => [c.id, c]));
+      for (const parent of level1) {
+        expect(parent.childCommunityIds.length).toBeGreaterThanOrEqual(2);
+        for (const childId of parent.childCommunityIds) {
+          const child = level0ById.get(childId);
+          expect(child).toBeDefined();
+          expect(child!.parentCommunityId).toBe(parent.id);
+        }
+      }
+
+      // O(E + R) detection + hierarchy should finish well under 5s even on slow CI runners.
+      expect(elapsedMs).toBeLessThan(5_000);
+    } finally {
+      await engine.shutdown();
+    }
+  });
+
+  it('skips redundant entity embeddings and community rebuilds when entity text and topology are unchanged, and re-embeds on description changes', async () => {
+    const base = makeKeywordEmbedder();
+    const entityBatchCalls: string[][] = [];
+    const countingEmbedder: IEmbeddingManager = {
+      ...base,
+      generateEmbeddings: async (req) => {
+        if (Array.isArray(req.texts)) {
+          entityBatchCalls.push([...req.texts]);
+        }
+        return base.generateEmbeddings(req);
+      },
+    } as IEmbeddingManager;
+
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'embed-cache-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: countingEmbedder,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'embed-cache-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        minCommunitySize: 2,
+      });
+
+      // Turn 1: initial mention embeds Aurora Project and Zephyr Engine.
+      await engine.ingestDocuments([
+        { id: 'turn-1', content: 'Aurora Project connects to Zephyr Engine.' },
+      ]);
+      expect(entityBatchCalls).toHaveLength(1);
+      expect(entityBatchCalls[0].length).toBe(2);
+
+      // Turn 2: new document ID mentioning the exact same unchanged descriptions -> ZERO embedding calls.
+      await engine.ingestDocuments([
+        { id: 'turn-2', content: 'Aurora Project connects to Zephyr Engine.' },
+      ]);
+      expect(entityBatchCalls).toHaveLength(1);
+
+      // Turn 3: description of Aurora Project changes + Cobalt Vault is introduced -> re-embeds Aurora Project and Cobalt Vault, not Zephyr Engine.
+      await engine.ingestDocuments([
+        { id: 'turn-3', content: 'Aurora Project deploys to Cobalt Vault.' },
+      ]);
+      expect(entityBatchCalls).toHaveLength(2);
+      const turn3Texts = entityBatchCalls[1];
+      expect(turn3Texts.some((t) => t.startsWith('Aurora Project:'))).toBe(true);
+      expect(turn3Texts.some((t) => t.startsWith('Cobalt Vault:'))).toBe(true);
+      expect(turn3Texts.some((t) => t.startsWith('Zephyr Engine:'))).toBe(false);
+
+      // Updated Aurora Project vector remains searchable via localSearch (entityVersion in sync).
+      const searchAfterUpdate = await engine.localSearch('Cobalt Vault', { minRelevance: 0.1, topK: 5 });
+      expect(searchAfterUpdate.entities.some((e) => e.name === 'Aurora Project')).toBe(true);
+      expect(searchAfterUpdate.entities.some((e) => e.name === 'Cobalt Vault')).toBe(true);
+
+      // Turns 4-6: fill Aurora Project up to its 5-description aggregate cap (no new nodes or edges).
+      await engine.ingestDocuments([{ id: 'turn-4', content: 'Aurora Project handles analytics.' }]);
+      await engine.ingestDocuments([{ id: 'turn-5', content: 'Aurora Project tracks telemetry.' }]);
+      await engine.ingestDocuments([{ id: 'turn-6', content: 'Aurora Project audits logs.' }]);
+      const callsAfterCap = entityBatchCalls.length;
+      const communityIdsBeforeTurn7 = (await engine.getCommunities()).map((c) => c.id);
+      expect(communityIdsBeforeTurn7.length).toBeGreaterThanOrEqual(1);
+
+      // Turn 7: 6th distinct sentence leaves aggregated description and graph topology unchanged ->
+      // ZERO embedding calls AND communitiesDirty skips community rebuild (same community IDs preserved).
+      await engine.ingestDocuments([{ id: 'turn-7', content: 'Aurora Project reviews metrics.' }]);
+      expect(entityBatchCalls.length).toBe(callsAfterCap);
+      const communityIdsAfterTurn7 = (await engine.getCommunities()).map((c) => c.id);
+      expect(communityIdsAfterTurn7).toEqual(communityIdsBeforeTurn7);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('halts in-flight embedding batches cleanly on GraphRAGEngine.shutdown() and timed-out ScopedGraphRagManager flushes with zero not-initialized errors', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const letters = 'abcdefghijklmnopqrstuvwxyz';
+    const makeEntityDoc = (prefix: string, count: number): string => {
+      const names = Array.from({ length: count }, (_, i) =>
+        `${prefix}${letters[Math.floor(i / 26)]}${letters[i % 26]}`,
+      );
+      return `${names.join(', ')} collaborate.`;
+    };
+
+    try {
+      // Part 1: Direct GraphRAGEngine.shutdown() mid-multi-batch embedding.
+      const base = makeKeywordEmbedder();
+      let directBatchCalls = 0;
+      let directEmbedderDown = false;
+      let resolveDirectStarted!: () => void;
+      const directStarted = new Promise<void>((r) => { resolveDirectStarted = r; });
+      let releaseDirectBatch1!: () => void;
+      const directBatch1Gate = new Promise<void>((r) => { releaseDirectBatch1 = r; });
+
+      const directEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          if (directEmbedderDown) {
+            throw new Error('EmbeddingManager is not initialized.');
+          }
+          if (Array.isArray(req.texts)) {
+            directBatchCalls += 1;
+            if (directBatchCalls === 1) {
+              resolveDirectStarted();
+              await directBatch1Gate;
+            }
+          }
+          return base.generateEmbeddings(req);
+        },
+      } as IEmbeddingManager;
+
+      const vectorStore = new InMemoryVectorStore();
+      await vectorStore.initialize({
+        id: 'abort-direct-test',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const engine = new GraphRAGEngine({ vectorStore, embeddingManager: directEmbedder });
+      await engine.initialize({
+        engineId: 'abort-direct-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+      });
+
+      // 3 docs x 35 entities = 105 entities (> 3 batches of 32).
+      const ingestPromise = engine.ingestDocuments([
+        { id: 'd1', content: makeEntityDoc('Directa', 35) },
+        { id: 'd2', content: makeEntityDoc('Directb', 35) },
+        { id: 'd3', content: makeEntityDoc('Directc', 35) },
+      ]);
+      await directStarted;
+      await engine.shutdown();
+      await vectorStore.shutdown();
+      directEmbedderDown = true;
+      releaseDirectBatch1();
+      await ingestPromise;
+      expect(directBatchCalls).toBe(1);
+
+      // Part 2: ScopedGraphRagManager timeout detach mid-multi-batch embedding + mem.close().
+      let scopedBatchCalls = 0;
+      let scopedEmbedderDown = false;
+      let resolveScopedStarted!: () => void;
+      const scopedStarted = new Promise<void>((r) => { resolveScopedStarted = r; });
+      let releaseScopedBatch1!: () => void;
+      const scopedBatch1Gate = new Promise<void>((r) => { releaseScopedBatch1 = r; });
+
+      const scopedEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          if (scopedEmbedderDown) {
+            throw new Error('EmbeddingManager is not initialized.');
+          }
+          if (Array.isArray(req.texts)) {
+            scopedBatchCalls += 1;
+            if (scopedBatchCalls === 1) {
+              resolveScopedStarted();
+              await scopedBatch1Gate;
+            }
+          }
+          return base.generateEmbeddings(req);
+        },
+        shutdown: async () => {
+          scopedEmbedderDown = true;
+        },
+      } as IEmbeddingManager;
+
+      const mem = await createAgentCognitiveMemory({
+        persona: PERSONA,
+        memory: {
+          graphRag: { enabled: true, queryTimeoutMs: 150 },
+          recall: { retrieval: 'hybrid', capture: 'metadata' },
+        },
+        embeddingManager: scopedEmbedder,
+      });
+      try {
+        await mem.manager.encode(makeEntityDoc('Scopeda', 35), NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+        await mem.manager.encode(makeEntityDoc('Scopedb', 35), NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+        await mem.manager.encode(makeEntityDoc('Scopedc', 35), NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+
+        const retrievePromise = mem.manager.retrieve('Scopeda', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'abort-scope-u1' }],
+          topK: 5,
+        });
+        await Promise.race([scopedStarted, retrievePromise]);
+        const res = await retrievePromise;
+        const leg = res.diagnostics.recall?.legs.find((l) => l.leg === 'graph_rag');
+        expect(leg?.ran).toBe(false);
+        expect(leg?.reason).toBe('query_error');
+      } finally {
+        await mem.close();
+        scopedEmbedderDown = true;
+        releaseScopedBatch1();
+      }
+
+      // Let detached microtasks/timers settle and verify zero subsequent batches or not-initialized errors.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(scopedBatchCalls).toBe(1);
+
+      const allLogged = [
+        ...warnSpy.mock.calls.flatMap((args) => args.map(String)),
+        ...errorSpy.mock.calls.flatMap((args) => args.map(String)),
+      ];
+      expect(allLogged.filter((msg) => /not initialized|SYS_NOT_INITIALIZED/i.test(msg))).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('reconciles durable Brain scopes incrementally without reloading unchanged traces via loadTracesForRecall', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-graphrag-delta-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'graphrag-delta' });
+      const mem = await createAgentCognitiveMemory({
+        persona: PERSONA,
+        brain,
+        memory: {
+          graphRag: { enabled: true, minRelevance: 0.1 },
+          recall: { retrieval: 'hybrid', capture: 'metadata' },
+        },
+        embeddingManager: makeKeywordEmbedder(),
+      });
+      try {
+        for (let i = 0; i < 12; i++) {
+          await mem.manager.encode(
+            `Seattle Office note ${i} about Aurora Project.`,
+            NEUTRAL,
+            'neutral',
+            { scope: 'user', scopeId: 'delta-u1', type: 'semantic' },
+          );
+        }
+
+        const graphRag = mem.manager.getGraphRag()!;
+        const store = mem.manager.getStore();
+        // Initial query indexes all 12 traces.
+        const first = await graphRag.query(store, {
+          query: 'Aurora Project',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(first.ran).toBe(true);
+
+        const loadSpy = vi.spyOn(store, 'loadTracesForRecall');
+
+        // Encode 1 new trace; durable reconciliation should load ONLY the 1 delta ID (never all 13).
+        // Querying orthogonal keyword 'Python' yields 0 localSearch hits so loadSpy reflects syncScope alone.
+        const added = await mem.manager.encode(
+          'Portland Office tracks Vulcan Release.',
+          NEUTRAL,
+          'neutral',
+          { scope: 'user', scopeId: 'delta-u1', type: 'semantic' },
+        );
+        const second = await graphRag.query(store, {
+          query: 'Python',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(second.ran).toBe(true);
+        expect(loadSpy.mock.calls).toEqual([[[added.id]]]);
+
+        // Unchanged read-only query with no matching entities makes ZERO loadTracesForRecall calls.
+        loadSpy.mockClear();
+        const third = await graphRag.query(store, {
+          query: 'Python',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(third.ran).toBe(true);
+        expect(loadSpy).not.toHaveBeenCalled();
+
+        // Confirm the delta-synced trace is searchable via GraphRAG.
+        const fourth = await graphRag.query(store, {
+          query: 'Vulcan Release',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(fourth.ran).toBe(true);
+        expect(fourth.traces.some((t) => t.id === added.id)).toBe(true);
+        loadSpy.mockRestore();
+      } finally {
+        await mem.close();
+        await brain.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

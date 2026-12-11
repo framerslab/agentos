@@ -155,8 +155,10 @@ Each `(scope, scopeId)` pair receives its own `GraphRAGEngine` instance and dedi
 ### Lazy batched ingestion with bounded durable reconciliation
 
 - **O(1) encode buffering:** `enqueue(trace)` buffers newly encoded traces per scope without blocking turn generation on graph indexing.
-- **Serialized reconciliation on query:** Before `localSearch()`, the scope's serialized queue reconciles buffered traces against a bounded durable read of that scope (newest first, including legacy metadata-filed rows) so direct `Brain` writes, edits, soft-deletes, scope refiles, and process restarts stay synchronized without unbounded memory growth.
+- **Serialized reconciliation on query:** Before `localSearch()`, the scope's serialized queue reconciles buffered traces against a bounded durable read of that scope (newest first, including legacy metadata-filed rows) so direct `Brain` writes, edits, soft-deletes, scope refiles, and process restarts stay synchronized without unbounded memory growth. Unchanged rows that match the local store cache skip full trace reload so long scopes pay delta cost per turn.
+- **Incremental embeddings and clustering:** `GraphRAGEngine` caches each entity's last embedded `${name}: ${description}` text and skips re-embedding when subsequent documents leave that text unchanged. Community detection and hierarchy construction run in linear `O(E + R)` time and run only when graph topology (nodes, edges, or edge weights) changes.
 - **Entity-version filtering:** Returned entity hits verify numeric `metadata.entityVersion` against the expected live entity version (while remaining backward-compatible with persisted vectors predating version metadata) so concurrent refreshes cannot leak stale similarity scores.
+- **Cooperative cancellation on timeout and teardown:** Each scope entry attaches an `AbortController` to in-flight ingestion, removal, and search operations; timed-out flushes, scope resets, deletions, and `dispose()` abort active embedding batches cleanly before tearing down the scope's vector store.
 
 ### Recall fusion and `Related Context`
 
