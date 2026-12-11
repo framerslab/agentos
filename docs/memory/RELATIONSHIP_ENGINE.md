@@ -86,10 +86,10 @@ const companion = gmi({
       { id: 'no-medical-advice', rule: 'Never diagnose medical conditions.', locked: true },
     ],
     writeMode: 'tracked-async',
-    onCrisisSignal: async ({ userText }) =>
-      detectCrisis(userText) ? { active: true, reasonCode: 'crisis.self_harm' } : null,
-    onDisclosureDue: async ({ sessionId, reason }) => {
-      await notifyUiAiDisclosure(sessionId, reason);
+    onCrisisSignal: async ({ text }) =>
+      detectCrisis(text) ? { active: true, reasonCode: 'crisis.self_harm' } : null,
+    onDisclosureDue: async ({ counterpartyId, reason }) => {
+      await notifyUiAiDisclosure(counterpartyId, reason);
     },
     onError: (error, ctx) => {
       logger.warn({ err: error, op: ctx.operation }, 'relationship hook/store error');
@@ -159,7 +159,7 @@ When `axes.affection.enabled` is `false` (the `'professional'` default), `affect
 ### Four core axes, custom axes, milestones, and boundaries
 
 - **Bounded core axes (`[0, 100]`):** `trust`, `respect`, `affection` (nullable when disabled), and `tension`.
-- **Derived `warmth` (`[0, 100]`):** Weighted blend of positive axes (`trust`, `respect`, and `affection` when enabled) discounted by `tension`.
+- **Derived `warmth` (`[0, 1]`):** Weighted blend of positive axes (`trust`, `respect`, and `affection` when enabled) discounted by `tension`, scaled by `/ 100` and clamped to `[0, 1]`.
 - **Custom axes (`customAxes`):** Arbitrary host-defined numeric axes (`key` matching `RELATIONSHIP_KEY_REGEX`) with finite bounds constrained to safe integer spans (`[-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]`) and overflow-saturating arithmetic.
 - **Non-decaying `milestones` and `boundaries`:** Explicit milestones (max 120 chars) and boundaries (max 160 chars) never decay over time. Boundaries marked `locked: true` are never truncated during prompt rendering; `resolveRelationshipConfig()` validates locked boundaries against `maxPromptTokens` (max 120 tokens / 480 chars) upfront, and if a reopened store contains persisted locked boundaries that exceed a lowered budget, `prepareTurn()` reports the conflict via `onError` and falls back to rendering locked boundaries verbatim while dropping optional posture text.
 
@@ -207,7 +207,7 @@ When `relationship` is enabled on `agent()`, `gmi()`, or `souledAgent()`, these 
 |---|---|---|
 | `getRelationship` | `(userId: string) => Promise<RelationshipSnapshot \| null>` | Returns current decayed snapshot for `userId`, or `null` if no record exists or the user is suppressed by policy/erasure. |
 | `recordRelationshipEvent` | `(userId: string, event: RelationshipEventInput) => Promise<RelationshipSnapshot>` | Applies explicit axis deltas, custom axis deltas, milestones, or boundaries with provenance `source` and `reasonCode`. |
-| `supersedeRelationshipEvent` | `(userId: string, eventId: string, replacement: { reasonCode: string; note?: string; deltas?: RelationshipDeltas }) => Promise<RelationshipSnapshot>` | Reverses or amends a previously recorded event atomically via a compensating supersession event (at most one supersession per target event). |
+| `supersedeRelationshipEvent` | `(userId: string, eventId: string, replacement: RelationshipEventInput) => Promise<RelationshipSnapshot>` | Reverses or amends a previously recorded event atomically via a compensating supersession event (at most one supersession per target event). |
 | `getRelationshipHistory` | `(userId: string, opts?: { limit?: number; sinceMs?: number }) => Promise<RelationshipEventRecord[]>` | Reads provenance events for `userId` in reverse chronological order (returns `[]` if user is erased/invalidated). |
 | `resetRelationship` | `(userId: string) => Promise<void>` | Drains accepted in-flight tracked-async writes for `userId`, deletes persisted relationship snapshot and events, and bumps lineage so stale caches/preps are rejected. |
 | `getAvatarBindings` | `(userId?: string) => AvatarBindingInputs & Record<string, unknown>` | Synchronous lookup of cached normalized avatar bindings for `userId`; returns neutral zero relationship fields when `userId` is omitted or uncached. |
