@@ -5,14 +5,19 @@
  * byte for byte, and one that answers reorders the cut by the blend, a reserved line after it.
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import pino from 'pino';
 import { resetLoggerFactory, setLogger } from '../../src/core/logging/loggerFactory';
 import type { PADState } from '../../src/cognition/memory/core/config';
 import type { MemoryTrace, ScoredMemoryTrace } from '../../src/cognition/memory/core/types';
+import { CognitiveMechanismsEngine } from '../../src/cognition/memory/mechanisms/CognitiveMechanismsEngine';
 import { resetRecallLogOnce } from '../../src/cognition/memory/retrieval/recall/log';
 import { RecallReranker, RERANK_DEFAULTS, type RecallRerankProvider } from '../../src/cognition/memory/retrieval/recall/rerank';
-import { FlatEmbedder, U1, WordHashEmbedder } from './helpers/recallFixtures';
+import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
+import { FixedVectorEmbedder, FlatEmbedder, QUESTION_VECTOR, U1, WordHashEmbedder, vectorAtCosine } from './helpers/recallFixtures';
 import { memoryWith, plant, rerankWith } from './helpers/recallMemory';
 
 const NEUTRAL: PADState = { valence: 0, arousal: 0, dominance: 0 };
@@ -699,5 +704,615 @@ describe('rerank in a turn', () => {
     const mem = await memoryWith({ rerank: { kind: 'llm', invoke: async () => '[]', model: 'judge-model' } }, new WordHashEmbedder());
     expect(mem.manager.getHydeRetriever()).toBeNull();
     await mem.close();
+  });
+
+  it('under hybrid maxCandidates > topK reranks the broader pool before slicing to topK, updates ranked cleanly, deduplicates promoted reserve hits, and falls back on error', async () => {
+    // 95 garden notes + 1 older gold note outside dense's ordinary 60 (topK 20 x overFetch 3). Under RRF
+    // (0.7 dense / 0.3 exact_words, k=60), dense ranks 1..60 score 0.7/61..0.7/120 while gold (exact_words: 1,
+    // no dense) scores 0.3/61 = 0.004918, landing at fused rank #61. Keeping leg fetch at 60 and sizing the rerank
+    // window inside `kept` (min(maxCandidates=90, kept.length=61) = 61) lets gold enter the rerank window, blend to
+    // 0.7 * (0.3/0.7) + 0.3 * 1 = 0.6000 (beating dense rank #12's 0.5931), and climb into the top 20.
+    const plain = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    const broad = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    const failing = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    for (const mem of [plain, broad, failing]) {
+      await plant(mem, 'gold', 'The bike shed code is XQ7Z, set in March.', at(0));
+      for (let i = 0; i < 95; i++) await plant(mem, `n${i}`, `Garden note ${i}: the tomatoes on row ${i} were watered.`, at(i + 1));
+    }
+
+    const seenIds: string[][] = [];
+    await rerankWith(
+      broad.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => {
+          seenIds.push(documents.map((d) => d.id));
+          return {
+            results: documents.map((d) => ({
+              id: d.id,
+              content: d.content,
+              relevanceScore: d.id === 'gold' ? 1 : 0,
+            })),
+            diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+          };
+        },
+      },
+      { maxCandidates: 90 },
+    );
+    await rerankWith(
+      failing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 90 },
+    );
+
+    const plainRun = await plain.manager.retrieve('What is the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const plainCut = plainRun.retrieved.map((t) => t.id);
+    expect(plainCut).toHaveLength(20);
+    expect(plainCut).not.toContain('gold');
+
+    const broadRun = await broad.manager.retrieve('What is the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const broadCut = broadRun.retrieved.map((t) => t.id);
+    expect(seenIds[0]).toHaveLength(61);
+    expect(seenIds[0]).toContain('gold');
+    expect(broadRun.diagnostics.reranker).toMatchObject({ provider: 'local', model: 'stub-model', revision: 'r1', candidates: 61 });
+    expect(broadCut).toHaveLength(20);
+    expect(broadCut).toContain('gold');
+    expect(broadCut.indexOf('gold')).toBe(11);
+    const demotedId = plainCut[19];
+    expect(broadCut).not.toContain(demotedId);
+
+    const ranked = broadRun.diagnostics.recall!.ranked!;
+    expect(new Set(ranked.map((c) => c.id)).size).toBe(ranked.length);
+    expect(ranked.slice(0, 20).map((c) => c.id)).toEqual(broadCut);
+    const rest = ranked.slice(20);
+    expect(rest[0].id).toBe(demotedId);
+    expect(rest.map((c) => c.fusedScore)).toEqual([...rest.map((c) => c.fusedScore)].sort((a, b) => b - a));
+    expect(ranked.find((c) => c.id === 'gold')!.rerankScore).toBe(1);
+
+    // Memory question: reserveFor selects gold (beyond fused topK: 20), but reranking promoted gold into shownCut,
+    // so gold appears once in retrieved and is not marked reserve: true.
+    const askedRun = await broad.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const askedIds = askedRun.retrieved.map((t) => t.id);
+    expect(askedIds).toHaveLength(20);
+    expect(askedIds.filter((id) => id === 'gold')).toHaveLength(1);
+    expect(askedRun.diagnostics.recall!.reserve).toEqual({ fired: true, ids: [] });
+    expect(askedRun.diagnostics.recall!.ranked!.find((c) => c.id === 'gold')!.reserve).toBeUndefined();
+
+    // Failing rerank falls back cleanly to kept.slice(0, topK), preserving reserve on memory questions.
+    const failedRun = await failing.manager.retrieve('What is the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    expect(failedRun.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedRun.retrieved.map((t) => t.id)).toEqual(plainCut);
+
+    const plainAsked = await plain.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const failedAsked = await failing.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    expect(failedAsked.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedAsked.retrieved.map((t) => t.id)).toEqual(plainAsked.retrieved.map((t) => t.id));
+    expect(failedAsked.diagnostics.recall!.reserve).toEqual({ fired: true, ids: ['gold'] });
+
+    await plain.close();
+    await broad.close();
+    await failing.close();
+  });
+
+  it('under hybrid maxCandidates > topK * overFetch keeps supplied admission capped at topK * overFetch and preserves reserve eligibility on fallback', async () => {
+    const plain = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    const broad = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    const failing = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    for (const mem of [plain, broad, failing]) {
+      await plant(mem, 'gold', 'The bike shed code is XQ7Z, set in March.', at(0));
+      for (let i = 0; i < 20; i++) await plant(mem, `n${i}`, `Garden note ${i}: the tomatoes on row ${i} were watered.`, at(i + 1));
+    }
+
+    await rerankWith(
+      broad.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => ({
+          results: documents.map((d) => ({ id: d.id, content: d.content, relevanceScore: 0.5 })),
+          diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+        }),
+      },
+      { maxCandidates: 90 },
+    );
+    await rerankWith(
+      failing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 90 },
+    );
+
+    // At topK: 5, baseline fetch is 5 * 3 = 15. Twenty supplied entries must still reject 5 as ineligible.
+    const supplied = Array.from({ length: 20 }, (_, i) => ({
+      id: `sup-${i}`,
+      text: `Supplied account record ${i}: entitlement tier ${i}.`,
+      scope: U1[0],
+      score: 0.5 - i * 0.01,
+    }));
+    const withSupplied = await broad.manager.retrieve('What is the bike shed code?', NEUTRAL, {
+      scopes: U1,
+      topK: 5,
+      supplied,
+    } as never);
+    expect(withSupplied.diagnostics.recall!.suppliedRejected).toEqual({ outOfScope: 0, ineligible: 5 });
+    const rankedIds = new Set(withSupplied.diagnostics.recall!.ranked!.map((c) => c.id));
+    for (let i = 15; i < 20; i++) expect(rankedIds.has(`sup-${i}`)).toBe(false);
+
+    // At topK: 5 with maxCandidates: 90 and a failing rerank, dense stays at fetch=15 so gold stays outside dense
+    // and retains exact-words reserve eligibility on memory questions, matching ordinary recall.
+    const plainAsked = await plain.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 5 });
+    const failedAsked = await failing.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 5 });
+    expect(failedAsked.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(plainAsked.diagnostics.recall!.reserve).toEqual({ fired: true, ids: ['gold'] });
+    expect(failedAsked.diagnostics.recall!.reserve).toEqual({ fired: true, ids: ['gold'] });
+    expect(failedAsked.retrieved.map((t) => t.id)).toEqual(plainAsked.retrieved.map((t) => t.id));
+
+    await plain.close();
+    await broad.close();
+    await failing.close();
+  });
+
+  it('under hybrid maxCandidates > topK preserves duplicateOf slots in ranked while moving promoted candidates ahead of demoted ones', async () => {
+    const mem = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    for (let i = 0; i < 5; i++) await plant(mem, `m${i}`, `Ledger entry ${i}: parcel ${i} cleared customs.`, at(i));
+    await plant(mem, 'm5dup', 'Ledger entry 5: parcel 5 cleared customs!', at(5));
+    await plant(mem, 'm5', 'Ledger entry 5: parcel 5 cleared customs.', at(6));
+
+    await rerankWith(
+      mem.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => ({
+          results: documents.map((d) => ({ id: d.id, content: d.content, relevanceScore: d.id === 'm0' ? 1 : 0 })),
+          diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+        }),
+      },
+      { maxCandidates: 6 },
+    );
+
+    const run = await mem.manager.retrieve('What about the harbor ferry?', NEUTRAL, { scopes: U1, topK: 3 });
+    const cut = run.retrieved.map((t) => t.id);
+    expect(cut).toEqual(['m0', 'm5', 'm4']);
+    const ranked = run.diagnostics.recall!.ranked!;
+    expect(new Set(ranked.map((c) => c.id)).size).toBe(ranked.length);
+    expect(ranked.filter((c) => cut.includes(c.id)).map((c) => c.id)).toEqual(cut);
+    expect(ranked[1]).toMatchObject({ id: 'm5dup', duplicateOf: 'm5' });
+    expect(ranked.filter((c) => !cut.includes(c.id) && c.duplicateOf === undefined).map((c) => c.id)).toEqual(['m3', 'm2', 'm1']);
+    await mem.close();
+  });
+
+  it('under dense maxCandidates > topK bounds over-fetch to topK * overFetch, skips widening while loading, promotes a lower-ranked dense hit, retains denseRanks, and falls back on error', async () => {
+    const question = 'Which trail note mentions the overlook?';
+    const vectors: Record<string, readonly number[]> = { [question]: QUESTION_VECTOR };
+    for (let i = 0; i < 20; i++) {
+      vectors[NOTE(i)] = vectorAtCosine(0.99 - i * 0.01, (i % 30) + 1);
+    }
+
+    const baseline = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const plain = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const broad = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const failing = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const loadingMem = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    for (const mem of [baseline, plain, broad, failing, loadingMem]) {
+      for (let i = 0; i < 20; i++) await plant(mem, `t${i}`, NOTE(i), at(19 - i));
+    }
+
+    const seenIds: string[][] = [];
+    // Set an oversized maxCandidates (500) with topK: 5 to confirm widening is bounded to topK * overFetch (15).
+    await rerankWith(
+      broad.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => {
+          seenIds.push(documents.map((d) => d.id));
+          return {
+            results: documents.map((d) => ({
+              id: d.id,
+              content: d.content,
+              relevanceScore: d.id === 't14' ? 1 : 0,
+            })),
+            diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+          };
+        },
+      },
+      { maxCandidates: 500 },
+    );
+    await rerankWith(
+      failing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 500 },
+    );
+
+    // A reranker still loading must not widen dense retrieval at all.
+    let finishLoad: (() => void) | undefined;
+    const loadingReranker = new RecallReranker(
+      { ...LOCAL, maxCandidates: 500 },
+      {
+        createProvider: () =>
+          provider(reversed, {
+            initialize: () =>
+              new Promise<void>((resolve) => {
+                finishLoad = resolve;
+              }),
+          }) as never,
+      },
+    );
+    loadingReranker.start();
+    (loadingMem.manager as unknown as { recall: { reranker: RecallReranker | null } }).recall.reranker = loadingReranker;
+    const querySpy = vi.spyOn(loadingMem.manager.getStore(), 'query');
+    const whileLoading = await loadingMem.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(whileLoading.diagnostics.reranker).toEqual({ provider: 'none', reason: 'loading' });
+    expect(querySpy.mock.calls[0][2]?.topK).toBe(5);
+    expect(whileLoading.retrieved.map((t) => t.id)).toEqual(['t0', 't1', 't2', 't3', 't4']);
+    finishLoad?.();
+    await loadingReranker.ready();
+
+    const plainFull = await baseline.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 15 });
+    const scoreBefore = new Map(plainFull.retrieved.map((t) => [t.id, t.retrievalScore]));
+
+    const plainTop5 = await plain.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(plainTop5.retrieved.map((t) => t.id)).toEqual(['t0', 't1', 't2', 't3', 't4']);
+
+    const broadRun = await broad.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(seenIds[0]).toHaveLength(15);
+    expect(seenIds[0]).toContain('t14');
+    expect(broadRun.diagnostics.reranker).toMatchObject({ provider: 'local', model: 'stub-model', revision: 'r1', candidates: 15 });
+    expect(broadRun.retrieved.map((t) => t.id)).toEqual(['t14', 't0', 't1', 't2', 't3']);
+    expect(broadRun.diagnostics.recall!.denseRanks.t14).toBe(15);
+    expect(broadRun.diagnostics.recall!.rerankScores!.t14).toBe(1);
+    expect(broadRun.retrieved[0].retrievalScore).toBeCloseTo(0.7 * scoreBefore.get('t14')! + 0.3 * 1, 9);
+
+    // Failing rerank falls back cleanly to exact baseline topK with untouched scores and byte-identical context.
+    const failedRun = await failing.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(failedRun.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedRun.retrieved.map((t) => t.id)).toEqual(['t0', 't1', 't2', 't3', 't4']);
+    expect(failedRun.retrieved.map((t) => t.retrievalScore)).toEqual(plainTop5.retrieved.map((t) => t.retrievalScore));
+    expect(failedRun.diagnostics.recall!.denseRanks).toEqual(plainTop5.diagnostics.recall!.denseRanks);
+
+    const plainBlock = await plain.manager.assembleForPrompt(question, 1600, NEUTRAL, { scopes: U1, topK: 5 });
+    const failedBlock = await failing.manager.assembleForPrompt(question, 1600, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(failedBlock.capture!.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedBlock.contextText).toBe(plainBlock.contextText);
+
+    await baseline.close();
+    await plain.close();
+    await broad.close();
+    await failing.close();
+    await loadingMem.close();
+  });
+
+  it('under dense a failed rerank preserves the exact baseline topK candidate set even when widened vector neighbors score higher cognitively or top-1 fails usableFor', async () => {
+    const question = 'Which lighthouse note matters most?';
+    const vectors: Record<string, readonly number[]> = {
+      [question]: QUESTION_VECTOR,
+      'Lighthouse note A: old direct match.': vectorAtCosine(0.99, 1),
+      'Lighthouse note B: second direct match.': vectorAtCosine(0.95, 2),
+      'Lighthouse note C: fresh high-strength neighbor.': vectorAtCosine(0.75, 3),
+    };
+    const now = Date.now();
+    const plantCognitive = async (mem: Awaited<ReturnType<typeof memoryWith>>) => {
+      await plant(mem, 'n0', 'Lighthouse note A: old direct match.', { ...at(0), encodingStrength: 0.1, stability: 0.1 });
+      await plant(mem, 'n1', 'Lighthouse note B: second direct match.', { ...at(0), encodingStrength: 0.1, stability: 0.1 });
+      await plant(mem, 'n2', 'Lighthouse note C: fresh high-strength neighbor.', {
+        createdAt: now,
+        updatedAt: now,
+        lastAccessedAt: now,
+        encodingStrength: 1.0,
+        stability: 1e12,
+        provenance: { sourceType: 'user_statement', sourceTimestamp: now, confidence: 1, verificationCount: 0 },
+      });
+    };
+
+    const plain = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const failing = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const broad = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    for (const mem of [plain, failing, broad]) await plantCognitive(mem);
+
+    await rerankWith(
+      failing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 3 },
+    );
+    await rerankWith(
+      broad.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => ({
+          results: documents.map((d) => ({ id: d.id, content: d.content, relevanceScore: d.id === 'n2' ? 1 : 0 })),
+          diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+        }),
+      },
+      { maxCandidates: 3 },
+    );
+
+    // At topK: 1, ordinary recall considers only topK * 2 = 2 vector neighbors (n0, n1), so n0 wins.
+    // Widening for maxCandidates: 3 brings n2 into the shortlist where n2 outscores n0 cognitively, yet a failing
+    // rerank must still return n0 identically to plain recall while a succeeding rerank can promote n2.
+    const plainRes = await plain.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 1 });
+    const failedRes = await failing.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 1 });
+    const broadRes = await broad.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 1 });
+    expect(plainRes.retrieved.map((t) => t.id)).toEqual(['n0']);
+    expect(failedRes.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedRes.retrieved.map((t) => t.id)).toEqual(['n0']);
+    expect(failedRes.retrieved[0].retrievalScore).toBe(plainRes.retrieved[0].retrievalScore);
+    expect(broadRes.retrieved.map((t) => t.id)).toEqual(['n2']);
+
+    await plain.close();
+    await failing.close();
+    await broad.close();
+
+    // usableFor at topK: 1: when the baseline #1 hit is ineligible, a failed rerank must still return [] with
+    // ineligible: 1 instead of backfilling from widened candidates.
+    const authQuestion = 'Which harbor pass is authorized?';
+    const authVectors: Record<string, readonly number[]> = {
+      [authQuestion]: QUESTION_VECTOR,
+      'Harbor pass restricted token 99.': vectorAtCosine(0.99, 1),
+      'Harbor pass allowed token 42.': vectorAtCosine(0.80, 2),
+    };
+    const authPlain = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(authVectors));
+    const authFailing = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(authVectors));
+    for (const mem of [authPlain, authFailing]) {
+      await plant(mem, 'blocked', 'Harbor pass restricted token 99.', {
+        ...at(1),
+        policy: { usableForAuthorization: false, usableForPersonalization: true, usableForFactClaim: true },
+      });
+      await plant(mem, 'allowed', 'Harbor pass allowed token 42.', {
+        ...at(0),
+        policy: { usableForAuthorization: true, usableForPersonalization: true, usableForFactClaim: true },
+      });
+    }
+    await rerankWith(
+      authFailing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 3 },
+    );
+
+    const authPlainRes = await authPlain.manager.retrieve(authQuestion, NEUTRAL, { scopes: U1, topK: 1, usableFor: 'authorization' });
+    const authFailedRes = await authFailing.manager.retrieve(authQuestion, NEUTRAL, { scopes: U1, topK: 1, usableFor: 'authorization' });
+    expect(authPlainRes.retrieved).toEqual([]);
+    expect(authFailedRes.retrieved).toEqual([]);
+    expect(authFailedRes.diagnostics.recall!.legs).toEqual([
+      expect.objectContaining({ leg: 'dense', ran: true, candidates: 0, ineligible: 1 }),
+    ]);
+
+    await authPlain.close();
+    await authFailing.close();
+  });
+
+  it('under dense unshown widened candidates at topK: 1 neither form Hebbian CO_ACTIVATED links nor escape RIF forgetting', async () => {
+    const question = 'Which mooring buoy holds the spar?';
+    const texts = [
+      'Mooring buoy alpha holds the cedar spar.',
+      'Mooring buoy beta holds the pine spar.',
+      'Mooring buoy gamma holds the oak spar.',
+    ];
+    const vectors: Record<string, readonly number[]> = {
+      [question]: QUESTION_VECTOR,
+      [texts[0]]: vectorAtCosine(0.99, 1),
+      [texts[1]]: vectorAtCosine(0.90, 2),
+      [texts[2]]: vectorAtCosine(0.80, 3),
+    };
+
+    const setup = async () => {
+      const mem = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+      const store = mem.manager.getStore();
+      (store as unknown as { mechanismsEngine: CognitiveMechanismsEngine }).mechanismsEngine = new CognitiveMechanismsEngine({
+        retrievalInducedForgetting: { enabled: true, suppressionFactor: 0.25, maxSuppressionsPerQuery: 5 },
+      });
+      const encoded = [];
+      for (const text of texts) {
+        const t = await mem.manager.encode(text, NEUTRAL, 'neutral', { scope: 'user', scopeId: 'u1', type: 'semantic' });
+        const cached = store.getTrace(t.id)!;
+        cached.encodingStrength = 0.5;
+        cached.stability = 1.0;
+        encoded.push(t.id);
+      }
+      return { mem, ids: encoded };
+    };
+
+    const failingCtx = await setup();
+    const failingGraph = failingCtx.mem.manager.getGraph()!;
+    const failingCoActSpy = vi.spyOn(failingGraph, 'recordCoActivation');
+    await rerankWith(
+      failingCtx.mem.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 3 },
+    );
+
+    const failedRun = await failingCtx.mem.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 1 });
+    expect(failedRun.retrieved.map((t) => t.id)).toEqual([failingCtx.ids[0]]);
+    expect(failingCoActSpy).toHaveBeenCalledTimes(1);
+    expect(failingCoActSpy.mock.calls[0][0]).toEqual([failingCtx.ids[0]]);
+    for (const id of failingCtx.ids) {
+      expect(failingGraph.getEdges(id, 'CO_ACTIVATED')).toEqual([]);
+    }
+    // Baseline competitor (index 1, inside topK * 2 = 2) experienced RIF suppression; index 2 stayed outside baseline.
+    expect(failingCtx.mem.manager.getStore().getTrace(failingCtx.ids[1])!.stability).toBeCloseTo(0.75, 9);
+    expect(failingCtx.mem.manager.getStore().getTrace(failingCtx.ids[2])!.stability).toBeCloseTo(1.0, 9);
+    await failingCtx.mem.close();
+
+    const broadCtx = await setup();
+    const broadGraph = broadCtx.mem.manager.getGraph()!;
+    const broadCoActSpy = vi.spyOn(broadGraph, 'recordCoActivation');
+    await rerankWith(
+      broadCtx.mem.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => ({
+          results: documents.map((d) => ({
+            id: d.id,
+            content: d.content,
+            relevanceScore: d.id === broadCtx.ids[2] ? 1 : 0,
+          })),
+          diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+        }),
+      },
+      { maxCandidates: 3 },
+    );
+
+    const broadRun = await broadCtx.mem.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 1 });
+    expect(broadRun.retrieved.map((t) => t.id)).toEqual([broadCtx.ids[2]]);
+    expect(broadCoActSpy).toHaveBeenCalledTimes(1);
+    expect(broadCoActSpy.mock.calls[0][0]).toEqual([broadCtx.ids[2]]);
+    for (const id of broadCtx.ids) {
+      expect(broadGraph.getEdges(id, 'CO_ACTIVATED')).toEqual([]);
+    }
+    // Both unselected candidates from the widened rerank window were suppressed by RIF rather than exempted.
+    expect(broadCtx.mem.manager.getStore().getTrace(broadCtx.ids[0])!.stability).toBeCloseTo(0.75, 9);
+    expect(broadCtx.mem.manager.getStore().getTrace(broadCtx.ids[1])!.stability).toBeCloseTo(0.75, 9);
+    await broadCtx.mem.close();
+  });
+
+  it('under dense Brain-backed scoped recall, a GraphRAG fallback extra that overlapped widened dense hits is still durably revalidated and dropped on refile or outage', async () => {
+    const question = 'Which quay stores the brass lantern?';
+    const vectors: Record<string, readonly number[]> = {
+      [question]: QUESTION_VECTOR,
+      'Quay note 0: brass lantern logbook.': vectorAtCosine(0.99, 1),
+      'Quay note 1: iron anchor manifest.': vectorAtCosine(0.95, 2),
+      'Quay note 2: hemp rope tally.': vectorAtCosine(0.90, 3),
+      'Quay note 3: copper lantern ledger.': vectorAtCosine(0.85, 4),
+    };
+
+    // Case 1: cross-process durable refile of t3 while a failing rerank runs (with zero GraphRAG context items).
+    const dir1 = mkdtempSync(path.join(os.tmpdir(), 'recall-rerank-refile-'));
+    const brain1 = await Brain.openSqlite(path.join(dir1, 'brain.sqlite'), { brainId: 'rerank-refile' });
+    const mem1 = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors), brain1);
+    try {
+      await plant(mem1, 't0', 'Quay note 0: brass lantern logbook.', at(3));
+      await plant(mem1, 't1', 'Quay note 1: iron anchor manifest.', at(2));
+      await plant(mem1, 't2', 'Quay note 2: hemp rope tally.', at(1));
+      await plant(mem1, 't3', 'Quay note 3: copper lantern ledger.', at(0));
+
+      const t3Trace = mem1.manager.getStore().getTrace('t3')!;
+      (mem1.manager as unknown as { graphRag: unknown }).graphRag = {
+        queryTimeoutMs: 5000,
+        isDeleting: () => false,
+        dispose: async () => undefined,
+        query: async () => ({
+          leg: 'graph_rag',
+          ran: true,
+          traces: [t3Trace],
+          ineligible: 0,
+          ms: 1,
+          contextLines: [],
+          contextItems: [],
+        }),
+      };
+
+      await rerankWith(
+        mem1.manager,
+        {
+          providerId: 'local',
+          isAvailable: async () => true,
+          rerank: async () => {
+            // Simulate another process moving t3 out of u1 while traceCache still holds u1.
+            await brain1.run('UPDATE memory_traces SET scope_id = ? WHERE brain_id = ? AND id = ?', ['other-user', brain1.brainId, 't3']);
+            throw new Error('provider down');
+          },
+        },
+        { maxCandidates: 4 },
+      );
+
+      const res1 = await mem1.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 2 });
+      expect(res1.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+      expect(res1.retrieved.map((t) => t.id)).toEqual(['t0', 't1']);
+    } finally {
+      await mem1.close();
+      await brain1.close();
+      rmSync(dir1, { recursive: true, force: true });
+    }
+
+    // Case 2: durable verification outage drops the GraphRAG-only fallback addition while keeping baseline dense hits.
+    const dir2 = mkdtempSync(path.join(os.tmpdir(), 'recall-rerank-outage-'));
+    const brain2 = await Brain.openSqlite(path.join(dir2, 'brain.sqlite'), { brainId: 'rerank-outage' });
+    const mem2 = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors), brain2);
+    try {
+      await plant(mem2, 't0', 'Quay note 0: brass lantern logbook.', at(3));
+      await plant(mem2, 't1', 'Quay note 1: iron anchor manifest.', at(2));
+      await plant(mem2, 't2', 'Quay note 2: hemp rope tally.', at(1));
+      await plant(mem2, 't3', 'Quay note 3: copper lantern ledger.', at(0));
+
+      const t3Trace = mem2.manager.getStore().getTrace('t3')!;
+      (mem2.manager as unknown as { graphRag: unknown }).graphRag = {
+        queryTimeoutMs: 5000,
+        isDeleting: () => false,
+        dispose: async () => undefined,
+        query: async () => ({
+          leg: 'graph_rag',
+          ran: true,
+          traces: [t3Trace],
+          ineligible: 0,
+          ms: 1,
+          contextLines: [],
+          contextItems: [],
+        }),
+      };
+
+      const loadSpy = vi.spyOn(mem2.manager.getStore(), 'loadTracesForRecall').mockResolvedValue({
+        traces: new Map(),
+        unread: 3,
+      });
+
+      await rerankWith(
+        mem2.manager,
+        {
+          providerId: 'local',
+          isAvailable: async () => true,
+          rerank: async () => {
+            throw new Error('provider down');
+          },
+        },
+        { maxCandidates: 4 },
+      );
+
+      const res2 = await mem2.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 2 });
+      expect(loadSpy).toHaveBeenCalled();
+      expect(res2.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+      expect(res2.retrieved.map((t) => t.id)).toEqual(['t0', 't1']);
+    } finally {
+      await mem2.close();
+      await brain2.close();
+      rmSync(dir2, { recursive: true, force: true });
+    }
   });
 });
