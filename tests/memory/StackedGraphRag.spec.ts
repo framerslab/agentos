@@ -225,6 +225,14 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         embeddingManager: makeKeywordEmbedder(),
       }),
     ).rejects.toThrow(TypeError);
+
+    await expect(
+      createAgentCognitiveMemory({
+        persona: PERSONA,
+        memory: { graphRag: { enabled: true, queryTimeoutMs: 2_147_483_648 } },
+        embeddingManager: makeKeywordEmbedder(),
+      }),
+    ).rejects.toThrow(TypeError);
   });
 
   it('survives durable Brain restart (hydrating Layer 1 entity graph and Layer 2 GraphRAG) while preserving explicit empty entities: [] and filtering ineligible Related Context', async () => {
@@ -397,8 +405,9 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       embeddingManager: makeKeywordEmbedder(),
     });
     try {
-      // Seed 12 direct Aurora Project traces (exceeding topK: 10 and maxCandidates: 4) + 1 bridge + 1 graph-only Cobalt Vault trace.
-      for (let i = 0; i < 12; i++) {
+      // Seed 5 direct Aurora Project traces + 1 bridge (= 6 direct Aurora hits, matching topK: 6 and exceeding maxCandidates: 4)
+      // plus 1 graph-only Cobalt Vault trace that denseLeg excludes at topK: 6.
+      for (let i = 0; i < 5; i++) {
         await mem.manager.encode(`Aurora Project milestone note ${i}.`, NEUTRAL, 'neutral', {
           scope: 'user',
           scopeId: 'dense-u1',
@@ -423,22 +432,29 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       });
       expect(single.retrieved.length).toBeLessThanOrEqual(1);
 
-      // With topK: 10 and maxCandidates: 4, the graph-only hit MUST enter the 4-candidate reranker window.
+      // With topK: 6 and maxCandidates: 4, the graph-only hit MUST enter the 4-candidate reranker window.
+      const graphRagLinesOf = (text: string): string[] =>
+        text.split('\n').filter((line) => line.includes('[graphrag '));
       seenByReranker.length = 0;
       const beforeDelete = await mem.manager.assembleForPrompt('Aurora Project', 2400, NEUTRAL, {
         scopes: [{ scope: 'user', scopeId: 'dense-u1' }],
-        topK: 10,
+        topK: 6,
       });
       expect(seenByReranker.some((text) => text.includes('Cobalt Vault'))).toBe(true);
       expect(beforeDelete.contextText).toContain('Cobalt Vault');
+      expect(graphRagLinesOf(beforeDelete.contextText).some((line) => line.includes('Cobalt Vault'))).toBe(true);
 
       // Soft-deleting a trace while reranking is awaiting must exclude BOTH the trace and its GraphRAG Related Context.
       deleteDuringRerank = () => mem.manager.getStore().softDelete(graphOnly.id);
       const assembled = await mem.manager.assembleForPrompt('Aurora Project', 2400, NEUTRAL, {
         scopes: [{ scope: 'user', scopeId: 'dense-u1' }],
-        topK: 10,
+        topK: 6,
       });
       expect(assembled.contextText).not.toContain('Cobalt Vault');
+
+      // Re-rendering the earlier context for a smaller budget after deletion must also drop the deleted trace's GraphRAG summary.
+      const rerendered = await mem.manager.reassembleForBudget(beforeDelete, 1600);
+      expect(graphRagLinesOf(rerendered.contextText).some((line) => line.includes('Cobalt Vault'))).toBe(false);
     } finally {
       await mem.close();
     }
@@ -526,6 +542,16 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         type: 'semantic',
       });
 
+      const expectedEdgeId = `co:user:sql-u1:${bridge.id}:aurora-project:zephyr-engine`;
+
+      // Verify the exact persisted SQL co_occurs edge exists BEFORE deleting the bridge trace.
+      const beforeDelete = await kg1.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+      expect(
+        beforeDelete.some(
+          (r) => r.id === expectedEdgeId && r.label === 'co_occurs' && r.properties?.traceId === bridge.id,
+        ),
+      ).toBe(true);
+
       // Soft-delete the bridge trace and verify its persisted co_occurs edge is removed.
       await mgr1.getStore().softDelete(bridge.id);
       const remainingAfterDelete = await kg1.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
@@ -534,7 +560,7 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       // Also inject a simulated orphaned durable co_occurs edge pointing to the deleted trace
       // to verify post-restart durable source validation blocks stale edges even if cleanup was skipped.
       await kg1.upsertRelation({
-        id: `co:user:sql-u1:${bridge.id}:aurora-project:zephyr-engine`,
+        id: expectedEdgeId,
         sourceId: 'aurora-project',
         targetId: 'zephyr-engine',
         type: 'related_to',
@@ -572,6 +598,14 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         consolidation: { enabled: false },
       });
       try {
+        // Confirm the injected orphan edge survived persistence across restart before testing recall filtering.
+        const persistedOrphan = await kg2.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+        expect(
+          persistedOrphan.some(
+            (r) => r.id === expectedEdgeId && r.label === 'co_occurs' && r.properties?.traceId === bridge.id,
+          ),
+        ).toBe(true);
+
         await mgr2.getStore().hydrateScope('user', 'sql-u1');
         const res = await mgr2.retrieve('Aurora Project', NEUTRAL, {
           scopes: [{ scope: 'user', scopeId: 'sql-u1' }],

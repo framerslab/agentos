@@ -20,7 +20,13 @@ import { recencyLeg } from './legs/recency.js';
 import { oncePerProcess, recallLog } from './log.js';
 import { isMemoryQuestion, reserveFor } from './memoryQuestion.js';
 import { RecallReranker, RERANK_DEFAULTS } from './rerank.js';
-import type { GraphRagContextItem, GraphRagLegResult, ScopedGraphRagManager } from './scopedGraphRag.js';
+import {
+  verifyGraphRagContextItems,
+  type GraphRagContextEligibilityQuery,
+  type GraphRagContextItem,
+  type GraphRagLegResult,
+  type ScopedGraphRagManager,
+} from './scopedGraphRag.js';
 import { admitSupplied } from './supplied.js';
 
 /** What a pipeline reads, each at every run: a manager's store, graph and settings can change after it is made. */
@@ -77,8 +83,10 @@ export interface RecallRun {
   suppliedRejected?: { outOfScope: number; ineligible: number };
   /** Compact, scope-isolated GraphRAG entity/relationship/community summary lines when Layer 2 GraphRAG ran. */
   graphRagContext?: string[];
-  /** Structured GraphRAG context items retaining source IDs and indexed content snapshots for downstream rechecks. */
+  /** Structured GraphRAG context items retaining source IDs, scopes, and indexed content snapshots for downstream rechecks. */
   graphRagContextItems?: GraphRagContextItem[];
+  /** Eligibility query captured from the recall so downstream assembly and budget rerenders re-verify GraphRAG items. */
+  graphRagEligibility?: GraphRagContextEligibilityQuery;
 }
 
 /** Writes the line for refused supplied candidates: counts, never an id. */
@@ -112,30 +120,35 @@ function denseOptionsFor(options: CognitiveRetrievalOptions, order: MemoryRecall
 
 /** False for a memory deleted while recall ran (this process's soft delete, or a tombstone). */
 function isLive(store: MemoryStore, id: string): boolean {
-  return !store.isDeleted(id) && store.getTrace(id)?.isActive !== false;
+  if (typeof store.isDeleted === 'function' && store.isDeleted(id)) return false;
+  if (typeof store.getTrace === 'function' && store.getTrace(id)?.isActive === false) return false;
+  return true;
 }
 
 /**
- * Re-verifies GraphRAG context items after all concurrent waits and reranking settle:
- * keeps only items whose source traces are all still live, not mid-deletion, and unchanged
- * from the exact indexed content snapshot.
+ * Reserves slots for GraphRAG-only hits inside `window` (either the reranker's `maxCandidates`
+ * window or `denseTopK`), without displacing the sole dense hit when `window <= 1`.
  */
-function liveGraphRagContextItems(
-  store: MemoryStore,
-  graphRag: ScopedGraphRagManager | null,
-  items: readonly GraphRagContextItem[] | undefined,
-): GraphRagContextItem[] {
-  if (!items || items.length === 0) return [];
-  return items.filter((item) => {
-    if (item.sourceTraceIds.length === 0) return false;
-    return item.sourceTraceIds.every((id) => {
-      if (!isLive(store, id)) return false;
-      if (graphRag?.isDeleting(id)) return false;
-      const current = store.getTrace(id);
-      if (current && current.content !== item.sourceContents[id]) return false;
-      return true;
-    });
-  });
+function placeGraphExtrasInWindow(
+  denseHits: readonly ScoredMemoryTrace[],
+  extras: readonly ScoredMemoryTrace[],
+  window: number,
+): ScoredMemoryTrace[] {
+  if (extras.length === 0) return [...denseHits];
+  if (window <= 1) return [...denseHits, ...extras];
+  const maxGraphSlots = Math.min(
+    extras.length,
+    Math.min(window - 1, Math.max(2, Math.floor(window / 4))),
+  );
+  const denseKeep = Math.max(0, window - maxGraphSlots);
+  return denseHits.length > denseKeep
+    ? [
+        ...denseHits.slice(0, denseKeep),
+        ...extras.slice(0, maxGraphSlots),
+        ...denseHits.slice(denseKeep),
+        ...extras.slice(maxGraphSlots),
+      ]
+    : [...denseHits, ...extras];
 }
 
 /** The defined values of a manager's `recall.constants`, over the starting ones. */
@@ -266,23 +279,25 @@ export class RecallPipeline {
     const denseQueryText = input.query ?? input.denseQuery;
     const denseTopK = input.options.topK ?? RECALL_CONSTANTS.topK;
     const denseNow = input.options.at ?? Date.now();
+    const denseGraphRagQuery: LegQuery = {
+      query: denseQueryText,
+      scopes: input.options.scopes ?? [],
+      types: input.options.types,
+      minConfidence: input.options.minConfidence,
+      after: input.options.timeRange?.after,
+      // Over-fetch so 1-hop GraphRAG discoveries are not crowded out by direct hits already found by denseLeg.
+      limit: Math.max(denseTopK, denseTopK * RECALL_CONSTANTS.overFetch),
+      now: denseNow,
+      usableFor:
+        input.options.usableFor === undefined
+          ? undefined
+          : Array.isArray(input.options.usableFor)
+            ? input.options.usableFor
+            : [input.options.usableFor],
+    };
     const graphRagPromise: Promise<GraphRagLegResult | null> = graphRag
       ? graphRag
-          .query(store, {
-            query: denseQueryText,
-            scopes: input.options.scopes ?? [],
-            types: input.options.types,
-            minConfidence: input.options.minConfidence,
-            after: input.options.timeRange?.after,
-            limit: denseTopK,
-            now: denseNow,
-            usableFor:
-              input.options.usableFor === undefined
-                ? undefined
-                : Array.isArray(input.options.usableFor)
-                  ? input.options.usableFor
-                  : [input.options.usableFor],
-          })
+          .query(store, denseGraphRagQuery)
           .catch(
             (): GraphRagLegResult => ({
               leg: 'graph_rag',
@@ -325,11 +340,13 @@ export class RecallPipeline {
     const denseOrder = liveDense.map((trace) => trace.id);
 
     // When Layer 2 GraphRAG is active under dense retrieval, score unique live GraphRAG-only traces with the same
-    // options as dense recall and reserve slots inside the effective reranker window (independent of `denseTopK`) so
-    // reranking evaluates them alongside dense hits even when dense hits exceed `maxCandidates`.
-    let combinedTraces: ScoredMemoryTrace[] = [...liveDense];
+    // options as dense recall. Build both:
+    // - `fallbackOrder`: reserves GraphRAG slots inside `denseTopK` (used when no reranker is configured or reranking skips),
+    // - `rerankPool`: reserves GraphRAG slots inside the reranker's `maxCandidates` window (independent of `denseTopK`).
+    let fallbackOrder: ScoredMemoryTrace[] = [...liveDense];
+    let rerankPool: ScoredMemoryTrace[] = fallbackOrder;
     if (graphRagRes && graphRagRes.ran && graphRagRes.traces.length > 0) {
-      const seenIds = new Set(combinedTraces.map((t) => t.id));
+      const seenIds = new Set(liveDense.map((t) => t.id));
       const extras = graphRagRes.traces.filter((t) => !seenIds.has(t.id) && isLive(store, t.id));
       if (extras.length > 0) {
         const scoredExtras = store.scoreForRecall(extras, input.mood, {
@@ -337,43 +354,40 @@ export class RecallPipeline {
           scoringWeights: denseOpts.scoringWeights,
           now: denseNow,
         });
-        const slotWindow = this.reranker ? this.reranker.maxCandidates : denseTopK;
-        if (slotWindow <= 1) {
-          combinedTraces = [...combinedTraces, ...scoredExtras];
-        } else {
-          const maxGraphSlots = Math.min(
-            scoredExtras.length,
-            Math.min(slotWindow - 1, Math.max(2, Math.floor(slotWindow / 4))),
-          );
-          const denseKeep = Math.max(0, slotWindow - maxGraphSlots);
-          combinedTraces =
-            combinedTraces.length > denseKeep
-              ? [
-                  ...combinedTraces.slice(0, denseKeep),
-                  ...scoredExtras.slice(0, maxGraphSlots),
-                  ...combinedTraces.slice(denseKeep),
-                  ...scoredExtras.slice(maxGraphSlots),
-                ]
-              : [...combinedTraces, ...scoredExtras];
-        }
+        fallbackOrder = placeGraphExtrasInWindow(liveDense, scoredExtras, denseTopK);
+        rerankPool = this.reranker
+          ? placeGraphExtrasInWindow(liveDense, scoredExtras, this.reranker.maxCandidates)
+          : fallbackOrder;
       }
     }
 
     // The rerank blends each scored trace's retrieval score with its rerank score, and the blend orders them.
     const reranked = await this.rerankCut(
       denseQueryText,
-      combinedTraces.map((trace) => ({ id: trace.id, trace })),
+      rerankPool.map((trace) => ({ id: trace.id, trace })),
       (entry) => entry.trace.retrievalScore,
       (entry, blended) => {
         entry.trace.retrievalScore = blended;
       },
     );
-    // Recheck liveness after reranking and cap the final dense-mode result at `denseTopK`.
-    const finalScored = reranked.cut
-      .filter((entry) => isLive(store, entry.id))
-      .slice(0, Math.max(0, denseTopK))
-      .map((entry) => entry.trace);
-    const graphRagItems = liveGraphRagContextItems(store, graphRag, graphRagRes?.contextItems);
+    // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
+    // GraphRAG slots within `denseTopK`. Always recheck liveness and cap at `denseTopK`.
+    const orderedTraces =
+      reranked.scores.size > 0
+        ? reranked.cut.map((entry) => entry.trace)
+        : fallbackOrder;
+    const finalScored = orderedTraces
+      .filter((trace) => isLive(store, trace.id))
+      .slice(0, Math.max(0, denseTopK));
+    const denseEligibility: GraphRagContextEligibilityQuery = {
+      scopes: denseGraphRagQuery.scopes,
+      types: denseGraphRagQuery.types,
+      minConfidence: denseGraphRagQuery.minConfidence,
+      after: denseGraphRagQuery.after,
+      now: denseGraphRagQuery.now,
+      usableFor: denseGraphRagQuery.usableFor,
+    };
+    const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, denseEligibility);
     const graphRagContext = graphRagItems.map((item) => item.text);
     return {
       scored: finalScored,
@@ -388,7 +402,9 @@ export class RecallPipeline {
       reserve: { fired: false, ids: [] },
       suppliedIds: [],
       ...(supplied > 0 ? { suppliedRejected: { outOfScope: 0, ineligible: supplied } } : {}),
-      ...(graphRagContext.length > 0 ? { graphRagContext, graphRagContextItems: graphRagItems } : {}),
+      ...(graphRagContext.length > 0
+        ? { graphRagContext, graphRagContextItems: graphRagItems, graphRagEligibility: denseEligibility }
+        : {}),
     };
   }
 
@@ -598,7 +614,15 @@ export class RecallPipeline {
       ranked = byFused.map((candidate) => (inCut.has(candidate.id) && next < order.length ? order[next++] : candidate));
     }
 
-    const graphRagItems = liveGraphRagContextItems(store, graphRag, graphRagRes?.contextItems);
+    const hybridEligibility: GraphRagContextEligibilityQuery = {
+      scopes: legQuery.scopes,
+      types: legQuery.types,
+      minConfidence: legQuery.minConfidence,
+      after: legQuery.after,
+      now: legQuery.now,
+      usableFor: legQuery.usableFor,
+    };
+    const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, hybridEligibility);
     const graphRagContext = graphRagItems.map((item) => item.text);
 
     return {
@@ -623,7 +647,9 @@ export class RecallPipeline {
       // The supplied candidates the call shows or may show: those the dedupe kept.
       suppliedIds: kept.filter((entry) => shownSupplied.has(entry.id)).map((entry) => entry.id),
       ...(rejected ? { suppliedRejected: rejected } : {}),
-      ...(graphRagContext.length > 0 ? { graphRagContext, graphRagContextItems: graphRagItems } : {}),
+      ...(graphRagContext.length > 0
+        ? { graphRagContext, graphRagContextItems: graphRagItems, graphRagEligibility: hybridEligibility }
+        : {}),
     };
   }
 }

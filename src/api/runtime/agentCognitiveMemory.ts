@@ -29,7 +29,10 @@ import { registerLiveMemoryManager } from '../../cognition/memory/io/liveMemoryM
 import { CognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
 import { assertRecallConfig } from '../../cognition/memory/retrieval/recall/budget.js';
 import type { CognitiveMemoryConfig, CognitiveMemoryPersonaConfig, HexacoTraits, ManagerRecallConfig, PADState } from '../../cognition/memory/core/config.js';
-import type { MemoryGraphRagConfig } from '../../cognition/memory/retrieval/recall/scopedGraphRag.js';
+import {
+  MAX_GRAPH_RAG_QUERY_TIMEOUT_MS,
+  type MemoryGraphRagConfig,
+} from '../../cognition/memory/retrieval/recall/scopedGraphRag.js';
 import type { CognitiveMechanismsConfig } from '../../cognition/memory/mechanisms/types.js';
 import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive.js';
 import { KnowledgeGraph } from '../../cognition/memory/retrieval/graph/knowledge/KnowledgeGraph.js';
@@ -545,8 +548,18 @@ function resolveGraphRag(memory: MemoryConfig): MemoryGraphRagConfig | undefined
   if (cfg.includeContext !== undefined && typeof cfg.includeContext !== 'boolean') {
     throw new TypeError('createAgentCognitiveMemory: memory.graphRag.includeContext must be a boolean.');
   }
-  if (cfg.queryTimeoutMs !== undefined && !(typeof cfg.queryTimeoutMs === 'number' && Number.isFinite(cfg.queryTimeoutMs) && cfg.queryTimeoutMs > 0)) {
-    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.queryTimeoutMs must be a positive finite number.');
+  if (
+    cfg.queryTimeoutMs !== undefined &&
+    !(
+      typeof cfg.queryTimeoutMs === 'number' &&
+      Number.isFinite(cfg.queryTimeoutMs) &&
+      cfg.queryTimeoutMs > 0 &&
+      cfg.queryTimeoutMs <= MAX_GRAPH_RAG_QUERY_TIMEOUT_MS
+    )
+  ) {
+    throw new TypeError(
+      `createAgentCognitiveMemory: memory.graphRag.queryTimeoutMs must be a positive finite number of at most ${MAX_GRAPH_RAG_QUERY_TIMEOUT_MS}.`,
+    );
   }
   return {
     enabled: true,

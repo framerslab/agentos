@@ -13,20 +13,23 @@
  * - **Lazy batched ingestion with bounded durable reconciliation:** `enqueue(trace)`
  *   buffers traces in O(1) at encode time (bounded per scope), and `query()`
  *   reconciles against a bounded durable read of the requested scope (newest
- *   first) so direct store writes, edits, soft-deletes, re-files, and durable
- *   restarts stay synchronized while flushing in a single batch before recall.
+ *   first, including legacy metadata-filed rows) inside the serialized scope
+ *   queue so direct store writes, edits, soft-deletes, re-files, and durable
+ *   restarts stay synchronized without drifting past the per-scope cap.
  * - **Bounded latency without cleanup deadlock:** Every scope sync and search
- *   honors `queryTimeoutMs` with an unref'd timer; a timed-out scope flush is
- *   detached from the active scope map so deletion and shutdown never block on
- *   an unsettled `llmInvoker`.
- * - **Eligibility & version-gated Related Context:** Summary items carry every
- *   contributing source trace ID and indexed content snapshot, verified after
- *   {@link eligibleTracesOf} and again after reranking so deleted or edited
- *   traces never leak stale descriptions into prompts.
+ *   honors `queryTimeoutMs` (bounded to Node's 32-bit timer max) with an unref'd
+ *   timer; a timed-out scope flush is detached from the active scope map so
+ *   deletion and shutdown never block on an unsettled `llmInvoker`.
+ * - **Version-, scope-, and eligibility-gated Related Context:** Summary items
+ *   are bound to the exact graph version that produced them and carry every
+ *   contributing source trace ID, indexed content snapshot, and source scope for
+ *   authoritative re-verification after reranking, assembly waits, and budget
+ *   rerenders.
  * - **Deletion / GDPR hygiene:** `beginDeleting()` / `endDeleting()` fence
  *   traces in flight so concurrent recalls cannot re-ingest them while
- *   tombstoning runs; `forgetTraces()` and `deleteScope()` verify complete
- *   removal and reset the scope index if removal is incomplete or fails.
+ *   tombstoning runs; `forgetTraces()` skips unrelated scopes, verifies complete
+ *   removal on affected scopes, and resets the scope index if removal is
+ *   incomplete or fails.
  * - **Non-fatal degradation:** Any GraphRAG error logs its error name/code via
  *   `contentSafeConsole` (never memory or query text) and degrades cleanly.
  *
@@ -40,8 +43,12 @@ import type { MemoryScope, MemoryTrace } from '../../core/types.js';
 import { GraphRAGEngine } from '../graph/graphrag/GraphRAGEngine.js';
 import type { LocalSearchResult } from '../graph/graphrag/IGraphRAG.js';
 import type { MemoryStore } from '../store/MemoryStore.js';
+import { isEligibleForRecall } from './eligibility.js';
 import { eligibleTracesOf } from './legs/exactWords.js';
 import type { LegQuery, LegResult } from './legs/leg.js';
+
+/** Maximum timer delay accepted by Node's 32-bit signed `setTimeout` implementation (ms). */
+export const MAX_GRAPH_RAG_QUERY_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Configuration for Layer 2 GraphRAG retrieval inside cognitive memory
@@ -71,14 +78,15 @@ export interface MemoryGraphRagConfig {
    */
   includeContext?: boolean;
   /**
-   * Maximum wall-clock budget (ms) for one GraphRAG recall pass (flush + local
-   * search). When exceeded, the recall leg degrades as absent and any timed-out
-   * scope queue is detached so deletion and shutdown never hang (default: 15000).
+   * Maximum wall-clock budget (ms, up to `2_147_483_647`) for one GraphRAG
+   * recall pass (flush + local search). When exceeded, the recall leg degrades
+   * as absent and any timed-out scope queue is detached so deletion and
+   * shutdown never hang (default: 15000).
    */
   queryTimeoutMs?: number;
 }
 
-/** A GraphRAG context summary line paired with the exact source trace versions used to derive it. */
+/** A GraphRAG context summary line paired with the exact source trace versions and scopes used to derive it. */
 export interface GraphRagContextItem {
   /** Compact rendered summary line for prompt assembly. */
   text: string;
@@ -86,14 +94,22 @@ export interface GraphRagContextItem {
   sourceTraceIds: string[];
   /** Exact indexed content snapshot for each ID in `sourceTraceIds`. */
   sourceContents: Record<string, string>;
+  /** Source scope (`scope`, `scopeId`) of each ID in `sourceTraceIds` when the summary was generated. */
+  sourceScopes: Record<string, { scope: MemoryScope; scopeId: string }>;
 }
+
+/** Eligibility filters needed to re-verify {@link GraphRagContextItem}s at final consumption or budget rerender. */
+export type GraphRagContextEligibilityQuery = Pick<
+  LegQuery,
+  'scopes' | 'types' | 'minConfidence' | 'after' | 'now' | 'usableFor'
+>;
 
 /** Result of one GraphRAG recall pass across the turn's requested scopes. */
 export interface GraphRagLegResult extends LegResult<MemoryTrace> {
   leg: 'graph_rag';
   /** Compact, scope-isolated entity/relationship/community summary lines for prompt assembly. */
   contextLines: string[];
-  /** Structured summary items retaining source trace IDs and indexed text snapshots for post-rerank checks. */
+  /** Structured summary items retaining source trace IDs, scopes, and indexed text snapshots for downstream checks. */
   contextItems: GraphRagContextItem[];
 }
 
@@ -104,8 +120,12 @@ interface ScopeEntry {
   engine: GraphRAGEngine | null;
   vectorStore: InMemoryVectorStore | null;
   pending: Map<string, { id: string; content: string }>;
+  /** Trace IDs currently inside an active `engine.ingestDocuments(batch)` call on this scope. */
+  inFlightIds: Set<string>;
   /** Map of ingested trace id -> exact content snapshot last synced into this scope's engine. */
   ingestedContent: Map<string, string>;
+  /** Monotonic mutation version incremented whenever this scope's graph changes or resets. */
+  graphVersion: number;
   flushChain: Promise<void>;
   initPromise: Promise<GraphRAGEngine> | null;
   /** True once detached by timeout, scope deletion, or disposal so late-settling tasks never mutate live state. */
@@ -125,21 +145,74 @@ const MAX_LINE_CHARS = 240;
 /** Upper bound on live traces indexed per scope so huge persisted scopes stay bounded on first recall. */
 const MAX_TRACES_PER_SCOPE = 1000;
 
-class GraphRagTimeoutError extends Error {
-  readonly code = 'TIMEOUT';
-  constructor(label: string, timeoutMs: number) {
-    super(`[ScopedGraphRagManager] ${label} timed out after ${Math.round(timeoutMs)}ms`);
-    this.name = 'GraphRagTimeoutError';
+/**
+ * Process-local registry of live {@link ScopedGraphRagManager} instances keyed by a
+ * Brain's coordination token so deletions in one manager fence and purge sibling
+ * managers attached to the same backing Brain.
+ */
+type HeldGraphRag = { deref(): ScopedGraphRagManager | undefined };
+const holdGraphRag = (manager: ScopedGraphRagManager): HeldGraphRag =>
+  typeof WeakRef === 'function' ? new WeakRef(manager) : { deref: () => manager };
+const graphRagsByBrainToken = new WeakMap<object, Set<HeldGraphRag>>();
+
+/**
+ * Registers `graphRag` under a Brain's coordination token.
+ * @returns An unregister callback to invoke during manager shutdown.
+ * @internal
+ */
+export function registerBrainGraphRag(token: object, graphRag: ScopedGraphRagManager): () => void {
+  let held = graphRagsByBrainToken.get(token);
+  if (!held) {
+    held = new Set();
+    graphRagsByBrainToken.set(token, held);
   }
+  const ref = holdGraphRag(graphRag);
+  held.add(ref);
+  return () => {
+    graphRagsByBrainToken.get(token)?.delete(ref);
+  };
+}
+
+/**
+ * Returns all live {@link ScopedGraphRagManager} instances registered on `token`.
+ * @internal
+ */
+export function liveBrainGraphRags(token: object | undefined): ScopedGraphRagManager[] {
+  if (!token) return [];
+  const held = graphRagsByBrainToken.get(token);
+  if (!held) return [];
+  const managers: ScopedGraphRagManager[] = [];
+  for (const ref of [...held]) {
+    const manager = ref.deref();
+    if (manager) managers.push(manager);
+    else held.delete(ref);
+  }
+  return managers;
+}
+
+/**
+ * Tag timeout errors via a private WeakSet rather than declaring a custom Error
+ * subclass or overriding `.name`, keeping error-list registries clean.
+ */
+const timeoutErrors = new WeakSet<Error>();
+
+function createTimeoutError(label: string, timeoutMs: number): Error {
+  const err = new Error(`[ScopedGraphRagManager] ${label} timed out after ${Math.round(timeoutMs)}ms`);
+  timeoutErrors.add(err);
+  return err;
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && timeoutErrors.has(error);
 }
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   // Prevent unhandled rejections if the underlying promise rejects after the deadline fires.
   promise.catch(() => undefined);
-  const boundedMs = Math.max(1, timeoutMs);
+  const boundedMs = Math.min(MAX_GRAPH_RAG_QUERY_TIMEOUT_MS, Math.max(1, timeoutMs));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new GraphRagTimeoutError(label, boundedMs)), boundedMs);
+    timer = setTimeout(() => reject(createTimeoutError(label, boundedMs)), boundedMs);
     (timer as { unref?: () => void }).unref?.();
   });
   return Promise.race([promise, timeout]).finally(() => {
@@ -158,11 +231,90 @@ function truncateLine(text: string): string {
 }
 
 function safeErrorLabel(error: unknown): string {
+  if (isTimeoutError(error)) return 'Timeout';
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;
     return typeof code === 'string' && code ? `${error.name}:${code}` : error.name || 'Error';
   }
   return typeof error;
+}
+
+/**
+ * Authoritatively re-verifies {@link GraphRagContextItem}s after reranking,
+ * assembly waits, or budget rerenders. Uses {@link MemoryStore.loadTracesForRecall}
+ * when available so Brain-backed deletes, external edits, trust-policy changes,
+ * and `refileScope()` moves are caught even if the in-memory cache was stale.
+ */
+export async function verifyGraphRagContextItems(
+  store: MemoryStore,
+  graphRag: ScopedGraphRagManager | null,
+  items: readonly GraphRagContextItem[] | undefined,
+  eligibilityQuery: GraphRagContextEligibilityQuery,
+): Promise<GraphRagContextItem[]> {
+  if (!items || items.length === 0) return [];
+  const allIds = [...new Set(items.flatMap((item) => item.sourceTraceIds))];
+  if (allIds.length === 0) return [];
+
+  const allowedScopeKeys =
+    eligibilityQuery.scopes.length > 0
+      ? new Set(eligibilityQuery.scopes.map((s) => scopeKeyOf(s.scope, s.scopeId)))
+      : null;
+
+  let loadedById: Map<string, MemoryTrace> | null = null;
+  if (typeof store.loadTracesForRecall === 'function') {
+    try {
+      const loaded = await store.loadTracesForRecall(allIds);
+      if (loaded.unread > 0 && loaded.traces.size === 0) return [];
+      loadedById = loaded.traces;
+    } catch {
+      return [];
+    }
+  }
+
+  const fullQuery: LegQuery = {
+    query: '',
+    scopes: eligibilityQuery.scopes,
+    types: eligibilityQuery.types,
+    minConfidence: eligibilityQuery.minConfidence,
+    after: eligibilityQuery.after,
+    limit: allIds.length,
+    now: eligibilityQuery.now,
+    usableFor: eligibilityQuery.usableFor,
+  };
+
+  return items.filter((item) => {
+    if (item.sourceTraceIds.length === 0) return false;
+    return item.sourceTraceIds.every((id) => {
+      if (typeof store.isDeleted === 'function' && store.isDeleted(id)) return false;
+      if (graphRag?.isDeleting(id)) return false;
+      const current = loadedById
+        ? loadedById.get(id)
+        : typeof store.getTrace === 'function'
+          ? store.getTrace(id)
+          : undefined;
+      if (loadedById && !current) return false;
+      if (!current) {
+        if (allowedScopeKeys) {
+          const recorded = item.sourceScopes?.[id];
+          if (!recorded || !allowedScopeKeys.has(scopeKeyOf(recorded.scope, recorded.scopeId))) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (!current.isActive) return false;
+      if (current.content !== item.sourceContents[id]) return false;
+      const recordedScope = item.sourceScopes?.[id];
+      if (recordedScope && (current.scope !== recordedScope.scope || current.scopeId !== recordedScope.scopeId)) {
+        return false;
+      }
+      if (allowedScopeKeys && !allowedScopeKeys.has(scopeKeyOf(current.scope, current.scopeId))) {
+        return false;
+      }
+      if (!isEligibleForRecall(current, fullQuery)) return false;
+      return true;
+    });
+  });
 }
 
 /**
@@ -185,6 +337,19 @@ export class ScopedGraphRagManager {
     private readonly config: MemoryGraphRagConfig,
     private readonly embeddingManager: IEmbeddingManager,
   ) {
+    if (
+      config.queryTimeoutMs !== undefined &&
+      !(
+        typeof config.queryTimeoutMs === 'number' &&
+        Number.isFinite(config.queryTimeoutMs) &&
+        config.queryTimeoutMs > 0 &&
+        config.queryTimeoutMs <= MAX_GRAPH_RAG_QUERY_TIMEOUT_MS
+      )
+    ) {
+      throw new TypeError(
+        `ScopedGraphRagManager: queryTimeoutMs must be a positive finite number of at most ${MAX_GRAPH_RAG_QUERY_TIMEOUT_MS}.`,
+      );
+    }
     this.topK = typeof config.topK === 'number' && Number.isInteger(config.topK) && config.topK >= 1 ? config.topK : DEFAULT_TOP_K;
     this.weight = typeof config.weight === 'number' && Number.isFinite(config.weight) && config.weight >= 0 ? config.weight : DEFAULT_WEIGHT;
     this.minRelevance =
@@ -192,10 +357,7 @@ export class ScopedGraphRagManager {
         ? config.minRelevance
         : DEFAULT_MIN_RELEVANCE;
     this.includeContext = config.includeContext !== false;
-    this.queryTimeoutMs =
-      typeof config.queryTimeoutMs === 'number' && Number.isFinite(config.queryTimeoutMs) && config.queryTimeoutMs > 0
-        ? config.queryTimeoutMs
-        : DEFAULT_QUERY_TIMEOUT_MS;
+    this.queryTimeoutMs = config.queryTimeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS;
   }
 
   /**
@@ -248,8 +410,17 @@ export class ScopedGraphRagManager {
     const uniqueIds = [...new Set(traceIds)];
     const idSet = new Set(uniqueIds);
     for (const entry of [...this.scopes.values()]) {
-      for (const id of idSet) entry.pending.delete(id);
-      if (!entry.engine && !entry.initPromise && entry.ingestedContent.size === 0) continue;
+      let affectsScope = false;
+      for (const id of idSet) {
+        if (entry.pending.delete(id)) affectsScope = true;
+        if (entry.ingestedContent.has(id) || entry.inFlightIds.has(id)) affectsScope = true;
+      }
+      // Skip scopes that hold none of the target IDs (committed, pending, or in-flight) so
+      // deletion never blocks behind an unrelated scope's slow or hung llmInvoker.
+      if (!affectsScope) continue;
+      if (!entry.engine && !entry.initPromise && entry.ingestedContent.size === 0 && entry.inFlightIds.size === 0) {
+        continue;
+      }
       try {
         await withDeadline(
           this.serialize(entry, async () => {
@@ -267,6 +438,7 @@ export class ScopedGraphRagManager {
                 return;
               }
               for (const id of stillIngested) entry.ingestedContent.delete(id);
+              entry.graphVersion += 1;
             } catch (error) {
               // If incremental purge fails, drop this scope's engine so deleted data can never persist in stale memory.
               contentSafeConsole.warn(
@@ -294,7 +466,9 @@ export class ScopedGraphRagManager {
     if (!entry) return;
     this.scopes.delete(key);
     entry.detached = true;
+    entry.graphVersion += 1;
     entry.pending.clear();
+    entry.inFlightIds.clear();
     entry.ingestedContent.clear();
     await this.teardownEntry(entry);
   }
@@ -302,8 +476,8 @@ export class ScopedGraphRagManager {
   /**
    * Runs per-scope GraphRAG local search across `q.scopes`, maps direct and
    * 1-hop entity/relationship matches back to live eligible traces in `store`,
-   * and returns ranked traces plus optional eligibility- and version-gated
-   * summary items.
+   * and returns ranked traces plus optional version-, scope-, and
+   * eligibility-gated summary items.
    */
   async query(store: MemoryStore, q: LegQuery): Promise<GraphRagLegResult> {
     const started = performance.now();
@@ -318,20 +492,27 @@ export class ScopedGraphRagManager {
     }
 
     const traceScores = new Map<string, number>();
-    const rawSearches: Array<{ entry: ScopeEntry; engine: GraphRAGEngine; search: LocalSearchResult }> = [];
+    const rawSearches: Array<{
+      entry: ScopeEntry;
+      engine: GraphRAGEngine;
+      search: LocalSearchResult;
+      versionAtSearch: number;
+      contentSnapshot: Map<string, string>;
+      contextValid: boolean;
+    }> = [];
     let anyScopeRan = false;
     let hadError = false;
 
     for (const target of q.scopes) {
       if (remainingMs() <= 0) {
         hadError = true;
-        contentSafeConsole.warn('[ScopedGraphRagManager] scope query failed (GraphRagTimeoutError:TIMEOUT).');
+        contentSafeConsole.warn('[ScopedGraphRagManager] scope query failed (Timeout).');
         break;
       }
       try {
         const entry = this.getOrCreateScope(target.scope, target.scopeId);
         // Bounded durable read of the requested scope (newest first, capped at MAX_TRACES_PER_SCOPE) so live Brain
-        // traces are always included even when other scopes have newer rows or when another writer edited text.
+        // traces (including legacy metadata-filed rows) are always included even when other scopes have newer rows.
         const liveTraces = await withDeadline(
           this.readLiveScopeTraces(store, target.scope, target.scopeId),
           remainingMs(),
@@ -340,39 +521,33 @@ export class ScopedGraphRagManager {
         if (entry.detached || this.disposed || this.scopes.get(entry.key) !== entry) {
           continue;
         }
-        const liveById = new Map(liveTraces.map((t) => [t.id, t]));
 
-        const staleIds: string[] = [];
-        for (const id of entry.ingestedContent.keys()) {
-          if (!liveById.has(id)) staleIds.push(id);
-        }
-        for (const id of [...entry.pending.keys()]) {
-          if (!liveById.has(id)) entry.pending.delete(id);
-        }
-        for (const trace of liveTraces) {
-          if (entry.ingestedContent.get(trace.id) !== trace.content) {
-            entry.pending.set(trace.id, { id: trace.id, content: trace.content });
-          }
-        }
-
-        if (liveTraces.length === 0 && staleIds.length === 0 && entry.ingestedContent.size === 0) {
+        if (
+          liveTraces.length === 0 &&
+          entry.ingestedContent.size === 0 &&
+          entry.pending.size === 0 &&
+          entry.inFlightIds.size === 0 &&
+          entry.inFlightOps === 0
+        ) {
           anyScopeRan = true;
           continue;
         }
 
-        const engine = await this.syncScope(entry, staleIds, liveTraces, remainingMs);
+        const engine = await this.syncScope(entry, liveTraces, remainingMs);
         if (entry.detached || this.disposed || this.scopes.get(entry.key) !== entry) {
           continue;
         }
-        if (entry.ingestedContent.size === 0) {
+        if (!engine || entry.ingestedContent.size === 0) {
           anyScopeRan = true;
           continue;
         }
 
         const searchLeft = remainingMs();
         if (searchLeft <= 0) {
-          throw new GraphRagTimeoutError('localSearch', this.queryTimeoutMs);
+          throw createTimeoutError('localSearch', this.queryTimeoutMs);
         }
+        const versionAtSearch = entry.graphVersion;
+        const contentSnapshot = new Map(entry.ingestedContent);
         const search = await withDeadline(
           engine.localSearch(q.query, {
             topK: this.topK,
@@ -382,7 +557,11 @@ export class ScopedGraphRagManager {
           'localSearch',
         );
         anyScopeRan = true;
-        rawSearches.push({ entry, engine, search });
+        const contextValid =
+          !entry.detached &&
+          entry.engine === engine &&
+          entry.graphVersion === versionAtSearch;
+        rawSearches.push({ entry, engine, search, versionAtSearch, contentSnapshot, contextValid });
 
         const seedRelevanceByEntity = new Map<string, number>();
         for (const entity of search.entities) {
@@ -454,7 +633,7 @@ export class ScopedGraphRagManager {
     try {
       const eligibilityLeft = remainingMs();
       if (eligibilityLeft <= 0 && rankedIds.length > 0) {
-        throw new GraphRagTimeoutError('eligibility', this.queryTimeoutMs);
+        throw createTimeoutError('eligibility', this.queryTimeoutMs);
       }
       eligible = await withDeadline(eligibleTracesOf(store, rankedIds, q), Math.max(1, eligibilityLeft), 'eligibility');
     } catch (error) {
@@ -480,23 +659,32 @@ export class ScopedGraphRagManager {
     const eligibleById = new Map(eligibleTraces.map((t) => [t.id, t]));
     const traces = eligibleTraces.slice(0, q.limit);
 
-    // Build Related Context items strictly AFTER eligibility filtering, requiring every source trace ID to be
-    // eligible, not mid-deletion, AND holding the exact same content version that was indexed into this scope.
+    // Build Related Context items strictly AFTER eligibility filtering, requiring every search's graph version
+    // to remain unchanged and every source trace ID to be eligible, in the matching scope, not mid-deletion,
+    // AND holding the exact same content version that was indexed into that search's graph snapshot.
     const contextItems: GraphRagContextItem[] = [];
     if (this.includeContext && eligibleById.size > 0) {
       const seenContext = new Set<string>();
       const allEligibleAndFresh = (
         entry: ScopeEntry,
+        versionAtSearch: number,
+        contentSnapshot: Map<string, string>,
         docIds: readonly string[],
-      ): { sourceTraceIds: string[]; sourceContents: Record<string, string> } | null => {
-        if (entry.detached || docIds.length === 0) return null;
+      ): {
+        sourceTraceIds: string[];
+        sourceContents: Record<string, string>;
+        sourceScopes: Record<string, { scope: MemoryScope; scopeId: string }>;
+      } | null => {
+        if (entry.detached || entry.graphVersion !== versionAtSearch || docIds.length === 0) return null;
         const uniqueDocIds = [...new Set(docIds)];
         const sourceContents: Record<string, string> = {};
+        const sourceScopes: Record<string, { scope: MemoryScope; scopeId: string }> = {};
         for (const id of uniqueDocIds) {
           if (this.isDeleting(id)) return null;
           const eligibleTrace = eligibleById.get(id);
           if (!eligibleTrace) return null;
-          const indexedContent = entry.ingestedContent.get(id);
+          if (eligibleTrace.scope !== entry.scope || eligibleTrace.scopeId !== entry.scopeId) return null;
+          const indexedContent = contentSnapshot.get(id);
           if (indexedContent === undefined) return null;
           if (eligibleTrace.content !== indexedContent) {
             // Queue the updated text so the next recall refreshes the scope index.
@@ -506,12 +694,17 @@ export class ScopedGraphRagManager {
             return null;
           }
           sourceContents[id] = indexedContent;
+          sourceScopes[id] = { scope: eligibleTrace.scope, scopeId: eligibleTrace.scopeId };
         }
-        return { sourceTraceIds: uniqueDocIds, sourceContents };
+        return { sourceTraceIds: uniqueDocIds, sourceContents, sourceScopes };
       };
       const addContext = (
         line: string,
-        verified: { sourceTraceIds: string[]; sourceContents: Record<string, string> },
+        verified: {
+          sourceTraceIds: string[];
+          sourceContents: Record<string, string>;
+          sourceScopes: Record<string, { scope: MemoryScope; scopeId: string }>;
+        },
       ): void => {
         if (contextItems.length >= MAX_CONTEXT_LINES) return;
         const trimmed = truncateLine(line);
@@ -521,19 +714,32 @@ export class ScopedGraphRagManager {
           text: trimmed,
           sourceTraceIds: verified.sourceTraceIds,
           sourceContents: verified.sourceContents,
+          sourceScopes: verified.sourceScopes,
         });
       };
 
-      for (const { entry, engine, search } of rawSearches) {
-        if (entry.detached || this.disposed || entry.engine !== engine) continue;
+      for (const { entry, engine, search, versionAtSearch, contentSnapshot, contextValid } of rawSearches) {
+        if (
+          !contextValid ||
+          entry.detached ||
+          this.disposed ||
+          entry.engine !== engine ||
+          entry.graphVersion !== versionAtSearch
+        ) {
+          continue;
+        }
         const commList = await engine.getCommunities();
+        // Re-check graph version after awaiting getCommunities() so concurrent updates discard stale summaries.
+        if (entry.detached || this.disposed || entry.engine !== engine || entry.graphVersion !== versionAtSearch) {
+          continue;
+        }
         const commById = new Map(commList.map((c) => [c.id, c]));
         for (const comm of search.communityContext.slice(0, 2)) {
           if (!comm.summary) continue;
           const full = commById.get(comm.communityId);
           if (!full || full.entityIds.length === 0) continue;
           const commDocIds = full.entityIds.flatMap((eId) => engine.getEntityById(eId)?.sourceDocumentIds ?? []);
-          const verified = allEligibleAndFresh(entry, commDocIds);
+          const verified = allEligibleAndFresh(entry, versionAtSearch, contentSnapshot, commDocIds);
           if (verified) {
             addContext(`[graphrag community: ${comm.title}] ${comm.summary}`, verified);
           }
@@ -543,7 +749,7 @@ export class ScopedGraphRagManager {
           const src = engine.getEntityById(rel.sourceEntityId);
           const tgt = engine.getEntityById(rel.targetEntityId);
           if (!src || !tgt || src.sourceDocumentIds.length === 0 || tgt.sourceDocumentIds.length === 0) continue;
-          const verified = allEligibleAndFresh(entry, [
+          const verified = allEligibleAndFresh(entry, versionAtSearch, contentSnapshot, [
             ...rel.sourceDocumentIds,
             ...src.sourceDocumentIds,
             ...tgt.sourceDocumentIds,
@@ -556,7 +762,7 @@ export class ScopedGraphRagManager {
         for (const entity of search.entities.slice(0, 3)) {
           if (!Number.isFinite(entity.relevanceScore) || entity.relevanceScore <= 0) continue;
           if (!entity.description) continue;
-          const verified = allEligibleAndFresh(entry, entity.sourceDocumentIds);
+          const verified = allEligibleAndFresh(entry, versionAtSearch, contentSnapshot, entity.sourceDocumentIds);
           if (verified) {
             addContext(`[graphrag entity: ${entity.name}] ${entity.description}`, verified);
           }
@@ -583,7 +789,9 @@ export class ScopedGraphRagManager {
     await Promise.all(
       entries.map(async (entry) => {
         entry.detached = true;
+        entry.graphVersion += 1;
         entry.pending.clear();
+        entry.inFlightIds.clear();
         entry.ingestedContent.clear();
         await this.teardownEntry(entry);
       }),
@@ -593,29 +801,41 @@ export class ScopedGraphRagManager {
   /**
    * Reads up to {@link MAX_TRACES_PER_SCOPE} newest live traces for `(scope, scopeId)`.
    * When a durable Brain is attached, queries the requested scope directly from the Brain
-   * (independent of newer rows in other scopes and whether some traces are already cached)
-   * and loads current row text via {@link MemoryStore.loadTracesForRecall}.
+   * (including legacy rows where `scope_id = ''` and `metadata.scopeId` holds the scope id,
+   * while keeping any populated `scope_id` authoritative) and loads current row text via
+   * {@link MemoryStore.loadTracesForRecall}.
    */
   private async readLiveScopeTraces(
     store: MemoryStore,
     scope: MemoryScope,
     scopeId: string,
   ): Promise<MemoryTrace[]> {
-    const brain = store.getBrain();
+    const brain = typeof store.getBrain === 'function' ? store.getBrain() : null;
     let candidates: MemoryTrace[];
     if (brain) {
       const filed = typeof store.rowsCondition === 'function' ? store.rowsCondition('metadata') : undefined;
+      const dialect = brain.features.dialect;
       const orderSql =
-        brain.features.dialect.name === 'postgres'
+        dialect.name === 'postgres'
           ? 'ORDER BY created_at DESC, id COLLATE "C" ASC'
           : 'ORDER BY created_at DESC, id ASC';
+      const isJson = dialect.name === 'sqlite' ? ' AND json_valid(metadata)' : '';
+      const legacyScopeExpr = `(CASE WHEN metadata LIKE ?${isJson} THEN ${dialect.jsonExtract('metadata', '$.scopeId')} END)`;
+      const scopeIdSql =
+        scopeId === ''
+          ? `((scope_id IS NULL OR scope_id = '') AND (${legacyScopeExpr} IS NULL OR ${legacyScopeExpr} = ''))`
+          : `(scope_id = ? OR ((scope_id IS NULL OR scope_id = '') AND ${legacyScopeExpr} = ?))`;
+      const scopeIdParams =
+        scopeId === ''
+          ? ['%"scopeId"%', '%"scopeId"%']
+          : [scopeId, '%"scopeId"%', scopeId];
       const rows = await brain.all<{ id: string }>(
         `SELECT id
            FROM ${brain.tables.memory_traces}
-          WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0${filed ? ` AND ${filed.sql}` : ''}
+          WHERE brain_id = ? AND scope = ? AND ${scopeIdSql} AND deleted = 0${filed ? ` AND ${filed.sql}` : ''}
           ${orderSql}
           LIMIT ?`,
-        [brain.brainId, scope, scopeId, ...(filed?.params ?? []), MAX_TRACES_PER_SCOPE],
+        [brain.brainId, scope, ...scopeIdParams, ...(filed?.params ?? []), MAX_TRACES_PER_SCOPE],
       );
       const idSet = new Set(rows.map((r) => r.id));
       for (const cached of store.listTraces({ activeOnly: true, scope, scopeId })) {
@@ -652,10 +872,12 @@ export class ScopedGraphRagManager {
    */
   private detachEntry(entry: ScopeEntry): void {
     entry.detached = true;
+    entry.graphVersion += 1;
     if (this.scopes.get(entry.key) === entry) {
       this.scopes.delete(entry.key);
     }
     entry.pending.clear();
+    entry.inFlightIds.clear();
     entry.ingestedContent.clear();
     const engine = entry.engine;
     const vectorStore = entry.vectorStore;
@@ -672,6 +894,7 @@ export class ScopedGraphRagManager {
     entry.engine = null;
     entry.vectorStore = null;
     entry.initPromise = null;
+    entry.graphVersion += 1;
     entry.ingestedContent.clear();
     try {
       await engine?.shutdown();
@@ -713,7 +936,9 @@ export class ScopedGraphRagManager {
         engine: null,
         vectorStore: null,
         pending: new Map(),
+        inFlightIds: new Set(),
         ingestedContent: new Map(),
+        graphVersion: 0,
         flushChain: Promise.resolve(),
         initPromise: null,
         detached: false,
@@ -834,18 +1059,41 @@ export class ScopedGraphRagManager {
 
   private async syncScope(
     entry: ScopeEntry,
-    staleIds: readonly string[],
     liveTraces: readonly MemoryTrace[],
     remainingMs: () => number,
-  ): Promise<GraphRAGEngine> {
+  ): Promise<GraphRAGEngine | null> {
     const syncLeft = remainingMs();
     if (syncLeft <= 0) {
-      throw new GraphRagTimeoutError('syncScope', this.queryTimeoutMs);
+      throw createTimeoutError('syncScope', this.queryTimeoutMs);
     }
     const taskPromise = this.serialize(entry, async () => {
       if (entry.detached || this.disposed || this.scopes.get(entry.key) !== entry) {
         throw new Error('ScopedGraphRagManager scope detached');
       }
+
+      // Compute stale removals and pending additions INSIDE the serialized scope queue so
+      // concurrent recalls always diff against the latest committed `ingestedContent`.
+      const liveById = new Map<string, MemoryTrace>();
+      for (const trace of liveTraces) {
+        if (!this.isDeleting(trace.id)) liveById.set(trace.id, trace);
+      }
+      const toRemove: string[] = [];
+      for (const id of entry.ingestedContent.keys()) {
+        if (!liveById.has(id)) toRemove.push(id);
+      }
+      for (const id of [...entry.pending.keys()]) {
+        if (!liveById.has(id)) entry.pending.delete(id);
+      }
+      for (const trace of liveById.values()) {
+        if (entry.ingestedContent.get(trace.id) !== trace.content) {
+          entry.pending.set(trace.id, { id: trace.id, content: trace.content });
+        }
+      }
+
+      if (liveById.size === 0 && toRemove.length === 0 && entry.ingestedContent.size === 0 && entry.pending.size === 0) {
+        return entry.engine;
+      }
+
       let engine = await this.ensureEngine(entry);
 
       const rebuildEngine = async (): Promise<void> => {
@@ -853,7 +1101,7 @@ export class ScopedGraphRagManager {
         if (entry.detached || this.disposed || this.scopes.get(entry.key) !== entry) {
           throw new Error('ScopedGraphRagManager scope detached');
         }
-        for (const trace of liveTraces) {
+        for (const trace of liveById.values()) {
           if (!this.isDeleting(trace.id)) {
             entry.pending.set(trace.id, { id: trace.id, content: trace.content });
           }
@@ -861,7 +1109,6 @@ export class ScopedGraphRagManager {
         engine = await this.ensureEngine(entry);
       };
 
-      const toRemove = [...new Set(staleIds)].filter((id) => entry.ingestedContent.has(id));
       if (toRemove.length > 0) {
         try {
           const removed = await engine.removeDocuments(toRemove);
@@ -872,6 +1119,7 @@ export class ScopedGraphRagManager {
             await rebuildEngine();
           } else {
             for (const id of toRemove) entry.ingestedContent.delete(id);
+            entry.graphVersion += 1;
           }
         } catch (error) {
           contentSafeConsole.warn(
@@ -887,6 +1135,7 @@ export class ScopedGraphRagManager {
 
       if (entry.pending.size === 0) return engine;
       const batch = [...entry.pending.values()].filter((doc) => !this.isDeleting(doc.id));
+      for (const doc of batch) entry.inFlightIds.add(doc.id);
       entry.pending.clear();
       if (batch.length === 0) return engine;
 
@@ -901,6 +1150,7 @@ export class ScopedGraphRagManager {
           entry.ingestedContent.set(doc.id, doc.content);
           if (this.isDeleting(doc.id)) fencedAfterIngest.push(doc.id);
         }
+        entry.graphVersion += 1;
         // If a deletion fence arrived while ingestDocuments was running, purge those IDs immediately.
         if (fencedAfterIngest.length > 0) {
           try {
@@ -909,6 +1159,7 @@ export class ScopedGraphRagManager {
               await this.resetEntryEngines(entry);
             } else {
               for (const id of fencedAfterIngest) entry.ingestedContent.delete(id);
+              entry.graphVersion += 1;
             }
           } catch {
             await this.resetEntryEngines(entry);
@@ -923,6 +1174,8 @@ export class ScopedGraphRagManager {
           }
         }
         throw error;
+      } finally {
+        for (const doc of batch) entry.inFlightIds.delete(doc.id);
       }
       return engine;
     });
@@ -930,7 +1183,7 @@ export class ScopedGraphRagManager {
     try {
       return await withDeadline(taskPromise, syncLeft, 'syncScope');
     } catch (error) {
-      if (error instanceof GraphRagTimeoutError) {
+      if (isTimeoutError(error)) {
         this.detachEntry(entry);
       }
       throw error;

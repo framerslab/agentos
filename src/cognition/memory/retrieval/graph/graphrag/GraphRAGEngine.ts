@@ -326,9 +326,29 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private documentRelationshipContributions: Map<string, Map<string, DocumentRelationshipContribution>> = new Map();
   /** Entity IDs whose vector embedding/upsert failed transiently and should be retried before search. */
   private pendingEntityEmbeddingIds: Set<string> = new Set();
+  /** Monotonic per-entity version stamp preventing stale concurrent retries from overwriting newer vectors. */
+  private entityVersionSeq = 0;
+  private entityVersions: Map<string, number> = new Map();
+  /** Serializes entity vector-store writes/deletes so concurrent retries and flushes cannot race. */
+  private entityVectorWriteChain: Promise<void> = Promise.resolve();
 
   private static pairKey(a: string, b: string): string {
     return a < b ? `${a}\0${b}` : `${b}\0${a}`;
+  }
+
+  private bumpEntityVersion(entityId: string): number {
+    const next = ++this.entityVersionSeq;
+    this.entityVersions.set(entityId, next);
+    return next;
+  }
+
+  private serializeEntityVectorWrite<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.entityVectorWriteChain.then(task, task);
+    this.entityVectorWriteChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   // Graph structure (graphology — lazy-loaded)
@@ -899,11 +919,13 @@ ${content.slice(0, 8000)}`;
       if (!this.graph.hasNode(existing.id)) {
         this.graph.addNode(existing.id, { name: existing.name, type: existing.type });
       }
+      this.bumpEntityVersion(existing.id);
       return existing;
     } else {
       // Add new entity
       this.entities.set(entity.id, entity);
       this.entitiesByNormalizedName.set(normalizedName, entity);
+      this.bumpEntityVersion(entity.id);
       this.graph.addNode(entity.id, { name: entity.name, type: entity.type });
       return entity;
     }
@@ -979,12 +1001,11 @@ ${content.slice(0, 8000)}`;
       return 0;
     }
     const before = this.pendingEntityEmbeddingIds.size;
-    const retryIds = new Set(this.pendingEntityEmbeddingIds);
-    await this.generateEntityEmbeddings(retryIds);
+    await this.generateEntityEmbeddings(undefined, true);
     return Math.max(0, before - this.pendingEntityEmbeddingIds.size);
   }
 
-  private async generateEntityEmbeddings(forceEntityIds?: Set<string>): Promise<void> {
+  private async generateEntityEmbeddings(forceEntityIds?: Set<string>, isRetry = false): Promise<void> {
     if (!this.embeddingManager || !this.vectorStore) return;
 
     // Prune any pending IDs for entities that have since been removed.
@@ -992,26 +1013,33 @@ ${content.slice(0, 8000)}`;
       if (!this.entities.has(id)) this.pendingEntityEmbeddingIds.delete(id);
     }
 
-    const entitiesToEmbed: GraphEntity[] = [];
+    const candidates: Array<{ entityId: string; version: number; text: string }> = [];
     for (const entity of this.entities.values()) {
-      if (
-        !entity.embedding ||
-        this.pendingEntityEmbeddingIds.has(entity.id) ||
-        (forceEntityIds && forceEntityIds.has(entity.id))
-      ) {
+      const needsEmbedding = isRetry
+        ? this.pendingEntityEmbeddingIds.has(entity.id)
+        : !entity.embedding ||
+          this.pendingEntityEmbeddingIds.has(entity.id) ||
+          (forceEntityIds !== undefined && forceEntityIds.has(entity.id));
+      if (!needsEmbedding) continue;
+      if (!isRetry) {
         entity.embedding = undefined;
         this.pendingEntityEmbeddingIds.add(entity.id);
-        entitiesToEmbed.push(entity);
       }
+      candidates.push({
+        entityId: entity.id,
+        version: this.entityVersions.get(entity.id) ?? 0,
+        text: `${entity.name}: ${entity.description}`,
+      });
     }
 
-    if (entitiesToEmbed.length === 0) return;
+    if (candidates.length === 0) return;
 
-    // Generate embeddings in batches; only clear pending state once vectorStore.upsert confirms success.
+    // Generate embeddings in batches; serialize vector commits and discard obsolete
+    // vectors whose entity version changed or was deleted while embedding ran.
     const batchSize = 32;
-    for (let i = 0; i < entitiesToEmbed.length; i += batchSize) {
-      const batch = entitiesToEmbed.slice(i, i + batchSize);
-      const texts = batch.map(e => `${e.name}: ${e.description}`);
+    for (let i = 0; i < candidates.length; i += batchSize) {
+      const batch = candidates.slice(i, i + batchSize);
+      const texts = batch.map((item) => item.text);
 
       try {
         const result = await this.embeddingManager.generateEmbeddings({
@@ -1019,24 +1047,32 @@ ${content.slice(0, 8000)}`;
           modelId: this.config.embeddingModelId,
         });
 
-        const vectorDocs: VectorDocument[] = [];
-        for (let j = 0; j < batch.length; j++) {
-          const embedding = result.embeddings[j];
-          if (Array.isArray(embedding) && embedding.length > 0) {
+        await this.serializeEntityVectorWrite(async () => {
+          if (!this.vectorStore) return;
+          const vectorDocs: VectorDocument[] = [];
+          const expectedVersions = new Map<string, number>();
+          for (let j = 0; j < batch.length; j++) {
+            const item = batch[j];
+            const embedding = result.embeddings[j];
+            if (!Array.isArray(embedding) || embedding.length === 0) continue;
+            const currentEntity = this.entities.get(item.entityId);
+            if (!currentEntity) continue;
+            if ((this.entityVersions.get(item.entityId) ?? 0) !== item.version) continue;
             vectorDocs.push({
-              id: batch[j].id,
+              id: currentEntity.id,
               embedding,
-              textContent: `${batch[j].name}: ${batch[j].description}`,
+              textContent: item.text,
               metadata: {
-                entityName: batch[j].name,
-                entityType: batch[j].type,
-                frequency: batch[j].frequency,
+                entityName: currentEntity.name,
+                entityType: currentEntity.type,
+                frequency: currentEntity.frequency,
               },
             });
+            expectedVersions.set(currentEntity.id, item.version);
           }
-        }
 
-        if (vectorDocs.length > 0) {
+          if (vectorDocs.length === 0) return;
+
           const upsertResult = await this.vectorStore.upsert(this.config.entityCollectionName!, vectorDocs);
           const failedIds = new Set((upsertResult?.errors ?? []).map((e) => e.id));
           const succeededIds = Array.isArray(upsertResult?.upsertedIds)
@@ -1048,13 +1084,13 @@ ${content.slice(0, 8000)}`;
             if (failedIds.has(doc.id)) continue;
             if (succeededIds && !succeededIds.has(doc.id)) continue;
             if (!succeededIds && (upsertResult?.failedCount ?? 0) > 0) continue;
-            const entity = this.entities.get(doc.id);
-            if (entity) {
-              entity.embedding = doc.embedding;
+            const currentEntity = this.entities.get(doc.id);
+            if (currentEntity && (this.entityVersions.get(doc.id) ?? 0) === expectedVersions.get(doc.id)) {
+              currentEntity.embedding = doc.embedding;
               this.pendingEntityEmbeddingIds.delete(doc.id);
             }
           }
-        }
+        });
       } catch (error) {
         console.warn('[GraphRAGEngine] Failed to generate entity embeddings:', error);
       }
@@ -1379,10 +1415,6 @@ Respond with a clear, informative summary of what this group represents and its 
     options?: GraphRAGSearchOptions,
   ): Promise<GlobalSearchResult> {
     this.ensureInitialized();
-
-    if (this.pendingEntityEmbeddingIds.size > 0) {
-      await this.retryPendingEntityEmbeddings();
-    }
 
     const startTime = Date.now();
     const topK = options?.topK ?? 10;
@@ -1776,6 +1808,7 @@ Provide a comprehensive answer based on the information above.`,
     this.documentEntityContributions.clear();
     this.documentRelationshipContributions.clear();
     this.pendingEntityEmbeddingIds.clear();
+    this.entityVersions.clear();
     const ClearGraphCtor = await resolveGraph();
     this.graph = new ClearGraphCtor({ multi: false, type: 'undirected' });
 
@@ -1801,6 +1834,7 @@ Provide a comprehensive answer based on the information above.`,
     this.relationshipsByPair.clear();
     this.communities.clear();
     this.pendingEntityEmbeddingIds.clear();
+    this.entityVersions.clear();
     this.isInitialized = false;
   }
 
@@ -1944,6 +1978,7 @@ Provide a comprehensive answer based on the information above.`,
       };
       this.entities.set(entity.id, entity);
       this.entitiesByNormalizedName.set(entity.name.toLowerCase().trim(), entity);
+      this.bumpEntityVersion(entity.id);
       if (!entity.embedding && this.config.generateEntityEmbeddings) {
         this.pendingEntityEmbeddingIds.add(entity.id);
       }
@@ -2277,6 +2312,7 @@ Provide a comprehensive answer based on the information above.`,
 
     entity.description = descriptions.slice(0, 5).join(' ').trim();
     entity.updatedAt = new Date().toISOString();
+    this.bumpEntityVersion(entityId);
   }
 
   private recomputeRelationshipAggregates(relationshipId: string): void {
@@ -2412,6 +2448,7 @@ Provide a comprehensive answer based on the information above.`,
 
         entity.frequency = (Number.isFinite(entity.frequency) ? entity.frequency : 0) - contrib.frequency;
         entity.sourceDocumentIds = entity.sourceDocumentIds.filter((id) => id !== documentId);
+        this.bumpEntityVersion(entity.id);
         touchedEntityIds.add(entity.id);
         entitiesNeedingEmbedding.add(entity.id);
 
@@ -2439,6 +2476,7 @@ Provide a comprehensive answer based on the information above.`,
             this.entitiesByNormalizedName.delete(normalized);
           }
           this.pendingEntityEmbeddingIds.delete(entity.id);
+          this.entityVersions.delete(entity.id);
           try {
             (this.graph as any).dropNode?.(entity.id);
           } catch {
@@ -2446,11 +2484,16 @@ Provide a comprehensive answer based on the information above.`,
           }
 
           if (this.vectorStore && this.config.entityCollectionName) {
-            try {
-              await this.vectorStore.delete(this.config.entityCollectionName, [entity.id]);
-            } catch {
-              // Best-effort only.
-            }
+            const vectorStore = this.vectorStore;
+            const collection = this.config.entityCollectionName;
+            const entityId = entity.id;
+            await this.serializeEntityVectorWrite(async () => {
+              try {
+                await vectorStore.delete(collection, [entityId]);
+              } catch {
+                // Best-effort only.
+              }
+            });
           }
         }
       }

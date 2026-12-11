@@ -53,5 +53,14 @@ export { RecallReranker, RERANK_DEFAULTS } from './rerank.js';
 export type { RecallRerankProvider, RecallRerankerDeps, RerankOutcome, RerankSetting } from './rerank.js';
 export { RecallPipeline } from './pipeline.js';
 export type { RecallPipelineDeps, RecallRun } from './pipeline.js';
-export { ScopedGraphRagManager } from './scopedGraphRag.js';
-export type { GraphRagContextItem, GraphRagLegResult, MemoryGraphRagConfig } from './scopedGraphRag.js';
+export {
+  MAX_GRAPH_RAG_QUERY_TIMEOUT_MS,
+  ScopedGraphRagManager,
+  verifyGraphRagContextItems,
+} from './scopedGraphRag.js';
+export type {
+  GraphRagContextEligibilityQuery,
+  GraphRagContextItem,
+  GraphRagLegResult,
+  MemoryGraphRagConfig,
+} from './scopedGraphRag.js';
