@@ -87,7 +87,7 @@ const companion = gmi({
     ],
     writeMode: 'tracked-async',
     onCrisisSignal: async ({ text }) =>
-      detectCrisis(text) ? { active: true, reasonCode: 'crisis.self_harm' } : null,
+      detectCrisis(text) ? { active: true } : null,
     onDisclosureDue: async ({ counterpartyId, reason }) => {
       await notifyUiAiDisclosure(counterpartyId, reason);
     },
@@ -207,7 +207,7 @@ When `relationship` is enabled on `agent()`, `gmi()`, or `souledAgent()`, these 
 |---|---|---|
 | `getRelationship` | `(userId: string) => Promise<RelationshipSnapshot \| null>` | Returns current decayed snapshot for `userId`, or `null` if no record exists or the user is suppressed by policy/erasure. |
 | `recordRelationshipEvent` | `(userId: string, event: RelationshipEventInput) => Promise<RelationshipSnapshot>` | Applies explicit axis deltas, custom axis deltas, milestones, or boundaries with provenance `source` and `reasonCode`. |
-| `supersedeRelationshipEvent` | `(userId: string, eventId: string, replacement: RelationshipEventInput) => Promise<RelationshipSnapshot>` | Reverses or amends a previously recorded event atomically via a compensating supersession event (at most one supersession per target event). |
+| `supersedeRelationshipEvent` | `(userId: string, eventId: string, replacement: RelationshipEventInput) => Promise<RelationshipSnapshot>` | Atomically compensates a previously recorded event's numeric axis deltas and applies `replacement` (at most one supersession per target event). Prior milestones or boundaries are not auto-reverted; pass explicit structured updates in `replacement` (e.g., `removeMilestones` / `removeBoundaries`) when amending them. |
 | `getRelationshipHistory` | `(userId: string, opts?: { limit?: number; sinceMs?: number }) => Promise<RelationshipEventRecord[]>` | Reads provenance events for `userId` in reverse chronological order (returns `[]` if user is erased/invalidated). |
 | `resetRelationship` | `(userId: string) => Promise<void>` | Drains accepted in-flight tracked-async writes for `userId`, deletes persisted relationship snapshot and events, and bumps lineage so stale caches/preps are rejected. |
 | `getAvatarBindings` | `(userId?: string) => AvatarBindingInputs & Record<string, unknown>` | Synchronous lookup of cached normalized avatar bindings for `userId`; returns neutral zero relationship fields when `userId` is omitted or uncached. |
