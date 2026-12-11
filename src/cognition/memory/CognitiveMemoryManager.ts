@@ -55,11 +55,13 @@ import {
 } from './retrieval/recall/capture.js';
 import { assertRecallConfig } from './retrieval/recall/budget.js';
 import { dedupeTokens, nearDuplicate } from './retrieval/recall/dedupe.js';
+import { isEligibleForRecall } from './retrieval/recall/eligibility.js';
 import { RECALL_CONSTANTS } from './retrieval/recall/fuse.js';
 import { RecallPipeline } from './retrieval/recall/pipeline.js';
 import {
   ScopedGraphRagManager,
   liveBrainGraphRags,
+  loadTracesWithinDeadline,
   registerBrainGraphRag,
   verifyGraphRagContextItems,
   type GraphRagContextEligibilityQuery,
@@ -489,6 +491,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     {
       input: MemoryAssemblerInput;
       baseGraphContext: Array<string | MemoryGraphAssociation>;
+      suppliedIds: ReadonlySet<string>;
+      recallEligibility?: GraphRagContextEligibilityQuery;
       graphRagContextItems?: GraphRagContextItem[];
       graphRagEligibility?: GraphRagContextEligibilityQuery;
       requested: number;
@@ -1448,24 +1452,27 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
 
     const baseGraphContext: Array<string | MemoryGraphAssociation> = [...graphContext];
+    const recallEligibility: GraphRagContextEligibilityQuery | undefined = selection
+      ? (selection.graphRagEligibility ?? {
+          scopes: options.scopes ?? [],
+          types: options.types,
+          minConfidence: options.minConfidence,
+          after: options.timeRange?.after,
+          now: at ?? Date.now(),
+          usableFor:
+            options.usableFor === undefined
+              ? undefined
+              : Array.isArray(options.usableFor)
+                ? options.usableFor
+                : [options.usableFor],
+        })
+      : undefined;
     let verifiedGraphRagItems: GraphRagContextItem[] | undefined;
     let graphRagEligibility: GraphRagContextEligibilityQuery | undefined;
     if (selection?.graphRagContextItems && selection.graphRagContextItems.length > 0) {
       // Authoritatively recheck source liveness, scope, content version, and eligibility after assembly waits
       // (`spreadingActivation`, `filterRecallableTraceIds`, etc.) so moved/deleted/edited traces never render.
-      graphRagEligibility = selection.graphRagEligibility ?? {
-        scopes: options.scopes ?? [],
-        types: options.types,
-        minConfidence: options.minConfidence,
-        after: options.timeRange?.after,
-        now: at ?? Date.now(),
-        usableFor:
-          options.usableFor === undefined
-            ? undefined
-            : Array.isArray(options.usableFor)
-              ? options.usableFor
-              : [options.usableFor],
-      };
+      graphRagEligibility = recallEligibility!;
       verifiedGraphRagItems = await verifyGraphRagContextItems(
         this.store,
         this.graphRag,
@@ -1562,6 +1569,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     this.rendered.set(context, {
       input,
       baseGraphContext,
+      suppliedIds,
+      ...(recallEligibility ? { recallEligibility } : {}),
       ...(verifiedGraphRagItems && verifiedGraphRagItems.length > 0
         ? { graphRagContextItems: verifiedGraphRagItems, graphRagEligibility }
         : {}),
@@ -1576,7 +1585,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const kept = this.rendered.get(context);
     if (!kept) throw new Error('reassembleForBudget: this memory manager did not return that context.');
     const startedAt = performance.now();
-    let graphContext = kept.input.graphContext;
+
     let nextGraphRagItems = kept.graphRagContextItems;
     if (kept.graphRagContextItems && kept.graphRagContextItems.length > 0 && kept.graphRagEligibility) {
       // Re-verify GraphRAG provenance on every budget rerender so summaries of traces deleted, edited, or moved
@@ -1587,11 +1596,122 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         kept.graphRagContextItems,
         kept.graphRagEligibility,
       );
-      graphContext = [...kept.baseGraphContext, ...nextGraphRagItems.map((item) => item.text)];
     }
-    const nextInput: MemoryAssemblerInput = { ...kept.input, graphContext, totalTokenBudget: tokenBudget };
+
+    // Revalidate stored (non-supplied) candidates across both `retrievedTraces` and `recallTraces` as well as
+    // Layer 1 graph associations after GraphRAG verification settles, keeping caller-supplied candidates separate.
+    const prevRetrieved = kept.input.retrievedTraces ?? [];
+    const prevRecall = kept.input.recallTraces;
+    const storedCandidateIds = new Set<string>();
+    for (const trace of prevRetrieved) {
+      if (!kept.suppliedIds.has(trace.id)) storedCandidateIds.add(trace.id);
+    }
+    for (const trace of prevRecall ?? []) {
+      if (!kept.suppliedIds.has(trace.id)) storedCandidateIds.add(trace.id);
+    }
+    for (const item of kept.baseGraphContext) {
+      if (typeof item !== 'string' && !kept.suppliedIds.has(item.traceId)) {
+        storedCandidateIds.add(item.traceId);
+      }
+    }
+
+    let loadedById: Map<string, MemoryTrace> | null = null;
+    let loadFailed = false;
+    if (kept.recallEligibility && storedCandidateIds.size > 0 && typeof this.store.loadTracesForRecall === 'function') {
+      const loaded = await loadTracesWithinDeadline(
+        this.store,
+        [...storedCandidateIds],
+        this.graphRag?.queryTimeoutMs,
+        'reassemble candidate verification',
+      );
+      if (!loaded || (loaded.unread > 0 && loaded.traces.size === 0)) {
+        loadFailed = true;
+      } else {
+        loadedById = loaded.traces;
+      }
+    }
+
+    const eligibility = kept.recallEligibility;
+    const isStoredCandidateLive = (trace: ScoredMemoryTrace): boolean => {
+      if (kept.suppliedIds.has(trace.id)) return true;
+      if (typeof this.store.isDeleted === 'function' && this.store.isDeleted(trace.id)) return false;
+      if (this.graphRag?.isDeleting(trace.id)) return false;
+      if (loadFailed) return false;
+      const current = loadedById
+        ? loadedById.get(trace.id)
+        : typeof this.store.getTrace === 'function'
+          ? this.store.getTrace(trace.id)
+          : undefined;
+      if (loadedById && !current) return false;
+      if (!current) return true;
+      if (!current.isActive) return false;
+      if (current.content !== trace.content) return false;
+      if (current.scope !== trace.scope || current.scopeId !== trace.scopeId) return false;
+      if (eligibility) {
+        const effectiveEligibility =
+          eligibility.scopes.length > 0
+            ? eligibility
+            : { ...eligibility, scopes: [{ scope: trace.scope, scopeId: trace.scopeId }] };
+        if (!isEligibleForRecall(current, effectiveEligibility)) return false;
+      }
+      return true;
+    };
+
+    const nextRetrievedTraces = prevRetrieved.filter(isStoredCandidateLive);
+    const nextRecallTraces = prevRecall ? prevRecall.filter(isStoredCandidateLive) : undefined;
+    const survivingTraceIds = new Set<string>([
+      ...nextRetrievedTraces.map((trace) => trace.id),
+      ...(nextRecallTraces ?? []).map((trace) => trace.id),
+    ]);
+    const nextReservedIds = kept.input.reservedIds
+      ? kept.input.reservedIds.filter((id) => survivingTraceIds.has(id))
+      : undefined;
+
+    const nextBaseGraphContext = kept.baseGraphContext.filter((item) => {
+      if (typeof item === 'string') return true;
+      if (kept.suppliedIds.has(item.traceId)) return true;
+      if (typeof this.store.isDeleted === 'function' && this.store.isDeleted(item.traceId)) return false;
+      if (this.graphRag?.isDeleting(item.traceId)) return false;
+      if (loadFailed) return false;
+      const current = loadedById
+        ? loadedById.get(item.traceId)
+        : typeof this.store.getTrace === 'function'
+          ? this.store.getTrace(item.traceId)
+          : undefined;
+      if (loadedById && !current) return false;
+      if (!current) return true;
+      if (!current.isActive) return false;
+      if (eligibility && eligibility.scopes.length > 0 && !isEligibleForRecall(current, eligibility)) {
+        return false;
+      }
+      return true;
+    });
+
+    const prevGraphContext = kept.input.graphContext ?? [];
+    const graphContext: Array<string | MemoryGraphAssociation> =
+      kept.graphRagContextItems && kept.graphRagContextItems.length > 0 && kept.graphRagEligibility
+        ? [...nextBaseGraphContext, ...(nextGraphRagItems ?? []).map((item) => item.text)]
+        : prevGraphContext.length > kept.baseGraphContext.length
+          ? [...nextBaseGraphContext, ...prevGraphContext.slice(kept.baseGraphContext.length)]
+          : nextBaseGraphContext;
+
+    const { recallTraces: _prevRecall, reservedIds: _prevReserved, ...baseInput } = kept.input;
+    const nextInput: MemoryAssemblerInput = {
+      ...baseInput,
+      retrievedTraces: nextRetrievedTraces,
+      ...(nextRecallTraces !== undefined ? { recallTraces: nextRecallTraces } : {}),
+      ...(nextReservedIds && nextReservedIds.length > 0 ? { reservedIds: nextReservedIds } : {}),
+      graphContext,
+      totalTokenBudget: tokenBudget,
+    };
     const next = assembleMemoryContext(nextInput);
-    if (context.shownTexts) next.shownTexts = context.shownTexts;
+    if (context.shownTexts) {
+      const allowedShownIds = new Set<string>(survivingTraceIds);
+      for (const item of nextBaseGraphContext) {
+        if (typeof item !== 'string') allowedShownIds.add(item.traceId);
+      }
+      next.shownTexts = context.shownTexts.filter((entry) => allowedShownIds.has(entry.id));
+    }
     if (kept.capture) {
       // The same candidates in the same order, with this rendering's outcomes: one no section had a line for is left
       // out for the budget.
@@ -1623,6 +1743,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     this.rendered.set(next, {
       ...kept,
       input: nextInput,
+      baseGraphContext: nextBaseGraphContext,
       graphRagContextItems: nextGraphRagItems,
       ...(next.capture ? { capture: next.capture } : {}),
     });

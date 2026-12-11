@@ -329,6 +329,8 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   /** Monotonic per-entity version stamp preventing stale concurrent retries from overwriting newer vectors. */
   private entityVersionSeq = 0;
   private entityVersions: Map<string, number> = new Map();
+  /** Highest entity version confirmed written to `vectorStore`, so obsolete vectors are never ranked. */
+  private indexedEntityVersions: Map<string, number> = new Map();
   /** Serializes entity vector-store writes/deletes so concurrent retries and flushes cannot race. */
   private entityVectorWriteChain: Promise<void> = Promise.resolve();
 
@@ -1066,6 +1068,7 @@ ${content.slice(0, 8000)}`;
                 entityName: currentEntity.name,
                 entityType: currentEntity.type,
                 frequency: currentEntity.frequency,
+                entityVersion: item.version,
               },
             });
             expectedVersions.set(currentEntity.id, item.version);
@@ -1075,18 +1078,27 @@ ${content.slice(0, 8000)}`;
 
           const upsertResult = await this.vectorStore.upsert(this.config.entityCollectionName!, vectorDocs);
           const failedIds = new Set((upsertResult?.errors ?? []).map((e) => e.id));
-          const succeededIds = Array.isArray(upsertResult?.upsertedIds)
+          const hasExplicitUpsertedIds =
+            Array.isArray(upsertResult?.upsertedIds) && upsertResult.upsertedIds.length > 0;
+          const succeededIds = hasExplicitUpsertedIds
             ? new Set(upsertResult.upsertedIds)
-            : (upsertResult?.failedCount ?? 0) === 0
+            : (upsertResult?.failedCount ?? 0) === 0 &&
+                (upsertResult?.upsertedCount ?? vectorDocs.length) >= vectorDocs.length
               ? new Set(vectorDocs.map((d) => d.id))
               : null;
           for (const doc of vectorDocs) {
             if (failedIds.has(doc.id)) continue;
             if (succeededIds && !succeededIds.has(doc.id)) continue;
             if (!succeededIds && (upsertResult?.failedCount ?? 0) > 0) continue;
+            const expectedVersion = expectedVersions.get(doc.id);
             const currentEntity = this.entities.get(doc.id);
-            if (currentEntity && (this.entityVersions.get(doc.id) ?? 0) === expectedVersions.get(doc.id)) {
+            if (
+              currentEntity &&
+              expectedVersion !== undefined &&
+              (this.entityVersions.get(doc.id) ?? 0) === expectedVersion
+            ) {
               currentEntity.embedding = doc.embedding;
+              this.indexedEntityVersions.set(doc.id, expectedVersion);
               this.pendingEntityEmbeddingIds.delete(doc.id);
             }
           }
@@ -1607,11 +1619,23 @@ Provide a comprehensive answer based on the information above.`,
 
       const queryEmbedding = queryEmbedResult.embeddings[0];
       if (queryEmbedding) {
+        // Over-fetch by the number of pending/obsolete entity vectors so excluding stale versions
+        // happens before applying the `topK` cut and never crowds out fresh entity matches.
+        let staleAllowance = 0;
+        for (const entity of this.entities.values()) {
+          const expectedVersion = this.entityVersions.get(entity.id) ?? 0;
+          if (
+            this.pendingEntityEmbeddingIds.has(entity.id) ||
+            (this.config.generateEntityEmbeddings && this.indexedEntityVersions.get(entity.id) !== expectedVersion)
+          ) {
+            staleAllowance += 1;
+          }
+        }
         const searchResult = await this.vectorStore.query(
           this.config.entityCollectionName!,
           queryEmbedding,
           {
-            topK: topK * 2,
+            topK: topK * 2 + staleAllowance,
             includeTextContent: true,
             includeMetadata: true,
             minSimilarityScore: options?.minRelevance,
@@ -1619,10 +1643,17 @@ Provide a comprehensive answer based on the information above.`,
         );
 
         for (const doc of searchResult.documents) {
+          if (this.pendingEntityEmbeddingIds.has(doc.id)) continue;
           const entity = this.entities.get(doc.id);
-          if (entity) {
-            matchedEntities.push({ ...entity, relevanceScore: doc.similarityScore });
+          if (!entity) continue;
+          const expectedVersion = this.entityVersions.get(doc.id) ?? 0;
+          if (
+            this.config.generateEntityEmbeddings &&
+            this.indexedEntityVersions.get(doc.id) !== expectedVersion
+          ) {
+            continue;
           }
+          matchedEntities.push({ ...entity, relevanceScore: doc.similarityScore });
         }
       }
     } else {
@@ -1809,6 +1840,7 @@ Provide a comprehensive answer based on the information above.`,
     this.documentRelationshipContributions.clear();
     this.pendingEntityEmbeddingIds.clear();
     this.entityVersions.clear();
+    this.indexedEntityVersions.clear();
     const ClearGraphCtor = await resolveGraph();
     this.graph = new ClearGraphCtor({ multi: false, type: 'undirected' });
 
@@ -1835,6 +1867,7 @@ Provide a comprehensive answer based on the information above.`,
     this.communities.clear();
     this.pendingEntityEmbeddingIds.clear();
     this.entityVersions.clear();
+    this.indexedEntityVersions.clear();
     this.isInitialized = false;
   }
 
@@ -1978,8 +2011,10 @@ Provide a comprehensive answer based on the information above.`,
       };
       this.entities.set(entity.id, entity);
       this.entitiesByNormalizedName.set(entity.name.toLowerCase().trim(), entity);
-      this.bumpEntityVersion(entity.id);
-      if (!entity.embedding && this.config.generateEntityEmbeddings) {
+      const loadedVersion = this.bumpEntityVersion(entity.id);
+      if (entity.embedding) {
+        this.indexedEntityVersions.set(entity.id, loadedVersion);
+      } else if (this.config.generateEntityEmbeddings) {
         this.pendingEntityEmbeddingIds.add(entity.id);
       }
       this.graph.addNode(entity.id, { name: entity.name, type: entity.type });
@@ -2477,6 +2512,7 @@ Provide a comprehensive answer based on the information above.`,
           }
           this.pendingEntityEmbeddingIds.delete(entity.id);
           this.entityVersions.delete(entity.id);
+          this.indexedEntityVersions.delete(entity.id);
           try {
             (this.graph as any).dropNode?.(entity.id);
           } catch {

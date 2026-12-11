@@ -211,6 +211,8 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     const relation: KnowledgeRelation = {
       ...relationInput,
       id: relationInput.id || `rel-${uuidv4()}`,
+      source: { ...relationInput.source },
+      ...(relationInput.properties ? { properties: { ...relationInput.properties } } : {}),
       createdAt: now,
     };
 
@@ -241,7 +243,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       target: relation.targetId,
       type: relation.type,
     });
-    return relation;
+    return this.cloneRelation(relation);
   }
 
   async getRelations(
@@ -257,7 +259,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       for (const relId of outgoing) {
         const rel = this.relations.get(relId);
         if (rel && (!types || types.has(rel.type))) {
-          results.push(rel);
+          results.push(this.cloneRelation(rel));
         }
       }
     }
@@ -267,7 +269,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       for (const relId of incoming) {
         const rel = this.relations.get(relId);
         if (rel && (!types || types.has(rel.type))) {
-          results.push(rel);
+          results.push(this.cloneRelation(rel));
         }
       }
     }
@@ -541,10 +543,13 @@ export class KnowledgeGraph implements IKnowledgeGraph {
         if (nextId === targetId) {
           // Found path!
           const fullPath = [...path, { entityId: nextId, relationId: rel.id }];
-          return fullPath.map(({ entityId: eid, relationId }) => ({
-            entity: this.entities.get(eid)!,
-            relation: relationId ? this.relations.get(relationId) : undefined,
-          }));
+          return fullPath.map(({ entityId: eid, relationId }) => {
+            const storedRel = relationId ? this.relations.get(relationId) : undefined;
+            return {
+              entity: this.entities.get(eid)!,
+              relation: storedRel ? this.cloneRelation(storedRel) : undefined,
+            };
+          });
         }
 
         if (!visited.has(nextId)) {
@@ -719,11 +724,13 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       // Redirect relations
       const relations = await this.getRelations(id, { direction: 'both' });
       for (const rel of relations) {
-        if (rel.sourceId === id) {
-          rel.sourceId = primaryId;
+        const stored = this.relations.get(rel.id);
+        if (!stored) continue;
+        if (stored.sourceId === id) {
+          stored.sourceId = primaryId;
         }
-        if (rel.targetId === id) {
-          rel.targetId = primaryId;
+        if (stored.targetId === id) {
+          stored.targetId = primaryId;
         }
       }
 
@@ -807,6 +814,14 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     this.coOccursByTraceId.clear();
     this.coOccursByScopeKey.clear();
     this.logger?.info?.('Knowledge graph cleared');
+  }
+
+  private cloneRelation(relation: KnowledgeRelation): KnowledgeRelation {
+    return {
+      ...relation,
+      source: { ...relation.source },
+      ...(relation.properties ? { properties: { ...relation.properties } } : {}),
+    };
   }
 
   private indexCoOccurs(relation: KnowledgeRelation): void {

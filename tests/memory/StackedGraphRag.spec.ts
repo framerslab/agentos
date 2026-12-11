@@ -441,6 +441,9 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         topK: 6,
       });
       expect(seenByReranker.some((text) => text.includes('Cobalt Vault'))).toBe(true);
+      expect(beforeDelete.includedMemoryIds).toContain(graphOnly.id);
+      const liveControlId = beforeDelete.includedMemoryIds.find((id) => id !== graphOnly.id);
+      expect(liveControlId).toBeDefined();
       expect(beforeDelete.contextText).toContain('Cobalt Vault');
       expect(graphRagLinesOf(beforeDelete.contextText).some((line) => line.includes('Cobalt Vault'))).toBe(true);
 
@@ -450,10 +453,15 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         scopes: [{ scope: 'user', scopeId: 'dense-u1' }],
         topK: 6,
       });
+      expect(assembled.includedMemoryIds).not.toContain(graphOnly.id);
       expect(assembled.contextText).not.toContain('Cobalt Vault');
 
-      // Re-rendering the earlier context for a smaller budget after deletion must also drop the deleted trace's GraphRAG summary.
+      // Re-rendering the earlier context for a smaller budget after deletion must drop BOTH the deleted trace ID
+      // (as a regular memory line) AND its GraphRAG summary while keeping the live control trace rendered.
       const rerendered = await mem.manager.reassembleForBudget(beforeDelete, 1600);
+      expect(rerendered.includedMemoryIds).not.toContain(graphOnly.id);
+      expect(rerendered.includedMemoryIds).toContain(liveControlId!);
+      expect(rerendered.contextText).not.toContain('Cobalt Vault');
       expect(graphRagLinesOf(rerendered.contextText).some((line) => line.includes('Cobalt Vault'))).toBe(false);
     } finally {
       await mem.close();
@@ -715,6 +723,92 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       expect(second.contextText).toContain('Cobalt Vault');
     } finally {
       await mem.close();
+    }
+  });
+
+  it('purges persisted SQL co_occurs edges on bulk deleteTraces even after reopening with graphActivation disabled', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogmem-sqlkg-off-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'sqlkg-off' });
+      const kg1 = new SqlKnowledgeGraph(brain1);
+      await kg1.initialize();
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({ id: 'sqlkg-off-vs1', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm1 = new InMemoryWorkingMemory();
+      await wm1.initialize('sqlkg-off-wm1');
+      const mgr1 = new CognitiveMemoryManager();
+      await mgr1.initialize({
+        workingMemory: wm1,
+        knowledgeGraph: kg1,
+        vectorStore: vs1,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain1,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const t1 = await mgr1.encode('Aurora Project links directly to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'off-u1',
+        type: 'semantic',
+      });
+      const t2 = await mgr1.encode('Zephyr Engine mirrors keys into Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'off-u1',
+        type: 'semantic',
+      });
+      await mgr1.shutdown();
+      await vs1.shutdown();
+      await brain1.close();
+
+      // Reopen with enableGraphActivation: false and verify bulk deleteTraces still purges durable SQL co_occurs rows.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'sqlkg-off' });
+      const kg2 = new SqlKnowledgeGraph(brain2);
+      await kg2.initialize();
+      const vs2 = new InMemoryVectorStore();
+      await vs2.initialize({ id: 'sqlkg-off-vs2', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm2 = new InMemoryWorkingMemory();
+      await wm2.initialize('sqlkg-off-wm2');
+      const mgr2 = new CognitiveMemoryManager();
+      await mgr2.initialize({
+        workingMemory: wm2,
+        knowledgeGraph: kg2,
+        vectorStore: vs2,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain2,
+        enableGraphActivation: false,
+        consolidation: { enabled: false },
+      });
+      try {
+        const beforeRows = await brain2.all<{ id: string }>(
+          `SELECT id FROM ${brain2.tables.knowledge_edges} WHERE brain_id = ? AND type = 'related_to'`,
+          [brain2.brainId],
+        );
+        expect(beforeRows.length).toBeGreaterThanOrEqual(2);
+
+        await mgr2.deleteTraces([t1.id, t2.id]);
+
+        const afterRows = await brain2.all<{ id: string }>(
+          `SELECT id FROM ${brain2.tables.knowledge_edges} WHERE brain_id = ? AND type = 'related_to'`,
+          [brain2.brainId],
+        );
+        expect(afterRows).toEqual([]);
+      } finally {
+        await mgr2.shutdown();
+        await vs2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

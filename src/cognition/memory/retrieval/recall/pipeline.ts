@@ -370,15 +370,6 @@ export class RecallPipeline {
         entry.trace.retrievalScore = blended;
       },
     );
-    // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
-    // GraphRAG slots within `denseTopK`. Always recheck liveness and cap at `denseTopK`.
-    const orderedTraces =
-      reranked.scores.size > 0
-        ? reranked.cut.map((entry) => entry.trace)
-        : fallbackOrder;
-    const finalScored = orderedTraces
-      .filter((trace) => isLive(store, trace.id))
-      .slice(0, Math.max(0, denseTopK));
     const denseEligibility: GraphRagContextEligibilityQuery = {
       scopes: denseGraphRagQuery.scopes,
       types: denseGraphRagQuery.types,
@@ -389,6 +380,16 @@ export class RecallPipeline {
     };
     const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, denseEligibility);
     const graphRagContext = graphRagItems.map((item) => item.text);
+    // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
+    // GraphRAG slots within `denseTopK`. Always recheck liveness after both reranking and GraphRAG context
+    // verification settle, and cap at `denseTopK`.
+    const orderedTraces =
+      reranked.scores.size > 0
+        ? reranked.cut.map((entry) => entry.trace)
+        : fallbackOrder;
+    const finalScored = orderedTraces
+      .filter((trace) => isLive(store, trace.id))
+      .slice(0, Math.max(0, denseTopK));
     return {
       scored: finalScored,
       denseOrder,
@@ -587,8 +588,20 @@ export class RecallPipeline {
       () => undefined,
     );
 
-    // A memory deleted while the reranker ran is in neither the result nor the record, as one deleted while the legs ran
-    // is in neither. Each list is read against the store once more here, so the result and the record agree.
+    const hybridEligibility: GraphRagContextEligibilityQuery = {
+      scopes: legQuery.scopes,
+      types: legQuery.types,
+      minConfidence: legQuery.minConfidence,
+      after: legQuery.after,
+      now: legQuery.now,
+      usableFor: legQuery.usableFor,
+    };
+    const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, hybridEligibility);
+    const graphRagContext = graphRagItems.map((item) => item.text);
+
+    // A memory deleted while the reranker or GraphRAG context verification ran is in neither the result nor the
+    // record, as one deleted while the legs ran is in neither. Each list is read against the store once more here,
+    // so the returned traces, `ranked`, and `reserve.ids` all agree.
     const shownCut = reranked.cut.filter((entry) => live(entry.trace));
     const shownReserved = reserved.filter((entry) => live(entry.trace));
     // The whole pool by fused score, a kept candidate with the score it holds; equal scores keep the pool's order.
@@ -613,17 +626,6 @@ export class RecallPipeline {
       let next = 0;
       ranked = byFused.map((candidate) => (inCut.has(candidate.id) && next < order.length ? order[next++] : candidate));
     }
-
-    const hybridEligibility: GraphRagContextEligibilityQuery = {
-      scopes: legQuery.scopes,
-      types: legQuery.types,
-      minConfidence: legQuery.minConfidence,
-      after: legQuery.after,
-      now: legQuery.now,
-      usableFor: legQuery.usableFor,
-    };
-    const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, hybridEligibility);
-    const graphRagContext = graphRagItems.map((item) => item.text);
 
     return {
       scored: [...shownCut, ...shownReserved].map((entry) => entry.trace),
