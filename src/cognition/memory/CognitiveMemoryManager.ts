@@ -190,6 +190,8 @@ export interface ICognitiveMemoryManager {
        * naming it, before anything is filed.
        */
       at?: number;
+      /** Optional clamped [0.85, 1.35] relational salience multiplier supplied by RelationshipEngine. */
+      relationshipSalience?: number;
     }
   ): Promise<MemoryTrace>;
 
@@ -638,6 +640,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         consolidation: config.consolidation,
         llmInvoker: config.reflector?.llmInvoker ?? config.featureDetectionLlmInvoker,
         mechanismsEngine: this.mechanismsEngine ?? undefined,
+        getRelationshipDeltas: config.getRelationshipDeltas,
       });
     }
 
@@ -906,7 +909,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       this.config.traits,
       features,
       options.contentSentiment ?? 0,
-      encodingConfig
+      encodingConfig,
+      options.relationshipSalience
     );
 
     // Build emotional context

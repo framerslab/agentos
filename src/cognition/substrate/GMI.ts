@@ -82,6 +82,9 @@ import { ConversationHistoryManager } from './ConversationHistoryManager';
 import { scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import { CognitiveMemoryBridge, captureWithoutBlock, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
 import { SentimentTracker } from './SentimentTracker';
+import { createGMIEvent, GMIEventType } from './GMIEvent';
+import type { RelationshipEngine } from '../relationship/RelationshipEngine.js';
+import type { RelationshipTurnPrepResult } from '../relationship/types.js';
 import { MetapromptExecutor } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
@@ -578,6 +581,9 @@ export class GMI implements IGMI {
    */
   private turnSoulMemory: SoulTurnMemory | undefined;
   private turnSoulAnswer: SoulTurnAnswer | undefined;
+  private relationshipEngine: RelationshipEngine | undefined;
+  private turnRelationshipResult: RelationshipTurnPrepResult | undefined;
+  private turnRelationshipUserId: string | undefined;
 
   /**
    * The gate the turn's tool round asks before each call runs, when the turn
@@ -692,6 +698,7 @@ export class GMI implements IGMI {
     this.llmProviderManager = config.llmProviderManager;
     this.utilityAI = config.utilityAI;
     this.cognitiveMemory = config.cognitiveMemory;
+    this.relationshipEngine = config.relationshipEngine;
 
     this.learnerSession = config.learning;
     this.turnLearning = undefined;
@@ -715,6 +722,12 @@ export class GMI implements IGMI {
         () => this.gmiId,
         (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
         () => this.turnWithholdsUserId,
+        () => {
+          const rel = this.turnRelationshipResult;
+          if (!rel || rel.suppressed || (rel.crisisActive && rel.suppressPrompt)) return null;
+          if (!rel.padOffset && rel.salienceMultiplier === 1) return null;
+          return { padOffset: rel.padOffset, salienceMultiplier: rel.salienceMultiplier };
+        },
       );
     } else {
       this.memoryBridge = null;
@@ -1824,6 +1837,16 @@ export class GMI implements IGMI {
     this.lastTurnInput = undefined;
     this.turnRagSources = undefined;
     this.turnRetrievedContext = undefined;
+    const relUserId =
+      this.turnRelationshipUserId ??
+      (typeof this.currentUserContext?.userId === 'string' && this.currentUserContext.userId.trim()
+        ? this.currentUserContext.userId
+        : undefined);
+    this.turnRelationshipResult = undefined;
+    this.turnRelationshipUserId = undefined;
+    if (relUserId) {
+      this.relationshipEngine?.invalidateUser(relUserId);
+    }
     this.cognitiveMemory?.getWorkingMemory().clearSlots();
     // After the scrub clearHistory() started, so the tracker's delete is the last write of the two.
     const forgetting = this.historyForgetting.then(async () => {
@@ -1869,6 +1892,8 @@ export class GMI implements IGMI {
         this.turnWithholdsUserId = false;
         this.turnSoulMemory = undefined;
         this.turnSoulAnswer = undefined;
+        this.turnRelationshipResult = undefined;
+        this.turnRelationshipUserId = undefined;
         this.turnToolCallGate = undefined;
         this.turnModelSelection = {};
         this.turnLearning = undefined;
@@ -2113,6 +2138,8 @@ export class GMI implements IGMI {
       this.turnWithholdsUserId = turnInput.metadata?.withholdUserId === true;
       this.turnSoulMemory = soulMemoryOf(turnInput);
       this.turnSoulAnswer = undefined;
+      this.turnRelationshipResult = undefined;
+      this.turnRelationshipUserId = undefined;
       this.turnLearning = undefined;
       this.turnToolCallGate = toolCallGateOf(turnInput);
       this.turnModelSelection = modelSelectionOf(turnInput);
@@ -2350,6 +2377,46 @@ export class GMI implements IGMI {
       );
       this.turnLearning = turnLearning;
 
+      // Opt-in per-user RelationshipEngine pre-turn preparation (reused across tool continuations).
+      const activeRelEngine =
+        this.relationshipEngine ??
+        (turnInput.metadata?.relationshipEngine as RelationshipEngine | undefined);
+      const namesRelUser =
+        turnInput.metadata?.noTurnUser !== true &&
+        typeof turnInput.userId === 'string' &&
+        turnInput.userId.trim().length > 0;
+      const relUserId = continuesTurn
+        ? this.turnRelationshipUserId
+        : namesRelUser
+          ? turnInput.userId
+          : undefined;
+      const relTurnTime =
+        typeof turnInput.metadata?.turnTime === 'number' && Number.isFinite(turnInput.metadata.turnTime)
+          ? turnInput.metadata.turnTime
+          : undefined;
+      let turnRelResult: RelationshipTurnPrepResult | undefined;
+      if (activeRelEngine && relUserId) {
+        if (continuesTurn && this.turnRelationshipResult) {
+          turnRelResult = this.turnRelationshipResult;
+        } else {
+          const relSessionId =
+            typeof turnInput.sessionId === 'string' && turnInput.sessionId.trim().length > 0
+              ? turnInput.sessionId
+              : this.reasoningTrace.sessionId || turnId;
+          turnRelResult = await activeRelEngine.prepareTurn({
+            counterpartyId: relUserId,
+            userText: currentTurnText,
+            sessionId: relSessionId,
+            ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+            ...(turnSoul !== undefined ? { policySuppressed: soulAnswer?.relationship !== true } : {}),
+          });
+          if (ownsState()) {
+            this.turnRelationshipResult = turnRelResult;
+            this.turnRelationshipUserId = relUserId;
+          }
+        }
+      }
+
       // -------------------------------------------------------------------
       // Main tool-calling loop (ReAct-style).
       //
@@ -2516,6 +2583,13 @@ export class GMI implements IGMI {
             stability: entry.source === 'gmi:personality' ? ('persona' as const) : ('conversation' as const),
           })),
         ];
+        if (turnRelResult?.promptBlock) {
+          systemPrompts.push({
+            content: turnRelResult.promptBlock,
+            priority: 3,
+            stability: 'turn',
+          });
+        }
         const rollingSummaryText = typeof turnInput.metadata?.rollingSummary?.text === 'string'
           ? turnInput.metadata.rollingSummary.text.trim()
           : '';
@@ -3522,6 +3596,32 @@ export class GMI implements IGMI {
         turnInput.metadata?.isToolContinuation !== true &&
         (turnInput.type === GMIInteractionType.TEXT ||
           turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
+      if (isUserTurn && activeRelEngine && relUserId && turnRelResult) {
+        await activeRelEngine.observeTurn({
+          counterpartyId: relUserId,
+          userText: currentTurnText,
+          assistantText: aggregatedResponseText,
+          prep: turnRelResult,
+          ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
+          onCommitted: (hints) => {
+            for (const hint of hints) {
+              const eventType =
+                hint.kind === 'milestone'
+                  ? GMIEventType.RELATIONSHIP_MILESTONE
+                  : GMIEventType.RELATIONSHIP_THRESHOLD_CROSSED;
+              this.sentimentTracker.recordExternalEvent(
+                createGMIEvent(eventType, turnId, hint.kind === 'milestone' ? 'medium' : 'low', {
+                  triggeredBy: 'pattern',
+                  source: hint.source,
+                  nextStage: hint.nextStage,
+                  ...(hint.previousStage ? { previousStage: hint.previousStage } : {}),
+                  ...(hint.milestoneCount !== undefined ? { milestoneCount: hint.milestoneCount } : {}),
+                }),
+              );
+            }
+          },
+        });
+      }
       // The check reads the events the turn's sentiment analysis raised: it waits for the rest of the budget, and an
       // analysis that has not answered by then is dropped.
       await settleSentiment(true);

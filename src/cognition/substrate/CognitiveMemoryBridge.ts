@@ -26,6 +26,7 @@ import type {
 } from '../memory/core/types.js';
 import { couldBeSessionForm, scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import type { GuardedMemoryWrite, TurnScopes } from '../learning/types.js';
+import { safeClamp } from '../relationship/transitions.js';
 import { GMIMood, GMIInteractionType } from './IGMI';
 import type { UserContext, GMITurnInput } from './IGMI';
 import { turnContentText } from './turnContent';
@@ -300,7 +301,14 @@ export class CognitiveMemoryBridge {
    */
   private readonly turns = new WeakMap<
     AssembledMemoryContext,
-    { query: string; scopes: Array<{ scope: MemoryScope; scopeId: string }>; skipReconsolidation: boolean; at?: number; person?: MemoryBlockPerson }
+    {
+      query: string;
+      scopes: Array<{ scope: MemoryScope; scopeId: string }>;
+      skipReconsolidation: boolean;
+      at?: number;
+      person?: MemoryBlockPerson;
+      relationshipSalience?: number;
+    }
   >();
 
   /**
@@ -322,6 +330,8 @@ export class CognitiveMemoryBridge {
     private readonly addTraceEntry: (type: string, message: string, details?: Record<string, any>) => void,
     /** True while the turn may send no request the user's id: its traces are not tagged with the user's id. */
     private readonly withholdsUserId: () => boolean = () => false,
+    /** Optional per-turn relational mood offset and memory salience context from RelationshipEngine. */
+    private readonly getRelationshipContext?: () => { padOffset?: PADState | null; salienceMultiplier: number } | null,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -338,25 +348,41 @@ export class CognitiveMemoryBridge {
    */
   public getPadState(): PADState {
     const mood = this.getMood();
+    let base: PADState;
     switch (mood) {
       case GMIMood.EMPATHETIC:
-        return { valence: 0.55, arousal: 0.15, dominance: 0.25 };
+        base = { valence: 0.55, arousal: 0.15, dominance: 0.25 };
+        break;
       case GMIMood.CURIOUS:
-        return { valence: 0.35, arousal: 0.45, dominance: 0.15 };
+        base = { valence: 0.35, arousal: 0.45, dominance: 0.15 };
+        break;
       case GMIMood.ASSERTIVE:
-        return { valence: 0.15, arousal: 0.35, dominance: 0.7 };
+        base = { valence: 0.15, arousal: 0.35, dominance: 0.7 };
+        break;
       case GMIMood.ANALYTICAL:
-        return { valence: 0.1, arousal: -0.1, dominance: 0.45 };
+        base = { valence: 0.1, arousal: -0.1, dominance: 0.45 };
+        break;
       case GMIMood.FOCUSED:
-        return { valence: 0.2, arousal: 0.1, dominance: 0.55 };
+        base = { valence: 0.2, arousal: 0.1, dominance: 0.55 };
+        break;
       case GMIMood.FRUSTRATED:
-        return { valence: -0.65, arousal: 0.6, dominance: 0.2 };
+        base = { valence: -0.65, arousal: 0.6, dominance: 0.2 };
+        break;
       case GMIMood.CREATIVE:
-        return { valence: 0.45, arousal: 0.35, dominance: 0.35 };
+        base = { valence: 0.45, arousal: 0.35, dominance: 0.35 };
+        break;
       case GMIMood.NEUTRAL:
       default:
-        return { valence: 0, arousal: 0, dominance: 0 };
+        base = { valence: 0, arousal: 0, dominance: 0 };
+        break;
     }
+    const offset = this.getRelationshipContext?.()?.padOffset;
+    if (!offset) return base;
+    return {
+      valence: safeClamp(base.valence + safeClamp(offset.valence, -0.25, 0.25, 0), -1, 1, base.valence),
+      arousal: safeClamp(base.arousal + safeClamp(offset.arousal, -0.25, 0.25, 0), -1, 1, base.arousal),
+      dominance: safeClamp(base.dominance + safeClamp(offset.dominance, -0.25, 0.25, 0), -1, 1, base.dominance),
+    };
   }
 
   /**
@@ -589,6 +615,11 @@ export class CognitiveMemoryBridge {
       const at = turn?.at;
       // Whose turn it is, so a line of what a person said reads `They said: ` only on that person's turn.
       const person = this.blockPersonOf(turn);
+      const relSalience = this.getRelationshipContext?.()?.salienceMultiplier;
+      const relationshipSalience =
+        typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
+          ? relSalience
+          : undefined;
       // The manager's recall.budget.totalTokens, 6400 when unset: the whole block, its preamble included.
       const context = await this.cognitiveMemory.assembleForPrompt(
         query,
@@ -599,6 +630,7 @@ export class CognitiveMemoryBridge {
           ...(skipReconsolidation ? { skipReconsolidation: true } : {}),
           ...(at !== undefined ? { at } : {}),
           ...(person ? { person } : {}),
+          ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
         },
       );
       // Changed in place: the manager renders this context again for a model hop by the object it returned.
@@ -622,7 +654,14 @@ export class CognitiveMemoryBridge {
           ...(this.recallConfig()?.traceIds === true ? { includedMemoryIds: context.includedMemoryIds } : {}),
         });
       }
-      this.turns.set(context, { query, scopes, skipReconsolidation, ...(at !== undefined ? { at } : {}), ...(person ? { person } : {}) });
+      this.turns.set(context, {
+        query,
+        scopes,
+        skipReconsolidation,
+        ...(at !== undefined ? { at } : {}),
+        ...(person ? { person } : {}),
+        ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
+      });
       return context;
     } catch (error: unknown) {
       // The error's class name only: a manager's, a vector store's or a full-text error can quote the turn's words.
@@ -726,6 +765,7 @@ export class CognitiveMemoryBridge {
           ...(turn.skipReconsolidation ? { skipReconsolidation: true } : {}),
           ...(turn.at !== undefined ? { at: turn.at } : {}),
           ...(turn.person ? { person: turn.person } : {}),
+          ...(turn.relationshipSalience !== undefined ? { relationshipSalience: turn.relationshipSalience } : {}),
         });
       }
       const shown = stamped(next, true);
@@ -777,6 +817,11 @@ export class CognitiveMemoryBridge {
     const observe = async (): Promise<void> => {
       await this.cognitiveMemory.observe?.(options.role, content, this.getPadState());
     };
+    const relSalience = this.getRelationshipContext?.()?.salienceMultiplier;
+    const relationshipSalience =
+      typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
+        ? relSalience
+        : undefined;
     const file = async (): Promise<MemoryTrace> =>
       this.cognitiveMemory.encode(content, this.getPadState(), this.getMood(), {
         type: options.type,
@@ -786,6 +831,7 @@ export class CognitiveMemoryBridge {
         tags: options.tags ?? this.buildTags(options.role),
         ...(learning?.turnUserId ? { turnUserId: learning.turnUserId } : {}),
         ...(options.at !== undefined ? { at: options.at } : {}),
+        ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
       });
     try {
       if (!learning?.guard) {
@@ -936,6 +982,11 @@ export class CognitiveMemoryBridge {
     // Read when the filing starts: the person's chain may reach the write after the next turn has changed them.
     const pad = this.getPadState();
     const mood = this.getMood();
+    const relSalience = this.getRelationshipContext?.()?.salienceMultiplier;
+    const relationshipSalience =
+      typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
+        ? relSalience
+        : undefined;
     const tags = options.tags ?? this.buildTags(options.role);
     let kept: { text: string; pad: PADState } | undefined;
     const write = async (filing: SoulFiling): Promise<MemoryTrace> => {
@@ -950,6 +1001,7 @@ export class CognitiveMemoryBridge {
         filing: filing.filing,
         ...(filing.turnUserId ? { turnUserId: filing.turnUserId } : {}),
         ...(options.at !== undefined ? { at: options.at } : {}),
+        ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
       });
       kept = { text: filing.text, pad: filedPad };
       return trace;

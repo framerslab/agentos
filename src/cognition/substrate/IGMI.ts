@@ -290,6 +290,8 @@ export interface GMIBaseConfig {
   retrievalAugmentor?: IRetrievalAugmentor;
   /** Cognitive memory system (personality-affected encoding/retrieval with Ebbinghaus decay). */
   cognitiveMemory?: import('../memory/CognitiveMemoryManager.js').ICognitiveMemoryManager;
+  /** Optional opt-in per-user RelationshipEngine instance for closed-loop turn orchestration. */
+  relationshipEngine?: import('../relationship/RelationshipEngine.js').RelationshipEngine;
   defaultLlmProviderId?: string;
   defaultLlmModelId?: string;
   /**

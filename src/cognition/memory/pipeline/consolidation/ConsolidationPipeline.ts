@@ -48,6 +48,8 @@ export interface ConsolidationResult {
   durationMs: number;
   /** Archived traces dropped by retention sweep. */
   archivedPruned: number;
+  /** Optional persona drift proposals surfaced from CognitiveMechanismsEngine.onConsolidation(). */
+  driftProposals?: import('../../mechanisms/PersonaDriftMechanism.js').PersonalityDriftProposal[];
 }
 
 export interface ConsolidationPipelineConfig {
@@ -65,6 +67,10 @@ export interface ConsolidationPipelineConfig {
   archive?: import('../../archive/IMemoryArchive.js').IMemoryArchive;
   /** Retention configuration for the archive sweep. */
   archiveRetention?: import('../../archive/IMemoryArchive.js').MemoryArchiveRetentionConfig;
+  /** Optional provider of per-user relationship deltas for the batch (returns undefined if batch mixes multiple users). */
+  getRelationshipDeltas?: (
+    batch: MemoryTrace[],
+  ) => Promise<import('../../mechanisms/PersonaDriftMechanism.js').RelationshipDriftInput | undefined>;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +219,15 @@ export class ConsolidationPipeline {
       const llmFn = this.config.llmInvoker
         ? (prompt: string) => this.config.llmInvoker!('You are a memory consolidation assistant.', prompt)
         : undefined;
-      await this.config.mechanismsEngine.onConsolidation(batch, llmFn);
+      const relationshipDeltas = await this.config.getRelationshipDeltas?.(batch);
+      const mechResult = await this.config.mechanismsEngine.onConsolidation(
+        batch,
+        llmFn,
+        relationshipDeltas,
+      );
+      if (mechResult.driftProposals.length > 0) {
+        result.driftProposals = mechResult.driftProposals;
+      }
     }
 
     // --- Step 7: Prune archive (retention sweep with access-log awareness) ---

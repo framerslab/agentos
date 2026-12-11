@@ -25,6 +25,7 @@ import { listedErrorFields } from '../../core/logging/events.js';
 import {
   brainIndexName,
   brainTableNames,
+  hasBrainMarker,
   type BrainTableNames,
 } from '../memory/retrieval/store/brain-tables.js';
 import {
@@ -1371,17 +1372,25 @@ export async function readBrainRelationshipExport(
   profile?: RelationshipProfile,
 ): Promise<ExportedRelationshipState | null> {
   try {
-    const snapRow = await brain.adapter.get<Record<string, unknown>>(
-      `SELECT * FROM ${brain.tables.agentos_relationships}
-        WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?`,
-      [brain.brainId, agentId, userId],
-    );
-    const eventRows = await brain.adapter.all<Record<string, unknown>>(
-      `SELECT * FROM ${brain.tables.agentos_relationship_events}
-        WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?
-        ORDER BY created_at DESC, event_id DESC`,
-      [brain.brainId, agentId, userId],
-    );
+    const hasRel = await hasBrainMarker(brain.adapter, brain.tables.agentos_relationships);
+    const hasEvents = await hasBrainMarker(brain.adapter, brain.tables.agentos_relationship_events);
+    if (!hasRel && !hasEvents) return null;
+
+    const snapRow = hasRel
+      ? await brain.adapter.get<Record<string, unknown>>(
+          `SELECT * FROM ${brain.tables.agentos_relationships}
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?`,
+          [brain.brainId, agentId, userId],
+        )
+      : null;
+    const eventRows = hasEvents
+      ? await brain.adapter.all<Record<string, unknown>>(
+          `SELECT * FROM ${brain.tables.agentos_relationship_events}
+            WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?
+            ORDER BY created_at DESC, event_id DESC`,
+          [brain.brainId, agentId, userId],
+        )
+      : [];
     const snapshot = snapRow ? rowToSnapshot(snapRow) : null;
     const events = eventRows.map(rowToEvent);
     return formatRelationshipExport(snapshot, events, profile);

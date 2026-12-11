@@ -16,8 +16,10 @@ import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } f
 import type { ForgottenLedger, SuppressionSubject } from '../suppression/ForgottenLedger.js';
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import { onBarrierEnd } from '../retrieval/store/barrierSpan.js';
-import { findPostgresBrainFamilies } from '../retrieval/store/brain-tables.js';
+import { findPostgresBrainFamilies, hasBrainMarker } from '../retrieval/store/brain-tables.js';
+import { isMissingTableError } from '../retrieval/store/missingTable.js';
 import { parseScopeSubject, parseThreadSubject } from '../../learning/scopes.js';
+import { brainOf } from './facade/handedBrain.js';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade/Memory.js';
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE, legacyScopeIds } from './legacyMemory.js';
@@ -175,6 +177,8 @@ export interface ForgetUserMemoryOptions {
    * true; false for the erase of one Brain of several, whose caller names them once. @internal
    */
   otherFamilies?: boolean;
+  /** Whether the agent has RelationshipEngine enabled (emits a `'relationship store'` report entry even on 0 rows). @internal */
+  relationshipActive?: boolean;
 }
 
 /** What a deletion of the owner of attributed legacy memory reaches: see {@link ForgetUserMemoryOptions.legacy}. */
@@ -725,6 +729,39 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     if (naming) stores.push(naming);
     if (scoped) stores.push(scoped);
 
+    // Native Brain relationship erasure inside ledger.exclusively(), strictly targeting counterparty_kind = 'user'.
+    if (subject.kind === 'user') {
+      const store = 'relationship store';
+      let relDeleted = 0;
+      let relFailure: string | undefined;
+      try {
+        const brain = brainOf(memory);
+        for (const table of [
+          brain.tables.agentos_relationship_events,
+          brain.tables.agentos_relationships,
+        ]) {
+          if (!(await hasBrainMarker(brain.adapter, table))) continue;
+          try {
+            const res = await brain.run(
+              `DELETE FROM ${table} WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id = ?`,
+              [brain.brainId, subject.id],
+            );
+            relDeleted += res.changes;
+          } catch (error) {
+            if (!isMissingTableError(error)) throw error;
+          }
+        }
+      } catch (error) {
+        relFailure = messageOf(error);
+      }
+      if (relFailure !== undefined) {
+        stores.push({ store, reached: false, reason: relFailure });
+      } else if (relDeleted > 0 || options.relationshipActive === true) {
+        stores.push({ store, reached: true, deleted: relDeleted });
+      }
+      withRegistryRows += relDeleted;
+    }
+
     // The older memory attributed to this user: its traces, then its compiled pages, then the attribution, which stays
     // while a page is left so a later deletion still finds it. A page whose front matter cannot be read is nobody's.
     const legacy = options.legacy;
@@ -942,12 +979,14 @@ export interface ReapplyTombstonesOptions
   forSubject?: (
     subject: SuppressionSubject,
   ) => Promise<
-    Pick<ForgetUserMemoryOptions, 'drain' | 'onChain' | 'extraStores' | 'alsoIncomplete' | 'legacy' | 'sessions' | 'recipients' | 'mind' | 'afterParts'>
+    Pick<ForgetUserMemoryOptions, 'drain' | 'onChain' | 'extraStores' | 'alsoIncomplete' | 'legacy' | 'sessions' | 'recipients' | 'mind' | 'afterParts' | 'relationshipActive'>
   >;
   /** A passed GMI store whose forgotten users and marked traces are reached again. @internal */
   legacyGmiStore?: LegacyGmiStore;
   /** Reads named users in the active learning store. Returns undefined if it cannot enumerate users. @internal */
   listLearningUsers?: () => Promise<readonly string[] | undefined>;
+  /** Reads named users in an external custom non-Brain relationship store for tombstone replay. @internal */
+  listRelationshipUsers?: () => Promise<readonly string[]>;
   /**
    * The users and sessions the caller holds live state for in this process: the subjects of its open sessions that no
    * deletion has emptied. Each one the ledger holds forgotten is deleted again as a subject the stores hold rows of is,
@@ -996,6 +1035,7 @@ const SUBJECT_ROW_STORES: ReadonlySet<string> = new Set([
   'learner and session scopes',
   'legacy memory attributed to the user',
   'cognitive memory',
+  'relationship store',
 ]);
 
 /**
@@ -1515,6 +1555,13 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
           else addUsers(ids);
         } catch (error) {
           reports.diagnostics = { learningStoreScan: 'failed' };
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      }
+      if (options.listRelationshipUsers) {
+        try {
+          addUsers(await options.listRelationshipUsers());
+        } catch (error) {
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
         }
       }

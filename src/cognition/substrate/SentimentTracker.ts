@@ -698,6 +698,14 @@ export class SentimentTracker {
     }
   }
 
+  /**
+   * Publicly enqueue an externally constructed GMIEvent (e.g. relationship milestone or
+   * threshold crossing) into pending events and history for metaprompt evaluation.
+   */
+  public recordExternalEvent(event: GMIEvent): void {
+    this.emitEvent(event);
+  }
+
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------

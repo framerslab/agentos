@@ -5,7 +5,7 @@
  * that were compiled from them.
  */
 import { memoryLog } from '../log.js';
-import { CONVERSATION_SCOPE } from '../retrieval/store/conversationScopeKey.js';
+import { CONVERSATION_SCOPE, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import type { AgentSession } from '../../../api/agent.js';
 import type { SoulMind } from '../../../api/runtime/soulStore.js';
 import type { Memory } from './facade/Memory.js';
@@ -53,6 +53,8 @@ export interface RetentionSweepOptions {
   mind?: Pick<SoulMind, 'deleteTraces' | 'evictTraces'>;
   /** The sessions open for one scope's subject, whose working memory `mind` drops the expired traces from. Unset: none. */
   sessionsOf?: (scopeId: string) => Iterable<AgentSession>;
+  /** Optional hook pruning expired relationship provenance events older than `cutoffMs` (per user or agent-wide). */
+  sweepRelationshipEvents?: (cutoffMs: number, subjectId?: string) => Promise<number>;
 }
 
 const DAY_MS = 86_400_000;
@@ -174,6 +176,12 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
         await memory.deleteScope(CONVERSATION_SCOPE, scopeId);
         swept.scopes += 1;
       }
+      if (row.kind === 'user' && options.sweepRelationshipEvents) {
+        const parsed = parseConversationScopeKey(scopeId)?.subject;
+        if (parsed && parsed.kind === 'user') {
+          await options.sweepRelationshipEvents(cutoff, parsed.id);
+        }
+      }
     };
     await (options.onChain ? options.onChain(scopeId, sweepScope) : sweepScope());
   };
@@ -185,6 +193,16 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
       if (options.agentId !== undefined && row.agentId !== options.agentId) continue;
       try {
         await sweepOne(row);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    // Sweep agent-wide expired relationship events so users with no remaining memory_scopes row are never orphaned.
+    const agentTraceDays = daysOf(retention.traces);
+    if (agentTraceDays !== undefined && options.sweepRelationshipEvents) {
+      anyPeriod = true;
+      try {
+        await options.sweepRelationshipEvents(now() - agentTraceDays * DAY_MS);
       } catch (error) {
         failure ??= error;
       }

@@ -359,6 +359,10 @@ export interface CognitiveMemoryConfig {
   reflector?: Partial<ReflectorConfig>;
   graph?: Partial<MemoryGraphConfig>;
   consolidation?: Partial<ConsolidationConfig>;
+  /** Optional provider of clamped per-user relationship deltas for consolidation-time persona drift analysis. */
+  getRelationshipDeltas?: (
+    batch: import('./types.js').MemoryTrace[],
+  ) => Promise<import('../mechanisms/PersonaDriftMechanism.js').RelationshipDriftInput | undefined>;
 
   /**
    * Optional persistent markdown memory source injected into every prompt.

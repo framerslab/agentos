@@ -6,6 +6,7 @@
  */
 import type { MemoryRecipient } from '../../../api/runtime/memoryRecipients.js';
 import type { LearnedStateDocument } from '../../learning/types.js';
+import type { ExportedRelationshipState } from '../../relationship/types.js';
 import type { WikiPage } from '../../substrate/memory/wiki/types.js';
 import { errorFields } from '../../../core/logging/events.js';
 import type { AgentSession } from '../../../api/agent.js';
@@ -100,6 +101,8 @@ export interface UserMemoryExport {
     pages: ExportedPage[];
     /** The subject's learned state, when the agent runs a learning layer. */
     learner?: LearnedStateDocument;
+    /** The subject's inferred relationship snapshot and zero-PII provenance events, when stored. */
+    relationship?: ExportedRelationshipState;
     /**
      * Live traces of the subject in a passed GMI store, oldest first: those under their user and persona scopes, under
      * the scopes of their sessions that store's learning tables index, and a turn's rows filed for them as a second
@@ -121,11 +124,10 @@ export interface UserMemoryExport {
    */
   retention: { period: RetentionPeriod | 'none'; policyDays?: number };
   /**
-   * Whether the subject's messages are scored for sentiment (`'on'` or `'off'`), and how many held traces carry an
-   * emotional context other than a neutral one: a trace stored with no emotional context, or with a neutral state, is
-   * not counted.
+   * Whether the subject's messages are scored for sentiment (`'on'` or `'off'`), how many held traces carry an
+   * emotional context other than a neutral one, and whether relationship scoring is active (`'on'` or `'off'`).
    */
-  profiling: { sentiment: 'on' | 'off'; moodStamps: number };
+  profiling: { sentiment: 'on' | 'off'; moodStamps: number; relationship: 'on' | 'off' };
   /**
    * Each store the export could not read, with the kind of error and never the error's text. The part of the export
    * that store fills is left empty, not filled with what was read before the failure.
@@ -146,6 +148,7 @@ export const EXPORT_STORES = [
   'compiled pages',
   'learning store',
   LEGACY_GMI_STORE,
+  'relationship store',
 ] as const;
 /** One store an export reads. */
 export type ExportStore = (typeof EXPORT_STORES)[number];
@@ -253,8 +256,12 @@ export async function exportSubjectMemory(options: {
   retention?: { period: RetentionPeriod | 'none'; policyDays?: number };
   /** Whether the subject's messages are scored for sentiment, by the subject's key. Unset: `'off'`. */
   profilingOf?: (scopeId: string) => 'on' | 'off';
+  /** Whether relationship scoring is active for the subject, by the subject's key. Unset: `'off'`. */
+  relationshipProfilingOf?: (scopeId: string) => 'on' | 'off';
   /** The subject's learned state, when the agent runs a learning layer. A read that fails is named in `unread`. */
   learner?: () => Promise<LearnedStateDocument>;
+  /** The subject's stored relationship snapshot and zero-PII events (cold DSAR read). A read that fails is named in `unread`. */
+  relationship?: () => Promise<ExportedRelationshipState | null>;
   /** The opened store's archive. Only held trace ids are rehydrated, with the `user_export` access context. */
   archive?: Pick<IMemoryArchive, 'rehydrate'>;
   /** A memory graph held in this process beside the store's: its links between the subject's traces are added. */
@@ -285,7 +292,7 @@ export async function exportSubjectMemory(options: {
     retention: options.retention
       ? { period: typeof options.retention.period === 'object' ? { ...options.retention.period } : options.retention.period }
       : { period: 'none' },
-    profiling: { sentiment: 'off', moodStamps: 0 },
+    profiling: { sentiment: 'off', moodStamps: 0, relationship: 'off' },
     unread: [],
   };
   /**
@@ -327,6 +334,7 @@ export async function exportSubjectMemory(options: {
   }
   if (options.retention?.policyDays !== undefined) document.retention.policyDays = options.retention.policyDays;
   document.profiling.sentiment = options.profilingOf?.(key) ?? 'off';
+  document.profiling.relationship = options.relationshipProfilingOf?.(key) ?? 'off';
 
   const seen = new Set<string>();
   /** What one read of traces found, kept in the export only once the read has finished. */
@@ -508,6 +516,12 @@ export async function exportSubjectMemory(options: {
   if (learner) {
     await reading('learning store', learner, (state) => {
       document.held.learner = state;
+    });
+  }
+  const relationship = options.relationship;
+  if (relationship && subject.kind === 'user') {
+    await reading('relationship store', relationship, (state) => {
+      if (state !== null) document.held.relationship = state;
     });
   }
   // The corrections whose text the tombstones' second copy keeps, so a restore of the store does not lose them.

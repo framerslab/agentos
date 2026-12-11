@@ -58,6 +58,16 @@ export enum GMIEventType {
    * HEXACO traits shifted based on accumulated experience patterns.
    */
   PERSONA_DRIFT = 'persona_drift',
+
+  /**
+   * Non-decaying relationship milestone recorded for the active user.
+   */
+  RELATIONSHIP_MILESTONE = 'relationship_milestone',
+
+  /**
+   * Relationship posture crossed a stage hysteresis threshold (e.g. neutral -> warm).
+   */
+  RELATIONSHIP_THRESHOLD_CROSSED = 'relationship_threshold_crossed',
 }
 
 /**

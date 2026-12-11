@@ -22,7 +22,8 @@ import { messageOf } from '../../../api/runtime/memoryObserveFailures.js';
 import { memoryLog } from '../log.js';
 import { SqlStorageMemoryArchive } from '../archive/SqlStorageMemoryArchive.js';
 import { Brain } from '../retrieval/store/Brain.js';
-import { brainTableNames, findBrainOwnershipTables, findPostgresBrainFamilies } from '../retrieval/store/brain-tables.js';
+import { brainTableNames, findBrainOwnershipTables, findPostgresBrainFamilies, hasBrainMarker } from '../retrieval/store/brain-tables.js';
+import { isMissingTableError } from '../retrieval/store/missingTable.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import type { ForgottenLedger, SuppressionSubject } from '../suppression/ForgottenLedger.js';
 import { brainOf } from './facade/handedBrain.js';
@@ -239,6 +240,29 @@ export async function stillNames(
   };
   for (const key of await memory.listConversationKeys()) if (named(parseConversationScopeKey(key)?.subject)) return true;
   for (const subject of (await subjectsOfLearnerScopes(memory, namespaces, agentId)).subjects) if (named(subject)) return true;
+  const userIds = subjects.filter((one) => one.kind === 'user').map((one) => one.id);
+  if (userIds.length > 0) {
+    const brain = brainOf(memory);
+    for (const table of [
+      brain.tables.agentos_relationships,
+      brain.tables.agentos_relationship_events,
+    ]) {
+      if (!(await hasBrainMarker(brain.adapter, table))) continue;
+      for (let i = 0; i < userIds.length; i += 500) {
+        const chunk = userIds.slice(i, i + 500);
+        const placeholders = chunk.map(() => '?').join(', ');
+        try {
+          const hit = await brain.get(
+            `SELECT 1 FROM ${table} WHERE brain_id = ? AND counterparty_kind = 'user' AND counterparty_id IN (${placeholders}) LIMIT 1`,
+            [brain.brainId, ...chunk],
+          );
+          if (hit) return true;
+        } catch (error) {
+          if (!isMissingTableError(error)) throw error;
+        }
+      }
+    }
+  }
   return false;
 }
 

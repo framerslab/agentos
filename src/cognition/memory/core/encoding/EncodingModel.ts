@@ -178,9 +178,14 @@ export function computeEncodingStrength(
   contentFeatures: ContentFeatures,
   contentSentiment: number = 0,
   config: EncodingConfig = DEFAULT_ENCODING_CONFIG,
+  relationshipSalience: number = 1.0,
 ): EncodingResult {
   const weights = computeEncodingWeights(traits);
   const base = config.baseStrength;
+  const salience =
+    typeof relationshipSalience === 'number' && Number.isFinite(relationshipSalience)
+      ? Math.min(1.35, Math.max(0.85, relationshipSalience))
+      : 1.0;
 
   // Arousal boost via Yerkes-Dodson (normalise -1..1 → 0..1)
   const arousal01 = (currentMood.arousal + 1) / 2;
@@ -208,12 +213,15 @@ export function computeEncodingStrength(
   // Composite initial strength
   const strength = Math.min(
     1.0,
-    base * arousalBoost * emotionalBoost * attentionMultiplier * congruenceBoost * flashbulbBoost,
+    Math.max(
+      0,
+      base * arousalBoost * emotionalBoost * attentionMultiplier * congruenceBoost * flashbulbBoost * salience,
+    ),
   );
 
   // Stability: higher strength → more stable; flashbulb → much more stable
   const stabilityMultiplier = flashbulb ? config.flashbulbStabilityMultiplier : 1.0;
-  const stability = config.baseStabilityMs * (1 + strength * 6) * stabilityMultiplier;
+  const stability = config.baseStabilityMs * (1 + strength * 6) * stabilityMultiplier * salience;
 
   // Importance: blend of strength and content relevance
   const importance = Math.min(1.0, strength * 0.6 + attentionMultiplier * 0.4);
