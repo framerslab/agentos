@@ -34,7 +34,7 @@
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 import type { Brain } from './Brain.js';
-import { capNeighbors } from '../graph/SpreadingActivation.js';
+import { capNeighbors, compareCodePoints } from '../graph/SpreadingActivation.js';
 import type {
   IMemoryGraph,
   MemoryEdge,
@@ -443,27 +443,38 @@ export class SqlMemoryGraph implements IMemoryGraph {
       seedOrigin: string;
     }
 
-    const queue: QueueEntry[] = [];
+    let currentWave: QueueEntry[] = [];
 
-    // Initialise the queue with each seed at full activation.
+    // Initialise the first hop with each seed at full activation.
     for (const seedId of seedIds) {
       if (!this._nodes.has(seedId)) continue;
-      queue.push({ nodeId: seedId, activation: 1.0, depth: 0, seedOrigin: seedId });
+      currentWave.push({ nodeId: seedId, activation: 1.0, depth: 0, seedOrigin: seedId });
     }
 
     let attempted = 0;
 
-    // Process the queue. The MAX_QUEUE_SIZE guard prevents unbounded growth
+    // Process hop-by-hop. The MAX_QUEUE_SIZE guard prevents unbounded growth
     // when dense graphs cause many "better path" re-enqueues.
-    while (queue.length > 0) {
-      const { nodeId, activation, depth, seedOrigin } = queue.shift()!;
+    while (currentWave.length > 0) {
+      const budgetLeft = maxNodes - attempted;
+      if (budgetLeft <= 0) break;
 
-      // Propagate to neighbours if we have headroom.
-      if (depth < maxDepth && activation >= activationThreshold) {
-        if (attempted >= maxNodes) break;
+      const eligible = currentWave.filter((entry) => entry.depth < maxDepth && entry.activation >= activationThreshold);
+      if (eligible.length === 0) break;
+
+      const waveToExpand =
+        eligible.length > budgetLeft
+          ? [...eligible]
+              .sort((a, b) => b.activation - a.activation || compareCodePoints(a.nodeId, b.nodeId))
+              .slice(0, budgetLeft)
+          : eligible;
+
+      const nextWave: QueueEntry[] = [];
+
+      for (const { nodeId, activation, depth, seedOrigin } of waveToExpand) {
         attempted++;
 
-        const incident: Array<{ id: string; weight: number }> = [];
+        const nonSeedIncident: Array<{ id: string; weight: number }> = [];
         const distinctNeighbors = new Set<string>();
         for (const edge of this._edges.values()) {
           let neighbourId: string | null = null;
@@ -475,16 +486,19 @@ export class SqlMemoryGraph implements IMemoryGraph {
             neighbourId = edge.sourceId;
           }
           if (neighbourId === null) continue;
+          // Full incident degree (including seeds) drives hub detection.
           distinctNeighbors.add(neighbourId);
-          incident.push({ id: neighbourId, weight: edge.weight });
+          // Exclude seeds before applying maxNeighborsPerNode so seed edges never consume a propagation slot.
+          if (!seedSet.has(neighbourId)) {
+            nonSeedIncident.push({ id: neighbourId, weight: edge.weight });
+          }
         }
 
         if (distinctNeighbors.size > maxNodeDegree) continue;
-        const capped = capNeighbors(incident, maxNeighborsPerNode);
+        const capped = capNeighbors(nonSeedIncident, maxNeighborsPerNode);
 
         for (const neighbour of capped) {
           const neighbourId = neighbour.id;
-          if (seedSet.has(neighbourId)) continue; // don't activate seeds
 
           const newActivation = activation * (1 - decayPerHop) * neighbour.weight;
           if (newActivation < activationThreshold) continue;
@@ -496,8 +510,8 @@ export class SqlMemoryGraph implements IMemoryGraph {
               existing.activation = newActivation;
               existing.depth = depth + 1;
               existing.activatedBy.add(seedOrigin);
-              if (queue.length < MAX_QUEUE_SIZE) {
-                queue.push({
+              if (nextWave.length < MAX_QUEUE_SIZE) {
+                nextWave.push({
                   nodeId: neighbourId,
                   activation: newActivation,
                   depth: depth + 1,
@@ -514,8 +528,8 @@ export class SqlMemoryGraph implements IMemoryGraph {
               depth: depth + 1,
               activatedBy: new Set([seedOrigin]),
             });
-            if (queue.length < MAX_QUEUE_SIZE) {
-              queue.push({
+            if (nextWave.length < MAX_QUEUE_SIZE) {
+              nextWave.push({
                 nodeId: neighbourId,
                 activation: newActivation,
                 depth: depth + 1,
@@ -525,6 +539,8 @@ export class SqlMemoryGraph implements IMemoryGraph {
           }
         }
       }
+
+      currentWave = nextWave;
     }
 
     // Convert to ActivatedNode[], sort descending by activation, cap at maxResults.

@@ -2519,5 +2519,97 @@ describe('SqlKnowledgeGraph', () => {
       });
       expect(unscopedAfterExtra.map((s) => s.id)).toContain('n-num-scope');
     });
+
+    it('queryLiveCoOccursNeighbors handles >400 excludedTraceIds, >500 scopes, and per-edge activation thresholds', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+      const now = Date.now();
+
+      for (const id of ['seed', 'excl-target', 'subthresh-target', 'pass-target']) {
+        await graph.upsertEntity({ id, type: 'concept', label: id, properties: {}, confidence: 1, source: src });
+      }
+      for (const tid of ['t-excl-last', 't-sub-1', 't-sub-2', 't-pass']) {
+        await brain.run(
+          `INSERT INTO ${brain.tables.memory_traces}
+            (brain_id, id, type, scope, scope_id, content, strength, created_at, last_accessed, deleted, metadata)
+           VALUES (?, ?, 'semantic', 'user', 'u-target', 'body', 1, ?, ?, 0, '{}')`,
+          [brain.brainId, tid, now, now],
+        );
+      }
+
+      await graph.upsertEntityGraphBatch([], [
+        {
+          id: 'co-excl',
+          sourceId: 'seed',
+          targetId: 'excl-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 1.0,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-excl-last' },
+        },
+        // Two sub-threshold edges (0.15 + 0.15 = 0.30; at factor 0.5, each edge is 0.075 < 0.1, sum would be 0.15 >= 0.1).
+        {
+          id: 'co-sub-1',
+          sourceId: 'seed',
+          targetId: 'subthresh-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.15,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-sub-1' },
+        },
+        {
+          id: 'co-sub-2',
+          sourceId: 'seed',
+          targetId: 'subthresh-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.15,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-sub-2' },
+        },
+        // One threshold-passing edge (0.25 * 0.5 = 0.125 >= 0.1).
+        {
+          id: 'co-pass',
+          sourceId: 'seed',
+          targetId: 'pass-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.25,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-pass' },
+        },
+      ]);
+
+      // 450 excluded trace IDs (with 't-excl-last' past index 400) and 550 scopes (exceeding SQLite's 500 compound SELECT limit).
+      const excludedTraceIds = [...Array.from({ length: 449 }, (_, i) => `t-dummy-${i}`), 't-excl-last'];
+      const scopeKeys = [...Array.from({ length: 549 }, (_, i) => `user:u-dummy-${i}`), 'user:u-target'];
+
+      const res = await graph.queryLiveCoOccursNeighbors('seed', {
+        scopeKeys,
+        excludedTraceIds,
+        includeUnattributedLegacy: false,
+        limitPerScope: 16,
+        maxNodeDegree: 256,
+        edgeThreshold: { factor: 0.5, minContribution: 0.1 },
+      });
+
+      const entry = res.get('user:u-target');
+      expect(entry).toBeDefined();
+      // 'excl-target' was excluded despite being at index 449; 'subthresh-target' and 'pass-target' count toward degree = 2.
+      expect(entry!.degree).toBe(2);
+      // Per-edge threshold drops both 0.15 edges on 'subthresh-target'; only 'pass-target' (0.25) remains active.
+      expect(entry!.neighbors).toEqual([{ id: 'pass-target', weight: 0.25 }]);
+    });
   });
 });

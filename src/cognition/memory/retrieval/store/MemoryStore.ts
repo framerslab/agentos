@@ -2721,9 +2721,17 @@ export class MemoryStore {
             for (const [id, cached] of this.traceCache) {
               if (!cached.isActive) excludedTraceIds.push(id);
             }
+            const decayPerHop = walkConfig.decayPerHop ?? SPREADING_ACTIVATION_DEFAULTS.decayPerHop;
+            const activationThreshold =
+              walkConfig.activationThreshold ?? SPREADING_ACTIVATION_DEFAULTS.activationThreshold;
             const liveByNodeCache = new Map<string, Promise<Map<string, ScopedLiveNeighborsResult>>>();
-            const loadLiveNode = (nodeId: string): Promise<Map<string, ScopedLiveNeighborsResult>> => {
-              let pending = liveByNodeCache.get(nodeId);
+            const loadLiveNode = (
+              nodeId: string,
+              nodeActivation: number = 1,
+            ): Promise<Map<string, ScopedLiveNeighborsResult>> => {
+              const factor = nodeActivation * decayPerHop;
+              const cacheKey = `${nodeId}\0${factor}`;
+              let pending = liveByNodeCache.get(cacheKey);
               if (!pending) {
                 pending = sqlLiveKg.queryLiveCoOccursNeighbors(nodeId, {
                   scopeKeys: scopeKeysToTraverse,
@@ -2732,8 +2740,9 @@ export class MemoryStore {
                   excludedTraceIds,
                   limitPerScope: neighborCap,
                   maxNodeDegree,
+                  edgeThreshold: { factor, minContribution: activationThreshold },
                 });
-                liveByNodeCache.set(nodeId, pending);
+                liveByNodeCache.set(cacheKey, pending);
               }
               return pending;
             };
@@ -2744,9 +2753,11 @@ export class MemoryStore {
                 seedIds,
                 config: walkConfig,
                 getDegree: Number.isFinite(maxNodeDegree)
-                  ? async (nodeId) => (await loadLiveNode(nodeId)).get(targetScopeKey)?.degree ?? 0
+                  ? async (nodeId, nodeActivation) =>
+                      (await loadLiveNode(nodeId, nodeActivation)).get(targetScopeKey)?.degree ?? 0
                   : undefined,
-                getNeighbors: async (nodeId) => (await loadLiveNode(nodeId)).get(targetScopeKey)?.neighbors ?? [],
+                getNeighbors: async (nodeId, nodeActivation) =>
+                  (await loadLiveNode(nodeId, nodeActivation)).get(targetScopeKey)?.neighbors ?? [],
               });
               for (const node of activated) {
                 scopeActivation.set(node.memoryId, node.activation);

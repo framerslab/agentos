@@ -294,6 +294,16 @@ export interface LiveCoOccursNeighborsOptions {
    * only a single row is returned for that scope to carry `degree` without streaming all neighbours.
    */
   maxNodeDegree?: number;
+  /**
+   * Optional per-edge activation threshold (`factor = nodeActivation * decayPerHop`, `minContribution = activationThreshold`).
+   * When given, each deduplicated edge contributes its weight to the returned neighbour weight only if
+   * `factor * weight >= minContribution`, matching the per-edge threshold of `spreadActivation` while still ranking
+   * neighbours by total weight and counting all live neighbours in `degree`.
+   */
+  edgeThreshold?: {
+    factor: number;
+    minContribution: number;
+  };
 }
 
 /** Live, scope-validated, aggregated neighbour result for one scope from {@link SqlKnowledgeGraph.queryLiveCoOccursNeighbors}. */
@@ -738,9 +748,10 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     if (scopeKeys.length === 0) return result;
 
     const { dialect } = this.brain.features;
-    const idOrder = dialect.name === 'postgres' ? ' COLLATE "C"' : '';
+    const isPg = dialect.name === 'postgres';
+    const idOrder = isPg ? ' COLLATE "C"' : '';
     const includeUnattributed = Boolean(options.includeUnattributedLegacy);
-    const excluded = options.excludedTraceIds ? [...new Set(options.excludedTraceIds)].slice(0, 400) : [];
+    const excluded = options.excludedTraceIds ? [...new Set(options.excludedTraceIds)] : [];
 
     const edgeLabelExpr = this._jsonStringExpr('e.metadata', '$._label');
     const edgeScopeExpr = this._jsonStringExpr('e.metadata', '$._properties.scopeKey');
@@ -750,8 +761,24 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     const mtScopeKeyExpr = `mt.scope || ':' || (CASE WHEN mt.scope_id IS NOT NULL AND mt.scope_id <> '' THEN mt.scope_id ELSE ${dialect.ifnull(mtScopeIdExpr, "''")} END)`;
     const mindOnlyClause = options.mindRowsOnly ? `AND ${mtFiledByExpr} = '${MIND_FILER}'` : '';
-    const excludedClause = excluded.length > 0 ? `AND r.trace_id NOT IN (${excluded.map(() => '?').join(', ')})` : '';
-    const targetScopesSql = scopeKeys.map(() => 'SELECT CAST(? AS TEXT) AS scope_key').join(' UNION ALL ');
+    const excludedClause =
+      excluded.length > 0
+        ? isPg
+          ? `AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CAST(? AS TEXT)::jsonb) AS ex(val) WHERE ex.val = r.trace_id)`
+          : `AND NOT EXISTS (SELECT 1 FROM json_each(?) ex WHERE CAST(ex.value AS TEXT) = r.trace_id)`
+        : '';
+    const targetScopesSql = isPg
+      ? `SELECT value AS scope_key FROM jsonb_array_elements_text(CAST(? AS TEXT)::jsonb) AS s(value)`
+      : `SELECT CAST(value AS TEXT) AS scope_key FROM json_each(?)`;
+
+    const hasEdgeThreshold = options.edgeThreshold !== undefined;
+    const floatCast = isPg ? 'CAST(? AS DOUBLE PRECISION)' : 'CAST(? AS REAL)';
+    const activeWeightExpr = hasEdgeThreshold
+      ? `SUM(CASE WHEN (${floatCast} * weight) >= ${floatCast} THEN weight ELSE 0 END)`
+      : 'SUM(weight)';
+    const thresholdParams: unknown[] = hasEdgeThreshold
+      ? [options.edgeThreshold!.factor, options.edgeThreshold!.minContribution]
+      : [];
 
     const hasLimit = options.limitPerScope !== undefined && Number.isFinite(options.limitPerScope);
     const limitVal = hasLimit ? Math.max(0, Math.floor(options.limitPerScope!)) : 0;
@@ -850,7 +877,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
         SELECT
           effective_scope,
           other_id,
-          SUM(weight) AS total_weight
+          SUM(weight) AS total_weight,
+          ${activeWeightExpr} AS active_weight
         FROM deduped
         WHERE rn = 1
         GROUP BY effective_scope, other_id
@@ -860,6 +888,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           effective_scope,
           other_id,
           total_weight,
+          active_weight,
           COUNT(*) OVER (PARTITION BY effective_scope) AS scope_degree,
           ROW_NUMBER() OVER (
             PARTITION BY effective_scope
@@ -867,27 +896,28 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           ) AS rank_in_scope
         FROM grouped
       )
-      SELECT effective_scope, other_id, total_weight, scope_degree
+      SELECT effective_scope, other_id, active_weight, scope_degree
       FROM ranked
       ${outerWhere}
       ORDER BY effective_scope ASC, rank_in_scope ASC
     `;
 
     const params: unknown[] = [
-      ...scopeKeys,
+      JSON.stringify(scopeKeys),
       entityId,
       this.brain.brainId,
       entityId,
       entityId,
       this.brain.brainId,
-      ...excluded,
+      ...(excluded.length > 0 ? [JSON.stringify(excluded)] : []),
+      ...thresholdParams,
       ...outerParams,
     ];
 
     const rows = await this.brain.all<{
       effective_scope: string;
       other_id: string;
-      total_weight: number | string;
+      active_weight: number | string;
       scope_degree: number | string;
     }>(sql, params);
 
@@ -899,7 +929,10 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
         result.set(row.effective_scope, entry);
       }
       if (!hasMaxDegree || degree <= maxDegVal) {
-        entry.neighbors.push({ id: row.other_id, weight: Number(row.total_weight) });
+        const activeWeight = Number(row.active_weight);
+        if (activeWeight > 0) {
+          entry.neighbors.push({ id: row.other_id, weight: activeWeight });
+        }
       }
     }
 

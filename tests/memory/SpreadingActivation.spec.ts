@@ -309,5 +309,41 @@ describe('SpreadingActivation', () => {
       });
       expect(bounded).toEqual(unbounded);
     });
+
+    it('expands hop frontiers deterministically regardless of neighbor return order (triangle S-A, S-B, A-B)', async () => {
+      const triangleAB: Record<string, Array<{ id: string; weight: number }>> = {
+        S: [
+          { id: 'A', weight: 0.8 },
+          { id: 'B', weight: 0.8 },
+        ],
+        A: [
+          { id: 'S', weight: 0.8 },
+          { id: 'B', weight: 0.8 },
+        ],
+        B: [
+          { id: 'S', weight: 0.8 },
+          { id: 'A', weight: 0.8 },
+        ],
+      };
+      const triangleBA: Record<string, Array<{ id: string; weight: number }>> = {
+        ...triangleAB,
+        S: [
+          { id: 'B', weight: 0.8 },
+          { id: 'A', weight: 0.8 },
+        ],
+      };
+
+      const resAB = await spreadActivation({
+        seedIds: ['S'],
+        getNeighbors: (id) => triangleAB[id] ?? [],
+        config: { maxDepth: 2 },
+      });
+      const resBA = await spreadActivation({
+        seedIds: ['S'],
+        getNeighbors: (id) => triangleBA[id] ?? [],
+        config: { maxDepth: 2 },
+      });
+      expect(resAB).toEqual(resBA);
+    });
   });
 });

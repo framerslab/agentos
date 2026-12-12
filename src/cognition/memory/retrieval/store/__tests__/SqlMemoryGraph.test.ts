@@ -591,4 +591,29 @@ describe('SqlMemoryGraph — spreadingActivation walk bounds', () => {
     const capped = await graph.spreadingActivation(['s'], { maxNeighborsPerNode: 1 });
     expect(capped.map((r) => r.memoryId)).toEqual(['n1']);
   });
+
+  it('spends remaining maxNodes budget on strongest hop nodes and excludes seeds before maxNeighborsPerNode', async () => {
+    const { graph } = await createGraph();
+    for (const id of ['s', 'weak', 'strong', 'weak-child', 'strong-child']) {
+      await graph.addNode(id, nodeMeta());
+    }
+    // Insert weak edge before strong edge so naive FIFO would expand 'weak' first.
+    await graph.addEdge({ sourceId: 's', targetId: 'weak', type: 'SAME_TOPIC', weight: 0.5, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 's', targetId: 'strong', type: 'SAME_TOPIC', weight: 0.95, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 'weak', targetId: 'weak-child', type: 'SAME_TOPIC', weight: 0.9, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 'strong', targetId: 'strong-child', type: 'SAME_TOPIC', weight: 0.9, createdAt: Date.now() });
+
+    // Budget = 2 (seed 's' + 1 hop-1 node): must pick 'strong' over 'weak', and with maxNeighborsPerNode = 1 on 'strong',
+    // the back-edge 'strong' -> 's' (weight 0.95 > 0.9) must NOT consume the single propagation slot meant for 'strong-child'.
+    const res = await graph.spreadingActivation(['s'], {
+      maxDepth: 2,
+      maxNodes: 2,
+      maxNeighborsPerNode: 1,
+      decayPerHop: 0.2,
+    });
+    const ids = res.map((r) => r.memoryId);
+    expect(ids).toContain('strong');
+    expect(ids).toContain('strong-child');
+    expect(ids).not.toContain('weak-child');
+  });
 });

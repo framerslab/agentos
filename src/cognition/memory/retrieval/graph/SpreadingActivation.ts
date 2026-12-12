@@ -30,15 +30,19 @@ export interface SpreadingActivationInput {
   seedIds: string[];
   /**
    * Get neighbors with edge weights. Can be sync or async. A neighbour may appear more than once (one entry per
-   * edge); every entry counts on its own.
+   * edge); every entry counts on its own. Receives the expanding node's current activation as an optional second
+   * argument so aggregated backends can apply per-edge activation thresholds before summing.
    */
-  getNeighbors: (nodeId: string) => Array<{ id: string; weight: number }> | Promise<Array<{ id: string; weight: number }>>;
+  getNeighbors: (
+    nodeId: string,
+    nodeActivation?: number,
+  ) => Array<{ id: string; weight: number }> | Promise<Array<{ id: string; weight: number }>>;
   /**
    * Optional cheap count of a node's distinct neighbours. When given, the walk asks it before reading a node's
    * neighbours and refuses a node above `maxNodeDegree` without calling `getNeighbors`. When absent, the walk counts
    * the distinct ids `getNeighbors` returns.
    */
-  getDegree?: (nodeId: string) => number | Promise<number>;
+  getDegree?: (nodeId: string, nodeActivation?: number) => number | Promise<number>;
   config?: SpreadingActivationConfig;
 }
 
@@ -68,8 +72,10 @@ export const SPREADING_ACTIVATION_DEFAULTS: Readonly<Required<SpreadingActivatio
 /**
  * Compares two strings in Unicode code-point order, matching UTF-8 byte order
  * (SQLite `BINARY` and PostgreSQL `COLLATE "C"`) including astral characters above `U+FFFF`.
+ *
+ * @internal
  */
-function compareCodePoints(a: string, b: string): number {
+export function compareCodePoints(a: string, b: string): number {
   let i = 0;
   let j = 0;
   while (i < a.length && j < b.length) {
@@ -145,28 +151,31 @@ export async function spreadActivation(input: SpreadingActivationInput): Promise
 
     const budgetLeft = cfg.maxNodes - attempted;
     if (budgetLeft <= 0) break;
-    if (currentWave.length > budgetLeft) {
-      // Spend what is left of the budget on the most activated nodes of this hop. The order only changes when the
-      // budget bites, so a walk inside the budget expands in the same order as before.
+    // Order each hop frontier deterministically by activation descending, then Unicode code-point id ascending,
+    // so backends that return neighbors in different orders (e.g. SQL ORDER BY vs getRelations) expand nodes in the
+    // exact same order and spend remaining node budget on the strongest nodes first.
+    if (currentWave.length > 1) {
       currentWave = currentWave
-        .map((id, index) => ({ id, index, activation: activationMap.get(id)!.activation }))
-        .sort((a, b) => b.activation - a.activation || a.index - b.index)
-        .slice(0, budgetLeft)
+        .map((id) => ({ id, activation: activationMap.get(id)!.activation }))
+        .sort((a, b) => b.activation - a.activation || compareCodePoints(a.id, b.id))
         .map((entry) => entry.id);
+    }
+    if (currentWave.length > budgetLeft) {
+      currentWave = currentWave.slice(0, budgetLeft);
     }
 
     for (const nodeId of currentWave) {
       attempted++;
 
-      if (getDegree && cfg.maxNodeDegree !== Infinity) {
-        const degree = await getDegree(nodeId);
-        if (degree > cfg.maxNodeDegree) continue;
-      }
-
       const nodeActivation = activationMap.get(nodeId)!.activation;
       const nodeActivatedBy = activationMap.get(nodeId)!.activatedBy;
 
-      const allNeighbors = await getNeighbors(nodeId);
+      if (getDegree && cfg.maxNodeDegree !== Infinity) {
+        const degree = await getDegree(nodeId, nodeActivation);
+        if (degree > cfg.maxNodeDegree) continue;
+      }
+
+      const allNeighbors = await getNeighbors(nodeId, nodeActivation);
       if (!getDegree && cfg.maxNodeDegree !== Infinity) {
         const distinct = new Set<string>();
         for (const n of allNeighbors) distinct.add(n.id);
