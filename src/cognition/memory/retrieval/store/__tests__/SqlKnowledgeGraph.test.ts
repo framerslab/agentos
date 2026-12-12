@@ -22,6 +22,7 @@ import type {
   KnowledgeSource,
   EntityType,
 } from '../../graph/knowledge/IKnowledgeGraph.js';
+import { EntityGraphBatchInTransactionError } from '../../graph/knowledge/EntityGraphBatchInTransactionError.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1459,6 +1460,190 @@ describe('SqlKnowledgeGraph', () => {
       expect(duringRow?.value).toBe('survived');
       expect(await graph.getEntity('race-node-1')).toBeUndefined();
       expect(await graph.getEntity('race-node-2')).toBeUndefined();
+    });
+
+    it('keeps a Brain.run write made while a batch savepoint is open when that savepoint rolls back', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      // Hold the batch right after its SAVEPOINT so a write through Brain.run (as MemoryStore.store writes its
+      // durable trace row) is sent while the savepoint is open, from the transaction's own async context.
+      let markSavepointOpen!: () => void;
+      const savepointOpen = new Promise<void>((resolve) => {
+        markSavepointOpen = resolve;
+      });
+      let releaseBatch!: () => void;
+      const batchReleased = new Promise<void>((resolve) => {
+        releaseBatch = resolve;
+      });
+      const adapter: any = brain.adapter;
+      const openTransaction = adapter.transaction.bind(adapter);
+      const transactionSpy = vi.spyOn(adapter, 'transaction').mockImplementation((fn: any, ...rest: unknown[]) =>
+        openTransaction(
+          (raw: any) =>
+            fn(
+              new Proxy(raw, {
+                get(target, property) {
+                  if (property === 'run') {
+                    return async (sql: string, params?: unknown[]) => {
+                      const result = await target.run(sql, params);
+                      if (/^SAVEPOINT agentos_sp_\d+$/.test(sql)) {
+                        markSavepointOpen();
+                        await batchReleased;
+                      }
+                      return result;
+                    };
+                  }
+                  const value = Reflect.get(target, property, target);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+              }),
+            ),
+          ...rest,
+        ),
+      );
+
+      try {
+        await brain.transaction(async () => {
+          const failingBatch = graph.upsertEntityGraphBatch(
+            [{ id: 'held-node', type: 'concept', label: 'Held', properties: {}, confidence: 1, source: src }],
+            [
+              {
+                id: 'held-bad-edge',
+                sourceId: 'held-node',
+                targetId: 'missing-held-target',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          );
+          await savepointOpen;
+          const sideWrite = brain.run(
+            `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+             ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+            [brain.brainId, 'side_write', 'kept'],
+          );
+          // Give a write that does not wait for the savepoint the time to reach SQLite while it is open.
+          await new Promise<void>((resolve) => setTimeout(resolve, 25));
+          releaseBatch();
+          await expect(failingBatch).rejects.toThrow(/FOREIGN KEY|constraint/i);
+          await sideWrite;
+        });
+      } finally {
+        transactionSpy.mockRestore();
+      }
+
+      const sideRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'side_write'],
+      );
+      expect(sideRow?.value).toBe('kept');
+      expect(await graph.getEntity('held-node')).toBeUndefined();
+    });
+
+    it('does not deadlock on sql.js inside a transaction the host opened on the adapter', async () => {
+      const dbPath = tempDbPath();
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'sqljs-host-tx', priority: ['sqljs'] });
+      openBrains.push({ brain, dbPath });
+      expect(brain.adapter.kind).toBe('sqljs');
+      const graph = new SqlKnowledgeGraph(brain);
+      await graph.initialize();
+      const src = defaultSource();
+
+      // The host opens the transaction on the adapter itself, so no Brain.transaction() is active: the batch must not
+      // queue a transaction of its own behind the one it runs inside.
+      const hostWrite = brain.adapter.transaction(async () => {
+        await graph.upsertEntityGraphBatch(
+          [
+            { id: 'host-a', type: 'concept', label: 'Host A', properties: {}, confidence: 1, source: src },
+            { id: 'host-b', type: 'concept', label: 'Host B', properties: {}, confidence: 1, source: src },
+          ],
+          [
+            {
+              id: 'co:user:u1:t-host:host-a:host-b',
+              sourceId: 'host-a',
+              targetId: 'host-b',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+              properties: { traceId: 't-host', scopeKey: 'user:u1' },
+            },
+          ],
+        );
+      });
+      const outcome = await Promise.race([
+        hostWrite.then(() => 'committed'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('deadlocked'), 2_000)),
+      ]);
+      expect(outcome).toBe('committed');
+      expect((await graph.getEntity('host-a'))?.label).toBe('Host A');
+      expect(await graph.getRelations('host-a')).toHaveLength(1);
+    });
+
+    it('rejects with EntityGraphBatchInTransactionError when a PostgreSQL batch fails inside the caller transaction', async () => {
+      const executed: string[] = [];
+      const physicalAdapter: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string) => {
+          executed.push(`pool: ${sql}`);
+          return { changes: 1 };
+        }),
+        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => fn(physicalAdapter)),
+      };
+      const view = routedAdapter(physicalAdapter);
+      const mockBrain = {
+        brainId: 'pg-brain',
+        tables: brainTableNames(),
+        adapter: view,
+        features: {
+          dialect: { name: 'postgres' },
+          blobCodec: { encode: (v: number[]) => Buffer.from(new Float32Array(v).buffer) },
+        },
+        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => view.transaction(fn)),
+      } as unknown as Brain;
+      const pgGraph = new SqlKnowledgeGraph(mockBrain);
+      const src = defaultSource();
+      const callerTrx: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string) => {
+          executed.push(`caller: ${sql}`);
+          if (sql.includes('INSERT INTO') && sql.includes('knowledge_nodes')) {
+            throw new Error('canceling statement due to lock timeout');
+          }
+          return { changes: 1 };
+        }),
+      };
+
+      let failure: unknown;
+      await runWithActiveTransaction(view, callerTrx, async (trx) => {
+        try {
+          await pgGraph.upsertEntityGraphBatch(
+            [{ id: 'pg-locked', type: 'concept', label: 'PG Locked', properties: {}, confidence: 1, source: src }],
+            [],
+          );
+        } catch (error) {
+          failure = error;
+        }
+        // The caller's transaction stays usable after the batch rolled back to its savepoint.
+        await trx.run('INSERT INTO caller_work (id) VALUES (1)');
+      });
+
+      expect(failure).toBeInstanceOf(EntityGraphBatchInTransactionError);
+      expect((failure as EntityGraphBatchInTransactionError).cause).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain('lock timeout');
+      expect(executed.some((sql) => sql.startsWith('pool:'))).toBe(false);
+      expect(executed[0]).toMatch(/^caller: SAVEPOINT agentos_sp_\d+$/);
+      expect(executed[2]).toMatch(/^caller: ROLLBACK TO SAVEPOINT agentos_sp_\d+$/);
+      expect(executed[3]).toMatch(/^caller: RELEASE SAVEPOINT agentos_sp_\d+$/);
+      expect(executed[4]).toBe('caller: INSERT INTO caller_work (id) VALUES (1)');
     });
 
     it('refuses queued and late statements after a Brain.transaction() rejects so nothing runs after rollback', async () => {

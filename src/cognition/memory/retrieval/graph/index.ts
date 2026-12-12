@@ -16,6 +16,7 @@ export type { SpreadingActivationInput } from './SpreadingActivation.js';
 
 // Knowledge graph (absorbed from knowledge/)
 export * from './knowledge/IKnowledgeGraph.js';
+export { EntityGraphBatchInTransactionError } from './knowledge/EntityGraphBatchInTransactionError.js';
 export { KnowledgeGraph } from './knowledge/KnowledgeGraph.js';
 export { Neo4jKnowledgeGraph } from './knowledge/Neo4jKnowledgeGraph.js';
 // SqlKnowledgeGraph is exported from memory/retrieval/store/SqlKnowledgeGraph
