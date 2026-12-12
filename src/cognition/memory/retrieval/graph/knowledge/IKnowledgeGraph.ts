@@ -301,6 +301,36 @@ export interface KnowledgeGraphStats {
 }
 
 /**
+ * Which relations of an entity a grouped neighbour read ({@link IKnowledgeGraph.getNeighborSummaries}) counts. Every
+ * relation touches the entity, in either direction.
+ */
+export interface NeighborRelationFilter {
+  /** Relation types to count; all types when absent or empty. */
+  types?: RelationType[];
+  /** Relation label to count (`KnowledgeRelation.label`); all labels when absent. */
+  label?: string;
+  /**
+   * The `properties.scopeKey` a relation must carry; any scope when absent. A relation with no string scope key is
+   * counted too only when {@link includeUnscoped} is true.
+   */
+  scopeKey?: string;
+  /** With {@link scopeKey}: also count relations that carry no `properties.scopeKey`. @default false */
+  includeUnscoped?: boolean;
+  /** Maximum neighbours to return; all when absent. */
+  limit?: number;
+}
+
+/** One neighbour of an entity in a grouped neighbour read. */
+export interface NeighborSummary {
+  /** The neighbour's entity id. */
+  id: EntityId;
+  /** Relations between the entity and this neighbour that the filter selected. */
+  relationCount: number;
+  /** The summed weight of those relations. */
+  totalWeight: number;
+}
+
+/**
  * Interface for the Knowledge Graph system
  */
 export interface IKnowledgeGraph {
@@ -344,6 +374,25 @@ export interface IKnowledgeGraph {
    * Get relations for an entity
    */
   getRelations(entityId: EntityId, options?: { direction?: 'outgoing' | 'incoming' | 'both'; types?: RelationType[] }): Promise<KnowledgeRelation[]>;
+
+  /**
+   * Optional: the distinct neighbours of an entity among the relations a {@link NeighborRelationFilter} selects,
+   * grouped by the backend (one row per neighbour, not one per relation), strongest first: by summed relation weight,
+   * then by id. Backends without it are read through {@link getRelations}.
+   */
+  getNeighborSummaries?(entityId: EntityId, filter: NeighborRelationFilter): Promise<NeighborSummary[]>;
+
+  /**
+   * Optional: the number of distinct neighbours of an entity among the relations a {@link NeighborRelationFilter}
+   * selects (its `limit` is ignored), counted by the backend without reading the relations.
+   */
+  countNeighbors?(entityId: EntityId, filter: NeighborRelationFilter): Promise<number>;
+
+  /**
+   * Optional: every relation a {@link NeighborRelationFilter} selects between an entity and its `limit` strongest
+   * neighbours, as ranked by {@link getNeighborSummaries}, in one read.
+   */
+  getRelationsToTopNeighbors?(entityId: EntityId, filter: NeighborRelationFilter): Promise<KnowledgeRelation[]>;
 
   /**
    * Delete a relation

@@ -19,7 +19,7 @@ import type {
   RetrievedVectorDocument,
 } from '../../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../../core/embeddings/IEmbeddingManager.js';
-import type { IKnowledgeGraph } from '../graph/knowledge/IKnowledgeGraph.js';
+import type { IKnowledgeGraph, NeighborRelationFilter } from '../graph/knowledge/IKnowledgeGraph.js';
 import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
 import type {
   MemoryTrace,
@@ -48,7 +48,8 @@ import {
   extractEntities,
   slugifyEntityId,
 } from '../graph/extraction/index.js';
-import { spreadActivation } from '../graph/SpreadingActivation.js';
+import { spreadActivation, SPREADING_ACTIVATION_DEFAULTS } from '../graph/SpreadingActivation.js';
+import type { SpreadingActivationConfig } from '../graph/IMemoryGraph.js';
 import {
   deleteTraceRows,
   parseTraceMetadata,
@@ -120,6 +121,18 @@ export interface MemoryStoreConfig {
    * candidates.
    */
   enableGraphActivation?: boolean;
+  /**
+   * Bounds on the spreading-activation walk that graph activation runs on each query, so a query's cost does not
+   * grow with the stored graph. `maxNodes` caps the entity nodes one walk expands (default 64),
+   * `maxNeighborsPerNode` caps the distinct neighbours one node spreads to (default 16), and `maxNodeDegree` stops
+   * the walk spreading from a hub entity with more distinct neighbours than that (default 256). A graph inside all
+   * three bounds is walked exactly as without them. `Infinity` turns a bound off.
+   *
+   * With a knowledge graph that reads neighbours grouped (`SqlKnowledgeGraph`), each expanded node costs one
+   * neighbour count and one read of the edges to its strongest `2 * maxNeighborsPerNode` neighbours in the
+   * recalled scope, instead of a read of every edge the entity has.
+   */
+  graphActivationWalk?: Pick<SpreadingActivationConfig, 'maxNodes' | 'maxNeighborsPerNode' | 'maxNodeDegree'>;
   /**
    * Keeps a trace's stability, access count, reinforcement interval and next
    * reinforcement time across a restart. With a Brain attached, `store()` and
@@ -1672,6 +1685,38 @@ export class MemoryStore {
   }
 
   /**
+   * Reads the columns that decide whether a trace's Brain row is live and where it is filed: `deleted`, `scope`,
+   * `scope_id`, and `metadata` (for a row with no scope id, and for {@link isMindRow}). Graph activation validates the
+   * traces of every edge it walks with this read, so it skips the content and embedding columns
+   * {@link getDurableTraceRows} reads.
+   */
+  private async getTraceValidationRows(
+    traceIds: string[],
+    brain: import('./Brain.js').Brain | null = this.brain,
+  ): Promise<{ ok: boolean; rows: Map<string, Pick<MemoryTraceRow, 'id' | 'scope' | 'scope_id' | 'metadata' | 'deleted'>> }> {
+    const rowsById = new Map<string, Pick<MemoryTraceRow, 'id' | 'scope' | 'scope_id' | 'metadata' | 'deleted'>>();
+    if (!brain || traceIds.length === 0) return { ok: true, rows: rowsById };
+
+    try {
+      const uniqueIds = [...new Set(traceIds)];
+      for (let offset = 0; offset < uniqueIds.length; offset += 400) {
+        const chunk = uniqueIds.slice(offset, offset + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = await brain.all<Pick<MemoryTraceRow, 'id' | 'scope' | 'scope_id' | 'metadata' | 'deleted'>>(
+          `SELECT id, scope, scope_id, metadata, deleted
+             FROM ${brain.tables.memory_traces}
+            WHERE brain_id = ? AND id IN (${placeholders})`,
+          [brain.brainId, ...chunk],
+        );
+        for (const row of rows) rowsById.set(row.id, row);
+      }
+      return { ok: true, rows: rowsById };
+    } catch {
+      return { ok: false, rows: new Map() };
+    }
+  }
+
+  /**
    * Checks traces against their Brain rows: a trace whose row is gone or deleted is fenced in every store on the
    * backing resource, and one whose row shows it revived is revived.
    *
@@ -2638,6 +2683,16 @@ export class MemoryStore {
             unattributedLegacy: RelationList;
           };
           const relationsByNodeCache = new Map<string, PartitionedNodeRelations>();
+          const kg = this.config.knowledgeGraph;
+          const walkConfig: SpreadingActivationConfig = { ...this.config.graphActivationWalk };
+          const neighborCap = walkConfig.maxNeighborsPerNode ?? SPREADING_ACTIVATION_DEFAULTS.maxNeighborsPerNode;
+          // Over-read twice the cap, so neighbours whose edges validation drops (deleted traces, legacy edges of
+          // another scope) rarely push a live neighbour out of the cap.
+          const neighborReadLimit = Number.isFinite(neighborCap) ? Math.max(1, Math.floor(neighborCap) * 2) : undefined;
+          const groupedReads =
+            neighborReadLimit !== undefined &&
+            typeof kg.getRelationsToTopNeighbors === 'function' &&
+            typeof kg.countNeighbors === 'function';
           const validatedEdgeTraces = new Map<string, { live: boolean; scopeKey?: string }>();
           const ensureValidatedTraces = async (traceIds: readonly string[]): Promise<void> => {
             if (!brain || traceIds.length === 0) return;
@@ -2647,7 +2702,7 @@ export class MemoryStore {
             }
             if (missing.length === 0) return;
             const uniqueMissing = [...new Set(missing)];
-            const durable = await this.getDurableTraceRows(uniqueMissing, brain);
+            const durable = await this.getTraceValidationRows(uniqueMissing, brain);
             for (const id of uniqueMissing) {
               if (!durable.ok) {
                 validatedEdgeTraces.set(id, { live: false });
@@ -2667,15 +2722,35 @@ export class MemoryStore {
 
           for (const targetScopeKey of scopeKeysToTraverse) {
             const scopeActivation = new Map<string, number>();
+            // A knowledge graph that reads neighbours grouped (SqlKnowledgeGraph) is read per node and scope: one
+            // neighbour count, then the edges to the node's strongest neighbours in this scope (and legacy unscoped
+            // edges, which validation files under their trace's scope below). Others read every edge once per node.
+            const neighborFilter: NeighborRelationFilter | undefined = groupedReads
+              ? {
+                  types: ['related_to'],
+                  label: 'co_occurs',
+                  scopeKey: targetScopeKey,
+                  includeUnscoped: true,
+                  limit: neighborReadLimit,
+                }
+              : undefined;
             const activated = await spreadActivation({
               seedIds,
+              config: walkConfig,
+              getDegree:
+                neighborFilter && kg.countNeighbors
+                  ? (nodeId) => kg.countNeighbors!(nodeId, neighborFilter)
+                  : undefined,
               getNeighbors: async (nodeId) => {
-                let partitioned = relationsByNodeCache.get(nodeId);
+                const cacheKey = neighborFilter ? `${targetScopeKey}\0${nodeId}` : nodeId;
+                let partitioned = relationsByNodeCache.get(cacheKey);
                 if (!partitioned) {
-                  const rels = await this.config.knowledgeGraph.getRelations(nodeId, {
-                    direction: 'both',
-                    types: ['related_to'],
-                  });
+                  const rels = neighborFilter
+                    ? await kg.getRelationsToTopNeighbors!(nodeId, neighborFilter)
+                    : await kg.getRelations(nodeId, {
+                        direction: 'both',
+                        types: ['related_to'],
+                      });
                   const byScope = new Map<string, RelationList>();
                   const pushToScope = (sk: string, rel: RelationList[number]): void => {
                     let bucket = byScope.get(sk);
@@ -2721,7 +2796,7 @@ export class MemoryStore {
                     }
                   }
                   partitioned = { byScope, unattributedLegacy };
-                  relationsByNodeCache.set(nodeId, partitioned);
+                  relationsByNodeCache.set(cacheKey, partitioned);
                 }
 
                 const scopedRels = partitioned.byScope.get(targetScopeKey);

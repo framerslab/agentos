@@ -1466,4 +1466,138 @@ describeIfPostgres('Brain.openPostgres', () => {
     expect((await kg.getEntity('pg-raw-b'))?.label).toBe('Raw Batch B');
     expect(await kg.getRelations('pg-raw-a')).toHaveLength(1);
   });
+
+  it('SqlKnowledgeGraph grouped neighbor reads match getRelations grouping on PostgreSQL (including C-collation tie-break and scope filtering)', async () => {
+    const brainId = uniqueBrainId();
+    const brain = await Brain.openPostgres(POSTGRES_URL!, { brainId });
+    openedBrains.push(brain);
+    const kg = new SqlKnowledgeGraph(brain);
+    await kg.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    // Use punctuation in IDs ('ent-a' vs 'ent_a') to verify COLLATE "C" code-unit tie-breaking matches SQLite.
+    for (const id of ['center', 'ent_a', 'ent-a', 'ent-c', 'ent-legacy', 'ent-u2', 'ent-other-label']) {
+      await kg.upsertEntity({
+        id,
+        type: 'concept',
+        label: id,
+        properties: {},
+        confidence: 1,
+        source: src,
+      });
+    }
+
+    await kg.upsertRelation({
+      id: 'pg-nb-1',
+      sourceId: 'center',
+      targetId: 'ent_a',
+      type: 'related_to',
+      label: 'co_occurs',
+      weight: 0.25,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { scopeKey: 'user:u1', traceId: 't1' },
+    });
+    await kg.upsertRelation({
+      id: 'pg-nb-2',
+      sourceId: 'ent_a',
+      targetId: 'center',
+      type: 'related_to',
+      label: 'co_occurs',
+      weight: 0.25,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { scopeKey: 'user:u1', traceId: 't2' },
+    });
+    await kg.upsertRelation({
+      id: 'pg-na-1',
+      sourceId: 'center',
+      targetId: 'ent-a',
+      type: 'related_to',
+      label: 'co_occurs',
+      weight: 0.5,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { scopeKey: 'user:u1', traceId: 't3' },
+    });
+    await kg.upsertRelation({
+      id: 'pg-nc-1',
+      sourceId: 'center',
+      targetId: 'ent-c',
+      type: 'related_to',
+      label: 'co_occurs',
+      weight: 0.25,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { scopeKey: 'user:u1', traceId: 't4' },
+    });
+    await kg.upsertRelation({
+      id: 'pg-legacy-1',
+      sourceId: 'center',
+      targetId: 'ent-legacy',
+      type: 'related_to',
+      label: 'co_occurs',
+      weight: 0.75,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { traceId: 't5' },
+    });
+    await kg.upsertRelation({
+      id: 'pg-u2-1',
+      sourceId: 'center',
+      targetId: 'ent-u2',
+      type: 'related_to',
+      label: 'co_occurs',
+      weight: 1.0,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { scopeKey: 'user:u2', traceId: 't6' },
+    });
+    await kg.upsertRelation({
+      id: 'pg-label-1',
+      sourceId: 'center',
+      targetId: 'ent-other-label',
+      type: 'related_to',
+      label: 'mentions',
+      weight: 1.0,
+      bidirectional: true,
+      confidence: 1,
+      source: src,
+      properties: { scopeKey: 'user:u1', traceId: 't7' },
+    });
+
+    const strictFilter = { types: ['related_to' as const], label: 'co_occurs', scopeKey: 'user:u1' };
+    const allRels = await kg.getRelations('center', { direction: 'both', types: ['related_to'] });
+    const refMap = new Map<string, { relationCount: number; totalWeight: number }>();
+    for (const r of allRels) {
+      if (r.label !== 'co_occurs' || r.properties?.scopeKey !== 'user:u1') continue;
+      const other = r.sourceId === 'center' ? r.targetId : r.sourceId;
+      const cur = refMap.get(other) ?? { relationCount: 0, totalWeight: 0 };
+      cur.relationCount += 1;
+      cur.totalWeight += r.weight;
+      refMap.set(other, cur);
+    }
+    const expectedStrict = [...refMap.entries()]
+      .map(([id, agg]) => ({ id, ...agg }))
+      .sort((a, b) => b.totalWeight - a.totalWeight || (a.id < b.id ? -1 : 1));
+
+    const summaries = await kg.getNeighborSummaries('center', strictFilter);
+    // In ASCII/code-unit order, '-' (45) < '_' (95), so 'ent-a' sorts before 'ent_a' on tie (0.8 === 0.8).
+    expect(summaries).toEqual(expectedStrict);
+    expect(summaries.map((s) => s.id)).toEqual(['ent-a', 'ent_a', 'ent-c']);
+    expect(await kg.countNeighbors('center', { ...strictFilter, limit: 1 })).toBe(3);
+
+    const withUnscoped = await kg.getNeighborSummaries('center', { ...strictFilter, includeUnscoped: true });
+    expect(withUnscoped.map((s) => s.id)).toEqual(['ent-legacy', 'ent-a', 'ent_a', 'ent-c']);
+    expect(await kg.countNeighbors('center', { ...strictFilter, includeUnscoped: true })).toBe(4);
+
+    const topRels = await kg.getRelationsToTopNeighbors('center', { ...strictFilter, limit: 2 });
+    expect(topRels.map((r) => r.id).sort()).toEqual(['pg-na-1', 'pg-nb-1', 'pg-nb-2']);
+  });
 });
