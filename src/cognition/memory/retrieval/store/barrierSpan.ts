@@ -28,7 +28,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { StorageAdapter, StorageParameters, StorageRunResult } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf, registerAdapterAlias, isAdapterAlias } from './adapterAlias.js';
-import { runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
+import {
+  runWithActiveTransaction,
+  withAdapterTransactionLock,
+  type SavepointFailureState,
+} from './adapterTransactionLock.js';
 import { retryLostCreate } from './migrations/lost-create.js';
 
 /** How a holder holds the barrier: beside other shared holders, or alone. */
@@ -176,12 +180,14 @@ function nextSavepoint(span: Span): string {
  * Rolls a failed savepoint back and releases it. When that fails too, the connection or the transaction is broken
  * and the holder's transaction fails at its end; the original error is the one passed on.
  */
-async function undo(span: Span, name: string): Promise<void> {
+async function undo(span: Span, name: string): Promise<{ ok: true } | { ok: false; error: unknown }> {
   try {
     await span.handle.exec(`ROLLBACK TO SAVEPOINT ${name}`);
     await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
-  } catch {
+    return { ok: true };
+  } catch (error) {
     // The transaction cannot go on; its end reports it.
+    return { ok: false, error };
   }
 }
 
@@ -226,18 +232,37 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
  * the same depth, with the work inside it queued at its own depth. It commits with the holder, and a failure rolls
  * the savepoint back and passes on. Once its work has settled it takes no more: a statement its work started and did
  * not wait for that is sent after that is refused, never run in the holder's transaction outside the savepoint.
+ * When `onFailure` is supplied, reports whether savepoint creation + rollback/release succeeded.
  */
-function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, view: StorageAdapter): Promise<T> {
+function savepointIn<T>(
+  held: Held,
+  fn: (trx: StorageAdapter) => Promise<T>,
+  view: StorageAdapter,
+  onFailure?: (state: SavepointFailureState) => void,
+): Promise<T> {
   const { span, frame } = held;
   const ended = refuseOnceClosed(frame);
-  if (ended) return ended;
+  if (ended) {
+    onFailure?.({ recovered: false, recoveryError: new Error(TRANSACTION_ENDED) });
+    return ended;
+  }
   const child: Frame = { tail: Promise.resolve() };
   const inside = at(held, child);
   return enqueue(frame, () =>
     runWith(inside, async () => {
-      refuseOnceFailed(span);
+      try {
+        refuseOnceFailed(span);
+      } catch (failedError) {
+        onFailure?.({ recovered: false, recoveryError: failedError });
+        throw failedError;
+      }
       const name = nextSavepoint(span);
-      await span.handle.exec(`SAVEPOINT ${name}`);
+      try {
+        await span.handle.exec(`SAVEPOINT ${name}`);
+      } catch (spError) {
+        onFailure?.({ recovered: false, recoveryError: spError });
+        throw spError;
+      }
       try {
         const result = await fn(view);
         // Work the transaction queued and did not wait for ends before its savepoint is released, and the transaction
@@ -247,11 +272,37 @@ function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, vie
         return result;
       } catch (error) {
         await closeOnceSettled(child);
-        await undo(span, name);
+        const undone = await undo(span, name);
+        if (undone.ok) {
+          onFailure?.({ recovered: true });
+        } else {
+          onFailure?.({ recovered: false, recoveryError: undone.error });
+        }
         throw error;
       }
     }),
   );
+}
+
+/**
+ * Runs `work` inside a frame-queued savepoint on `adapter`'s active write-barrier holder, reporting
+ * savepoint recovery state to `onFailure` when `work` or savepoint management fails.
+ *
+ * @internal
+ */
+export function runInBarrierSavepoint<T>(
+  adapter: StorageAdapter,
+  work: (trx: StorageAdapter) => Promise<T>,
+  onFailure?: (state: SavepointFailureState) => void,
+): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  const held = heldOn(physical);
+  if (!held) {
+    const err = new Error('no active memory write barrier holder for this adapter');
+    onFailure?.({ recovered: false, recoveryError: err });
+    return Promise.reject(err);
+  }
+  return savepointIn(held, work, routedAdapter(physical), onFailure);
 }
 
 /** Whether an adapter is a PostgreSQL adapter, read as the Brain reads it. */

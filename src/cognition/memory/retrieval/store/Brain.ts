@@ -55,7 +55,13 @@ import {
   RELATIONSHIP_TABLES,
 } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
-import { inTransactionTurn, runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
+import {
+  hasTrackedTransactions,
+  inTransactionTurn,
+  runWithActiveTransaction,
+  trackAdapterTransactions,
+  withAdapterTransactionLock,
+} from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
 import { heldBarrier, heldIsolation, isRoutedAdapter, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
@@ -817,7 +823,7 @@ export class Brain {
     readonly tablePrefix: string,
   ) {
     this.tables = brainTableNames(tablePrefix);
-    this._adapter = routedAdapter(adapter);
+    this._adapter = trackAdapterTransactions(routedAdapter(adapter));
     this._features = features;
     this.#brainId = brainId;
     this.#coordinationToken = coordinationToken;
@@ -1222,10 +1228,14 @@ export class Brain {
    */
   async transaction<T>(fn: (trx: StorageAdapter) => Promise<T>): Promise<T> {
     return withAdapterTransactionLock(this._adapter, () => {
-      // On PostgreSQL outside a write-barrier holder, `routedAdapter.transaction()` already
-      // registers the transaction in `runWithActiveTransaction` so direct `brain.adapter.transaction()`
-      // calls participate too; delegate directly to avoid double-registering a second session.
-      if (isRoutedAdapter(this._adapter) && !heldBarrier(this._adapter)) {
+      // On PostgreSQL outside a write-barrier holder, `routedAdapter.transaction()` registers the
+      // transaction in `runWithActiveTransaction`; on non-PostgreSQL adapters, `trackAdapterTransactions()`
+      // does the same so host-opened `adapter.transaction()` calls participate too. Delegate directly
+      // to avoid double-registering a second session.
+      if (
+        (isRoutedAdapter(this._adapter) && !heldBarrier(this._adapter)) ||
+        hasTrackedTransactions(this._adapter)
+      ) {
         return this._adapter.transaction(fn);
       }
       return this._adapter.transaction((trx) =>

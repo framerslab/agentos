@@ -15,7 +15,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { StorageAdapter, StorageParameters } from '@framers/sql-storage-adapter';
-import { physicalAdapterOf } from './adapterAlias.js';
+import { physicalAdapterOf, registerAdapterAlias } from './adapterAlias.js';
 
 /** A lock held by the work it runs; `held` turns false once that work has settled. */
 interface HeldLock {
@@ -233,6 +233,76 @@ export function runWithActiveTransaction<T>(
       }
     }
   });
+}
+
+/** Adapters whose `.transaction()` method already registers calls via {@link runWithActiveTransaction}. */
+const trackedTransactionAdapters = new WeakSet<StorageAdapter>();
+
+/**
+ * Instruments a non-PostgreSQL adapter's `.transaction()` method (idempotently, once per adapter object)
+ * so host-opened transactions (`adapter.transaction(...)` and `brain.adapter.transaction(...)`) register
+ * their async context in `activeTransactions` via {@link runWithActiveTransaction}.
+ *
+ * This provides per-async-context ownership tracking on `sql.js`, `better-sqlite3`, Capacitor SQLite,
+ * and IndexedDB:
+ * - Batch writes from inside the host's transaction (same async context) see `activeTransactionOf(adapter)`
+ *   and run inside a serialized `SAVEPOINT` on that transaction without deadlocking on the adapter queue.
+ * - Independent batch writes from another async context see `activeTransactionOf(adapter) === undefined`
+ *   and open their own `Brain.transaction()`, which queues cleanly behind the host's transaction and
+ *   commits independently even if the host's transaction rolls back.
+ *
+ * @internal
+ */
+export function trackAdapterTransactions(adapter: StorageAdapter): StorageAdapter {
+  const physical = physicalAdapterOf(adapter);
+  if (isPostgres(physical)) return adapter;
+  if (trackedTransactionAdapters.has(adapter) || trackedTransactionAdapters.has(physical)) return adapter;
+  if (typeof physical.transaction !== 'function') return adapter;
+  const original = physical.transaction as <T>(
+    fn: (trx: StorageAdapter) => Promise<T>,
+    options?: unknown,
+  ) => Promise<T>;
+  const tracked = function trackedTransaction<T>(
+    this: StorageAdapter,
+    fn: (trx: StorageAdapter) => Promise<T>,
+    options?: unknown,
+  ): Promise<T> {
+    const wrapped = (trx: StorageAdapter): Promise<T> => runWithActiveTransaction(physical, trx, fn);
+    return options === undefined ? original.call(this, wrapped) : original.call(this, wrapped, options);
+  };
+  try {
+    Object.defineProperty(physical, 'transaction', {
+      value: tracked,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    trackedTransactionAdapters.add(physical);
+    return adapter;
+  } catch {
+    const view = new Proxy(adapter, {
+      get(target, property) {
+        if (property === 'transaction') {
+          return <T>(fn: (trx: StorageAdapter) => Promise<T>, options?: unknown): Promise<T> =>
+            tracked.call(target, fn, options);
+        }
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    registerAdapterAlias(view, physical);
+    trackedTransactionAdapters.add(view);
+    return view;
+  }
+}
+
+/**
+ * Whether `adapter`'s `.transaction()` method already registers calls via {@link runWithActiveTransaction}.
+ *
+ * @internal
+ */
+export function hasTrackedTransactions(adapter: StorageAdapter): boolean {
+  return trackedTransactionAdapters.has(adapter) || trackedTransactionAdapters.has(physicalAdapterOf(adapter));
 }
 
 /**

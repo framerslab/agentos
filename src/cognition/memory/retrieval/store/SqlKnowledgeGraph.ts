@@ -26,8 +26,7 @@ import {
   type SavepointFailureState,
 } from './adapterTransactionLock.js';
 import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
-import { EntityGraphBatchPartialWriteError } from '../graph/knowledge/EntityGraphBatchPartialWriteError.js';
-import { heldBarrier } from './barrierSpan.js';
+import { heldBarrier, runInBarrierSavepoint } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IKnowledgeGraph,
@@ -646,10 +645,9 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   // =========================================================================
 
   /**
-   * Batch upsert entities and relations using chunked multi-row
+   * Batch upsert entities and relations atomically using chunked multi-row
    * `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...` statements
-   * (50 rows / 450 bind parameters per statement), in one transaction where the
-   * adapter allows it (see below).
+   * (50 rows / 450 bind parameters per statement).
    *
    * Eliminates per-row `SELECT *` roundtrips and per-item autocommit fsyncs while
    * preserving `created_at` on existing rows (by omitting `created_at` from the
@@ -664,23 +662,22 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    * identical order and never deadlock.
    *
    * Where the writes run:
-   * - Inside an outer `Brain.transaction()` or direct PostgreSQL `brain.adapter.transaction()`
-   *   (outside a write-barrier holder): on the active transaction handle inside a serialized
-   *   `SAVEPOINT`, so partial chunks roll back on error without a nested transaction. On SQLite,
+   * - Inside an active write-barrier holder (`heldBarrier`): inside a frame-queued barrier
+   *   savepoint on the holder's PostgreSQL connection; failures throw
+   *   {@link EntityGraphBatchInTransactionError} with the same `recovered` and `recoveryError`
+   *   semantics as other PostgreSQL transaction paths.
+   * - Inside an outer `Brain.transaction()` or host-opened `adapter.transaction()` in the
+   *   caller's async context: on the active transaction handle inside a serialized `SAVEPOINT`,
+   *   so partial chunks roll back on error without a nested transaction or deadlock. On SQLite,
    *   `Brain.run`/`get`/`all`/`exec` calls from the same transaction wait for the savepoint to
    *   end, so its rollback never undoes them. On PostgreSQL a failure is rethrown as
    *   {@link EntityGraphBatchInTransactionError} (with `recovered: true` only when savepoint
    *   creation, rollback, and release all succeeded): the caller must not retry the writes item
    *   by item through the pool.
-   * - Inside a write-barrier holder (`heldBarrier`): through `this.brain.transaction()`, so the
-   *   routing view runs its own frame-queued savepoint on the holder's connection.
-   * - Otherwise, on PostgreSQL and better-sqlite3: in one `this.brain.transaction()`.
-   * - Otherwise, on sql.js, Capacitor, IndexedDB and any other adapter: each chunk as its own
-   *   statement, with no transaction. These adapters queue a top-level transaction behind one
-   *   that may already be open (a host's `adapter.transaction()` around `store()`), which would
-   *   deadlock. If a chunk fails on this path, throws {@link EntityGraphBatchPartialWriteError}
-   *   carrying the assigned IDs matched positionally to `entities` and `relations` so retries
-   *   update already-written rows via `ON CONFLICT` without inserting duplicates.
+   * - Otherwise (no open transaction in the caller's async context): in a fresh
+   *   `this.brain.transaction()`, so the batch commits atomically and (on sql.js, Capacitor,
+   *   IndexedDB) queues cleanly behind any unrelated caller's open transaction instead of
+   *   slipping into it and being undone by its rollback.
    */
   async upsertEntityGraphBatch(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
@@ -699,10 +696,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       EntityId,
       Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id: EntityId }
     >();
-    const assignedEntityIds: EntityId[] = [];
     for (const entity of entities) {
       const id = entity.id ?? uuid();
-      assignedEntityIds.push(id);
       dedupedEntities.set(id, { ...entity, id });
     }
 
@@ -710,10 +705,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       RelationId,
       Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id: RelationId }
     >();
-    const assignedRelationIds: RelationId[] = [];
     for (const relation of relations) {
       const id = relation.id ?? uuid();
-      assignedRelationIds.push(id);
       dedupedRelations.set(id, { ...relation, id });
     }
 
@@ -813,19 +806,39 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       }
     };
 
-    // Inside an active write-barrier holder (`heldBarrier`), `this.brain.transaction()` routes
-    // through `routedAdapter`'s frame-queued savepoint on the holder's connection.
     const adapter = this.brain.adapter;
-    if (!adapter || heldBarrier(adapter)) {
+    if (!adapter) {
       await this.brain.transaction(writeAll);
       return;
     }
 
+    // Inside an active write-barrier holder (`heldBarrier`), run inside a frame-queued barrier
+    // savepoint on the holder's connection and surface the same EntityGraphBatchInTransactionError
+    // contract (including confirmed savepoint recovery state) on failure.
+    if (heldBarrier(adapter)) {
+      const failure: { state?: SavepointFailureState } = {};
+      try {
+        await runInBarrierSavepoint(adapter, writeAll, (state) => {
+          failure.state = state;
+        });
+      } catch (error) {
+        if (error instanceof EntityGraphBatchInTransactionError) throw error;
+        const recovered = failure.state?.recovered === true;
+        const recoveryError = recovered ? undefined : (failure.state?.recoveryError ?? error);
+        throw new EntityGraphBatchInTransactionError(error, {
+          recovered,
+          ...(recoveryError !== undefined ? { recoveryError } : {}),
+        });
+      }
+      return;
+    }
+
     const postgres = String(adapter.kind).includes('postgres');
-    // Inside the caller's `Brain.transaction()` (routed PostgreSQL aliases normalized by
-    // `activeTransactionOf`), write on that transaction inside a serialized savepoint, so a partial
-    // failure rolls back cleanly without opening a nested transaction. On SQLite, `Brain.run`/`get`/
-    // `all`/`exec` wait for that savepoint (`inTransactionTurn`), so its rollback never undoes them.
+    // Inside the caller's open transaction (`Brain.transaction()`, PostgreSQL `brain.adapter.transaction()`,
+    // or host-opened `adapter.transaction()` tracked per async context), write on that transaction inside
+    // a serialized savepoint so a partial failure rolls back cleanly without opening a nested transaction
+    // or deadlocking. On SQLite, `Brain.run`/`get`/`all`/`exec` wait for that savepoint (`inTransactionTurn`),
+    // so its rollback never undoes them.
     const activeTrx = activeTransactionOf(adapter);
     if (activeTrx) {
       if (!postgres) {
@@ -851,23 +864,10 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       return;
     }
 
-    // No Brain transaction is active. PostgreSQL opens the transaction on a pooled connection of its
-    // own, and better-sqlite3 joins a transaction the host already opened on the adapter. Every other
-    // adapter (sql.js, Capacitor, IndexedDB) queues a top-level transaction behind an open one, which
-    // deadlocks when the host called `store()` inside its own `adapter.transaction()`; its `run()` also
-    // does not wait for an open transaction, so a transaction here could roll back another caller's
-    // write. There, each chunk is written as its own multi-row statement, which SQLite applies whole or
-    // not at all.
-    if (postgres || adapter.kind === 'better-sqlite3') {
-      await this.brain.transaction(writeAll);
-      return;
-    }
-    try {
-      await writeAll(adapter);
-    } catch (error) {
-      if (error instanceof EntityGraphBatchPartialWriteError) throw error;
-      throw new EntityGraphBatchPartialWriteError(error, assignedEntityIds, assignedRelationIds);
-    }
+    // No transaction is active in the caller's async context: open a fresh Brain transaction so every
+    // adapter commits atomically and (on sql.js / Capacitor / IndexedDB) queues behind any unrelated
+    // caller's open transaction instead of slipping into it and being undone if that caller rolls back.
+    await this.brain.transaction(writeAll);
   }
 
   // =========================================================================

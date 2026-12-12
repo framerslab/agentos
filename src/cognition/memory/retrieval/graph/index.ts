@@ -20,7 +20,6 @@ export {
   EntityGraphBatchInTransactionError,
   type EntityGraphBatchInTransactionErrorOptions,
 } from './knowledge/EntityGraphBatchInTransactionError.js';
-export { EntityGraphBatchPartialWriteError } from './knowledge/EntityGraphBatchPartialWriteError.js';
 export { KnowledgeGraph } from './knowledge/KnowledgeGraph.js';
 export { Neo4jKnowledgeGraph } from './knowledge/Neo4jKnowledgeGraph.js';
 // SqlKnowledgeGraph is exported from memory/retrieval/store/SqlKnowledgeGraph

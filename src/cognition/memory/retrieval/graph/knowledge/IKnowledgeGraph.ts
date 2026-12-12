@@ -359,19 +359,14 @@ export interface IKnowledgeGraph {
    * are satisfied, preserve `createdAt` on existing rows, and treat empty inputs as a
    * no-op. Optional: callers fall back to `upsertEntity` and `upsertRelation` when absent.
    *
-   * When a batch runs inside the caller's open transaction on a connection-scoped backend
-   * (such as PostgreSQL) and fails, implementations throw `EntityGraphBatchInTransactionError`
-   * with `recovered: true` only when the savepoint was confirmed created, rolled back, and
-   * released (otherwise `recovered: false` with `recoveryError`). Callers must never fall
-   * back to per-item `upsertEntity` or `upsertRelation` calls after that error, because those
-   * calls run on another pooled connection; retrying `upsertEntityGraphBatch` itself stays on
-   * the same transaction when `recovered` is `true`.
-   *
-   * When a backend writes chunks outside a transaction (such as `sql.js`, Capacitor SQLite, or
-   * IndexedDB when no `Brain.transaction()` is active) and a chunk fails, implementations throw
-   * `EntityGraphBatchPartialWriteError` with `assignedEntityIds` and `assignedRelationIds`
-   * matched positionally to the inputs so callers can retry without duplicating already-written
-   * rows.
+   * When a batch runs inside an open transaction on a connection-scoped backend (such as
+   * PostgreSQL, including inside a write-barrier holder) and fails, implementations throw
+   * `EntityGraphBatchInTransactionError` with `recovered: true` only when the savepoint was
+   * confirmed created, rolled back, and released (otherwise `recovered: false` with
+   * `recoveryError`). Callers must never fall back to per-item `upsertEntity` or
+   * `upsertRelation` calls after that error, because those calls run on another pooled
+   * connection; retrying `upsertEntityGraphBatch` itself stays on the same transaction when
+   * `recovered` is `true`.
    */
   upsertEntityGraphBatch?(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
