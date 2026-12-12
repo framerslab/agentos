@@ -268,7 +268,9 @@ export function trackAdapterTransactions(adapter: StorageAdapter): StorageAdapte
     options?: unknown,
   ): Promise<T> {
     const wrapped = (trx: StorageAdapter): Promise<T> => runWithActiveTransaction(physical, trx, fn);
-    return options === undefined ? original.call(this, wrapped) : original.call(this, wrapped, options);
+    return (
+      options === undefined ? original.call(this, wrapped) : original.call(this, wrapped, options)
+    ) as Promise<T>;
   };
   try {
     Object.defineProperty(physical, 'transaction', {
@@ -284,7 +286,7 @@ export function trackAdapterTransactions(adapter: StorageAdapter): StorageAdapte
       get(target, property) {
         if (property === 'transaction') {
           return <T>(fn: (trx: StorageAdapter) => Promise<T>, options?: unknown): Promise<T> =>
-            tracked.call(target, fn, options);
+            tracked.call(target, fn, options) as Promise<T>;
         }
         const value: unknown = Reflect.get(target, property, target);
         return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
