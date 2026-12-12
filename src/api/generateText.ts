@@ -954,6 +954,13 @@ export interface GenerateTextOptions {
    */
   __emptyPrompt?: boolean;
   /**
+   * Internal: reader set by `applyMemoryProvider` so output guardrails on the legacy `generateText` / `streamText`
+   * path can inspect the `<memory_recall>` block injected for the call. Not part of the public API.
+   *
+   * @internal
+   */
+  __memoryContext?: () => string | undefined;
+  /**
    * Internal — DO NOT set from application code. The tool-approval gate,
    * set by `agency()` when `hitl.approvals.beforeTool` is listed, or
    * forwarded from a parent agency. Every tool loop calls it after

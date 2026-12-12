@@ -2370,6 +2370,9 @@ export class AgentOS implements IAgentOS {
           streamId: streamIdToListen!,
           personaId: effectivePersonaId,
           inputEvaluations: guardrailInputOutcome.evaluations ?? [],
+          ...(typeof orchestratorInput.textInput === 'string' && orchestratorInput.textInput.length > 0
+            ? { userMessage: orchestratorInput.textInput }
+            : {}),
           holdUntilFinal: this.holdsOutputUntilFinal(),
           onVerdict: (verdict) => this.onOutputVerdict(orchestratorInput.conversationId || orchestratorInput.sessionId, verdict),
         }

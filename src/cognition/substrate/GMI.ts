@@ -2276,6 +2276,7 @@ export class GMI implements IGMI {
     // turn that fails after its memory was assembled still reports what that assembly recalled.
     let turnMemoryRecall: MemoryRecallCapture | undefined;
     let turnMemoryShown: MemoryShownItem[] | undefined;
+    let turnMemoryContextText: string | undefined;
     // The turn's first rendering of its memory block, from its one recall: every model call of this stream (each step
     // of its tool loop, a repair, each hop of each) sizes its own block from it. Held by this call alone, never by the
     // GMI: nothing of it is kept between calls, written to the history or handed to a continuation.
@@ -2944,6 +2945,7 @@ export class GMI implements IGMI {
         let modelTargetInfo!: ModelTargetInfo;
         // The history the attempt's prompt left out, set with each hop's prompt; the serving hop's is the step's.
         let stepHistoryOmitted: PromptHistoryOmission | undefined;
+        let stepMemoryContextText: string | undefined;
 
         // One attempt per hop. A failure before any output moves to the next
         // hop and rebuilds the prompt for that hop's model; after output
@@ -3069,6 +3071,7 @@ export class GMI implements IGMI {
           // An engine that reads `memoryContextText` takes the block on its own; any other (a host's own IPromptEngine)
           // takes it joined in front of the other retrieved context, as before the field existed, so it is still sent.
           const hopMemoryText = hopMemoryContext?.contextText;
+          stepMemoryContextText = hopMemoryText || undefined;
           // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
           const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
@@ -3442,6 +3445,9 @@ export class GMI implements IGMI {
         if (stepHistoryOmitted && (!turnHistoryOmitted || stepHistoryOmitted.messages > turnHistoryOmitted.messages)) {
           turnHistoryOmitted = { ...stepHistoryOmitted };
         }
+        if (stepMemoryContextText) {
+          turnMemoryContextText = stepMemoryContextText;
+        }
 
         // The next step's diagnostics compare against this step's response.
         if (stepCacheDiagnostics) {
@@ -3468,6 +3474,7 @@ export class GMI implements IGMI {
           // message stays on this payload only, out of the turn's output and its structured value and error.
           ...(stepRefusal !== undefined ? { refused: true as const, refusal: stepRefusal } : {}),
           ...(currentIterationThinkingBlocks.length > 0 ? { thinkingBlocks: [...currentIterationThinkingBlocks] } : {}),
+          ...(stepMemoryContextText ? { memoryContext: stepMemoryContextText } : {}),
         };
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
           ...(stepFinishReason ? { finishReason: stepFinishReason } : {}),
@@ -3788,6 +3795,7 @@ export class GMI implements IGMI {
         ragSources: lastRagSources ?? continuedTurnSources,
         ...(turnMemoryRecall ? { memoryRecall: turnMemoryRecall } : {}),
         ...(turnMemoryShown ? { memoryShown: turnMemoryShown } : {}),
+        ...(turnMemoryContextText ? { memoryContext: turnMemoryContextText } : {}),
         ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
         ...(structuredResult ? { structuredOutput: structuredResult } : {}),
         ...(memoryWrite ? { memoryWrite } : {}),

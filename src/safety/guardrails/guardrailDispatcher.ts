@@ -116,6 +116,15 @@ export interface GuardrailOutputOptions {
   /** RAG sources to thread through to output guardrails for grounding verification */
   ragSources?: import('../../cognition/rag').RagRetrievedChunk[];
 
+  /** Raw user message for the current turn, threaded to output guardrails. */
+  userMessage?: string;
+
+  /** Assembled memory context for the current turn, threaded to output guardrails. */
+  memoryContext?: string;
+
+  /** Bounded recent conversation turns prior to the draft reply (oldest to newest), threaded to output guardrails. */
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+
   /**
    * Hold every TEXT_DELTA until the final guards have judged the whole reply. Allowed or flagged, the held deltas
    * go out before the final chunk; blocked or sanitized, they are dropped, so the caller never sees text the guards

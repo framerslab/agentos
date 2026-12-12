@@ -51,6 +51,23 @@ import type { IGuardrailService } from '../../safety/guardrails/IGuardrailServic
 import { hostApplicationNote } from './applicationNote.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
+const MAX_GUARDRAIL_RECENT_HISTORY = 16;
+
+/** Bounded tail of prior user/assistant transcript turns for output guardrail evidence. */
+function recentHistoryOf(messages: readonly SessionTranscriptMessage[]): ReadonlyArray<{ role: string; content: string }> {
+  const out: Array<{ role: string; content: string }> = [];
+  for (const msg of messages) {
+    if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+    const text = typeof msg.content === 'string'
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? extractTextFromContent(msg.content as MessageContent)
+        : '';
+    if (text) out.push({ role: msg.role, content: text });
+  }
+  return out.length > MAX_GUARDRAIL_RECENT_HISTORY ? out.slice(-MAX_GUARDRAIL_RECENT_HISTORY) : out;
+}
+
 /** A signal's reason as an error, as streamText reports a stop: the reason itself when it is an Error. */
 function abortReasonError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
@@ -619,6 +636,7 @@ export async function* runGmiTurn(
     // What the turn starts from, read together before any wait.
     const epochAtStart = deps.history?.epoch();
     const priorMessages = deps.history?.messages() ?? [];
+    const recentHistory = recentHistoryOf(priorMessages);
 
     // The turn's guards: the agent's own, from its extension packs, then the call's. Each set is a run of its own.
     let guards: TurnGuards | undefined;
@@ -838,13 +856,21 @@ export async function* runGmiTurn(
             // waits before its commit point: a stop ends the turn here, and nothing of it is kept or filed.
             const text = folder.stepText(step);
             const spent = folder.totalUsage();
+            const combinedMemoryContext = [step.memoryContext, memoryContext]
+              .filter((part): part is string => typeof part === 'string' && part.length > 0)
+              .join('\n\n') || undefined;
+            const replyEvidence = {
+              ...(userText ? { userMessage: userText } : {}),
+              ...(combinedMemoryContext ? { memoryContext: combinedMemoryContext } : {}),
+              ...(recentHistory.length > 0 ? { recentHistory } : {}),
+            };
             let delivered = text;
             try {
               if (text) {
                 // A schema answer (the step's structured output, or the JSON a schema turn asks for) is checked as
                 // written: a guard's rewrite of it stops the turn.
                 const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
-                const judged = await untilStopped(guards.judgeReply(text, !schemaTurn, spent), turn.abortSignal);
+                const judged = await untilStopped(guards.judgeReply(text, !schemaTurn, spent, replyEvidence), turn.abortSignal);
                 if (judged.kind === 'stopped') throw judged.error;
                 if (judged.text !== undefined) {
                   folder.overrideStepText(step.stepIndex, judged.text);
@@ -853,7 +879,7 @@ export async function* runGmiTurn(
               }
               // The model's refusal message is text the model wrote: judged as the reply is, and never rewritten.
               if (step.refused === true && step.refusal) {
-                const judged = await untilStopped(guards.judgeReply(step.refusal, false, spent), turn.abortSignal);
+                const judged = await untilStopped(guards.judgeReply(step.refusal, false, spent, replyEvidence), turn.abortSignal);
                 if (judged.kind === 'stopped') throw judged.error;
               }
             } catch (error) {

@@ -255,5 +255,9 @@ export function applyMemoryProvider(
     return nextCtx;
   };
 
-  return { ...baseOpts, onBeforeGeneration: wrappedOnBefore };
+  return {
+    ...baseOpts,
+    onBeforeGeneration: wrappedOnBefore,
+    __memoryContext: () => (block ? block : undefined),
+  };
 }

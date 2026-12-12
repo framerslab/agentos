@@ -175,6 +175,37 @@ function imagesOf(content: MessageContent): VisionInputData[] {
   }
   return images;
 }
+/** Evidence threaded from the runtime to output guardrails on a reply evaluation. */
+export interface OutputGuardrailEvidence {
+  /** Raw user message for the current turn. */
+  userMessage?: string;
+  /** Assembled memory context for the current turn (cognitive memory and/or external memory provider). */
+  memoryContext?: string;
+  /** Lazy memory context reader for streaming paths where memory recall resolves during generation. */
+  getMemoryContext?: () => string | undefined;
+  /** Bounded recent conversation turns prior to the draft reply (oldest to newest). */
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+}
+
+const MAX_GUARDRAIL_RECENT_HISTORY = 16;
+
+/** Bounded prior user/assistant turns from GenerateTextOptions.messages, excluding the trailing current user turn when `prompt` is absent. */
+function priorHistoryOf(opts: GenerateTextOptions): ReadonlyArray<{ role: string; content: string }> {
+  const messages = opts.messages;
+  if (!messages || messages.length === 0) return [];
+  const hasPrompt = typeof opts.prompt === 'string' && opts.prompt.length > 0;
+  const last = messages[messages.length - 1];
+  const end = !hasPrompt && last?.role === 'user' ? messages.length - 1 : messages.length;
+  const out: Array<{ role: string; content: string }> = [];
+  for (let i = 0; i < end; i += 1) {
+    const m = messages[i];
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    const text = textOf(m.content);
+    if (text) out.push({ role: m.role, content: text });
+  }
+  return out.length > MAX_GUARDRAIL_RECENT_HISTORY ? out.slice(-MAX_GUARDRAIL_RECENT_HISTORY) : out;
+}
+
 /** The call's own user turn: `prompt`, else the last message when its role is `user`. A call that ends on another role has none. */
 function userTurnOf(opts: GenerateTextOptions): UserTurn | undefined {
   if (typeof opts.prompt === 'string' && opts.prompt.length > 0) return { text: opts.prompt, images: [] };
@@ -407,7 +438,11 @@ class GuardRun implements TextGuardRun {
    * have judged the whole reply when `hold`); every other part passes as it came; the source's own error part is not
    * passed on but reported by `end()`. `end()` is read after `parts` has ended.
    */
-  guardOutput(source: AsyncIterable<StreamPart>, hold: boolean): { parts: AsyncGenerator<StreamPart, void, undefined>; end(): OutputEnd } {
+  guardOutput(
+    source: AsyncIterable<StreamPart>,
+    hold: boolean,
+    evidence?: OutputGuardrailEvidence,
+  ): { parts: AsyncGenerator<StreamPart, void, undefined>; end(): OutputEnd } {
     let end: OutputEnd = { kind: 'passed' };
     // the nested generator below cannot see `this`
     const { mode, report, context, streamId, outputGuards } = this;
@@ -417,7 +452,19 @@ class GuardRun implements TextGuardRun {
       let original = '';
       let failed: Error | undefined;
       async function* chunks(): AsyncGenerator<AgentOSResponse, void, undefined> {
+        let announcedMemory = typeof evidence?.memoryContext === 'string' && evidence.memoryContext.length > 0;
+        const maybeAnnounceMemory = (): AgentOSResponse | undefined => {
+          if (announcedMemory || !evidence?.getMemoryContext) return undefined;
+          const mem = evidence.getMemoryContext();
+          if (typeof mem === 'string' && mem.length > 0) {
+            announcedMemory = true;
+            return { ...base, type: AgentOSResponseChunkType.METADATA_UPDATE, isFinal: false, timestamp: new Date().toISOString(), updates: { memoryContext: mem } } as AgentOSResponse;
+          }
+          return undefined;
+        };
         for await (const part of source) {
+          const memChunk = maybeAnnounceMemory();
+          if (memChunk) yield memChunk;
           const timestamp = new Date().toISOString();
           if (part.type === 'text') {
             original += part.text;
@@ -431,6 +478,8 @@ class GuardRun implements TextGuardRun {
         }
         // an empty reply is not judged
         if (original.length > 0) {
+          const memChunk = maybeAnnounceMemory();
+          if (memChunk) yield memChunk;
           yield { ...base, type: AgentOSResponseChunkType.FINAL_RESPONSE, isFinal: true, timestamp: new Date().toISOString(), finalResponseText: original } as AgentOSResponse;
         }
       }
@@ -482,6 +531,9 @@ class GuardRun implements TextGuardRun {
       const guarded = wrapOutputGuardrails(outputGuards, context, chunks(), {
         streamId,
         holdUntilFinal: hold,
+        ...(evidence?.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
+        ...(evidence?.memoryContext !== undefined ? { memoryContext: evidence.memoryContext } : {}),
+        ...(evidence?.recentHistory !== undefined ? { recentHistory: evidence.recentHistory } : {}),
         onVerdict: (v) => { verdict = v; },
         pickBlock: (evaluations) => {
           const block = blockOf(evaluations);
@@ -529,8 +581,8 @@ class GuardRun implements TextGuardRun {
   }
 
   /** The output guards over the model's refusal message, as over a whole reply; one judgement per message. */
-  judgeRefusalMessage(message: string): Promise<{ end: OutputEnd; text: string }> {
-    if (this.refusalJudged?.message !== message) this.refusalJudged = { message, judged: this.judgeReply(message) };
+  judgeRefusalMessage(message: string, evidence?: OutputGuardrailEvidence): Promise<{ end: OutputEnd; text: string }> {
+    if (this.refusalJudged?.message !== message) this.refusalJudged = { message, judged: this.judgeReply(message, evidence) };
     return this.refusalJudged.judged;
   }
 
@@ -540,9 +592,9 @@ class GuardRun implements TextGuardRun {
   }
 
   /** The output guards over one whole reply: how it ended, and the text the guards deliver. */
-  async judgeReply(text: string): Promise<{ end: OutputEnd; text: string }> {
+  async judgeReply(text: string, evidence?: OutputGuardrailEvidence): Promise<{ end: OutputEnd; text: string }> {
     const one = (async function* (): AsyncGenerator<StreamPart, void, undefined> { yield { type: 'text', text }; })();
-    const out = this.guardOutput(one, true);
+    const out = this.guardOutput(one, true, evidence);
     let delivered = '';
     for await (const part of out.parts) if (part.type === 'text') delivered += part.text;
     return { end: out.end(), text: delivered };
@@ -611,9 +663,10 @@ export interface TurnGuards {
   /**
    * The output stage over one piece of text the model wrote (a step's text, or its refusal message). `rewritable`
    * false means the text cannot be delivered rewritten (a schema answer, a refusal message): a guard's rewrite then
-   * stops the turn. `usage` is what the turn had spent, which a stop's error carries.
+   * stops the turn. `usage` is what the turn had spent, which a stop's error carries. `evidence` threads the turn's
+   * user message, assembled memory context, and bounded recent history to output guardrails.
    */
-  judgeReply(text: string, rewritable: boolean, usage?: TokenUsage): Promise<TurnReplyJudgement>;
+  judgeReply(text: string, rewritable: boolean, usage?: TokenUsage, evidence?: OutputGuardrailEvidence): Promise<TurnReplyJudgement>;
 }
 
 /** The stages a `guards` option can name. */
@@ -693,14 +746,14 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
       }
       return null;
     },
-    async judgeReply(text, rewritable, usage) {
+    async judgeReply(text, rewritable, usage, evidence) {
       let current = text;
       // What the sets did to the reply: a replacement outranks a rewrite, so the report never calls a reply another
       // set replaced merely sanitized.
       let changed: 'sanitized' | 'replaced' | undefined;
       for (const run of runs) {
         if (!run.judgesOutput) continue;
-        const judged = await run.judgeReply(current);
+        const judged = await run.judgeReply(current, evidence);
         // A dry run reports and changes nothing.
         if (run.mode === 'dryRun') continue;
         if (judged.end.kind === 'stopped') return { kind: 'stopped', error: run.stop('output', judged.end.decided, usage) };
@@ -723,7 +776,8 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
 /** generateText() with `guards`: the input stage, the call itself with the run handle in place of the option, the output stage. */
 export async function guardedGenerateText(opts: GenerateTextOptions, inner: (opts: GenerateTextOptions) => Promise<GenerateTextResult>): Promise<GenerateTextResult> {
   const run = new GuardRun(opts.guards as TextGuardrailOptions);
-  const input = await run.judgeInput(userTurnOf(opts));
+  const turn = userTurnOf(opts);
+  const input = await run.judgeInput(turn);
   // a caller's abort while the guards judged the prompt ends the call, before a replacement or any request
   opts.abortSignal?.throwIfAborted();
   if (input.kind === 'stopped') throw input.error;
@@ -732,11 +786,19 @@ export async function guardedGenerateText(opts: GenerateTextOptions, inner: (opt
     return { transcriptDelta: [], provider: opts.provider ?? '', model: opts.model ?? '', text: input.text, usage: { ...NO_USAGE }, toolCalls: [], finishReason: 'stop', guardReport: run.report };
   }
   const result = await inner({ ...(input.text !== undefined ? withTurnText(opts, input.text) : opts), guards: undefined, __guardRun: run });
-  const judged = await run.judgeReply(result.text);
+  const effectiveUserMessage = input.text ?? turn?.text;
+  const recentHistory = priorHistoryOf(opts);
+  const memoryContext = opts.__memoryContext?.();
+  const outputEvidence: OutputGuardrailEvidence = {
+    ...(effectiveUserMessage !== undefined ? { userMessage: effectiveUserMessage } : {}),
+    ...(memoryContext !== undefined ? { memoryContext } : {}),
+    ...(recentHistory.length > 0 ? { recentHistory } : {}),
+  };
+  const judged = await run.judgeReply(result.text, outputEvidence);
   // a caller's abort while the guards judged the reply ends the call, as it does while they judge a tool call
   opts.abortSignal?.throwIfAborted();
   // the model's refusal message is text the model wrote: the output guards judge it as they judge the reply
-  const refusal = result.refusal ? await run.judgeRefusalMessage(result.refusal) : undefined;
+  const refusal = result.refusal ? await run.judgeRefusalMessage(result.refusal, outputEvidence) : undefined;
   if (refusal) opts.abortSignal?.throwIfAborted();
   if (run.mode === 'dryRun') return { ...result, guardReport: run.report };
   if (judged.end.kind === 'stopped') throw run.stop('output', judged.end.decided, result.usage);
@@ -788,7 +850,8 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
     let finish: StreamFinishReason | undefined;
     try {
       run = new GuardRun(guards);
-      const input = await run.judgeInput(userTurnOf(opts));
+      const turn = userTurnOf(opts);
+      const input = await run.judgeInput(turn);
       // a caller's abort while the guards judged the prompt ends the stream with the reason, before any text or request
       opts.abortSignal?.throwIfAborted();
       if (input.kind === 'stopped') {
@@ -802,6 +865,17 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         yield { type: 'text', text: input.text };
         return;
       }
+      const effectiveUserMessage = input.text ?? turn?.text;
+      const recentHistory = priorHistoryOf(opts);
+      const currentOutputEvidence = (): OutputGuardrailEvidence => {
+        const mem = opts.__memoryContext?.();
+        return {
+          ...(effectiveUserMessage !== undefined ? { userMessage: effectiveUserMessage } : {}),
+          ...(mem !== undefined ? { memoryContext: mem } : {}),
+          ...(opts.__memoryContext ? { getMemoryContext: opts.__memoryContext } : {}),
+          ...(recentHistory.length > 0 ? { recentHistory } : {}),
+        };
+      };
       source = inner({ ...(input.text !== undefined ? withTurnText(opts, input.text) : opts), guards: undefined, __guardRun: run });
       // the call's routing settles as the inner stream routes, so a reader can await it while the reply is still open
       provider.resolve(source.provider);
@@ -820,10 +894,11 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
           yield part;
         }
         if (finish !== 'error') {
-          await run.judgeReply(whole);
+          const dryEvidence = currentOutputEvidence();
+          await run.judgeReply(whole, dryEvidence);
           // the refusal message is judged as the reply is, and delivered as it came
           deliveredRefusal = await source.refusal;
-          if (deliveredRefusal) await run.judgeRefusalMessage(deliveredRefusal);
+          if (deliveredRefusal) await run.judgeRefusalMessage(deliveredRefusal, dryEvidence);
         }
         // the call's own text (the last step's), as the same call without guards resolves it
         delivered = await source.text.catch(() => delivered);
@@ -831,7 +906,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         if (finish !== 'error') opts.abortSignal?.throwIfAborted();
         return;
       }
-      const out = run.guardOutput(source.fullStream, hold);
+      const out = run.guardOutput(source.fullStream, hold, currentOutputEvidence());
       let inText = false;
       for await (const part of out.parts) {
         // held text goes out only once the guards judged it: a caller's abort while they judged ends the stream before
@@ -863,7 +938,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
       // an empty refusal message has nothing to judge, and goes out as it came
       if (message === '') deliveredRefusal = message;
       if (message) {
-        const judged = await run.judgeRefusalMessage(message);
+        const judged = await run.judgeRefusalMessage(message, currentOutputEvidence());
         // a caller's abort while the guards judged the message ends the stream with the reason, whatever they
         // decided, as generateText() rejects with it: the message is never delivered after the abort
         opts.abortSignal?.throwIfAborted();

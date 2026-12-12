@@ -131,6 +131,24 @@ export {
   type ImageUnderReview,
 } from './builtin/ImageGuardrail';
 
+// Active false-premise contradiction guard: cue-gated verification and Phase-1 sanitization
+export {
+  DEFAULT_PRIOR_CLAIM_CUES,
+  PREMISE_CONTRADICTION_REASON_CODES,
+  PremiseContradictionGuardrail,
+  computePremiseVerifierMaxTokens,
+  createLlmPremiseChecker,
+  createPremiseContradictionPack,
+  hasPriorClaimCue,
+  parsePremiseVerdictJson,
+  type LlmPremiseCheckerOptions,
+  type PremiseCheckInput,
+  type PremiseChecker,
+  type PremiseContradictionGuardrailOptions,
+  type PremiseKind,
+  type PremiseVerdict,
+} from './builtin/PremiseContradictionGuardrail';
+
 // Cross-agent guardrail interface and types
 export {
   type CrossAgentOutputPayload,

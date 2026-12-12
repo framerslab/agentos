@@ -236,6 +236,32 @@ export interface GuardrailOutputPayload {
    * Undefined when no RAG retrieval was performed.
    */
   ragSources?: import('../../cognition/rag').RagRetrievedChunk[];
+
+  /**
+   * Aborted when the dispatcher stops waiting for this evaluation: the guard's deadline (`config.timeoutMs`, or the
+   * one a required guard's spec gives it) has passed and the dispatcher has already answered. A guard that calls a
+   * vendor starts no further request once it is aborted. Absent when the guard runs with no deadline.
+   */
+  deadlineSignal?: AbortSignal;
+
+  /**
+   * Raw user message for the current turn, when available from the caller or runtime.
+   * Makes output guardrails stateless-safe across tool continuations, output-only stages,
+   * and concurrent requests sharing a session id.
+   */
+  userMessage?: string;
+
+  /**
+   * Assembled memory context for the current turn (cognitive memory and/or external memory provider recall),
+   * available to output guardrails for consistency and false-premise checking.
+   */
+  memoryContext?: string;
+
+  /**
+   * Bounded recent conversation turns prior to the draft reply (oldest to newest),
+   * available to output guardrails for newest-wins premise verification.
+   */
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>;
 }
 
 /**

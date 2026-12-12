@@ -311,12 +311,16 @@ function toolCallGuardsOf(services: IGuardrailService[]): ToolCallGuard[] {
  * answered, returns the first BLOCK without a hold by registration order, else
  * the first hold, or every evaluation of a chunk they pass.
  */
+/** Optional turn evidence forwarded into output guardrail evaluations. */
+type OutputGuardrailEvidenceFields = Pick<GuardrailOutputPayload, 'userMessage' | 'memoryContext' | 'recentHistory'>;
+
 async function evaluateToolCallGuards(
   guards: ToolCallGuard[],
   context: GuardrailContext,
   chunk: AgentOSResponse,
   ragSources: GuardrailOutputPayload['ragSources'],
   pickBlock?: GuardrailOutputOptions['pickBlock'],
+  evidence?: OutputGuardrailEvidenceFields,
 ): Promise<GuardrailToolCallVerdict> {
   const pick = pickBlock ?? decidingBlock;
   const slots: (GuardrailEvaluationResult | null)[] = new Array(guards.length).fill(null);
@@ -335,7 +339,20 @@ async function evaluateToolCallGuards(
     return evaluation;
   };
   const call = ({ svc }: ToolCallGuard): Promise<GuardrailEvaluationResult | null> =>
-    callWithTimeout(() => svc.evaluateOutput!({ context, chunk, ragSources }), svc, 'tool_call');
+    callWithTimeout(
+      (deadlineSignal) =>
+        svc.evaluateOutput!({
+          context,
+          chunk,
+          ragSources,
+          ...(deadlineSignal ? { deadlineSignal } : {}),
+          ...(evidence?.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
+          ...(evidence?.memoryContext !== undefined ? { memoryContext: evidence.memoryContext } : {}),
+          ...(evidence?.recentHistory !== undefined ? { recentHistory: evidence.recentHistory } : {}),
+        }),
+      svc,
+      'tool_call',
+    );
 
   // Screens first: a call one of them refuses reaches no other guard.
   for (let j = 0; j < guards.length; j++) {
@@ -682,6 +699,21 @@ export class ParallelGuardrailDispatcher {
     // also carries the same sources. Track them here so per-chunk
     // evaluateOutput calls see the live state, not just the initial option.
     let currentRagSources = options.ragSources;
+    let currentMemoryContext = options.memoryContext;
+
+    const currentOutputEvidence = (): OutputGuardrailEvidenceFields => ({
+      ...(options.userMessage !== undefined ? { userMessage: options.userMessage } : {}),
+      ...(currentMemoryContext !== undefined ? { memoryContext: currentMemoryContext } : {}),
+      ...(options.recentHistory !== undefined ? { recentHistory: options.recentHistory } : {}),
+    });
+
+    const makeOutputPayload = (chunkForEval: AgentOSResponse, deadlineSignal?: AbortSignal): GuardrailOutputPayload => ({
+      context,
+      chunk: chunkForEval,
+      ragSources: currentRagSources,
+      ...currentOutputEvidence(),
+      ...(deadlineSignal ? { deadlineSignal } : {}),
+    });
 
     // -- Hold mode: the reply's text deltas wait for the final verdict ----
     // With `holdUntilFinal`, no TEXT_DELTA reaches the caller before the
@@ -727,7 +759,7 @@ export class ParallelGuardrailDispatcher {
         }
 
         const raw = await callWithTimeout(
-          () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+          (deadlineSignal) => svc.evaluateOutput!(makeOutputPayload(workingChunk, deadlineSignal)),
           svc,
           'output',
         );
@@ -770,7 +802,7 @@ export class ParallelGuardrailDispatcher {
           }
 
           return callWithTimeout(
-            () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+            (deadlineSignal) => svc.evaluateOutput!(makeOutputPayload(workingChunk, deadlineSignal)),
             svc,
             'output',
           ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
@@ -829,7 +861,14 @@ export class ParallelGuardrailDispatcher {
       | { outcome: 'block'; evaluation: GuardrailEvaluationResult }
       | { outcome: 'pass'; chunk: AgentOSResponse }
     > => {
-      const verdict = await evaluateToolCallGuards(toolCallGuards, context, chunkIn, currentRagSources, options.pickBlock);
+      const verdict = await evaluateToolCallGuards(
+        toolCallGuards,
+        context,
+        chunkIn,
+        currentRagSources,
+        options.pickBlock,
+        currentOutputEvidence(),
+      );
       if (verdict.outcome === 'block') {
         return verdict;
       }
@@ -859,9 +898,12 @@ export class ParallelGuardrailDispatcher {
       // arrives before TEXT_DELTA; FINAL_RESPONSE.ragSources arrives at the end
       // and acts as a defensive fallback.
       if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) {
-        const meta = (chunk as any).updates as { ragSources?: unknown } | undefined;
+        const meta = (chunk as any).updates as { ragSources?: unknown; memoryContext?: unknown } | undefined;
         if (meta && Array.isArray(meta.ragSources) && meta.ragSources.length > 0) {
           currentRagSources = meta.ragSources as typeof currentRagSources;
+        }
+        if (meta && typeof meta.memoryContext === 'string' && meta.memoryContext.length > 0) {
+          currentMemoryContext = meta.memoryContext;
         }
       } else if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
         const finalRag = (chunk as any).ragSources;
@@ -895,7 +937,7 @@ export class ParallelGuardrailDispatcher {
           }
 
           const raw = await callWithTimeout(
-            () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+            (deadlineSignal) => svc.evaluateOutput!(makeOutputPayload(workingChunk, deadlineSignal)),
             svc,
             'output',
           );
@@ -944,7 +986,7 @@ export class ParallelGuardrailDispatcher {
             }
 
             return callWithTimeout(
-              () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+              (deadlineSignal) => svc.evaluateOutput!(makeOutputPayload(workingChunk, deadlineSignal)),
               svc,
               'output',
             ).then((evaluation) => {
