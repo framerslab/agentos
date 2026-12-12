@@ -55,7 +55,7 @@ import {
   RELATIONSHIP_TABLES,
 } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
-import { runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { inTransactionTurn, runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
 import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
@@ -1157,43 +1157,54 @@ export class Brain {
   /**
    * Execute a mutation statement (INSERT, UPDATE, DELETE).
    *
+   * On a SQLite adapter, called from inside a {@link transaction} callback, the statement runs in that transaction in
+   * turn with the work queued on its handle: it waits for a savepoint the library holds open there, so a rollback to
+   * that savepoint never undoes it. `get`, `all` and `exec` do the same. On PostgreSQL these calls go to the pool as
+   * before, outside the transaction.
+   *
    * @param sql    - SQL statement with `?` positional placeholders.
    * @param params - Parameter array matching the placeholders.
    * @returns Metadata about affected rows.
    */
   async run(sql: string, params?: StorageParameters): Promise<StorageRunResult> {
-    return this._adapter.run(sql, params);
+    return inTransactionTurn(this._adapter, () => this._adapter.run(sql, params));
   }
 
   /**
    * Retrieve a single row (or null if none found).
+   *
+   * On a SQLite adapter inside {@link transaction}, waits its turn behind any open library savepoint (see {@link run}).
    *
    * @param sql    - SQL SELECT statement.
    * @param params - Parameter array.
    * @returns First matching row or null.
    */
   async get<T = unknown>(sql: string, params?: StorageParameters): Promise<T | null> {
-    return this._adapter.get<T>(sql, params);
+    return inTransactionTurn(this._adapter, () => this._adapter.get<T>(sql, params));
   }
 
   /**
    * Retrieve all rows matching the statement.
+   *
+   * On a SQLite adapter inside {@link transaction}, waits its turn behind any open library savepoint (see {@link run}).
    *
    * @param sql    - SQL SELECT statement.
    * @param params - Parameter array.
    * @returns Array of matching rows (empty array if none).
    */
   async all<T = unknown>(sql: string, params?: StorageParameters): Promise<T[]> {
-    return this._adapter.all<T>(sql, params);
+    return inTransactionTurn(this._adapter, () => this._adapter.all<T>(sql, params));
   }
 
   /**
    * Execute a script containing multiple SQL statements.
    *
+   * On a SQLite adapter inside {@link transaction}, waits its turn behind any open library savepoint (see {@link run}).
+   *
    * @param sql - SQL script (semicolon-delimited statements).
    */
   async exec(sql: string): Promise<void> {
-    return this._adapter.exec(sql);
+    return inTransactionTurn(this._adapter, () => this._adapter.exec(sql));
   }
 
   /**

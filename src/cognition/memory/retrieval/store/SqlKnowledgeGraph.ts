@@ -21,6 +21,7 @@
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { activeTransactionOf, runWithSavepoint } from './adapterTransactionLock.js';
+import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
 import { heldBarrier } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
@@ -640,9 +641,10 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   // =========================================================================
 
   /**
-   * Batch upsert entities and relations in a single database transaction using
-   * chunked multi-row `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...`
-   * statements (50 rows / 450 bind parameters per statement).
+   * Batch upsert entities and relations using chunked multi-row
+   * `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...` statements
+   * (50 rows / 450 bind parameters per statement), in one transaction where the
+   * adapter allows it (see below).
    *
    * Eliminates per-row `SELECT *` roundtrips and per-item autocommit fsyncs while
    * preserving `created_at` on existing rows (by omitting `created_at` from the
@@ -656,12 +658,20 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    * connections touching overlapping entities in opposite input orders acquire locks in
    * identical order and never deadlock.
    *
-   * When already running inside an outer `Brain.transaction()` (outside a write-barrier
-   * holder), reuses the active transaction handle inside a serialized `SAVEPOINT` on every
-   * dialect so partial chunks roll back atomically on error without deadlocking SQLite's
-   * transaction queue or opening an overlapping PostgreSQL transaction. Inside a write-barrier
-   * holder (`heldBarrier`), delegates to `this.brain.transaction()` so the routing view runs
-   * its own frame-queued savepoint.
+   * Where the writes run:
+   * - Inside an outer `Brain.transaction()` (outside a write-barrier holder): on the active
+   *   transaction handle inside a serialized `SAVEPOINT`, so partial chunks roll back on error
+   *   without a nested transaction. On SQLite, `Brain.run`/`get`/`all`/`exec` calls from the same
+   *   transaction wait for the savepoint to end, so its rollback never undoes them. On PostgreSQL a
+   *   failure is rethrown as {@link EntityGraphBatchInTransactionError}: the caller must not retry
+   *   the writes item by item through the pool.
+   * - Inside a write-barrier holder (`heldBarrier`): through `this.brain.transaction()`, so the
+   *   routing view runs its own frame-queued savepoint on the holder's connection.
+   * - Otherwise, on PostgreSQL and better-sqlite3: in one `this.brain.transaction()`.
+   * - Otherwise, on sql.js, Capacitor, IndexedDB and any other adapter: each chunk as its own
+   *   statement, with no transaction. These adapters queue a top-level transaction behind one
+   *   that may already be open (a host's `adapter.transaction()` around `store()`), which would
+   *   deadlock.
    */
   async upsertEntityGraphBatch(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
@@ -791,19 +801,48 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     };
 
     // Inside an active write-barrier holder (`heldBarrier`), `this.brain.transaction()` routes
-    // through `routedAdapter`'s frame-queued savepoint on the holder's connection. Outside a
-    // barrier holder, look up any active `Brain.transaction()` handle (normalizing routed
-    // PostgreSQL aliases via `activeTransactionOf`) and wrap the batch in a serialized SQL
-    // savepoint on every dialect so a partial failure rolls back cleanly without deadlocking
-    // SQLite or escaping the caller's PostgreSQL transaction.
+    // through `routedAdapter`'s frame-queued savepoint on the holder's connection.
     const adapter = this.brain.adapter;
-    const activeTrx = adapter && !heldBarrier(adapter) ? activeTransactionOf(adapter) : undefined;
-    if (activeTrx) {
-      await runWithSavepoint(activeTrx, writeAll);
+    if (!adapter || heldBarrier(adapter)) {
+      await this.brain.transaction(writeAll);
       return;
     }
 
-    await this.brain.transaction(writeAll);
+    const postgres = String(adapter.kind).includes('postgres');
+    // Inside the caller's `Brain.transaction()` (routed PostgreSQL aliases normalized by
+    // `activeTransactionOf`), write on that transaction inside a serialized savepoint, so a partial
+    // failure rolls back cleanly without opening a nested transaction. On SQLite, `Brain.run`/`get`/
+    // `all`/`exec` wait for that savepoint (`inTransactionTurn`), so its rollback never undoes them.
+    const activeTrx = activeTransactionOf(adapter);
+    if (activeTrx) {
+      if (!postgres) {
+        await runWithSavepoint(activeTrx, writeAll);
+        return;
+      }
+      try {
+        await runWithSavepoint(activeTrx, writeAll);
+      } catch (error) {
+        // The caller's transaction holds its own connection. Tell the caller not to retry these writes
+        // item by item through the pool, where they could wait forever on this transaction's locks.
+        throw error instanceof EntityGraphBatchInTransactionError
+          ? error
+          : new EntityGraphBatchInTransactionError(error);
+      }
+      return;
+    }
+
+    // No Brain transaction is active. PostgreSQL opens the transaction on a pooled connection of its
+    // own, and better-sqlite3 joins a transaction the host already opened on the adapter. Every other
+    // adapter (sql.js, Capacitor, IndexedDB) queues a top-level transaction behind an open one, which
+    // deadlocks when the host called `store()` inside its own `adapter.transaction()`; its `run()` also
+    // does not wait for an open transaction, so a transaction here could roll back another caller's
+    // write. There, each chunk is written as its own multi-row statement, which SQLite applies whole or
+    // not at all.
+    if (postgres || adapter.kind === 'better-sqlite3') {
+      await this.brain.transaction(writeAll);
+      return;
+    }
+    await writeAll(adapter);
   }
 
   // =========================================================================

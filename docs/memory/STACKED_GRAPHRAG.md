@@ -138,6 +138,14 @@ When `memory.graphActivation: true` (or `CognitiveMemoryConfig.enableGraphActiva
 3. **Query-time spreading activation:** At recall time, query entities seed Anderson ACT-R spreading activation (`SpreadingActivation.ts`). Activation propagates across linked entities and episodic memory nodes, feeding the `graphActivation` composite scoring signal (default weight `0.10`). (Separate trace-seeded 1-hop associations in `Related Context` start from retrieved trace IDs rather than query-entity walks.)
 4. **Refile & migration consistency:** When a trace moves scopes via `refileScope()` or migrates legacy scope keys via `ensureEncodedScopeIds()`, `MemoryStore` sweeps stale trace-scoped co-occurrence edges and rebuilds activation edges under the destination scope so bridge boosts survive migrations while actual deletions leave no orphan edges behind.
 
+### Entity-graph ingest inside a caller's transaction
+
+When `MemoryStore.store()` runs inside a transaction the host opened, `SqlKnowledgeGraph.upsertEntityGraphBatch()` adapts to each adapter's transaction model:
+
+- **SQLite (`better-sqlite3` and `sql.js`) inside `Brain.transaction()`:** The batch writes on the active transaction inside a serialized `SAVEPOINT`. Direct `Brain.run`, `get`, `all`, and `exec` calls from the same transaction wait their turn behind any open savepoint, so a failed batch rollback never undoes another store's durable trace row.
+- **PostgreSQL inside `Brain.transaction()` (outside a write-barrier holder):** The batch writes on the caller's transaction connection inside a serialized `SAVEPOINT`. On error, the savepoint rolls back so the caller's transaction remains usable, and `upsertEntityGraphBatch()` throws `EntityGraphBatchInTransactionError`. `MemoryStore` skips per-item `upsertEntity`/`upsertRelation` fallbacks through the pool so it never waits on locks the caller's transaction holds or fails foreign-key checks against uncommitted entity rows.
+- **Outside `Brain.transaction()`:** PostgreSQL and `better-sqlite3` wrap the batch in `Brain.transaction()` (PostgreSQL on a pooled connection; `better-sqlite3` joins any transaction the host opened on the adapter). On `sql.js`, Capacitor SQLite, IndexedDB, and other adapters whose `transaction()` queues behind an open transaction, each multi-row chunk runs as its own statement so calling `store()` inside a host-opened `adapter.transaction()` does not deadlock.
+
 ---
 
 ## Layer 2: Per-Scope GraphRAG (`ScopedGraphRagManager`)

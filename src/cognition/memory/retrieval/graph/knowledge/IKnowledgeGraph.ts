@@ -358,6 +358,13 @@ export interface IKnowledgeGraph {
    * Implementations upsert all `entities` before `relations` so foreign-key constraints
    * are satisfied, preserve `createdAt` on existing rows, and treat empty inputs as a
    * no-op. Optional: callers fall back to `upsertEntity` and `upsertRelation` when absent.
+   *
+   * When a batch runs inside the caller's open transaction on a connection-scoped backend
+   * (such as PostgreSQL) and fails after rolling back its savepoint, implementations throw
+   * `EntityGraphBatchInTransactionError`. Callers must not fall back to per-item
+   * `upsertEntity` or `upsertRelation` calls after that error, because those calls run on
+   * another pooled connection; retrying `upsertEntityGraphBatch` itself stays on the same
+   * transaction.
    */
   upsertEntityGraphBatch?(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
