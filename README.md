@@ -34,7 +34,7 @@ npm install @framers/agentos
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-**Persistent agent with session history and HEXACO personality:**
+**Stateful agent with in-memory session history and HEXACO personality** (for durable cross-restart memory, use `runtime: 'gmi'` or `souledAgent()`):
 
 ```ts
 import { agent } from '@framers/agentos';
@@ -52,7 +52,7 @@ const second = await session.send('Give a short TypeScript example.');
 console.log(second.text);
 ```
 
-**Multi-agent `agency()` graph across Anthropic, OpenAI, and Gemini:**
+**Multi-agent `agency()` graph across Anthropic, OpenAI, and Gemini** (export `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`, or point every seat at one provider):
 
 ```ts
 import { agency } from '@framers/agentos';
@@ -142,7 +142,7 @@ Runnable `.mjs` scripts live under [`examples/`](https://github.com/framerslab/a
 ```bash
 git clone https://github.com/framerslab/agentos.git && cd agentos
 pnpm install && pnpm build
-pnpm example agency-graph
+AGENTOS_PROVIDER=anthropic pnpm example agency-graph  # defaults to OPENAI_API_KEY without AGENTOS_PROVIDER
 ```
 
 | Example | What it demonstrates |
