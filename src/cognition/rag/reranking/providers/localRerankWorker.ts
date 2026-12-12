@@ -40,7 +40,7 @@ async function serve(): Promise<void> {
       await dispose();
       return;
     }
-    const { id, query, texts, topN, maxSequenceLength, batchSize, pieceMaxChars } = message;
+    const { id, query, texts, topN, maxSequenceLength, batchSize, pieceMaxChars, maxQueryTokens } = message;
     try {
       const output = await model.scorePass(
         { query, documents: texts.map((content, index) => ({ id: String(index), content })) },
@@ -49,6 +49,7 @@ async function serve(): Promise<void> {
           ...(maxSequenceLength !== undefined ? { maxSequenceLength } : {}),
           ...(batchSize !== undefined ? { batchSize } : {}),
           ...(pieceMaxChars !== undefined ? { pieceMaxChars } : {}),
+          ...(maxQueryTokens !== undefined ? { maxQueryTokens } : {}),
         },
       );
       reply({

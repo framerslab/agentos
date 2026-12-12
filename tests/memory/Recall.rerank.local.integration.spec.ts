@@ -77,6 +77,13 @@ describe.skipIf(!present)('local memory rerank on the pinned model', () => {
     expect(out.scores.get('yes')!).toBeGreaterThan(out.scores.get('no')!);
     expect(Math.max(...out.scores.values())).toBe(out.scores.get('yes'));
     expect(events('memory.recall.rerank_unavailable')).toEqual([]);
+
+    // A 300-character CJK-prefixed query would overflow the 256-token window without tokenizer-aware capping;
+    // reserving candidate tokens ensures the real MiniLM model still scores the answering memory highest.
+    const cjkOut = await r.rerank(`${'中'.repeat(300)} ${QUESTION}`, MEMORIES.slice(0, 4));
+    expect(cjkOut.record).toMatchObject({ provider: 'local', model: MODEL, revision: REVISION, candidates: 4 });
+    expect(cjkOut.scores.get('yes')!).toBeGreaterThan(cjkOut.scores.get('no')!);
+    expect(new Set(cjkOut.scores.values()).size).toBeGreaterThan(1);
     await r.dispose();
   });
 

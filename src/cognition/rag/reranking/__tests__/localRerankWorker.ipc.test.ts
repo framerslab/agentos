@@ -388,12 +388,12 @@ describe('local rerank parent transport', () => {
       child.emit('message', { kind: 'ready' });
       await loading;
 
-      await recallProvider.rerank(input, request);
+      await recallProvider.rerank(input, { ...request, params: { maxQueryTokens: 126 } });
       await directProvider.rerank(input, request);
 
       expect(fork).toHaveBeenCalledOnce();
       expect(sentRequests).toEqual([
-        expect.objectContaining({ maxSequenceLength: 256, batchSize: 16 }),
+        expect.objectContaining({ maxSequenceLength: 256, batchSize: 16, maxQueryTokens: 126 }),
         expect.objectContaining({ maxSequenceLength: 512, batchSize: 32 }),
       ]);
     } finally {

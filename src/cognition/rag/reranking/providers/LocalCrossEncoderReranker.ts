@@ -263,6 +263,26 @@ const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xd
 const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
 
 /**
+ * Surrogate-safe head+tail character trim used as a fallback when a stub tokenizer lacks `encode`/`decode`.
+ * Never inserts extra whitespace so whitespace-splitting test stubs preserve token count.
+ */
+function trimCharsHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return '';
+  const headBudget = Math.ceil(maxChars / 2);
+  const tailBudget = maxChars - headBudget;
+  let headEnd = headBudget;
+  if (headEnd > 0 && headEnd < text.length && isHighSurrogate(text.charCodeAt(headEnd - 1)) && isLowSurrogate(text.charCodeAt(headEnd))) {
+    headEnd -= 1;
+  }
+  let tailStart = text.length - tailBudget;
+  if (tailStart > 0 && tailStart < text.length && isHighSurrogate(text.charCodeAt(tailStart - 1)) && isLowSurrogate(text.charCodeAt(tailStart))) {
+    tailStart += 1;
+  }
+  return tailBudget > 0 ? `${text.slice(0, headEnd)}${text.slice(tailStart)}` : text.slice(0, headEnd);
+}
+
+/**
  * `word` cut into parts of at most `maxChars` UTF-16 units, never inside a
  * surrogate pair (a character outside the Basic Multilingual Plane): a cut
  * that would split one moves before it, or, when the part holds only the
@@ -362,6 +382,8 @@ interface LoadedCrossEncoder {
   modelId: string;
   /** The weights file loaded, as `onnx/<name>.onnx`. */
   modelFile: string;
+  /** Whether the loaded Transformers.js runtime is 2.x (`@xenova/transformers`). */
+  version2: boolean;
   tokenizer: any;
   model: any;
   /** The class index read as relevance for a model with two or more logits. */
@@ -625,6 +647,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       modelFile: version2
         ? `onnx/${modelFileName}${dtype === 'q8' ? '_quantized' : ''}.onnx`
         : `onnx/${modelFileName}${DTYPE_SUFFIX[dtype] ?? ''}.onnx`,
+      version2,
       tokenizer,
       model,
       positiveIndex: this.findPositiveIndex(model?.config?.id2label),
@@ -786,23 +809,69 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
    * pieces: every piece of every document is a pair in the same batches, and
    * a document's `relevanceScore` is its best piece's score.
    */
+  /**
+   * Bounds `query` to at most `maxQueryTokens` tokens using the loaded tokenizer so token-dense queries (such as CJK,
+   * emoji, or symbol-heavy text) cannot consume the entire `maxSequenceLength` window and crowd out candidate
+   * passages. Preserves both head and tail tokens when trimming; falls back to a conservative 1-char-per-token
+   * head+tail trim when a stub tokenizer lacks `encode`/`decode`.
+   */
+  private boundQueryToTokens(loaded: LoadedCrossEncoder, query: string, maxQueryTokens: number): string {
+    if (!query || maxQueryTokens < 1) return query;
+    const tokenizer = loaded.tokenizer;
+    if (typeof tokenizer?.encode === 'function' && typeof tokenizer?.decode === 'function') {
+      const encodeNoSpecials = (text: string): unknown =>
+        loaded.version2
+          ? tokenizer.encode(text, null, { add_special_tokens: false })
+          : tokenizer.encode(text, { add_special_tokens: false });
+      try {
+        const rawIds = encodeNoSpecials(query);
+        if (Array.isArray(rawIds)) {
+          if (rawIds.length <= maxQueryTokens) return query;
+          let budget = maxQueryTokens;
+          for (let attempt = 0; attempt < 4 && budget >= 1; attempt++) {
+            const headCount = Math.ceil(budget / 2);
+            const tailCount = budget - headCount;
+            const headPart = String(tokenizer.decode(rawIds.slice(0, headCount), { skip_special_tokens: true })).trim();
+            const tailPart =
+              tailCount > 0
+                ? String(tokenizer.decode(rawIds.slice(rawIds.length - tailCount), { skip_special_tokens: true })).trim()
+                : '';
+            const candidate = headPart && tailPart ? `${headPart} ${tailPart}` : headPart || tailPart;
+            const reEncoded = encodeNoSpecials(candidate);
+            if (!Array.isArray(reEncoded) || reEncoded.length <= maxQueryTokens) {
+              return candidate;
+            }
+            const overflow = reEncoded.length - maxQueryTokens;
+            budget = Math.max(1, budget - Math.max(1, overflow));
+          }
+          return String(tokenizer.decode(rawIds.slice(0, Math.max(1, budget)), { skip_special_tokens: true })).trim();
+        }
+      } catch {
+        // A stub tokenizer whose encode/decode signature differs falls back to the conservative character bound below.
+      }
+    }
+    return trimCharsHeadTail(query, maxQueryTokens);
+  }
+
   public async rerank(
     input: RerankerInput,
     config: RerankerRequestConfig,
   ): Promise<RerankerOutput> {
-    return this.scorePass(input, config);
+    const rawMaxQueryTokens = config.params?.maxQueryTokens;
+    const maxQueryTokens = typeof rawMaxQueryTokens === 'number' ? positiveInteger(rawMaxQueryTokens) : undefined;
+    return this.scorePass(input, config, maxQueryTokens !== undefined ? { maxQueryTokens } : undefined);
   }
 
   /**
    * Score documents with optional per-pass overrides (used by the shared Node worker so providers sharing a loaded
-   * model can apply their own `maxSequenceLength`, `batchSize`, and `pieceMaxChars`).
+   * model can apply their own `maxSequenceLength`, `batchSize`, `pieceMaxChars`, and `maxQueryTokens`).
    *
    * @internal
    */
   public async scorePass(
     input: RerankerInput,
     config: RerankerRequestConfig,
-    passOptions?: { maxSequenceLength?: number; batchSize?: number; pieceMaxChars?: number },
+    passOptions?: { maxSequenceLength?: number; batchSize?: number; pieceMaxChars?: number; maxQueryTokens?: number },
   ): Promise<RerankerOutput> {
     const startTime = Date.now();
 
@@ -822,6 +891,11 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       passOptions && 'pieceMaxChars' in passOptions
         ? positiveInteger(passOptions.pieceMaxChars)
         : this.config.pieceMaxChars;
+    const maxQueryTokens = positiveInteger(passOptions?.maxQueryTokens);
+    const effectiveQuery =
+      maxQueryTokens !== undefined
+        ? this.boundQueryToTokens(loaded, input.query, maxQueryTokens)
+        : input.query;
     // A document's score is the best of its pairs' scores; every document has at least one pair.
     const scores: number[] = new Array(input.documents.length).fill(Number.NEGATIVE_INFINITY);
     let forwardPasses = 0;
@@ -831,10 +905,10 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     let texts: string[] = [];
     let owners: number[] = [];
     const scorePending = async (): Promise<void> => {
-      for (const group of this.groupByTokenLength(loaded, input.query, texts, maxSequenceLength)) {
+      for (const group of this.groupByTokenLength(loaded, effectiveQuery, texts, maxSequenceLength)) {
         const batchScores = await this.scoreBatch(
           loaded,
-          input.query,
+          effectiveQuery,
           group.map((index) => texts[index]),
           maxSequenceLength,
         );
@@ -1048,6 +1122,8 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     if (current.host) return scoreInHost();
     const session = await waitForLocalRerank(current.session, remaining(), config.signal);
     if (!session) return scoreInHost();
+    const rawMaxQueryTokens = config.params?.maxQueryTokens;
+    const maxQueryTokens = typeof rawMaxQueryTokens === 'number' ? positiveInteger(rawMaxQueryTokens) : undefined;
     let result;
     try {
       result = await session.rerank(
@@ -1058,6 +1134,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
           maxSequenceLength: this.config.maxSequenceLength,
           batchSize: this.config.batchSize,
           pieceMaxChars: this.config.pieceMaxChars,
+          ...(maxQueryTokens !== undefined ? { maxQueryTokens } : {}),
         },
         this.maxQueuedPasses,
         remaining(),

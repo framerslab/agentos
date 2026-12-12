@@ -15,6 +15,7 @@ import type { PADState } from '../../src/cognition/memory/core/config';
 import type { MemoryTrace, ScoredMemoryTrace } from '../../src/cognition/memory/core/types';
 import { CognitiveMechanismsEngine } from '../../src/cognition/memory/mechanisms/CognitiveMechanismsEngine';
 import { resetRecallLogOnce } from '../../src/cognition/memory/retrieval/recall/log';
+import { localRerankTimeout } from '../../src/cognition/rag/reranking/providers/localRerankWorkerClient';
 import { RecallReranker, RERANK_DEFAULTS, type RecallRerankProvider } from '../../src/cognition/memory/retrieval/recall/rerank';
 import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
 import { FixedVectorEmbedder, FlatEmbedder, QUESTION_VECTOR, U1, WordHashEmbedder, vectorAtCosine } from './helpers/recallFixtures';
@@ -301,16 +302,21 @@ describe('RecallReranker', () => {
     expect(events('memory.recall.rerank_failed_scoring').at(-1)).toMatchObject({ provider: 'llm' });
   });
 
-  it('bounds long queries for local rerankers to head and tail on word boundaries without touching short queries or LLM judges', async () => {
-    const seenQueries: string[] = [];
+  it('bounds long queries and passes tokenizer-aware maxQueryTokens for local rerankers without touching short queries or LLM judges', async () => {
+    const seen: Array<{ query: string; maxQueryTokens?: unknown }> = [];
     const localCapturing = (over: Partial<typeof LOCAL & { maxSequenceLength?: number }> = {}) =>
       new RecallReranker(
         { ...LOCAL, ...over },
         {
           createProvider: () =>
-            provider(async (input: Docs & { query?: string }) => {
-              seenQueries.push((input as { query: string }).query);
-              return reversed(input);
+            ({
+              providerId: 'local',
+              isAvailable: async () => true,
+              initialize: async () => undefined,
+              rerank: async (input: Docs & { query: string }, config?: { params?: Record<string, unknown> }) => {
+                seen.push({ query: input.query, maxQueryTokens: config?.params?.maxQueryTokens });
+                return reversed(input);
+              },
             }) as never,
         },
       );
@@ -320,40 +326,58 @@ describe('RecallReranker', () => {
     r.start();
     await r.ready();
     await r.rerank(shortQuery, docs(3));
-    expect(seenQueries[0]).toBe(shortQuery);
+    expect(seen[0]).toEqual({ query: shortQuery, maxQueryTokens: 126 });
 
-    // Long query (>512 chars): both opening and closing questions survive inside the 512-char budget.
+    // Token-dense 300-char CJK query reaches the provider intact with maxQueryTokens: 126 so the tokenizer enforces the cap.
+    const cjkQuery = '中'.repeat(300);
+    await r.rerank(cjkQuery, docs(3));
+    expect(seen[1]).toEqual({ query: cjkQuery, maxQueryTokens: 126 });
+
+    // Very long query (>1024 chars at default 256 tokens): pre-IPC head+tail bound keeps both opening and closing questions.
     const opening = 'Reminder check: which veterinary clinic did my dog Biscuit visit last month?';
     const closing = 'Please answer with the exact clinic name from my earlier note.';
     const longQuery = `${opening}\n\n${'Background paragraph filler text '.repeat(90)}${closing}`;
     expect(longQuery.length).toBeGreaterThan(2500);
     await r.rerank(longQuery, docs(3));
-    const bounded = seenQueries[1];
-    expect(bounded.length).toBeLessThanOrEqual(RERANK_DEFAULTS.localMaxQueryChars);
+    const bounded = seen[2].query;
+    expect(bounded.length).toBeLessThanOrEqual(1024);
     expect(bounded).toContain(opening);
     expect(bounded).toContain(closing);
     expect(bounded).toContain(' ... ');
+    expect(seen[2].maxQueryTokens).toBe(126);
     await r.dispose();
 
     // Non-BMP characters (surrogate pairs) must never be split at the cut points.
-    const emojiQuery = `${'🧭'.repeat(400)}`;
+    const emojiQuery = '🧭'.repeat(700);
     const rEmoji = localCapturing();
     rEmoji.start();
     await rEmoji.ready();
     await rEmoji.rerank(emojiQuery, docs(2));
-    const boundedEmoji = seenQueries[2];
-    expect(boundedEmoji.length).toBeLessThanOrEqual(RERANK_DEFAULTS.localMaxQueryChars);
+    const boundedEmoji = seen[3].query;
+    expect(boundedEmoji.length).toBeLessThanOrEqual(1024);
     expect(boundedEmoji).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
     await rEmoji.dispose();
 
-    // Explicit maxSequenceLength < 256 scales the local query character budget down proportionally.
-    const rSmall = localCapturing({ maxSequenceLength: 128 });
+    // Explicit maxSequenceLength < 256 scales both the pre-IPC character cap and maxQueryTokens down proportionally (with no 64-char floor).
+    const rSmall = localCapturing({ maxSequenceLength: 12 });
     rSmall.start();
     await rSmall.ready();
     await rSmall.rerank(longQuery, docs(2));
-    expect(seenQueries[3].length).toBeLessThanOrEqual(256);
-    expect(seenQueries[3]).toContain(' ... ');
+    expect(seen[4].query.length).toBeLessThanOrEqual(48);
+    expect(seen[4].maxQueryTokens).toBe(4);
     await rSmall.dispose();
+
+    // Explicit maxSequenceLength < 6 skips reranking gracefully without failing or calling the provider.
+    const rTiny = localCapturing({ maxSequenceLength: 4 });
+    rTiny.start();
+    await rTiny.ready();
+    expect(rTiny.canAttemptRerank()).toBe(false);
+    expect(await rTiny.rerank(shortQuery, docs(2))).toEqual({
+      record: { provider: 'none', reason: 'unavailable' },
+      scores: new Map(),
+    });
+    expect(seen).toHaveLength(5);
+    await rTiny.dispose();
 
     // LLM judge rerankers keep the full query unaltered.
     const llmPrompts: string[] = [];
@@ -372,6 +396,48 @@ describe('RecallReranker', () => {
     await judge.rerank(longQuery, docs(2));
     expect(llmPrompts[0]).toContain(longQuery);
     await judge.dispose();
+  });
+
+  it('shared worker queue-full admission rejections skip without tripping the 60s backoff while genuine timeouts still back off', async () => {
+    let mode: 'queue_full' | 'ok' | 'timeout' = 'queue_full';
+    let calls = 0;
+    const r = new RecallReranker(LOCAL, {
+      createProvider: () =>
+        provider(async (input) => {
+          calls += 1;
+          if (mode === 'queue_full') throw localRerankTimeout('queue_full');
+          if (mode === 'timeout') throw localRerankTimeout('timeout');
+          return reversed(input);
+        }) as never,
+    });
+    r.start();
+    await r.ready();
+
+    // Three consecutive queue-full rejections must keep recall order as 'timeout' without opening backoff.
+    for (let i = 0; i < 3; i++) {
+      expect(await r.rerank('q', docs(3))).toEqual({
+        record: { provider: 'none', reason: 'timeout' },
+        scores: new Map(),
+      });
+    }
+    expect(r.canAttemptRerank()).toBe(true);
+    expect(events('memory.recall.rerank_skipped').filter((e) => e.reason === 'backoff')).toHaveLength(0);
+
+    // Once a queue slot frees up, the very next recall reranks normally.
+    mode = 'ok';
+    const recovered = await r.rerank('q', docs(3));
+    expect(recovered.record.provider).toBe('local');
+    expect(calls).toBe(4);
+
+    // Genuine inference timeouts still count toward the 3-failure backoff.
+    mode = 'timeout';
+    for (let i = 0; i < 3; i++) {
+      expect((await r.rerank('q', docs(3))).record).toEqual({ provider: 'none', reason: 'timeout' });
+    }
+    expect(r.canAttemptRerank()).toBe(false);
+    expect((await r.rerank('q', docs(3))).record).toEqual({ provider: 'none', reason: 'backoff' });
+    expect(calls).toBe(7);
+    await r.dispose();
   });
 });
 

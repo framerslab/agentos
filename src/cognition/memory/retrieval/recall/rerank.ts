@@ -10,6 +10,7 @@ import type { IRerankerProvider } from '../../../rag/reranking/IRerankerService.
 import { RerankerService } from '../../../rag/reranking/RerankerService.js';
 import { LlmJudgeReranker } from '../../../rag/reranking/providers/LlmJudgeReranker.js';
 import {
+  isLocalRerankQueueFullError,
   LOCAL_RERANK_BACKOFF_MS,
   LocalRerankWorkerError,
 } from '../../../rag/reranking/providers/localRerankWorkerClient.js';
@@ -22,8 +23,8 @@ import { oncePerProcess, recallLog } from './log.js';
  * makes two phases of model calls, so it gets longer); `maxCandidates` is how many memories reach the provider, the
  * recall's best; `localMaxSequenceLength` is the default token limit per (query, memory) pair for `{ kind: 'local' }`
  * (cutting cross-encoder attention work on CPU while still fitting conversational queries and memory chunks);
- * `localMaxQueryChars` bounds long user turns before local cross-encoder tokenization so the query cannot consume the
- * whole sequence window and starve the candidate memory; after `failuresToBackOff` failures or timeouts in a row the
+ * `localMaxQueryChars` is the upper pre-IPC character bound before exact tokenizer-based query capping reserves at
+ * least half the sequence window for candidate memories; after `failuresToBackOff` failures or timeouts in a row the
  * rerank is skipped for `backoffMs`; and a reranked candidate's place is
  * `blendScore × its recall score + blendRerank × its rerank score`.
  */
@@ -32,7 +33,7 @@ export const RERANK_DEFAULTS = {
   llmTimeoutMs: 10_000,
   maxCandidates: 20,
   localMaxSequenceLength: 256,
-  localMaxQueryChars: 512,
+  localMaxQueryChars: 2048,
   failuresToBackOff: 3,
   backoffMs: LOCAL_RERANK_BACKOFF_MS,
   blendScore: 0.7,
@@ -40,19 +41,26 @@ export const RERANK_DEFAULTS = {
 } as const;
 
 const QUERY_ELLIPSIS = ' ... ';
-const MIN_LOCAL_QUERY_CHARS = 64;
+const MIN_LOCAL_SEQUENCE_TOKENS = 6;
 
 const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
 
 /**
- * Character budget for a local cross-encoder query so the candidate memory always keeps room inside
- * `maxSequenceLength`. At the default 256 tokens this is 512 characters (~128 WordPiece tokens, half the window);
- * smaller explicit `maxSequenceLength` values scale it down proportionally (floored at 64 characters).
+ * Lightweight pre-IPC character cap for a local cross-encoder query so very large pastes are trimmed before crossing
+ * the worker channel while leaving normal queries (including token-dense CJK text) intact for exact token capping in
+ * `LocalCrossEncoderSession`.
  */
-function localQueryCharLimit(maxSequenceLength: number | undefined): number {
-  const tokens = maxSequenceLength ?? RERANK_DEFAULTS.localMaxSequenceLength;
-  return Math.max(MIN_LOCAL_QUERY_CHARS, Math.min(RERANK_DEFAULTS.localMaxQueryChars, tokens * 2));
+function localQueryCharLimit(effectiveMaxSeq: number): number {
+  return Math.min(RERANK_DEFAULTS.localMaxQueryChars, effectiveMaxSeq * 4);
+}
+
+/**
+ * Maximum query tokens permitted for a local cross-encoder pass: reserves 3 special tokens (`[CLS]`, `[SEP]`, `[SEP]`)
+ * plus at least half of the sequence window for candidate memory text.
+ */
+function localMaxQueryTokens(effectiveMaxSeq: number): number {
+  return Math.max(1, Math.floor((effectiveMaxSeq - 3) / 2));
 }
 
 /**
@@ -308,6 +316,10 @@ export class RecallReranker {
    * disposed, or in failure back-off. Lets recall skip widening retrieval when no rerank pass will run.
    */
   canAttemptRerank(): boolean {
+    if (this.setting.kind === 'local') {
+      const effectiveMaxSeq = this.setting.maxSequenceLength ?? RERANK_DEFAULTS.localMaxSequenceLength;
+      if (effectiveMaxSeq < MIN_LOCAL_SEQUENCE_TOKENS) return false;
+    }
     return this.state === 'ready' && !this.disposed && Date.now() >= this.backoffUntil;
   }
 
@@ -351,6 +363,12 @@ export class RecallReranker {
     if (this.state !== 'ready') return skipped('loading');
     // The back-off's one line was written when it began.
     if (Date.now() < this.backoffUntil) return kept('backoff');
+    const localMaxSeq =
+      this.setting.kind === 'local'
+        ? (this.setting.maxSequenceLength ?? RERANK_DEFAULTS.localMaxSequenceLength)
+        : undefined;
+    // A sequence window under 6 tokens cannot fit [CLS], [SEP], [SEP], a query token, and candidate text.
+    if (localMaxSeq !== undefined && localMaxSeq < MIN_LOCAL_SEQUENCE_TOKENS) return kept('unavailable');
     const answered = (candidates: number, ms: number): MemoryRecallReranker => ({
       provider: this.kind,
       model: this.setting.model,
@@ -394,13 +412,17 @@ export class RecallReranker {
         }, timeoutMs);
       });
       const effectiveQuery =
-        this.setting.kind === 'local'
-          ? boundLocalRerankQuery(query, localQueryCharLimit(this.setting.maxSequenceLength))
+        localMaxSeq !== undefined
+          ? boundLocalRerankQuery(query, localQueryCharLimit(localMaxSeq))
           : query;
+      const params: Record<string, unknown> = { signal: abandoned.signal };
+      if (localMaxSeq !== undefined) {
+        params.maxQueryTokens = localMaxQueryTokens(localMaxSeq);
+      }
       const call = this.service.rerank(
         { query: effectiveQuery, documents: batch.map((d) => ({ id: d.id, content: d.content, originalScore: d.score })) },
         // Every candidate of the batch is scored: the service sends a provider at most 100 documents when told no limit.
-        { timeoutMs, maxDocuments: batch.length, signal: abandoned.signal, params: { signal: abandoned.signal } },
+        { timeoutMs, maxDocuments: batch.length, signal: abandoned.signal, params },
       );
       // The loser of the race must not reject unhandled.
       call.catch(() => undefined);
@@ -440,6 +462,11 @@ export class RecallReranker {
       if (error instanceof LocalRerankWorkerError && error.reason === 'load_failed') {
         this.logUnavailable('load_failed');
         return failed('unavailable');
+      }
+      // Queue-full rejections on a shared Node worker reflect transient admission load, not a broken model:
+      // keep the recall order with reason 'timeout' without tripping the 60-second failure back-off.
+      if (isLocalRerankQueueFullError(error)) {
+        return skipped('timeout');
       }
       return failed(error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'error');
     } finally {
