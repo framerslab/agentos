@@ -2294,4 +2294,322 @@ describe('SqlKnowledgeGraph', () => {
       expect(executed[3].sql).toMatch(/^RELEASE SAVEPOINT agentos_sp_\d+$/);
     });
   });
+
+  describe('grouped neighbor reads (getNeighborSummaries, countNeighbors, getRelationsToTopNeighbors)', () => {
+    it('matches grouping getRelations rows by summed weight and ascending id, with scope, label, unscoped, and brain isolation', async () => {
+      const { graph, brain, dbPath } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      // Seed entities
+      for (const id of ['center', 'n-b', 'n-a', 'n-c', 'n-legacy', 'n-other-scope', 'n-other-label', 'n-bad-json']) {
+        await graph.upsertEntity({
+          id,
+          type: 'concept',
+          label: id,
+          properties: {},
+          confidence: 1,
+          source: src,
+        });
+      }
+
+      // Parallel co_occurs edges in user:u1 (exact dyadic weights for float32/float64 parity):
+      // - n-b: two edges (0.25 + 0.25 = 0.5), one outgoing and one incoming
+      // - n-a: one edge (0.5) -> ties with n-b on weight, wins on ascending id ('n-a' < 'n-b')
+      // - n-c: one edge (0.25)
+      // - n-legacy: unscoped co_occurs edge (0.75)
+      // - n-other-scope: co_occurs edge in user:u2 (1.0)
+      // - n-other-label: related_to edge with label 'mentions' in user:u1 (1.0)
+      await graph.upsertRelation({
+        id: 'e-nb-1',
+        sourceId: 'center',
+        targetId: 'n-b',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 0.25,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u1', traceId: 't1' },
+      });
+      await graph.upsertRelation({
+        id: 'e-nb-2',
+        sourceId: 'n-b',
+        targetId: 'center',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 0.25,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u1', traceId: 't2' },
+      });
+      await graph.upsertRelation({
+        id: 'e-na-1',
+        sourceId: 'center',
+        targetId: 'n-a',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 0.5,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u1', traceId: 't3' },
+      });
+      await graph.upsertRelation({
+        id: 'e-nc-1',
+        sourceId: 'center',
+        targetId: 'n-c',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 0.25,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u1', traceId: 't4' },
+      });
+      await graph.upsertRelation({
+        id: 'e-legacy-1',
+        sourceId: 'center',
+        targetId: 'n-legacy',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 0.75,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { traceId: 't5' },
+      });
+      await graph.upsertRelation({
+        id: 'e-u2-1',
+        sourceId: 'center',
+        targetId: 'n-other-scope',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 1.0,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u2', traceId: 't6' },
+      });
+      await graph.upsertRelation({
+        id: 'e-label-1',
+        sourceId: 'center',
+        targetId: 'n-other-label',
+        type: 'related_to',
+        label: 'mentions',
+        weight: 1.0,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u1', traceId: 't7' },
+      });
+
+      // Insert a malformed non-JSON metadata row to verify SQLite's json_valid guard does not throw.
+      await brain.run(
+        `INSERT INTO ${brain.tables.knowledge_edges}
+          (brain_id, id, source_id, target_id, type, weight, bidirectional, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          brain.brainId,
+          'e-bad-json',
+          'center',
+          'n-bad-json',
+          'related_to',
+          1.0,
+          1,
+          '{"_label":"co_occurs","scopeKey":truncated',
+          Date.now(),
+        ],
+      );
+
+      // Second brain sharing the same SQLite file must stay isolated.
+      const otherBrain = await Brain.openSqlite(dbPath, { brainId: 'other-brain' });
+      openBrains.push({ brain: otherBrain, dbPath });
+      const otherGraph = new SqlKnowledgeGraph(otherBrain);
+      await otherGraph.initialize();
+      await otherGraph.upsertEntity({ id: 'center', type: 'concept', label: 'center', properties: {}, confidence: 1, source: src });
+      await otherGraph.upsertEntity({ id: 'n-other-brain', type: 'concept', label: 'other', properties: {}, confidence: 1, source: src });
+      await otherGraph.upsertRelation({
+        id: 'e-other-brain',
+        sourceId: 'center',
+        targetId: 'n-other-brain',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 9.0,
+        bidirectional: true,
+        confidence: 1,
+        source: src,
+        properties: { scopeKey: 'user:u1', traceId: 'tb' },
+      });
+
+      // Reference grouping from getRelations() for user:u1 (strict scope, includeUnscoped: false)
+      const allRels = await graph.getRelations('center', { direction: 'both', types: ['related_to'] });
+      const refStrict = new Map<string, { relationCount: number; totalWeight: number }>();
+      for (const r of allRels) {
+        if (r.label !== 'co_occurs' || r.properties?.scopeKey !== 'user:u1') continue;
+        const other = r.sourceId === 'center' ? r.targetId : r.sourceId;
+        const cur = refStrict.get(other) ?? { relationCount: 0, totalWeight: 0 };
+        cur.relationCount += 1;
+        cur.totalWeight += r.weight;
+        refStrict.set(other, cur);
+      }
+      const expectedStrict = [...refStrict.entries()]
+        .map(([id, agg]) => ({ id, ...agg }))
+        .sort((a, b) => b.totalWeight - a.totalWeight || (a.id < b.id ? -1 : 1));
+
+      const strictFilter = { types: ['related_to' as const], label: 'co_occurs', scopeKey: 'user:u1' };
+      const summariesStrict = await graph.getNeighborSummaries('center', strictFilter);
+      expect(summariesStrict).toEqual(expectedStrict);
+      expect(summariesStrict.map((s) => s.id)).toEqual(['n-a', 'n-b', 'n-c']);
+      expect(await graph.countNeighbors('center', { ...strictFilter, limit: 1 })).toBe(3);
+
+      // With includeUnscoped: true -> n-legacy (0.9) ranks first.
+      const withUnscopedFilter = { ...strictFilter, includeUnscoped: true };
+      const summariesWithUnscoped = await graph.getNeighborSummaries('center', withUnscopedFilter);
+      expect(summariesWithUnscoped.map((s) => s.id)).toEqual(['n-legacy', 'n-a', 'n-b', 'n-c']);
+      expect(await graph.countNeighbors('center', withUnscopedFilter)).toBe(4);
+
+      // getRelationsToTopNeighbors with limit: 2 returns all edges to n-a (1 edge) and n-b (2 edges) = 3 rows.
+      const topRels = await graph.getRelationsToTopNeighbors('center', { ...strictFilter, limit: 2 });
+      expect(topRels.map((r) => r.id).sort()).toEqual(['e-na-1', 'e-nb-1', 'e-nb-2']);
+
+      // Numeric scopeKey (non-string) is treated as unscoped, and Unicode-escaped JSON keys parse normally.
+      await graph.upsertEntity({ id: 'n-num-scope', type: 'concept', label: 'num', properties: {}, confidence: 1, source: src });
+      await graph.upsertEntity({ id: 'n-unicode-key', type: 'concept', label: 'uni', properties: {}, confidence: 1, source: src });
+      await brain.run(
+        `INSERT INTO ${brain.tables.knowledge_edges}
+          (brain_id, id, source_id, target_id, type, weight, bidirectional, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          brain.brainId,
+          'e-num-scope',
+          'center',
+          'n-num-scope',
+          'related_to',
+          2.0,
+          1,
+          JSON.stringify({ _label: 'co_occurs', _properties: { scopeKey: 123 } }),
+          Date.now(),
+          brain.brainId,
+          'e-unicode-key',
+          'center',
+          'n-unicode-key',
+          'related_to',
+          1.5,
+          1,
+          '{"\\u005flabel":"co_occurs","_properties":{"scopeKey":"user:u1"}}',
+          Date.now(),
+        ],
+      );
+      const strictAfterExtra = await graph.getNeighborSummaries('center', {
+        types: ['related_to'],
+        label: 'co_occurs',
+        scopeKey: 'user:u1',
+      });
+      // n-unicode-key matches user:u1; n-num-scope does NOT match '123' or 'user:u1' under strict scope.
+      expect(strictAfterExtra.map((s) => s.id)).toContain('n-unicode-key');
+      expect(strictAfterExtra.map((s) => s.id)).not.toContain('n-num-scope');
+      // Under includeUnscoped: true, n-num-scope (non-string scopeKey) is included as unscoped.
+      const unscopedAfterExtra = await graph.getNeighborSummaries('center', {
+        types: ['related_to'],
+        label: 'co_occurs',
+        scopeKey: 'user:u1',
+        includeUnscoped: true,
+      });
+      expect(unscopedAfterExtra.map((s) => s.id)).toContain('n-num-scope');
+    });
+
+    it('queryLiveCoOccursNeighbors handles >400 excludedTraceIds, >500 scopes, and per-edge activation thresholds', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+      const now = Date.now();
+
+      for (const id of ['seed', 'excl-target', 'subthresh-target', 'pass-target']) {
+        await graph.upsertEntity({ id, type: 'concept', label: id, properties: {}, confidence: 1, source: src });
+      }
+      for (const tid of ['t-excl-last', 't-sub-1', 't-sub-2', 't-pass']) {
+        await brain.run(
+          `INSERT INTO ${brain.tables.memory_traces}
+            (brain_id, id, type, scope, scope_id, content, strength, created_at, last_accessed, deleted, metadata)
+           VALUES (?, ?, 'semantic', 'user', 'u-target', 'body', 1, ?, ?, 0, '{}')`,
+          [brain.brainId, tid, now, now],
+        );
+      }
+
+      await graph.upsertEntityGraphBatch([], [
+        {
+          id: 'co-excl',
+          sourceId: 'seed',
+          targetId: 'excl-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 1.0,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-excl-last' },
+        },
+        // Two sub-threshold edges (0.15 + 0.15 = 0.30; at factor 0.5, each edge is 0.075 < 0.1, sum would be 0.15 >= 0.1).
+        {
+          id: 'co-sub-1',
+          sourceId: 'seed',
+          targetId: 'subthresh-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.15,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-sub-1' },
+        },
+        {
+          id: 'co-sub-2',
+          sourceId: 'seed',
+          targetId: 'subthresh-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.15,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-sub-2' },
+        },
+        // One threshold-passing edge (0.25 * 0.5 = 0.125 >= 0.1).
+        {
+          id: 'co-pass',
+          sourceId: 'seed',
+          targetId: 'pass-target',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.25,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+          properties: { scopeKey: 'user:u-target', traceId: 't-pass' },
+        },
+      ]);
+
+      // 450 excluded trace IDs (with 't-excl-last' past index 400) and 550 scopes (exceeding SQLite's 500 compound SELECT limit).
+      const excludedTraceIds = [...Array.from({ length: 449 }, (_, i) => `t-dummy-${i}`), 't-excl-last'];
+      const scopeKeys = [...Array.from({ length: 549 }, (_, i) => `user:u-dummy-${i}`), 'user:u-target'];
+
+      const res = await graph.queryLiveCoOccursNeighbors('seed', {
+        scopeKeys,
+        excludedTraceIds,
+        includeUnattributedLegacy: false,
+        limitPerScope: 16,
+        maxNodeDegree: 256,
+        edgeThreshold: { factor: 0.5, minContribution: 0.1 },
+      });
+
+      const entry = res.get('user:u-target');
+      expect(entry).toBeDefined();
+      // 'excl-target' was excluded despite being at index 449; 'subthresh-target' and 'pass-target' count toward degree = 2.
+      expect(entry!.degree).toBe(2);
+      // Per-edge threshold drops both 0.15 edges on 'subthresh-target'; only 'pass-target' (0.25) remains active.
+      expect(entry!.neighbors).toEqual([{ id: 'pass-target', weight: 0.25 }]);
+    });
+  });
 });

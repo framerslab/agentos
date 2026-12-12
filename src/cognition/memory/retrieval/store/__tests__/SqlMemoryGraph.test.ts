@@ -572,3 +572,76 @@ describe('SqlMemoryGraph — clear', () => {
     expect(graph2.edgeCount()).toBe(0);
   });
 });
+
+describe('SqlMemoryGraph — spreadingActivation walk bounds', () => {
+  it('honors maxNodes: 0, maxNodeDegree: 0, and maxNeighborsPerNode', async () => {
+    const { graph } = await createGraph();
+    await graph.addNode('s', nodeMeta());
+    await graph.addNode('n1', nodeMeta());
+    await graph.addNode('n2', nodeMeta());
+    await graph.addNode('n3', nodeMeta());
+
+    await graph.addEdge({ sourceId: 's', targetId: 'n1', type: 'SAME_TOPIC', weight: 0.9, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 's', targetId: 'n2', type: 'SAME_TOPIC', weight: 0.6, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 's', targetId: 'n3', type: 'SAME_TOPIC', weight: 0.3, createdAt: Date.now() });
+
+    expect(await graph.spreadingActivation(['s'], { maxNodes: 0 })).toEqual([]);
+    expect(await graph.spreadingActivation(['s'], { maxNodeDegree: 0 })).toEqual([]);
+
+    const capped = await graph.spreadingActivation(['s'], { maxNeighborsPerNode: 1 });
+    expect(capped.map((r) => r.memoryId)).toEqual(['n1']);
+  });
+
+  it('spends remaining maxNodes budget on strongest hop nodes and excludes seeds before maxNeighborsPerNode', async () => {
+    const { graph } = await createGraph();
+    for (const id of ['s', 'weak', 'strong', 'weak-child', 'strong-child']) {
+      await graph.addNode(id, nodeMeta());
+    }
+    // Insert weak edge before strong edge so naive FIFO would expand 'weak' first.
+    await graph.addEdge({ sourceId: 's', targetId: 'weak', type: 'SAME_TOPIC', weight: 0.5, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 's', targetId: 'strong', type: 'SAME_TOPIC', weight: 0.95, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 'weak', targetId: 'weak-child', type: 'SAME_TOPIC', weight: 0.9, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 'strong', targetId: 'strong-child', type: 'SAME_TOPIC', weight: 0.9, createdAt: Date.now() });
+
+    // Budget = 2 (seed 's' + 1 hop-1 node): must pick 'strong' over 'weak', and with maxNeighborsPerNode = 1 on 'strong',
+    // the back-edge 'strong' -> 's' (weight 0.95 > 0.9) must NOT consume the single propagation slot meant for 'strong-child'.
+    const res = await graph.spreadingActivation(['s'], {
+      maxDepth: 2,
+      maxNodes: 2,
+      maxNeighborsPerNode: 1,
+      decayPerHop: 0.2,
+    });
+    const ids = res.map((r) => r.memoryId);
+    expect(ids).toContain('strong');
+    expect(ids).toContain('strong-child');
+    expect(ids).not.toContain('weak-child');
+  });
+
+  it('coalesces repeated frontier nodes in the same hop before spending maxNodes budget', async () => {
+    const { graph } = await createGraph();
+    for (const id of ['S', 'A', 'B', 'C', 'X', 'Y', 'X-child', 'Y-child']) {
+      await graph.addNode(id, nodeMeta());
+    }
+    const now = Date.now();
+    await graph.addEdge({ sourceId: 'S', targetId: 'A', type: 'SAME_TOPIC', weight: 0.9, createdAt: now });
+    await graph.addEdge({ sourceId: 'S', targetId: 'B', type: 'SAME_TOPIC', weight: 0.8, createdAt: now });
+    await graph.addEdge({ sourceId: 'S', targetId: 'C', type: 'SAME_TOPIC', weight: 0.7, createdAt: now });
+    // Two paths reach X in hop 2 (B->X stronger than A->X); Y is reached via C->Y.
+    await graph.addEdge({ sourceId: 'A', targetId: 'X', type: 'SAME_TOPIC', weight: 0.8, createdAt: now });
+    await graph.addEdge({ sourceId: 'B', targetId: 'X', type: 'SAME_TOPIC', weight: 1.0, createdAt: now });
+    await graph.addEdge({ sourceId: 'C', targetId: 'Y', type: 'SAME_TOPIC', weight: 0.8, createdAt: now });
+    await graph.addEdge({ sourceId: 'X', targetId: 'X-child', type: 'SAME_TOPIC', weight: 0.9, createdAt: now });
+    await graph.addEdge({ sourceId: 'Y', targetId: 'Y-child', type: 'SAME_TOPIC', weight: 0.9, createdAt: now });
+
+    // Budget = 6: S (1) + A, B, C (3) + coalesced X and Y (2) -> expands both X and Y.
+    const res = await graph.spreadingActivation(['S'], {
+      maxDepth: 3,
+      maxNodes: 6,
+      decayPerHop: 0.5,
+      activationThreshold: 0.01,
+    });
+    const ids = res.map((r) => r.memoryId);
+    expect(ids).toContain('X-child');
+    expect(ids).toContain('Y-child');
+  });
+});

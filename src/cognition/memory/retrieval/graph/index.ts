@@ -11,7 +11,7 @@
 export * from './IMemoryGraph.js';
 export { GraphologyMemoryGraph } from './GraphologyMemoryGraph.js';
 export { KnowledgeGraphMemoryGraph } from './KnowledgeGraphMemoryGraph.js';
-export { spreadActivation } from './SpreadingActivation.js';
+export { spreadActivation, SPREADING_ACTIVATION_DEFAULTS } from './SpreadingActivation.js';
 export type { SpreadingActivationInput } from './SpreadingActivation.js';
 
 // Knowledge graph (absorbed from knowledge/)

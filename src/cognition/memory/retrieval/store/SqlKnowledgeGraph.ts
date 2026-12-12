@@ -28,6 +28,7 @@ import {
 import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
 import { heldBarrier, runInBarrierSavepoint } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
+import { MIND_FILER } from './mindFiled.js';
 import type {
   IKnowledgeGraph,
   KnowledgeEntity,
@@ -45,6 +46,8 @@ import type {
   KnowledgeGraphStats,
   KnowledgeSource,
   MemoryCopyFilter,
+  NeighborRelationFilter,
+  NeighborSummary,
 } from '../graph/knowledge/IKnowledgeGraph.js';
 import {
   COPY_KEY_PREFIX,
@@ -273,6 +276,43 @@ async function moveCopyToKey(db: { run: Brain['run'] }, brainId: string, id: str
 // ---------------------------------------------------------------------------
 // SqlKnowledgeGraph
 // ---------------------------------------------------------------------------
+
+/** Options for {@link SqlKnowledgeGraph.queryLiveCoOccursNeighbors}. */
+export interface LiveCoOccursNeighborsOptions {
+  /** Target scope keys (`scope:scopeId`) to resolve in one SQL read. */
+  scopeKeys: readonly string[];
+  /** Include unattributed legacy edges (no `scopeKey` and no `traceId`). True only when no explicit scopes were passed. */
+  includeUnattributedLegacy?: boolean;
+  /** Restrict trace-attributed edges to rows whose `memory_traces.metadata` carries `filedBy: 'mind'`. */
+  mindRowsOnly?: boolean;
+  /** Locally excluded trace IDs (tombstoned, delete-pending, or inactive in local cache). */
+  excludedTraceIds?: readonly string[];
+  /** Maximum ranked neighbours to return per scope (`Infinity` or undefined = uncapped). */
+  limitPerScope?: number;
+  /**
+   * Hub cutoff (`maxNodeDegree`). When finite and a scope's live distinct neighbour count exceeds this,
+   * only a single row is returned for that scope to carry `degree` without streaming all neighbours.
+   */
+  maxNodeDegree?: number;
+  /**
+   * Optional per-edge activation threshold (`factor = nodeActivation * decayPerHop`, `minContribution = activationThreshold`).
+   * When given, each deduplicated edge contributes its weight to the returned neighbour weight only if
+   * `factor * weight >= minContribution`, matching the per-edge threshold of `spreadActivation` while still ranking
+   * neighbours by total weight and counting all live neighbours in `degree`.
+   */
+  edgeThreshold?: {
+    factor: number;
+    minContribution: number;
+  };
+}
+
+/** Live, scope-validated, aggregated neighbour result for one scope from {@link SqlKnowledgeGraph.queryLiveCoOccursNeighbors}. */
+export interface ScopedLiveNeighborsResult {
+  /** Exact live, deduplicated distinct neighbour count for this scope. */
+  degree: number;
+  /** Top live neighbours aggregated by summed edge weight descending, then Unicode code-point id ascending. */
+  neighbors: Array<{ id: EntityId; weight: number }>;
+}
 
 /**
  * Persistent knowledge graph backed by SQLite via Brain.
@@ -626,6 +666,352 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const rows = await this.brain.all<EdgeRow>(sql, params);
 
     return rows.map((r) => this._rowToRelation(r));
+  }
+
+  /**
+   * The distinct neighbours of an entity among the edges a filter selects, grouped in SQL (one row per neighbour,
+   * not one per edge), by summed edge weight descending, then by id. Runs on SQLite and PostgreSQL.
+   *
+   * @param entityId - The entity whose neighbours to read.
+   * @param filter   - Which edges count: types, label, scope key, and how many neighbours to return.
+   */
+  async getNeighborSummaries(entityId: EntityId, filter: NeighborRelationFilter): Promise<NeighborSummary[]> {
+    const grouped = this._groupedNeighborsSql(entityId, filter);
+    const rows = await this.brain.all<{ other_id: string; relation_count: number | string; total_weight: number | string }>(
+      `${grouped.sql}${grouped.limitSql}`,
+      [...grouped.params, ...grouped.limitParams],
+    );
+    return rows.map((r) => ({
+      id: r.other_id,
+      // PostgreSQL returns COUNT as a bigint string and SUM over REAL as a number or a numeric string.
+      relationCount: Number(r.relation_count),
+      totalWeight: Number(r.total_weight),
+    }));
+  }
+
+  /**
+   * The number of distinct neighbours of an entity among the edges a filter selects (its `limit` is ignored),
+   * counted in SQL.
+   */
+  async countNeighbors(entityId: EntityId, filter: NeighborRelationFilter): Promise<number> {
+    const where = this._neighborEdgeWhere(entityId, filter);
+    const row = await this.brain.get<{ degree: number | string }>(
+      `SELECT COUNT(DISTINCT CASE WHEN source_id = ? THEN target_id ELSE source_id END) AS degree
+         FROM ${this.tables.knowledge_edges}
+        WHERE ${where.sql}`,
+      [entityId, ...where.params],
+    );
+    return Number(row?.degree ?? 0);
+  }
+
+  /**
+   * Every edge a filter selects between an entity and its `limit` strongest neighbours, as ranked by
+   * {@link getNeighborSummaries}, in one read.
+   */
+  async getRelationsToTopNeighbors(entityId: EntityId, filter: NeighborRelationFilter): Promise<KnowledgeRelation[]> {
+    const where = this._neighborEdgeWhere(entityId, filter);
+    const grouped = this._groupedNeighborsSql(entityId, filter);
+    const rows = await this.brain.all<EdgeRow>(
+      `SELECT * FROM ${this.tables.knowledge_edges}
+        WHERE ${where.sql}
+          AND (CASE WHEN source_id = ? THEN target_id ELSE source_id END) IN (
+            SELECT top_neighbors.other_id FROM (${grouped.sql}${grouped.limitSql}) top_neighbors
+          )`,
+      [...where.params, entityId, ...grouped.params, ...grouped.limitParams],
+    );
+    return rows.map((r) => this._rowToRelation(r));
+  }
+
+  /** Whether this knowledge graph is backed by the given `Brain` instance. */
+  isBackedByBrain(brain: Brain): boolean {
+    return this.brain === brain;
+  }
+
+  /**
+   * Resolves live, scope-validated, deduplicated `co_occurs` neighbours of `entityId` across one or more target
+   * scopes in a single SQL query joining `knowledge_edges` with `memory_traces`.
+   *
+   * - Filters out deleted/missing traces (`memory_traces.deleted != 0`), locally excluded traces, non-mind rows
+   *   (when `mindRowsOnly`), and legacy edges whose trace belongs to another scope BEFORE hub degree counting and
+   *   per-node neighbour capping.
+   * - Deduplicates legacy unscoped + backfilled scoped rows for the same `(scope, traceId, pair)` before summing.
+   * - Collapses recurring `(entityId, otherId)` co-occurrences across arbitrarily many traces into one aggregated
+   *   row per neighbour per scope.
+   * - Runs identically on SQLite and PostgreSQL 16+.
+   */
+  async queryLiveCoOccursNeighbors(
+    entityId: EntityId,
+    options: LiveCoOccursNeighborsOptions,
+  ): Promise<Map<string, ScopedLiveNeighborsResult>> {
+    const scopeKeys = [...new Set(options.scopeKeys)];
+    const result = new Map<string, ScopedLiveNeighborsResult>();
+    if (scopeKeys.length === 0) return result;
+
+    const { dialect } = this.brain.features;
+    const isPg = dialect.name === 'postgres';
+    const idOrder = isPg ? ' COLLATE "C"' : '';
+    const includeUnattributed = Boolean(options.includeUnattributedLegacy);
+    const excluded = options.excludedTraceIds ? [...new Set(options.excludedTraceIds)] : [];
+
+    const edgeLabelExpr = this._jsonStringExpr('e.metadata', '$._label');
+    const edgeScopeExpr = this._jsonStringExpr('e.metadata', '$._properties.scopeKey');
+    const traceIdExpr = this._jsonStringExpr('e.metadata', '$._properties.traceId');
+    const mtScopeIdExpr = this._jsonStringExpr('mt.metadata', '$.scopeId');
+    const mtFiledByExpr = this._jsonStringExpr('mt.metadata', '$.filedBy');
+
+    const mtScopeKeyExpr = `mt.scope || ':' || (CASE WHEN mt.scope_id IS NOT NULL AND mt.scope_id <> '' THEN mt.scope_id ELSE ${dialect.ifnull(mtScopeIdExpr, "''")} END)`;
+    const mindOnlyClause = options.mindRowsOnly ? `AND ${mtFiledByExpr} = '${MIND_FILER}'` : '';
+    const excludedClause =
+      excluded.length > 0
+        ? isPg
+          ? `AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CAST(? AS TEXT)::jsonb) AS ex(val) WHERE ex.val = r.trace_id)`
+          : `AND NOT EXISTS (SELECT 1 FROM json_each(?) ex WHERE CAST(ex.value AS TEXT) = r.trace_id)`
+        : '';
+    const targetScopesSql = isPg
+      ? `SELECT value AS scope_key FROM jsonb_array_elements_text(CAST(? AS TEXT)::jsonb) AS s(value)`
+      : `SELECT CAST(value AS TEXT) AS scope_key FROM json_each(?)`;
+
+    const hasEdgeThreshold = options.edgeThreshold !== undefined;
+    const floatCast = isPg ? 'CAST(? AS DOUBLE PRECISION)' : 'CAST(? AS REAL)';
+    const activeWeightExpr = hasEdgeThreshold
+      ? `SUM(CASE WHEN (${floatCast} * weight) >= ${floatCast} THEN weight ELSE 0 END)`
+      : 'SUM(weight)';
+    const thresholdParams: unknown[] = hasEdgeThreshold
+      ? [options.edgeThreshold!.factor, options.edgeThreshold!.minContribution]
+      : [];
+
+    const hasLimit = options.limitPerScope !== undefined && Number.isFinite(options.limitPerScope);
+    const limitVal = hasLimit ? Math.max(0, Math.floor(options.limitPerScope!)) : 0;
+    const hasMaxDegree = options.maxNodeDegree !== undefined && Number.isFinite(options.maxNodeDegree);
+    const maxDegVal = hasMaxDegree ? Math.floor(options.maxNodeDegree!) : 0;
+
+    let outerWhere = '';
+    const outerParams: unknown[] = [];
+    if (hasLimit && hasMaxDegree) {
+      outerWhere = 'WHERE (scope_degree > ? AND rank_in_scope = 1) OR (scope_degree <= ? AND rank_in_scope <= ?)';
+      outerParams.push(maxDegVal, maxDegVal, limitVal);
+    } else if (hasLimit) {
+      outerWhere = 'WHERE rank_in_scope <= ?';
+      outerParams.push(limitVal);
+    } else if (hasMaxDegree) {
+      outerWhere = 'WHERE scope_degree <= ? OR rank_in_scope = 1';
+      outerParams.push(maxDegVal);
+    }
+
+    const sql = `
+      WITH target_scopes AS (
+        ${targetScopesSql}
+      ),
+      raw_edges AS (
+        SELECT
+          e.id AS edge_id,
+          CASE WHEN e.source_id = ? THEN e.target_id ELSE e.source_id END AS other_id,
+          CASE WHEN e.source_id < e.target_id THEN e.source_id ELSE e.target_id END AS pair_a,
+          CASE WHEN e.source_id < e.target_id THEN e.target_id ELSE e.source_id END AS pair_b,
+          e.weight AS weight,
+          ${edgeScopeExpr} AS edge_scope,
+          ${traceIdExpr} AS trace_id
+        FROM ${this.tables.knowledge_edges} e
+        WHERE e.brain_id = ?
+          AND (e.source_id = ? OR e.target_id = ?)
+          AND e.type = 'related_to'
+          AND ${dialect.ifnull(edgeLabelExpr, 'e.type')} = 'co_occurs'
+      ),
+      validated AS (
+        SELECT
+          r.edge_id,
+          r.other_id,
+          r.pair_a,
+          r.pair_b,
+          r.weight,
+          r.trace_id,
+          CASE WHEN r.trace_id IS NOT NULL THEN ${mtScopeKeyExpr} ELSE r.edge_scope END AS effective_scope
+        FROM raw_edges r
+        LEFT JOIN ${this.tables.memory_traces} mt
+          ON r.trace_id IS NOT NULL
+         AND mt.brain_id = ?
+         AND mt.id = r.trace_id
+        WHERE
+          (
+            r.trace_id IS NOT NULL
+            AND mt.id IS NOT NULL
+            AND mt.deleted = 0
+            ${mindOnlyClause}
+            ${excludedClause}
+            AND (r.edge_scope IS NULL OR r.edge_scope = ${mtScopeKeyExpr})
+          )
+          OR (r.trace_id IS NULL AND r.edge_scope IS NOT NULL)
+          ${includeUnattributed ? 'OR (r.trace_id IS NULL AND r.edge_scope IS NULL)' : ''}
+      ),
+      scoped AS (
+        SELECT
+          ts.scope_key AS effective_scope,
+          v.edge_id,
+          v.other_id,
+          v.pair_a,
+          v.pair_b,
+          v.weight,
+          v.trace_id
+        FROM validated v
+        JOIN target_scopes ts
+          ON v.effective_scope = ts.scope_key
+          ${includeUnattributed ? 'OR v.effective_scope IS NULL' : ''}
+      ),
+      deduped AS (
+        SELECT
+          effective_scope,
+          other_id,
+          weight,
+          ROW_NUMBER() OVER (
+            PARTITION BY
+              effective_scope,
+              CASE WHEN trace_id IS NOT NULL THEN 1 ELSE 0 END,
+              CASE WHEN trace_id IS NOT NULL THEN trace_id ELSE edge_id END,
+              pair_a,
+              pair_b
+            ORDER BY edge_id ASC
+          ) AS rn
+        FROM scoped
+      ),
+      grouped AS (
+        SELECT
+          effective_scope,
+          other_id,
+          SUM(weight) AS total_weight,
+          ${activeWeightExpr} AS active_weight
+        FROM deduped
+        WHERE rn = 1
+        GROUP BY effective_scope, other_id
+      ),
+      ranked AS (
+        SELECT
+          effective_scope,
+          other_id,
+          total_weight,
+          active_weight,
+          COUNT(*) OVER (PARTITION BY effective_scope) AS scope_degree,
+          ROW_NUMBER() OVER (
+            PARTITION BY effective_scope
+            ORDER BY total_weight DESC, other_id${idOrder} ASC
+          ) AS rank_in_scope
+        FROM grouped
+      )
+      SELECT effective_scope, other_id, active_weight, scope_degree
+      FROM ranked
+      ${outerWhere}
+      ORDER BY effective_scope ASC, rank_in_scope ASC
+    `;
+
+    const params: unknown[] = [
+      JSON.stringify(scopeKeys),
+      entityId,
+      this.brain.brainId,
+      entityId,
+      entityId,
+      this.brain.brainId,
+      ...(excluded.length > 0 ? [JSON.stringify(excluded)] : []),
+      ...thresholdParams,
+      ...outerParams,
+    ];
+
+    const rows = await this.brain.all<{
+      effective_scope: string;
+      other_id: string;
+      active_weight: number | string;
+      scope_degree: number | string;
+    }>(sql, params);
+
+    for (const row of rows) {
+      const degree = Number(row.scope_degree);
+      let entry = result.get(row.effective_scope);
+      if (!entry) {
+        entry = { degree, neighbors: [] };
+        result.set(row.effective_scope, entry);
+      }
+      if (!hasMaxDegree || degree <= maxDegVal) {
+        const activeWeight = Number(row.active_weight);
+        if (activeWeight > 0) {
+          entry.neighbors.push({ id: row.other_id, weight: activeWeight });
+        }
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Safely extracts a JSON string field at `jsonPath` from `column` on both SQLite and PostgreSQL 16+.
+   * Malformed JSON or non-string JSON values (numbers, booleans, objects, arrays, null) evaluate to `NULL`
+   * without raising a parse error, and Unicode-escaped JSON keys (e.g. `\u005flabel`) parse normally.
+   */
+  private _jsonStringExpr(column: string, jsonPath: string): string {
+    const { dialect } = this.brain.features;
+    if (dialect.name === 'postgres') {
+      const jsonVal = dialect.jsonExtractAs(column, jsonPath, 'json');
+      const textVal = dialect.jsonExtractAs(column, jsonPath, 'text');
+      return `(CASE WHEN pg_input_is_valid(${column}, 'jsonb') THEN CASE WHEN jsonb_typeof(${jsonVal}) = 'string' THEN ${textVal} END END)`;
+    }
+    const textVal = dialect.jsonExtractAs(column, jsonPath, 'text');
+    return `(CASE WHEN json_valid(${column}) = 1 THEN CASE WHEN json_type(${column}, '${jsonPath}') = 'text' THEN ${textVal} END END)`;
+  }
+
+  /**
+   * The `WHERE` clause that selects the edges of a grouped neighbour read: the Brain's edges that touch the entity,
+   * of the filter's types, label and scope key. The label and scope key live in the `metadata` JSON (`_label`,
+   * `_properties.scopeKey`) and are validated as JSON strings on both SQLite and PostgreSQL so malformed metadata
+   * never fails the read and non-string values are treated as absent.
+   */
+  private _neighborEdgeWhere(entityId: EntityId, filter: NeighborRelationFilter): { sql: string; params: unknown[] } {
+    const { dialect } = this.brain.features;
+    const clauses: string[] = ['brain_id = ?', '(source_id = ? OR target_id = ?)'];
+    const params: unknown[] = [this.brain.brainId, entityId, entityId];
+
+    if (filter.types && filter.types.length > 0) {
+      clauses.push(`type IN (${filter.types.map(() => '?').join(', ')})`);
+      params.push(...filter.types);
+    }
+    if (filter.label !== undefined) {
+      // `_rowToRelation` reads a missing `_label` as the row's type.
+      const label = this._jsonStringExpr('metadata', '$._label');
+      clauses.push(`${dialect.ifnull(label, 'type')} = ?`);
+      params.push(filter.label);
+    }
+    if (filter.scopeKey !== undefined) {
+      const scopeKeyExpr = this._jsonStringExpr('metadata', '$._properties.scopeKey');
+      if (filter.includeUnscoped) {
+        clauses.push(`(${scopeKeyExpr} = ? OR ${scopeKeyExpr} IS NULL)`);
+        params.push(filter.scopeKey);
+      } else {
+        clauses.push(`${scopeKeyExpr} = ?`);
+        params.push(filter.scopeKey);
+      }
+    }
+    return { sql: clauses.join(' AND '), params };
+  }
+
+  /** The grouped neighbour read, without and with its `LIMIT`, with the bindings of each part. */
+  private _groupedNeighborsSql(
+    entityId: EntityId,
+    filter: NeighborRelationFilter,
+  ): { sql: string; params: unknown[]; limitSql: string; limitParams: unknown[] } {
+    const where = this._neighborEdgeWhere(entityId, filter);
+    const hasLimit = filter.limit !== undefined && Number.isFinite(filter.limit);
+    // Ties break by id in code-unit order on both engines, as SQLite compares text; PostgreSQL's default collation
+    // follows the locale, which orders punctuation such as the dashes in entity ids differently.
+    const idOrder = this.brain.features.dialect.name === 'postgres' ? ' COLLATE "C"' : '';
+    return {
+      sql: `SELECT n.other_id AS other_id, COUNT(*) AS relation_count, SUM(n.weight) AS total_weight
+              FROM (
+                SELECT CASE WHEN source_id = ? THEN target_id ELSE source_id END AS other_id, weight
+                  FROM ${this.tables.knowledge_edges}
+                 WHERE ${where.sql}
+              ) n
+             GROUP BY n.other_id
+             ORDER BY total_weight DESC, n.other_id${idOrder} ASC`,
+      params: [entityId, ...where.params],
+      limitSql: hasLimit ? ' LIMIT ?' : '',
+      limitParams: hasLimit ? [Math.max(0, Math.floor(filter.limit!))] : [],
+    };
   }
 
   /**

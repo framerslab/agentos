@@ -34,6 +34,7 @@
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 import type { Brain } from './Brain.js';
+import { capNeighbors, compareCodePoints } from '../graph/SpreadingActivation.js';
 import type {
   IMemoryGraph,
   MemoryEdge,
@@ -79,12 +80,15 @@ interface EdgeRow {
 // Defaults
 // ---------------------------------------------------------------------------
 
-/** Default spreading activation parameters (ACT-R reasonable defaults). */
+/** Default spreading activation parameters (ACT-R reasonable defaults + walk bounds). */
 const SA_DEFAULTS: Required<SpreadingActivationConfig> = {
   maxDepth: 3,
   decayPerHop: 0.5,
   activationThreshold: 0.1,
   maxResults: 20,
+  maxNodes: 64,
+  maxNeighborsPerNode: 16,
+  maxNodeDegree: 256,
 };
 
 /** Node type discriminator stored in knowledge_nodes.type. */
@@ -405,10 +409,17 @@ export class SqlMemoryGraph implements IMemoryGraph {
     seedIds: string[],
     config?: SpreadingActivationConfig,
   ): Promise<ActivatedNode[]> {
-    const { maxDepth, decayPerHop, activationThreshold, maxResults } = {
+    const cfg = {
       ...SA_DEFAULTS,
       ...config,
     };
+    const maxDepth = cfg.maxDepth;
+    const decayPerHop = cfg.decayPerHop;
+    const activationThreshold = cfg.activationThreshold;
+    const maxResults = cfg.maxResults;
+    const maxNodes = cfg.maxNodes ?? SA_DEFAULTS.maxNodes;
+    const maxNeighborsPerNode = cfg.maxNeighborsPerNode ?? SA_DEFAULTS.maxNeighborsPerNode;
+    const maxNodeDegree = cfg.maxNodeDegree ?? SA_DEFAULTS.maxNodeDegree;
 
     const seedSet = new Set(seedIds);
 
@@ -423,33 +434,61 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
     /**
      * BFS queue entry.
-     * `seedOrigin` is the seed node that started this particular activation wave.
+     * `seedOrigins` tracks every seed node whose wave reached this entry in the current hop.
      */
     interface QueueEntry {
       nodeId: string;
       activation: number;
       depth: number;
-      seedOrigin: string;
+      seedOrigins: Set<string>;
     }
 
-    const queue: QueueEntry[] = [];
+    let currentWave = new Map<string, QueueEntry>();
 
-    // Initialise the queue with each seed at full activation.
+    // Initialise the first hop with each unique seed at full activation.
     for (const seedId of seedIds) {
-      if (!this._nodes.has(seedId)) continue;
-      queue.push({ nodeId: seedId, activation: 1.0, depth: 0, seedOrigin: seedId });
+      if (!this._nodes.has(seedId) || currentWave.has(seedId)) continue;
+      currentWave.set(seedId, {
+        nodeId: seedId,
+        activation: 1.0,
+        depth: 0,
+        seedOrigins: new Set([seedId]),
+      });
     }
 
-    // Process the queue. The MAX_QUEUE_SIZE guard prevents unbounded growth
-    // when dense graphs cause many "better path" re-enqueues.
-    while (queue.length > 0) {
-      const { nodeId, activation, depth, seedOrigin } = queue.shift()!;
+    let attempted = 0;
 
-      // Propagate to neighbours if we have headroom.
-      if (depth < maxDepth && activation >= activationThreshold) {
+    // Process hop-by-hop. Coalescing by nodeId per hop ensures repeated paths
+    // into the same node only consume one maxNodes attempt while retaining the
+    // best activation and full seed attribution.
+    while (currentWave.size > 0) {
+      const budgetLeft = maxNodes - attempted;
+      if (budgetLeft <= 0) break;
+
+      const eligible: QueueEntry[] = [];
+      for (const entry of currentWave.values()) {
+        if (entry.depth < maxDepth && entry.activation >= activationThreshold) {
+          eligible.push(entry);
+        }
+      }
+      if (eligible.length === 0) break;
+
+      const waveToExpand =
+        eligible.length > budgetLeft
+          ? [...eligible]
+              .sort((a, b) => b.activation - a.activation || compareCodePoints(a.nodeId, b.nodeId))
+              .slice(0, budgetLeft)
+          : eligible;
+
+      const nextWave = new Map<string, QueueEntry>();
+
+      for (const { nodeId, activation, depth, seedOrigins } of waveToExpand) {
+        attempted++;
+
+        const nonSeedIncident: Array<{ id: string; weight: number }> = [];
+        const distinctNeighbors = new Set<string>();
         for (const edge of this._edges.values()) {
           let neighbourId: string | null = null;
-
           if (edge.sourceId === nodeId) {
             neighbourId = edge.targetId;
           } else if (edge.targetId === nodeId) {
@@ -457,49 +496,66 @@ export class SqlMemoryGraph implements IMemoryGraph {
             // associative priming flows both ways in memory research.
             neighbourId = edge.sourceId;
           }
-
           if (neighbourId === null) continue;
-          if (seedSet.has(neighbourId)) continue; // don't activate seeds
+          // Full incident degree (including seeds) drives hub detection.
+          distinctNeighbors.add(neighbourId);
+          // Exclude seeds before applying maxNeighborsPerNode so seed edges never consume a propagation slot.
+          if (!seedSet.has(neighbourId)) {
+            nonSeedIncident.push({ id: neighbourId, weight: edge.weight });
+          }
+        }
 
-          const newActivation = activation * (1 - decayPerHop) * edge.weight;
+        if (distinctNeighbors.size > maxNodeDegree) continue;
+        const capped = capNeighbors(nonSeedIncident, maxNeighborsPerNode);
+
+        for (const neighbour of capped) {
+          const neighbourId = neighbour.id;
+
+          const newActivation = activation * (1 - decayPerHop) * neighbour.weight;
           if (newActivation < activationThreshold) continue;
 
           const existing = visited.get(neighbourId);
+          let shouldEnqueue = false;
           if (existing) {
+            for (const origin of seedOrigins) {
+              existing.activatedBy.add(origin);
+            }
             if (newActivation > existing.activation) {
               // Better path found — update and re-enqueue.
               existing.activation = newActivation;
               existing.depth = depth + 1;
-              existing.activatedBy.add(seedOrigin);
-              if (queue.length < MAX_QUEUE_SIZE) {
-                queue.push({
-                  nodeId: neighbourId,
-                  activation: newActivation,
-                  depth: depth + 1,
-                  seedOrigin,
-                });
-              }
-            } else {
-              // Just attribute this seed to the existing entry.
-              existing.activatedBy.add(seedOrigin);
+              shouldEnqueue = true;
             }
           } else {
             visited.set(neighbourId, {
               activation: newActivation,
               depth: depth + 1,
-              activatedBy: new Set([seedOrigin]),
+              activatedBy: new Set(seedOrigins),
             });
-            if (queue.length < MAX_QUEUE_SIZE) {
-              queue.push({
-                nodeId: neighbourId,
-                activation: newActivation,
-                depth: depth + 1,
-                seedOrigin,
-              });
+            shouldEnqueue = true;
+          }
+
+          const queued = nextWave.get(neighbourId);
+          if (queued) {
+            for (const origin of seedOrigins) {
+              queued.seedOrigins.add(origin);
             }
+            if (shouldEnqueue && newActivation > queued.activation) {
+              queued.activation = newActivation;
+              queued.depth = depth + 1;
+            }
+          } else if (shouldEnqueue && nextWave.size < MAX_QUEUE_SIZE) {
+            nextWave.set(neighbourId, {
+              nodeId: neighbourId,
+              activation: newActivation,
+              depth: depth + 1,
+              seedOrigins: new Set(seedOrigins),
+            });
           }
         }
       }
+
+      currentWave = nextWave;
     }
 
     // Convert to ActivatedNode[], sort descending by activation, cap at maxResults.
