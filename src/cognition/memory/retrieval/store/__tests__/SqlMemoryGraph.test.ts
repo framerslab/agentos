@@ -572,3 +572,23 @@ describe('SqlMemoryGraph — clear', () => {
     expect(graph2.edgeCount()).toBe(0);
   });
 });
+
+describe('SqlMemoryGraph — spreadingActivation walk bounds', () => {
+  it('honors maxNodes: 0, maxNodeDegree: 0, and maxNeighborsPerNode', async () => {
+    const { graph } = await createGraph();
+    await graph.addNode('s', nodeMeta());
+    await graph.addNode('n1', nodeMeta());
+    await graph.addNode('n2', nodeMeta());
+    await graph.addNode('n3', nodeMeta());
+
+    await graph.addEdge({ sourceId: 's', targetId: 'n1', type: 'SAME_TOPIC', weight: 0.9, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 's', targetId: 'n2', type: 'SAME_TOPIC', weight: 0.6, createdAt: Date.now() });
+    await graph.addEdge({ sourceId: 's', targetId: 'n3', type: 'SAME_TOPIC', weight: 0.3, createdAt: Date.now() });
+
+    expect(await graph.spreadingActivation(['s'], { maxNodes: 0 })).toEqual([]);
+    expect(await graph.spreadingActivation(['s'], { maxNodeDegree: 0 })).toEqual([]);
+
+    const capped = await graph.spreadingActivation(['s'], { maxNeighborsPerNode: 1 });
+    expect(capped.map((r) => r.memoryId)).toEqual(['n1']);
+  });
+});

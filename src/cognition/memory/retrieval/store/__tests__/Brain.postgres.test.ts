@@ -1599,5 +1599,75 @@ describeIfPostgres('Brain.openPostgres', () => {
 
     const topRels = await kg.getRelationsToTopNeighbors('center', { ...strictFilter, limit: 2 });
     expect(topRels.map((r) => r.id).sort()).toEqual(['pg-na-1', 'pg-nb-1', 'pg-nb-2']);
+
+    // Malformed JSON, non-string scopeKey, and Unicode-escaped JSON keys on PostgreSQL 16.
+    await kg.upsertEntity({ id: 'ent-bad-json', type: 'concept', label: 'bad', properties: {}, confidence: 1, source: src });
+    await kg.upsertEntity({ id: 'ent-num-scope', type: 'concept', label: 'num', properties: {}, confidence: 1, source: src });
+    await kg.upsertEntity({ id: 'ent-unicode-key', type: 'concept', label: 'uni', properties: {}, confidence: 1, source: src });
+    await brain.run(
+      `INSERT INTO ${brain.tables.knowledge_edges}
+        (brain_id, id, source_id, target_id, type, weight, bidirectional, metadata, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        brainId,
+        'pg-bad-json',
+        'center',
+        'ent-bad-json',
+        'related_to',
+        5.0,
+        1,
+        '{"_label":"co_occurs","scopeKey":truncated',
+        Date.now(),
+        brainId,
+        'pg-num-scope',
+        'center',
+        'ent-num-scope',
+        'related_to',
+        2.0,
+        1,
+        JSON.stringify({ _label: 'co_occurs', _properties: { scopeKey: 123 } }),
+        Date.now(),
+        brainId,
+        'pg-unicode-key',
+        'center',
+        'ent-unicode-key',
+        'related_to',
+        1.5,
+        1,
+        '{"\\u005flabel":"co_occurs","_properties":{"scopeKey":"user:u1"}}',
+        Date.now(),
+      ],
+    );
+
+    const strictPg = await kg.getNeighborSummaries('center', strictFilter);
+    expect(strictPg.map((s) => s.id)).toContain('ent-unicode-key');
+    expect(strictPg.map((s) => s.id)).not.toContain('ent-num-scope');
+    expect(strictPg.map((s) => s.id)).not.toContain('ent-bad-json');
+
+    // Verify queryLiveCoOccursNeighbors joins memory_traces on PostgreSQL 16, filtering deleted/out-of-scope traces
+    // and collapsing recurring traces in one multi-scope query.
+    const now = Date.now();
+    await brain.run(
+      `INSERT INTO ${brain.tables.memory_traces}
+        (brain_id, id, type, scope, scope_id, content, strength, created_at, last_accessed, deleted, metadata)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        brainId, 't1', 'semantic', 'user', 'u1', 'live 1', 1, now, now, 0, '{}',
+        brainId, 't2', 'semantic', 'user', 'u1', 'deleted 2', 1, now, now, 1, '{}',
+        brainId, 't3', 'semantic', 'user', 'u1', 'live 3', 1, now, now, 0, '{}',
+      ],
+    );
+    const live = await kg.queryLiveCoOccursNeighbors('center', {
+      scopeKeys: ['user:u1', 'user:u2'],
+      includeUnattributedLegacy: false,
+      limitPerScope: 10,
+      maxNodeDegree: 256,
+    });
+    const u1Live = live.get('user:u1');
+    expect(u1Live).toBeDefined();
+    // t2 was deleted so ent_a has weight 0.25 (only t1), ent-a has 0.5 (t3), ent-unicode-key (no traceId, scoped) has 1.5;
+    // t4 (ent-c) has no memory_traces row so it is excluded; ent-legacy (t5) has no trace row so excluded.
+    expect(u1Live!.neighbors.map((n) => n.id)).toEqual(['ent-unicode-key', 'ent-a', 'ent_a']);
+    expect(u1Live!.degree).toBe(3);
   });
 });

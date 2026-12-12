@@ -34,6 +34,7 @@
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 import type { Brain } from './Brain.js';
+import { capNeighbors } from '../graph/SpreadingActivation.js';
 import type {
   IMemoryGraph,
   MemoryEdge,
@@ -79,18 +80,15 @@ interface EdgeRow {
 // Defaults
 // ---------------------------------------------------------------------------
 
-/**
- * Default spreading activation parameters (ACT-R reasonable defaults). This graph walks its own in-memory edge map
- * and reads no store per node, so the walk bounds of the shared walk (`maxNodes`, `maxNeighborsPerNode`,
- * `maxNodeDegree`) do not apply here.
- */
-const SA_DEFAULTS: Required<
-  Pick<SpreadingActivationConfig, 'maxDepth' | 'decayPerHop' | 'activationThreshold' | 'maxResults'>
-> = {
+/** Default spreading activation parameters (ACT-R reasonable defaults + walk bounds). */
+const SA_DEFAULTS: Required<SpreadingActivationConfig> = {
   maxDepth: 3,
   decayPerHop: 0.5,
   activationThreshold: 0.1,
   maxResults: 20,
+  maxNodes: 64,
+  maxNeighborsPerNode: 16,
+  maxNodeDegree: 256,
 };
 
 /** Node type discriminator stored in knowledge_nodes.type. */
@@ -411,10 +409,17 @@ export class SqlMemoryGraph implements IMemoryGraph {
     seedIds: string[],
     config?: SpreadingActivationConfig,
   ): Promise<ActivatedNode[]> {
-    const { maxDepth, decayPerHop, activationThreshold, maxResults } = {
+    const cfg = {
       ...SA_DEFAULTS,
       ...config,
     };
+    const maxDepth = cfg.maxDepth;
+    const decayPerHop = cfg.decayPerHop;
+    const activationThreshold = cfg.activationThreshold;
+    const maxResults = cfg.maxResults;
+    const maxNodes = cfg.maxNodes ?? SA_DEFAULTS.maxNodes;
+    const maxNeighborsPerNode = cfg.maxNeighborsPerNode ?? SA_DEFAULTS.maxNeighborsPerNode;
+    const maxNodeDegree = cfg.maxNodeDegree ?? SA_DEFAULTS.maxNodeDegree;
 
     const seedSet = new Set(seedIds);
 
@@ -446,6 +451,8 @@ export class SqlMemoryGraph implements IMemoryGraph {
       queue.push({ nodeId: seedId, activation: 1.0, depth: 0, seedOrigin: seedId });
     }
 
+    let attempted = 0;
+
     // Process the queue. The MAX_QUEUE_SIZE guard prevents unbounded growth
     // when dense graphs cause many "better path" re-enqueues.
     while (queue.length > 0) {
@@ -453,9 +460,13 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
       // Propagate to neighbours if we have headroom.
       if (depth < maxDepth && activation >= activationThreshold) {
+        if (attempted >= maxNodes) break;
+        attempted++;
+
+        const incident: Array<{ id: string; weight: number }> = [];
+        const distinctNeighbors = new Set<string>();
         for (const edge of this._edges.values()) {
           let neighbourId: string | null = null;
-
           if (edge.sourceId === nodeId) {
             neighbourId = edge.targetId;
           } else if (edge.targetId === nodeId) {
@@ -463,11 +474,19 @@ export class SqlMemoryGraph implements IMemoryGraph {
             // associative priming flows both ways in memory research.
             neighbourId = edge.sourceId;
           }
-
           if (neighbourId === null) continue;
+          distinctNeighbors.add(neighbourId);
+          incident.push({ id: neighbourId, weight: edge.weight });
+        }
+
+        if (distinctNeighbors.size > maxNodeDegree) continue;
+        const capped = capNeighbors(incident, maxNeighborsPerNode);
+
+        for (const neighbour of capped) {
+          const neighbourId = neighbour.id;
           if (seedSet.has(neighbourId)) continue; // don't activate seeds
 
-          const newActivation = activation * (1 - decayPerHop) * edge.weight;
+          const newActivation = activation * (1 - decayPerHop) * neighbour.weight;
           if (newActivation < activationThreshold) continue;
 
           const existing = visited.get(neighbourId);

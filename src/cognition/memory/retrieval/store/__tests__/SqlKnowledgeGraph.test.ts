@@ -2473,6 +2473,51 @@ describe('SqlKnowledgeGraph', () => {
       // getRelationsToTopNeighbors with limit: 2 returns all edges to n-a (1 edge) and n-b (2 edges) = 3 rows.
       const topRels = await graph.getRelationsToTopNeighbors('center', { ...strictFilter, limit: 2 });
       expect(topRels.map((r) => r.id).sort()).toEqual(['e-na-1', 'e-nb-1', 'e-nb-2']);
+
+      // Numeric scopeKey (non-string) is treated as unscoped, and Unicode-escaped JSON keys parse normally.
+      await graph.upsertEntity({ id: 'n-num-scope', type: 'concept', label: 'num', properties: {}, confidence: 1, source: src });
+      await graph.upsertEntity({ id: 'n-unicode-key', type: 'concept', label: 'uni', properties: {}, confidence: 1, source: src });
+      await brain.run(
+        `INSERT INTO ${brain.tables.knowledge_edges}
+          (brain_id, id, source_id, target_id, type, weight, bidirectional, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          brain.brainId,
+          'e-num-scope',
+          'center',
+          'n-num-scope',
+          'related_to',
+          2.0,
+          1,
+          JSON.stringify({ _label: 'co_occurs', _properties: { scopeKey: 123 } }),
+          Date.now(),
+          brain.brainId,
+          'e-unicode-key',
+          'center',
+          'n-unicode-key',
+          'related_to',
+          1.5,
+          1,
+          '{"\\u005flabel":"co_occurs","_properties":{"scopeKey":"user:u1"}}',
+          Date.now(),
+        ],
+      );
+      const strictAfterExtra = await graph.getNeighborSummaries('center', {
+        types: ['related_to'],
+        label: 'co_occurs',
+        scopeKey: 'user:u1',
+      });
+      // n-unicode-key matches user:u1; n-num-scope does NOT match '123' or 'user:u1' under strict scope.
+      expect(strictAfterExtra.map((s) => s.id)).toContain('n-unicode-key');
+      expect(strictAfterExtra.map((s) => s.id)).not.toContain('n-num-scope');
+      // Under includeUnscoped: true, n-num-scope (non-string scopeKey) is included as unscoped.
+      const unscopedAfterExtra = await graph.getNeighborSummaries('center', {
+        types: ['related_to'],
+        label: 'co_occurs',
+        scopeKey: 'user:u1',
+        includeUnscoped: true,
+      });
+      expect(unscopedAfterExtra.map((s) => s.id)).toContain('n-num-scope');
     });
   });
 });

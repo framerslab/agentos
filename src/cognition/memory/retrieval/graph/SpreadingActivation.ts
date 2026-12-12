@@ -66,9 +66,26 @@ export const SPREADING_ACTIVATION_DEFAULTS: Readonly<Required<SpreadingActivatio
 // ---------------------------------------------------------------------------
 
 /**
- * Keeps the edges to a node's `cap` strongest distinct neighbours, ranked by summed edge weight, ties by id.
- * Edge order is kept, and every edge to a kept neighbour is kept, so a node with no more than `cap` distinct
- * neighbours returns its edges unchanged.
+ * Compares two strings in Unicode code-point order, matching UTF-8 byte order
+ * (SQLite `BINARY` and PostgreSQL `COLLATE "C"`) including astral characters above `U+FFFF`.
+ */
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+/**
+ * Keeps the edges to a node's `cap` strongest distinct neighbours, ranked by summed edge weight, ties by id
+ * in Unicode code-point order. Edge order is kept, and every edge to a kept neighbour is kept, so a node with no
+ * more than `cap` distinct neighbours returns its edges unchanged.
  *
  * @internal
  */
@@ -84,7 +101,7 @@ export function capNeighbors(
   if (totals.size <= floored) return [...neighbors];
   const kept = new Set(
     [...totals.entries()]
-      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .sort((a, b) => b[1] - a[1] || compareCodePoints(a[0], b[0]))
       .slice(0, floored)
       .map(([id]) => id),
   );

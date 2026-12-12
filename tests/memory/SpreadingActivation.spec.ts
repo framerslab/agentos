@@ -206,7 +206,7 @@ describe('SpreadingActivation', () => {
       expect(ids.has('D0_0')).toBe(false);
     });
 
-    it('ranks capped neighbors by summed edge weight with ascending id tie-break', async () => {
+    it('ranks capped neighbors by summed edge weight with Unicode code-point ascending id tie-break', async () => {
       const multiEdge: Record<string, Array<{ id: string; weight: number }>> = {
         S: [
           { id: 'N_b', weight: 0.4 },
@@ -224,6 +224,20 @@ describe('SpreadingActivation', () => {
       });
 
       expect(result.map((r) => r.memoryId).sort()).toEqual(['N_a', 'N_b']);
+
+      // Astral code point U+10000 vs BMP U+E000: UTF-8 / code-point order puts U+E000 before U+10000
+      // (matching SQLite BINARY and PostgreSQL COLLATE "C"), unlike UTF-16 code-unit order.
+      const bmp = '\uE000';
+      const astral = '\u{10000}';
+      const unicodeResult = await spreadActivation({
+        seedIds: ['S'],
+        getNeighbors: () => [
+          { id: astral, weight: 0.8 },
+          { id: bmp, weight: 0.8 },
+        ],
+        config: { maxDepth: 1, maxNeighborsPerNode: 1, maxResults: 10 },
+      });
+      expect(unicodeResult.map((r) => r.memoryId)).toEqual([bmp]);
     });
 
     it('activates a hub node above maxNodeDegree but refuses to expand it (with getDegree and without)', async () => {
