@@ -14,7 +14,7 @@
  * @internal
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import type { StorageAdapter, StorageParameters } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf } from './adapterAlias.js';
 
 /** A lock held by the work it runs; `held` turns false once that work has settled. */
@@ -101,21 +101,28 @@ let activeTransactions: AsyncLocalStorage<readonly ActiveTransaction[]> | undefi
  * Runs `work` while recording `trx` as the active transaction for `adapter` in this async context.
  * Marks the entry inactive as soon as `work` settles so detached continuations never reuse an ended transaction.
  *
+ * When `options.guard` is not `false`, passes a guarded view of `trx` to `work` whose direct
+ * `run`/`get`/`all`/`exec`/`batch` calls share the same FIFO queue as {@link runWithSavepoint},
+ * preventing concurrent direct writes on `trx` from overlapping with or being undone by a batch
+ * savepoint rollback.
+ *
  * @internal
  */
 export function runWithActiveTransaction<T>(
   adapter: StorageAdapter,
   trx: StorageAdapter,
-  work: () => Promise<T>,
+  work: (trx: StorageAdapter) => Promise<T>,
+  options?: { guard?: boolean },
 ): Promise<T> {
   const physical = physicalAdapterOf(adapter);
   activeTransactions ??= new AsyncLocalStorage<readonly ActiveTransaction[]>();
   const store = activeTransactions;
   const current = store.getStore() ?? [];
   const entry: ActiveTransaction = { adapter: physical, trx, active: true };
+  const handle = options?.guard === false ? trx : guardTransactionHandle(trx);
   return store.run([entry, ...current], async () => {
     try {
-      return await work();
+      return await work(handle);
     } finally {
       entry.active = false;
     }
@@ -141,20 +148,88 @@ interface HeldSavepoint {
   held: boolean;
 }
 
-/** Per-transaction-handle promise tail serializing sibling savepoint lifecycles. */
-const savepointTails = new WeakMap<StorageAdapter, Promise<void>>();
+/**
+ * Per-transaction-handle FIFO promise tail shared by direct guarded handle operations and
+ * {@link runWithSavepoint}. Serializing both on one tail guarantees that an in-flight direct write
+ * completes before a subsequent savepoint opens, and a direct write issued while a savepoint is
+ * open waits until the savepoint releases or rolls back — so a savepoint rollback never undoes
+ * an unrelated direct write on the outer transaction handle.
+ */
+const transactionQueues = new WeakMap<StorageAdapter, Promise<void>>();
 
-/** Savepoints held by the current async context so nested savepoints run without waiting on themselves. */
+/** Cached guarded proxy per raw transaction handle. */
+const guardedHandles = new WeakMap<StorageAdapter, StorageAdapter>();
+
+/** Savepoints held by the current async context so nested savepoints and in-savepoint writes never deadlock. */
 let heldSavepoints: AsyncLocalStorage<readonly HeldSavepoint[]> | undefined;
 
 /** Monotonic sequence for savepoint names so nested or sequential savepoints never collide. */
 let savepointSeq = 0;
 
+/** Whether the current async context is executing inside an active savepoint on `rawTrx`. */
+function isInsideSavepoint(rawTrx: StorageAdapter): boolean {
+  return Boolean(heldSavepoints?.getStore()?.some((entry) => entry.trx === rawTrx && entry.held));
+}
+
+/** Enqueues `task` onto the FIFO queue for `rawTrx` so operations run one after another. */
+function enqueueOnTransaction<T>(rawTrx: StorageAdapter, task: () => Promise<T>): Promise<T> {
+  const run = (transactionQueues.get(rawTrx) ?? Promise.resolve()).then(task);
+  transactionQueues.set(
+    rawTrx,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
+}
+
 /**
- * Runs `work` inside a SQL `SAVEPOINT` on `trx`, serializing sibling savepoints on the same
- * transaction handle so concurrent calls inside one outer `Brain.transaction()` never interleave
- * LIFO `SAVEPOINT` / `RELEASE SAVEPOINT` lifecycles. Nested calls from within `work` on the same
- * handle execute immediately as inner savepoints without deadlocking.
+ * Returns a transparent proxy over `rawTrx` whose `run`/`get`/`all`/`exec`/`batch` methods
+ * serialize with {@link runWithSavepoint} on the same handle when called outside an active
+ * savepoint context.
+ */
+function guardTransactionHandle(rawTrx: StorageAdapter): StorageAdapter {
+  const existing = guardedHandles.get(rawTrx);
+  if (existing) return existing;
+  const runSerialized = <R>(op: () => Promise<R>): Promise<R> =>
+    isInsideSavepoint(rawTrx) ? op() : enqueueOnTransaction(rawTrx, op);
+  const proxy: StorageAdapter = new Proxy(rawTrx, {
+    get(target, property) {
+      if (property === 'run' && typeof target.run === 'function') {
+        return (sql: string, params?: StorageParameters) => runSerialized(() => target.run(sql, params));
+      }
+      if (property === 'get' && typeof target.get === 'function') {
+        return <R = unknown>(sql: string, params?: StorageParameters) =>
+          runSerialized(() => target.get<R>(sql, params));
+      }
+      if (property === 'all' && typeof target.all === 'function') {
+        return <R = unknown>(sql: string, params?: StorageParameters) =>
+          runSerialized(() => target.all<R>(sql, params));
+      }
+      if (property === 'exec' && typeof target.exec === 'function') {
+        return (sql: string) => runSerialized(() => target.exec(sql));
+      }
+      if (property === 'batch') {
+        const own = Reflect.get(target, property, target) as unknown;
+        if (typeof own !== 'function') return own;
+        return (operations: unknown) =>
+          runSerialized(() => (own as (ops: unknown) => Promise<unknown>).call(target, operations));
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  guardedHandles.set(rawTrx, proxy);
+  return proxy;
+}
+
+/**
+ * Runs `work` inside a SQL `SAVEPOINT` on `trx`, sharing a FIFO queue with direct statements
+ * on the guarded `Brain.transaction()` handle so concurrent writes never overlap with or get
+ * undone by a savepoint rollback, and sibling savepoints never interleave LIFO lifecycles.
+ * Nested calls from within `work` on the same handle execute immediately as inner savepoints
+ * without deadlocking.
  *
  * Works identically on SQLite (`better-sqlite3` / `sql.js`) and PostgreSQL. On failure, rolls back
  * to and releases the savepoint so partial writes are undone and the outer transaction remains usable.
@@ -191,7 +266,7 @@ export function runWithSavepoint<T>(
   }
 
   const entry: HeldSavepoint = { trx, held: false };
-  const run = (savepointTails.get(trx) ?? Promise.resolve()).then(() => {
+  return enqueueOnTransaction(trx, () => {
     entry.held = true;
     return store.run([...held, entry], async () => {
       try {
@@ -201,12 +276,4 @@ export function runWithSavepoint<T>(
       }
     });
   });
-  savepointTails.set(
-    trx,
-    run.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
-  return run;
 }

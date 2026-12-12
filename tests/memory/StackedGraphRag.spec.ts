@@ -2174,7 +2174,9 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
           `SELECT id FROM ${brain2.tables.knowledge_edges} WHERE brain_id = ? AND id LIKE 'co:%'`,
           [brain2.brainId],
         );
-        expect(remainingCoOccurs).toHaveLength(1);
+        expect(remainingCoOccurs.map((r) => r.id)).toEqual([
+          `co:user:rehyd-u1:${t2.id}:cobalt-vault:zephyr-engine`,
+        ]);
         expect(await kg2.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).toHaveLength(0);
         const remaining = await kg2.getRelations('zephyr-engine', { direction: 'both', types: ['related_to'] });
         expect(remaining).toHaveLength(1);
@@ -2303,6 +2305,102 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     expect(await kg.getRelations('e1')).toHaveLength(0);
   });
 
+  it('commits KnowledgeGraph entity index updates atomically after async embedding generation', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const slowEmbedder = {
+      initialize: async () => {},
+      generateEmbeddings: async (req: { texts: string | string[] }) => {
+        await firstGate;
+        const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+        return {
+          embeddings: texts.map(() => [0.5, 0.5, 0, 0]),
+          modelId: 'slow-test',
+          providerId: 'test',
+          usage: { inputTokens: 0, totalTokens: 0 },
+        };
+      },
+      getEmbeddingModelInfo: async () => undefined,
+      getEmbeddingDimension: async () => 4,
+      checkHealth: async () => ({ isHealthy: true }),
+      shutdown: async () => {},
+    } as unknown as IEmbeddingManager;
+
+    const kg = new KnowledgeGraph({ embeddingManager: slowEmbedder });
+    await kg.initialize();
+    const now = new Date().toISOString();
+
+    // Seed e1 under concept / owner-a (precomputed embedding avoids hitting slowEmbedder).
+    await kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'e1',
+          type: 'concept',
+          label: 'Alpha',
+          properties: {},
+          embedding: [1, 0, 0, 0],
+          ownerId: 'owner-a',
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+        },
+      ],
+      [],
+    );
+
+    // Start batch 1 changing e1 to person / owner-b without an embedding (pauses on slowEmbedder).
+    const batch1 = kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'e1',
+          type: 'person',
+          label: 'Alpha Person',
+          properties: {},
+          ownerId: 'owner-b',
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+        },
+      ],
+      [],
+    );
+
+    // Interleave batch 2 storing e1 under location / owner-c while batch 1 awaits embedding generation.
+    await kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'e1',
+          type: 'location',
+          label: 'Alpha Place',
+          properties: {},
+          embedding: [0, 1, 0, 0],
+          ownerId: 'owner-c',
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+        },
+      ],
+      [],
+    );
+
+    releaseFirst();
+    await batch1;
+
+    const finalEntity = await kg.getEntity('e1');
+    expect(finalEntity?.type).toBe('person');
+    expect(finalEntity?.ownerId).toBe('owner-b');
+    expect(finalEntity?.embedding).toEqual([0.5, 0.5, 0, 0]);
+
+    // Internal type and owner secondary indexes must hold e1 ONLY under person / owner-b (zero stale C/A entries).
+    const entityByType = (kg as any).entityByType as Map<string, Set<string>>;
+    const entitiesByOwner = (kg as any).entitiesByOwner as Map<string, Set<string>>;
+    expect(entityByType.get('person')?.has('e1')).toBe(true);
+    expect(entityByType.get('location')?.has('e1')).toBe(false);
+    expect(entityByType.get('concept')?.has('e1')).toBe(false);
+    expect(entitiesByOwner.get('owner-b')?.has('e1')).toBe(true);
+    expect(entitiesByOwner.get('owner-c')?.has('e1')).toBe(false);
+    expect(entitiesByOwner.get('owner-a')?.has('e1')).toBe(false);
+  });
+
   it('streams explicit caller-supplied entity lists above the extractor cap in bounded relation chunks', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-large-entities-'));
     const dbPath = path.join(dir, 'brain.sqlite');
@@ -2355,6 +2453,90 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         expect(stats.totalRelations).toBe(2_415);
       } finally {
         batchSpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a transient relation-chunk failure and continues flushing later chunks after a persistent chunk error', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-chunk-recovery-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-chunk-recovery' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'rec-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('rec-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const origBatch = kg.upsertEntityGraphBatch.bind(kg);
+      const largeEntities = Array.from({ length: 70 }, (_, idx) => `Recover Entity ${String(idx).padStart(2, '0')}`);
+
+      try {
+        // Case 1: transient failure on first attempt of relation chunk 0 succeeds on bounded retry.
+        let failOnce = true;
+        const retrySpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+          if (entities.length === 0 && relations.length === 2_000 && failOnce) {
+            failOnce = false;
+            throw new Error('transient chunk 0 lock');
+          }
+          return origBatch(entities, relations);
+        });
+
+        await mgr.encode('Transient failure on streamed chunk 0 recovers on retry.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'rec-u1',
+          type: 'semantic',
+          entities: largeEntities,
+        });
+        // 1 entity flush + 2 attempts for chunk 0 + 1 attempt for chunk 1 = 4 calls, all 2,415 edges persisted.
+        expect(retrySpy).toHaveBeenCalledTimes(4);
+        expect((await kg.getStats()).totalRelations).toBe(2_415);
+        retrySpy.mockRestore();
+
+        // Case 2: persistent failure on chunk 0 warns and STILL flushes chunk 1 (415 edges) instead of aborting.
+        const persistEntities = Array.from({ length: 70 }, (_, idx) => `Persist Entity ${String(idx).padStart(2, '0')}`);
+        const persistSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+          if (entities.length === 0 && relations.length === 2_000) {
+            throw new Error('persistent chunk 0 failure');
+          }
+          return origBatch(entities, relations);
+        });
+
+        await mgr.encode('Persistent chunk 0 failure still writes chunk 1.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'rec-u2',
+          type: 'semantic',
+          entities: persistEntities,
+        });
+        // 1 entity flush + 2 attempts for chunk 0 + 1 attempt for chunk 1 = 4 calls.
+        expect(persistSpy).toHaveBeenCalledTimes(4);
+        // Chunk 1 (415 edges) persisted on top of the 2,415 edges from Case 1.
+        expect((await kg.getStats()).totalRelations).toBe(2_415 + 415);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('entity-graph relation chunk 0'));
+        persistSpy.mockRestore();
+      } finally {
+        warnSpy.mockRestore();
         await mgr.shutdown();
         await vs.shutdown();
         await brain.close();

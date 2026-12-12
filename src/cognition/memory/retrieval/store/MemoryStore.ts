@@ -4731,7 +4731,8 @@ export class MemoryStore {
     // - `scopeKey` isolates tenants so identical entity pairs across different users never merge or bleed signals.
     // - `traceId` preserves additive co-occurrence weight across multiple traces while keeping re-hydration of the
     //   same trace idempotent, and lets read-side filtering ignore edges from deleted or re-filed traces.
-    if (typeof kg.upsertEntityGraphBatch === 'function') {
+    const batchUpsert = kg.upsertEntityGraphBatch;
+    if (typeof batchUpsert === 'function') {
       type CoOccursRelationInput = {
         id: string;
         sourceId: string;
@@ -4746,61 +4747,86 @@ export class MemoryStore {
       };
       const totalPairs = (ids.length * (ids.length - 1)) / 2;
       const budget = MemoryStore.ENTITY_GRAPH_RELATION_BATCH_BUDGET;
-      try {
-        if (totalPairs <= budget) {
-          const relationInputs: CoOccursRelationInput[] = [];
-          for (let i = 0; i < ids.length; i++) {
-            for (let j = i + 1; j < ids.length; j++) {
-              const a = ids[i] < ids[j] ? ids[i] : ids[j];
-              const b = ids[i] < ids[j] ? ids[j] : ids[i];
-              relationInputs.push({
-                id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
-                sourceId: a,
-                targetId: b,
-                type: 'related_to',
-                label: 'co_occurs',
-                weight: 1,
-                bidirectional: true,
-                confidence: 1,
-                source: { type: 'conversation', timestamp: now },
-                properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
-              });
-            }
-          }
-          await kg.upsertEntityGraphBatch(entityInputs, relationInputs);
-        } else {
-          // Large caller-supplied entity list: flush all entities first so foreign keys on
-          // `knowledge_edges` are satisfied, then stream relation chunks bounded by `budget`.
-          await kg.upsertEntityGraphBatch(entityInputs, []);
-          let relationChunk: CoOccursRelationInput[] = [];
-          for (let i = 0; i < ids.length; i++) {
-            for (let j = i + 1; j < ids.length; j++) {
-              const a = ids[i] < ids[j] ? ids[i] : ids[j];
-              const b = ids[i] < ids[j] ? ids[j] : ids[i];
-              relationChunk.push({
-                id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
-                sourceId: a,
-                targetId: b,
-                type: 'related_to',
-                label: 'co_occurs',
-                weight: 1,
-                bidirectional: true,
-                confidence: 1,
-                source: { type: 'conversation', timestamp: now },
-                properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
-              });
-              if (relationChunk.length >= budget) {
-                await kg.upsertEntityGraphBatch([], relationChunk);
-                relationChunk = [];
-              }
-            }
-          }
-          if (relationChunk.length > 0) {
-            await kg.upsertEntityGraphBatch([], relationChunk);
+      if (totalPairs <= budget) {
+        const relationInputs: CoOccursRelationInput[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          for (let j = i + 1; j < ids.length; j++) {
+            const a = ids[i] < ids[j] ? ids[i] : ids[j];
+            const b = ids[i] < ids[j] ? ids[j] : ids[i];
+            relationInputs.push({
+              id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
+              sourceId: a,
+              targetId: b,
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: { type: 'conversation', timestamp: now },
+              properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
+            });
           }
         }
+        try {
+          await batchUpsert.call(kg, entityInputs, relationInputs);
+        } catch {
+          // Non-critical.
+        }
+        return;
+      }
+
+      // Large caller-supplied entity list: flush all entities first as a prerequisite so foreign
+      // keys on `knowledge_edges` are satisfied, then stream relation chunks bounded by `budget`.
+      try {
+        await batchUpsert.call(kg, entityInputs, []);
       } catch {
-        // Non-critical.
+        // Non-critical; skip relation flushes when prerequisite entity rows could not be persisted.
+        return;
+      }
+
+      const flushRelationChunk = async (chunk: CoOccursRelationInput[], chunkIndex: number): Promise<void> => {
+        try {
+          await batchUpsert.call(kg, [], chunk);
+        } catch {
+          try {
+            // Deterministic edge IDs make a single bounded retry idempotent for transient failures.
+            await batchUpsert.call(kg, [], chunk);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.warn(
+              `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${chunk.length} edges) failed for trace ${trace.id}: ${message}`,
+            );
+          }
+        }
+      };
+
+      let chunkIndex = 0;
+      let relationChunk: CoOccursRelationInput[] = [];
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          const a = ids[i] < ids[j] ? ids[i] : ids[j];
+          const b = ids[i] < ids[j] ? ids[j] : ids[i];
+          relationChunk.push({
+            id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
+            sourceId: a,
+            targetId: b,
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: { type: 'conversation', timestamp: now },
+            properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
+          });
+          if (relationChunk.length >= budget) {
+            await flushRelationChunk(relationChunk, chunkIndex);
+            chunkIndex += 1;
+            relationChunk = [];
+          }
+        }
+      }
+      if (relationChunk.length > 0) {
+        await flushRelationChunk(relationChunk, chunkIndex);
       }
       return;
     }

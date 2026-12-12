@@ -1133,7 +1133,7 @@ describeIfPostgres('Brain.openPostgres', () => {
     expect(await kg.getEntity('pg-sp-partial')).toBeUndefined();
   });
 
-  it('SqlKnowledgeGraph.upsertEntityGraphBatch serializes concurrent batches on one PostgreSQL adapter and avoids deadlocks across reversed-order connections', async () => {
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch isolates concurrent batches on one PostgreSQL adapter and avoids deadlocks across reversed-order connections', async () => {
     const brainId = uniqueBrainId();
     const brainA = await Brain.openPostgres(POSTGRES_URL!, { brainId });
     const brainB = await Brain.openPostgres(POSTGRES_URL!, { brainId });

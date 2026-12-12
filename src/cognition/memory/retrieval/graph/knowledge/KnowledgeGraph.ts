@@ -84,44 +84,80 @@ export class KnowledgeGraph implements IKnowledgeGraph {
   async upsertEntity(
     entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }
   ): Promise<KnowledgeEntity> {
-    const now = new Date().toISOString();
-    const existing = entityInput.id ? this.entities.get(entityInput.id) : undefined;
+    const id = entityInput.id || `entity-${uuidv4()}`;
+    const embedding = await this.resolveEntityEmbedding(id, entityInput);
+    const entity = this.commitEntitySync(id, entityInput, embedding, new Date().toISOString());
+    this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
+    return entity;
+  }
 
+  /**
+   * Generates a missing embedding via the configured `embeddingManager` before any in-memory
+   * map or secondary-index mutation runs, so concurrent upserts cannot interleave between
+   * stale-index removal and entity storage.
+   */
+  private async resolveEntityEmbedding(
+    id: EntityId,
+    entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
+  ): Promise<number[] | undefined> {
+    if (entityInput.embedding || !this.embeddingManager) {
+      return entityInput.embedding;
+    }
+    try {
+      const embedResult = await this.embeddingManager.generateEmbeddings({
+        texts: `${entityInput.label} ${JSON.stringify(entityInput.properties)}`,
+      });
+      return embedResult.embeddings[0];
+    } catch (error) {
+      this.logger?.warn?.('Failed to generate entity embedding', { entityId: id, error });
+      return undefined;
+    }
+  }
+
+  /**
+   * Synchronously reads the current entity, removes stale type/owner index memberships,
+   * stores the replacement, and updates secondary indexes with no `await` between steps.
+   */
+  private commitEntitySync(
+    id: EntityId,
+    entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
+    embedding: number[] | undefined,
+    now: string,
+  ): KnowledgeEntity {
+    const existing = this.entities.get(id);
     const entity: KnowledgeEntity = {
       ...entityInput,
-      id: entityInput.id || `entity-${uuidv4()}`,
+      id,
+      ...(embedding !== undefined ? { embedding } : {}),
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
 
-    // Generate embedding if not provided and embedding manager available
-    if (!entity.embedding && this.embeddingManager) {
-      try {
-        const embedResult = await this.embeddingManager.generateEmbeddings({
-          texts: `${entity.label} ${JSON.stringify(entity.properties)}`,
-        });
-        entity.embedding = embedResult.embeddings[0];
-      } catch (error) {
-        this.logger?.warn?.('Failed to generate entity embedding', { entityId: entity.id, error });
-      }
+    if (existing && existing.type !== entity.type) {
+      this.entityByType.get(existing.type)?.delete(entity.id);
+    }
+    if (existing?.ownerId && existing.ownerId !== entity.ownerId) {
+      this.entitiesByOwner.get(existing.ownerId)?.delete(entity.id);
     }
 
     this.entities.set(entity.id, entity);
 
-    // Update indexes
-    if (!this.entityByType.has(entity.type)) {
-      this.entityByType.set(entity.type, new Set());
+    let typeSet = this.entityByType.get(entity.type);
+    if (!typeSet) {
+      typeSet = new Set();
+      this.entityByType.set(entity.type, typeSet);
     }
-    this.entityByType.get(entity.type)!.add(entity.id);
+    typeSet.add(entity.id);
 
     if (entity.ownerId) {
-      if (!this.entitiesByOwner.has(entity.ownerId)) {
-        this.entitiesByOwner.set(entity.ownerId, new Set());
+      let ownerSet = this.entitiesByOwner.get(entity.ownerId);
+      if (!ownerSet) {
+        ownerSet = new Set();
+        this.entitiesByOwner.set(entity.ownerId, ownerSet);
       }
-      this.entitiesByOwner.get(entity.ownerId)!.add(entity.id);
+      ownerSet.add(entity.id);
     }
 
-    this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
     return entity;
   }
 
@@ -310,49 +346,14 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     const now = new Date().toISOString();
 
     for (const entityInput of entities) {
-      const existing = entityInput.id ? this.entities.get(entityInput.id) : undefined;
-      if (!entityInput.embedding && this.embeddingManager) {
-        // Delegate entities lacking a precomputed embedding to `upsertEntity` so the configured
-        // embeddingManager generates and attaches the vector before storing. Clear stale type/owner
-        // index entries first so this path keeps the same secondary-index invariants as the inline path.
-        if (existing && existing.type !== entityInput.type) {
-          this.entityByType.get(existing.type)?.delete(existing.id);
-        }
-        if (existing?.ownerId && existing.ownerId !== entityInput.ownerId) {
-          this.entitiesByOwner.get(existing.ownerId)?.delete(existing.id);
-        }
-        await this.upsertEntity(entityInput);
-        continue;
-      }
-      const entity: KnowledgeEntity = {
-        ...entityInput,
-        id: entityInput.id || `entity-${uuidv4()}`,
-        createdAt: existing?.createdAt || now,
-        updatedAt: now,
-      };
-      if (existing && existing.type !== entity.type) {
-        this.entityByType.get(existing.type)?.delete(entity.id);
-      }
-      if (existing?.ownerId && existing.ownerId !== entity.ownerId) {
-        this.entitiesByOwner.get(existing.ownerId)?.delete(entity.id);
-      }
-      this.entities.set(entity.id, entity);
-
-      let typeSet = this.entityByType.get(entity.type);
-      if (!typeSet) {
-        typeSet = new Set();
-        this.entityByType.set(entity.type, typeSet);
-      }
-      typeSet.add(entity.id);
-
-      if (entity.ownerId) {
-        let ownerSet = this.entitiesByOwner.get(entity.ownerId);
-        if (!ownerSet) {
-          ownerSet = new Set();
-          this.entitiesByOwner.set(entity.ownerId, ownerSet);
-        }
-        ownerSet.add(entity.id);
-      }
+      const id = entityInput.id || `entity-${uuidv4()}`;
+      // Generate any missing embedding before reading `this.entities` or mutating secondary
+      // indexes; then commit synchronously via `commitEntitySync` with no `await` in between.
+      const embedding =
+        !entityInput.embedding && this.embeddingManager
+          ? await this.resolveEntityEmbedding(id, entityInput)
+          : entityInput.embedding;
+      this.commitEntitySync(id, entityInput, embedding, now);
     }
 
     for (const relationInput of relations) {

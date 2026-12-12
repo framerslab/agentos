@@ -55,11 +55,7 @@ import {
   RELATIONSHIP_TABLES,
 } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
-import {
-  runWithActiveTransaction,
-  serializeTransactionsOn,
-  withAdapterTransactionLock,
-} from './adapterTransactionLock.js';
+import { runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
 import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
@@ -821,10 +817,6 @@ export class Brain {
     readonly tablePrefix: string,
   ) {
     this.tables = brainTableNames(tablePrefix);
-    // PostgresAdapter holds one mutable transactionalClient per adapter instance,
-    // so serialize every library-owned transaction on this physical PostgreSQL adapter
-    // regardless of whether the Brain was opened via openPostgres, openWithAdapter, or a souled store.
-    serializeTransactionsOn(adapter);
     this._adapter = routedAdapter(adapter);
     this._features = features;
     this.#brainId = brainId;
@@ -1219,7 +1211,14 @@ export class Brain {
    */
   async transaction<T>(fn: (trx: StorageAdapter) => Promise<T>): Promise<T> {
     return withAdapterTransactionLock(this._adapter, () =>
-      this._adapter.transaction((trx) => runWithActiveTransaction(this._adapter, trx, () => fn(trx))),
+      this._adapter.transaction((trx) =>
+        runWithActiveTransaction(
+          this._adapter,
+          trx,
+          (guardedTrx) => fn(guardedTrx),
+          { guard: !heldBarrier(this._adapter) },
+        ),
+      ),
     );
   }
 

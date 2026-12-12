@@ -1385,6 +1385,82 @@ describe('SqlKnowledgeGraph', () => {
       expect(await graph.getRelations('sib-a')).toHaveLength(1);
     });
 
+    it('preserves concurrent direct writes on the outer Brain.transaction() handle when a batch savepoint rolls back', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      await brain.transaction(async (trx) => {
+        // Order A: direct write starts first; failing batch starts while the direct write is in flight.
+        const directBefore = trx.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'direct_before', 'survived'],
+        );
+        const failAfterDirect = graph.upsertEntityGraphBatch(
+          [{ id: 'race-node-1', type: 'concept', label: 'Race 1', properties: {}, confidence: 1, source: src }],
+          [
+            {
+              id: 'race-bad-edge-1',
+              sourceId: 'race-node-1',
+              targetId: 'missing-race-target-1',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        );
+        const [resBefore, resFail1] = await Promise.allSettled([directBefore, failAfterDirect]);
+        expect(resBefore.status).toBe('fulfilled');
+        expect(resFail1.status).toBe('rejected');
+
+        // Order B: failing batch opens its SAVEPOINT first (advance a microtask so SAVEPOINT is active),
+        // then a direct write on `trx` starts while the savepoint is open before the FK failure rolls it back.
+        const failBeforeDirect = graph.upsertEntityGraphBatch(
+          [{ id: 'race-node-2', type: 'concept', label: 'Race 2', properties: {}, confidence: 1, source: src }],
+          [
+            {
+              id: 'race-bad-edge-2',
+              sourceId: 'race-node-2',
+              targetId: 'missing-race-target-2',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        );
+        await Promise.resolve();
+        const directDuring = trx.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'direct_during', 'survived'],
+        );
+        const [resFail2, resDuring] = await Promise.allSettled([failBeforeDirect, directDuring]);
+        expect(resFail2.status).toBe('rejected');
+        expect(resDuring.status).toBe('fulfilled');
+      });
+
+      // Both direct writes must be committed; neither rolled-back batch may leave partial nodes.
+      const beforeRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'direct_before'],
+      );
+      const duringRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'direct_during'],
+      );
+      expect(beforeRow?.value).toBe('survived');
+      expect(duringRow?.value).toBe('survived');
+      expect(await graph.getEntity('race-node-1')).toBeUndefined();
+      expect(await graph.getEntity('race-node-2')).toBeUndefined();
+    });
+
     it('emits sorted Postgres-safe chunked ON CONFLICT SQL and reuses active transactions through routedAdapter', async () => {
       const executed: Array<{ sql: string; params?: unknown[] }> = [];
       const physicalAdapter: any = {
