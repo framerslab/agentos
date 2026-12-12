@@ -2545,4 +2545,166 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('falls back to per-entity upserts on batch failure so healthy entities and their co_occurs edge still persist', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-entity-fallback-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-entity-fallback' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'ef-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('ef-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const origBatch = kg.upsertEntityGraphBatch.bind(kg);
+      const origUpsertEntity = kg.upsertEntity.bind(kg);
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+        if (entities.some((e) => e.id === 'entity-broken')) {
+          throw new Error('simulated batch entity failure');
+        }
+        return origBatch(entities, relations);
+      });
+      const entitySpy = vi.spyOn(kg, 'upsertEntity').mockImplementation(async (entity) => {
+        if (entity.id === 'entity-broken') {
+          throw new Error('simulated single entity failure');
+        }
+        return origUpsertEntity(entity);
+      });
+
+      try {
+        const trace = await mgr.encode('Entity Alpha links to Entity Broken and Entity Gamma.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'err-u1',
+          type: 'semantic',
+          entities: ['Entity Alpha', 'Entity Broken', 'Entity Gamma'],
+        });
+
+        expect((await kg.getEntity('entity-alpha'))?.label).toBe('Entity Alpha');
+        expect((await kg.getEntity('entity-gamma'))?.label).toBe('Entity Gamma');
+        expect(await kg.getEntity('entity-broken')).toBeUndefined();
+
+        const survivingEdges = await brain.all<{ id: string }>(
+          `SELECT id FROM ${brain.tables.knowledge_edges} WHERE brain_id = ? AND id LIKE 'co:%'`,
+          [brain.brainId],
+        );
+        expect(survivingEdges.map((r) => r.id)).toEqual([
+          `co:user:err-u1:${trace.id}:entity-alpha:entity-gamma`,
+        ]);
+      } finally {
+        batchSpy.mockRestore();
+        entitySpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps KnowledgeGraph.upsertEntity synchronous without embedding wait, snapshots inputs, and stamps commit-time updatedAt', async () => {
+    let releaseEmbed!: () => void;
+    const embedGate = new Promise<void>((resolve) => {
+      releaseEmbed = resolve;
+    });
+    const embeddedTexts: string[] = [];
+    const slowEmbedder = {
+      initialize: async () => {},
+      generateEmbeddings: async (req: { texts: string | string[] }) => {
+        const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+        embeddedTexts.push(...texts);
+        await embedGate;
+        return {
+          embeddings: texts.map(() => [0.25, 0.75, 0, 0]),
+          modelId: 'slow-test',
+          providerId: 'test',
+          usage: { inputTokens: 0, totalTokens: 0 },
+        };
+      },
+      getEmbeddingModelInfo: async () => undefined,
+      getEmbeddingDimension: async () => 4,
+      checkHealth: async () => ({ isHealthy: true }),
+      shutdown: async () => {},
+    } as unknown as IEmbeddingManager;
+
+    const kg = new KnowledgeGraph({ embeddingManager: slowEmbedder });
+    await kg.initialize();
+    const now = new Date().toISOString();
+
+    // 1. Supplied embedding commits synchronously before yielding, so an immediate clear() empties it.
+    const syncUpsert = kg.upsertEntity({
+      id: 'sync-e1',
+      type: 'concept',
+      label: 'Sync Entity',
+      properties: {},
+      embedding: [1, 0, 0, 0],
+      confidence: 1,
+      source: { type: 'conversation', timestamp: now },
+    });
+    await kg.clear();
+    await syncUpsert;
+    expect(await kg.getEntity('sync-e1')).toBeUndefined();
+
+    // 2. Snapshot input before async embedding wait AND stamp updatedAt at commit time (>= createdAt).
+    const mutableInput = {
+      id: 'snap-e1',
+      type: 'concept' as const,
+      label: 'Original Label',
+      properties: { tag: 'v1' },
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+    };
+    const waitingBatch = kg.upsertEntityGraphBatch([mutableInput], []);
+
+    // Mutate caller object while embedding is in flight.
+    mutableInput.label = 'Mutated Label';
+    mutableInput.properties.tag = 'v2';
+
+    // Another batch creates snap-e1 AFTER waitingBatch started, giving it a later createdAt.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'snap-e1',
+          type: 'concept',
+          label: 'Interleaved Creator',
+          properties: {},
+          embedding: [0, 1, 0, 0],
+          confidence: 1,
+          source: { type: 'conversation', timestamp: new Date().toISOString() },
+        },
+      ],
+      [],
+    );
+    const createdByInterleaved = (await kg.getEntity('snap-e1'))!.createdAt;
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    releaseEmbed();
+    await waitingBatch;
+
+    const stored = await kg.getEntity('snap-e1');
+    expect(stored).toBeDefined();
+    expect(embeddedTexts[0]).toContain('Original Label');
+    expect(stored!.label).toBe('Original Label');
+    expect(stored!.properties).toEqual({ tag: 'v1' });
+    expect(stored!.embedding).toEqual([0.25, 0.75, 0, 0]);
+    expect(stored!.createdAt).toBe(createdByInterleaved);
+    expect(new Date(stored!.updatedAt).getTime()).toBeGreaterThanOrEqual(new Date(stored!.createdAt).getTime());
+  });
 });

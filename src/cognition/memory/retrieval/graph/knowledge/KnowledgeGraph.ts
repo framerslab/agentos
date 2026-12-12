@@ -85,10 +85,35 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }
   ): Promise<KnowledgeEntity> {
     const id = entityInput.id || `entity-${uuidv4()}`;
-    const embedding = await this.resolveEntityEmbedding(id, entityInput);
-    const entity = this.commitEntitySync(id, entityInput, embedding, new Date().toISOString());
+    const snapshot = this.snapshotEntityInput(entityInput);
+    // Keep upserts synchronous before yielding when no embedding generation is needed so
+    // an immediate `clear()` after starting `upsertEntity(...)` is not outraced by a resume.
+    if (snapshot.embedding || !this.embeddingManager) {
+      const entity = this.commitEntitySync(id, snapshot, snapshot.embedding, new Date().toISOString());
+      this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
+      return entity;
+    }
+    const embedding = await this.resolveEntityEmbedding(id, snapshot);
+    const entity = this.commitEntitySync(id, snapshot, embedding, new Date().toISOString());
     this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
     return entity;
+  }
+
+  /**
+   * Snapshots mutable input fields before any async embedding generation so caller mutations
+   * during the `await` cannot cause stored entity fields to diverge from the generated vector.
+   */
+  private snapshotEntityInput(
+    entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
+  ): Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId } {
+    return {
+      ...entityInput,
+      properties: { ...entityInput.properties },
+      source: { ...entityInput.source },
+      ...(entityInput.embedding ? { embedding: [...entityInput.embedding] } : {}),
+      ...(entityInput.tags ? { tags: [...entityInput.tags] } : {}),
+      ...(entityInput.metadata ? { metadata: { ...entityInput.metadata } } : {}),
+    };
   }
 
   /**
@@ -343,18 +368,25 @@ export class KnowledgeGraph implements IKnowledgeGraph {
   ): Promise<void> {
     if (entities.length === 0 && relations.length === 0) return;
 
-    const now = new Date().toISOString();
+    const batchNow = new Date().toISOString();
+    let awaitedEmbedding = false;
 
     for (const entityInput of entities) {
       const id = entityInput.id || `entity-${uuidv4()}`;
-      // Generate any missing embedding before reading `this.entities` or mutating secondary
-      // indexes; then commit synchronously via `commitEntitySync` with no `await` in between.
-      const embedding =
-        !entityInput.embedding && this.embeddingManager
-          ? await this.resolveEntityEmbedding(id, entityInput)
-          : entityInput.embedding;
-      this.commitEntitySync(id, entityInput, embedding, now);
+      const snapshot = this.snapshotEntityInput(entityInput);
+      if (!snapshot.embedding && this.embeddingManager) {
+        // Generate any missing embedding from the immutable snapshot before reading
+        // `this.entities` or mutating secondary indexes, then stamp `updatedAt` at
+        // commit time so it is never earlier than a concurrent writer's `createdAt`.
+        awaitedEmbedding = true;
+        const embedding = await this.resolveEntityEmbedding(id, snapshot);
+        this.commitEntitySync(id, snapshot, embedding, new Date().toISOString());
+      } else {
+        this.commitEntitySync(id, snapshot, snapshot.embedding, batchNow);
+      }
     }
+
+    const relationNow = awaitedEmbedding ? new Date().toISOString() : batchNow;
 
     for (const relationInput of relations) {
       const id = relationInput.id || `rel-${uuidv4()}`;
@@ -369,7 +401,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
         id,
         source: { ...relationInput.source },
         ...(relationInput.properties ? { properties: { ...relationInput.properties } } : {}),
-        createdAt: previous?.createdAt || now,
+        createdAt: previous?.createdAt || relationNow,
       };
       this.relations.set(id, relation);
 

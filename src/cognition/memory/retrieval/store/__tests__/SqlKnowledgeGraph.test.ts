@@ -1461,6 +1461,70 @@ describe('SqlKnowledgeGraph', () => {
       expect(await graph.getEntity('race-node-2')).toBeUndefined();
     });
 
+    it('refuses queued and late statements after a Brain.transaction() rejects so nothing runs after rollback', async () => {
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let slowStarted!: () => void;
+      const slowStartedPromise = new Promise<void>((resolve) => {
+        slowStarted = resolve;
+      });
+      const executedSql: string[] = [];
+      const rawTrx: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string) => {
+          executedSql.push(sql);
+          if (sql.includes('slow_insert')) {
+            slowStarted();
+            await slowGate;
+          }
+          return { changes: 1 };
+        }),
+      };
+
+      let leakedTrx!: any;
+      let txSettled = false;
+      const txPromise = runWithActiveTransaction(rawTrx, rawTrx, async (trx) => {
+        leakedTrx = trx;
+        await Promise.all([
+          trx.run('INSERT INTO a (id) VALUES (1) -- slow_insert'),
+          trx.run('INSERT INTO b (id) VALUES (2) -- queued_insert'),
+          slowStartedPromise.then(() => {
+            throw new Error('failValidation');
+          }),
+        ]);
+      }).finally(() => {
+        txSettled = true;
+      });
+
+      // Wait until slow_insert is in flight and failValidation has rejected Promise.all.
+      await slowStartedPromise;
+      await Promise.resolve();
+      await Promise.resolve();
+      // runWithActiveTransaction must wait for in-flight slow_insert before handing control back for ROLLBACK.
+      expect(txSettled).toBe(false);
+
+      releaseSlow();
+      await expect(txPromise).rejects.toThrow('failValidation');
+      expect(txSettled).toBe(true);
+      // queued_insert must never have reached rawTrx.run after the callback settled.
+      expect(executedSql).toEqual(['INSERT INTO a (id) VALUES (1) -- slow_insert']);
+
+      // Late calls on the settled handle must reject without touching rawTrx.
+      await expect(leakedTrx.run('INSERT INTO c (id) VALUES (3)')).rejects.toThrow(/settled/i);
+      expect(executedSql).toEqual(['INSERT INTO a (id) VALUES (1) -- slow_insert']);
+
+      // A subsequent transaction reusing the same rawTrx object (as SQLite adapters do) must get a fresh session.
+      await runWithActiveTransaction(rawTrx, rawTrx, async (trx) => {
+        await trx.run('INSERT INTO d (id) VALUES (4) -- next_tx');
+      });
+      expect(executedSql).toEqual([
+        'INSERT INTO a (id) VALUES (1) -- slow_insert',
+        'INSERT INTO d (id) VALUES (4) -- next_tx',
+      ]);
+    });
+
     it('emits sorted Postgres-safe chunked ON CONFLICT SQL and reuses active transactions through routedAdapter', async () => {
       const executed: Array<{ sql: string; params?: unknown[] }> = [];
       const physicalAdapter: any = {

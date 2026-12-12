@@ -4769,66 +4769,79 @@ export class MemoryStore {
         }
         try {
           await batchUpsert.call(kg, entityInputs, relationInputs);
+          return;
         } catch {
-          // Non-critical.
+          // Fall through to per-entity / per-relation recovery so a failing entity write
+          // never discards the other entities or the co-occurrence edges among them.
         }
-        return;
-      }
-
-      // Large caller-supplied entity list: flush all entities first as a prerequisite so foreign
-      // keys on `knowledge_edges` are satisfied, then stream relation chunks bounded by `budget`.
-      try {
-        await batchUpsert.call(kg, entityInputs, []);
-      } catch {
-        // Non-critical; skip relation flushes when prerequisite entity rows could not be persisted.
-        return;
-      }
-
-      const flushRelationChunk = async (chunk: CoOccursRelationInput[], chunkIndex: number): Promise<void> => {
+      } else {
+        // Large caller-supplied entity list: flush all entities first as a prerequisite so foreign
+        // keys on `knowledge_edges` are satisfied, then stream relation chunks bounded by `budget`.
+        let targetIds = ids;
         try {
-          await batchUpsert.call(kg, [], chunk);
+          await batchUpsert.call(kg, entityInputs, []);
         } catch {
-          try {
-            // Deterministic edge IDs make a single bounded retry idempotent for transient failures.
-            await batchUpsert.call(kg, [], chunk);
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            console.warn(
-              `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${chunk.length} edges) failed for trace ${trace.id}: ${message}`,
-            );
+          // Batch entity flush failed: fall back to per-entity upserts so healthy entities still
+          // persist and only surviving entities receive co-occurrence edges.
+          const recoveredIds: string[] = [];
+          for (const entity of entityInputs) {
+            try {
+              await kg.upsertEntity(entity);
+              recoveredIds.push(entity.id);
+            } catch {
+              // Non-critical.
+            }
           }
+          if (recoveredIds.length < 2) return;
+          targetIds = recoveredIds;
         }
-      };
 
-      let chunkIndex = 0;
-      let relationChunk: CoOccursRelationInput[] = [];
-      for (let i = 0; i < ids.length; i++) {
-        for (let j = i + 1; j < ids.length; j++) {
-          const a = ids[i] < ids[j] ? ids[i] : ids[j];
-          const b = ids[i] < ids[j] ? ids[j] : ids[i];
-          relationChunk.push({
-            id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
-            sourceId: a,
-            targetId: b,
-            type: 'related_to',
-            label: 'co_occurs',
-            weight: 1,
-            bidirectional: true,
-            confidence: 1,
-            source: { type: 'conversation', timestamp: now },
-            properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
-          });
-          if (relationChunk.length >= budget) {
-            await flushRelationChunk(relationChunk, chunkIndex);
-            chunkIndex += 1;
-            relationChunk = [];
+        const flushRelationChunk = async (chunk: CoOccursRelationInput[], chunkIndex: number): Promise<void> => {
+          try {
+            await batchUpsert.call(kg, [], chunk);
+          } catch {
+            try {
+              // Deterministic edge IDs make a single bounded retry idempotent for transient failures.
+              await batchUpsert.call(kg, [], chunk);
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              console.warn(
+                `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${chunk.length} edges) failed for trace ${trace.id}: ${message}`,
+              );
+            }
+          }
+        };
+
+        let chunkIndex = 0;
+        let relationChunk: CoOccursRelationInput[] = [];
+        for (let i = 0; i < targetIds.length; i++) {
+          for (let j = i + 1; j < targetIds.length; j++) {
+            const a = targetIds[i] < targetIds[j] ? targetIds[i] : targetIds[j];
+            const b = targetIds[i] < targetIds[j] ? targetIds[j] : targetIds[i];
+            relationChunk.push({
+              id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
+              sourceId: a,
+              targetId: b,
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: { type: 'conversation', timestamp: now },
+              properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
+            });
+            if (relationChunk.length >= budget) {
+              await flushRelationChunk(relationChunk, chunkIndex);
+              chunkIndex += 1;
+              relationChunk = [];
+            }
           }
         }
+        if (relationChunk.length > 0) {
+          await flushRelationChunk(relationChunk, chunkIndex);
+        }
+        return;
       }
-      if (relationChunk.length > 0) {
-        await flushRelationChunk(relationChunk, chunkIndex);
-      }
-      return;
     }
 
     const persistedIds: string[] = [];
