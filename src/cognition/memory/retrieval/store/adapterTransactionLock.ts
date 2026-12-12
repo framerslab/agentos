@@ -157,14 +157,17 @@ function enqueueOnSession<T>(session: TransactionSession, task: () => Promise<T>
  * savepoint context, and reject once `session` has settled.
  */
 function guardTransactionHandle(session: TransactionSession): StorageAdapter {
+  const target = session.rawTrx;
   const runSerialized = <R>(op: () => Promise<R>): Promise<R> => {
     if (session.closed) {
       return Promise.reject(new Error(TRANSACTION_SETTLED_ERROR));
     }
     return isInsideSavepoint(session) ? op() : enqueueOnSession(session, op);
   };
-  return new Proxy(session.rawTrx, {
-    get(target, property) {
+  // Build the proxy over a fresh `{}` target so a frozen adapter that returns itself as `trx`
+  // never triggers ECMAScript Proxy invariant TypeErrors on non-writable, non-configurable methods.
+  return new Proxy({} as StorageAdapter, {
+    get(_empty, property) {
       if (property === 'run' && typeof target.run === 'function') {
         return (sql: string, params?: StorageParameters) => runSerialized(() => target.run(sql, params));
       }
@@ -187,6 +190,9 @@ function guardTransactionHandle(session: TransactionSession): StorageAdapter {
       }
       const value = Reflect.get(target, property, target) as unknown;
       return typeof value === 'function' ? value.bind(target) : value;
+    },
+    has(_empty, property) {
+      return Reflect.has(target, property);
     },
   });
 }
@@ -269,13 +275,14 @@ export function recordAdapterTransaction<T>(adapter: StorageAdapter, txPromise: 
     active = new Set();
     activeAdapterTransactions.set(physical, active);
   }
+  const bucket = active;
   const settled = txPromise.then(
     () => undefined,
     () => undefined,
   );
-  active.add(settled);
+  bucket.add(settled);
   void settled.then(() => {
-    active!.delete(settled);
+    bucket.delete(settled);
   });
   return txPromise;
 }
@@ -456,7 +463,11 @@ async function waitForOtherTransactions<T>(
   return statement();
 }
 
-export function inTransactionTurn<T>(adapter: StorageAdapter, statement: () => Promise<T>): Promise<T> {
+export function inTransactionTurn<T>(
+  adapter: StorageAdapter,
+  statement: () => Promise<T>,
+  isWrite = true,
+): Promise<T> {
   const physical = physicalAdapterOf(adapter);
   if (isPostgres(physical)) return statement();
   const held = activeTransactions?.getStore();
@@ -465,6 +476,11 @@ export function inTransactionTurn<T>(adapter: StorageAdapter, statement: () => P
     if (session.closed || isInsideSavepoint(session)) return statement();
     return enqueueOnSession(session, statement);
   }
+  // Outside any transaction in this async context, only writes wait for another caller's open
+  // transaction on single-connection adapters (e.g. sql.js) so writes are never undone by that
+  // caller's rollback. Read-only calls run immediately to avoid deadlocking callbacks that await
+  // reads dispatched outside the transaction's async context.
+  if (!isWrite) return statement();
   const active = activeAdapterTransactions.get(physical);
   if (!active || active.size === 0) return statement();
   return waitForOtherTransactions(physical, statement);

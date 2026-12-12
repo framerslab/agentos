@@ -1174,7 +1174,7 @@ export class Brain {
    * @returns Metadata about affected rows.
    */
   async run(sql: string, params?: StorageParameters): Promise<StorageRunResult> {
-    return inTransactionTurn(this._adapter, () => this._adapter.run(sql, params));
+    return inTransactionTurn(this._adapter, () => this._adapter.run(sql, params), true);
   }
 
   /**
@@ -1187,7 +1187,7 @@ export class Brain {
    * @returns First matching row or null.
    */
   async get<T = unknown>(sql: string, params?: StorageParameters): Promise<T | null> {
-    return inTransactionTurn(this._adapter, () => this._adapter.get<T>(sql, params));
+    return inTransactionTurn(this._adapter, () => this._adapter.get<T>(sql, params), false);
   }
 
   /**
@@ -1200,7 +1200,7 @@ export class Brain {
    * @returns Array of matching rows (empty array if none).
    */
   async all<T = unknown>(sql: string, params?: StorageParameters): Promise<T[]> {
-    return inTransactionTurn(this._adapter, () => this._adapter.all<T>(sql, params));
+    return inTransactionTurn(this._adapter, () => this._adapter.all<T>(sql, params), false);
   }
 
   /**
@@ -1211,7 +1211,7 @@ export class Brain {
    * @param sql - SQL script (semicolon-delimited statements).
    */
   async exec(sql: string): Promise<void> {
-    return inTransactionTurn(this._adapter, () => this._adapter.exec(sql));
+    return inTransactionTurn(this._adapter, () => this._adapter.exec(sql), true);
   }
 
   /**

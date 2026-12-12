@@ -53,10 +53,11 @@ interface Frame {
   closed?: boolean;
   /**
    * Set when a savepoint inside this frame failed to open, roll back, or release cleanly, leaving partial writes
-   * or an aborted transaction at this depth. Subsequent work in this frame is refused and the frame rejects on
-   * completion so an outer savepoint or the root holder rolls back instead of committing partial state.
+   * or an aborted transaction at this depth. Wrapped in `{ cause }` so even a rejection with `undefined` still
+   * poisons the frame. Subsequent work in this frame is refused and the frame rejects on completion so an outer
+   * savepoint or the root holder rolls back instead of committing partial state.
    */
-  poisoned?: unknown;
+  poisoned?: { readonly cause: unknown };
 }
 
 /** One holder of the barrier: its transaction, and whether it is still open. */
@@ -147,7 +148,8 @@ function refuseOnceClosed(frame: Frame): Promise<never> | undefined {
 }
 
 /** Builds an Error describing an unrecovered savepoint failure that poisoned `frame`. */
-function poisonedFrameError(reason: unknown): Error {
+function poisonedFrameError(poisoned: { readonly cause: unknown }): Error {
+  const reason = poisoned.cause;
   const detail = reason instanceof Error ? reason.message : String(reason);
   const error = new Error(
     `the memory write barrier frame was poisoned by an unrecovered savepoint failure: ${detail}`,
@@ -243,7 +245,7 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
       try {
         await span.handle.exec(`SAVEPOINT ${name}`);
       } catch (spError) {
-        frame.poisoned ??= spError;
+        frame.poisoned ??= { cause: spError };
         throw spError;
       }
       try {
@@ -253,7 +255,7 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
       } catch (error) {
         const undone = await undo(span, name);
         if (!undone.ok) {
-          frame.poisoned ??= undone.error;
+          frame.poisoned ??= { cause: undone.error };
         }
         throw error;
       }
@@ -300,7 +302,7 @@ function savepointIn<T>(
       try {
         await span.handle.exec(`SAVEPOINT ${name}`);
       } catch (spError) {
-        frame.poisoned ??= spError;
+        frame.poisoned ??= { cause: spError };
         onFailure?.({ recovered: false, recoveryError: spError });
         throw spError;
       }
@@ -320,7 +322,7 @@ function savepointIn<T>(
         if (undone.ok) {
           onFailure?.({ recovered: true });
         } else {
-          frame.poisoned ??= undone.error;
+          frame.poisoned ??= { cause: undone.error };
           onFailure?.({ recovered: false, recoveryError: undone.error });
         }
         throw error;
