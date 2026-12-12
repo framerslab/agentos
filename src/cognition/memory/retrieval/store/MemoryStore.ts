@@ -20,6 +20,7 @@ import type {
 } from '../../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../../core/embeddings/IEmbeddingManager.js';
 import type { IKnowledgeGraph } from '../graph/knowledge/IKnowledgeGraph.js';
+import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
 import type {
   MemoryTrace,
   MemoryType,
@@ -4770,7 +4771,16 @@ export class MemoryStore {
         try {
           await batchUpsert.call(kg, entityInputs, relationInputs);
           return;
-        } catch {
+        } catch (error) {
+          if (error instanceof EntityGraphBatchInTransactionError) {
+            // The batch ran on the caller's open transaction and rolled back to its savepoint:
+            // per-item writes would go through the pool on another connection and risk hanging
+            // on the caller's locks or failing foreign keys against uncommitted rows.
+            console.warn(
+              `[MemoryStore] entity-graph batch (${entityInputs.length} entities, ${relationInputs.length} edges) failed inside the caller transaction for trace ${trace.id}: ${error.message}`,
+            );
+            return;
+          }
           // Fall through to per-entity / per-relation recovery so a failing entity write
           // never discards the other entities or the co-occurrence edges among them.
         }
@@ -4780,7 +4790,16 @@ export class MemoryStore {
         let targetIds = ids;
         try {
           await batchUpsert.call(kg, entityInputs, []);
-        } catch {
+        } catch (error) {
+          if (error instanceof EntityGraphBatchInTransactionError) {
+            // Entities rolled back to the batch savepoint on the caller's transaction: skip
+            // per-entity pool fallbacks (which could hang on the caller's locks) and do not
+            // emit relation chunks whose foreign keys depend on these entity rows.
+            console.warn(
+              `[MemoryStore] entity-graph entity flush (${entityInputs.length} entities) failed inside the caller transaction for trace ${trace.id}: ${error.message}`,
+            );
+            return;
+          }
           // Batch entity flush failed: fall back to per-entity upserts so healthy entities still
           // persist and only surviving entities receive co-occurrence edges.
           const recoveredIds: string[] = [];
@@ -4796,14 +4815,41 @@ export class MemoryStore {
           targetIds = recoveredIds;
         }
 
-        const flushRelationChunk = async (chunk: CoOccursRelationInput[], chunkIndex: number): Promise<void> => {
+        const flushRelationChunk = async (chunk: CoOccursRelationInput[], chunkIndex: number): Promise<boolean> => {
           try {
             await batchUpsert.call(kg, [], chunk);
-          } catch {
+            return true;
+          } catch (firstError) {
+            if (firstError instanceof EntityGraphBatchInTransactionError && !firstError.recovered) {
+              // Savepoint creation or rollback/release failed: the caller's transaction is broken,
+              // so skip retrying this chunk, skip per-edge pool fallbacks, and stop flushing later chunks.
+              console.warn(
+                `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${chunk.length} edges) failed inside the caller transaction for trace ${trace.id}: ${firstError.message}`,
+              );
+              return false;
+            }
             try {
               // Deterministic edge IDs make a single bounded retry idempotent for transient failures.
+              // Retrying `upsertEntityGraphBatch` inside a recovered caller transaction stays on the same
+              // transaction handle via a fresh savepoint.
               await batchUpsert.call(kg, [], chunk);
+              return true;
             } catch (batchError) {
+              const inTxError =
+                batchError instanceof EntityGraphBatchInTransactionError
+                  ? batchError
+                  : firstError instanceof EntityGraphBatchInTransactionError
+                    ? firstError
+                    : undefined;
+              if (inTxError) {
+                // Do not fall back to per-edge `upsertRelation` through the pool: those writes
+                // run on another connection that cannot see uncommitted entities from the caller's
+                // transaction and can hang on its locks.
+                console.warn(
+                  `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${chunk.length} edges) failed inside the caller transaction for trace ${trace.id}: ${inTxError.message}`,
+                );
+                return inTxError.recovered;
+              }
               // Batch relation writes failed twice: fall back to per-edge upserts so surviving
               // edges still persist even when the batch call or an individual edge fails.
               let failedEdges = 0;
@@ -4822,6 +4868,7 @@ export class MemoryStore {
                   `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${failedEdges} of ${chunk.length} edges) failed for trace ${trace.id}: ${message}`,
                 );
               }
+              return true;
             }
           }
         };
@@ -4845,7 +4892,8 @@ export class MemoryStore {
               properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
             });
             if (relationChunk.length >= budget) {
-              await flushRelationChunk(relationChunk, chunkIndex);
+              const canContinue = await flushRelationChunk(relationChunk, chunkIndex);
+              if (!canContinue) return;
               chunkIndex += 1;
               relationChunk = [];
             }
