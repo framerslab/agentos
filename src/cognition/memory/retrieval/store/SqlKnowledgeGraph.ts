@@ -1832,6 +1832,11 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    * Convert a raw this.tables.knowledge_nodes row into a `KnowledgeEntity` domain object.
    * Unpacks extended fields from the `properties` JSON column.
    */
+  private _createdAtIso(raw: number | string): string {
+    const value = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) : raw;
+    return new Date(value).toISOString();
+  }
+
   private _rowToEntity(row: NodeRow): KnowledgeEntity {
     let extended: Partial<ExtendedNodeFields>;
     try {
@@ -1844,10 +1849,11 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       try {
         return JSON.parse(row.source) as KnowledgeSource;
       } catch {
-        return { type: 'system' as const, timestamp: new Date(row.created_at).toISOString() };
+        return { type: 'system' as const, timestamp: this._createdAtIso(row.created_at) };
       }
     })();
 
+    const createdAtIso = this._createdAtIso(row.created_at);
     return {
       id: row.id,
       type: row.type as EntityType,
@@ -1856,8 +1862,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       embedding: row.embedding ? this.brain.features.blobCodec.decode(row.embedding) : undefined,
       confidence: row.confidence,
       source,
-      createdAt: new Date(row.created_at).toISOString(),
-      updatedAt: extended._updatedAt ?? new Date(row.created_at).toISOString(),
+      createdAt: createdAtIso,
+      updatedAt: extended._updatedAt ?? createdAtIso,
       ownerId: extended._ownerId,
       tags: extended._tags,
       metadata: extended._metadata,
@@ -1876,6 +1882,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       extended = {};
     }
 
+    const createdAtIso = this._createdAtIso(row.created_at);
     return {
       id: row.id,
       sourceId: row.source_id,
@@ -1886,8 +1893,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       weight: row.weight,
       bidirectional: row.bidirectional === 1,
       confidence: extended._confidence ?? 1,
-      source: extended._source ?? { type: 'system', timestamp: new Date(row.created_at).toISOString() },
-      createdAt: new Date(row.created_at).toISOString(),
+      source: extended._source ?? { type: 'system', timestamp: createdAtIso },
+      createdAt: createdAtIso,
       validFrom: extended._validFrom,
       validTo: extended._validTo,
     };
@@ -1906,6 +1913,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       fields = {};
     }
 
+    const createdAtIso = this._createdAtIso(row.created_at);
     return {
       id: row.id,
       type: (fields._memoryType ?? 'interaction') as EpisodicMemory['type'],
@@ -1916,14 +1924,14 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       importance: row.confidence,
       entityIds: fields._entityIds ?? [],
       embedding: row.embedding ? this.brain.features.blobCodec.decode(row.embedding) : undefined,
-      occurredAt: fields._occurredAt ?? new Date(row.created_at).toISOString(),
+      occurredAt: fields._occurredAt ?? createdAtIso,
       durationMs: fields._durationMs,
       outcome: fields._outcome,
       insights: fields._insights,
       context: fields._context,
-      createdAt: new Date(row.created_at).toISOString(),
+      createdAt: createdAtIso,
       accessCount: fields._accessCount ?? 0,
-      lastAccessedAt: fields._lastAccessedAt ?? new Date(row.created_at).toISOString(),
+      lastAccessedAt: fields._lastAccessedAt ?? createdAtIso,
     };
   }
 }
