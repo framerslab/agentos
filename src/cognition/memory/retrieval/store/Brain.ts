@@ -58,6 +58,7 @@ import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import {
   hasTrackedTransactions,
   inTransactionTurn,
+  recordAdapterTransaction,
   runWithActiveTransaction,
   trackAdapterTransactions,
   withAdapterTransactionLock,
@@ -1238,12 +1239,15 @@ export class Brain {
       ) {
         return this._adapter.transaction(fn);
       }
-      return this._adapter.transaction((trx) =>
-        runWithActiveTransaction(
-          this._adapter,
-          trx,
-          (guardedTrx) => fn(guardedTrx),
-          { guard: !heldBarrier(this._adapter) },
+      return recordAdapterTransaction(
+        this._adapter,
+        this._adapter.transaction((trx) =>
+          runWithActiveTransaction(
+            this._adapter,
+            trx,
+            (guardedTrx) => fn(guardedTrx),
+            { guard: !heldBarrier(this._adapter) },
+          ),
         ),
       );
     });

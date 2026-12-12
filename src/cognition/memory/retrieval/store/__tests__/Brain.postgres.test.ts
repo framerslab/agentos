@@ -1413,4 +1413,57 @@ describeIfPostgres('Brain.openPostgres', () => {
 
     expect(await rbKg.getEntity('pg-direct-rb')).toBeUndefined();
   });
+
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch joins a transaction opened directly on the raw PostgresAdapter passed to Brain.openWithAdapter()', async () => {
+    const brainId = uniqueBrainId();
+    const rawAdapter = new PostgresAdapter(POSTGRES_URL!);
+    await rawAdapter.open();
+    const brain = await Brain.openWithAdapter(rawAdapter, { brainId });
+    openedBrains.push(brain);
+    const kg = new SqlKnowledgeGraph(brain);
+    await kg.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    await kg.upsertEntity({
+      id: 'pg-raw-a',
+      type: 'concept',
+      label: 'Original Raw A',
+      properties: {},
+      confidence: 1,
+      source: src,
+    });
+
+    // Transaction opened on the caller's original rawAdapter reference (not brain.adapter or brain.transaction).
+    await rawAdapter.transaction(async (trx) => {
+      await trx.exec("SET LOCAL lock_timeout = '1500ms'");
+      await trx.run(
+        `UPDATE ${brain.tables.knowledge_nodes} SET label = ? WHERE brain_id = ? AND id = ?`,
+        ['Raw Caller Locked A', brainId, 'pg-raw-a'],
+      );
+      await kg.upsertEntityGraphBatch(
+        [
+          { id: 'pg-raw-a', type: 'concept', label: 'Raw Batch Updated A', properties: {}, confidence: 1, source: src },
+          { id: 'pg-raw-b', type: 'concept', label: 'Raw Batch B', properties: {}, confidence: 1, source: src },
+        ],
+        [
+          {
+            id: 'co:user:u1:t-raw:pg-raw-a:pg-raw-b',
+            sourceId: 'pg-raw-a',
+            targetId: 'pg-raw-b',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+            properties: { traceId: 't-raw', scopeKey: 'user:u1' },
+          },
+        ],
+      );
+    });
+
+    expect((await kg.getEntity('pg-raw-a'))?.label).toBe('Raw Batch Updated A');
+    expect((await kg.getEntity('pg-raw-b'))?.label).toBe('Raw Batch B');
+    expect(await kg.getRelations('pg-raw-a')).toHaveLength(1);
+  });
 });

@@ -45,7 +45,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'DeepgramRequestError', 'DeepgramUsageReadError', 'DestinationRefusedError',
   'DispatchRefusedError', 'DocumentReadTimeoutError',
   'DocumentTooComplexError', 'DocumentTooLargeError', 'DuplicateIdempotencyKeyError', 'EgressRefusedError',
-  'ElevenLabsApiError', 'EmptyTranscriptError', 'FencedError', 'ForgottenLedgerError', 'GMIError', 'GMIManagerError',
+  'ElevenLabsApiError', 'EmptyTranscriptError', 'EntityGraphBatchInTransactionError', 'FencedError', 'ForgottenLedgerError', 'GMIError', 'GMIManagerError',
   'GeminiCLIProviderError',
   'GeminiProviderError', 'GeminiTtsError', 'GuardedFetchError', 'GuardrailStopError', 'ImageEditNotSupportedError',
   'ImageUpscaleNotSupportedError', 'ImageVariationNotSupportedError', 'IngestRouterBudgetExceededError',

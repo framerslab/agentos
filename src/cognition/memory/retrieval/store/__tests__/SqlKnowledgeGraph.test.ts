@@ -15,7 +15,11 @@ import path from 'node:path';
 import { Brain } from '../Brain.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
 import { isAdapterAlias } from '../adapterAlias.js';
-import { activeTransactionOf, runWithActiveTransaction } from '../adapterTransactionLock.js';
+import {
+  activeTransactionOf,
+  runWithActiveTransaction,
+  trackAdapterTransactions,
+} from '../adapterTransactionLock.js';
 import { heldBarrier, routedAdapter, withBarrier } from '../barrierSpan.js';
 import { brainTableNames } from '../brain-tables.js';
 import type {
@@ -1809,10 +1813,13 @@ describe('SqlKnowledgeGraph', () => {
       expect(rbFail.poolCalls).toHaveLength(0);
     });
 
-    it('throws EntityGraphBatchInTransactionError with accurate recovery state inside a PostgreSQL write-barrier holder', async () => {
+    it('throws EntityGraphBatchInTransactionError with accurate recovery state and poisons holder on failed rollback inside a PostgreSQL write-barrier holder', async () => {
       const makeBarrierGraph = (failRollback: boolean) => {
         const insertError = new Error('canceling statement due to lock timeout');
         const rollbackError = new Error('connection closed during barrier rollback');
+        const committedRows: string[] = [];
+        const pendingRows: string[] = [];
+        let rolledBack = false;
         const barrierHandle: any = {
           kind: 'postgres',
           exec: vi.fn(async (sql: string) => {
@@ -1820,9 +1827,23 @@ describe('SqlKnowledgeGraph', () => {
               throw rollbackError;
             }
           }),
-          run: vi.fn(async (sql: string) => {
+          run: vi.fn(async (sql: string, params?: unknown[]) => {
             if (sql.includes('INSERT INTO') && sql.includes('knowledge_nodes')) {
+              if (Array.isArray(params) && params.includes('pg-b-first')) {
+                pendingRows.push('pg-b-first');
+                return { changes: 1 };
+              }
+              if (Array.isArray(params) && params.includes('pg-b-bad-partial')) {
+                pendingRows.push('pg-b-bad-partial');
+                return { changes: 1 };
+              }
               throw insertError;
+            }
+            if (sql.includes('INSERT INTO') && sql.includes('knowledge_edges')) {
+              throw insertError;
+            }
+            if (sql.includes('INSERT INTO after_ok')) {
+              pendingRows.push('after_ok');
             }
             return { changes: 1 };
           }),
@@ -1833,7 +1854,17 @@ describe('SqlKnowledgeGraph', () => {
           exec: vi.fn(async () => undefined),
           run: vi.fn(async () => ({ changes: 1 })),
           get: vi.fn(async () => ({ schema: 'public', made: true, id: 1 })),
-          transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => fn(barrierHandle)),
+          transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => {
+            try {
+              const result = await fn(barrierHandle);
+              committedRows.push(...pendingRows.splice(0));
+              return result;
+            } catch (err) {
+              pendingRows.length = 0;
+              rolledBack = true;
+              throw err;
+            }
+          }),
         };
         const view = routedAdapter(physicalAdapter);
         const mockBrain = {
@@ -1846,14 +1877,25 @@ describe('SqlKnowledgeGraph', () => {
           },
           transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => view.transaction(fn)),
         } as unknown as Brain;
-        return { pgGraph: new SqlKnowledgeGraph(mockBrain), view, insertError, rollbackError };
+        return {
+          pgGraph: new SqlKnowledgeGraph(mockBrain),
+          view,
+          insertError,
+          rollbackError,
+          committedRows,
+          isRolledBack: () => rolledBack,
+        };
       };
       const src = defaultSource();
 
-      // Case 1: barrier savepoint rolls back cleanly -> recovered: true, recoveryError: undefined.
+      // Case 1: clean barrier savepoint rollback leaves enclosing holder healthy and commits prior + later work.
       const okBarrier = makeBarrierGraph(false);
       let okFailure: unknown;
       await withBarrier(okBarrier.view, 'shared', async () => {
+        await okBarrier.pgGraph.upsertEntityGraphBatch(
+          [{ id: 'pg-b-first', type: 'concept', label: 'First OK', properties: {}, confidence: 1, source: src }],
+          [],
+        );
         try {
           await okBarrier.pgGraph.upsertEntityGraphBatch(
             [{ id: 'pg-b-ok', type: 'concept', label: 'Barrier OK', properties: {}, confidence: 1, source: src }],
@@ -1862,34 +1904,95 @@ describe('SqlKnowledgeGraph', () => {
         } catch (error) {
           okFailure = error;
         }
+        await okBarrier.view.run('INSERT INTO after_ok (id) VALUES (1)');
       });
       expect(okFailure).toBeInstanceOf(EntityGraphBatchInTransactionError);
       const okErr = okFailure as EntityGraphBatchInTransactionError;
       expect(okErr.recovered).toBe(true);
       expect(okErr.recoveryError).toBeUndefined();
       expect(okErr.cause).toBe(okBarrier.insertError);
+      expect(okBarrier.isRolledBack()).toBe(false);
+      expect(okBarrier.committedRows).toEqual(['pg-b-first', 'after_ok']);
 
-      // Case 2: barrier ROLLBACK TO SAVEPOINT fails -> recovered: false, recoveryError populated.
+      // Case 2: one successful insert before an injected ROLLBACK TO SAVEPOINT failure inside withBarrier.
+      // Even when the callback catches the batch error and returns normally, the poisoned frame refuses
+      // follow-up statements and rejects the root holder so the transaction rolls back with zero rows committed.
       const badBarrier = makeBarrierGraph(true);
       let badFailure: unknown;
-      await withBarrier(badBarrier.view, 'shared', async () => {
-        try {
+      let followUpError: unknown;
+      await expect(
+        withBarrier(badBarrier.view, 'shared', async () => {
           await badBarrier.pgGraph.upsertEntityGraphBatch(
-            [{ id: 'pg-b-bad', type: 'concept', label: 'Barrier Bad', properties: {}, confidence: 1, source: src }],
+            [{ id: 'pg-b-first', type: 'concept', label: 'First OK', properties: {}, confidence: 1, source: src }],
             [],
           );
-        } catch (error) {
-          badFailure = error;
-        }
-      });
+          try {
+            await badBarrier.pgGraph.upsertEntityGraphBatch(
+              [{ id: 'pg-b-bad-partial', type: 'concept', label: 'Partial', properties: {}, confidence: 1, source: src }],
+              [
+                {
+                  id: 'co:user:u1:t-bad:pg-b-bad-partial:pg-b-first',
+                  sourceId: 'pg-b-bad-partial',
+                  targetId: 'pg-b-first',
+                  type: 'related_to',
+                  label: 'co_occurs',
+                  weight: 1,
+                  bidirectional: true,
+                  confidence: 1,
+                  source: src,
+                },
+              ],
+            );
+          } catch (error) {
+            badFailure = error;
+          }
+          try {
+            await badBarrier.view.run('INSERT INTO after_poison (id) VALUES (1)');
+          } catch (error) {
+            followUpError = error;
+          }
+        }),
+      ).rejects.toThrow(/poisoned|connection closed during barrier rollback/i);
       expect(badFailure).toBeInstanceOf(EntityGraphBatchInTransactionError);
       const badErr = badFailure as EntityGraphBatchInTransactionError;
       expect(badErr.recovered).toBe(false);
       expect(badErr.cause).toBe(badBarrier.insertError);
       expect(badErr.recoveryError).toBe(badBarrier.rollbackError);
+      expect(followUpError).toBeInstanceOf(Error);
+      expect((followUpError as Error).message).toMatch(/poisoned/i);
+      expect(badBarrier.isRolledBack()).toBe(true);
+      expect(badBarrier.committedRows).toEqual([]);
     });
 
-    it('commits an independent sql.js batch even when another caller transaction rolls back concurrently', async () => {
+    it('keeps frozen non-PostgreSQL adapters working via an empty-target proxy view without Proxy invariant errors', async () => {
+      const calls: string[] = [];
+      const frozen: Brain['adapter'] = Object.freeze({
+        kind: 'sqljs',
+        capabilities: new Set(),
+        open: async () => undefined,
+        close: async () => undefined,
+        run: async (sql: string) => {
+          calls.push(sql);
+          return { changes: 1 };
+        },
+        get: async () => null,
+        all: async () => [],
+        exec: async () => undefined,
+        prepare: () => {
+          throw new Error('not used');
+        },
+        transaction: async <T>(fn: (trx: any) => Promise<T>): Promise<T> => fn(frozen),
+      }) as unknown as Brain['adapter'];
+
+      const view = trackAdapterTransactions(frozen);
+      expect(view.kind).toBe('sqljs');
+      await view.run('SELECT 1');
+      expect(calls).toEqual(['SELECT 1']);
+      const seenActive = await view.transaction(async () => activeTransactionOf(view));
+      expect(seenActive).toBe(frozen);
+    });
+
+    it('commits an independent sql.js store (trace write + batch) even when another caller transaction rolls back concurrently', async () => {
       const dbPath = tempDbPath();
       const brain = await Brain.openSqlite(dbPath, { brainId: 'sqljs-concurrent-rb', priority: ['sqljs'] });
       openBrains.push({ brain, dbPath });
@@ -1925,42 +2028,55 @@ describe('SqlKnowledgeGraph', () => {
 
       await hostInside;
 
-      // Caller 2 (independent async context, not inside hostTx) runs upsertEntityGraphBatch while
-      // hostTx is open. It must queue behind hostTx in its own transaction, not slip into hostTx.
-      const independentBatch = graph.upsertEntityGraphBatch(
-        [
-          { id: 'indep-a', type: 'concept', label: 'Indep A', properties: {}, confidence: 1, source: src },
-          { id: 'indep-b', type: 'concept', label: 'Indep B', properties: {}, confidence: 1, source: src },
-        ],
-        [
-          {
-            id: 'co:user:u1:t-indep:indep-a:indep-b',
-            sourceId: 'indep-a',
-            targetId: 'indep-b',
-            type: 'related_to',
-            label: 'co_occurs',
-            weight: 1,
-            bidirectional: true,
-            confidence: 1,
-            source: src,
-            properties: { traceId: 't-indep', scopeKey: 'user:u1' },
-          },
-        ],
-      );
+      // Caller 2 (independent async context, not inside hostTx) runs both a Brain.run trace write
+      // and upsertEntityGraphBatch while hostTx is open. Both must wait for hostTx to settle rather
+      // than slipping into hostTx and being wiped when hostTx rolls back.
+      const independentStore = (async () => {
+        await brain.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'indep_trace_key', 'survived'],
+        );
+        await graph.upsertEntityGraphBatch(
+          [
+            { id: 'indep-a', type: 'concept', label: 'Indep A', properties: {}, confidence: 1, source: src },
+            { id: 'indep-b', type: 'concept', label: 'Indep B', properties: {}, confidence: 1, source: src },
+          ],
+          [
+            {
+              id: 'co:user:u1:t-indep:indep-a:indep-b',
+              sourceId: 'indep-a',
+              targetId: 'indep-b',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+              properties: { traceId: 't-indep', scopeKey: 'user:u1' },
+            },
+          ],
+        );
+      })();
 
       // Give any unqueued direct write time to slip into hostTx before hostTx rolls back.
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
       releaseHost();
 
       await expect(hostTx).rejects.toThrow('host-tx-abort');
-      await independentBatch;
+      await independentStore;
 
-      // Host's transaction rolled back, while the independent batch queued behind it and committed.
+      // Host's transaction rolled back, while Caller 2's trace write and batch both waited and committed.
       const abortedRow = await brain.get<{ value: string }>(
         `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
         [brain.brainId, 'host_aborted_key'],
       );
       expect(abortedRow).toBeNull();
+      const traceRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'indep_trace_key'],
+      );
+      expect(traceRow?.value).toBe('survived');
       expect((await graph.getEntity('indep-a'))?.label).toBe('Indep A');
       expect((await graph.getEntity('indep-b'))?.label).toBe('Indep B');
       expect(await graph.getRelations('indep-a')).toHaveLength(1);

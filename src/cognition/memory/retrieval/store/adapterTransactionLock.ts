@@ -14,6 +14,7 @@
  * @internal
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { types } from 'node:util';
 import type { StorageAdapter, StorageParameters } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf, registerAdapterAlias } from './adapterAlias.js';
 
@@ -235,67 +236,158 @@ export function runWithActiveTransaction<T>(
   });
 }
 
+type TransactionMethod = <T>(
+  fn: (trx: StorageAdapter) => Promise<T>,
+  options?: unknown,
+) => Promise<T>;
+
 /** Adapters whose `.transaction()` method already registers calls via {@link runWithActiveTransaction}. */
 const trackedTransactionAdapters = new WeakSet<StorageAdapter>();
 
+/** Original untracked `.transaction()` methods for adapters instrumented in place. */
+const originalTransactions = new WeakMap<StorageAdapter, TransactionMethod>();
+
 /**
- * Instruments a non-PostgreSQL adapter's `.transaction()` method (idempotently, once per adapter object)
+ * In-flight tracked transactions per non-PostgreSQL physical adapter, resolving once the adapter's
+ * `transaction()` call (including `COMMIT` or `ROLLBACK`) has settled. Used by {@link inTransactionTurn}
+ * so independent `Brain.run/get/all/exec` calls from another async context wait for another caller's
+ * open transaction to finish instead of landing inside it on single-connection adapters like `sql.js`.
+ */
+const activeAdapterTransactions = new WeakMap<StorageAdapter, Set<Promise<void>>>();
+
+/**
+ * Records `txPromise` as an in-flight transaction on a non-PostgreSQL physical adapter until it
+ * settles (after `COMMIT` or `ROLLBACK`). No-op on PostgreSQL.
+ *
+ * @internal
+ */
+export function recordAdapterTransaction<T>(adapter: StorageAdapter, txPromise: Promise<T>): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  if (isPostgres(physical)) return txPromise;
+  let active = activeAdapterTransactions.get(physical);
+  if (!active) {
+    active = new Set();
+    activeAdapterTransactions.set(physical, active);
+  }
+  const settled = txPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  active.add(settled);
+  void settled.then(() => {
+    active!.delete(settled);
+  });
+  return txPromise;
+}
+
+/**
+ * Invokes `adapter`'s original untracked `.transaction()` method (bypassing in-place tracking).
+ * Used by the PostgreSQL write-barrier holder (`withBarrier`), which manages its own transaction
+ * lifecycle and savepoint frames.
+ *
+ * @internal
+ */
+export function openRawTransaction<T>(
+  adapter: StorageAdapter,
+  fn: (trx: StorageAdapter) => Promise<T>,
+  options?: unknown,
+): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  const open =
+    originalTransactions.get(physical) ??
+    (physical.transaction as TransactionMethod);
+  return (
+    options === undefined ? open.call(physical, fn) : open.call(physical, fn, options)
+  ) as Promise<T>;
+}
+
+/**
+ * Instruments an adapter's `.transaction()` method (idempotently, once per adapter object)
  * so host-opened transactions (`adapter.transaction(...)` and `brain.adapter.transaction(...)`) register
  * their async context in `activeTransactions` via {@link runWithActiveTransaction}.
  *
- * This provides per-async-context ownership tracking on `sql.js`, `better-sqlite3`, Capacitor SQLite,
- * and IndexedDB:
- * - Batch writes from inside the host's transaction (same async context) see `activeTransactionOf(adapter)`
- *   and run inside a serialized `SAVEPOINT` on that transaction without deadlocking on the adapter queue.
- * - Independent batch writes from another async context see `activeTransactionOf(adapter) === undefined`
- *   and open their own `Brain.transaction()`, which queues cleanly behind the host's transaction and
- *   commits independently even if the host's transaction rolls back.
+ * On mutable non-Proxy adapters (both PostgreSQL and SQLite / sql.js / Capacitor / IndexedDB), the
+ * `.transaction()` property on the physical adapter is wrapped in place so even direct calls on the
+ * original adapter passed to `Brain.openWithAdapter()` are tracked.
+ *
+ * Frozen or externally proxied adapters are never mutated in place (mutating a frozen object throws
+ * and mutating a `Proxy` without a `defineProperty` trap can overwrite its target and recurse):
+ * - On PostgreSQL, `routedAdapter` already wraps `brain.adapter.transaction()`.
+ * - On non-PostgreSQL adapters, Brain receives a lightweight proxy built over a fresh `{}` target
+ *   (avoiding ECMAScript Proxy invariant errors on non-writable, non-configurable own properties)
+ *   registered as an alias of `physical`.
+ * Direct transactions opened on a frozen or externally proxied original adapter reference cannot be
+ * intercepted; hosts using such adapters should open transactions through `brain.transaction()` or
+ * `brain.adapter.transaction()`.
  *
  * @internal
  */
 export function trackAdapterTransactions(adapter: StorageAdapter): StorageAdapter {
   const physical = physicalAdapterOf(adapter);
-  if (isPostgres(physical)) return adapter;
   if (trackedTransactionAdapters.has(adapter) || trackedTransactionAdapters.has(physical)) return adapter;
   if (typeof physical.transaction !== 'function') return adapter;
-  const original = physical.transaction as <T>(
-    fn: (trx: StorageAdapter) => Promise<T>,
-    options?: unknown,
-  ) => Promise<T>;
-  const tracked = function trackedTransaction<T>(
-    this: StorageAdapter,
-    fn: (trx: StorageAdapter) => Promise<T>,
-    options?: unknown,
-  ): Promise<T> {
-    const wrapped = (trx: StorageAdapter): Promise<T> => runWithActiveTransaction(physical, trx, fn);
-    return (
-      options === undefined ? original.call(this, wrapped) : original.call(this, wrapped, options)
-    ) as Promise<T>;
-  };
-  try {
-    Object.defineProperty(physical, 'transaction', {
-      value: tracked,
-      writable: true,
-      configurable: true,
-      enumerable: false,
-    });
-    trackedTransactionAdapters.add(physical);
-    return adapter;
-  } catch {
-    const view = new Proxy(adapter, {
-      get(target, property) {
-        if (property === 'transaction') {
-          return <T>(fn: (trx: StorageAdapter) => Promise<T>, options?: unknown): Promise<T> =>
-            tracked.call(target, fn, options) as Promise<T>;
-        }
-        const value: unknown = Reflect.get(target, property, target);
-        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
-      },
-    });
-    registerAdapterAlias(view, physical);
-    trackedTransactionAdapters.add(view);
-    return view;
+
+  const isPg = isPostgres(physical);
+  const makeTracked = (original: TransactionMethod): TransactionMethod =>
+    function trackedTransaction<T>(
+      this: StorageAdapter,
+      fn: (trx: StorageAdapter) => Promise<T>,
+      options?: unknown,
+    ): Promise<T> {
+      const wrapped = (trx: StorageAdapter): Promise<T> => runWithActiveTransaction(physical, trx, fn);
+      const txPromise = (
+        options === undefined ? original.call(this, wrapped) : original.call(this, wrapped, options)
+      ) as Promise<T>;
+      return isPg ? txPromise : recordAdapterTransaction(physical, txPromise);
+    };
+
+  // Never mutate a frozen adapter or an external Proxy in place (defining on a Proxy with no
+  // defineProperty trap writes through to its underlying target and can cause infinite recursion).
+  if (!types.isProxy(physical) && !Object.isFrozen(physical)) {
+    const original = physical.transaction as TransactionMethod;
+    const tracked = makeTracked(original);
+    try {
+      Object.defineProperty(physical, 'transaction', {
+        value: tracked,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      if (physical.transaction === tracked) {
+        originalTransactions.set(physical, original);
+        trackedTransactionAdapters.add(physical);
+        return adapter;
+      }
+    } catch {
+      // Non-configurable or non-extensible adapter: fall through to proxy view below.
+    }
   }
+
+  // On PostgreSQL, `routedAdapter(physical)` already wraps `brain.adapter.transaction()`.
+  // Direct transactions opened on the frozen/proxied original adapter reference are not tracked.
+  if (isPg) return adapter;
+
+  // Fallback view for frozen or externally proxied non-PostgreSQL adapters: use a fresh `{}` target
+  // so ECMAScript Proxy invariants never reject returning bound functions or the tracked wrapper.
+  // Direct transactions opened on the original frozen/proxied adapter reference are not tracked.
+  const original = adapter.transaction as TransactionMethod;
+  const tracked = makeTracked(original);
+  const view = new Proxy({} as StorageAdapter, {
+    get(_empty, property) {
+      if (property === 'transaction') {
+        return <T>(fn: (trx: StorageAdapter) => Promise<T>, options?: unknown): Promise<T> =>
+          tracked.call(adapter, fn, options) as Promise<T>;
+      }
+      const value: unknown = Reflect.get(adapter, property, adapter);
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(adapter) : value;
+    },
+    has(_empty, property) {
+      return Reflect.has(adapter, property);
+    },
+  });
+  registerAdapterAlias(view, physical);
+  trackedTransactionAdapters.add(view);
+  return view;
 }
 
 /**
@@ -351,14 +443,31 @@ export interface SavepointFailureState {
  *
  * @internal
  */
+/** Waits until no other async context holds an active transaction on `physical`, then runs `statement`. */
+async function waitForOtherTransactions<T>(
+  physical: StorageAdapter,
+  statement: () => Promise<T>,
+): Promise<T> {
+  for (;;) {
+    const active = activeAdapterTransactions.get(physical);
+    if (!active || active.size === 0) break;
+    await Promise.all([...active]);
+  }
+  return statement();
+}
+
 export function inTransactionTurn<T>(adapter: StorageAdapter, statement: () => Promise<T>): Promise<T> {
-  const held = activeTransactions?.getStore();
-  if (!held || held.length === 0) return statement();
   const physical = physicalAdapterOf(adapter);
   if (isPostgres(physical)) return statement();
-  const session = held.find((entry) => entry.adapter === physical && entry.active)?.session;
-  if (!session || session.closed || isInsideSavepoint(session)) return statement();
-  return enqueueOnSession(session, statement);
+  const held = activeTransactions?.getStore();
+  const session = held?.find((entry) => entry.adapter === physical && entry.active)?.session;
+  if (session) {
+    if (session.closed || isInsideSavepoint(session)) return statement();
+    return enqueueOnSession(session, statement);
+  }
+  const active = activeAdapterTransactions.get(physical);
+  if (!active || active.size === 0) return statement();
+  return waitForOtherTransactions(physical, statement);
 }
 
 /**
