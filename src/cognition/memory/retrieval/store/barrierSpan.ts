@@ -28,7 +28,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { StorageAdapter, StorageParameters, StorageRunResult } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf, registerAdapterAlias, isAdapterAlias } from './adapterAlias.js';
-import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import {
+  hasTrackedTransactions,
+  openRawTransaction,
+  runWithActiveTransaction,
+  withAdapterTransactionLock,
+  type SavepointFailureState,
+} from './adapterTransactionLock.js';
 import { retryLostCreate } from './migrations/lost-create.js';
 
 /** How a holder holds the barrier: beside other shared holders, or alone. */
@@ -45,6 +51,13 @@ interface Frame {
    * rolled back: a statement or a transaction sent at this depth after that is refused ({@link refuseOnceClosed}).
    */
   closed?: boolean;
+  /**
+   * Set when a savepoint inside this frame failed to open, roll back, or release cleanly, leaving partial writes
+   * or an aborted transaction at this depth. Wrapped in `{ cause }` so even a rejection with `undefined` still
+   * poisons the frame. Subsequent work in this frame is refused and the frame rejects on completion so an outer
+   * savepoint or the root holder rolls back instead of committing partial state.
+   */
+  poisoned?: { readonly cause: unknown };
 }
 
 /** One holder of the barrier: its transaction, and whether it is still open. */
@@ -134,6 +147,22 @@ function refuseOnceClosed(frame: Frame): Promise<never> | undefined {
   return frame.closed ? Promise.reject(new Error(TRANSACTION_ENDED)) : undefined;
 }
 
+/** Builds an Error describing an unrecovered savepoint failure that poisoned `frame`. */
+function poisonedFrameError(poisoned: { readonly cause: unknown }): Error {
+  const reason = poisoned.cause;
+  const detail = reason instanceof Error ? reason.message : String(reason);
+  const error = new Error(
+    `the memory write barrier frame was poisoned by an unrecovered savepoint failure: ${detail}`,
+  );
+  (error as { cause?: unknown }).cause = reason;
+  return error;
+}
+
+/** Refuses work sent to a frame poisoned by an unrecovered savepoint failure. */
+function refuseOncePoisoned(frame: Frame): void {
+  if (frame.poisoned !== undefined) throw poisonedFrameError(frame.poisoned);
+}
+
 /**
  * Waits until nothing is queued at `frame`, the work queued while it waited included, and closes the frame in the
  * same synchronous step as that last check, as {@link drained} closes a holder: work sent at the depth from then on is
@@ -176,12 +205,14 @@ function nextSavepoint(span: Span): string {
  * Rolls a failed savepoint back and releases it. When that fails too, the connection or the transaction is broken
  * and the holder's transaction fails at its end; the original error is the one passed on.
  */
-async function undo(span: Span, name: string): Promise<void> {
+async function undo(span: Span, name: string): Promise<{ ok: true } | { ok: false; error: unknown }> {
   try {
     await span.handle.exec(`ROLLBACK TO SAVEPOINT ${name}`);
     await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
-  } catch {
+    return { ok: true };
+  } catch (error) {
     // The transaction cannot go on; its end reports it.
+    return { ok: false, error };
   }
 }
 
@@ -195,11 +226,13 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
   const { span, frame } = held;
   const ended = refuseOnceClosed(frame);
   if (ended) return ended;
+  if (frame.poisoned !== undefined) return Promise.reject(poisonedFrameError(frame.poisoned));
   const store = holders();
   if (frame !== span.root) {
     return enqueue(frame, () =>
       runWith(store, async () => {
         refuseOnceFailed(span);
+        refuseOncePoisoned(frame);
         return statement(span.handle);
       }),
     );
@@ -207,14 +240,23 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
   return enqueue(frame, () =>
     runWith(store, async () => {
       refuseOnceFailed(span);
+      refuseOncePoisoned(frame);
       const name = nextSavepoint(span);
-      await span.handle.exec(`SAVEPOINT ${name}`);
+      try {
+        await span.handle.exec(`SAVEPOINT ${name}`);
+      } catch (spError) {
+        frame.poisoned ??= { cause: spError };
+        throw spError;
+      }
       try {
         const result = await statement(span.handle);
         await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
         return result;
       } catch (error) {
-        await undo(span, name);
+        const undone = await undo(span, name);
+        if (!undone.ok) {
+          frame.poisoned ??= { cause: undone.error };
+        }
         throw error;
       }
     }),
@@ -226,32 +268,88 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
  * the same depth, with the work inside it queued at its own depth. It commits with the holder, and a failure rolls
  * the savepoint back and passes on. Once its work has settled it takes no more: a statement its work started and did
  * not wait for that is sent after that is refused, never run in the holder's transaction outside the savepoint.
+ * When `onFailure` is supplied, reports whether savepoint creation + rollback/release succeeded.
  */
-function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, view: StorageAdapter): Promise<T> {
+function savepointIn<T>(
+  held: Held,
+  fn: (trx: StorageAdapter) => Promise<T>,
+  view: StorageAdapter,
+  onFailure?: (state: SavepointFailureState) => void,
+): Promise<T> {
   const { span, frame } = held;
   const ended = refuseOnceClosed(frame);
-  if (ended) return ended;
+  if (ended) {
+    onFailure?.({ recovered: false, recoveryError: new Error(TRANSACTION_ENDED) });
+    return ended;
+  }
+  if (frame.poisoned !== undefined) {
+    const err = poisonedFrameError(frame.poisoned);
+    onFailure?.({ recovered: false, recoveryError: err });
+    return Promise.reject(err);
+  }
   const child: Frame = { tail: Promise.resolve() };
   const inside = at(held, child);
   return enqueue(frame, () =>
     runWith(inside, async () => {
-      refuseOnceFailed(span);
+      try {
+        refuseOnceFailed(span);
+        refuseOncePoisoned(frame);
+      } catch (failedError) {
+        onFailure?.({ recovered: false, recoveryError: failedError });
+        throw failedError;
+      }
       const name = nextSavepoint(span);
-      await span.handle.exec(`SAVEPOINT ${name}`);
+      try {
+        await span.handle.exec(`SAVEPOINT ${name}`);
+      } catch (spError) {
+        frame.poisoned ??= { cause: spError };
+        onFailure?.({ recovered: false, recoveryError: spError });
+        throw spError;
+      }
       try {
         const result = await fn(view);
         // Work the transaction queued and did not wait for ends before its savepoint is released, and the transaction
         // takes no more from that moment.
         await closeOnceSettled(child);
+        if (child.poisoned !== undefined) {
+          throw poisonedFrameError(child.poisoned);
+        }
         await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
         return result;
       } catch (error) {
         await closeOnceSettled(child);
-        await undo(span, name);
+        const undone = await undo(span, name);
+        if (undone.ok) {
+          onFailure?.({ recovered: true });
+        } else {
+          frame.poisoned ??= { cause: undone.error };
+          onFailure?.({ recovered: false, recoveryError: undone.error });
+        }
         throw error;
       }
     }),
   );
+}
+
+/**
+ * Runs `work` inside a frame-queued savepoint on `adapter`'s active write-barrier holder, reporting
+ * savepoint recovery state to `onFailure` when `work` or savepoint management fails.
+ *
+ * @internal
+ */
+export function runInBarrierSavepoint<T>(
+  adapter: StorageAdapter,
+  work: (trx: StorageAdapter) => Promise<T>,
+  onFailure?: (state: SavepointFailureState) => void,
+): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  const held = heldOn(physical);
+  if (!held) {
+    const err = new Error('no active memory write barrier holder for this adapter');
+    onFailure?.({ recovered: false, recoveryError: err });
+    return Promise.reject(err);
+  }
+  return savepointIn(held, work, routedAdapter(physical), onFailure);
 }
 
 /** Whether an adapter is a PostgreSQL adapter, read as the Brain reads it. */
@@ -285,7 +383,16 @@ export function routedAdapter(adapter: StorageAdapter): StorageAdapter {
     const held = heldOn(physical);
     if (held) return savepointIn(held, fn, view);
     const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
-    return options === undefined ? open.call(physical, fn) : open.call(physical, fn, options);
+    // When `physical.transaction` is already instrumented by `trackAdapterTransactions`, delegate
+    // directly so calls are not double-wrapped in `runWithActiveTransaction`.
+    if (hasTrackedTransactions(physical)) {
+      return options === undefined ? open.call(physical, fn) : open.call(physical, fn, options);
+    }
+    // Register direct `brain.adapter.transaction()` calls in `activeTransactions` so nested
+    // library operations (such as `SqlKnowledgeGraph.upsertEntityGraphBatch`) join the caller's
+    // open PostgreSQL transaction via a savepoint instead of opening a second pooled connection.
+    const wrapped = (trx: StorageAdapter): Promise<T> => runWithActiveTransaction(view, trx, fn);
+    return options === undefined ? open.call(physical, wrapped) : open.call(physical, wrapped, options);
   };
   const view: StorageAdapter = new Proxy(physical, {
     get(target, property) {
@@ -573,7 +680,6 @@ export async function withBarrier<T>(
   }
   const table = await prepareBarrier(physical);
   const outer = holders().filter((entry) => entry.span.active);
-  const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
   /** What the holder's work asked to be told once the transaction has ended. */
   const ended: Array<() => void> = [];
   return withAdapterTransactionLock(physical, async () => {
@@ -593,7 +699,7 @@ export async function withBarrier<T>(
 
   /** Opens the holder's transaction, takes its locks and runs `work` in it. */
   function begin(): Promise<T> {
-    return open.call(
+    return openRawTransaction(
       physical,
       async (handle: StorageAdapter) => {
         // The locks come before the transaction's first query: under repeatable read its snapshot is taken after them.
@@ -615,6 +721,9 @@ export async function withBarrier<T>(
           // Work the holder queued and did not wait for ends before the commit, and the holder takes no statement
           // from the moment it finds none queued: one sent after that runs on the adapter.
           await drained(span, true);
+          if (span.root.poisoned !== undefined) {
+            throw poisonedFrameError(span.root.poisoned);
+          }
           return result;
         } catch (error) {
           // Work still queued when the holder's work rejected (one statement of several sent together failed) is

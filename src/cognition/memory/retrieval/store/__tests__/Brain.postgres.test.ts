@@ -25,6 +25,7 @@ import {
 } from '@framers/sql-storage-adapter';
 import { Brain } from '../Brain.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
+import { EntityGraphBatchInTransactionError } from '../../graph/knowledge/EntityGraphBatchInTransactionError.js';
 import { MigrationRunner, MIGRATIONS, LATEST_SCHEMA_VERSION, type Migration } from '../migrations/index.js';
 import { fillScopeIds } from '../migrations/v2-to-v3.js';
 import { PORTABLE_TABLES, RELATIONSHIP_TABLES } from '../portable-tables.js';
@@ -1261,5 +1262,208 @@ describeIfPostgres('Brain.openPostgres', () => {
 
     const lockRels = await kgA.getRelations('lock-ent-00', { direction: 'both', types: ['related_to'] });
     expect(lockRels).toHaveLength(10);
+  });
+
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch rejects with recovered EntityGraphBatchInTransactionError on real PostgreSQL lock_timeout and keeps outer transaction usable', async () => {
+    const brainId = uniqueBrainId();
+    const brainA = await Brain.openPostgres(POSTGRES_URL!, { brainId });
+    const brainB = await Brain.openPostgres(POSTGRES_URL!, { brainId });
+    openedBrains.push(brainA, brainB);
+    const kgA = new SqlKnowledgeGraph(brainA);
+    await kgA.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    await kgA.upsertEntity({
+      id: 'pg-lock-target',
+      type: 'concept',
+      label: 'Initial Target',
+      properties: {},
+      confidence: 1,
+      source: src,
+    });
+
+    let markLockHeld!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      markLockHeld = resolve;
+    });
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    const lockerTx = brainB.transaction(async (lockTrx) => {
+      await lockTrx.get(
+        `SELECT id FROM ${brainB.tables.knowledge_nodes} WHERE brain_id = ? AND id = ? FOR UPDATE`,
+        [brainId, 'pg-lock-target'],
+      );
+      markLockHeld();
+      await lockReleased;
+    });
+
+    await lockHeld;
+    let failure: unknown;
+    try {
+      await brainA.transaction(async (trx) => {
+        await trx.exec("SET LOCAL lock_timeout = '150ms'");
+        try {
+          await kgA.upsertEntityGraphBatch(
+            [
+              { id: 'pg-lock-sibling', type: 'concept', label: 'Sibling', properties: {}, confidence: 1, source: src },
+              { id: 'pg-lock-target', type: 'concept', label: 'Contended', properties: {}, confidence: 1, source: src },
+            ],
+            [],
+          );
+        } catch (error) {
+          failure = error;
+        }
+        // Savepoint rollback left the outer transaction healthy, so unrelated work commits cleanly.
+        await trx.run(
+          `INSERT INTO ${brainA.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brainId, 'pg_lock_outer_kept', 'yes'],
+        );
+      });
+    } finally {
+      releaseLock();
+      await lockerTx;
+    }
+
+    expect(failure).toBeInstanceOf(EntityGraphBatchInTransactionError);
+    const inTxError = failure as EntityGraphBatchInTransactionError;
+    expect(inTxError.recovered).toBe(true);
+    expect(inTxError.recoveryError).toBeUndefined();
+    expect(inTxError.message).toMatch(/lock timeout/i);
+
+    const keptMeta = await brainA.get<{ value: string }>(
+      `SELECT value FROM ${brainA.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+      [brainId, 'pg_lock_outer_kept'],
+    );
+    expect(keptMeta?.value).toBe('yes');
+    expect(await kgA.getEntity('pg-lock-sibling')).toBeUndefined();
+    expect((await kgA.getEntity('pg-lock-target'))?.label).toBe('Initial Target');
+  });
+
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch joins direct brain.adapter.transaction() on PostgreSQL without deadlocking on locked rows or poolSize: 1', async () => {
+    const brainId = uniqueBrainId();
+    const brain = await Brain.openPostgres(POSTGRES_URL!, { brainId, poolSize: 2 });
+    openedBrains.push(brain);
+    const kg = new SqlKnowledgeGraph(brain);
+    await kg.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    await kg.upsertEntity({
+      id: 'pg-direct-a',
+      type: 'concept',
+      label: 'Original Direct A',
+      properties: {},
+      confidence: 1,
+      source: src,
+    });
+
+    // Direct brain.adapter.transaction() locks pg-direct-a; if upsertEntityGraphBatch opened a
+    // second pooled connection it would wait on this row lock and fail with lock_timeout.
+    await brain.adapter.transaction(async (trx) => {
+      await trx.exec("SET LOCAL lock_timeout = '1500ms'");
+      await trx.run(
+        `UPDATE ${brain.tables.knowledge_nodes} SET label = ? WHERE brain_id = ? AND id = ?`,
+        ['Caller Locked A', brainId, 'pg-direct-a'],
+      );
+      await kg.upsertEntityGraphBatch(
+        [
+          { id: 'pg-direct-a', type: 'concept', label: 'Batch Updated A', properties: {}, confidence: 1, source: src },
+          { id: 'pg-direct-b', type: 'concept', label: 'Batch Direct B', properties: {}, confidence: 1, source: src },
+        ],
+        [
+          {
+            id: 'co:user:u1:t-direct:pg-direct-a:pg-direct-b',
+            sourceId: 'pg-direct-a',
+            targetId: 'pg-direct-b',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+            properties: { traceId: 't-direct', scopeKey: 'user:u1' },
+          },
+        ],
+      );
+    });
+
+    expect((await kg.getEntity('pg-direct-a'))?.label).toBe('Batch Updated A');
+    expect((await kg.getEntity('pg-direct-b'))?.label).toBe('Batch Direct B');
+    expect(await kg.getRelations('pg-direct-a')).toHaveLength(1);
+
+    // Also verify poolSize: 1 + rollback through brain.adapter.transaction().
+    const rbBrainId = uniqueBrainId();
+    const rbBrain = await Brain.openPostgres(POSTGRES_URL!, { brainId: rbBrainId, poolSize: 1 });
+    openedBrains.push(rbBrain);
+    const rbKg = new SqlKnowledgeGraph(rbBrain);
+    await rbKg.initialize();
+
+    await expect(
+      rbBrain.adapter.transaction(async () => {
+        await rbKg.upsertEntityGraphBatch(
+          [{ id: 'pg-direct-rb', type: 'concept', label: 'Direct Rollback', properties: {}, confidence: 1, source: src }],
+          [],
+        );
+        throw new Error('abort-direct-pg-tx');
+      }),
+    ).rejects.toThrow('abort-direct-pg-tx');
+
+    expect(await rbKg.getEntity('pg-direct-rb')).toBeUndefined();
+  });
+
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch joins a transaction opened directly on the raw PostgresAdapter passed to Brain.openWithAdapter()', async () => {
+    const brainId = uniqueBrainId();
+    const rawAdapter = new PostgresAdapter(POSTGRES_URL!);
+    await rawAdapter.open();
+    const brain = await Brain.openWithAdapter(rawAdapter, { brainId });
+    openedBrains.push(brain);
+    const kg = new SqlKnowledgeGraph(brain);
+    await kg.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    await kg.upsertEntity({
+      id: 'pg-raw-a',
+      type: 'concept',
+      label: 'Original Raw A',
+      properties: {},
+      confidence: 1,
+      source: src,
+    });
+
+    // Transaction opened on the caller's original rawAdapter reference (not brain.adapter or brain.transaction).
+    await rawAdapter.transaction(async (trx) => {
+      await trx.exec("SET LOCAL lock_timeout = '1500ms'");
+      await trx.run(
+        `UPDATE ${brain.tables.knowledge_nodes} SET label = ? WHERE brain_id = ? AND id = ?`,
+        ['Raw Caller Locked A', brainId, 'pg-raw-a'],
+      );
+      await kg.upsertEntityGraphBatch(
+        [
+          { id: 'pg-raw-a', type: 'concept', label: 'Raw Batch Updated A', properties: {}, confidence: 1, source: src },
+          { id: 'pg-raw-b', type: 'concept', label: 'Raw Batch B', properties: {}, confidence: 1, source: src },
+        ],
+        [
+          {
+            id: 'co:user:u1:t-raw:pg-raw-a:pg-raw-b',
+            sourceId: 'pg-raw-a',
+            targetId: 'pg-raw-b',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+            properties: { traceId: 't-raw', scopeKey: 'user:u1' },
+          },
+        ],
+      );
+    });
+
+    expect((await kg.getEntity('pg-raw-a'))?.label).toBe('Raw Batch Updated A');
+    expect((await kg.getEntity('pg-raw-b'))?.label).toBe('Raw Batch B');
+    expect(await kg.getRelations('pg-raw-a')).toHaveLength(1);
   });
 });

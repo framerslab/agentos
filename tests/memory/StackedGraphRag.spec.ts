@@ -19,6 +19,7 @@ import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
 import { SqlKnowledgeGraph } from '../../src/cognition/memory/retrieval/store/SqlKnowledgeGraph';
 import { KnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/KnowledgeGraph';
 import type { IKnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/IKnowledgeGraph';
+import { EntityGraphBatchInTransactionError } from '../../src/cognition/memory/retrieval/graph/knowledge/EntityGraphBatchInTransactionError';
 import { InMemoryVectorStore } from '../../src/cognition/rag/vector_stores/InMemoryVectorStore';
 import { InMemoryWorkingMemory } from '../../src/cognition/substrate/memory/InMemoryWorkingMemory';
 import type { IPersonaDefinition } from '../../src/cognition/substrate/personas/IPersonaDefinition';
@@ -2626,6 +2627,137 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       } finally {
         batchSpy.mockRestore();
         entitySpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips per-item graph fallbacks when the batch failed inside the caller transaction', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-in-tx-failure-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-in-tx-failure' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'itx-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('itx-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      // A PostgreSQL batch that ran on the caller's transaction and failed: per-item writes would go through the pool
+      // on another connection, which can wait forever on rows the caller's transaction holds.
+      const origBatch = kg.upsertEntityGraphBatch.bind(kg);
+      let failEntities = false;
+      let failRelations = false;
+      let failRelationsUnrecovered = false;
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+        if (failRelationsUnrecovered && relations.length === 2_000) {
+          throw new EntityGraphBatchInTransactionError(
+            new Error('current transaction is aborted, commands ignored until end of transaction block'),
+            { recovered: false, recoveryError: new Error('savepoint rollback failed') },
+          );
+        }
+        if ((failEntities && entities.length > 0) || (failRelations && relations.length === 2_000)) {
+          throw new EntityGraphBatchInTransactionError(new Error('canceling statement due to lock timeout'));
+        }
+        return origBatch(entities, relations);
+      });
+      const entitySpy = vi.spyOn(kg, 'upsertEntity');
+      const relationSpy = vi.spyOn(kg, 'upsertRelation');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const storedTraceIds = async (): Promise<string[]> =>
+        (
+          await brain.all<{ id: string }>(
+            `SELECT id FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
+            [brain.brainId],
+          )
+        ).map((row) => row.id);
+
+      try {
+        // Case 1: the one-batch path (3 entities) fails as a whole.
+        failEntities = true;
+        const small = await mgr.encode('In-transaction Alpha meets In-transaction Beta and Gamma.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'itx-u1',
+          type: 'semantic',
+          entities: ['Itx Alpha', 'Itx Beta', 'Itx Gamma'],
+        });
+        expect(await storedTraceIds()).toContain(small.id);
+        expect(batchSpy).toHaveBeenCalledTimes(1);
+
+        // Case 2: the streamed path's entity flush (70 entities) fails.
+        batchSpy.mockClear();
+        const largeFlush = await mgr.encode('Streamed entity flush fails inside the caller transaction.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'itx-u2',
+          type: 'semantic',
+          entities: Array.from({ length: 70 }, (_, idx) => `Itx Flush ${String(idx).padStart(2, '0')}`),
+        });
+        expect(await storedTraceIds()).toContain(largeFlush.id);
+        expect(batchSpy).toHaveBeenCalledTimes(1);
+
+        // Case 3: the streamed path's first relation chunk fails on both attempts; the next chunk still flushes.
+        batchSpy.mockClear();
+        failEntities = false;
+        failRelations = true;
+        const largeChunk = await mgr.encode('Streamed relation chunk fails inside the caller transaction.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'itx-u3',
+          type: 'semantic',
+          entities: Array.from({ length: 70 }, (_, idx) => `Itx Chunk ${String(idx).padStart(2, '0')}`),
+        });
+        expect(await storedTraceIds()).toContain(largeChunk.id);
+        // 1 entity flush + 2 attempts for chunk 0 + 1 attempt for chunk 1.
+        expect(batchSpy).toHaveBeenCalledTimes(4);
+        expect((await kg.getStats()).totalRelations).toBe(415);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('entity-graph relation chunk 0 (2000 edges) failed inside the caller transaction'),
+        );
+
+        // Case 4: unrecovered savepoint failure (recovered: false) stops immediately with zero retry,
+        // zero subsequent relation chunks, and zero per-item pool fallbacks.
+        batchSpy.mockClear();
+        failEntities = false;
+        failRelations = false;
+        failRelationsUnrecovered = true;
+        const unrecoveredChunk = await mgr.encode('Unrecovered savepoint failure stops relation chunks.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'itx-u4',
+          type: 'semantic',
+          entities: Array.from({ length: 70 }, (_, idx) => `Itx Unrec ${String(idx).padStart(2, '0')}`),
+        });
+        expect(await storedTraceIds()).toContain(unrecoveredChunk.id);
+        // 1 entity flush + 1 failed chunk 0 attempt (no retry on chunk 0, no chunk 1).
+        expect(batchSpy).toHaveBeenCalledTimes(2);
+        expect((await kg.getStats()).totalRelations).toBe(415);
+
+        // No per-item concept-entity or co_occurs writes (KnowledgeGraphMemoryGraph.addNode still upserts one
+        // type:'memory' trace node per encode).
+        expect(entitySpy.mock.calls.filter(([entity]) => entity.type !== 'memory')).toHaveLength(0);
+        expect(relationSpy.mock.calls.filter(([relation]) => relation.label === 'co_occurs')).toHaveLength(0);
+      } finally {
+        batchSpy.mockRestore();
+        entitySpy.mockRestore();
+        relationSpy.mockRestore();
+        warnSpy.mockRestore();
         await mgr.shutdown();
         await vs.shutdown();
         await brain.close();

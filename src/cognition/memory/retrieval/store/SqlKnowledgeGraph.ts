@@ -20,8 +20,13 @@
  */
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import { activeTransactionOf, runWithSavepoint } from './adapterTransactionLock.js';
-import { heldBarrier } from './barrierSpan.js';
+import {
+  activeTransactionOf,
+  runWithSavepoint,
+  type SavepointFailureState,
+} from './adapterTransactionLock.js';
+import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
+import { heldBarrier, runInBarrierSavepoint } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IKnowledgeGraph,
@@ -640,9 +645,9 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   // =========================================================================
 
   /**
-   * Batch upsert entities and relations in a single database transaction using
-   * chunked multi-row `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...`
-   * statements (50 rows / 450 bind parameters per statement).
+   * Batch upsert entities and relations atomically using chunked multi-row
+   * `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...` statements
+   * (50 rows / 450 bind parameters per statement).
    *
    * Eliminates per-row `SELECT *` roundtrips and per-item autocommit fsyncs while
    * preserving `created_at` on existing rows (by omitting `created_at` from the
@@ -656,12 +661,23 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    * connections touching overlapping entities in opposite input orders acquire locks in
    * identical order and never deadlock.
    *
-   * When already running inside an outer `Brain.transaction()` (outside a write-barrier
-   * holder), reuses the active transaction handle inside a serialized `SAVEPOINT` on every
-   * dialect so partial chunks roll back atomically on error without deadlocking SQLite's
-   * transaction queue or opening an overlapping PostgreSQL transaction. Inside a write-barrier
-   * holder (`heldBarrier`), delegates to `this.brain.transaction()` so the routing view runs
-   * its own frame-queued savepoint.
+   * Where the writes run:
+   * - Inside an active write-barrier holder (`heldBarrier`): inside a frame-queued barrier
+   *   savepoint on the holder's PostgreSQL connection; failures throw
+   *   {@link EntityGraphBatchInTransactionError} with the same `recovered` and `recoveryError`
+   *   semantics as other PostgreSQL transaction paths.
+   * - Inside an outer `Brain.transaction()` or host-opened `adapter.transaction()` in the
+   *   caller's async context: on the active transaction handle inside a serialized `SAVEPOINT`,
+   *   so partial chunks roll back on error without a nested transaction or deadlock. On SQLite,
+   *   `Brain.run`/`get`/`all`/`exec` calls from the same transaction wait for the savepoint to
+   *   end, so its rollback never undoes them. On PostgreSQL a failure is rethrown as
+   *   {@link EntityGraphBatchInTransactionError} (with `recovered: true` only when savepoint
+   *   creation, rollback, and release all succeeded): the caller must not retry the writes item
+   *   by item through the pool.
+   * - Otherwise (no open transaction in the caller's async context): in a fresh
+   *   `this.brain.transaction()`, so the batch commits atomically and (on sql.js, Capacitor,
+   *   IndexedDB) queues cleanly behind any unrelated caller's open transaction instead of
+   *   slipping into it and being undone by its rollback.
    */
   async upsertEntityGraphBatch(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
@@ -790,19 +806,67 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       }
     };
 
-    // Inside an active write-barrier holder (`heldBarrier`), `this.brain.transaction()` routes
-    // through `routedAdapter`'s frame-queued savepoint on the holder's connection. Outside a
-    // barrier holder, look up any active `Brain.transaction()` handle (normalizing routed
-    // PostgreSQL aliases via `activeTransactionOf`) and wrap the batch in a serialized SQL
-    // savepoint on every dialect so a partial failure rolls back cleanly without deadlocking
-    // SQLite or escaping the caller's PostgreSQL transaction.
     const adapter = this.brain.adapter;
-    const activeTrx = adapter && !heldBarrier(adapter) ? activeTransactionOf(adapter) : undefined;
-    if (activeTrx) {
-      await runWithSavepoint(activeTrx, writeAll);
+    if (!adapter) {
+      await this.brain.transaction(writeAll);
       return;
     }
 
+    // Inside an active write-barrier holder (`heldBarrier`), run inside a frame-queued barrier
+    // savepoint on the holder's connection and surface the same EntityGraphBatchInTransactionError
+    // contract (including confirmed savepoint recovery state) on failure.
+    if (heldBarrier(adapter)) {
+      const failure: { state?: SavepointFailureState } = {};
+      try {
+        await runInBarrierSavepoint(adapter, writeAll, (state) => {
+          failure.state = state;
+        });
+      } catch (error) {
+        if (error instanceof EntityGraphBatchInTransactionError) throw error;
+        const recovered = failure.state?.recovered === true;
+        const recoveryError = recovered ? undefined : (failure.state?.recoveryError ?? error);
+        throw new EntityGraphBatchInTransactionError(error, {
+          recovered,
+          ...(recoveryError !== undefined ? { recoveryError } : {}),
+        });
+      }
+      return;
+    }
+
+    const postgres = String(adapter.kind).includes('postgres');
+    // Inside the caller's open transaction (`Brain.transaction()`, PostgreSQL `brain.adapter.transaction()`,
+    // or host-opened `adapter.transaction()` tracked per async context), write on that transaction inside
+    // a serialized savepoint so a partial failure rolls back cleanly without opening a nested transaction
+    // or deadlocking. On SQLite, `Brain.run`/`get`/`all`/`exec` wait for that savepoint (`inTransactionTurn`),
+    // so its rollback never undoes them.
+    const activeTrx = activeTransactionOf(adapter);
+    if (activeTrx) {
+      if (!postgres) {
+        await runWithSavepoint(activeTrx, writeAll);
+        return;
+      }
+      const failure: { state?: SavepointFailureState } = {};
+      try {
+        await runWithSavepoint(activeTrx, writeAll, (state) => {
+          failure.state = state;
+        });
+      } catch (error) {
+        // The caller's transaction holds its own connection. Tell the caller not to retry these writes
+        // item by item through the pool, where they could wait forever on this transaction's locks.
+        if (error instanceof EntityGraphBatchInTransactionError) throw error;
+        const recovered = failure.state?.recovered === true;
+        const recoveryError = recovered ? undefined : (failure.state?.recoveryError ?? error);
+        throw new EntityGraphBatchInTransactionError(error, {
+          recovered,
+          ...(recoveryError !== undefined ? { recoveryError } : {}),
+        });
+      }
+      return;
+    }
+
+    // No transaction is active in the caller's async context: open a fresh Brain transaction so every
+    // adapter commits atomically and (on sql.js / Capacitor / IndexedDB) queues behind any unrelated
+    // caller's open transaction instead of slipping into it and being undone if that caller rolls back.
     await this.brain.transaction(writeAll);
   }
 
@@ -1768,6 +1832,11 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    * Convert a raw this.tables.knowledge_nodes row into a `KnowledgeEntity` domain object.
    * Unpacks extended fields from the `properties` JSON column.
    */
+  private _createdAtIso(raw: number | string): string {
+    const value = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) : raw;
+    return new Date(value).toISOString();
+  }
+
   private _rowToEntity(row: NodeRow): KnowledgeEntity {
     let extended: Partial<ExtendedNodeFields>;
     try {
@@ -1780,10 +1849,11 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       try {
         return JSON.parse(row.source) as KnowledgeSource;
       } catch {
-        return { type: 'system' as const, timestamp: new Date(row.created_at).toISOString() };
+        return { type: 'system' as const, timestamp: this._createdAtIso(row.created_at) };
       }
     })();
 
+    const createdAtIso = this._createdAtIso(row.created_at);
     return {
       id: row.id,
       type: row.type as EntityType,
@@ -1792,8 +1862,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       embedding: row.embedding ? this.brain.features.blobCodec.decode(row.embedding) : undefined,
       confidence: row.confidence,
       source,
-      createdAt: new Date(row.created_at).toISOString(),
-      updatedAt: extended._updatedAt ?? new Date(row.created_at).toISOString(),
+      createdAt: createdAtIso,
+      updatedAt: extended._updatedAt ?? createdAtIso,
       ownerId: extended._ownerId,
       tags: extended._tags,
       metadata: extended._metadata,
@@ -1812,6 +1882,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       extended = {};
     }
 
+    const createdAtIso = this._createdAtIso(row.created_at);
     return {
       id: row.id,
       sourceId: row.source_id,
@@ -1822,8 +1893,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       weight: row.weight,
       bidirectional: row.bidirectional === 1,
       confidence: extended._confidence ?? 1,
-      source: extended._source ?? { type: 'system', timestamp: new Date(row.created_at).toISOString() },
-      createdAt: new Date(row.created_at).toISOString(),
+      source: extended._source ?? { type: 'system', timestamp: createdAtIso },
+      createdAt: createdAtIso,
       validFrom: extended._validFrom,
       validTo: extended._validTo,
     };
@@ -1842,6 +1913,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       fields = {};
     }
 
+    const createdAtIso = this._createdAtIso(row.created_at);
     return {
       id: row.id,
       type: (fields._memoryType ?? 'interaction') as EpisodicMemory['type'],
@@ -1852,14 +1924,14 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       importance: row.confidence,
       entityIds: fields._entityIds ?? [],
       embedding: row.embedding ? this.brain.features.blobCodec.decode(row.embedding) : undefined,
-      occurredAt: fields._occurredAt ?? new Date(row.created_at).toISOString(),
+      occurredAt: fields._occurredAt ?? createdAtIso,
       durationMs: fields._durationMs,
       outcome: fields._outcome,
       insights: fields._insights,
       context: fields._context,
-      createdAt: new Date(row.created_at).toISOString(),
+      createdAt: createdAtIso,
       accessCount: fields._accessCount ?? 0,
-      lastAccessedAt: fields._lastAccessedAt ?? new Date(row.created_at).toISOString(),
+      lastAccessedAt: fields._lastAccessedAt ?? createdAtIso,
     };
   }
 }
