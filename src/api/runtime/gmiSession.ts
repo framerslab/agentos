@@ -859,17 +859,19 @@ export async function* runGmiTurn(
             const combinedMemoryContext = [step.memoryContext, memoryContext]
               .filter((part): part is string => typeof part === 'string' && part.length > 0)
               .join('\n\n') || undefined;
+            const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
             const replyEvidence = {
-              ...(userText ? { userMessage: userText } : {}),
+              userMessage: userText,
               ...(combinedMemoryContext ? { memoryContext: combinedMemoryContext } : {}),
               ...(recentHistory.length > 0 ? { recentHistory } : {}),
+              ...(schemaTurn ? { structured: true } : {}),
+              ...(turn.abortSignal ? { abortSignal: turn.abortSignal } : {}),
             };
             let delivered = text;
             try {
               if (text) {
                 // A schema answer (the step's structured output, or the JSON a schema turn asks for) is checked as
                 // written: a guard's rewrite of it stops the turn.
-                const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
                 const judged = await untilStopped(guards.judgeReply(text, !schemaTurn, spent, replyEvidence), turn.abortSignal);
                 if (judged.kind === 'stopped') throw judged.error;
                 if (judged.text !== undefined) {
@@ -879,7 +881,10 @@ export async function* runGmiTurn(
               }
               // The model's refusal message is text the model wrote: judged as the reply is, and never rewritten.
               if (step.refused === true && step.refusal) {
-                const judged = await untilStopped(guards.judgeReply(step.refusal, false, spent, replyEvidence), turn.abortSignal);
+                const judged = await untilStopped(
+                  guards.judgeReply(step.refusal, false, spent, { ...replyEvidence, structured: true }),
+                  turn.abortSignal,
+                );
                 if (judged.kind === 'stopped') throw judged.error;
               }
             } catch (error) {

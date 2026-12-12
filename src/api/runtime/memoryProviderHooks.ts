@@ -217,6 +217,8 @@ export function applyMemoryProvider(
   let recalled: Promise<Recalled> | undefined;
   /** The rendered block, once there is one. */
   let block: string | undefined;
+  /** The block actually kept in the outgoing messages after any caller onBeforeGeneration hook. */
+  let deliveredBlock: string | undefined;
   /** How far the turn's own user message sits from the end of the leading system messages, read at the first call. */
   let turnOffset: number | undefined;
 
@@ -227,6 +229,7 @@ export function applyMemoryProvider(
     const result = await recalled;
     // Fitted once for the call: the same block goes into every model call of it.
     block ??= recallBlockOf(result, hookOptions).block ?? '';
+    deliveredBlock = block || undefined;
     let nextCtx: GenerationHookContext = ctx;
     if (block) {
       // Recalled text is data in a user-role message right before the turn's own user message, never a system
@@ -250,7 +253,11 @@ export function applyMemoryProvider(
     }
     if (userOnBefore) {
       const userResult = await userOnBefore(nextCtx);
-      return userResult ?? nextCtx;
+      const finalCtx = userResult ?? nextCtx;
+      if (deliveredBlock && Array.isArray(finalCtx.messages) && !finalCtx.messages.some((m) => m.content === deliveredBlock)) {
+        deliveredBlock = undefined;
+      }
+      return finalCtx;
     }
     return nextCtx;
   };
@@ -258,6 +265,6 @@ export function applyMemoryProvider(
   return {
     ...baseOpts,
     onBeforeGeneration: wrappedOnBefore,
-    __memoryContext: () => (block ? block : undefined),
+    __memoryContext: () => deliveredBlock,
   };
 }

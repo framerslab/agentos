@@ -27,7 +27,7 @@ import { namedGuard, withModerationPosture } from '../../safety/guardrails/requi
 import { pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
 import { guardrailLog } from '../../safety/guardrails/log.js';
 import { AgentOptionUnsupportedError, GuardrailStopError } from '../errors.js';
-import type { FallbackSignal, GenerateTextOptions, GenerateTextResult, MessageContent, MessageContentPart, TokenUsage, ToolCallRecord } from '../generateText.js';
+import type { FallbackSignal, GenerateTextOptions, GenerateTextResult, Message, MessageContent, MessageContentPart, TokenUsage, ToolCallRecord } from '../generateText.js';
 import type { StreamFinishReason, StreamPart, StreamTextResult } from '../streamText.js';
 
 /** The `guards` option: a host's guards, enforced on one call. */
@@ -177,7 +177,7 @@ function imagesOf(content: MessageContent): VisionInputData[] {
 }
 /** Evidence threaded from the runtime to output guardrails on a reply evaluation. */
 export interface OutputGuardrailEvidence {
-  /** Raw user message for the current turn. */
+  /** Raw user message for the current turn (empty string when the turn has no text). */
   userMessage?: string;
   /** Assembled memory context for the current turn (cognitive memory and/or external memory provider). */
   memoryContext?: string;
@@ -185,9 +185,28 @@ export interface OutputGuardrailEvidence {
   getMemoryContext?: () => string | undefined;
   /** Bounded recent conversation turns prior to the draft reply (oldest to newest). */
   recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+  /** Lazy history reader for streaming paths where session history loads via `__historyAtStart`. */
+  getRecentHistory?: () => ReadonlyArray<{ role: string; content: string }> | undefined;
+  /** True when the reply is a structured/schema-constrained output that sanitizers should not rewrite as prose. */
+  structured?: boolean;
+  /** Caller abort signal forwarded to output guards so canceled turns abort in-flight verifiers. */
+  abortSignal?: AbortSignal;
 }
 
 const MAX_GUARDRAIL_RECENT_HISTORY = 16;
+
+function historyFromMessages(messages: readonly Message[] | undefined, end?: number): ReadonlyArray<{ role: string; content: string }> {
+  if (!messages || messages.length === 0) return [];
+  const limit = end ?? messages.length;
+  const out: Array<{ role: string; content: string }> = [];
+  for (let i = 0; i < limit; i += 1) {
+    const m = messages[i];
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    const text = textOf(m.content);
+    if (text) out.push({ role: m.role, content: text });
+  }
+  return out.length > MAX_GUARDRAIL_RECENT_HISTORY ? out.slice(-MAX_GUARDRAIL_RECENT_HISTORY) : out;
+}
 
 /** Bounded prior user/assistant turns from GenerateTextOptions.messages, excluding the trailing current user turn when `prompt` is absent. */
 function priorHistoryOf(opts: GenerateTextOptions): ReadonlyArray<{ role: string; content: string }> {
@@ -196,14 +215,7 @@ function priorHistoryOf(opts: GenerateTextOptions): ReadonlyArray<{ role: string
   const hasPrompt = typeof opts.prompt === 'string' && opts.prompt.length > 0;
   const last = messages[messages.length - 1];
   const end = !hasPrompt && last?.role === 'user' ? messages.length - 1 : messages.length;
-  const out: Array<{ role: string; content: string }> = [];
-  for (let i = 0; i < end; i += 1) {
-    const m = messages[i];
-    if (m.role !== 'user' && m.role !== 'assistant') continue;
-    const text = textOf(m.content);
-    if (text) out.push({ role: m.role, content: text });
-  }
-  return out.length > MAX_GUARDRAIL_RECENT_HISTORY ? out.slice(-MAX_GUARDRAIL_RECENT_HISTORY) : out;
+  return historyFromMessages(messages, end);
 }
 
 /** The call's own user turn: `prompt`, else the last message when its role is `user`. A call that ends on another role has none. */
@@ -264,6 +276,13 @@ class GuardRun implements TextGuardRun {
   private readonly toolGuards: IGuardrailService[];
   /** The verdict on the model's refusal message, judged once however often it is asked for. */
   private refusalJudged?: { message: string; judged: Promise<{ end: OutputEnd; text: string }> };
+  /** Lazy turn-evidence resolver registered by guardedGenerateText/guardedStreamText before generation runs. */
+  private resolveTurnEvidence?: () => OutputGuardrailEvidence;
+
+  /** Registers the live turn-evidence resolver so refusal and reply judgments see identical evidence. */
+  setTurnEvidence(resolve: () => OutputGuardrailEvidence): void {
+    this.resolveTurnEvidence = resolve;
+  }
 
   constructor(private readonly options: TextGuardrailOptions) {
     const mode = options.mode ?? 'enforce';
@@ -453,18 +472,33 @@ class GuardRun implements TextGuardRun {
       let failed: Error | undefined;
       async function* chunks(): AsyncGenerator<AgentOSResponse, void, undefined> {
         let announcedMemory = typeof evidence?.memoryContext === 'string' && evidence.memoryContext.length > 0;
-        const maybeAnnounceMemory = (): AgentOSResponse | undefined => {
-          if (announcedMemory || !evidence?.getMemoryContext) return undefined;
-          const mem = evidence.getMemoryContext();
-          if (typeof mem === 'string' && mem.length > 0) {
-            announcedMemory = true;
-            return { ...base, type: AgentOSResponseChunkType.METADATA_UPDATE, isFinal: false, timestamp: new Date().toISOString(), updates: { memoryContext: mem } } as AgentOSResponse;
+        let announcedHistory = Array.isArray(evidence?.recentHistory) && evidence.recentHistory.length > 0;
+        const maybeAnnounceEvidence = (): AgentOSResponse | undefined => {
+          // Skip internal evidence announcements when no output guard will consume them.
+          if (outputGuards.length === 0) return undefined;
+          const updates: Record<string, unknown> = {};
+          if (!announcedMemory && evidence?.getMemoryContext) {
+            const mem = evidence.getMemoryContext();
+            if (typeof mem === 'string' && mem.length > 0) {
+              announcedMemory = true;
+              updates.__guardrailMemoryContext = mem;
+            }
+          }
+          if (!announcedHistory && evidence?.getRecentHistory) {
+            const hist = evidence.getRecentHistory();
+            if (Array.isArray(hist) && hist.length > 0) {
+              announcedHistory = true;
+              updates.__guardrailRecentHistory = hist;
+            }
+          }
+          if (Object.keys(updates).length > 0) {
+            return { ...base, type: AgentOSResponseChunkType.METADATA_UPDATE, isFinal: false, timestamp: new Date().toISOString(), updates } as AgentOSResponse;
           }
           return undefined;
         };
         for await (const part of source) {
-          const memChunk = maybeAnnounceMemory();
-          if (memChunk) yield memChunk;
+          const evChunk = maybeAnnounceEvidence();
+          if (evChunk) yield evChunk;
           const timestamp = new Date().toISOString();
           if (part.type === 'text') {
             original += part.text;
@@ -478,15 +512,19 @@ class GuardRun implements TextGuardRun {
         }
         // an empty reply is not judged
         if (original.length > 0) {
-          const memChunk = maybeAnnounceMemory();
-          if (memChunk) yield memChunk;
+          const evChunk = maybeAnnounceEvidence();
+          if (evChunk) yield evChunk;
           yield { ...base, type: AgentOSResponseChunkType.FINAL_RESPONSE, isFinal: true, timestamp: new Date().toISOString(), finalResponseText: original } as AgentOSResponse;
         }
       }
       if (outputGuards.length === 0) {
         for await (const chunk of chunks()) {
-          if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) yield { type: 'text', text: (chunk as AgentOSTextDeltaChunk).textDelta };
-          else if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) yield (chunk as AgentOSMetadataUpdateChunk).updates.streamPart as StreamPart;
+          if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
+            yield { type: 'text', text: (chunk as AgentOSTextDeltaChunk).textDelta };
+          } else if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) {
+            const part = (chunk as AgentOSMetadataUpdateChunk).updates?.streamPart as StreamPart | undefined;
+            if (part) yield part;
+          }
         }
         if (failed) end = { kind: 'failed', error: failed };
         return;
@@ -534,6 +572,8 @@ class GuardRun implements TextGuardRun {
         ...(evidence?.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
         ...(evidence?.memoryContext !== undefined ? { memoryContext: evidence.memoryContext } : {}),
         ...(evidence?.recentHistory !== undefined ? { recentHistory: evidence.recentHistory } : {}),
+        ...(evidence?.structured !== undefined ? { structured: evidence.structured } : {}),
+        ...(evidence?.abortSignal !== undefined ? { abortSignal: evidence.abortSignal } : {}),
         onVerdict: (v) => { verdict = v; },
         pickBlock: (evaluations) => {
           const block = blockOf(evaluations);
@@ -582,13 +622,15 @@ class GuardRun implements TextGuardRun {
 
   /** The output guards over the model's refusal message, as over a whole reply; one judgement per message. */
   judgeRefusalMessage(message: string, evidence?: OutputGuardrailEvidence): Promise<{ end: OutputEnd; text: string }> {
-    if (this.refusalJudged?.message !== message) this.refusalJudged = { message, judged: this.judgeReply(message, evidence) };
+    if (this.refusalJudged?.message !== message) {
+      this.refusalJudged = { message, judged: this.judgeReply(message, evidence ?? this.resolveTurnEvidence?.()) };
+    }
     return this.refusalJudged.judged;
   }
 
   async judgeRefusal(message: string): Promise<boolean> {
     if (this.mode === 'dryRun') return false;
-    return (await this.judgeRefusalMessage(message)).end.kind === 'stopped';
+    return (await this.judgeRefusalMessage(message, this.resolveTurnEvidence?.())).end.kind === 'stopped';
   }
 
   /** The output guards over one whole reply: how it ended, and the text the guards deliver. */
@@ -785,15 +827,20 @@ export async function guardedGenerateText(opts: GenerateTextOptions, inner: (opt
     // no request was made: nothing was spent and nothing of the refused turn goes into a history
     return { transcriptDelta: [], provider: opts.provider ?? '', model: opts.model ?? '', text: input.text, usage: { ...NO_USAGE }, toolCalls: [], finishReason: 'stop', guardReport: run.report };
   }
-  const result = await inner({ ...(input.text !== undefined ? withTurnText(opts, input.text) : opts), guards: undefined, __guardRun: run });
-  const effectiveUserMessage = input.text ?? turn?.text;
-  const recentHistory = priorHistoryOf(opts);
-  const memoryContext = opts.__memoryContext?.();
-  const outputEvidence: OutputGuardrailEvidence = {
-    ...(effectiveUserMessage !== undefined ? { userMessage: effectiveUserMessage } : {}),
-    ...(memoryContext !== undefined ? { memoryContext } : {}),
-    ...(recentHistory.length > 0 ? { recentHistory } : {}),
+  const effectiveUserMessage = input.text ?? turn?.text ?? '';
+  const initialRecentHistory = priorHistoryOf(opts);
+  const currentOutputEvidence = (): OutputGuardrailEvidence => {
+    const mem = opts.__memoryContext?.();
+    return {
+      userMessage: effectiveUserMessage,
+      ...(mem !== undefined ? { memoryContext: mem } : {}),
+      ...(initialRecentHistory.length > 0 ? { recentHistory: initialRecentHistory } : {}),
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+    };
   };
+  run.setTurnEvidence(currentOutputEvidence);
+  const result = await inner({ ...(input.text !== undefined ? withTurnText(opts, input.text) : opts), guards: undefined, __guardRun: run });
+  const outputEvidence = currentOutputEvidence();
   const judged = await run.judgeReply(result.text, outputEvidence);
   // a caller's abort while the guards judged the reply ends the call, as it does while they judge a tool call
   opts.abortSignal?.throwIfAborted();
@@ -865,18 +912,40 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         yield { type: 'text', text: input.text };
         return;
       }
-      const effectiveUserMessage = input.text ?? turn?.text;
-      const recentHistory = priorHistoryOf(opts);
+      const effectiveUserMessage = input.text ?? turn?.text ?? '';
+      const initialRecentHistory = priorHistoryOf(opts);
+      let loadedHistory: ReadonlyArray<{ role: string; content: string }> | undefined;
+      const wrappedHistoryAtStart = opts.__historyAtStart
+        ? async () => {
+            const history = await opts.__historyAtStart!();
+            loadedHistory = historyFromMessages(history);
+            return history;
+          }
+        : undefined;
+      const resolvedRecentHistory = (): ReadonlyArray<{ role: string; content: string }> | undefined => {
+        if (loadedHistory && loadedHistory.length > 0) return loadedHistory;
+        return initialRecentHistory.length > 0 ? initialRecentHistory : undefined;
+      };
       const currentOutputEvidence = (): OutputGuardrailEvidence => {
         const mem = opts.__memoryContext?.();
+        const hist = resolvedRecentHistory();
         return {
-          ...(effectiveUserMessage !== undefined ? { userMessage: effectiveUserMessage } : {}),
+          userMessage: effectiveUserMessage,
           ...(mem !== undefined ? { memoryContext: mem } : {}),
           ...(opts.__memoryContext ? { getMemoryContext: opts.__memoryContext } : {}),
-          ...(recentHistory.length > 0 ? { recentHistory } : {}),
+          ...(hist ? { recentHistory: hist } : {}),
+          ...(wrappedHistoryAtStart ? { getRecentHistory: resolvedRecentHistory } : {}),
+          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
         };
       };
-      source = inner({ ...(input.text !== undefined ? withTurnText(opts, input.text) : opts), guards: undefined, __guardRun: run });
+      run.setTurnEvidence(currentOutputEvidence);
+      const innerOpts: GenerateTextOptions = {
+        ...(input.text !== undefined ? withTurnText(opts, input.text) : opts),
+        ...(wrappedHistoryAtStart ? { __historyAtStart: wrappedHistoryAtStart } : {}),
+        guards: undefined,
+        __guardRun: run,
+      };
+      source = inner(innerOpts);
       // the call's routing settles as the inner stream routes, so a reader can await it while the reply is still open
       provider.resolve(source.provider);
       model.resolve(source.model);

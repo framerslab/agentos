@@ -213,6 +213,46 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - suffix.length)}${suffix}`;
 }
 
+/**
+ * Cap a long memory block while preserving both its top-ranked beginning and
+ * hybrid recall's reserved question-relevant tail.
+ */
+function truncateHeadTail(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  const marker = '\n...[truncated]...\n';
+  if (maxChars <= marker.length + 2) return text.slice(0, maxChars);
+  const available = maxChars - marker.length;
+  const headChars = Math.ceil(available * 0.55);
+  const tailChars = available - headChars;
+  return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`;
+}
+
+/** Strip a single leading/trailing markdown code fence in guaranteed O(n) time (no polynomial regex backtracking). */
+function stripMarkdownCodeFence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('```')) return trimmed;
+  const firstNewline = trimmed.indexOf('\n');
+  if (firstNewline === -1) return trimmed;
+  const openingTag = trimmed.slice(3, firstNewline).trim().toLowerCase();
+  if (openingTag !== '' && openingTag !== 'json') return trimmed;
+  if (!trimmed.endsWith('```')) return trimmed;
+  const body = trimmed.slice(firstNewline + 1, trimmed.length - 3);
+  return body.trim();
+}
+
+const REDACTION_PLACEHOLDER_PATTERN = /\[[A-Z0-9_ -]*REDACTED[A-Z0-9_ -]*\]/g;
+
+function preservesRedactionPlaceholders(draftReply: string, revisedReply: string): boolean {
+  const placeholders = draftReply.match(REDACTION_PLACEHOLDER_PATTERN);
+  if (!placeholders || placeholders.length === 0) return true;
+  const unique = new Set(placeholders);
+  for (const token of unique) {
+    if (!revisedReply.includes(token)) return false;
+  }
+  return true;
+}
+
 function formatRagSources(ragSources: readonly RagRetrievedChunk[] | undefined, maxChars: number): string | undefined {
   if (!ragSources || ragSources.length === 0 || maxChars <= 0) return undefined;
   const parts: string[] = [];
@@ -239,12 +279,16 @@ function extractPersonaFallback(chunk: AgentOSFinalResponseChunk): string | unde
   return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
-function isStructuredDraft(chunk: AgentOSFinalResponseChunk, draftReply: string): boolean {
-  if (chunk.structured !== undefined) return true;
-  const trimmed = draftReply.trim();
-  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+function isStructuredDraft(
+  chunk: AgentOSFinalResponseChunk,
+  draftReply: string,
+  payloadStructured?: boolean,
+): boolean {
+  if (payloadStructured === true || chunk.structured !== undefined) return true;
+  const candidate = stripMarkdownCodeFence(draftReply);
+  if ((candidate.startsWith('{') && candidate.endsWith('}')) || (candidate.startsWith('[') && candidate.endsWith(']'))) {
     try {
-      const parsed: unknown = JSON.parse(trimmed);
+      const parsed: unknown = JSON.parse(candidate);
       if (parsed !== null && typeof parsed === 'object') return true;
     } catch {
       // Not valid JSON; treat as regular prose
@@ -299,11 +343,7 @@ export function parsePremiseVerdictJson(rawText: string): PremiseVerdict {
   if (typeof rawText !== 'string' || !rawText.trim()) {
     throw new Error('Premise verifier returned empty text');
   }
-  let cleaned = rawText.trim();
-  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?\s*```$/i.exec(cleaned);
-  if (fenced) {
-    cleaned = fenced[1].trim();
-  }
+  const cleaned = stripMarkdownCodeFence(rawText);
 
   let parsed: unknown;
   try {
@@ -535,8 +575,12 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
   }
 
   private resolveUserMessage(payload: GuardrailOutputPayload): string | undefined {
-    if (typeof payload.userMessage === 'string' && payload.userMessage.trim().length > 0) {
-      return payload.userMessage;
+    // Explicit userMessage (even empty for an image-only or sanitized-away turn) is authoritative:
+    // never fall back to a stale cached prompt or older history turn.
+    if (payload.userMessage !== undefined) {
+      return typeof payload.userMessage === 'string' && payload.userMessage.trim().length > 0
+        ? payload.userMessage
+        : undefined;
     }
     const cached = this.readCachedUserMessage(payload.context);
     if (cached && cached.trim().length > 0) {
@@ -569,14 +613,17 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
   }
 
   async evaluateInput(payload: GuardrailInputPayload): Promise<GuardrailEvaluationResult | null> {
+    const key = this.turnStateKey(payload.context);
     const text = payload.input?.textInput;
     if (typeof text === 'string' && text.trim().length > 0) {
-      const key = this.turnStateKey(payload.context);
       const now = Date.now();
       // Delete before set so Map iteration order reflects recency (LRU eviction).
       this.turnState.delete(key);
       this.turnState.set(key, { userMessage: text, timestamp: now });
       this.pruneTurnState(now);
+    } else {
+      // Clear stale cache entry when a new turn has no text (e.g., image-only or sanitized-away turn).
+      this.turnState.delete(key);
     }
     return { action: GuardrailAction.ALLOW };
   }
@@ -610,7 +657,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
 
     const boundedMemory =
       typeof payload.memoryContext === 'string' && payload.memoryContext.trim().length > 0
-        ? truncateText(payload.memoryContext, this.maxMemoryChars)
+        ? truncateHeadTail(payload.memoryContext, this.maxMemoryChars)
         : undefined;
     const boundedRag = formatRagSources(payload.ragSources, this.maxRagChars);
     const boundedHistory =
@@ -622,7 +669,8 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
               content: truncateText(String(turn.content ?? ''), this.maxHistoryMessageChars),
             }))
         : undefined;
-    const boundedDraft = truncateText(draftReply, this.maxDraftChars);
+    const draftTruncated = draftReply.length > this.maxDraftChars;
+    const boundedDraft = draftTruncated ? truncateText(draftReply, this.maxDraftChars) : draftReply;
     const personaContext = this.personaContext ?? extractPersonaFallback(finalChunk);
 
     let verdict: PremiseVerdict;
@@ -659,45 +707,59 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     const structuredDowngraded =
       this.mode === 'sanitize' &&
       !this.allowStructuredSanitize &&
-      isStructuredDraft(finalChunk, draftReply);
-    const effectiveMode: 'sanitize' | 'flag' = structuredDowngraded ? 'flag' : this.mode;
+      isStructuredDraft(finalChunk, draftReply, payload.structured);
+    const truncatedDowngraded = this.mode === 'sanitize' && draftTruncated;
+    const effectiveMode: 'sanitize' | 'flag' =
+      structuredDowngraded || truncatedDowngraded ? 'flag' : this.mode;
 
     const reasonCode = verdict.kind === 'conflict' ? 'FALSE_PREMISE_CONFLICT' : 'FALSE_PREMISE_ABSENT';
+    // Fixed public reason avoids echoing recalled private facts into client-visible metadata.
     const reason =
-      verdict.reason ??
-      (verdict.kind === 'conflict'
+      verdict.kind === 'conflict'
         ? 'Draft reply agreed with a user premise contradicted by conversation evidence.'
-        : 'Draft reply agreed with an unrecorded prior-conversation claim.');
+        : 'Draft reply agreed with an unrecorded prior-conversation claim.';
 
     const metadata: Record<string, unknown> = {
       guardrailId: this.id,
       falsePremiseDetected: true,
       kind: verdict.kind,
       confidence: verdict.confidence,
-      ...(verdict.disputedClaim ? { disputedClaim: verdict.disputedClaim } : {}),
-      ...(verdict.groundedFact ? { groundedFact: verdict.groundedFact } : {}),
       ...(structuredDowngraded ? { structuredDowngraded: true } : {}),
+      ...(truncatedDowngraded ? { draftTruncated: true } : {}),
     };
+
+    // Free-form judge fields live on `details` (stripped from client-visible chunk metadata).
+    const details =
+      verdict.disputedClaim || verdict.groundedFact || verdict.reason
+        ? {
+            ...(verdict.disputedClaim ? { disputedClaim: verdict.disputedClaim } : {}),
+            ...(verdict.groundedFact ? { groundedFact: verdict.groundedFact } : {}),
+            ...(verdict.reason ? { verifierReason: verdict.reason } : {}),
+          }
+        : undefined;
 
     if (effectiveMode === 'sanitize') {
       const trimmedRevision = typeof verdict.revisedReply === 'string' ? verdict.revisedReply.trim() : '';
-      if (trimmedRevision.length > 0) {
+      if (trimmedRevision.length > 0 && preservesRedactionPlaceholders(draftReply, trimmedRevision)) {
         return {
           action: GuardrailAction.SANITIZE,
           modifiedText: trimmedRevision,
           reason,
           reasonCode,
           metadata,
+          ...(details ? { details } : {}),
         };
       }
+      const droppedRedaction = trimmedRevision.length > 0;
       return {
         action: GuardrailAction.FLAG,
         reason,
         reasonCode,
         metadata: {
           ...metadata,
-          sanitizeFallbackToFlag: true,
+          ...(droppedRedaction ? { redactionPreservationFallback: true } : { sanitizeFallbackToFlag: true }),
         },
+        ...(details ? { details } : {}),
       };
     }
 
@@ -706,6 +768,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       reason,
       reasonCode,
       metadata,
+      ...(details ? { details } : {}),
     };
   }
 }

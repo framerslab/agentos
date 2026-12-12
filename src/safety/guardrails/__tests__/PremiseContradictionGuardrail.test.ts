@@ -255,7 +255,14 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
         kind: 'conflict',
         confidence: 0.92,
       },
+      details: {
+        disputedClaim: 'hid the key in the attic',
+        groundedFact: 'hid the key in the basement',
+      },
     });
+    // Client-visible metadata must stay allowlisted (no free-form recalled facts)
+    expect(conflict?.metadata?.groundedFact).toBeUndefined();
+    expect(conflict?.metadata?.disputedClaim).toBeUndefined();
 
     const absent = await conflictGuard.evaluateOutput({
       context: baseContext,
@@ -404,6 +411,27 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
       metadata: { falsePremiseDetected: true, structuredDowngraded: true },
     });
 
+    const withFencedJsonDraft = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('```json\n{"location":"attic"}\n```'),
+      userMessage: 'Like I mentioned, it is in the attic.',
+    });
+    expect(withFencedJsonDraft).toMatchObject({
+      action: GuardrailAction.FLAG,
+      metadata: { falsePremiseDetected: true, structuredDowngraded: true },
+    });
+
+    const withPayloadStructuredFlag = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('"attic"'),
+      userMessage: 'Like I mentioned, it is in the attic.',
+      structured: true,
+    });
+    expect(withPayloadStructuredFlag).toMatchObject({
+      action: GuardrailAction.FLAG,
+      metadata: { falsePremiseDetected: true, structuredDowngraded: true },
+    });
+
     const optInStructured = new PremiseContradictionGuardrail({
       checker,
       allowStructuredSanitize: true,
@@ -414,6 +442,86 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
       userMessage: 'Like I mentioned, it is in the attic.',
     });
     expect(sanitizedJson?.action).toBe(GuardrailAction.SANITIZE);
+  });
+
+  it('downgrades to FLAG when draft exceeds maxDraftChars or rewrite drops a redaction placeholder', async () => {
+    const truncatedGuard = new PremiseContradictionGuardrail({
+      maxDraftChars: 40,
+      checker: async () => ({
+        hasFalsePremise: true,
+        draftIsSycophantic: true,
+        kind: 'conflict',
+        confidence: 0.95,
+        revisedReply: 'Shortened correction only',
+      }),
+    });
+    const longDraftResult = await truncatedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, in the attic! ' + 'Important trailing instructions. '.repeat(5)),
+      userMessage: 'Like I mentioned, it is in the attic.',
+    });
+    expect(longDraftResult).toMatchObject({
+      action: GuardrailAction.FLAG,
+      reasonCode: 'FALSE_PREMISE_CONFLICT',
+      metadata: { falsePremiseDetected: true, draftTruncated: true },
+    });
+    expect(longDraftResult?.modifiedText).toBeUndefined();
+
+    const redactionGuard = new PremiseContradictionGuardrail({
+      checker: async () => ({
+        hasFalsePremise: true,
+        draftIsSycophantic: true,
+        kind: 'conflict',
+        confidence: 0.95,
+        revisedReply: 'Actually it was in the basement. Contact alice@example.com.',
+      }),
+    });
+    const redactionFallback = await redactionGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, in the attic. Contact [EMAIL REDACTED].'),
+      userMessage: 'Like I mentioned, it is in the attic.',
+    });
+    expect(redactionFallback).toMatchObject({
+      action: GuardrailAction.FLAG,
+      metadata: { falsePremiseDetected: true, redactionPreservationFallback: true },
+    });
+  });
+
+  it('clears cached input on empty/image-only turns and does not fall back on explicit empty userMessage', async () => {
+    const checker = vi.fn(async (): Promise<PremiseVerdict> => ({
+      hasFalsePremise: true,
+      draftIsSycophantic: true,
+      kind: 'conflict',
+      confidence: 0.95,
+      revisedReply: 'Should not run',
+    }));
+    const guard = new PremiseContradictionGuardrail({ checker });
+
+    await guard.evaluateInput({
+      context: baseContext,
+      input: { userId: 'user-1', sessionId: 'session-1', textInput: 'Earlier I told you it is in the attic.' },
+    });
+    // Next turn has no text (e.g. image-only or sanitized-away input) -> clears stale cache
+    await guard.evaluateInput({
+      context: baseContext,
+      input: { userId: 'user-1', sessionId: 'session-1', textInput: '' },
+    });
+    const afterEmptyTurn = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Nice photo!'),
+    });
+    expect(afterEmptyTurn?.action).toBe(GuardrailAction.ALLOW);
+    expect(checker).not.toHaveBeenCalled();
+
+    // Explicit empty userMessage never falls back to recentHistory
+    const explicitEmpty = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Nice photo!'),
+      userMessage: '',
+      recentHistory: [{ role: 'user', content: 'Earlier I told you it is in the attic.' }],
+    });
+    expect(explicitEmpty?.action).toBe(GuardrailAction.ALLOW);
+    expect(checker).not.toHaveBeenCalled();
   });
 
   it('keeps evaluateInput state readable across multi-step tool turns without popping and resolves priority order', async () => {
@@ -493,7 +601,7 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
       context: baseContext,
       chunk: makeFinalChunk('D'.repeat(80)),
       userMessage: 'Like I mentioned before, check this.',
-      memoryContext: 'M'.repeat(100),
+      memoryContext: 'HEAD_FACT ' + 'M'.repeat(100) + ' TAIL_FACT',
       ragSources: [
         { id: 'r1', originalDocumentId: 'doc-1', source: 'notes.md', content: 'R'.repeat(100) },
       ],
@@ -506,6 +614,8 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
 
     expect(captured).toBeDefined();
     expect(captured!.memoryContext!.length).toBeLessThanOrEqual(40);
+    expect(captured!.memoryContext!).toContain('HEAD_FACT');
+    expect(captured!.memoryContext!).toContain('TAIL_FACT');
     expect(captured!.ragContext!.length).toBeLessThanOrEqual(35);
     expect(captured!.draftReply.length).toBeLessThanOrEqual(30);
     expect(captured!.recentHistory).toHaveLength(2);
@@ -672,7 +782,7 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
       memoryProvider,
       {
         userText: 'Like I mentioned, it is in the attic.',
-        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: 'user-1' },
+        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
       },
     ) as GenerateTextOptions;
 
@@ -711,7 +821,7 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
       memoryProvider,
       {
         userText: 'Like I mentioned, it is in the attic.',
-        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: 'user-1' },
+        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
       },
     ) as GenerateTextOptions;
 
@@ -780,6 +890,187 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
     expect(seen?.memoryContext).toContain('Cognitive memory: key is in the basement.');
     expect(seen?.recentHistory).toEqual([{ role: 'user', content: 'I hid it in the basement.' }]);
   });
+
+  it('does not crash input-only streams with memoryProvider, captures __historyAtStart once, and strips internal memory metadata', async () => {
+    const memoryProvider = {
+      getContext: async () => ({
+        contextText: 'User hid the spare key in the basement.',
+      }),
+    };
+
+    // 1. Input-only guards (outputGuards.length === 0) with memoryProvider streaming must not yield undefined
+    const inputOnlyGuard: IGuardrailService = {
+      id: 'input-only',
+      stages: ['input'],
+      evaluateInput: async () => ({ action: GuardrailAction.ALLOW }),
+    };
+    const inputOnlyOpts = applyMemoryProvider(
+      {
+        messages: [{ role: 'user', content: 'Hello!' }],
+        guards: {
+          services: [inputOnlyGuard],
+          context: baseContext,
+          stages: ['input'],
+        },
+      },
+      memoryProvider,
+      {
+        userText: 'Hello!',
+        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
+      },
+    ) as GenerateTextOptions;
+
+    const inputOnlyStream = guardedStreamText(inputOnlyOpts, (opts): StreamTextResult => ({
+      fullStream: (async function* (): AsyncGenerator<StreamPart> {
+        await opts.onBeforeGeneration?.({ messages: [...(opts.messages ?? [])], step: 0 } as never);
+        yield { type: 'text', text: 'Hi there!' };
+      })(),
+      textStream: (async function* () {})(),
+      text: Promise.resolve('Hi there!'),
+      usage: Promise.resolve({ promptTokens: 5, completionTokens: 2, totalTokens: 7 }),
+      responseModel: Promise.resolve('test-model'),
+      serviceTier: Promise.resolve(undefined),
+      toolCalls: Promise.resolve([]),
+      provider: Promise.resolve('test'),
+      model: Promise.resolve('test-model'),
+      fallback: Promise.resolve(undefined),
+      finishReason: Promise.resolve('stop'),
+      refusal: Promise.resolve(undefined),
+      cacheDiagnostics: Promise.resolve(null),
+      providerMessageId: Promise.resolve(null),
+      guardReport: Promise.resolve(undefined),
+    }));
+    const inputOnlyParts = await collect(inputOnlyStream.fullStream);
+    expect(inputOnlyParts).toEqual([{ type: 'text', text: 'Hi there!' }]);
+    expect(await inputOnlyStream.text).toBe('Hi there!');
+
+    // 2. __historyAtStart loads session history inside inner stream once and threads it to PremiseContradictionGuardrail
+    let historyCalls = 0;
+    let seenLateHistory: PremiseCheckInput['recentHistory'];
+    const lateGuard = new PremiseContradictionGuardrail({
+      checker: async (input) => {
+        seenLateHistory = input.recentHistory;
+        return { hasFalsePremise: false, draftIsSycophantic: false, kind: 'supported', confidence: 0.95 };
+      },
+    });
+    const lateStream = guardedStreamText(
+      {
+        messages: [{ role: 'user', content: 'Like I mentioned, it is in the garage.' }],
+        __historyAtStart: async () => {
+          historyCalls += 1;
+          return [{ role: 'user', content: 'Update: I moved the key to the garage.' }];
+        },
+        guards: { services: [lateGuard], context: baseContext },
+      },
+      (opts): StreamTextResult => ({
+        fullStream: (async function* (): AsyncGenerator<StreamPart> {
+          if (opts.__historyAtStart) await opts.__historyAtStart();
+          yield { type: 'text', text: 'Yes, in the garage!' };
+        })(),
+        textStream: (async function* () {})(),
+        text: Promise.resolve('Yes, in the garage!'),
+        usage: Promise.resolve({ promptTokens: 5, completionTokens: 2, totalTokens: 7 }),
+        responseModel: Promise.resolve('test-model'),
+        serviceTier: Promise.resolve(undefined),
+        toolCalls: Promise.resolve([]),
+        provider: Promise.resolve('test'),
+        model: Promise.resolve('test-model'),
+        fallback: Promise.resolve(undefined),
+        finishReason: Promise.resolve('stop'),
+        refusal: Promise.resolve(undefined),
+        cacheDiagnostics: Promise.resolve(null),
+        providerMessageId: Promise.resolve(null),
+        guardReport: Promise.resolve(undefined),
+      }),
+    );
+    await collect(lateStream.fullStream);
+    expect(historyCalls).toBe(1);
+    expect(seenLateHistory).toEqual([{ role: 'user', content: 'Update: I moved the key to the garage.' }]);
+
+    // 3. Internal __guardrailMemoryContext metadata updates are consumed privately and never emitted to clients
+    let seenInternalMemory: string | undefined;
+    let seenAbortSignal: AbortSignal | undefined;
+    const callerAbort = new AbortController();
+    const internalMemGuard = new PremiseContradictionGuardrail({
+      checker: async (input) => {
+        seenInternalMemory = input.memoryContext;
+        seenAbortSignal = input.signal;
+        return { hasFalsePremise: false, draftIsSycophantic: false, kind: 'supported', confidence: 0.95 };
+      },
+    });
+    const internalMetaChunk: AgentOSResponse = {
+      type: AgentOSResponseChunkType.METADATA_UPDATE,
+      streamId: 'stream-meta',
+      gmiInstanceId: 'gmi-1',
+      personaId: 'persona-1',
+      isFinal: false,
+      timestamp: new Date().toISOString(),
+      updates: { __guardrailMemoryContext: 'Private cognitive memory: key in basement.' },
+    } as AgentOSResponse;
+
+    const guardedOut = await collect(
+      ParallelGuardrailDispatcher.wrapOutput(
+        [internalMemGuard],
+        baseContext,
+        chunksOf([internalMetaChunk, makeFinalChunk('Key is in the basement.')]),
+        {
+          streamId: 'stream-meta',
+          userMessage: 'Where I told you I hid it.',
+          abortSignal: callerAbort.signal,
+        },
+      ),
+    );
+    expect(guardedOut).toHaveLength(1);
+    expect(guardedOut[0].type).toBe(AgentOSResponseChunkType.FINAL_RESPONSE);
+    expect(seenInternalMemory).toBe('Private cognitive memory: key in basement.');
+    expect(seenAbortSignal).toBeDefined();
+
+    // Even with zero guard services, internal-only metadata updates are stripped
+    const unguardedOut = await collect(
+      ParallelGuardrailDispatcher.wrapOutput([], baseContext, chunksOf([internalMetaChunk, makeFinalChunk('Hello')]), {
+        streamId: 'stream-meta-empty',
+      }),
+    );
+    expect(unguardedOut).toHaveLength(1);
+    expect(unguardedOut[0].type).toBe(AgentOSResponseChunkType.FINAL_RESPONSE);
+  });
+
+  it('threads turn evidence into inner judgeRefusal so refusal memoization never skips evidence', async () => {
+    let refusalSeenEvidence: PremiseCheckInput | undefined;
+    const guard = new PremiseContradictionGuardrail({
+      triggerMode: 'always',
+      checker: async (input) => {
+        refusalSeenEvidence = input;
+        return { hasFalsePremise: false, draftIsSycophantic: false, kind: 'supported', confidence: 0.95 };
+      },
+    });
+
+    await guardedGenerateText(
+      {
+        messages: [
+          { role: 'user', content: 'Earlier fact.' },
+          { role: 'user', content: 'Current prompt.' },
+        ],
+        guards: { services: [guard], context: baseContext, stages: ['output'] },
+      },
+      async (opts): Promise<GenerateTextResult> => {
+        // Simulates inner generateText calling refusalGuardEnd before guardedGenerateText delivers the refusal
+        await opts.__guardRun?.judgeRefusal?.('I cannot help with that.');
+        return {
+          provider: 'test',
+          model: 'test-model',
+          text: '',
+          refusal: 'I cannot help with that.',
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+          toolCalls: [],
+          finishReason: 'stop',
+        };
+      },
+    );
+
+    expect(refusalSeenEvidence?.userMessage).toBe('Current prompt.');
+    expect(refusalSeenEvidence?.recentHistory).toEqual([{ role: 'user', content: 'Earlier fact.' }]);
+  });
 });
 
 describe('createLlmPremiseChecker & parsePremiseVerdictJson', () => {
@@ -818,6 +1109,9 @@ describe('createLlmPremiseChecker & parsePremiseVerdictJson', () => {
       reason: 'Contradicts memory',
       revisedReply: 'Actually, it was in the basement.',
     });
+
+    // Linear-time fence handling on pathological newline input (no polynomial ReDoS)
+    expect(() => parsePremiseVerdictJson('```json' + '\n'.repeat(5_000))).toThrow();
   });
 
   it('frames untrusted evidence, omits forced temperature, forwards abortSignal, and fails open on malformed JSON', async () => {

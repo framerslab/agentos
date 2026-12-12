@@ -25,6 +25,7 @@ import type {
   GMITurnInput,
   GMIOutputChunk,
   GMIOutput,
+  StepFinishedChunkPayload,
   ToolCallRequest,
   UICommand,
 } from '../../cognition/substrate/IGMI';
@@ -66,6 +67,12 @@ export interface TransformerStreamContext {
    * `'metadata+stream'`): the turn's `FINAL_RESPONSE`, or its continuation's, then carries it as `memoryRecall`.
    */
   streamedMemoryRecall?: MemoryRecallCapture;
+  /**
+   * When true (active output guardrails on `AgentOS.processRequest()`), emit internal-only
+   * `__guardrailMemoryContext` metadata updates so `ParallelGuardrailDispatcher` can thread assembled
+   * cognitive memory to output guards and strip the internal chunk before it reaches stream consumers.
+   */
+  emitGuardrailMemory?: boolean;
 }
 
 /**
@@ -192,6 +199,20 @@ export class GMIChunkTransformer {
         personaId,
         false,
         { updates: { ragSources: gmiOutput.ragSources } },
+      );
+    }
+    if (
+      streamContext.emitGuardrailMemory === true &&
+      typeof gmiOutput.memoryContext === 'string' &&
+      gmiOutput.memoryContext.length > 0
+    ) {
+      await this.chunks.pushChunk(
+        agentOSStreamId,
+        AgentOSResponseChunkType.METADATA_UPDATE,
+        gmiInstanceIdForChunks,
+        personaId,
+        false,
+        { updates: { __guardrailMemoryContext: gmiOutput.memoryContext } },
       );
     }
     if (gmiOutput.responseText) {
@@ -422,8 +443,23 @@ export class GMIChunkTransformer {
         }
         break;
       }
+      case GMIOutputChunkType.STEP_FINISHED: {
+        if (streamContext.emitGuardrailMemory === true) {
+          const stepMem = (gmiChunk.content as StepFinishedChunkPayload | undefined)?.memoryContext;
+          if (typeof stepMem === 'string' && stepMem.length > 0) {
+            await this.chunks.pushChunk(
+              agentOSStreamId,
+              AgentOSResponseChunkType.METADATA_UPDATE,
+              gmiInstanceIdForChunks,
+              personaId,
+              false,
+              { updates: { __guardrailMemoryContext: stepMem } },
+            );
+          }
+        }
+        break;
+      }
       case GMIOutputChunkType.USAGE_UPDATE:
-      case GMIOutputChunkType.STEP_FINISHED:
       case GMIOutputChunkType.TOOL_RESULT:
         // Usage reaches the runtime stream on the turn's final output
         // (FINAL_RESPONSE.usage); step boundaries and tool results serve

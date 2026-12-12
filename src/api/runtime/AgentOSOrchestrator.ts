@@ -263,6 +263,8 @@ export interface AgentOSOrchestratorGuards {
   spendAttempt?: number;
   /** Called synchronously immediately before a continuation or resume takes its pause. */
   onContinuationTaken?: (conversationId: string) => void;
+  /** Emit internal-only `__guardrailMemoryContext` updates for output guardrails on this stream. */
+  emitGuardrailMemory?: boolean;
 }
 
 type ResolvedAgentOSOrchestratorConfig = Required<
@@ -555,7 +557,13 @@ export class AgentOSOrchestrator {
       },
     });
 
-    const run = async () => this._processTurnInternal(agentOSStreamId, input, guards.toolCallGate, guards.spendAttempt);
+    const run = async () => this._processTurnInternal(
+      agentOSStreamId,
+      input,
+      guards.toolCallGate,
+      guards.spendAttempt,
+      guards.emitGuardrailMemory,
+    );
 
     const promise = rootSpan ? runWithSpanContext(rootSpan, run) : run();
 
@@ -810,7 +818,8 @@ export class AgentOSOrchestrator {
     agentOSStreamId: StreamId,
     input: AgentOSInput,
     toolCallGate?: GuardrailToolCallGate,
-    spendAttempt?: number
+    spendAttempt?: number,
+    emitGuardrailMemory?: boolean,
   ): Promise<void> {
     const turnStartedAt = Date.now();
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
@@ -865,6 +874,9 @@ export class AgentOSOrchestrator {
       // for a continuation given none of its own, whatever GMI that continuation runs on.
       if (toolCallGate) {
         streamContext.toolCallGate = toolCallGate;
+      }
+      if (emitGuardrailMemory) {
+        streamContext.emitGuardrailMemory = true;
       }
       const gmiToolCallGate = gmiToolCallGateFor(toolCallGate, agentOSStreamId, gmiInstanceIdForChunks, streamContext);
       if (gmiToolCallGate) {

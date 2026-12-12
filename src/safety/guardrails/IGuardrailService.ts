@@ -262,6 +262,12 @@ export interface GuardrailOutputPayload {
    * available to output guardrails for newest-wins premise verification.
    */
   recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+
+  /**
+   * True when the reply under evaluation is a structured/schema-constrained output that must not be rewritten
+   * into free-form prose by text sanitizers.
+   */
+  structured?: boolean;
 }
 
 /**

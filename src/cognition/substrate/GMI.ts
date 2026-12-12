@@ -3445,9 +3445,8 @@ export class GMI implements IGMI {
         if (stepHistoryOmitted && (!turnHistoryOmitted || stepHistoryOmitted.messages > turnHistoryOmitted.messages)) {
           turnHistoryOmitted = { ...stepHistoryOmitted };
         }
-        if (stepMemoryContextText) {
-          turnMemoryContextText = stepMemoryContextText;
-        }
+        // Always reflect the latest serving step so a step that omitted memory clears an earlier step's block.
+        turnMemoryContextText = stepMemoryContextText;
 
         // The next step's diagnostics compare against this step's response.
         if (stepCacheDiagnostics) {
