@@ -28,7 +28,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { StorageAdapter, StorageParameters, StorageRunResult } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf, registerAdapterAlias, isAdapterAlias } from './adapterAlias.js';
-import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { retryLostCreate } from './migrations/lost-create.js';
 
 /** How a holder holds the barrier: beside other shared holders, or alone. */
@@ -285,7 +285,11 @@ export function routedAdapter(adapter: StorageAdapter): StorageAdapter {
     const held = heldOn(physical);
     if (held) return savepointIn(held, fn, view);
     const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
-    return options === undefined ? open.call(physical, fn) : open.call(physical, fn, options);
+    // Register direct `brain.adapter.transaction()` calls in `activeTransactions` so nested
+    // library operations (such as `SqlKnowledgeGraph.upsertEntityGraphBatch`) join the caller's
+    // open PostgreSQL transaction via a savepoint instead of opening a second pooled connection.
+    const wrapped = (trx: StorageAdapter): Promise<T> => runWithActiveTransaction(view, trx, fn);
+    return options === undefined ? open.call(physical, wrapped) : open.call(physical, wrapped, options);
   };
   const view: StorageAdapter = new Proxy(physical, {
     get(target, property) {

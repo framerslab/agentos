@@ -23,6 +23,11 @@ import type {
   EntityType,
 } from '../../graph/knowledge/IKnowledgeGraph.js';
 import { EntityGraphBatchInTransactionError } from '../../graph/knowledge/EntityGraphBatchInTransactionError.js';
+import { EntityGraphBatchPartialWriteError } from '../../graph/knowledge/EntityGraphBatchPartialWriteError.js';
+import {
+  EntityGraphBatchInTransactionError as MemoryBarrelInTransactionError,
+  EntityGraphBatchPartialWriteError as MemoryBarrelPartialWriteError,
+} from '../../../index.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1637,13 +1642,289 @@ describe('SqlKnowledgeGraph', () => {
       });
 
       expect(failure).toBeInstanceOf(EntityGraphBatchInTransactionError);
-      expect((failure as EntityGraphBatchInTransactionError).cause).toBeInstanceOf(Error);
-      expect((failure as Error).message).toContain('lock timeout');
+      const inTxErr = failure as EntityGraphBatchInTransactionError;
+      expect(inTxErr.recovered).toBe(true);
+      expect(inTxErr.recoveryError).toBeUndefined();
+      expect(inTxErr.cause).toBeInstanceOf(Error);
+      expect(inTxErr.message).toContain('lock timeout');
       expect(executed.some((sql) => sql.startsWith('pool:'))).toBe(false);
       expect(executed[0]).toMatch(/^caller: SAVEPOINT agentos_sp_\d+$/);
       expect(executed[2]).toMatch(/^caller: ROLLBACK TO SAVEPOINT agentos_sp_\d+$/);
       expect(executed[3]).toMatch(/^caller: RELEASE SAVEPOINT agentos_sp_\d+$/);
       expect(executed[4]).toBe('caller: INSERT INTO caller_work (id) VALUES (1)');
+    });
+
+    it('refuses a Brain.run write queued behind a SQLite savepoint when the outer transaction rejects', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      let markSavepointOpen!: () => void;
+      const savepointOpen = new Promise<void>((resolve) => {
+        markSavepointOpen = resolve;
+      });
+      let releaseBatch!: () => void;
+      const batchReleased = new Promise<void>((resolve) => {
+        releaseBatch = resolve;
+      });
+      const adapter: any = brain.adapter;
+      const openTransaction = adapter.transaction.bind(adapter);
+      const rawRun = adapter.run.bind(adapter);
+      let sideWriteReachedAdapter = false;
+      const runSpy = vi.spyOn(adapter, 'run').mockImplementation((sql: string, params?: unknown[]) => {
+        if (Array.isArray(params) && params.includes('aborted_side_write')) {
+          sideWriteReachedAdapter = true;
+        }
+        return rawRun(sql, params);
+      });
+      const transactionSpy = vi.spyOn(adapter, 'transaction').mockImplementation((fn: any, ...rest: unknown[]) =>
+        openTransaction(
+          (raw: any) =>
+            fn(
+              new Proxy(raw, {
+                get(target, property) {
+                  if (property === 'run') {
+                    return async (sql: string, params?: unknown[]) => {
+                      const result = await target.run(sql, params);
+                      if (/^SAVEPOINT agentos_sp_\d+$/.test(sql)) {
+                        markSavepointOpen();
+                        await batchReleased;
+                      }
+                      return result;
+                    };
+                  }
+                  const value = Reflect.get(target, property, target);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+              }),
+            ),
+          ...rest,
+        ),
+      );
+
+      let markQueued!: () => void;
+      const sideWriteQueued = new Promise<void>((resolve) => {
+        markQueued = resolve;
+      });
+      let queuedSideWrite!: Promise<unknown>;
+      let pendingBatch!: Promise<void>;
+      try {
+        const txPromise = brain.transaction(async () => {
+          pendingBatch = graph.upsertEntityGraphBatch(
+            [{ id: 'abort-sp-node', type: 'concept', label: 'Abort SP', properties: {}, confidence: 1, source: src }],
+            [],
+          );
+          await savepointOpen;
+          // Queue a Brain.run write behind the held savepoint, then reject the outer transaction.
+          queuedSideWrite = brain.run(
+            `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+             ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+            [brain.brainId, 'aborted_side_write', 'should-not-run'],
+          );
+          // Attach rejection handler immediately so Node does not emit an unhandledRejection.
+          queuedSideWrite.catch(() => undefined);
+          markQueued();
+          throw new Error('abort-outer-tx');
+        });
+        txPromise.catch(() => undefined);
+
+        await sideWriteQueued;
+        // Allow the thrown error to unwind into runWithActiveTransaction's finally block (session.closed = true).
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        releaseBatch();
+
+        await expect(txPromise).rejects.toThrow('abort-outer-tx');
+        await expect(queuedSideWrite).rejects.toThrow(/has settled|refused/i);
+        await pendingBatch.catch(() => undefined);
+      } finally {
+        transactionSpy.mockRestore();
+        runSpy.mockRestore();
+      }
+
+      expect(sideWriteReachedAdapter).toBe(false);
+      const sideRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'aborted_side_write'],
+      );
+      expect(sideRow).toBeNull();
+    });
+
+    it('marks EntityGraphBatchInTransactionError as unrecovered when SAVEPOINT creation or ROLLBACK TO SAVEPOINT fails on PostgreSQL', async () => {
+      const makePgGraph = () => {
+        const poolCalls: string[] = [];
+        const physicalAdapter: any = {
+          kind: 'postgres',
+          run: vi.fn(async (sql: string) => {
+            poolCalls.push(sql);
+            return { changes: 1 };
+          }),
+          transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => fn(physicalAdapter)),
+        };
+        const view = routedAdapter(physicalAdapter);
+        const mockBrain = {
+          brainId: 'pg-unrecovered',
+          tables: brainTableNames(),
+          adapter: view,
+          features: {
+            dialect: { name: 'postgres' },
+            blobCodec: { encode: (v: number[]) => Buffer.from(new Float32Array(v).buffer) },
+          },
+          transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => view.transaction(fn)),
+        } as unknown as Brain;
+        return { pgGraph: new SqlKnowledgeGraph(mockBrain), view, poolCalls };
+      };
+      const src = defaultSource();
+
+      // Case 1: SAVEPOINT creation itself fails (e.g. outer transaction is already in 25P02 aborted state).
+      const spFail = makePgGraph();
+      const spError = new Error('current transaction is aborted, commands ignored until end of transaction block');
+      const spFailTrx: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string) => {
+          if (sql.startsWith('SAVEPOINT ')) throw spError;
+          return { changes: 1 };
+        }),
+      };
+      let spFailure: unknown;
+      await runWithActiveTransaction(spFail.view, spFailTrx, async () => {
+        try {
+          await spFail.pgGraph.upsertEntityGraphBatch(
+            [{ id: 'pg-sp-create-fail', type: 'concept', label: 'SP Fail', properties: {}, confidence: 1, source: src }],
+            [],
+          );
+        } catch (error) {
+          spFailure = error;
+        }
+      });
+      expect(spFailure).toBeInstanceOf(EntityGraphBatchInTransactionError);
+      const spInTx = spFailure as EntityGraphBatchInTransactionError;
+      expect(spInTx.recovered).toBe(false);
+      expect(spInTx.cause).toBe(spError);
+      expect(spInTx.recoveryError).toBe(spError);
+      expect(spFail.poolCalls).toHaveLength(0);
+
+      // Case 2: INSERT fails and ROLLBACK TO SAVEPOINT also fails.
+      const rbFail = makePgGraph();
+      const insertError = new Error('canceling statement due to lock timeout');
+      const rollbackError = new Error('connection terminated unexpectedly');
+      const rbFailTrx: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string) => {
+          if (sql.includes('INSERT INTO')) throw insertError;
+          if (sql.startsWith('ROLLBACK TO SAVEPOINT ')) throw rollbackError;
+          return { changes: 1 };
+        }),
+      };
+      let rbFailure: unknown;
+      await runWithActiveTransaction(rbFail.view, rbFailTrx, async () => {
+        try {
+          await rbFail.pgGraph.upsertEntityGraphBatch(
+            [{ id: 'pg-rb-fail', type: 'concept', label: 'RB Fail', properties: {}, confidence: 1, source: src }],
+            [],
+          );
+        } catch (error) {
+          rbFailure = error;
+        }
+      });
+      expect(rbFailure).toBeInstanceOf(EntityGraphBatchInTransactionError);
+      const rbInTx = rbFailure as EntityGraphBatchInTransactionError;
+      expect(rbInTx.recovered).toBe(false);
+      expect(rbInTx.cause).toBe(insertError);
+      expect(rbInTx.recoveryError).toBe(rollbackError);
+      expect(rbFail.poolCalls).toHaveLength(0);
+    });
+
+    it('throws EntityGraphBatchPartialWriteError with positional assigned IDs on sql.js chunk failure so retries insert zero duplicates', async () => {
+      const dbPath = tempDbPath();
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'sqljs-partial-retry', priority: ['sqljs'] });
+      openBrains.push({ brain, dbPath });
+      expect(brain.adapter.kind).toBe('sqljs');
+      const graph = new SqlKnowledgeGraph(brain);
+      await graph.initialize();
+      const src = defaultSource();
+
+      // Also verify memory subbarrel re-exports the exact same error constructors.
+      expect(MemoryBarrelInTransactionError).toBe(EntityGraphBatchInTransactionError);
+      expect(MemoryBarrelPartialWriteError).toBe(EntityGraphBatchPartialWriteError);
+
+      // Part 1: 60 entities without explicit IDs (chunk 1 = 50 rows, chunk 2 = 10 rows). Fail chunk 2 once.
+      const entityInputs = Array.from({ length: 60 }, (_, i) => ({
+        type: 'concept' as const,
+        label: `Partial Entity ${i}`,
+        properties: { idx: i },
+        confidence: 1,
+        source: src,
+      }));
+      const rawRun = brain.adapter.run.bind(brain.adapter);
+      let nodeInsertCount = 0;
+      let edgeInsertCount = 0;
+      const runSpy = vi.spyOn(brain.adapter, 'run').mockImplementation(async (sql, params) => {
+        if (sql.includes('INSERT INTO') && sql.includes('knowledge_nodes')) {
+          nodeInsertCount += 1;
+          if (nodeInsertCount === 2) {
+            throw new Error('simulated sqljs entity chunk 2 failure');
+          }
+        }
+        if (sql.includes('INSERT INTO') && sql.includes('knowledge_edges')) {
+          edgeInsertCount += 1;
+          if (edgeInsertCount === 2) {
+            throw new Error('simulated sqljs relation chunk 2 failure');
+          }
+        }
+        return rawRun(sql, params);
+      });
+
+      let entityErr: unknown;
+      try {
+        try {
+          await graph.upsertEntityGraphBatch(entityInputs, []);
+        } catch (error) {
+          entityErr = error;
+        }
+        expect(entityErr).toBeInstanceOf(EntityGraphBatchPartialWriteError);
+        const partialEntities = entityErr as EntityGraphBatchPartialWriteError;
+        expect(partialEntities.cause).toBeInstanceOf(Error);
+        expect(partialEntities.message).toContain('simulated sqljs entity chunk 2 failure');
+        expect(partialEntities.assignedEntityIds).toHaveLength(60);
+        expect(partialEntities.assignedRelationIds).toHaveLength(0);
+
+        // Retry with assignedEntityIds: chunk 1 updates existing rows via ON CONFLICT, zero duplicates.
+        await graph.upsertEntityGraphBatch(
+          entityInputs.map((entity, idx) => ({ ...entity, id: partialEntities.assignedEntityIds[idx] })),
+          [],
+        );
+        expect((await graph.getStats()).totalEntities).toBe(60);
+
+        // Part 2: 55 relations without explicit IDs (chunk 1 = 50 rows, chunk 2 = 5 rows). Fail chunk 2 once.
+        const relationInputs = Array.from({ length: 55 }, (_, i) => ({
+          sourceId: partialEntities.assignedEntityIds[0],
+          targetId: partialEntities.assignedEntityIds[(i % 59) + 1],
+          type: 'related_to' as const,
+          label: `co_occurs_${i}`,
+          weight: 1,
+          bidirectional: true,
+          confidence: 1,
+          source: src,
+        }));
+        let relErr: unknown;
+        try {
+          await graph.upsertEntityGraphBatch([], relationInputs);
+        } catch (error) {
+          relErr = error;
+        }
+        expect(relErr).toBeInstanceOf(EntityGraphBatchPartialWriteError);
+        const partialRelations = relErr as EntityGraphBatchPartialWriteError;
+        expect(partialRelations.assignedEntityIds).toHaveLength(0);
+        expect(partialRelations.assignedRelationIds).toHaveLength(55);
+
+        await graph.upsertEntityGraphBatch(
+          [],
+          relationInputs.map((relation, idx) => ({ ...relation, id: partialRelations.assignedRelationIds[idx] })),
+        );
+        expect((await graph.getStats()).totalRelations).toBe(55);
+      } finally {
+        runSpy.mockRestore();
+      }
     });
 
     it('refuses queued and late statements after a Brain.transaction() rejects so nothing runs after rollback', async () => {

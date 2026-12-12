@@ -2667,7 +2667,14 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       const origBatch = kg.upsertEntityGraphBatch.bind(kg);
       let failEntities = false;
       let failRelations = false;
+      let failRelationsUnrecovered = false;
       const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+        if (failRelationsUnrecovered && relations.length === 2_000) {
+          throw new EntityGraphBatchInTransactionError(
+            new Error('current transaction is aborted, commands ignored until end of transaction block'),
+            { recovered: false, recoveryError: new Error('savepoint rollback failed') },
+          );
+        }
         if ((failEntities && entities.length > 0) || (failRelations && relations.length === 2_000)) {
           throw new EntityGraphBatchInTransactionError(new Error('canceling statement due to lock timeout'));
         }
@@ -2724,6 +2731,23 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         expect(warnSpy).toHaveBeenCalledWith(
           expect.stringContaining('entity-graph relation chunk 0 (2000 edges) failed inside the caller transaction'),
         );
+
+        // Case 4: unrecovered savepoint failure (recovered: false) stops immediately with zero retry,
+        // zero subsequent relation chunks, and zero per-item pool fallbacks.
+        batchSpy.mockClear();
+        failEntities = false;
+        failRelations = false;
+        failRelationsUnrecovered = true;
+        const unrecoveredChunk = await mgr.encode('Unrecovered savepoint failure stops relation chunks.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'itx-u4',
+          type: 'semantic',
+          entities: Array.from({ length: 70 }, (_, idx) => `Itx Unrec ${String(idx).padStart(2, '0')}`),
+        });
+        expect(await storedTraceIds()).toContain(unrecoveredChunk.id);
+        // 1 entity flush + 1 failed chunk 0 attempt (no retry on chunk 0, no chunk 1).
+        expect(batchSpy).toHaveBeenCalledTimes(2);
+        expect((await kg.getStats()).totalRelations).toBe(415);
 
         // No per-item concept-entity or co_occurs writes (KnowledgeGraphMemoryGraph.addNode still upserts one
         // type:'memory' trace node per encode).

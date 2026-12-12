@@ -57,7 +57,7 @@ import {
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { inTransactionTurn, runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
-import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
+import { heldBarrier, heldIsolation, isRoutedAdapter, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
 import {
   brainHoldsScopeIdFormRecord,
@@ -1221,16 +1221,22 @@ export class Brain {
    * @returns Result of the callback.
    */
   async transaction<T>(fn: (trx: StorageAdapter) => Promise<T>): Promise<T> {
-    return withAdapterTransactionLock(this._adapter, () =>
-      this._adapter.transaction((trx) =>
+    return withAdapterTransactionLock(this._adapter, () => {
+      // On PostgreSQL outside a write-barrier holder, `routedAdapter.transaction()` already
+      // registers the transaction in `runWithActiveTransaction` so direct `brain.adapter.transaction()`
+      // calls participate too; delegate directly to avoid double-registering a second session.
+      if (isRoutedAdapter(this._adapter) && !heldBarrier(this._adapter)) {
+        return this._adapter.transaction(fn);
+      }
+      return this._adapter.transaction((trx) =>
         runWithActiveTransaction(
           this._adapter,
           trx,
           (guardedTrx) => fn(guardedTrx),
           { guard: !heldBarrier(this._adapter) },
         ),
-      ),
-    );
+      );
+    });
   }
 
   /**

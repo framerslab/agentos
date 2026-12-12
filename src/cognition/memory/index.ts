@@ -159,6 +159,11 @@ export {
 export { ensureScopeRow, registerUnregisteredConversationScopes } from './retrieval/store/conversationScopes.js';
 export { encodePlainScopeId } from './retrieval/store/scopeIdForm.js';
 export { SqlKnowledgeGraph } from './retrieval/store/SqlKnowledgeGraph.js';
+export {
+  EntityGraphBatchInTransactionError,
+  type EntityGraphBatchInTransactionErrorOptions,
+} from './retrieval/graph/knowledge/EntityGraphBatchInTransactionError.js';
+export { EntityGraphBatchPartialWriteError } from './retrieval/graph/knowledge/EntityGraphBatchPartialWriteError.js';
 export { HnswSidecar, type HnswSidecarConfig, type HnswQueryResult } from './retrieval/store/HnswSidecar.js';
 export { SqlMemoryGraph } from './retrieval/store/SqlMemoryGraph.js';
 

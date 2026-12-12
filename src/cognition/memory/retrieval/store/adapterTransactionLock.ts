@@ -249,6 +249,18 @@ export function activeTransactionOf(adapter: StorageAdapter): StorageAdapter | u
 }
 
 /**
+ * Outcome reported to {@link runWithSavepoint}'s optional failure callback.
+ *
+ * @internal
+ */
+export interface SavepointFailureState {
+  /** `true` only when `SAVEPOINT` succeeded and both `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` succeeded. */
+  readonly recovered: boolean;
+  /** The error from `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, or `RELEASE SAVEPOINT` when `recovered` is `false`. */
+  readonly recoveryError?: unknown;
+}
+
+/**
  * Runs `statement`, which the Brain sends to `adapter` itself (`Brain.run`, `get`, `all`, `exec`) rather than to a
  * transaction handle, in turn with the work queued on the innermost active `Brain.transaction()` session for `adapter`
  * in the current async context.
@@ -256,10 +268,11 @@ export function activeTransactionOf(adapter: StorageAdapter): StorageAdapter | u
  * On a SQLite adapter the transaction holds the adapter's one connection, so such a statement sent from inside the
  * transaction's callback runs in the transaction. Sent while a sibling's savepoint ({@link runWithSavepoint}) is open,
  * it would run inside that savepoint, and a `ROLLBACK TO` of the sibling's failed batch would undo it after its caller
- * had seen it succeed. Here it waits for that savepoint to end instead. A statement sent from inside the savepoint
- * itself runs at once, as does one sent outside any Brain transaction or after the transaction's callback has settled.
- * Unlike a statement on the guarded handle, it is never refused: it runs on the adapter, which stays usable after the
- * transaction ends.
+ * had seen it succeed. Here it waits on the session queue ({@link enqueueOnSession}) for that savepoint to end
+ * instead. If the enclosing transaction settles while the statement is waiting in the queue, `enqueueOnSession`
+ * refuses it before it executes so it cannot run right before `ROLLBACK` or `COMMIT`. A statement sent from inside
+ * the savepoint itself runs at once, as does one sent outside any Brain transaction or after the transaction's
+ * callback has already settled.
  *
  * On PostgreSQL the statement runs at once and as before: the adapter sends it to the pool, on another connection
  * than the transaction's, where no savepoint of the transaction can undo it.
@@ -273,12 +286,7 @@ export function inTransactionTurn<T>(adapter: StorageAdapter, statement: () => P
   if (isPostgres(physical)) return statement();
   const session = held.find((entry) => entry.adapter === physical && entry.active)?.session;
   if (!session || session.closed || isInsideSavepoint(session)) return statement();
-  const run = session.tail.then(statement);
-  session.tail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+  return enqueueOnSession(session, statement);
 }
 
 /**
@@ -290,12 +298,14 @@ export function inTransactionTurn<T>(adapter: StorageAdapter, statement: () => P
  *
  * Works identically on SQLite (`better-sqlite3` / `sql.js`) and PostgreSQL. On failure, rolls back
  * to and releases the savepoint so partial writes are undone and the outer transaction remains usable.
+ * When `onFailure` is supplied, reports whether savepoint creation + rollback/release succeeded.
  *
  * @internal
  */
 export function runWithSavepoint<T>(
   trx: StorageAdapter,
   work: (trx: StorageAdapter) => Promise<T>,
+  onFailure?: (state: SavepointFailureState) => void,
 ): Promise<T> {
   const activeSession = activeTransactions
     ?.getStore()
@@ -312,7 +322,12 @@ export function runWithSavepoint<T>(
 
   const execute = async (): Promise<T> => {
     const sp = `agentos_sp_${++savepointSeq}`;
-    await trx.run(`SAVEPOINT ${sp}`);
+    try {
+      await trx.run(`SAVEPOINT ${sp}`);
+    } catch (spError) {
+      onFailure?.({ recovered: false, recoveryError: spError });
+      throw spError;
+    }
     try {
       const result = await work(trx);
       await trx.run(`RELEASE SAVEPOINT ${sp}`);
@@ -321,9 +336,12 @@ export function runWithSavepoint<T>(
       try {
         await trx.run(`ROLLBACK TO SAVEPOINT ${sp}`);
         await trx.run(`RELEASE SAVEPOINT ${sp}`);
-      } catch {
+      } catch (cleanupError) {
         // Outer transaction already aborted or closed.
+        onFailure?.({ recovered: false, recoveryError: cleanupError });
+        throw error;
       }
+      onFailure?.({ recovered: true });
       throw error;
     }
   };
