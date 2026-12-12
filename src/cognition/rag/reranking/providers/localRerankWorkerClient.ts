@@ -27,6 +27,9 @@ export interface LocalRerankWorkerRequest {
   query: string;
   texts: string[];
   topN?: number;
+  maxSequenceLength?: number;
+  batchSize?: number;
+  pieceMaxChars?: number;
 }
 
 /** The worker returns only indices, scores and diagnostics. @internal */

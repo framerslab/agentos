@@ -215,6 +215,8 @@ describe('memory recall docs', () => {
     expect([cell(timeouts, 3), cell(timeouts, 4)]).toEqual([thousands(RERANK_DEFAULTS.localTimeoutMs), thousands(RERANK_DEFAULTS.llmTimeoutMs)]);
     const candidates = lineOf(reranking, "| `maxCandidates` (the recall's best) | ");
     expect([cell(candidates, 3), cell(candidates, 4)]).toEqual([String(RERANK_DEFAULTS.maxCandidates), String(RERANK_DEFAULTS.maxCandidates)]);
+    const seqLen = lineOf(reranking, '| `maxSequenceLength` | ');
+    expect(cell(seqLen, 2)).toBe(String(RERANK_DEFAULTS.localMaxSequenceLength));
     expect(lineOf(reranking, '**What a turn does.**')).toContain(
       `\`${RERANK_DEFAULTS.blendScore} × the score each holds + ${RERANK_DEFAULTS.blendRerank} × its rerank score\``,
     );

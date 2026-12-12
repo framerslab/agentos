@@ -155,6 +155,56 @@ describe('LocalCrossEncoderReranker', () => {
       );
     });
 
+    it('defaults Xenova MiniLM L-6-v2 and L-12-v2 to onnx/model_quantized.onnx while honoring explicit fp32 and q8 without double suffixing', async () => {
+      for (const modelId of ['Xenova/ms-marco-MiniLM-L-6-v2', 'Xenova/ms-marco-MiniLM-L-12-v2'] as const) {
+        expect(LOCAL_RERANKER_DEFAULT_WEIGHTS[modelId]).toBe('model_quantized');
+
+        vi.clearAllMocks();
+        const def = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+        const defRes = await def.rerank(
+          { query: 'q', documents: [{ id: 'a', content: 'aa' }] },
+          { providerId: 'local', modelId: '' },
+        );
+        expect(modelFromPretrained).toHaveBeenCalledWith(
+          modelId,
+          expect.objectContaining({ model_file_name: 'model_quantized', dtype: 'fp32', quantized: false }),
+        );
+        expect(defRes.diagnostics?.providerMetrics).toMatchObject({ modelFile: 'onnx/model_quantized.onnx' });
+      }
+
+      vi.clearAllMocks();
+      const fp32 = new LocalCrossEncoderReranker({
+        providerId: 'local',
+        defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2',
+        dtype: 'fp32',
+      });
+      const fp32Res = await fp32.rerank(
+        { query: 'q', documents: [{ id: 'a', content: 'aa' }] },
+        { providerId: 'local', modelId: '' },
+      );
+      expect(modelFromPretrained).toHaveBeenCalledWith(
+        'Xenova/ms-marco-MiniLM-L-6-v2',
+        expect.objectContaining({ model_file_name: 'model', dtype: 'fp32', quantized: false }),
+      );
+      expect(fp32Res.diagnostics?.providerMetrics).toMatchObject({ modelFile: 'onnx/model.onnx' });
+
+      vi.clearAllMocks();
+      const q8 = new LocalCrossEncoderReranker({
+        providerId: 'local',
+        defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2',
+        dtype: 'q8',
+      });
+      const q8Res = await q8.rerank(
+        { query: 'q', documents: [{ id: 'a', content: 'aa' }] },
+        { providerId: 'local', modelId: '' },
+      );
+      expect(modelFromPretrained).toHaveBeenCalledWith(
+        'Xenova/ms-marco-MiniLM-L-6-v2',
+        expect.objectContaining({ model_file_name: 'model', dtype: 'q8', quantized: true }),
+      );
+      expect(q8Res.diagnostics?.providerMetrics).toMatchObject({ modelFile: 'onnx/model_quantized.onnx' });
+    });
+
     it('takes modelFileName and dtype from the config over the default', async () => {
       const custom = new LocalCrossEncoderReranker({
         providerId: 'local',

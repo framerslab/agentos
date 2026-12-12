@@ -20,18 +20,85 @@ import { oncePerProcess, recallLog } from './log.js';
 /**
  * The memory rerank's bounds and blend. `localTimeoutMs` and `llmTimeoutMs` are the defaults of `timeoutMs` (the judge
  * makes two phases of model calls, so it gets longer); `maxCandidates` is how many memories reach the provider, the
- * recall's best; after `failuresToBackOff` failures or timeouts in a row the rerank is skipped for `backoffMs`; and a
- * reranked candidate's place is `blendScore × its recall score + blendRerank × its rerank score`.
+ * recall's best; `localMaxSequenceLength` is the default token limit per (query, memory) pair for `{ kind: 'local' }`
+ * (cutting cross-encoder attention work on CPU while still fitting conversational queries and memory chunks);
+ * `localMaxQueryChars` bounds long user turns before local cross-encoder tokenization so the query cannot consume the
+ * whole sequence window and starve the candidate memory; after `failuresToBackOff` failures or timeouts in a row the
+ * rerank is skipped for `backoffMs`; and a reranked candidate's place is
+ * `blendScore × its recall score + blendRerank × its rerank score`.
  */
 export const RERANK_DEFAULTS = {
   localTimeoutMs: 1500,
   llmTimeoutMs: 10_000,
   maxCandidates: 20,
+  localMaxSequenceLength: 256,
+  localMaxQueryChars: 512,
   failuresToBackOff: 3,
   backoffMs: LOCAL_RERANK_BACKOFF_MS,
   blendScore: 0.7,
   blendRerank: 0.3,
 } as const;
+
+const QUERY_ELLIPSIS = ' ... ';
+const MIN_LOCAL_QUERY_CHARS = 64;
+
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+
+/**
+ * Character budget for a local cross-encoder query so the candidate memory always keeps room inside
+ * `maxSequenceLength`. At the default 256 tokens this is 512 characters (~128 WordPiece tokens, half the window);
+ * smaller explicit `maxSequenceLength` values scale it down proportionally (floored at 64 characters).
+ */
+function localQueryCharLimit(maxSequenceLength: number | undefined): number {
+  const tokens = maxSequenceLength ?? RERANK_DEFAULTS.localMaxSequenceLength;
+  return Math.max(MIN_LOCAL_QUERY_CHARS, Math.min(RERANK_DEFAULTS.localMaxQueryChars, tokens * 2));
+}
+
+/**
+ * Bounds a long user turn before local cross-encoder tokenization so the query cannot consume the whole
+ * `maxSequenceLength` budget and truncate candidate memories to zero tokens. Queries within `maxChars` are returned
+ * untouched; longer queries collapse runs of whitespace and keep both head and tail on word boundaries (without
+ * splitting UTF-16 surrogate pairs) so opening and closing questions both survive.
+ */
+function boundLocalRerankQuery(query: string, maxChars: number): string {
+  if (query.length <= maxChars) return query;
+  const compact = query.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxChars) return compact;
+  if (maxChars <= QUERY_ELLIPSIS.length + 1) {
+    let end = Math.max(0, maxChars);
+    if (end > 0 && end < compact.length && isHighSurrogate(compact.charCodeAt(end - 1)) && isLowSurrogate(compact.charCodeAt(end))) {
+      end -= 1;
+    }
+    return compact.slice(0, end);
+  }
+
+  const budget = maxChars - QUERY_ELLIPSIS.length;
+  const headBudget = Math.ceil(budget / 2);
+  const tailBudget = budget - headBudget;
+
+  let headEnd = headBudget;
+  if (headEnd < compact.length && isHighSurrogate(compact.charCodeAt(headEnd - 1)) && isLowSurrogate(compact.charCodeAt(headEnd))) {
+    headEnd -= 1;
+  }
+  if (headEnd < compact.length && compact[headEnd] !== ' ') {
+    const lastSpace = compact.lastIndexOf(' ', headEnd);
+    if (lastSpace >= Math.floor(headBudget * 0.5)) headEnd = lastSpace;
+  }
+  const head = compact.slice(0, headEnd).trimEnd();
+
+  let tailStart = compact.length - tailBudget;
+  if (tailStart > 0 && isHighSurrogate(compact.charCodeAt(tailStart - 1)) && isLowSurrogate(compact.charCodeAt(tailStart))) {
+    tailStart += 1;
+  }
+  if (tailStart > 0 && compact[tailStart - 1] !== ' ') {
+    const nextSpace = compact.indexOf(' ', tailStart);
+    if (nextSpace !== -1 && nextSpace <= tailStart + Math.floor(tailBudget * 0.5)) tailStart = nextSpace + 1;
+  }
+  const tail = compact.slice(tailStart).trimStart();
+
+  return `${head}${QUERY_ELLIPSIS}${tail}`;
+}
 
 /** A `recall.rerank` setting that names a provider. */
 export type RerankSetting = Exclude<NonNullable<MemoryRecallConfig['rerank']>, 'none'>;
@@ -102,7 +169,7 @@ function localProvider(setting: Extract<RerankSetting, { kind: 'local' }>, deps:
           defaultModelId: setting.model,
           revision: setting.revision,
           maxQueuedPasses: setting.maxQueuedPasses,
-          maxSequenceLength: setting.maxSequenceLength ?? undefined,
+          maxSequenceLength: setting.maxSequenceLength ?? RERANK_DEFAULTS.localMaxSequenceLength,
           batchSize: setting.batchSize ?? undefined,
           intraOpNumThreads: setting.intraOpNumThreads ?? undefined,
           interOpNumThreads: setting.interOpNumThreads ?? undefined,
@@ -326,8 +393,12 @@ export class RecallReranker {
           resolve('timeout');
         }, timeoutMs);
       });
+      const effectiveQuery =
+        this.setting.kind === 'local'
+          ? boundLocalRerankQuery(query, localQueryCharLimit(this.setting.maxSequenceLength))
+          : query;
       const call = this.service.rerank(
-        { query, documents: batch.map((d) => ({ id: d.id, content: d.content, originalScore: d.score })) },
+        { query: effectiveQuery, documents: batch.map((d) => ({ id: d.id, content: d.content, originalScore: d.score })) },
         // Every candidate of the batch is scored: the service sends a provider at most 100 documents when told no limit.
         { timeoutMs, maxDocuments: batch.length, signal: abandoned.signal, params: { signal: abandoned.signal } },
       );

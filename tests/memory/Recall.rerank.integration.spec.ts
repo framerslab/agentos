@@ -300,6 +300,79 @@ describe('RecallReranker', () => {
     expect((await failing.rerank('q', docs(3))).record).toEqual({ provider: 'none', reason: 'error' });
     expect(events('memory.recall.rerank_failed_scoring').at(-1)).toMatchObject({ provider: 'llm' });
   });
+
+  it('bounds long queries for local rerankers to head and tail on word boundaries without touching short queries or LLM judges', async () => {
+    const seenQueries: string[] = [];
+    const localCapturing = (over: Partial<typeof LOCAL & { maxSequenceLength?: number }> = {}) =>
+      new RecallReranker(
+        { ...LOCAL, ...over },
+        {
+          createProvider: () =>
+            provider(async (input: Docs & { query?: string }) => {
+              seenQueries.push((input as { query: string }).query);
+              return reversed(input);
+            }) as never,
+        },
+      );
+
+    const shortQuery = 'What is the clinic name for my dog Biscuit?';
+    const r = localCapturing();
+    r.start();
+    await r.ready();
+    await r.rerank(shortQuery, docs(3));
+    expect(seenQueries[0]).toBe(shortQuery);
+
+    // Long query (>512 chars): both opening and closing questions survive inside the 512-char budget.
+    const opening = 'Reminder check: which veterinary clinic did my dog Biscuit visit last month?';
+    const closing = 'Please answer with the exact clinic name from my earlier note.';
+    const longQuery = `${opening}\n\n${'Background paragraph filler text '.repeat(90)}${closing}`;
+    expect(longQuery.length).toBeGreaterThan(2500);
+    await r.rerank(longQuery, docs(3));
+    const bounded = seenQueries[1];
+    expect(bounded.length).toBeLessThanOrEqual(RERANK_DEFAULTS.localMaxQueryChars);
+    expect(bounded).toContain(opening);
+    expect(bounded).toContain(closing);
+    expect(bounded).toContain(' ... ');
+    await r.dispose();
+
+    // Non-BMP characters (surrogate pairs) must never be split at the cut points.
+    const emojiQuery = `${'🧭'.repeat(400)}`;
+    const rEmoji = localCapturing();
+    rEmoji.start();
+    await rEmoji.ready();
+    await rEmoji.rerank(emojiQuery, docs(2));
+    const boundedEmoji = seenQueries[2];
+    expect(boundedEmoji.length).toBeLessThanOrEqual(RERANK_DEFAULTS.localMaxQueryChars);
+    expect(boundedEmoji).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    await rEmoji.dispose();
+
+    // Explicit maxSequenceLength < 256 scales the local query character budget down proportionally.
+    const rSmall = localCapturing({ maxSequenceLength: 128 });
+    rSmall.start();
+    await rSmall.ready();
+    await rSmall.rerank(longQuery, docs(2));
+    expect(seenQueries[3].length).toBeLessThanOrEqual(256);
+    expect(seenQueries[3]).toContain(' ... ');
+    await rSmall.dispose();
+
+    // LLM judge rerankers keep the full query unaltered.
+    const llmPrompts: string[] = [];
+    const judge = new RecallReranker({
+      kind: 'llm',
+      model: 'judge-model',
+      invoke: async (system, user) => {
+        llmPrompts.push(user);
+        return system.includes('relevance scorer')
+          ? JSON.stringify((user.match(/^\[\d+\]/gm) ?? []).map(() => 5))
+          : JSON.stringify(['m0', 'm1']);
+      },
+    });
+    judge.start();
+    await judge.ready();
+    await judge.rerank(longQuery, docs(2));
+    expect(llmPrompts[0]).toContain(longQuery);
+    await judge.dispose();
+  });
 });
 
 /**

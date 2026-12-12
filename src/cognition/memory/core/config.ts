@@ -656,7 +656,7 @@ export interface MemoryRecallConfig {
         maxCandidates?: number;
         /** Maximum passes waiting behind the active pass in Node. Default: 4. */
         maxQueuedPasses?: number;
-        /** Maximum tokens per query and memory pair. Default: 512. */
+        /** Maximum tokens per query and memory pair. Default: 256. */
         maxSequenceLength?: number;
         /** Maximum pairs per forward pass. Default: 32. */
         batchSize?: number;

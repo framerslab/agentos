@@ -39,6 +39,10 @@ describe('LocalCrossEncoderReranker on @xenova/transformers 2.x', () => {
 
   const cases: Array<{ name: string; config: Omit<Partial<LocalCrossEncoderConfig>, 'providerId'>; modelFile: string }> = [
     { name: 'the default model', config: {}, modelFile: 'onnx/model_quint8_avx2.onnx' },
+    { name: 'Xenova MiniLM L-6-v2 default', config: { defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2' }, modelFile: 'onnx/model_quantized.onnx' },
+    { name: 'Xenova MiniLM L-12-v2 default', config: { defaultModelId: 'Xenova/ms-marco-MiniLM-L-12-v2' }, modelFile: 'onnx/model_quantized.onnx' },
+    { name: "Xenova MiniLM L-6-v2 with explicit dtype 'fp32'", config: { defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2', dtype: 'fp32' }, modelFile: 'onnx/model.onnx' },
+    { name: "Xenova MiniLM L-6-v2 with explicit dtype 'q8'", config: { defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2', dtype: 'q8' }, modelFile: 'onnx/model_quantized.onnx' },
     { name: "dtype 'q8'", config: { dtype: 'q8' }, modelFile: 'onnx/model_quantized.onnx' },
     { name: "dtype 'fp16', which 2.x does not read", config: { dtype: 'fp16' }, modelFile: 'onnx/model.onnx' },
     { name: "modelFileName 'model_qint8_arm64' with dtype 'uint8'", config: { modelFileName: 'model_qint8_arm64', dtype: 'uint8' }, modelFile: 'onnx/model_qint8_arm64.onnx' },

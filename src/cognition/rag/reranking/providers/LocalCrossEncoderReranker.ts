@@ -105,7 +105,8 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * for `fp32`).
    *
    * Default: the model's entry in {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}
-   * (for the MiniLM L6 and L12 models, `'model_quint8_avx2'`), else
+   * (`'model_quint8_avx2'` for the `cross-encoder` MiniLM L6 and L12 models,
+   * `'model_quantized'` for the `Xenova` MiniLM L6 and L12 models), else
    * `'model'` (`onnx/model.onnx`, full precision).
    */
   modelFileName?: string;
@@ -211,14 +212,18 @@ export type LocalRerankerModel = (typeof LOCAL_RERANKER_MODELS)[number];
  * time on a 2-vCPU x86 host. It loads and runs on ARM hosts too; the
  * repository's `onnx/model_qint8_arm64.onnx` (the same bytes as
  * `model_qint8_avx512`) is the file quantized for ARM, which
- * `modelFileName` can name. Both MiniLM L12 IDs select their repository's
- * `onnx/model_quint8_avx2.onnx` by default as well.
+ * `modelFileName` can name. Both `cross-encoder` MiniLM L12 IDs select their repository's
+ * `onnx/model_quint8_avx2.onnx` by default as well. `Xenova/ms-marco-MiniLM-L-6-v2` and
+ * `Xenova/ms-marco-MiniLM-L-12-v2` ship 8-bit quantized weights at `onnx/model_quantized.onnx`
+ * and select `'model_quantized'` by default.
  */
 export const LOCAL_RERANKER_DEFAULT_WEIGHTS: Readonly<Record<string, string>> = Object.freeze({
   'cross-encoder/ms-marco-MiniLM-L-6-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L6-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L-12-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L12-v2': 'model_quint8_avx2',
+  'Xenova/ms-marco-MiniLM-L-6-v2': 'model_quantized',
+  'Xenova/ms-marco-MiniLM-L-12-v2': 'model_quantized',
 });
 
 /** Labels that name the relevant class of a model with two or more logits. */
@@ -397,7 +402,8 @@ interface LoadedCrossEncoder {
  *
  * What loads: the model's tokenizer files and one ONNX weights file, picked
  * by `modelFileName` and `dtype` (by default
- * `onnx/model_quint8_avx2.onnx` for the MiniLM L6 and L12 models and
+ * `onnx/model_quint8_avx2.onnx` for the `cross-encoder` MiniLM L6 and L12 models,
+ * `onnx/model_quantized.onnx` for the `Xenova` MiniLM L6 and L12 models, and
  * `onnx/model.onnx` for unlisted models; see {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}). Transformers.js
  * fetches them on the first load and reads them from its cache (`cacheDir`)
  * after that; `revision` pins the commit of the model's repository they come
@@ -439,7 +445,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       ...config,
       defaultModelId: config.defaultModelId ?? 'cross-encoder/ms-marco-MiniLM-L6-v2',
       device: config.device ?? 'cpu',
-      maxSequenceLength: config.maxSequenceLength ?? 512,
+      maxSequenceLength: positiveInteger(config.maxSequenceLength) ?? 512,
       // A batch size that is not a positive number (0, NaN) falls back to the default.
       batchSize: positiveInteger(config.batchSize) ?? 32,
       // A thread count or piece length that is not a positive number is left unset.
@@ -677,7 +683,12 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
   }
 
   /** Group a window of pairs by truncated token length, with indices in that window. */
-  private groupByTokenLength(loaded: LoadedCrossEncoder, query: string, texts: string[]): number[][] {
+  private groupByTokenLength(
+    loaded: LoadedCrossEncoder,
+    query: string,
+    texts: string[],
+    maxSequenceLength: number,
+  ): number[][] {
     const indices = texts.map((_, index) => index);
     // An injected tokenizer can supply only the callable interface used for scoring.
     if (texts.length < 2 || typeof loaded.tokenizer.encode !== 'function') return [indices];
@@ -685,7 +696,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       text_pair: texts,
       padding: false,
       truncation: true,
-      max_length: this.config.maxSequenceLength,
+      max_length: maxSequenceLength,
       return_tensor: false,
     })?.input_ids;
     if (!Array.isArray(inputIds) || inputIds.length !== texts.length || !inputIds.every(Array.isArray)) return [indices];
@@ -707,13 +718,18 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
   }
 
   /** Scores for one batch of documents: one forward pass over the (query, document) pairs. */
-  private async scoreBatch(loaded: LoadedCrossEncoder, query: string, documents: string[]): Promise<number[]> {
+  private async scoreBatch(
+    loaded: LoadedCrossEncoder,
+    query: string,
+    documents: string[],
+    maxSequenceLength: number,
+  ): Promise<number[]> {
     // Transformers.js takes the second text of each pair as the `text_pair` option.
     const inputs = loaded.tokenizer(new Array(documents.length).fill(query), {
       text_pair: documents,
       padding: true,
       truncation: true,
-      max_length: this.config.maxSequenceLength,
+      max_length: maxSequenceLength,
     });
     const output = await loaded.model(inputs);
     const logits = output?.logits;
@@ -774,6 +790,20 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     input: RerankerInput,
     config: RerankerRequestConfig,
   ): Promise<RerankerOutput> {
+    return this.scorePass(input, config);
+  }
+
+  /**
+   * Score documents with optional per-pass overrides (used by the shared Node worker so providers sharing a loaded
+   * model can apply their own `maxSequenceLength`, `batchSize`, and `pieceMaxChars`).
+   *
+   * @internal
+   */
+  public async scorePass(
+    input: RerankerInput,
+    config: RerankerRequestConfig,
+    passOptions?: { maxSequenceLength?: number; batchSize?: number; pieceMaxChars?: number },
+  ): Promise<RerankerOutput> {
     const startTime = Date.now();
 
     // Lazy initialization: load the request's model only when none is loaded.
@@ -786,8 +816,12 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     }
     const modelId = loaded.modelId;
 
-    const batchSize = this.config.batchSize!;
-    const pieceMaxChars = this.config.pieceMaxChars;
+    const maxSequenceLength = positiveInteger(passOptions?.maxSequenceLength) ?? this.config.maxSequenceLength!;
+    const batchSize = positiveInteger(passOptions?.batchSize) ?? this.config.batchSize!;
+    const pieceMaxChars =
+      passOptions && 'pieceMaxChars' in passOptions
+        ? positiveInteger(passOptions.pieceMaxChars)
+        : this.config.pieceMaxChars;
     // A document's score is the best of its pairs' scores; every document has at least one pair.
     const scores: number[] = new Array(input.documents.length).fill(Number.NEGATIVE_INFINITY);
     let forwardPasses = 0;
@@ -797,8 +831,13 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     let texts: string[] = [];
     let owners: number[] = [];
     const scorePending = async (): Promise<void> => {
-      for (const group of this.groupByTokenLength(loaded, input.query, texts)) {
-        const batchScores = await this.scoreBatch(loaded, input.query, group.map((index) => texts[index]));
+      for (const group of this.groupByTokenLength(loaded, input.query, texts, maxSequenceLength)) {
+        const batchScores = await this.scoreBatch(
+          loaded,
+          input.query,
+          group.map((index) => texts[index]),
+          maxSequenceLength,
+        );
         batchScores.forEach((score, j) => {
           const owner = owners[group[j]];
           if (score > scores[owner]) scores[owner] = score;
@@ -1012,7 +1051,14 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     let result;
     try {
       result = await session.rerank(
-        { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
+        {
+          query: input.query,
+          texts: input.documents.map(({ content }) => content),
+          topN: config.topN,
+          maxSequenceLength: this.config.maxSequenceLength,
+          batchSize: this.config.batchSize,
+          pieceMaxChars: this.config.pieceMaxChars,
+        },
         this.maxQueuedPasses,
         remaining(),
         config.signal,
@@ -1082,8 +1128,8 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
 
   private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
     const {
-      providerId, revision, device, maxSequenceLength, batchSize, cacheDir, localFilesOnly,
-      modelFileName, dtype, intraOpNumThreads, interOpNumThreads, pieceMaxChars,
+      providerId, revision, device, cacheDir, localFilesOnly,
+      modelFileName, dtype, intraOpNumThreads, interOpNumThreads,
     } = this.config;
     // Keep the host's Transformers.js cache and offline settings. The model
     // itself is loaded by the worker, which has its own module globals.
@@ -1100,8 +1146,8 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     return acquireLocalRerankWorker({
       modelId,
       config: {
-        providerId, revision, device, maxSequenceLength, batchSize, cacheDir, localFilesOnly,
-        modelFileName, dtype, intraOpNumThreads, interOpNumThreads, pieceMaxChars,
+        providerId, revision, device, cacheDir, localFilesOnly,
+        modelFileName, dtype, intraOpNumThreads, interOpNumThreads,
       },
       cacheSettings,
     });

@@ -40,11 +40,16 @@ async function serve(): Promise<void> {
       await dispose();
       return;
     }
-    const { id, query, texts, topN } = message;
+    const { id, query, texts, topN, maxSequenceLength, batchSize, pieceMaxChars } = message;
     try {
-      const output = await model.rerank(
+      const output = await model.scorePass(
         { query, documents: texts.map((content, index) => ({ id: String(index), content })) },
         { providerId: 'local', modelId: options.modelId, topN },
+        {
+          ...(maxSequenceLength !== undefined ? { maxSequenceLength } : {}),
+          ...(batchSize !== undefined ? { batchSize } : {}),
+          ...(pieceMaxChars !== undefined ? { pieceMaxChars } : {}),
+        },
       );
       reply({
         kind: 'result',
