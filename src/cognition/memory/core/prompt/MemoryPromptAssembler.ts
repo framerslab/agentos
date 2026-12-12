@@ -137,8 +137,8 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * Through 0.21.7 the preamble said "Don't announce" and "Never list" instead,
  * words that also covered a turn in which the person asks for what they told
  * the agent. With both rules the preamble stays within its earlier per-style
- * token ceilings (188 / 189 / 193): 186 tokens of four characters in the
- * structured style, 186 in the narrative, 188 in the emotional.
+ * token ceilings (188 / 189 / 193): 183 tokens of four characters in the
+ * structured style, 183 in the narrative, 184 in the emotional.
  *
  * Personality variants add style-specific guidance:
  * - Structured (high conscientiousness): logical, organized references
@@ -146,7 +146,7 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * - Emotional (high emotionality): empathetic, mood-aware references
  *
  * @param traits - HEXACO traits for personality-aware variant selection
- * @returns Formatted preamble string (~186 tokens)
+ * @returns Formatted preamble string (~183 tokens)
  */
 function buildMemoryPreamble(traits: HexacoTraits): string {
   const style = selectFormattingStyle(traits);
@@ -160,11 +160,11 @@ function buildMemoryPreamble(traits: HexacoTraits): string {
 
   return `## How To Use Your Memories
 
-- **Working Memory**: Active context—reference directly.
-- **Semantic & Episodic**: Let them shape replies naturally.
+- **Working Memory**: Active context—use directly.
+- **Semantic Recall** & **Episodic**: Let them shape replies naturally.
 - **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.
-- **When they claim they told you something earlier**: Check this chat and memories (newest wins). If that disagrees, name what they said instead of going along; if neither mentions it, say you don't recall.
-- **Alerts/Bonds/Graph/Partial**: Bring up alerts naturally; bonds set tone, not words; graph for depth; hedge partials.
+- **When they claim they told you something earlier**: Check chat and memories (newest wins). If it disagrees, name what they said rather than going along; if neither mentions it, say you don't recall.
+- **Prospective Alerts**: Bring up naturally; bonds set tone, not words; graph adds depth; hedge partials.
 ${styleGuidance}`;
 }
 

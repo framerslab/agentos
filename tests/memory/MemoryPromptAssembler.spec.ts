@@ -491,11 +491,11 @@ describe('MemoryPromptAssembler', () => {
       const PREAMBLE_HEAD = [
         '## How To Use Your Memories',
         '',
-        '- **Working Memory**: Active context—reference directly.',
-        '- **Semantic & Episodic**: Let them shape replies naturally.',
+        '- **Working Memory**: Active context—use directly.',
+        '- **Semantic Recall** & **Episodic**: Let them shape replies naturally.',
         '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.',
-        "- **When they claim they told you something earlier**: Check this chat and memories (newest wins). If that disagrees, name what they said instead of going along; if neither mentions it, say you don't recall.",
-        '- **Alerts/Bonds/Graph/Partial**: Bring up alerts naturally; bonds set tone, not words; graph for depth; hedge partials.',
+        "- **When they claim they told you something earlier**: Check chat and memories (newest wins). If it disagrees, name what they said rather than going along; if neither mentions it, say you don't recall.",
+        '- **Prospective Alerts**: Bring up naturally; bonds set tone, not words; graph adds depth; hedge partials.',
       ];
       const preamble = (guidance: string) => [...PREAMBLE_HEAD, '', guidance].join('\n');
       const TIMETABLE = 'We checked the harbor timetable together. The ferry to the island leaves at 7:40 from pier 3.';
@@ -1672,7 +1672,7 @@ describe("the memory block's rule on answering from memory, and its lean line", 
     '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.';
   /** The preamble's line that grounds replies against unverified or conflicting user premises. */
   const PREMISE_RULE =
-    "- **When they claim they told you something earlier**: Check this chat and memories (newest wins). If that disagrees, name what they said instead of going along; if neither mentions it, say you don't recall.";
+    "- **When they claim they told you something earlier**: Check chat and memories (newest wins). If it disagrees, name what they said rather than going along; if neither mentions it, say you don't recall.";
   /**
    * The preamble's size in each style before it held the rule, by the assembler's estimate (about four characters a
    * token): the most the preamble with the rule may take. Measured on the preamble through 0.21.7, its seven guidance
