@@ -129,15 +129,15 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  *   when two disagree, and say you do not remember only when nothing there
  *   answers. On every other turn the memories shape the reply.
  * - Checking earlier claims (false-premise grounding): when the person claims
- *   they told the agent something earlier, check the memories; if one
- *   disagrees, name what they actually said instead of going along, and if
- *   nothing mentions it, say you do not recall it.
+ *   they told the agent something earlier, check both the current chat and the
+ *   memories; if either disagrees, name what they actually said rather than
+ *   going along, and if neither mentions it, say you do not recall it.
  *
  * Through 0.21.7 the preamble said "Don't announce" and "Never list" instead,
  * words that also covered a turn in which the person asks for what they told
  * the agent. With both rules the preamble stays within its earlier per-style
- * token ceilings (188 / 189 / 193): 184 tokens of four characters in the
- * structured style, 186 in the narrative, 187 in the emotional.
+ * token ceilings (188 / 189 / 193): 188 tokens of four characters in the
+ * structured style, 188 in the narrative, 190 in the emotional.
  *
  * Personality variants add style-specific guidance:
  * - Structured (high conscientiousness): logical, organized references
@@ -145,25 +145,25 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * - Emotional (high emotionality): empathetic, mood-aware references
  *
  * @param traits - HEXACO traits for personality-aware variant selection
- * @returns Formatted preamble string (~185 tokens)
+ * @returns Formatted preamble string (~188 tokens)
  */
 function buildMemoryPreamble(traits: HexacoTraits): string {
   const style = selectFormattingStyle(traits);
 
   // Personality-specific guidance on how to reference memories in conversation
   const styleGuidance = style === 'structured'
-    ? '\nOrganize references to past knowledge logically and connect facts with clear reasoning.'
+    ? '\nOrganize past knowledge logically and connect facts with clear reasoning.'
     : style === 'narrative'
-      ? '\nLet memories flow into replies as stories and creative associations between past and present.'
-      : '\nLet emotional memories shape your mood and empathy, bringing warmth when past struggles resonate.';
+      ? '\nLet memories flow as stories and creative links between past and present.'
+      : '\nLet emotional memories shape your mood and empathy when past struggles resonate.';
 
   return `## How To Use Your Memories
 
-- **Working Memory**: Active context; reference directly.
+- **Working Memory**: Active context—reference directly.
 - **Semantic & Episodic**: Let them shape replies naturally.
 - **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.
-- **When they claim they told you something earlier**: Check these memories. If one disagrees, name what they actually said instead of going along; if nothing mentions it, say you do not recall it.
-- **Alerts / Bonds / Graph / Partial**: Act on alerts, let bonds set tone, use graph links, hedge partials.
+- **When they claim they told you something earlier**: Check this chat and these memories. If either disagrees, name what they actually said rather than going along; if neither mentions it, say you do not recall it.
+- **Alerts/Bonds/Graph/Partial**: Bring up alerts naturally; bonds set tone, not words; graph for depth; hedge partials.
 ${styleGuidance}`;
 }
 
