@@ -17,6 +17,8 @@ import {
 } from '../../src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine';
 import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
 import { SqlKnowledgeGraph } from '../../src/cognition/memory/retrieval/store/SqlKnowledgeGraph';
+import { KnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/KnowledgeGraph';
+import type { IKnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/IKnowledgeGraph';
 import { InMemoryVectorStore } from '../../src/cognition/rag/vector_stores/InMemoryVectorStore';
 import { InMemoryWorkingMemory } from '../../src/cognition/substrate/memory/InMemoryWorkingMemory';
 import type { IPersonaDefinition } from '../../src/cognition/substrate/personas/IPersonaDefinition';
@@ -1879,5 +1881,413 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('deduplicates repeated/variant entity labels and batches Layer 1 ingest into one upsertEntityGraphBatch call', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-batch-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-batch' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'batch-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('batch-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch');
+      const entitySpy = vi.spyOn(kg, 'upsertEntity');
+      const relationSpy = vi.spyOn(kg, 'upsertRelation');
+      const txSpy = vi.spyOn(brain, 'transaction');
+
+      try {
+        const trace = await mgr.encode(
+          'Aurora Project links to Zephyr Engine and Cobalt Vault.',
+          NEUTRAL,
+          'neutral',
+          {
+            scope: 'user',
+            scopeId: 'batch-u1',
+            type: 'semantic',
+            // 7 raw labels collapsing to 3 unique non-empty slugs:
+            // aurora-project, zephyr-engine, cobalt-vault.
+            entities: [
+              'Aurora Project',
+              'aurora project',
+              'Aurora, Project!',
+              'Zephyr Engine',
+              'Zephyr  Engine',
+              'Cobalt Vault',
+              '!!!',
+            ],
+          },
+        );
+
+        expect(batchSpy).toHaveBeenCalledTimes(1);
+        expect(entitySpy).not.toHaveBeenCalled();
+        expect(relationSpy).not.toHaveBeenCalled();
+        expect(txSpy).toHaveBeenCalledTimes(1);
+
+        const [batchedEntities, batchedRelations] = batchSpy.mock.calls[0];
+        expect(batchedEntities.map((e) => ({ id: e.id, label: e.label }))).toEqual([
+          { id: 'aurora-project', label: 'Aurora Project' },
+          { id: 'zephyr-engine', label: 'Zephyr Engine' },
+          { id: 'cobalt-vault', label: 'Cobalt Vault' },
+        ]);
+        expect(batchedRelations).toHaveLength(3);
+        expect(batchedRelations.every((r) => r.sourceId !== r.targetId)).toBe(true);
+        expect(new Set(batchedRelations.map((r) => r.id)).size).toBe(3);
+
+        const auroraRels = await kg.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+        expect(auroraRels).toHaveLength(2);
+        expect(auroraRels.every((r) => r.sourceId !== r.targetId)).toBe(true);
+        expect(auroraRels.every((r) => r.properties?.traceId === trace.id)).toBe(true);
+      } finally {
+        batchSpy.mockRestore();
+        entitySpy.mockRestore();
+        relationSpy.mockRestore();
+        txSpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to deduplicated per-item upserts when a custom IKnowledgeGraph omits upsertEntityGraphBatch', async () => {
+    const backing = new KnowledgeGraph();
+    await backing.initialize();
+    const upsertEntity = vi.fn(backing.upsertEntity.bind(backing));
+    const upsertRelation = vi.fn(backing.upsertRelation.bind(backing));
+
+    const legacyKg: IKnowledgeGraph = {
+      initialize: backing.initialize.bind(backing),
+      upsertEntity,
+      getEntity: backing.getEntity.bind(backing),
+      queryEntities: backing.queryEntities.bind(backing),
+      deleteEntity: backing.deleteEntity.bind(backing),
+      upsertRelation,
+      getRelations: backing.getRelations.bind(backing),
+      deleteRelation: backing.deleteRelation.bind(backing),
+      recordMemory: backing.recordMemory.bind(backing),
+      getMemory: backing.getMemory.bind(backing),
+      queryMemories: backing.queryMemories.bind(backing),
+      recallMemories: backing.recallMemories.bind(backing),
+      deleteMemories: backing.deleteMemories.bind(backing),
+      traverse: backing.traverse.bind(backing),
+      findPath: backing.findPath.bind(backing),
+      getNeighborhood: backing.getNeighborhood.bind(backing),
+      semanticSearch: backing.semanticSearch.bind(backing),
+      extractFromText: backing.extractFromText.bind(backing),
+      mergeEntities: backing.mergeEntities.bind(backing),
+      decayMemories: backing.decayMemories.bind(backing),
+      getStats: backing.getStats.bind(backing),
+      clear: backing.clear.bind(backing),
+    };
+
+    const vs = new InMemoryVectorStore();
+    await vs.initialize({ id: 'fallback-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+    const wm = new InMemoryWorkingMemory();
+    await wm.initialize('fallback-wm');
+    const mgr = new CognitiveMemoryManager();
+    await mgr.initialize({
+      workingMemory: wm,
+      knowledgeGraph: legacyKg,
+      vectorStore: vs,
+      embeddingManager: makeKeywordEmbedder(),
+      agentId: PERSONA.id,
+      traits: {},
+      moodProvider: () => ({ ...NEUTRAL }),
+      featureDetectionStrategy: 'keyword',
+      enableGraphActivation: true,
+      consolidation: { enabled: false },
+    });
+
+    try {
+      await mgr.encode('Aurora Project connects to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'fb-u1',
+        type: 'semantic',
+        entities: ['Aurora Project', 'aurora project', 'Zephyr Engine', 'Cobalt Vault'],
+      });
+
+      // Deduplicated: 3 unique entities, 3 unique pairs, zero self-loops.
+      expect(upsertEntity).toHaveBeenCalledTimes(3);
+      expect(upsertRelation).toHaveBeenCalledTimes(3);
+      for (const [rel] of upsertRelation.mock.calls) {
+        expect(rel.sourceId).not.toBe(rel.targetId);
+      }
+
+      const target = await mgr.encode('Zephyr Engine archives snapshots.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'fb-u1',
+        type: 'semantic',
+        entities: ['Zephyr Engine', 'Archive Node'],
+      });
+
+      const res = await mgr.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'fb-u1' }],
+        topK: 5,
+      });
+      const hit = res.retrieved.find((t) => t.id === target.id);
+      expect(hit).toBeDefined();
+      expect(hit!.scoreBreakdown.graphActivationScore).toBeGreaterThan(0);
+    } finally {
+      await mgr.shutdown();
+      await vs.shutdown();
+    }
+  });
+
+  it('keeps batch-written edges idempotent across restart re-hydration and cleans them up on softDelete', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-rehydrate-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'layer1-rehydrate' });
+      const kg1 = new SqlKnowledgeGraph(brain1);
+      await kg1.initialize();
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({ id: 'rehyd-vs1', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm1 = new InMemoryWorkingMemory();
+      await wm1.initialize('rehyd-wm1');
+      const mgr1 = new CognitiveMemoryManager();
+      await mgr1.initialize({
+        workingMemory: wm1,
+        knowledgeGraph: kg1,
+        vectorStore: vs1,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain1,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const denseEntities = Array.from({ length: 12 }, (_, i) =>
+        i === 0 ? 'Aurora Project' : i === 1 ? 'Zephyr Engine' : `Node ${i}`,
+      );
+      const t1 = await mgr1.encode('Aurora Project links Zephyr Engine with many concepts.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'rehyd-u1',
+        type: 'semantic',
+        entities: denseEntities,
+      });
+      const t2 = await mgr1.encode('Zephyr Engine archives snapshots in Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'rehyd-u1',
+        type: 'semantic',
+        entities: ['Zephyr Engine', 'Cobalt Vault'],
+      });
+
+      const statsBefore = await kg1.getStats();
+      // 12 entities from t1 + 1 new entity (Cobalt Vault) from t2 = 13 entities;
+      // 12*11/2 = 66 edges from t1 + 1 edge from t2 = 67 edges.
+      expect(statsBefore.totalEntities).toBe(13);
+      expect(statsBefore.totalRelations).toBe(67);
+
+      const originalEntity = await kg1.getEntity('aurora-project');
+      const [originalEdge] = (await kg1.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).filter(
+        (r) => r.targetId === 'zephyr-engine' || r.sourceId === 'zephyr-engine',
+      );
+      expect(originalEntity).toBeDefined();
+      expect(originalEdge).toBeDefined();
+
+      await mgr1.shutdown();
+      await vs1.shutdown();
+      await brain1.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      // Restart and re-hydrate (re-runs batch ingestEntityGraph on both traces).
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'layer1-rehydrate' });
+      const kg2 = new SqlKnowledgeGraph(brain2);
+      await kg2.initialize();
+      const vs2 = new InMemoryVectorStore();
+      await vs2.initialize({ id: 'rehyd-vs2', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm2 = new InMemoryWorkingMemory();
+      await wm2.initialize('rehyd-wm2');
+      const mgr2 = new CognitiveMemoryManager();
+      await mgr2.initialize({
+        workingMemory: wm2,
+        knowledgeGraph: kg2,
+        vectorStore: vs2,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain2,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      try {
+        await mgr2.getStore().hydrateScope('user', 'rehyd-u1');
+
+        const statsAfter = await kg2.getStats();
+        expect(statsAfter.totalEntities).toBe(13);
+        expect(statsAfter.totalRelations).toBe(67);
+
+        const rehydratedEntity = await kg2.getEntity('aurora-project');
+        const [rehydratedEdge] = (await kg2.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).filter(
+          (r) => r.id === originalEdge.id,
+        );
+        expect(rehydratedEntity!.createdAt).toBe(originalEntity!.createdAt);
+        expect(rehydratedEdge.createdAt).toBe(originalEdge.createdAt);
+
+        const res = await mgr2.retrieve('Aurora Project', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'rehyd-u1' }],
+          topK: 5,
+        });
+        const targetHit = res.retrieved.find((t) => t.id === t2.id);
+        expect(targetHit).toBeDefined();
+        expect(targetHit!.scoreBreakdown.graphActivationScore).toBeGreaterThan(0);
+
+        // Soft-deleting t1 removes all 66 batch-written co_occurs edges for t1 while leaving t2's edge intact.
+        await mgr2.getStore().softDelete(t1.id);
+        const statsPostDelete = await kg2.getStats();
+        expect(statsPostDelete.totalRelations).toBe(1);
+        const remaining = await kg2.getRelations('zephyr-engine', { direction: 'both', types: ['related_to'] });
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0].properties?.traceId).toBe(t2.id);
+      } finally {
+        await mgr2.shutdown();
+        await vs2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('completes encode() with enableGraphActivation inside an outer Brain.transaction() without deadlocking', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-nested-tx-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-nested-tx' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'nested-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('nested-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      try {
+        await brain.transaction(async () => {
+          await mgr.encode('Aurora Project connects with Zephyr Engine.', NEUTRAL, 'neutral', {
+            scope: 'user',
+            scopeId: 'tx-u1',
+            type: 'semantic',
+          });
+        });
+
+        const rels = await kg.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+        expect(rels).toHaveLength(1);
+        expect(rels[0].label).toBe('co_occurs');
+      } finally {
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('maintains secondary indexes and preserves createdAt in KnowledgeGraph.upsertEntityGraphBatch', async () => {
+    const kg = new KnowledgeGraph();
+    await kg.initialize();
+    const now = new Date().toISOString();
+
+    await kg.upsertEntityGraphBatch(
+      [
+        { id: 'e1', type: 'concept', label: 'Alpha', properties: {}, confidence: 1, source: { type: 'conversation', timestamp: now } },
+        { id: 'e2', type: 'concept', label: 'Beta', properties: {}, confidence: 1, source: { type: 'conversation', timestamp: now } },
+      ],
+      [
+        {
+          id: 'co:user:u1:t1:e1:e2',
+          sourceId: 'e1',
+          targetId: 'e2',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 1,
+          bidirectional: true,
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+          properties: { traceId: 't1', scopeKey: 'user:u1' },
+        },
+      ],
+    );
+
+    const e1Before = await kg.getEntity('e1');
+    const [rBefore] = await kg.getRelations('e1', { direction: 'both', types: ['related_to'] });
+    expect(e1Before?.label).toBe('Alpha');
+    expect(rBefore.id).toBe('co:user:u1:t1:e1:e2');
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    await kg.upsertEntityGraphBatch(
+      [{ id: 'e1', type: 'person', label: 'Alpha Renamed', properties: { v: 2 }, confidence: 0.9, source: { type: 'conversation', timestamp: new Date().toISOString() } }],
+      [
+        {
+          id: 'co:user:u1:t1:e1:e2',
+          sourceId: 'e1',
+          targetId: 'e2',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.8,
+          bidirectional: true,
+          confidence: 0.9,
+          source: { type: 'conversation', timestamp: new Date().toISOString() },
+          properties: { traceId: 't1', scopeKey: 'user:u1' },
+        },
+      ],
+    );
+
+    const e1After = await kg.getEntity('e1');
+    const [rAfter] = await kg.getRelations('e1', { direction: 'both', types: ['related_to'] });
+    expect(e1After!.createdAt).toBe(e1Before!.createdAt);
+    expect(e1After!.label).toBe('Alpha Renamed');
+    expect(rAfter.createdAt).toBe(rBefore.createdAt);
+    expect(rAfter.weight).toBe(0.8);
+
+    // Type index moved cleanly from 'concept' to 'person'.
+    expect((await kg.queryEntities({ entityTypes: ['concept'] })).map((e) => e.id)).toEqual(['e2']);
+    expect((await kg.queryEntities({ entityTypes: ['person'] })).map((e) => e.id)).toEqual(['e1']);
+
+    expect(await kg.deleteRelation('co:user:u1:t1:e1:e2')).toBe(true);
+    expect(await kg.getRelations('e1')).toHaveLength(0);
   });
 });

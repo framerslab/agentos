@@ -19,6 +19,9 @@
  * @module memory/store/SqlKnowledgeGraph
  */
 
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { isAdapterAlias } from './adapterAlias.js';
+import { activeTransactionOf } from './adapterTransactionLock.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IKnowledgeGraph,
@@ -177,6 +180,16 @@ export function storedCopyTraceId(properties: string | null | undefined): string
 
 /** The columns `recordMemory` writes, in order. */
 const MEMORY_NODE_COLUMNS = ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'];
+
+/**
+ * Maximum rows per multi-row INSERT statement in {@link SqlKnowledgeGraph.upsertEntityGraphBatch}.
+ * Both `knowledge_nodes` and `knowledge_edges` bind 9 parameters per row (`50 * 9 = 450`),
+ * staying well below SQLite's conservative 999-parameter limit and PostgreSQL's 65,535 limit.
+ */
+const BATCH_UPSERT_CHUNK_SIZE = 50;
+
+/** Monotonic sequence for savepoint names when reusing an outer raw PostgreSQL transaction. */
+let batchSavepointSeq = 0;
 
 /** `text` with the characters `LIKE ... ESCAPE '!'` reads as wildcards or as its escape (`%`, `_`, `!`) escaped. */
 function likeLiteral(text: string): string {
@@ -623,6 +636,174 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       [this.brain.brainId, id],
     );
     return result.changes > 0;
+  }
+
+  // =========================================================================
+  // Batch Operations
+  // =========================================================================
+
+  /**
+   * Batch upsert entities and relations in a single database transaction using
+   * chunked multi-row `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...`
+   * statements (50 rows / 450 bind parameters per statement).
+   *
+   * Eliminates per-row `SELECT *` roundtrips and per-item autocommit fsyncs while
+   * preserving `created_at` on existing rows (by omitting `created_at` from the
+   * `DO UPDATE SET` list) and keeping entities-before-relations ordering so foreign
+   * keys on `knowledge_edges` are always satisfied.
+   *
+   * Works identically on SQLite (better-sqlite3 / sql.js) and PostgreSQL. Duplicate
+   * IDs within the same batch are collapsed last-write-wins before SQL generation so
+   * PostgreSQL never raises `ON CONFLICT DO UPDATE command cannot affect row a second time`.
+   * When already running inside an outer `Brain.transaction()`, reuses the active
+   * transaction (with a savepoint on raw PostgreSQL) instead of opening a nested
+   * transaction that would deadlock SQLite's adapter transaction queue.
+   */
+  async upsertEntityGraphBatch(
+    entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
+    relations: ReadonlyArray<Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId }>,
+  ): Promise<void> {
+    if (entities.length === 0 && relations.length === 0) return;
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const brainId = this.brain.brainId;
+
+    // Collapse duplicate IDs within the batch (last-write-wins, matching sequential
+    // upsert semantics) so no multi-row INSERT statement ever targets the same
+    // `(brain_id, id)` twice (required by PostgreSQL's ON CONFLICT DO UPDATE).
+    const dedupedEntities = new Map<
+      EntityId,
+      Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id: EntityId }
+    >();
+    for (const entity of entities) {
+      const id = entity.id ?? uuid();
+      dedupedEntities.set(id, { ...entity, id });
+    }
+
+    const dedupedRelations = new Map<
+      RelationId,
+      Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id: RelationId }
+    >();
+    for (const relation of relations) {
+      const id = relation.id ?? uuid();
+      dedupedRelations.set(id, { ...relation, id });
+    }
+
+    const entityList = [...dedupedEntities.values()];
+    const relationList = [...dedupedRelations.values()];
+
+    const writeAll = async (trx: StorageAdapter): Promise<void> => {
+      // 1. Upsert entities first so knowledge_edges foreign keys are satisfied.
+      for (let offset = 0; offset < entityList.length; offset += BATCH_UPSERT_CHUNK_SIZE) {
+        const chunk = entityList.slice(offset, offset + BATCH_UPSERT_CHUNK_SIZE);
+        const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const params: unknown[] = [];
+        for (const entity of chunk) {
+          const extended: ExtendedNodeFields = {
+            _props: entity.properties,
+            _ownerId: entity.ownerId,
+            _tags: entity.tags,
+            _metadata: entity.metadata,
+            _updatedAt: now,
+          };
+          const embeddingBlob = entity.embedding
+            ? this.brain.features.blobCodec.encode(entity.embedding)
+            : null;
+          params.push(
+            brainId,
+            entity.id,
+            entity.type,
+            entity.label,
+            JSON.stringify(extended),
+            embeddingBlob,
+            entity.confidence,
+            JSON.stringify(entity.source),
+            nowMs,
+          );
+        }
+        await trx.run(
+          `INSERT INTO ${this.tables.knowledge_nodes}
+             (brain_id, id, type, label, properties, embedding, confidence, source, created_at)
+           VALUES ${valuesSql}
+           ON CONFLICT (brain_id, id) DO UPDATE SET
+             type = excluded.type,
+             label = excluded.label,
+             properties = excluded.properties,
+             embedding = excluded.embedding,
+             confidence = excluded.confidence,
+             source = excluded.source`,
+          params,
+        );
+      }
+
+      // 2. Upsert relations.
+      for (let offset = 0; offset < relationList.length; offset += BATCH_UPSERT_CHUNK_SIZE) {
+        const chunk = relationList.slice(offset, offset + BATCH_UPSERT_CHUNK_SIZE);
+        const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const params: unknown[] = [];
+        for (const relation of chunk) {
+          const extended: ExtendedEdgeFields = {
+            _label: relation.label,
+            _properties: relation.properties,
+            _confidence: relation.confidence,
+            _source: relation.source,
+            _validFrom: relation.validFrom,
+            _validTo: relation.validTo,
+          };
+          params.push(
+            brainId,
+            relation.id,
+            relation.sourceId,
+            relation.targetId,
+            relation.type,
+            relation.weight,
+            relation.bidirectional ? 1 : 0,
+            JSON.stringify(extended),
+            nowMs,
+          );
+        }
+        await trx.run(
+          `INSERT INTO ${this.tables.knowledge_edges}
+             (brain_id, id, source_id, target_id, type, weight, bidirectional, metadata, created_at)
+           VALUES ${valuesSql}
+           ON CONFLICT (brain_id, id) DO UPDATE SET
+             source_id = excluded.source_id,
+             target_id = excluded.target_id,
+             type = excluded.type,
+             weight = excluded.weight,
+             bidirectional = excluded.bidirectional,
+             metadata = excluded.metadata`,
+          params,
+        );
+      }
+    };
+
+    const adapter = this.brain.adapter;
+    const activeTrx = adapter && !isAdapterAlias(adapter) ? activeTransactionOf(adapter) : undefined;
+    if (activeTrx) {
+      if (this.brain.features.dialect.name === 'postgres') {
+        const sp = `agentos_kg_batch_${++batchSavepointSeq}`;
+        await activeTrx.run(`SAVEPOINT ${sp}`);
+        try {
+          await writeAll(activeTrx);
+          await activeTrx.run(`RELEASE SAVEPOINT ${sp}`);
+        } catch (error) {
+          try {
+            await activeTrx.run(`ROLLBACK TO SAVEPOINT ${sp}`);
+            await activeTrx.run(`RELEASE SAVEPOINT ${sp}`);
+          } catch {
+            // Outer transaction already aborted or closed.
+          }
+          throw error;
+        }
+      } else {
+        await writeAll(activeTrx);
+      }
+      return;
+    }
+
+    await this.brain.transaction(writeAll);
   }
 
   // =========================================================================

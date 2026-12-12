@@ -294,6 +294,86 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     return this.removeRelationSync(id);
   }
 
+  async upsertEntityGraphBatch(
+    entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
+    relations: ReadonlyArray<Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId }>,
+  ): Promise<void> {
+    if (entities.length === 0 && relations.length === 0) return;
+
+    const now = new Date().toISOString();
+
+    for (const entityInput of entities) {
+      if (!entityInput.embedding && this.embeddingManager) {
+        await this.upsertEntity(entityInput);
+        continue;
+      }
+      const existing = entityInput.id ? this.entities.get(entityInput.id) : undefined;
+      const entity: KnowledgeEntity = {
+        ...entityInput,
+        id: entityInput.id || `entity-${uuidv4()}`,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
+      if (existing && existing.type !== entity.type) {
+        this.entityByType.get(existing.type)?.delete(entity.id);
+      }
+      if (existing?.ownerId && existing.ownerId !== entity.ownerId) {
+        this.entitiesByOwner.get(existing.ownerId)?.delete(entity.id);
+      }
+      this.entities.set(entity.id, entity);
+
+      let typeSet = this.entityByType.get(entity.type);
+      if (!typeSet) {
+        typeSet = new Set();
+        this.entityByType.set(entity.type, typeSet);
+      }
+      typeSet.add(entity.id);
+
+      if (entity.ownerId) {
+        let ownerSet = this.entitiesByOwner.get(entity.ownerId);
+        if (!ownerSet) {
+          ownerSet = new Set();
+          this.entitiesByOwner.set(entity.ownerId, ownerSet);
+        }
+        ownerSet.add(entity.id);
+      }
+    }
+
+    for (const relationInput of relations) {
+      const id = relationInput.id || `rel-${uuidv4()}`;
+      const previous = this.relations.get(id);
+      if (previous) {
+        this.relationsBySource.get(previous.sourceId)?.delete(id);
+        this.relationsByTarget.get(previous.targetId)?.delete(id);
+        this.unindexCoOccurs(previous);
+      }
+      const relation: KnowledgeRelation = {
+        ...relationInput,
+        id,
+        source: { ...relationInput.source },
+        ...(relationInput.properties ? { properties: { ...relationInput.properties } } : {}),
+        createdAt: previous?.createdAt || now,
+      };
+      this.relations.set(id, relation);
+
+      let sourceSet = this.relationsBySource.get(relation.sourceId);
+      if (!sourceSet) {
+        sourceSet = new Set();
+        this.relationsBySource.set(relation.sourceId, sourceSet);
+      }
+      sourceSet.add(id);
+
+      let targetSet = this.relationsByTarget.get(relation.targetId);
+      if (!targetSet) {
+        targetSet = new Set();
+        this.relationsByTarget.set(relation.targetId, targetSet);
+      }
+      targetSet.add(id);
+
+      this.indexCoOccurs(relation);
+    }
+  }
+
   // ============================================================================
   // Episodic Memory Operations
   // ============================================================================

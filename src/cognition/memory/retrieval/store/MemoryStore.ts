@@ -2614,9 +2614,9 @@ export class MemoryStore {
     const activationByScope: Map<string, Map<string, number>> = new Map();
     if (this.config.enableGraphActivation) {
       const queryEntities = extractEntities(queryText);
-      const seedIds = queryEntities
-        .map(slugifyEntityId)
-        .filter((id) => id.length > 0);
+      const seedIds = [
+        ...new Set(queryEntities.map(slugifyEntityId).filter((id) => id.length > 0)),
+      ];
       if (seedIds.length > 0) {
         const hasExplicitScopes = Boolean(options.scopes && options.scopes.length > 0);
         const scopeKeysToTraverse = [...new Set(scopes.map((s) => scopeKey(s.scope, s.scopeId)))];
@@ -2663,7 +2663,10 @@ export class MemoryStore {
               getNeighbors: async (nodeId) => {
                 let partitioned = relationsByNodeCache.get(nodeId);
                 if (!partitioned) {
-                  const rels = await this.config.knowledgeGraph.getRelations(nodeId, { direction: 'both' });
+                  const rels = await this.config.knowledgeGraph.getRelations(nodeId, {
+                    direction: 'both',
+                    types: ['related_to'],
+                  });
                   const byScope = new Map<string, RelationList>();
                   const pushToScope = (sk: string, rel: RelationList[number]): void => {
                     let bucket = byScope.get(sk);
@@ -4651,7 +4654,9 @@ export class MemoryStore {
   /** Records a trace's episodic copy in the knowledge graph. Non-critical: a graph error never fails a write. */
   private async recordGraphCopy(trace: MemoryTrace, embedding: number[] | undefined): Promise<void> {
     // The trace's entities, slugified as `ingestEntityGraph` writes their nodes, feed the graph-activation signal.
-    const entityIds = (trace.entities ?? []).map(slugifyEntityId).filter((id) => id.length > 0);
+    const entityIds = [
+      ...new Set((trace.entities ?? []).map(slugifyEntityId).filter((id) => id.length > 0)),
+    ];
     try {
       await this.config.knowledgeGraph.recordMemory({
         type: trace.type === 'episodic' ? 'conversation' : 'discovery',
@@ -4690,37 +4695,87 @@ export class MemoryStore {
     const labels = trace.entities ?? [];
     if (labels.length === 0) return;
 
-    const kg = this.config.knowledgeGraph;
-    const now = new Date().toISOString();
-
-    const ids: string[] = [];
+    // Deduplicate by slugified ID (first label wins) so repeated or punctuation-variant
+    // labels never upsert duplicate nodes, duplicate edges, or self-loops (`a === b`).
+    const uniqueEntities = new Map<string, string>();
     for (const label of labels) {
       const id = slugifyEntityId(label);
-      if (!id) continue;
-      try {
-        await kg.upsertEntity({
-          id,
-          type: 'concept',
-          label,
-          confidence: 1,
-          source: { type: 'conversation', timestamp: now },
-          properties: {},
-        });
-        ids.push(id);
-      } catch {
-        // Non-critical.
-      }
+      if (!id || uniqueEntities.has(id)) continue;
+      uniqueEntities.set(id, label);
     }
+    if (uniqueEntities.size === 0) return;
+
+    const kg = this.config.knowledgeGraph;
+    const now = new Date().toISOString();
+    const traceScopeKey = scopeKey(trace.scope, trace.scopeId);
+    const ids = [...uniqueEntities.keys()];
+
+    const entityInputs = ids.map((id) => ({
+      id,
+      type: 'concept' as const,
+      label: uniqueEntities.get(id)!,
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+      properties: {},
+    }));
 
     // Key each co_occurs edge by (scopeKey, traceId, sorted entity pair):
     // - `scopeKey` isolates tenants so identical entity pairs across different users never merge or bleed signals.
     // - `traceId` preserves additive co-occurrence weight across multiple traces while keeping re-hydration of the
     //   same trace idempotent, and lets read-side filtering ignore edges from deleted or re-filed traces.
-    const traceScopeKey = scopeKey(trace.scope, trace.scopeId);
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const a = ids[i] < ids[j] ? ids[i] : ids[j];
-        const b = ids[i] < ids[j] ? ids[j] : ids[i];
+    if (typeof kg.upsertEntityGraphBatch === 'function') {
+      const relationInputs: Array<{
+        id: string;
+        sourceId: string;
+        targetId: string;
+        type: 'related_to';
+        label: string;
+        weight: number;
+        bidirectional: boolean;
+        confidence: number;
+        source: { type: 'conversation'; timestamp: string };
+        properties: { traceId: string; scopeKey: string; timestamp: string };
+      }> = [];
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          const a = ids[i] < ids[j] ? ids[i] : ids[j];
+          const b = ids[i] < ids[j] ? ids[j] : ids[i];
+          relationInputs.push({
+            id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
+            sourceId: a,
+            targetId: b,
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: { type: 'conversation', timestamp: now },
+            properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
+          });
+        }
+      }
+      try {
+        await kg.upsertEntityGraphBatch(entityInputs, relationInputs);
+      } catch {
+        // Non-critical.
+      }
+      return;
+    }
+
+    const persistedIds: string[] = [];
+    for (const entity of entityInputs) {
+      try {
+        await kg.upsertEntity(entity);
+        persistedIds.push(entity.id);
+      } catch {
+        // Non-critical.
+      }
+    }
+
+    for (let i = 0; i < persistedIds.length; i++) {
+      for (let j = i + 1; j < persistedIds.length; j++) {
+        const a = persistedIds[i] < persistedIds[j] ? persistedIds[i] : persistedIds[j];
+        const b = persistedIds[i] < persistedIds[j] ? persistedIds[j] : persistedIds[i];
         try {
           await kg.upsertRelation({
             id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,

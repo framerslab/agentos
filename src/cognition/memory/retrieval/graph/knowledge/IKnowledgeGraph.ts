@@ -350,6 +350,20 @@ export interface IKnowledgeGraph {
    */
   deleteRelation(id: RelationId): Promise<boolean>;
 
+  /**
+   * Batch upsert entities and relations in a single backend operation (for example,
+   * one SQL transaction with chunked multi-row upserts) to avoid per-item roundtrips
+   * during high-fanout entity-graph ingestion.
+   *
+   * Implementations upsert all `entities` before `relations` so foreign-key constraints
+   * are satisfied, preserve `createdAt` on existing rows, and treat empty inputs as a
+   * no-op. Optional: callers fall back to `upsertEntity` and `upsertRelation` when absent.
+   */
+  upsertEntityGraphBatch?(
+    entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
+    relations: ReadonlyArray<Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId }>,
+  ): Promise<void>;
+
   // ============ Episodic Memory Operations ============
   
   /**

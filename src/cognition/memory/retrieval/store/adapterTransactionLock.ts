@@ -83,3 +83,54 @@ export function withAdapterTransactionLock<T>(adapter: StorageAdapter, work: () 
   tails.set(physical, run.then(release, release));
   return run;
 }
+
+/** An active `Brain.transaction()` handle for a physical adapter in the current async context. */
+interface ActiveTransaction {
+  readonly adapter: StorageAdapter;
+  readonly trx: StorageAdapter;
+  active: boolean;
+}
+
+/**
+ * Active `Brain.transaction()` handles in the current async context, innermost first.
+ * Made lazily on the first `Brain.transaction()` call.
+ */
+let activeTransactions: AsyncLocalStorage<readonly ActiveTransaction[]> | undefined;
+
+/**
+ * Runs `work` while recording `trx` as the active transaction for `adapter` in this async context.
+ * Marks the entry inactive as soon as `work` settles so detached continuations never reuse an ended transaction.
+ *
+ * @internal
+ */
+export function runWithActiveTransaction<T>(
+  adapter: StorageAdapter,
+  trx: StorageAdapter,
+  work: () => Promise<T>,
+): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  activeTransactions ??= new AsyncLocalStorage<readonly ActiveTransaction[]>();
+  const store = activeTransactions;
+  const current = store.getStore() ?? [];
+  const entry: ActiveTransaction = { adapter: physical, trx, active: true };
+  return store.run([entry, ...current], async () => {
+    try {
+      return await work();
+    } finally {
+      entry.active = false;
+    }
+  });
+}
+
+/**
+ * Returns the active `Brain.transaction()` handle for `adapter` in the current async context,
+ * or `undefined` when outside a `Brain.transaction()` callback.
+ *
+ * @internal
+ */
+export function activeTransactionOf(adapter: StorageAdapter): StorageAdapter | undefined {
+  const held = activeTransactions?.getStore();
+  if (!held || held.length === 0) return undefined;
+  const physical = physicalAdapterOf(adapter);
+  return held.find((entry) => entry.adapter === physical && entry.active)?.trx;
+}
