@@ -46,10 +46,12 @@
  * person's of the turn the block is for (`MemoryAssemblerInput.person`); no
  * other line carries a speaker.
  *
- * The preamble says how to use each kind of memory, and when to answer from
- * memory: when the person asks about something they told the agent or that
- * happened between them. Neither it nor a section header forbids listing or
- * naming a memory.
+ * The preamble says how to use each kind of memory, when to answer from
+ * memory (when the person asks about something they told the agent or that
+ * happened between them), and how to handle a claim about what they told the
+ * agent earlier (check the memories, name what they actually said when one
+ * disagrees, or say you do not recall it when nothing mentions it). Neither it
+ * nor a section header forbids listing or naming a memory.
  *
  * @module agentos/memory/prompt/MemoryPromptAssembler
  */
@@ -121,15 +123,21 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * This preamble is critical for memory-aware behavior. Without it,
  * LLMs treat all memory sections as flat context.
  *
- * It holds one rule on answering from memory, written as a condition: when
- * the person asks about something they told the agent or that happened
- * between them, answer from the memories, the newest when two disagree, and
- * say you do not remember only when nothing there answers. On every other
- * turn the memories shape the reply. Through 0.21.7 the preamble said "Don't
- * announce" and "Never list" instead, words that also covered a turn in which
- * the person asks for what they told the agent. With the rule the preamble is
- * no longer than it was: 188 tokens of four characters in the structured
- * style, 189 in the narrative, 193 in the emotional.
+ * It holds two rules on grounding replies in memory:
+ * - Answering from memory: when the person asks about something they told the
+ *   agent or that happened between them, answer from the memories, the newest
+ *   when two disagree, and say you do not remember only when nothing there
+ *   answers. On every other turn the memories shape the reply.
+ * - Checking earlier claims (false-premise grounding): when the person claims
+ *   they told the agent something earlier, check the memories; if one
+ *   disagrees, name what they actually said instead of going along, and if
+ *   nothing mentions it, say you do not recall it.
+ *
+ * Through 0.21.7 the preamble said "Don't announce" and "Never list" instead,
+ * words that also covered a turn in which the person asks for what they told
+ * the agent. With both rules the preamble stays within its earlier per-style
+ * token ceilings (188 / 189 / 193): 184 tokens of four characters in the
+ * structured style, 186 in the narrative, 187 in the emotional.
  *
  * Personality variants add style-specific guidance:
  * - Structured (high conscientiousness): logical, organized references
@@ -137,27 +145,25 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * - Emotional (high emotionality): empathetic, mood-aware references
  *
  * @param traits - HEXACO traits for personality-aware variant selection
- * @returns Formatted preamble string (~200 tokens)
+ * @returns Formatted preamble string (~185 tokens)
  */
 function buildMemoryPreamble(traits: HexacoTraits): string {
   const style = selectFormattingStyle(traits);
 
   // Personality-specific guidance on how to reference memories in conversation
   const styleGuidance = style === 'structured'
-    ? '\nOrganize your references to past knowledge logically. Connect facts to the current discussion with clear reasoning.'
+    ? '\nOrganize references to past knowledge logically and connect facts with clear reasoning.'
     : style === 'narrative'
-      ? '\nLet memories flow into your responses as stories and associations. Draw creative connections between past and present.'
-      : '\nLet emotional memories influence your mood and empathy. If you recall a time the user was struggling, let that inform your warmth now.';
+      ? '\nLet memories flow into replies as stories and creative associations between past and present.'
+      : '\nLet emotional memories shape your mood and empathy, bringing warmth when past struggles resonate.';
 
   return `## How To Use Your Memories
 
-- **Working Memory**: Reference directly — this is your active context.
-- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.
+- **Working Memory**: Active context; reference directly.
+- **Semantic & Episodic**: Let them shape replies naturally.
 - **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.
-- **Prospective Alerts** (reminders): Act on these. Bring up naturally.
-- **Relational Signals** (trust/bonds): Modulate TONE, not words.
-- **Graph Associations**: Use for depth.
-- **Partial Memories**: Express uncertainty naturally.
+- **When they claim they told you something earlier**: Check these memories. If one disagrees, name what they actually said instead of going along; if nothing mentions it, say you do not recall it.
+- **Alerts / Bonds / Graph / Partial**: Act on alerts, let bonds set tone, use graph links, hedge partials.
 ${styleGuidance}`;
 }
 
