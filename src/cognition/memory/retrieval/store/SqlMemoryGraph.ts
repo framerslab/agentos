@@ -79,8 +79,14 @@ interface EdgeRow {
 // Defaults
 // ---------------------------------------------------------------------------
 
-/** Default spreading activation parameters (ACT-R reasonable defaults). */
-const SA_DEFAULTS: Required<SpreadingActivationConfig> = {
+/**
+ * Default spreading activation parameters (ACT-R reasonable defaults). This graph walks its own in-memory edge map
+ * and reads no store per node, so the walk bounds of the shared walk (`maxNodes`, `maxNeighborsPerNode`,
+ * `maxNodeDegree`) do not apply here.
+ */
+const SA_DEFAULTS: Required<
+  Pick<SpreadingActivationConfig, 'maxDepth' | 'decayPerHop' | 'activationThreshold' | 'maxResults'>
+> = {
   maxDepth: 3,
   decayPerHop: 0.5,
   activationThreshold: 0.1,

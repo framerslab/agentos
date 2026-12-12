@@ -16,7 +16,10 @@ import {
   resolveLouvain,
 } from '../../src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine';
 import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
+import { MemoryStore } from '../../src/cognition/memory/retrieval/store/MemoryStore';
 import { SqlKnowledgeGraph } from '../../src/cognition/memory/retrieval/store/SqlKnowledgeGraph';
+import type { MemoryTrace } from '../../src/cognition/memory/core/types';
+import type { VectorStoreProviderConfig } from '../../src/core/vector-store/IVectorStore';
 import { KnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/KnowledgeGraph';
 import type { IKnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/IKnowledgeGraph';
 import { EntityGraphBatchInTransactionError } from '../../src/cognition/memory/retrieval/graph/knowledge/EntityGraphBatchInTransactionError';
@@ -2898,5 +2901,215 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     expect(storedRels).toHaveLength(1);
     expect(storedRels[0].targetId).toBe('snap-e2');
     expect(storedRels[0].properties).toEqual({ nested: { flag: 'original' } });
+  });
+
+  it('fences deleted and out-of-scope traces through grouped neighbor reads and validates with lean columns only', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'agentos-graph-walk-fence-'));
+    const brain = await Brain.openSqlite(path.join(tmpDir, 'brain.sqlite'));
+    try {
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vectorStore = new InMemoryVectorStore();
+      await vectorStore.initialize({
+        id: 'graph-walk-fence-vs',
+        type: 'in_memory',
+        defaultEmbeddingDimension: 8,
+        similarityMetric: 'cosine',
+      } as VectorStoreProviderConfig);
+
+      const store = new MemoryStore({
+        vectorStore,
+        embeddingManager: makeKeywordEmbedder(),
+        knowledgeGraph: kg,
+        collectionPrefix: 'cogmem',
+        embeddingDimension: 8,
+        enableGraphActivation: true,
+      });
+      store.setBrain(brain);
+
+      const now = Date.now();
+      const makeTrace = (
+        id: string,
+        scopeId: string,
+        content: string,
+        entities: string[],
+      ): MemoryTrace =>
+        ({
+          id,
+          type: 'semantic',
+          scope: 'user',
+          scopeId,
+          content,
+          entities,
+          tags: [],
+          provenance: { sourceType: 'user_statement', sourceTimestamp: now, confidence: 0.9, verificationCount: 1 },
+          emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+          encodingStrength: 0.8,
+          stability: 3_600_000,
+          retrievalCount: 0,
+          lastAccessedAt: now,
+          accessCount: 0,
+          reinforcementInterval: 3_600_000,
+          associatedTraceIds: [],
+          createdAt: now,
+          updatedAt: now,
+          isActive: true,
+        }) as MemoryTrace;
+
+      await store.store(
+        makeTrace('t-bridge', 'u1', 'Aurora Project links to Zephyr Engine.', ['Aurora Project', 'Zephyr Engine']),
+      );
+      await store.store(
+        makeTrace('t-downstream', 'u1', 'Zephyr Engine writes to Cobalt Vault.', ['Zephyr Engine', 'Cobalt Vault']),
+      );
+      await store.store(
+        makeTrace('t-other-user', 'u2', 'Aurora Project links to Seattle Office.', ['Aurora Project', 'Seattle Office']),
+      );
+
+      // Soft-delete t-bridge directly on the Brain (leaving co_occurs edges intact) so validation must catch it.
+      await brain.run(
+        `UPDATE ${brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
+        [brain.brainId, 't-bridge'],
+      );
+
+      const traceSelectSqls: string[] = [];
+      const origAll = brain.all.bind(brain);
+      vi.spyOn(brain, 'all').mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes(`FROM ${brain.tables.memory_traces}`)) {
+          traceSelectSqls.push(sql);
+        }
+        return origAll(sql, params);
+      });
+
+      const { scored } = await store.query('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'u1' }],
+        topK: 10,
+      });
+
+      // t-downstream was only reachable via t-bridge's edge, so deleted t-bridge must not leak activation.
+      const downstream = scored.find((r) => r.id === 't-downstream');
+      if (downstream) {
+        expect(downstream.scoreBreakdown.graphActivationScore).toBe(0);
+      }
+      // Out-of-scope user u2 trace must never appear in u1 recall.
+      expect(scored.some((r) => r.id === 't-other-user')).toBe(false);
+
+      // Validation read must select only the lean columns (never content or embedding).
+      const validationSqls = traceSelectSqls.filter((sql) => sql.includes('id IN ('));
+      expect(validationSqls.length).toBeGreaterThan(0);
+      for (const sql of validationSqls) {
+        expect(sql).toContain('SELECT id, scope, scope_id, metadata, deleted');
+        expect(sql).not.toContain('content');
+        expect(sql).not.toContain('embedding');
+      }
+    } finally {
+      await brain.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps knowledge-graph reads per recall bounded as the stored graph grows (call counts, no timing)', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'agentos-graph-walk-scale-'));
+    const brain = await Brain.openSqlite(path.join(tmpDir, 'brain.sqlite'));
+    try {
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vectorStore = new InMemoryVectorStore();
+      await vectorStore.initialize({
+        id: 'graph-walk-scale-vs',
+        type: 'in_memory',
+        defaultEmbeddingDimension: 8,
+        similarityMetric: 'cosine',
+      } as VectorStoreProviderConfig);
+
+      const walkBounds = { maxNodes: 6, maxNeighborsPerNode: 3, maxNodeDegree: 10 };
+      const store = new MemoryStore({
+        vectorStore,
+        embeddingManager: makeKeywordEmbedder(),
+        knowledgeGraph: kg,
+        collectionPrefix: 'cogmem',
+        embeddingDimension: 8,
+        enableGraphActivation: true,
+        graphActivationWalk: walkBounds,
+      });
+      store.setBrain(brain);
+
+      const now = Date.now();
+      const storeEdgeTrace = async (id: string, e1: string, e2: string): Promise<void> => {
+        await store.store({
+          id,
+          type: 'semantic',
+          scope: 'user',
+          scopeId: 'u1',
+          content: `${e1} connects with ${e2}.`,
+          entities: [e1, e2],
+          tags: [],
+          provenance: { sourceType: 'user_statement', sourceTimestamp: now, confidence: 0.9, verificationCount: 1 },
+          emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+          encodingStrength: 0.8,
+          stability: 3_600_000,
+          retrievalCount: 0,
+          lastAccessedAt: now,
+          accessCount: 0,
+          reinforcementInterval: 3_600_000,
+          associatedTraceIds: [],
+          createdAt: now,
+          updatedAt: now,
+          isActive: true,
+        } as MemoryTrace);
+      };
+
+      // Build initial graph: Aurora Project -> 8 hop-1 entities -> 3 hop-2 entities each,
+      // plus hub entity "However" connected to 12 entities (> maxNodeDegree 10).
+      for (let i = 0; i < 8; i++) {
+        await storeEdgeTrace(`t-a-${i}`, 'Aurora Project', `NodeAlpha${i}`);
+        for (let j = 0; j < 3; j++) {
+          await storeEdgeTrace(`t-b-${i}-${j}`, `NodeAlpha${i}`, `LeafAlpha${i}_${j}`);
+        }
+      }
+      for (let h = 0; h < 12; h++) {
+        await storeEdgeTrace(`t-hub-${h}`, 'However', `HubLeaf${h}`);
+      }
+
+      const getRelSpy = vi.spyOn(kg, 'getRelations');
+      const countSpy = vi.spyOn(kg, 'countNeighbors');
+      const topSpy = vi.spyOn(kg, 'getRelationsToTopNeighbors');
+
+      await store.query('Aurora Project However', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'u1' }],
+        topK: 10,
+      });
+
+      expect(getRelSpy).toHaveBeenCalledTimes(0);
+      expect(countSpy.mock.calls.length).toBeLessThanOrEqual(walkBounds.maxNodes);
+      expect(topSpy.mock.calls.length).toBeLessThanOrEqual(walkBounds.maxNodes);
+      // Hub entity "However" had degree 12 > maxNodeDegree 10, so getRelationsToTopNeighbors was never called on it.
+      expect(topSpy.mock.calls.some(([entityId]) => entityId === 'entity:however')).toBe(false);
+
+      // Grow the graph substantially and re-query: read counts stay under the exact same bound.
+      for (let i = 8; i < 20; i++) {
+        await storeEdgeTrace(`t-a-${i}`, 'Aurora Project', `NodeAlpha${i}`);
+        for (let j = 0; j < 3; j++) {
+          await storeEdgeTrace(`t-b-${i}-${j}`, `NodeAlpha${i}`, `LeafAlpha${i}_${j}`);
+        }
+      }
+
+      getRelSpy.mockClear();
+      countSpy.mockClear();
+      topSpy.mockClear();
+
+      await store.query('Aurora Project However', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'u1' }],
+        topK: 10,
+      });
+
+      expect(getRelSpy).toHaveBeenCalledTimes(0);
+      expect(countSpy.mock.calls.length).toBeLessThanOrEqual(walkBounds.maxNodes);
+      expect(topSpy.mock.calls.length).toBeLessThanOrEqual(walkBounds.maxNodes);
+      expect(topSpy.mock.calls.some(([entityId]) => entityId === 'entity:however')).toBe(false);
+    } finally {
+      await brain.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

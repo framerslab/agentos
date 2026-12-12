@@ -45,6 +45,8 @@ import type {
   KnowledgeGraphStats,
   KnowledgeSource,
   MemoryCopyFilter,
+  NeighborRelationFilter,
+  NeighborSummary,
 } from '../graph/knowledge/IKnowledgeGraph.js';
 import {
   COPY_KEY_PREFIX,
@@ -626,6 +628,122 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const rows = await this.brain.all<EdgeRow>(sql, params);
 
     return rows.map((r) => this._rowToRelation(r));
+  }
+
+  /**
+   * The distinct neighbours of an entity among the edges a filter selects, grouped in SQL (one row per neighbour,
+   * not one per edge), by summed edge weight descending, then by id. Runs on SQLite and PostgreSQL.
+   *
+   * @param entityId - The entity whose neighbours to read.
+   * @param filter   - Which edges count: types, label, scope key, and how many neighbours to return.
+   */
+  async getNeighborSummaries(entityId: EntityId, filter: NeighborRelationFilter): Promise<NeighborSummary[]> {
+    const grouped = this._groupedNeighborsSql(entityId, filter);
+    const rows = await this.brain.all<{ other_id: string; relation_count: number | string; total_weight: number | string }>(
+      `${grouped.sql}${grouped.limitSql}`,
+      [...grouped.params, ...grouped.limitParams],
+    );
+    return rows.map((r) => ({
+      id: r.other_id,
+      // PostgreSQL returns COUNT as a bigint string and SUM over REAL as a number or a numeric string.
+      relationCount: Number(r.relation_count),
+      totalWeight: Number(r.total_weight),
+    }));
+  }
+
+  /**
+   * The number of distinct neighbours of an entity among the edges a filter selects (its `limit` is ignored),
+   * counted in SQL.
+   */
+  async countNeighbors(entityId: EntityId, filter: NeighborRelationFilter): Promise<number> {
+    const where = this._neighborEdgeWhere(entityId, filter);
+    const row = await this.brain.get<{ degree: number | string }>(
+      `SELECT COUNT(DISTINCT CASE WHEN source_id = ? THEN target_id ELSE source_id END) AS degree
+         FROM ${this.tables.knowledge_edges}
+        WHERE ${where.sql}`,
+      [entityId, ...where.params],
+    );
+    return Number(row?.degree ?? 0);
+  }
+
+  /**
+   * Every edge a filter selects between an entity and its `limit` strongest neighbours, as ranked by
+   * {@link getNeighborSummaries}, in one read.
+   */
+  async getRelationsToTopNeighbors(entityId: EntityId, filter: NeighborRelationFilter): Promise<KnowledgeRelation[]> {
+    const where = this._neighborEdgeWhere(entityId, filter);
+    const grouped = this._groupedNeighborsSql(entityId, filter);
+    const rows = await this.brain.all<EdgeRow>(
+      `SELECT * FROM ${this.tables.knowledge_edges}
+        WHERE ${where.sql}
+          AND (CASE WHEN source_id = ? THEN target_id ELSE source_id END) IN (
+            SELECT top_neighbors.other_id FROM (${grouped.sql}${grouped.limitSql}) top_neighbors
+          )`,
+      [...where.params, entityId, ...grouped.params, ...grouped.limitParams],
+    );
+    return rows.map((r) => this._rowToRelation(r));
+  }
+
+  /**
+   * The `WHERE` clause that selects the edges of a grouped neighbour read: the Brain's edges that touch the entity,
+   * of the filter's types, label and scope key. The label and scope key live in the `metadata` JSON (`_label`,
+   * `_properties.scopeKey`); only a row whose metadata text holds the key is read as JSON (and on SQLite, only valid
+   * JSON), so one row of another writer with metadata that is not JSON never fails the read.
+   */
+  private _neighborEdgeWhere(entityId: EntityId, filter: NeighborRelationFilter): { sql: string; params: unknown[] } {
+    const { dialect } = this.brain.features;
+    const isJson = dialect.name === 'sqlite' ? ' AND json_valid(metadata)' : '';
+    const clauses: string[] = ['brain_id = ?', '(source_id = ? OR target_id = ?)'];
+    const params: unknown[] = [this.brain.brainId, entityId, entityId];
+
+    if (filter.types && filter.types.length > 0) {
+      clauses.push(`type IN (${filter.types.map(() => '?').join(', ')})`);
+      params.push(...filter.types);
+    }
+    if (filter.label !== undefined) {
+      // `_rowToRelation` reads a missing `_label` as the row's type.
+      const label = `(CASE WHEN metadata LIKE ? ESCAPE '!'${isJson} THEN ${dialect.jsonExtractAs('metadata', '$._label', 'text')} END)`;
+      clauses.push(`${dialect.ifnull(label, 'type')} = ?`);
+      params.push(likeContaining('"_label"'), filter.label);
+    }
+    if (filter.scopeKey !== undefined) {
+      const scopeKeyExpr =
+        `(CASE WHEN metadata LIKE ? ESCAPE '!'${isJson} THEN ` +
+        `${dialect.jsonExtractAs('metadata', '$._properties.scopeKey', 'text')} END)`;
+      if (filter.includeUnscoped) {
+        clauses.push(`(${scopeKeyExpr} = ? OR ${scopeKeyExpr} IS NULL)`);
+        params.push(likeContaining('"scopeKey"'), filter.scopeKey, likeContaining('"scopeKey"'));
+      } else {
+        clauses.push(`${scopeKeyExpr} = ?`);
+        params.push(likeContaining('"scopeKey"'), filter.scopeKey);
+      }
+    }
+    return { sql: clauses.join(' AND '), params };
+  }
+
+  /** The grouped neighbour read, without and with its `LIMIT`, with the bindings of each part. */
+  private _groupedNeighborsSql(
+    entityId: EntityId,
+    filter: NeighborRelationFilter,
+  ): { sql: string; params: unknown[]; limitSql: string; limitParams: unknown[] } {
+    const where = this._neighborEdgeWhere(entityId, filter);
+    const hasLimit = filter.limit !== undefined && Number.isFinite(filter.limit);
+    // Ties break by id in code-unit order on both engines, as SQLite compares text; PostgreSQL's default collation
+    // follows the locale, which orders punctuation such as the dashes in entity ids differently.
+    const idOrder = this.brain.features.dialect.name === 'postgres' ? ' COLLATE "C"' : '';
+    return {
+      sql: `SELECT n.other_id AS other_id, COUNT(*) AS relation_count, SUM(n.weight) AS total_weight
+              FROM (
+                SELECT CASE WHEN source_id = ? THEN target_id ELSE source_id END AS other_id, weight
+                  FROM ${this.tables.knowledge_edges}
+                 WHERE ${where.sql}
+              ) n
+             GROUP BY n.other_id
+             ORDER BY total_weight DESC, n.other_id${idOrder} ASC`,
+      params: [entityId, ...where.params],
+      limitSql: hasLimit ? ' LIMIT ?' : '',
+      limitParams: hasLimit ? [Math.max(0, Math.floor(filter.limit!))] : [],
+    };
   }
 
   /**

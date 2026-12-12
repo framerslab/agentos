@@ -60,6 +60,25 @@ export interface SpreadingActivationConfig {
   activationThreshold?: number;
   /** Maximum activated nodes to return. @default 20 */
   maxResults?: number;
+  /**
+   * Maximum nodes the walk tries to expand (seeds included), counted across all hops. A node counts when the walk
+   * reads its neighbours or refuses it as a hub. When a hop holds more nodes than the budget has left, the walk
+   * expands the most activated ones first. `Infinity` turns the budget off. @default 64
+   */
+  maxNodes?: number;
+  /**
+   * Maximum distinct neighbours one node spreads activation to, ranked by summed edge weight, ties by id.
+   * Every edge to a kept neighbour still counts on its own, so a node with fewer neighbours spreads exactly as
+   * before. `Infinity` turns the cap off. @default 16
+   */
+  maxNeighborsPerNode?: number;
+  /**
+   * A node with more distinct neighbours than this is a hub: it can be activated, but the walk does not spread
+   * from it. Common words that the entity extractor keeps (a capitalised word at the start of a sentence) link to
+   * nearly every node; without this limit three hops from one of them reach the whole graph. `Infinity` turns the
+   * limit off. @default 256
+   */
+  maxNodeDegree?: number;
 }
 
 export interface ActivatedNode {

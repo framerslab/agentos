@@ -178,8 +178,9 @@ export type {
 } from './retrieval/graph/IMemoryGraph.js';
 export { GraphologyMemoryGraph } from './retrieval/graph/GraphologyMemoryGraph.js';
 export { KnowledgeGraphMemoryGraph } from './retrieval/graph/KnowledgeGraphMemoryGraph.js';
-export { spreadActivation } from './retrieval/graph/SpreadingActivation.js';
+export { spreadActivation, SPREADING_ACTIVATION_DEFAULTS } from './retrieval/graph/SpreadingActivation.js';
 export type { SpreadingActivationInput } from './retrieval/graph/SpreadingActivation.js';
+export type { NeighborRelationFilter, NeighborSummary } from './retrieval/graph/knowledge/IKnowledgeGraph.js';
 
 // --- Heuristic entity extraction (Step 13) ---
 export {

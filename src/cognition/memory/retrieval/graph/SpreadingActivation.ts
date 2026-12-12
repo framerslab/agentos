@@ -11,6 +11,12 @@
  * 4. BFS with maxDepth and activationThreshold cutoffs
  * 5. Hebbian rule: co-retrieved memories strengthen edges (caller's responsibility)
  *
+ * The walk is bounded while it runs, so its cost does not grow with the graph:
+ * - `maxNodes` caps the nodes the walk tries to expand across all hops;
+ * - `maxNeighborsPerNode` caps the distinct neighbours one node spreads to;
+ * - `maxNodeDegree` refuses to spread from hub nodes.
+ * A graph inside all three bounds walks exactly as it did without them.
+ *
  * @module agentos/memory/graph/SpreadingActivation
  */
 
@@ -22,8 +28,17 @@ import type { SpreadingActivationConfig, ActivatedNode } from './IMemoryGraph.js
 
 export interface SpreadingActivationInput {
   seedIds: string[];
-  /** Get neighbors with edge weights. Can be sync or async. */
+  /**
+   * Get neighbors with edge weights. Can be sync or async. A neighbour may appear more than once (one entry per
+   * edge); every entry counts on its own.
+   */
   getNeighbors: (nodeId: string) => Array<{ id: string; weight: number }> | Promise<Array<{ id: string; weight: number }>>;
+  /**
+   * Optional cheap count of a node's distinct neighbours. When given, the walk asks it before reading a node's
+   * neighbours and refuses a node above `maxNodeDegree` without calling `getNeighbors`. When absent, the walk counts
+   * the distinct ids `getNeighbors` returns.
+   */
+  getDegree?: (nodeId: string) => number | Promise<number>;
   config?: SpreadingActivationConfig;
 }
 
@@ -36,7 +51,45 @@ const DEFAULT_CONFIG: Required<SpreadingActivationConfig> = {
   decayPerHop: 0.5,
   activationThreshold: 0.1,
   maxResults: 20,
+  maxNodes: 64,
+  maxNeighborsPerNode: 16,
+  maxNodeDegree: 256,
 };
+
+/** The walk's defaults, for callers that report or pass them on. */
+export const SPREADING_ACTIVATION_DEFAULTS: Readonly<Required<SpreadingActivationConfig>> = Object.freeze({
+  ...DEFAULT_CONFIG,
+});
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Keeps the edges to a node's `cap` strongest distinct neighbours, ranked by summed edge weight, ties by id.
+ * Edge order is kept, and every edge to a kept neighbour is kept, so a node with no more than `cap` distinct
+ * neighbours returns its edges unchanged.
+ *
+ * @internal
+ */
+export function capNeighbors(
+  neighbors: ReadonlyArray<{ id: string; weight: number }>,
+  cap: number,
+): Array<{ id: string; weight: number }> {
+  if (!Number.isFinite(cap)) return [...neighbors];
+  const floored = Math.max(0, Math.floor(cap));
+  if (floored === 0) return [];
+  const totals = new Map<string, number>();
+  for (const n of neighbors) totals.set(n.id, (totals.get(n.id) ?? 0) + n.weight);
+  if (totals.size <= floored) return [...neighbors];
+  const kept = new Set(
+    [...totals.entries()]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, floored)
+      .map(([id]) => id),
+  );
+  return neighbors.filter((n) => kept.has(n.id));
+}
 
 // ---------------------------------------------------------------------------
 // Algorithm
@@ -50,7 +103,11 @@ const DEFAULT_CONFIG: Required<SpreadingActivationConfig> = {
  */
 export async function spreadActivation(input: SpreadingActivationInput): Promise<ActivatedNode[]> {
   const cfg = { ...DEFAULT_CONFIG, ...input.config };
-  const { seedIds, getNeighbors } = input;
+  // A bound passed as `undefined` keeps its default, so spreading a partial config never turns a bound off.
+  cfg.maxNodes ??= DEFAULT_CONFIG.maxNodes;
+  cfg.maxNeighborsPerNode ??= DEFAULT_CONFIG.maxNeighborsPerNode;
+  cfg.maxNodeDegree ??= DEFAULT_CONFIG.maxNodeDegree;
+  const { seedIds, getNeighbors, getDegree } = input;
 
   // Activation map: nodeId → { activation, depth, activatedBy }
   const activationMap = new Map<string, { activation: number; depth: number; activatedBy: Set<string> }>();
@@ -63,16 +120,42 @@ export async function spreadActivation(input: SpreadingActivationInput): Promise
 
   // BFS wavefront
   let currentWave = [...seedIds];
+  // Nodes the walk has tried to expand (read or refused as a hub), across all hops.
+  let attempted = 0;
 
   for (let depth = 1; depth <= cfg.maxDepth; depth++) {
     const nextWave: string[] = [];
-    const decayFactor = Math.pow(cfg.decayPerHop, depth);
+
+    const budgetLeft = cfg.maxNodes - attempted;
+    if (budgetLeft <= 0) break;
+    if (currentWave.length > budgetLeft) {
+      // Spend what is left of the budget on the most activated nodes of this hop. The order only changes when the
+      // budget bites, so a walk inside the budget expands in the same order as before.
+      currentWave = currentWave
+        .map((id, index) => ({ id, index, activation: activationMap.get(id)!.activation }))
+        .sort((a, b) => b.activation - a.activation || a.index - b.index)
+        .slice(0, budgetLeft)
+        .map((entry) => entry.id);
+    }
 
     for (const nodeId of currentWave) {
+      attempted++;
+
+      if (getDegree && cfg.maxNodeDegree !== Infinity) {
+        const degree = await getDegree(nodeId);
+        if (degree > cfg.maxNodeDegree) continue;
+      }
+
       const nodeActivation = activationMap.get(nodeId)!.activation;
       const nodeActivatedBy = activationMap.get(nodeId)!.activatedBy;
 
-      const neighbors = await getNeighbors(nodeId);
+      const allNeighbors = await getNeighbors(nodeId);
+      if (!getDegree && cfg.maxNodeDegree !== Infinity) {
+        const distinct = new Set<string>();
+        for (const n of allNeighbors) distinct.add(n.id);
+        if (distinct.size > cfg.maxNodeDegree) continue;
+      }
+      const neighbors = capNeighbors(allNeighbors, cfg.maxNeighborsPerNode);
 
       for (const neighbor of neighbors) {
         // Compute activation contribution from this path
