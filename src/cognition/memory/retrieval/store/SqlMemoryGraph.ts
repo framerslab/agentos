@@ -434,32 +434,43 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
     /**
      * BFS queue entry.
-     * `seedOrigin` is the seed node that started this particular activation wave.
+     * `seedOrigins` tracks every seed node whose wave reached this entry in the current hop.
      */
     interface QueueEntry {
       nodeId: string;
       activation: number;
       depth: number;
-      seedOrigin: string;
+      seedOrigins: Set<string>;
     }
 
-    let currentWave: QueueEntry[] = [];
+    let currentWave = new Map<string, QueueEntry>();
 
-    // Initialise the first hop with each seed at full activation.
+    // Initialise the first hop with each unique seed at full activation.
     for (const seedId of seedIds) {
-      if (!this._nodes.has(seedId)) continue;
-      currentWave.push({ nodeId: seedId, activation: 1.0, depth: 0, seedOrigin: seedId });
+      if (!this._nodes.has(seedId) || currentWave.has(seedId)) continue;
+      currentWave.set(seedId, {
+        nodeId: seedId,
+        activation: 1.0,
+        depth: 0,
+        seedOrigins: new Set([seedId]),
+      });
     }
 
     let attempted = 0;
 
-    // Process hop-by-hop. The MAX_QUEUE_SIZE guard prevents unbounded growth
-    // when dense graphs cause many "better path" re-enqueues.
-    while (currentWave.length > 0) {
+    // Process hop-by-hop. Coalescing by nodeId per hop ensures repeated paths
+    // into the same node only consume one maxNodes attempt while retaining the
+    // best activation and full seed attribution.
+    while (currentWave.size > 0) {
       const budgetLeft = maxNodes - attempted;
       if (budgetLeft <= 0) break;
 
-      const eligible = currentWave.filter((entry) => entry.depth < maxDepth && entry.activation >= activationThreshold);
+      const eligible: QueueEntry[] = [];
+      for (const entry of currentWave.values()) {
+        if (entry.depth < maxDepth && entry.activation >= activationThreshold) {
+          eligible.push(entry);
+        }
+      }
       if (eligible.length === 0) break;
 
       const waveToExpand =
@@ -469,9 +480,9 @@ export class SqlMemoryGraph implements IMemoryGraph {
               .slice(0, budgetLeft)
           : eligible;
 
-      const nextWave: QueueEntry[] = [];
+      const nextWave = new Map<string, QueueEntry>();
 
-      for (const { nodeId, activation, depth, seedOrigin } of waveToExpand) {
+      for (const { nodeId, activation, depth, seedOrigins } of waveToExpand) {
         attempted++;
 
         const nonSeedIncident: Array<{ id: string; weight: number }> = [];
@@ -504,38 +515,42 @@ export class SqlMemoryGraph implements IMemoryGraph {
           if (newActivation < activationThreshold) continue;
 
           const existing = visited.get(neighbourId);
+          let shouldEnqueue = false;
           if (existing) {
+            for (const origin of seedOrigins) {
+              existing.activatedBy.add(origin);
+            }
             if (newActivation > existing.activation) {
               // Better path found — update and re-enqueue.
               existing.activation = newActivation;
               existing.depth = depth + 1;
-              existing.activatedBy.add(seedOrigin);
-              if (nextWave.length < MAX_QUEUE_SIZE) {
-                nextWave.push({
-                  nodeId: neighbourId,
-                  activation: newActivation,
-                  depth: depth + 1,
-                  seedOrigin,
-                });
-              }
-            } else {
-              // Just attribute this seed to the existing entry.
-              existing.activatedBy.add(seedOrigin);
+              shouldEnqueue = true;
             }
           } else {
             visited.set(neighbourId, {
               activation: newActivation,
               depth: depth + 1,
-              activatedBy: new Set([seedOrigin]),
+              activatedBy: new Set(seedOrigins),
             });
-            if (nextWave.length < MAX_QUEUE_SIZE) {
-              nextWave.push({
-                nodeId: neighbourId,
-                activation: newActivation,
-                depth: depth + 1,
-                seedOrigin,
-              });
+            shouldEnqueue = true;
+          }
+
+          const queued = nextWave.get(neighbourId);
+          if (queued) {
+            for (const origin of seedOrigins) {
+              queued.seedOrigins.add(origin);
             }
+            if (shouldEnqueue && newActivation > queued.activation) {
+              queued.activation = newActivation;
+              queued.depth = depth + 1;
+            }
+          } else if (shouldEnqueue && nextWave.size < MAX_QUEUE_SIZE) {
+            nextWave.set(neighbourId, {
+              nodeId: neighbourId,
+              activation: newActivation,
+              depth: depth + 1,
+              seedOrigins: new Set(seedOrigins),
+            });
           }
         }
       }
