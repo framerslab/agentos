@@ -1500,9 +1500,9 @@ describe('SqlKnowledgeGraph', () => {
 
       // Wait until slow_insert is in flight and failValidation has rejected Promise.all.
       await slowStartedPromise;
-      await Promise.resolve();
-      await Promise.resolve();
-      // runWithActiveTransaction must wait for in-flight slow_insert before handing control back for ROLLBACK.
+      // Let the rejection path settle across an event-loop turn while slowGate still blocks slow_insert.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      // The transaction must stay pending until the in-flight slow_insert completes.
       expect(txSettled).toBe(false);
 
       releaseSlow();

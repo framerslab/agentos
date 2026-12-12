@@ -2514,27 +2514,44 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         expect((await kg.getStats()).totalRelations).toBe(2_415);
         retrySpy.mockRestore();
 
-        // Case 2: persistent failure on chunk 0 warns and STILL flushes chunk 1 (415 edges) instead of aborting.
+        // Case 2: persistent batch failure on chunk 0 falls back to per-edge upsertRelation so
+        // healthy edges still persist, warns with the failed edge count, and still flushes chunk 1.
         const persistEntities = Array.from({ length: 70 }, (_, idx) => `Persist Entity ${String(idx).padStart(2, '0')}`);
+        const origUpsertRelation = kg.upsertRelation.bind(kg);
+        let fallbackCalls = 0;
         const persistSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
           if (entities.length === 0 && relations.length === 2_000) {
             throw new Error('persistent chunk 0 failure');
           }
           return origBatch(entities, relations);
         });
-
-        await mgr.encode('Persistent chunk 0 failure still writes chunk 1.', NEUTRAL, 'neutral', {
-          scope: 'user',
-          scopeId: 'rec-u2',
-          type: 'semantic',
-          entities: persistEntities,
+        const relFallbackSpy = vi.spyOn(kg, 'upsertRelation').mockImplementation(async (relation) => {
+          fallbackCalls += 1;
+          if (fallbackCalls <= 5) {
+            return origUpsertRelation(relation);
+          }
+          throw new Error('edge write rejected');
         });
-        // 1 entity flush + 2 attempts for chunk 0 + 1 attempt for chunk 1 = 4 calls.
-        expect(persistSpy).toHaveBeenCalledTimes(4);
-        // Chunk 1 (415 edges) persisted on top of the 2,415 edges from Case 1.
-        expect((await kg.getStats()).totalRelations).toBe(2_415 + 415);
-        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('entity-graph relation chunk 0'));
-        persistSpy.mockRestore();
+
+        try {
+          await mgr.encode('Persistent chunk 0 failure falls back per edge and still writes chunk 1.', NEUTRAL, 'neutral', {
+            scope: 'user',
+            scopeId: 'rec-u2',
+            type: 'semantic',
+            entities: persistEntities,
+          });
+          // 1 entity flush + 2 batch attempts for chunk 0 + 1 batch attempt for chunk 1 = 4 calls.
+          expect(persistSpy).toHaveBeenCalledTimes(4);
+          expect(relFallbackSpy).toHaveBeenCalledTimes(2_000);
+          // 5 recovered edges from chunk 0 + 415 edges from chunk 1 persisted on top of Case 1's 2,415 edges.
+          expect((await kg.getStats()).totalRelations).toBe(2_415 + 5 + 415);
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringContaining('entity-graph relation chunk 0 (1995 of 2000 edges)'),
+          );
+        } finally {
+          persistSpy.mockRestore();
+          relFallbackSpy.mockRestore();
+        }
       } finally {
         warnSpy.mockRestore();
         await mgr.shutdown();
@@ -2661,50 +2678,93 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     await syncUpsert;
     expect(await kg.getEntity('sync-e1')).toBeUndefined();
 
-    // 2. Snapshot input before async embedding wait AND stamp updatedAt at commit time (>= createdAt).
+    // 2. Deep-snapshot ALL batch entity + relation inputs upfront before the first async wait,
+    // and stamp commit-time updatedAt (>= createdAt) for both awaited and later sync entities.
     const mutableInput = {
       id: 'snap-e1',
       type: 'concept' as const,
       label: 'Original Label',
-      properties: { tag: 'v1' },
+      properties: { tag: 'v1', topic: { name: 'Original Topic' } },
       confidence: 1,
       source: { type: 'conversation' as const, timestamp: now },
     };
-    const waitingBatch = kg.upsertEntityGraphBatch([mutableInput], []);
+    const laterSyncEntity = {
+      id: 'snap-e2',
+      type: 'concept' as const,
+      label: 'Original E2',
+      properties: { phase: 'initial' },
+      embedding: [0, 0, 1, 0],
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+    };
+    const mutableRelation = {
+      id: 'rel-snap-1-2',
+      sourceId: 'snap-e1',
+      targetId: 'snap-e2',
+      type: 'related_to' as const,
+      label: 'co_occurs',
+      weight: 1,
+      bidirectional: true,
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+      properties: { nested: { flag: 'original' } },
+    };
+    const waitingBatch = kg.upsertEntityGraphBatch([mutableInput, laterSyncEntity], [mutableRelation]);
 
-    // Mutate caller object while embedding is in flight.
+    // Mutate nested entity properties, later sync entity, and relation target/properties mid-wait.
     mutableInput.label = 'Mutated Label';
     mutableInput.properties.tag = 'v2';
+    mutableInput.properties.topic.name = 'Mutated Topic';
+    laterSyncEntity.label = 'Mutated E2';
+    mutableRelation.targetId = 'snap-e3';
+    mutableRelation.properties.nested.flag = 'mutated';
 
-    // Another batch creates snap-e1 AFTER waitingBatch started, giving it a later createdAt.
+    // Another writer creates BOTH snap-e1 and snap-e2 AFTER waitingBatch started, giving them later createdAt values.
     await new Promise((resolve) => setTimeout(resolve, 15));
-    await kg.upsertEntityGraphBatch(
-      [
-        {
-          id: 'snap-e1',
-          type: 'concept',
-          label: 'Interleaved Creator',
-          properties: {},
-          embedding: [0, 1, 0, 0],
-          confidence: 1,
-          source: { type: 'conversation', timestamp: new Date().toISOString() },
-        },
-      ],
-      [],
-    );
-    const createdByInterleaved = (await kg.getEntity('snap-e1'))!.createdAt;
+    await kg.upsertEntity({
+      id: 'snap-e1',
+      type: 'concept',
+      label: 'Interleaved Creator 1',
+      properties: {},
+      embedding: [0, 1, 0, 0],
+      confidence: 1,
+      source: { type: 'conversation', timestamp: new Date().toISOString() },
+    });
+    await kg.upsertEntity({
+      id: 'snap-e2',
+      type: 'concept',
+      label: 'Interleaved Creator 2',
+      properties: {},
+      embedding: [0, 1, 0, 0],
+      confidence: 1,
+      source: { type: 'conversation', timestamp: new Date().toISOString() },
+    });
+    const createdByInterleaved1 = (await kg.getEntity('snap-e1'))!.createdAt;
+    const createdByInterleaved2 = (await kg.getEntity('snap-e2'))!.createdAt;
 
     await new Promise((resolve) => setTimeout(resolve, 15));
     releaseEmbed();
     await waitingBatch;
 
-    const stored = await kg.getEntity('snap-e1');
-    expect(stored).toBeDefined();
+    const stored1 = await kg.getEntity('snap-e1');
+    expect(stored1).toBeDefined();
     expect(embeddedTexts[0]).toContain('Original Label');
-    expect(stored!.label).toBe('Original Label');
-    expect(stored!.properties).toEqual({ tag: 'v1' });
-    expect(stored!.embedding).toEqual([0.25, 0.75, 0, 0]);
-    expect(stored!.createdAt).toBe(createdByInterleaved);
-    expect(new Date(stored!.updatedAt).getTime()).toBeGreaterThanOrEqual(new Date(stored!.createdAt).getTime());
+    expect(embeddedTexts[0]).toContain('Original Topic');
+    expect(stored1!.label).toBe('Original Label');
+    expect(stored1!.properties).toEqual({ tag: 'v1', topic: { name: 'Original Topic' } });
+    expect(stored1!.embedding).toEqual([0.25, 0.75, 0, 0]);
+    expect(stored1!.createdAt).toBe(createdByInterleaved1);
+    expect(new Date(stored1!.updatedAt).getTime()).toBeGreaterThanOrEqual(new Date(stored1!.createdAt).getTime());
+
+    const stored2 = await kg.getEntity('snap-e2');
+    expect(stored2).toBeDefined();
+    expect(stored2!.label).toBe('Original E2');
+    expect(stored2!.createdAt).toBe(createdByInterleaved2);
+    expect(new Date(stored2!.updatedAt).getTime()).toBeGreaterThanOrEqual(new Date(stored2!.createdAt).getTime());
+
+    const storedRels = await kg.getRelations('snap-e1', { direction: 'both', types: ['related_to'] });
+    expect(storedRels).toHaveLength(1);
+    expect(storedRels[0].targetId).toBe('snap-e2');
+    expect(storedRels[0].properties).toEqual({ nested: { flag: 'original' } });
   });
 });

@@ -100,19 +100,73 @@ export class KnowledgeGraph implements IKnowledgeGraph {
   }
 
   /**
-   * Snapshots mutable input fields before any async embedding generation so caller mutations
-   * during the `await` cannot cause stored entity fields to diverge from the generated vector.
+   * Deep-snapshots a `Record<string, unknown>` via `structuredClone` when available, falling back
+   * to a cycle-safe recursive copy of arrays, Dates, and plain objects when non-cloneable values
+   * (such as functions or custom instances) are present.
+   */
+  private cloneRecord(record: Record<string, unknown>): Record<string, unknown> {
+    if (!record || typeof record !== 'object') return {};
+    if (typeof structuredClone === 'function') {
+      try {
+        return structuredClone(record);
+      } catch {
+        // Fall through to recursive copy for records containing non-cloneable values.
+      }
+    }
+    const seen = new WeakMap<object, unknown>();
+    const cloneValue = (value: unknown): unknown => {
+      if (value === null || typeof value !== 'object') return value;
+      if (seen.has(value)) return seen.get(value);
+      if (Array.isArray(value)) {
+        const arr: unknown[] = [];
+        seen.set(value, arr);
+        for (const item of value) arr.push(cloneValue(item));
+        return arr;
+      }
+      if (value instanceof Date) return new Date(value.getTime());
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        const obj: Record<string, unknown> = {};
+        seen.set(value, obj);
+        for (const [k, v] of Object.entries(value)) {
+          obj[k] = cloneValue(v);
+        }
+        return obj;
+      }
+      return value;
+    };
+    return cloneValue(record) as Record<string, unknown>;
+  }
+
+  /**
+   * Deep-snapshots mutable input fields (including nested `properties` and `metadata`) before
+   * any async embedding generation so caller mutations during the `await` cannot cause stored
+   * entity fields to diverge from the generated vector.
    */
   private snapshotEntityInput(
     entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
   ): Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId } {
     return {
       ...entityInput,
-      properties: { ...entityInput.properties },
+      properties: this.cloneRecord(entityInput.properties),
       source: { ...entityInput.source },
       ...(entityInput.embedding ? { embedding: [...entityInput.embedding] } : {}),
       ...(entityInput.tags ? { tags: [...entityInput.tags] } : {}),
-      ...(entityInput.metadata ? { metadata: { ...entityInput.metadata } } : {}),
+      ...(entityInput.metadata ? { metadata: this.cloneRecord(entityInput.metadata) } : {}),
+    };
+  }
+
+  /**
+   * Captures an immutable snapshot of a relation input (including nested `properties`) before
+   * any async embedding wait in {@link upsertEntityGraphBatch}.
+   */
+  private snapshotRelationInput(
+    relationInput: Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId },
+  ): Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId } {
+    return {
+      ...relationInput,
+      source: { ...relationInput.source },
+      ...(relationInput.properties ? { properties: this.cloneRecord(relationInput.properties) } : {}),
     };
   }
 
@@ -369,11 +423,20 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     if (entities.length === 0 && relations.length === 0) return;
 
     const batchNow = new Date().toISOString();
+    // Snapshot every entity and relation input upfront before any async embedding wait so
+    // caller mutations to later entries or relations mid-batch cannot alter committed data.
+    const entitySnapshots = entities.map((entityInput) => ({
+      id: entityInput.id || `entity-${uuidv4()}`,
+      snapshot: this.snapshotEntityInput(entityInput),
+    }));
+    const relationSnapshots = relations.map((relationInput) => ({
+      id: relationInput.id || `rel-${uuidv4()}`,
+      snapshot: this.snapshotRelationInput(relationInput),
+    }));
+
     let awaitedEmbedding = false;
 
-    for (const entityInput of entities) {
-      const id = entityInput.id || `entity-${uuidv4()}`;
-      const snapshot = this.snapshotEntityInput(entityInput);
+    for (const { id, snapshot } of entitySnapshots) {
       if (!snapshot.embedding && this.embeddingManager) {
         // Generate any missing embedding from the immutable snapshot before reading
         // `this.entities` or mutating secondary indexes, then stamp `updatedAt` at
@@ -382,14 +445,14 @@ export class KnowledgeGraph implements IKnowledgeGraph {
         const embedding = await this.resolveEntityEmbedding(id, snapshot);
         this.commitEntitySync(id, snapshot, embedding, new Date().toISOString());
       } else {
-        this.commitEntitySync(id, snapshot, snapshot.embedding, batchNow);
+        const syncNow = awaitedEmbedding ? new Date().toISOString() : batchNow;
+        this.commitEntitySync(id, snapshot, snapshot.embedding, syncNow);
       }
     }
 
     const relationNow = awaitedEmbedding ? new Date().toISOString() : batchNow;
 
-    for (const relationInput of relations) {
-      const id = relationInput.id || `rel-${uuidv4()}`;
+    for (const { id, snapshot: relationInput } of relationSnapshots) {
       const previous = this.relations.get(id);
       if (previous) {
         this.relationsBySource.get(previous.sourceId)?.delete(id);
@@ -399,8 +462,6 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       const relation: KnowledgeRelation = {
         ...relationInput,
         id,
-        source: { ...relationInput.source },
-        ...(relationInput.properties ? { properties: { ...relationInput.properties } } : {}),
         createdAt: previous?.createdAt || relationNow,
       };
       this.relations.set(id, relation);

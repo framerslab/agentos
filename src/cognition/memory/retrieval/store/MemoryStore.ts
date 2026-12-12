@@ -4803,11 +4803,25 @@ export class MemoryStore {
             try {
               // Deterministic edge IDs make a single bounded retry idempotent for transient failures.
               await batchUpsert.call(kg, [], chunk);
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              console.warn(
-                `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${chunk.length} edges) failed for trace ${trace.id}: ${message}`,
-              );
+            } catch (batchError) {
+              // Batch relation writes failed twice: fall back to per-edge upserts so surviving
+              // edges still persist even when the batch call or an individual edge fails.
+              let failedEdges = 0;
+              let lastError: unknown = batchError;
+              for (const relation of chunk) {
+                try {
+                  await kg.upsertRelation(relation);
+                } catch (edgeError) {
+                  failedEdges += 1;
+                  lastError = edgeError;
+                }
+              }
+              if (failedEdges > 0) {
+                const message = lastError instanceof Error ? lastError.message : String(lastError);
+                console.warn(
+                  `[MemoryStore] entity-graph relation chunk ${chunkIndex} (${failedEdges} of ${chunk.length} edges) failed for trace ${trace.id}: ${message}`,
+                );
+              }
             }
           }
         };
