@@ -491,13 +491,11 @@ describe('MemoryPromptAssembler', () => {
       const PREAMBLE_HEAD = [
         '## How To Use Your Memories',
         '',
-        '- **Working Memory**: Reference directly — this is your active context.',
-        '- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.',
+        '- **Working Memory**: Active context—use directly.',
+        '- **Semantic Recall** & **Episodic**: Let them shape replies naturally.',
         '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.',
-        '- **Prospective Alerts** (reminders): Act on these. Bring up naturally.',
-        '- **Relational Signals** (trust/bonds): Modulate TONE, not words.',
-        '- **Graph Associations**: Use for depth.',
-        '- **Partial Memories**: Express uncertainty naturally.',
+        "- **When they claim they told you something earlier**: Check chat and memories (newest wins). If it disagrees, name what they said rather than going along; if neither mentions it, say you don't recall.",
+        '- **Prospective Alerts**: Bring up naturally; bonds set tone, not words; graph adds depth; hedge partials.',
       ];
       const preamble = (guidance: string) => [...PREAMBLE_HEAD, '', guidance].join('\n');
       const TIMETABLE = 'We checked the harbor timetable together. The ferry to the island leaves at 7:40 from pier 3.';
@@ -565,7 +563,7 @@ describe('MemoryPromptAssembler', () => {
       });
 
       const STRUCTURED_BLOCK = [
-        preamble('Organize your references to past knowledge logically. Connect facts to the current discussion with clear reasoning.'),
+        preamble('Organize past knowledge logically and connect facts with clear reasoning.'),
         '',
         SEMANTIC_HEADER,
         '- (just now, 2026-11-09) The team meets on Thursdays.',
@@ -574,7 +572,7 @@ describe('MemoryPromptAssembler', () => {
         '- (26 days ago, 2026-10-14) We walked to the harbor after the meeting.',
       ].join('\n');
       const NARRATIVE_BLOCK = [
-        preamble('Let memories flow into your responses as stories and associations. Draw creative connections between past and present.'),
+        preamble('Let memories flow as stories and creative links between past and present.'),
         '',
         '## Persistent Memory',
         '',
@@ -599,7 +597,7 @@ describe('MemoryPromptAssembler', () => {
         '- The user plans trips a week ahead.',
       ].join('\n');
       const EMOTIONAL_BLOCK = [
-        preamble('Let emotional memories influence your mood and empathy. If you recall a time the user was struggling, let that inform your warmth now.'),
+        preamble('Let emotional memories shape your mood and empathy when past struggles resonate.'),
         '',
         SEMANTIC_HEADER,
         '(-) 2h ago, 2026-11-09: The outage started in the billing queue. [mood: CONCERNED]',
@@ -1672,6 +1670,9 @@ describe("the memory block's rule on answering from memory, and its lean line", 
   /** The preamble's line that says when to answer from memory. */
   const ANSWER_RULE =
     '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.';
+  /** The preamble's line that grounds replies against unverified or conflicting user premises. */
+  const PREMISE_RULE =
+    "- **When they claim they told you something earlier**: Check chat and memories (newest wins). If it disagrees, name what they said rather than going along; if neither mentions it, say you don't recall.";
   /**
    * The preamble's size in each style before it held the rule, by the assembler's estimate (about four characters a
    * token): the most the preamble with the rule may take. Measured on the preamble through 0.21.7, its seven guidance
@@ -1748,6 +1749,14 @@ describe("the memory block's rule on answering from memory, and its lean line", 
         expect(preamble.startsWith('## How To Use Your Memories\n'), style).toBe(true);
         expect(preamble.split('\n').filter((line) => line === ANSWER_RULE), style).toHaveLength(1);
         expect(preamble, style).toContain('Let them shape replies naturally.');
+        expect(estimateMemoryTokens(preamble), style).toBeLessThanOrEqual(PREAMBLE_TOKENS_BEFORE_THE_RULE[style]);
+      }
+    });
+
+    it('the preamble holds the false-premise grounding rule in every style within the per-style token ceiling', () => {
+      for (const [style, traits] of STYLES) {
+        const preamble = preambleOf(assembleMemoryContext({ totalTokenBudget: 1600, traits, retrievedTraces: traces(), now: NOW }).contextText);
+        expect(preamble.split('\n').filter((line) => line === PREMISE_RULE), style).toHaveLength(1);
         expect(estimateMemoryTokens(preamble), style).toBeLessThanOrEqual(PREAMBLE_TOKENS_BEFORE_THE_RULE[style]);
       }
     });
