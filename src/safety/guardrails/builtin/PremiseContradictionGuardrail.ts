@@ -18,6 +18,11 @@
  * and default `streamText()` already hold output; `AgentOS.processRequest()` requires
  * `guardrailOutputMode: 'hold'`.
  *
+ * **Phase-1 ordering with redactors:** Register `PremiseContradictionGuardrail` *before*
+ * PII/secret redactors so redactors scrub any rewritten reply. If a draft already contains
+ * redaction placeholders (`[...REDACTED...]`) from an earlier Phase-1 redactor, sanitization
+ * automatically downgrades to `FLAG` so raw evidence cannot be reintroduced after redaction.
+ *
  * Opt-in by default — never registered automatically unless explicitly configured.
  */
 import type { ExtensionPack } from '../../../extensions/manifest';
@@ -241,16 +246,46 @@ function stripMarkdownCodeFence(text: string): string {
   return body.trim();
 }
 
-const REDACTION_PLACEHOLDER_PATTERN = /\[[A-Z0-9_ -]*REDACTED[A-Z0-9_ -]*\]/g;
+function isAllowedPlaceholderInnerChar(code: number): boolean {
+  // A-Z, 0-9, underscore, hyphen, space
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 45 ||
+    code === 32
+  );
+}
 
-function preservesRedactionPlaceholders(draftReply: string, revisedReply: string): boolean {
-  const placeholders = draftReply.match(REDACTION_PLACEHOLDER_PATTERN);
-  if (!placeholders || placeholders.length === 0) return true;
-  const unique = new Set(placeholders);
-  for (const token of unique) {
-    if (!revisedReply.includes(token)) return false;
+/**
+ * Scan for `[...REDACTED...]` placeholders in guaranteed O(n) linear time (no backtracking regex).
+ */
+function hasRedactionPlaceholder(text: string): boolean {
+  let cursor = 0;
+  let nextClose = -1;
+  while (cursor < text.length) {
+    const open = text.indexOf('[', cursor);
+    if (open === -1) return false;
+    if (nextClose <= open) {
+      nextClose = text.indexOf(']', open + 1);
+      if (nextClose === -1) return false;
+    }
+    const len = nextClose - open - 1;
+    if (len >= 8 && len <= 64) {
+      let valid = true;
+      for (let i = open + 1; i < nextClose; i += 1) {
+        if (!isAllowedPlaceholderInnerChar(text.charCodeAt(i))) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid && text.slice(open + 1, nextClose).includes('REDACTED')) {
+        return true;
+      }
+    }
+    cursor = open + 1;
   }
-  return true;
+  return false;
 }
 
 function formatRagSources(ragSources: readonly RagRetrievedChunk[] | undefined, maxChars: number): string | undefined {
@@ -709,8 +744,11 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       !this.allowStructuredSanitize &&
       isStructuredDraft(finalChunk, draftReply, payload.structured);
     const truncatedDowngraded = this.mode === 'sanitize' && draftTruncated;
+    // If an earlier Phase-1 redactor already redacted the draft, downgrade to FLAG so a rewrite built from
+    // raw memory/RAG evidence can never reintroduce redacted values after that redactor has finished.
+    const redactionDowngraded = this.mode === 'sanitize' && hasRedactionPlaceholder(draftReply);
     const effectiveMode: 'sanitize' | 'flag' =
-      structuredDowngraded || truncatedDowngraded ? 'flag' : this.mode;
+      structuredDowngraded || truncatedDowngraded || redactionDowngraded ? 'flag' : this.mode;
 
     const reasonCode = verdict.kind === 'conflict' ? 'FALSE_PREMISE_CONFLICT' : 'FALSE_PREMISE_ABSENT';
     // Fixed public reason avoids echoing recalled private facts into client-visible metadata.
@@ -726,6 +764,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       confidence: verdict.confidence,
       ...(structuredDowngraded ? { structuredDowngraded: true } : {}),
       ...(truncatedDowngraded ? { draftTruncated: true } : {}),
+      ...(redactionDowngraded ? { redactionPreservationFallback: true } : {}),
     };
 
     // Free-form judge fields live on `details` (stripped from client-visible chunk metadata).
@@ -740,7 +779,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
 
     if (effectiveMode === 'sanitize') {
       const trimmedRevision = typeof verdict.revisedReply === 'string' ? verdict.revisedReply.trim() : '';
-      if (trimmedRevision.length > 0 && preservesRedactionPlaceholders(draftReply, trimmedRevision)) {
+      if (trimmedRevision.length > 0) {
         return {
           action: GuardrailAction.SANITIZE,
           modifiedText: trimmedRevision,
@@ -750,14 +789,13 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           ...(details ? { details } : {}),
         };
       }
-      const droppedRedaction = trimmedRevision.length > 0;
       return {
         action: GuardrailAction.FLAG,
         reason,
         reasonCode,
         metadata: {
           ...metadata,
-          ...(droppedRedaction ? { redactionPreservationFallback: true } : { sanitizeFallbackToFlag: true }),
+          sanitizeFallbackToFlag: true,
         },
         ...(details ? { details } : {}),
       };

@@ -80,6 +80,8 @@ export interface ActiveStreamContext {
    * FINAL_RESPONSE carries it as `memoryRecall`, as the turn's would have. A resumed stream announced none.
    */
   streamedMemoryRecall?: import('../../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
+  /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
+  emitGuardrailMemory?: boolean;
   /**
    * The GMI's own history of the paused turn's conversation, with the pause's calls, read when the turn (or a
    * continuation) stopped for the host: the GMI's whole history while it held that conversation alone, and otherwise
@@ -459,6 +461,7 @@ export class ExternalToolResultHandler {
     toolResults: AgentOSToolResultInput[],
     toolCallGate?: GuardrailToolCallGate,
     onContinuationTaken?: (conversationId: string) => void,
+    emitGuardrailMemory?: boolean,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -479,6 +482,9 @@ export class ExternalToolResultHandler {
           toolName: tr.toolName,
         })),
       });
+    }
+    if (emitGuardrailMemory) {
+      streamContext.emitGuardrailMemory = true;
     }
     if (this.isBlockedStream(agentOSStreamId)) {
       // the stream's turn runs on after the block, and the pause it saves is dropped when the turn ends
@@ -1203,6 +1209,7 @@ export class ExternalToolResultHandler {
     toolResults: AgentOSToolResultInput[],
     options: AgentOSResumeExternalToolRequestOptions,
     toolCallGate?: GuardrailToolCallGate,
+    emitGuardrailMemory?: boolean,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -1260,6 +1267,7 @@ export class ExternalToolResultHandler {
       gmi,
       conversationContext,
       toolCallGate,
+      emitGuardrailMemory,
     );
     // Remove the claimed pause before closing the old stream, which can wait on its clients.
     conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
@@ -1374,6 +1382,7 @@ export class ExternalToolResultHandler {
     gmi: IGMI,
     conversationContext: ConversationContext,
     toolCallGate?: GuardrailToolCallGate,
+    emitGuardrailMemory?: boolean,
   ): ActiveStreamContext {
     const currentPersonaId = gmi.getCurrentPrimaryPersonaId();
     const storedOrganizationId = conversationContext.getMetadata(ORGANIZATION_ID_METADATA_KEY);
@@ -1400,6 +1409,7 @@ export class ExternalToolResultHandler {
         preferredModelId: options.preferredModelId,
         preferredProviderId: options.preferredProviderId,
       },
+      ...(emitGuardrailMemory ? { emitGuardrailMemory: true } : {}),
       // the pause stores the calls and never the documents its turn retrieved, nor the GMI's own tool rounds; the
       // stream that saved it keeps them
       ragSources: this.activeStreamContexts.get(pendingRequest.streamId)?.ragSources,

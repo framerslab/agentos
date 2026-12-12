@@ -2706,6 +2706,11 @@ export class AgentOS implements IAgentOS {
         return;
       }
       const continuationServices = this.getActiveGuardrailServices();
+      const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
+      // Snapshot prior history BEFORE orchestrateToolResults runs so it excludes the reply being judged.
+      const continuationSnapshot = continuationServices.length > 0
+        ? await this.snapshotGuardrailConversation(continuationKey)
+        : { recentHistory: [] };
 
       // This call is `async Promise<void>`; it triggers the orchestrator to process the tool result(s)
       // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
@@ -2713,16 +2718,13 @@ export class AgentOS implements IAgentOS {
       const continuationGate = createToolCallGate(continuationServices, continuationContext);
       await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, {
         toolCallGate: continuationGate,
+        ...(continuationServices.length > 0 ? { emitGuardrailMemory: true } : {}),
         onContinuationTaken: (conversationId) => {
           releaseContinuation = this.markContinuationRunning(conversationId);
         },
       }).finally(() => releaseContinuation?.());
 
       // Yield new chunks received by our bridge client on the same stream, through the same output guards a turn has
-      const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
-      const continuationSnapshot = continuationServices.length > 0
-        ? await this.snapshotGuardrailConversation(continuationKey)
-        : { recentHistory: [] };
       const guardedContinuation = wrapOutputGuardrails(continuationServices, continuationContext, bridge.consume(), {
         streamId,
         personaId: identity?.personaId,
@@ -2981,6 +2983,10 @@ export class AgentOS implements IAgentOS {
         conversationId: pendingRequest.conversationId,
       };
       const resumeServices = this.getActiveGuardrailServices();
+      // Snapshot prior history BEFORE orchestrateResumedToolResults starts so it excludes the reply being judged.
+      const resumeSnapshot = resumeServices.length > 0
+        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId)
+        : { recentHistory: [] };
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeGate = createToolCallGate(resumeServices, resumeContext);
       streamIdToListen = await this.agentOSOrchestrator.orchestrateResumedToolResults(
@@ -2989,6 +2995,7 @@ export class AgentOS implements IAgentOS {
         options,
         {
           toolCallGate: resumeGate,
+          ...(resumeServices.length > 0 ? { emitGuardrailMemory: true } : {}),
           onContinuationTaken: (conversationId) => {
             releaseContinuation = this.markContinuationRunning(conversationId);
           },
@@ -2999,9 +3006,6 @@ export class AgentOS implements IAgentOS {
       await this.streamingManager.registerClient(streamIdToListen, bridge);
       registeredBridge = true;
 
-      const resumeSnapshot = resumeServices.length > 0
-        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId)
-        : { recentHistory: [] };
       const guardedResume = wrapOutputGuardrails(resumeServices, resumeContext, bridge.consume(), {
         streamId: streamIdToListen,
         personaId: pendingRequest.personaId,

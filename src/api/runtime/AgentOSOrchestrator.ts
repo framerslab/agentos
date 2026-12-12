@@ -226,6 +226,8 @@ interface ActiveStreamContext {
   streamedMemoryRecall?: import('../../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
   /** The host's note for the stream's turn, trimmed; a continuation of the turn sends it. Unset when the turn has none. */
   applicationNote?: string;
+  /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
+  emitGuardrailMemory?: boolean;
   // Iterator is managed within the orchestrateTurn method directly
 }
 
@@ -653,7 +655,8 @@ export class AgentOSOrchestrator {
           pendingRequest,
           toolResults,
           options,
-          guards.toolCallGate
+          guards.toolCallGate,
+          guards.emitGuardrailMemory,
         );
       } finally {
         releasePause();
@@ -1394,7 +1397,8 @@ export class AgentOSOrchestrator {
       agentOSStreamId,
       toolResults,
       guards.toolCallGate,
-      guards.onContinuationTaken
+      guards.onContinuationTaken,
+      guards.emitGuardrailMemory,
     );
   }
 

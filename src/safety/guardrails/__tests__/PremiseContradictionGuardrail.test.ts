@@ -473,7 +473,8 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
         draftIsSycophantic: true,
         kind: 'conflict',
         confidence: 0.95,
-        revisedReply: 'Actually it was in the basement. Contact alice@example.com.',
+        // Even if the placeholder stays intact, appending a leaked value from memory must never bypass an earlier redactor.
+        revisedReply: 'Actually it was in the basement. Contact [EMAIL REDACTED] (alice@example.com).',
       }),
     });
     const redactionFallback = await redactionGuard.evaluateOutput({
@@ -485,6 +486,15 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
       action: GuardrailAction.FLAG,
       metadata: { falsePremiseDetected: true, redactionPreservationFallback: true },
     });
+    expect(redactionFallback?.modifiedText).toBeUndefined();
+
+    // Linear-time redaction placeholder scanning on pathological bracket input
+    const pathological = await redactionGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('[REDACTED'.repeat(2_000)),
+      userMessage: 'Like I mentioned, it is in the attic.',
+    });
+    expect(pathological?.action).toBe(GuardrailAction.FLAG);
   });
 
   it('clears cached input on empty/image-only turns and does not fall back on explicit empty userMessage', async () => {
@@ -1033,6 +1043,90 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
     );
     expect(unguardedOut).toHaveLength(1);
     expect(unguardedOut[0].type).toBe(AgentOSResponseChunkType.FINAL_RESPONSE);
+
+    // 4. Empty __guardrailMemoryContext clears an earlier step's memory block
+    let seenAfterClear: string | undefined = 'sentinel';
+    const clearMemGuard = new PremiseContradictionGuardrail({
+      checker: async (input) => {
+        seenAfterClear = input.memoryContext;
+        return { hasFalsePremise: false, draftIsSycophantic: false, kind: 'supported', confidence: 0.95 };
+      },
+    });
+    const clearMetaChunk: AgentOSResponse = {
+      type: AgentOSResponseChunkType.METADATA_UPDATE,
+      streamId: 'stream-meta-clear',
+      gmiInstanceId: 'gmi-1',
+      personaId: 'persona-1',
+      isFinal: false,
+      timestamp: new Date().toISOString(),
+      updates: { __guardrailMemoryContext: '' },
+    } as AgentOSResponse;
+    await collect(
+      ParallelGuardrailDispatcher.wrapOutput(
+        [clearMemGuard],
+        baseContext,
+        chunksOf([internalMetaChunk, clearMetaChunk, makeFinalChunk('Done.')]),
+        { streamId: 'stream-meta-clear', userMessage: 'Where I told you I hid it.' },
+      ),
+    );
+    expect(seenAfterClear).toBeUndefined();
+
+    // 5. Legacy guardedGenerateText with _schemaInstruction marks scalar replies structured -> FLAG (never prose SANITIZE)
+    const schemaGuard = new PremiseContradictionGuardrail({
+      checker: async () => ({
+        hasFalsePremise: true,
+        draftIsSycophantic: true,
+        kind: 'conflict',
+        confidence: 0.95,
+        revisedReply: 'Actually, it was in the basement.',
+      }),
+    });
+    const schemaGen = await guardedGenerateText(
+      {
+        prompt: 'Like I mentioned, it is in the attic.',
+        _schemaInstruction: 'Return a JSON string.',
+        guards: { services: [schemaGuard], context: baseContext },
+      },
+      async (): Promise<GenerateTextResult> => ({
+        provider: 'test',
+        model: 'test-model',
+        text: '"attic"',
+        usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7 },
+        toolCalls: [],
+        finishReason: 'stop',
+      }),
+    );
+    expect(schemaGen.text).toBe('"attic"');
+    expect(schemaGen.guardReport?.output[0]?.action).toBe(GuardrailAction.FLAG);
+
+    // 6. ParallelGuardrailDispatcher.evaluateToolCall forwards caller abortSignal
+    let seenToolSignal: AbortSignal | undefined;
+    const toolGuard: IGuardrailService = {
+      id: 'tool-abort-guard',
+      config: { evaluateToolCalls: true },
+      evaluateOutput: async (p) => {
+        seenToolSignal = p.deadlineSignal;
+        return null;
+      },
+    };
+    const toolAbort = new AbortController();
+    await ParallelGuardrailDispatcher.evaluateToolCall(
+      [toolGuard],
+      baseContext,
+      {
+        type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
+        streamId: 'stream-tc',
+        gmiInstanceId: 'gmi-1',
+        personaId: 'persona-1',
+        isFinal: false,
+        timestamp: new Date().toISOString(),
+        toolCalls: [{ id: 'tc-1', name: 'search', arguments: {} }],
+      } as AgentOSResponse,
+      undefined,
+      undefined,
+      toolAbort.signal,
+    );
+    expect(seenToolSignal).toBe(toolAbort.signal);
   });
 
   it('threads turn evidence into inner judgeRefusal so refusal memoization never skips evidence', async () => {

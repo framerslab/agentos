@@ -119,6 +119,8 @@ export interface PipelineStreamContext {
    * stream keeps it, not the GMI, so a continuation of the turn sends it on whatever GMI it runs.
    */
   applicationNote?: string;
+  /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
+  emitGuardrailMemory?: boolean;
 }
 
 /**

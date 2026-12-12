@@ -642,8 +642,9 @@ export class ParallelGuardrailDispatcher {
     chunk: AgentOSResponse,
     ragSources?: GuardrailOutputPayload['ragSources'],
     pickBlock?: GuardrailOutputOptions['pickBlock'],
+    abortSignal?: AbortSignal,
   ): Promise<GuardrailToolCallVerdict> {
-    return evaluateToolCallGuards(toolCallGuardsOf(services), context, chunk, ragSources, pickBlock);
+    return evaluateToolCallGuards(toolCallGuardsOf(services), context, chunk, ragSources, pickBlock, undefined, abortSignal);
   }
 
   // -----------------------------------------------------------------------
@@ -956,13 +957,10 @@ export class ParallelGuardrailDispatcher {
         if (meta && Array.isArray(meta.ragSources) && meta.ragSources.length > 0) {
           currentRagSources = meta.ragSources as typeof currentRagSources;
         }
-        const mem = typeof meta?.__guardrailMemoryContext === 'string'
-          ? meta.__guardrailMemoryContext
-          : typeof meta?.memoryContext === 'string'
-            ? meta.memoryContext
-            : undefined;
-        if (mem !== undefined && mem.length > 0) {
-          currentMemoryContext = mem;
+        if (typeof meta?.__guardrailMemoryContext === 'string') {
+          currentMemoryContext = meta.__guardrailMemoryContext.length > 0 ? meta.__guardrailMemoryContext : undefined;
+        } else if (typeof meta?.memoryContext === 'string' && meta.memoryContext.length > 0) {
+          currentMemoryContext = meta.memoryContext;
         }
         if (meta && Array.isArray(meta.__guardrailRecentHistory)) {
           currentRecentHistory = meta.__guardrailRecentHistory as typeof currentRecentHistory;

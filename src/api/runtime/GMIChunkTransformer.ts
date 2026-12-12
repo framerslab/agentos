@@ -201,18 +201,15 @@ export class GMIChunkTransformer {
         { updates: { ragSources: gmiOutput.ragSources } },
       );
     }
-    if (
-      streamContext.emitGuardrailMemory === true &&
-      typeof gmiOutput.memoryContext === 'string' &&
-      gmiOutput.memoryContext.length > 0
-    ) {
+    if (streamContext.emitGuardrailMemory === true) {
+      const outputMem = typeof gmiOutput.memoryContext === 'string' ? gmiOutput.memoryContext : '';
       await this.chunks.pushChunk(
         agentOSStreamId,
         AgentOSResponseChunkType.METADATA_UPDATE,
         gmiInstanceIdForChunks,
         personaId,
         false,
-        { updates: { __guardrailMemoryContext: gmiOutput.memoryContext } },
+        { updates: { __guardrailMemoryContext: outputMem } },
       );
     }
     if (gmiOutput.responseText) {
@@ -445,17 +442,17 @@ export class GMIChunkTransformer {
       }
       case GMIOutputChunkType.STEP_FINISHED: {
         if (streamContext.emitGuardrailMemory === true) {
-          const stepMem = (gmiChunk.content as StepFinishedChunkPayload | undefined)?.memoryContext;
-          if (typeof stepMem === 'string' && stepMem.length > 0) {
-            await this.chunks.pushChunk(
-              agentOSStreamId,
-              AgentOSResponseChunkType.METADATA_UPDATE,
-              gmiInstanceIdForChunks,
-              personaId,
-              false,
-              { updates: { __guardrailMemoryContext: stepMem } },
-            );
-          }
+          const rawStepMem = (gmiChunk.content as StepFinishedChunkPayload | undefined)?.memoryContext;
+          // Emit empty string when a later step omitted memory so the dispatcher clears any prior step's block.
+          const stepMem = typeof rawStepMem === 'string' ? rawStepMem : '';
+          await this.chunks.pushChunk(
+            agentOSStreamId,
+            AgentOSResponseChunkType.METADATA_UPDATE,
+            gmiInstanceIdForChunks,
+            personaId,
+            false,
+            { updates: { __guardrailMemoryContext: stepMem } },
+          );
         }
         break;
       }

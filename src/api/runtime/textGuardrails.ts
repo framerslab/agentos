@@ -435,10 +435,17 @@ class GuardRun implements TextGuardRun {
     } as AgentOSToolCallRequestChunk;
     // The picker sees every evaluation that can end the call, a screen's BLOCK included, and picks in the moderation order.
     let all: readonly GuardrailEvaluationResult[] = [];
-    const verdict = await ParallelGuardrailDispatcher.evaluateToolCall(this.toolGuards, this.context, chunk, undefined, (evaluations) => {
-      all = evaluations;
-      return blockOf(evaluations);
-    });
+    const verdict = await ParallelGuardrailDispatcher.evaluateToolCall(
+      this.toolGuards,
+      this.context,
+      chunk,
+      undefined,
+      (evaluations) => {
+        all = evaluations;
+        return blockOf(evaluations);
+      },
+      this.resolveTurnEvidence?.().abortSignal,
+    );
     if (verdict.outcome === 'pass') all = verdict.evaluations;
     else if (all.length === 0) all = [verdict.evaluation];
     if (all.length === 0) return null;
@@ -829,12 +836,14 @@ export async function guardedGenerateText(opts: GenerateTextOptions, inner: (opt
   }
   const effectiveUserMessage = input.text ?? turn?.text ?? '';
   const initialRecentHistory = priorHistoryOf(opts);
+  const isStructuredCall = Boolean(opts._schemaInstruction || opts.responseFormat || opts._responseFormat);
   const currentOutputEvidence = (): OutputGuardrailEvidence => {
     const mem = opts.__memoryContext?.();
     return {
       userMessage: effectiveUserMessage,
       ...(mem !== undefined ? { memoryContext: mem } : {}),
       ...(initialRecentHistory.length > 0 ? { recentHistory: initialRecentHistory } : {}),
+      ...(isStructuredCall ? { structured: true } : {}),
       ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
     };
   };
@@ -914,6 +923,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
       }
       const effectiveUserMessage = input.text ?? turn?.text ?? '';
       const initialRecentHistory = priorHistoryOf(opts);
+      const isStructuredCall = Boolean(opts._schemaInstruction || opts.responseFormat || opts._responseFormat);
       let loadedHistory: ReadonlyArray<{ role: string; content: string }> | undefined;
       const wrappedHistoryAtStart = opts.__historyAtStart
         ? async () => {
@@ -935,6 +945,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
           ...(opts.__memoryContext ? { getMemoryContext: opts.__memoryContext } : {}),
           ...(hist ? { recentHistory: hist } : {}),
           ...(wrappedHistoryAtStart ? { getRecentHistory: resolvedRecentHistory } : {}),
+          ...(isStructuredCall ? { structured: true } : {}),
           ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
         };
       };
