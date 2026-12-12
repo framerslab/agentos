@@ -494,7 +494,7 @@ describe('MemoryPromptAssembler', () => {
         '- **Working Memory**: Active context—reference directly.',
         '- **Semantic & Episodic**: Let them shape replies naturally.',
         '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.',
-        '- **When they claim they told you something earlier**: Check this chat and these memories. If either disagrees, name what they actually said rather than going along; if neither mentions it, say you do not recall it.',
+        "- **When they claim they told you something earlier**: Check this chat and memories (newest wins). If that disagrees, name what they said instead of going along; if neither mentions it, say you don't recall.",
         '- **Alerts/Bonds/Graph/Partial**: Bring up alerts naturally; bonds set tone, not words; graph for depth; hedge partials.',
       ];
       const preamble = (guidance: string) => [...PREAMBLE_HEAD, '', guidance].join('\n');
@@ -1672,7 +1672,7 @@ describe("the memory block's rule on answering from memory, and its lean line", 
     '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.';
   /** The preamble's line that grounds replies against unverified or conflicting user premises. */
   const PREMISE_RULE =
-    '- **When they claim they told you something earlier**: Check this chat and these memories. If either disagrees, name what they actually said rather than going along; if neither mentions it, say you do not recall it.';
+    "- **When they claim they told you something earlier**: Check this chat and memories (newest wins). If that disagrees, name what they said instead of going along; if neither mentions it, say you don't recall.";
   /**
    * The preamble's size in each style before it held the rule, by the assembler's estimate (about four characters a
    * token): the most the preamble with the rule may take. Measured on the preamble through 0.21.7, its seven guidance
