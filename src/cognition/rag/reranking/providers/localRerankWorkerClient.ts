@@ -27,6 +27,10 @@ export interface LocalRerankWorkerRequest {
   query: string;
   texts: string[];
   topN?: number;
+  maxSequenceLength?: number;
+  batchSize?: number;
+  pieceMaxChars?: number;
+  maxQueryTokens?: number;
 }
 
 /** The worker returns only indices, scores and diagnostics. @internal */
@@ -54,9 +58,21 @@ export class LocalRerankWorkerError extends Error {
   }
 }
 
+const queueFullErrors = new WeakSet<object>();
+
 /** A deadline or queue overflow on the local inference path. @internal */
-export function localRerankTimeout(): DOMException {
-  return new DOMException('Local cross-encoder request timed out', 'TimeoutError');
+export function localRerankTimeout(reason: 'timeout' | 'queue_full' = 'timeout'): DOMException {
+  const error = new DOMException(
+    reason === 'queue_full' ? 'Local cross-encoder worker queue is full' : 'Local cross-encoder request timed out',
+    'TimeoutError',
+  );
+  if (reason === 'queue_full') queueFullErrors.add(error);
+  return error;
+}
+
+/** Whether `error` is a queue-full admission rejection from the shared local reranker worker. @internal */
+export function isLocalRerankQueueFullError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && queueFullErrors.has(error);
 }
 
 interface Request {
@@ -126,7 +142,7 @@ export class LocalRerankWorkerClient {
   ): Promise<LocalRerankWorkerScores> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (timeoutMs !== undefined && timeoutMs <= 0) return Promise.reject(localRerankTimeout());
-    if (this.active && this.waiting.length >= bound) return Promise.reject(localRerankTimeout());
+    if (this.active && this.waiting.length >= bound) return Promise.reject(localRerankTimeout('queue_full'));
 
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;

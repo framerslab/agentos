@@ -134,6 +134,15 @@ describe('local rerank worker IPC entry', () => {
       id: 2,
       value: { scores: [{ index: 1, relevanceScore: expect.any(Number) }] },
     });
+    expect(
+      await worker.request({ id: 5, query: 'query', texts: ['other', 'best'], maxSequenceLength: 64, batchSize: 1 }),
+    ).toMatchObject({
+      kind: 'result',
+      id: 5,
+      value: {
+        diagnostics: { providerMetrics: { batchSize: 1, forwardPasses: 2 } },
+      },
+    });
     expect(await worker.request({ id: 3, query: 'query', texts: ['error'] })).toEqual({ kind: 'error', id: 3 });
 
     disposeModel.mockRejectedValueOnce(new Error('fixture model cleanup error'));
@@ -343,6 +352,54 @@ describe('local rerank parent transport', () => {
     } finally {
       vi.useRealTimers();
       await Promise.all([first.dispose(), replacement.dispose()]);
+    }
+  });
+
+  it('shares one worker across providers with different maxSequenceLength and forwards each request length', async () => {
+    const child = childProcess();
+    const { LocalCrossEncoderReranker } = await import('../providers/LocalCrossEncoderReranker.js');
+    const recallProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: options.modelId,
+      maxSequenceLength: 256,
+      batchSize: 16,
+    });
+    const directProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: options.modelId,
+      maxSequenceLength: 512,
+      batchSize: 32,
+    });
+    const sentRequests: Array<Record<string, unknown>> = [];
+    child.send.mockImplementation((message: unknown) => {
+      if (typeof message === 'object' && message !== null && 'id' in message) {
+        const req = message as Record<string, unknown>;
+        sentRequests.push({ ...req });
+        queueMicrotask(() => child.emit('message', {
+          kind: 'result',
+          id: req.id,
+          value: { scores: [{ index: 0, relevanceScore: 0.7 }] },
+        }));
+      }
+    });
+    try {
+      const loading = Promise.all([recallProvider.initialize(), directProvider.initialize()]);
+      await vi.waitFor(() => expect(child.send).toHaveBeenCalledOnce());
+      child.emit('message', { kind: 'ready' });
+      await loading;
+
+      await recallProvider.rerank(input, { ...request, params: { maxQueryTokens: 126 } });
+      await directProvider.rerank(input, request);
+
+      expect(fork).toHaveBeenCalledOnce();
+      expect(sentRequests).toEqual([
+        expect.objectContaining({ maxSequenceLength: 256, batchSize: 16, maxQueryTokens: 126 }),
+        expect.objectContaining({ maxSequenceLength: 512, batchSize: 32 }),
+      ]);
+    } finally {
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+      await Promise.all([recallProvider.dispose(), directProvider.dispose()]);
     }
   });
 });

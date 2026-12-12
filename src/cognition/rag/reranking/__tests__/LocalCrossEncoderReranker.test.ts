@@ -155,6 +155,56 @@ describe('LocalCrossEncoderReranker', () => {
       );
     });
 
+    it('defaults Xenova MiniLM L-6-v2 and L-12-v2 to onnx/model_quantized.onnx while honoring explicit fp32 and q8 without double suffixing', async () => {
+      for (const modelId of ['Xenova/ms-marco-MiniLM-L-6-v2', 'Xenova/ms-marco-MiniLM-L-12-v2'] as const) {
+        expect(LOCAL_RERANKER_DEFAULT_WEIGHTS[modelId]).toBe('model_quantized');
+
+        vi.clearAllMocks();
+        const def = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+        const defRes = await def.rerank(
+          { query: 'q', documents: [{ id: 'a', content: 'aa' }] },
+          { providerId: 'local', modelId: '' },
+        );
+        expect(modelFromPretrained).toHaveBeenCalledWith(
+          modelId,
+          expect.objectContaining({ model_file_name: 'model_quantized', dtype: 'fp32', quantized: false }),
+        );
+        expect(defRes.diagnostics?.providerMetrics).toMatchObject({ modelFile: 'onnx/model_quantized.onnx' });
+      }
+
+      vi.clearAllMocks();
+      const fp32 = new LocalCrossEncoderReranker({
+        providerId: 'local',
+        defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2',
+        dtype: 'fp32',
+      });
+      const fp32Res = await fp32.rerank(
+        { query: 'q', documents: [{ id: 'a', content: 'aa' }] },
+        { providerId: 'local', modelId: '' },
+      );
+      expect(modelFromPretrained).toHaveBeenCalledWith(
+        'Xenova/ms-marco-MiniLM-L-6-v2',
+        expect.objectContaining({ model_file_name: 'model', dtype: 'fp32', quantized: false }),
+      );
+      expect(fp32Res.diagnostics?.providerMetrics).toMatchObject({ modelFile: 'onnx/model.onnx' });
+
+      vi.clearAllMocks();
+      const q8 = new LocalCrossEncoderReranker({
+        providerId: 'local',
+        defaultModelId: 'Xenova/ms-marco-MiniLM-L-6-v2',
+        dtype: 'q8',
+      });
+      const q8Res = await q8.rerank(
+        { query: 'q', documents: [{ id: 'a', content: 'aa' }] },
+        { providerId: 'local', modelId: '' },
+      );
+      expect(modelFromPretrained).toHaveBeenCalledWith(
+        'Xenova/ms-marco-MiniLM-L-6-v2',
+        expect.objectContaining({ model_file_name: 'model', dtype: 'q8', quantized: true }),
+      );
+      expect(q8Res.diagnostics?.providerMetrics).toMatchObject({ modelFile: 'onnx/model_quantized.onnx' });
+    });
+
     it('takes modelFileName and dtype from the config over the default', async () => {
       const custom = new LocalCrossEncoderReranker({
         providerId: 'local',
@@ -249,6 +299,68 @@ describe('LocalCrossEncoderReranker', () => {
       const result = await reranker.rerank({ query: 'q', documents: [] }, config);
       expect(result.results).toEqual([]);
       expect(forwardCalls).toHaveLength(0);
+    });
+  });
+
+  describe('maxQueryTokens (tokenizer-aware query bounding)', () => {
+    it('caps token-dense CJK queries by token count so candidate tokens survive inside maxSequenceLength 256', async () => {
+      const tokenPairs: Array<{ queryTokens: number[]; docTokens: number[]; combined: number[] }> = [];
+      const encodeChars = (text: string): number[] =>
+        [...text].filter((ch) => ch.trim().length > 0).map((ch) => ch.codePointAt(0)!);
+      const decodeChars = (ids: number[]): string => ids.map((id) => String.fromCodePoint(id)).join('');
+
+      const cjkTokenizer: any = vi.fn((queries: string[], options: { text_pair: string[]; max_length: number; return_tensor?: boolean }) => {
+        const rows = queries.map((q, idx) => {
+          const qIds = encodeChars(q);
+          const dIds = encodeChars(options.text_pair[idx]);
+          // Mimic BERT [CLS] query [SEP] doc [SEP] truncated at max_length.
+          const combined = [101, ...qIds, 102, ...dIds, 102].slice(0, options.max_length);
+          if (options.return_tensor !== false) {
+            tokenPairs.push({ queryTokens: qIds, docTokens: dIds, combined });
+          }
+          return combined;
+        });
+        if (options.return_tensor === false) return { input_ids: rows };
+        return { __documents: options.text_pair, __rows: rows };
+      });
+      cjkTokenizer.encode = (text: string) => encodeChars(text);
+      cjkTokenizer.decode = (ids: number[]) => decodeChars(ids);
+      tokenizerFromPretrained.mockResolvedValueOnce(cjkTokenizer);
+
+      const bounded = new LocalCrossEncoderReranker({ providerId: 'local', maxSequenceLength: 256 });
+      const cjkQuery = `${'头'.repeat(150)}${'尾'.repeat(150)}`;
+      expect(cjkQuery.length).toBe(300);
+
+      await bounded.rerank(
+        { query: cjkQuery, documents: [{ id: 'm1', content: 'clinic Willow Paws' }] },
+        { providerId: 'local', modelId: 'cross-encoder/ms-marco-MiniLM-L-6-v2', params: { maxQueryTokens: 126 } },
+      );
+
+      expect(tokenPairs).toHaveLength(1);
+      const { queryTokens, docTokens, combined } = tokenPairs[0];
+      expect(queryTokens.length).toBeLessThanOrEqual(126);
+      // Both head and tail CJK tokens survive.
+      expect(queryTokens[0]).toBe('头'.codePointAt(0));
+      expect(queryTokens[queryTokens.length - 1]).toBe('尾'.codePointAt(0));
+      // Combined input (<= 256 tokens) retains the candidate memory's tokens after [CLS] query [SEP].
+      expect(combined.length).toBeLessThanOrEqual(256);
+      const sepIndex = combined.indexOf(102);
+      expect(sepIndex).toBeLessThan(combined.length - 1);
+      const remainingDocTokens = combined.slice(sepIndex + 1, combined.length - 1);
+      expect(remainingDocTokens).toEqual(docTokens);
+    });
+
+    it('falls back to conservative 1-char-per-token trimming when a stub tokenizer lacks encode/decode', async () => {
+      const bounded = new LocalCrossEncoderReranker({ providerId: 'local', maxSequenceLength: 256 });
+      const cjkQuery = '中'.repeat(300);
+
+      await bounded.rerank(
+        { query: cjkQuery, documents: [{ id: 'm1', content: 'memory text' }] },
+        { providerId: 'local', modelId: 'cross-encoder/ms-marco-MiniLM-L-6-v2', params: { maxQueryTokens: 126 } },
+      );
+
+      expect(tokenizerCalls).toHaveLength(1);
+      expect(tokenizerCalls[0].texts[0].length).toBeLessThanOrEqual(126);
     });
   });
 
