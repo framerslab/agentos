@@ -294,6 +294,13 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     return this.removeRelationSync(id);
   }
 
+  /**
+   * Batch upsert entities and relations in a single in-memory pass (entities first, then relations).
+   *
+   * Preserves `createdAt` on existing entities and relations, keeps all secondary indexes
+   * (`entityByType`, `entitiesByOwner`, `relationsBySource`, `relationsByTarget`,
+   * `coOccursByTraceId`, `coOccursByScopeKey`) in sync, and treats empty inputs as a no-op.
+   */
   async upsertEntityGraphBatch(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
     relations: ReadonlyArray<Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId }>,
@@ -303,11 +310,20 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     const now = new Date().toISOString();
 
     for (const entityInput of entities) {
+      const existing = entityInput.id ? this.entities.get(entityInput.id) : undefined;
       if (!entityInput.embedding && this.embeddingManager) {
+        // Delegate entities lacking a precomputed embedding to `upsertEntity` so the configured
+        // embeddingManager generates and attaches the vector before storing. Clear stale type/owner
+        // index entries first so this path keeps the same secondary-index invariants as the inline path.
+        if (existing && existing.type !== entityInput.type) {
+          this.entityByType.get(existing.type)?.delete(existing.id);
+        }
+        if (existing?.ownerId && existing.ownerId !== entityInput.ownerId) {
+          this.entitiesByOwner.get(existing.ownerId)?.delete(existing.id);
+        }
         await this.upsertEntity(entityInput);
         continue;
       }
-      const existing = entityInput.id ? this.entities.get(entityInput.id) : undefined;
       const entity: KnowledgeEntity = {
         ...entityInput,
         id: entityInput.id || `entity-${uuidv4()}`,

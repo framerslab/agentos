@@ -1938,7 +1938,10 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         );
 
         expect(batchSpy).toHaveBeenCalledTimes(1);
-        expect(entitySpy).not.toHaveBeenCalled();
+        // Concept entities must be routed exclusively through upsertEntityGraphBatch
+        // (KnowledgeGraphMemoryGraph.addNode still upserts one type:'memory' trace node).
+        const conceptEntityCalls = entitySpy.mock.calls.filter(([e]) => e.type !== 'memory');
+        expect(conceptEntityCalls).toHaveLength(0);
         expect(relationSpy).not.toHaveBeenCalled();
         expect(txSpy).toHaveBeenCalledTimes(1);
 
@@ -2027,10 +2030,13 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         entities: ['Aurora Project', 'aurora project', 'Zephyr Engine', 'Cobalt Vault'],
       });
 
-      // Deduplicated: 3 unique entities, 3 unique pairs, zero self-loops.
-      expect(upsertEntity).toHaveBeenCalledTimes(3);
-      expect(upsertRelation).toHaveBeenCalledTimes(3);
-      for (const [rel] of upsertRelation.mock.calls) {
+      // Deduplicated: 3 unique concept entities, 3 unique co_occurs pairs, zero self-loops
+      // (excluding KnowledgeGraphMemoryGraph's type:'memory' trace node).
+      const conceptEntityCalls = upsertEntity.mock.calls.filter(([e]) => e.type !== 'memory');
+      const coOccursCalls = upsertRelation.mock.calls.filter(([r]) => r.label === 'co_occurs');
+      expect(conceptEntityCalls).toHaveLength(3);
+      expect(coOccursCalls).toHaveLength(3);
+      for (const [rel] of coOccursCalls) {
         expect(rel.sourceId).not.toBe(rel.targetId);
       }
 
@@ -2161,9 +2167,15 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         expect(targetHit!.scoreBreakdown.graphActivationScore).toBeGreaterThan(0);
 
         // Soft-deleting t1 removes all 66 batch-written co_occurs edges for t1 while leaving t2's edge intact.
+        // Note: retrieve() above may also record a Hebbian memory-graph edge between t1 and t2, so assert
+        // specifically on `co:` co_occurs rows rather than total relations across all edge families.
         await mgr2.getStore().softDelete(t1.id);
-        const statsPostDelete = await kg2.getStats();
-        expect(statsPostDelete.totalRelations).toBe(1);
+        const remainingCoOccurs = await brain2.all<{ id: string }>(
+          `SELECT id FROM ${brain2.tables.knowledge_edges} WHERE brain_id = ? AND id LIKE 'co:%'`,
+          [brain2.brainId],
+        );
+        expect(remainingCoOccurs).toHaveLength(1);
+        expect(await kg2.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).toHaveLength(0);
         const remaining = await kg2.getRelations('zephyr-engine', { direction: 'both', types: ['related_to'] });
         expect(remaining).toHaveLength(1);
         expect(remaining[0].properties?.traceId).toBe(t2.id);
@@ -2289,5 +2301,66 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
 
     expect(await kg.deleteRelation('co:user:u1:t1:e1:e2')).toBe(true);
     expect(await kg.getRelations('e1')).toHaveLength(0);
+  });
+
+  it('streams explicit caller-supplied entity lists above the extractor cap in bounded relation chunks', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-large-entities-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-large-entities' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'large-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('large-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch');
+      try {
+        // 70 explicit entities bypass HeuristicEntityExtractor's 50-entity cap and produce
+        // 70 * 69 / 2 = 2,415 pairs (> 2,000 relation batch budget).
+        const largeEntities = Array.from({ length: 70 }, (_, idx) => `Large Entity ${String(idx).padStart(2, '0')}`);
+        await mgr.encode('Caller supplied an explicit high-fanout entity list.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'large-u1',
+          type: 'semantic',
+          entities: largeEntities,
+        });
+
+        // 1 entity-only flush (70 entities) + 2 bounded relation flushes (2,000 + 415).
+        expect(batchSpy).toHaveBeenCalledTimes(3);
+        expect(batchSpy.mock.calls[0][0]).toHaveLength(70);
+        expect(batchSpy.mock.calls[0][1]).toHaveLength(0);
+        expect(batchSpy.mock.calls[1][0]).toHaveLength(0);
+        expect(batchSpy.mock.calls[1][1]).toHaveLength(2_000);
+        expect(batchSpy.mock.calls[2][0]).toHaveLength(0);
+        expect(batchSpy.mock.calls[2][1]).toHaveLength(415);
+
+        const stats = await kg.getStats();
+        expect(stats.totalEntities).toBe(70);
+        expect(stats.totalRelations).toBe(2_415);
+      } finally {
+        batchSpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

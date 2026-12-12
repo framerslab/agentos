@@ -1256,6 +1256,14 @@ export class MemoryStore {
 
   /** Max traces hydrated from the Brain per instance (most-recent first); bounds the per-request load. */
   private static readonly HYDRATION_LIMIT = 1000;
+  /**
+   * Maximum `co_occurs` relation pairs buffered in one `upsertEntityGraphBatch` call.
+   * Covers every trace produced by `HeuristicEntityExtractor` (up to 50 entities = 1,225 pairs,
+   * and up to 63 entities = 1,953 pairs) in a single transaction. Larger caller-supplied entity
+   * lists flush entities first and stream relation chunks of at most this size so peak heap stays
+   * bounded instead of growing quadratically with caller-supplied entity counts.
+   */
+  private static readonly ENTITY_GRAPH_RELATION_BATCH_BUDGET = 2_000;
   private config: MemoryStoreConfig;
   private decay: DecayConfig;
   /** Cache of full MemoryTrace objects by ID. */
@@ -4724,7 +4732,7 @@ export class MemoryStore {
     // - `traceId` preserves additive co-occurrence weight across multiple traces while keeping re-hydration of the
     //   same trace idempotent, and lets read-side filtering ignore edges from deleted or re-filed traces.
     if (typeof kg.upsertEntityGraphBatch === 'function') {
-      const relationInputs: Array<{
+      type CoOccursRelationInput = {
         id: string;
         sourceId: string;
         targetId: string;
@@ -4735,27 +4743,62 @@ export class MemoryStore {
         confidence: number;
         source: { type: 'conversation'; timestamp: string };
         properties: { traceId: string; scopeKey: string; timestamp: string };
-      }> = [];
-      for (let i = 0; i < ids.length; i++) {
-        for (let j = i + 1; j < ids.length; j++) {
-          const a = ids[i] < ids[j] ? ids[i] : ids[j];
-          const b = ids[i] < ids[j] ? ids[j] : ids[i];
-          relationInputs.push({
-            id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
-            sourceId: a,
-            targetId: b,
-            type: 'related_to',
-            label: 'co_occurs',
-            weight: 1,
-            bidirectional: true,
-            confidence: 1,
-            source: { type: 'conversation', timestamp: now },
-            properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
-          });
-        }
-      }
+      };
+      const totalPairs = (ids.length * (ids.length - 1)) / 2;
+      const budget = MemoryStore.ENTITY_GRAPH_RELATION_BATCH_BUDGET;
       try {
-        await kg.upsertEntityGraphBatch(entityInputs, relationInputs);
+        if (totalPairs <= budget) {
+          const relationInputs: CoOccursRelationInput[] = [];
+          for (let i = 0; i < ids.length; i++) {
+            for (let j = i + 1; j < ids.length; j++) {
+              const a = ids[i] < ids[j] ? ids[i] : ids[j];
+              const b = ids[i] < ids[j] ? ids[j] : ids[i];
+              relationInputs.push({
+                id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
+                sourceId: a,
+                targetId: b,
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: { type: 'conversation', timestamp: now },
+                properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
+              });
+            }
+          }
+          await kg.upsertEntityGraphBatch(entityInputs, relationInputs);
+        } else {
+          // Large caller-supplied entity list: flush all entities first so foreign keys on
+          // `knowledge_edges` are satisfied, then stream relation chunks bounded by `budget`.
+          await kg.upsertEntityGraphBatch(entityInputs, []);
+          let relationChunk: CoOccursRelationInput[] = [];
+          for (let i = 0; i < ids.length; i++) {
+            for (let j = i + 1; j < ids.length; j++) {
+              const a = ids[i] < ids[j] ? ids[i] : ids[j];
+              const b = ids[i] < ids[j] ? ids[j] : ids[i];
+              relationChunk.push({
+                id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
+                sourceId: a,
+                targetId: b,
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: { type: 'conversation', timestamp: now },
+                properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
+              });
+              if (relationChunk.length >= budget) {
+                await kg.upsertEntityGraphBatch([], relationChunk);
+                relationChunk = [];
+              }
+            }
+          }
+          if (relationChunk.length > 0) {
+            await kg.upsertEntityGraphBatch([], relationChunk);
+          }
+        }
       } catch {
         // Non-critical.
       }

@@ -20,8 +20,8 @@
  */
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import { isAdapterAlias } from './adapterAlias.js';
-import { activeTransactionOf } from './adapterTransactionLock.js';
+import { activeTransactionOf, runWithSavepoint } from './adapterTransactionLock.js';
+import { heldBarrier } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IKnowledgeGraph,
@@ -187,9 +187,6 @@ const MEMORY_NODE_COLUMNS = ['brain_id', 'id', 'type', 'label', 'properties', 'e
  * staying well below SQLite's conservative 999-parameter limit and PostgreSQL's 65,535 limit.
  */
 const BATCH_UPSERT_CHUNK_SIZE = 50;
-
-/** Monotonic sequence for savepoint names when reusing an outer raw PostgreSQL transaction. */
-let batchSavepointSeq = 0;
 
 /** `text` with the characters `LIKE ... ESCAPE '!'` reads as wildcards or as its escape (`%`, `_`, `!`) escaped. */
 function likeLiteral(text: string): string {
@@ -654,10 +651,17 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    *
    * Works identically on SQLite (better-sqlite3 / sql.js) and PostgreSQL. Duplicate
    * IDs within the same batch are collapsed last-write-wins before SQL generation so
-   * PostgreSQL never raises `ON CONFLICT DO UPDATE command cannot affect row a second time`.
-   * When already running inside an outer `Brain.transaction()`, reuses the active
-   * transaction (with a savepoint on raw PostgreSQL) instead of opening a nested
-   * transaction that would deadlock SQLite's adapter transaction queue.
+   * PostgreSQL never raises `ON CONFLICT DO UPDATE command cannot affect row a second time`,
+   * and rows are sorted deterministically by conflict key (`id`) so concurrent PostgreSQL
+   * connections touching overlapping entities in opposite input orders acquire locks in
+   * identical order and never deadlock.
+   *
+   * When already running inside an outer `Brain.transaction()` (outside a write-barrier
+   * holder), reuses the active transaction handle inside a serialized `SAVEPOINT` on every
+   * dialect so partial chunks roll back atomically on error without deadlocking SQLite's
+   * transaction queue or opening an overlapping PostgreSQL transaction. Inside a write-barrier
+   * holder (`heldBarrier`), delegates to `this.brain.transaction()` so the routing view runs
+   * its own frame-queued savepoint.
    */
   async upsertEntityGraphBatch(
     entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
@@ -690,8 +694,15 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       dedupedRelations.set(id, { ...relation, id });
     }
 
-    const entityList = [...dedupedEntities.values()];
-    const relationList = [...dedupedRelations.values()];
+    // Sort by primary-key `id` ascending so concurrent PostgreSQL connections ingesting
+    // overlapping entities/relations in different input orders always acquire row locks
+    // in the same deterministic order and cannot deadlock.
+    const entityList = [...dedupedEntities.values()].sort((a, b) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    );
+    const relationList = [...dedupedRelations.values()].sort((a, b) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    );
 
     const writeAll = async (trx: StorageAdapter): Promise<void> => {
       // 1. Upsert entities first so knowledge_edges foreign keys are satisfied.
@@ -779,27 +790,16 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       }
     };
 
+    // Inside an active write-barrier holder (`heldBarrier`), `this.brain.transaction()` routes
+    // through `routedAdapter`'s frame-queued savepoint on the holder's connection. Outside a
+    // barrier holder, look up any active `Brain.transaction()` handle (normalizing routed
+    // PostgreSQL aliases via `activeTransactionOf`) and wrap the batch in a serialized SQL
+    // savepoint on every dialect so a partial failure rolls back cleanly without deadlocking
+    // SQLite or escaping the caller's PostgreSQL transaction.
     const adapter = this.brain.adapter;
-    const activeTrx = adapter && !isAdapterAlias(adapter) ? activeTransactionOf(adapter) : undefined;
+    const activeTrx = adapter && !heldBarrier(adapter) ? activeTransactionOf(adapter) : undefined;
     if (activeTrx) {
-      if (this.brain.features.dialect.name === 'postgres') {
-        const sp = `agentos_kg_batch_${++batchSavepointSeq}`;
-        await activeTrx.run(`SAVEPOINT ${sp}`);
-        try {
-          await writeAll(activeTrx);
-          await activeTrx.run(`RELEASE SAVEPOINT ${sp}`);
-        } catch (error) {
-          try {
-            await activeTrx.run(`ROLLBACK TO SAVEPOINT ${sp}`);
-            await activeTrx.run(`RELEASE SAVEPOINT ${sp}`);
-          } catch {
-            // Outer transaction already aborted or closed.
-          }
-          throw error;
-        }
-      } else {
-        await writeAll(activeTrx);
-      }
+      await runWithSavepoint(activeTrx, writeAll);
       return;
     }
 

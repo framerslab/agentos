@@ -134,3 +134,79 @@ export function activeTransactionOf(adapter: StorageAdapter): StorageAdapter | u
   const physical = physicalAdapterOf(adapter);
   return held.find((entry) => entry.adapter === physical && entry.active)?.trx;
 }
+
+/** A savepoint held by the running work on a transaction handle. */
+interface HeldSavepoint {
+  readonly trx: StorageAdapter;
+  held: boolean;
+}
+
+/** Per-transaction-handle promise tail serializing sibling savepoint lifecycles. */
+const savepointTails = new WeakMap<StorageAdapter, Promise<void>>();
+
+/** Savepoints held by the current async context so nested savepoints run without waiting on themselves. */
+let heldSavepoints: AsyncLocalStorage<readonly HeldSavepoint[]> | undefined;
+
+/** Monotonic sequence for savepoint names so nested or sequential savepoints never collide. */
+let savepointSeq = 0;
+
+/**
+ * Runs `work` inside a SQL `SAVEPOINT` on `trx`, serializing sibling savepoints on the same
+ * transaction handle so concurrent calls inside one outer `Brain.transaction()` never interleave
+ * LIFO `SAVEPOINT` / `RELEASE SAVEPOINT` lifecycles. Nested calls from within `work` on the same
+ * handle execute immediately as inner savepoints without deadlocking.
+ *
+ * Works identically on SQLite (`better-sqlite3` / `sql.js`) and PostgreSQL. On failure, rolls back
+ * to and releases the savepoint so partial writes are undone and the outer transaction remains usable.
+ *
+ * @internal
+ */
+export function runWithSavepoint<T>(
+  trx: StorageAdapter,
+  work: (trx: StorageAdapter) => Promise<T>,
+): Promise<T> {
+  const execute = async (): Promise<T> => {
+    const sp = `agentos_sp_${++savepointSeq}`;
+    await trx.run(`SAVEPOINT ${sp}`);
+    try {
+      const result = await work(trx);
+      await trx.run(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (error) {
+      try {
+        await trx.run(`ROLLBACK TO SAVEPOINT ${sp}`);
+        await trx.run(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // Outer transaction already aborted or closed.
+      }
+      throw error;
+    }
+  };
+
+  heldSavepoints ??= new AsyncLocalStorage<readonly HeldSavepoint[]>();
+  const store = heldSavepoints;
+  const held = store.getStore() ?? [];
+  if (held.some((entry) => entry.trx === trx && entry.held)) {
+    return execute();
+  }
+
+  const entry: HeldSavepoint = { trx, held: false };
+  const run = (savepointTails.get(trx) ?? Promise.resolve()).then(() => {
+    entry.held = true;
+    return store.run([...held, entry], async () => {
+      try {
+        return await execute();
+      } finally {
+        entry.held = false;
+      }
+    });
+  });
+  savepointTails.set(
+    trx,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
+}

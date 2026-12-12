@@ -14,7 +14,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Brain } from '../Brain.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
+import { isAdapterAlias } from '../adapterAlias.js';
 import { runWithActiveTransaction } from '../adapterTransactionLock.js';
+import { heldBarrier, routedAdapter } from '../barrierSpan.js';
 import { brainTableNames } from '../brain-tables.js';
 import type {
   KnowledgeSource,
@@ -1291,34 +1293,149 @@ describe('SqlKnowledgeGraph', () => {
       expect(await graph.getRelations('nested-a')).toHaveLength(1);
     });
 
-    it('emits Postgres-safe chunked ON CONFLICT SQL and guards nested Postgres transactions with a savepoint', async () => {
+    it('rolls back partial SQLite batch writes via savepoint inside an outer Brain.transaction() while keeping outer work', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      await brain.transaction(async (trx) => {
+        // Unrelated outer transaction work that must survive the caught batch failure.
+        await trx.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'outer_work', 'kept'],
+        );
+
+        // Batch writes valid entities first, then fails FK on a relation pointing at a missing target.
+        // Without a SQLite savepoint, the 2 entities would remain committed when the outer tx commits.
+        await expect(
+          graph.upsertEntityGraphBatch(
+            [
+              { id: 'sp-node-1', type: 'concept', label: 'Node 1', properties: {}, confidence: 1, source: src },
+              { id: 'sp-node-2', type: 'concept', label: 'Node 2', properties: {}, confidence: 1, source: src },
+            ],
+            [
+              {
+                id: 'sp-bad-edge',
+                sourceId: 'sp-node-1',
+                targetId: 'nonexistent-target',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          ),
+        ).rejects.toThrow(/FOREIGN KEY|constraint/i);
+
+        // Sibling concurrent batches on the same outer tx serialize their savepoint lifecycles cleanly.
+        const [okResult, failResult] = await Promise.allSettled([
+          graph.upsertEntityGraphBatch(
+            [
+              { id: 'sib-a', type: 'concept', label: 'Sibling A', properties: {}, confidence: 1, source: src },
+              { id: 'sib-b', type: 'concept', label: 'Sibling B', properties: {}, confidence: 1, source: src },
+            ],
+            [
+              {
+                id: 'sib-rel',
+                sourceId: 'sib-a',
+                targetId: 'sib-b',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          ),
+          graph.upsertEntityGraphBatch(
+            [{ id: 'sib-fail-node', type: 'concept', label: 'Fail Node', properties: {}, confidence: 1, source: src }],
+            [
+              {
+                id: 'sib-fail-rel',
+                sourceId: 'sib-fail-node',
+                targetId: 'missing-sibling-target',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          ),
+        ]);
+        expect(okResult.status).toBe('fulfilled');
+        expect(failResult.status).toBe('rejected');
+      });
+
+      // Outer work and the succeeding sibling batch committed; failed batches left zero partial rows.
+      const meta = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'outer_work'],
+      );
+      expect(meta?.value).toBe('kept');
+      expect(await graph.getEntity('sp-node-1')).toBeUndefined();
+      expect(await graph.getEntity('sp-node-2')).toBeUndefined();
+      expect(await graph.getEntity('sib-fail-node')).toBeUndefined();
+      expect((await graph.getEntity('sib-a'))?.label).toBe('Sibling A');
+      expect(await graph.getRelations('sib-a')).toHaveLength(1);
+    });
+
+    it('emits sorted Postgres-safe chunked ON CONFLICT SQL and reuses active transactions through routedAdapter', async () => {
       const executed: Array<{ sql: string; params?: unknown[] }> = [];
-      const mockAdapter: any = {
+      const physicalAdapter: any = {
         kind: 'postgres',
         run: vi.fn(async (sql: string, params?: unknown[]) => {
           executed.push({ sql, params });
           return { changes: 1 };
         }),
-        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => fn(mockAdapter)),
+        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => fn(physicalAdapter)),
       };
+      // Exercise the real routedAdapter alias that Brain wraps around every PostgreSQL adapter.
+      const view = routedAdapter(physicalAdapter);
+      expect(isAdapterAlias(view)).toBe(true);
+      expect(heldBarrier(view)).toBeUndefined();
+
       const mockBrain = {
         brainId: 'pg-brain',
         tables: brainTableNames(),
-        adapter: mockAdapter,
+        adapter: view,
         features: {
           dialect: { name: 'postgres' },
           blobCodec: { encode: (v: number[]) => Buffer.from(new Float32Array(v).buffer) },
         },
-        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => mockAdapter.transaction(fn)),
+        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => view.transaction(fn)),
       } as unknown as Brain;
 
       const pgGraph = new SqlKnowledgeGraph(mockBrain);
       const src = defaultSource();
 
+      // Verify deterministic ascending ID sort order for lock ordering across concurrent Postgres writers.
+      await pgGraph.upsertEntityGraphBatch(
+        [
+          { id: 'ent-z', type: 'concept', label: 'Z', properties: {}, confidence: 1, source: src },
+          { id: 'ent-a', type: 'concept', label: 'A', properties: {}, confidence: 1, source: src },
+          { id: 'ent-m', type: 'concept', label: 'M', properties: {}, confidence: 1, source: src },
+        ],
+        [],
+      );
+      expect(executed).toHaveLength(1);
+      expect([executed[0].params![1], executed[0].params![10], executed[0].params![19]]).toEqual([
+        'ent-a',
+        'ent-m',
+        'ent-z',
+      ]);
+
       // 55 entities + 1 duplicate ID -> 55 unique entities -> 2 chunks (50 + 5), each <= 450 params.
+      executed.length = 0;
+      (mockBrain.transaction as ReturnType<typeof vi.fn>).mockClear();
       const entities = [
         ...Array.from({ length: 55 }, (_, i) => ({
-          id: `pg-ent-${i}`,
+          id: `pg-ent-${String(i).padStart(2, '0')}`,
           type: 'concept' as const,
           label: `PG Entity ${i}`,
           properties: {},
@@ -1326,7 +1443,7 @@ describe('SqlKnowledgeGraph', () => {
           source: src,
         })),
         {
-          id: 'pg-ent-0',
+          id: 'pg-ent-00',
           type: 'concept' as const,
           label: 'PG Entity 0 Updated',
           properties: {},
@@ -1347,8 +1464,11 @@ describe('SqlKnowledgeGraph', () => {
         expect(call.sql).not.toContain('created_at = excluded.created_at');
       }
 
-      // Inside an active raw Postgres transaction, writes must run under a SAVEPOINT and roll back on failure.
+      // Inside an active Brain.transaction() on the routed PostgreSQL alias (outside a barrier holder),
+      // writes MUST reuse trxAdapter under a SAVEPOINT instead of opening a nested physical transaction.
       executed.length = 0;
+      (mockBrain.transaction as ReturnType<typeof vi.fn>).mockClear();
+      physicalAdapter.transaction.mockClear();
       let failInsert = true;
       const trxAdapter: any = {
         kind: 'postgres',
@@ -1363,7 +1483,7 @@ describe('SqlKnowledgeGraph', () => {
       };
 
       await expect(
-        runWithActiveTransaction(mockAdapter, trxAdapter, () =>
+        runWithActiveTransaction(view, trxAdapter, () =>
           pgGraph.upsertEntityGraphBatch(
             [{ id: 'pg-sp', type: 'concept', label: 'PG Savepoint', properties: {}, confidence: 1, source: src }],
             [],
@@ -1371,10 +1491,12 @@ describe('SqlKnowledgeGraph', () => {
         ),
       ).rejects.toThrow('simulated pg failure');
 
-      expect(executed[0].sql).toMatch(/^SAVEPOINT agentos_kg_batch_\d+$/);
+      expect(mockBrain.transaction).not.toHaveBeenCalled();
+      expect(physicalAdapter.transaction).not.toHaveBeenCalled();
+      expect(executed[0].sql).toMatch(/^SAVEPOINT agentos_sp_\d+$/);
       expect(executed[1].sql).toContain('INSERT INTO');
-      expect(executed[2].sql).toMatch(/^ROLLBACK TO SAVEPOINT agentos_kg_batch_\d+$/);
-      expect(executed[3].sql).toMatch(/^RELEASE SAVEPOINT agentos_kg_batch_\d+$/);
+      expect(executed[2].sql).toMatch(/^ROLLBACK TO SAVEPOINT agentos_sp_\d+$/);
+      expect(executed[3].sql).toMatch(/^RELEASE SAVEPOINT agentos_sp_\d+$/);
     });
   });
 });

@@ -24,6 +24,7 @@ import {
   type StorageRunResult,
 } from '@framers/sql-storage-adapter';
 import { Brain } from '../Brain.js';
+import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
 import { MigrationRunner, MIGRATIONS, LATEST_SCHEMA_VERSION, type Migration } from '../migrations/index.js';
 import { fillScopeIds } from '../migrations/v2-to-v3.js';
 import { PORTABLE_TABLES, RELATIONSHIP_TABLES } from '../portable-tables.js';
@@ -1047,5 +1048,218 @@ describeIfPostgres('Brain.openPostgres', () => {
     expect(chunks).toEqual([]);
 
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch joins enclosing Brain.transaction() on PostgreSQL (including poolSize: 1) and honors savepoint + outer rollback', async () => {
+    const brainId = uniqueBrainId();
+    // poolSize: 1 proves the nested batch reuses the enclosing connection via savepoint
+    // instead of attempting to open a second pooled connection (which would deadlock).
+    const brain = await Brain.openPostgres(POSTGRES_URL!, { brainId, poolSize: 1 });
+    openedBrains.push(brain);
+    const kg = new SqlKnowledgeGraph(brain);
+    await kg.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    // 1. Batch writes are visible inside the outer trx and disappear when the outer transaction rolls back.
+    await expect(
+      brain.transaction(async (trx) => {
+        await kg.upsertEntityGraphBatch(
+          [
+            { id: 'pg-rb-a', type: 'concept', label: 'Rollback A', properties: {}, confidence: 1, source: src },
+            { id: 'pg-rb-b', type: 'concept', label: 'Rollback B', properties: {}, confidence: 1, source: src },
+          ],
+          [
+            {
+              id: 'co:user:u1:t-rb:pg-rb-a:pg-rb-b',
+              sourceId: 'pg-rb-a',
+              targetId: 'pg-rb-b',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+              properties: { traceId: 't-rb', scopeKey: 'user:u1' },
+            },
+          ],
+        );
+
+        const insideNodes = await trx.all<{ id: string }>(
+          `SELECT id FROM ${brain.tables.knowledge_nodes} WHERE brain_id = ? ORDER BY id`,
+          [brainId],
+        );
+        expect(insideNodes.map((r) => r.id)).toEqual(['pg-rb-a', 'pg-rb-b']);
+        throw new Error('abort-outer-pg-tx');
+      }),
+    ).rejects.toThrow('abort-outer-pg-tx');
+
+    expect(await kg.getEntity('pg-rb-a')).toBeUndefined();
+    expect(await kg.getRelations('pg-rb-a')).toHaveLength(0);
+
+    // 2. A failing batch inside an outer transaction rolls back only its savepoint,
+    // leaving the outer transaction healthy (not PostgreSQL 25P02 aborted) to commit outer work.
+    await brain.transaction(async (trx) => {
+      await trx.run(
+        `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+         ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+        [brainId, 'pg_outer_kept', 'yes'],
+      );
+
+      await expect(
+        kg.upsertEntityGraphBatch(
+          [{ id: 'pg-sp-partial', type: 'concept', label: 'Partial', properties: {}, confidence: 1, source: src }],
+          [
+            {
+              id: 'co:user:u1:t-bad:pg-sp-partial:missing',
+              sourceId: 'pg-sp-partial',
+              targetId: 'nonexistent-pg-target',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        ),
+      ).rejects.toThrow(/foreign key|constraint|violates/i);
+    });
+
+    const keptMeta = await brain.get<{ value: string }>(
+      `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+      [brainId, 'pg_outer_kept'],
+    );
+    expect(keptMeta?.value).toBe('yes');
+    expect(await kg.getEntity('pg-sp-partial')).toBeUndefined();
+  });
+
+  it('SqlKnowledgeGraph.upsertEntityGraphBatch serializes concurrent batches on one PostgreSQL adapter and avoids deadlocks across reversed-order connections', async () => {
+    const brainId = uniqueBrainId();
+    const brainA = await Brain.openPostgres(POSTGRES_URL!, { brainId });
+    const brainB = await Brain.openPostgres(POSTGRES_URL!, { brainId });
+    openedBrains.push(brainA, brainB);
+    const kgA = new SqlKnowledgeGraph(brainA);
+    const kgB = new SqlKnowledgeGraph(brainB);
+    await kgA.initialize();
+    await kgB.initialize();
+    const src = { type: 'conversation' as const, timestamp: new Date().toISOString() };
+
+    // Part A: concurrent batches on one PostgreSQL adapter (including one failing FK batch)
+    // must serialize cleanly so the failing batch never corrupts sibling transactions.
+    const [ok1, bad, ok2] = await Promise.allSettled([
+      kgA.upsertEntityGraphBatch(
+        [
+          { id: 'shared-1', type: 'concept', label: 'Shared 1', properties: {}, confidence: 1, source: src },
+          { id: 'shared-2', type: 'concept', label: 'Shared 2', properties: {}, confidence: 1, source: src },
+        ],
+        [
+          {
+            id: 'co:user:u1:t1:shared-1:shared-2',
+            sourceId: 'shared-1',
+            targetId: 'shared-2',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+          },
+        ],
+      ),
+      kgA.upsertEntityGraphBatch(
+        [{ id: 'failing-only', type: 'concept', label: 'Fail', properties: {}, confidence: 1, source: src }],
+        [
+          {
+            id: 'co:user:u1:t-fail:failing-only:missing',
+            sourceId: 'failing-only',
+            targetId: 'does-not-exist',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+          },
+        ],
+      ),
+      kgA.upsertEntityGraphBatch(
+        [
+          { id: 'shared-3', type: 'concept', label: 'Shared 3', properties: {}, confidence: 1, source: src },
+          { id: 'shared-4', type: 'concept', label: 'Shared 4', properties: {}, confidence: 1, source: src },
+        ],
+        [
+          {
+            id: 'co:user:u1:t2:shared-3:shared-4',
+            sourceId: 'shared-3',
+            targetId: 'shared-4',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+          },
+        ],
+      ),
+    ]);
+
+    expect(ok1.status).toBe('fulfilled');
+    expect(bad.status).toBe('rejected');
+    expect(ok2.status).toBe('fulfilled');
+    expect(await kgA.getEntity('failing-only')).toBeUndefined();
+    expect(await kgA.getRelations('shared-1')).toHaveLength(1);
+    expect(await kgA.getRelations('shared-3')).toHaveLength(1);
+
+    // Part B: concurrent batches on TWO separate PostgreSQL connections with opposite entity
+    // input order must acquire locks in deterministic ascending ID order and never deadlock.
+    const forward = Array.from({ length: 20 }, (_, i) => ({
+      id: `lock-ent-${String(i).padStart(2, '0')}`,
+      type: 'concept' as const,
+      label: `Lock Entity ${i}`,
+      properties: {},
+      confidence: 1,
+      source: src,
+    }));
+    const reversed = [...forward].reverse();
+
+    for (let round = 0; round < 5; round++) {
+      await Promise.all([
+        kgA.upsertEntityGraphBatch(
+          forward,
+          [
+            {
+              id: `co:user:u1:fwd-${round}:lock-ent-00:lock-ent-19`,
+              sourceId: 'lock-ent-00',
+              targetId: 'lock-ent-19',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        ),
+        kgB.upsertEntityGraphBatch(
+          reversed,
+          [
+            {
+              id: `co:user:u1:rev-${round}:lock-ent-00:lock-ent-19`,
+              sourceId: 'lock-ent-00',
+              targetId: 'lock-ent-19',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        ),
+      ]);
+    }
+
+    const lockRels = await kgA.getRelations('lock-ent-00', { direction: 'both', types: ['related_to'] });
+    expect(lockRels).toHaveLength(10);
   });
 });
