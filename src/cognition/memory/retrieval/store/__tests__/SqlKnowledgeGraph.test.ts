@@ -8,12 +8,16 @@
  * @module memory/store/__tests__/SqlKnowledgeGraph.test
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Brain } from '../Brain.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
+import { isAdapterAlias } from '../adapterAlias.js';
+import { runWithActiveTransaction } from '../adapterTransactionLock.js';
+import { heldBarrier, routedAdapter } from '../barrierSpan.js';
+import { brainTableNames } from '../brain-tables.js';
 import type {
   KnowledgeSource,
   EntityType,
@@ -992,6 +996,647 @@ describe('SqlKnowledgeGraph', () => {
       expect(results.length).toBeGreaterThanOrEqual(1);
       expect(results[0].type).toBe('entity');
       expect((results[0].item as any).label).toBe('Quantum Computing');
+    });
+  });
+
+  // =========================================================================
+  // upsertEntityGraphBatch
+  // =========================================================================
+
+  describe('upsertEntityGraphBatch', () => {
+    it('inserts entities and relations in a single transaction with zero SELECT roundtrips', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+
+      const txSpy = vi.spyOn(brain, 'transaction');
+      const getSpy = vi.spyOn(brain, 'get');
+      const src = defaultSource();
+
+      await graph.upsertEntityGraphBatch(
+        [
+          {
+            id: 'aurora-project',
+            type: 'concept',
+            label: 'Aurora Project',
+            properties: { domain: 'space' },
+            embedding: [0.5, 0.25, -0.75, 1],
+            confidence: 0.9,
+            source: src,
+            ownerId: 'owner-1',
+            tags: ['alpha', 'core'],
+            metadata: { origin: 'batch' },
+          },
+          {
+            id: 'zephyr-engine',
+            type: 'concept',
+            label: 'Zephyr Engine',
+            properties: {},
+            confidence: 1,
+            source: src,
+          },
+        ],
+        [
+          {
+            id: 'co:user:u1:t1:aurora-project:zephyr-engine',
+            sourceId: 'aurora-project',
+            targetId: 'zephyr-engine',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 0.85,
+            bidirectional: true,
+            confidence: 0.95,
+            source: src,
+            properties: { traceId: 't1', scopeKey: 'user:u1' },
+            validFrom: '2026-01-01T00:00:00.000Z',
+            validTo: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+      );
+
+      expect(txSpy).toHaveBeenCalledTimes(1);
+      expect(getSpy).not.toHaveBeenCalled();
+
+      txSpy.mockRestore();
+      getSpy.mockRestore();
+
+      const aurora = await graph.getEntity('aurora-project');
+      expect(aurora).toBeDefined();
+      expect(aurora!.type).toBe('concept');
+      expect(aurora!.label).toBe('Aurora Project');
+      expect(aurora!.properties).toEqual({ domain: 'space' });
+      expect(aurora!.embedding).toEqual([0.5, 0.25, -0.75, 1]);
+      expect(aurora!.confidence).toBe(0.9);
+      expect(aurora!.ownerId).toBe('owner-1');
+      expect(aurora!.tags).toEqual(['alpha', 'core']);
+      expect(aurora!.metadata).toEqual({ origin: 'batch' });
+      expect(aurora!.source).toEqual(src);
+      expect(aurora!.createdAt).toBeDefined();
+      expect(aurora!.updatedAt).toBeDefined();
+
+      const rels = await graph.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+      expect(rels).toHaveLength(1);
+      expect(rels[0]).toMatchObject({
+        id: 'co:user:u1:t1:aurora-project:zephyr-engine',
+        sourceId: 'aurora-project',
+        targetId: 'zephyr-engine',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 0.85,
+        bidirectional: true,
+        confidence: 0.95,
+        source: src,
+        properties: { traceId: 't1', scopeKey: 'user:u1' },
+        validFrom: '2026-01-01T00:00:00.000Z',
+        validTo: '2027-01-01T00:00:00.000Z',
+      });
+    });
+
+    it('preserves createdAt while updating mutable fields on re-upsert', async () => {
+      const { graph } = await createGraph();
+      await graph.initialize();
+      const src1 = defaultSource();
+
+      await graph.upsertEntityGraphBatch(
+        [
+          { id: 'e-1', type: 'concept', label: 'Alpha v1', properties: { rev: 1 }, confidence: 0.7, source: src1 },
+          { id: 'e-2', type: 'concept', label: 'Beta v1', properties: {}, confidence: 0.7, source: src1 },
+        ],
+        [
+          {
+            id: 'r-1',
+            sourceId: 'e-1',
+            targetId: 'e-2',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 0.5,
+            bidirectional: true,
+            confidence: 0.8,
+            source: src1,
+            properties: { traceId: 't1', scopeKey: 'user:u1' },
+          },
+        ],
+      );
+
+      const entityV1 = await graph.getEntity('e-1');
+      const [relV1] = await graph.getRelations('e-1');
+      expect(entityV1).toBeDefined();
+      expect(relV1).toBeDefined();
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const src2 = defaultSource();
+      await graph.upsertEntityGraphBatch(
+        [
+          { id: 'e-1', type: 'concept', label: 'Alpha v2', properties: { rev: 2 }, confidence: 0.95, source: src2 },
+          { id: 'e-2', type: 'concept', label: 'Beta v2', properties: {}, confidence: 0.95, source: src2 },
+        ],
+        [
+          {
+            id: 'r-1',
+            sourceId: 'e-1',
+            targetId: 'e-2',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 1.0,
+            bidirectional: true,
+            confidence: 1.0,
+            source: src2,
+            properties: { traceId: 't1', scopeKey: 'user:u1', refreshed: true },
+          },
+        ],
+      );
+
+      const entityV2 = await graph.getEntity('e-1');
+      const [relV2] = await graph.getRelations('e-1');
+      expect(entityV2!.createdAt).toBe(entityV1!.createdAt);
+      expect(entityV2!.updatedAt).not.toBe(entityV1!.updatedAt);
+      expect(entityV2!.label).toBe('Alpha v2');
+      expect(entityV2!.properties).toEqual({ rev: 2 });
+      expect(entityV2!.confidence).toBe(0.95);
+
+      expect(relV2.createdAt).toBe(relV1.createdAt);
+      expect(relV2.weight).toBe(1.0);
+      expect(relV2.properties).toEqual({ traceId: 't1', scopeKey: 'user:u1', refreshed: true });
+    });
+
+    it('chunks batches with > 100 relations into multiple SQL statements inside one transaction', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      // 16 entities produce 16 * 15 / 2 = 120 relations (120 * 9 = 1,080 params > SQLite's 999 limit if unchunked).
+      const entities = Array.from({ length: 16 }, (_, idx) => ({
+        id: `ent-${String(idx).padStart(2, '0')}`,
+        type: 'concept' as const,
+        label: `Entity ${idx}`,
+        properties: {},
+        confidence: 1,
+        source: src,
+      }));
+      const relations = [];
+      for (let i = 0; i < entities.length; i++) {
+        for (let j = i + 1; j < entities.length; j++) {
+          relations.push({
+            id: `co:user:u1:t-big:${entities[i].id}:${entities[j].id}`,
+            sourceId: entities[i].id,
+            targetId: entities[j].id,
+            type: 'related_to' as const,
+            label: 'co_occurs',
+            weight: 1,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+            properties: { traceId: 't-big', scopeKey: 'user:u1' },
+          });
+        }
+      }
+      expect(relations).toHaveLength(120);
+
+      const txSpy = vi.spyOn(brain, 'transaction');
+      await graph.upsertEntityGraphBatch(entities, relations);
+      expect(txSpy).toHaveBeenCalledTimes(1);
+      txSpy.mockRestore();
+
+      const stats = await graph.getStats();
+      expect(stats.totalEntities).toBe(16);
+      expect(stats.totalRelations).toBe(120);
+
+      const firstEdges = await graph.getRelations('ent-00', { direction: 'both', types: ['related_to'] });
+      expect(firstEdges).toHaveLength(15);
+    });
+
+    it('collapses duplicate entity and relation IDs within one batch (last-write-wins)', async () => {
+      const { graph } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      await graph.upsertEntityGraphBatch(
+        [
+          { id: 'dup-a', type: 'concept', label: 'First A', properties: {}, confidence: 0.5, source: src },
+          { id: 'dup-a', type: 'concept', label: 'Second A', properties: { latest: true }, confidence: 0.9, source: src },
+          { id: 'dup-b', type: 'concept', label: 'Entity B', properties: {}, confidence: 1, source: src },
+        ],
+        [
+          {
+            id: 'dup-rel',
+            sourceId: 'dup-a',
+            targetId: 'dup-b',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 0.3,
+            bidirectional: true,
+            confidence: 0.5,
+            source: src,
+          },
+          {
+            id: 'dup-rel',
+            sourceId: 'dup-a',
+            targetId: 'dup-b',
+            type: 'related_to',
+            label: 'co_occurs',
+            weight: 0.95,
+            bidirectional: true,
+            confidence: 1,
+            source: src,
+          },
+        ],
+      );
+
+      const entityA = await graph.getEntity('dup-a');
+      expect(entityA!.label).toBe('Second A');
+      expect(entityA!.properties).toEqual({ latest: true });
+
+      const rels = await graph.getRelations('dup-a');
+      expect(rels).toHaveLength(1);
+      expect(rels[0].weight).toBe(0.95);
+    });
+
+    it('treats empty entities and relations as a no-op without opening a transaction', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+
+      const txSpy = vi.spyOn(brain, 'transaction');
+      await graph.upsertEntityGraphBatch([], []);
+      expect(txSpy).not.toHaveBeenCalled();
+      txSpy.mockRestore();
+    });
+
+    it('reuses an active outer Brain.transaction() without deadlocking on SQLite', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      await brain.transaction(async () => {
+        await graph.upsertEntityGraphBatch(
+          [
+            { id: 'nested-a', type: 'concept', label: 'Nested A', properties: {}, confidence: 1, source: src },
+            { id: 'nested-b', type: 'concept', label: 'Nested B', properties: {}, confidence: 1, source: src },
+          ],
+          [
+            {
+              id: 'co:user:u1:t-nested:nested-a:nested-b',
+              sourceId: 'nested-a',
+              targetId: 'nested-b',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+              properties: { traceId: 't-nested', scopeKey: 'user:u1' },
+            },
+          ],
+        );
+      });
+
+      expect((await graph.getEntity('nested-a'))?.label).toBe('Nested A');
+      expect(await graph.getRelations('nested-a')).toHaveLength(1);
+    });
+
+    it('rolls back partial SQLite batch writes via savepoint inside an outer Brain.transaction() while keeping outer work', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      await brain.transaction(async (trx) => {
+        // Unrelated outer transaction work that must survive the caught batch failure.
+        await trx.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'outer_work', 'kept'],
+        );
+
+        // Batch writes valid entities first, then fails FK on a relation pointing at a missing target.
+        // Without a SQLite savepoint, the 2 entities would remain committed when the outer tx commits.
+        await expect(
+          graph.upsertEntityGraphBatch(
+            [
+              { id: 'sp-node-1', type: 'concept', label: 'Node 1', properties: {}, confidence: 1, source: src },
+              { id: 'sp-node-2', type: 'concept', label: 'Node 2', properties: {}, confidence: 1, source: src },
+            ],
+            [
+              {
+                id: 'sp-bad-edge',
+                sourceId: 'sp-node-1',
+                targetId: 'nonexistent-target',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          ),
+        ).rejects.toThrow(/FOREIGN KEY|constraint/i);
+
+        // Sibling concurrent batches on the same outer tx serialize their savepoint lifecycles cleanly.
+        const [okResult, failResult] = await Promise.allSettled([
+          graph.upsertEntityGraphBatch(
+            [
+              { id: 'sib-a', type: 'concept', label: 'Sibling A', properties: {}, confidence: 1, source: src },
+              { id: 'sib-b', type: 'concept', label: 'Sibling B', properties: {}, confidence: 1, source: src },
+            ],
+            [
+              {
+                id: 'sib-rel',
+                sourceId: 'sib-a',
+                targetId: 'sib-b',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          ),
+          graph.upsertEntityGraphBatch(
+            [{ id: 'sib-fail-node', type: 'concept', label: 'Fail Node', properties: {}, confidence: 1, source: src }],
+            [
+              {
+                id: 'sib-fail-rel',
+                sourceId: 'sib-fail-node',
+                targetId: 'missing-sibling-target',
+                type: 'related_to',
+                label: 'co_occurs',
+                weight: 1,
+                bidirectional: true,
+                confidence: 1,
+                source: src,
+              },
+            ],
+          ),
+        ]);
+        expect(okResult.status).toBe('fulfilled');
+        expect(failResult.status).toBe('rejected');
+      });
+
+      // Outer work and the succeeding sibling batch committed; failed batches left zero partial rows.
+      const meta = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'outer_work'],
+      );
+      expect(meta?.value).toBe('kept');
+      expect(await graph.getEntity('sp-node-1')).toBeUndefined();
+      expect(await graph.getEntity('sp-node-2')).toBeUndefined();
+      expect(await graph.getEntity('sib-fail-node')).toBeUndefined();
+      expect((await graph.getEntity('sib-a'))?.label).toBe('Sibling A');
+      expect(await graph.getRelations('sib-a')).toHaveLength(1);
+    });
+
+    it('preserves concurrent direct writes on the outer Brain.transaction() handle when a batch savepoint rolls back', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const src = defaultSource();
+
+      await brain.transaction(async (trx) => {
+        // Order A: direct write starts first; failing batch starts while the direct write is in flight.
+        const directBefore = trx.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'direct_before', 'survived'],
+        );
+        const failAfterDirect = graph.upsertEntityGraphBatch(
+          [{ id: 'race-node-1', type: 'concept', label: 'Race 1', properties: {}, confidence: 1, source: src }],
+          [
+            {
+              id: 'race-bad-edge-1',
+              sourceId: 'race-node-1',
+              targetId: 'missing-race-target-1',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        );
+        const [resBefore, resFail1] = await Promise.allSettled([directBefore, failAfterDirect]);
+        expect(resBefore.status).toBe('fulfilled');
+        expect(resFail1.status).toBe('rejected');
+
+        // Order B: failing batch opens its SAVEPOINT first (advance a microtask so SAVEPOINT is active),
+        // then a direct write on `trx` starts while the savepoint is open before the FK failure rolls it back.
+        const failBeforeDirect = graph.upsertEntityGraphBatch(
+          [{ id: 'race-node-2', type: 'concept', label: 'Race 2', properties: {}, confidence: 1, source: src }],
+          [
+            {
+              id: 'race-bad-edge-2',
+              sourceId: 'race-node-2',
+              targetId: 'missing-race-target-2',
+              type: 'related_to',
+              label: 'co_occurs',
+              weight: 1,
+              bidirectional: true,
+              confidence: 1,
+              source: src,
+            },
+          ],
+        );
+        await Promise.resolve();
+        const directDuring = trx.run(
+          `INSERT INTO ${brain.tables.brain_meta} (brain_id, key, value) VALUES (?, ?, ?)
+           ON CONFLICT (brain_id, key) DO UPDATE SET value = excluded.value`,
+          [brain.brainId, 'direct_during', 'survived'],
+        );
+        const [resFail2, resDuring] = await Promise.allSettled([failBeforeDirect, directDuring]);
+        expect(resFail2.status).toBe('rejected');
+        expect(resDuring.status).toBe('fulfilled');
+      });
+
+      // Both direct writes must be committed; neither rolled-back batch may leave partial nodes.
+      const beforeRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'direct_before'],
+      );
+      const duringRow = await brain.get<{ value: string }>(
+        `SELECT value FROM ${brain.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
+        [brain.brainId, 'direct_during'],
+      );
+      expect(beforeRow?.value).toBe('survived');
+      expect(duringRow?.value).toBe('survived');
+      expect(await graph.getEntity('race-node-1')).toBeUndefined();
+      expect(await graph.getEntity('race-node-2')).toBeUndefined();
+    });
+
+    it('refuses queued and late statements after a Brain.transaction() rejects so nothing runs after rollback', async () => {
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let slowStarted!: () => void;
+      const slowStartedPromise = new Promise<void>((resolve) => {
+        slowStarted = resolve;
+      });
+      const executedSql: string[] = [];
+      const rawTrx: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string) => {
+          executedSql.push(sql);
+          if (sql.includes('slow_insert')) {
+            slowStarted();
+            await slowGate;
+          }
+          return { changes: 1 };
+        }),
+      };
+
+      let leakedTrx!: any;
+      let txSettled = false;
+      const txPromise = runWithActiveTransaction(rawTrx, rawTrx, async (trx) => {
+        leakedTrx = trx;
+        await Promise.all([
+          trx.run('INSERT INTO a (id) VALUES (1) -- slow_insert'),
+          trx.run('INSERT INTO b (id) VALUES (2) -- queued_insert'),
+          slowStartedPromise.then(() => {
+            throw new Error('failValidation');
+          }),
+        ]);
+      }).finally(() => {
+        txSettled = true;
+      });
+
+      // Wait until slow_insert is in flight and failValidation has rejected Promise.all.
+      await slowStartedPromise;
+      // Let the rejection path settle across an event-loop turn while slowGate still blocks slow_insert.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      // The transaction must stay pending until the in-flight slow_insert completes.
+      expect(txSettled).toBe(false);
+
+      releaseSlow();
+      await expect(txPromise).rejects.toThrow('failValidation');
+      expect(txSettled).toBe(true);
+      // queued_insert must never have reached rawTrx.run after the callback settled.
+      expect(executedSql).toEqual(['INSERT INTO a (id) VALUES (1) -- slow_insert']);
+
+      // Late calls on the settled handle must reject without touching rawTrx.
+      await expect(leakedTrx.run('INSERT INTO c (id) VALUES (3)')).rejects.toThrow(/settled/i);
+      expect(executedSql).toEqual(['INSERT INTO a (id) VALUES (1) -- slow_insert']);
+
+      // A subsequent transaction reusing the same rawTrx object (as SQLite adapters do) must get a fresh session.
+      await runWithActiveTransaction(rawTrx, rawTrx, async (trx) => {
+        await trx.run('INSERT INTO d (id) VALUES (4) -- next_tx');
+      });
+      expect(executedSql).toEqual([
+        'INSERT INTO a (id) VALUES (1) -- slow_insert',
+        'INSERT INTO d (id) VALUES (4) -- next_tx',
+      ]);
+    });
+
+    it('emits sorted Postgres-safe chunked ON CONFLICT SQL and reuses active transactions through routedAdapter', async () => {
+      const executed: Array<{ sql: string; params?: unknown[] }> = [];
+      const physicalAdapter: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string, params?: unknown[]) => {
+          executed.push({ sql, params });
+          return { changes: 1 };
+        }),
+        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => fn(physicalAdapter)),
+      };
+      // Exercise the real routedAdapter alias that Brain wraps around every PostgreSQL adapter.
+      const view = routedAdapter(physicalAdapter);
+      expect(isAdapterAlias(view)).toBe(true);
+      expect(heldBarrier(view)).toBeUndefined();
+
+      const mockBrain = {
+        brainId: 'pg-brain',
+        tables: brainTableNames(),
+        adapter: view,
+        features: {
+          dialect: { name: 'postgres' },
+          blobCodec: { encode: (v: number[]) => Buffer.from(new Float32Array(v).buffer) },
+        },
+        transaction: vi.fn(async (fn: (trx: any) => Promise<any>) => view.transaction(fn)),
+      } as unknown as Brain;
+
+      const pgGraph = new SqlKnowledgeGraph(mockBrain);
+      const src = defaultSource();
+
+      // Verify deterministic ascending ID sort order for lock ordering across concurrent Postgres writers.
+      await pgGraph.upsertEntityGraphBatch(
+        [
+          { id: 'ent-z', type: 'concept', label: 'Z', properties: {}, confidence: 1, source: src },
+          { id: 'ent-a', type: 'concept', label: 'A', properties: {}, confidence: 1, source: src },
+          { id: 'ent-m', type: 'concept', label: 'M', properties: {}, confidence: 1, source: src },
+        ],
+        [],
+      );
+      expect(executed).toHaveLength(1);
+      expect([executed[0].params![1], executed[0].params![10], executed[0].params![19]]).toEqual([
+        'ent-a',
+        'ent-m',
+        'ent-z',
+      ]);
+
+      // 55 entities + 1 duplicate ID -> 55 unique entities -> 2 chunks (50 + 5), each <= 450 params.
+      executed.length = 0;
+      (mockBrain.transaction as ReturnType<typeof vi.fn>).mockClear();
+      const entities = [
+        ...Array.from({ length: 55 }, (_, i) => ({
+          id: `pg-ent-${String(i).padStart(2, '0')}`,
+          type: 'concept' as const,
+          label: `PG Entity ${i}`,
+          properties: {},
+          confidence: 1,
+          source: src,
+        })),
+        {
+          id: 'pg-ent-00',
+          type: 'concept' as const,
+          label: 'PG Entity 0 Updated',
+          properties: {},
+          confidence: 1,
+          source: src,
+        },
+      ];
+
+      await pgGraph.upsertEntityGraphBatch(entities, []);
+
+      expect(mockBrain.transaction).toHaveBeenCalledTimes(1);
+      expect(executed).toHaveLength(2);
+      expect(executed[0].params).toHaveLength(50 * 9);
+      expect(executed[0].params![3]).toBe('PG Entity 0 Updated');
+      expect(executed[1].params).toHaveLength(5 * 9);
+      for (const call of executed) {
+        expect(call.sql).toContain('ON CONFLICT (brain_id, id) DO UPDATE SET');
+        expect(call.sql).not.toContain('created_at = excluded.created_at');
+      }
+
+      // Inside an active Brain.transaction() on the routed PostgreSQL alias (outside a barrier holder),
+      // writes MUST reuse trxAdapter under a SAVEPOINT instead of opening a nested physical transaction.
+      executed.length = 0;
+      (mockBrain.transaction as ReturnType<typeof vi.fn>).mockClear();
+      physicalAdapter.transaction.mockClear();
+      let failInsert = true;
+      const trxAdapter: any = {
+        kind: 'postgres',
+        run: vi.fn(async (sql: string, params?: unknown[]) => {
+          executed.push({ sql, params });
+          if (failInsert && sql.includes('INSERT INTO')) {
+            failInsert = false;
+            throw new Error('simulated pg failure');
+          }
+          return { changes: 1 };
+        }),
+      };
+
+      await expect(
+        runWithActiveTransaction(view, trxAdapter, () =>
+          pgGraph.upsertEntityGraphBatch(
+            [{ id: 'pg-sp', type: 'concept', label: 'PG Savepoint', properties: {}, confidence: 1, source: src }],
+            [],
+          ),
+        ),
+      ).rejects.toThrow('simulated pg failure');
+
+      expect(mockBrain.transaction).not.toHaveBeenCalled();
+      expect(physicalAdapter.transaction).not.toHaveBeenCalled();
+      expect(executed[0].sql).toMatch(/^SAVEPOINT agentos_sp_\d+$/);
+      expect(executed[1].sql).toContain('INSERT INTO');
+      expect(executed[2].sql).toMatch(/^ROLLBACK TO SAVEPOINT agentos_sp_\d+$/);
+      expect(executed[3].sql).toMatch(/^RELEASE SAVEPOINT agentos_sp_\d+$/);
     });
   });
 });

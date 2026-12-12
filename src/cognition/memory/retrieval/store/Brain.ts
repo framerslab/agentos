@@ -55,7 +55,7 @@ import {
   RELATIONSHIP_TABLES,
 } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
-import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { runWithActiveTransaction, withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
 import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
@@ -1210,7 +1210,16 @@ export class Brain {
    * @returns Result of the callback.
    */
   async transaction<T>(fn: (trx: StorageAdapter) => Promise<T>): Promise<T> {
-    return withAdapterTransactionLock(this._adapter, () => this._adapter.transaction(fn));
+    return withAdapterTransactionLock(this._adapter, () =>
+      this._adapter.transaction((trx) =>
+        runWithActiveTransaction(
+          this._adapter,
+          trx,
+          (guardedTrx) => fn(guardedTrx),
+          { guard: !heldBarrier(this._adapter) },
+        ),
+      ),
+    );
   }
 
   /**

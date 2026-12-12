@@ -17,6 +17,8 @@ import {
 } from '../../src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine';
 import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
 import { SqlKnowledgeGraph } from '../../src/cognition/memory/retrieval/store/SqlKnowledgeGraph';
+import { KnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/KnowledgeGraph';
+import type { IKnowledgeGraph } from '../../src/cognition/memory/retrieval/graph/knowledge/IKnowledgeGraph';
 import { InMemoryVectorStore } from '../../src/cognition/rag/vector_stores/InMemoryVectorStore';
 import { InMemoryWorkingMemory } from '../../src/cognition/substrate/memory/InMemoryWorkingMemory';
 import type { IPersonaDefinition } from '../../src/cognition/substrate/personas/IPersonaDefinition';
@@ -1879,5 +1881,890 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('deduplicates repeated/variant entity labels and batches Layer 1 ingest into one upsertEntityGraphBatch call', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-batch-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-batch' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'batch-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('batch-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch');
+      const entitySpy = vi.spyOn(kg, 'upsertEntity');
+      const relationSpy = vi.spyOn(kg, 'upsertRelation');
+      const txSpy = vi.spyOn(brain, 'transaction');
+
+      try {
+        const trace = await mgr.encode(
+          'Aurora Project links to Zephyr Engine and Cobalt Vault.',
+          NEUTRAL,
+          'neutral',
+          {
+            scope: 'user',
+            scopeId: 'batch-u1',
+            type: 'semantic',
+            // 7 raw labels collapsing to 3 unique non-empty slugs:
+            // aurora-project, zephyr-engine, cobalt-vault.
+            entities: [
+              'Aurora Project',
+              'aurora project',
+              'Aurora, Project!',
+              'Zephyr Engine',
+              'Zephyr  Engine',
+              'Cobalt Vault',
+              '!!!',
+            ],
+          },
+        );
+
+        expect(batchSpy).toHaveBeenCalledTimes(1);
+        // Concept entities must be routed exclusively through upsertEntityGraphBatch
+        // (KnowledgeGraphMemoryGraph.addNode still upserts one type:'memory' trace node).
+        const conceptEntityCalls = entitySpy.mock.calls.filter(([e]) => e.type !== 'memory');
+        expect(conceptEntityCalls).toHaveLength(0);
+        expect(relationSpy).not.toHaveBeenCalled();
+        expect(txSpy).toHaveBeenCalledTimes(1);
+
+        const [batchedEntities, batchedRelations] = batchSpy.mock.calls[0];
+        expect(batchedEntities.map((e) => ({ id: e.id, label: e.label }))).toEqual([
+          { id: 'aurora-project', label: 'Aurora Project' },
+          { id: 'zephyr-engine', label: 'Zephyr Engine' },
+          { id: 'cobalt-vault', label: 'Cobalt Vault' },
+        ]);
+        expect(batchedRelations).toHaveLength(3);
+        expect(batchedRelations.every((r) => r.sourceId !== r.targetId)).toBe(true);
+        expect(new Set(batchedRelations.map((r) => r.id)).size).toBe(3);
+
+        const auroraRels = await kg.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+        expect(auroraRels).toHaveLength(2);
+        expect(auroraRels.every((r) => r.sourceId !== r.targetId)).toBe(true);
+        expect(auroraRels.every((r) => r.properties?.traceId === trace.id)).toBe(true);
+      } finally {
+        batchSpy.mockRestore();
+        entitySpy.mockRestore();
+        relationSpy.mockRestore();
+        txSpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to deduplicated per-item upserts when a custom IKnowledgeGraph omits upsertEntityGraphBatch', async () => {
+    const backing = new KnowledgeGraph();
+    await backing.initialize();
+    const upsertEntity = vi.fn(backing.upsertEntity.bind(backing));
+    const upsertRelation = vi.fn(backing.upsertRelation.bind(backing));
+
+    const legacyKg: IKnowledgeGraph = {
+      initialize: backing.initialize.bind(backing),
+      upsertEntity,
+      getEntity: backing.getEntity.bind(backing),
+      queryEntities: backing.queryEntities.bind(backing),
+      deleteEntity: backing.deleteEntity.bind(backing),
+      upsertRelation,
+      getRelations: backing.getRelations.bind(backing),
+      deleteRelation: backing.deleteRelation.bind(backing),
+      recordMemory: backing.recordMemory.bind(backing),
+      getMemory: backing.getMemory.bind(backing),
+      queryMemories: backing.queryMemories.bind(backing),
+      recallMemories: backing.recallMemories.bind(backing),
+      deleteMemories: backing.deleteMemories.bind(backing),
+      traverse: backing.traverse.bind(backing),
+      findPath: backing.findPath.bind(backing),
+      getNeighborhood: backing.getNeighborhood.bind(backing),
+      semanticSearch: backing.semanticSearch.bind(backing),
+      extractFromText: backing.extractFromText.bind(backing),
+      mergeEntities: backing.mergeEntities.bind(backing),
+      decayMemories: backing.decayMemories.bind(backing),
+      getStats: backing.getStats.bind(backing),
+      clear: backing.clear.bind(backing),
+    };
+
+    const vs = new InMemoryVectorStore();
+    await vs.initialize({ id: 'fallback-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+    const wm = new InMemoryWorkingMemory();
+    await wm.initialize('fallback-wm');
+    const mgr = new CognitiveMemoryManager();
+    await mgr.initialize({
+      workingMemory: wm,
+      knowledgeGraph: legacyKg,
+      vectorStore: vs,
+      embeddingManager: makeKeywordEmbedder(),
+      agentId: PERSONA.id,
+      traits: {},
+      moodProvider: () => ({ ...NEUTRAL }),
+      featureDetectionStrategy: 'keyword',
+      enableGraphActivation: true,
+      consolidation: { enabled: false },
+    });
+
+    try {
+      await mgr.encode('Aurora Project connects to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'fb-u1',
+        type: 'semantic',
+        entities: ['Aurora Project', 'aurora project', 'Zephyr Engine', 'Cobalt Vault'],
+      });
+
+      // Deduplicated: 3 unique concept entities, 3 unique co_occurs pairs, zero self-loops
+      // (excluding KnowledgeGraphMemoryGraph's type:'memory' trace node).
+      const conceptEntityCalls = upsertEntity.mock.calls.filter(([e]) => e.type !== 'memory');
+      const coOccursCalls = upsertRelation.mock.calls.filter(([r]) => r.label === 'co_occurs');
+      expect(conceptEntityCalls).toHaveLength(3);
+      expect(coOccursCalls).toHaveLength(3);
+      for (const [rel] of coOccursCalls) {
+        expect(rel.sourceId).not.toBe(rel.targetId);
+      }
+
+      const target = await mgr.encode('Zephyr Engine archives snapshots.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'fb-u1',
+        type: 'semantic',
+        entities: ['Zephyr Engine', 'Archive Node'],
+      });
+
+      const res = await mgr.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'fb-u1' }],
+        topK: 5,
+      });
+      const hit = res.retrieved.find((t) => t.id === target.id);
+      expect(hit).toBeDefined();
+      expect(hit!.scoreBreakdown.graphActivationScore).toBeGreaterThan(0);
+    } finally {
+      await mgr.shutdown();
+      await vs.shutdown();
+    }
+  });
+
+  it('keeps batch-written edges idempotent across restart re-hydration and cleans them up on softDelete', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-rehydrate-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'layer1-rehydrate' });
+      const kg1 = new SqlKnowledgeGraph(brain1);
+      await kg1.initialize();
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({ id: 'rehyd-vs1', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm1 = new InMemoryWorkingMemory();
+      await wm1.initialize('rehyd-wm1');
+      const mgr1 = new CognitiveMemoryManager();
+      await mgr1.initialize({
+        workingMemory: wm1,
+        knowledgeGraph: kg1,
+        vectorStore: vs1,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain1,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const denseEntities = Array.from({ length: 12 }, (_, i) =>
+        i === 0 ? 'Aurora Project' : i === 1 ? 'Zephyr Engine' : `Node ${i}`,
+      );
+      const t1 = await mgr1.encode('Aurora Project links Zephyr Engine with many concepts.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'rehyd-u1',
+        type: 'semantic',
+        entities: denseEntities,
+      });
+      const t2 = await mgr1.encode('Zephyr Engine archives snapshots in Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'rehyd-u1',
+        type: 'semantic',
+        entities: ['Zephyr Engine', 'Cobalt Vault'],
+      });
+
+      const statsBefore = await kg1.getStats();
+      // 12 entities from t1 + 1 new entity (Cobalt Vault) from t2 = 13 entities;
+      // 12*11/2 = 66 edges from t1 + 1 edge from t2 = 67 edges.
+      expect(statsBefore.totalEntities).toBe(13);
+      expect(statsBefore.totalRelations).toBe(67);
+
+      const originalEntity = await kg1.getEntity('aurora-project');
+      const [originalEdge] = (await kg1.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).filter(
+        (r) => r.targetId === 'zephyr-engine' || r.sourceId === 'zephyr-engine',
+      );
+      expect(originalEntity).toBeDefined();
+      expect(originalEdge).toBeDefined();
+
+      await mgr1.shutdown();
+      await vs1.shutdown();
+      await brain1.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      // Restart and re-hydrate (re-runs batch ingestEntityGraph on both traces).
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'layer1-rehydrate' });
+      const kg2 = new SqlKnowledgeGraph(brain2);
+      await kg2.initialize();
+      const vs2 = new InMemoryVectorStore();
+      await vs2.initialize({ id: 'rehyd-vs2', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm2 = new InMemoryWorkingMemory();
+      await wm2.initialize('rehyd-wm2');
+      const mgr2 = new CognitiveMemoryManager();
+      await mgr2.initialize({
+        workingMemory: wm2,
+        knowledgeGraph: kg2,
+        vectorStore: vs2,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain2,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      try {
+        await mgr2.getStore().hydrateScope('user', 'rehyd-u1');
+
+        const statsAfter = await kg2.getStats();
+        expect(statsAfter.totalEntities).toBe(13);
+        expect(statsAfter.totalRelations).toBe(67);
+
+        const rehydratedEntity = await kg2.getEntity('aurora-project');
+        const [rehydratedEdge] = (await kg2.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).filter(
+          (r) => r.id === originalEdge.id,
+        );
+        expect(rehydratedEntity!.createdAt).toBe(originalEntity!.createdAt);
+        expect(rehydratedEdge.createdAt).toBe(originalEdge.createdAt);
+
+        const res = await mgr2.retrieve('Aurora Project', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'rehyd-u1' }],
+          topK: 5,
+        });
+        const targetHit = res.retrieved.find((t) => t.id === t2.id);
+        expect(targetHit).toBeDefined();
+        expect(targetHit!.scoreBreakdown.graphActivationScore).toBeGreaterThan(0);
+
+        // Soft-deleting t1 removes all 66 batch-written co_occurs edges for t1 while leaving t2's edge intact.
+        // Note: retrieve() above may also record a Hebbian memory-graph edge between t1 and t2, so assert
+        // specifically on `co:` co_occurs rows rather than total relations across all edge families.
+        await mgr2.getStore().softDelete(t1.id);
+        const remainingCoOccurs = await brain2.all<{ id: string }>(
+          `SELECT id FROM ${brain2.tables.knowledge_edges} WHERE brain_id = ? AND id LIKE 'co:%'`,
+          [brain2.brainId],
+        );
+        expect(remainingCoOccurs.map((r) => r.id)).toEqual([
+          `co:user:rehyd-u1:${t2.id}:cobalt-vault:zephyr-engine`,
+        ]);
+        expect(await kg2.getRelations('aurora-project', { direction: 'both', types: ['related_to'] })).toHaveLength(0);
+        const remaining = await kg2.getRelations('zephyr-engine', { direction: 'both', types: ['related_to'] });
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0].properties?.traceId).toBe(t2.id);
+      } finally {
+        await mgr2.shutdown();
+        await vs2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('completes encode() with enableGraphActivation inside an outer Brain.transaction() without deadlocking', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-nested-tx-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-nested-tx' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'nested-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('nested-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      try {
+        await brain.transaction(async () => {
+          await mgr.encode('Aurora Project connects with Zephyr Engine.', NEUTRAL, 'neutral', {
+            scope: 'user',
+            scopeId: 'tx-u1',
+            type: 'semantic',
+          });
+        });
+
+        const rels = await kg.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+        expect(rels).toHaveLength(1);
+        expect(rels[0].label).toBe('co_occurs');
+      } finally {
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('maintains secondary indexes and preserves createdAt in KnowledgeGraph.upsertEntityGraphBatch', async () => {
+    const kg = new KnowledgeGraph();
+    await kg.initialize();
+    const now = new Date().toISOString();
+
+    await kg.upsertEntityGraphBatch(
+      [
+        { id: 'e1', type: 'concept', label: 'Alpha', properties: {}, confidence: 1, source: { type: 'conversation', timestamp: now } },
+        { id: 'e2', type: 'concept', label: 'Beta', properties: {}, confidence: 1, source: { type: 'conversation', timestamp: now } },
+      ],
+      [
+        {
+          id: 'co:user:u1:t1:e1:e2',
+          sourceId: 'e1',
+          targetId: 'e2',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 1,
+          bidirectional: true,
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+          properties: { traceId: 't1', scopeKey: 'user:u1' },
+        },
+      ],
+    );
+
+    const e1Before = await kg.getEntity('e1');
+    const [rBefore] = await kg.getRelations('e1', { direction: 'both', types: ['related_to'] });
+    expect(e1Before?.label).toBe('Alpha');
+    expect(rBefore.id).toBe('co:user:u1:t1:e1:e2');
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    await kg.upsertEntityGraphBatch(
+      [{ id: 'e1', type: 'person', label: 'Alpha Renamed', properties: { v: 2 }, confidence: 0.9, source: { type: 'conversation', timestamp: new Date().toISOString() } }],
+      [
+        {
+          id: 'co:user:u1:t1:e1:e2',
+          sourceId: 'e1',
+          targetId: 'e2',
+          type: 'related_to',
+          label: 'co_occurs',
+          weight: 0.8,
+          bidirectional: true,
+          confidence: 0.9,
+          source: { type: 'conversation', timestamp: new Date().toISOString() },
+          properties: { traceId: 't1', scopeKey: 'user:u1' },
+        },
+      ],
+    );
+
+    const e1After = await kg.getEntity('e1');
+    const [rAfter] = await kg.getRelations('e1', { direction: 'both', types: ['related_to'] });
+    expect(e1After!.createdAt).toBe(e1Before!.createdAt);
+    expect(e1After!.label).toBe('Alpha Renamed');
+    expect(rAfter.createdAt).toBe(rBefore.createdAt);
+    expect(rAfter.weight).toBe(0.8);
+
+    // Type index moved cleanly from 'concept' to 'person'.
+    expect((await kg.queryEntities({ entityTypes: ['concept'] })).map((e) => e.id)).toEqual(['e2']);
+    expect((await kg.queryEntities({ entityTypes: ['person'] })).map((e) => e.id)).toEqual(['e1']);
+
+    expect(await kg.deleteRelation('co:user:u1:t1:e1:e2')).toBe(true);
+    expect(await kg.getRelations('e1')).toHaveLength(0);
+  });
+
+  it('commits KnowledgeGraph entity index updates atomically after async embedding generation', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const slowEmbedder = {
+      initialize: async () => {},
+      generateEmbeddings: async (req: { texts: string | string[] }) => {
+        await firstGate;
+        const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+        return {
+          embeddings: texts.map(() => [0.5, 0.5, 0, 0]),
+          modelId: 'slow-test',
+          providerId: 'test',
+          usage: { inputTokens: 0, totalTokens: 0 },
+        };
+      },
+      getEmbeddingModelInfo: async () => undefined,
+      getEmbeddingDimension: async () => 4,
+      checkHealth: async () => ({ isHealthy: true }),
+      shutdown: async () => {},
+    } as unknown as IEmbeddingManager;
+
+    const kg = new KnowledgeGraph({ embeddingManager: slowEmbedder });
+    await kg.initialize();
+    const now = new Date().toISOString();
+
+    // Seed e1 under concept / owner-a (precomputed embedding avoids hitting slowEmbedder).
+    await kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'e1',
+          type: 'concept',
+          label: 'Alpha',
+          properties: {},
+          embedding: [1, 0, 0, 0],
+          ownerId: 'owner-a',
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+        },
+      ],
+      [],
+    );
+
+    // Start batch 1 changing e1 to person / owner-b without an embedding (pauses on slowEmbedder).
+    const batch1 = kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'e1',
+          type: 'person',
+          label: 'Alpha Person',
+          properties: {},
+          ownerId: 'owner-b',
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+        },
+      ],
+      [],
+    );
+
+    // Interleave batch 2 storing e1 under location / owner-c while batch 1 awaits embedding generation.
+    await kg.upsertEntityGraphBatch(
+      [
+        {
+          id: 'e1',
+          type: 'location',
+          label: 'Alpha Place',
+          properties: {},
+          embedding: [0, 1, 0, 0],
+          ownerId: 'owner-c',
+          confidence: 1,
+          source: { type: 'conversation', timestamp: now },
+        },
+      ],
+      [],
+    );
+
+    releaseFirst();
+    await batch1;
+
+    const finalEntity = await kg.getEntity('e1');
+    expect(finalEntity?.type).toBe('person');
+    expect(finalEntity?.ownerId).toBe('owner-b');
+    expect(finalEntity?.embedding).toEqual([0.5, 0.5, 0, 0]);
+
+    // Internal type and owner secondary indexes must hold e1 ONLY under person / owner-b (zero stale C/A entries).
+    const entityByType = (kg as any).entityByType as Map<string, Set<string>>;
+    const entitiesByOwner = (kg as any).entitiesByOwner as Map<string, Set<string>>;
+    expect(entityByType.get('person')?.has('e1')).toBe(true);
+    expect(entityByType.get('location')?.has('e1')).toBe(false);
+    expect(entityByType.get('concept')?.has('e1')).toBe(false);
+    expect(entitiesByOwner.get('owner-b')?.has('e1')).toBe(true);
+    expect(entitiesByOwner.get('owner-c')?.has('e1')).toBe(false);
+    expect(entitiesByOwner.get('owner-a')?.has('e1')).toBe(false);
+  });
+
+  it('streams explicit caller-supplied entity lists above the extractor cap in bounded relation chunks', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-large-entities-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-large-entities' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'large-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('large-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch');
+      try {
+        // 70 explicit entities bypass HeuristicEntityExtractor's 50-entity cap and produce
+        // 70 * 69 / 2 = 2,415 pairs (> 2,000 relation batch budget).
+        const largeEntities = Array.from({ length: 70 }, (_, idx) => `Large Entity ${String(idx).padStart(2, '0')}`);
+        await mgr.encode('Caller supplied an explicit high-fanout entity list.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'large-u1',
+          type: 'semantic',
+          entities: largeEntities,
+        });
+
+        // 1 entity-only flush (70 entities) + 2 bounded relation flushes (2,000 + 415).
+        expect(batchSpy).toHaveBeenCalledTimes(3);
+        expect(batchSpy.mock.calls[0][0]).toHaveLength(70);
+        expect(batchSpy.mock.calls[0][1]).toHaveLength(0);
+        expect(batchSpy.mock.calls[1][0]).toHaveLength(0);
+        expect(batchSpy.mock.calls[1][1]).toHaveLength(2_000);
+        expect(batchSpy.mock.calls[2][0]).toHaveLength(0);
+        expect(batchSpy.mock.calls[2][1]).toHaveLength(415);
+
+        const stats = await kg.getStats();
+        expect(stats.totalEntities).toBe(70);
+        expect(stats.totalRelations).toBe(2_415);
+      } finally {
+        batchSpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a transient relation-chunk failure and continues flushing later chunks after a persistent chunk error', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-chunk-recovery-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-chunk-recovery' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'rec-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('rec-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const origBatch = kg.upsertEntityGraphBatch.bind(kg);
+      const largeEntities = Array.from({ length: 70 }, (_, idx) => `Recover Entity ${String(idx).padStart(2, '0')}`);
+
+      try {
+        // Case 1: transient failure on first attempt of relation chunk 0 succeeds on bounded retry.
+        let failOnce = true;
+        const retrySpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+          if (entities.length === 0 && relations.length === 2_000 && failOnce) {
+            failOnce = false;
+            throw new Error('transient chunk 0 lock');
+          }
+          return origBatch(entities, relations);
+        });
+
+        await mgr.encode('Transient failure on streamed chunk 0 recovers on retry.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'rec-u1',
+          type: 'semantic',
+          entities: largeEntities,
+        });
+        // 1 entity flush + 2 attempts for chunk 0 + 1 attempt for chunk 1 = 4 calls, all 2,415 edges persisted.
+        expect(retrySpy).toHaveBeenCalledTimes(4);
+        expect((await kg.getStats()).totalRelations).toBe(2_415);
+        retrySpy.mockRestore();
+
+        // Case 2: persistent batch failure on chunk 0 falls back to per-edge upsertRelation so
+        // healthy edges still persist, warns with the failed edge count, and still flushes chunk 1.
+        const persistEntities = Array.from({ length: 70 }, (_, idx) => `Persist Entity ${String(idx).padStart(2, '0')}`);
+        const origUpsertRelation = kg.upsertRelation.bind(kg);
+        let fallbackCalls = 0;
+        const persistSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+          if (entities.length === 0 && relations.length === 2_000) {
+            throw new Error('persistent chunk 0 failure');
+          }
+          return origBatch(entities, relations);
+        });
+        const relFallbackSpy = vi.spyOn(kg, 'upsertRelation').mockImplementation(async (relation) => {
+          fallbackCalls += 1;
+          if (fallbackCalls <= 5) {
+            return origUpsertRelation(relation);
+          }
+          throw new Error('edge write rejected');
+        });
+
+        try {
+          await mgr.encode('Persistent chunk 0 failure falls back per edge and still writes chunk 1.', NEUTRAL, 'neutral', {
+            scope: 'user',
+            scopeId: 'rec-u2',
+            type: 'semantic',
+            entities: persistEntities,
+          });
+          // 1 entity flush + 2 batch attempts for chunk 0 + 1 batch attempt for chunk 1 = 4 calls.
+          expect(persistSpy).toHaveBeenCalledTimes(4);
+          expect(relFallbackSpy).toHaveBeenCalledTimes(2_000);
+          // 5 recovered edges from chunk 0 + 415 edges from chunk 1 persisted on top of Case 1's 2,415 edges.
+          expect((await kg.getStats()).totalRelations).toBe(2_415 + 5 + 415);
+          expect(warnSpy).toHaveBeenCalledWith(
+            expect.stringContaining('entity-graph relation chunk 0 (1995 of 2000 edges)'),
+          );
+        } finally {
+          persistSpy.mockRestore();
+          relFallbackSpy.mockRestore();
+        }
+      } finally {
+        warnSpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to per-entity upserts on batch failure so healthy entities and their co_occurs edge still persist', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-layer1-entity-fallback-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'layer1-entity-fallback' });
+      const kg = new SqlKnowledgeGraph(brain);
+      await kg.initialize();
+      const vs = new InMemoryVectorStore();
+      await vs.initialize({ id: 'ef-vs', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm = new InMemoryWorkingMemory();
+      await wm.initialize('ef-wm');
+      const mgr = new CognitiveMemoryManager();
+      await mgr.initialize({
+        workingMemory: wm,
+        knowledgeGraph: kg,
+        vectorStore: vs,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const origBatch = kg.upsertEntityGraphBatch.bind(kg);
+      const origUpsertEntity = kg.upsertEntity.bind(kg);
+      const batchSpy = vi.spyOn(kg, 'upsertEntityGraphBatch').mockImplementation(async (entities, relations) => {
+        if (entities.some((e) => e.id === 'entity-broken')) {
+          throw new Error('simulated batch entity failure');
+        }
+        return origBatch(entities, relations);
+      });
+      const entitySpy = vi.spyOn(kg, 'upsertEntity').mockImplementation(async (entity) => {
+        if (entity.id === 'entity-broken') {
+          throw new Error('simulated single entity failure');
+        }
+        return origUpsertEntity(entity);
+      });
+
+      try {
+        const trace = await mgr.encode('Entity Alpha links to Entity Broken and Entity Gamma.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'err-u1',
+          type: 'semantic',
+          entities: ['Entity Alpha', 'Entity Broken', 'Entity Gamma'],
+        });
+
+        expect((await kg.getEntity('entity-alpha'))?.label).toBe('Entity Alpha');
+        expect((await kg.getEntity('entity-gamma'))?.label).toBe('Entity Gamma');
+        expect(await kg.getEntity('entity-broken')).toBeUndefined();
+
+        const survivingEdges = await brain.all<{ id: string }>(
+          `SELECT id FROM ${brain.tables.knowledge_edges} WHERE brain_id = ? AND id LIKE 'co:%'`,
+          [brain.brainId],
+        );
+        expect(survivingEdges.map((r) => r.id)).toEqual([
+          `co:user:err-u1:${trace.id}:entity-alpha:entity-gamma`,
+        ]);
+      } finally {
+        batchSpy.mockRestore();
+        entitySpy.mockRestore();
+        await mgr.shutdown();
+        await vs.shutdown();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps KnowledgeGraph.upsertEntity synchronous without embedding wait, snapshots inputs, and stamps commit-time updatedAt', async () => {
+    let releaseEmbed!: () => void;
+    const embedGate = new Promise<void>((resolve) => {
+      releaseEmbed = resolve;
+    });
+    const embeddedTexts: string[] = [];
+    const slowEmbedder = {
+      initialize: async () => {},
+      generateEmbeddings: async (req: { texts: string | string[] }) => {
+        const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+        embeddedTexts.push(...texts);
+        await embedGate;
+        return {
+          embeddings: texts.map(() => [0.25, 0.75, 0, 0]),
+          modelId: 'slow-test',
+          providerId: 'test',
+          usage: { inputTokens: 0, totalTokens: 0 },
+        };
+      },
+      getEmbeddingModelInfo: async () => undefined,
+      getEmbeddingDimension: async () => 4,
+      checkHealth: async () => ({ isHealthy: true }),
+      shutdown: async () => {},
+    } as unknown as IEmbeddingManager;
+
+    const kg = new KnowledgeGraph({ embeddingManager: slowEmbedder });
+    await kg.initialize();
+    const now = new Date().toISOString();
+
+    // 1. Supplied embedding commits synchronously before yielding, so an immediate clear() empties it.
+    const syncUpsert = kg.upsertEntity({
+      id: 'sync-e1',
+      type: 'concept',
+      label: 'Sync Entity',
+      properties: {},
+      embedding: [1, 0, 0, 0],
+      confidence: 1,
+      source: { type: 'conversation', timestamp: now },
+    });
+    await kg.clear();
+    await syncUpsert;
+    expect(await kg.getEntity('sync-e1')).toBeUndefined();
+
+    // 2. Deep-snapshot ALL batch entity + relation inputs upfront before the first async wait,
+    // and stamp commit-time updatedAt (>= createdAt) for both awaited and later sync entities.
+    const mutableInput = {
+      id: 'snap-e1',
+      type: 'concept' as const,
+      label: 'Original Label',
+      properties: { tag: 'v1', topic: { name: 'Original Topic' } },
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+    };
+    const laterSyncEntity = {
+      id: 'snap-e2',
+      type: 'concept' as const,
+      label: 'Original E2',
+      properties: { phase: 'initial' },
+      embedding: [0, 0, 1, 0],
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+    };
+    const mutableRelation = {
+      id: 'rel-snap-1-2',
+      sourceId: 'snap-e1',
+      targetId: 'snap-e2',
+      type: 'related_to' as const,
+      label: 'co_occurs',
+      weight: 1,
+      bidirectional: true,
+      confidence: 1,
+      source: { type: 'conversation' as const, timestamp: now },
+      properties: { nested: { flag: 'original' } },
+    };
+    const waitingBatch = kg.upsertEntityGraphBatch([mutableInput, laterSyncEntity], [mutableRelation]);
+
+    // Mutate nested entity properties, later sync entity, and relation target/properties mid-wait.
+    mutableInput.label = 'Mutated Label';
+    mutableInput.properties.tag = 'v2';
+    mutableInput.properties.topic.name = 'Mutated Topic';
+    laterSyncEntity.label = 'Mutated E2';
+    mutableRelation.targetId = 'snap-e3';
+    mutableRelation.properties.nested.flag = 'mutated';
+
+    // Another writer creates BOTH snap-e1 and snap-e2 AFTER waitingBatch started, giving them later createdAt values.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await kg.upsertEntity({
+      id: 'snap-e1',
+      type: 'concept',
+      label: 'Interleaved Creator 1',
+      properties: {},
+      embedding: [0, 1, 0, 0],
+      confidence: 1,
+      source: { type: 'conversation', timestamp: new Date().toISOString() },
+    });
+    await kg.upsertEntity({
+      id: 'snap-e2',
+      type: 'concept',
+      label: 'Interleaved Creator 2',
+      properties: {},
+      embedding: [0, 1, 0, 0],
+      confidence: 1,
+      source: { type: 'conversation', timestamp: new Date().toISOString() },
+    });
+    const createdByInterleaved1 = (await kg.getEntity('snap-e1'))!.createdAt;
+    const createdByInterleaved2 = (await kg.getEntity('snap-e2'))!.createdAt;
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    releaseEmbed();
+    await waitingBatch;
+
+    const stored1 = await kg.getEntity('snap-e1');
+    expect(stored1).toBeDefined();
+    expect(embeddedTexts[0]).toContain('Original Label');
+    expect(embeddedTexts[0]).toContain('Original Topic');
+    expect(stored1!.label).toBe('Original Label');
+    expect(stored1!.properties).toEqual({ tag: 'v1', topic: { name: 'Original Topic' } });
+    expect(stored1!.embedding).toEqual([0.25, 0.75, 0, 0]);
+    expect(stored1!.createdAt).toBe(createdByInterleaved1);
+    expect(new Date(stored1!.updatedAt).getTime()).toBeGreaterThanOrEqual(new Date(stored1!.createdAt).getTime());
+
+    const stored2 = await kg.getEntity('snap-e2');
+    expect(stored2).toBeDefined();
+    expect(stored2!.label).toBe('Original E2');
+    expect(stored2!.createdAt).toBe(createdByInterleaved2);
+    expect(new Date(stored2!.updatedAt).getTime()).toBeGreaterThanOrEqual(new Date(stored2!.createdAt).getTime());
+
+    const storedRels = await kg.getRelations('snap-e1', { direction: 'both', types: ['related_to'] });
+    expect(storedRels).toHaveLength(1);
+    expect(storedRels[0].targetId).toBe('snap-e2');
+    expect(storedRels[0].properties).toEqual({ nested: { flag: 'original' } });
   });
 });

@@ -84,44 +84,159 @@ export class KnowledgeGraph implements IKnowledgeGraph {
   async upsertEntity(
     entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }
   ): Promise<KnowledgeEntity> {
-    const now = new Date().toISOString();
-    const existing = entityInput.id ? this.entities.get(entityInput.id) : undefined;
+    const id = entityInput.id || `entity-${uuidv4()}`;
+    const snapshot = this.snapshotEntityInput(entityInput);
+    // Keep upserts synchronous before yielding when no embedding generation is needed so
+    // an immediate `clear()` after starting `upsertEntity(...)` is not outraced by a resume.
+    if (snapshot.embedding || !this.embeddingManager) {
+      const entity = this.commitEntitySync(id, snapshot, snapshot.embedding, new Date().toISOString());
+      this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
+      return entity;
+    }
+    const embedding = await this.resolveEntityEmbedding(id, snapshot);
+    const entity = this.commitEntitySync(id, snapshot, embedding, new Date().toISOString());
+    this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
+    return entity;
+  }
 
+  /**
+   * Deep-snapshots a `Record<string, unknown>` via `structuredClone` when available, falling back
+   * to a cycle-safe recursive copy of arrays, Dates, and plain objects when non-cloneable values
+   * (such as functions or custom instances) are present.
+   */
+  private cloneRecord(record: Record<string, unknown>): Record<string, unknown> {
+    if (!record || typeof record !== 'object') return {};
+    if (typeof structuredClone === 'function') {
+      try {
+        return structuredClone(record);
+      } catch {
+        // Fall through to recursive copy for records containing non-cloneable values.
+      }
+    }
+    const seen = new WeakMap<object, unknown>();
+    const cloneValue = (value: unknown): unknown => {
+      if (value === null || typeof value !== 'object') return value;
+      if (seen.has(value)) return seen.get(value);
+      if (Array.isArray(value)) {
+        const arr: unknown[] = [];
+        seen.set(value, arr);
+        for (const item of value) arr.push(cloneValue(item));
+        return arr;
+      }
+      if (value instanceof Date) return new Date(value.getTime());
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        const obj: Record<string, unknown> = {};
+        seen.set(value, obj);
+        for (const [k, v] of Object.entries(value)) {
+          obj[k] = cloneValue(v);
+        }
+        return obj;
+      }
+      return value;
+    };
+    return cloneValue(record) as Record<string, unknown>;
+  }
+
+  /**
+   * Deep-snapshots mutable input fields (including nested `properties` and `metadata`) before
+   * any async embedding generation so caller mutations during the `await` cannot cause stored
+   * entity fields to diverge from the generated vector.
+   */
+  private snapshotEntityInput(
+    entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
+  ): Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId } {
+    return {
+      ...entityInput,
+      properties: this.cloneRecord(entityInput.properties),
+      source: { ...entityInput.source },
+      ...(entityInput.embedding ? { embedding: [...entityInput.embedding] } : {}),
+      ...(entityInput.tags ? { tags: [...entityInput.tags] } : {}),
+      ...(entityInput.metadata ? { metadata: this.cloneRecord(entityInput.metadata) } : {}),
+    };
+  }
+
+  /**
+   * Captures an immutable snapshot of a relation input (including nested `properties`) before
+   * any async embedding wait in {@link upsertEntityGraphBatch}.
+   */
+  private snapshotRelationInput(
+    relationInput: Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId },
+  ): Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId } {
+    return {
+      ...relationInput,
+      source: { ...relationInput.source },
+      ...(relationInput.properties ? { properties: this.cloneRecord(relationInput.properties) } : {}),
+    };
+  }
+
+  /**
+   * Generates a missing embedding via the configured `embeddingManager` before any in-memory
+   * map or secondary-index mutation runs, so concurrent upserts cannot interleave between
+   * stale-index removal and entity storage.
+   */
+  private async resolveEntityEmbedding(
+    id: EntityId,
+    entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
+  ): Promise<number[] | undefined> {
+    if (entityInput.embedding || !this.embeddingManager) {
+      return entityInput.embedding;
+    }
+    try {
+      const embedResult = await this.embeddingManager.generateEmbeddings({
+        texts: `${entityInput.label} ${JSON.stringify(entityInput.properties)}`,
+      });
+      return embedResult.embeddings[0];
+    } catch (error) {
+      this.logger?.warn?.('Failed to generate entity embedding', { entityId: id, error });
+      return undefined;
+    }
+  }
+
+  /**
+   * Synchronously reads the current entity, removes stale type/owner index memberships,
+   * stores the replacement, and updates secondary indexes with no `await` between steps.
+   */
+  private commitEntitySync(
+    id: EntityId,
+    entityInput: Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId },
+    embedding: number[] | undefined,
+    now: string,
+  ): KnowledgeEntity {
+    const existing = this.entities.get(id);
     const entity: KnowledgeEntity = {
       ...entityInput,
-      id: entityInput.id || `entity-${uuidv4()}`,
+      id,
+      ...(embedding !== undefined ? { embedding } : {}),
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
 
-    // Generate embedding if not provided and embedding manager available
-    if (!entity.embedding && this.embeddingManager) {
-      try {
-        const embedResult = await this.embeddingManager.generateEmbeddings({
-          texts: `${entity.label} ${JSON.stringify(entity.properties)}`,
-        });
-        entity.embedding = embedResult.embeddings[0];
-      } catch (error) {
-        this.logger?.warn?.('Failed to generate entity embedding', { entityId: entity.id, error });
-      }
+    if (existing && existing.type !== entity.type) {
+      this.entityByType.get(existing.type)?.delete(entity.id);
+    }
+    if (existing?.ownerId && existing.ownerId !== entity.ownerId) {
+      this.entitiesByOwner.get(existing.ownerId)?.delete(entity.id);
     }
 
     this.entities.set(entity.id, entity);
 
-    // Update indexes
-    if (!this.entityByType.has(entity.type)) {
-      this.entityByType.set(entity.type, new Set());
+    let typeSet = this.entityByType.get(entity.type);
+    if (!typeSet) {
+      typeSet = new Set();
+      this.entityByType.set(entity.type, typeSet);
     }
-    this.entityByType.get(entity.type)!.add(entity.id);
+    typeSet.add(entity.id);
 
     if (entity.ownerId) {
-      if (!this.entitiesByOwner.has(entity.ownerId)) {
-        this.entitiesByOwner.set(entity.ownerId, new Set());
+      let ownerSet = this.entitiesByOwner.get(entity.ownerId);
+      if (!ownerSet) {
+        ownerSet = new Set();
+        this.entitiesByOwner.set(entity.ownerId, ownerSet);
       }
-      this.entitiesByOwner.get(entity.ownerId)!.add(entity.id);
+      ownerSet.add(entity.id);
     }
 
-    this.logger?.debug?.('Entity upserted', { entityId: entity.id, type: entity.type });
     return entity;
   }
 
@@ -292,6 +407,81 @@ export class KnowledgeGraph implements IKnowledgeGraph {
 
   async deleteRelation(id: RelationId): Promise<boolean> {
     return this.removeRelationSync(id);
+  }
+
+  /**
+   * Batch upsert entities and relations in a single in-memory pass (entities first, then relations).
+   *
+   * Preserves `createdAt` on existing entities and relations, keeps all secondary indexes
+   * (`entityByType`, `entitiesByOwner`, `relationsBySource`, `relationsByTarget`,
+   * `coOccursByTraceId`, `coOccursByScopeKey`) in sync, and treats empty inputs as a no-op.
+   */
+  async upsertEntityGraphBatch(
+    entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
+    relations: ReadonlyArray<Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId }>,
+  ): Promise<void> {
+    if (entities.length === 0 && relations.length === 0) return;
+
+    const batchNow = new Date().toISOString();
+    // Snapshot every entity and relation input upfront before any async embedding wait so
+    // caller mutations to later entries or relations mid-batch cannot alter committed data.
+    const entitySnapshots = entities.map((entityInput) => ({
+      id: entityInput.id || `entity-${uuidv4()}`,
+      snapshot: this.snapshotEntityInput(entityInput),
+    }));
+    const relationSnapshots = relations.map((relationInput) => ({
+      id: relationInput.id || `rel-${uuidv4()}`,
+      snapshot: this.snapshotRelationInput(relationInput),
+    }));
+
+    let awaitedEmbedding = false;
+
+    for (const { id, snapshot } of entitySnapshots) {
+      if (!snapshot.embedding && this.embeddingManager) {
+        // Generate any missing embedding from the immutable snapshot before reading
+        // `this.entities` or mutating secondary indexes, then stamp `updatedAt` at
+        // commit time so it is never earlier than a concurrent writer's `createdAt`.
+        awaitedEmbedding = true;
+        const embedding = await this.resolveEntityEmbedding(id, snapshot);
+        this.commitEntitySync(id, snapshot, embedding, new Date().toISOString());
+      } else {
+        const syncNow = awaitedEmbedding ? new Date().toISOString() : batchNow;
+        this.commitEntitySync(id, snapshot, snapshot.embedding, syncNow);
+      }
+    }
+
+    const relationNow = awaitedEmbedding ? new Date().toISOString() : batchNow;
+
+    for (const { id, snapshot: relationInput } of relationSnapshots) {
+      const previous = this.relations.get(id);
+      if (previous) {
+        this.relationsBySource.get(previous.sourceId)?.delete(id);
+        this.relationsByTarget.get(previous.targetId)?.delete(id);
+        this.unindexCoOccurs(previous);
+      }
+      const relation: KnowledgeRelation = {
+        ...relationInput,
+        id,
+        createdAt: previous?.createdAt || relationNow,
+      };
+      this.relations.set(id, relation);
+
+      let sourceSet = this.relationsBySource.get(relation.sourceId);
+      if (!sourceSet) {
+        sourceSet = new Set();
+        this.relationsBySource.set(relation.sourceId, sourceSet);
+      }
+      sourceSet.add(id);
+
+      let targetSet = this.relationsByTarget.get(relation.targetId);
+      if (!targetSet) {
+        targetSet = new Set();
+        this.relationsByTarget.set(relation.targetId, targetSet);
+      }
+      targetSet.add(id);
+
+      this.indexCoOccurs(relation);
+    }
   }
 
   // ============================================================================

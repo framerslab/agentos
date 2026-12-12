@@ -19,6 +19,9 @@
  * @module memory/store/SqlKnowledgeGraph
  */
 
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { activeTransactionOf, runWithSavepoint } from './adapterTransactionLock.js';
+import { heldBarrier } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IKnowledgeGraph,
@@ -177,6 +180,13 @@ export function storedCopyTraceId(properties: string | null | undefined): string
 
 /** The columns `recordMemory` writes, in order. */
 const MEMORY_NODE_COLUMNS = ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'];
+
+/**
+ * Maximum rows per multi-row INSERT statement in {@link SqlKnowledgeGraph.upsertEntityGraphBatch}.
+ * Both `knowledge_nodes` and `knowledge_edges` bind 9 parameters per row (`50 * 9 = 450`),
+ * staying well below SQLite's conservative 999-parameter limit and PostgreSQL's 65,535 limit.
+ */
+const BATCH_UPSERT_CHUNK_SIZE = 50;
 
 /** `text` with the characters `LIKE ... ESCAPE '!'` reads as wildcards or as its escape (`%`, `_`, `!`) escaped. */
 function likeLiteral(text: string): string {
@@ -623,6 +633,177 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       [this.brain.brainId, id],
     );
     return result.changes > 0;
+  }
+
+  // =========================================================================
+  // Batch Operations
+  // =========================================================================
+
+  /**
+   * Batch upsert entities and relations in a single database transaction using
+   * chunked multi-row `INSERT ... ON CONFLICT (brain_id, id) DO UPDATE SET ...`
+   * statements (50 rows / 450 bind parameters per statement).
+   *
+   * Eliminates per-row `SELECT *` roundtrips and per-item autocommit fsyncs while
+   * preserving `created_at` on existing rows (by omitting `created_at` from the
+   * `DO UPDATE SET` list) and keeping entities-before-relations ordering so foreign
+   * keys on `knowledge_edges` are always satisfied.
+   *
+   * Works identically on SQLite (better-sqlite3 / sql.js) and PostgreSQL. Duplicate
+   * IDs within the same batch are collapsed last-write-wins before SQL generation so
+   * PostgreSQL never raises `ON CONFLICT DO UPDATE command cannot affect row a second time`,
+   * and rows are sorted deterministically by conflict key (`id`) so concurrent PostgreSQL
+   * connections touching overlapping entities in opposite input orders acquire locks in
+   * identical order and never deadlock.
+   *
+   * When already running inside an outer `Brain.transaction()` (outside a write-barrier
+   * holder), reuses the active transaction handle inside a serialized `SAVEPOINT` on every
+   * dialect so partial chunks roll back atomically on error without deadlocking SQLite's
+   * transaction queue or opening an overlapping PostgreSQL transaction. Inside a write-barrier
+   * holder (`heldBarrier`), delegates to `this.brain.transaction()` so the routing view runs
+   * its own frame-queued savepoint.
+   */
+  async upsertEntityGraphBatch(
+    entities: ReadonlyArray<Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id?: EntityId }>,
+    relations: ReadonlyArray<Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id?: RelationId }>,
+  ): Promise<void> {
+    if (entities.length === 0 && relations.length === 0) return;
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const brainId = this.brain.brainId;
+
+    // Collapse duplicate IDs within the batch (last-write-wins, matching sequential
+    // upsert semantics) so no multi-row INSERT statement ever targets the same
+    // `(brain_id, id)` twice (required by PostgreSQL's ON CONFLICT DO UPDATE).
+    const dedupedEntities = new Map<
+      EntityId,
+      Omit<KnowledgeEntity, 'id' | 'createdAt' | 'updatedAt'> & { id: EntityId }
+    >();
+    for (const entity of entities) {
+      const id = entity.id ?? uuid();
+      dedupedEntities.set(id, { ...entity, id });
+    }
+
+    const dedupedRelations = new Map<
+      RelationId,
+      Omit<KnowledgeRelation, 'id' | 'createdAt'> & { id: RelationId }
+    >();
+    for (const relation of relations) {
+      const id = relation.id ?? uuid();
+      dedupedRelations.set(id, { ...relation, id });
+    }
+
+    // Sort by primary-key `id` ascending so concurrent PostgreSQL connections ingesting
+    // overlapping entities/relations in different input orders always acquire row locks
+    // in the same deterministic order and cannot deadlock.
+    const entityList = [...dedupedEntities.values()].sort((a, b) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    );
+    const relationList = [...dedupedRelations.values()].sort((a, b) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    );
+
+    const writeAll = async (trx: StorageAdapter): Promise<void> => {
+      // 1. Upsert entities first so knowledge_edges foreign keys are satisfied.
+      for (let offset = 0; offset < entityList.length; offset += BATCH_UPSERT_CHUNK_SIZE) {
+        const chunk = entityList.slice(offset, offset + BATCH_UPSERT_CHUNK_SIZE);
+        const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const params: unknown[] = [];
+        for (const entity of chunk) {
+          const extended: ExtendedNodeFields = {
+            _props: entity.properties,
+            _ownerId: entity.ownerId,
+            _tags: entity.tags,
+            _metadata: entity.metadata,
+            _updatedAt: now,
+          };
+          const embeddingBlob = entity.embedding
+            ? this.brain.features.blobCodec.encode(entity.embedding)
+            : null;
+          params.push(
+            brainId,
+            entity.id,
+            entity.type,
+            entity.label,
+            JSON.stringify(extended),
+            embeddingBlob,
+            entity.confidence,
+            JSON.stringify(entity.source),
+            nowMs,
+          );
+        }
+        await trx.run(
+          `INSERT INTO ${this.tables.knowledge_nodes}
+             (brain_id, id, type, label, properties, embedding, confidence, source, created_at)
+           VALUES ${valuesSql}
+           ON CONFLICT (brain_id, id) DO UPDATE SET
+             type = excluded.type,
+             label = excluded.label,
+             properties = excluded.properties,
+             embedding = excluded.embedding,
+             confidence = excluded.confidence,
+             source = excluded.source`,
+          params,
+        );
+      }
+
+      // 2. Upsert relations.
+      for (let offset = 0; offset < relationList.length; offset += BATCH_UPSERT_CHUNK_SIZE) {
+        const chunk = relationList.slice(offset, offset + BATCH_UPSERT_CHUNK_SIZE);
+        const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const params: unknown[] = [];
+        for (const relation of chunk) {
+          const extended: ExtendedEdgeFields = {
+            _label: relation.label,
+            _properties: relation.properties,
+            _confidence: relation.confidence,
+            _source: relation.source,
+            _validFrom: relation.validFrom,
+            _validTo: relation.validTo,
+          };
+          params.push(
+            brainId,
+            relation.id,
+            relation.sourceId,
+            relation.targetId,
+            relation.type,
+            relation.weight,
+            relation.bidirectional ? 1 : 0,
+            JSON.stringify(extended),
+            nowMs,
+          );
+        }
+        await trx.run(
+          `INSERT INTO ${this.tables.knowledge_edges}
+             (brain_id, id, source_id, target_id, type, weight, bidirectional, metadata, created_at)
+           VALUES ${valuesSql}
+           ON CONFLICT (brain_id, id) DO UPDATE SET
+             source_id = excluded.source_id,
+             target_id = excluded.target_id,
+             type = excluded.type,
+             weight = excluded.weight,
+             bidirectional = excluded.bidirectional,
+             metadata = excluded.metadata`,
+          params,
+        );
+      }
+    };
+
+    // Inside an active write-barrier holder (`heldBarrier`), `this.brain.transaction()` routes
+    // through `routedAdapter`'s frame-queued savepoint on the holder's connection. Outside a
+    // barrier holder, look up any active `Brain.transaction()` handle (normalizing routed
+    // PostgreSQL aliases via `activeTransactionOf`) and wrap the batch in a serialized SQL
+    // savepoint on every dialect so a partial failure rolls back cleanly without deadlocking
+    // SQLite or escaping the caller's PostgreSQL transaction.
+    const adapter = this.brain.adapter;
+    const activeTrx = adapter && !heldBarrier(adapter) ? activeTransactionOf(adapter) : undefined;
+    if (activeTrx) {
+      await runWithSavepoint(activeTrx, writeAll);
+      return;
+    }
+
+    await this.brain.transaction(writeAll);
   }
 
   // =========================================================================

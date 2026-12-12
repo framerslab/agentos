@@ -14,7 +14,7 @@
  * @internal
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import type { StorageAdapter, StorageParameters } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf } from './adapterAlias.js';
 
 /** A lock held by the work it runs; `held` turns false once that work has settled. */
@@ -82,4 +82,239 @@ export function withAdapterTransactionLock<T>(adapter: StorageAdapter, work: () 
   };
   tails.set(physical, run.then(release, release));
   return run;
+}
+
+/** Error thrown when a queued or late statement tries to execute after its `Brain.transaction()` callback settled. */
+const TRANSACTION_SETTLED_ERROR =
+  'the Brain transaction this statement belonged to has settled: the statement was refused so it cannot run outside the transaction';
+
+/** Per-invocation queue and lifecycle state for one `Brain.transaction()` call. */
+interface TransactionSession {
+  readonly rawTrx: StorageAdapter;
+  tail: Promise<void>;
+  closed: boolean;
+}
+
+/** An active `Brain.transaction()` handle for a physical adapter in the current async context. */
+interface ActiveTransaction {
+  readonly adapter: StorageAdapter;
+  readonly session: TransactionSession;
+  active: boolean;
+}
+
+/**
+ * Active `Brain.transaction()` handles in the current async context, innermost first.
+ * Made lazily on the first `Brain.transaction()` call.
+ */
+let activeTransactions: AsyncLocalStorage<readonly ActiveTransaction[]> | undefined;
+
+/** A savepoint held by the running work on a transaction session. */
+interface HeldSavepoint {
+  readonly session: TransactionSession;
+  held: boolean;
+}
+
+/** Fallback per-handle sessions for direct `runWithSavepoint` calls outside `runWithActiveTransaction`. */
+const standaloneSessions = new WeakMap<StorageAdapter, TransactionSession>();
+
+/** Savepoints held by the current async context so nested savepoints and in-savepoint writes never deadlock. */
+let heldSavepoints: AsyncLocalStorage<readonly HeldSavepoint[]> | undefined;
+
+/** Monotonic sequence for savepoint names so nested or sequential savepoints never collide. */
+let savepointSeq = 0;
+
+/** Whether the current async context is executing inside an active savepoint on `session`. */
+function isInsideSavepoint(session: TransactionSession): boolean {
+  return Boolean(heldSavepoints?.getStore()?.some((entry) => entry.session === session && entry.held));
+}
+
+/**
+ * Enqueues `task` onto `session`'s FIFO queue. Refuses immediately if `session` is already closed,
+ * and re-checks `session.closed` after waiting behind any prior in-flight operation so no queued
+ * statement can reach the underlying connection after `COMMIT` or `ROLLBACK` begins.
+ */
+function enqueueOnSession<T>(session: TransactionSession, task: () => Promise<T>): Promise<T> {
+  if (session.closed) {
+    return Promise.reject(new Error(TRANSACTION_SETTLED_ERROR));
+  }
+  const run = session.tail.then(() => {
+    if (session.closed) {
+      throw new Error(TRANSACTION_SETTLED_ERROR);
+    }
+    return task();
+  });
+  session.tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/**
+ * Returns a transparent proxy over `session.rawTrx` whose `run`/`get`/`all`/`exec`/`batch` methods
+ * serialize with {@link runWithSavepoint} on the same session when called outside an active
+ * savepoint context, and reject once `session` has settled.
+ */
+function guardTransactionHandle(session: TransactionSession): StorageAdapter {
+  const runSerialized = <R>(op: () => Promise<R>): Promise<R> => {
+    if (session.closed) {
+      return Promise.reject(new Error(TRANSACTION_SETTLED_ERROR));
+    }
+    return isInsideSavepoint(session) ? op() : enqueueOnSession(session, op);
+  };
+  return new Proxy(session.rawTrx, {
+    get(target, property) {
+      if (property === 'run' && typeof target.run === 'function') {
+        return (sql: string, params?: StorageParameters) => runSerialized(() => target.run(sql, params));
+      }
+      if (property === 'get' && typeof target.get === 'function') {
+        return <R = unknown>(sql: string, params?: StorageParameters) =>
+          runSerialized(() => target.get<R>(sql, params));
+      }
+      if (property === 'all' && typeof target.all === 'function') {
+        return <R = unknown>(sql: string, params?: StorageParameters) =>
+          runSerialized(() => target.all<R>(sql, params));
+      }
+      if (property === 'exec' && typeof target.exec === 'function') {
+        return (sql: string) => runSerialized(() => target.exec(sql));
+      }
+      if (property === 'batch') {
+        const own = Reflect.get(target, property, target) as unknown;
+        if (typeof own !== 'function') return own;
+        return (operations: unknown) =>
+          runSerialized(() => (own as (ops: unknown) => Promise<unknown>).call(target, operations));
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/**
+ * Runs `work` while recording `trx` as the active transaction for `adapter` in this async context.
+ * Uses a per-invocation session so closing one transaction never affects later transactions on an
+ * adapter (such as SQLite) that reuses the same handle object.
+ *
+ * When `options.guard` is not `false`, passes a guarded view of `trx` to `work` whose direct
+ * `run`/`get`/`all`/`exec`/`batch` calls share the same FIFO queue as {@link runWithSavepoint},
+ * preventing concurrent direct writes on `trx` from overlapping with or being undone by a batch
+ * savepoint rollback. Once `work` settles (resolves or rejects), the session closes immediately
+ * so not-yet-started queued operations are refused and any already in-flight statement completes
+ * before `adapter.transaction()` runs `COMMIT` or `ROLLBACK`.
+ *
+ * @internal
+ */
+export function runWithActiveTransaction<T>(
+  adapter: StorageAdapter,
+  trx: StorageAdapter,
+  work: (trx: StorageAdapter) => Promise<T>,
+  options?: { guard?: boolean },
+): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  activeTransactions ??= new AsyncLocalStorage<readonly ActiveTransaction[]>();
+  const store = activeTransactions;
+  const current = store.getStore() ?? [];
+  const session: TransactionSession = { rawTrx: trx, tail: Promise.resolve(), closed: false };
+  const entry: ActiveTransaction = { adapter: physical, session, active: true };
+  const guarded = options?.guard !== false;
+  const handle = guarded ? guardTransactionHandle(session) : trx;
+  return store.run([entry, ...current], async () => {
+    try {
+      return await work(handle);
+    } finally {
+      entry.active = false;
+      session.closed = true;
+      // Drain any already in-flight operation before returning so COMMIT/ROLLBACK never races it;
+      // queued operations that have not started see `session.closed === true` and reject immediately.
+      for (;;) {
+        const tail = session.tail;
+        await tail;
+        if (tail === session.tail) break;
+      }
+    }
+  });
+}
+
+/**
+ * Returns the active `Brain.transaction()` handle for `adapter` in the current async context,
+ * or `undefined` when outside a `Brain.transaction()` callback.
+ *
+ * @internal
+ */
+export function activeTransactionOf(adapter: StorageAdapter): StorageAdapter | undefined {
+  const held = activeTransactions?.getStore();
+  if (!held || held.length === 0) return undefined;
+  const physical = physicalAdapterOf(adapter);
+  return held.find((entry) => entry.adapter === physical && entry.active)?.session.rawTrx;
+}
+
+/**
+ * Runs `work` inside a SQL `SAVEPOINT` on `trx`, sharing a FIFO queue with direct statements
+ * on the guarded `Brain.transaction()` handle so concurrent writes never overlap with or get
+ * undone by a savepoint rollback, and sibling savepoints never interleave LIFO lifecycles.
+ * Nested calls from within `work` on the same session execute immediately as inner savepoints
+ * without deadlocking.
+ *
+ * Works identically on SQLite (`better-sqlite3` / `sql.js`) and PostgreSQL. On failure, rolls back
+ * to and releases the savepoint so partial writes are undone and the outer transaction remains usable.
+ *
+ * @internal
+ */
+export function runWithSavepoint<T>(
+  trx: StorageAdapter,
+  work: (trx: StorageAdapter) => Promise<T>,
+): Promise<T> {
+  const activeSession = activeTransactions
+    ?.getStore()
+    ?.find((entry) => entry.session.rawTrx === trx && entry.active)?.session;
+
+  let session = activeSession;
+  if (!session) {
+    session = standaloneSessions.get(trx);
+    if (!session) {
+      session = { rawTrx: trx, tail: Promise.resolve(), closed: false };
+      standaloneSessions.set(trx, session);
+    }
+  }
+
+  const execute = async (): Promise<T> => {
+    const sp = `agentos_sp_${++savepointSeq}`;
+    await trx.run(`SAVEPOINT ${sp}`);
+    try {
+      const result = await work(trx);
+      await trx.run(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (error) {
+      try {
+        await trx.run(`ROLLBACK TO SAVEPOINT ${sp}`);
+        await trx.run(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // Outer transaction already aborted or closed.
+      }
+      throw error;
+    }
+  };
+
+  heldSavepoints ??= new AsyncLocalStorage<readonly HeldSavepoint[]>();
+  const store = heldSavepoints;
+  const held = store.getStore() ?? [];
+  if (held.some((entry) => entry.session === session && entry.held)) {
+    if (session.closed) {
+      return Promise.reject(new Error(TRANSACTION_SETTLED_ERROR));
+    }
+    return execute();
+  }
+
+  const targetSession = session;
+  const entry: HeldSavepoint = { session: targetSession, held: false };
+  return enqueueOnSession(targetSession, () => {
+    entry.held = true;
+    return store.run([...held, entry], async () => {
+      try {
+        return await execute();
+      } finally {
+        entry.held = false;
+      }
+    });
+  });
 }
