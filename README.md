@@ -1,0 +1,207 @@
+<div align="center">
+
+<a href="https://agentos.sh">
+  <img src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/agentos-primary-no-tagline-transparent-2x.png" alt="AgentOS — Open-Source TypeScript Runtime for Persistent AI Agents (GMIs)" height="100" />
+</a>
+
+# AgentOS — Open-Source TypeScript Runtime for Persistent AI Agents (GMIs)
+
+**Open-source TypeScript runtime for AI agents that remember across sessions, adapt personality and mood, orchestrate multi-agent teams, and forge tools at runtime.**
+
+[![npm](https://img.shields.io/npm/v/@framers/agentos?style=flat-square&logo=npm&color=cb3837)](https://www.npmjs.com/package/@framers/agentos)
+[![CI](https://img.shields.io/github/actions/workflow/status/framerslab/agentos/ci.yml?branch=master&style=flat-square&logo=github&label=CI)](https://github.com/framerslab/agentos/actions/workflows/ci.yml)
+[![GitHub stars](https://img.shields.io/github/stars/framerslab/agentos?style=flat-square&logo=github)](https://github.com/framerslab/agentos)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://github.com/framerslab/agentos/blob/master/LICENSE)
+[![NVIDIA Inception](https://img.shields.io/badge/NVIDIA_Inception-Member-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://www.nvidia.com/en-us/startups/)
+
+[**Quick Start**](#quick-start) · [**Docs**](https://docs.agentos.sh) · [**Benchmarks**](#benchmarks) · [**Examples**](#examples) · [**Workbench**](https://github.com/framerslab/agentos-workbench) · [Website](https://agentos.sh) · [Discord](https://wilds.ai/discord)
+
+</div>
+
+---
+
+- **Verified Memory Accuracy:** **85.6%** on LongMemEval-S (`$0.0090`/correct, `3.6s` p50) and **70.2%** on LongMemEval-M (`1.5M`-token / 500-session haystacks) on the open, reproducible [`agentos-bench`](https://github.com/framerslab/agentos-bench) harness. Apache-2.0.
+- **Generalized Mind Instances (GMIs):** Persistent session agents with cognitive memory (Ebbinghaus decay, reconsolidation, hybrid search, Layer 1 entity graph, [Stacked GraphRAG](https://github.com/framerslab/agentos/blob/master/docs/memory/STACKED_GRAPHRAG.md), local cross-encoder reranking), HEXACO personality, `SOUL.md` workspaces, and opt-in [`RelationshipEngine`](https://github.com/framerslab/agentos/blob/master/docs/memory/RELATIONSHIP_ENGINE.md).
+- **Full Production Runtime:** **15** LLM providers, **7** multi-agent orchestration strategies, `QuickJS` WASM runtime tool forging, streaming guardrails, voice/telephony, **100+** extensions, **88** skills, and cross-platform SQL storage (SQLite, PostgreSQL, IndexedDB, Capacitor).
+- **Proven in Production:** Powers [Wilds.ai](https://wilds.ai) (persistent AI worlds), [Paracosm](https://paracosm.agentos.sh) (agent swarm simulation — [live demo](https://paracosm.agentos.sh/sim)), and [Wunderland](https://wunderland.sh).
+
+## Quick Start
+
+Requires Node.js 22+ (ESM). TypeScript 5.4+ types are included.
+
+```bash
+npm install @framers/agentos
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+**Stateful agent with in-memory session history and HEXACO personality** (for durable cross-restart memory, use `runtime: 'gmi'` or `souledAgent()`):
+
+```ts
+import { agent } from '@framers/agentos';
+
+const tutor = agent({
+  provider: 'anthropic',
+  instructions: 'You are a patient CS tutor.',
+  personality: { openness: 0.9, conscientiousness: 0.95 },
+});
+
+const session = tutor.session('student-1');
+const first = await session.send('Explain recursion with an analogy.');
+console.log(first.text);
+const second = await session.send('Give a short TypeScript example.');
+console.log(second.text);
+```
+
+**Multi-agent `agency()` graph across Anthropic, OpenAI, and Gemini** (export `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`, or point every seat at one provider):
+
+```ts
+import { agency } from '@framers/agentos';
+
+const team = agency({
+  strategy: 'graph',
+  agents: {
+    researcher: { provider: 'anthropic', instructions: 'Find relevant facts.' },
+    writer:     { provider: 'openai',    instructions: 'Summarize clearly.', dependsOn: ['researcher'] },
+    reviewer:   { provider: 'gemini',    instructions: 'Check accuracy.',    dependsOn: ['writer'] },
+  },
+});
+
+const result = await team.generate('Compare TCP vs UDP for game networking.');
+console.log(result.text);
+```
+
+**Full GMI runtime with personas, guardrails, and streaming** (reads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or any supported provider key from `process.env`):
+
+```ts
+import { AgentOS, AgentOSResponseChunkType, BUILT_IN_PERSONAS } from '@framers/agentos';
+
+const agentos = await AgentOS.create({ personas: BUILT_IN_PERSONAS });
+for await (const chunk of agentos.processRequest({
+  userId: 'user-42', sessionId: 'research-q1', selectedPersonaId: 'v_researcher',
+  textInput: 'Summarize the open incidents from this week.',
+})) {
+  if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) process.stdout.write(chunk.textDelta);
+}
+```
+
+[Provider & key setup →](https://docs.agentos.sh/architecture/llm-providers) · [Key rotation & pools →](https://github.com/framerslab/agentos/blob/master/docs/KEY_ROTATION.md) · [High-Level API →](https://docs.agentos.sh/getting-started/high-level-api) · [API reference →](https://docs.agentos.sh/api)
+
+## Why AgentOS
+
+| Capability | AgentOS | LangChain / LangGraph | Vercel AI SDK |
+|---|---|---|---|
+| **Cognitive Memory** | Ebbinghaus decay, 8 neuroscience mechanisms, hybrid search, Stacked GraphRAG, local reranking | External plugins / manual stores | Stateless / DIY |
+| **Identity & Personality** | Persistent GMIs, HEXACO traits, `SOUL.md` workspaces, opt-in `RelationshipEngine` | Prompt templates | System prompt strings |
+| **Multi-Agent Teams** | 7 strategies (`sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `graph`, `panel`), HITL, specialist spawning | Manual graph wiring | Tool-call loops |
+| **Runtime Tool Forging** | Agent writes, tests, judge-verifies, and executes tools in `QuickJS` WASM; exports `SKILL.md` | Static tool definitions | Static tool definitions |
+| **Voice, Channels & Safety** | Voice/telephony, 37 channel packs, 6 guardrail packs, default-on prompt caching & automatic fallback | Separate packages | Text/UI streaming focus |
+| **Open Benchmarks** | Published LongMemEval-S (`85.6%`) & M (`70.2%`) with open reproducible harness | No standard memory harness | No memory harness |
+
+[Full framework comparison →](https://docs.agentos.sh/blog/2026/02/20/agentos-vs-langgraph-vs-crewai)
+
+## Architecture & Capabilities
+
+```mermaid
+flowchart TB
+    App([Your App]) --> API["API Surface<br/>agent() · agency() · AgentOS.create() · workflow()"]
+    API --> GMI["GMI Runtime<br/>Persona · Mood · Reasoning Trace · 7 Team Strategies"]
+    GMI --> Memory["Memory & RAG<br/>Cognitive Memory · Stacked GraphRAG · Reranking"]
+    GMI --> Tools["Tools & Extensions<br/>QuickJS Tool Forging · 100+ Extensions · 88 Skills"]
+    GMI --> Safety["Guardrails & I/O<br/>6 Guardrail Packs · Voice/Telephony · 37 Channels"]
+    Memory --> Providers["15 LLM Providers<br/>Default-On Prompt Caching · Automatic Fallback"]
+    Tools --> Providers
+    Safety --> Providers
+```
+
+| Domain | Capabilities & Guides |
+|---|---|
+| **15 LLM Providers** | OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Requesty, Opper, LiteLLM, Together, Mistral, xAI, MiniMax, Claude CLI, Gemini CLI; multi-key pools & default-on [prompt caching](https://docs.agentos.sh/features/prompt-caching). [Providers →](https://docs.agentos.sh/architecture/llm-providers) |
+| **Cognitive Memory & RAG** | 8 neuroscience-backed mechanisms, 7 vector backends, HyDE, [Layer 1 entity graph + Layer 2 Stacked GraphRAG](https://github.com/framerslab/agentos/blob/master/docs/memory/STACKED_GRAPHRAG.md), local Transformers.js / Cohere / LLM [reranking](https://docs.agentos.sh/text/reranking), and per-user erasure ([host duties](https://github.com/framerslab/agentos/blob/master/docs/safety/MEMORY_HOST_DUTIES.md)). [Memory →](https://docs.agentos.sh/features/cognitive-memory) |
+| **GMIs, Souls & Relationships** | Per-session persona, mood, reasoning trace, [HEXACO traits](https://docs.agentos.sh/features/hexaco-personality), [`SOUL.md` workspaces](https://docs.agentos.sh/features/soul-files), and opt-in per-user [`RelationshipEngine`](https://github.com/framerslab/agentos/blob/master/docs/memory/RELATIONSHIP_ENGINE.md). [GMIs →](https://docs.agentos.sh/architecture/gmi) |
+| **Multi-Agent Orchestration** | `agency()` teams (7 strategies, provider quorums, HITL gates, runtime specialist spawning) plus `workflow()` DAGs, `AgentGraph`, `mission()`, and SQL checkpointing. [Multi-Agent →](https://docs.agentos.sh/features/agency-api) · [Orchestration →](https://docs.agentos.sh/features/unified-orchestration) |
+| **Runtime Tool Forging** | `forge_tool` lets agents synthesize, test, and judge-verify JS tools running in `node:vm` or per-call `QuickJS` WASM (`QuickJSExecutor`), and export them as `SKILL.md` skills. [Emergent →](https://docs.agentos.sh/features/emergent-capabilities) |
+| **Guardrails & Safety** | Two-phase dispatcher with 6 packs: PII redaction, ML classifiers, topicality, code safety, grounding, and content policy. [Guardrails →](https://docs.agentos.sh/features/guardrails-architecture) |
+| **Voice & Channels** | Streaming STT/TTS (Deepgram, ElevenLabs, Whisper) and telephony (Twilio, Telnyx, Plivo) plus 37 channel packs (Telegram, Discord, Slack, WhatsApp, webchat) and 12 core adapters. [Voice →](https://docs.agentos.sh/features/voice-pipeline) · [Channels →](https://github.com/framerslab/agentos/blob/master/docs/features/CHANNELS.md) |
+| **Production Operations** | OpenTelemetry tracing, usage ledger, cost guard, circuit breaker, and manifest-driven [extension loading](https://docs.agentos.sh/architecture/extension-loading). [Architecture →](https://docs.agentos.sh/architecture/system-architecture) |
+
+## API Surfaces
+
+| Surface | Role |
+|---|---|
+| **`agent()` / `souledAgent()`** | A lightweight stateful agent with sessions, personality, tools, hooks, and `SOUL.md` workspaces; pass `runtime: 'gmi'` (or use `gmi()`) to run sessions on a GMI with cognitive memory. |
+| **`agency()`** | Multi-agent teams with 7 strategies, HITL approval gates, structured output, provenance, and runtime specialist spawning. |
+| **`AgentOS.create()`** | Full GMI runtime coordinating personas, cognitive memory, guardrails, RAG, voice pipelines, channels, and emergent tool forging. |
+| **Helpers & Graphs** | `generateText()`, `streamText()`, `generateObject()`, `generateImage()`, `generateVideo()`, `generateMusic()`, `performOCR()`, `embedText()`, plus `workflow()`, `AgentGraph`, and `mission()`. |
+
+Automatic fallback across configured providers is enabled by default on `generateText()`, `streamText()`, `agent()`, and `agency()` (pass `fallbackProviders: []` to disable or a custom list to override). With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt.
+
+## Examples
+
+Runnable `.mjs` scripts live under [`examples/`](https://github.com/framerslab/agentos/tree/master/examples) and run from a built clone (`pnpm example <name>`). Files under [`examples/voice-platform`](https://github.com/framerslab/agentos/tree/master/examples/voice-platform) are integration samples exporting `run(options)` for a host application.
+
+```bash
+git clone https://github.com/framerslab/agentos.git && cd agentos
+pnpm install && pnpm build
+AGENTOS_PROVIDER=anthropic pnpm example agency-graph  # defaults to OPENAI_API_KEY without AGENTOS_PROVIDER
+```
+
+| Example | What it demonstrates |
+|---|---|
+| [`high-level-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/high-level-api.mjs) | `agent()`, `generateText()`, `streamText()`, `generateObject()`, and `generateImage()` |
+| [`agency-graph.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-graph.mjs) | Multi-agent DAG with dependency edges across providers |
+| [`emergent-hierarchical-spawning.mjs`](https://github.com/framerslab/agentos/blob/master/examples/emergent-hierarchical-spawning.mjs) | Manager forging tools and spawning runtime specialists |
+| [`query-router.mjs`](https://github.com/framerslab/agentos/blob/master/examples/query-router.mjs) | Grounded retrieval routing across hybrid vector/lexical stores |
+| [`rerank-local-cross-encoder.mjs`](https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs) | On-host Transformers.js cross-encoder reranking |
+| [`workflow-dsl.mjs`](https://github.com/framerslab/agentos/blob/master/examples/workflow-dsl.mjs) | `workflow()` DAG on the graph runtime with checkpoints |
+| [`examples/voice-platform`](https://github.com/framerslab/agentos/tree/master/examples/voice-platform) | Integration samples for telephony and custom reasoning endpoints |
+| [`examples/mars-genesis`](https://github.com/framerslab/agentos/tree/master/examples/mars-genesis) | Multi-agent HEXACO simulation over a deterministic kernel |
+
+More walkthroughs in the [Examples Cookbook →](https://docs.agentos.sh/getting-started/examples).
+
+## Benchmarks
+
+Evaluated with `gpt-4o-2024-08-06` judging full `N=500` runs, single-CLI reproduction, bootstrap 95% confidence intervals, and judge-FPR probes via [`agentos-bench`](https://github.com/framerslab/agentos-bench).
+
+| Benchmark | Accuracy | Cost & Latency | Scope |
+|---|---|---|---|
+| **LongMemEval-S** | **85.6%** | `$0.0090`/correct · `3,558 ms` p50 | Full `N=500`, per-category reader router (`84.2%` single-reader `gpt-4o`) |
+| **LongMemEval-M** | **70.2%** | Single-CLI reproducible | `1.5M`-token haystacks across 500 sessions per question |
+
+[Full leaderboard & methodology →](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Transparency audit →](https://agentos.sh/en/blog/memory-benchmark-transparency-audit/) · [LongMemEval paper](https://arxiv.org/abs/2410.10813) (Wu et al., ICLR 2025) · Research paper on persistent Generalized Mind Instances (GMIs) forthcoming 2027.
+
+## Ecosystem
+
+| Package | Role |
+|---|---|
+| [`@framers/agentos`](https://www.npmjs.com/package/@framers/agentos) | Core runtime: GMIs, cognitive memory, orchestration, guardrails, voice, 15 LLM providers. Apache-2.0. |
+| [`@framers/agentos-extensions`](https://www.npmjs.com/package/@framers/agentos-extensions) | 100+ first-party extensions: channel adapters, tool packs, integrations, guardrail packs. |
+| [`@framers/agentos-extensions-registry`](https://www.npmjs.com/package/@framers/agentos-extensions-registry) | Discovery and manifest auto-loader (`createCuratedManifest()`) for extensions. |
+| [`@framers/agentos-skills`](https://www.npmjs.com/package/@framers/agentos-skills) | 88 curated `SKILL.md` skills. |
+| [`@framers/agentos-skills-registry`](https://www.npmjs.com/package/@framers/agentos-skills-registry) | Discovery and auto-loader for skills and promoted forged tools. |
+| [`@framers/agentos-bench`](https://github.com/framerslab/agentos-bench) | Open memory benchmark harness with bootstrap CIs and per-case JSON traces. MIT. |
+| [`@framers/sql-storage-adapter`](https://www.npmjs.com/package/@framers/sql-storage-adapter) | Cross-platform SQL persistence: SQLite, PostgreSQL, IndexedDB, Capacitor SQLite. |
+| [AgentOS Workbench](https://github.com/framerslab/agentos-workbench) | Local React + Vite dashboard for inspecting, debugging, and orchestrating sessions. |
+
+**Built with AgentOS:** [Paracosm](https://paracosm.agentos.sh) (swarm simulation, [live demo](https://paracosm.agentos.sh/sim)) · [Wilds.ai](https://wilds.ai) (persistent AI worlds) · [Wunderland](https://wunderland.sh) (batteries-included CLI & daemon)
+
+## Contributing, Partnerships & License
+
+Clone and run `pnpm install && pnpm build && pnpm test`. We follow [Conventional Commits](https://www.conventionalcommits.org/). See [CONTRIBUTING.md](./CONTRIBUTING.md), [Adding a Provider](./docs/contributing/new-provider.md), [Security Policy](./.github/SECURITY.md), and [Code of Conduct](./.github/CODE_OF_CONDUCT.md).
+
+**Partners & Sponsors:** Supported by the [Deepgram Startup Program](https://deepgram.com/startup-program) (STT/TTS credits & GTM, since 2026). Provider integrations are accepted on technical merit; sponsorship and partnership details are in [SPONSORS.md](./SPONSORS.md) or via `team@frame.dev`.
+
+**License:** [Apache 2.0](./LICENSE)
+
+<div align="center">
+
+<a href="https://agentos.sh">
+  <img src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/agentos-primary-transparent-2x.png" alt="AgentOS" height="40" />
+</a>
+&nbsp;&nbsp;&nbsp;
+<a href="https://frame.dev">
+  <img src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/frame-logo-green-no-tagline.svg" alt="Frame.dev" height="40" />
+</a>
+
+**Built by [Frame](https://frame.dev) · [Wilds.ai](https://wilds.ai)**
+
+</div>
