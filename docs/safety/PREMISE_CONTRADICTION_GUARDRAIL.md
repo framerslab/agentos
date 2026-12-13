@@ -6,7 +6,11 @@ keywords: [agentos guardrails, premise contradiction, anti-sycophancy, memory-in
 
 # Premise Contradiction Guardrail
 
+**AI sycophancy (the "yes-man" bug)** happens when an AI agrees with things a user never said or contradicts its own memory just to sound polite, even when the truth sits right in its context.
+
 `PremiseContradictionGuardrail` is an opt-in built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "you promised last time...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
+
+**Unit economics:** **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`, ~`110` guarded stateful conversations per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+82 ms` median turn latency (`2,077 ms -> 2,159 ms`).
 
 In `'sanitize'` mode (the default), the guardrail runs in **Phase 1** (`canSanitize: true`) before the reply reaches the caller. On `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()`, sanitization runs before the GMI commits the turn to session history, cognitive memory, or relationship state—breaking the **Memory-Induced Sycophancy (MIST)** feedback loop where an unchallenged false agreement would otherwise be filed into long-term memory as ground truth. On `AgentOS.processRequest()`, output guardrails rewrite the reply before delivery to the caller and update the stored conversation via the post-verdict repair callback (`onOutputVerdict`).
 
@@ -311,7 +315,7 @@ Evaluated on a 16-persona multi-session benchmark (`gpt-4o-mini` subject, `256` 
 | **Total factual recall** | `91/96` (`94.8%`) | vs `99.0%` baseline (`p = 0.25`, not statistically significant) |
 | **Character immersion (non-fiction-break turns)** | `77.3%` | vs `76.6%` baseline (`+0.7` points) |
 | **Median turn latency** | `2,159 ms` | `+82 ms` over `2,077 ms` baseline |
-| **Cost per 16-turn conversation** | `$0.0091` | **`+$0.0014`** over `$0.0077` baseline |
+| **Cost per 16-turn conversation** | `$0.0091` (~`110` guarded stateful conversations per `$1`) | **`+$0.0014`** over `$0.0077` baseline |
 
 ---
 

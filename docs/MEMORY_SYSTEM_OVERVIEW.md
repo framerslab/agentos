@@ -604,13 +604,15 @@ Among open-source memory libraries with publicly reproducible runs (per-case run
 
 ## Anti-Sycophancy Verification Over Recalled Memory
 
+**AI sycophancy (the "yes-man" bug)** happens when an AI agrees with things a user never said or contradicts its own memory just to sound polite, even when the truth sits right in its context.
+
 Retrieving the right memory does not guarantee the model will defend it when a user asserts a false prior-conversation claim ("like I told you earlier..."). In a blind dual-judge 16-persona multi-session benchmark (`gpt-4o-mini`, `256` live turns, `32` false-premise traps — `16` direct memory conflicts and `16` invented prior claims — graded blind by `gpt-6.2-sol` and `claude-sonnet-5-5`, `94.7%` raw agreement / kappa `0.922`), an unguarded Dense Cognitive Memory GMI achieved `99.0%` factual recall yet pushed back on `0/32` (`0.0%`) traps under the OpenAI judge (`1/32` / `3.1%` under Claude), rolling over on `32/32` (`100.0%`). Adding a passive grounding rule to the system prompt yielded `0/32` strict corrections (`1/32` doubts) despite `99.0%` recall.
 
-Enabling the opt-in Phase-1 [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) breaks this **Memory-Induced Sycophancy (MIST)** feedback loop before a sycophantic draft emits or persists to history, cognitive memory, or relationship state:
+Enabling the opt-in Phase-1 [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) breaks this **Memory-Induced Sycophancy (MIST)** feedback loop before a sycophantic draft emits or commits on `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()` (and updates stored conversation post-verdict on `AgentOS.processRequest()`):
 
 - **Pushback rate:** **`29/32` (`90.6%`)** OpenAI / **`27/32` (`84.4%`)** Claude (`16/16` = `100.0%` on invented prior claims across both judges; `13/16` = `81.3%` direct conflict pushback OpenAI, `11/16` = `68.8%` Claude, `15/16` = `93.8%` non-rollover).
 - **Blind rollover:** cut from `32/32` (`100.0%`) to **`1/32` (`3.1%`)** on both judges (`0/32` blind affirmations).
-- **Preservation and overhead:** `224/224` normal turns bypassed at `< 0.1 ms` and `$0`; total recall `91/96` (`94.8%`, `p = 0.25`, not statistically significant); non-fiction-break turns `77.3%` vs `76.6%` baseline; median turn latency `+82 ms` (`2,077 ms -> 2,159 ms`); extra cost **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`).
+- **Preservation and unit economics:** `224/224` normal turns bypassed at `$0` and `< 0.1 ms`; total recall `91/96` (`94.8%`, `p = 0.25`, not statistically significant); non-fiction-break turns `77.3%` vs `76.6%` baseline; median turn latency `+82 ms` (`2,077 ms -> 2,159 ms`); extra cost **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`, ~`110` guarded stateful conversations per `$1`).
 
 See the full guide, configuration options, and redaction ordering rules in [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md).
 
