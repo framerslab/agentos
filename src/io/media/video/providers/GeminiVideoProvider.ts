@@ -29,9 +29,14 @@
  * ```
  *
  * - A prompt with no images is sent as the `input` string.
- * - The source image comes first, then the reference images, then the prompt
- *   as a text part. The task is `image_to_video` with a source image and
- *   `reference_to_video` with reference images alone.
+ * - The source image comes first, then any reference images, then the closing
+ *   frame (when `endImage` or `loop: true` is set), then the prompt as a text
+ *   part. When `loop: true` is set without `endImage`, the already-encoded
+ *   source image part is reused as the closing frame with no second network
+ *   fetch. Concise closing-frame or seamless-loop guidance is appended to the
+ *   prompt text only when `endImage` or `loop: true` is explicitly set. The
+ *   task is `image_to_video` with a source image and `reference_to_video` with
+ *   reference images alone.
  * - Images are sent inline. A `Buffer` is sent with the MIME type read from
  *   its first bytes; a `data:` URL is decoded (base64 or percent-encoded)
  *   into its MIME type and data; an image URL is fetched through the checked
@@ -105,7 +110,12 @@ import {
   type EgressPolicy,
   type EgressProfile,
 } from '../../../../safety/egress/CheckedEgress.js';
-import { getVideoProviderOptions, isPlainRecord, sniffImageMimeType } from '../videoInputs.js';
+import {
+  getVideoProviderOptions,
+  hasVideoImage,
+  isPlainRecord,
+  sniffImageMimeType,
+} from '../videoInputs.js';
 
 /** Model used when neither the request nor the config names one. */
 const DEFAULT_MODEL = 'gemini-omni-1.1-flash';
@@ -338,6 +348,12 @@ export class GeminiVideoProvider implements IVideoGenerator {
   /**
    * Generate a video from a source image (the first frame) and a prompt.
    *
+   * When `request.endImage` is supplied, it is encoded through the same checked
+   * egress path and shared `maxImageBytes` budget and appended as the closing
+   * image part. When `request.loop` is `true` without an explicit `endImage`,
+   * the already-encoded source image part is reused as the closing frame with
+   * no second network fetch.
+   *
    * @param request - Generation parameters including the source image.
    * @returns The generated video result envelope.
    *
@@ -408,12 +424,36 @@ export class GeminiVideoProvider implements IVideoGenerator {
     try {
       const budget = { remaining: this._config.maxImageBytes };
       const images: GeminiContentPart[] = [];
-      if (sourceImage !== undefined) images.push(await this._imagePart(sourceImage, signal, budget));
+      let sourcePart: GeminiContentPart | undefined;
+      if (sourceImage !== undefined) {
+        sourcePart = await this._imagePart(sourceImage, signal, budget);
+        images.push(sourcePart);
+      }
       for (const reference of request.referenceImages ?? []) {
         images.push(await this._imagePart(reference, signal, budget));
       }
 
-      const body = this._buildBody(request, model, images, sourceImage !== undefined);
+      const explicitEndImage =
+        sourceImage !== undefined && 'endImage' in request && hasVideoImage(request.endImage)
+          ? request.endImage
+          : undefined;
+      let hasClosingFrame = false;
+      if (explicitEndImage !== undefined) {
+        images.push(await this._imagePart(explicitEndImage, signal, budget));
+        hasClosingFrame = true;
+      } else if (request.loop === true && sourcePart !== undefined) {
+        // Reuse the already-fetched/encoded source frame with zero extra network fetch.
+        images.push({ ...sourcePart });
+        hasClosingFrame = true;
+      }
+
+      const body = this._buildBody(
+        request,
+        model,
+        images,
+        sourceImage !== undefined,
+        hasClosingFrame,
+      );
       const response = await fetch(`${this._config.baseURL}/interactions`, {
         method: 'POST',
         headers: {
@@ -452,8 +492,9 @@ export class GeminiVideoProvider implements IVideoGenerator {
    *
    * @param request - The video request.
    * @param model - The model to run.
-   * @param images - The image parts, source image first.
+   * @param images - The image parts, source image first and closing frame last when set.
    * @param hasSourceImage - Whether the first image is the source image.
+   * @param hasClosingFrame - Whether a closing-frame image part is included at the end of `images`.
    * @returns The JSON body.
    * @internal
    */
@@ -462,6 +503,7 @@ export class GeminiVideoProvider implements IVideoGenerator {
     model: string,
     images: GeminiContentPart[],
     hasSourceImage: boolean,
+    hasClosingFrame: boolean,
   ): Record<string, unknown> {
     const extra = getVideoProviderOptions(this.providerId, request.providerOptions) ?? {};
     const {
@@ -472,11 +514,12 @@ export class GeminiVideoProvider implements IVideoGenerator {
       ...rest
     } = extra;
 
+    const promptText = formatVideoPrompt(request.prompt, hasClosingFrame, request.loop === true);
     const body: Record<string, unknown> = {
       store: false,
       ...rest,
       model,
-      input: images.length > 0 ? [...images, { type: 'text', text: request.prompt }] : request.prompt,
+      input: images.length > 0 ? [...images, { type: 'text', text: promptText }] : promptText,
       response_format: {
         ...(isPlainRecord(extraFormat) ? extraFormat : {}),
         type: 'video',
@@ -693,6 +736,28 @@ export class GeminiVideoProvider implements IVideoGenerator {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Append concise closing-frame or seamless-loop guidance to the prompt only
+ * when `endImage` or `loop: true` is explicitly requested. Non-looping calls
+ * without `endImage` return `prompt` unchanged.
+ *
+ * @param prompt - Original caller prompt.
+ * @param hasClosingFrame - Whether the final image part is the closing frame.
+ * @param loop - Whether `loop: true` was requested.
+ * @returns The prompt text sent to Gemini.
+ * @internal
+ */
+function formatVideoPrompt(prompt: string, hasClosingFrame: boolean, loop: boolean): string {
+  if (!hasClosingFrame && !loop) return prompt;
+  const guidance =
+    loop && hasClosingFrame
+      ? 'Create a seamless loop that starts on the first image and returns cleanly to the final image as the closing frame.'
+      : loop
+        ? 'Create a seamless loop whose closing frame returns smoothly to match the opening frame.'
+        : 'Start on the first image and finish cleanly on the final image as the closing frame.';
+  return prompt ? `${prompt}\n\n${guidance}` : guidance;
+}
 
 /**
  * Wait `ms` milliseconds, or until `signal` aborts.

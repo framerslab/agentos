@@ -559,4 +559,251 @@ describe('FalVideoProvider request inputs and queue URLs', () => {
     expect(fetchSpy.mock.calls[0][0]).toBe('https://queue.fal.run/fal-ai/kling-video/v2.5-turbo/pro/image-to-video');
     expect(i2v.modelId).toBe('fal-ai/kling-video/v2.5-turbo/pro/image-to-video');
   });
+
+  it('locks the closing frame to image under tail_image_url for Kling when loop: true and endImage is omitted', async () => {
+    queueRun({ request_id: 'req-loop-kling' });
+
+    await provider.imageToVideo({
+      modelId: 'fal-ai/kling-video/v2.5-turbo/pro/image-to-video',
+      prompt: 'hearth flickers in a steady cycle',
+      image: 'https://cdn.example.com/start.png',
+      loop: true,
+    });
+
+    expect(submitBody()).toEqual({
+      prompt: 'hearth flickers in a steady cycle',
+      image_url: 'https://cdn.example.com/start.png',
+      tail_image_url: 'https://cdn.example.com/start.png',
+    });
+  });
+
+  it('locks a Buffer image under end_image_url for non-Kling endpoints when loop: true', async () => {
+    queueRun({ request_id: 'req-loop-minimax' });
+
+    await provider.imageToVideo({
+      modelId: 'fal-ai/minimax/hailuo-02/standard/image-to-video',
+      prompt: 'waves roll in a continuous loop',
+      image: JPEG_BYTES,
+      loop: true,
+    });
+
+    const dataUrl = `data:image/jpeg;base64,${JPEG_BYTES.toString('base64')}`;
+    expect(submitBody()).toEqual({
+      prompt: 'waves roll in a continuous loop',
+      image_url: dataUrl,
+      end_image_url: dataUrl,
+    });
+  });
+
+  it('sends explicit endImage (URL or Buffer) under the model-family field and overrides providerOptions', async () => {
+    queueRun({ request_id: 'req-end-kling' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/kling-video/v2.5-turbo/pro/image-to-video',
+      prompt: 'door swings open',
+      image: 'https://cdn.example.com/open-start.png',
+      endImage: JPEG_BYTES,
+      providerOptions: {
+        fal: { tail_image_url: 'https://cdn.example.com/ignored.png' },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'door swings open',
+      image_url: 'https://cdn.example.com/open-start.png',
+      tail_image_url: `data:image/jpeg;base64,${JPEG_BYTES.toString('base64')}`,
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-end-minimax' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/minimax/hailuo-02/standard/image-to-video',
+      prompt: 'dawn to dusk',
+      image: 'https://cdn.example.com/day.png',
+      endImage: 'https://cdn.example.com/dusk.png',
+      loop: true,
+      providerOptions: {
+        fal: { end_image_url: 'https://cdn.example.com/ignored.png' },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'dawn to dusk',
+      image_url: 'https://cdn.example.com/day.png',
+      end_image_url: 'https://cdn.example.com/dusk.png',
+    });
+  });
+
+  it('routes closing frames via providerOptions.fal.endImageInputName and strips the meta-key on wire', async () => {
+    queueRun({ request_id: 'req-custom-end' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/custom-video/fl2v',
+      prompt: 'p',
+      image: 'https://cdn.example.com/a.png',
+      endImage: 'https://cdn.example.com/b.png',
+      providerOptions: {
+        fal: { endImageInputName: 'closing_frame_url', prompt_optimizer: false },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'p',
+      image_url: 'https://cdn.example.com/a.png',
+      closing_frame_url: 'https://cdn.example.com/b.png',
+      prompt_optimizer: false,
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-strip-only' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/custom-video/fl2v',
+      prompt: 'p',
+      image: 'https://cdn.example.com/a.png',
+      providerOptions: {
+        fal: { endImageInputName: 'closing_frame_url', prompt_optimizer: false },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'p',
+      image_url: 'https://cdn.example.com/a.png',
+      prompt_optimizer: false,
+    });
+  });
+
+  it('routes closing frames via flat providerOptions.endImageInputName without mutating caller options', async () => {
+    const flatOptions = {
+      endImageInputName: 'closing_frame_url',
+      prompt_optimizer: false,
+    };
+
+    queueRun({ request_id: 'req-flat-end' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/custom-video/fl2v',
+      prompt: 'p',
+      image: 'https://cdn.example.com/a.png',
+      endImage: 'https://cdn.example.com/b.png',
+      providerOptions: flatOptions,
+    });
+
+    expect(submitBody()).toEqual({
+      prompt: 'p',
+      image_url: 'https://cdn.example.com/a.png',
+      closing_frame_url: 'https://cdn.example.com/b.png',
+      prompt_optimizer: false,
+    });
+    expect(flatOptions).toEqual({
+      endImageInputName: 'closing_frame_url',
+      prompt_optimizer: false,
+    });
+  });
+
+  it('sends native loop: true on Luma / Dream Machine / Ray endpoints without duplicating start frame, and omits loop when endImage is set', async () => {
+    queueRun({ request_id: 'req-luma-t2v' });
+    await provider.generateVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2',
+      prompt: 'clouds drift past a peak',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'clouds drift past a peak',
+      loop: true,
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-ray-t2v' });
+    await provider.generateVideo({
+      modelId: 'fal-ai/ray-2',
+      prompt: 'tide rolls',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'tide rolls',
+      loop: true,
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-luma-i2v' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'fireflies glow',
+      image: 'https://cdn.example.com/meadow.png',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'fireflies glow',
+      image_url: 'https://cdn.example.com/meadow.png',
+      loop: true,
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-luma-end-and-loop' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'meadow dawn to dusk',
+      image: 'https://cdn.example.com/meadow-dawn.png',
+      endImage: 'https://cdn.example.com/meadow-dusk.png',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'meadow dawn to dusk',
+      image_url: 'https://cdn.example.com/meadow-dawn.png',
+      end_image_url: 'https://cdn.example.com/meadow-dusk.png',
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-hunyuan-t2v' });
+    await provider.generateVideo({
+      modelId: 'fal-ai/hunyuan-video',
+      prompt: 'rain on glass',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'rain on glass',
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-raycast-t2v' });
+    await provider.generateVideo({
+      modelId: 'fal-ai/raycast',
+      prompt: 'beams sweep across a studio',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'beams sweep across a studio',
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-raycast-i2v' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/raycast',
+      prompt: 'beams sweep across a studio',
+      image: 'https://cdn.example.com/studio.png',
+      loop: true,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'beams sweep across a studio',
+      image_url: 'https://cdn.example.com/studio.png',
+      end_image_url: 'https://cdn.example.com/studio.png',
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-luma-no-loop' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'p',
+      image: 'https://cdn.example.com/meadow.png',
+      loop: false,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'p',
+      image_url: 'https://cdn.example.com/meadow.png',
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-t2v-ignores-end-image' });
+    await provider.generateVideo({
+      modelId: 'fal-ai/minimax/hailuo-02/standard/text-to-video',
+      prompt: 'stray endImage on t2v',
+      endImage: 'https://cdn.example.com/ignored.png',
+    } as any);
+    expect(submitBody()).toEqual({
+      prompt: 'stray endImage on t2v',
+    });
+  });
 });

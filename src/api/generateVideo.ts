@@ -214,6 +214,26 @@ async function createVideoProviderWithFallback(
  * At minimum, a `prompt` is required. The provider is resolved from
  * `opts.provider`, `opts.apiKey`, or the first video-capable env var
  * found (`RUNWAY_API_KEY` -> `REPLICATE_API_TOKEN` -> `FAL_API_KEY`).
+ *
+ * @example
+ * ```ts
+ * // Seamless looping image-to-video (locks the closing frame to `image`)
+ * const loopClip = await generateVideo({
+ *   provider: 'fal',
+ *   prompt: 'Locked tripod camera; candle flame flickers gently in a continuous cycle',
+ *   image: 'https://cdn.example.com/hearth.png',
+ *   loop: true,
+ * });
+ *
+ * // Explicit first-and-last-frame transition (`fl2v`)
+ * const transition = await generateVideo({
+ *   provider: 'replicate',
+ *   model: 'google/veo-3.1',
+ *   prompt: 'Slow dolly push as dusk settles over the lighthouse',
+ *   image: 'https://cdn.example.com/day.png',
+ *   endImage: 'https://cdn.example.com/dusk.png',
+ * });
+ * ```
  */
 export interface GenerateVideoOptions {
   /** Text prompt describing the desired video content. */
@@ -231,6 +251,32 @@ export interface GenerateVideoOptions {
    * bytes inline.
    */
   image?: VideoImageInput;
+
+  /**
+   * Closing (last) frame for first-and-last-frame (`fl2v`) conditioning, in
+   * the same forms as {@link image}. Requires {@link image}: passing
+   * `endImage` without a source `image` throws before any provider is created.
+   *
+   * Translated automatically to each provider's closing-frame input
+   * (`tail_image_url` / `end_image_url` on fal, `end_image` / `last_frame_image` /
+   * `last_frame` / `last_image` on Replicate, Runway's `{ position: 'last' }`
+   * `prompt_image` entry, or a closing inline image part on Gemini).
+   */
+  endImage?: VideoImageInput;
+
+  /**
+   * Request a seamless looping video.
+   *
+   * When `true` alongside {@link image} and {@link endImage} is omitted,
+   * native-loop Luma / Dream Machine / Ray models on fal and Replicate receive
+   * `loop: true` without duplicating {@link image} as an end keyframe, while
+   * other models lock the closing frame to {@link image} so frame 1 equals the
+   * last frame. When an explicit {@link endImage} is provided, the end
+   * keyframe is sent without `loop: true` on Luma models since Luma rejects
+   * combining both. For text-to-video (without {@link image}), native-loop
+   * Luma models receive `loop: true` and Gemini appends concise loop guidance.
+   */
+  loop?: boolean;
 
   /**
    * Images of subjects or assets the video must keep consistent
@@ -284,7 +330,8 @@ export interface GenerateVideoOptions {
 
   /**
    * Provider-specific model inputs the typed fields do not cover, such as
-   * fal's `end_image_url` or Replicate's `last_frame`.
+   * fal's `prompt_optimizer` or Replicate's `generate_audio` (and meta-keys
+   * `imageInputName` / `endImageInputName` for custom or bare-version models).
    *
    * Key them by provider id (`{ fal: {...}, replicate: {...} }`) so each
    * provider in a fallback chain receives only its own entry; a bag with no
@@ -371,14 +418,23 @@ export interface GenerateVideoResult {
  *   image: fs.readFileSync('input.png'),
  * });
  *
- * // Image by URL, with resolution, reference images and a model input
+ * // Seamless loop (locks the closing frame to `image` across providers)
+ * const loopClip = await generateVideo({
+ *   provider: 'fal',
+ *   prompt: 'Locked camera; lanterns sway gently in a continuous breeze',
+ *   image: 'https://cdn.example.com/lantern.png',
+ *   loop: true,
+ * });
+ *
+ * // Explicit first-and-last-frame conditioning (`endImage`) with resolution and model inputs
  * const clip = await generateVideo({
  *   provider: 'fal',
  *   model: 'fal-ai/minimax/hailuo-02/standard/image-to-video',
  *   prompt: 'The lantern swings',
  *   image: 'https://cdn.example.com/start.png',
+ *   endImage: 'https://cdn.example.com/end.png',
  *   resolution: '768P',
- *   providerOptions: { fal: { end_image_url: 'https://cdn.example.com/end.png' } },
+ *   providerOptions: { fal: { prompt_optimizer: false } },
  * });
  * ```
  */
@@ -391,6 +447,10 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
 
   try {
     return await withAgentOSSpan('agentos.api.generate_video', async (span) => {
+      if (hasVideoImage(opts.endImage) && !hasVideoImage(opts.image)) {
+        throw new Error('generateVideo: endImage requires a source image.');
+      }
+
       // --- Resolve provider ---
       let providerId: string;
       let apiKey: string;
@@ -444,6 +504,7 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
 
       span?.setAttribute('llm.provider', providerId);
       if (opts.model) span?.setAttribute('llm.model', opts.model);
+      if (opts.loop) span?.setAttribute('agentos.api.video_loop', true);
 
       // --- Create provider (with fallback chain) ---
       const provider = await createVideoProviderWithFallback(
@@ -471,6 +532,8 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
         result = await provider.imageToVideo({
           modelId,
           image: opts.image,
+          endImage: opts.endImage,
+          loop: opts.loop,
           prompt: opts.prompt,
           negativePrompt: opts.negativePrompt,
           durationSec: opts.durationSec,
@@ -485,6 +548,7 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
         result = await provider.generateVideo({
           modelId,
           prompt: opts.prompt,
+          loop: opts.loop,
           negativePrompt: opts.negativePrompt,
           durationSec: opts.durationSec,
           aspectRatio: opts.aspectRatio,

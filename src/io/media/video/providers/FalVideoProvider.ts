@@ -20,24 +20,32 @@
  *
  * ## Model inputs
  *
- * | Request field      | fal input              |
- * |--------------------|------------------------|
- * | `prompt`           | `prompt`               |
- * | `image`            | `image_url`            |
- * | `referenceImages`  | `reference_image_urls` |
- * | `durationSec`      | `duration`             |
- * | `aspectRatio`      | `aspect_ratio`         |
- * | `resolution`       | `resolution`           |
- * | `negativePrompt`   | `negative_prompt`      |
- * | `seed`             | `seed`                 |
+ * | Request field      | fal input                                                                       |
+ * |--------------------|---------------------------------------------------------------------------------|
+ * | `prompt`           | `prompt`                                                                        |
+ * | `image`            | `image_url`                                                                     |
+ * | `endImage`         | `tail_image_url` (Kling), otherwise `end_image_url`                             |
+ * | `loop`             | `loop: true` on Luma / Dream Machine / Ray (when `endImage` is omitted); locks closing frame to `image` on other models |
+ * | `referenceImages`  | `reference_image_urls`                                                          |
+ * | `durationSec`      | `duration`                                                                      |
+ * | `aspectRatio`      | `aspect_ratio`                                                                  |
+ * | `resolution`       | `resolution`                                                                    |
+ * | `negativePrompt`   | `negative_prompt`                                                               |
+ * | `seed`             | `seed`                                                                          |
  *
  * An image given as a URL is sent as given; a `Buffer` is sent as a `data:`
  * URL. Kling and MiniMax endpoints take `duration` as a string enum (`"5"`,
  * `"10"`; `"6"`, `"10"`), so it is sent as a string to models whose id holds
  * `kling-video` or `minimax`, and as a number to the others. `resolution` is
  * sent as given, in the model's own vocabulary (MiniMax takes `512P` or
- * `768P`). `providerOptions` (or their `fal` entry) add other inputs, such as
- * `end_image_url` or `tail_image_url`, and never replace the fields above.
+ * `768P`). On Luma / Dream Machine / Ray endpoints, `loop: true` sends native
+ * `loop: true` without duplicating the start frame as `end_image_url`, and
+ * providing an explicit `endImage` sends `end_image_url` without `loop: true`
+ * because Luma rejects combining both. `providerOptions` (or their `fal`
+ * entry) add other inputs and never replace the fields above. Their
+ * `endImageInputName` entry is not sent: it names the closing-frame input
+ * ahead of the model-family rule (`tail_image_url` for Kling, `end_image_url`
+ * otherwise).
  *
  * ## API flow (three-step queue)
  *
@@ -68,7 +76,12 @@ import type {
   VideoResult,
 } from '../types.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
-import { addProviderInputs, getVideoProviderOptions, videoImageToUrl } from '../videoInputs.js';
+import {
+  addProviderInputs,
+  getVideoProviderOptions,
+  hasVideoImage,
+  videoImageToUrl,
+} from '../videoInputs.js';
 
 /** Text-to-video model used when neither the request nor the config names one. */
 const DEFAULT_TEXT_TO_VIDEO_MODEL = 'fal-ai/kling-video/v2.5-turbo/pro/text-to-video';
@@ -208,6 +221,37 @@ function takesStringDuration(model: string): boolean {
   return model.includes('kling-video') || model.includes('minimax');
 }
 
+/**
+ * The input name a fal model takes its closing frame under: Kling endpoints
+ * declare `tail_image_url`; MiniMax Hailuo, Luma Ray, Wan, Vidu and other
+ * first-and-last-frame endpoints declare `end_image_url`.
+ *
+ * @param model - Full fal model endpoint path.
+ * @returns The closing-frame input field name.
+ * @internal
+ */
+function endImageInputName(model: string): string {
+  return model.toLowerCase().includes('kling') ? 'tail_image_url' : 'end_image_url';
+}
+
+/**
+ * Whether a fal model accepts a native boolean `loop` input (Luma Dream
+ * Machine and Ray endpoints). Matches `luma` / `ray` on path or delimiter
+ * boundaries so unrelated models such as `fal-ai/raycast` are excluded.
+ *
+ * @param model - Full fal model endpoint path.
+ * @returns `true` when the model supports native `loop: true`.
+ * @internal
+ */
+function supportsNativeLoop(model: string): boolean {
+  const name = model.toLowerCase();
+  return (
+    /(?:^|[/_-])luma(?:[-/_]|$)/.test(name) ||
+    name.includes('dream-machine') ||
+    /(?:^|\/)ray(?:[-/0-9]|$)/.test(name)
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -320,7 +364,14 @@ export class FalVideoProvider implements IVideoGenerator {
    * Generate a video from a source image using the Fal.ai queue API.
    *
    * The image goes as `image_url`: a URL as given, a `Buffer` as a `data:` URL
-   * with the MIME type read from its first bytes.
+   * with the MIME type read from its first bytes. When `request.endImage` is
+   * provided, the closing frame is sent under `tail_image_url` (Kling) or
+   * `end_image_url` (or `providerOptions.fal.endImageInputName`), and `loop`
+   * is omitted on Luma / Dream Machine / Ray endpoints because Luma rejects
+   * combining both. When `request.loop` is `true` without an explicit
+   * `endImage`, Luma / Dream Machine / Ray endpoints receive native
+   * `loop: true` without duplicating the start frame as `end_image_url`, while
+   * other models lock the closing frame to the source image.
    *
    * @param request - Generation parameters including the source image.
    * @returns The generated video result envelope.
@@ -379,7 +430,30 @@ export class FalVideoProvider implements IVideoGenerator {
       prompt: request.prompt,
     };
 
+    // `endImageInputName` names the closing frame's field; it is not a model input.
+    const { endImageInputName: namedEndImageInput, ...extra } =
+      getVideoProviderOptions(this.providerId, request.providerOptions) ?? {};
+    const endImageField =
+      typeof namedEndImageInput === 'string' && namedEndImageInput.trim()
+        ? namedEndImageInput.trim()
+        : endImageInputName(model);
+
     if (imageUrl !== undefined) body.image_url = imageUrl;
+
+    const nativeLoop = supportsNativeLoop(model);
+    const explicitEndImage =
+      imageUrl !== undefined && 'endImage' in request && hasVideoImage(request.endImage)
+        ? request.endImage
+        : undefined;
+    const effectiveEndImageUrl =
+      explicitEndImage !== undefined
+        ? videoImageToUrl(explicitEndImage)
+        : request.loop === true && imageUrl !== undefined && !nativeLoop
+          ? imageUrl
+          : undefined;
+    if (effectiveEndImageUrl !== undefined) body[endImageField] = effectiveEndImageUrl;
+    if (request.loop === true && nativeLoop && explicitEndImage === undefined) body.loop = true;
+
     if (request.durationSec !== undefined) {
       body.duration = takesStringDuration(model) ? String(request.durationSec) : request.durationSec;
     }
@@ -391,7 +465,7 @@ export class FalVideoProvider implements IVideoGenerator {
       body.reference_image_urls = request.referenceImages.map(videoImageToUrl);
     }
     // Provider options add model inputs; they never replace the fields above.
-    addProviderInputs(body, getVideoProviderOptions(this.providerId, request.providerOptions));
+    addProviderInputs(body, extra);
 
     // Three-step flow: submit -> poll -> fetch
     const urls = await this._submitTask(model, body);

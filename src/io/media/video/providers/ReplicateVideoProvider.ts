@@ -18,28 +18,37 @@
  *
  * ## Model inputs
  *
- * | Request field      | Replicate input                                       |
- * |--------------------|-------------------------------------------------------|
- * | `prompt`           | `prompt`                                              |
- * | `image`            | `start_image` (`kwaivgi/kling*`), `first_frame_image` (`minimax/*`), otherwise `image` |
- * | `referenceImages`  | `reference_images`                                    |
- * | `durationSec`      | `duration`                                            |
- * | `aspectRatio`      | `aspect_ratio`                                        |
- * | `resolution`       | `resolution`                                          |
- * | `negativePrompt`   | `negative_prompt`                                     |
- * | `seed`             | `seed`                                                |
+ * | Request field      | Replicate input                                                                                    |
+ * |--------------------|----------------------------------------------------------------------------------------------------|
+ * | `prompt`           | `prompt`                                                                                           |
+ * | `image`            | `start_image` (`kwaivgi/kling*`, `luma/*`), `first_frame_image` (`minimax/*`), otherwise `image` |
+ * | `endImage`         | `last_frame_image` (`minimax/*`), `last_frame` (`google/veo*`), `last_image` (`wan-video/*` / Wan), else `end_image` |
+ * | `loop`             | `loop: true` on `luma/*` (when `endImage` is omitted); locks closing frame to `image` on other models |
+ * | `referenceImages`  | `reference_images`                                                                                 |
+ * | `durationSec`      | `duration`                                                                                         |
+ * | `aspectRatio`      | `aspect_ratio`                                                                                     |
+ * | `resolution`       | `resolution`                                                                                       |
+ * | `negativePrompt`   | `negative_prompt`                                                                                  |
+ * | `seed`             | `seed`                                                                                             |
  *
  * The image names come from each model's input schema
- * (`GET https://api.replicate.com/v1/models/{owner}/{name}`): Kling takes
- * `start_image`, MiniMax Hailuo and Video-01 take `first_frame_image`, and
- * Veo 3.1 and Wan take `image`. Images given as URLs are sent as given and a
- * `Buffer` as a `data:` URL; Replicate accepts both for file inputs.
+ * (`GET https://api.replicate.com/v1/models/{owner}/{name}`): Kling and Luma
+ * take `start_image` / `end_image`, MiniMax Hailuo and Video-01 take
+ * `first_frame_image` / `last_frame_image`, Veo 3.1 takes `image` /
+ * `last_frame`, and Wan takes `image` / `last_image`. On `luma/*` models,
+ * `loop: true` sends native `loop: true` without duplicating the start frame
+ * as `end_image`; when an explicit `endImage` is provided, `end_image` is sent
+ * without `loop: true` because Luma rejects combining both. Images given as
+ * URLs are sent as given and a `Buffer` as a `data:` URL; Replicate accepts
+ * both for file inputs.
  * `providerOptions` (or their `replicate` entry) add other inputs, such as
- * Veo's `last_frame` or MiniMax's `subject_reference`, and never replace the
- * fields above. Their `imageInputName` entry is not sent: it names the input
- * the source image goes under, ahead of the model-family rule above. A bare
- * version id names no family, so its image goes under `image` unless
- * `imageInputName` says otherwise (`start_image` for a Kling version).
+ * MiniMax's `subject_reference` or Veo's `generate_audio`, and never replace
+ * the fields above. Their `imageInputName` and `endImageInputName` entries are
+ * not sent: they name the inputs the source image and closing frame go under,
+ * ahead of the model-family rules above. A bare version id names no family, so
+ * its start and closing frames default to `image` and `end_image` unless
+ * `imageInputName` / `endImageInputName` say otherwise (`start_image` for a
+ * Kling version).
  *
  * ## API flow (submit + sync wait + optional poll)
  *
@@ -60,7 +69,12 @@
 
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
-import { addProviderInputs, getVideoProviderOptions, videoImageToUrl } from '../videoInputs.js';
+import {
+  addProviderInputs,
+  getVideoProviderOptions,
+  hasVideoImage,
+  videoImageToUrl,
+} from '../videoInputs.js';
 import type {
   VideoGenerateRequest,
   ImageToVideoRequest,
@@ -166,9 +180,10 @@ function sleep(ms: number): Promise<void> {
 /**
  * The input name a model takes its source image under, from the model input
  * schemas on Replicate: Kling (`kwaivgi/kling-v2.1`,
- * `kwaivgi/kling-v2.5-turbo-pro`) takes `start_image`, MiniMax
- * (`minimax/hailuo-02`, `minimax/video-01`) takes `first_frame_image`, and
- * the others (`google/veo-3.1`, `wan-video/wan-2.2-i2v-fast`) take `image`.
+ * `kwaivgi/kling-v2.5-turbo-pro`) and Luma (`luma/ray-2-720p`) take
+ * `start_image`, MiniMax (`minimax/hailuo-02`, `minimax/video-01`) takes
+ * `first_frame_image`, and the others (`google/veo-3.1`,
+ * `wan-video/wan-2.2-i2v-fast`) take `image`.
  *
  * @param model - The model id, with or without a version.
  * @returns The input field name.
@@ -176,9 +191,42 @@ function sleep(ms: number): Promise<void> {
  */
 function imageInputName(model: string): string {
   const name = model.toLowerCase();
-  if (name.startsWith('kwaivgi/kling')) return 'start_image';
+  if (name.startsWith('kwaivgi/kling') || name.startsWith('luma/')) return 'start_image';
   if (name.startsWith('minimax/')) return 'first_frame_image';
   return 'image';
+}
+
+/**
+ * The input name a Replicate model takes its closing frame under, from each
+ * family's input schema: MiniMax (`minimax/*`) takes `last_frame_image`,
+ * Google Veo (`google/veo*`) takes `last_frame`, Wan (`wan-video/*` or a
+ * delimited `wan` token such as `wavespeedai/wan-2.1-i2v-480p`) takes
+ * `last_image`, and Kling (`kwaivgi/kling*`), Luma (`luma/*`), and other
+ * models default to `end_image`.
+ *
+ * @param model - The model id, with or without a version.
+ * @returns The closing-frame input field name.
+ * @internal
+ */
+function endImageInputName(model: string): string {
+  const name = model.toLowerCase();
+  if (name.startsWith('minimax/')) return 'last_frame_image';
+  if (name.startsWith('google/veo')) return 'last_frame';
+  if (name.startsWith('wan-video/') || /(?:^|[/_-])wan(?:[-._/]|\d|$)/.test(name)) return 'last_image';
+  if (name.startsWith('kwaivgi/kling')) return 'end_image';
+  if (name.startsWith('luma/')) return 'end_image';
+  return 'end_image';
+}
+
+/**
+ * Whether a Replicate model accepts a native boolean `loop` input (`luma/*`).
+ *
+ * @param model - The model id, with or without a version.
+ * @returns `true` when the model supports native `loop: true`.
+ * @internal
+ */
+function supportsNativeLoop(model: string): boolean {
+  return model.toLowerCase().startsWith('luma/');
 }
 
 /**
@@ -328,7 +376,15 @@ export class ReplicateVideoProvider implements IVideoGenerator {
    *
    * The image goes under the input name the model takes (`start_image`,
    * `first_frame_image` or `image`): a URL as given, a `Buffer` as a `data:`
-   * URL with the MIME type read from its first bytes.
+   * URL with the MIME type read from its first bytes. When `request.endImage`
+   * is provided, the closing frame is sent under the model family's
+   * closing-frame input (`last_frame_image`, `last_frame`, `last_image`, or
+   * `end_image`, overridable via `providerOptions.replicate.endImageInputName`),
+   * and `loop` is omitted on `luma/*` because Luma rejects combining both.
+   * When `request.loop` is `true` without an explicit `endImage`, `luma/*`
+   * models receive native `loop: true` without duplicating the start frame as
+   * `end_image`, while other models lock the closing frame to the source
+   * image.
    *
    * @param request - Generation parameters including the source image.
    * @returns The generated video result envelope.
@@ -389,16 +445,38 @@ export class ReplicateVideoProvider implements IVideoGenerator {
       prompt: request.prompt,
     };
 
-    // `imageInputName` names the source image's field; it is not a model
-    // input. A bare version id names no model family, so it needs one.
-    const { imageInputName: namedImageInput, ...extra } =
-      getVideoProviderOptions(this.providerId, request.providerOptions) ?? {};
+    // `imageInputName` and `endImageInputName` name the start and closing frame
+    // fields; neither is a model input. A bare version id names no model
+    // family, so it needs them when its schema uses custom field names.
+    const {
+      imageInputName: namedImageInput,
+      endImageInputName: namedEndImageInput,
+      ...extra
+    } = getVideoProviderOptions(this.providerId, request.providerOptions) ?? {};
     const imageField =
       typeof namedImageInput === 'string' && namedImageInput.trim()
         ? namedImageInput.trim()
         : imageInputName(model);
+    const endImageField =
+      typeof namedEndImageInput === 'string' && namedEndImageInput.trim()
+        ? namedEndImageInput.trim()
+        : endImageInputName(model);
 
     if (imageUrl !== undefined) input[imageField] = imageUrl;
+
+    const nativeLoop = supportsNativeLoop(model);
+    const explicitEndImage =
+      imageUrl !== undefined && 'endImage' in request && hasVideoImage(request.endImage)
+        ? request.endImage
+        : undefined;
+    const effectiveEndImageUrl =
+      explicitEndImage !== undefined
+        ? videoImageToUrl(explicitEndImage)
+        : request.loop === true && imageUrl !== undefined && !nativeLoop
+          ? imageUrl
+          : undefined;
+    if (effectiveEndImageUrl !== undefined) input[endImageField] = effectiveEndImageUrl;
+    if (request.loop === true && nativeLoop && explicitEndImage === undefined) input.loop = true;
     if (request.durationSec !== undefined) input.duration = request.durationSec;
     if (request.aspectRatio) input.aspect_ratio = request.aspectRatio;
     if (request.resolution) input.resolution = request.resolution;

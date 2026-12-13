@@ -460,6 +460,7 @@ describe('ReplicateVideoProvider model inputs', () => {
   it('sends the source image under the input name each model family takes', async () => {
     const cases: Array<[string, string]> = [
       ['kwaivgi/kling-v2.1', 'start_image'],
+      ['luma/ray-2-720p', 'start_image'],
       ['minimax/hailuo-02', 'first_frame_image'],
       ['wan-video/wan-2.2-i2v-fast', 'image'],
     ];
@@ -534,5 +535,220 @@ describe('ReplicateVideoProvider model inputs', () => {
       input: { prompt: 'p', start_image: 'https://cdn.example.com/s.png' },
     });
     expect(result.modelId).toBe('kwaivgi/kling-v2.5-turbo-pro');
+  });
+
+  it('maps endImage to the closing-frame field each model family expects', async () => {
+    const cases: Array<[string, string, string]> = [
+      ['minimax/hailuo-02', 'first_frame_image', 'last_frame_image'],
+      ['google/veo-3.1', 'image', 'last_frame'],
+      ['wan-video/wan-2.2-i2v-fast', 'image', 'last_image'],
+      ['wavespeedai/wan-2.1-i2v-480p', 'image', 'last_image'],
+      ['kwaivgi/kling-v2.5-turbo-pro', 'start_image', 'end_image'],
+      ['luma/ray-2-720p', 'start_image', 'end_image'],
+      ['kwang/video-v1', 'image', 'end_image'],
+      ['swan/i2v', 'image', 'end_image'],
+      ['acme/custom-video', 'image', 'end_image'],
+    ];
+    const allEndFields = ['end_image', 'last_frame_image', 'last_frame', 'last_image'];
+
+    for (const [modelId, startField, endField] of cases) {
+      fetchSpy.mockClear();
+      await provider.imageToVideo({
+        modelId,
+        prompt: 'p',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      });
+      const input = submitBody().input;
+      expect(input[startField]).toBe('https://cdn.example.com/start.png');
+      expect(input[endField]).toBe('https://cdn.example.com/end.png');
+      expect(input).not.toHaveProperty('loop');
+      for (const other of allEndFields.filter((name) => name !== endField)) {
+        expect(input).not.toHaveProperty(other);
+      }
+    }
+  });
+
+  it('locks the closing frame to image when loop: true and endImage is omitted', async () => {
+    await provider.imageToVideo({
+      modelId: 'kwaivgi/kling-v2.5-turbo-pro',
+      prompt: 'candle flickers',
+      image: PNG_BYTES,
+      loop: true,
+    });
+    const pngDataUrl = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+    expect(submitBody().input).toEqual({
+      prompt: 'candle flickers',
+      start_image: pngDataUrl,
+      end_image: pngDataUrl,
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'google/veo-3.1',
+      prompt: 'lighthouse beam',
+      image: 'https://cdn.example.com/start.png',
+      loop: true,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'lighthouse beam',
+      image: 'https://cdn.example.com/start.png',
+      last_frame: 'https://cdn.example.com/start.png',
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'minimax/hailuo-02',
+      prompt: 'waves lap',
+      image: 'https://cdn.example.com/start.png',
+      loop: true,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'waves lap',
+      first_frame_image: 'https://cdn.example.com/start.png',
+      last_frame_image: 'https://cdn.example.com/start.png',
+    });
+  });
+
+  it('encodes a Buffer endImage and lets typed endImage take precedence over loop and providerOptions', async () => {
+    await provider.imageToVideo({
+      modelId: 'google/veo-3.1',
+      prompt: 'day into night',
+      image: 'https://cdn.example.com/day.png',
+      endImage: PNG_BYTES,
+      loop: true,
+      providerOptions: {
+        replicate: {
+          last_frame: 'https://cdn.example.com/ignored.png',
+          generate_audio: false,
+        },
+      },
+    });
+
+    expect(submitBody().input).toEqual({
+      prompt: 'day into night',
+      image: 'https://cdn.example.com/day.png',
+      last_frame: `data:image/png;base64,${PNG_BYTES.toString('base64')}`,
+      generate_audio: false,
+    });
+  });
+
+  it('routes closing frames via endImageInputName alongside imageInputName and strips both meta-keys', async () => {
+    const version = '5c2c8f1d0e7a4b3c9a8f6e5d4c3b2a190817263544536271809f8e7d6c5b4a39';
+    await provider.imageToVideo({
+      modelId: version,
+      prompt: 'p',
+      image: 'https://cdn.example.com/s.png',
+      loop: true,
+      providerOptions: {
+        replicate: {
+          imageInputName: 'start_image',
+          endImageInputName: 'tail_frame',
+          cfg_scale: 0.5,
+        },
+      },
+    });
+    expect(submitBody()).toEqual({
+      version,
+      input: {
+        prompt: 'p',
+        start_image: 'https://cdn.example.com/s.png',
+        tail_frame: 'https://cdn.example.com/s.png',
+        cfg_scale: 0.5,
+      },
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: version,
+      prompt: 'p',
+      image: 'https://cdn.example.com/s.png',
+      providerOptions: {
+        replicate: {
+          imageInputName: 'start_image',
+          endImageInputName: 'tail_frame',
+          cfg_scale: 0.5,
+        },
+      },
+    });
+    expect(submitBody()).toEqual({
+      version,
+      input: {
+        prompt: 'p',
+        start_image: 'https://cdn.example.com/s.png',
+        cfg_scale: 0.5,
+      },
+    });
+  });
+
+  it('sends native loop: true only on luma/* models without duplicating start_image, and omits loop when endImage is set', async () => {
+    await provider.generateVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'aurora shimmers',
+      loop: true,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'aurora shimmers',
+      loop: true,
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'aurora shimmers',
+      image: 'https://cdn.example.com/sky.png',
+      loop: true,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'aurora shimmers',
+      start_image: 'https://cdn.example.com/sky.png',
+      loop: true,
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'aurora dawn to dusk',
+      image: 'https://cdn.example.com/dawn.png',
+      endImage: 'https://cdn.example.com/dusk.png',
+      loop: true,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'aurora dawn to dusk',
+      start_image: 'https://cdn.example.com/dawn.png',
+      end_image: 'https://cdn.example.com/dusk.png',
+    });
+
+    fetchSpy.mockClear();
+    await provider.generateVideo({
+      modelId: 'google/veo-3.1',
+      prompt: 'aurora shimmers',
+      loop: true,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'aurora shimmers',
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'aurora shimmers',
+      image: 'https://cdn.example.com/sky.png',
+      loop: false,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'aurora shimmers',
+      start_image: 'https://cdn.example.com/sky.png',
+    });
+
+    fetchSpy.mockClear();
+    await provider.generateVideo({
+      modelId: 'google/veo-3.1',
+      prompt: 'stray endImage on t2v',
+      endImage: 'https://cdn.example.com/ignored.png',
+    } as any);
+    expect(submitBody().input).toEqual({
+      prompt: 'stray endImage on t2v',
+    });
   });
 });
