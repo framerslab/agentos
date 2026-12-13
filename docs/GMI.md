@@ -779,6 +779,159 @@ const bindings = guide.getAvatarBindings('user-42');
 - **Policy, minors, and GDPR lifecycle.** On `souledAgent()`, `memoryPolicy` returning `minor: true`, `profiling: 'off'`, `longTerm: 'off'`, or failing suppresses relationship scoring, prompt injection, and direct handle reads/writes for that user. For K-12 or educational mastery tracking, use `SqlLearningStore` instead of affective relationship tracking. `forgetUser()` drains pending writes, writes tombstones, erases user relationship rows across native and sibling Brains (and custom stores) while preserving peer-agent rows, and invalidates caches; `exportUserMemory()` includes zero-PII `held.relationship` (even when `relationship` was later disabled) and `profiling.relationship`; `sweepRetention()` prunes expired provenance events; `applyTombstones()` replays erasure after restore.
 - **Safety hooks and operator duties.** `onDisclosureDue` fires on pure timestamp elapsed checks (no background timers). `onCrisisSignal` runs fail-closed before scoring: when active or throwing, scoring and relational prompt modulation are bypassed for that turn. Built-in scoring is strictly text-based; under EU AI Act Article 5(1)(f), do not connect biometric, voice-affect, or camera emotion inference in workplace or education settings, and under GDPR Article 22(1), do not use inferred relationship scores for solely automated legal or similarly significant decisions. Per Apache-2.0 Sections 7 and 8, the deploying operator remains responsible for domain compliance, youth safeguards, disclosure presentation, and crisis routing.
 
+## Production Sizing Ladder: Choosing the Right GMI Budget
+
+Runaway production agent bills almost never come from GMI cognitive memory. Adding dense cognitive memory and the cue-gated [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) adds **`+$0.0006–$0.0014` per 16-turn conversation** with **`< 50 ms` live retrieval** (`$0` and `< 0.1 ms` on normal turns). Runaway spend comes from **unbounded multi-step tool loops** (`maxSteps > 1`), especially when small or mid-tier models retry failing tool calls or re-send growing prompt histories across 5–15 steps on a single turn.
+
+Match your GMI configuration to your monthly spend envelope using the three tiers below:
+
+| Tier | Monthly Budget | Typical Workloads | Cognition & Memory | Tool Loop (`maxSteps`) | Guardrails & Budget Enforcement |
+|---|---|---|---|---|---|
+| **1. Indie / Always-On Multi-Agent** | `~$10/mo` | Multi-channel live cast / NPC pools, scheduled feeds, high-volume lightweight assistants | `souledAgent({ cognition: 'light' })` + structured SQL timeline (workspace SQLite or `soulStore`) | `maxSteps: 1` (single-pass turns, zero tool loops) | `PremiseContradictionGuardrail` (`premiseGuard: {}` when cognitive memory is off; default-ON when memory is on) + hard daily `SpendBudget` via `CostGuard` |
+| **2. Studio / Flagship** | `$100–$200/mo` | Customer support desks, companion studios, interactive tutoring, persistent workspaces | `cognition: 'full'` + dense & hybrid cognitive memory (`memory.embedding` + `graphActivation: true`) | `maxSteps: 1–3` + tiered model routing (`router`: fast model for routine turns, frontier model for high-stakes debates/peaks) | Default-ON `PremiseContradictionGuardrail` + hard daily `SpendBudget` ceiling |
+| **3. Deep Autonomous** | `$500+/mo` | Autonomous research agents, multi-step analysis, long-horizon code & workflow execution | `cognition: 'full'` (or `'light'` for stateless tasks) on frontier models | `maxSteps: 6+` with explicit tool set | Default-ON `PremiseContradictionGuardrail` + per-turn child `SpendBudget` (`parent: dailyBudget`) |
+
+### Tier 1: Indie / Always-On Multi-Agent (`~$10/mo`)
+
+Pin `maxSteps: 1` so an always-on cast or NPC pool never enters a retry loop, keep `cognition: 'light'` with the soul's structured SQL timeline (workspace SQLite or a shared `soulStore` adapter), enable `PremiseContradictionGuardrail` (`premiseGuard: {}`), and share one daily `SpendBudget` across the pool:
+
+```typescript
+import { souledAgent, SpendBudget, CostGuard } from '@framers/agentos';
+
+const dailyGuard = new CostGuard({
+  maxDailyCostUsd: 0.35,         // ~$10/mo hard daily ceiling
+  maxSessionCostUsd: 0.35,
+  maxSingleOperationCostUsd: 0.05,
+});
+
+const poolBudget = new SpendBudget({
+  maxCostUSD: 0.35,
+  guard: dailyGuard,
+  budgetId: 'live-cast-pool',
+  onLimitReached: 'throw',
+});
+
+// Reuse poolBudget across every agent in your cast / NPC pool.
+const castMember = await souledAgent({
+  soul: './agents/live-cast-host', // structured SQL timeline in memory/.store/memory.sqlite (or pass soulStore)
+  provider: 'openai',
+  model: 'gpt-4o-mini',
+  cognition: 'light',              // no per-turn embedding or metaprompt calls
+  maxSteps: 1,                     // zero runaway tool loops
+  maxTokens: 512,
+  premiseGuard: {},                // cue-gated anti-sycophancy ($0 on normal turns; default-ON when cognitive memory is enabled)
+  budget: poolBudget,
+});
+
+const session = castMember.session('channel-main', { userId: 'viewer-42' });
+const reply = await session.send('Recap what changed over the last hour.');
+console.log(reply.text);
+
+await castMember.close();
+```
+
+### Tier 2: Studio / Flagship (`$100–$200/mo`)
+
+Turn on `cognition: 'full'` with dense embeddings and Layer 1 entity-graph spreading activation (`graphActivation: true`), keep `maxSteps` bounded, rely on the default-ON `PremiseContradictionGuardrail` (auto-attached whenever cognitive memory is enabled), and route routine turns to a fast model while reserving frontier models for high-stakes debates or complex peaks via `router` (implementing [`IModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/IModelRouter.ts)):
+
+```typescript
+import { souledAgent, SpendBudget, CostGuard, type IModelRouter } from '@framers/agentos';
+
+const studioGuard = new CostGuard({
+  maxDailyCostUsd: 6.0,          // ~$180/mo hard daily ceiling
+  maxSessionCostUsd: 1.5,
+  maxSingleOperationCostUsd: 0.25,
+});
+
+const studioBudget = new SpendBudget({
+  maxCostUSD: 6.0,
+  guard: studioGuard,
+  budgetId: 'studio-flagship',
+  onLimitReached: 'throw',
+});
+
+// Optional: inject an IModelRouter that picks a fast model for routine turns
+// and escalates high-stakes debates or complex turns to a frontier model.
+declare const tieredRouter: IModelRouter | undefined;
+
+const companion = await souledAgent({
+  soul: './agents/studio-companion',
+  provider: 'openai',
+  model: 'gpt-4o-mini',          // fast default for routine turns
+  ...(tieredRouter ? { router: tieredRouter } : {}),
+  cognition: 'full',             // cognitive memory + sentiment tracking + metaprompts
+  memory: {
+    embedding: { provider: 'openai', model: 'text-embedding-3-small' },
+    graphActivation: true,       // hybrid dense + Layer 1 entity-graph recall (zero extra LLM cost)
+  },
+  maxSteps: 2,                   // tight step cap prevents tool-loop blowups
+  maxTokens: 1024,
+  // PremiseContradictionGuardrail is enabled by default on cognitive-memory GMI sessions.
+  budget: studioBudget,
+});
+
+const session = companion.session('desk-7', { userId: 'member-108' });
+const reply = await session.send('Continue our architecture review from yesterday.');
+console.log(reply.text);
+
+await companion.close();
+```
+
+### Tier 3: Deep Autonomous (`$500+/mo`)
+
+When an autonomous research or engineering workflow genuinely needs multi-step tool execution (`maxSteps: 6+`) on a frontier model, pair a parent daily `SpendBudget` with a strict per-turn child `SpendBudget` (`parent: dailyBudget`) on each `session.send()` call so no single run can burn through the daily allowance:
+
+```typescript
+import { gmi, SpendBudget, CostGuard } from '@framers/agentos';
+
+const dailyGuard = new CostGuard({
+  maxDailyCostUsd: 20.0,         // ~$600/mo hard daily ceiling
+  maxSessionCostUsd: 20.0,
+  maxSingleOperationCostUsd: 2.0,
+});
+
+const dailyBudget = new SpendBudget({
+  maxCostUSD: 20.0,
+  guard: dailyGuard,
+  budgetId: 'autonomous-research',
+  onLimitReached: 'throw',
+});
+
+const researcher = gmi({
+  provider: 'anthropic',
+  model: 'claude-sonnet-4-6',
+  instructions: 'Investigate the user query thoroughly using available tools and cite every source.',
+  cognition: 'full',
+  memory: {
+    embedding: { provider: 'openai', model: 'text-embedding-3-small' },
+    graphActivation: true,
+  },
+  maxSteps: 8,                   // multi-step tool loop for deep autonomous workflows
+  maxTokens: 4096,
+  // PremiseContradictionGuardrail is enabled by default on cognitive-memory gmi() sessions.
+  budget: dailyBudget,
+});
+
+const session = researcher.session('brief-2026-q4', { userId: 'analyst-9' });
+
+// Per-turn child budget draws from dailyBudget and caps any single autonomous turn at $0.75.
+const turnBudget = new SpendBudget({
+  maxCostUSD: 0.75,
+  parent: dailyBudget,
+  onLimitReached: 'throw',
+});
+
+const report = await session.send(
+  'Compare quarterly latency regressions across the last three releases and summarize root causes.',
+  { budget: turnBudget },
+);
+console.log(report.text);
+
+await researcher.close();
+```
+
+See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options.
+
 ## Where things live
 
 - [`src/api/AgentOS.ts`](https://github.com/framerslab/agentos/blob/master/src/api/AgentOS.ts): the full runtime and `processRequest()`
