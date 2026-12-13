@@ -116,6 +116,9 @@ export function withRequiredPosture(id: string, svc: IGuardrailService, spec: Re
   if (typeof svc.evaluateOutput === 'function') {
     wrapped.evaluateOutput = async (payload) => settled(await svc.evaluateOutput!(payload), id, 'output', true);
   }
+  if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
+    wrapped.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
+  }
   return wrapped;
 }
 
@@ -154,6 +157,9 @@ export function withModerationPosture(svc: IGuardrailService, options: Moderatio
   };
   if (typeof svc.evaluateInput === 'function') wrapped.evaluateInput = async (payload) => finish(await svc.evaluateInput!(payload), 'input');
   if (typeof svc.evaluateOutput === 'function') wrapped.evaluateOutput = async (payload) => finish(await svc.evaluateOutput!(payload), 'output');
+  if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
+    wrapped.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
+  }
   return wrapped;
 }
 
@@ -167,5 +173,8 @@ export function namedGuard(svc: IGuardrailService, index: number): IGuardrailSer
   };
   if (typeof svc.evaluateInput === 'function') named.evaluateInput = (payload) => svc.evaluateInput!(payload);
   if (typeof svc.evaluateOutput === 'function') named.evaluateOutput = (payload) => svc.evaluateOutput!(payload);
+  if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
+    named.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
+  }
   return named;
 }

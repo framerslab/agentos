@@ -23,7 +23,9 @@
  * redaction placeholders (`[...REDACTED...]`) from an earlier Phase-1 redactor, sanitization
  * automatically downgrades to `FLAG` so raw evidence cannot be reintroduced after redaction.
  *
- * Opt-in by default — never registered automatically unless explicitly configured.
+ * Enabled by default on `gmi()` and cognitive-memory `souledAgent()` sessions (opt out via
+ * `premiseGuard: false`, or customize via `premiseGuard: { ... }`). Opt-in on standalone
+ * `AgentOS`, `generateText()`, `streamText()`, and plain `agent()`.
  */
 import type { ExtensionPack } from '../../../extensions/manifest';
 import { EXTENSION_KIND_GUARDRAIL } from '../../../extensions/types';
@@ -647,6 +649,17 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         error: true,
       },
     };
+  }
+
+  /**
+   * Whether this guardrail will evaluate output for a turn with `userMessage`.
+   * In `'cue-gated'` mode, non-matching turns return `false` so streaming runtimes
+   * do not hold deltas before first token.
+   */
+  shouldEvaluateOutputForTurn(userMessage: string | undefined): boolean {
+    if (this.triggerMode === 'always') return true;
+    if (typeof userMessage !== 'string' || !userMessage.trim()) return false;
+    return hasPriorClaimCue(userMessage, this.cuePatterns);
   }
 
   async evaluateInput(payload: GuardrailInputPayload): Promise<GuardrailEvaluationResult | null> {

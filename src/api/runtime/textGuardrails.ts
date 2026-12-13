@@ -362,6 +362,13 @@ class GuardRun implements TextGuardRun {
     return this.outputGuards.length > 0;
   }
 
+  /** Whether at least one output guard of the run applies to a turn with `userMessage`. */
+  judgesOutputFor(userMessage: string | undefined): boolean {
+    return this.outputGuards.some(
+      (svc) => typeof svc.shouldEvaluateOutputForTurn !== 'function' || svc.shouldEvaluateOutputForTurn(userMessage),
+    );
+  }
+
   /** Whether a guard of the run judges tool calls. */
   get judgesToolCalls(): boolean {
     return this.toolGuards.length > 0;
@@ -703,6 +710,10 @@ export interface TurnGuards {
   readonly holdsOutput: boolean;
   /** Whether a set judges the output stage, enforced or in a dry run. */
   readonly judgesOutput: boolean;
+  /** Whether a set enforces an output stage that applies to a turn with `userMessage`. */
+  holdsOutputFor?(userMessage: string | undefined): boolean;
+  /** Whether a set judges the output stage for a turn with `userMessage`, enforced or in a dry run. */
+  judgesOutputFor?(userMessage: string | undefined): boolean;
   /** Whether a set judges tool calls. */
   readonly judgesToolCalls: boolean;
   /** The input stage over the turn's own user message, once, before any model call. */
@@ -769,6 +780,8 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
     report: last.report,
     holdsOutput: runs.some((run) => run.mode === 'enforce' && run.judgesOutput),
     judgesOutput: runs.some((run) => run.judgesOutput),
+    holdsOutputFor: (userMessage) => runs.some((run) => run.mode === 'enforce' && run.judgesOutputFor(userMessage)),
+    judgesOutputFor: (userMessage) => runs.some((run) => run.judgesOutputFor(userMessage)),
     judgesToolCalls: runs.some((run) => run.judgesToolCalls),
     async judgeInput(input) {
       const images = imagesOf(input);

@@ -673,6 +673,8 @@ export async function* runGmiTurn(
       }
     }
     const userText = typeof input === 'string' ? input : extractTextFromContent(input);
+    const turnJudgesOutput = guards ? (guards.judgesOutputFor ? guards.judgesOutputFor(userText) : guards.judgesOutput) : false;
+    const turnHoldsOutput = guards ? (guards.holdsOutputFor ? guards.holdsOutputFor(userText) : guards.holdsOutput) : false;
 
     const served = await deps.gmiFor();
     releaseGmi = served.release;
@@ -757,7 +759,7 @@ export async function* runGmiTurn(
       content: input as GMITurnInput['content'],
       metadata: {
         onTurnCommitted: () => folder.markCommitted(),
-        onTurnReply: validation || guards?.judgesOutput ? (canRepair) => {
+        onTurnReply: validation || turnJudgesOutput ? (canRepair) => {
           // With no validation, the reply is accepted as the session keeps the last step's text: an output guard's
           // rewrite of it (or the host hook's replacement the guards judged) is what the GMI's own history and memory get.
           if (!validation) {
@@ -800,8 +802,8 @@ export async function* runGmiTurn(
     };
 
     let stepCalls: ToolCallRequest[] = [];
-    // With an enforced output stage, a step's text deltas wait here until the step's text has been judged.
-    const holdText = guards?.holdsOutput === true;
+    // With an enforced output stage active for this turn, a step's text deltas wait here until the step's text has been judged.
+    const holdText = turnHoldsOutput;
     let heldText: GMIOutputChunk[] = [];
     // The GMI's output, the generator's return value, carries the turn's recall capture to the result.
     for await (const chunk of withReturn(gmi.processTurnStream(turnInput), (output) => {
@@ -851,7 +853,7 @@ export async function* runGmiTurn(
             }, usageAccount),
           );
           chargeBudget(turn.budget, step.providerId, step.modelId, step.usage, 'gmi.step');
-          if (guards?.judgesOutput) {
+          if (turnJudgesOutput && guards) {
             // The output stage, over the step's text as the result reports it (after the host's hook), while the GMI
             // waits before its commit point: a stop ends the turn here, and nothing of it is kept or filed.
             const text = folder.stepText(step);

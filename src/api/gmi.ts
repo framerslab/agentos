@@ -44,6 +44,12 @@ import { ExtensionManager } from '../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_GUARDRAIL, EXTENSION_KIND_TOOL } from '../extensions/types.js';
 import type { IGuardrailService } from '../safety/guardrails/IGuardrailService.js';
 import { activeGuardrailsOf, assertRequiredGuardrails, withRequiredPosture, type RequiredGuardrailSpec } from '../safety/guardrails/requiredGuardrails.js';
+import {
+  PremiseContradictionGuardrail,
+  createPremiseContradictionPack,
+  type LlmPremiseCheckerOptions,
+  type PremiseContradictionGuardrailOptions,
+} from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
 import { createLogger } from '../core/logging/loggerFactory.js';
 import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
 import { OPTIONS_REFUSED_ON_GMI, refusedOnGmi } from './runtime/unsupportedOptions.js';
@@ -74,8 +80,9 @@ import { shareWikiPrompt, wikiPromptOf } from './runtime/wikiPrompt.js';
 import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
 import { warnSoulBesideSystemBlocks, withOneSoulWarning } from './runtime/soulLoadWarning.js';
 import { soulLog } from '../cognition/substrate/personas/soulLog.js';
-import { soulAgentIdOf } from '../cognition/substrate/personas/SoulLoader.js';
-import { modelNamesAnotherProvider } from './runtime/credentialOwner.js';
+import { soulAgentIdOf, type LoadedSoul } from '../cognition/substrate/personas/SoulLoader.js';
+import { credentialsGoWith, modelNamesAnotherProvider } from './runtime/credentialOwner.js';
+import { resolveModelOption } from './model.js';
 import {
   assertEmbeddingConfig,
   assertMemoryStore,
@@ -157,6 +164,8 @@ export type GmiHandle = Agent;
 
 /** The deadline of a guard an agent's `guardrails` names, per evaluation; past it the guard blocks. */
 const REQUIRED_GUARD_TIMEOUT_MS = 8000;
+/** Character cap for the persona description auto-populated into the default premise guardrail. */
+const MAX_DEFAULT_PERSONA_CONTEXT_CHARS = 2000;
 /**
  * Per-call overrides generate() and stream() accept on the GMI path: the completion options, the route,
  * the step limit, the ledger, the call's stop, budget and usage account, the tool-approval gate `agency()` passes
@@ -479,6 +488,121 @@ function requiredGuardsOf(guardrails: AgentOptions['guardrails']): RequiredGuard
     }
   }
   return [...stages].map(([id, named]) => ({ id, stages: [...named], timeoutMs: REQUIRED_GUARD_TIMEOUT_MS }));
+}
+
+function boundPersonaContext(text: string): string {
+  if (text.length <= MAX_DEFAULT_PERSONA_CONTEXT_CHARS) return text;
+  const suffix = '\n...[truncated]';
+  return `${text.slice(0, MAX_DEFAULT_PERSONA_CONTEXT_CHARS - suffix.length)}${suffix}`;
+}
+
+function defaultPersonaContextOf(opts: AgentOptions, soul: LoadedSoul | null): string | undefined {
+  const parts: string[] = [];
+  const name = opts.name?.trim() || soul?.frontmatter.name?.trim();
+  if (name) parts.push(`Name: ${name}`);
+  const role = soul?.frontmatter.role?.trim();
+  if (role) parts.push(`Role: ${role}`);
+  const soulBody = soul?.soulContent?.trim();
+  if (soulBody) parts.push(soulBody);
+  const styleBody = soul?.styleContent?.trim();
+  if (styleBody) parts.push(styleBody);
+  const instructions = opts.instructions?.trim();
+  if (instructions) parts.push(instructions);
+  if (parts.length === 0 && Array.isArray(opts.systemBlocks)) {
+    const blocks = opts.systemBlocks
+      .map((block) => (typeof block?.text === 'string' ? block.text.trim() : ''))
+      .filter(Boolean);
+    if (blocks.length > 0) parts.push(blocks.join('\n\n'));
+  }
+  if (parts.length === 0) return undefined;
+  return boundPersonaContext(parts.join('\n\n'));
+}
+
+function resolveDefaultPremiseLlm(
+  opts: AgentOptions,
+  explicitLlm?: LlmPremiseCheckerOptions,
+): LlmPremiseCheckerOptions {
+  let agentProvider: string | undefined;
+  let agentModel: string | undefined;
+  try {
+    const resolved = resolveModelOption(
+      { provider: opts.provider, model: opts.model, baseUrl: opts.baseUrl },
+      'text',
+    );
+    agentProvider = resolved.providerId;
+    agentModel = resolved.modelId;
+  } catch {
+    agentProvider = opts.provider;
+    agentModel = opts.model;
+  }
+
+  let provider = explicitLlm?.provider?.trim() || undefined;
+  let model = explicitLlm?.model?.trim() || undefined;
+
+  if (provider && !model) {
+    if (agentProvider && agentModel && provider.toLowerCase() === agentProvider.toLowerCase()) {
+      model = agentModel;
+    }
+  } else if (!provider && model) {
+    if (agentProvider && modelNamesAnotherProvider(agentProvider, model)) {
+      try {
+        const resolved = resolveModelOption({ model }, 'text');
+        provider = resolved.providerId;
+        model = resolved.modelId;
+      } catch {
+        // Leave model as given for resolveJudgeLlm to validate.
+      }
+    } else if (agentProvider) {
+      provider = agentProvider;
+    }
+  } else if (!provider && !model) {
+    if (agentProvider && agentModel) {
+      provider = agentProvider;
+      model = agentModel;
+    } else if (agentProvider && agentProvider.toLowerCase() === 'openai') {
+      provider = agentProvider;
+    }
+  }
+
+  const inheritCreds =
+    provider !== undefined || model !== undefined
+      ? credentialsGoWith(
+          { provider: agentProvider ?? opts.provider, model: agentModel ?? opts.model },
+          { provider, model },
+        )
+      : true;
+
+  const apiKey = explicitLlm?.apiKey ?? (inheritCreds ? opts.apiKey : undefined);
+  const baseUrl = explicitLlm?.baseUrl ?? (inheritCreds ? opts.baseUrl : undefined);
+
+  return {
+    ...(explicitLlm ?? {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    fallbackProviders: explicitLlm?.fallbackProviders ?? [],
+  };
+}
+
+function buildDefaultPremiseGuardrail(
+  opts: AgentOptions,
+  soul: LoadedSoul | null,
+  explicit?: PremiseContradictionGuardrailOptions,
+): PremiseContradictionGuardrail {
+  const personaContext =
+    explicit?.personaContext !== undefined ? explicit.personaContext : defaultPersonaContextOf(opts, soul);
+  const options: PremiseContradictionGuardrailOptions = {
+    ...explicit,
+    mode: explicit?.mode ?? 'sanitize',
+    triggerMode: explicit?.triggerMode ?? 'cue-gated',
+    failOpen: explicit?.failOpen ?? true,
+    ...(personaContext !== undefined ? { personaContext } : {}),
+    ...(explicit?.checker
+      ? { checker: explicit.checker }
+      : { llm: resolveDefaultPremiseLlm(opts, explicit?.llm) }),
+  };
+  return new PremiseContradictionGuardrail(options);
 }
 
 /** One GMI and the hook that hands it each turn's prompt and memory context. */
@@ -1010,7 +1134,14 @@ export function gmi(opts: GmiOptions): GmiHandle {
    * sessions and memory, and the agent goes on serving.
    */
   // Counted as the construction warning and agent() count it: a manifest that lists no pack is unset.
-  const extensions = isMeaningfullyConfigured(opts.extensions)
+  const hasUserExtensions = isMeaningfullyConfigured(opts.extensions);
+  const explicitPremiseGuard =
+    opts.premiseGuard !== undefined && opts.premiseGuard !== false && typeof opts.premiseGuard === 'object' && opts.premiseGuard !== null
+      ? opts.premiseGuard
+      : undefined;
+  const autoPremiseGuardEnabled =
+    opts.premiseGuard !== false && (cognitiveMemoryOn || explicitPremiseGuard !== undefined);
+  const extensions = hasUserExtensions || autoPremiseGuardEnabled
     ? retryingOnce<LoadedExtensions>(async () => {
         const logger = createLogger('gmi.extensions');
         const manager = new ExtensionManager({ manifest: opts.extensions });
@@ -1019,16 +1150,37 @@ export function gmi(opts: GmiOptions): GmiHandle {
           if (event.type === 'descriptor:activated') kinds.add(event.kind);
         });
         try {
-          for (const entry of opts.extensions!.packs) {
-            const loaded = await manager.loadPackEntry(entry, { logger });
-            if (loaded.loaded || loaded.reason === 'disabled' || loaded.reason === 'already_loaded') continue;
-            const name = entry.identifier ?? ('package' in entry ? entry.package : 'module' in entry ? entry.module : 'an inline pack');
-            throw new Error(
-              `gmi(): the extension pack '${name}' did not load${loaded.reason === 'failed' ? `: ${loaded.error.message}` : ' (it could not be resolved)'}; no turn runs without a pack the agent lists.`,
-            );
+          if (hasUserExtensions && Array.isArray(opts.extensions?.packs)) {
+            for (const entry of opts.extensions.packs) {
+              const loaded = await manager.loadPackEntry(entry, { logger });
+              if (loaded.loaded || loaded.reason === 'disabled' || loaded.reason === 'already_loaded') continue;
+              const name = entry.identifier ?? ('package' in entry ? entry.package : 'module' in entry ? entry.module : 'an inline pack');
+              throw new Error(
+                `gmi(): the extension pack '${name}' did not load${loaded.reason === 'failed' ? `: ${loaded.error.message}` : ' (it could not be resolved)'}; no turn runs without a pack the agent lists.`,
+              );
+            }
           }
-          const active = activeGuardrailsOf(manager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL));
-          const required = requiredGuardsOf(opts.guardrails);
+          const guardRegistry = manager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL);
+          const userActive = activeGuardrailsOf(guardRegistry);
+          const targetPremiseId = explicitPremiseGuard?.id ?? 'premise-contradiction';
+          const alreadyHasPremiseGuard = userActive.some(
+            ({ id, service }) =>
+              service instanceof PremiseContradictionGuardrail ||
+              id === 'premise-contradiction' ||
+              service.id === 'premise-contradiction' ||
+              id === targetPremiseId ||
+              service.id === targetPremiseId,
+          );
+          let active = userActive;
+          if (autoPremiseGuardEnabled && !alreadyHasPremiseGuard) {
+            const premiseGuard = buildDefaultPremiseGuardrail(opts, soul, explicitPremiseGuard);
+            const premisePack = createPremiseContradictionPack(premiseGuard);
+            await manager.loadPackEntry({ factory: () => premisePack, identifier: premisePack.name }, { logger });
+            const autoEntry = activeGuardrailsOf(guardRegistry).find((entry) => entry.service === premiseGuard);
+            // Prepend ahead of user-supplied packs so downstream redactors scrub any rewritten reply.
+            if (autoEntry) active = [autoEntry, ...userActive];
+          }
+          const required = hasUserExtensions ? requiredGuardsOf(opts.guardrails) : [];
           assertRequiredGuardrails(active, required);
           // The kinds the GMI path applies are tools and guardrails; any other kind a pack registered is named once.
           const unapplied = [...kinds].filter((kind) => kind !== EXTENSION_KIND_TOOL && kind !== EXTENSION_KIND_GUARDRAIL).sort();

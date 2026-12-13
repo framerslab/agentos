@@ -36,6 +36,7 @@ import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.j
 import { streamText, type StreamTextResult } from './streamText.js';
 import { inputDecisionOf, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService.js';
+import type { PremiseContradictionGuardrailOptions } from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
 import type { SeatInternals } from './runtime/pool/seating.js';
 import { isCallMask } from './runtime/pool/redact.js';
 import { maskStreamMembers } from './runtime/pool/maskedOutput.js';
@@ -479,6 +480,18 @@ export interface AgentOptions extends BaseAgentConfig {
    * `AgentOptionUnsupportedError` when packs are set.
    */
   extensions?: ExtensionManifest;
+  /**
+   * Built-in false-premise contradiction guardrail (`PremiseContradictionGuardrail`) for the GMI runtime.
+   *
+   * Enabled by default on `gmi()`, `agent({ runtime: 'gmi', memory })`, and cognitive-memory `souledAgent()`
+   * sessions (`mode: 'sanitize'`, `triggerMode: 'cue-gated'`, `failOpen: true`, inheriting the agent's own
+   * resolved LLM route and persona context), prepended ahead of user-supplied `extensions.packs` so redactors
+   * scrub any rewritten reply. Pass `false` to disable automatic attachment, or a
+   * {@link PremiseContradictionGuardrailOptions} object to customize defaults (or opt in on a GMI agent with
+   * cognitive memory off). Ignored if `extensions.packs` already registers a `PremiseContradictionGuardrail`
+   * (no duplication). Not auto-attached on the default legacy `agent()` runtime.
+   */
+  premiseGuard?: false | PremiseContradictionGuardrailOptions;
   /** Explicit runtime binding. No provider is discovered from the process environment for this path. */
   voice?: BaseAgentConfig['voice'] & { session?: { factory: VoiceSessionFactory; agent: VoiceAgent } };
 }
