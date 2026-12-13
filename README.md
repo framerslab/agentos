@@ -172,6 +172,42 @@ Users can accidentally or intentionally gaslight an AI into hallucinating things
 
 [Full leaderboard & methodology →](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Anti-sycophancy guardrail guide →](https://github.com/framerslab/agentos/blob/master/docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) · [Stacked GraphRAG guide →](https://github.com/framerslab/agentos/blob/master/docs/memory/STACKED_GRAPHRAG.md) · [Transparency audit →](https://agentos.sh/en/blog/memory-benchmark-transparency-audit/) · [LongMemEval paper](https://arxiv.org/abs/2410.10813) (Wu et al., ICLR 2025) · Research paper on persistent Generalized Mind Instances (GMIs) forthcoming 2027.
 
+## Production Sizing Ladder: Choosing the Right GMI Budget
+
+Runaway production bills come from **unbounded multi-step tool loops** (`maxSteps > 1` on small/mid models), not from GMI cognitive memory (`+$0.0006–$0.0014` per 16-turn conversation; `< 50 ms` live retrieval). Pick the tier that matches your spend envelope:
+
+| Tier | Budget | Pattern | Key Settings |
+|---|---|---|---|
+| **Indie / Always-On Multi-Agent** | `~$10/mo` | Live cast / NPC pools, scheduled feeds, lightweight assistants | `souledAgent({ cognition: 'light', maxSteps: 1 })` + structured SQL timeline + `PremiseContradictionGuardrail` (`premiseGuard: {}`) + rolling daily `SpendBudget` |
+| **Studio / Flagship** | `$100–$200/mo` | Support desks, companion studios, interactive tutoring | `cognition: 'full'` + dense & hybrid cognitive memory (`memory.embedding` + `graphActivation: true`) + tiered `router` (fast routine turns, frontier peaks) + default-ON `PremiseContradictionGuardrail` + rolling daily `SpendBudget` |
+| **Deep Autonomous** | `$500+/mo` | Autonomous research & multi-step execution agents | Frontier model + `tools` + `maxSteps: 6+` + default-ON `PremiseContradictionGuardrail` + per-turn child `SpendBudget` (`parent: dailyBudget`) |
+
+```ts
+import { gmi, SpendBudget, CostGuard } from '@framers/agentos';
+
+const studioBudget = new SpendBudget({
+  maxCostUSD: Number.POSITIVE_INFINITY, // let CostGuard's rolling daily cap reset at midnight
+  guard: new CostGuard({ maxDailyCostUsd: 6.0, maxSingleOperationCostUsd: 0.25 }), // ~$180/mo; add `meter` + `accountId` for atomic concurrent hard caps
+  budgetId: 'studio-flagship',
+  onLimitReached: 'throw',
+});
+
+const companion = gmi({
+  name: 'Studio Companion',
+  instructions: 'You are a concise, persistent studio assistant.',
+  provider: 'openai',
+  model: 'gpt-4o-mini', // add `router` to escalate high-stakes turns to a frontier model
+  cognition: 'full',
+  memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' }, graphActivation: true },
+  maxSteps: 2,          // set `maxSteps: 1` for ~$10/mo always-on pools
+  budget: studioBudget, // PremiseContradictionGuardrail auto-attaches by default
+});
+
+await companion.close();
+```
+
+[All 3 copy-pasteable TypeScript recipes & budget guardrails →](./docs/GMI.md#production-sizing-ladder-choosing-the-right-gmi-budget)
+
 ## Ecosystem
 
 | Package | Role |
