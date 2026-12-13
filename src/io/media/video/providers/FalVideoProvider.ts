@@ -467,6 +467,18 @@ export class FalVideoProvider implements IVideoGenerator {
     // Provider options add model inputs; they never replace the fields above.
     addProviderInputs(body, extra);
 
+    // Luma rejects combining `loop` with a closing frame; when a typed field
+    // sets one side, strip any conflicting key introduced via providerOptions.
+    if (nativeLoop) {
+      if (explicitEndImage !== undefined) {
+        delete body.loop;
+      } else if (request.loop === true) {
+        delete body[endImageField];
+        delete body.end_image_url;
+        delete body.tail_image_url;
+      }
+    }
+
     // Three-step flow: submit -> poll -> fetch
     const urls = await this._submitTask(model, body);
     await this._pollStatus(urls);

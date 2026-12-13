@@ -751,4 +751,74 @@ describe('ReplicateVideoProvider model inputs', () => {
       prompt: 'stray endImage on t2v',
     });
   });
+
+  it('enforces Luma mutual exclusivity against conflicting providerOptions while preserving provider-option-only requests', async () => {
+    const endImageOptions = { replicate: { loop: true, concepts: ['zoom_in'] } };
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'dawn to dusk',
+      image: 'https://cdn.example.com/dawn.png',
+      endImage: 'https://cdn.example.com/dusk.png',
+      providerOptions: endImageOptions,
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'dawn to dusk',
+      start_image: 'https://cdn.example.com/dawn.png',
+      end_image: 'https://cdn.example.com/dusk.png',
+      concepts: ['zoom_in'],
+    });
+    expect(endImageOptions).toEqual({ replicate: { loop: true, concepts: ['zoom_in'] } });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'aurora loop',
+      image: 'https://cdn.example.com/sky.png',
+      loop: true,
+      providerOptions: {
+        replicate: {
+          end_image: 'https://cdn.example.com/conflicting-end.png',
+          endImageInputName: 'custom_end_image',
+          custom_end_image: 'https://cdn.example.com/conflicting-custom.png',
+          concepts: ['zoom_in'],
+        },
+      },
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'aurora loop',
+      start_image: 'https://cdn.example.com/sky.png',
+      loop: true,
+      concepts: ['zoom_in'],
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'opt-only loop',
+      image: 'https://cdn.example.com/sky.png',
+      providerOptions: {
+        replicate: { loop: true },
+      },
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'opt-only loop',
+      start_image: 'https://cdn.example.com/sky.png',
+      loop: true,
+    });
+
+    fetchSpy.mockClear();
+    await provider.imageToVideo({
+      modelId: 'luma/ray-2-720p',
+      prompt: 'opt-only end',
+      image: 'https://cdn.example.com/sky.png',
+      providerOptions: {
+        replicate: { end_image: 'https://cdn.example.com/sky-end.png' },
+      },
+    });
+    expect(submitBody().input).toEqual({
+      prompt: 'opt-only end',
+      start_image: 'https://cdn.example.com/sky.png',
+      end_image: 'https://cdn.example.com/sky-end.png',
+    });
+  });
 });

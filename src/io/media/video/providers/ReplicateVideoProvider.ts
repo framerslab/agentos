@@ -486,7 +486,20 @@ export class ReplicateVideoProvider implements IVideoGenerator {
       input.reference_images = request.referenceImages.map(videoImageToUrl);
     }
     // Provider options add model inputs; they never replace the fields above.
-    return addProviderInputs(input, extra);
+    addProviderInputs(input, extra);
+
+    // Luma rejects combining `loop` with a closing frame; when a typed field
+    // sets one side, strip any conflicting key introduced via providerOptions.
+    if (nativeLoop) {
+      if (explicitEndImage !== undefined) {
+        delete input.loop;
+      } else if (request.loop === true) {
+        delete input[endImageField];
+        delete input.end_image;
+      }
+    }
+
+    return input;
   }
 
   /**

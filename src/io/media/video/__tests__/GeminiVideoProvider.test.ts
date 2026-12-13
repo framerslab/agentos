@@ -790,30 +790,41 @@ describe('GeminiVideoProvider', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('orders source image, referenceImages, endImage, and prompt text in sequence and ignores endImage on direct generateVideo', async () => {
-    fetchSpy.mockResolvedValueOnce(
-      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+  it('rejects combining referenceImages with endImage or loop on imageToVideo before fetching any images', async () => {
+    let connected = 0;
+    const connector: EgressConnector = async () => {
+      connected += 1;
+      return answer(200, { 'content-type': 'image/png' }, PNG_BYTES);
+    };
+    await provider.initialize({ apiKey: 'gk-test', imageEgress: { lookup: resolvesTo(PUBLIC_V4), connector } });
+
+    await expect(
+      provider.imageToVideo({
+        prompt: 'the hero walks from dawn to dusk',
+        image: 'https://cdn.example.com/start.png',
+        referenceImages: ['https://cdn.example.com/ref.png'],
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow(
+      'Gemini video generation does not support combining referenceImages with endImage or loop (image_to_video accepts at most two images).',
     );
 
-    await provider.imageToVideo({
-      prompt: 'the hero walks from dawn to dusk',
-      image: PNG_BYTES,
-      referenceImages: ['data:image/webp;base64,UklGRgAAAABXRUJQ'],
-      endImage: JPEG_BYTES,
-    });
+    await expect(
+      provider.imageToVideo({
+        prompt: 'the hero walks in a seamless cycle',
+        image: 'https://cdn.example.com/start.png',
+        referenceImages: ['https://cdn.example.com/ref.png'],
+        loop: true,
+      }),
+    ).rejects.toThrow(
+      'Gemini video generation does not support combining referenceImages with endImage or loop (image_to_video accepts at most two images).',
+    );
 
-    const body = JSON.parse(interactionCall()[1].body);
-    expect(body.input).toEqual([
-      { type: 'image', data: PNG_BYTES.toString('base64'), mime_type: 'image/png' },
-      { type: 'image', data: 'UklGRgAAAABXRUJQ', mime_type: 'image/webp' },
-      { type: 'image', data: JPEG_BYTES.toString('base64'), mime_type: 'image/jpeg' },
-      {
-        type: 'text',
-        text: 'the hero walks from dawn to dusk\n\nStart on the first image and finish cleanly on the final image as the closing frame.',
-      },
-    ]);
-    expect(body.generation_config).toEqual({ video_config: { task: 'image_to_video' } });
+    expect(connected).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 
+  it('ignores stray endImage on direct generateVideo', async () => {
     fetchSpy.mockResolvedValueOnce(
       jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
     );

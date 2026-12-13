@@ -21,7 +21,8 @@
  *    Returns a task object with `{ id }`. For `image_to_video`, `prompt_image`
  *    is sent as a plain URL/data-URL string for single-frame requests, or as
  *    `[{ uri, position: 'first' }, { uri, position: 'last' }]` when `endImage`
- *    or `loop: true` is provided.
+ *    or `loop: true` is provided on Gen-3 models. Runway `gen4*` models support
+ *    first-frame only and reject `endImage` / `loop: true`.
  * 2. **Poll** — `GET ${baseURL}/tasks/${id}` until `status` is
  *    `SUCCEEDED` or `FAILED`.
  * 3. **Result** — `output[0]` on the SUCCEEDED task is the video URL.
@@ -268,11 +269,14 @@ export class RunwayVideoProvider implements IVideoGenerator {
    * first/last frame array:
    * `[{ uri: startUrl, position: 'first' }, { uri: endUrl, position: 'last' }]`,
    * locking `endUrl` to `startUrl` when `loop: true` and `endImage` is omitted.
+   * Runway `gen4*` models (such as `gen4_turbo` and `gen4`) support first-frame
+   * only and reject `endImage` or `loop: true` before submitting.
    *
    * @param request - Generation parameters including the source image.
    * @returns The generated video result envelope.
    *
-   * @throws {Error} If the provider is not initialized or the API fails.
+   * @throws {Error} If the provider is not initialized, a `gen4*` model is
+   *   called with `endImage` or `loop: true`, or the API fails.
    */
   async imageToVideo(request: ImageToVideoRequest): Promise<VideoResult> {
     if (!this.isInitialized) {
@@ -280,12 +284,18 @@ export class RunwayVideoProvider implements IVideoGenerator {
     }
 
     const model = request.modelId || this.defaultModelId || 'gen3a_turbo';
+    const explicitEndImage = hasVideoImage(request.endImage) ? request.endImage : undefined;
+    if ((explicitEndImage !== undefined || request.loop === true) && /^gen4(?:[_-]|$)/i.test(model)) {
+      throw new Error(`Runway model "${model}" does not support endImage or loop closing frames.`);
+    }
+
     const startUrl = videoImageToUrl(request.image);
-    const endUrl = hasVideoImage(request.endImage)
-      ? videoImageToUrl(request.endImage)
-      : request.loop === true
-        ? startUrl
-        : undefined;
+    const endUrl =
+      explicitEndImage !== undefined
+        ? videoImageToUrl(explicitEndImage)
+        : request.loop === true
+          ? startUrl
+          : undefined;
 
     const body: Record<string, unknown> = {
       model,

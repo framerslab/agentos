@@ -29,14 +29,16 @@
  * ```
  *
  * - A prompt with no images is sent as the `input` string.
- * - The source image comes first, then any reference images, then the closing
- *   frame (when `endImage` or `loop: true` is set), then the prompt as a text
- *   part. When `loop: true` is set without `endImage`, the already-encoded
- *   source image part is reused as the closing frame with no second network
- *   fetch. Concise closing-frame or seamless-loop guidance is appended to the
- *   prompt text only when `endImage` or `loop: true` is explicitly set. The
- *   task is `image_to_video` with a source image and `reference_to_video` with
- *   reference images alone.
+ * - The source image comes first, followed by either any reference images or
+ *   the closing frame (when `endImage` or `loop: true` is set), then the
+ *   prompt as a text part. Gemini rejects combining `referenceImages` with
+ *   `endImage` or `loop: true` on `image_to_video` because `image_to_video`
+ *   accepts at most two images. When `loop: true` is set without `endImage`,
+ *   the already-encoded source image part is reused as the closing frame with
+ *   no second network fetch. Concise closing-frame or seamless-loop guidance
+ *   is appended to the prompt text only when `endImage` or `loop: true` is
+ *   explicitly set. The task is `image_to_video` with a source image and
+ *   `reference_to_video` with reference images alone.
  * - Images are sent inline. A `Buffer` is sent with the MIME type read from
  *   its first bytes; a `data:` URL is decoded (base64 or percent-encoded)
  *   into its MIME type and data; an image URL is fetched through the checked
@@ -352,13 +354,16 @@ export class GeminiVideoProvider implements IVideoGenerator {
    * egress path and shared `maxImageBytes` budget and appended as the closing
    * image part. When `request.loop` is `true` without an explicit `endImage`,
    * the already-encoded source image part is reused as the closing frame with
-   * no second network fetch.
+   * no second network fetch. Combining `referenceImages` with `endImage` or
+   * `loop: true` is rejected before any images are fetched (`image_to_video`
+   * accepts at most two images).
    *
    * @param request - Generation parameters including the source image.
    * @returns The generated video result envelope.
    *
-   * @throws {Error} If the provider is not initialized, the API refuses the
-   *   request, the interaction does not complete, or the deadline passes.
+   * @throws {Error} If the provider is not initialized, `referenceImages` is
+   *   combined with `endImage` or `loop: true`, the API refuses the request,
+   *   the interaction does not complete, or the deadline passes.
    */
   async imageToVideo(request: ImageToVideoRequest): Promise<VideoResult> {
     return this._generate(request, request.image);
@@ -414,6 +419,20 @@ export class GeminiVideoProvider implements IVideoGenerator {
       );
     }
 
+    const explicitEndImage =
+      sourceImage !== undefined && 'endImage' in request && hasVideoImage(request.endImage)
+        ? request.endImage
+        : undefined;
+    if (
+      sourceImage !== undefined
+      && (explicitEndImage !== undefined || request.loop === true)
+      && (request.referenceImages?.length ?? 0) > 0
+    ) {
+      throw new Error(
+        'Gemini video generation does not support combining referenceImages with endImage or loop (image_to_video accepts at most two images).',
+      );
+    }
+
     const model = request.modelId || this._config.defaultModelId;
     const timeoutMs = this._config.timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
@@ -433,10 +452,6 @@ export class GeminiVideoProvider implements IVideoGenerator {
         images.push(await this._imagePart(reference, signal, budget));
       }
 
-      const explicitEndImage =
-        sourceImage !== undefined && 'endImage' in request && hasVideoImage(request.endImage)
-          ? request.endImage
-          : undefined;
       let hasClosingFrame = false;
       if (explicitEndImage !== undefined) {
         images.push(await this._imagePart(explicitEndImage, signal, budget));

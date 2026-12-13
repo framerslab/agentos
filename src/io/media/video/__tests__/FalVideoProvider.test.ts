@@ -806,4 +806,79 @@ describe('FalVideoProvider request inputs and queue URLs', () => {
       prompt: 'stray endImage on t2v',
     });
   });
+
+  it('enforces Luma mutual exclusivity against conflicting providerOptions while preserving provider-option-only requests', async () => {
+    const endImageOptions = { fal: { loop: true, resolution: '720p' } };
+    queueRun({ request_id: 'req-luma-end-beats-opt-loop' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'dawn to dusk',
+      image: 'https://cdn.example.com/dawn.png',
+      endImage: 'https://cdn.example.com/dusk.png',
+      providerOptions: endImageOptions,
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'dawn to dusk',
+      image_url: 'https://cdn.example.com/dawn.png',
+      end_image_url: 'https://cdn.example.com/dusk.png',
+      resolution: '720p',
+    });
+    expect(endImageOptions).toEqual({ fal: { loop: true, resolution: '720p' } });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-luma-loop-beats-opt-end' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'clouds loop seamlessly',
+      image: 'https://cdn.example.com/clouds.png',
+      loop: true,
+      providerOptions: {
+        fal: {
+          end_image_url: 'https://cdn.example.com/conflicting-end.png',
+          tail_image_url: 'https://cdn.example.com/conflicting-tail.png',
+          endImageInputName: 'custom_end_url',
+          custom_end_url: 'https://cdn.example.com/conflicting-custom.png',
+          resolution: '720p',
+        },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'clouds loop seamlessly',
+      image_url: 'https://cdn.example.com/clouds.png',
+      loop: true,
+      resolution: '720p',
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-luma-opt-only-loop' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'opt-only loop',
+      image: 'https://cdn.example.com/meadow.png',
+      providerOptions: {
+        fal: { loop: true },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'opt-only loop',
+      image_url: 'https://cdn.example.com/meadow.png',
+      loop: true,
+    });
+
+    fetchSpy.mockReset();
+    queueRun({ request_id: 'req-luma-opt-only-end' });
+    await provider.imageToVideo({
+      modelId: 'fal-ai/luma-dream-machine/ray-2/image-to-video',
+      prompt: 'opt-only end',
+      image: 'https://cdn.example.com/meadow.png',
+      providerOptions: {
+        fal: { end_image_url: 'https://cdn.example.com/meadow-end.png' },
+      },
+    });
+    expect(submitBody()).toEqual({
+      prompt: 'opt-only end',
+      image_url: 'https://cdn.example.com/meadow.png',
+      end_image_url: 'https://cdn.example.com/meadow-end.png',
+    });
+  });
 });

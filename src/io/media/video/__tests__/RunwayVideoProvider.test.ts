@@ -374,6 +374,98 @@ describe('RunwayVideoProvider', () => {
     ]);
   });
 
+  it('should succeed on single-frame imageToVideo with gen4_turbo and two-frame conditioning on gen3a', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-gen4-single' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-gen4-single',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/gen4.mp4'],
+      }));
+
+    const gen4Result = await provider.imageToVideo({
+      modelId: 'gen4_turbo',
+      prompt: 'slow push toward the doorway',
+      image: 'https://cdn.example.com/doorway.png',
+    });
+
+    expect(gen4Result.videos[0].url).toBe('https://runway.com/gen4.mp4');
+    expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
+      model: 'gen4_turbo',
+      prompt: 'slow push toward the doorway',
+      prompt_image: 'https://cdn.example.com/doorway.png',
+    });
+
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-gen3a-fl2v' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-gen3a-fl2v',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/gen3a.mp4'],
+      }));
+
+    await provider.imageToVideo({
+      modelId: 'gen3a',
+      prompt: 'lantern glows',
+      image: 'https://cdn.example.com/start.png',
+      endImage: 'https://cdn.example.com/end.png',
+    });
+
+    expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
+      model: 'gen3a',
+      prompt: 'lantern glows',
+      prompt_image: [
+        { uri: 'https://cdn.example.com/start.png', position: 'first' },
+        { uri: 'https://cdn.example.com/end.png', position: 'last' },
+      ],
+    });
+  });
+
+  it('should reject endImage and loop: true on gen4* models before calling fetch', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4_turbo',
+        prompt: 'sun sets',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow('Runway model "gen4_turbo" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4_turbo',
+        prompt: 'candle flickers',
+        image: 'https://cdn.example.com/start.png',
+        loop: true,
+      }),
+    ).rejects.toThrow('Runway model "gen4_turbo" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4',
+        prompt: 'sun sets',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow('Runway model "gen4" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4',
+        prompt: 'candle flickers',
+        image: 'https://cdn.example.com/start.png',
+        loop: true,
+      }),
+    ).rejects.toThrow('Runway model "gen4" does not support endImage or loop closing frames.');
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('should throw when imageToVideo called while not initialized', async () => {
     const imageBuffer = Buffer.from('fake-image-data');
     await expect(
