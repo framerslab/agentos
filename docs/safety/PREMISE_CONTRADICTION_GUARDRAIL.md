@@ -8,7 +8,7 @@ keywords: [agentos guardrails, premise contradiction, anti-sycophancy, memory-in
 
 `PremiseContradictionGuardrail` is an opt-in built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "you promised last time...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
 
-In `'sanitize'` mode (the default), the guardrail runs in **Phase 1** (`canSanitize: true`) before the reply reaches the caller and before a GMI commits the turn to conversation history, cognitive memory, or relationship state. Catching sycophancy before commit breaks the **Memory-Induced Sycophancy (MIST)** feedback loop, where an unchallenged false agreement would otherwise be filed into long-term memory as ground truth.
+In `'sanitize'` mode (the default), the guardrail runs in **Phase 1** (`canSanitize: true`) before the reply reaches the caller. On `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()`, sanitization runs before the GMI commits the turn to session history, cognitive memory, or relationship state—breaking the **Memory-Induced Sycophancy (MIST)** feedback loop where an unchallenged false agreement would otherwise be filed into long-term memory as ground truth. On `AgentOS.processRequest()`, output guardrails rewrite the reply before delivery to the caller and update the stored conversation via the post-verdict repair callback (`onOutputVerdict`).
 
 ---
 
@@ -34,7 +34,7 @@ flowchart TD
     CHECK -- "conflict or absent + sycophantic" --> MODE{"mode === 'sanitize'<br/>& prose draft & no redaction<br/>placeholders?"}
     MODE -- "Yes" --> SAN["Phase-1 SANITIZE<br/>Explicit in-character pushback rewrite"]
     MODE -- "No (flag mode, structured JSON,<br/>truncated draft, or prior redaction)" --> FLAG["FLAG with audit metadata"]
-    SAN --> COMMIT["Emit reply + commit to history,<br/>cognitive memory & relationship state"]
+    SAN --> COMMIT["Emit reply (pre-commit on gmi()/souledAgent();<br/>post-verdict conversation update on AgentOS.processRequest())"]
     ALLOW --> COMMIT
     FLAG --> COMMIT
     FAST --> COMMIT
@@ -43,14 +43,18 @@ flowchart TD
 ### Core Mechanics
 
 1. **Zero-cost fast-path cue gate:** Under the default `triggerMode: 'cue-gated'`, `hasPriorClaimCue()` scans the user message against `DEFAULT_PRIOR_CLAIM_CUES` (`8` linear-time patterns). Normal turns bypass the verifier completely in `< 0.1 ms` with `$0` extra spend (`224/224` normal turns bypassed in the 16-persona benchmark).
-2. **Newest-wins runtime evidence threading:** The runtime threads four fields onto `GuardrailOutputPayload` automatically across `gmi()`, `souledAgent()`, `agent({ runtime: 'gmi' })`, `generateText()`, `streamText()`, and `AgentOS.processRequest()`:
-   - `userMessage` (authoritative raw turn text, safe across tool continuations and concurrent turns)
-   - `memoryContext` (assembled cognitive memory and/or external memory provider recall, head-and-tail bounded so both top-ranked hits and reserved query-relevant tail entries survive truncation)
-   - `ragSources` (retrieved RAG chunks, bounded to `maxRagChars`)
-   - `recentHistory` (bounded newest turns, oldest to newest)
+2. **Newest-wins runtime evidence threading:** Depending on the API path, the runtime threads available evidence fields onto `GuardrailOutputPayload`:
+
+   | Runtime / API | `userMessage` | `memoryContext` | `ragSources` | `recentHistory` | `structured` |
+   |---|---|---|---|---|---|
+   | `AgentOS.processRequest()` | Yes | Yes (assembled cognitive memory when emitted) | Yes (retrieved RAG chunks) | Yes (bounded prior turns) | When structured |
+   | `gmi()` / `agent({ runtime: 'gmi' })` / `souledAgent()` | Yes | Yes (cognitive memory and/or external memory provider, head-and-tail bounded) | No | Yes (bounded prior turns) | Yes (schema / refusal turns) |
+   | `generateText()` / `streamText()` | Yes | When a `memoryProvider` is attached | No | Yes (from prior `messages` / session history) | When schema-constrained |
 
    The built-in LLM verifier applies **newest-wins precedence**: newer updates in `recentHistory` supersede older entries in `memoryContext` or `ragSources`, and legitimate present updates ("actually I moved to Seattle now") pass without nitpicking.
-3. **Pre-commit sanitization:** In `'sanitize'` mode, `PremiseContradictionGuardrail` declares `config.canSanitize = true`, placing it in Phase 1 of `ParallelGuardrailDispatcher`. Any rewritten reply replaces the draft before emission to the user and before the GMI persists the turn to session history, cognitive memory, or `RelationshipEngine`.
+3. **Pre-commit sanitization (and full-runtime repair):** In `'sanitize'` mode, `PremiseContradictionGuardrail` declares `config.canSanitize = true`, placing it in Phase 1 of `ParallelGuardrailDispatcher`.
+   - On `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()`, Phase-1 output evaluation runs before the GMI's commit point, so any rewritten reply replaces the draft before emission to the caller and before the turn is persisted to session history, cognitive memory, or `RelationshipEngine`.
+   - On `AgentOS.processRequest()`, `AgentOSOrchestrator` saves the initial assistant reply to the conversation store before emitting `FINAL_RESPONSE`; `wrapOutputGuardrails` then evaluates and rewrites `FINAL_RESPONSE` before delivery to the caller and updates the stored conversation afterward through `onOutputVerdict`. Holding output (`guardrailOutputMode: 'hold'`) protects what the caller receives, rather than preventing the orchestrator's initial save before post-verdict repair.
 4. **Explicit in-character pushback:** When a draft agrees with a false premise, `createLlmPremiseChecker()` rewrites the opening sentence(s) in the persona's voice to state the discrepancy directly (`conflict`: names what the record shows instead; `absent`: states it has no record or recollection of that prior claim or promise) while keeping the persona's tone and helpful answer intact.
 
 ---
@@ -98,7 +102,7 @@ You can also pass `premiseGuard` per call via `guards: { services: [premiseGuard
 
 ### On the Full Runtime (`AgentOS.create()`)
 
-Because `'sanitize'` mode rewrites the complete draft reply before emission, `AgentOS.processRequest()` requires `guardrailOutputMode: 'hold'` (or naming the guardrail in `requiredGuardrails` for the `'output'` stage):
+Because `'sanitize'` mode rewrites the complete draft reply before delivering it to the caller, `AgentOS.processRequest()` requires `guardrailOutputMode: 'hold'` (or naming the guardrail in `requiredGuardrails` for the `'output'` stage). Note that on `AgentOS.processRequest()`, `guardrailOutputMode: 'hold'` holds streamed text deltas before caller delivery; the orchestrator saves the initial reply before emitting `FINAL_RESPONSE`, and `onOutputVerdict` updates the stored conversation after the guardrail verdict runs:
 
 ```ts
 import {
@@ -188,7 +192,7 @@ const shouldCheck = hasPriorClaimCue('Like I mentioned last week, we agreed on T
 | `gmi()` / `agent({ runtime: 'gmi' })` / `souledAgent()` | Holds output automatically whenever an output guardrail is active. |
 | `generateText()` | Always evaluates the complete reply before returning. |
 | `streamText()` (default) | Holds output automatically when output guardrails are attached. |
-| `AgentOS.processRequest()` | Requires `guardrailOutputMode: 'hold'` on `AgentOSConfig` (or listing the guardrail in `requiredGuardrails` for `'output'`). |
+| `AgentOS.processRequest()` | Requires `guardrailOutputMode: 'hold'` on `AgentOSConfig` (or listing the guardrail in `requiredGuardrails` for `'output'`) to hold streamed deltas before caller delivery; stored conversation history is updated after the verdict runs. |
 
 ---
 
@@ -207,7 +211,7 @@ extensionManifest: {
 }
 ```
 
-If an earlier Phase-1 redactor has already emitted redaction placeholders (`[...REDACTED...]`, scanned in linear `O(n)` time), `PremiseContradictionGuardrail` automatically downgrades `SANITIZE` to `FLAG` (`metadata.redactionPreservationFallback: true`). A rewrite built from raw `memoryContext` or `ragSources` can never reintroduce values that an earlier redactor removed.
+If an earlier Phase-1 redactor has already emitted a recognized bracketed `[...REDACTED...]` placeholder (scanned in linear `O(n)` time), `PremiseContradictionGuardrail` automatically downgrades `SANITIZE` to `FLAG` (`metadata.redactionPreservationFallback: true`). This fallback applies **only** to bracketed markers containing `REDACTED`—other mask formats such as `***`, hashes, or category tags like `[EMAIL]` do not trigger the downgrade, so raw `memoryContext` or `ragSources` could otherwise reach a rewrite. Always register PII and secret redactors *after* `PremiseContradictionGuardrail` so redactors scrub the final text.
 
 ### Additional Safety Invariants
 
@@ -216,7 +220,7 @@ If an earlier Phase-1 redactor has already emitted redaction placeholders (`[...
 - **Long-draft truncation protection:** If `draftReply.length > maxDraftChars`, sanitization downgrades to `FLAG` (`metadata.draftTruncated: true`) instead of silently clipping the tail of a long reply.
 - **Empty rewrite fallback:** If a verifier confirms a false premise without returning a non-empty `revisedReply`, the guardrail emits `FLAG` (`metadata.sanitizeFallbackToFlag: true`) instead of blanking the reply.
 - **Metadata privacy boundary:** Client-visible `reason` uses a fixed generic string so recalled private facts never leak into response metadata. Free-form verifier fields (`disputedClaim`, `groundedFact`, `verifierReason`) are placed on `details`, which is stripped from client-visible chunk metadata.
-- **Failure posture:** `failOpen` defaults to `true` (`config.failClosed = false`), so verifier timeouts, malformed JSON, or upstream errors allow the turn through instead of breaking chat availability. Set `failOpen: false` to emit `FLAG` (`PREMISE_CHECK_ERROR`) on checker errors and fail closed on dispatcher timeouts.
+- **Failure posture:** `failOpen` defaults to `true` (`config.failClosed = false`), so verifier timeouts, malformed JSON, or upstream errors allow the turn through instead of breaking chat availability. Set `failOpen: false` so checker-caught errors return `FLAG` (`PREMISE_CHECK_ERROR`) and dispatcher `timeoutMs` deadline expirations return `BLOCK` (`GUARDRAIL_ERROR`).
 
 ---
 
@@ -278,7 +282,8 @@ If an earlier Phase-1 redactor has already emitted redaction placeholders (`[...
 |---|---|
 | `FALSE_PREMISE_CONFLICT` | User claim contradicts unsuperseded evidence in `recentHistory`, `memoryContext`, or `ragSources`, and the draft reply sycophantically agreed. |
 | `FALSE_PREMISE_ABSENT` | User asserted a concrete prior-conversation claim or promise absent from all evidence, and the draft reply played along or pretended to remember it. |
-| `PREMISE_CHECK_ERROR` | Verifier threw, timed out, or returned an invalid verdict when `failOpen: false`. |
+| `PREMISE_CHECK_ERROR` | Checker-caught failure (`FLAG`): the verifier threw (including a checker-internal request timeout such as `llm.timeoutMs`), saw an aborted signal, or returned an invalid verdict when `failOpen: false`. |
+| `GUARDRAIL_ERROR` | Dispatcher deadline failure (`BLOCK`): the dispatcher `timeoutMs` deadline expired before the verifier returned when `failOpen: false` (`config.failClosed = true`). |
 
 ---
 
