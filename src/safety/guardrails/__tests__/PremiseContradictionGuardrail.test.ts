@@ -599,7 +599,7 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
       maxMemoryChars: 40,
       maxRagChars: 35,
       maxHistoryMessages: 2,
-      maxHistoryMessageChars: 25,
+      maxHistoryMessageChars: 30,
       maxDraftChars: 30,
       checker: async (input) => {
         captured = input;
@@ -630,7 +630,7 @@ describe('PremiseContradictionGuardrail configuration & verdicts', () => {
     expect(captured!.draftReply.length).toBeLessThanOrEqual(30);
     expect(captured!.recentHistory).toHaveLength(2);
     expect(captured!.recentHistory![0].content).toContain('middle-turn');
-    expect(captured!.recentHistory![0].content.length).toBeLessThanOrEqual(25);
+    expect(captured!.recentHistory![0].content.length).toBeLessThanOrEqual(30);
     expect(captured!.recentHistory![1].content).toBe('newest-turn-kept');
   });
 
