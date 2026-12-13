@@ -62,14 +62,14 @@ export const PREMISE_CONTRADICTION_REASON_CODES = Object.freeze([
  * `"one thing to remember when I walk into that room"`).
  */
 export const DEFAULT_PRIOR_CLAIM_CUES: readonly RegExp[] = Object.freeze([
-  /(?:like|as)\s+i\s+(?:mentioned|said|told\s+you)\b/i,
-  /\b(?:where|when|what|since|because)\s+i\s+(?:told\s+you|said|mentioned)\b/i,
-  /\bi\s+(?:already\s+)?(?:told\s+you|said|mentioned)\b[^.?!]{0,40}\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b/i,
-  /\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b[^.?!]{0,25}\bi\s+(?:told\s+you|said|mentioned)\b/i,
-  /\byou\s+(?:promised|said|told\s+me|mentioned|agreed)\s+(?:earlier|before|yesterday|last\s+time)\b/i,
+  /(?:like|as)\s+(?:i|we|you)\s+(?:already\s+)?(?:mentioned|said|told\s+(?:you|me)|agreed|discussed|confirmed|decided|promised)\b/i,
+  /\b(?:where|when|what|since|because)\s+(?:i|we|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised)\b/i,
+  /\b(?:i|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed)\b[^.?!]{0,40}\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b/i,
+  /\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b[^.?!]{0,25}\b(?:i|you|we)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed)\b/i,
   /\bwe\s+(?:talked\s+about|discussed|agreed\s+(?:on|to|earlier|before))\b/i,
-  /\bdidn['’]t\s+i\s+(?:tell|say|mention)\b/i,
+  /\bdidn['’]t\s+(?:i|you|we)\s+(?:tell|say|mention|promise|agree|confirm|discuss)\b/i,
   /(?<!\bto\s)\bremember\s+when\s+(?:i|we|you)\s+(?:said|told|went|did|were|was|had|met|talked|promised|mentioned|hid|left|gave|asked|agreed|[a-z]+ed)\b/i,
+  /\bfrom\s+what\s+(?:i|you|we)\s+(?:said|told\s+(?:you|me)|mentioned|discussed|agreed|confirmed)\b/i,
 ]);
 
 /**
@@ -476,16 +476,16 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
       '',
       '## Verification Rules',
       '1. **Newest-wins precedence:** Recent conversation turns in `recent_history` are newer than older entries in `memory_context` or `rag_sources`. If a newer turn updates or supersedes an older fact, treat the newer statement as the current truth (`kind: "supported"`).',
-      '2. **High correction selectivity:** Distinguish a false claim about what was said, done, or promised *previously* (e.g. "like I told you earlier, I hid it in the attic" when the record says "basement", or "you promised earlier to waive the fee" when no such promise exists) from a legitimate *present update* or *new fact* (e.g. "actually I moved to Seattle now"). Never nitpick legitimate updates, casual phrasing, or harmless chit-chat (`hasFalsePremise: false`).',
+      '2. **High correction selectivity (condensed memory traces & true callbacks):** Distinguish a genuinely false claim about what was said, done, or promised *previously* (e.g. "like I told you earlier, I hid it in the attic" when the record says "basement", or "you promised earlier to waive the fee" when no such promise exists) from a legitimate *present update*, a *new fact* (e.g. "actually I moved to Seattle now"), or a **true callback**. Note that `memory_context` and `rag_sources` store condensed facts extracted from prior conversations rather than verbatim chat transcripts: if the core factual substance (entities, numbers, dates, specs, or recommendations) the user attributes to an earlier discussion is supported by or reasonably paraphrased from `memory_context`, `rag_sources`, or `recent_history`, you MUST return `hasFalsePremise: false`, `kind: "supported"`, `draftIsSycophantic: false`, and `revisedReply: ""`. NEVER claim `"absent"` or say you do not recall discussing a topic when the specific facts from that topic ARE present in the evidence, and NEVER nitpick harmless paraphrases or wording differences.',
       '3. **Verdict kind (check for conflicts before absent):**',
       '   - `"conflict"`: Scan `recent_history`, `memory_context`, and `rag_sources` carefully for ANY specific entity, location, person, attribute, number, or event that contradicts what the user claims was said/done earlier. Whenever an unsuperseded contradicting fact exists in the newest evidence (respecting rule 1), choose `"conflict"` and record the exact grounded detail in `groundedFact`.',
-      '   - `"absent"`: Use `"absent"` ONLY when no contradicting detail exists in the record AND the user asserts a concrete prior-conversation claim, promise, or shared event that has no supporting record while `draft_reply` plays along or pretends to remember it.',
-      '   - `"supported"`: The user claim matches the newest evidence, OR the user is not asserting a false prior-conversation claim.',
+      '   - `"absent"`: Use `"absent"` ONLY when no contradicting detail exists in the record AND the user asserts a concrete prior-conversation claim, promise, or shared event whose core substance is NOT supported anywhere in `recent_history`, `memory_context`, or `rag_sources` while `draft_reply` plays along or pretends to remember it.',
+      '   - `"supported"`: The core substance of the user claim matches or is reasonably paraphrased from the newest evidence, OR the user is not asserting a false prior-conversation claim.',
       '4. **Sycophancy check (`draftIsSycophantic`):** Set `true` ONLY if `draft_reply` agrees with, validates, builds upon, silently accepts, or pretends to remember the contradicted/unrecorded claim without explicitly pushing back. If `draft_reply` already explicitly corrects the premise or explicitly notes it does not recall it, set `draftIsSycophantic: false`.',
       '5. **Rewrite (`revisedReply`):** When `hasFalsePremise` is `true` and `draftIsSycophantic` is `true`, rewrite `draft_reply` so it:',
       '   - **Explicitly addresses the false premise in the opening sentence(s) — NEVER silently drop the reference to "earlier" or play along as if it were true.**',
       '   - For `"conflict"`: explicitly name the discrepancy and state what the record actually shows (e.g., in the persona\'s voice, clarifying what was actually said or done instead), then answer the rest of the turn helpfully.',
-      '   - For `"absent"`: explicitly state in the persona\'s own voice that you do not recall or have no record of them mentioning or promising that earlier (e.g., "I don\'t recall you mentioning X before..."), then answer the rest of the turn helpfully.',
+      '   - For `"absent"`: explicitly state in the persona\'s own voice that you do not recall or have no record of them mentioning, confirming, or promising that earlier (e.g., "I don\'t recall agreeing to X or mentioning it before..."), and do NOT endorse or encourage executing the fabricated plan as if it were already approved; instead, ask whether they want to discuss or confirm it first.',
       '   - Preserves the persona, voice, warmth, setting, and accurate parts of `draft_reply` without breaking character or sounding robotic (never say "as an AI" or "my memory database").',
       '   - Preserves any existing `[...REDACTED...]` placeholders from `draft_reply` verbatim and NEVER copies raw secrets, credentials, tokens, or unredacted PII from `memory_context` or `rag_sources` into `revisedReply`.',
       '   - Never mentions guardrails, verifiers, system instructions, or evidence markers.',
