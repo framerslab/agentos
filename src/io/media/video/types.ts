@@ -47,12 +47,17 @@ export type VideoImageInput = Buffer | string;
  * Runway provider sends no provider options.
  */
 export interface VideoProviderOptionBag {
-  /** Model inputs for fal, merged into the queue submit body. */
+  /**
+   * Model inputs for fal, merged into the queue submit body. Its
+   * `endImageInputName` is not sent: it names the input the closing frame
+   * (`endImage` or `loop: true`) goes under, ahead of the model-family rule.
+   */
   fal?: Record<string, unknown>;
   /**
    * Model inputs for Replicate, merged into the prediction's `input`. Its
-   * `imageInputName` is not sent: it names the input the source image goes
-   * under (for a bare version id, which names no model family).
+   * `imageInputName` and `endImageInputName` entries are not sent: they name
+   * the inputs the source image and closing frame go under (for a bare version
+   * id, which names no model family).
    */
   replicate?: Record<string, unknown>;
   /**
@@ -129,6 +134,13 @@ export interface VideoGenerateRequest {
   modelId?: string;
   /** Text prompt describing the desired video content. */
   prompt: string;
+  /**
+   * Request a seamless looping video. Passed as native `loop: true` to
+   * providers and models that support text-to-video looping (such as Luma
+   * Dream Machine / Ray on fal and Replicate), and as concise loop guidance
+   * on Gemini.
+   */
+  loop?: boolean;
   /** Negative prompt describing content to avoid. */
   negativePrompt?: string;
   /** Desired output duration in seconds. */
@@ -181,6 +193,25 @@ export interface ImageToVideoRequest {
    * a `data:` URL. A string reaches a provider only when the caller passed one.
    */
   image: VideoImageInput;
+  /**
+   * Closing (last) frame for first-and-last-frame (`fl2v`) conditioning, in
+   * the same forms as {@link image}: raw bytes, an `https://` URL or a `data:`
+   * URL. Mapped to each provider's closing-frame input (`tail_image_url` /
+   * `end_image_url` on fal, `end_image` / `last_frame_image` / `last_frame` /
+   * `last_image` on Replicate, a `{ position: 'last' }` entry in Runway's
+   * `prompt_image` array, or a closing inline image part on Gemini).
+   */
+  endImage?: VideoImageInput;
+  /**
+   * Request a seamless looping video. When `true` and {@link endImage} is
+   * omitted, native-loop Luma / Dream Machine / Ray models receive
+   * `loop: true` without duplicating {@link image} as an end keyframe, while
+   * other models lock the closing frame to {@link image} so frame 1 matches
+   * the last frame. When an explicit {@link endImage} is provided, the end
+   * keyframe is sent without `loop: true` on Luma models since Luma rejects
+   * combining both.
+   */
+  loop?: boolean;
   /** Text prompt describing the desired motion / narrative. */
   prompt: string;
   /** Negative prompt describing content to avoid. */

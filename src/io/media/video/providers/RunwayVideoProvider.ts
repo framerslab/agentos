@@ -18,7 +18,11 @@
  * ## API flow
  *
  * 1. **Submit** — `POST ${baseURL}/text_to_video` or `/image_to_video`.
- *    Returns a task object with `{ id }`.
+ *    Returns a task object with `{ id }`. For `image_to_video`, `prompt_image`
+ *    is sent as a plain URL/data-URL string for single-frame requests, or as
+ *    `[{ uri, position: 'first' }, { uri, position: 'last' }]` when `endImage`
+ *    or `loop: true` is provided on Gen-3 models. Runway `gen4*` models support
+ *    first-frame only and reject `endImage` / `loop: true`.
  * 2. **Poll** — `GET ${baseURL}/tasks/${id}` until `status` is
  *    `SUCCEEDED` or `FAILED`.
  * 3. **Result** — `output[0]` on the SUCCEEDED task is the video URL.
@@ -32,7 +36,7 @@
 
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
-import { videoImageToUrl } from '../videoInputs.js';
+import { hasVideoImage, videoImageToUrl } from '../videoInputs.js';
 import type {
   VideoGenerateRequest,
   ImageToVideoRequest,
@@ -259,10 +263,20 @@ export class RunwayVideoProvider implements IVideoGenerator {
    * An image given as a URL is sent as given; a `Buffer` is sent as a
    * `data:` URL with the MIME type read from its first bytes.
    *
-   * @param request - Generation parameters including the source image buffer.
+   * When neither `request.endImage` nor `request.loop` is set, `prompt_image`
+   * is sent as a single URL string. When `request.endImage` is supplied or
+   * `request.loop` is `true`, `prompt_image` is sent as a two-element
+   * first/last frame array:
+   * `[{ uri: startUrl, position: 'first' }, { uri: endUrl, position: 'last' }]`,
+   * locking `endUrl` to `startUrl` when `loop: true` and `endImage` is omitted.
+   * Runway `gen4*` models (such as `gen4_turbo` and `gen4`) support first-frame
+   * only and reject `endImage` or `loop: true` before submitting.
+   *
+   * @param request - Generation parameters including the source image.
    * @returns The generated video result envelope.
    *
-   * @throws {Error} If the provider is not initialized or the API fails.
+   * @throws {Error} If the provider is not initialized, a `gen4*` model is
+   *   called with `endImage` or `loop: true`, or the API fails.
    */
   async imageToVideo(request: ImageToVideoRequest): Promise<VideoResult> {
     if (!this.isInitialized) {
@@ -270,10 +284,28 @@ export class RunwayVideoProvider implements IVideoGenerator {
     }
 
     const model = request.modelId || this.defaultModelId || 'gen3a_turbo';
+    const explicitEndImage = hasVideoImage(request.endImage) ? request.endImage : undefined;
+    if ((explicitEndImage !== undefined || request.loop === true) && /^gen4(?:[_.-]|$)/i.test(model)) {
+      throw new Error(`Runway model "${model}" does not support endImage or loop closing frames.`);
+    }
+
+    const startUrl = videoImageToUrl(request.image);
+    const endUrl =
+      explicitEndImage !== undefined
+        ? videoImageToUrl(explicitEndImage)
+        : request.loop === true
+          ? startUrl
+          : undefined;
 
     const body: Record<string, unknown> = {
       model,
-      prompt_image: videoImageToUrl(request.image),
+      prompt_image:
+        endUrl !== undefined
+          ? [
+              { uri: startUrl, position: 'first' },
+              { uri: endUrl, position: 'last' },
+            ]
+          : startUrl,
     };
 
     if (request.prompt) body.prompt = request.prompt;

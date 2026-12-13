@@ -637,4 +637,201 @@ describe('GeminiVideoProvider', () => {
     const fresh = createVideoProvider('gemini');
     await expect(fresh.generateVideo({ prompt: 'p' })).rejects.toThrow(/not initialized/);
   });
+
+  it('encodes explicit endImage through the checked egress path and appends closing-frame guidance', async () => {
+    const seen: string[] = [];
+    const connector: EgressConnector = async (req) => {
+      seen.push(req.destination.url.href);
+      return req.destination.url.pathname === '/end.jpg'
+        ? answer(200, { 'content-type': 'image/jpeg' }, JPEG_BYTES)
+        : answer(200, { 'content-type': 'image/png' }, PNG_BYTES);
+    };
+    await provider.initialize({ apiKey: 'gk-test', imageEgress: { lookup: resolvesTo(PUBLIC_V4), connector } });
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+    );
+
+    await provider.imageToVideo({
+      prompt: 'the lantern swings',
+      image: 'https://cdn.example.com/start.png',
+      endImage: 'https://cdn.example.com/end.jpg',
+    });
+
+    expect(seen).toEqual(['https://cdn.example.com/start.png', 'https://cdn.example.com/end.jpg']);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const body = JSON.parse(interactionCall()[1].body);
+    expect(body.input).toEqual([
+      { type: 'image', data: PNG_BYTES.toString('base64'), mime_type: 'image/png' },
+      { type: 'image', data: JPEG_BYTES.toString('base64'), mime_type: 'image/jpeg' },
+      {
+        type: 'text',
+        text: 'the lantern swings\n\nStart on the first image and finish cleanly on the final image as the closing frame.',
+      },
+    ]);
+    expect(body.generation_config).toEqual({ video_config: { task: 'image_to_video' } });
+  });
+
+  it('reuses the encoded source image part with zero extra network fetch when loop: true and endImage is omitted', async () => {
+    const seen: string[] = [];
+    const connector: EgressConnector = async (req) => {
+      seen.push(req.destination.url.href);
+      return answer(200, { 'content-type': 'image/jpeg' }, JPEG_BYTES);
+    };
+    await provider.initialize({ apiKey: 'gk-test', imageEgress: { lookup: resolvesTo(PUBLIC_V4), connector } });
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+    );
+
+    await provider.imageToVideo({
+      prompt: 'candle flickers gently',
+      image: 'https://cdn.example.com/start.jpg',
+      loop: true,
+    });
+
+    expect(seen).toEqual(['https://cdn.example.com/start.jpg']);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const expectedPart = { type: 'image', data: JPEG_BYTES.toString('base64'), mime_type: 'image/jpeg' };
+    const body = JSON.parse(interactionCall()[1].body);
+    expect(body.input).toEqual([
+      expectedPart,
+      expectedPart,
+      {
+        type: 'text',
+        text: 'candle flickers gently\n\nCreate a seamless loop that starts on the first image and returns cleanly to the final image as the closing frame.',
+      },
+    ]);
+    expect(body.generation_config).toEqual({ video_config: { task: 'image_to_video' } });
+  });
+
+  it('appends seamless-loop guidance for text-to-video when loop: true and leaves loop: false byte-identical', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+    );
+    await provider.generateVideo({ prompt: 'clouds drift over peaks', loop: true });
+    expect(JSON.parse(interactionCall()[1].body).input).toBe(
+      'clouds drift over peaks\n\nCreate a seamless loop whose closing frame returns smoothly to match the opening frame.',
+    );
+
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+    );
+    await provider.generateVideo({ prompt: 'clouds drift over peaks', loop: false });
+    expect(JSON.parse(interactionCall()[1].body).input).toBe('clouds drift over peaks');
+
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+    );
+    await provider.imageToVideo({ prompt: 'clouds drift over peaks', image: PNG_BYTES, loop: false });
+    expect(JSON.parse(interactionCall()[1].body).input).toEqual([
+      { type: 'image', data: PNG_BYTES.toString('base64'), mime_type: 'image/png' },
+      { type: 'text', text: 'clouds drift over peaks' },
+    ]);
+  });
+
+  it('enforces checked egress policy and shared maxImageBytes budget on endImage', async () => {
+    const seen: string[] = [];
+    const connector: EgressConnector = async (req) => {
+      seen.push(req.destination.url.href);
+      return answer(200, { 'content-type': 'image/png' }, PNG_BYTES);
+    };
+    const lookup = async (hostname: string) => [
+      { address: hostname === 'metadata.internal.example' ? '169.254.169.254' : PUBLIC_V4, family: 4 },
+    ];
+    await provider.initialize({ apiKey: 'gk-test', imageEgress: { lookup, connector } });
+
+    await expect(
+      provider.imageToVideo({
+        prompt: 'p',
+        image: PNG_BYTES,
+        endImage: 'http://cdn.example.com/end.png',
+      }),
+    ).rejects.toMatchObject({ reason: 'scheme' });
+
+    await expect(
+      provider.imageToVideo({
+        prompt: 'p',
+        image: PNG_BYTES,
+        endImage: 'https://metadata.internal.example/latest',
+      }),
+    ).rejects.toMatchObject({ reason: 'private_address' });
+
+    expect(seen).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Shared maxImageBytes budget covers image + endImage together.
+    await provider.initialize({
+      apiKey: 'gk-test',
+      maxImageBytes: PNG_BYTES.length + 4,
+      imageEgress: { lookup: resolvesTo(PUBLIC_V4), connector },
+    });
+    await expect(
+      provider.imageToVideo({
+        prompt: 'p',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toMatchObject({ reason: 'too_large' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // background: true is still refused before fetching endImage.
+    seen.length = 0;
+    await provider.initialize({ apiKey: 'gk-test', imageEgress: { lookup: resolvesTo(PUBLIC_V4), connector } });
+    await expect(
+      provider.imageToVideo({
+        prompt: 'p',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+        providerOptions: { gemini: { background: true } },
+      }),
+    ).rejects.toThrow(/does not run background interactions/);
+    expect(seen).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects combining referenceImages with endImage or loop on imageToVideo before fetching any images', async () => {
+    let connected = 0;
+    const connector: EgressConnector = async () => {
+      connected += 1;
+      return answer(200, { 'content-type': 'image/png' }, PNG_BYTES);
+    };
+    await provider.initialize({ apiKey: 'gk-test', imageEgress: { lookup: resolvesTo(PUBLIC_V4), connector } });
+
+    await expect(
+      provider.imageToVideo({
+        prompt: 'the hero walks from dawn to dusk',
+        image: 'https://cdn.example.com/start.png',
+        referenceImages: ['https://cdn.example.com/ref.png'],
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow(
+      'Gemini video generation does not support combining referenceImages with endImage or loop (image_to_video accepts at most two images).',
+    );
+
+    await expect(
+      provider.imageToVideo({
+        prompt: 'the hero walks in a seamless cycle',
+        image: 'https://cdn.example.com/start.png',
+        referenceImages: ['https://cdn.example.com/ref.png'],
+        loop: true,
+      }),
+    ).rejects.toThrow(
+      'Gemini video generation does not support combining referenceImages with endImage or loop (image_to_video accepts at most two images).',
+    );
+
+    expect(connected).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('ignores stray endImage on direct generateVideo', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', data: VIDEO_B64 }])),
+    );
+    await provider.generateVideo({
+      prompt: 'stray endImage on t2v',
+      endImage: JPEG_BYTES,
+    } as any);
+    expect(JSON.parse(interactionCall()[1].body).input).toBe('stray endImage on t2v');
+  });
 });

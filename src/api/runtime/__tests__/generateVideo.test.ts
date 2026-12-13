@@ -274,4 +274,124 @@ describe('generateVideo', () => {
       generateVideo({ prompt: 'This should fail' }),
     ).rejects.toThrow(/No video provider configured/);
   });
+
+  it('throws before creating any provider when endImage is provided without a source image', async () => {
+    delete process.env.RUNWAY_API_KEY;
+    delete process.env.REPLICATE_API_TOKEN;
+    delete process.env.FAL_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+
+    const mod = await import('../../../io/media/video/index.js') as any;
+    mod.createVideoProvider.mockClear();
+
+    await expect(
+      generateVideo({
+        prompt: 'invalid endImage only',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow('generateVideo: endImage requires a source image.');
+
+    await expect(
+      generateVideo({
+        prompt: 'invalid whitespace image with buffer endImage',
+        image: '   ',
+        endImage: Buffer.from('end-bytes'),
+        provider: 'fal',
+        apiKey: 'test-fal-key',
+      }),
+    ).rejects.toThrow('generateVideo: endImage requires a source image.');
+
+    expect(mod.createVideoProvider).not.toHaveBeenCalled();
+  });
+
+  it('forwards endImage and loop to imageToVideo and records agentos.api.video_loop on the span', async () => {
+    const otel = await import('../../../safety/evaluation/observability/otel.js') as any;
+    const span = { setAttribute: vi.fn() };
+    otel.withAgentOSSpan.mockImplementationOnce(
+      (_name: string, fn: (s: typeof span) => unknown) => fn(span),
+    );
+
+    await generateVideo({
+      prompt: 'Locked camera; candle flickers',
+      image: 'https://cdn.example.com/start.png',
+      endImage: 'https://cdn.example.com/end.png',
+      loop: true,
+      provider: 'fal',
+      apiKey: 'test-fal-key',
+    });
+
+    const { __getMockProvider } = await import('../../../io/media/video/index.js') as any;
+    const fal = __getMockProvider('fal');
+    expect(fal.imageToVideo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: 'Locked camera; candle flickers',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+        loop: true,
+      }),
+    );
+    expect(span.setAttribute).toHaveBeenCalledWith('agentos.api.video_loop', true);
+
+    const nonLoopSpan = { setAttribute: vi.fn() };
+    otel.withAgentOSSpan.mockImplementationOnce(
+      (_name: string, fn: (s: typeof nonLoopSpan) => unknown) => fn(nonLoopSpan),
+    );
+    await generateVideo({
+      prompt: 'Static shot',
+      image: 'https://cdn.example.com/start.png',
+      provider: 'fal',
+      apiKey: 'test-fal-key',
+    });
+    expect(nonLoopSpan.setAttribute).not.toHaveBeenCalledWith('agentos.api.video_loop', expect.anything());
+  });
+
+  it('forwards loop: true to text-to-video generateVideo when image is omitted', async () => {
+    delete process.env.RUNWAY_API_KEY;
+    delete process.env.FAL_API_KEY;
+
+    await generateVideo({
+      prompt: 'Aurora shimmers in a loop',
+      model: 'luma/ray-2-720p',
+      loop: true,
+      provider: 'replicate',
+      apiKey: 'test-replicate-key',
+    });
+
+    const { __getMockProvider } = await import('../../../io/media/video/index.js') as any;
+    const replicate = __getMockProvider('replicate');
+    expect(replicate.imageToVideo).not.toHaveBeenCalled();
+    expect(replicate.generateVideo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelId: 'luma/ray-2-720p',
+        prompt: 'Aurora shimmers in a loop',
+        loop: true,
+      }),
+    );
+  });
+
+  it('preserves endImage and loop across FallbackVideoProxy failover', async () => {
+    process.env.RUNWAY_API_KEY = 'env-runway-key';
+    delete process.env.REPLICATE_API_TOKEN;
+    process.env.FAL_API_KEY = 'env-fal-key';
+
+    const { __getMockProvider } = await import('../../../io/media/video/index.js') as any;
+    __getMockProvider('runway').imageToVideo.mockRejectedValueOnce(new Error('runway unavailable'));
+
+    const result = await generateVideo({
+      prompt: 'Ocean waves cycle softly',
+      image: 'https://cdn.example.com/start.png',
+      endImage: 'https://cdn.example.com/end.png',
+      loop: true,
+    });
+
+    expect(result.provider).toBe('fal');
+    expect(__getMockProvider('fal').imageToVideo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: 'Ocean waves cycle softly',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+        loop: true,
+      }),
+    );
+  });
 });

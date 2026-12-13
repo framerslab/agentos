@@ -254,6 +254,258 @@ describe('RunwayVideoProvider', () => {
     expect(body.prompt_image).toBe('https://cdn.example.com/still.jpg');
   });
 
+  it('should keep prompt_image as a plain string when loop is false and endImage is omitted', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-no-loop' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-no-loop',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/i2v.mp4'],
+      }));
+
+    await provider.imageToVideo({
+      modelId: 'gen3a_turbo',
+      prompt: 'animate this',
+      image: 'https://cdn.example.com/still.jpg',
+      loop: false,
+    });
+
+    const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
+    expect(body.prompt_image).toBe('https://cdn.example.com/still.jpg');
+  });
+
+  it('should send first/last prompt_image array locked to image when loop: true and endImage is omitted', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-loop-url' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-loop-url',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/loop.mp4'],
+      }));
+
+    await provider.imageToVideo({
+      modelId: 'gen3a_turbo',
+      prompt: 'gentle breeze through leaves',
+      image: 'https://cdn.example.com/tree.png',
+      loop: true,
+    });
+
+    const urlBody = JSON.parse(fetchSpy.mock.calls[0][1].body);
+    expect(urlBody.prompt_image).toEqual([
+      { uri: 'https://cdn.example.com/tree.png', position: 'first' },
+      { uri: 'https://cdn.example.com/tree.png', position: 'last' },
+    ]);
+
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-loop-buf' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-loop-buf',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/loop-buf.mp4'],
+      }));
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    await provider.imageToVideo({
+      modelId: 'gen3a_turbo',
+      prompt: 'candlelight',
+      image: pngBytes,
+      loop: true,
+    });
+
+    const expectedDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+    const bufBody = JSON.parse(fetchSpy.mock.calls[0][1].body);
+    expect(bufBody.prompt_image).toEqual([
+      { uri: expectedDataUrl, position: 'first' },
+      { uri: expectedDataUrl, position: 'last' },
+    ]);
+  });
+
+  it('should send first/last prompt_image array when explicit endImage (URL or Buffer) is provided', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-end-url' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-end-url',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/fl2v.mp4'],
+      }));
+
+    await provider.imageToVideo({
+      modelId: 'gen3a_turbo',
+      prompt: 'sun sets over harbor',
+      image: 'https://cdn.example.com/start.png',
+      endImage: 'https://cdn.example.com/end.png',
+    });
+
+    const urlBody = JSON.parse(fetchSpy.mock.calls[0][1].body);
+    expect(urlBody.prompt_image).toEqual([
+      { uri: 'https://cdn.example.com/start.png', position: 'first' },
+      { uri: 'https://cdn.example.com/end.png', position: 'last' },
+    ]);
+
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-end-buf' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-end-buf',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/fl2v-buf.mp4'],
+      }));
+
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+    await provider.imageToVideo({
+      modelId: 'gen3a_turbo',
+      prompt: 'door opens',
+      image: 'https://cdn.example.com/closed.png',
+      endImage: jpegBytes,
+      loop: true,
+    });
+
+    const bufBody = JSON.parse(fetchSpy.mock.calls[0][1].body);
+    expect(bufBody.prompt_image).toEqual([
+      { uri: 'https://cdn.example.com/closed.png', position: 'first' },
+      { uri: `data:image/jpeg;base64,${jpegBytes.toString('base64')}`, position: 'last' },
+    ]);
+  });
+
+  it('should succeed on single-frame imageToVideo with gen4_turbo and two-frame conditioning on gen3a', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-gen4-single' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-gen4-single',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/gen4.mp4'],
+      }));
+
+    const gen4Result = await provider.imageToVideo({
+      modelId: 'gen4_turbo',
+      prompt: 'slow push toward the doorway',
+      image: 'https://cdn.example.com/doorway.png',
+    });
+
+    expect(gen4Result.videos[0].url).toBe('https://runway.com/gen4.mp4');
+    expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
+      model: 'gen4_turbo',
+      prompt: 'slow push toward the doorway',
+      prompt_image: 'https://cdn.example.com/doorway.png',
+    });
+
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-gen45-single' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-gen45-single',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/gen45.mp4'],
+      }));
+
+    const gen45Result = await provider.imageToVideo({
+      modelId: 'gen4.5',
+      prompt: 'slow push toward the doorway',
+      image: 'https://cdn.example.com/doorway.png',
+    });
+
+    expect(gen45Result.videos[0].url).toBe('https://runway.com/gen45.mp4');
+    expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
+      model: 'gen4.5',
+      prompt: 'slow push toward the doorway',
+      prompt_image: 'https://cdn.example.com/doorway.png',
+    });
+
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(mockResponse({ id: 'task-gen3a-fl2v' }))
+      .mockResolvedValueOnce(mockResponse({
+        id: 'task-gen3a-fl2v',
+        status: 'SUCCEEDED',
+        output: ['https://runway.com/gen3a.mp4'],
+      }));
+
+    await provider.imageToVideo({
+      modelId: 'gen3a',
+      prompt: 'lantern glows',
+      image: 'https://cdn.example.com/start.png',
+      endImage: 'https://cdn.example.com/end.png',
+    });
+
+    expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
+      model: 'gen3a',
+      prompt: 'lantern glows',
+      prompt_image: [
+        { uri: 'https://cdn.example.com/start.png', position: 'first' },
+        { uri: 'https://cdn.example.com/end.png', position: 'last' },
+      ],
+    });
+  });
+
+  it('should reject endImage and loop: true on gen4* models before calling fetch', async () => {
+    await provider.initialize({ apiKey: 'key', pollIntervalMs: 1 });
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4_turbo',
+        prompt: 'sun sets',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow('Runway model "gen4_turbo" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4_turbo',
+        prompt: 'candle flickers',
+        image: 'https://cdn.example.com/start.png',
+        loop: true,
+      }),
+    ).rejects.toThrow('Runway model "gen4_turbo" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4',
+        prompt: 'sun sets',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow('Runway model "gen4" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4',
+        prompt: 'candle flickers',
+        image: 'https://cdn.example.com/start.png',
+        loop: true,
+      }),
+    ).rejects.toThrow('Runway model "gen4" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4.5',
+        prompt: 'sun sets',
+        image: 'https://cdn.example.com/start.png',
+        endImage: 'https://cdn.example.com/end.png',
+      }),
+    ).rejects.toThrow('Runway model "gen4.5" does not support endImage or loop closing frames.');
+
+    await expect(
+      provider.imageToVideo({
+        modelId: 'gen4.5',
+        prompt: 'candle flickers',
+        image: 'https://cdn.example.com/start.png',
+        loop: true,
+      }),
+    ).rejects.toThrow('Runway model "gen4.5" does not support endImage or loop closing frames.');
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('should throw when imageToVideo called while not initialized', async () => {
     const imageBuffer = Buffer.from('fake-image-data');
     await expect(
