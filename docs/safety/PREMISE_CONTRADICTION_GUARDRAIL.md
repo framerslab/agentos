@@ -29,7 +29,7 @@ Adding a passive grounding instruction to the system prompt did not fix the fail
 ```mermaid
 flowchart TD
     U["User turn"] --> IN["evaluateInput()<br/>Cache userMessage (LRU + TTL)"]
-    IN --> GEN["GMI / model generates draft reply<br/>(threads memoryContext, ragSources, recentHistory)"]
+    IN --> GEN["GMI / model generates draft reply<br/>(threads memoryContext, recentHistory;<br/>ragSources only on AgentOS.processRequest())"]
     GEN --> GATE{"triggerMode === 'cue-gated'<br/>& hasPriorClaimCue(userMessage)?"}
     GATE -- "No (normal turns)" --> FAST["ALLOW in < 0.1 ms ($0)<br/>0 verifier LLM calls"]
     GATE -- "Yes (or triggerMode: 'always')" --> FRAME["Frame untrusted evidence<br/>(newest-wins: recentHistory > memory/RAG)"]
