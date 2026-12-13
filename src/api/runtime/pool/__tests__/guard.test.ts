@@ -42,6 +42,9 @@ const PANEL_DECISION: Record<keyof GenerateTextOptions, 'allow' | 'deny'> = {
   // Added later, and denied: a session sets it to inject per-turn system posture before model calls; a panel call must
   // not override each seat's system prompt.
   __systemAtStart: 'deny',
+  // Added later, and denied: applyMemoryProvider sets it to expose the call's recall block to output guards; a panel
+  // call must not share one recall reader across seats.
+  __memoryContext: 'deny',
 };
 
 describe('the pooled guard (deny list, presence not value)', () => {

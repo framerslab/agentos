@@ -1766,6 +1766,47 @@ export class AgentOS implements IAgentOS {
     }
   }
 
+  /**
+   * Snapshot bounded prior user/assistant turns (and latest user prompt) from `conversationManager`
+   * for output-guardrail evidence without failing the turn when persistence is unavailable.
+   */
+  private async snapshotGuardrailConversation(
+    conversationKey: string,
+  ): Promise<{ recentHistory: ReadonlyArray<{ role: string; content: string }>; lastUserMessage?: string }> {
+    if (!this.conversationManager || !conversationKey) return { recentHistory: [] };
+    try {
+      const ctx = await this.conversationManager.getConversation(conversationKey);
+      if (!ctx || typeof ctx.getAllMessages !== 'function') return { recentHistory: [] };
+      const out: Array<{ role: string; content: string }> = [];
+      for (const msg of ctx.getAllMessages()) {
+        if (msg.role !== MessageRole.USER && msg.role !== MessageRole.ASSISTANT) continue;
+        let text = '';
+        if (typeof msg.content === 'string') {
+          text = msg.content;
+        } else if (Array.isArray(msg.content)) {
+          text = msg.content
+            .filter((part): part is { type: string; text: string } => typeof part === 'object' && part !== null && (part as { type?: unknown }).type === 'text' && typeof (part as { text?: unknown }).text === 'string')
+            .map((part) => part.text)
+            .join('\n');
+        }
+        if (text) {
+          out.push({ role: msg.role === MessageRole.USER ? 'user' : 'assistant', content: text });
+        }
+      }
+      const recentHistory = out.length > 16 ? out.slice(-16) : out;
+      let lastUserMessage: string | undefined;
+      for (let i = recentHistory.length - 1; i >= 0; i -= 1) {
+        if (recentHistory[i].role === 'user') {
+          lastUserMessage = recentHistory[i].content;
+          break;
+        }
+      }
+      return { recentHistory, ...(lastUserMessage !== undefined ? { lastUserMessage } : {}) };
+    } catch {
+      return { recentHistory: [] };
+    }
+  }
+
   /** Hold mode: set, or forced by a guard required on the output stage. */
   private holdsOutputUntilFinal(): boolean {
     return this.config.guardrailOutputMode === 'hold' || (this.config.requiredGuardrails ?? []).some((r) => r.stages.includes('output'));
@@ -2351,12 +2392,19 @@ export class AgentOS implements IAgentOS {
         ...orchestratorInput,
         languageNegotiation,
       } as any;
+      const conversationKey = orchestratorInput.conversationId || orchestratorInput.sessionId;
+      const emitGuardrailMemory = guardrailServices.length > 0;
+      // Snapshot prior history BEFORE orchestration starts so it excludes the current turn and draft reply.
+      const priorSnapshot = emitGuardrailMemory
+        ? await this.snapshotGuardrailConversation(conversationKey)
+        : { recentHistory: [] };
       const toolCallGate = createToolCallGate(guardrailServices, guardrailContext);
       const spendAttempt = meteredOperationId ? meteredAttempt : undefined;
-      streamIdToListen = toolCallGate || spendAttempt !== undefined
+      streamIdToListen = toolCallGate || spendAttempt !== undefined || emitGuardrailMemory
         ? await this.agentOSOrchestrator.orchestrateTurn(turnInput, {
             ...(toolCallGate ? { toolCallGate } : {}),
             ...(spendAttempt !== undefined ? { spendAttempt } : {}),
+            ...(emitGuardrailMemory ? { emitGuardrailMemory: true } : {}),
           })
         : await this.agentOSOrchestrator.orchestrateTurn(turnInput);
       await this.streamingManager.registerClient(streamIdToListen, bridge);
@@ -2370,8 +2418,10 @@ export class AgentOS implements IAgentOS {
           streamId: streamIdToListen!,
           personaId: effectivePersonaId,
           inputEvaluations: guardrailInputOutcome.evaluations ?? [],
+          userMessage: typeof orchestratorInput.textInput === 'string' ? orchestratorInput.textInput : '',
+          ...(priorSnapshot.recentHistory.length > 0 ? { recentHistory: priorSnapshot.recentHistory } : {}),
           holdUntilFinal: this.holdsOutputUntilFinal(),
-          onVerdict: (verdict) => this.onOutputVerdict(orchestratorInput.conversationId || orchestratorInput.sessionId, verdict),
+          onVerdict: (verdict) => this.onOutputVerdict(conversationKey, verdict),
         }
       );
       if (orchestratorInput.workflowRequest) {
@@ -2656,6 +2706,11 @@ export class AgentOS implements IAgentOS {
         return;
       }
       const continuationServices = this.getActiveGuardrailServices();
+      const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
+      // Snapshot prior history BEFORE orchestrateToolResults runs so it excludes the reply being judged.
+      const continuationSnapshot = continuationServices.length > 0
+        ? await this.snapshotGuardrailConversation(continuationKey)
+        : { recentHistory: [] };
 
       // This call is `async Promise<void>`; it triggers the orchestrator to process the tool result(s)
       // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
@@ -2663,16 +2718,18 @@ export class AgentOS implements IAgentOS {
       const continuationGate = createToolCallGate(continuationServices, continuationContext);
       await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, {
         toolCallGate: continuationGate,
+        ...(continuationServices.length > 0 ? { emitGuardrailMemory: true } : {}),
         onContinuationTaken: (conversationId) => {
           releaseContinuation = this.markContinuationRunning(conversationId);
         },
       }).finally(() => releaseContinuation?.());
 
       // Yield new chunks received by our bridge client on the same stream, through the same output guards a turn has
-      const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
       const guardedContinuation = wrapOutputGuardrails(continuationServices, continuationContext, bridge.consume(), {
         streamId,
         personaId: identity?.personaId,
+        ...(continuationSnapshot.lastUserMessage !== undefined ? { userMessage: continuationSnapshot.lastUserMessage } : {}),
+        ...(continuationSnapshot.recentHistory.length > 0 ? { recentHistory: continuationSnapshot.recentHistory } : {}),
         holdUntilFinal: this.holdsOutputUntilFinal(),
         onVerdict: (verdict) => this.onOutputVerdict(continuationKey, verdict),
       });
@@ -2926,6 +2983,10 @@ export class AgentOS implements IAgentOS {
         conversationId: pendingRequest.conversationId,
       };
       const resumeServices = this.getActiveGuardrailServices();
+      // Snapshot prior history BEFORE orchestrateResumedToolResults starts so it excludes the reply being judged.
+      const resumeSnapshot = resumeServices.length > 0
+        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId)
+        : { recentHistory: [] };
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeGate = createToolCallGate(resumeServices, resumeContext);
       streamIdToListen = await this.agentOSOrchestrator.orchestrateResumedToolResults(
@@ -2934,6 +2995,7 @@ export class AgentOS implements IAgentOS {
         options,
         {
           toolCallGate: resumeGate,
+          ...(resumeServices.length > 0 ? { emitGuardrailMemory: true } : {}),
           onContinuationTaken: (conversationId) => {
             releaseContinuation = this.markContinuationRunning(conversationId);
           },
@@ -2947,6 +3009,8 @@ export class AgentOS implements IAgentOS {
       const guardedResume = wrapOutputGuardrails(resumeServices, resumeContext, bridge.consume(), {
         streamId: streamIdToListen,
         personaId: pendingRequest.personaId,
+        ...(resumeSnapshot.lastUserMessage !== undefined ? { userMessage: resumeSnapshot.lastUserMessage } : {}),
+        ...(resumeSnapshot.recentHistory.length > 0 ? { recentHistory: resumeSnapshot.recentHistory } : {}),
         holdUntilFinal: this.holdsOutputUntilFinal(),
         onVerdict: (verdict) => this.onOutputVerdict(pendingRequest.conversationId, verdict),
       });

@@ -226,6 +226,8 @@ interface ActiveStreamContext {
   streamedMemoryRecall?: import('../../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
   /** The host's note for the stream's turn, trimmed; a continuation of the turn sends it. Unset when the turn has none. */
   applicationNote?: string;
+  /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
+  emitGuardrailMemory?: boolean;
   // Iterator is managed within the orchestrateTurn method directly
 }
 
@@ -263,6 +265,8 @@ export interface AgentOSOrchestratorGuards {
   spendAttempt?: number;
   /** Called synchronously immediately before a continuation or resume takes its pause. */
   onContinuationTaken?: (conversationId: string) => void;
+  /** Emit internal-only `__guardrailMemoryContext` updates for output guardrails on this stream. */
+  emitGuardrailMemory?: boolean;
 }
 
 type ResolvedAgentOSOrchestratorConfig = Required<
@@ -555,7 +559,13 @@ export class AgentOSOrchestrator {
       },
     });
 
-    const run = async () => this._processTurnInternal(agentOSStreamId, input, guards.toolCallGate, guards.spendAttempt);
+    const run = async () => this._processTurnInternal(
+      agentOSStreamId,
+      input,
+      guards.toolCallGate,
+      guards.spendAttempt,
+      guards.emitGuardrailMemory,
+    );
 
     const promise = rootSpan ? runWithSpanContext(rootSpan, run) : run();
 
@@ -645,7 +655,8 @@ export class AgentOSOrchestrator {
           pendingRequest,
           toolResults,
           options,
-          guards.toolCallGate
+          guards.toolCallGate,
+          guards.emitGuardrailMemory,
         );
       } finally {
         releasePause();
@@ -810,7 +821,8 @@ export class AgentOSOrchestrator {
     agentOSStreamId: StreamId,
     input: AgentOSInput,
     toolCallGate?: GuardrailToolCallGate,
-    spendAttempt?: number
+    spendAttempt?: number,
+    emitGuardrailMemory?: boolean,
   ): Promise<void> {
     const turnStartedAt = Date.now();
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
@@ -865,6 +877,9 @@ export class AgentOSOrchestrator {
       // for a continuation given none of its own, whatever GMI that continuation runs on.
       if (toolCallGate) {
         streamContext.toolCallGate = toolCallGate;
+      }
+      if (emitGuardrailMemory) {
+        streamContext.emitGuardrailMemory = true;
       }
       const gmiToolCallGate = gmiToolCallGateFor(toolCallGate, agentOSStreamId, gmiInstanceIdForChunks, streamContext);
       if (gmiToolCallGate) {
@@ -1382,7 +1397,8 @@ export class AgentOSOrchestrator {
       agentOSStreamId,
       toolResults,
       guards.toolCallGate,
-      guards.onContinuationTaken
+      guards.onContinuationTaken,
+      guards.emitGuardrailMemory,
     );
   }
 

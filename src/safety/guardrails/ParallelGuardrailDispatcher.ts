@@ -311,12 +311,61 @@ function toolCallGuardsOf(services: IGuardrailService[]): ToolCallGuard[] {
  * answered, returns the first BLOCK without a hold by registration order, else
  * the first hold, or every evaluation of a chunk they pass.
  */
+/** Optional turn evidence forwarded into output guardrail evaluations. */
+type OutputGuardrailEvidenceFields = Pick<GuardrailOutputPayload, 'userMessage' | 'memoryContext' | 'recentHistory' | 'structured'>;
+
+const INTERNAL_GUARDRAIL_META_KEYS: ReadonlySet<string> = new Set([
+  '__guardrailMemoryContext',
+  '__guardrailRecentHistory',
+]);
+
+function isInternalGuardrailMetadataOnly(meta: Record<string, unknown> | undefined): boolean {
+  if (!meta) return false;
+  const keys = Object.keys(meta);
+  return keys.length > 0 && keys.every((k) => INTERNAL_GUARDRAIL_META_KEYS.has(k));
+}
+
+/** Combine an optional per-guard deadline signal with an optional caller abort signal without leaking listeners. */
+function withCombinedAbortSignal<T>(
+  deadlineSignal: AbortSignal | undefined,
+  callerSignal: AbortSignal | undefined,
+  run: (signal?: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (!callerSignal) return run(deadlineSignal);
+  if (!deadlineSignal) return run(callerSignal);
+  const controller = new AbortController();
+  if (deadlineSignal.aborted) {
+    controller.abort(deadlineSignal.reason);
+    return run(controller.signal);
+  }
+  if (callerSignal.aborted) {
+    controller.abort(callerSignal.reason);
+    return run(controller.signal);
+  }
+  const onDeadline = (): void => {
+    callerSignal.removeEventListener('abort', onCaller);
+    controller.abort(deadlineSignal.reason);
+  };
+  const onCaller = (): void => {
+    deadlineSignal.removeEventListener('abort', onDeadline);
+    controller.abort(callerSignal.reason);
+  };
+  deadlineSignal.addEventListener('abort', onDeadline, { once: true });
+  callerSignal.addEventListener('abort', onCaller, { once: true });
+  return run(controller.signal).finally(() => {
+    deadlineSignal.removeEventListener('abort', onDeadline);
+    callerSignal.removeEventListener('abort', onCaller);
+  });
+}
+
 async function evaluateToolCallGuards(
   guards: ToolCallGuard[],
   context: GuardrailContext,
   chunk: AgentOSResponse,
   ragSources: GuardrailOutputPayload['ragSources'],
   pickBlock?: GuardrailOutputOptions['pickBlock'],
+  evidence?: OutputGuardrailEvidenceFields,
+  callerAbortSignal?: AbortSignal,
 ): Promise<GuardrailToolCallVerdict> {
   const pick = pickBlock ?? decidingBlock;
   const slots: (GuardrailEvaluationResult | null)[] = new Array(guards.length).fill(null);
@@ -335,7 +384,23 @@ async function evaluateToolCallGuards(
     return evaluation;
   };
   const call = ({ svc }: ToolCallGuard): Promise<GuardrailEvaluationResult | null> =>
-    callWithTimeout(() => svc.evaluateOutput!({ context, chunk, ragSources }), svc, 'tool_call');
+    callWithTimeout(
+      (deadlineSignal) =>
+        withCombinedAbortSignal(deadlineSignal, callerAbortSignal, (signal) =>
+          svc.evaluateOutput!({
+            context,
+            chunk,
+            ragSources,
+            ...(signal ? { deadlineSignal: signal } : {}),
+            ...(evidence?.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
+            ...(evidence?.memoryContext !== undefined ? { memoryContext: evidence.memoryContext } : {}),
+            ...(evidence?.recentHistory !== undefined ? { recentHistory: evidence.recentHistory } : {}),
+            ...(evidence?.structured !== undefined ? { structured: evidence.structured } : {}),
+          }),
+        ),
+      svc,
+      'tool_call',
+    );
 
   // Screens first: a call one of them refuses reaches no other guard.
   for (let j = 0; j < guards.length; j++) {
@@ -577,8 +642,9 @@ export class ParallelGuardrailDispatcher {
     chunk: AgentOSResponse,
     ragSources?: GuardrailOutputPayload['ragSources'],
     pickBlock?: GuardrailOutputOptions['pickBlock'],
+    abortSignal?: AbortSignal,
   ): Promise<GuardrailToolCallVerdict> {
-    return evaluateToolCallGuards(toolCallGuardsOf(services), context, chunk, ragSources, pickBlock);
+    return evaluateToolCallGuards(toolCallGuardsOf(services), context, chunk, ragSources, pickBlock, undefined, abortSignal);
   }
 
   // -----------------------------------------------------------------------
@@ -629,7 +695,15 @@ export class ParallelGuardrailDispatcher {
     options: GuardrailOutputOptions,
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     if (services.length === 0) {
-      yield* stream;
+      for await (const chunk of stream) {
+        if (
+          chunk.type === AgentOSResponseChunkType.METADATA_UPDATE &&
+          isInternalGuardrailMetadataOnly((chunk as any).updates as Record<string, unknown> | undefined)
+        ) {
+          continue;
+        }
+        yield chunk;
+      }
       return;
     }
 
@@ -682,6 +756,26 @@ export class ParallelGuardrailDispatcher {
     // also carries the same sources. Track them here so per-chunk
     // evaluateOutput calls see the live state, not just the initial option.
     let currentRagSources = options.ragSources;
+    let currentMemoryContext = options.memoryContext;
+    let currentRecentHistory = options.recentHistory;
+
+    const currentOutputEvidence = (): OutputGuardrailEvidenceFields => ({
+      ...(options.userMessage !== undefined ? { userMessage: options.userMessage } : {}),
+      ...(currentMemoryContext !== undefined ? { memoryContext: currentMemoryContext } : {}),
+      ...(currentRecentHistory !== undefined ? { recentHistory: currentRecentHistory } : {}),
+      ...(options.structured !== undefined ? { structured: options.structured } : {}),
+    });
+
+    const invokeOutput = (svc: IGuardrailService, chunkForEval: AgentOSResponse, deadlineSignal?: AbortSignal): Promise<GuardrailEvaluationResult | null> =>
+      withCombinedAbortSignal(deadlineSignal, options.abortSignal, (signal) =>
+        svc.evaluateOutput!({
+          context,
+          chunk: chunkForEval,
+          ragSources: currentRagSources,
+          ...currentOutputEvidence(),
+          ...(signal ? { deadlineSignal: signal } : {}),
+        }),
+      );
 
     // -- Hold mode: the reply's text deltas wait for the final verdict ----
     // With `holdUntilFinal`, no TEXT_DELTA reaches the caller before the
@@ -727,7 +821,7 @@ export class ParallelGuardrailDispatcher {
         }
 
         const raw = await callWithTimeout(
-          () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+          (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
           svc,
           'output',
         );
@@ -770,7 +864,7 @@ export class ParallelGuardrailDispatcher {
           }
 
           return callWithTimeout(
-            () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+            (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
             svc,
             'output',
           ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
@@ -829,7 +923,15 @@ export class ParallelGuardrailDispatcher {
       | { outcome: 'block'; evaluation: GuardrailEvaluationResult }
       | { outcome: 'pass'; chunk: AgentOSResponse }
     > => {
-      const verdict = await evaluateToolCallGuards(toolCallGuards, context, chunkIn, currentRagSources, options.pickBlock);
+      const verdict = await evaluateToolCallGuards(
+        toolCallGuards,
+        context,
+        chunkIn,
+        currentRagSources,
+        options.pickBlock,
+        currentOutputEvidence(),
+        options.abortSignal,
+      );
       if (verdict.outcome === 'block') {
         return verdict;
       }
@@ -848,26 +950,35 @@ export class ParallelGuardrailDispatcher {
     for await (const chunk of stream) {
       let currentChunk = chunk;
 
-      // Attach input evaluation metadata to the first output chunk
-      if (!inputMetadataApplied && serializedInputEvaluations.length > 0) {
-        currentChunk = withGuardrailMetadata(currentChunk, { input: serializedInputEvaluations });
-        inputMetadataApplied = true;
-      }
-
-      // Sniff RAG sources off the stream so subsequent claim grounding runs
-      // against the same chunks the LLM saw. METADATA_UPDATE.updates.ragSources
-      // arrives before TEXT_DELTA; FINAL_RESPONSE.ragSources arrives at the end
-      // and acts as a defensive fallback.
+      // Sniff internal guardrail-only metadata updates first and consume them before attaching input metadata
+      // so internal memory/history evidence never leaks to stream consumers.
       if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) {
-        const meta = (chunk as any).updates as { ragSources?: unknown } | undefined;
+        const meta = (chunk as any).updates as Record<string, unknown> | undefined;
         if (meta && Array.isArray(meta.ragSources) && meta.ragSources.length > 0) {
           currentRagSources = meta.ragSources as typeof currentRagSources;
+        }
+        if (typeof meta?.__guardrailMemoryContext === 'string') {
+          currentMemoryContext = meta.__guardrailMemoryContext.length > 0 ? meta.__guardrailMemoryContext : undefined;
+        } else if (typeof meta?.memoryContext === 'string' && meta.memoryContext.length > 0) {
+          currentMemoryContext = meta.memoryContext;
+        }
+        if (meta && Array.isArray(meta.__guardrailRecentHistory)) {
+          currentRecentHistory = meta.__guardrailRecentHistory as typeof currentRecentHistory;
+        }
+        if (isInternalGuardrailMetadataOnly(meta)) {
+          continue;
         }
       } else if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
         const finalRag = (chunk as any).ragSources;
         if (Array.isArray(finalRag) && finalRag.length > 0) {
           currentRagSources = finalRag as typeof currentRagSources;
         }
+      }
+
+      // Attach input evaluation metadata to the first output chunk
+      if (!inputMetadataApplied && serializedInputEvaluations.length > 0) {
+        currentChunk = withGuardrailMetadata(currentChunk, { input: serializedInputEvaluations });
+        inputMetadataApplied = true;
       }
 
       // ---------------------------------------------------------------
@@ -895,7 +1006,7 @@ export class ParallelGuardrailDispatcher {
           }
 
           const raw = await callWithTimeout(
-            () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+            (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
             svc,
             'output',
           );
@@ -944,7 +1055,7 @@ export class ParallelGuardrailDispatcher {
             }
 
             return callWithTimeout(
-              () => svc.evaluateOutput!({ context, chunk: workingChunk, ragSources: currentRagSources }),
+              (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
               svc,
               'output',
             ).then((evaluation) => {
