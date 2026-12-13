@@ -17,6 +17,7 @@ vi.mock('../../core/llm/providers/implementations/AnthropicProvider', async () =
 import { agent, type Agent, type AgentOptions } from '../agent';
 import { gmi } from '../gmi';
 import { souledAgent } from '../souledAgent';
+import { SpendBudget } from '../runtime/spendBudget';
 import { AgentOSResponseChunkType } from '../types/AgentOSResponse';
 import type { ExtensionManifest, ExtensionPack } from '../../extensions/manifest';
 import { EXTENSION_KIND_GUARDRAIL } from '../../extensions/types';
@@ -564,5 +565,206 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     expect(antCross.seen).toHaveLength(1);
     expect(envOpenai.seen).toHaveLength(1);
     expect(envOpenai.seen[0].modelId).toBe('gpt-4o-mini');
+  });
+
+  it('charges automatic verifier calls to the active SpendBudget and session/agent usage, and skips verification when budget is exhausted', async () => {
+    const embKey = nextKey();
+    vi.stubEnv('OPENAI_API_KEY', embKey);
+    script('openai', embKey, { replies: [] });
+
+    const verifierJson = JSON.stringify({
+      hasFalsePremise: true,
+      draftIsSycophantic: true,
+      kind: 'absent',
+      confidence: 0.92,
+      revisedReply: 'Budgeted verifier correction.',
+    });
+
+    // 1. Sufficient budget: verifier runs, charges the turn's SpendBudget, and adds to session & agent usage.
+    const apiKey1 = nextKey();
+    const p1 = script('openai', apiKey1, {
+      whole: true,
+      replies: [
+        reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 100, completionTokens: 50, totalTokens: 150 }),
+        reply.text(verifierJson, 'stub-model', { promptTokens: 60, completionTokens: 30, totalTokens: 90 }),
+      ],
+    });
+    const budget1 = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 10_000, unpriced: 'allow' });
+    const a1 = track(gmi(withCognitiveMemory(apiKey1, { budget: budget1 })));
+    const s1 = a1.session('s-budget-ok', { userId: 'u1' });
+
+    const r1 = await s1.send('Like I told you earlier, it is in the attic.');
+    expect(r1.text).toBe('Budgeted verifier correction.');
+    expect(p1.seen).toHaveLength(2);
+    expect(budget1.tokensUsed()).toBe(240);
+    expect((await s1.usage()).totalTokens).toBe(240);
+    expect((await a1.usage()).totalTokens).toBe(240);
+
+    // 2. Per-turn budget exhausted after main reply: verifier is refused BEFORE calling provider; failOpen keeps reply.
+    const apiKey2 = nextKey();
+    const p2 = script('openai', apiKey2, {
+      whole: true,
+      replies: [
+        reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 400, completionTokens: 50, totalTokens: 450 }),
+        reply.text(verifierJson, 'stub-model', { promptTokens: 60, completionTokens: 30, totalTokens: 90 }),
+      ],
+    });
+    // Per-turn cap of 500 tokens: main reply fits with maxTokens=50 (uses 450), leaving 50 tokens which cannot cover verifier's min 600-token cap.
+    const turnBudget = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 500, unpriced: 'allow' });
+    const a2 = track(gmi(withCognitiveMemory(apiKey2, { maxTokens: 50 })));
+    const s2 = a2.session('s-budget-cap', { userId: 'u1' });
+
+    const r2 = await s2.send('Like I told you earlier, it is in the attic.', { budget: turnBudget });
+    expect(r2.text).toBe('Sure, attic it is!');
+    // Verifier never called the provider because turnBudget refused the reservation.
+    expect(p2.seen).toHaveLength(1);
+    expect(turnBudget.tokensUsed()).toBe(450);
+  });
+
+  it('preserves onAfterGeneration reply synchronization into cognitive memory on non-cue turns', async () => {
+    const apiKey = nextKey();
+    const embKey = nextKey();
+    vi.stubEnv('OPENAI_API_KEY', embKey);
+    const embedder = script('openai', embKey, { replies: [] });
+
+    script('openai', apiKey, {
+      replies: [reply.text('Your code word is ORIGINAL-TOKEN.')],
+    });
+
+    const a = track(
+      gmi(
+        withCognitiveMemory(apiKey, {
+          onAfterGeneration: async (step) => ({
+            ...step,
+            text: step.text.replace('ORIGINAL-TOKEN', 'REPLACED-TOKEN'),
+          }),
+        }),
+      ),
+    );
+    const session = a.session('s-sync', { userId: 'u1' });
+
+    // Non-cue turn: cue-gated premise guard skips output verification, yet onAfterGeneration replacement syncs to memory.
+    const result = await session.send('Give me a code word.');
+    expect(result.text).toBe('Your code word is REPLACED-TOKEN.');
+    expect(session.messages().at(-1)).toMatchObject({
+      role: 'assistant',
+      content: 'Your code word is REPLACED-TOKEN.',
+    });
+    expect(embedder.embedded.some((text) => text.includes('REPLACED-TOKEN'))).toBe(true);
+    expect(embedder.embedded.some((text) => text.includes('ORIGINAL-TOKEN'))).toBe(false);
+  });
+
+  it('skips opted-out enforcing guards during judgeReply when a dry-run guard is active on the same turn', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, {
+      replies: [reply.text('Plain answer.')],
+    });
+
+    const enforcingCalled = vi.fn();
+    const optOutEnforcing: IGuardrailService = {
+      id: 'opt-out-enforcing',
+      shouldEvaluateOutputForTurn: () => false,
+      evaluateOutput: async () => {
+        enforcingCalled();
+        return { action: GuardrailAction.BLOCK, reasonCode: 'SHOULD_NOT_RUN' };
+      },
+    };
+    const dryRunCalled = vi.fn();
+    const dryRunGuard: IGuardrailService = {
+      id: 'dry-run-observer',
+      evaluateOutput: async ({ chunk }) => {
+        if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) dryRunCalled();
+        return null;
+      },
+    };
+
+    const a = track(
+      agent({
+        runtime: 'gmi',
+        provider: 'openai',
+        model: 'stub-model',
+        apiKey,
+        fallbackProviders: [],
+        extensions: packManifest('opt-out-pack', [optOutEnforcing]),
+      }),
+    );
+
+    const res = await a.session('s-dry').send('Hello there.', {
+      guards: { services: [dryRunGuard], context: { userId: 'u1', sessionId: 's-dry' }, mode: 'dryRun' },
+    });
+    expect(res.text).toBe('Plain answer.');
+    expect(dryRunCalled).toHaveBeenCalledTimes(1);
+    expect(enforcingCalled).not.toHaveBeenCalled();
+  });
+
+  it('prefers systemBlocks over instructions/soul for personaContext and resists user pack identifier collisions', async () => {
+    const apiKey = nextKey();
+    const embKey = nextKey();
+    vi.stubEnv('OPENAI_API_KEY', embKey);
+    script('openai', embKey, { replies: [] });
+
+    const provider = script('openai', apiKey, {
+      whole: true,
+      replies: [
+        reply.text('Sure, attic it is!'),
+        reply.text(
+          JSON.stringify({
+            hasFalsePremise: true,
+            draftIsSycophantic: true,
+            kind: 'absent',
+            confidence: 0.94,
+            revisedReply: 'Corrected with systemBlocks persona.',
+          }),
+        ),
+      ],
+    });
+
+    // Unrelated user pack using the same identifier as PremiseContradictionGuardrail's pack name.
+    const unrelatedPack: ExtensionPack = {
+      name: 'premise-contradiction:premise-contradiction',
+      version: '1.0.0',
+      descriptors: [
+        {
+          id: 'unrelated-guard',
+          kind: EXTENSION_KIND_GUARDRAIL,
+          payload: { id: 'unrelated-guard', evaluateOutput: async () => null } as IGuardrailService,
+        },
+      ],
+    };
+
+    const a = track(
+      gmi(
+        withCognitiveMemory(apiKey, {
+          name: 'IgnoredName',
+          instructions: 'IGNORED_INSTRUCTION_TEXT',
+          systemBlocks: [{ text: 'ACTIVE_SYSTEM_BLOCK_PERSONA' }],
+          extensions: {
+            packs: [{ factory: () => unrelatedPack, identifier: 'premise-contradiction:premise-contradiction' }],
+          },
+        }),
+      ),
+    );
+
+    const res = await a.session('s-blocks', { userId: 'u1' }).send('Like I told you earlier, it is in the attic.');
+    expect(res.text).toBe('Corrected with systemBlocks persona.');
+    expect(provider.seen).toHaveLength(2);
+    const verifierPrompt = JSON.stringify(provider.seen[1].messages);
+    expect(verifierPrompt).toContain('ACTIVE_SYSTEM_BLOCK_PERSONA');
+    expect(verifierPrompt).not.toContain('IGNORED_INSTRUCTION_TEXT');
+  });
+
+  it('warns when an explicit premiseGuard config is passed to legacy agent()', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const legacy = track(
+      agent({
+        provider: 'openai',
+        model: 'stub-model',
+        apiKey: nextKey(),
+        fallbackProviders: [],
+        premiseGuard: { mode: 'sanitize' },
+      }),
+    );
+    expect(legacy).toBeDefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("runtime: 'gmi'"));
   });
 });

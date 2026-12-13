@@ -46,10 +46,13 @@ import type { IGuardrailService } from '../safety/guardrails/IGuardrailService.j
 import { activeGuardrailsOf, assertRequiredGuardrails, withRequiredPosture, type RequiredGuardrailSpec } from '../safety/guardrails/requiredGuardrails.js';
 import {
   PremiseContradictionGuardrail,
+  createLlmPremiseChecker,
   createPremiseContradictionPack,
   type LlmPremiseCheckerOptions,
+  type PremiseChecker,
   type PremiseContradictionGuardrailOptions,
 } from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
+import { currentPremiseTurnContext, type PremiseTurnContext } from './runtime/premiseTurnContext.js';
 import { createLogger } from '../core/logging/loggerFactory.js';
 import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
 import { OPTIONS_REFUSED_ON_GMI, refusedOnGmi } from './runtime/unsupportedOptions.js';
@@ -497,6 +500,13 @@ function boundPersonaContext(text: string): string {
 }
 
 function defaultPersonaContextOf(opts: AgentOptions, soul: LoadedSoul | null): string | undefined {
+  // When systemBlocks are supplied they replace the assembled prompt whole (matching basePrompt()).
+  if (Array.isArray(opts.systemBlocks) && opts.systemBlocks.length > 0) {
+    const blocks = opts.systemBlocks
+      .map((block) => (typeof block?.text === 'string' ? block.text.trim() : ''))
+      .filter(Boolean);
+    if (blocks.length > 0) return boundPersonaContext(blocks.join('\n\n'));
+  }
   const parts: string[] = [];
   const name = opts.name?.trim() || soul?.frontmatter.name?.trim();
   if (name) parts.push(`Name: ${name}`);
@@ -508,19 +518,29 @@ function defaultPersonaContextOf(opts: AgentOptions, soul: LoadedSoul | null): s
   if (styleBody) parts.push(styleBody);
   const instructions = opts.instructions?.trim();
   if (instructions) parts.push(instructions);
-  if (parts.length === 0 && Array.isArray(opts.systemBlocks)) {
-    const blocks = opts.systemBlocks
-      .map((block) => (typeof block?.text === 'string' ? block.text.trim() : ''))
-      .filter(Boolean);
-    if (blocks.length > 0) parts.push(blocks.join('\n\n'));
-  }
   if (parts.length === 0) return undefined;
   return boundPersonaContext(parts.join('\n\n'));
 }
 
+/**
+ * Resolves the LLM routing and credential options for the auto-attached premise verifier.
+ *
+ * Four routing branches apply in precedence order:
+ * 1. Both `explicitLlm.provider` and `explicitLlm.model` set: use the explicit pair verbatim.
+ * 2. Only `explicitLlm.provider` set: inherit the agent's model only when providers match.
+ * 3. Only `explicitLlm.model` set: if the model carries a different provider's prefix, resolve
+ *    that prefixed provider instead of inheriting the agent's; otherwise inherit the agent's provider.
+ * 4. Neither set: prefer the turn's actual serving hop (`turnRoute`, after router/fallback) when
+ *    present, else inherit the agent's resolved `{ provider, model }`.
+ *
+ * Credential isolation: `opts.apiKey` and `opts.baseUrl` are owned by the raw `{ provider, model }`
+ * on `opts` (never a prefix-redirected provider) and are inherited only when `credentialsGoWith()`
+ * confirms the verifier's target resolves to that same owning provider.
+ */
 function resolveDefaultPremiseLlm(
   opts: AgentOptions,
   explicitLlm?: LlmPremiseCheckerOptions,
+  turnRoute?: Pick<PremiseTurnContext, 'providerId' | 'modelId'>,
 ): LlmPremiseCheckerOptions {
   let agentProvider: string | undefined;
   let agentModel: string | undefined;
@@ -556,7 +576,10 @@ function resolveDefaultPremiseLlm(
       provider = agentProvider;
     }
   } else if (!provider && !model) {
-    if (agentProvider && agentModel) {
+    if (turnRoute?.providerId && turnRoute?.modelId) {
+      provider = turnRoute.providerId;
+      model = turnRoute.modelId;
+    } else if (agentProvider && agentModel) {
       provider = agentProvider;
       model = agentModel;
     } else if (agentProvider && agentProvider.toLowerCase() === 'openai') {
@@ -567,7 +590,7 @@ function resolveDefaultPremiseLlm(
   const inheritCreds =
     provider !== undefined || model !== undefined
       ? credentialsGoWith(
-          { provider: agentProvider ?? opts.provider, model: agentModel ?? opts.model },
+          { provider: opts.provider, model: opts.model },
           { provider, model },
         )
       : true;
@@ -588,19 +611,61 @@ function resolveDefaultPremiseLlm(
 function buildDefaultPremiseGuardrail(
   opts: AgentOptions,
   soul: LoadedSoul | null,
-  explicit?: PremiseContradictionGuardrailOptions,
+  explicit: PremiseContradictionGuardrailOptions | undefined,
+  fallbackAccounting: Pick<PremiseTurnContext, 'budget' | 'usageLedger' | 'accountIdOf'>,
 ): PremiseContradictionGuardrail {
   const personaContext =
     explicit?.personaContext !== undefined ? explicit.personaContext : defaultPersonaContextOf(opts, soul);
+  let checker: PremiseChecker | undefined = explicit?.checker;
+  if (!checker) {
+    const staticLlm = resolveDefaultPremiseLlm(opts, explicit?.llm);
+    // Validate static judge selection eagerly so invalid explicit premiseGuard.llm configs fail fast.
+    const staticChecker = createLlmPremiseChecker(staticLlm);
+    checker = async (input) => {
+      const turnCtx = currentPremiseTurnContext();
+      const effectiveBudget = explicit?.llm?.budget ?? turnCtx?.budget ?? fallbackAccounting.budget;
+      const effectiveLedger = explicit?.llm?.usageLedger ?? turnCtx?.usageLedger ?? fallbackAccounting.usageLedger;
+      const effectiveAccount = explicit?.llm?.accountIdOf ?? turnCtx?.accountIdOf ?? fallbackAccounting.accountIdOf;
+      const turnOnUsage = turnCtx?.onUsage;
+      const explicitOnUsage = explicit?.llm?.onUsage;
+      const effectiveOnUsage =
+        turnOnUsage || explicitOnUsage
+          ? (usage: TokenUsage) => {
+              turnOnUsage?.(usage);
+              explicitOnUsage?.(usage);
+            }
+          : undefined;
+      const hasTurnRoute = Boolean(turnCtx?.providerId && turnCtx?.modelId);
+      const hasAccounting =
+        effectiveBudget !== undefined ||
+        effectiveLedger !== undefined ||
+        effectiveAccount !== undefined ||
+        effectiveOnUsage !== undefined;
+      if (!hasTurnRoute && !hasAccounting) {
+        return staticChecker(input);
+      }
+      const dynamicLlm = resolveDefaultPremiseLlm(
+        opts,
+        explicit?.llm,
+        hasTurnRoute ? { providerId: turnCtx?.providerId, modelId: turnCtx?.modelId } : undefined,
+      );
+      const runChecker = createLlmPremiseChecker({
+        ...dynamicLlm,
+        ...(effectiveBudget !== undefined ? { budget: effectiveBudget } : {}),
+        ...(effectiveLedger !== undefined ? { usageLedger: effectiveLedger } : {}),
+        ...(effectiveAccount !== undefined ? { accountIdOf: effectiveAccount } : {}),
+        ...(effectiveOnUsage ? { onUsage: effectiveOnUsage } : {}),
+      });
+      return runChecker(input);
+    };
+  }
   const options: PremiseContradictionGuardrailOptions = {
     ...explicit,
     mode: explicit?.mode ?? 'sanitize',
     triggerMode: explicit?.triggerMode ?? 'cue-gated',
     failOpen: explicit?.failOpen ?? true,
     ...(personaContext !== undefined ? { personaContext } : {}),
-    ...(explicit?.checker
-      ? { checker: explicit.checker }
-      : { llm: resolveDefaultPremiseLlm(opts, explicit?.llm) }),
+    checker,
   };
   return new PremiseContradictionGuardrail(options);
 }
@@ -1173,12 +1238,35 @@ export function gmi(opts: GmiOptions): GmiHandle {
           );
           let active = userActive;
           if (autoPremiseGuardEnabled && !alreadyHasPremiseGuard) {
-            const premiseGuard = buildDefaultPremiseGuardrail(opts, soul, explicitPremiseGuard);
+            const premiseGuard = buildDefaultPremiseGuardrail(opts, soul, explicitPremiseGuard, {
+              ...(agentBudget ? { budget: agentBudget } : {}),
+              ...(ledger ? { usageLedger: ledger } : {}),
+              ...(opts.accountIdOf ? { accountIdOf: opts.accountIdOf } : {}),
+            });
             const premisePack = createPremiseContradictionPack(premiseGuard);
-            await manager.loadPackEntry({ factory: () => premisePack, identifier: premisePack.name }, { logger });
+            const autoPackId = `__agentos:default-premise-contradiction:${premiseGuard.id}`;
+            const loadedAuto = await manager.loadPackEntry(
+              { factory: () => premisePack, identifier: autoPackId },
+              { logger },
+            );
             const autoEntry = activeGuardrailsOf(guardRegistry).find((entry) => entry.service === premiseGuard);
-            // Prepend ahead of user-supplied packs so downstream redactors scrub any rewritten reply.
-            if (autoEntry) active = [autoEntry, ...userActive];
+            if (!loadedAuto.loaded || !autoEntry) {
+              const detail = !loadedAuto.loaded
+                ? loadedAuto.reason === 'failed'
+                  ? `: ${loadedAuto.error.message}`
+                  : ` (${loadedAuto.reason})`
+                : ' (guardrail descriptor was not activated)';
+              if (explicitPremiseGuard !== undefined) {
+                throw new Error(`gmi(): premiseGuard failed to register${detail}.`);
+              }
+              logger.warn(`gmi(): default PremiseContradictionGuardrail did not activate${detail}`, {
+                guardrailId: premiseGuard.id,
+                reason: loadedAuto.loaded ? 'inactive' : loadedAuto.reason,
+              });
+            } else {
+              // Prepend ahead of user-supplied packs so downstream redactors scrub any rewritten reply.
+              active = [autoEntry, ...userActive];
+            }
           }
           const required = hasUserExtensions ? requiredGuardsOf(opts.guardrails) : [];
           assertRequiredGuardrails(active, required);

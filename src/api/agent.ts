@@ -1348,6 +1348,11 @@ export function agent(opts: AgentOptions): Agent {
   if (opts.agencies?.launch === true) {
     throw new Error("agent(): agencies.launch runs on the GMI path; set runtime: 'gmi' or use gmi().");
   }
+  if (opts.premiseGuard !== undefined && opts.premiseGuard !== false) {
+    console.warn(
+      "[AgentOS] agent() applies premiseGuard only with runtime: 'gmi' (or gmi() / souledAgent()); this legacy agent does not attach it.",
+    );
+  }
   // memory.recall on the default runtime: its budget is the memory provider's tokenBudget when that is unset; two
   // different budgets, and capture, which needs the cognitive assembler, are refused; a budget no provider reads is
   // reported in one line.

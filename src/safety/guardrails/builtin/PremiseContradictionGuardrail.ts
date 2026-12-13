@@ -29,7 +29,10 @@
  */
 import type { ExtensionPack } from '../../../extensions/manifest';
 import { EXTENSION_KIND_GUARDRAIL } from '../../../extensions/types';
-import type { FallbackProviderEntry } from '../../../api/generateText';
+import type { FallbackProviderEntry, TokenUsage } from '../../../api/generateText';
+import type { LlmUsageAccountResolver } from '../../../api/observers';
+import type { SpendBudget, SpendBudgetOptions } from '../../../api/runtime/spendBudget';
+import type { AgentOSUsageLedgerOptions } from '../../../api/runtime/usageLedger';
 import { resolveJudgeLlm, type JudgeLlmConfig } from '../../../core/llm/providers/judge-config';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../../api/types/AgentOSResponse';
 import type { RagRetrievedChunk } from '../../../cognition/rag/IRetrievalAugmentor';
@@ -144,6 +147,14 @@ export interface LlmPremiseCheckerOptions extends JudgeLlmConfig {
   timeoutMs?: number;
   /** Fallback providers allowed for the verifier call. Default `[]` (no silent cross-provider fallback). */
   fallbackProviders?: FallbackProviderEntry[];
+  /** Optional spend budget checked and charged for verifier calls. */
+  budget?: SpendBudget | SpendBudgetOptions;
+  /** Optional usage ledger options forwarded to `generateText`. */
+  usageLedger?: AgentOSUsageLedgerOptions;
+  /** Optional usage account resolver forwarded to `generateText`. */
+  accountIdOf?: LlmUsageAccountResolver;
+  /** Optional callback receiving the verifier call's token usage after completion. */
+  onUsage?: (usage: TokenUsage) => void;
 }
 
 /** Options for {@link PremiseContradictionGuardrail}. */
@@ -516,9 +527,20 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
       ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
       ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
       ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+      ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
+      ...(opts.usageLedger !== undefined ? { usageLedger: opts.usageLedger } : {}),
+      ...(opts.accountIdOf !== undefined ? { accountIdOf: opts.accountIdOf } : {}),
       ...(input.signal ? { abortSignal: input.signal } : {}),
       fallbackProviders: opts.fallbackProviders ?? [],
     });
+
+    if (opts.onUsage && result.usage) {
+      try {
+        opts.onUsage(result.usage);
+      } catch {
+        // Usage listeners must never break premise verification.
+      }
+    }
 
     return parsePremiseVerdictJson(result.text);
   };
