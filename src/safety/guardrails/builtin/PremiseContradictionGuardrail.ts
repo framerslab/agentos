@@ -581,7 +581,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
   }
 
   private turnStateKey(context: GuardrailContext): string {
-    return `${context.conversationId ?? context.sessionId}:${context.userId}`;
+    return JSON.stringify([context.conversationId ?? context.sessionId, context.userId]);
   }
 
   private pruneTurnState(now: number): void {

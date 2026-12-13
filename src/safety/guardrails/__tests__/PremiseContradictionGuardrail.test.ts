@@ -792,7 +792,7 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
       memoryProvider,
       {
         userText: 'Like I mentioned, it is in the attic.',
-        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
+        context: { userId: 'user-1', sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
       },
     ) as GenerateTextOptions;
 
@@ -831,7 +831,7 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
       memoryProvider,
       {
         userText: 'Like I mentioned, it is in the attic.',
-        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
+        context: { userId: 'user-1', sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
       },
     ) as GenerateTextOptions;
 
@@ -926,7 +926,7 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
       memoryProvider,
       {
         userText: 'Hello!',
-        context: { sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
+        context: { userId: 'user-1', sessionId: 'session-1', agentId: 'a1', call: 'session', subject: { kind: 'user', id: 'user-1' } },
       },
     ) as GenerateTextOptions;
 
