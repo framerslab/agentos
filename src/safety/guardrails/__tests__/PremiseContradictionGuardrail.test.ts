@@ -41,9 +41,13 @@ import {
 
 const mockGenerateText = vi.fn();
 
-vi.mock('../../../api/generateText.js', () => ({
-  generateText: (...args: unknown[]) => mockGenerateText(...args),
-}));
+vi.mock('../../../api/generateText.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../api/generateText.js')>();
+  return {
+    ...actual,
+    generateText: (...args: unknown[]) => mockGenerateText(...args),
+  };
+});
 
 const baseContext: GuardrailContext = {
   userId: 'user-1',

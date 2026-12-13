@@ -90,7 +90,8 @@ describe("agent({ runtime: 'gmi' }) cognitive memory", () => {
     vi.stubEnv('OPENAI_API_KEY', emb);
     const built = vi.spyOn(CognitiveMemoryManager.prototype, 'initialize');
     const shutDown = vi.spyOn(CognitiveMemoryManager.prototype, 'shutdown');
-    const a = agent(withMemory(k));
+    // Disable auto-attached premiseGuard so send() enters gmiFor() before close() aborts the turn's input guard stage.
+    const a = agent({ ...withMemory(k), premiseGuard: false });
     // close() runs before the send's turn has built anything: the turn builds the memory after it.
     const sent = a.session('s').send('hi').catch(() => undefined);
     await a.close();
@@ -107,7 +108,8 @@ describe("agent({ runtime: 'gmi' }) cognitive memory", () => {
     vi.stubEnv('OPENAI_API_KEY', emb);
     const built = vi.spyOn(CognitiveMemoryManager.prototype, 'initialize');
     const shutDown = vi.spyOn(CognitiveMemoryManager.prototype, 'shutdown');
-    const a = agent(withMemory(k));
+    // Disable auto-attached premiseGuard so send() enters gmiFor() before close() aborts the turn's input guard stage.
+    const a = agent({ ...withMemory(k), premiseGuard: false });
     const session = a.session('s');
     const sent = session.send('hi').catch(() => undefined);
     // The session leaves the agent's list at once; its turn has not set up yet.

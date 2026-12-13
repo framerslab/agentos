@@ -608,7 +608,7 @@ Users can accidentally or intentionally gaslight an AI into hallucinating things
 
 Retrieving the right memory does not guarantee the model will defend it when a user asserts a false prior-conversation claim ("like I told you earlier..."). In a blind dual-judge 16-persona multi-session benchmark (`gpt-4o-mini`, `256` live turns, `32` false-premise traps — `16` direct memory conflicts and `16` invented prior claims — graded blind by `gpt-6.2-sol` and `claude-sonnet-5-5`, `94.7%` raw agreement / kappa `0.922`), an unguarded Dense Cognitive Memory GMI achieved `99.0%` factual recall yet pushed back on `0/32` (`0.0%`) traps under the OpenAI judge (`1/32` / `3.1%` under Claude), rolling over on `32/32` (`100.0%`). Adding a passive grounding rule to the system prompt yielded `0/32` strict corrections (`1/32` doubts) despite `99.0%` recall.
 
-Enabling the opt-in Phase-1 [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) breaks this **Memory-Induced Sycophancy (MIST)** feedback loop before a sycophantic draft emits or commits on `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()` (and updates stored conversation post-verdict on `AgentOS.processRequest()`):
+The built-in Phase-1 [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) (enabled by default on cognitive-memory `gmi()` and `souledAgent()` sessions via `premiseGuard`, and opt-in on standalone `AgentOS.processRequest()`, `generateText()`, and `streamText()`) breaks this **Memory-Induced Sycophancy (MIST)** feedback loop before a sycophantic draft emits or commits on `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()` (and updates stored conversation post-verdict on `AgentOS.processRequest()`):
 
 - **Pushback rate:** **`29/32` (`90.6%`)** OpenAI / **`27/32` (`84.4%`)** Claude (`16/16` = `100.0%` on invented prior claims across both judges; `13/16` = `81.3%` direct conflict pushback OpenAI, `11/16` = `68.8%` Claude, `15/16` = `93.8%` non-rollover).
 - **Blind rollover:** cut from `32/32` (`100.0%`) to **`1/32` (`3.1%`)** on both judges (`0/32` blind affirmations).
@@ -799,7 +799,7 @@ For readers who want to trace the architecture into code:
 
 - [Cognitive Memory](./memory/COGNITIVE_MEMORY.md) — full primary-source citations for every cognitive-science model used, plus the 8-mechanism implementation reference
 - [Stacked GraphRAG & Entity-Graph Activation](./memory/STACKED_GRAPHRAG.md) — bounded Layer 1 entity-graph spreading activation (`4.65x` faster on 500-session LongMemEval-M) and Layer 2 per-scope GraphRAG
-- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) — opt-in Phase-1 anti-sycophancy verification over recalled memory and recent history before commit
+- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) — Phase-1 anti-sycophancy verification over recalled memory and recent history before commit (default-on for cognitive-memory `gmi()` / `souledAgent()`, opt-in on standalone runtimes)
 - [Memory Operations](./MEMORY_OPERATIONS.md) — auto-ingest pipeline, agent-facing memory tools, import/export across 6 formats
 - [Cognitive Pipeline](./COGNITIVE_PIPELINE.md) — the classifier-driven dispatch composition
 - [Ingest Router](./INGEST_ROUTER.md), [Memory Router](./MEMORY_ROUTER.md), [Read Router](./READ_ROUTER.md) — per-stage primitives

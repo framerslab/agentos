@@ -36,6 +36,7 @@ import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.j
 import { streamText, type StreamTextResult } from './streamText.js';
 import { inputDecisionOf, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService.js';
+import type { PremiseContradictionGuardrailOptions } from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
 import type { SeatInternals } from './runtime/pool/seating.js';
 import { isCallMask } from './runtime/pool/redact.js';
 import { maskStreamMembers } from './runtime/pool/maskedOutput.js';
@@ -479,6 +480,18 @@ export interface AgentOptions extends BaseAgentConfig {
    * `AgentOptionUnsupportedError` when packs are set.
    */
   extensions?: ExtensionManifest;
+  /**
+   * Built-in false-premise contradiction guardrail (`PremiseContradictionGuardrail`) for the GMI runtime.
+   *
+   * Enabled by default on `gmi()`, `agent({ runtime: 'gmi', memory })`, and cognitive-memory `souledAgent()`
+   * sessions (`mode: 'sanitize'`, `triggerMode: 'cue-gated'`, `failOpen: true`, inheriting the agent's own
+   * resolved LLM route and persona context), prepended ahead of user-supplied `extensions.packs` so redactors
+   * scrub any rewritten reply. Pass `false` to disable automatic attachment, or a
+   * {@link PremiseContradictionGuardrailOptions} object to customize defaults (or opt in on a GMI agent with
+   * cognitive memory off). Ignored if `extensions.packs` already registers a `PremiseContradictionGuardrail`
+   * (no duplication). Not auto-attached on the default legacy `agent()` runtime.
+   */
+  premiseGuard?: false | PremiseContradictionGuardrailOptions;
   /** Explicit runtime binding. No provider is discovered from the process environment for this path. */
   voice?: BaseAgentConfig['voice'] & { session?: { factory: VoiceSessionFactory; agent: VoiceAgent } };
 }
@@ -1334,6 +1347,11 @@ export function agent(opts: AgentOptions): Agent {
   // A legacy agent has no tool loop of a GMI to run launch_agency in; taking the option would offer no tool.
   if (opts.agencies?.launch === true) {
     throw new Error("agent(): agencies.launch runs on the GMI path; set runtime: 'gmi' or use gmi().");
+  }
+  if (opts.premiseGuard !== undefined && opts.premiseGuard !== false) {
+    console.warn(
+      "[AgentOS] agent() applies premiseGuard only with runtime: 'gmi' (or gmi() / souledAgent()); this legacy agent does not attach it.",
+    );
   }
   // memory.recall on the default runtime: its budget is the memory provider's tokenBudget when that is unset; two
   // different budgets, and capture, which needs the cognitive assembler, are refused; a budget no provider reads is

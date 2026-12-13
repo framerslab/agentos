@@ -362,6 +362,13 @@ class GuardRun implements TextGuardRun {
     return this.outputGuards.length > 0;
   }
 
+  /** Whether at least one output guard of the run applies to a turn with `userMessage`. */
+  judgesOutputFor(userMessage: string | undefined): boolean {
+    return this.outputGuards.some(
+      (svc) => typeof svc.shouldEvaluateOutputForTurn !== 'function' || svc.shouldEvaluateOutputForTurn(userMessage),
+    );
+  }
+
   /** Whether a guard of the run judges tool calls. */
   get judgesToolCalls(): boolean {
     return this.toolGuards.length > 0;
@@ -472,6 +479,12 @@ class GuardRun implements TextGuardRun {
     let end: OutputEnd = { kind: 'passed' };
     // the nested generator below cannot see `this`
     const { mode, report, context, streamId, outputGuards } = this;
+    const activeOutputGuards =
+      evidence !== undefined && 'userMessage' in evidence
+        ? outputGuards.filter(
+            (svc) => typeof svc.shouldEvaluateOutputForTurn !== 'function' || svc.shouldEvaluateOutputForTurn(evidence.userMessage),
+          )
+        : outputGuards;
     const emit = this.emit.bind(this);
     const base = { streamId: this.streamId, gmiInstanceId: 'text-guardrails', personaId: this.context.personaId ?? 'text-guardrails' };
     async function* parts(): AsyncGenerator<StreamPart, void, undefined> {
@@ -482,7 +495,7 @@ class GuardRun implements TextGuardRun {
         let announcedHistory = Array.isArray(evidence?.recentHistory) && evidence.recentHistory.length > 0;
         const maybeAnnounceEvidence = (): AgentOSResponse | undefined => {
           // Skip internal evidence announcements when no output guard will consume them.
-          if (outputGuards.length === 0) return undefined;
+          if (activeOutputGuards.length === 0) return undefined;
           const updates: Record<string, unknown> = {};
           if (!announcedMemory && evidence?.getMemoryContext) {
             const mem = evidence.getMemoryContext();
@@ -524,7 +537,7 @@ class GuardRun implements TextGuardRun {
           yield { ...base, type: AgentOSResponseChunkType.FINAL_RESPONSE, isFinal: true, timestamp: new Date().toISOString(), finalResponseText: original } as AgentOSResponse;
         }
       }
-      if (outputGuards.length === 0) {
+      if (activeOutputGuards.length === 0) {
         for await (const chunk of chunks()) {
           if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
             yield { type: 'text', text: (chunk as AgentOSTextDeltaChunk).textDelta };
@@ -573,7 +586,7 @@ class GuardRun implements TextGuardRun {
         }
         if (mode === 'enforce' && (end.kind === 'replaced' || end.kind === 'sanitized')) report.result = end.kind;
       };
-      const guarded = wrapOutputGuardrails(outputGuards, context, chunks(), {
+      const guarded = wrapOutputGuardrails(activeOutputGuards, context, chunks(), {
         streamId,
         holdUntilFinal: hold,
         ...(evidence?.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
@@ -703,6 +716,10 @@ export interface TurnGuards {
   readonly holdsOutput: boolean;
   /** Whether a set judges the output stage, enforced or in a dry run. */
   readonly judgesOutput: boolean;
+  /** Whether a set enforces an output stage that applies to a turn with `userMessage`. */
+  holdsOutputFor?(userMessage: string | undefined): boolean;
+  /** Whether a set judges the output stage for a turn with `userMessage`, enforced or in a dry run. */
+  judgesOutputFor?(userMessage: string | undefined): boolean;
   /** Whether a set judges tool calls. */
   readonly judgesToolCalls: boolean;
   /** The input stage over the turn's own user message, once, before any model call. */
@@ -769,6 +786,8 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
     report: last.report,
     holdsOutput: runs.some((run) => run.mode === 'enforce' && run.judgesOutput),
     judgesOutput: runs.some((run) => run.judgesOutput),
+    holdsOutputFor: (userMessage) => runs.some((run) => run.mode === 'enforce' && run.judgesOutputFor(userMessage)),
+    judgesOutputFor: (userMessage) => runs.some((run) => run.judgesOutputFor(userMessage)),
     judgesToolCalls: runs.some((run) => run.judgesToolCalls),
     async judgeInput(input) {
       const images = imagesOf(input);
@@ -801,7 +820,11 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
       // set replaced merely sanitized.
       let changed: 'sanitized' | 'replaced' | undefined;
       for (const run of runs) {
-        if (!run.judgesOutput) continue;
+        const applicable =
+          evidence !== undefined && 'userMessage' in evidence
+            ? run.judgesOutputFor(evidence.userMessage)
+            : run.judgesOutput;
+        if (!applicable) continue;
         const judged = await run.judgeReply(current, evidence);
         // A dry run reports and changes nothing.
         if (run.mode === 'dryRun') continue;

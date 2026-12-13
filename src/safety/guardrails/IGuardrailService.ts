@@ -592,4 +592,13 @@ export interface IGuardrailService {
    * - Streaming evaluation adds latency; use only when real-time filtering is required
    */
   evaluateOutput?(payload: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null>;
+
+  /**
+   * Optional fast pre-check deciding whether this guard needs to evaluate output
+   * for a turn with the given user text. When every output guard on a turn returns
+   * `false`, streaming runtimes skip holding deltas until completion (preserving
+   * time-to-first-token latency on non-matching turns). Guards that omit this
+   * method always evaluate output.
+   */
+  shouldEvaluateOutputForTurn?(userMessage: string | undefined): boolean;
 }

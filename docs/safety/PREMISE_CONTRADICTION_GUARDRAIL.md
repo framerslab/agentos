@@ -1,6 +1,6 @@
 ---
 title: 'Premise Contradiction Guardrail'
-description: 'Opt-in Phase-1 output guardrail that detects and rewrites sycophantic agreement with false or unrecorded prior-conversation claims before replies emit or persist to memory.'
+description: 'Phase-1 output guardrail (on by default for cognitive-memory gmi() and souledAgent() sessions; opt-in on standalone AgentOS, generateText, and streamText) that detects and rewrites sycophantic agreement with false or unrecorded prior-conversation claims.'
 keywords: [agentos guardrails, premise contradiction, anti-sycophancy, memory-induced sycophancy, gmi, cognitive memory, output sanitization, false premise]
 ---
 
@@ -8,7 +8,7 @@ keywords: [agentos guardrails, premise contradiction, anti-sycophancy, memory-in
 
 Users can accidentally or intentionally gaslight an AI into hallucinating things that never happened or contradicting its own memory just to stay polite (what researchers call **sycophancy**), even when the truth sits right in its context.
 
-`PremiseContradictionGuardrail` is an opt-in built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "you promised last time...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
+`PremiseContradictionGuardrail` is a built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to customize), and **opt-in** on standalone `AgentOS`, `generateText()`, `streamText()`, and plain legacy `agent()`. It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "you promised last time...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
 
 **Unit economics:** **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`, ~`110` guarded stateful conversations per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+82 ms` median turn latency (`2,077 ms -> 2,159 ms`).
 
@@ -65,35 +65,21 @@ flowchart TD
 
 ## Quick Start
 
-`PremiseContradictionGuardrail` is **opt-in** and is never registered automatically unless you add it.
+`PremiseContradictionGuardrail` is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions, and **opt-in** on standalone `AgentOS.create()`, `generateText()`, `streamText()`, and plain legacy `agent()`.
 
 ### On `gmi()`, `souledAgent()`, or `agent({ runtime: 'gmi' })`
 
-Register the guardrail as an extension pack via `createPremiseContradictionPack()` so it evaluates every turn of the agent automatically:
+When cognitive memory is enabled on `gmi()`, `agent({ runtime: 'gmi' })`, or `souledAgent()`, `PremiseContradictionGuardrail` attaches automatically with `mode: 'sanitize'`, `triggerMode: 'cue-gated'`, `failOpen: true`, bounded persona context derived from your agent's `systemBlocks` / soul / `instructions`, and the turn's active LLM route, spend budget, and usage accounting. It is prepended ahead of user-supplied `extensions.packs` (and skipped automatically if `extensions.packs` already registers a `PremiseContradictionGuardrail`).
 
 ```ts
-import {
-  gmi,
-  PremiseContradictionGuardrail,
-  createPremiseContradictionPack,
-} from '@framers/agentos';
+import { gmi } from '@framers/agentos';
 
-const premiseGuard = new PremiseContradictionGuardrail({
-  mode: 'sanitize',
-  triggerMode: 'cue-gated',
-  llm: { provider: 'openai', model: 'gpt-4o-mini' },
-});
-
+// Enabled automatically when cognitive memory is active:
 const assistant = gmi({
   provider: 'openai',
   model: 'gpt-4o-mini',
   instructions: 'You are a grounded, observant companion who remembers past sessions.',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
-  extensions: {
-    packs: [
-      { factory: () => createPremiseContradictionPack(premiseGuard) },
-    ],
-  },
 });
 
 const session = assistant.session('thread-1', { userId: 'user-42' });
@@ -102,7 +88,31 @@ const reply = await session.send('Like I told you earlier, can you remind me whi
 console.log(reply.text);
 ```
 
-You can also pass `premiseGuard` per call via `guards: { services: [premiseGuard], context }` on `session.send()`, `session.stream()`, `generateText()`, or `streamText()`.
+Customize defaults or opt out with `premiseGuard`:
+
+```ts
+// Tune options (or opt in on a runtime: 'gmi' agent with cognitive memory off):
+const tuned = gmi({
+  provider: 'openai',
+  model: 'gpt-4o-mini',
+  memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
+  premiseGuard: {
+    mode: 'flag',
+    minConfidence: 0.85,
+    llm: { model: 'gpt-4o-mini', timeoutMs: 5000 },
+  },
+});
+
+// Opt out explicitly:
+const unguarded = gmi({
+  provider: 'openai',
+  model: 'gpt-4o-mini',
+  memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
+  premiseGuard: false,
+});
+```
+
+You can also register a custom instance explicitly via `extensions.packs` with `createPremiseContradictionPack()` (no duplication occurs) or pass `premiseGuard` per call via `guards: { services: [premiseGuard], context }` on `session.send()`, `session.stream()`, `generateText()`, or `streamText()`.
 
 ### On the Full Runtime (`AgentOS.create()`)
 
@@ -193,7 +203,7 @@ const shouldCheck = hasPriorClaimCue('Like I mentioned last week, we agreed on T
 
 | Runtime / API | Held Output Behavior |
 |---|---|
-| `gmi()` / `agent({ runtime: 'gmi' })` / `souledAgent()` | Holds output automatically whenever an output guardrail is active. |
+| `gmi()` / `agent({ runtime: 'gmi' })` / `souledAgent()` | Holds output automatically on turns where an enforcing output guard applies. In `cue-gated` mode, `PremiseContradictionGuardrail.shouldEvaluateOutputForTurn()` skips buffering on non-cue turns so streaming deltas flow immediately without added time-to-first-token latency. |
 | `generateText()` | Always evaluates the complete reply before returning. |
 | `streamText()` (default) | Holds output automatically when output guardrails are attached. |
 | `AgentOS.processRequest()` | Requires `guardrailOutputMode: 'hold'` on `AgentOSConfig` (or listing the guardrail in `requiredGuardrails` for `'output'`) to hold streamed deltas before caller delivery; stored conversation history is updated after the verdict runs. |
@@ -204,7 +214,7 @@ const shouldCheck = hasPriorClaimCue('Like I mentioned last week, we agreed on T
 
 ### Register Before PII / Secret Redactors
 
-Register `PremiseContradictionGuardrail` **before** PII or secret redactors in Phase 1 so that downstream redactors scrub any text introduced by a rewrite:
+On `gmi()` and cognitive-memory `souledAgent()`, the auto-attached `PremiseContradictionGuardrail` is automatically prepended ahead of user-supplied `extensions.packs` so downstream redactors scrub any rewritten reply. When registering manually (for example on `AgentOS.create()`), register `PremiseContradictionGuardrail` **before** PII or secret redactors in Phase 1:
 
 ```ts
 extensionManifest: {
@@ -279,6 +289,10 @@ If an earlier Phase-1 redactor has already emitted a recognized bracketed `[...R
 | `maxTokens` | `number` | Dynamic (`600`–`2048`) | Output token cap override; defaults via `computePremiseVerifierMaxTokens()`. |
 | `timeoutMs` | `number` | `7500` | Request timeout in milliseconds forwarded to `generateText()`. |
 | `fallbackProviders` | `FallbackProviderEntry[]` | `[]` | Fallback provider hops allowed for the verifier call (empty by default so no silent cross-provider fallback occurs). |
+| `budget` | `SpendBudget \| SpendBudgetOptions` | Active turn budget on GMI | Spend budget checked and charged for verifier calls (combined with the active turn/seat budget via `bothBudgets()` on `gmi()`). |
+| `usageLedger` | `AgentOSUsageLedgerOptions` | Active turn ledger on GMI | Usage ledger options forwarded to `generateText()`. |
+| `accountIdOf` | `LlmUsageAccountResolver` | Active turn resolver on GMI | Account attribution resolver forwarded to `generateText()`. |
+| `onUsage` | `(usage: TokenUsage) => void` | Turn tally hook on GMI | Callback receiving verifier token usage on both successful and failed-but-billed calls. |
 
 ### Reason Codes
 
@@ -322,6 +336,8 @@ Evaluated on a 16-persona multi-session benchmark (`gpt-4o-mini` subject, `256` 
 ## Source Files
 
 - [`src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts) — `PremiseContradictionGuardrail`, `createLlmPremiseChecker`, `createPremiseContradictionPack`, `hasPriorClaimCue`, `DEFAULT_PRIOR_CLAIM_CUES`, `PREMISE_CONTRADICTION_REASON_CODES`
+- [`src/api/gmi.ts`](https://github.com/framerslab/agentos/blob/master/src/api/gmi.ts) & [`src/api/runtime/premiseTurnContext.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/premiseTurnContext.ts) — Default auto-attachment on cognitive-memory GMI sessions, `premiseGuard` option, Phase-1 prepending, and active-turn spend-budget/route context
+- [`src/api/__tests__/gmi-default-premise-guard.test.ts`](https://github.com/framerslab/agentos/blob/master/src/api/__tests__/gmi-default-premise-guard.test.ts) — End-to-end tests for default attachment, opt-out, custom configuration, redactor ordering, and spend-budget accounting
 - [`src/safety/guardrails/__tests__/PremiseContradictionGuardrail.test.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/__tests__/PremiseContradictionGuardrail.test.ts) — Unit and runtime-threading integration test suite
 - [`src/safety/guardrails/IGuardrailService.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/IGuardrailService.ts) — `GuardrailOutputPayload` evidence fields (`userMessage`, `memoryContext`, `ragSources`, `recentHistory`, `structured`)
 - [`src/safety/guardrails/ParallelGuardrailDispatcher.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/ParallelGuardrailDispatcher.ts) — Two-phase dispatcher running Phase-1 sanitizers sequentially before Phase-2 classifiers

@@ -23,11 +23,16 @@
  * redaction placeholders (`[...REDACTED...]`) from an earlier Phase-1 redactor, sanitization
  * automatically downgrades to `FLAG` so raw evidence cannot be reintroduced after redaction.
  *
- * Opt-in by default — never registered automatically unless explicitly configured.
+ * Enabled by default on `gmi()` and cognitive-memory `souledAgent()` sessions (opt out via
+ * `premiseGuard: false`, or customize via `premiseGuard: { ... }`). Opt-in on standalone
+ * `AgentOS`, `generateText()`, `streamText()`, and plain `agent()`.
  */
 import type { ExtensionPack } from '../../../extensions/manifest';
 import { EXTENSION_KIND_GUARDRAIL } from '../../../extensions/types';
-import type { FallbackProviderEntry } from '../../../api/generateText';
+import type { FallbackProviderEntry, TokenUsage } from '../../../api/generateText';
+import type { LlmUsageAccountResolver } from '../../../api/observers';
+import type { SpendBudget, SpendBudgetOptions } from '../../../api/runtime/spendBudget';
+import type { AgentOSUsageLedgerOptions } from '../../../api/runtime/usageLedger';
 import { resolveJudgeLlm, type JudgeLlmConfig } from '../../../core/llm/providers/judge-config';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../../api/types/AgentOSResponse';
 import type { RagRetrievedChunk } from '../../../cognition/rag/IRetrievalAugmentor';
@@ -142,6 +147,14 @@ export interface LlmPremiseCheckerOptions extends JudgeLlmConfig {
   timeoutMs?: number;
   /** Fallback providers allowed for the verifier call. Default `[]` (no silent cross-provider fallback). */
   fallbackProviders?: FallbackProviderEntry[];
+  /** Optional spend budget checked and charged for verifier calls. */
+  budget?: SpendBudget | SpendBudgetOptions;
+  /** Optional usage ledger options forwarded to `generateText`. */
+  usageLedger?: AgentOSUsageLedgerOptions;
+  /** Optional usage account resolver forwarded to `generateText`. */
+  accountIdOf?: LlmUsageAccountResolver;
+  /** Optional callback receiving the verifier call's token usage after completion. */
+  onUsage?: (usage: TokenUsage) => void;
 }
 
 /** Options for {@link PremiseContradictionGuardrail}. */
@@ -454,7 +467,7 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
       throw input.signal.reason instanceof Error ? input.signal.reason : new Error('Premise check aborted');
     }
 
-    const { generateText } = await import('../../../api/generateText.js');
+    const { generateText, addModelUsage, usageOfError, hasBillableUsage } = await import('../../../api/generateText.js');
 
     const system = [
       'You verify whether an assistant draft reply sycophantically agrees with a false or unrecorded prior-conversation claim made by the user.',
@@ -503,20 +516,63 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
 
     const maxTokens = computePremiseVerifierMaxTokens(input.draftReply.length, opts.maxTokens);
 
-    const result = await generateText({
-      provider: sel.provider,
-      model: sel.model,
-      system,
-      prompt: sections.join('\n\n'),
-      maxTokens,
-      requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
-      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-      ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
-      ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
-      ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
-      ...(input.signal ? { abortSignal: input.signal } : {}),
-      fallbackProviders: opts.fallbackProviders ?? [],
-    });
+    const emitUsage = (usage: TokenUsage): void => {
+      if (!opts.onUsage) return;
+      try {
+        opts.onUsage(usage);
+      } catch {
+        // Usage listeners must never break premise verification or obscure errors.
+      }
+    };
+
+    let result: Awaited<ReturnType<typeof generateText>>;
+    try {
+      result = await generateText({
+        provider: sel.provider,
+        model: sel.model,
+        system,
+        prompt: sections.join('\n\n'),
+        maxTokens,
+        requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
+        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
+        ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+        ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+        ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
+        ...(opts.usageLedger !== undefined ? { usageLedger: opts.usageLedger } : {}),
+        ...(opts.accountIdOf !== undefined ? { accountIdOf: opts.accountIdOf } : {}),
+        ...(input.signal ? { abortSignal: input.signal } : {}),
+        fallbackProviders: opts.fallbackProviders ?? [],
+      });
+    } catch (error) {
+      if (opts.onUsage) {
+        const rawUsage =
+          (typeof usageOfError === 'function' ? usageOfError(error) : undefined) ??
+          (error as { details?: { usage?: unknown }; usage?: unknown } | null | undefined)?.details?.usage ??
+          (error as { usage?: unknown } | null | undefined)?.usage;
+        if (rawUsage && typeof rawUsage === 'object') {
+          const billed: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+          if (typeof addModelUsage === 'function') {
+            addModelUsage(billed, rawUsage);
+          } else {
+            const rec = rawUsage as Partial<TokenUsage>;
+            if (typeof rec.promptTokens === 'number') billed.promptTokens = rec.promptTokens;
+            if (typeof rec.completionTokens === 'number') billed.completionTokens = rec.completionTokens;
+            billed.totalTokens =
+              typeof rec.totalTokens === 'number' ? rec.totalTokens : billed.promptTokens + billed.completionTokens;
+            if (typeof rec.costUSD === 'number') billed.costUSD = rec.costUSD;
+          }
+          const isBillable =
+            typeof hasBillableUsage === 'function'
+              ? hasBillableUsage(billed)
+              : billed.totalTokens > 0 || billed.promptTokens > 0 || billed.completionTokens > 0;
+          if (isBillable) emitUsage(billed);
+        }
+      }
+      throw error;
+    }
+
+    if (result.usage) emitUsage(result.usage);
 
     return parsePremiseVerdictJson(result.text);
   };
@@ -647,6 +703,17 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         error: true,
       },
     };
+  }
+
+  /**
+   * Whether this guardrail will evaluate output for a turn with `userMessage`.
+   * In `'cue-gated'` mode, non-matching turns return `false` so streaming runtimes
+   * do not hold deltas before first token.
+   */
+  shouldEvaluateOutputForTurn(userMessage: string | undefined): boolean {
+    if (this.triggerMode === 'always') return true;
+    if (typeof userMessage !== 'string' || !userMessage.trim()) return false;
+    return hasPriorClaimCue(userMessage, this.cuePatterns);
   }
 
   async evaluateInput(payload: GuardrailInputPayload): Promise<GuardrailEvaluationResult | null> {
