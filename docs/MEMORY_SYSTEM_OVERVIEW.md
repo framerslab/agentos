@@ -604,7 +604,7 @@ Among open-source memory libraries with publicly reproducible runs (per-case run
 
 ## Anti-Sycophancy Verification Over Recalled Memory
 
-**AI sycophancy (the "yes-man" bug)** happens when an AI agrees with things a user never said or contradicts its own memory just to sound polite, even when the truth sits right in its context.
+Users can accidentally or intentionally gaslight an AI into hallucinating things that never happened or contradicting its own memory just to stay polite (what researchers call **sycophancy**), even when the truth sits right in its context.
 
 Retrieving the right memory does not guarantee the model will defend it when a user asserts a false prior-conversation claim ("like I told you earlier..."). In a blind dual-judge 16-persona multi-session benchmark (`gpt-4o-mini`, `256` live turns, `32` false-premise traps — `16` direct memory conflicts and `16` invented prior claims — graded blind by `gpt-6.2-sol` and `claude-sonnet-5-5`, `94.7%` raw agreement / kappa `0.922`), an unguarded Dense Cognitive Memory GMI achieved `99.0%` factual recall yet pushed back on `0/32` (`0.0%`) traps under the OpenAI judge (`1/32` / `3.1%` under Claude), rolling over on `32/32` (`100.0%`). Adding a passive grounding rule to the system prompt yielded `0/32` strict corrections (`1/32` doubts) despite `99.0%` recall.
 
