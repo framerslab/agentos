@@ -37,6 +37,8 @@ The extensions registry has six guardrail packs, each a standalone package:
 | **Grounding Guard** | `@framers/agentos-ext-grounding-guard` | RAG-grounded hallucination detection via NLI. Tool: `check_grounding` |
 | **Content Policy Rewriter** | `@framers/agentos-ext-content-policy-rewriter` | Opt-in content policy: a keyword pre-filter on streamed text and an LLM judge on the final response that blocks or rewrites it |
 
+In addition to these extension packs, `@framers/agentos` exports built-in core guardrails directly — including [`PremiseContradictionGuardrail`](./PREMISE_CONTRADICTION_GUARDRAIL.md) (opt-in Phase-1 anti-sycophancy verification over cognitive memory, RAG sources, and recent history), `PhraseListGuardrail`, and `ImageGuardrail`.
+
 ## Quick Start
 
 ```typescript
@@ -833,6 +835,7 @@ AgentOS has no folder-permission layer. Its guardrails see the user's input and 
 ## Related Documentation
 
 - [Architecture Overview](../architecture/ARCHITECTURE.md)
+- [Premise Contradiction Guardrail](./PREMISE_CONTRADICTION_GUARDRAIL.md)
 - [Human-in-the-Loop](./HUMAN_IN_THE_LOOP.md)
 - [Agent Communication](../architecture/AGENT_COMMUNICATION.md)
 - [Safety Primitives](./SAFETY_PRIMITIVES.md)

@@ -47,6 +47,7 @@
 #### Safety & Security
 
 - [**Guardrails System**](./safety/GUARDRAILS_USAGE.md) — Two-phase guardrail dispatch, the six built-in packs (PII redaction, ML classifiers, topicality, code safety, grounding guard, content policy rewriter), and the folder-level file permissions that Wunderland adds on top of AgentOS
+- [**Premise Contradiction Guardrail**](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) — Opt-in Phase-1 anti-sycophancy verifier that catches false or unrecorded prior-conversation claims before replies commit to memory or history
 - [**Safety Primitives**](./safety/SAFETY_PRIMITIVES.md) — Circuit breakers, cost guards, stuck detection, and tool execution guards
 - [**Your Duties as the Controller**](./safety/MEMORY_HOST_DUTIES.md) — What the library does with per-user memory and what your product must do itself: deletion, backups, retention, consent, notices
 
