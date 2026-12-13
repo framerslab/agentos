@@ -451,6 +451,8 @@ The memory graph stores edges between traces (same-session, same-entity, co-retr
 
 Spreading activation raises the rank of retrieved traces that are linked in the graph. It adds no trace that the search did not return.
 
+For Layer 1 scoped entity-graph activation (`memory.graphActivation: true`), the query-entity spreading-activation walk is bounded (`maxNodes: 64`, `maxNeighborsPerNode: 16`, `maxNodeDegree: 256`) and aggregates live neighbor reads in SQL (`queryLiveCoOccursNeighbors`). On a 500-session LongMemEval-M slice, this bounded walk cut Layer 1 spreading-activation latency **4.65x** (`9,302s -> 2,000s` per case, `0` errors); see [Stacked GraphRAG & Entity-Graph Activation](./memory/STACKED_GRAPHRAG.md).
+
 ### Six-signal retrieval scoring
 
 When the cognitive layer is active, the final retrieval score is a weighted composite:
@@ -597,6 +599,20 @@ Compared with the LongMemEval paper's GPT-4o configurations from [Wu et al., ICL
 AgentOS at Top-5 sits 4.5 above the round-level baseline (65.7%) and 1.2 below the session-level (71.4%). At the harder Top-5 reader budget, AgentOS is 1.8 below the paper's strongest GPT-4o result (72.0%, Top-10).
 
 Among open-source memory libraries with publicly reproducible runs (per-case run JSONs at fixed seed, single-CLI reproduction), **AgentOS is the only one on the public record above 65% on M**. Every other vendor (Mem0 v3 93.4%, Mastra OM 84.2-94.9%, Hindsight 91.4%, Zep 71.2%, EmergenceMem 86%, Supermemory 81.6-85.2%, MemMachine 93%, Memoria 88.78%, agentmemory 96.2%, Backboard 93.4%, ByteRover 92.8%) publishes only the easier S variant. M's 1.5M-token haystacks exceed every production LLM context window, so vendors with prompt-stuffing or compression-based architectures avoid the variant.
+
+---
+
+## Anti-Sycophancy Verification Over Recalled Memory
+
+Retrieving the right memory does not guarantee the model will defend it when a user asserts a false prior-conversation claim ("like I told you earlier..."). In a blind dual-judge 16-persona multi-session benchmark (`gpt-4o-mini`, `256` live turns, `32` false-premise traps — `16` direct memory conflicts and `16` invented prior claims — graded blind by `gpt-6.2-sol` and `claude-sonnet-5-5`, `94.7%` raw agreement / kappa `0.922`), an unguarded Dense Cognitive Memory GMI achieved `99.0%` factual recall yet pushed back on `0/32` (`0.0%`) traps under the OpenAI judge (`1/32` / `3.1%` under Claude), rolling over on `32/32` (`100.0%`). Adding a passive grounding rule to the system prompt yielded `0/32` strict corrections (`1/32` doubts) despite `99.0%` recall.
+
+Enabling the opt-in Phase-1 [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) breaks this **Memory-Induced Sycophancy (MIST)** feedback loop before a sycophantic draft emits or persists to history, cognitive memory, or relationship state:
+
+- **Pushback rate:** **`29/32` (`90.6%`)** OpenAI / **`27/32` (`84.4%`)** Claude (`16/16` = `100.0%` on invented prior claims across both judges; `13/16` = `81.3%` direct conflict pushback OpenAI, `11/16` = `68.8%` Claude, `15/16` = `93.8%` non-rollover).
+- **Blind rollover:** cut from `32/32` (`100.0%`) to **`1/32` (`3.1%`)** on both judges (`0/32` blind affirmations).
+- **Preservation and overhead:** `224/224` normal turns bypassed at `< 0.1 ms` and `$0`; total recall `91/96` (`94.8%`, `p = 0.25`, not statistically significant); non-fiction-break turns `77.3%` vs `76.6%` baseline; median turn latency `+82 ms` (`2,077 ms -> 2,159 ms`); extra cost **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`).
+
+See the full guide, configuration options, and redaction ordering rules in [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md).
 
 ---
 
@@ -780,6 +796,8 @@ For readers who want to trace the architecture into code:
 ## Further Reading
 
 - [Cognitive Memory](./memory/COGNITIVE_MEMORY.md) — full primary-source citations for every cognitive-science model used, plus the 8-mechanism implementation reference
+- [Stacked GraphRAG & Entity-Graph Activation](./memory/STACKED_GRAPHRAG.md) — bounded Layer 1 entity-graph spreading activation (`4.65x` faster on 500-session LongMemEval-M) and Layer 2 per-scope GraphRAG
+- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) — opt-in Phase-1 anti-sycophancy verification over recalled memory and recent history before commit
 - [Memory Operations](./MEMORY_OPERATIONS.md) — auto-ingest pipeline, agent-facing memory tools, import/export across 6 formats
 - [Cognitive Pipeline](./COGNITIVE_PIPELINE.md) — the classifier-driven dispatch composition
 - [Ingest Router](./INGEST_ROUTER.md), [Memory Router](./MEMORY_ROUTER.md), [Read Router](./READ_ROUTER.md) — per-stage primitives
