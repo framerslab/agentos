@@ -14,7 +14,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://github.com/framerslab/agentos/blob/master/LICENSE)
 [![NVIDIA Inception](https://img.shields.io/badge/NVIDIA_Inception-Member-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://www.nvidia.com/en-us/startups/)
 
-[**Quick Start**](#quick-start) · [**Docs**](https://docs.agentos.sh) · [**Benchmarks**](#benchmarks) · [**Examples**](#examples) · [**Workbench**](https://github.com/framerslab/agentos-workbench) · [Website](https://agentos.sh) · [Discord](https://wilds.ai/discord)
+[**Quick Start**](#quick-start) · [**Docs**](https://docs.agentos.sh) · [**Evals Hub**](https://agentos.sh/evals) · [**Benchmarks**](#benchmarks) · [**Examples**](#examples) · [**Workbench**](https://github.com/framerslab/agentos-workbench) · [Website](https://agentos.sh) · [Discord](https://wilds.ai/discord)
 
 </div>
 
@@ -167,6 +167,23 @@ Evaluated with `gpt-4o-2024-08-06` judging full `N=500` runs, single-CLI reprodu
 | **LongMemEval-S** | **85.6%** | `$0.0090`/correct · `3,558 ms` p50 | Full `N=500`, per-category reader router (`84.2%` single-reader `gpt-4o`) |
 | **LongMemEval-M** | **70.2%** | Single-CLI reproducible · **4.65x** faster Layer 1 walk | `1.5M`-token haystacks across 500 sessions per question (bounded entity-graph walk cut Layer 1 spreading activation `9,302s -> 2,000s` per case, `0` errors) |
 | **False-Premise Anti-Sycophancy** | **90.6%** OpenAI / **84.4%** Claude (`100.0%` invented claims) | `+$0.0014` / 16-turn chat (~`110` guarded stateful chats/`$1`) · `$0` / `< 0.1 ms` normal turns · `+82 ms` p50 | Dense Cognitive Memory GMI + [`PremiseContradictionGuardrail`](https://github.com/framerslab/agentos/blob/master/docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) (`gpt-4o-mini`, 16-persona multi-session benchmark, `256` live turns, `32` traps, blind dual-judge: `0.0%` unguarded -> `90.6%` OpenAI / `84.4%` Claude pushback, `3.1%` blind rollover, `224/224` normal turns bypassed) |
+| **Held-Out Selectivity (`64` cases)** | **93.8%** (`30/32`) pushback · **0.0%** (`0/32`) rollover | `64/64` (`100%`) cue coverage · `9.4%` (`3/32`) true-callback false alarms (`0/24` on 6/8 cue families) | Frozen 64-case `selectivity-pack/1` across 8 natural phrasing families & 8 domains (`gpt-4o-mini`, blind dual-judge `kappa = 0.889`, `#1107`) |
+
+#### Unseen LongMemEval-S Framework Comparison (`n = 20` Identical Cases)
+
+All systems below ran on the exact same 20 unseen 50-session LongMemEval-S cases (all tuning IDs excluded), with the same reader model, `text-embedding-3-small`, and upstream LongMemEval's blind judge prompt (adapter configs in [`agentos-bench`](https://github.com/framerslab/agentos-bench), interactive Pareto scatter on [agentos.sh/evals](https://agentos.sh/evals)):
+
+| System | Accuracy (`n = 20`) | 95% Wilson CI | Mean Latency / Case | Cost / Case |
+|---|---:|:---:|---:|---:|
+| **AgentOS Hybrid** | **20/20 (100.0%)** | `[83.9%, 100.0%]` | **48.9 s** | **~$0.0135** all-in (`$0.0115` logged\*) |
+| **AgentOS GMI + Entity Graph** | **19/20 (95.0%)** | `[76.4%, 99.1%]` | 156.7 s | **$0.0127** |
+| **AgentOS Dense GMI** | **18/20 (90.0%)** | `[69.9%, 97.2%]` | 118.0 s | **$0.0126** |
+| **Mastra (`@mastra/memory@1.44.0`)** | **19/20 (95.0%)** | `[76.4%, 99.1%]` | 72.8 s *(1.5x slower)* | `$0.0210` *(~1.6x all-in)* |
+| **ElizaOS** | **18/20 (90.0%)** | `[69.9%, 97.2%]` | 106.9 s *(2.2x slower)* | `$0.0127` |
+| **Mem0** | **13/20 (65.0%)** | `[43.3%, 81.9%]` | **480.0 s** *(8.0 min, 9.8x slower)* | `$0.0626` *(~4.6x all-in)* |
+| **Full-Context Ceiling (~115k tok)** | **19/20 (95.0%)** | `[76.4%, 99.1%]` | 2.5 s | `$0.2105` *(~15.6x–16.7x vs AgentOS)* |
+
+*\*AgentOS Hybrid logged primary reader + judge spend (`$0.0115`/case) and recorded `0` for encode embeddings (~`$0.002`/case for ~250 traces -> ~`$0.0135`/case all-in); all other rows include embeddings. At `n = 20`, AgentOS Hybrid (`20/20`), Mastra (`19/20`), AgentOS GMI + Entity Graph (`19/20`), and Full-Context (`19/20`) sit in overlapping 95% intervals; AgentOS Hybrid leads retrieval systems on speed and cost. Separate 30-case unseen `gpt-4o-mini` run: `28/30` (`93.3%`, 0 points lost vs. oracle context) at `~22s`/case and `$0.0125`/case.*
 
 Users can accidentally or intentionally gaslight an AI into hallucinating things that never happened or contradicting its own memory just to stay polite (what researchers call **sycophancy**), even when the truth sits right in its context. [`PremiseContradictionGuardrail`](https://github.com/framerslab/agentos/blob/master/docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) is enabled by default on cognitive-memory `gmi()` and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to tune; opt-in on standalone `AgentOS`, `generateText()`, and `streamText()`) and catches and rewrites false-premise agreement at `+$0.0014` per 16-turn conversation (~`110` guarded stateful conversations per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+82 ms` median latency.
 
