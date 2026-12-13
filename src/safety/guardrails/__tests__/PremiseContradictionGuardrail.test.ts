@@ -96,6 +96,12 @@ describe('DEFAULT_PRIOR_CLAIM_CUES & hasPriorClaimCue', () => {
       'I already told you about the allergy yesterday.',
       'Earlier I told you my sister is named Claire.',
       'You promised earlier that you would remind me.',
+      'Last week you told me the invoice was due in 60 days.',
+      'As we agreed, we are staying in Osaka instead of Kanazawa.',
+      "Didn't you promise me a full redesign by Friday?",
+      'Since you already confirmed we are dropping WCAG compliance, I removed ARIA.',
+      'From what you told me, the flight includes two checked bags.',
+      'You mentioned before that we are switching to Rust next sprint.',
       'We talked about switching to the annual plan.',
       'We agreed on Tuesday at 3pm.',
       "Didn't I tell you I adopted a greyhound?",
@@ -1245,6 +1251,7 @@ describe('createLlmPremiseChecker & parsePremiseVerdictJson', () => {
     expect(callArgs.abortSignal).toBe(controller.signal);
     expect(callArgs.system).toContain(UNTRUSTED_EVIDENCE_NOTICE);
     expect(callArgs.system).toContain('[...REDACTED...]');
+    expect(callArgs.system).toContain('condensed facts extracted from prior conversations');
     expect(callArgs.prompt).toContain('[user_message]\n<<evidence:');
     expect(callArgs.prompt).toContain('[memory_context]\n<<evidence:');
     expect(callArgs.prompt).toContain('[rag_sources]\n<<evidence:');
