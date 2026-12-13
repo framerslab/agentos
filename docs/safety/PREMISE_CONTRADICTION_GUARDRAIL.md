@@ -331,6 +331,8 @@ Evaluated on a 16-persona multi-session benchmark (`gpt-4o-mini` subject, `256` 
 | **Median turn latency** | `2,159 ms` | `+82 ms` over `2,077 ms` baseline |
 | **Cost per 16-turn conversation** | `$0.0091` (~`110` guarded stateful conversations per `$1`) | **`+$0.0014`** over `$0.0077` baseline |
 
+Explore the full cross-benchmark results, methodology, and citations on the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals).
+
 ---
 
 ## Source Files

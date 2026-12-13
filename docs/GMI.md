@@ -947,7 +947,7 @@ console.log(report.text);
 await researcher.close();
 ```
 
-See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options.
+See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options, and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals) for published accuracy, latency, and cost-per-conversation benchmarks across memory and guardrail configurations.
 
 ## Where things live
 
