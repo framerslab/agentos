@@ -787,28 +787,30 @@ Match your GMI configuration to your monthly spend envelope using the three tier
 
 | Tier | Monthly Budget | Typical Workloads | Cognition & Memory | Tool Loop (`maxSteps`) | Guardrails & Budget Enforcement |
 |---|---|---|---|---|---|
-| **1. Indie / Always-On Multi-Agent** | `~$10/mo` | Multi-channel live cast / NPC pools, scheduled feeds, high-volume lightweight assistants | `souledAgent({ cognition: 'light' })` + structured SQL timeline (workspace SQLite or `soulStore`) | `maxSteps: 1` (single-pass turns, zero tool loops) | `PremiseContradictionGuardrail` (`premiseGuard: {}` when cognitive memory is off; default-ON when memory is on) + hard daily `SpendBudget` via `CostGuard` |
-| **2. Studio / Flagship** | `$100–$200/mo` | Customer support desks, companion studios, interactive tutoring, persistent workspaces | `cognition: 'full'` + dense & hybrid cognitive memory (`memory.embedding` + `graphActivation: true`) | `maxSteps: 1–3` + tiered model routing (`router`: fast model for routine turns, frontier model for high-stakes debates/peaks) | Default-ON `PremiseContradictionGuardrail` + hard daily `SpendBudget` ceiling |
-| **3. Deep Autonomous** | `$500+/mo` | Autonomous research agents, multi-step analysis, long-horizon code & workflow execution | `cognition: 'full'` (or `'light'` for stateless tasks) on frontier models | `maxSteps: 6+` with explicit tool set | Default-ON `PremiseContradictionGuardrail` + per-turn child `SpendBudget` (`parent: dailyBudget`) |
+| **1. Indie / Always-On Multi-Agent** | `~$10/mo` | Multi-channel live cast / NPC pools, scheduled feeds, high-volume lightweight assistants | `souledAgent({ cognition: 'light' })` + structured SQL timeline (workspace SQLite or `soulStore`) | `maxSteps: 1` (single-pass turns, zero tool loops) | `PremiseContradictionGuardrail` (`premiseGuard: {}` when cognitive memory is off; default-ON when memory is on) + rolling daily `SpendBudget` (`CostGuard`; attach `meter` + `accountId` for atomic concurrent/multi-process hard caps) |
+| **2. Studio / Flagship** | `$100–$200/mo` | Customer support desks, companion studios, interactive tutoring, persistent workspaces | `cognition: 'full'` + dense & hybrid cognitive memory (`memory.embedding` + `graphActivation: true`) | `maxSteps: 1–3` + tiered model routing (`router`: fast model for routine turns, frontier model for high-stakes debates/peaks) | Default-ON `PremiseContradictionGuardrail` + rolling daily `SpendBudget` ceiling |
+| **3. Deep Autonomous** | `$500+/mo` | Autonomous research agents, multi-step analysis, long-horizon code & workflow execution | `cognition: 'full'` (or `'light'` for stateless tasks) on frontier models | `maxSteps: 6+` with explicit `tools` | Default-ON `PremiseContradictionGuardrail` + per-turn child `SpendBudget` (`parent: dailyBudget`) |
+
+> **Budget rollover & concurrency note:** `SpendBudget` sets the underlying `CostGuard`'s **session cap** to `maxCostUSD`, while `CostGuard` resets only its **daily** total at local midnight (`maybeResetDaily`). For long-lived multi-day processes, set `maxCostUSD: Number.POSITIVE_INFINITY` (or rotate a fresh daily `SpendBudget` / call `dailyGuard.resetSession(budgetId)` at midnight) so `maxDailyCostUsd` enforces the rolling daily allowance without locking the process after day 1. Because in-memory `CostGuard` checks `canAfford()` before a call and records spend after it, concurrent in-flight calls can both pass before either records; serialize pool turns or attach a reservation-backed `meter` + `accountId` for strict atomic concurrent and multi-process hard caps (see [Cost Optimization](./safety/COST_OPTIMIZATION.md#a-days-bound-across-processes)).
 
 ### Tier 1: Indie / Always-On Multi-Agent (`~$10/mo`)
 
-Pin `maxSteps: 1` so an always-on cast or NPC pool never enters a retry loop, keep `cognition: 'light'` with the soul's structured SQL timeline (workspace SQLite or a shared `soulStore` adapter), enable `PremiseContradictionGuardrail` (`premiseGuard: {}`), and share one daily `SpendBudget` across the pool:
+Pin `maxSteps: 1` so an always-on cast or NPC pool never enters a retry loop, keep `cognition: 'light'` with the soul's structured SQL timeline (workspace SQLite or a shared `soulStore` adapter), enable `PremiseContradictionGuardrail` (`premiseGuard: {}`), and share one rolling daily `SpendBudget` across the pool (serialize concurrent cast turns or pass `meter` + `accountId` on `SpendBudget` for atomic pre-call reservations):
 
 ```typescript
 import { souledAgent, SpendBudget, CostGuard } from '@framers/agentos';
 
 const dailyGuard = new CostGuard({
-  maxDailyCostUsd: 0.35,         // ~$10/mo hard daily ceiling
-  maxSessionCostUsd: 0.35,
+  maxDailyCostUsd: 0.35,                  // ~$10/mo rolling daily cap (resets at local midnight)
   maxSingleOperationCostUsd: 0.05,
 });
 
 const poolBudget = new SpendBudget({
-  maxCostUSD: 0.35,
+  maxCostUSD: Number.POSITIVE_INFINITY,   // avoid locking the pool after day 1; CostGuard enforces maxDailyCostUsd
   guard: dailyGuard,
   budgetId: 'live-cast-pool',
   onLimitReached: 'throw',
+  // For concurrent multi-agent or multi-process hard caps, also pass `meter` + `accountId`.
 });
 
 // Reuse poolBudget across every agent in your cast / NPC pool.
@@ -838,21 +840,21 @@ Turn on `cognition: 'full'` with dense embeddings and Layer 1 entity-graph sprea
 import { souledAgent, SpendBudget, CostGuard, type IModelRouter } from '@framers/agentos';
 
 const studioGuard = new CostGuard({
-  maxDailyCostUsd: 6.0,          // ~$180/mo hard daily ceiling
-  maxSessionCostUsd: 1.5,
+  maxDailyCostUsd: 6.0,                   // ~$180/mo rolling daily cap (resets at local midnight)
   maxSingleOperationCostUsd: 0.25,
 });
 
 const studioBudget = new SpendBudget({
-  maxCostUSD: 6.0,
+  maxCostUSD: Number.POSITIVE_INFINITY,   // CostGuard enforces maxDailyCostUsd across days
   guard: studioGuard,
   budgetId: 'studio-flagship',
   onLimitReached: 'throw',
+  // Attach `meter` + `accountId` for atomic concurrent / multi-process hard caps.
 });
 
-// Optional: inject an IModelRouter that picks a fast model for routine turns
+// Optional: plug in an IModelRouter that picks a fast model for routine turns
 // and escalates high-stakes debates or complex turns to a frontier model.
-declare const tieredRouter: IModelRouter | undefined;
+const tieredRouter: IModelRouter | undefined = undefined;
 
 const companion = await souledAgent({
   soul: './agents/studio-companion',
@@ -879,22 +881,22 @@ await companion.close();
 
 ### Tier 3: Deep Autonomous (`$500+/mo`)
 
-When an autonomous research or engineering workflow genuinely needs multi-step tool execution (`maxSteps: 6+`) on a frontier model, pair a parent daily `SpendBudget` with a strict per-turn child `SpendBudget` (`parent: dailyBudget`) on each `session.send()` call so no single run can burn through the daily allowance:
+When an autonomous research or engineering workflow genuinely needs multi-step tool execution (`maxSteps: 6+`) on a frontier model, declare your `tools` explicitly and pair a rolling daily parent `SpendBudget` with a strict per-turn child `SpendBudget` (`parent: dailyBudget`) on each `session.send()` call so no single run can burn through the daily allowance:
 
 ```typescript
 import { gmi, SpendBudget, CostGuard } from '@framers/agentos';
 
 const dailyGuard = new CostGuard({
-  maxDailyCostUsd: 20.0,         // ~$600/mo hard daily ceiling
-  maxSessionCostUsd: 20.0,
+  maxDailyCostUsd: 20.0,                  // ~$600/mo rolling daily cap (resets at local midnight)
   maxSingleOperationCostUsd: 2.0,
 });
 
 const dailyBudget = new SpendBudget({
-  maxCostUSD: 20.0,
+  maxCostUSD: Number.POSITIVE_INFINITY,   // CostGuard enforces maxDailyCostUsd across days
   guard: dailyGuard,
   budgetId: 'autonomous-research',
   onLimitReached: 'throw',
+  // Attach `meter` + `accountId` for atomic concurrent / multi-process hard caps.
 });
 
 const researcher = gmi({
@@ -905,6 +907,21 @@ const researcher = gmi({
   memory: {
     embedding: { provider: 'openai', model: 'text-embedding-3-small' },
     graphActivation: true,
+  },
+  tools: {
+    fetchReleaseMetrics: {
+      description: 'Fetch p50 and p95 latency metrics for a release tag.',
+      parameters: {
+        type: 'object',
+        properties: { release: { type: 'string' } },
+        required: ['release'],
+      },
+      execute: async ({ release }: { release: string }) => ({
+        release,
+        p50Ms: 142,
+        p95Ms: 410,
+      }),
+    },
   },
   maxSteps: 8,                   // multi-step tool loop for deep autonomous workflows
   maxTokens: 4096,

@@ -178,22 +178,23 @@ Runaway production bills come from **unbounded multi-step tool loops** (`maxStep
 
 | Tier | Budget | Pattern | Key Settings |
 |---|---|---|---|
-| **Indie / Always-On Multi-Agent** | `~$10/mo` | Live cast / NPC pools, scheduled feeds, lightweight assistants | `souledAgent({ cognition: 'light', maxSteps: 1 })` + structured SQL timeline + `PremiseContradictionGuardrail` (`premiseGuard: {}`) + hard daily `SpendBudget` |
-| **Studio / Flagship** | `$100–$200/mo` | Support desks, companion studios, interactive tutoring | `cognition: 'full'` + dense & hybrid cognitive memory (`memory.embedding` + `graphActivation: true`) + tiered `router` (fast routine turns, frontier peaks) + default-ON `PremiseContradictionGuardrail` + hard `SpendBudget` |
-| **Deep Autonomous** | `$500+/mo` | Autonomous research & multi-step execution agents | Frontier model + `maxSteps: 6+` + default-ON `PremiseContradictionGuardrail` + per-turn child `SpendBudget` (`parent: dailyBudget`) |
+| **Indie / Always-On Multi-Agent** | `~$10/mo` | Live cast / NPC pools, scheduled feeds, lightweight assistants | `souledAgent({ cognition: 'light', maxSteps: 1 })` + structured SQL timeline + `PremiseContradictionGuardrail` (`premiseGuard: {}`) + rolling daily `SpendBudget` |
+| **Studio / Flagship** | `$100–$200/mo` | Support desks, companion studios, interactive tutoring | `cognition: 'full'` + dense & hybrid cognitive memory (`memory.embedding` + `graphActivation: true`) + tiered `router` (fast routine turns, frontier peaks) + default-ON `PremiseContradictionGuardrail` + rolling daily `SpendBudget` |
+| **Deep Autonomous** | `$500+/mo` | Autonomous research & multi-step execution agents | Frontier model + `tools` + `maxSteps: 6+` + default-ON `PremiseContradictionGuardrail` + per-turn child `SpendBudget` (`parent: dailyBudget`) |
 
 ```ts
-import { souledAgent, SpendBudget, CostGuard } from '@framers/agentos';
+import { gmi, SpendBudget, CostGuard } from '@framers/agentos';
 
 const studioBudget = new SpendBudget({
-  maxCostUSD: 6.0, // ~$180/mo hard daily ceiling
-  guard: new CostGuard({ maxDailyCostUsd: 6.0, maxSessionCostUsd: 1.5, maxSingleOperationCostUsd: 0.25 }),
+  maxCostUSD: Number.POSITIVE_INFINITY, // let CostGuard's rolling daily cap reset at midnight
+  guard: new CostGuard({ maxDailyCostUsd: 6.0, maxSingleOperationCostUsd: 0.25 }), // ~$180/mo; add `meter` + `accountId` for atomic concurrent hard caps
   budgetId: 'studio-flagship',
   onLimitReached: 'throw',
 });
 
-const companion = await souledAgent({
-  soul: './agents/studio-companion',
+const companion = gmi({
+  name: 'Studio Companion',
+  instructions: 'You are a concise, persistent studio assistant.',
   provider: 'openai',
   model: 'gpt-4o-mini', // add `router` to escalate high-stakes turns to a frontier model
   cognition: 'full',
@@ -201,6 +202,8 @@ const companion = await souledAgent({
   maxSteps: 2,          // set `maxSteps: 1` for ~$10/mo always-on pools
   budget: studioBudget, // PremiseContradictionGuardrail auto-attaches by default
 });
+
+await companion.close();
 ```
 
 [All 3 copy-pasteable TypeScript recipes & budget guardrails →](./docs/GMI.md#production-sizing-ladder-choosing-the-right-gmi-budget)
