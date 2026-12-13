@@ -285,7 +285,7 @@ export class RunwayVideoProvider implements IVideoGenerator {
 
     const model = request.modelId || this.defaultModelId || 'gen3a_turbo';
     const explicitEndImage = hasVideoImage(request.endImage) ? request.endImage : undefined;
-    if ((explicitEndImage !== undefined || request.loop === true) && /^gen4(?:[_-]|$)/i.test(model)) {
+    if ((explicitEndImage !== undefined || request.loop === true) && /^gen4(?:[_.-]|$)/i.test(model)) {
       throw new Error(`Runway model "${model}" does not support endImage or loop closing frames.`);
     }
 
