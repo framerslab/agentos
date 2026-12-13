@@ -619,6 +619,51 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     // Verifier never called the provider because turnBudget refused the reservation.
     expect(p2.seen).toHaveLength(1);
     expect(turnBudget.tokensUsed()).toBe(450);
+
+    // 3. Explicit premiseGuard.llm.budget combines with the active turn budget via bothBudgets() rather than replacing it.
+    const apiKey3 = nextKey();
+    const p3 = script('openai', apiKey3, {
+      whole: true,
+      replies: [
+        reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 80, completionTokens: 20, totalTokens: 100 }),
+        reply.text(verifierJson, 'stub-model', { promptTokens: 50, completionTokens: 25, totalTokens: 75 }),
+      ],
+    });
+    const activeBudget = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 10_000, unpriced: 'allow' });
+    const verifierBudget = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 10_000, unpriced: 'allow' });
+    const a3 = track(
+      gmi(
+        withCognitiveMemory(apiKey3, {
+          budget: activeBudget,
+          premiseGuard: { llm: { budget: verifierBudget } },
+        }),
+      ),
+    );
+    const r3 = await a3.session('s-budget-both', { userId: 'u1' }).send('Like I told you earlier, it is in the attic.');
+    expect(r3.text).toBe('Budgeted verifier correction.');
+    expect(p3.seen).toHaveLength(2);
+    // Active turn budget records both main call (100) and verifier (75); verifier sub-budget records verifier (75).
+    expect(activeBudget.tokensUsed()).toBe(175);
+    expect(verifierBudget.tokensUsed()).toBe(75);
+
+    // 4. Failed-but-billed verifier call still reports billed usage to session and agent tallies.
+    const apiKey4 = nextKey();
+    const billedFailure = Object.assign(new Error('Verifier provider failure'), {
+      details: { usage: { promptTokens: 40, completionTokens: 10, totalTokens: 50 } },
+    });
+    script('openai', apiKey4, {
+      whole: true,
+      replies: [
+        reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 70, completionTokens: 30, totalTokens: 100 }),
+        billedFailure,
+      ],
+    });
+    const a4 = track(gmi(withCognitiveMemory(apiKey4)));
+    const s4 = a4.session('s-billed-fail', { userId: 'u1' });
+    const r4 = await s4.send('Like I told you earlier, it is in the attic.');
+    expect(r4.text).toBe('Sure, attic it is!');
+    expect((await s4.usage()).totalTokens).toBe(150);
+    expect((await a4.usage()).totalTokens).toBe(150);
   });
 
   it('preserves onAfterGeneration reply synchronization into cognitive memory on non-cue turns', async () => {

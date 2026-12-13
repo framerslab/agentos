@@ -621,9 +621,16 @@ function buildDefaultPremiseGuardrail(
     const staticLlm = resolveDefaultPremiseLlm(opts, explicit?.llm);
     // Validate static judge selection eagerly so invalid explicit premiseGuard.llm configs fail fast.
     const staticChecker = createLlmPremiseChecker(staticLlm);
+    // Materialize explicit verifier budget once so SpendBudgetOptions accumulates across turns.
+    const explicitBudget = asSpendBudget(explicit?.llm?.budget);
     checker = async (input) => {
       const turnCtx = currentPremiseTurnContext();
-      const effectiveBudget = explicit?.llm?.budget ?? turnCtx?.budget ?? fallbackAccounting.budget;
+      const activeTurnBudget = turnCtx?.budget ?? fallbackAccounting.budget;
+      // Preserve active turn/seat+agent spend limits alongside any explicit verifier budget.
+      const effectiveBudget =
+        explicitBudget && activeTurnBudget
+          ? bothBudgets(explicitBudget, activeTurnBudget)
+          : (explicitBudget ?? activeTurnBudget);
       const effectiveLedger = explicit?.llm?.usageLedger ?? turnCtx?.usageLedger ?? fallbackAccounting.usageLedger;
       const effectiveAccount = explicit?.llm?.accountIdOf ?? turnCtx?.accountIdOf ?? fallbackAccounting.accountIdOf;
       const turnOnUsage = turnCtx?.onUsage;

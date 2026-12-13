@@ -37,7 +37,7 @@ The extensions registry has six guardrail packs, each a standalone package:
 | **Grounding Guard** | `@framers/agentos-ext-grounding-guard` | RAG-grounded hallucination detection via NLI. Tool: `check_grounding` |
 | **Content Policy Rewriter** | `@framers/agentos-ext-content-policy-rewriter` | Opt-in content policy: a keyword pre-filter on streamed text and an LLM judge on the final response that blocks or rewrites it |
 
-In addition to these extension packs, `@framers/agentos` exports built-in core guardrails directly — including [`PremiseContradictionGuardrail`](./PREMISE_CONTRADICTION_GUARDRAIL.md) (opt-in Phase-1 anti-sycophancy verification over cognitive memory, RAG sources, and recent history), `PhraseListGuardrail`, and `ImageGuardrail`.
+In addition to these extension packs, `@framers/agentos` exports built-in core guardrails directly — including [`PremiseContradictionGuardrail`](./PREMISE_CONTRADICTION_GUARDRAIL.md) (Phase-1 anti-sycophancy verification over cognitive memory, RAG sources, and recent history; on by default for cognitive-memory `gmi()` / `souledAgent()` sessions via `premiseGuard`, opt-in on standalone `AgentOS` / `generateText` / `streamText`), `PhraseListGuardrail`, and `ImageGuardrail`.
 
 ## Quick Start
 
