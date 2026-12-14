@@ -25,7 +25,8 @@
 import { AgentOS } from '../dist/index.js';
 import { createTestAgentOSConfig } from '../dist/core/config/AgentOSConfig.js';
 
-const FLOO_MCP_URL = process.env.FLOO_MCP_URL ?? 'https://api.getfloo.com/mcp';
+const DEFAULT_FLOO_MCP_URL = 'https://api.getfloo.com/mcp';
+const REQUEST_TIMEOUT_MS = Number(process.env.FLOO_MCP_TIMEOUT_MS ?? 30000);
 
 const apiKey = process.env.FLOO_KEY;
 if (!apiKey) {
@@ -33,77 +34,138 @@ if (!apiKey) {
   process.exit(0);
 }
 
+// The Bearer key goes only to Floo over HTTPS: FLOO_MCP_URL may point at
+// another Floo endpoint, never at an arbitrary host.
+const endpoint = new URL(process.env.FLOO_MCP_URL ?? DEFAULT_FLOO_MCP_URL);
+if (endpoint.protocol !== 'https:' || !(endpoint.hostname === 'getfloo.com' || endpoint.hostname.endsWith('.getfloo.com'))) {
+  console.error(`FLOO_MCP_URL must be an https URL on getfloo.com; got ${endpoint.href}`);
+  process.exit(1);
+}
+const FLOO_MCP_URL = endpoint.href;
+
 let sessionId;
+let protocolVersion;
 let nextId = 1;
 
+function mcpHeaders() {
+  return {
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+    ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
+  };
+}
+
+// POST with a deadline, so a stalled endpoint fails instead of hanging.
+async function mcpPost(method, payload) {
+  try {
+    return await fetch(FLOO_MCP_URL, {
+      method: 'POST',
+      headers: mcpHeaders(),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error?.name === 'TimeoutError') {
+      throw new Error(`Floo MCP ${method} timed out after ${REQUEST_TIMEOUT_MS} ms`);
+    }
+    throw error;
+  }
+}
+
+// The JSON-RPC messages in a text/event-stream body: the data: lines of one
+// event are joined with newlines and parsed together.
+function parseSseMessages(body) {
+  const messages = [];
+  for (const event of body.split(/\r?\n\r?\n/)) {
+    const data = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).replace(/^ /, ''))
+      .join('\n');
+    if (data.trim()) messages.push(JSON.parse(data));
+  }
+  return messages;
+}
+
 // One JSON-RPC round trip. A Streamable HTTP server answers with either a
-// plain JSON body or a text/event-stream whose data: lines carry the JSON-RPC
-// messages; the result is the message whose id matches the request's.
+// plain JSON body or a text/event-stream carrying the JSON-RPC messages; the
+// result is the message whose id matches the request's.
 async function mcpRequest(method, params) {
   const id = nextId++;
-  const response = await fetch(FLOO_MCP_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-      ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }),
-  });
+  const response = await mcpPost(method, { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) });
   sessionId = response.headers.get('mcp-session-id') ?? sessionId;
   if (!response.ok) {
     throw new Error(`Floo MCP ${method} failed: HTTP ${response.status} ${await response.text()}`);
   }
   const body = await response.text();
-  const messages = body
-    .split('\n')
-    .filter((line) => line.startsWith('data:'))
-    .map((line) => line.slice('data:'.length).trim())
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-  if (messages.length === 0 && body.trim()) messages.push(JSON.parse(body));
-  const message = messages.find((candidate) => candidate.id === id) ?? messages[0];
+  const isStream = (response.headers.get('content-type') ?? '').includes('text/event-stream');
+  const messages = isStream ? parseSseMessages(body) : body.trim() ? [JSON.parse(body)].flat() : [];
+  const message = messages.find((candidate) => candidate.id === id);
   if (!message) throw new Error(`Floo MCP ${method} returned no response message.`);
   if (message.error) throw new Error(`Floo MCP ${method} error: ${JSON.stringify(message.error)}`);
   return message.result;
 }
 
 async function mcpNotify(method) {
-  await fetch(FLOO_MCP_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-      ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', method }),
-  });
+  const response = await mcpPost(method, { jsonrpc: '2.0', method });
+  if (!response.ok) {
+    throw new Error(`Floo MCP ${method} failed: HTTP ${response.status} ${await response.text()}`);
+  }
 }
 
-await mcpRequest('initialize', {
-  protocolVersion: '2025-03-26',
+const initialized = await mcpRequest('initialize', {
+  protocolVersion: '2025-06-18',
   capabilities: {},
   clientInfo: { name: 'agentos-floo-mcp-example', version: '1.0.0' },
 });
+protocolVersion = initialized?.protocolVersion;
 await mcpNotify('notifications/initialized');
 
-const { tools: flooTools } = await mcpRequest('tools/list');
+// tools/list is paginated: follow nextCursor until the last page.
+const flooTools = [];
+let cursor;
+do {
+  const page = await mcpRequest('tools/list', cursor ? { cursor } : undefined);
+  flooTools.push(...(page?.tools ?? []));
+  cursor = page?.nextCursor;
+} while (cursor);
 console.log(`Floo MCP server listed ${flooTools.length} tools: ${flooTools.map((tool) => tool.name).join(', ')}`);
 
-// Register every listed tool with the runtime. execute() forwards the call
-// and returns the MCP content blocks as the tool output.
-const tools = {};
+// The text of a tool result's content blocks, used as the error message of a
+// result with isError set.
+function contentText(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+// Register every listed tool with the runtime. Each entry has execute() and
+// inputSchema, so the adapter registers it as an external tool and keeps the
+// schema. A tool Floo does not mark read-only counts as having side effects.
+// execute() forwards the call and returns the content blocks, plus
+// structuredContent when the server sends it.
+const tools = new Map();
 for (const tool of flooTools) {
-  tools[tool.name] = {
+  tools.set(tool.name, {
+    name: tool.name,
     description: tool.description ?? `Floo MCP tool ${tool.name}.`,
     inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+    hasSideEffects: tool.annotations?.readOnlyHint !== true,
     execute: async (args) => {
       const result = await mcpRequest('tools/call', { name: tool.name, arguments: args ?? {} });
-      return { success: !result?.isError, output: result?.content ?? result };
+      const output =
+        result?.structuredContent !== undefined
+          ? { content: result.content, structuredContent: result.structuredContent }
+          : (result?.content ?? result);
+      if (result?.isError) {
+        return { success: false, output, error: contentText(result.content) || `Floo tool ${tool.name} returned an error.` };
+      }
+      return { success: true, output };
     },
-  };
+  });
 }
 
 const agent = new AgentOS();
@@ -115,17 +177,23 @@ for (const tool of flooTools) {
 }
 console.log(`registered=${registered.length}/${flooTools.length} Floo tools on the AgentOS runtime`);
 
+// An optional single call, run the way examples/agentos-config-tools.mjs runs
+// its tool: the script fetches the registered tool and calls it. Only the tool
+// named in FLOO_MCP_TOOL runs, with the arguments in FLOO_MCP_ARGS.
+let exitCode = 0;
 const toolName = process.env.FLOO_MCP_TOOL;
 if (toolName) {
   const tool = await agent.getToolOrchestrator().getTool(toolName);
   if (!tool) {
     console.error(`No Floo tool named ${toolName}; listed tools: ${flooTools.map((candidate) => candidate.name).join(', ')}`);
-    await agent.shutdown();
-    process.exit(1);
+    exitCode = 1;
+  } else {
+    const args = process.env.FLOO_MCP_ARGS ? JSON.parse(process.env.FLOO_MCP_ARGS) : {};
+    const result = await tool.execute(args, {});
+    console.log(JSON.stringify(result, null, 2));
+    if (!result?.success) exitCode = 1;
   }
-  const args = process.env.FLOO_MCP_ARGS ? JSON.parse(process.env.FLOO_MCP_ARGS) : {};
-  console.log(JSON.stringify(await tool.execute(args, {}), null, 2));
 }
 
 await agent.shutdown();
-process.exit(0);
+process.exit(exitCode);
