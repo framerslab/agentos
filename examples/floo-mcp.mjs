@@ -123,14 +123,17 @@ const initialized = await mcpRequest('initialize', {
 protocolVersion = initialized?.protocolVersion;
 await mcpNotify('notifications/initialized');
 
-// tools/list is paginated: follow nextCursor until the last page.
+// tools/list is paginated: follow nextCursor until a page has none. An empty
+// string is a valid cursor; a cursor seen before ends the loop.
 const flooTools = [];
+const seenCursors = new Set();
 let cursor;
 do {
-  const page = await mcpRequest('tools/list', cursor ? { cursor } : undefined);
+  const page = await mcpRequest('tools/list', typeof cursor === 'string' ? { cursor } : undefined);
   flooTools.push(...(page?.tools ?? []));
-  cursor = page?.nextCursor;
-} while (cursor);
+  cursor = typeof page?.nextCursor === 'string' && !seenCursors.has(page.nextCursor) ? page.nextCursor : undefined;
+  if (cursor !== undefined) seenCursors.add(cursor);
+} while (cursor !== undefined);
 console.log(`Floo MCP server listed ${flooTools.length} tools: ${flooTools.map((tool) => tool.name).join(', ')}`);
 
 // The text of a tool result's content blocks, used as the error message of a
