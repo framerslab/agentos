@@ -75,12 +75,13 @@ async function mcpPost(method, payload) {
 }
 
 // The JSON-RPC messages in a text/event-stream body: the data: lines of one
-// event are joined with newlines and parsed together.
+// event are joined with newlines and parsed together. An event-stream line
+// may end in CRLF, LF or a lone CR, so every line end becomes LF first.
 function parseSseMessages(body) {
   const messages = [];
-  for (const event of body.split(/\r?\n\r?\n/)) {
+  for (const event of body.replace(/\r\n?/g, '\n').split('\n\n')) {
     const data = event
-      .split(/\r?\n/)
+      .split('\n')
       .filter((line) => line.startsWith('data:'))
       .map((line) => line.slice('data:'.length).replace(/^ /, ''))
       .join('\n');
