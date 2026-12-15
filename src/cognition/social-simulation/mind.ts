@@ -28,13 +28,23 @@ import {
 // 1. HEXACO Personality & 3-Cap Bounded Persona Drift
 // ============================================================================
 
+/**
+ * Six-factor HEXACO personality trait vector with each dimension normalized to `[0, 1]`
+ * (`0` = low pole, `0.5` = population midpoint, `1` = high pole).
+ */
 export interface HexacoVector {
-  honestyHumility: number; // 0..1
-  emotionality: number; // 0..1
-  extraversion: number; // 0..1
-  agreeableness: number; // 0..1
-  conscientiousness: number; // 0..1
-  openness: number; // 0..1
+  /** Sincerity, fairness, greed-avoidance, modesty in `[0, 1]`. */
+  honestyHumility: number;
+  /** Fearfulness, anxiety, dependence, sentimentality in `[0, 1]`. */
+  emotionality: number;
+  /** Social self-esteem, social boldness, sociability, liveliness in `[0, 1]`. */
+  extraversion: number;
+  /** Forgiveness, gentleness, flexibility, patience in `[0, 1]`. */
+  agreeableness: number;
+  /** Organization, diligence, perfectionism, prudence in `[0, 1]`. */
+  conscientiousness: number;
+  /** Aesthetic appreciation, inquisitiveness, creativity, unconventionality in `[0, 1]`. */
+  openness: number;
 }
 
 export type HexacoAxisKey = keyof HexacoVector;
@@ -48,6 +58,7 @@ export const HEXACO_AXIS_KEYS: ReadonlyArray<HexacoAxisKey> = [
   'openness',
 ];
 
+/** Balanced default `[0, 1]` HEXACO baseline used when partial trait overrides omit axes. */
 export const DEFAULT_HEXACO_VECTOR: HexacoVector = {
   honestyHumility: 0.6,
   emotionality: 0.45,
@@ -58,11 +69,11 @@ export const DEFAULT_HEXACO_VECTOR: HexacoVector = {
 };
 
 export interface HexacoDriftCaps {
-  /** Maximum trait delta in a single beat/turn cycle (default `0.05`). */
+  /** Maximum cumulative trait delta per axis in a single beat/turn call (default `0.05`). */
   maxPerBeat: number;
-  /** Maximum cumulative trait delta within one day/session window (default `0.10`). */
+  /** Maximum cumulative trait delta per axis within one 24h day/session window (default `0.10`). */
   maxPerDay: number;
-  /** Maximum lifetime excursion from `authoredBaseline` (default `0.20`). */
+  /** Maximum lifetime excursion from `authoredBaseline` in `[0, 1]` units (default `0.20`). */
   maxLifetimeFromBaseline: number;
   /** Noise floor below which tiny proposals are ignored (default `0.004`). */
   noiseFloor: number;
@@ -120,8 +131,8 @@ export function createInitialHexacoDriftState(
 }
 
 /**
- * Applies bounded HEXACO persona drift with 3-horizon caps (`perBeat`, `perDay`, `lifetime`)
- * so persistent NPCs and broadcast anchors evolve organically without losing their authored core.
+ * Applies bounded HEXACO persona drift with 3-horizon caps (`perBeat`, `perDay`, `lifetime`),
+ * tracking cumulative per-axis movement within the beat batch as well as across the 24h window.
  */
 export function applyBoundedHexacoDrift(
   state: HexacoDriftState,
@@ -129,7 +140,24 @@ export function applyBoundedHexacoDrift(
   clock: SimulationClock,
   caps: Partial<HexacoDriftCaps> = {}
 ): { state: HexacoDriftState; applied: Array<{ axis: HexacoAxisKey; appliedDelta: number; reasonCode: string }> } {
-  const cfg = { ...DEFAULT_HEXACO_DRIFT_CAPS, ...caps };
+  const cfg: HexacoDriftCaps = {
+    maxPerBeat:
+      typeof caps.maxPerBeat === 'number' && Number.isFinite(caps.maxPerBeat)
+        ? Math.max(0, caps.maxPerBeat)
+        : DEFAULT_HEXACO_DRIFT_CAPS.maxPerBeat,
+    maxPerDay:
+      typeof caps.maxPerDay === 'number' && Number.isFinite(caps.maxPerDay)
+        ? Math.max(0, caps.maxPerDay)
+        : DEFAULT_HEXACO_DRIFT_CAPS.maxPerDay,
+    maxLifetimeFromBaseline:
+      typeof caps.maxLifetimeFromBaseline === 'number' && Number.isFinite(caps.maxLifetimeFromBaseline)
+        ? Math.max(0, caps.maxLifetimeFromBaseline)
+        : DEFAULT_HEXACO_DRIFT_CAPS.maxLifetimeFromBaseline,
+    noiseFloor:
+      typeof caps.noiseFloor === 'number' && Number.isFinite(caps.noiseFloor)
+        ? Math.max(0, caps.noiseFloor)
+        : DEFAULT_HEXACO_DRIFT_CAPS.noiseFloor,
+  };
   const resetDay = clock.nowMs - state.dayWindowStartMs >= DAY_MS;
   const dayAccum: Record<HexacoAxisKey, number> = resetDay
     ? {
@@ -142,6 +170,15 @@ export function applyBoundedHexacoDrift(
       }
     : { ...state.dayAccumulatedAbs };
 
+  const beatAccum: Record<HexacoAxisKey, number> = {
+    honestyHumility: 0,
+    emotionality: 0,
+    extraversion: 0,
+    agreeableness: 0,
+    conscientiousness: 0,
+    openness: 0,
+  };
+
   const nextCurrent: HexacoVector = { ...state.current };
   const applied: Array<{ axis: HexacoAxisKey; appliedDelta: number; reasonCode: string }> = [];
 
@@ -150,7 +187,8 @@ export function applyBoundedHexacoDrift(
     if (!Number.isFinite(prop.delta) || Math.abs(prop.delta) < cfg.noiseFloor) continue;
 
     const sign = prop.delta >= 0 ? 1 : -1;
-    const beatCapped = Math.min(Math.abs(prop.delta), cfg.maxPerBeat);
+    const remainingBeat = Math.max(0, cfg.maxPerBeat - beatAccum[prop.axis]);
+    const beatCapped = Math.min(Math.abs(prop.delta), remainingBeat);
     const remainingDay = Math.max(0, cfg.maxPerDay - dayAccum[prop.axis]);
     const dayCapped = Math.min(beatCapped, remainingDay);
     if (dayCapped < cfg.noiseFloor) continue;
@@ -164,6 +202,7 @@ export function applyBoundedHexacoDrift(
     if (Math.abs(actualDelta) < cfg.noiseFloor) continue;
 
     nextCurrent[prop.axis] = Number(candidateVal.toFixed(4));
+    beatAccum[prop.axis] = Number((beatAccum[prop.axis] + Math.abs(actualDelta)).toFixed(4));
     dayAccum[prop.axis] = Number((dayAccum[prop.axis] + Math.abs(actualDelta)).toFixed(4));
     applied.push({
       axis: prop.axis,
@@ -196,21 +235,41 @@ export type RelationshipAxisProfile = 'professional' | 'companion';
 
 export type SocialRelationshipStage = 'strained' | 'guarded' | 'neutral' | 'warm' | 'trusted';
 
+/** Monotonic numeric rank (`0` = `'strained'` .. `4` = `'trusted'`) for stage comparisons. */
+export const SOCIAL_RELATIONSHIP_STAGE_RANK: Readonly<Record<SocialRelationshipStage, number>> = {
+  strained: 0,
+  guarded: 1,
+  neutral: 2,
+  warm: 3,
+  trusted: 4,
+};
+
 export type SocialCounterpartyKind = 'user' | 'agent' | 'audience';
 
+/**
+ * Directional dyadic relationship state between two actors or an actor and a user/audience.
+ * Primary axes (`trust`, `respect`, `affection`, `tension`, `attachment`, plus optional
+ * `attraction` / `intimacy` in `'companion'` mode) live in `[0, 100]`, whereas `affinity`
+ * is a signed net disposition score in `[-100, 100]`.
+ */
 export interface SocialRelationshipState {
   profile: RelationshipAxisProfile;
   counterpartyKind: SocialCounterpartyKind;
-  trust: number; // 0..100
-  respect: number; // 0..100
-  affection: number; // 0..100 (camaraderie / warmth in professional mode)
-  tension: number; // 0..100
-  attachment: number; // 0..100
-  /** Null when `profile === 'professional'` so broadcast/news desks never track attraction. */
-  attraction: number | null; // 0..100 | null
-  /** Derived `0.40*trust + 0.35*affection + 0.25*respect` in companion mode; `null` in professional mode. */
-  intimacy: number | null; // 0..100 | null
-  /** Directional net disposition in `[-100, 100]`. */
+  /** Confidence in the counterparty's reliability and honesty in `[0, 100]`. */
+  trust: number;
+  /** Regard for the counterparty's competence and judgement in `[0, 100]`. */
+  respect: number;
+  /** Warmth / camaraderie toward the counterparty in `[0, 100]`. */
+  affection: number;
+  /** Active interpersonal friction in `[0, 100]` (decays toward `8` with ~6h tau). */
+  tension: number;
+  /** Shared history / investment bond strength in `[0, 100]`. */
+  attachment: number;
+  /** Romantic/magnetic pull in `[0, 100]`, or `null` when `profile === 'professional'`. */
+  attraction: number | null;
+  /** Derived `0.40*trust + 0.35*affection + 0.25*respect` in `[0, 100]`, or `null` in `'professional'` mode. */
+  intimacy: number | null;
+  /** Signed directional net disposition in `[-100, 100]` (`< 0` adversarial, `> 0` favorable). */
   affinity: number;
   stage: SocialRelationshipStage;
   interactionCount: number;
@@ -248,6 +307,17 @@ const RELATIONSHIP_STAGE_BANDS: ReadonlyArray<HysteresisBandSpec<SocialRelations
   { band: 'trusted', enterAt: 80, exitBelow: 77 },
 ];
 
+/**
+ * Computes the `[0, 100]` composite bond score driving `SocialRelationshipStage` hysteresis:
+ * `0.42 * trust + 0.33 * respect + 0.25 * affection - 0.28 * tension`.
+ *
+ * Stage upward/downward (`enterAt` / `exitBelow`) thresholds:
+ * - `'strained'`: `< 28`
+ * - `'guarded'`: enter `28`, exit below `25`
+ * - `'neutral'`: enter `44`, exit below `41`
+ * - `'warm'`: enter `64`, exit below `61`
+ * - `'trusted'`: enter `80`, exit below `77`
+ */
 export function computeCompositeBondScore(
   state: Pick<SocialRelationshipState, 'trust' | 'respect' | 'affection' | 'tension'>
 ): number {
@@ -265,6 +335,11 @@ export function computeCompanionIntimacy(
   );
 }
 
+/**
+ * Initializes a `SocialRelationshipState` at `clock.nowMs` (defaulting to `'professional'` 5D
+ * profile with neutral working baselines: `trust=54, respect=60, affection=48, tension=20,
+ * attachment=42, affinity=+16`), clamping any caller overrides to their valid ranges.
+ */
 export function createInitialSocialRelationship(
   clock: SimulationClock,
   opts?: {
@@ -309,15 +384,19 @@ export function createInitialSocialRelationship(
   };
 }
 
-/** Lazy tension cooling on read without background intervals. */
+/**
+ * Lazy exponential tension cooling toward baseline `8` on read without background intervals.
+ * Preserves full floating-point precision so frequent short-interval reads decay identically
+ * to a single long-interval read over the same total elapsed duration.
+ */
 export function coolSocialTensionOnRead(
   state: SocialRelationshipState,
   clock: SimulationClock
 ): SocialRelationshipState {
   const elapsedMs = Math.max(0, clock.nowMs - state.updatedAtMs);
-  if (elapsedMs === 0 || state.tension <= 0) return { ...state };
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || state.tension <= 8) return { ...state };
   const cooledTension = clampNumber(
-    Number(applyHalfLifeDecay(state.tension, 8, elapsedMs, TENSION_HALF_LIFE_MS).toFixed(2)),
+    applyHalfLifeDecay(state.tension, 8, elapsedMs, TENSION_HALF_LIFE_MS),
     0,
     100
   );
@@ -434,7 +513,7 @@ export function applySocialRelationshipSignal(
   const trust = Number(nextTrust.toFixed(2));
   const respect = Number(clampNumber(cur.respect + respectDelta, 0, 100).toFixed(2));
   const affection = Number(clampNumber(cur.affection + affectionDelta, 0, 100).toFixed(2));
-  const tension = Number(clampNumber(cur.tension + tensionDelta, 0, 100).toFixed(2));
+  const tension = clampNumber(cur.tension + tensionDelta, 0, 100);
   const attachment = Number(clampNumber(cur.attachment + attachmentDelta, 0, 100).toFixed(2));
   const affinity = Number(clampNumber(cur.affinity + affinityDelta, -100, 100).toFixed(2));
   const intimacy =
@@ -581,6 +660,12 @@ export interface EpistemicFact {
   claim: string;
   /** Mandatory primary source URL when `subject.realm === 'real'`. */
   sourceUrl?: string;
+  /**
+   * True only when a trusted caller verified that `sourceUrl` substantiates `claim`
+   * (or for in-world `'fictional' | 'cast'` canon). URL-only `'real'` facts remain `false`
+   * until `sourceVerified: true` is supplied so prompts do not label unchecked claims verified.
+   */
+  sourceVerified: boolean;
   subject?: SimulationEntityRef;
   witnessedByIds: string[];
   createdAtMs: number;
@@ -612,13 +697,20 @@ export interface ScopedRumor {
 }
 
 /**
- * Records a verified `KNOWS` fact. Rejects facts about `realm: 'real'` subjects
- * unless backed by an `http(s)://` `sourceUrl`.
+ * Records a `KNOWS` epistemic fact. Rejects facts about `realm: 'real'` subjects unless
+ * backed by an `http(s)://` `sourceUrl`, and tracks `sourceVerified` separately so
+ * URL-only real-subject claims are not treated as claim-verified canon unless a trusted
+ * caller attests `sourceVerified: true`.
  */
+function isNonRealRealm(realm: unknown): realm is 'fictional' | 'cast' {
+  return realm === 'fictional' || realm === 'cast';
+}
+
 export function createEpistemicFact(
   input: {
     claim: string;
     sourceUrl?: string;
+    sourceVerified?: boolean;
     subject?: SimulationEntityRef;
     witnessedByIds?: ReadonlyArray<string>;
   },
@@ -626,17 +718,22 @@ export function createEpistemicFact(
 ): EpistemicFact | null {
   const cleanClaim = input.claim.trim().replace(/\s+/g, ' ').slice(0, 280);
   if (!cleanClaim) return null;
-  if (input.subject?.realm === 'real') {
-    if (!input.sourceUrl || !/^https?:\/\/\S+/i.test(input.sourceUrl.trim())) {
+  const treatsAsReal = input.subject !== undefined && !isNonRealRealm(input.subject.realm);
+  if (treatsAsReal) {
+    if (!input.sourceUrl || !/^https?:\/\/[^\s/$.?#]\S*$/i.test(input.sourceUrl.trim())) {
       return null;
     }
   }
+  const sourceVerified = treatsAsReal
+    ? input.sourceVerified === true
+    : input.sourceVerified !== false;
   const id = `fact-${deterministicHexHash(`${cleanClaim}|${input.sourceUrl ?? ''}`).slice(0, 10)}`;
   return {
     id,
     tier: 'KNOWS',
     claim: cleanClaim,
     sourceUrl: input.sourceUrl?.trim(),
+    sourceVerified,
     subject: input.subject,
     witnessedByIds: [...(input.witnessedByIds ?? [])],
     createdAtMs: clock.nowMs,
@@ -671,7 +768,8 @@ export function createDyadicPrivateMemory(
 
 /**
  * Creates a decaying hearsay `RUMOR`.
- * Hard-enforces defamation safety: returns `null` if `subject` is unknown or has `realm === 'real'`.
+ * Hard-enforces defamation safety: always returns `null` when `subject.realm === 'real'`,
+ * and also returns `null` when `allowedEntityIds` is provided and does not contain `subject.id`.
  */
 export function createScopedRumor(
   input: {
@@ -683,7 +781,7 @@ export function createScopedRumor(
   },
   clock: SimulationClock
 ): ScopedRumor | null {
-  if (input.subject.realm === 'real') {
+  if (!isNonRealRealm(input.subject?.realm)) {
     return null;
   }
   if (input.allowedEntityIds && !input.allowedEntityIds.has(input.subject.id)) {
@@ -718,6 +816,7 @@ export function tickScopedRumors(
   const stepBucket = Math.floor(clock.nowMs / (15 * 60_000));
 
   for (const r of rumors) {
+    if (!isNonRealRealm(r.subjectRealm)) continue;
     if (r.expiresAtMs <= clock.nowMs) continue;
     const expanded = new Set(r.knownByContextIds);
     for (const ctx of r.knownByContextIds) {

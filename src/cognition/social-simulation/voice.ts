@@ -2,7 +2,7 @@
  * @fileoverview Prompt boundary & spoken dialogue voice guard:
  * - `translateActorStateToBehavioralCues`: Converts HEXACO + drift trajectory + PAD mood +
  *   hysteresis `SocialRelationshipStage` + 3-tier epistemics (`KNOWS / PRIVATE / RUMORS`)
- *   into a `<= 120`-token plain-English behavioral posture block with ZERO raw floats!
+ *   into a `<= 120`-token plain-English behavioral posture block with ZERO raw trait floats!
  * - `lintSpokenDialogueVoice`: Carbon Anti-LLM spoken & dialogue voice linter blocking
  *   contrastive `"not X, it's Y"` pivots, triad slogans, polite assistant filler, podcast
  *   throat-clearing, em-dash monologues, unverified 16+ char quotes, persona sentence-word
@@ -11,9 +11,10 @@
  * @module agentos/cognition/social-simulation/voice
  */
 
-import type { SimulationEntityRef } from './kernel.js';
+import { clampNumber, type SimulationClock, type SimulationEntityRef } from './kernel.js';
 import {
   DEFAULT_HEXACO_VECTOR,
+  SOCIAL_RELATIONSHIP_STAGE_RANK,
   deriveSpokenWritingPhysics,
   resolveUnlockedBackstoryTier,
   type DyadicPrivateMemory,
@@ -30,6 +31,48 @@ import {
 // ============================================================================
 
 export const MAX_POSTURE_CUE_CHARS = 480;
+export const MAX_POSTURE_CUE_TOKENS = 120;
+
+/**
+ * Conservative browser-safe BPE upper-bound token estimator: counts Latin/digit runs,
+ * standalone punctuation symbols, and non-ASCII/CJK characters individually so dense
+ * multilingual or symbol-heavy strings cannot exceed `maxTokens`.
+ */
+export function estimateConservativeTokenCount(text: string): number {
+  if (!text) return 0;
+  const matches = text.match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?|[^\sA-Za-z0-9]/gu);
+  if (!matches) return 0;
+  let tokens = 0;
+  for (const tok of matches) {
+    tokens += tok.length > 6 ? Math.ceil(tok.length / 4) : 1;
+  }
+  return tokens;
+}
+
+function truncateToTokenAndCharBudget(
+  text: string,
+  maxChars: number,
+  maxTokens: number,
+  estimateTokens: (s: string) => number
+): string {
+  let candidate = text.length <= maxChars ? text : `${text.slice(0, maxChars - 1).trimEnd()}.`;
+  if (estimateTokens(candidate) <= maxTokens) return candidate;
+
+  let lo = 1;
+  let hi = candidate.length;
+  let best = `${candidate.slice(0, 1).trimEnd()}.`;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const probe = `${candidate.slice(0, mid).trimEnd()}.`;
+    if (probe.length <= maxChars && estimateTokens(probe) <= maxTokens) {
+      best = probe;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
 
 function describeHexacoBehavioralCues(
   hx: HexacoVector,
@@ -81,11 +124,25 @@ function describeBondPosture(
 /**
  * Translates continuous internal state (HEXACO, drift, PAD, relationship stage, epistemics,
  * and off-screen life hook) into a compact `<= 120`-token plain-English behavioral posture block.
- * Never emits raw numeric trait scores or float coordinates into prompt text.
+ *
+ * Security & Epistemic Guarantees:
+ * - Never emits internal HEXACO/PAD float coordinates, while preserving real numeric data inside
+ *   verified `knowsFacts`, `offScreenHook`, `privateMemories`, and `rumors`.
+ * - `privateMemories` render ONLY when `actorId`, `partnerId`, and `clock` are provided, matching
+ *   an unexpired note belonging to the exact `{actorId, partnerId}` dyad whose `revealStage`
+ *   is reached (acute `stressLevel >= 78` + `arousal >= 0.55` may relax `revealStage`, never
+ *   dyad identity or expiration).
+ * - `rumors` render ONLY when `contextId` and `clock` are provided, matching an unexpired rumor
+ *   whose `knownByContextIds` includes `contextId`.
+ * - Real-subject `knowsFacts` are labeled `Verified canon` only when `fact.sourceVerified === true`.
  */
 export function translateActorStateToBehavioralCues(input: {
   actorName: string;
+  actorId?: string;
   partnerName?: string;
+  partnerId?: string;
+  contextId?: string;
+  clock?: SimulationClock;
   hexaco?: Partial<HexacoVector>;
   drift?: HexacoDriftState | null;
   mood?: Pick<PadMoodState, 'pleasure' | 'arousal' | 'dominance'>;
@@ -96,50 +153,103 @@ export function translateActorStateToBehavioralCues(input: {
   privateMemories?: ReadonlyArray<DyadicPrivateMemory>;
   rumors?: ReadonlyArray<ScopedRumor>;
   maxChars?: number;
+  maxTokens?: number;
+  estimateTokens?: (text: string) => number;
 }): string {
-  const maxChars = Math.max(180, Math.min(900, input.maxChars ?? MAX_POSTURE_CUE_CHARS));
+  const maxChars = clampNumber(input.maxChars ?? MAX_POSTURE_CUE_CHARS, 120, 480);
+  const maxTokens = clampNumber(input.maxTokens ?? MAX_POSTURE_CUE_TOKENS, 32, MAX_POSTURE_CUE_TOKENS);
+  const tokenCounter = input.estimateTokens ?? estimateConservativeTokenCount;
+
   const hx: HexacoVector = { ...DEFAULT_HEXACO_VECTOR, ...input.hexaco };
   const mood = input.mood ?? { pleasure: 0.1, arousal: 0, dominance: 0.05 };
   const physics = deriveSpokenWritingPhysics(mood);
 
-  const parts: string[] = [
+  const synthesizedParts: string[] = [
     `${input.actorName} posture: ${physics.region} mood (${physics.preferredDelivery} delivery, keep turns tight): ${describeHexacoBehavioralCues(hx, input.drift)}.`,
   ];
 
   if (input.partnerName && input.relationship) {
-    parts.push(describeBondPosture(input.partnerName, input.relationship));
+    synthesizedParts.push(describeBondPosture(input.partnerName, input.relationship));
   }
+
+  // Scrub accidental raw trait decimals strictly from synthesized posture templates, preserving real decimals in facts/hooks
+  const cleanPosturePrefix = synthesizedParts
+    .join(' ')
+    .replace(/\b0\.\d{2,}\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const parts: string[] = [cleanPosturePrefix];
 
   if (input.offScreenHook) {
     parts.push(`Off-clock carry-over: ${input.offScreenHook.trim().replace(/\.$/, '')}.`);
   }
 
   if (input.knowsFacts && input.knowsFacts.length > 0) {
-    parts.push(`Verified canon: ${input.knowsFacts[0].claim}`);
+    const fact = input.knowsFacts[input.knowsFacts.length - 1];
+    const isRealUnverified =
+      fact.subject !== undefined &&
+      fact.subject.realm !== 'fictional' &&
+      fact.subject.realm !== 'cast' &&
+      !fact.sourceVerified;
+    if (isRealUnverified) {
+      const srcNote = fact.sourceUrl ? ` (${fact.sourceUrl})` : '';
+      parts.push(
+        `Unverified cited claim${srcNote} (attribute cautiously, do not state as established fact): ${fact.claim}`
+      );
+    } else {
+      const provenance = fact.sourceUrl ? ` [source: ${fact.sourceUrl}]` : '';
+      parts.push(`Verified canon: ${fact.claim}${provenance}`);
+    }
   }
 
-  if (input.relationship && input.privateMemories && input.privateMemories.length > 0) {
+  if (
+    input.relationship &&
+    input.actorId &&
+    input.partnerId &&
+    input.clock &&
+    input.privateMemories &&
+    input.privateMemories.length > 0
+  ) {
     const unlock = resolveUnlockedBackstoryTier({
       relationshipStage: input.relationship.stage,
       stressLevel: input.stressLevel,
       arousal: mood.arousal,
     });
-    if (unlock.tier >= 2) {
-      parts.push(`Shared private memory (hint subtly, do not exposition-dump): ${input.privateMemories[0].note}`);
+    const currentStageRank = SOCIAL_RELATIONSHIP_STAGE_RANK[input.relationship.stage];
+    const nowMs = input.clock.nowMs;
+    const eligibleMemory = [...input.privateMemories]
+      .reverse()
+      .find((mem) => {
+        if (mem.expiresAtMs !== undefined && mem.expiresAtMs <= nowMs) return false;
+        const matchesDyad =
+          (mem.participantAId === input.actorId && mem.participantBId === input.partnerId) ||
+          (mem.participantAId === input.partnerId && mem.participantBId === input.actorId);
+        if (!matchesDyad) return false;
+        const requiredRank = SOCIAL_RELATIONSHIP_STAGE_RANK[mem.revealStage];
+        return currentStageRank >= requiredRank || unlock.involuntaryStressLeak;
+      });
+    if (eligibleMemory) {
+      parts.push(
+        `Shared private memory (hint subtly, do not exposition-dump): ${eligibleMemory.note}`
+      );
     }
   }
 
-  if (input.rumors && input.rumors.length > 0) {
-    parts.push(
-      `Unverified backstage hearsay (may be false, never state as verified fact): ${input.rumors[0].claim}`
-    );
+  if (input.contextId && input.clock && input.rumors && input.rumors.length > 0) {
+    const nowMs = input.clock.nowMs;
+    const eligibleRumor = [...input.rumors]
+      .reverse()
+      .find((r) => r.expiresAtMs > nowMs && r.knownByContextIds.includes(input.contextId!));
+    if (eligibleRumor) {
+      parts.push(
+        `Unverified backstage hearsay (may be false, never state as verified fact): ${eligibleRumor.claim}`
+      );
+    }
   }
 
   const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
-  // Strip any accidental decimal float patterns (`0.75`) so zero raw trait floats ever cross the boundary
-  const floatFree = joined.replace(/\b0\.\d{2,}\b/g, '').replace(/\s{2,}/g, ' ').trim();
-  if (floatFree.length <= maxChars) return floatFree;
-  return `${floatFree.slice(0, maxChars - 1).trimEnd()}.`;
+  return truncateToTokenAndCharBudget(joined, maxChars, maxTokens, tokenCounter);
 }
 
 // ============================================================================
@@ -172,7 +282,52 @@ const POLITE_ASSISTANT_AGREEMENT_RX =
   /^(?:that(?:'s|\s+is)\s+(?:such\s+)?a\s+(?:great|fantastic|wonderful|brilliant)\s+point|you\s+(?:totally\s+|completely\s+)?nailed\s+it|couldn't\s+agree\s+more|spot\s+on,\s+[a-z]+)/i;
 
 const ALLEGATION_TERMS_RX =
-  /\b(fraud|embezzl(?:ed|ement)|bribe(?:d|ry)?|launder(?:ed|ing)|criminal|ponzi|extort(?:ed|ion)|scam(?:med|mer)?|corrupt(?:ion)?|felon(?:y)?|stole|insider\s+trading)\b/i;
+  /\b(defraud(?:s|ed|ing)?|fraud(?:s|ulent)?|embezzl(?:e|ed|es|ing|ement|er|ers)?|brib(?:e|ed|es|ing|ery)?|launder(?:s|ed|ing)?|criminal(?:s)?|ponzi|extort(?:s|ed|ing|ion)?|scam(?:s|med|ming|mer|mers)?|corrupt(?:s|ed|ion)?|felon(?:s|y|ies)?|stole|stolen|stealing|insider\s+trading)\b/i;
+
+const GENERIC_ENTITY_SUFFIXES = new Set([
+  'inc',
+  'corp',
+  'corporation',
+  'company',
+  'co',
+  'llc',
+  'ltd',
+  'plc',
+  'holdings',
+  'group',
+  'systems',
+  'technologies',
+  'partners',
+  'capital',
+  'the',
+  'and',
+]);
+
+function escapeRx(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildRealEntityNameMatchers(entity: SimulationEntityRef): RegExp[] {
+  const candidates = new Set<string>();
+  const rawNames = [entity.displayName ?? '', entity.id];
+  for (const raw of rawNames) {
+    const clean = raw.trim().toLowerCase();
+    if (clean.length >= 2) candidates.add(clean);
+  }
+  if (entity.displayName) {
+    const tokens = entity.displayName
+      .trim()
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !GENERIC_ENTITY_SUFFIXES.has(t));
+    for (const tok of tokens) {
+      candidates.add(tok);
+    }
+  }
+  return Array.from(candidates).map(
+    (token) => new RegExp(`(?<![a-z0-9_-])${escapeRx(token)}(?![a-z0-9_-])`, 'i')
+  );
+}
 
 export interface PersonaLexicalFingerprint {
   /** Hard per-sentence word ceiling (e.g., `12` for clipped tape-readers, `26` for raconteurs). */
@@ -184,9 +339,17 @@ export interface PersonaLexicalFingerprint {
 export interface SpokenVoiceLintOptions {
   allowVerifiedQuotes?: boolean;
   fingerprint?: PersonaLexicalFingerprint;
-  /** Real-world entities present in the current context; triggers allegation citation gate. */
+  /** Real-world entities present in the current context; triggers sentence-level allegation citation gate. */
   realEntitiesInScope?: ReadonlyArray<SimulationEntityRef>;
-  /** True only when the claim is backed by a verified primary `KNOWS` `sourceUrl`. */
+  /**
+   * Claim-bound verified sentence excerpts/substrings (`>= 8` chars) substantiated by primary sources.
+   * Each sentence making an allegation against a `realm: 'real'` entity is checked individually.
+   */
+  verifiedSentenceSubstrings?: ReadonlyArray<string>;
+  /**
+   * Shorthand attestation for single-sentence turns backed by a verified primary `KNOWS` `sourceUrl`.
+   * Does not exempt additional uncited sentences in a multi-sentence turn.
+   */
   hasVerifiedSourceCitation?: boolean;
 }
 
@@ -197,8 +360,8 @@ export interface SpokenVoiceLintResult {
 
 /**
  * Shared spoken & in-character dialogue voice linter across broadcast anchors and game NPCs.
- * Enforces anti-LLM prose discipline, persona lexical fingerprints, and defamation safety
- * around `realm: 'real'` entities.
+ * Enforces anti-LLM prose discipline, persona lexical fingerprints, and sentence-level
+ * defamation safety around `realm: 'real'` entities.
  */
 export function lintSpokenDialogueVoice(
   text: string,
@@ -235,13 +398,18 @@ export function lintSpokenDialogueVoice(
     violations.push('unverified_long_direct_quote');
   }
 
+  const sentences = trimmed
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   if (opts?.fingerprint?.maxWordsPerSentence && opts.fingerprint.maxWordsPerSentence > 0) {
     const cap = opts.fingerprint.maxWordsPerSentence;
-    const sentences = trimmed
+    const fineSentences = trimmed
       .split(/[.!?]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    for (const s of sentences) {
+    for (const s of fineSentences) {
       const wc = s.split(/\s+/).filter(Boolean).length;
       if (wc > cap) {
         violations.push(`sentence_exceeds_persona_ceiling:${wc}>${cap}`);
@@ -261,22 +429,34 @@ export function lintSpokenDialogueVoice(
     }
   }
 
-  if (
-    !opts?.hasVerifiedSourceCitation &&
-    opts?.realEntitiesInScope &&
-    opts.realEntitiesInScope.length > 0 &&
-    ALLEGATION_TERMS_RX.test(trimmed)
-  ) {
-    const lower = trimmed.toLowerCase();
-    for (const entity of opts.realEntitiesInScope) {
-      if (entity.realm !== 'real') continue;
-      const names = [entity.displayName ?? '', entity.id]
-        .map((n) => n.trim().toLowerCase())
-        .filter((n) => n.length >= 2);
-      if (names.some((n) => lower.includes(n))) {
-        violations.push(`uncited_allegation_near_real_entity:${entity.id}`);
-        break;
+  if (opts?.realEntitiesInScope && opts.realEntitiesInScope.length > 0) {
+    const realEntities = opts.realEntitiesInScope
+      .filter((e) => e.realm !== 'fictional' && e.realm !== 'cast')
+      .map((entity) => ({ entity, matchers: buildRealEntityNameMatchers(entity) }));
+    const verifiedSpans = (opts.verifiedSentenceSubstrings ?? [])
+      .map((v) => v.trim().toLowerCase())
+      .filter((v) => v.length >= 8);
+    const singleSentenceAttested = opts.hasVerifiedSourceCitation === true && sentences.length === 1;
+
+    let flaggedEntityId: string | null = null;
+    for (const sentence of sentences) {
+      if (!ALLEGATION_TERMS_RX.test(sentence)) continue;
+      const sentenceLower = sentence.toLowerCase();
+      const sentenceVerified =
+        singleSentenceAttested || verifiedSpans.some((span) => sentenceLower.includes(span));
+      if (sentenceVerified) continue;
+
+      for (const { entity, matchers } of realEntities) {
+        if (matchers.some((rx) => rx.test(sentence))) {
+          flaggedEntityId = entity.id;
+          break;
+        }
       }
+      if (flaggedEntityId) break;
+    }
+
+    if (flaggedEntityId) {
+      violations.push(`uncited_allegation_near_real_entity:${flaggedEntityId}`);
     }
   }
 

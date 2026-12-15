@@ -19,6 +19,7 @@ import {
   listRetiredFatigueKeys,
   recordFatigueUsage,
   seedFromString,
+  setOwnRecordProperty,
   type FatigueEntry,
   type FatiguePolicyConfig,
   type SimulationClock,
@@ -43,8 +44,13 @@ import {
 
 export type ActorLifeStatKey = 'energy' | 'stress' | 'composure' | 'reputation' | 'wealth';
 
+/**
+ * Five bounded `[0, 100]` off-screen life-simulation meters tracking actor stamina (`energy`),
+ * acute pressure (`stress`), poise (`composure`), public standing (`reputation`), and resources (`wealth`).
+ */
 export type ActorLifeStats = Record<ActorLifeStatKey, number>;
 
+/** Default `[0, 100]` starting off-screen life stats for a rested, composed actor. */
 export const DEFAULT_ACTOR_LIFE_STATS: ActorLifeStats = {
   energy: 68,
   stress: 28,
@@ -234,10 +240,15 @@ function scoreOptionForHexaco(
   return score;
 }
 
+function resolveCardWeight(weight?: number): number {
+  return typeof weight === 'number' && Number.isFinite(weight) ? Math.max(0.05, weight) : 1;
+}
+
 /**
- * Deterministically draws and resolves one off-screen `LifeCard` (`$0` LLM spend),
- * evolving actor stats, PAD mood, pair relationship signals, `PRIVATE` memory, and
- * optional `fictional | cast` rumors (never `real` entities).
+ * Deterministically draws and resolves one eligible off-screen `LifeCard` (`$0` LLM spend),
+ * evolving actor stats, PAD mood, pair relationship signals, `PRIVATE` memory, and optional
+ * `fictional | cast` rumors (never `real` entities). Returns `null` when every card in the
+ * deck fails stat gates or is currently retired / on `FatigueLedger` cooldown.
  */
 export function drawAndResolveLifeCard(opts: {
   actor: SimulationEntityRef;
@@ -254,29 +265,44 @@ export function drawAndResolveLifeCard(opts: {
   rumorLeakStressFloor?: number;
 }): OffScreenLifeResolution | null {
   const deck = opts.deck && opts.deck.length > 0 ? opts.deck : DEFAULT_OFFSCREEN_LIFE_DECK;
-  const stats: ActorLifeStats = { ...DEFAULT_ACTOR_LIFE_STATS, ...opts.stats };
-  const hx: HexacoVector = { ...DEFAULT_HEXACO_VECTOR, ...opts.hexaco };
+  const stats: ActorLifeStats = {
+    energy: clampNumber(opts.stats?.energy ?? DEFAULT_ACTOR_LIFE_STATS.energy, 0, 100),
+    stress: clampNumber(opts.stats?.stress ?? DEFAULT_ACTOR_LIFE_STATS.stress, 0, 100),
+    composure: clampNumber(opts.stats?.composure ?? DEFAULT_ACTOR_LIFE_STATS.composure, 0, 100),
+    reputation: clampNumber(opts.stats?.reputation ?? DEFAULT_ACTOR_LIFE_STATS.reputation, 0, 100),
+    wealth: clampNumber(opts.stats?.wealth ?? DEFAULT_ACTOR_LIFE_STATS.wealth, 0, 100),
+  };
+  const hx: HexacoVector = {
+    honestyHumility: clampNumber(opts.hexaco?.honestyHumility ?? DEFAULT_HEXACO_VECTOR.honestyHumility, 0, 1),
+    emotionality: clampNumber(opts.hexaco?.emotionality ?? DEFAULT_HEXACO_VECTOR.emotionality, 0, 1),
+    extraversion: clampNumber(opts.hexaco?.extraversion ?? DEFAULT_HEXACO_VECTOR.extraversion, 0, 1),
+    agreeableness: clampNumber(opts.hexaco?.agreeableness ?? DEFAULT_HEXACO_VECTOR.agreeableness, 0, 1),
+    conscientiousness: clampNumber(opts.hexaco?.conscientiousness ?? DEFAULT_HEXACO_VECTOR.conscientiousness, 0, 1),
+    openness: clampNumber(opts.hexaco?.openness ?? DEFAULT_HEXACO_VECTOR.openness, 0, 1),
+  };
   const cooldownPolicy: FatiguePolicyConfig = {
     cooldownMs: opts.cardCooldownMs ?? 2 * 3_600_000,
     retireMinAppearances: 8,
     retireBelowScore: 0.2,
   };
 
-  const eligible = deck.filter(
-    (card) =>
+  const eligible = deck.filter((card) => {
+    const cleanId = card.id.trim();
+    return (
+      cleanId.length > 0 &&
       card.options.length > 0 &&
       cardMatchesStatGates(card, stats) &&
-      isFatigueKeyAvailable(opts.fatigueLedger, `card:${card.id}`, opts.clock, cooldownPolicy)
-  );
-  const pool = eligible.length > 0 ? eligible : deck.filter((c) => c.options.length > 0);
-  if (pool.length === 0) return null;
+      isFatigueKeyAvailable(opts.fatigueLedger, `card:${cleanId}`, opts.clock, cooldownPolicy)
+    );
+  });
+  if (eligible.length === 0) return null;
 
   const rng = createMulberry32Rng(seedFromString(`${opts.actor.id}|${opts.seedKey}|${opts.clock.nowMs}`));
-  const totalWeight = pool.reduce((acc, c) => acc + Math.max(0.05, c.weight ?? 1), 0);
+  const totalWeight = eligible.reduce((acc, c) => acc + resolveCardWeight(c.weight), 0);
   let cursor = rng() * totalWeight;
-  let pickedCard = pool[pool.length - 1];
-  for (const card of pool) {
-    cursor -= Math.max(0.05, card.weight ?? 1);
+  let pickedCard = eligible[eligible.length - 1];
+  for (const card of eligible) {
+    cursor -= resolveCardWeight(card.weight);
     if (cursor <= 0) {
       pickedCard = card;
       break;
@@ -315,9 +341,10 @@ export function drawAndResolveLifeCard(opts: {
     updatedAtMs: opts.clock.nowMs,
   };
 
+  const cleanPickedId = pickedCard.id.trim();
   const nextFatigueLedger = recordFatigueUsage(
     opts.fatigueLedger,
-    { key: `card:${pickedCard.id}`, engagementScore: 0.6, label: pickedOption.outcomeHook },
+    { key: `card:${cleanPickedId}`, engagementScore: 0.6, label: pickedOption.outcomeHook },
     opts.clock,
     cooldownPolicy
   );
@@ -329,7 +356,7 @@ export function drawAndResolveLifeCard(opts: {
           toId: opts.coActorId,
           event: pickedOption.relationshipEvent.event,
           intensity: pickedOption.relationshipEvent.intensity,
-          reasonCode: `lifecard:${pickedCard.id}`,
+          reasonCode: `lifecard:${cleanPickedId}`,
         }
       : null;
 
@@ -361,7 +388,7 @@ export function drawAndResolveLifeCard(opts: {
       : null;
 
   return {
-    cardId: pickedCard.id,
+    cardId: cleanPickedId,
     chosenOptionId: pickedOption.id,
     outcomeHook: pickedOption.outcomeHook,
     nextStats,
@@ -437,6 +464,11 @@ const ARC_STAGE_ORDER: ReadonlyArray<NarrativeArcStage> = [
   'payoff',
 ];
 
+/**
+ * Increments `arc.episodesInStage` by one and advances `arc.stage` one step along
+ * `seed -> escalation -> twist -> payoff` (wrapping from `'payoff'` back to `'seed'`
+ * with `episodesInStage = 0`) once `episodesInStage + 1 >= advanceThresholdEpisodes`.
+ */
 export function stepNarrativeArcTrack(
   arc: NarrativeArcTrack,
   advanceThresholdEpisodes = 2
@@ -456,8 +488,9 @@ export function stepNarrativeArcTrack(
 
 /**
  * Runs the Two-Horizon (`Intraday/Session` x `7d/Campaign`) self-improving summit:
- * - Updates `FatigueLedger` from recent block engagement telemetry, automatically retiring
- *   fatigued gags/tropes (`appearances >= 4 && scoreEma < 0.35`)
+ * - Updates `FatigueLedger` idempotently per `(gagId, blockId)` from `recentFeedback`,
+ *   retiring fatigued gags/tropes (`appearances >= 4 && scoreEma < 0.35`) without double-counting
+ *   overlapping rolling feedback windows
  * - Promotes highest-scoring mechanics (`avgScore >= 0.58`)
  * - Advances multi-day narrative arcs (`seed -> escalation -> twist -> payoff`) with catch-up framing
  * - Folds actor `tomorrowFollowUpPitch` notes back into per-unit `DirectorToActorMemo` briefings
@@ -475,15 +508,22 @@ export function conveneTwoHorizonDirectorSummit(input: {
   let ledger = [...input.fatigueLedger];
   const mechanicScores = new Map<string, { sum: number; count: number }>();
 
-  for (const sample of input.recentFeedback) {
+  const sortedFeedback = [...input.recentFeedback].sort(
+    (a, b) => (Number.isFinite(a.timestampMs) ? a.timestampMs : 0) - (Number.isFinite(b.timestampMs) ? b.timestampMs : 0)
+  );
+
+  for (const sample of sortedFeedback) {
     const score = clampNumber(sample.engagementScore, 0, 1);
     const cur = mechanicScores.get(sample.mechanicId) ?? { sum: 0, count: 0 };
     mechanicScores.set(sample.mechanicId, { sum: cur.sum + score, count: cur.count + 1 });
 
-    for (const gagId of sample.gagIdsUsed) {
+    const uniqueGags = new Set(
+      sample.gagIdsUsed.map((g) => g.trim()).filter((g) => g.length > 0)
+    );
+    for (const gagId of uniqueGags) {
       ledger = recordFatigueUsage(
         ledger,
-        { key: gagId, engagementScore: score },
+        { key: gagId, engagementScore: score, blockId: sample.blockId },
         { nowMs: sample.timestampMs },
         { retireMinAppearances: 4, retireBelowScore: 0.35 }
       );
@@ -532,7 +572,7 @@ export function conveneTwoHorizonDirectorSummit(input: {
       clampNumber(unit.baseStraightRatio ?? globalStraightRatio, 0.65, 0.92).toFixed(2)
     );
 
-    memosByUnitId[unit.unitId] = {
+    setOwnRecordProperty(memosByUnitId, unit.unitId, {
       unitId: unit.unitId,
       targetActorIds: [...unit.actorIds],
       cadenceDirective:
@@ -548,7 +588,7 @@ export function conveneTwoHorizonDirectorSummit(input: {
       promotedMechanicId: promotedMechanics[0] ?? null,
       retiredGagIds,
       actorPitchIncorporated: matchingNote ? matchingNote.tomorrowFollowUpPitch.slice(0, 140) : null,
-    };
+    });
   }
 
   return {
@@ -583,6 +623,11 @@ export interface MechanicBlueprintCursor<TSegment extends string = string> {
   completedCycles: number;
 }
 
+/**
+ * Deterministically initializes (`prev == null` or blueprint change) or steps a cursor
+ * through `spec.segments`, wrapping to index `0` and incrementing `completedCycles` after
+ * the final segment and flagging `isBargeWindow` when `currentSegment === spec.bargeWindowSegment`.
+ */
 export function advanceMechanicBlueprint<TSegment extends string>(
   spec: MechanicBlueprintSpec<TSegment>,
   prev?: MechanicBlueprintCursor<TSegment> | null
@@ -590,7 +635,12 @@ export function advanceMechanicBlueprint<TSegment extends string>(
   if (spec.segments.length === 0) {
     throw new Error(`MechanicBlueprintSpec "${spec.id}" must define at least one segment`);
   }
-  if (!prev || prev.blueprintId !== spec.id) {
+  if (
+    !prev ||
+    prev.blueprintId !== spec.id ||
+    !Number.isInteger(prev.segmentIndex) ||
+    prev.segmentIndex < 0
+  ) {
     const first = spec.segments[0];
     return {
       blueprintId: spec.id,

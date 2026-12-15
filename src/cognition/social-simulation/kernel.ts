@@ -36,15 +36,32 @@ export interface SimulationEntityRef {
   displayName?: string;
 }
 
-/** Clamps a numeric value to `[min, max]`, returning `min` if `NaN`. */
+/** Clamps a numeric value to `[min, max]`, returning `min` if `NaN` (`+Infinity -> max`, `-Infinity -> min`). */
 export function clampNumber(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
+  if (Number.isNaN(value)) return min;
   return Math.max(min, Math.min(max, value));
 }
 
 /** Safe `Object.prototype.hasOwnProperty` check compatible with ES2020 targets. */
 export function hasOwnKey(obj: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+/**
+ * Assigns an enumerable own data property on `record` via `Object.defineProperty`,
+ * preventing prototype mutation or lost entries when `key` is `'__proto__'` or `'constructor'`.
+ */
+export function setOwnRecordProperty<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T
+): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 /**
@@ -100,8 +117,9 @@ export function applyHalfLifeDecay(
   halfLifeMs: number
 ): number {
   if (!Number.isFinite(value)) return baseline;
-  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return value;
   if (!Number.isFinite(halfLifeMs) || halfLifeMs <= 0) return baseline;
+  if (Number.isNaN(elapsedMs) || elapsedMs <= 0) return value;
+  if (elapsedMs === Number.POSITIVE_INFINITY) return baseline;
   const factor = Math.pow(0.5, elapsedMs / halfLifeMs);
   return baseline + (value - baseline) * factor;
 }
@@ -120,9 +138,10 @@ const MOOD_DECAY_BRACKETS: ReadonlyArray<{ maxMs: number; factor: number }> = [
  * Stepwise human-perceptual mood softening factor (`0` = no decay, `0.9` = near-full return to baseline).
  */
 export function computeBracketedDecayFactor(elapsedMs: number): number {
-  const safe = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0);
+  if (Number.isNaN(elapsedMs) || elapsedMs <= 0) return 0;
+  if (elapsedMs === Number.POSITIVE_INFINITY) return 0.9;
   for (const bracket of MOOD_DECAY_BRACKETS) {
-    if (safe < bracket.maxMs) return bracket.factor;
+    if (elapsedMs < bracket.maxMs) return bracket.factor;
   }
   return 0.9;
 }
@@ -156,7 +175,7 @@ export function evaluateHysteresisBand<TBand extends string>(
   if (specs.length === 0) {
     throw new Error('evaluateHysteresisBand requires at least one band spec');
   }
-  const v = Number.isFinite(value) ? value : specs[0].enterAt;
+  const v = Number.isNaN(value) ? specs[0].enterAt : value;
   let candidateIdx = 0;
   for (let i = 1; i < specs.length; i += 1) {
     if (v >= specs[i].enterAt) {
@@ -194,8 +213,10 @@ export interface FatigueEntry {
   scoreEma: number;
   /** Optional payload gist (e.g., callback summary). */
   label?: string;
-  /** Optional hard expiration timestamp. */
+  /** Optional hard expiration timestamp (`expiresAtMs <= clock.nowMs` prunes the entry). */
   expiresAtMs?: number;
+  /** Optional bounded window of already-counted block IDs for idempotent rolling summits. */
+  seenBlockIds?: string[];
   retired: boolean;
 }
 
@@ -206,9 +227,9 @@ export interface FatiguePolicyConfig {
   retireMinAppearances?: number;
   /** Retire when `appearances >= retireMinAppearances && scoreEma < retireBelowScore` (default `0.35`). */
   retireBelowScore?: number;
-  /** Minimum cooldown window between consecutive uses of the same key (default `0`). */
+  /** Minimum cooldown window in ms measured from `lastSeenMs` between uses (default `0`). */
   cooldownMs?: number;
-  /** Optional TTL from each appearance (e.g., `72h` for callbacks/rumors). */
+  /** Optional TTL in ms added to `clock.nowMs` on each `recordFatigueUsage` call (default `0` = no expiry). */
   ttlMs?: number;
   /** Maximum retained entries in the ledger (default `128`). */
   maxEntries?: number;
@@ -223,37 +244,81 @@ const DEFAULT_FATIGUE_POLICY: Required<FatiguePolicyConfig> = {
   maxEntries: 128,
 };
 
+function resolveFatiguePolicy(policy?: FatiguePolicyConfig): Required<FatiguePolicyConfig> {
+  return {
+    emaAlpha:
+      typeof policy?.emaAlpha === 'number' && Number.isFinite(policy.emaAlpha)
+        ? clampNumber(policy.emaAlpha, 0.01, 1)
+        : DEFAULT_FATIGUE_POLICY.emaAlpha,
+    retireMinAppearances:
+      typeof policy?.retireMinAppearances === 'number' && Number.isFinite(policy.retireMinAppearances)
+        ? Math.max(1, Math.floor(policy.retireMinAppearances))
+        : DEFAULT_FATIGUE_POLICY.retireMinAppearances,
+    retireBelowScore:
+      typeof policy?.retireBelowScore === 'number' && Number.isFinite(policy.retireBelowScore)
+        ? clampNumber(policy.retireBelowScore, 0, 1)
+        : DEFAULT_FATIGUE_POLICY.retireBelowScore,
+    cooldownMs:
+      typeof policy?.cooldownMs === 'number' && Number.isFinite(policy.cooldownMs)
+        ? Math.max(0, policy.cooldownMs)
+        : DEFAULT_FATIGUE_POLICY.cooldownMs,
+    ttlMs:
+      typeof policy?.ttlMs === 'number' && Number.isFinite(policy.ttlMs)
+        ? Math.max(0, policy.ttlMs)
+        : DEFAULT_FATIGUE_POLICY.ttlMs,
+    maxEntries:
+      typeof policy?.maxEntries === 'number' && Number.isFinite(policy.maxEntries)
+        ? Math.max(1, Math.floor(policy.maxEntries))
+        : DEFAULT_FATIGUE_POLICY.maxEntries,
+  };
+}
+
+/**
+ * Returns a copy of `ledger` with all expired entries (`expiresAtMs <= clock.nowMs`) removed.
+ * Retained `retired` entries remain in the returned list until their `expiresAtMs` elapses.
+ */
 export function pruneFatigueLedger(
   ledger: ReadonlyArray<FatigueEntry>,
   clock: SimulationClock
 ): FatigueEntry[] {
+  if (!Number.isFinite(clock.nowMs)) return [...ledger];
   return ledger.filter(
     (entry) => entry.expiresAtMs === undefined || entry.expiresAtMs > clock.nowMs
   );
 }
 
+/**
+ * Checks whether `key` (trimmed) is currently eligible for selection:
+ * - Missing or expired (`expiresAtMs <= clock.nowMs`) entries return `true`.
+ * - Entries marked `retired` return `false` while retained in the ledger.
+ * - Entries within `policy.cooldownMs` of `entry.lastSeenMs` return `false`.
+ */
 export function isFatigueKeyAvailable(
   ledger: ReadonlyArray<FatigueEntry>,
   key: string,
   clock: SimulationClock,
   policy?: FatiguePolicyConfig
 ): boolean {
-  const cfg = { ...DEFAULT_FATIGUE_POLICY, ...policy };
-  const entry = ledger.find((e) => e.key === key);
+  const cleanKey = key.trim();
+  if (!cleanKey) return true;
+  const cfg = resolveFatiguePolicy(policy);
+  const entry = ledger.find((e) => e.key === cleanKey);
   if (!entry) return true;
-  if (entry.expiresAtMs !== undefined && entry.expiresAtMs <= clock.nowMs) {
+  if (Number.isFinite(clock.nowMs) && entry.expiresAtMs !== undefined && entry.expiresAtMs <= clock.nowMs) {
     return true;
   }
   if (entry.retired) return false;
-  if (cfg.cooldownMs > 0 && clock.nowMs - entry.lastSeenMs < cfg.cooldownMs) {
+  if (cfg.cooldownMs > 0 && Number.isFinite(clock.nowMs) && clock.nowMs - entry.lastSeenMs < cfg.cooldownMs) {
     return false;
   }
   return true;
 }
 
 /**
- * Records an appearance + normalized engagement feedback `[0, 1]` for `key` in a `FatigueLedger`,
- * automatically retiring overused low-engagement items (`appearances >= 4 && scoreEma < 0.35`).
+ * Records an appearance + normalized engagement feedback `[0, 1]` for `input.key` (trimmed)
+ * in a `FatigueLedger`, refreshing `expiresAtMs` when `policy.ttlMs > 0` and automatically
+ * retiring overused low-engagement items (`appearances >= retireMinAppearances && scoreEma < retireBelowScore`).
+ * When `input.blockId` is supplied, duplicate recordings of the same `(key, blockId)` are skipped idempotently.
  */
 export function recordFatigueUsage(
   ledger: ReadonlyArray<FatigueEntry>,
@@ -261,13 +326,15 @@ export function recordFatigueUsage(
     key: string;
     engagementScore?: number;
     label?: string;
+    blockId?: string;
   },
   clock: SimulationClock,
   policy?: FatiguePolicyConfig
 ): FatigueEntry[] {
-  const cfg = { ...DEFAULT_FATIGUE_POLICY, ...policy };
+  const cfg = resolveFatiguePolicy(policy);
   const cleanKey = input.key.trim();
   if (!cleanKey) return pruneFatigueLedger(ledger, clock);
+  const cleanBlockId = input.blockId?.trim() || undefined;
 
   const live = pruneFatigueLedger(ledger, clock);
   const score = clampNumber(input.engagementScore ?? 0.55, 0, 1);
@@ -277,6 +344,9 @@ export function recordFatigueUsage(
   let updated: FatigueEntry;
   if (existingIdx >= 0) {
     const prev = live[existingIdx];
+    if (cleanBlockId && prev.seenBlockIds?.includes(cleanBlockId)) {
+      return [...live];
+    }
     const appearances = prev.appearances + 1;
     const scoreEma = Number(
       (prev.scoreEma * (1 - cfg.emaAlpha) + score * cfg.emaAlpha).toFixed(4)
@@ -284,13 +354,17 @@ export function recordFatigueUsage(
     const retired =
       prev.retired ||
       (appearances >= cfg.retireMinAppearances && scoreEma < cfg.retireBelowScore);
+    const nextSeenBlocks = cleanBlockId
+      ? [...(prev.seenBlockIds ?? []), cleanBlockId].slice(-64)
+      : prev.seenBlockIds;
     updated = {
       ...prev,
       appearances,
-      lastSeenMs: clock.nowMs,
+      lastSeenMs: Math.max(prev.lastSeenMs, clock.nowMs),
       scoreEma,
       label: input.label ?? prev.label,
       expiresAtMs: expiresAtMs ?? prev.expiresAtMs,
+      seenBlockIds: nextSeenBlocks,
       retired,
     };
     const copy = [...live];
@@ -309,11 +383,15 @@ export function recordFatigueUsage(
     scoreEma: Number(score.toFixed(4)),
     label: input.label,
     expiresAtMs,
+    seenBlockIds: cleanBlockId ? [cleanBlockId] : undefined,
     retired: initialRetired,
   };
   return [...live, updated].slice(-cfg.maxEntries);
 }
 
+/**
+ * Prunes expired entries as of `clock.nowMs` and returns all active keys marked `retired`.
+ */
 export function listRetiredFatigueKeys(
   ledger: ReadonlyArray<FatigueEntry>,
   clock: SimulationClock

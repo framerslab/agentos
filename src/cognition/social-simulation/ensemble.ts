@@ -8,7 +8,7 @@
  *   rebuttal | yes-and | callback -> tag | button`, mandatory friction, pacing asymmetry)
  * - 5-tier `ScalableAudienceAggregator` (`DEAD..FLOOD` hysteresis + `GreetingBucket`
  *   + `AUDIENCE_RX` zero-hallucination guard)
- * - Tension-weighted `DSatur` conflict-graph solver for zero-collision voice/role assignment
+ * - Tension-weighted `DSatur` conflict-graph solver for collision-free voice/role assignment
  *
  * @module agentos/cognition/social-simulation/ensemble
  */
@@ -17,6 +17,7 @@ import {
   clampNumber,
   evaluateHysteresisBand,
   hasOwnKey,
+  setOwnRecordProperty,
   type HysteresisBandSpec,
   type SimulationClock,
 } from './kernel.js';
@@ -66,8 +67,9 @@ function escapeRegExp(literal: string): string {
 }
 
 /**
- * Distinguishes an opening vocative or `@mention` direct address (`"Vesper, check that spread"`,
- * `"@vesper"`) from a passive mid-sentence mention (`"I agree with Vesper's Tuesday note"`).
+ * Distinguishes an opening vocative or `@mention` direct address (`"Alice, check that spread"`,
+ * `"@alice"`) from a passive mid-sentence mention (`"I agree with Alice's Tuesday note"`).
+ * Enforces full handle boundaries (`[a-z0-9_-]`) so `@alex-west` never matches `alex`.
  */
 export function detectActorAddressKind(
   stimulusText: string,
@@ -87,9 +89,9 @@ export function detectActorAddressKind(
 
   for (const name of names) {
     const escaped = escapeRegExp(name);
-    const atMentionRx = new RegExp(`(?:^|\\s)@${escaped}\\b`, 'i');
+    const atMentionRx = new RegExp(`(?:^|\\s)@${escaped}(?![a-z0-9_-])`, 'i');
     const openingVocativeRx = new RegExp(
-      `^(?:hey\\s+|yo\\s+|listen\\s+|wait\\s+)?${escaped}\\s*[,:—?-]`,
+      `^(?:hey\\s+|yo\\s+|listen\\s+|wait\\s+)?${escaped}(?![a-z0-9_-])\\s*[,:—?-]`,
       'i'
     );
     if (atMentionRx.test(text) || openingVocativeRx.test(text)) {
@@ -98,7 +100,7 @@ export function detectActorAddressKind(
   }
   for (const name of names) {
     const escaped = escapeRegExp(name);
-    const mentionRx = new RegExp(`\\b${escaped}\\b`, 'i');
+    const mentionRx = new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'i');
     if (mentionRx.test(text)) {
       return 'mention';
     }
@@ -197,6 +199,10 @@ export function scoreEnsembleResponseUrges(
 // 2. 3rd-Party Ally Social Chain Reactions (Capped at REACTION_CHAIN_LIMIT = 2)
 // ============================================================================
 
+/**
+ * Maximum number of 3rd-party observer reactions (`defend-ally`, `mediate`, `pile-on`)
+ * emitted from a single adversarial beat so group scenes never cascade into unbounded dogpiles.
+ */
 export const REACTION_CHAIN_LIMIT = 2;
 
 export interface ObserverChainCandidate {
@@ -307,6 +313,13 @@ export type BanterMoveKind =
   | 'tag'
   | 'button';
 
+const MIDDLE_BANTER_MOVES: ReadonlySet<BanterMoveKind> = new Set([
+  'interrupt',
+  'rebuttal',
+  'yes-and',
+  'callback',
+]);
+
 export type BanterRegisterMode = 'straight' | 'wry' | 'parody';
 
 export interface BanterEvidenceRef {
@@ -375,16 +388,25 @@ export function validateMultiTurnBanter(
   let callbackMoves = 0;
   for (let i = 0; i < turns.length; i += 1) {
     const turn = turns[i];
+    if (!turn.text || !turn.text.trim()) {
+      errors.push(`empty_turn_text_at_${i}`);
+    }
     if (!ctx.allowedSpeakerIds.has(turn.speakerId)) {
       errors.push(`unknown_speaker:${turn.speakerId}`);
     }
     if (i > 0 && turn.speakerId === turns[i - 1].speakerId) {
       errors.push(`consecutive_same_speaker_at_${i}`);
     }
-    if (i === 0 && turn.respondsTo !== -1) {
+    if (i > 0 && i < turns.length - 1 && !MIDDLE_BANTER_MOVES.has(turn.move)) {
+      errors.push(`invalid_middle_move_at_${i}:${turn.move}`);
+    }
+    if (i === 0 && (!Number.isInteger(turn.respondsTo) || turn.respondsTo !== -1)) {
       errors.push('turn_0_respondsTo_must_be_minus_1');
     }
-    if (i > 0 && (turn.respondsTo < 0 || turn.respondsTo >= i)) {
+    if (
+      i > 0 &&
+      (!Number.isInteger(turn.respondsTo) || turn.respondsTo < 0 || turn.respondsTo >= i)
+    ) {
       errors.push(`invalid_respondsTo_at_${i}`);
     }
     if (turn.move === 'callback') callbackMoves += 1;
@@ -457,6 +479,8 @@ export interface AudienceDigestSnapshot {
   greetingCount5m: number;
   greetingAction: 'none' | 'single_nod' | 'combined_wave' | 'suppress_roll_call';
   topSubstantivePick: AudienceMessageInput | null;
+  /** True when `uniqueAuthors5m === 0` (`tier === 'DEAD'`) while 5-to-10-minute history still exists. */
+  hasDormant10mTrail?: boolean;
 }
 
 const AUDIENCE_TIER_BANDS: ReadonlyArray<HysteresisBandSpec<AudienceVolumeTier>> = [
@@ -471,34 +495,78 @@ const GREETING_STEMS = new Set([
   'hi',
   'hey',
   'hello',
+  'helo',
   'yo',
   'sup',
   'gm',
   'gn',
   'evening',
   'morning',
+  'afternoon',
   'howdy',
   'hiya',
+  'hola',
+  'salut',
 ]);
 
+const GREETING_TRAILERS = new Set([
+  'there',
+  'all',
+  'everyone',
+  'everybody',
+  'folks',
+  'chat',
+  'team',
+  'guys',
+  'yall',
+  'fam',
+  'gang',
+  'friends',
+  'crew',
+  'stream',
+]);
+
+/**
+ * Classifies pure 1-to-3-word greeting waves (`"hi"`, `"hey there"`, `"good morning chat"`,
+ * `"hiiii!!!"`) so `summarizeAudienceWindow` can collapse greeting spam into `GreetingBucket`.
+ * Preserves Unicode scripts and never classifies questions (`?`), empty/emoji-only messages,
+ * or short substantive remarks (`"hey check spreads"`) as greeting-only.
+ */
 export function isGreetingOnlyMessage(rawText: string): boolean {
-  const normalized = rawText
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('\uff1f')) {
+    return false;
+  }
+  const normalized = trimmed
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .trim()
-    .replace(/(.)\1{2,}/g, '$1');
-  if (!normalized) return true;
+    .replace(/(.)\1{2,}/gu, '$1');
+  if (!normalized) return false;
   const tokens = normalized.split(/\s+/).filter(Boolean);
   if (tokens.length === 0 || tokens.length > 3) return false;
-  return GREETING_STEMS.has(tokens[0]);
+
+  if (tokens[0] === 'good' && tokens.length >= 2) {
+    if (!['morning', 'afternoon', 'evening', 'night'].includes(tokens[1])) {
+      return false;
+    }
+    return tokens.length === 2 || GREETING_TRAILERS.has(tokens[2]);
+  }
+
+  if (!GREETING_STEMS.has(tokens[0])) return false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    if (!GREETING_TRAILERS.has(tokens[i])) return false;
+  }
+  return true;
 }
 
 function scoreSubstantiveMessage(msg: AudienceMessageInput, topicKeywords?: ReadonlyArray<string>): number {
   const clean = msg.text.trim();
   if (clean.length < 6 || clean.length > 160) return -1;
   if (/https?:\/\/\S+/i.test(clean)) return -1;
+  if ((clean.match(/[\p{L}\p{N}]{2,}/gu) ?? []).length < 2) return -1;
   let score = 0.25;
-  if (clean.includes('?')) score += 0.35;
+  if (clean.includes('?') || clean.includes('\uff1f')) score += 0.35;
   if (/\d/.test(clean)) score += 0.15;
   if (topicKeywords && topicKeywords.length > 0) {
     const lower = clean.toLowerCase();
@@ -515,6 +583,7 @@ function scoreSubstantiveMessage(msg: AudienceMessageInput, topicKeywords?: Read
 /**
  * Pure 5-tier crowd/chat aggregator (`0` to `10,000+` concurrent participants)
  * collapsing `"hi"` spam into a `GreetingBucket` and preventing phantom crowd hallucinations.
+ * Zero active authors in the 5-minute window always resolves to `'DEAD'`.
  */
 export function summarizeAudienceWindow(
   messages: ReadonlyArray<AudienceMessageInput>,
@@ -530,21 +599,22 @@ export function summarizeAudienceWindow(
   );
   const recent5m = recent10m.filter((m) => m.timestampMs >= cutoff5m);
 
-  if (recent10m.length === 0) {
+  if (recent5m.length === 0) {
     return {
       tier: 'DEAD',
       uniqueAuthors5m: 0,
       greetingCount5m: 0,
       greetingAction: 'none',
       topSubstantivePick: null,
+      hasDormant10mTrail: recent10m.length > 0,
     };
   }
 
   const uniqueAuthors = new Set(recent5m.map((m) => m.authorId));
   const uniqueAuthors5m = uniqueAuthors.size;
-  const tier =
+  const tier: AudienceVolumeTier =
     uniqueAuthors5m === 0
-      ? 'TRICKLE'
+      ? 'DEAD'
       : evaluateHysteresisBand(uniqueAuthors5m, currentTier, AUDIENCE_TIER_BANDS);
 
   let greetingCount5m = 0;
@@ -575,9 +645,18 @@ export function summarizeAudienceWindow(
     greetingCount5m,
     greetingAction,
     topSubstantivePick: bestScore > 0 ? bestMsg : null,
+    hasDormant10mTrail: false,
   };
 }
 
+/**
+ * Computes the `[0, 0.95]` probability that an actor acknowledges live audience input on this beat.
+ * Multiplies `tierBase` (`DEAD=0, TRICKLE=0.25, ACTIVE=0.55, BUSY=0.65, FLOOD=0.70`) by:
+ * - Extraversion factor: `0.5 + extraversion`
+ * - Off-topic openness gate: `0.2 + 0.8 * openness` when `isOffTopic` is true
+ * - Hard-focus conscientiousness brake: `0.3 * (1 - conscientiousness)` during hard-focus segments
+ * - Normalized arousal factor: `0.4 + 0.6 * ((arousal + 1) / 2)`
+ */
 export function computeAudienceEngagementProbability(opts: {
   tier: AudienceVolumeTier;
   hexaco?: Partial<HexacoVector>;
@@ -610,20 +689,40 @@ export function computeAudienceEngagementProbability(opts: {
 // 5. Tension-Weighted DSatur Conflict-Graph Voice / Role Assignment
 // ============================================================================
 
+export interface ConflictGraphColoringOptions {
+  /**
+   * When `true`, throws an Error if the palette cannot satisfy a zero-collision coloring
+   * (e.g., a clique larger than `palette.length`). Defaults to `false` (best-effort minimum
+   * edge-weight fallback with optional `onCollision` callback).
+   */
+  strict?: boolean;
+  /** Optional observer invoked whenever an exhausted palette forces a best-effort collision. */
+  onCollision?: (collision: {
+    actorId: string;
+    color: string;
+    conflictingNeighborIds: string[];
+  }) => void;
+}
+
 /**
- * Assigns distinct palette IDs (e.g., TTS voices) across an actor conflict graph
- * using degree-of-saturation (`DSatur`), guaranteeing neighboring actors (co-hosts,
- * same-scene NPCs, dial-adjacent channels, or high-tension rivals) avoid collisions.
+ * Assigns palette IDs (e.g., TTS voices) across an actor conflict graph using degree-of-saturation
+ * (`DSatur`). Validates `preassigned` pins (dropping out-of-palette or neighbor-colliding pins so
+ * conflicting neighbors are recolored cleanly), strictly prefers conflict-free palette entries
+ * before usage-balance tie-breaking, and either throws (`opts.strict = true`) or falls back to
+ * minimum-weight collision (`opts.strict = false`, reporting via `opts.onCollision`) when the
+ * graph's chromatic number exceeds `palette.length`.
  */
 export function assignConflictGraphColorsDSatur(
   actorIds: ReadonlyArray<string>,
   edges: ReadonlyArray<{ a: string; b: string; weight?: number }>,
   palette: ReadonlyArray<string>,
-  preassigned: Readonly<Record<string, string>> = {}
+  preassigned: Readonly<Record<string, string>> = {},
+  opts?: ConflictGraphColoringOptions
 ): Record<string, string> {
   if (palette.length === 0) {
     throw new Error('assignConflictGraphColorsDSatur requires a non-empty palette');
   }
+  const paletteSet = new Set(palette);
   const adj = new Map<string, Map<string, number>>();
   for (const id of actorIds) {
     adj.set(id, new Map());
@@ -637,17 +736,30 @@ export function assignConflictGraphColorsDSatur(
     mapB.set(edge.a, Math.max(mapB.get(edge.a) ?? 0, w));
   }
 
+  const assignedMap = new Map<string, string>();
   const assignment: Record<string, string> = {};
   for (const id of actorIds) {
-    if (hasOwnKey(preassigned, id) && preassigned[id]) {
-      assignment[id] = preassigned[id];
+    if (!hasOwnKey(preassigned, id)) continue;
+    const pinned = preassigned[id];
+    if (!pinned || !paletteSet.has(pinned)) continue;
+    const neighbors = adj.get(id)!;
+    let collidesWithPinnedNeighbor = false;
+    for (const nId of neighbors.keys()) {
+      if (assignedMap.get(nId) === pinned) {
+        collidesWithPinnedNeighbor = true;
+        break;
+      }
+    }
+    if (!collidesWithPinnedNeighbor) {
+      assignedMap.set(id, pinned);
+      setOwnRecordProperty(assignment, id, pinned);
     }
   }
 
-  const uncolored = new Set(actorIds.filter((id) => !hasOwnKey(assignment, id)));
+  const uncolored = new Set(actorIds.filter((id) => !assignedMap.has(id)));
   const usageCounts = new Map<string, number>();
   for (const color of palette) usageCounts.set(color, 0);
-  for (const color of Object.values(assignment)) {
+  for (const color of assignedMap.values()) {
     usageCounts.set(color, (usageCounts.get(color) ?? 0) + 1);
   }
 
@@ -662,8 +774,9 @@ export function assignConflictGraphColorsDSatur(
       let weightedDeg = 0;
       for (const [nId, w] of neighbors.entries()) {
         weightedDeg += w;
-        if (hasOwnKey(assignment, nId)) {
-          neighborColors.add(assignment[nId]);
+        const nColor = assignedMap.get(nId);
+        if (nColor !== undefined) {
+          neighborColors.add(nColor);
         }
       }
       const sat = neighborColors.size;
@@ -680,25 +793,58 @@ export function assignConflictGraphColorsDSatur(
 
     const target = bestId!;
     const neighbors = adj.get(target)!;
-    let chosenColor = palette[0];
-    let lowestPenalty = Number.POSITIVE_INFINITY;
+
+    let chosenConflictFree: string | null = null;
+    let lowestFreeUsage = Number.POSITIVE_INFINITY;
+
+    let chosenFallback = palette[0];
+    let lowestFallbackPenalty = Number.POSITIVE_INFINITY;
+    let fallbackConflicts: string[] = [];
 
     for (const color of palette) {
-      let conflictPenalty = 0;
+      let conflictWeight = 0;
+      const collidingIds: string[] = [];
       for (const [nId, w] of neighbors.entries()) {
-        if (assignment[nId] === color) {
-          conflictPenalty += w * 1_000;
+        if (assignedMap.get(nId) === color) {
+          conflictWeight += w;
+          collidingIds.push(nId);
         }
       }
-      const balancePenalty = usageCounts.get(color) ?? 0;
-      const totalPenalty = conflictPenalty + balancePenalty;
-      if (totalPenalty < lowestPenalty) {
-        lowestPenalty = totalPenalty;
-        chosenColor = color;
+      const usage = usageCounts.get(color) ?? 0;
+      if (collidingIds.length === 0) {
+        if (usage < lowestFreeUsage) {
+          lowestFreeUsage = usage;
+          chosenConflictFree = color;
+        }
+      } else {
+        const penalty = conflictWeight * 1_000_000 + usage;
+        if (penalty < lowestFallbackPenalty) {
+          lowestFallbackPenalty = penalty;
+          chosenFallback = color;
+          fallbackConflicts = collidingIds;
+        }
       }
     }
 
-    assignment[target] = chosenColor;
+    let chosenColor: string;
+    if (chosenConflictFree !== null) {
+      chosenColor = chosenConflictFree;
+    } else {
+      if (opts?.strict) {
+        throw new Error(
+          `assignConflictGraphColorsDSatur palette exhausted (${palette.length} colors) at actor "${target}"`
+        );
+      }
+      chosenColor = chosenFallback;
+      opts?.onCollision?.({
+        actorId: target,
+        color: chosenColor,
+        conflictingNeighborIds: fallbackConflicts,
+      });
+    }
+
+    assignedMap.set(target, chosenColor);
+    setOwnRecordProperty(assignment, target, chosenColor);
     usageCounts.set(chosenColor, (usageCounts.get(chosenColor) ?? 0) + 1);
     uncolored.delete(target);
   }
