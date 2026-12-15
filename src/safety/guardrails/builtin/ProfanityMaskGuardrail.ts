@@ -11,7 +11,6 @@ import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../
 import {
   GuardrailAction,
   type GuardrailConfig,
-  type GuardrailContext,
   type GuardrailEvaluationResult,
   type GuardrailInputPayload,
   type GuardrailOutputPayload,

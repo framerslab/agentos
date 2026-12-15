@@ -91,7 +91,7 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
    */
   prepareUntrustedChatForHost(rawChatText: string): FramedEvidence | null {
     // Strip NUL bytes before trimming/validating so NUL smuggling cannot bypass PII/profanity checks prior to framing
-    const cleaned = rawChatText.replace(/\u0000/g, '').trim();
+    const cleaned = rawChatText.split('\u0000').join('').trim();
     if (!cleaned) return null;
     const verdict = this.checkText(cleaned, 'input');
     if (verdict !== null) return null;
@@ -99,7 +99,7 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
   }
 
   private checkText(rawText: string, stage: 'input' | 'output'): GuardrailEvaluationResult | null {
-    const text = rawText.replace(/\u0000/g, '');
+    const text = rawText.split('\u0000').join('');
     const block = (code: (typeof BROADCAST_SAFE_REASON_CODES)[number]): GuardrailEvaluationResult => ({
       action: GuardrailAction.BLOCK,
       reason: 'Held by broadcast safety gate.',
