@@ -1472,28 +1472,51 @@ describe('verifyContradictingQuote programmatic grounding gate', () => {
     expect(verifyContradictingQuote('YAMS', evidence)).toBe(true);
     expect(verifyContradictingQuote('404', evidence)).toBe(true);
 
-    // Boundary rejections (substring inside a longer number or word)
+    // Boundary rejections (substring inside a longer number, decimal amount, or word)
     expect(verifyContradictingQuote('$9', ['The pro plan costs $90/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['The pro plan costs $9.99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['The EU plan costs $9,99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['Total is $9. Next line.'])).toBe(true);
     expect(verifyContradictingQuote('5%', ['Discount is 25% off.'])).toBe(false);
+    expect(verifyContradictingQuote('5%', ['Discount is 2.5% off.'])).toBe(false);
     expect(verifyContradictingQuote('3m', ['Cable length is 13m total.'])).toBe(false);
     expect(verifyContradictingQuote('404', ['Server runs on port 4040.'])).toBe(false);
     expect(verifyContradictingQuote('yams', ['She wore striped pyjamas.'])).toBe(false);
 
-    // Bare 1-char tokens, blanks, and trivial stopwords always rejected
+    // Bare 1-char tokens, blanks, punctuation-only, and trivial stopwords always rejected
     expect(verifyContradictingQuote('', evidence)).toBe(false);
     expect(verifyContradictingQuote('2', ['There are 2 keys.'])).toBe(false);
     expect(verifyContradictingQuote('a', ['This is a test.'])).toBe(false);
     expect(verifyContradictingQuote('no', ['There is no fee.'])).toBe(false);
     expect(verifyContradictingQuote('the', ['The key is here.'])).toBe(false);
+    expect(verifyContradictingQuote('!'.repeat(20_000), ['There is a key!'])).toBe(false);
+    expect(verifyContradictingQuote('。。。', ['鍵は地下室にあります。'])).toBe(false);
   });
 
-  it('supports 0.80 ordered-token window with +5 slack and rejects hallucinated or reversed quotes', () => {
+  it('supports Unicode non-Latin scripts (CJK, Japanese, Cyrillic) with Unicode-aware boundaries', () => {
+    expect(verifyContradictingQuote('钥匙在地下室', ['- (2d ago) They said: 我把钥匙在地下室放好了。'])).toBe(true);
+    expect(verifyContradictingQuote('地下室', ['- (2d ago) They said: 我把钥匙在地下室放好了。'])).toBe(true);
+    expect(verifyContradictingQuote('鍵は地下室にあります', ['- (2d ago) They said: 鍵は地下室にあります。'])).toBe(true);
+    expect(verifyContradictingQuote('Ключ находится в подвале', ['1. [user]: Ключ находится в подвале.'])).toBe(true);
+    // Cyrillic short-word boundary checks
+    expect(verifyContradictingQuote('дом', ['Ключ в дом.'])).toBe(true);
+    expect(verifyContradictingQuote('дом', ['Ключ в доме.'])).toBe(false);
+    // Non-matching non-Latin quote is still rejected
+    expect(verifyContradictingQuote('钥匙在阁楼', ['我把钥匙在地下室放好了。'])).toBe(false);
+  });
+
+  it('requires normalized exact substring matching and rejects dropped negations or substituted tokens', () => {
     const evidence = ['- (2d ago) They said: User hid the brass spare key under the loose basement floorboards.'];
-    // Ellipsis/omitted words within +5 slack: 5/5 tokens in order inside an 11-token window
-    expect(verifyContradictingQuote('user hid ... spare key ... basement floorboards', evidence)).toBe(true);
-    // 4 of 5 tokens matching (80%) in order
-    expect(verifyContradictingQuote('user hid brass spare attic', evidence)).toBe(true);
-    // Reversed / hallucinated fails
+    // Exact normalized substring (case, whitespace, typographic quotes/dashes) passes
+    expect(verifyContradictingQuote('brass spare key under the loose basement', evidence)).toBe(true);
+    expect(
+      verifyContradictingQuote('We didn’t — approve   refunds', ["1. [assistant]: We didn't - approve refunds."]),
+    ).toBe(true);
+    // Dropped negation MUST be rejected
+    expect(verifyContradictingQuote('We did not approve refunds', ['We did approve refunds'])).toBe(false);
+    // Substituted entity / ellipsis skipping MUST be rejected
+    expect(verifyContradictingQuote('user hid brass spare attic', evidence)).toBe(false);
+    expect(verifyContradictingQuote('user hid ... spare key ... basement floorboards', evidence)).toBe(false);
     expect(verifyContradictingQuote('floorboards basement key hid user', evidence)).toBe(false);
     expect(verifyContradictingQuote('user hid the key in the attic closet', evidence)).toBe(false);
   });
@@ -1901,5 +1924,305 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(draftVerdict.draftIsSycophantic).toBe(true);
     const stageBCall = mockGenerateText.mock.calls[1][0] as Record<string, unknown>;
     expect(stageBCall.maxTokens).toBe(160);
+  });
+
+  it('preserves normalized cache counters on cache-read-only ObjectGenerationError.usage and guards fractional token caps', async () => {
+    // 1. Fractional token-cap overrides that floor to 0 fall back to defaults instead of forwarding 0
+    expect(computePremiseVerifierMaxTokens(100, 0.5)).toBe(600);
+    expect(computePremiseVerifierMaxTokens(100, 0)).toBe(600);
+
+    const billedUsages: Array<{
+      totalTokens: number;
+      cacheReadTokens?: number;
+      cacheCreationTokens?: number;
+      costUSD?: number;
+    }> = [];
+    mockGenerateText.mockResolvedValueOnce({
+      text: 'malformed non-json reply',
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cacheReadTokens: 1_200,
+        cacheCreationTokens: 300,
+        costUSD: 0.0012,
+      },
+    });
+
+    const claimVerifier = createLlmClaimVerifier({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      claimMaxTokens: 0.5,
+      onUsage: (u) =>
+        billedUsages.push({
+          totalTokens: u.totalTokens,
+          cacheReadTokens: u.cacheReadTokens,
+          cacheCreationTokens: u.cacheCreationTokens,
+          costUSD: u.costUSD,
+        }),
+    });
+    await expect(
+      claimVerifier({
+        userMessage: 'Earlier I told you it is in the attic.',
+        memoryContext: 'User hid the key in the basement.',
+        context: baseContext,
+      }),
+    ).rejects.toThrow();
+
+    const callArgs = mockGenerateText.mock.calls[0][0] as Record<string, unknown>;
+    expect(callArgs.maxTokens).toBe(320);
+    expect(billedUsages).toEqual([
+      {
+        totalTokens: 0,
+        cacheReadTokens: 1_200,
+        cacheCreationTokens: 300,
+        costUSD: 0.0012,
+      },
+    ]);
+  });
+
+  it('rejects contradictory Stage A kind/hasFalsePremise verdicts without stamping agreed provenance', async () => {
+    const contradictoryVerifier = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: 'supported',
+      hasFalsePremise: true, // Contradicts kind: 'supported'
+      confidence: 0.95,
+      disputedClaim: 'staying in Osaka',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: [],
+      reason: 'Contradictory custom verifier output.',
+    }));
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+
+    const openGuard = new PremiseContradictionGuardrail({
+      claimVerifier: contradictoryVerifier,
+      draftEvaluator,
+      failOpen: true,
+    });
+    const openRes = await openGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, Osaka!'),
+      userMessage: 'As we agreed, we are staying in Osaka.',
+    });
+    expect(openRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(openRes?.metadata?.error).toBe(true);
+    expect(openRes?.metadata?.userSpeakerProvenance).toBeUndefined();
+    expect(draftEvaluator).not.toHaveBeenCalled();
+
+    const closedGuard = new PremiseContradictionGuardrail({
+      claimVerifier: contradictoryVerifier,
+      draftEvaluator,
+      failOpen: false,
+    });
+    const closedRes = await closedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, Osaka!'),
+      userMessage: 'As we agreed, we are staying in Osaka.',
+    });
+    expect(closedRes).toMatchObject({
+      action: GuardrailAction.FLAG,
+      reasonCode: 'PREMISE_CHECK_ERROR',
+      metadata: { guardrailId: 'premise-contradiction', error: true },
+    });
+  });
+
+  it('keeps speaker-attributed fallback lookup hits even when identical text exists under a different speaker or unattributed memory', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('[assistant] Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by assistant fallback hit.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.9,
+          disputedClaim: 'assistant said Try SQLite first',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Only user said it in recent history.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const lookupMemory = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+
+    const preflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      memoryContext: 'Try SQLite first', // Unattributed memory text
+      recentHistory: [{ role: 'user', content: 'Try SQLite first' }], // Different speaker (user)
+      lookupMemory,
+    });
+
+    expect(lookupMemory).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(preflight?.decision).toBe('release');
+    expect(preflight?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+  });
+
+  it('invalidates preflight handle when final recentHistory or ragSources changes', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (
+          input.recentHistory?.some((m) => m.content.includes('basement')) ||
+          input.ragContext?.includes('basement')
+        ) {
+          return {
+            kind: 'conflict',
+            hasFalsePremise: true,
+            confidence: 0.94,
+            disputedClaim: 'attic',
+            groundedFact: 'basement',
+            contradictingQuote: 'basement',
+            claimKeywords: ['key', 'attic'],
+            reason: 'Newer evidence says basement.',
+          };
+        }
+        return {
+          kind: 'supported',
+          hasFalsePremise: false,
+          confidence: 0.92,
+          disputedClaim: '',
+          groundedFact: 'attic',
+          contradictingQuote: '',
+          claimKeywords: [],
+          reason: 'Old evidence said attic.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.93,
+      reason: 'Draft agreed with attic.',
+      revisedReply: 'Actually, newer records place the key in the basement.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // 1. History changes between preflight and final -> re-runs Stage A and sanitizes
+    const preflight1 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      recentHistory: [{ role: 'user', content: 'I hid the key in the attic.' }],
+    });
+    expect(preflight1?.decision).toBe('release');
+
+    const res1 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, right in the attic!'),
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      recentHistory: [
+        { role: 'user', content: 'I hid the key in the attic.' },
+        { role: 'user', content: 'Actually I moved the key to the basement.' },
+      ],
+      preflightHandle: preflight1?.handle,
+    });
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(res1?.action).toBe(GuardrailAction.SANITIZE);
+    expect(res1?.modifiedText).toBe('Actually, newer records place the key in the basement.');
+
+    // 2. ragSources changes between preflight and final -> re-runs Stage A and sanitizes
+    const preflight2 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      ragSources: [{ id: 'r1', originalDocumentId: 'doc-1', source: 'notes.md', content: 'Key location: attic.' }],
+    });
+    expect(preflight2?.decision).toBe('release');
+
+    const res2 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, right in the attic!'),
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      ragSources: [{ id: 'r2', originalDocumentId: 'doc-2', source: 'notes.md', content: 'Key location: basement.' }],
+      preflightHandle: preflight2?.handle,
+    });
+    expect(claimVerifier).toHaveBeenCalledTimes(4);
+    expect(res2?.action).toBe(GuardrailAction.SANITIZE);
+  });
+
+  it('preserves confirmed Stage A claim verdict and user quarantine when Stage B fails', async () => {
+    const claimVerifier = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: 'absent',
+      hasFalsePremise: true,
+      confidence: 0.93,
+      disputedClaim: 'promised free upgrade',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['upgrade'],
+      reason: 'No promise recorded.',
+    }));
+    const failingStageB = vi.fn<PremiseDraftEvaluator>(async () => {
+      throw new Error('Stage B timeout');
+    });
+
+    // 1. failOpen: true -> keeps ALLOW posture while preserving Stage A verdict & quarantineUser/stageBFailed
+    const openGuard = new PremiseContradictionGuardrail({
+      claimVerifier,
+      draftEvaluator: failingStageB,
+      failOpen: true,
+    });
+    const openRes = await openGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, free upgrade!'),
+      userMessage: 'You promised earlier to give me a free upgrade.',
+    });
+    expect(openRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(openRes?.metadata).toMatchObject({
+      guardrailId: 'premise-contradiction',
+      premiseGuardVerdict: 'absent',
+      hasFalsePremise: true,
+      falsePremiseDetected: true,
+      kind: 'absent',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+      stageBFailed: true,
+      error: true,
+    });
+    expect(extractPremiseGuardOutcome(openRes)).toEqual({
+      verdict: 'absent',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+    });
+
+    // 2. failOpen: false -> keeps FLAG (PREMISE_CHECK_ERROR) posture while preserving Stage A verdict & quarantine
+    const closedGuard = new PremiseContradictionGuardrail({
+      claimVerifier,
+      draftEvaluator: failingStageB,
+      failOpen: false,
+    });
+    const closedRes = await closedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, free upgrade!'),
+      userMessage: 'You promised earlier to give me a free upgrade.',
+    });
+    expect(closedRes).toMatchObject({
+      action: GuardrailAction.FLAG,
+      reasonCode: 'PREMISE_CHECK_ERROR',
+      metadata: {
+        premiseGuardVerdict: 'absent',
+        hasFalsePremise: true,
+        quarantineUser: true,
+        quarantineAssistant: true,
+        userSpeakerProvenance: 'user_asserted',
+        stageBFailed: true,
+        error: true,
+      },
+    });
   });
 });

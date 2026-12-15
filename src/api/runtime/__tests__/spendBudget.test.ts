@@ -164,6 +164,37 @@ describe('SpendBudget', () => {
     release();
     expect(() => sharedParent.assertCanSpend(0.02, 1000, 'freed')).not.toThrow();
   });
+
+  it('applies reserveInFlight to cumulative session/daily caps without inflating the single-operation cap', () => {
+    const guard = new CostGuard({
+      maxSingleOperationCostUsd: 0.01,
+      maxSessionCostUsd: 0.02,
+      maxDailyCostUsd: 0.025,
+    });
+    const parentBudget = new SpendBudget({ maxCostUSD: 0.02, guard, budgetId: 'op-parent' });
+    const childBudget = new SpendBudget({ maxCostUSD: 0.02, parent: parentBudget });
+
+    // First $0.006 call is reserved in-flight
+    const release1 = childBudget.reserveInFlight(0.006, 100);
+    // Second concurrent $0.006 call fits both the $0.01 single-operation cap ($0.006 <= $0.01)
+    // and the $0.02 cumulative session cap ($0.012 <= $0.02)
+    expect(() => childBudget.assertCanSpend(0.006, 100, 'second.concurrent')).not.toThrow();
+
+    const release2 = childBudget.reserveInFlight(0.006, 100);
+    // Third $0.009 call fits single-operation cap ($0.009 <= $0.01) but fails cumulative session cap ($0.021 > $0.02)
+    expect(thrownBy(() => childBudget.assertCanSpend(0.009, 100, 'third.session'))).toMatchObject({
+      name: 'CostCapExceededError',
+      capType: 'session',
+    });
+    // Single $0.011 call still fails the single-operation cap even when cumulative session has room
+    release2();
+    expect(thrownBy(() => childBudget.assertCanSpend(0.011, 100, 'too.big.single'))).toMatchObject({
+      name: 'CostCapExceededError',
+      capType: 'single_operation',
+    });
+
+    release1();
+  });
 });
 
 describe('bothBudgets', () => {

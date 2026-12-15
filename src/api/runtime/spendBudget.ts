@@ -530,7 +530,34 @@ export class SpendBudget {
     }
     // A call allowed without a price row is checked as costing nothing, so a budget already past its cap (through a
     // cost a provider reported, or one recorded from outside) still stops it.
-    const verdict = this.guard.canAfford(this.id, this.inFlightUSD + (estimateUSD ?? 0));
+    // Keep outstanding in-flight reservations separate from the single-operation cap: check the single-operation
+    // limit against only this call's estimate, then apply in-flight reservations to cumulative session & daily caps.
+    const callUSD = estimateUSD ?? 0;
+    let verdict = this.guard.canAfford(this.id, callUSD);
+    if (verdict.allowed && this.inFlightUSD > 0) {
+      const snapshot = this.guard.getSnapshot(this.id);
+      const projectedSession = snapshot.sessionCostUsd + this.inFlightUSD + callUSD;
+      if (projectedSession > snapshot.sessionLimit) {
+        verdict = {
+          allowed: false,
+          capType: 'session',
+          reason: `Session cost $${projectedSession.toFixed(4)} would exceed limit $${snapshot.sessionLimit.toFixed(2)}`,
+          currentCostUsd: snapshot.sessionCostUsd + this.inFlightUSD,
+          limitUsd: snapshot.sessionLimit,
+        };
+      } else {
+        const projectedDaily = snapshot.dailyCostUsd + this.inFlightUSD + callUSD;
+        if (projectedDaily > snapshot.dailyLimit) {
+          verdict = {
+            allowed: false,
+            capType: 'daily',
+            reason: `Daily cost $${projectedDaily.toFixed(4)} would exceed limit $${snapshot.dailyLimit.toFixed(2)}`,
+            currentCostUsd: snapshot.dailyCostUsd + this.inFlightUSD,
+            limitUsd: snapshot.dailyLimit,
+          };
+        }
+      }
+    }
     if (verdict.allowed) return;
     const capType = verdict.capType ?? 'session';
     this.refuse({ budgetId: this.id, capType, what, reason: verdict.reason ?? 'the budget is spent' }, () => {
