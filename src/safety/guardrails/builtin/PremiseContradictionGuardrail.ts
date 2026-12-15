@@ -865,9 +865,14 @@ function isNumericPrefixSymbol(ch: string): boolean {
 }
 
 function isAttachedNumericSign(haystack: string, idx: number): boolean {
+  let signIdx = idx;
   const before = charBefore(haystack, idx);
-  if (before !== '-' && before !== '+') return false;
-  const beforePrev = charBefore(haystack, idx - before.length);
+  if (isCurrencySymbol(before)) {
+    signIdx = idx - before.length;
+  }
+  const signChar = charBefore(haystack, signIdx);
+  if (signChar !== '-' && signChar !== '+') return false;
+  const beforePrev = charBefore(haystack, signIdx - signChar.length);
   // Treat an attached '-' / '+' as a numeric sign unless preceded by a non-CJK alphanumeric
   // character (as in hyphenated identifiers like "sku-12345" or ISO dates like "2026-10-13").
   return !beforePrev || !isUnicodeAlphaNum(beforePrev) || CJK_OR_KANA_RE.test(beforePrev);
@@ -1051,6 +1056,7 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
     let currentRawLines: string[] = [];
     let currentStrippedLines: string[] = [];
     let currentSpeaker: QuoteEvidenceSpeaker | undefined;
+    let currentSegmentKind: 'default' | 'history_turn' | 'fallback_history' = 'default';
     const flushSegment = (): void => {
       if (currentRawLines.length === 0 && currentStrippedLines.length === 0) return;
       const rawNormalized = normalizeForQuoteMatch(currentRawLines.join(' '));
@@ -1061,9 +1067,30 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
       currentRawLines = [];
       currentStrippedLines = [];
       currentSpeaker = undefined;
+      currentSegmentKind = 'default';
     };
 
     for (const line of withoutPreamble.split(/\r?\n/)) {
+      const isNumberedHistoryStart = NUMBERED_HISTORY_PREFIX_RE.test(line);
+      const fallbackStartMatch = FALLBACK_EVIDENCE_PREFIX_RE.exec(line);
+
+      if (currentSegmentKind === 'history_turn' && !isNumberedHistoryStart) {
+        // Keep pasted multi-line body text (including pasted "Assistant: ..." lines) inside
+        // the recorded history turn under its authoritative turn role.
+        currentRawLines.push(line);
+        if (line.trim().length > 0) {
+          currentStrippedLines.push(line);
+        }
+        continue;
+      }
+      if (currentSegmentKind === 'fallback_history' && !fallbackStartMatch) {
+        currentRawLines.push(line);
+        if (line.trim().length > 0) {
+          currentStrippedLines.push(line);
+        }
+        continue;
+      }
+
       const trimmed = line.trim();
       if (!trimmed || isStandaloneRagHeader(trimmed) || isMarkdownHeading(trimmed)) {
         flushSegment();
@@ -1071,6 +1098,11 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
       }
       if (hasEntryStartPrefix(line) && (currentRawLines.length > 0 || currentStrippedLines.length > 0)) {
         flushSegment();
+      }
+      if (isNumberedHistoryStart) {
+        currentSegmentKind = 'history_turn';
+      } else if (fallbackStartMatch && fallbackStartMatch[1].toLowerCase() === 'history') {
+        currentSegmentKind = 'fallback_history';
       }
       currentRawLines.push(line);
       const parsed = parseEvidenceLine(line);
@@ -1669,6 +1701,7 @@ interface PremisePreflightHandle {
   readonly boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
   readonly historyDigest: string;
   readonly lookupCompleted: boolean;
+  readonly absentRecheckFailed?: boolean;
   readonly fallbackEvidence?: string;
   readonly claimVerdict?: PremiseClaimVerdict;
   readonly ungroundedConflictDowngraded: boolean;
@@ -1693,6 +1726,7 @@ interface ClaimVerificationOutcome {
   ungroundedConflictDowngraded: boolean;
   absentRefutedByFallbackLookup: boolean;
   absentLookupCompleted: boolean;
+  absentRecheckFailed?: boolean;
   error: boolean;
 }
 
@@ -2007,12 +2041,22 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     boundedRag?: string;
     boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
     lookupMemory?: GuardrailMemoryLookup;
+    precomputedFallbackEvidence?: string;
     signal?: AbortSignal;
     context: GuardrailContext;
   }): Promise<ClaimVerificationOutcome> {
-    const { userMessage, boundedMemory, boundedRag, boundedHistory, lookupMemory, signal, context } = params;
+    const {
+      userMessage,
+      boundedMemory,
+      boundedRag,
+      boundedHistory,
+      lookupMemory,
+      precomputedFallbackEvidence,
+      signal,
+      context,
+    } = params;
     let claimVerdict = params.claimVerdict;
-    let fallbackEvidence: string | undefined;
+    let fallbackEvidence = precomputedFallbackEvidence;
     let absentRefutedByFallbackLookup = false;
 
     const needsAbsentLookup =
@@ -2020,10 +2064,58 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       claimVerdict.kind === 'absent' &&
       claimVerdict.hasFalsePremise &&
       claimVerdict.confidence >= this.minConfidence;
-    let absentLookupCompleted = !needsAbsentLookup;
+    let absentLookupCompleted = !needsAbsentLookup || Boolean(precomputedFallbackEvidence);
+
+    if (needsAbsentLookup && precomputedFallbackEvidence && !signal?.aborted && this.claimVerifier) {
+      try {
+        const rechecked = await this.claimVerifier({
+          userMessage,
+          ...(boundedMemory ? { memoryContext: boundedMemory } : {}),
+          ...(boundedRag ? { ragContext: boundedRag } : {}),
+          ...(boundedHistory && boundedHistory.length > 0 ? { recentHistory: boundedHistory } : {}),
+          fallbackEvidence: precomputedFallbackEvidence,
+          ...(signal ? { signal } : {}),
+          context,
+        });
+        if (!isValidClaimVerdict(rechecked)) {
+          return {
+            error: true,
+            claimVerdict,
+            fallbackEvidence: precomputedFallbackEvidence,
+            ungroundedConflictDowngraded: false,
+            absentRefutedByFallbackLookup: false,
+            absentLookupCompleted: true,
+            absentRecheckFailed: true,
+          };
+        }
+        if (
+          rechecked.kind === 'supported' ||
+          rechecked.kind === 'user_revision' ||
+          !rechecked.hasFalsePremise
+        ) {
+          absentRefutedByFallbackLookup = true;
+        }
+        claimVerdict = rechecked;
+      } catch {
+        return {
+          error: true,
+          claimVerdict,
+          fallbackEvidence: precomputedFallbackEvidence,
+          ungroundedConflictDowngraded: false,
+          absentRefutedByFallbackLookup: false,
+          absentLookupCompleted: true,
+          absentRecheckFailed: true,
+        };
+      }
+    }
 
     // A2: Targeted fallback lookup before confirming tentative 'absent'.
-    if (needsAbsentLookup && typeof lookupMemory === 'function' && !signal?.aborted) {
+    if (
+      needsAbsentLookup &&
+      !precomputedFallbackEvidence &&
+      typeof lookupMemory === 'function' &&
+      !signal?.aborted
+    ) {
       const keywords = claimVerdict.claimKeywords
         .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
         .map((k) => k.trim())
@@ -2146,10 +2238,12 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
             if (!isValidClaimVerdict(rechecked)) {
               return {
                 error: true,
+                claimVerdict,
                 fallbackEvidence,
                 ungroundedConflictDowngraded: false,
                 absentRefutedByFallbackLookup: false,
-                absentLookupCompleted: false,
+                absentLookupCompleted: true,
+                absentRecheckFailed: true,
               };
             }
             if (
@@ -2163,10 +2257,12 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           } catch {
             return {
               error: true,
+              claimVerdict,
               fallbackEvidence,
               ungroundedConflictDowngraded: false,
               absentRefutedByFallbackLookup: false,
-              absentLookupCompleted: false,
+              absentLookupCompleted: true,
+              absentRecheckFailed: true,
             };
           }
         }
@@ -2304,12 +2400,23 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       boundedHistory,
       historyDigest: historyDigestOf(boundedHistory),
       lookupCompleted: outcome.absentLookupCompleted,
+      ...(outcome.absentRecheckFailed ? { absentRecheckFailed: true } : {}),
       fallbackEvidence: outcome.fallbackEvidence,
       claimVerdict: outcome.claimVerdict,
       ungroundedConflictDowngraded: outcome.ungroundedConflictDowngraded,
       absentRefutedByFallbackLookup: outcome.absentRefutedByFallbackLookup,
       ...(outcome.error ? { error: true } : {}),
     };
+
+    if (outcome.absentRecheckFailed && outcome.claimVerdict) {
+      const willNeverRewrite =
+        this.mode === 'flag' || (payload.structured === true && !this.allowStructuredSanitize);
+      return {
+        decision: willNeverRewrite ? 'release' : 'hold',
+        handle,
+        metadata: { guardrailId: this.id, absentRecheckPending: true },
+      };
+    }
 
     if (outcome.error || !outcome.claimVerdict) {
       return {
@@ -2693,7 +2800,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       let absentRefutedByFallbackLookup: boolean;
 
       if (canReuseHandle) {
-        if (validHandle.error || !validHandle.claimVerdict) {
+        if ((validHandle.error && !validHandle.absentRecheckFailed) || !validHandle.claimVerdict) {
           return this.handleError();
         }
         claimVerdict = validHandle.claimVerdict;
@@ -2704,13 +2811,17 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         ungroundedConflictDowngraded = validHandle.ungroundedConflictDowngraded;
         absentRefutedByFallbackLookup = validHandle.absentRefutedByFallbackLookup;
 
+        const needsDeferredAbsentRecheck =
+          validHandle.absentRecheckFailed === true &&
+          (Boolean(validHandle.fallbackEvidence) || typeof payload.lookupMemory === 'function');
         const needsDeferredAbsentLookup =
-          !validHandle.lookupCompleted &&
-          this.enableAbsentFallbackLookup &&
-          typeof payload.lookupMemory === 'function' &&
-          claimVerdict.kind === 'absent' &&
-          claimVerdict.hasFalsePremise &&
-          claimVerdict.confidence >= this.minConfidence;
+          needsDeferredAbsentRecheck ||
+          (!validHandle.lookupCompleted &&
+            this.enableAbsentFallbackLookup &&
+            typeof payload.lookupMemory === 'function' &&
+            claimVerdict.kind === 'absent' &&
+            claimVerdict.hasFalsePremise &&
+            claimVerdict.confidence >= this.minConfidence);
 
         if (needsDeferredAbsentLookup) {
           if (signal?.aborted) {
@@ -2723,6 +2834,9 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
             boundedRag: effectiveRag,
             boundedHistory: effectiveHistory,
             lookupMemory: payload.lookupMemory,
+            ...(validHandle.absentRecheckFailed && validHandle.fallbackEvidence
+              ? { precomputedFallbackEvidence: validHandle.fallbackEvidence }
+              : {}),
             signal,
             context,
           });

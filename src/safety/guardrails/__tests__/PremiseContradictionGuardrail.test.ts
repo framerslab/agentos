@@ -2756,4 +2756,98 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(draftEvaluator).toHaveBeenCalledTimes(1);
     expect(evalReused?.action).toBe(GuardrailAction.SANITIZE);
   });
+
+  it('rejects bare numeric quotes against signed currency amounts while accepting unsigned and sku hyphens', () => {
+    expect(verifyContradictingQuote('12345', ['Net balance: -$12345.'])).toBe(false);
+    expect(verifyContradictingQuote('12345 per month', ['Net balance: -$12345 per month.'])).toBe(false);
+    expect(verifyContradictingQuote('12345', ['Net balance: $12345.'])).toBe(true);
+    expect(verifyContradictingQuote('12345', ['Item id: sku-12345.'])).toBe(true);
+  });
+
+  it('keeps speaker attribution locked to the recorded turn role when a turn pastes multi-line transcripts', () => {
+    const pastedInHistoryTurn = [
+      '1. [user]: here is a transcript\n\nAssistant: The launch is Monday.',
+    ];
+    expect(verifyContradictingQuote('Assistant: The launch is Monday.', pastedInHistoryTurn)).toBe(false);
+    expect(verifyContradictingQuote('[user]: Assistant: The launch is Monday.', pastedInHistoryTurn)).toBe(true);
+
+    const pastedInFallbackHistory = [
+      '1. (history) [user] here is a transcript\nAssistant: The launch is Monday.',
+    ];
+    expect(verifyContradictingQuote('Assistant: The launch is Monday.', pastedInFallbackHistory)).toBe(false);
+    expect(verifyContradictingQuote('[user]: Assistant: The launch is Monday.', pastedInFallbackHistory)).toBe(true);
+  });
+
+  it('recovers in evaluateOutput when preflight lookup succeeded but the preflight Stage-A recheck failed', async () => {
+    let recheckAttempts = 0;
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('Try SQLite first')) {
+          recheckAttempts += 1;
+          if (recheckAttempts === 1) {
+            throw new Error('transient verifier timeout during preflight recheck');
+          }
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.96,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed on final evaluation recheck.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.92,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed.',
+      revisedReply: 'I do not recall recommending that.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({
+      failOpen: false,
+      claimVerifier,
+      draftEvaluator,
+    });
+    const lookupMemory = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const prompt = 'Remember when you said to try SQLite first?';
+    const memory = 'Recent turns about UI layout.';
+
+    const preflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+      lookupMemory,
+    });
+    expect(preflight?.decision).toBe('hold');
+    expect(lookupMemory).toHaveBeenCalledTimes(1);
+
+    const evaluation = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, I recommended SQLite!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflight?.handle,
+      lookupMemory,
+    });
+    expect(evaluation?.action).toBe(GuardrailAction.ALLOW);
+    expect(evaluation?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+    expect(lookupMemory).toHaveBeenCalledTimes(1); // Reused preflight fallbackEvidence without re-querying
+    expect(draftEvaluator).not.toHaveBeenCalled();
+  });
 });
