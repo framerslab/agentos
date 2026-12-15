@@ -8,7 +8,9 @@
  *
  * The reranker names no model and calls no provider itself: `llmCallFn` decides which model and provider
  * answer, and receives `undefined` as `model` when `scoringModel` or `rankingModel` is not set. The request's
- * `modelId` and `params` are not read. Each call sends the query and the first 200 characters of each document.
+ * `modelId` is not read; `config.signal` (or `config.params.signal` when it is an `AbortSignal`) aborts remaining
+ * batches, cancels in-flight waits, and is forwarded as the optional fourth argument to `llmCallFn`. Each call sends
+ * the query and the first 200 characters of each document.
  *
  * The answer holds every scored document: the ones the ranking names, in its order, then the rest by their phase 1
  * score, cut to the request's `topN` when it sets one.
@@ -39,8 +41,13 @@ import type {
 
 /** Configuration for the LLM judge reranker. */
 export interface LlmJudgeRerankerConfig {
-  /** LLM call function: (systemPrompt, userPrompt, model?) → response text. */
-  llmCallFn: (system: string, user: string, model?: string) => Promise<string>;
+  /** LLM call function: (systemPrompt, userPrompt, model?, signal?) → response text. */
+  llmCallFn: (
+    system: string,
+    user: string,
+    model?: string,
+    signal?: AbortSignal,
+  ) => Promise<string>;
   /** Model for batch pointwise scoring (cheap). Passed to `llmCallFn` as given; undefined when not set. */
   scoringModel?: string;
   /** Model for listwise final ranking (better). Passed to `llmCallFn` as given; undefined when not set. */
@@ -69,6 +76,15 @@ const LISTWISE_SYSTEM = `You are a relevance ranker. Rank the documents by relev
 /** The reply text with a Markdown code fence around it removed. */
 function stripFence(raw: string): string {
   return raw.replace(/```json?\n?/g, '').replace(/```/g, '').trim();
+}
+
+/** Reject immediately with `signal.reason` when the caller's signal has aborted. */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason !== undefined
+      ? signal.reason
+      : new Error('LlmJudgeReranker: rerank aborted.');
+  }
 }
 
 /** Two-phase LLM-based reranker: batch pointwise + listwise top-K. */
@@ -110,12 +126,23 @@ export class LlmJudgeReranker implements IRerankerProvider {
    * the scores ordered the answer.
    */
   async rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
+    const signal =
+      config?.signal ??
+      (config?.params?.signal instanceof AbortSignal ? config.params.signal : undefined);
+    throwIfAborted(signal);
+
     const startedAt = Date.now();
     const timeoutMs = config.timeoutMs ?? this.timeoutMs;
     const documents = input.documents.slice(0, this.maxPointwiseDocuments);
 
     // Phase 1: batch pointwise scoring, best score first (the sort is stable, so a tie keeps the input order).
-    const { scored, scoringFailures } = await this.batchPointwiseScore(input.query, documents, timeoutMs);
+    const { scored, scoringFailures } = await this.batchPointwiseScore(
+      input.query,
+      documents,
+      timeoutMs,
+      signal,
+    );
+    throwIfAborted(signal);
     scored.sort((a, b) => b.score - a.score);
     const candidates = scored.slice(0, this.pointwiseTopK);
 
@@ -123,15 +150,19 @@ export class LlmJudgeReranker implements IRerankerProvider {
     let ranked: ScoredDocument[] = [];
     let listwiseFailed = false;
     if (candidates.length > 0) {
+      throwIfAborted(signal);
       try {
-        ranked = await this.listwiseRank(input.query, candidates, timeoutMs);
+        ranked = await this.listwiseRank(input.query, candidates, timeoutMs, signal);
       } catch {
+        throwIfAborted(signal);
         ranked = [];
       }
+      throwIfAborted(signal);
       // A ranking that failed, or that named none of the candidates (`[]`, or ids it was not given), ordered nothing.
       listwiseFailed = ranked.length === 0;
     }
 
+    throwIfAborted(signal);
     const placed = new Set(ranked);
     const ordered = [...ranked, ...scored.filter((doc) => !placed.has(doc))];
     const answered = typeof config.topN === 'number' ? ordered.slice(0, Math.max(0, config.topN)) : ordered;
@@ -155,27 +186,69 @@ export class LlmJudgeReranker implements IRerankerProvider {
     };
   }
 
-  /** One call of `llmCallFn`, refused when it runs past `timeoutMs`. */
-  private async call(system: string, user: string, model: string | undefined, timeoutMs: number): Promise<string> {
+  /** One call of `llmCallFn`, refused when it runs past `timeoutMs` or when `signal` aborts. */
+  private async call(
+    system: string,
+    user: string,
+    model: string | undefined,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    throwIfAborted(signal);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`LlmJudgeReranker: no answer within ${timeoutMs} ms.`)), timeoutMs);
-    });
+    let onAbort: (() => void) | undefined;
     try {
-      return await Promise.race([this.llmCallFn(system, user, model), timedOut]);
+      const timedOut = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`LlmJudgeReranker: no answer within ${timeoutMs} ms.`)),
+          timeoutMs,
+        );
+      });
+      const work =
+        signal !== undefined
+          ? this.llmCallFn(system, user, model, signal)
+          : this.llmCallFn(system, user, model);
+      // Guard against unhandled rejection if the timer or abort signal wins the race first.
+      work.catch(() => undefined);
+      throwIfAborted(signal);
+      const races: Array<Promise<string>> = [work, timedOut];
+      if (signal) {
+        const aborted = new Promise<never>((_resolve, reject) => {
+          onAbort = () =>
+            reject(
+              signal.reason !== undefined
+                ? signal.reason
+                : new Error('LlmJudgeReranker: rerank aborted.'),
+            );
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+        });
+        races.push(aborted);
+      }
+      const reply = await Promise.race(races);
+      throwIfAborted(signal);
+      return reply;
     } finally {
       clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
   /**
    * Phase 1: Score documents in batches. A batch whose call fails or does not parse scores 0, and so does a document
    * whose entry in the answer is missing or not a number; `scoringFailures` counts the documents scored that way.
+   * When `signal` aborts before or during a batch, throws immediately without issuing subsequent batch calls.
    */
   private async batchPointwiseScore(
     query: string,
     documents: RerankerInput['documents'],
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<{ scored: ScoredDocument[]; scoringFailures: number }> {
     const batches: RerankerInput['documents'][] = [];
     for (let i = 0; i < documents.length; i += this.batchSize) {
@@ -186,13 +259,14 @@ export class LlmJudgeReranker implements IRerankerProvider {
     let scoringFailures = 0;
 
     for (const batch of batches) {
+      throwIfAborted(signal);
       const docList = batch
         .map((d, i) => `[${i + 1}] ${d.content.slice(0, 200)}`)
         .join('\n');
       const userPrompt = `Query: "${query}"\n\nDocuments:\n${docList}`;
 
       try {
-        const raw = await this.call(POINTWISE_SYSTEM, userPrompt, this.scoringModel, timeoutMs);
+        const raw = await this.call(POINTWISE_SYSTEM, userPrompt, this.scoringModel, timeoutMs, signal);
         const parsed: unknown = JSON.parse(stripFence(raw));
         const scores: unknown[] = Array.isArray(parsed) ? parsed : [];
 
@@ -203,6 +277,7 @@ export class LlmJudgeReranker implements IRerankerProvider {
           results.push({ ...batch[i], score: given ? score : 0 });
         }
       } catch {
+        throwIfAborted(signal);
         scoringFailures += batch.length;
         for (const doc of batch) {
           results.push({ ...doc, score: 0 });
@@ -216,15 +291,21 @@ export class LlmJudgeReranker implements IRerankerProvider {
   /**
    * Phase 2: the candidates the ranking names, in its order, each once.
    *
-   * @throws {Error} When the call fails, runs past the timeout, or answers something other than a JSON array.
+   * @throws {Error} When the call fails, runs past the timeout, aborts, or answers something other than a JSON array.
    */
-  private async listwiseRank(query: string, candidates: ScoredDocument[], timeoutMs: number): Promise<ScoredDocument[]> {
+  private async listwiseRank(
+    query: string,
+    candidates: ScoredDocument[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<ScoredDocument[]> {
+    throwIfAborted(signal);
     const docList = candidates
       .map((d) => `[${d.id}] ${d.content.slice(0, 200)}`)
       .join('\n');
     const userPrompt = `Query: "${query}"\n\nDocuments:\n${docList}`;
 
-    const raw = await this.call(LISTWISE_SYSTEM, userPrompt, this.rankingModel, timeoutMs);
+    const raw = await this.call(LISTWISE_SYSTEM, userPrompt, this.rankingModel, timeoutMs, signal);
     const ranking: unknown = JSON.parse(stripFence(raw));
     if (!Array.isArray(ranking)) {
       throw new Error('LlmJudgeReranker: the ranking is not a JSON array.');

@@ -1,15 +1,30 @@
 /**
  * @file index.ts
- * @description Barrel exports for hybrid BM25 + dense retrieval
- * (Step 3 of the RAG stack sequenced rollout).
+ * @description Barrel exports for hybrid BM25 + dense retrieval.
  *
  * @module agentos/memory/retrieval/hybrid
  */
 
-export { HybridRetriever } from './HybridRetriever.js';
+export {
+  HybridRetriever,
+  DEFAULT_LOCAL_RERANK_SETTING,
+  computeTop5RrfMargin,
+  isHistoricalPriorQuery,
+  defaultKeywordFactGraphClassifier,
+} from './HybridRetriever.js';
 export type {
   HybridRetrieverOptions,
   HybridRetrieveOptions,
+  HybridCreateTieredOptions,
+  HybridEscalationConfig,
+  HybridLocalRerankStatus,
+  HybridSparseHydrationDiagnostics,
+  HybridEscalationDiagnostics,
+  BaseCognitiveRetrievalDiagnostics,
+  HybridRetrievalDiagnostics,
+  HybridRetrievalResult,
+  FactGraphClassification,
+  FactGraphQueryClassifier,
 } from './HybridRetriever.js';
 
 export { reciprocalRankFusion, fuseRankedLists } from './reciprocalRankFusion.js';
