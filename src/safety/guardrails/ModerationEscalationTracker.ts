@@ -1,0 +1,210 @@
+/**
+ * @module guardrails/ModerationEscalationTracker
+ *
+ * Atomic, tenant-scoped repeat-offender escalation tracker for live chat moderation.
+ * - Uses HMAC-SHA256 keyed sender pseudonyms (never stores raw handles or IPs).
+ * - Deduplicates by `messageId` so retries never double-count strikes.
+ * - Enforces sliding-window expiry and progressive cooldowns (`2 -> 60s slow-mode`,
+ *   `4 -> 15m mute`, `6 -> 30m quarantine + holdResult`) with opaque sender copy so evaders
+ *   cannot probe blocklists.
+ */
+import crypto from 'node:crypto';
+import { holdResult } from './guardrailDispatcher';
+import type { GuardrailEvaluationResult } from './IGuardrailService';
+
+export type EscalationTier = 'none' | 'slow_mode' | 'mute' | 'quarantine';
+
+export interface EscalationDecision {
+  tier: EscalationTier;
+  strikesInWindow: number;
+  blockedUntilMs: number | null;
+  retryAfterSec: number;
+  /** Opaque sender-facing copy (never discloses matched rule or word). */
+  senderMessage: string;
+  /** Attached when tier reaches `quarantine` for staff review / appeal queue. */
+  holdEvaluation?: GuardrailEvaluationResult;
+}
+
+export interface ModerationEscalationOptions {
+  /** Secret key for tenant-scoped sender HMAC pseudonyms. */
+  hmacSecret?: string;
+  /** Sliding strike window in ms. Default 15 minutes. */
+  windowMs?: number;
+  /** Strike thresholds. Default: slowMode=2, mute=4, quarantine=6. */
+  thresholds?: { slowMode?: number; mute?: number; quarantine?: number };
+  /** Cooldown durations in ms. Default: slowMode=60s, mute=15m, quarantine=30m. */
+  durationsMs?: { slowMode?: number; mute?: number; quarantine?: number };
+  /** Max tracked sender entries before oldest eviction. Default 10_000. */
+  maxEntries?: number;
+}
+
+interface SenderStrikeState {
+  strikes: Array<{ ts: number; messageId: string }>;
+  blockedUntilMs: number | null;
+  tier: EscalationTier;
+  lastSeenMs: number;
+}
+
+export const OPAQUE_SAFETY_BLOCK_MESSAGE = 'Not sent. This message breaks the chat safety rules.';
+
+export class ModerationEscalationTracker {
+  private readonly secret: string;
+  private readonly windowMs: number;
+  private readonly slowThreshold: number;
+  private readonly muteThreshold: number;
+  private readonly quarantineThreshold: number;
+  private readonly slowMs: number;
+  private readonly muteMs: number;
+  private readonly quarantineMs: number;
+  private readonly maxEntries: number;
+  private readonly entries = new Map<string, SenderStrikeState>();
+
+  constructor(opts: ModerationEscalationOptions = {}) {
+    this.secret = opts.hmacSecret || crypto.randomBytes(32).toString('hex');
+    this.windowMs = opts.windowMs ?? 15 * 60_000;
+    this.slowThreshold = opts.thresholds?.slowMode ?? 2;
+    this.muteThreshold = opts.thresholds?.mute ?? 4;
+    this.quarantineThreshold = opts.thresholds?.quarantine ?? 6;
+    this.slowMs = opts.durationsMs?.slowMode ?? 60_000;
+    this.muteMs = opts.durationsMs?.mute ?? 15 * 60_000;
+    this.quarantineMs = opts.durationsMs?.quarantine ?? 30 * 60_000;
+    this.maxEntries = opts.maxEntries ?? 10_000;
+  }
+
+  pseudonym(tenantId: string, senderId: string): string {
+    return crypto
+      .createHmac('sha256', this.secret)
+      .update(`${tenantId}:${senderId}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  /** Checks whether a sender is currently under an active escalation cooldown. */
+  checkStatus(tenantId: string, senderId: string, nowMs = Date.now()): EscalationDecision {
+    const key = this.pseudonym(tenantId, senderId);
+    const state = this.entries.get(key);
+    if (!state) {
+      return {
+        tier: 'none',
+        strikesInWindow: 0,
+        blockedUntilMs: null,
+        retryAfterSec: 0,
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+      };
+    }
+    this.pruneState(state, nowMs);
+    if (state.blockedUntilMs !== null && nowMs < state.blockedUntilMs) {
+      return {
+        tier: state.tier,
+        strikesInWindow: state.strikes.length,
+        blockedUntilMs: state.blockedUntilMs,
+        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+      };
+    }
+    if (state.strikes.length === 0) {
+      this.entries.delete(key);
+    }
+    return {
+      tier: 'none',
+      strikesInWindow: state.strikes.length,
+      blockedUntilMs: null,
+      retryAfterSec: 0,
+      senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+    };
+  }
+
+  /**
+   * Atomically records a moderation block for `(tenantId, senderId, messageId)`.
+   * Repeated calls with the same `messageId` are idempotent and never double-count.
+   */
+  recordStrike(
+    tenantId: string,
+    senderId: string,
+    messageId: string,
+    nowMs = Date.now()
+  ): EscalationDecision {
+    const key = this.pseudonym(tenantId, senderId);
+    let state = this.entries.get(key);
+    if (!state) {
+      if (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey) this.entries.delete(oldestKey);
+      }
+      state = { strikes: [], blockedUntilMs: null, tier: 'none', lastSeenMs: nowMs };
+      this.entries.set(key, state);
+    }
+
+    this.pruneState(state, nowMs);
+    state.lastSeenMs = nowMs;
+
+    // Idempotent per messageId
+    if (!state.strikes.some((s) => s.messageId === messageId)) {
+      state.strikes.push({ ts: nowMs, messageId });
+    }
+
+    const count = state.strikes.length;
+    if (count >= this.quarantineThreshold) {
+      state.tier = 'quarantine';
+      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + this.quarantineMs);
+      return {
+        tier: 'quarantine',
+        strikesInWindow: count,
+        blockedUntilMs: state.blockedUntilMs,
+        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+        holdEvaluation: holdResult('REPEAT_MODERATION_STRIKES', {
+          metadata: { strikesInWindow: count, tier: 'quarantine' },
+        }),
+      };
+    }
+
+    if (count >= this.muteThreshold) {
+      state.tier = 'mute';
+      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + this.muteMs);
+      return {
+        tier: 'mute',
+        strikesInWindow: count,
+        blockedUntilMs: state.blockedUntilMs,
+        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+      };
+    }
+
+    if (count >= this.slowThreshold) {
+      state.tier = 'slow_mode';
+      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + this.slowMs);
+      return {
+        tier: 'slow_mode',
+        strikesInWindow: count,
+        blockedUntilMs: state.blockedUntilMs,
+        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+      };
+    }
+
+    return {
+      tier: 'none',
+      strikesInWindow: count,
+      blockedUntilMs: state.blockedUntilMs && nowMs < state.blockedUntilMs ? state.blockedUntilMs : null,
+      retryAfterSec:
+        state.blockedUntilMs && nowMs < state.blockedUntilMs
+          ? Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000))
+          : 0,
+      senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+    };
+  }
+
+  /** Clears expired entries (e.g. on daily UTC wipe). */
+  clearAll(): void {
+    this.entries.clear();
+  }
+
+  private pruneState(state: SenderStrikeState, nowMs: number): void {
+    state.strikes = state.strikes.filter((s) => nowMs - s.ts <= this.windowMs);
+    if (state.blockedUntilMs !== null && nowMs >= state.blockedUntilMs) {
+      state.blockedUntilMs = null;
+      state.tier = 'none';
+    }
+  }
+}
