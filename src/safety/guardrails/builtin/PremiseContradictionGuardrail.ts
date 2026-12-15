@@ -400,11 +400,13 @@ const NARRATIVE_MEMORY_PREFIX_RE =
   /^\s*(?:just now|\d+[mhd]\s+ago|\d+\s+days\s+ago|in\s+\d+[mhd]|in\s+\d+\s+days)(?:,\s*[+-]?\d{4,6}-\d{2}-\d{2})?:\s*/i;
 const SPEAKER_PREFIX_RE = /^\s*(?:They said|You said|User asserted|Agreed):\s*/i;
 const USER_SPEAKER_PREFIX_RE = /^\s*(?:They said|User asserted|Agreed):\s*/i;
+const USER_ONLY_SPEAKER_PREFIX_RE = /^\s*(?:They said|User asserted):\s*/i;
+const AGREED_SPEAKER_PREFIX_RE = /^\s*Agreed:\s*/i;
 const ASSISTANT_SPEAKER_PREFIX_RE = /^\s*You said:\s*/i;
-const NUMBERED_HISTORY_PREFIX_RE = /^\s*\d+\.\s*\[(?:user|assistant|system|tool)\]:\s*/i;
+const NUMBERED_HISTORY_PREFIX_RE = /^\s*\d+\.\s*\[(user|assistant|system|tool)\]:\s*/i;
 const FALLBACK_EVIDENCE_PREFIX_RE =
-  /^\s*\d+\.\s*\((?:history|memory_exact|memory_assistant)\)(?:\s+\[(?:user|assistant|system|tool)\])?\s+/i;
-const TRANSCRIPT_ROLE_PREFIX_RE = /^\s*(?:\[(?:user|assistant|system|tool)\]|(?:user|assistant|system|tool)):\s*/i;
+  /^\s*\d+\.\s*\((history|memory_exact|memory_assistant)\)(?:\s+\[(user|assistant|system|tool)\])?\s+/i;
+const TRANSCRIPT_ROLE_PREFIX_RE = /^\s*(?:\[(user|assistant|system|tool)\]|(user|assistant|system|tool)):\s*/i;
 const PLAIN_BULLET_PREFIX_RE = /^\s*[-*•]\s+/;
 const UNICODE_LETTER_OR_NUMBER_RE = /[\p{L}\p{N}]/u;
 const UNICODE_NUMBER_RE = /\p{N}/u;
@@ -712,11 +714,83 @@ function stripOuterFormattingPrefixes(line: string): string {
   return line;
 }
 
-function stripEvidenceLinePrefixes(line: string): string | null {
+type QuoteEvidenceSpeaker = 'user' | 'assistant' | 'system' | 'tool' | 'agreed';
+
+function extractMemorySpeakerPrefix(text: string): { speaker?: QuoteEvidenceSpeaker; stripped: string } {
+  if (ASSISTANT_SPEAKER_PREFIX_RE.test(text)) {
+    return { speaker: 'assistant', stripped: text.replace(ASSISTANT_SPEAKER_PREFIX_RE, '') };
+  }
+  if (USER_ONLY_SPEAKER_PREFIX_RE.test(text)) {
+    return { speaker: 'user', stripped: text.replace(USER_ONLY_SPEAKER_PREFIX_RE, '') };
+  }
+  if (AGREED_SPEAKER_PREFIX_RE.test(text)) {
+    return { speaker: 'agreed', stripped: text.replace(AGREED_SPEAKER_PREFIX_RE, '') };
+  }
+  return { stripped: text };
+}
+
+function parseEvidenceLine(line: string): { speaker?: QuoteEvidenceSpeaker; stripped: string | null } {
   const trimmed = line.trim();
-  if (!trimmed) return '';
-  if (isStandaloneRagHeader(trimmed)) return null;
-  return stripOuterFormattingPrefixes(line).replace(SPEAKER_PREFIX_RE, '');
+  if (!trimmed) return { stripped: '' };
+  if (isStandaloneRagHeader(trimmed)) return { stripped: null };
+
+  // Transcript role prefixes carry authoritative speaker; preserve spoken body verbatim.
+  const numberedMatch = NUMBERED_HISTORY_PREFIX_RE.exec(line);
+  if (numberedMatch) {
+    return {
+      speaker: numberedMatch[1].toLowerCase() as QuoteEvidenceSpeaker,
+      stripped: line.slice(numberedMatch[0].length),
+    };
+  }
+  const roleMatch = TRANSCRIPT_ROLE_PREFIX_RE.exec(line);
+  if (roleMatch) {
+    const role = (roleMatch[1] ?? roleMatch[2]).toLowerCase() as QuoteEvidenceSpeaker;
+    return {
+      speaker: role,
+      stripped: line.slice(roleMatch[0].length),
+    };
+  }
+
+  // Fallback lookup entries may carry an explicit [role] tag plus an optional memory metadata prefix.
+  const fallbackMatch = FALLBACK_EVIDENCE_PREFIX_RE.exec(line);
+  if (fallbackMatch) {
+    const source = fallbackMatch[1].toLowerCase();
+    const explicitRole = fallbackMatch[2]?.toLowerCase() as QuoteEvidenceSpeaker | undefined;
+    const afterOuter = line.slice(fallbackMatch[0].length);
+    if (source === 'history') {
+      return {
+        speaker: explicitRole,
+        stripped: afterOuter,
+      };
+    }
+    if (explicitRole === 'assistant') {
+      return {
+        speaker: 'assistant',
+        stripped: afterOuter.replace(ASSISTANT_SPEAKER_PREFIX_RE, ''),
+      };
+    }
+    if (explicitRole === 'user') {
+      return {
+        speaker: 'user',
+        stripped: afterOuter.replace(USER_SPEAKER_PREFIX_RE, ''),
+      };
+    }
+    const inner = extractMemorySpeakerPrefix(afterOuter);
+    return {
+      speaker: explicitRole ?? inner.speaker,
+      stripped: inner.stripped,
+    };
+  }
+
+  let afterOuter = line;
+  if (STRUCTURED_MEMORY_PREFIX_RE.test(line)) {
+    afterOuter = line.replace(STRUCTURED_MEMORY_PREFIX_RE, '');
+  } else if (EMOTIONAL_MEMORY_PREFIX_RE.test(line)) {
+    afterOuter = line.replace(EMOTIONAL_MEMORY_PREFIX_RE, '');
+  } else if (NARRATIVE_MEMORY_PREFIX_RE.test(line)) {
+    afterOuter = line.replace(NARRATIVE_MEMORY_PREFIX_RE, '');
+  }
+  return extractMemorySpeakerPrefix(afterOuter);
 }
 
 function stripTrailingSentencePunctuation(text: string): string {
@@ -782,14 +856,33 @@ function isUnicodeDigit(ch: string): boolean {
   return ch.length > 0 && UNICODE_NUMBER_RE.test(ch);
 }
 
+function isCurrencySymbol(ch: string): boolean {
+  return ch === '$' || ch === '€' || ch === '£' || ch === '¥' || ch === '₹' || ch === '₩';
+}
+
+function isNumericPrefixSymbol(ch: string): boolean {
+  return isCurrencySymbol(ch) || ch === '#' || ch === '+' || ch === '-';
+}
+
+function isAttachedNumericSign(haystack: string, idx: number): boolean {
+  const before = charBefore(haystack, idx);
+  if (before !== '-' && before !== '+') return false;
+  const beforePrev = charBefore(haystack, idx - before.length);
+  // Treat an attached '-' / '+' as a numeric sign unless preceded by a non-CJK alphanumeric
+  // character (as in hyphenated identifiers like "sku-12345" or ISO dates like "2026-10-13").
+  return !beforePrev || !isUnicodeAlphaNum(beforePrev) || CJK_OR_KANA_RE.test(beforePrev);
+}
+
 function containsAtBoundary(haystack: string, needle: string): boolean {
   if (!needle) return false;
   const first = charAt(needle, 0);
+  const second = charAt(needle, first.length);
   const last = charBefore(needle, needle.length);
   const firstIsAlphaNum = isUnicodeAlphaNum(first);
   const lastIsAlphaNum = isUnicodeAlphaNum(last);
   const firstIsDigit = isUnicodeDigit(first);
   const lastIsDigit = isUnicodeDigit(last);
+  const checkAttachedSign = firstIsDigit || (isCurrencySymbol(first) && isUnicodeDigit(second));
 
   let idx = haystack.indexOf(needle);
   while (idx !== -1) {
@@ -801,6 +894,9 @@ function containsAtBoundary(haystack: string, needle: string): boolean {
     if (leftOk && firstIsDigit && (before === '.' || before === ',')) {
       const beforePrev = charBefore(haystack, idx - before.length);
       if (isUnicodeDigit(beforePrev)) leftOk = false;
+    }
+    if (leftOk && checkAttachedSign && isAttachedNumericSign(haystack, idx)) {
+      leftOk = false;
     }
 
     let rightOk = !after || (lastIsAlphaNum ? !isUnicodeAlphaNum(after) : !isUnicodeAlphaNum(after) && after !== last);
@@ -815,27 +911,8 @@ function containsAtBoundary(haystack: string, needle: string): boolean {
   return false;
 }
 
-function isNumericPrefixSymbol(ch: string): boolean {
-  return (
-    ch === '$' ||
-    ch === '€' ||
-    ch === '£' ||
-    ch === '¥' ||
-    ch === '₹' ||
-    ch === '₩' ||
-    ch === '#' ||
-    ch === '+' ||
-    ch === '-'
-  );
-}
-
-function matchesLongQuote(haystack: string, needle: string): boolean {
+function matchesWithNumericEdges(haystack: string, needle: string): boolean {
   if (!needle) return false;
-  // Any single-token quote containing a digit (e.g., "$12345", "123456", "$12,345.00", "12345m", "100%")
-  // uses the decimal-aware boundary matcher regardless of length.
-  if (!needle.includes(' ') && UNICODE_NUMBER_RE.test(needle) && !CJK_OR_KANA_RE.test(needle)) {
-    return containsAtBoundary(haystack, needle);
-  }
 
   const first = charAt(needle, 0);
   const second = charAt(needle, first.length);
@@ -843,7 +920,9 @@ function matchesLongQuote(haystack: string, needle: string): boolean {
   const penultimate = charBefore(needle, needle.length - last.length);
 
   const leftIsDigit = isUnicodeDigit(first);
+  const leftIsCurrency = isCurrencySymbol(first) && isUnicodeDigit(second);
   const leftIsNumericPrefix = !leftIsDigit && isNumericPrefixSymbol(first) && isUnicodeDigit(second);
+  const checkAttachedSign = leftIsDigit || leftIsCurrency;
   const rightIsDigit = isUnicodeDigit(last);
   const rightIsPercent = last === '%' && isUnicodeDigit(penultimate);
   const rightIsTrailingDecimalPunct = (last === '.' || last === ',') && isUnicodeDigit(penultimate);
@@ -878,6 +957,9 @@ function matchesLongQuote(haystack: string, needle: string): boolean {
         leftOk = false;
       }
     }
+    if (leftOk && checkAttachedSign && isAttachedNumericSign(haystack, idx)) {
+      leftOk = false;
+    }
 
     let rightOk = true;
     if (rightIsDigit) {
@@ -903,6 +985,16 @@ function matchesLongQuote(haystack: string, needle: string): boolean {
   return false;
 }
 
+function matchesLongQuote(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  // Any single-token non-CJK quote containing a digit (e.g., "$12345", "123456", "$12,345.00", "12345m", "100%")
+  // uses the full decimal- and sign-aware boundary matcher regardless of length.
+  if (!needle.includes(' ') && UNICODE_NUMBER_RE.test(needle) && !CJK_OR_KANA_RE.test(needle)) {
+    return containsAtBoundary(haystack, needle);
+  }
+  return matchesWithNumericEdges(haystack, needle);
+}
+
 /**
  * Deterministic programmatic grounding check for a Stage-A `contradictingQuote`.
  *
@@ -910,11 +1002,11 @@ function matchesLongQuote(haystack: string, needle: string): boolean {
  *   `\n## ` section header in linear time so memory usage instructions never count as evidence.
  * - Isolates each transcript turn, memory entry, fallback hit, and RAG section so a quote
  *   cannot span across separate turns while keeping whitespace normalization within a single
- *   line-wrapped turn; matches against BOTH the prefix-stripped view and the raw normalized view.
+ *   line-wrapped turn; enforces speaker-label consistency when the quote names a speaker.
  * - Rejects blank strings, bare 1-character tokens, and trivial stop-words; supports Unicode
- *   letters/numbers (including non-Latin scripts such as CJK and Cyrillic) and decimal-aware
- *   numeric/currency/unit boundary checks at any length (`$9` rejects `$9.99`, `$12345` rejects
- *   `$123456/mo.` while accepting `$12345/mo.`).
+ *   letters/numbers (including CJK unit-suffixed numbers like `5万円` / `123456円`) with
+ *   decimal- and sign-aware numeric/currency boundaries at any length (`$12345` rejects
+ *   `$123456/mo.`, `$12345.99/mo.`, and `-$12345` while accepting `$12345/mo.`).
  * - Requires normalized exact substring matching (never fuzzy token-drop matching, so dropped
  *   negations or substituted entities cannot pass).
  */
@@ -927,10 +1019,17 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
 
   const rawQuoteNorm = normalizeForQuoteMatch(unwrapped);
   const strippedQuoteLines: string[] = [];
+  let quoteSpeaker: QuoteEvidenceSpeaker | undefined;
   for (const line of unwrapped.split(/\r?\n/)) {
-    const stripped = stripEvidenceLinePrefixes(line);
-    if (stripped !== null && stripped.trim().length > 0) {
-      strippedQuoteLines.push(stripped);
+    const parsed = parseEvidenceLine(line);
+    if (parsed.speaker !== undefined) {
+      if (quoteSpeaker !== undefined && quoteSpeaker !== parsed.speaker) {
+        return false;
+      }
+      quoteSpeaker = parsed.speaker;
+    }
+    if (parsed.stripped !== null && parsed.stripped.trim().length > 0) {
+      strippedQuoteLines.push(parsed.stripped);
     }
   }
   const strippedQuoteNorm = normalizeForQuoteMatch(strippedQuoteLines.join(' '));
@@ -943,7 +1042,7 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
   if (!UNICODE_LETTER_OR_NUMBER_RE.test(qCompact)) return false;
   if (TRIVIAL_QUOTE_STOPWORDS.has(qCompact)) return false;
 
-  const views: Array<{ rawNormalized: string; strippedNormalized: string }> = [];
+  const views: Array<{ rawNormalized: string; strippedNormalized: string; speaker?: QuoteEvidenceSpeaker }> = [];
   for (const rawEvidence of evidenceTexts) {
     if (typeof rawEvidence !== 'string' || !rawEvidence.trim()) continue;
     const withoutPreamble = stripMemoryPreamble(rawEvidence);
@@ -951,15 +1050,17 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
 
     let currentRawLines: string[] = [];
     let currentStrippedLines: string[] = [];
+    let currentSpeaker: QuoteEvidenceSpeaker | undefined;
     const flushSegment = (): void => {
       if (currentRawLines.length === 0 && currentStrippedLines.length === 0) return;
       const rawNormalized = normalizeForQuoteMatch(currentRawLines.join(' '));
       const strippedNormalized = normalizeForQuoteMatch(currentStrippedLines.join(' '));
       if (rawNormalized || strippedNormalized) {
-        views.push({ rawNormalized, strippedNormalized });
+        views.push({ rawNormalized, strippedNormalized, speaker: currentSpeaker });
       }
       currentRawLines = [];
       currentStrippedLines = [];
+      currentSpeaker = undefined;
     };
 
     for (const line of withoutPreamble.split(/\r?\n/)) {
@@ -972,24 +1073,30 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
         flushSegment();
       }
       currentRawLines.push(line);
-      const stripped = stripEvidenceLinePrefixes(line);
-      if (stripped !== null && stripped.trim().length > 0) {
-        currentStrippedLines.push(stripped);
+      const parsed = parseEvidenceLine(line);
+      if (currentSpeaker === undefined && parsed.speaker !== undefined) {
+        currentSpeaker = parsed.speaker;
+      }
+      if (parsed.stripped !== null && parsed.stripped.trim().length > 0) {
+        currentStrippedLines.push(parsed.stripped);
       }
     }
     flushSegment();
   }
   if (views.length === 0) return false;
 
-  // Short tokens (2..5 compact chars): require Unicode digit for 2-char tokens ($9, 5%, 3m, v2, #4)
-  // and decimal-aware boundary matching for space-delimited scripts (CJK/Kana >=3 chars match
-  // directly as unspaced exact substrings).
+  // Short tokens (2..5 compact chars): require Unicode digit for 2-char tokens ($9, 5%, 3m, v2, #4, 5円)
+  // and decimal-/sign-aware boundary matching (CJK tokens enforce numeric-edge boundaries without requiring whitespace).
   if (qCompact.length < 6) {
     if (qCompact.length === 2 && !UNICODE_NUMBER_RE.test(qCompact)) return false;
-    const isUnspacedCjk = qCompact.length >= 3 && CJK_OR_KANA_RE.test(qCompact);
+    const isUnspacedCjk = CJK_OR_KANA_RE.test(qCompact);
     for (const view of views) {
+      if (quoteSpeaker !== undefined && view.speaker !== quoteSpeaker) continue;
       if (isUnspacedCjk) {
-        if (view.strippedNormalized.includes(qCompact) || view.rawNormalized.includes(qCompact)) {
+        if (
+          matchesWithNumericEdges(view.strippedNormalized, qCompact) ||
+          matchesWithNumericEdges(view.rawNormalized, qCompact)
+        ) {
           return true;
         }
       } else if (
@@ -1002,9 +1109,10 @@ export function verifyContradictingQuote(quote: string, evidenceTexts: readonly 
     return false;
   }
 
-  // Exact normalized substring match (with decimal-aware numeric boundaries for numeric quotes
-  // of any length) against either prefix-stripped or raw per-turn/per-entry view.
+  // Exact normalized substring match (with decimal- and sign-aware numeric boundaries for numeric
+  // quotes of any length) against either prefix-stripped or raw per-turn/per-entry view.
   for (const view of views) {
+    if (quoteSpeaker !== undefined && view.speaker !== quoteSpeaker) continue;
     if (
       matchesLongQuote(view.strippedNormalized, qNorm) ||
       matchesLongQuote(view.rawNormalized, qNorm) ||
@@ -1560,7 +1668,7 @@ interface PremisePreflightHandle {
   readonly boundedRag?: string;
   readonly boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
   readonly historyDigest: string;
-  readonly hadLookupMemory: boolean;
+  readonly lookupCompleted: boolean;
   readonly fallbackEvidence?: string;
   readonly claimVerdict?: PremiseClaimVerdict;
   readonly ungroundedConflictDowngraded: boolean;
@@ -1584,6 +1692,7 @@ interface ClaimVerificationOutcome {
   fallbackEvidence?: string;
   ungroundedConflictDowngraded: boolean;
   absentRefutedByFallbackLookup: boolean;
+  absentLookupCompleted: boolean;
   error: boolean;
 }
 
@@ -1843,7 +1952,12 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
   }): Promise<ClaimVerificationOutcome> {
     const { userMessage, boundedMemory, boundedRag, boundedHistory, lookupMemory, signal, context } = params;
     if (signal?.aborted || !this.claimVerifier) {
-      return { error: true, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+      return {
+        error: true,
+        ungroundedConflictDowngraded: false,
+        absentRefutedByFallbackLookup: false,
+        absentLookupCompleted: false,
+      };
     }
 
     let claimVerdict: PremiseClaimVerdict;
@@ -1857,11 +1971,21 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         context,
       });
     } catch {
-      return { error: true, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+      return {
+        error: true,
+        ungroundedConflictDowngraded: false,
+        absentRefutedByFallbackLookup: false,
+        absentLookupCompleted: false,
+      };
     }
 
     if (!isValidClaimVerdict(claimVerdict)) {
-      return { error: true, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+      return {
+        error: true,
+        ungroundedConflictDowngraded: false,
+        absentRefutedByFallbackLookup: false,
+        absentLookupCompleted: false,
+      };
     }
 
     return this.applyAbsentFallbackAndQuoteGrounding({
@@ -1891,38 +2015,46 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     let fallbackEvidence: string | undefined;
     let absentRefutedByFallbackLookup = false;
 
-    // A2: Targeted fallback lookup before confirming tentative 'absent'.
-    if (
+    const needsAbsentLookup =
       this.enableAbsentFallbackLookup &&
       claimVerdict.kind === 'absent' &&
       claimVerdict.hasFalsePremise &&
-      claimVerdict.confidence >= this.minConfidence &&
-      typeof lookupMemory === 'function' &&
-      !signal?.aborted
-    ) {
+      claimVerdict.confidence >= this.minConfidence;
+    let absentLookupCompleted = !needsAbsentLookup;
+
+    // A2: Targeted fallback lookup before confirming tentative 'absent'.
+    if (needsAbsentLookup && typeof lookupMemory === 'function' && !signal?.aborted) {
       const keywords = claimVerdict.claimKeywords
         .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
         .map((k) => k.trim())
         .slice(0, 8);
-      let hits: readonly GuardrailMemoryLookupHit[];
+      let hits: readonly GuardrailMemoryLookupHit[] | undefined;
       try {
-        hits = await lookupMemory({
+        const rawHits = await lookupMemory({
           claimText: claimVerdict.disputedClaim.trim() || userMessage,
           keywords,
           preferAssistantUtterances: PREFER_ASSISTANT_UTTERANCES_RE.test(userMessage),
           limit: 12,
         });
+        if (Array.isArray(rawHits)) {
+          hits = rawHits;
+        }
       } catch {
-        hits = [];
+        // Leave hits undefined so absentLookupCompleted remains false and final evaluation can retry.
       }
 
-      if (Array.isArray(hits) && hits.length > 0) {
+      if (hits !== undefined && !signal?.aborted) {
+        absentLookupCompleted = true;
+      }
+
+      if (hits && hits.length > 0) {
         const existingAssistantUtterances = new Set<string>();
         const existingUserUtterances = new Set<string>();
         const existingUnattributedUtterances = new Set<string>();
         for (const turn of boundedHistory ?? []) {
-          const strippedTurn = turn.content.replace(SPEAKER_PREFIX_RE, '');
-          const norm = normalizeForQuoteMatch(strippedTurn || turn.content);
+          // Use turn.role for speaker attribution and preserve full spoken turn.content
+          // (do not strip spoken "They said:" / "You said:" inside raw conversation turns).
+          const norm = normalizeForQuoteMatch(turn.content);
           if (!norm) continue;
           if (turn.role === 'assistant') existingAssistantUtterances.add(norm);
           else if (turn.role === 'user') existingUserUtterances.add(norm);
@@ -1958,16 +2090,26 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         const novelHits: GuardrailMemoryLookupHit[] = [];
         for (const hit of hits) {
           if (!hit || typeof hit.content !== 'string' || !hit.content.trim()) continue;
-          const strippedHit = hit.content.replace(SPEAKER_PREFIX_RE, '');
-          const norm = normalizeForQuoteMatch(strippedHit || hit.content);
+          // Only strip metadata speaker wrappers from formatted memory hits, never from raw history hits.
+          let contentForNorm = hit.content;
+          if (hit.source !== 'history') {
+            if (hit.role === 'assistant') {
+              contentForNorm = hit.content.replace(ASSISTANT_SPEAKER_PREFIX_RE, '') || hit.content;
+            } else if (hit.role === 'user') {
+              contentForNorm = hit.content.replace(USER_SPEAKER_PREFIX_RE, '') || hit.content;
+            } else {
+              contentForNorm = hit.content.replace(SPEAKER_PREFIX_RE, '') || hit.content;
+            }
+          }
+          const norm = normalizeForQuoteMatch(contentForNorm);
           if (!norm) continue;
           const speakerKey = hit.role ?? 'unattributed';
           const dedupKey = `${speakerKey}:${norm}`;
           if (seenHitKey.has(dedupKey)) continue;
 
           // Deduplicate against normalized whole utterances with speaker separation so distinct
-          // utterances (such as a standalone recommendation vs. quoting user notes) and
-          // different-speaker statements always reach Stage A.
+          // utterances (such as a standalone recommendation vs. quoting user notes or reported speech)
+          // and different-speaker statements always reach Stage A.
           let alreadyInEvidence: boolean;
           if (hit.role === 'assistant') {
             alreadyInEvidence = existingAssistantUtterances.has(norm);
@@ -2002,7 +2144,13 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
               context,
             });
             if (!isValidClaimVerdict(rechecked)) {
-              return { error: true, fallbackEvidence, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+              return {
+                error: true,
+                fallbackEvidence,
+                ungroundedConflictDowngraded: false,
+                absentRefutedByFallbackLookup: false,
+                absentLookupCompleted: false,
+              };
             }
             if (
               rechecked.kind === 'supported' ||
@@ -2013,7 +2161,13 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
             }
             claimVerdict = rechecked;
           } catch {
-            return { error: true, fallbackEvidence, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+            return {
+              error: true,
+              fallbackEvidence,
+              ungroundedConflictDowngraded: false,
+              absentRefutedByFallbackLookup: false,
+              absentLookupCompleted: false,
+            };
           }
         }
       }
@@ -2054,6 +2208,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       fallbackEvidence,
       ungroundedConflictDowngraded,
       absentRefutedByFallbackLookup,
+      absentLookupCompleted,
       error: false,
     };
   }
@@ -2102,7 +2257,6 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     }
 
     const { boundedMemory, boundedRag, boundedHistory } = this.boundEvidence(payload);
-    const hadLookupMemory = typeof payload.lookupMemory === 'function';
     const { signal, cleanup } = combineAbortSignals(payload.deadlineSignal, payload.context.vendorSignal);
     if (signal?.aborted) {
       cleanup();
@@ -2114,7 +2268,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         boundedRag,
         boundedHistory,
         historyDigest: historyDigestOf(boundedHistory),
-        hadLookupMemory,
+        lookupCompleted: false,
         ungroundedConflictDowngraded: false,
         absentRefutedByFallbackLookup: false,
         error: true,
@@ -2149,7 +2303,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       boundedRag,
       boundedHistory,
       historyDigest: historyDigestOf(boundedHistory),
-      hadLookupMemory,
+      lookupCompleted: outcome.absentLookupCompleted,
       fallbackEvidence: outcome.fallbackEvidence,
       claimVerdict: outcome.claimVerdict,
       ungroundedConflictDowngraded: outcome.ungroundedConflictDowngraded,
@@ -2551,7 +2705,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         absentRefutedByFallbackLookup = validHandle.absentRefutedByFallbackLookup;
 
         const needsDeferredAbsentLookup =
-          !validHandle.hadLookupMemory &&
+          !validHandle.lookupCompleted &&
           this.enableAbsentFallbackLookup &&
           typeof payload.lookupMemory === 'function' &&
           claimVerdict.kind === 'absent' &&

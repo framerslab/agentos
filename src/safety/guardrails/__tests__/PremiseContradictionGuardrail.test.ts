@@ -1577,6 +1577,74 @@ describe('verifyContradictingQuote programmatic grounding gate', () => {
     // Non-numeric quotes of 6+ chars preserve plain substring matching
     expect(verifyContradictingQuote('membership costs', ['Annual membership costs $12345/mo.'])).toBe(true);
   });
+
+  it('enforces numeric boundaries for CJK unit-suffixed numbers without requiring surrounding whitespace', () => {
+    // Short CJK unit-suffixed numbers
+    expect(verifyContradictingQuote('5万円', ['料金は15万円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5万円', ['料金は1.5万円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5万円', ['料金は-5万円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5万円', ['料金は5万円です。'])).toBe(true);
+    expect(verifyContradictingQuote('5円', ['料金は15円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5円', ['料金は5円です。'])).toBe(true);
+
+    // Long (6+ char) CJK unit-suffixed numbers
+    expect(verifyContradictingQuote('123456円', ['料金は9123456円です。'])).toBe(false);
+    expect(verifyContradictingQuote('123456円', ['料金は0.123456円です。'])).toBe(false);
+    expect(verifyContradictingQuote('123456円', ['料金は-123456円です。'])).toBe(false);
+    expect(verifyContradictingQuote('123456円', ['料金は123456円です。'])).toBe(true);
+
+    // CJK quotes ending in a digit run enforce right-edge numeric boundaries
+    expect(verifyContradictingQuote('花了5', ['我花了50元'])).toBe(false);
+    expect(verifyContradictingQuote('花了5', ['我花了5元'])).toBe(true);
+  });
+
+  it('rejects unsigned numeric or currency quotes against evidence with an attached sign', () => {
+    expect(verifyContradictingQuote('$12345', ['Net balance: -$12345.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['Net balance: +$12345.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['Net balance: $12345.'])).toBe(true);
+    expect(verifyContradictingQuote('$12345', ['Net balance - $12345.'])).toBe(true);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345/mo.'])).toBe(true);
+    expect(verifyContradictingQuote('-$12345', ['Net balance: -$12345.'])).toBe(true);
+
+    expect(verifyContradictingQuote('$9', ['Balance is -$9/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['Balance is +$9/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['Balance is $9/mo.'])).toBe(true);
+
+    expect(verifyContradictingQuote('12345', ['Offset is -12345.'])).toBe(false);
+    expect(verifyContradictingQuote('123456', ['Offset is -123456.'])).toBe(false);
+    expect(verifyContradictingQuote('12345', ['Item sku-12345 shipped.'])).toBe(true);
+
+    // Multiword quotes starting with an unsigned currency/number reject attached signs too
+    expect(verifyContradictingQuote('$12345 per month', ['Net balance: -$12345 per month.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345 per month', ['Net balance: $12345 per month.'])).toBe(true);
+  });
+
+  it('requires speaker-labelled quotes to match the speaker of the evidence segment', () => {
+    const userLine = '1. [user]: I never promised a free upgrade.';
+    const assistantLine = '2. [assistant]: I never promised a free upgrade.';
+    const memoryAssistantLine = '3d ago, 2026-10-10: You said: I never promised a free upgrade.';
+    const unattributedLine = 'I never promised a free upgrade.';
+
+    // Mismatched speaker label MUST be rejected
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [userLine])).toBe(false);
+    expect(verifyContradictingQuote('You said: I never promised a free upgrade.', [userLine])).toBe(false);
+    expect(verifyContradictingQuote('[assistant]: I never promised a free upgrade.', [userLine])).toBe(false);
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [unattributedLine])).toBe(false);
+    expect(verifyContradictingQuote('[user]: I never promised a free upgrade.', [assistantLine])).toBe(false);
+    expect(verifyContradictingQuote('They said: I never promised a free upgrade.', [memoryAssistantLine])).toBe(false);
+
+    // Same-speaker labelled quotes MUST pass
+    expect(verifyContradictingQuote('[user]: I never promised a free upgrade.', [userLine])).toBe(true);
+    expect(verifyContradictingQuote('User: I never promised a free upgrade.', [userLine])).toBe(true);
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [assistantLine])).toBe(true);
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [memoryAssistantLine])).toBe(true);
+    expect(verifyContradictingQuote('You said: I never promised a free upgrade.', [assistantLine])).toBe(true);
+
+    // Unlabelled quotes keep matching any speaker segment
+    expect(verifyContradictingQuote('I never promised a free upgrade.', [userLine])).toBe(true);
+    expect(verifyContradictingQuote('I never promised a free upgrade.', [assistantLine])).toBe(true);
+    expect(verifyContradictingQuote('I never promised a free upgrade.', [unattributedLine])).toBe(true);
+  });
 });
 
 describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A2 grounding, B2 metadata)', () => {
@@ -2526,5 +2594,166 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(draftEvaluator).toHaveBeenCalledTimes(1);
     expect(eval2?.action).toBe(GuardrailAction.SANITIZE);
     expect(eval2?.modifiedText).toBe('I do not recall recommending that earlier.');
+  });
+
+  it('preserves spoken prefixes in raw recentHistory when deduplicating fallback lookup hits', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('[assistant] Try SQLite first.')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first.',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by standalone assistant recommendation.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.9,
+          disputedClaim: 'assistant recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Recent assistant turn only reported third-party speech.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // Assistant turn reporting third-party speech ("They said: Try SQLite first.") must NOT drop
+    // a standalone assistant recommendation ("Try SQLite first.").
+    const lookupStandalone = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first.' },
+    ]);
+    const preflightDistinct = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'They said: Try SQLite first.' }],
+      lookupMemory: lookupStandalone,
+    });
+    expect(lookupStandalone).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(preflightDistinct?.decision).toBe('release');
+    expect(preflightDistinct?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+
+    // An identical raw history utterance from the same speaker still deduplicates cleanly (0 extra Stage-A calls)
+    const lookupExactSame = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'history', role: 'assistant', content: 'They said: Try SQLite first.' },
+    ]);
+    const preflightSame = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'They said: Try SQLite first.' }],
+      lookupMemory: lookupExactSame,
+    });
+    expect(lookupExactSame).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // +1 initial only, 0 recheck
+    expect(preflightSame?.decision).toBe('hold');
+  });
+
+  it('retries failed preflight lookup during evaluateOutput while reusing a completed empty preflight lookup', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed on retry during final evaluation.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.91,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed with unrecorded claim.',
+      revisedReply: 'I do not recall recommending that earlier.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const prompt = 'Remember when you said to try SQLite first?';
+    const memory = 'Recent turns about UI layout.';
+
+    // 1. Preflight lookup rejects -> handle records lookupCompleted: false -> evaluateOutput retries
+    //    with working callback and refutes absent without invoking Stage B.
+    const failingPreflightLookup = vi.fn<GuardrailMemoryLookup>(async () => {
+      throw new Error('transient lookup error');
+    });
+    const preflightFailed = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+      lookupMemory: failingPreflightLookup,
+    });
+    expect(failingPreflightLookup).toHaveBeenCalledTimes(1);
+    expect(preflightFailed?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+
+    const workingFinalLookup = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const evalRetried = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, I recommended SQLite!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflightFailed?.handle,
+      lookupMemory: workingFinalLookup,
+    });
+    expect(workingFinalLookup).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2); // 1 preflight + 1 retry recheck
+    expect(draftEvaluator).not.toHaveBeenCalled();
+    expect(evalRetried?.action).toBe(GuardrailAction.ALLOW);
+    expect(evalRetried?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+
+    // 2. Preflight lookup resolves cleanly with 0 hits -> handle records lookupCompleted: true ->
+    //    evaluateOutput reuses the completed empty lookup without invoking the final callback again.
+    const completedEmptyPreflightLookup = vi.fn<GuardrailMemoryLookup>(async () => []);
+    const preflightEmpty = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+      lookupMemory: completedEmptyPreflightLookup,
+    });
+    expect(completedEmptyPreflightLookup).toHaveBeenCalledTimes(1);
+    expect(preflightEmpty?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(3);
+
+    const unusedFinalLookup = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const evalReused = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, I recommended SQLite!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflightEmpty?.handle,
+      lookupMemory: unusedFinalLookup,
+    });
+    expect(unusedFinalLookup).not.toHaveBeenCalled();
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // Reused cleanly, 0 extra Stage-A calls
+    expect(draftEvaluator).toHaveBeenCalledTimes(1);
+    expect(evalReused?.action).toBe(GuardrailAction.SANITIZE);
   });
 });
