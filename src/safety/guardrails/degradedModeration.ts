@@ -78,18 +78,23 @@ export function resolveDegradedModeration(
   }
 
   // `lists_only_no_links`: admit plain text ONLY when every failed guard was an external contextual judge
-  // (never bypass a deterministic safety or financial guard failure)
+  // (never bypass a deterministic safety or financial guard failure). When `decision.unavailable === true`,
+  // every `block` evaluation in `decision.evaluations` is a guard failure (rule blocks return `unavailable: false`).
   const judgeIds = new Set(options?.contextualJudgeIds ?? []);
   const failedGuardIds = new Set<string>();
-  if (decision.deciding?.guardrailId) {
-    failedGuardIds.add(decision.deciding.guardrailId);
+  const decidingId = decision.deciding?.metadata?.guardrailId;
+  if (typeof decidingId === 'string' && decidingId) {
+    failedGuardIds.add(decidingId);
   }
   for (const ev of decision.evaluations) {
-    if (
-      ev.action === 'block' &&
-      (ev.reasonCode === 'GUARDRAIL_ERROR' || ev.reasonCode === 'GUARDRAIL_TIMEOUT' || ev.reasonCode === 'GUARDRAIL_FAILED')
-    ) {
-      if (ev.guardrailId) failedGuardIds.add(ev.guardrailId);
+    if (ev.action === 'block') {
+      const gid = ev.metadata?.guardrailId;
+      if (typeof gid === 'string' && gid) {
+        failedGuardIds.add(gid);
+      } else {
+        // Unnamed failing guard cannot be proven to be an external contextual judge -> fail closed
+        failedGuardIds.add('__unknown_guard__');
+      }
     }
   }
   const onlyContextualJudgeFailed =
