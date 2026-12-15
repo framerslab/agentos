@@ -55,7 +55,7 @@ function truncateToTokenAndCharBudget(
   maxTokens: number,
   estimateTokens: (s: string) => number
 ): string {
-  let candidate = text.length <= maxChars ? text : `${text.slice(0, maxChars - 1).trimEnd()}.`;
+  const candidate = text.length <= maxChars ? text : `${text.slice(0, maxChars - 1).trimEnd()}.`;
   if (estimateTokens(candidate) <= maxTokens) return candidate;
 
   let lo = 1;

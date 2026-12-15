@@ -89,10 +89,10 @@ export function detectActorAddressKind(
 
   for (const name of names) {
     const escaped = escapeRegExp(name);
-    const atMentionRx = new RegExp(`(?:^|\\s)@${escaped}(?![a-z0-9_-])`, 'i');
+    const atMentionRx = new RegExp(`(?:^|\\s)@${escaped}(?![\\p{L}\\p{N}_-])`, 'iu');
     const openingVocativeRx = new RegExp(
-      `^(?:hey\\s+|yo\\s+|listen\\s+|wait\\s+)?${escaped}(?![a-z0-9_-])\\s*[,:—?-]`,
-      'i'
+      `^(?:hey\\s+|yo\\s+|listen\\s+|wait\\s+)?${escaped}(?![\\p{L}\\p{N}_-])\\s*[,:—?-]`,
+      'iu'
     );
     if (atMentionRx.test(text) || openingVocativeRx.test(text)) {
       return 'direct';
@@ -100,7 +100,7 @@ export function detectActorAddressKind(
   }
   for (const name of names) {
     const escaped = escapeRegExp(name);
-    const mentionRx = new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'i');
+    const mentionRx = new RegExp(`(?<![\\p{L}\\p{N}_-])${escaped}(?![\\p{L}\\p{N}_-])`, 'iu');
     if (mentionRx.test(text)) {
       return 'mention';
     }
