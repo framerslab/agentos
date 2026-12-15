@@ -54,6 +54,17 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/cognition/social-simulation/**/*.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          regex: '^node:',
+          message: 'src/cognition/social-simulation must remain 100% browser-safe with zero Node.js built-ins.',
+        }],
+      }],
+    },
+  },
+  {
     // These files write their diagnostics as logging events: no console call, and no direct write to standard
     // output or standard error, which only src/core/utils/terminal.ts makes. no-console reports the global console
     // alone, so a binding of their own named console, which would hide its calls from it, is refused too.
