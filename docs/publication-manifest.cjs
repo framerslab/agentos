@@ -127,12 +127,6 @@ const publicationManifest = [
   agentosDoc('ECOSYSTEM.md', 'getting-started/ecosystem.md', 'Ecosystem', 'Getting Started', 5),
   agentosDoc('RELEASING.md', 'getting-started/releasing.md', 'Releasing', 'Getting Started', 6),
 
-  siteDoc('benchmarks/index.md', 'benchmarks/index.md', 'Memory Benchmarks', 'Benchmarks', 1, {
-    categoryIndex: true,
-  }),
-  agentosDoc('evaluation/EVALUATION_STATE.md', 'benchmarks/evaluation-state.md', 'Evaluation State', 'Benchmarks', 1.5),
-  agentosDoc('evaluation/GMI_VS_AGENT.md', 'benchmarks/gmi-vs-agent.md', 'GMI versus agent() Study', 'Benchmarks', 2),
-
   agentosDoc('ARCHITECTURE.md', 'architecture/system-architecture.md', 'System Architecture', 'Concepts', 1),
   agentosDoc('GMI.md', 'architecture/gmi.md', 'Generalized Mind Instances (GMIs)', 'Concepts', 0.5),
   agentosDoc('API_PATHS.md', 'architecture/api-paths.md', 'Two API Paths: Lightweight Agents and the Runtime', 'Concepts', 0.7),
@@ -230,15 +224,24 @@ const publicationManifest = [
   agentosDoc('text/CHUNKING_AND_SNIPPETS.md', 'text/chunking-and-snippets.md', 'Chunking and Snippets', 'Text Processing & Search', 5),
   agentosDoc('text/RERANKING.md', 'text/reranking.md', 'Reranking', 'Text Processing & Search', 6),
 
+  agentosDoc('safety/PREMISE_CONTRADICTION_GUARDRAIL.md', 'features/premise-contradiction-guardrail.md', 'Premise Contradiction Guardrail (Anti-Gaslighting)', 'Guardrails & Safety', 0.5),
   agentosDoc('GUARDRAILS_USAGE.md', 'features/guardrails.md', 'Guardrails', 'Guardrails & Safety', 1),
   staticDoc('features/guardrails-architecture.md', 'features/guardrails-architecture.md', 'Guardrails Architecture', 'Guardrails & Safety', 1.5),
   agentosDoc('HUMAN_IN_THE_LOOP.md', 'features/human-in-the-loop.md', 'Human-in-the-Loop (HITL)', 'Guardrails & Safety', 1.8),
   agentosDoc('PII_REDACTION.md', 'features/pii-redaction.md', 'PII Redaction (and PHI scrubbing)', 'Guardrails & Safety', 1.9),
-  agentosDoc('safety/PREMISE_CONTRADICTION_GUARDRAIL.md', 'features/premise-contradiction-guardrail.md', 'Premise Contradiction Guardrail', 'Guardrails & Safety', 1.95),
   agentosDoc('CREATING_GUARDRAILS.md', 'features/creating-guardrails.md', 'Creating Custom Guardrails', 'Guardrails & Safety', 2),
   agentosDoc('SAFETY_PRIMITIVES.md', 'features/safety-primitives.md', 'Safety Primitives', 'Guardrails & Safety', 3),
   agentosDoc('safety/CLAIM_EVIDENCE.md', 'features/claim-evidence.md', 'Claim Evidence', 'Guardrails & Safety', 3.25),
   agentosDoc('MEMORY_HOST_DUTIES.md', 'features/memory-host-duties.md', 'Your Duties as the Controller', 'Guardrails & Safety', 3.5),
+
+  siteDoc('benchmarks/index.md', 'benchmarks/index.md', 'Benchmarks Overview', 'Benchmarks', 1, {
+    categoryIndex: true,
+  }),
+  siteDoc('benchmarks/anti-gaslighting.md', 'benchmarks/anti-gaslighting.md', 'Anti-Gaslighting & Selectivity', 'Benchmarks', 1.2),
+  siteDoc('benchmarks/personas.md', 'benchmarks/personas.md', 'Persona Continuity & Sizing', 'Benchmarks', 1.3),
+  siteDoc('benchmarks/memory.md', 'benchmarks/memory.md', 'Memory Benchmarks (LongMemEval)', 'Benchmarks', 1.4),
+  agentosDoc('evaluation/EVALUATION_STATE.md', 'benchmarks/evaluation-state.md', 'Evaluation State', 'Benchmarks', 1.8),
+  agentosDoc('evaluation/GMI_VS_AGENT.md', 'benchmarks/gmi-vs-agent.md', 'GMI versus agent() Study', 'Benchmarks', 2),
 
   agentosDoc('features/VOICE_PLATFORM.md', 'features/voice-platform.md', 'Voice Platform Runtime', 'Voice & Speech', 0.5),
   agentosDoc('VOICE_PIPELINE.md', 'features/voice-pipeline.md', 'Voice Pipeline', 'Voice & Speech', 1),
