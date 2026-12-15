@@ -184,12 +184,11 @@ export class ModerationEscalationTracker {
     this.pruneState(state, nowMs);
     state.lastSeenMs = nowMs;
 
-    // Prune ONLY expired dedup entries so unexpired replay records are never evicted within dedupWindowMs
+    // Prune ONLY expired dedup entries from the insertion-ordered head; stop at the first live entry (O(1) amortized)
     if (this.seenMessages.size >= this.maxEntries * 4) {
       for (const [k, ts] of this.seenMessages) {
-        if (nowMs - ts > this.dedupWindowMs) {
-          this.seenMessages.delete(k);
-        }
+        if (nowMs - ts <= this.dedupWindowMs) break;
+        this.seenMessages.delete(k);
       }
     }
     this.seenMessages.set(dedupKey, nowMs);

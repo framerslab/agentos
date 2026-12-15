@@ -39,7 +39,7 @@ export interface DegradedModerationOptions {
 }
 
 const ANY_URL_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,59}|[a-z]{2,63})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![\p{L}\p{N}@._$-])(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:xn--[a-z0-9-]{2,59}|\p{L}{2,63})(?:\/\S*)?(?![\p{L}\p{N}_-]|\.\p{L}|\.\p{N}))/iu;
 
 /**
  * Resolves a {@link ModerationDecision} under an explicit degraded-mode policy when a judge is unavailable.

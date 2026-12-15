@@ -145,6 +145,20 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
     expect(guard.prepareUntrustedChatForHost('SSN: 123-\u000045-6789')).toBeNull();
     expect(guard.prepareUntrustedChatForHost('my ssn is 123-45-6789')).toBeNull();
 
+    // Streaming deltas: partial word `hell` + `o ` must NOT false-trigger before word boundary
+    expect(
+      await guard.evaluateOutput({
+        chunk: { type: AgentOSResponseChunkType.TEXT_DELTA, streamId: 'st-delta', textDelta: 'hell' } as never,
+        context: baseCtx,
+      })
+    ).toBeNull();
+    expect(
+      await guard.evaluateOutput({
+        chunk: { type: AgentOSResponseChunkType.TEXT_DELTA, streamId: 'st-delta', textDelta: 'o world ' } as never,
+        context: baseCtx,
+      })
+    ).toBeNull();
+
     const outHit = await guard.evaluateOutput({
       chunk: {
         type: AgentOSResponseChunkType.FINAL_RESPONSE,
@@ -242,7 +256,7 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
     });
     expect(wagerLink.allowed).toBe(false);
 
-    const wagerBareDomain = resolveDegradedModeration(decision, 'check example.com.', 'lists_only_no_links', {
+    const wagerBareDomain = resolveDegradedModeration(decision, 'check example.com. or пример.рф', 'lists_only_no_links', {
       contextualJudgeIds: ['llm-judge'],
     });
     expect(wagerBareDomain.allowed).toBe(false);

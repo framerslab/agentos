@@ -38,7 +38,7 @@ export const BROADCAST_SAFE_REASON_CODES = Object.freeze([
 ] as const);
 
 const LINK_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,59}|[a-z]{2,63})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![\p{L}\p{N}@._$-])(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:xn--[a-z0-9-]{2,59}|\p{L}{2,63})(?:\/\S*)?(?![\p{L}\p{N}_-]|\.\p{L}|\.\p{N}))/iu;
 const HANDLE_RE = /(?:^|[^\p{L}\p{N}])@[a-z0-9_.-]{2,32}\b/iu;
 const PII_RE =
   /(?:\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b)/i;
@@ -63,6 +63,7 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
   readonly config: GuardrailConfig;
   readonly stages: ReadonlyArray<'input' | 'output'> = ['input', 'output'];
   private readonly safeFallbackText: string;
+  private readonly streamBuffers = new Map<string, string>();
 
   constructor(private readonly opts: BroadcastSafeGuardrailOptions = {}) {
     this.id = opts.id ?? 'broadcast-safe';
@@ -85,10 +86,23 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
   async evaluateOutput({ chunk }: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null> {
     if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
       const delta = (chunk as AgentOSTextDeltaChunk).textDelta;
-      if (typeof delta !== 'string' || !delta.trim()) return null;
-      return this.checkText(delta, 'output');
+      if (typeof delta !== 'string' || !delta) return null;
+      const key = chunk.streamId || '__default__';
+      if (!this.streamBuffers.has(key) && this.streamBuffers.size >= 1_000) {
+        const oldest = this.streamBuffers.keys().next().value;
+        if (oldest) this.streamBuffers.delete(oldest);
+      }
+      const next = ((this.streamBuffers.get(key) ?? '') + delta).slice(-4_096);
+      this.streamBuffers.set(key, next);
+      // Evaluate only completed tokens up to the last whitespace/punctuation boundary so partial deltas (`hell` + `o`) never false-trigger
+      const boundaryMatch = /^(.*[\s.,!?;:\])}"'\u201D\u2019])/.exec(next);
+      if (!boundaryMatch) return null;
+      const verdict = this.checkText(boundaryMatch[1], 'output');
+      if (verdict) this.streamBuffers.delete(key);
+      return verdict;
     }
     if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) return null;
+    if (chunk.streamId) this.streamBuffers.delete(chunk.streamId);
     const text = (chunk as AgentOSFinalResponseChunk).finalResponseText;
     if (typeof text !== 'string' || !text.trim()) return null;
     return this.checkText(text, 'output');
