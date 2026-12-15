@@ -184,6 +184,16 @@ describe('CompletionGateway.resolve', () => {
     expect(created).toEqual([{ providerId: 'anthropic', modelId: 'claude-routed', apiKey: 'env-key-anthropic', baseUrl: undefined }]);
   });
 
+  it("resolves the new provider's default text model when a router switches providers with router-default", async () => {
+    const selectModel = vi.fn(async () => ({ modelId: 'router-default', modelInfo: { providerId: 'venice' } }));
+    const gateway = createCompletionGateway({ router: { routerId: 'test', initialize: async () => undefined, selectModel } as never });
+
+    const r = await gateway.resolve({ providerId: 'openai', modelId: 'gpt-4o', messages: [], fallbackProviders: [] });
+
+    expect(r).toMatchObject({ providerId: 'venice', modelId: 'venice-uncensored-1-2', hop: 0 });
+    expect(created).toEqual([{ providerId: 'venice', modelId: 'venice-uncensored-1-2', apiKey: 'env-key-venice', baseUrl: undefined }]);
+  });
+
   it('refuses route credentials whose model prefix names another provider than the route', async () => {
     const gateway = createCompletionGateway();
 

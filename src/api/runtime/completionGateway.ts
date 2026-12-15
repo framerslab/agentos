@@ -22,6 +22,7 @@ import { providerHealthKey } from './providerHealthKey.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './credentialOwner.js';
 import {
   advanceFallbackWalk,
+  applyRoutedSelection,
   buildPolicyAwareFallbackChain,
   explicitRequiredCapabilities,
   fallbackEntrySentAs,
@@ -396,28 +397,27 @@ async function selectPrimary(route: CompletionRoute): Promise<{ provider: string
         policyTier: route.routerParams?.policyTier ?? route.policyTier ?? hostParams.policyTier,
       } as ModelRouteParams;
       const routed = await route.router.selectModel(params, undefined);
-      if (routed) {
-        providerId = routed.modelInfo?.providerId ?? routed.provider?.providerId ?? providerId;
-        if (routed.modelId && routed.modelId !== 'router-default') {
-          modelId = routed.modelId;
-        }
-        if (routed.metadata?.omitTools === true) omitTools = true;
-        const rp = routed.metadata?.requestParams;
-        if (rp !== null && typeof rp === 'object' && !Array.isArray(rp)) {
-          requestParams = rp as Record<string, unknown>;
-        }
-      }
+      const applied = applyRoutedSelection(
+        { providerId, modelId },
+        routed,
+        { apiKey: route.apiKey, baseUrl: route.baseUrl },
+      );
+      providerId = applied.providerId;
+      modelId = applied.modelId;
+      omitTools = applied.omitTools;
+      requestParams = applied.requestParams;
     } catch (routerErr) {
       console.warn('[agentos] Model router error, falling back to standard resolution:', routerErr);
     }
   }
   if (modelId === 'router-default') {
-    const concrete = resolveModelOption(
-      { provider: providerId, apiKey: route.apiKey, baseUrl: route.baseUrl } as ModelOption,
-      'text',
+    const applied = applyRoutedSelection(
+      { providerId, modelId },
+      undefined,
+      { apiKey: route.apiKey, baseUrl: route.baseUrl },
     );
-    providerId = concrete.providerId;
-    modelId = concrete.modelId;
+    providerId = applied.providerId;
+    modelId = applied.modelId;
   }
   return {
     provider: providerId,

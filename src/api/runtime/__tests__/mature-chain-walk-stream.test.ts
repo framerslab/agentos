@@ -298,4 +298,77 @@ describe('fallback walk on streamText', () => {
     expect(await drain(result.textStream)).toBe('from mistral');
     expect(streamed()).toEqual([MISTRAL]);
   });
+
+  it('settles provider and model promises before yielding a first tool-call part (no deadlock on primary or fallback)', async () => {
+    keys('OPENROUTER_API_KEY');
+    const toolCallChunk = (modelId: string) =>
+      async function* () {
+        yield {
+          id: 'chunk-tool',
+          object: 'chat.completion.chunk',
+          created: 1,
+          modelId,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call_1',
+                    type: 'function',
+                    function: { name: 'lookup', arguments: '{}' },
+                  },
+                ],
+              },
+              finishReason: 'tool_calls',
+            },
+          ],
+          isFinal: true,
+          usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7 },
+        };
+      };
+
+    // Case 1: Primary emits tool-call first (before any text delta).
+    hoisted.generateCompletionStream
+      .mockImplementationOnce(toolCallChunk('gpt-5.5'))
+      .mockImplementationOnce(serving('done after tool', 'gpt-5.5'));
+    const primaryStream = streamText({
+      provider: 'openai',
+      model: 'gpt-5.5',
+      prompt: 'check status',
+      tools: LOOKUP,
+      maxSteps: 2,
+    });
+    let seenOnPrimaryToolCall: [string, string] | undefined;
+    for await (const part of primaryStream.fullStream) {
+      if (part.type === 'tool-call' && !seenOnPrimaryToolCall) {
+        // Awaiting provider/model inside the first tool-call handler must resolve immediately, never deadlock.
+        seenOnPrimaryToolCall = [await primaryStream.provider, await primaryStream.model];
+      }
+    }
+    expect(seenOnPrimaryToolCall).toEqual(['openai', 'gpt-5.5']);
+
+    // Case 2: Primary fails pre-output, fallback leg emits tool-call first.
+    hoisted.generateCompletionStream
+      .mockImplementationOnce(failing(status(429)))
+      .mockImplementationOnce(toolCallChunk(MISTRAL))
+      .mockImplementationOnce(serving('fallback done', MISTRAL));
+    const fallbackStream = streamText({
+      provider: 'openai',
+      model: 'gpt-5.5',
+      prompt: 'check status',
+      policyTier: 'mature',
+      tools: LOOKUP,
+      maxSteps: 2,
+    });
+    let seenOnFallbackToolCall: [string, string] | undefined;
+    for await (const part of fallbackStream.fullStream) {
+      if (part.type === 'tool-call' && !seenOnFallbackToolCall) {
+        seenOnFallbackToolCall = [await fallbackStream.provider, await fallbackStream.model];
+      }
+    }
+    expect(seenOnFallbackToolCall).toEqual(['openrouter', MISTRAL]);
+  });
 });

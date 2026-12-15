@@ -35,7 +35,12 @@ vi.mock('../../model.js', () => ({
   createProviderManager: hoisted.createProviderManager,
 }));
 
-import { generateText, buildPolicyAwareFallbackChain, type GenerateTextOptions } from '../../generateText.js';
+import {
+  applyRoutedSelection,
+  generateText,
+  buildPolicyAwareFallbackChain,
+  type GenerateTextOptions,
+} from '../../generateText.js';
 import { generateObject } from '../../generateObject.js';
 import { agent } from '../../agent.js';
 import { PolicyAwareRouter } from '../../../core/llm/routing/PolicyAwareRouter.js';
@@ -666,5 +671,78 @@ describe('fallback walk on generateText', () => {
       customModelParams: { plugins: [{ id: 'context-compression' }] },
     });
     expect(sent()).toEqual([DOLPHIN]);
+  });
+
+  it('applyRoutedSelection resolves the new provider default when a router switches providers with router-default or empty modelId', async () => {
+    const veniceSwitch = applyRoutedSelection(
+      { providerId: 'openai', modelId: 'gpt-4o' },
+      {
+        provider: { providerId: 'venice' } as any,
+        modelId: 'router-default',
+        modelInfo: { providerId: 'venice', modelId: 'router-default', capabilities: ['chat'] },
+        reasoning: 'switch to venice',
+        confidence: 1,
+      },
+    );
+    expect(veniceSwitch).toEqual({
+      providerId: 'venice',
+      modelId: 'venice-uncensored-1-2',
+      omitTools: false,
+    });
+
+    const xaiSwitch = applyRoutedSelection(
+      { providerId: 'openai', modelId: 'gpt-4o' },
+      {
+        provider: { providerId: 'xai' } as any,
+        modelId: '',
+        modelInfo: { providerId: 'xai', modelId: '', capabilities: ['chat'] },
+        reasoning: 'switch to xai',
+        confidence: 1,
+      },
+    );
+    expect(xaiSwitch).toEqual({
+      providerId: 'xai',
+      modelId: 'grok-4.20-0309-non-reasoning',
+      omitTools: false,
+    });
+
+    // Same provider with router-default preserves caller's concrete model.
+    const sameProvider = applyRoutedSelection(
+      { providerId: 'openai', modelId: 'gpt-4o' },
+      {
+        provider: { providerId: 'openai' } as any,
+        modelId: 'router-default',
+        modelInfo: { providerId: 'openai', modelId: 'router-default', capabilities: ['chat'] },
+        reasoning: 'keep openai',
+        confidence: 1,
+      },
+    );
+    expect(sameProvider).toEqual({
+      providerId: 'openai',
+      modelId: 'gpt-4o',
+      omitTools: false,
+    });
+
+    // End-to-end on generateText: switching from openai/gpt-4o to venice + router-default sends venice-uncensored-1-2.
+    hoisted.generateCompletion.mockResolvedValueOnce(ok('from venice'));
+    const res = await generateText({
+      provider: 'openai',
+      model: 'gpt-4o',
+      prompt: 'hi',
+      router: {
+        routerId: 'switch-sentinel',
+        initialize: async () => undefined,
+        selectModel: async () => ({
+          provider: { providerId: 'venice' } as any,
+          modelId: 'router-default',
+          modelInfo: { providerId: 'venice', modelId: 'router-default', capabilities: ['chat'] },
+          reasoning: 'sentinel switch',
+          confidence: 1,
+        }),
+      } as any,
+    });
+    expect(res.provider).toBe('venice');
+    expect(res.model).toBe('venice-uncensored-1-2');
+    expect(sent()).toEqual(['venice-uncensored-1-2']);
   });
 });

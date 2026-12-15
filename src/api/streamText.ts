@@ -24,6 +24,7 @@ import {
   explicitRequiredCapabilities,
   extractStartUserText,
   fallbackEntrySentAs,
+  applyRoutedSelection,
   fallbackHopOverrides,
   gateFallbackEntry,
   INITIAL_FALLBACK_WALK,
@@ -263,17 +264,19 @@ export interface StreamTextResult {
   /** Resolves to the ordered list of {@link ToolCallRecord}s when the stream completes. */
   toolCalls: Promise<ToolCallRecord[]>;
   /**
-   * Resolves to the resolved provider id (e.g. `openrouter`, `anthropic`)
-   * once the stream has started. Available eagerly because routing happens
-   * before the first chunk; exposed as a Promise so the type lines up with
-   * the rest of this contract and so callers don't see undefined while the
-   * stream is still spinning up. Used by wilds-ai's `[llm-call]` telemetry
-   * line for per-step latency attribution (production fix 2026-05-05:
-   * narrator-stream rows were logging `provider=unknown model=unknown`,
-   * which made model-routing audits significantly harder).
+   * Resolves to the actual serving provider id (e.g. `openrouter`, `anthropic`,
+   * `xai`, `venice`) once the serving attempt delivers its first stream part
+   * (text, tool-call, tool-result, prompt-shim output, or terminal error), or
+   * when a zero-part stream finishes. Settling at first delivery guarantees
+   * pre-output failovers report the leg that answered while never blocking a
+   * consumer that awaits `provider` inside a part handler.
    */
   provider: Promise<string>;
-  /** Resolves to the resolved model id once the stream has started. */
+  /**
+   * Resolves to the actual serving model id on the same delivery boundary as
+   * {@link provider} (reflecting the serving fallback leg after pre-output
+   * failover, never `'router-default'`).
+   */
   model: Promise<string>;
   /**
    * The failover trail, resolved when the stream ends: `fired` is true when a
@@ -485,11 +488,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   const serviceTierPromise = new Promise<string | undefined>((r) => {
     resolveServiceTier = r;
   });
-  // Provider + model resolution lives inside the lazy async generator,
-  // so we expose them as Deferred Promises that the generator resolves
-  // once routing completes (well before the first text chunk lands).
-  // Allows wilds-ai's [llm-call] telemetry to log accurate per-call
-  // attribution for streaming paths instead of `unknown/unknown`.
+  // Provider + model resolution lives inside the lazy async generator and
+  // settles before the first delivered stream part (or in `finally` on
+  // zero-part/failed streams) so pre-output fallbacks report the serving leg
+  // while consumers awaiting `provider`/`model` inside any part handler never
+  // block.
   const providerPromise = new Promise<string>((r) => {
     resolveProviderId = r;
   });
@@ -734,20 +737,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             routeParams,
             undefined,
           );
-          if (routeResult) {
-            providerId =
-              routeResult.modelInfo?.providerId ?? routeResult.provider?.providerId ?? providerId;
-            if (routeResult.modelId && routeResult.modelId !== 'router-default') {
-              modelId = routeResult.modelId;
-            }
-            if (routeResult.metadata?.omitTools === true) {
-              routeOmitTools = true;
-            }
-            const rp = routeResult.metadata?.requestParams;
-            if (rp !== null && typeof rp === 'object' && !Array.isArray(rp)) {
-              routeRequestParams = rp as Record<string, unknown>;
-            }
-          }
+          const applied = applyRoutedSelection(
+            { providerId, modelId },
+            routeResult,
+            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+          );
+          providerId = applied.providerId;
+          modelId = applied.modelId;
+          routeOmitTools = applied.omitTools;
+          routeRequestParams = applied.requestParams;
         } catch (routerErr) {
           console.warn(
             '[agentos] Model router error, falling back to standard resolution:',
@@ -756,12 +754,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         }
       }
       if (modelId === 'router-default') {
-        const concrete = resolveModelOption(
-          { provider: providerId, apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-          'text',
+        const applied = applyRoutedSelection(
+          { providerId, modelId },
+          undefined,
+          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
         );
-        providerId = concrete.providerId;
-        modelId = concrete.modelId;
+        providerId = applied.providerId;
+        modelId = applied.modelId;
       }
       const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
 
@@ -1333,8 +1332,6 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
             const textDelta = chunk.responseTextDelta ?? '';
             if (textDelta) {
-              resolveProviderId!(resolved.providerId);
-              resolveModelId!(resolved.modelId);
               const part: StreamPart = { type: 'text', text: textDelta };
               parts.push(part);
               stepTextSoFar += textDelta;
@@ -2375,14 +2372,19 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     }
   }
 
-  // Single timing chokepoint: stamp `firstPartAt` when the first part
-  // reaches the consumer instead of instrumenting every yield site
-  // inside runStream. The wrapper delegates verbatim otherwise, and
-  // runStream's finally (where the usage observer fires) still runs on
-  // generator completion because the wrapper drains it with for-await.
+  // Single delivery chokepoint: stamp `firstPartAt` and settle the serving
+  // `provider`/`model` promises before the very first part of ANY kind
+  // (native text, prompt-shim text, tool-call, tool-result, or terminal error)
+  // reaches the consumer. For fallback legs, `runStream` already locked both
+  // promises to `fallbackResult.provider`/`model` prior to yielding `fbPart`,
+  // so first-settle Promise semantics keep the serving leg's identity intact.
   async function* runStreamTimed(): AsyncGenerator<StreamPart> {
     for await (const part of runStream()) {
-      if (firstPartAt === undefined) firstPartAt = Date.now();
+      if (firstPartAt === undefined) {
+        firstPartAt = Date.now();
+        resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+        resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
+      }
       yield part;
     }
   }

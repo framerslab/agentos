@@ -47,6 +47,45 @@ export interface PolicyAwareRouterOptions {
    * @default 'tier-default'
    */
   escalationMode?: EscalationMode;
+  /**
+   * Optional explicit set or list of provider IDs with configured credentials
+   * (e.g. `new Set(['openrouter', 'xai', 'venice'])`). Used when the caller
+   * supplies neither `params.availableProviders` nor non-empty
+   * `availableModels`.
+   */
+  availableProviders?: ReadonlySet<string> | readonly string[];
+}
+
+/** Legacy default when neither runtime providers nor catalog env keys are configured. */
+const DEFAULT_OPENROUTER_PROVIDERS: ReadonlySet<string> = new Set(['openrouter']);
+
+function toProviderSet(
+  providers: ReadonlySet<string> | readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (!providers) return undefined;
+  return providers instanceof Set ? providers : new Set(providers);
+}
+
+function normalizeModelExclusion(id: string): string {
+  return id.trim().toLowerCase();
+}
+
+function isModelExcluded(
+  providerId: string,
+  modelId: string,
+  excluded: ReadonlySet<string>,
+): boolean {
+  if (excluded.size === 0) return false;
+  const bare = normalizeModelExclusion(modelId);
+  const prov = normalizeModelExclusion(providerId);
+  if (excluded.has(bare) || excluded.has(`${prov}:${bare}`) || excluded.has(`${prov}/${bare}`)) {
+    return true;
+  }
+  const colonPrefix = `${prov}:`;
+  if (bare.startsWith(colonPrefix) && excluded.has(bare.slice(colonPrefix.length))) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -61,13 +100,14 @@ export class PolicyAwareRouter implements IModelRouter {
   private readonly overrides: PolicyOverrides;
   private readonly defaultPolicyTier: PolicyTier | undefined;
   private readonly _escalationMode: EscalationMode;
+  private readonly configuredAvailableProviders?: ReadonlySet<string>;
 
   /**
    * @param catalog - Uncensored model catalog for mature/private-adult lookup.
    * @param baseRouter - Optional delegate for safe/standard tiers and on-demand mainstream turns.
    * @param overrides - Per-tier model ID overrides that bypass catalog lookup.
    * @param defaultPolicyTier - Fallback tier when params.policyTier is absent.
-   * @param options - Optional router settings such as `escalationMode`.
+   * @param options - Optional router settings such as `escalationMode` and `availableProviders`.
    */
   constructor(
     catalog: UncensoredModelCatalog,
@@ -81,6 +121,7 @@ export class PolicyAwareRouter implements IModelRouter {
     this.overrides = overrides ?? {};
     this.defaultPolicyTier = defaultPolicyTier;
     this._escalationMode = options?.escalationMode ?? this.baseRouter?.escalationMode ?? 'tier-default';
+    this.configuredAvailableProviders = toProviderSet(options?.availableProviders);
   }
 
   /**
@@ -149,28 +190,36 @@ export class PolicyAwareRouter implements IModelRouter {
       return null;
     }
 
-    // Check per-tier override first
+    const excluded = new Set(
+      (params.excludedModelIds ?? []).map(normalizeModelExclusion).filter(Boolean),
+    );
+
+    // Check per-tier override first (unless explicitly excluded by caller)
     const overrideModelId = this.overrides[tier];
     if (overrideModelId) {
       const catalogMatch = findCatalogTextModel(overrideModelId);
-      return this.buildResult(
-        overrideModelId,
-        catalogMatch?.providerId ?? 'openrouter',
-        `Override for ${tier} tier`,
-        catalogMatch?.requestParams ? { requestParams: catalogMatch.requestParams } : undefined,
-      );
+      const overrideProviderId = catalogMatch?.providerId ?? 'openrouter';
+      if (!isModelExcluded(overrideProviderId, overrideModelId, excluded)) {
+        return this.buildResult(
+          overrideModelId,
+          overrideProviderId,
+          `Override for ${tier} tier`,
+          catalogMatch?.requestParams ? { requestParams: catalogMatch.requestParams } : undefined,
+        );
+      }
     }
 
-    const availableProviders = this.resolveAvailableProviders(availableModels);
+    const availableProviders = this.resolveAvailableProviders(params, availableModels);
     const intent = params.contentIntent;
     const rawLadder = this.catalog.getFallbackLadder(tier, {
       ...(tier === 'private-adult' ? { contentIntent: 'erotic' } : intent ? { contentIntent: intent } : {}),
-      ...(availableProviders ? { availableProviders } : {}),
+      availableProviders,
     });
     const eligible = rawLadder.filter(
       (entry) =>
-        (!availableProviders || availableProviders.has(entry.providerId)) &&
-        (!intent || entry.contentPermissions.includes(intent)),
+        availableProviders.has(entry.providerId) &&
+        (!intent || entry.contentPermissions.includes(intent)) &&
+        !isModelExcluded(entry.providerId, entry.modelId, excluded),
     );
 
     // Required capabilities filtering: when the caller needs specific
@@ -244,17 +293,31 @@ export class PolicyAwareRouter implements IModelRouter {
   }
 
   /**
-   * Determine which catalog providers are currently available.
+   * Determine which catalog providers are currently eligible to serve requests.
    *
-   * 1. When `availableModels` is non-empty, use the providers it names.
-   * 2. Otherwise inspect provider API key environment variables
-   *    (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`).
-   * 3. When none of those keys is set in the environment, return `undefined`
-   *    so isolated callers and unit tests get deterministic catalog ordering.
+   * Precedence:
+   * 1. Explicit `params.availableProviders` on the call.
+   * 2. Providers named by non-empty `availableModels`.
+   * 3. Explicit `options.availableProviders` passed to the router constructor.
+   * 4. Providers with configured credentials in `process.env`
+   *    (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`) or `params.userApiKeys`.
+   * 5. Legacy fallback: `new Set(['openrouter'])` so inline-only OpenRouter
+   *    callers are never unexpectedly routed to direct `xai` or `venice`
+   *    without credentials.
    */
-  private resolveAvailableProviders(availableModels?: ModelInfo[]): ReadonlySet<string> | undefined {
+  private resolveAvailableProviders(
+    params: ModelRouteParams,
+    availableModels?: ModelInfo[],
+  ): ReadonlySet<string> {
+    const paramProviders = toProviderSet(params.availableProviders);
+    if (paramProviders) {
+      return paramProviders;
+    }
     if (availableModels && availableModels.length > 0) {
       return new Set(availableModels.map((m) => m.providerId).filter(Boolean));
+    }
+    if (this.configuredAvailableProviders) {
+      return this.configuredAvailableProviders;
     }
     const envProviders = new Set<string>();
     if (typeof process !== 'undefined' && process.env) {
@@ -262,7 +325,14 @@ export class PolicyAwareRouter implements IModelRouter {
       if (process.env.XAI_API_KEY) envProviders.add('xai');
       if (process.env.VENICE_API_KEY) envProviders.add('venice');
     }
-    return envProviders.size > 0 ? envProviders : undefined;
+    if (params.userApiKeys) {
+      for (const [provider, key] of Object.entries(params.userApiKeys)) {
+        if (key && key.trim().length > 0) {
+          envProviders.add(provider.trim().toLowerCase());
+        }
+      }
+    }
+    return envProviders.size > 0 ? envProviders : DEFAULT_OPENROUTER_PROVIDERS;
   }
 
   /**

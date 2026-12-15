@@ -206,6 +206,9 @@ export class XAIProvider implements IProvider {
       // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
       // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
       keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('xai').strategy ?? 'round-robin' },
+      servedAs: {
+        providerId: 'xai',
+      },
     });
 
     this.isInitialized = true;

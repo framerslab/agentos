@@ -75,8 +75,26 @@ describe('PolicyAwareRouter', () => {
   // Mature / private-adult tiers
   // -------------------------------------------------------------------------
 
-  it('returns Grok 4.20 direct for private-adult tier when all providers are eligible', async () => {
+  it('defaults to OpenRouter when no credentials or availableProviders are configured (never unlocks direct xai/venice without keys)', async () => {
     const router = new PolicyAwareRouter(catalog);
+    const result = await router.selectModel({
+      taskHint: 'companion_chat',
+      policyTier: 'private-adult',
+    });
+    expect(result).not.toBeNull();
+    expect(result!.modelInfo.providerId).toBe('openrouter');
+    expect(result!.modelId).toBe(GROK_OR);
+    expect(result!.metadata?.policyRouted).toBe(true);
+    expect(result!.metadata?.requestParams).toEqual({
+      provider: { zdr: true },
+      reasoning: { enabled: false },
+    });
+  });
+
+  it('returns Grok 4.20 direct for private-adult tier when xai is explicitly available via options or params', async () => {
+    const router = new PolicyAwareRouter(catalog, null, {}, undefined, {
+      availableProviders: new Set(['openrouter', 'xai', 'venice']),
+    });
     const result = await router.selectModel({
       taskHint: 'companion_chat',
       policyTier: 'private-adult',
@@ -85,6 +103,15 @@ describe('PolicyAwareRouter', () => {
     expect(result!.modelInfo.providerId).toBe('xai');
     expect(result!.modelId).toBe(GROK_DIRECT);
     expect(result!.metadata?.policyRouted).toBe(true);
+
+    const paramRouter = new PolicyAwareRouter(catalog);
+    const viaParam = await paramRouter.selectModel({
+      taskHint: 'companion_chat',
+      policyTier: 'private-adult',
+      availableProviders: ['xai'],
+    });
+    expect(viaParam?.modelInfo.providerId).toBe('xai');
+    expect(viaParam?.modelId).toBe(GROK_DIRECT);
   });
 
   it('returns Mistral Large 2512 with ZDR requestParams for mature tier', async () => {
@@ -197,7 +224,9 @@ describe('PolicyAwareRouter', () => {
   });
 
   it('respects contentIntent filter', async () => {
-    const router = new PolicyAwareRouter(catalog);
+    const router = new PolicyAwareRouter(catalog, null, {}, undefined, {
+      availableProviders: ['openrouter', 'xai', 'venice'],
+    });
     const result = await router.selectModel({
       taskHint: 'narration',
       policyTier: 'private-adult',
@@ -205,6 +234,41 @@ describe('PolicyAwareRouter', () => {
     });
     expect(result).not.toBeNull();
     expect(result!.modelId).toBe(GROK_DIRECT);
+  });
+
+  it('filters both catalog candidates and per-tier overrides against excludedModelIds', async () => {
+    const router = new PolicyAwareRouter(catalog, null, {
+      mature: MISTRAL,
+    });
+
+    // Bare exclusion skips both the override and the catalog lead, picking x-ai/grok-4.20.
+    const bareExcluded = await router.selectModel({
+      taskHint: 'narration',
+      policyTier: 'mature',
+      excludedModelIds: [MISTRAL],
+    });
+    expect(bareExcluded?.modelId).toBe(GROK_OR);
+    expect(bareExcluded?.modelInfo.providerId).toBe('openrouter');
+
+    // Provider-prefixed exclusion (`provider:model`) skips x-ai/grok-4.20 too.
+    const prefixedExcluded = await router.selectModel({
+      taskHint: 'narration',
+      policyTier: 'mature',
+      excludedModelIds: [`openrouter:${MISTRAL}`, `openrouter:${GROK_OR}`],
+    });
+    expect(prefixedExcluded?.modelId).toBe('deepseek/deepseek-v4-pro-0813');
+
+    // Excluding every eligible model delegates to baseRouter (or returns null).
+    const baseResult = mockResult('gpt-4o');
+    const baseRouter = createMockBaseRouter(baseResult);
+    const veniceOnly = new PolicyAwareRouter(catalog, baseRouter, {}, 'mature', {
+      availableProviders: ['venice'],
+    });
+    const exhausted = await veniceOnly.selectModel({
+      taskHint: 'narration',
+      excludedModelIds: [`venice:${VENICE_12}`, VENICE_RP],
+    });
+    expect(exhausted).toBe(baseResult);
   });
 
   // -------------------------------------------------------------------------
@@ -312,7 +376,8 @@ describe('PolicyAwareRouter', () => {
       policyTier: 'private-adult',
     });
     expect(result).not.toBeNull();
-    expect(result!.modelInfo.providerId).toBe('xai');
+    expect(result!.modelInfo.providerId).toBe('openrouter');
+    expect(result!.modelId).toBe(GROK_OR);
     expect(baseRouter.selectModel).not.toHaveBeenCalled();
   });
 
@@ -357,7 +422,8 @@ describe('PolicyAwareRouter', () => {
 
     const result = await router.selectModel({ taskHint: 'chat' });
     expect(result).not.toBeNull();
-    expect(result!.modelInfo.providerId).toBe('xai');
+    expect(result!.modelInfo.providerId).toBe('openrouter');
+    expect(result!.modelId).toBe(GROK_OR);
     expect(result!.metadata?.policyRouted).toBe(true);
   });
 

@@ -220,7 +220,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       expect(provider.providerId).toBe('xai');
     });
 
-    it('initializes with xAI base URL', async () => {
+    it('initializes with xAI base URL and servedAs transport identity', async () => {
       const provider = new XAIProvider();
       await provider.initialize({ apiKey: 'xai-test-key' });
 
@@ -228,6 +228,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       const config = initializeMock.mock.calls[0][0];
       expect(config.apiKey).toBe('xai-test-key');
       expect(config.baseURL).toBe('https://api.x.ai/v1');
+      expect(config.servedAs).toEqual({ providerId: 'xai' });
     });
 
     it('throws when API key is missing', async () => {

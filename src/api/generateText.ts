@@ -39,6 +39,7 @@ import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistr
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { OPENROUTER_ONLY_PARAM_KEYS } from '../core/llm/providers/openrouter-only-params.js';
+import type { ModelRouteResult } from '../core/llm/routing/IModelRouter.js';
 import {
   catalogEntryHasCapability,
   createUncensoredModelCatalog,
@@ -2158,6 +2159,80 @@ export function mergeRequestParams(
 }
 
 /**
+ * Applies a model router's selection onto the initially resolved
+ * `(providerId, modelId)` pair without ever returning the `'router-default'`
+ * sentinel or pairing a newly selected provider with the previous provider's
+ * model. Shared by `generateText`, `streamText`, and `CompletionGateway`.
+ */
+export function applyRoutedSelection(
+  initial: { providerId: string; modelId: string },
+  routeResult: ModelRouteResult | null | undefined,
+  fallbackCredentials?: { apiKey?: string; baseUrl?: string },
+): {
+  providerId: string;
+  modelId: string;
+  omitTools: boolean;
+  requestParams?: Record<string, unknown>;
+} {
+  let providerId = initial.providerId;
+  let modelId = initial.modelId;
+  let omitTools = false;
+  let requestParams: Record<string, unknown> | undefined;
+
+  const resolveProviderDefault = (targetProvider: string, keepCredentials: boolean): void => {
+    const providerDefault = PROVIDER_DEFAULTS[targetProvider]?.text;
+    if (providerDefault) {
+      modelId = providerDefault;
+      return;
+    }
+    const concrete = resolveModelOption(
+      {
+        provider: targetProvider,
+        ...(keepCredentials
+          ? { apiKey: fallbackCredentials?.apiKey, baseUrl: fallbackCredentials?.baseUrl }
+          : {}),
+      },
+      'text',
+    );
+    providerId = concrete.providerId;
+    modelId = concrete.modelId;
+  };
+
+  if (routeResult) {
+    const routedProvider =
+      routeResult.modelInfo?.providerId ?? routeResult.provider?.providerId;
+    const providerChanged = Boolean(routedProvider && routedProvider !== providerId);
+    if (routedProvider) {
+      providerId = routedProvider;
+    }
+
+    const routedModel = routeResult.modelId;
+    const isSentinelOrMissing = !routedModel || routedModel === 'router-default';
+    if (!isSentinelOrMissing) {
+      modelId = routedModel;
+    } else if (providerChanged || modelId === 'router-default' || !modelId) {
+      resolveProviderDefault(providerId, !providerChanged);
+    }
+
+    if (routeResult.metadata?.omitTools === true) {
+      omitTools = true;
+    }
+    if (isPlainParamObject(routeResult.metadata?.requestParams)) {
+      requestParams = routeResult.metadata.requestParams;
+    }
+  } else if (modelId === 'router-default' || !modelId) {
+    resolveProviderDefault(providerId, true);
+  }
+
+  return {
+    providerId,
+    modelId,
+    omitTools,
+    ...(requestParams ? { requestParams } : {}),
+  };
+}
+
+/**
  * The options a fallback hop runs with where its entry can override the
  * call: `effort`, `cache`, `customModelParams` (from `requestParams`), and the
  * output budget. Each is the entry's own value when it has one and the ORIGINAL
@@ -2861,19 +2936,15 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             routeParams,
             undefined,
           );
-          if (routeResult) {
-            providerId =
-              routeResult.modelInfo?.providerId ?? routeResult.provider?.providerId ?? providerId;
-            if (routeResult.modelId && routeResult.modelId !== 'router-default') {
-              modelId = routeResult.modelId;
-            }
-            if (routeResult.metadata?.omitTools === true) {
-              routeOmitTools = true;
-            }
-            if (isPlainParamObject(routeResult.metadata?.requestParams)) {
-              routeRequestParams = routeResult.metadata.requestParams;
-            }
-          }
+          const applied = applyRoutedSelection(
+            { providerId, modelId },
+            routeResult,
+            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+          );
+          providerId = applied.providerId;
+          modelId = applied.modelId;
+          routeOmitTools = applied.omitTools;
+          routeRequestParams = applied.requestParams;
         } catch (routerErr) {
           console.warn(
             '[agentos] Model router error, falling back to standard resolution:',
@@ -2882,12 +2953,13 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         }
       }
       if (modelId === 'router-default') {
-        const concrete = resolveModelOption(
-          { provider: providerId, apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-          'text',
+        const applied = applyRoutedSelection(
+          { providerId, modelId },
+          undefined,
+          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
         );
-        providerId = concrete.providerId;
-        modelId = concrete.modelId;
+        providerId = applied.providerId;
+        modelId = applied.modelId;
       }
       const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
 
