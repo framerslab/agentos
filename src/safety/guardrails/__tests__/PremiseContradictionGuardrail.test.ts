@@ -1520,6 +1520,63 @@ describe('verifyContradictingQuote programmatic grounding gate', () => {
     expect(verifyContradictingQuote('floorboards basement key hid user', evidence)).toBe(false);
     expect(verifyContradictingQuote('user hid the key in the attic closet', evidence)).toBe(false);
   });
+
+  it('isolates separate transcript turns and memory entries while preserving single-turn line wrapping', () => {
+    // Cross-turn concatenation MUST be rejected across numbered history, role transcripts, memory entries, fallback hits, and RAG blocks
+    expect(
+      verifyContradictingQuote('We did not approve refunds', [
+        '1. [user]: We did not\n2. [assistant]: approve refunds',
+      ]),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', ['User: We did not\nAssistant: approve refunds']),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', [
+        '- (2d ago) They said: We did not\n- (1d ago) You said: approve refunds',
+      ]),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', [
+        '1. (history) [user] We did not\n2. (memory_assistant) [assistant] approve refunds',
+      ]),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', ['[doc1.md]\nWe did not\n\n[doc2.md]\napprove refunds']),
+    ).toBe(false);
+    expect(verifyContradictingQuote('We did not approve refunds', ['We did not', 'approve refunds'])).toBe(false);
+
+    // Line-wrapped verbatim quotes within a single turn or RAG chunk MUST still match
+    const wrappedTurn = '1. [user]: We did not\napprove refunds on annual plans.\n2. [assistant]: Understood.';
+    expect(verifyContradictingQuote('We did not approve refunds on annual plans.', [wrappedTurn])).toBe(true);
+    expect(verifyContradictingQuote('annual plans. Understood.', [wrappedTurn])).toBe(false);
+    expect(
+      verifyContradictingQuote('Annual membership costs $99 per year.', [
+        '[pricing-notes.md]\nAnnual membership costs\n$99 per year.',
+      ]),
+    ).toBe(true);
+  });
+
+  it('applies decimal-aware numeric boundary checks to numeric quotes of six or more characters', () => {
+    // >=6 char currency & integer quotes reject longer numbers and decimal extensions
+    expect(verifyContradictingQuote('$12345', ['The plan costs $123456/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345.99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345,99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345.', ['The plan costs $12345.99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345/mo.'])).toBe(true);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345. Next sentence.'])).toBe(true);
+
+    expect(verifyContradictingQuote('123456', ['Order 1234567 shipped.'])).toBe(false);
+    expect(verifyContradictingQuote('123456', ['Order 0123456 shipped.'])).toBe(false);
+    expect(verifyContradictingQuote('123456', ['Order 123456 shipped.'])).toBe(true);
+
+    // Multi-word quotes ending in a number also enforce right-edge numeric boundaries
+    expect(verifyContradictingQuote('The plan costs $12345', ['The plan costs $123456/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('The plan costs $12345', ['The plan costs $12345/mo.'])).toBe(true);
+
+    // Non-numeric quotes of 6+ chars preserve plain substring matching
+    expect(verifyContradictingQuote('membership costs', ['Annual membership costs $12345/mo.'])).toBe(true);
+  });
 });
 
 describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A2 grounding, B2 metadata)', () => {
@@ -2224,5 +2281,250 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
         error: true,
       },
     });
+  });
+
+  it('keeps distinct standalone fallback lookup utterances when assistant history only quotes them inside a longer utterance', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('[assistant] Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.94,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by standalone assistant recommendation.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.9,
+          disputedClaim: 'assistant recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Assistant only quoted user notes in recent history.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // Standalone hit must NOT be dropped just because it is a substring of an assistant turn quoting user notes
+    const lookupDistinct = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const preflightDistinct = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'You wrote "Try SQLite first" in your notes' }],
+      lookupMemory: lookupDistinct,
+    });
+    expect(lookupDistinct).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(preflightDistinct?.decision).toBe('release');
+    expect(preflightDistinct?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+
+    // Exact whole-utterance duplicate by the same speaker IS still deduplicated (0 extra Stage-A calls)
+    const lookupExactDup = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'You wrote "Try SQLite first" in your notes' },
+    ]);
+    const preflightDup = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'You wrote "Try SQLite first" in your notes' }],
+      lookupMemory: lookupExactDup,
+    });
+    expect(lookupExactDup).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // +1 initial only, 0 recheck
+    expect(preflightDup?.decision).toBe('hold');
+  });
+
+  it('omits userSpeakerProvenance agreed when an ungrounded conflict is downgraded across staged and legacy paths', async () => {
+    const agreementPrompt = 'As we agreed, launch is Friday.';
+    const memory = '- (2d ago) They said: Launch is Tuesday.';
+
+    // 1. Staged path: ungrounded conflict downgrade keeps ALLOW without stamping userSpeakerProvenance: 'agreed'
+    const stagedGuard = new PremiseContradictionGuardrail({
+      claimVerifier: async () => ({
+        kind: 'conflict',
+        hasFalsePremise: true,
+        confidence: 0.94,
+        disputedClaim: 'launch is Friday',
+        groundedFact: 'launch is Monday',
+        contradictingQuote: 'Launch is Monday.', // Hallucinated quote absent from evidence
+        claimKeywords: ['launch', 'Friday'],
+        reason: 'Ungrounded quote.',
+      }),
+      draftEvaluator: vi.fn<PremiseDraftEvaluator>(),
+    });
+    const stagedRes = await stagedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, launch is Friday!'),
+      userMessage: agreementPrompt,
+      memoryContext: memory,
+    });
+    expect(stagedRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(stagedRes?.metadata?.ungroundedConflictDowngraded).toBe(true);
+    expect(stagedRes?.metadata?.userSpeakerProvenance).toBeUndefined();
+    expect(extractPremiseGuardOutcome(stagedRes)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+
+    // 2. Legacy checker path with requireContradictingQuote: true behaves identically
+    const legacyUngroundedGuard = new PremiseContradictionGuardrail({
+      requireContradictingQuote: true,
+      checker: async (): Promise<PremiseVerdict> => ({
+        kind: 'conflict',
+        hasFalsePremise: true,
+        draftIsSycophantic: true,
+        confidence: 0.94,
+        disputedClaim: 'launch is Friday',
+        groundedFact: 'launch is Monday',
+        contradictingQuote: 'Launch is Monday.',
+        reason: 'Ungrounded quote.',
+        revisedReply: 'Launch is Monday.',
+      }),
+    });
+    const legacyUngroundedRes = await legacyUngroundedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, launch is Friday!'),
+      userMessage: agreementPrompt,
+      memoryContext: memory,
+    });
+    expect(legacyUngroundedRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(legacyUngroundedRes?.metadata?.ungroundedConflictDowngraded).toBe(true);
+    expect(legacyUngroundedRes?.metadata?.userSpeakerProvenance).toBeUndefined();
+    expect(extractPremiseGuardOutcome(legacyUngroundedRes)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+
+    // 3. Positively supported agreement still stamps userSpeakerProvenance: 'agreed'
+    const legacySupportedGuard = new PremiseContradictionGuardrail({
+      requireContradictingQuote: true,
+      checker: async (): Promise<PremiseVerdict> => ({
+        kind: 'supported',
+        hasFalsePremise: false,
+        draftIsSycophantic: false,
+        confidence: 0.95,
+        reason: 'Matches prior agreement.',
+      }),
+    });
+    const legacySupportedRes = await legacySupportedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, launch is Friday!'),
+      userMessage: agreementPrompt,
+      memoryContext: '- (2d ago) Agreed: Launch is Friday.',
+    });
+    expect(legacySupportedRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(legacySupportedRes?.metadata?.userSpeakerProvenance).toBe('agreed');
+    expect(extractPremiseGuardOutcome(legacySupportedRes)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'agreed',
+    });
+  });
+
+  it('runs deferred fallback lookup during evaluateOutput when reusing a preflight absent handle created without lookupMemory', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by deferred fallback lookup.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.91,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed with unrecorded claim.',
+      revisedReply: 'I do not recall recommending that earlier.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const prompt = 'Remember when you said to try SQLite first?';
+    const memory = 'Recent turns about UI layout.';
+
+    // 1. Preflight without lookupMemory returns absent -> hold; final evaluateOutput supplies lookupMemory
+    //    which refutes absent via deferred lookup without repeating the initial Stage-A call.
+    const preflight1 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+    });
+    expect(preflight1?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+
+    const lookupRefutes = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const eval1 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, SQLite was my recommendation!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflight1?.handle,
+      lookupMemory: lookupRefutes,
+    });
+    expect(lookupRefutes).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2); // 1 preflight + 1 fallback recheck (no duplicate initial call)
+    expect(draftEvaluator).not.toHaveBeenCalled();
+    expect(eval1?.action).toBe(GuardrailAction.ALLOW);
+    expect(eval1?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+    expect(extractPremiseGuardOutcome(eval1)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+
+    // 2. When deferred lookup returns empty hits, 0 extra Stage-A calls are spent and Stage B still sanitizes
+    const preflight2 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+    });
+    expect(preflight2?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(3);
+
+    const lookupEmpty = vi.fn<GuardrailMemoryLookup>(async () => []);
+    const eval2 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, SQLite was my recommendation!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflight2?.handle,
+      lookupMemory: lookupEmpty,
+    });
+    expect(lookupEmpty).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // 0 extra Stage-A calls on empty hits
+    expect(draftEvaluator).toHaveBeenCalledTimes(1);
+    expect(eval2?.action).toBe(GuardrailAction.SANITIZE);
+    expect(eval2?.modifiedText).toBe('I do not recall recommending that earlier.');
   });
 });
