@@ -54,6 +54,24 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/cognition/social-simulation/**/*.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        paths: [{
+          name: 'gray-matter',
+          message: FRONT_MATTER_MODULE,
+        }],
+        patterns: [{
+          regex: '^gray-matter/',
+          message: FRONT_MATTER_MODULE,
+        }, {
+          regex: '^(node:|assert|async_hooks|buffer|child_process|cluster|console|constants|crypto|dgram|diagnostics_channel|dns|domain|events|fs|http|http2|https|inspector|module|net|os|path|perf_hooks|process|punycode|querystring|readline|repl|sqlite|stream|string_decoder|sys|timers|tls|trace_events|tty|url|util|v8|vm|wasi|worker_threads|zlib)(/|$)',
+          message: 'src/cognition/social-simulation must remain 100% browser-safe with zero Node.js built-ins.',
+        }],
+      }],
+    },
+  },
+  {
     // These files write their diagnostics as logging events: no console call, and no direct write to standard
     // output or standard error, which only src/core/utils/terminal.ts makes. no-console reports the global console
     // alone, so a binding of their own named console, which would hide its calls from it, is refused too.
