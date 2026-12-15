@@ -62,7 +62,7 @@ const DEFAULT_FINANCIAL_RULES: readonly FinancialRule[] = Object.freeze([
 ]);
 
 const URL_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,59}|[a-z]{2,63})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
 
 /** Configuration options for {@link FinancialIntegrityGuardrail}. */
 export interface FinancialIntegrityGuardrailOptions {

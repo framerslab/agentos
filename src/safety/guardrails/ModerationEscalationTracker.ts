@@ -144,6 +144,33 @@ export class ModerationEscalationTracker {
     nowMs = Date.now()
   ): ModerationEscalationDecision {
     const key = this.pseudonym(tenantId, senderId);
+    const dedupKey = `${key}:${messageId}`;
+    const seenAt = this.seenMessages.get(dedupKey);
+    const isDuplicate = seenAt !== undefined && nowMs - seenAt <= this.dedupWindowMs;
+
+    // Check duplicates BEFORE allocating/evicting sender state so a replay can never evict another active sender
+    if (isDuplicate) {
+      const existing = this.entries.get(key);
+      if (existing) this.pruneState(existing, nowMs);
+      const activeUntil = existing && existing.blockedUntilMs !== null && nowMs < existing.blockedUntilMs ? existing.blockedUntilMs : null;
+      const tier = existing && activeUntil !== null ? existing.tier : 'none';
+      const count = existing ? existing.strikes.length : 0;
+      return {
+        tier,
+        strikesInWindow: count,
+        blockedUntilMs: activeUntil,
+        retryAfterSec: activeUntil !== null ? Math.max(1, Math.ceil((activeUntil - nowMs) / 1000)) : 0,
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+        ...(tier === 'quarantine'
+          ? {
+              holdEvaluation: holdResult('REPEAT_MODERATION_STRIKES', {
+                metadata: { strikesInWindow: count, tier: 'quarantine' },
+              }),
+            }
+          : {}),
+      };
+    }
+
     let state = this.entries.get(key);
     if (!state) {
       if (this.entries.size >= this.maxEntries) {
@@ -157,35 +184,11 @@ export class ModerationEscalationTracker {
     this.pruneState(state, nowMs);
     state.lastSeenMs = nowMs;
 
-    const dedupKey = `${key}:${messageId}`;
-    const seenAt = this.seenMessages.get(dedupKey);
-    const isDuplicate = seenAt !== undefined && nowMs - seenAt <= this.dedupWindowMs;
-
-    // Idempotent per messageId across the full dedupWindowMs: duplicate retries preserve active tier & deadline
-    if (isDuplicate) {
-      const activeUntil = state.blockedUntilMs !== null && nowMs < state.blockedUntilMs ? state.blockedUntilMs : null;
-      const tier = activeUntil !== null ? state.tier : 'none';
-      return {
-        tier,
-        strikesInWindow: state.strikes.length,
-        blockedUntilMs: activeUntil,
-        retryAfterSec: activeUntil !== null ? Math.max(1, Math.ceil((activeUntil - nowMs) / 1000)) : 0,
-        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
-        ...(tier === 'quarantine'
-          ? {
-              holdEvaluation: holdResult('REPEAT_MODERATION_STRIKES', {
-                metadata: { strikesInWindow: state.strikes.length, tier: 'quarantine' },
-              }),
-            }
-          : {}),
-      };
-    }
-
+    // Prune ONLY expired dedup entries so unexpired replay records are never evicted within dedupWindowMs
     if (this.seenMessages.size >= this.maxEntries * 4) {
       for (const [k, ts] of this.seenMessages) {
-        if (nowMs - ts > this.dedupWindowMs || this.seenMessages.size >= this.maxEntries * 4) {
+        if (nowMs - ts > this.dedupWindowMs) {
           this.seenMessages.delete(k);
-          if (this.seenMessages.size < this.maxEntries * 3) break;
         }
       }
     }

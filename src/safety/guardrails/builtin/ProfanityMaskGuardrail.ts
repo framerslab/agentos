@@ -38,7 +38,8 @@ const PUNCT_LEETSPEAK: Record<string, string> = {
   '!': 'i',
 };
 
-const WORD_OR_LEET_RE = /[\p{L}\p{N}@$!]/u;
+const WORD_OR_LEET_RE = /[\p{L}\p{N}@$]/u;
+const ALPHA_NUM_RE = /[\p{L}\p{N}]/u;
 
 const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/u;
 const COMBINING_MARK_RE = /\p{M}/u;
@@ -159,13 +160,13 @@ export function buildNormalizedOffsetMap(
       if (DIGIT_LEETSPEAK[mapped]) {
         mapped = DIGIT_LEETSPEAK[mapped];
       } else if (PUNCT_LEETSPEAK[mapped]) {
-        // Fold punctuation leetspeak (`!`, `@`, `$`) only when followed by a word/leetspeak char so trailing punctuation (`shit!`) stays a boundary
+        // Fold `!` -> `i` only when surrounded by alphanumeric chars so trailing runs (`shit!!`) stay punctuation boundaries
         const nextCh = rawUnits[i + 1]?.ch ?? '';
         const prevCh = rawUnits[i - 1]?.ch ?? '';
         const isInternalPunct =
           mapped === '!'
-            ? WORD_OR_LEET_RE.test(prevCh) && WORD_OR_LEET_RE.test(nextCh)
-            : WORD_OR_LEET_RE.test(nextCh) || (WORD_OR_LEET_RE.test(prevCh) && WORD_OR_LEET_RE.test(nextCh));
+            ? ALPHA_NUM_RE.test(prevCh) && ALPHA_NUM_RE.test(nextCh)
+            : WORD_OR_LEET_RE.test(nextCh);
         if (isInternalPunct) {
           mapped = PUNCT_LEETSPEAK[mapped];
         }

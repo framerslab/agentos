@@ -11,7 +11,11 @@
  * - Output stage: fast deterministic sink check immediately before TTS/subtitles/clip burn-in;
  *   suppresses violating or uncertain output with a safe prerecorded fallback line.
  */
-import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../../api/types/AgentOSResponse';
+import {
+  AgentOSResponseChunkType,
+  type AgentOSFinalResponseChunk,
+  type AgentOSTextDeltaChunk,
+} from '../../../api/types/AgentOSResponse';
 import {
   GuardrailAction,
   type GuardrailConfig,
@@ -34,8 +38,8 @@ export const BROADCAST_SAFE_REASON_CODES = Object.freeze([
 ] as const);
 
 const LINK_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
-const HANDLE_RE = /(?:^|[^\p{L}\p{N}._%+-])@[a-z0-9_.-]{2,32}\b/iu;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]{2,59}|[a-z]{2,63})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
+const HANDLE_RE = /(?:^|[^\p{L}\p{N}])@[a-z0-9_.-]{2,32}\b/iu;
 const PII_RE =
   /(?:\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b)/i;
 const ACCUSATION_RE =
@@ -68,7 +72,7 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
       sequential: true,
       timeoutMs: opts.timeoutMs ?? 2_000,
       canSanitize: false,
-      evaluateStreamingChunks: false,
+      evaluateStreamingChunks: true,
       reasonCodes: BROADCAST_SAFE_REASON_CODES,
     };
   }
@@ -79,6 +83,11 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
   }
 
   async evaluateOutput({ chunk }: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null> {
+    if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
+      const delta = (chunk as AgentOSTextDeltaChunk).textDelta;
+      if (typeof delta !== 'string' || !delta.trim()) return null;
+      return this.checkText(delta, 'output');
+    }
     if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) return null;
     const text = (chunk as AgentOSFinalResponseChunk).finalResponseText;
     if (typeof text !== 'string' || !text.trim()) return null;
