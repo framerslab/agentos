@@ -74,6 +74,16 @@ function truncateToTokenAndCharBudget(
   return best;
 }
 
+function extractCompactSourceHost(sourceUrl?: string): string | null {
+  if (!sourceUrl) return null;
+  const host = sourceUrl
+    .trim()
+    .replace(/^https?:\/\/(?:www\.)?/i, '')
+    .split(/[/?#]/)[0]
+    ?.trim();
+  return host || null;
+}
+
 function describeHexacoBehavioralCues(
   hx: HexacoVector,
   drift?: HexacoDriftState | null
@@ -192,13 +202,14 @@ export function translateActorStateToBehavioralCues(input: {
       fact.subject.realm !== 'fictional' &&
       fact.subject.realm !== 'cast' &&
       !fact.sourceVerified;
+    const srcHost = extractCompactSourceHost(fact.sourceUrl);
     if (isRealUnverified) {
-      const srcNote = fact.sourceUrl ? ` (${fact.sourceUrl})` : '';
+      const srcNote = srcHost ? ` (${srcHost})` : '';
       parts.push(
         `Unverified cited claim${srcNote} (attribute cautiously, do not state as established fact): ${fact.claim}`
       );
     } else {
-      const provenance = fact.sourceUrl ? ` [source: ${fact.sourceUrl}]` : '';
+      const provenance = srcHost ? ` [source: ${srcHost}]` : '';
       parts.push(`Verified canon: ${fact.claim}${provenance}`);
     }
   }
@@ -230,9 +241,7 @@ export function translateActorStateToBehavioralCues(input: {
         return currentStageRank >= requiredRank || unlock.involuntaryStressLeak;
       });
     if (eligibleMemory) {
-      parts.push(
-        `Shared private memory (hint subtly, do not exposition-dump): ${eligibleMemory.note}`
-      );
+      parts.push(`Shared private memory (hint subtly): ${eligibleMemory.note}`);
     }
   }
 
