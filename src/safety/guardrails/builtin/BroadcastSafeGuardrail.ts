@@ -34,8 +34,8 @@ export const BROADCAST_SAFE_REASON_CODES = Object.freeze([
 ] as const);
 
 const LINK_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9._-]))/i;
-const HANDLE_RE = /(?:^|\s)@[a-z0-9_.-]{2,32}\b/i;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
+const HANDLE_RE = /(?:^|[^\p{L}\p{N}._%+-])@[a-z0-9_.-]{2,32}\b/iu;
 const PII_RE =
   /(?:\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b)/i;
 const ACCUSATION_RE =
@@ -90,12 +90,16 @@ export class BroadcastSafeGuardrail implements IGuardrailService {
    * framing so live chat cannot prompt-inject broadcast anchors. Returns `null` if rejected.
    */
   prepareUntrustedChatForHost(rawChatText: string): FramedEvidence | null {
-    const verdict = this.checkText(rawChatText, 'input');
+    // Strip NUL bytes before trimming/validating so NUL smuggling cannot bypass PII/profanity checks prior to framing
+    const cleaned = rawChatText.replace(/\u0000/g, '').trim();
+    if (!cleaned) return null;
+    const verdict = this.checkText(cleaned, 'input');
     if (verdict !== null) return null;
-    return frameUntrustedEvidence(rawChatText.trim());
+    return frameUntrustedEvidence(cleaned);
   }
 
-  private checkText(text: string, stage: 'input' | 'output'): GuardrailEvaluationResult | null {
+  private checkText(rawText: string, stage: 'input' | 'output'): GuardrailEvaluationResult | null {
+    const text = rawText.replace(/\u0000/g, '');
     const block = (code: (typeof BROADCAST_SAFE_REASON_CODES)[number]): GuardrailEvaluationResult => ({
       action: GuardrailAction.BLOCK,
       reason: 'Held by broadcast safety gate.',

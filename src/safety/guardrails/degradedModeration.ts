@@ -28,8 +28,18 @@ export interface DegradedResolution {
   operatorAlert: boolean;
 }
 
+/** Optional contextual-judge identification for {@link resolveDegradedModeration}. */
+export interface DegradedModerationOptions {
+  /**
+   * Guardrail IDs of external contextual/LLM judges allowed to degrade under `lists_only_no_links`.
+   * Plain text is admitted during an outage ONLY when every failed guard is listed here so a failing
+   * deterministic safety or financial guard can never be bypassed.
+   */
+  contextualJudgeIds?: readonly string[];
+}
+
 const ANY_URL_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9._-]))/i;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
 
 /**
  * Resolves a {@link ModerationDecision} under an explicit degraded-mode policy when a judge is unavailable.
@@ -37,7 +47,8 @@ const ANY_URL_RE =
 export function resolveDegradedModeration(
   decision: ModerationDecision,
   rawText: string,
-  policy: DegradedModerationPolicy
+  policy: DegradedModerationPolicy,
+  options?: DegradedModerationOptions
 ): DegradedResolution {
   // Rule-based refusal or hold ALWAYS wins over degraded fallback
   if (!decision.unavailable) {
@@ -58,6 +69,35 @@ export function resolveDegradedModeration(
 
   // Only a guard outage (`unavailable === true`) prevented allow
   if (policy === 'read_only') {
+    return {
+      allowed: false,
+      healthState: 'degraded_read_only',
+      senderMessage: 'Chat check is down. Try again soon.',
+      operatorAlert: true,
+    };
+  }
+
+  // `lists_only_no_links`: admit plain text ONLY when every failed guard was an external contextual judge
+  // (never bypass a deterministic safety or financial guard failure)
+  const judgeIds = new Set(options?.contextualJudgeIds ?? []);
+  const failedGuardIds = new Set<string>();
+  if (decision.deciding?.guardrailId) {
+    failedGuardIds.add(decision.deciding.guardrailId);
+  }
+  for (const ev of decision.evaluations) {
+    if (
+      ev.action === 'block' &&
+      (ev.reasonCode === 'GUARDRAIL_ERROR' || ev.reasonCode === 'GUARDRAIL_TIMEOUT' || ev.reasonCode === 'GUARDRAIL_FAILED')
+    ) {
+      if (ev.guardrailId) failedGuardIds.add(ev.guardrailId);
+    }
+  }
+  const onlyContextualJudgeFailed =
+    judgeIds.size > 0 &&
+    failedGuardIds.size > 0 &&
+    Array.from(failedGuardIds).every((id) => judgeIds.has(id));
+
+  if (!onlyContextualJudgeFailed) {
     return {
       allowed: false,
       healthState: 'degraded_read_only',

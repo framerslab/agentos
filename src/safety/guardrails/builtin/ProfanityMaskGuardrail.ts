@@ -24,17 +24,22 @@ const LOOKALIKES: Record<string, string> = {
   α: 'a', β: 'b', ε: 'e', ι: 'i', κ: 'k', ν: 'v', ο: 'o', ρ: 'p', τ: 't', υ: 'u', χ: 'x',
 };
 
-const LEETSPEAK: Record<string, string> = {
+const DIGIT_LEETSPEAK: Record<string, string> = {
   '0': 'o',
   '1': 'i',
   '3': 'e',
   '4': 'a',
   '5': 's',
   '7': 't',
+};
+
+const PUNCT_LEETSPEAK: Record<string, string> = {
   '@': 'a',
   '$': 's',
   '!': 'i',
 };
+
+const WORD_OR_LEET_RE = /[\p{L}\p{N}@$!]/u;
 
 const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/u;
 const COMBINING_MARK_RE = /\p{M}/u;
@@ -134,8 +139,9 @@ export function buildNormalizedOffsetMap(
   const chars: string[] = [];
   const spans: Array<[number, number]> = [];
 
+  const rawUnits: Array<{ ch: string; start: number; end: number }> = [];
   for (const g of graphemes) {
-    if (ZERO_WIDTH_RE.test(g.segment)) continue;
+    // Strip zero-width & combining code points per-character so ZWJ glued to a letter (e.g. `f\u200Duck`) keeps `f`
     const base = g.segment
       .normalize('NFKD')
       .replace(/\p{M}+/gu, '')
@@ -143,26 +149,44 @@ export function buildNormalizedOffsetMap(
       .toLowerCase();
     for (const rawCh of base) {
       if (ZERO_WIDTH_RE.test(rawCh) || COMBINING_MARK_RE.test(rawCh)) continue;
-      let mapped = LOOKALIKES[rawCh] ?? rawCh;
-      if (useLeet && LEETSPEAK[mapped]) {
-        mapped = LEETSPEAK[mapped];
-      }
-      if (useCollapse && chars.length >= 2 && chars[chars.length - 1] === mapped && chars[chars.length - 2] === mapped) {
-        // Extend previous normalized char's original span so stretched letters mask cleanly as one unit
-        const prevSpan = spans[spans.length - 1];
-        if (prevSpan) {
-          const prevStart = prevSpan[0];
-          for (let k = spans.length - 1; k >= 0 && spans[k][0] === prevStart; k--) {
-            spans[k][1] = g.end;
-          }
+      rawUnits.push({ ch: LOOKALIKES[rawCh] ?? rawCh, start: g.start, end: g.end });
+    }
+  }
+
+  for (let i = 0; i < rawUnits.length; i++) {
+    const unit = rawUnits[i];
+    let mapped = unit.ch;
+    if (useLeet) {
+      if (DIGIT_LEETSPEAK[mapped]) {
+        mapped = DIGIT_LEETSPEAK[mapped];
+      } else if (PUNCT_LEETSPEAK[mapped]) {
+        // Fold punctuation leetspeak (`!`, `@`, `$`) only when followed by a word/leetspeak char so trailing punctuation (`shit!`) stays a boundary
+        const nextCh = rawUnits[i + 1]?.ch ?? '';
+        const prevCh = rawUnits[i - 1]?.ch ?? '';
+        const isInternalPunct =
+          mapped === '!'
+            ? WORD_OR_LEET_RE.test(prevCh) && WORD_OR_LEET_RE.test(nextCh)
+            : WORD_OR_LEET_RE.test(nextCh) || (WORD_OR_LEET_RE.test(prevCh) && WORD_OR_LEET_RE.test(nextCh));
+        if (isInternalPunct) {
+          mapped = PUNCT_LEETSPEAK[mapped];
         }
-        continue;
       }
-      chars.push(mapped);
-      // Populate one offset-map entry per UTF-16 code unit so regex match indices align after supplementary chars/emojis
-      for (let u = 0; u < mapped.length; u++) {
-        spans.push([g.start, g.end]);
+    }
+    if (useCollapse && chars.length >= 2 && chars[chars.length - 1] === mapped && chars[chars.length - 2] === mapped) {
+      // Extend previous normalized char's original span so stretched letters mask cleanly as one unit
+      const prevSpan = spans[spans.length - 1];
+      if (prevSpan) {
+        const prevStart = prevSpan[0];
+        for (let k = spans.length - 1; k >= 0 && spans[k][0] === prevStart; k--) {
+          spans[k][1] = unit.end;
+        }
       }
+      continue;
+    }
+    chars.push(mapped);
+    // Populate one offset-map entry per UTF-16 code unit so regex match indices align after supplementary chars/emojis
+    for (let u = 0; u < mapped.length; u++) {
+      spans.push([unit.start, unit.end]);
     }
   }
   return { normalized: chars.join(''), spans };
@@ -197,7 +221,11 @@ function isSpanAllowlisted(
       if (matchedLower === rLower || tokenLower === rLower) return true;
     } else {
       rule.lastIndex = 0;
-      if (rule.test(matchedRaw) || rule.test(fullToken)) return true;
+      const mRaw = rule.exec(matchedRaw);
+      if (mRaw && mRaw[0].length === matchedRaw.length) return true;
+      rule.lastIndex = 0;
+      const mTok = rule.exec(fullToken);
+      if (mTok && mTok[0].length === fullToken.length) return true;
     }
   }
   return false;
@@ -224,15 +252,20 @@ export function maskProfanityText(text: string, options: ProfanityMaskOptions = 
 
   const rawRanges: Array<[number, number]> = [];
 
+  const useCollapse = options.collapseRepeats !== false;
   for (const rawTerm of terms) {
-    const cleanTerm = rawTerm.trim().toLowerCase();
+    // Normalize configured terms with the exact same pipeline as input so accented/Unicode terms match reliably
+    const cleanTerm = buildNormalizedOffsetMap(rawTerm.trim(), {
+      leetspeak: options.leetspeak,
+      collapseRepeats: options.collapseRepeats,
+    }).normalized.trim();
     if (!cleanTerm) continue;
-    // Allow optional intra-word single separators (e.g. `f.u.c.k`, `s-h-i-t`) for terms >= 4 chars
+    // Use bounded `{1,2}` quantifiers when repeat-collapse is active (input runs are already capped at length 2),
+    // and exact literal chars when repeat-collapse is disabled — guarantees strictly linear matching with zero ReDoS
     const patternBody =
       cleanTerm.length >= 4
-        ? cleanTerm
-            .split('')
-            .map((ch) => `${escapeRegExp(ch)}+`)
+        ? Array.from(cleanTerm)
+            .map((ch) => (useCollapse ? `${escapeRegExp(ch)}{1,2}` : escapeRegExp(ch)))
             .join('[.\\-_\\s*]?')
         : escapeRegExp(cleanTerm);
     const re = new RegExp(`(?<![\\p{L}\\p{N}])${patternBody}(?![\\p{L}\\p{N}])`, 'gu');
@@ -317,18 +350,31 @@ export class ProfanityMaskGuardrail implements IGuardrailService {
     return this.evaluate(input.textInput);
   }
 
-  async evaluateOutput({ chunk }: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null> {
-    if (!this.stageSet.has('output') || chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) {
+  async evaluateOutput(payload: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null> {
+    if (!this.stageSet.has('output') || payload.chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) {
       return null;
     }
-    const text = (chunk as AgentOSFinalResponseChunk).finalResponseText;
+    const text = (payload.chunk as AgentOSFinalResponseChunk).finalResponseText;
     if (typeof text !== 'string' || !text) return null;
-    return this.evaluate(text);
+    return this.evaluate(text, Boolean(payload.structured));
   }
 
-  private evaluate(text: string): GuardrailEvaluationResult | null {
+  private evaluate(text: string, structured = false): GuardrailEvaluationResult | null {
     const res = maskProfanityText(text, this.opts);
     if (!res.hasProfanity) return null;
+    if (structured) {
+      // Structured replies must not be text-rewritten; emit FLAG while keeping detection active
+      return {
+        action: GuardrailAction.FLAG,
+        reason: 'Profanity detected in structured output.',
+        reasonCode: 'PROFANITY_MASKED',
+        metadata: {
+          guardrailId: this.id,
+          matchCount: res.matchCount,
+          structured: true,
+        },
+      };
+    }
     return {
       action: GuardrailAction.SANITIZE,
       reason: 'Profanity masked for clean display.',

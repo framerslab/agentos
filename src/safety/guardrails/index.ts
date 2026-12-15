@@ -171,6 +171,7 @@ export {
 
 export {
   resolveDegradedModeration,
+  type DegradedModerationOptions,
   type DegradedModerationPolicy,
   type DegradedResolution,
   type ModerationHealthState,

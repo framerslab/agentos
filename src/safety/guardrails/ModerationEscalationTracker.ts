@@ -33,6 +33,8 @@ export interface ModerationEscalationOptions {
   hmacSecret?: string;
   /** Sliding strike window in ms. Default 15 minutes. */
   windowMs?: number;
+  /** Replay deduplication retention window in ms (independent of strike expiry). Default 24 hours. */
+  dedupWindowMs?: number;
   /** Strike thresholds. Default: slowMode=2, mute=4, quarantine=6. */
   thresholds?: { slowMode?: number; mute?: number; quarantine?: number };
   /** Cooldown durations in ms. Default: slowMode=60s, mute=15m, quarantine=30m. */
@@ -51,10 +53,18 @@ interface SenderStrikeState {
 /** Opaque sender-facing copy used for safety blocks so evaders cannot probe blocklists. */
 export const OPAQUE_SAFETY_BLOCK_MESSAGE = 'Not sent. This message breaks the chat safety rules.';
 
+const TIER_RANK: Record<EscalationTier, number> = {
+  none: 0,
+  slow_mode: 1,
+  mute: 2,
+  quarantine: 3,
+};
+
 /** Tenant-scoped sliding-window strike and progressive cooldown tracker for live chat moderation. */
 export class ModerationEscalationTracker {
   private readonly secret: string;
   private readonly windowMs: number;
+  private readonly dedupWindowMs: number;
   private readonly slowThreshold: number;
   private readonly muteThreshold: number;
   private readonly quarantineThreshold: number;
@@ -63,10 +73,13 @@ export class ModerationEscalationTracker {
   private readonly quarantineMs: number;
   private readonly maxEntries: number;
   private readonly entries = new Map<string, SenderStrikeState>();
+  /** Separate bounded replay-dedup table (`pseudonym:messageId -> recordedAtMs`) retained beyond strike-window expiry. */
+  private readonly seenMessages = new Map<string, number>();
 
   constructor(opts: ModerationEscalationOptions = {}) {
     this.secret = opts.hmacSecret || crypto.randomBytes(32).toString('hex');
     this.windowMs = opts.windowMs ?? 15 * 60_000;
+    this.dedupWindowMs = opts.dedupWindowMs ?? 24 * 60 * 60_000;
     this.slowThreshold = opts.thresholds?.slowMode ?? 2;
     this.muteThreshold = opts.thresholds?.mute ?? 4;
     this.quarantineThreshold = opts.thresholds?.quarantine ?? 6;
@@ -144,8 +157,11 @@ export class ModerationEscalationTracker {
     this.pruneState(state, nowMs);
     state.lastSeenMs = nowMs;
 
-    // Idempotent per messageId: duplicate delivery retries preserve the existing cooldown deadline without extending it
-    const isDuplicate = state.strikes.some((s) => s.messageId === messageId);
+    const dedupKey = `${key}:${messageId}`;
+    const seenAt = this.seenMessages.get(dedupKey);
+    const isDuplicate = seenAt !== undefined && nowMs - seenAt <= this.dedupWindowMs;
+
+    // Idempotent per messageId across the full dedupWindowMs: duplicate retries preserve active tier & deadline
     if (isDuplicate) {
       const activeUntil = state.blockedUntilMs !== null && nowMs < state.blockedUntilMs ? state.blockedUntilMs : null;
       const tier = activeUntil !== null ? state.tier : 'none';
@@ -165,63 +181,64 @@ export class ModerationEscalationTracker {
       };
     }
 
+    if (this.seenMessages.size >= this.maxEntries * 4) {
+      for (const [k, ts] of this.seenMessages) {
+        if (nowMs - ts > this.dedupWindowMs || this.seenMessages.size >= this.maxEntries * 4) {
+          this.seenMessages.delete(k);
+          if (this.seenMessages.size < this.maxEntries * 3) break;
+        }
+      }
+    }
+    this.seenMessages.set(dedupKey, nowMs);
     state.strikes.push({ ts: nowMs, messageId });
 
     const count = state.strikes.length;
+    const activeTier: EscalationTier =
+      state.blockedUntilMs !== null && nowMs < state.blockedUntilMs ? state.tier : 'none';
+
+    let computedTier: EscalationTier = 'none';
+    let computedDuration = 0;
     if (count >= this.quarantineThreshold) {
-      state.tier = 'quarantine';
-      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + this.quarantineMs);
-      return {
-        tier: 'quarantine',
-        strikesInWindow: count,
-        blockedUntilMs: state.blockedUntilMs,
-        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
-        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
-        holdEvaluation: holdResult('REPEAT_MODERATION_STRIKES', {
-          metadata: { strikesInWindow: count, tier: 'quarantine' },
-        }),
-      };
+      computedTier = 'quarantine';
+      computedDuration = this.quarantineMs;
+    } else if (count >= this.muteThreshold) {
+      computedTier = 'mute';
+      computedDuration = this.muteMs;
+    } else if (count >= this.slowThreshold) {
+      computedTier = 'slow_mode';
+      computedDuration = this.slowMs;
     }
 
-    if (count >= this.muteThreshold) {
-      state.tier = 'mute';
-      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + this.muteMs);
-      return {
-        tier: 'mute',
-        strikesInWindow: count,
-        blockedUntilMs: state.blockedUntilMs,
-        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
-        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
-      };
+    // Preserve the stronger of the active cooldown tier and the newly computed tier
+    const effectiveTier = TIER_RANK[computedTier] >= TIER_RANK[activeTier] ? computedTier : activeTier;
+    if (computedDuration > 0) {
+      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + computedDuration);
     }
+    state.tier = effectiveTier;
 
-    if (count >= this.slowThreshold) {
-      state.tier = 'slow_mode';
-      state.blockedUntilMs = Math.max(state.blockedUntilMs ?? 0, nowMs + this.slowMs);
-      return {
-        tier: 'slow_mode',
-        strikesInWindow: count,
-        blockedUntilMs: state.blockedUntilMs,
-        retryAfterSec: Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000)),
-        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
-      };
-    }
+    const activeUntil = state.blockedUntilMs !== null && nowMs < state.blockedUntilMs ? state.blockedUntilMs : null;
+    const retryAfterSec = activeUntil !== null ? Math.max(1, Math.ceil((activeUntil - nowMs) / 1000)) : 0;
 
     return {
-      tier: 'none',
+      tier: effectiveTier,
       strikesInWindow: count,
-      blockedUntilMs: state.blockedUntilMs && nowMs < state.blockedUntilMs ? state.blockedUntilMs : null,
-      retryAfterSec:
-        state.blockedUntilMs && nowMs < state.blockedUntilMs
-          ? Math.max(1, Math.ceil((state.blockedUntilMs - nowMs) / 1000))
-          : 0,
+      blockedUntilMs: activeUntil,
+      retryAfterSec,
       senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+      ...(effectiveTier === 'quarantine'
+        ? {
+            holdEvaluation: holdResult('REPEAT_MODERATION_STRIKES', {
+              metadata: { strikesInWindow: count, tier: 'quarantine' },
+            }),
+          }
+        : {}),
     };
   }
 
   /** Clears expired entries (e.g. on daily UTC wipe). */
   clearAll(): void {
     this.entries.clear();
+    this.seenMessages.clear();
   }
 
   private pruneState(state: SenderStrikeState, nowMs: number): void {

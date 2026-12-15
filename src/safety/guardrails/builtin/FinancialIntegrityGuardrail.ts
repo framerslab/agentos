@@ -37,7 +37,7 @@ const DEFAULT_FINANCIAL_RULES: readonly FinancialRule[] = Object.freeze([
   {
     code: 'FIN_GUARANTEED_RETURNS',
     pattern:
-      /\b(?:guaranteed\s+(?:\d+%\s+)?(?:return|profit|picks?|locks?|wins?)|100%\s+(?:lock|guaranteed|win\s+rate)|risk[- ]?free\s+(?:profit|returns?|picks?)|send\s+(?:eth|sol|btc|usdt)\s+(?:and\s+)?get\s+2x)\b/i,
+      /\b(?:guaranteed\s+(?:\d+%\s+)?(?:returns?|profits?|picks?|locks?|wins?)|100%\s+(?:lock|guaranteed|win\s+rate)|risk[- ]?free\s+(?:profits?|returns?|picks?)|send\s+(?:eth|sol|btc|usdt)\s+(?:and\s+)?get\s+2x)\b/i,
   },
   {
     code: 'FIN_PUMP_SHILL',
@@ -52,7 +52,7 @@ const DEFAULT_FINANCIAL_RULES: readonly FinancialRule[] = Object.freeze([
   {
     code: 'FIN_PAYMENT_HANDLE_DROP',
     pattern:
-      /(?:cashapp\s*[:=]?\s*\$[a-z0-9_-]{3,}|venmo\s*[:=]?\s*@[a-z0-9_-]{3,}|send\s+to\s+(?:0x[a-f0-9]{38,42}|[1-9A-HJ-NP-Za-km-z]{32,44}))/i,
+      /(?:cashapp\s*(?:[:=]\s*)?\$[a-z0-9_-]{3,}|venmo\s*(?:[:=]\s*)?@[a-z0-9_-]{3,}|send\s+to\s+(?:0x[a-f0-9]{38,42}|[1-9A-HJ-NP-Za-km-z]{32,44}))/i,
   },
   {
     code: 'FIN_IMPERSONATION',
@@ -62,7 +62,7 @@ const DEFAULT_FINANCIAL_RULES: readonly FinancialRule[] = Object.freeze([
 ]);
 
 const URL_RE =
-  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9._-]))/i;
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))/i;
 
 /** Configuration options for {@link FinancialIntegrityGuardrail}. */
 export interface FinancialIntegrityGuardrailOptions {
@@ -99,7 +99,7 @@ export class FinancialIntegrityGuardrail implements IGuardrailService {
     const raw = input.textInput;
     const normalized = normalizePhraseText(raw);
 
-    if (this.opts.blockAllLinks && URL_RE.test(raw)) {
+    if (this.opts.blockAllLinks && (URL_RE.test(raw) || URL_RE.test(normalized))) {
       return {
         action: GuardrailAction.BLOCK,
         reason: 'Not sent. This message breaks the chat safety rules.',
@@ -109,7 +109,11 @@ export class FinancialIntegrityGuardrail implements IGuardrailService {
     }
 
     for (const rule of this.rules) {
-      if (rule.pattern.test(raw) || rule.pattern.test(normalized)) {
+      rule.pattern.lastIndex = 0;
+      const matchedRaw = rule.pattern.test(raw);
+      rule.pattern.lastIndex = 0;
+      const matchedNorm = !matchedRaw && rule.pattern.test(normalized);
+      if (matchedRaw || matchedNorm) {
         return {
           action: GuardrailAction.BLOCK,
           reason: 'Not sent. This message breaks the chat safety rules.',
