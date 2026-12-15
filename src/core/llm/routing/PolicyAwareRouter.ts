@@ -5,7 +5,7 @@
  * For safe/standard tiers (or when no policy tier is specified), the router
  * delegates to an optional base router or returns null, letting the caller
  * fall back to its own default model. For mature/private-adult tiers, it
- * consults the {@link UncensoredModelCatalog} and returns an OpenRouter model
+ * consults the {@link UncensoredModelCatalog} and returns a catalog model
  * wrapped in a minimal {@link ModelRouteResult}.
  *
  * @module core/llm/routing/PolicyAwareRouter
@@ -16,11 +16,11 @@ import type { ModelInfo } from '../providers/IProvider';
 import type {
   UncensoredModelCatalog,
   PolicyTier,
-  CatalogEntry,
 } from './UncensoredModelCatalog';
 import {
   canonicalCapability,
   catalogEntryHasCapability,
+  findCatalogTextModel,
 } from './UncensoredModelCatalog';
 
 /**
@@ -28,6 +28,65 @@ import {
  * When provided, bypasses catalog lookup for the specified tier.
  */
 export type PolicyOverrides = Partial<Record<PolicyTier, string>>;
+
+/**
+ * Escalation strategy for mature and private-adult tiers:
+ * - `'tier-default'` (default): every call on a mature or private-adult tier
+ *   routes directly to the uncensored catalog.
+ * - `'on-demand'`: calls with no `contentIntent` or `contentIntent: 'general'`
+ *   delegate to the base router (or return `null` so the caller's mainstream
+ *   model serves them); only `'romantic'`, `'erotic'`, `'violent'`, or
+ *   `'horror'` intents escalate to the uncensored catalog.
+ */
+export type EscalationMode = 'tier-default' | 'on-demand';
+
+/** Optional configuration passed as the 5th argument to {@link PolicyAwareRouter}. */
+export interface PolicyAwareRouterOptions {
+  /**
+   * Escalation mode for mature and private-adult tiers.
+   * @default 'tier-default'
+   */
+  escalationMode?: EscalationMode;
+  /**
+   * Optional explicit set or list of provider IDs with configured credentials
+   * (e.g. `new Set(['openrouter', 'xai', 'venice'])`). Used when the caller
+   * supplies neither `params.availableProviders` nor non-empty
+   * `availableModels`.
+   */
+  availableProviders?: ReadonlySet<string> | readonly string[];
+}
+
+/** Legacy default when neither runtime providers nor catalog env keys are configured. */
+const DEFAULT_OPENROUTER_PROVIDERS: ReadonlySet<string> = new Set(['openrouter']);
+
+function toProviderSet(
+  providers: ReadonlySet<string> | readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (!providers) return undefined;
+  return providers instanceof Set ? providers : new Set(providers);
+}
+
+function normalizeModelExclusion(id: string): string {
+  return id.trim().toLowerCase();
+}
+
+function isModelExcluded(
+  providerId: string,
+  modelId: string,
+  excluded: ReadonlySet<string>,
+): boolean {
+  if (excluded.size === 0) return false;
+  const bare = normalizeModelExclusion(modelId);
+  const prov = normalizeModelExclusion(providerId);
+  if (excluded.has(bare) || excluded.has(`${prov}:${bare}`) || excluded.has(`${prov}/${bare}`)) {
+    return true;
+  }
+  const colonPrefix = `${prov}:`;
+  if (bare.startsWith(colonPrefix) && excluded.has(bare.slice(colonPrefix.length))) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Policy-aware router that wraps an optional base router and injects
@@ -40,23 +99,36 @@ export class PolicyAwareRouter implements IModelRouter {
   private readonly baseRouter: IModelRouter | null;
   private readonly overrides: PolicyOverrides;
   private readonly defaultPolicyTier: PolicyTier | undefined;
+  private readonly _escalationMode: EscalationMode;
+  private readonly configuredAvailableProviders?: ReadonlySet<string>;
 
   /**
    * @param catalog - Uncensored model catalog for mature/private-adult lookup.
-   * @param baseRouter - Optional delegate for safe/standard tiers.
+   * @param baseRouter - Optional delegate for safe/standard tiers and on-demand mainstream turns.
    * @param overrides - Per-tier model ID overrides that bypass catalog lookup.
    * @param defaultPolicyTier - Fallback tier when params.policyTier is absent.
+   * @param options - Optional router settings such as `escalationMode` and `availableProviders`.
    */
   constructor(
     catalog: UncensoredModelCatalog,
     baseRouter?: IModelRouter | null,
     overrides?: PolicyOverrides,
     defaultPolicyTier?: PolicyTier,
+    options?: PolicyAwareRouterOptions,
   ) {
     this.catalog = catalog;
     this.baseRouter = baseRouter ?? null;
     this.overrides = overrides ?? {};
     this.defaultPolicyTier = defaultPolicyTier;
+    this._escalationMode = options?.escalationMode ?? this.baseRouter?.escalationMode ?? 'tier-default';
+    this.configuredAvailableProviders = toProviderSet(options?.availableProviders);
+  }
+
+  /**
+   * Escalation mode configured on this router (`'tier-default'` or `'on-demand'`).
+   */
+  get escalationMode(): EscalationMode {
+    return this._escalationMode;
   }
 
   /**
@@ -84,10 +156,14 @@ export class PolicyAwareRouter implements IModelRouter {
   }
 
   /**
-   * Select a model based on the request's policy tier.
+   * Select a model based on the request's policy tier, escalation mode,
+   * required capabilities, and available providers.
    *
    * - safe / standard / absent (no default): delegate to baseRouter or return null.
-   * - mature / private-adult: check overrides, then catalog, return OpenRouter result.
+   * - mature / private-adult in `on-demand` mode (or `preferMainstream: true`) with
+   *   absent or `'general'` `contentIntent`: delegate to baseRouter or return null.
+   * - mature / private-adult otherwise: check overrides, then catalog filtered by
+   *   available providers and capabilities, forwarding entry `requestParams` in metadata.
    */
   async selectModel(
     params: ModelRouteParams,
@@ -104,29 +180,58 @@ export class PolicyAwareRouter implements IModelRouter {
       return null;
     }
 
-    // Check per-tier override first
+    // Mainstream-first escalation: keep general/untagged turns on the base
+    // router (or caller default) unless the turn carries a non-general intent.
+    const useOnDemand = params.preferMainstream ?? (this._escalationMode === 'on-demand');
+    if (useOnDemand && (!params.contentIntent || params.contentIntent === 'general')) {
+      if (this.baseRouter) {
+        return this.baseRouter.selectModel({ ...params, preferMainstream: true }, availableModels);
+      }
+      return null;
+    }
+
+    const excluded = new Set(
+      (params.excludedModelIds ?? []).map(normalizeModelExclusion).filter(Boolean),
+    );
+
+    // Check per-tier override first (unless explicitly excluded by caller)
     const overrideModelId = this.overrides[tier];
     if (overrideModelId) {
-      return this.buildResult(overrideModelId, 'openrouter', `Override for ${tier} tier`);
+      const catalogMatch = findCatalogTextModel(overrideModelId);
+      const overrideProviderId = catalogMatch?.providerId ?? 'openrouter';
+      if (!isModelExcluded(overrideProviderId, overrideModelId, excluded)) {
+        return this.buildResult(
+          overrideModelId,
+          overrideProviderId,
+          `Override for ${tier} tier`,
+          catalogMatch?.requestParams ? { requestParams: catalogMatch.requestParams } : undefined,
+        );
+      }
     }
+
+    const availableProviders = this.resolveAvailableProviders(params, availableModels);
+    const intent = params.contentIntent;
+    const rawLadder = this.catalog.getFallbackLadder(tier, {
+      ...(tier === 'private-adult' ? { contentIntent: 'erotic' } : intent ? { contentIntent: intent } : {}),
+      availableProviders,
+    });
+    const eligible = rawLadder.filter(
+      (entry) =>
+        availableProviders.has(entry.providerId) &&
+        (!intent || entry.contentPermissions.includes(intent)) &&
+        !isModelExcluded(entry.providerId, entry.modelId, excluded),
+    );
 
     // Required capabilities filtering: when the caller needs specific
     // capabilities (e.g. `json_mode` for structured output), only return
     // uncensored models that explicitly support them. A capability matches
     // under either spelling, as in the fallback walk: a call with tools
     // requires `function_calling`, which the catalog lists as `tool_use`.
-    // The list holds only what the caller names (`routerParams.requiredCapabilities`
-    // or the host policy) plus `function_calling` for a call with tools: a
-    // response schema adds nothing. A structured-output call
-    // (`agent({ responseSchema })`, `agency({ output })`) that must not land
-    // on a prose-only model like Dolphin Mixtral, whose natural-language reply
-    // fails Zod validation, names `json_mode` itself.
     const required = params.requiredCapabilities ?? [];
     if (required.length > 0) {
-      const candidates = this.catalog
-        .getTextModels({ contentPermissions: this.permissionsForTier(tier, params.contentIntent) })
-        .filter((entry) => required.every((cap) => catalogEntryHasCapability(entry, cap)))
-        .sort((a, b) => this.qualityRank(b.quality) - this.qualityRank(a.quality));
+      const candidates = eligible.filter((entry) =>
+        required.every((cap) => catalogEntryHasCapability(entry, cap)),
+      );
 
       if (candidates.length > 0) {
         const pick = candidates[0];
@@ -134,6 +239,7 @@ export class PolicyAwareRouter implements IModelRouter {
           pick.modelId,
           pick.providerId,
           `Catalog selection for ${tier} tier with required capabilities [${required.join(', ')}] (${pick.displayName})`,
+          pick.requestParams ? { requestParams: pick.requestParams } : undefined,
         );
       }
 
@@ -144,13 +250,16 @@ export class PolicyAwareRouter implements IModelRouter {
       // generateText to strip tool definitions for this non-tool_use model.
       const onlyToolUseRequired = required.every((cap) => canonicalCapability(cap) === 'tool_use');
       if (onlyToolUseRequired) {
-        const preferred = this.catalog.getPreferredTextModel(tier, params.contentIntent);
+        const preferred = eligible[0];
         if (preferred) {
           return this.buildResult(
             preferred.modelId,
             preferred.providerId,
             `Catalog selection for ${tier} tier without tool_use-capable explicit model (${preferred.displayName})`,
-            { omitTools: true },
+            {
+              omitTools: true,
+              ...(preferred.requestParams ? { requestParams: preferred.requestParams } : {}),
+            },
           );
         }
       }
@@ -166,34 +275,57 @@ export class PolicyAwareRouter implements IModelRouter {
       return null;
     }
 
-    // No required capabilities — use the default tier-preferred model
-    const entry = this.catalog.getPreferredTextModel(tier, params.contentIntent);
+    // No required capabilities — use the highest-ranked available model for the tier
+    const entry = eligible[0];
     if (entry) {
       return this.buildResult(
         entry.modelId,
         entry.providerId,
         `Catalog selection for ${tier} tier (${entry.displayName})`,
+        entry.requestParams ? { requestParams: entry.requestParams } : undefined,
       );
     }
 
+    if (this.baseRouter) {
+      return this.baseRouter.selectModel(params, availableModels);
+    }
     return null;
   }
 
   /**
-   * Map a policy tier + optional content intent to the content permission
-   * tags the catalog filter requires. Used when filtering for capabilities.
+   * Determine which catalog providers are currently eligible to serve requests.
+   *
+   * Precedence:
+   * 1. Explicit `params.availableProviders` on the call.
+   * 2. Providers named by non-empty `availableModels`.
+   * 3. Explicit `options.availableProviders` passed to the router constructor.
+   * 4. Providers with configured credentials in `process.env`
+   *    (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`).
+   * 5. Legacy fallback: `new Set(['openrouter'])` so inline-only OpenRouter
+   *    callers are never unexpectedly routed to direct `xai` or `venice`
+   *    without credentials.
    */
-  private permissionsForTier(
-    tier: PolicyTier,
-    contentIntent?: CatalogEntry['contentPermissions'][number],
-  ): CatalogEntry['contentPermissions'] {
-    if (contentIntent) return [contentIntent];
-    return tier === 'private-adult' ? ['erotic'] : ['romantic'];
-  }
-
-  /** Numeric quality ranking for `sort()`. Higher is better. */
-  private qualityRank(q: CatalogEntry['quality']): number {
-    return q === 'high' ? 3 : q === 'medium' ? 2 : 1;
+  private resolveAvailableProviders(
+    params: ModelRouteParams,
+    availableModels?: ModelInfo[],
+  ): ReadonlySet<string> {
+    const paramProviders = toProviderSet(params.availableProviders);
+    if (paramProviders) {
+      return paramProviders;
+    }
+    if (availableModels && availableModels.length > 0) {
+      return new Set(availableModels.map((m) => m.providerId).filter(Boolean));
+    }
+    if (this.configuredAvailableProviders) {
+      return this.configuredAvailableProviders;
+    }
+    const envProviders = new Set<string>();
+    if (typeof process !== 'undefined' && process.env) {
+      if (process.env.OPENROUTER_API_KEY) envProviders.add('openrouter');
+      if (process.env.XAI_API_KEY) envProviders.add('xai');
+      if (process.env.VENICE_API_KEY) envProviders.add('venice');
+    }
+    return envProviders.size > 0 ? envProviders : DEFAULT_OPENROUTER_PROVIDERS;
   }
 
   /**

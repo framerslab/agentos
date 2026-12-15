@@ -131,7 +131,7 @@ beforeEach(() => {
   // The probe reads the key it is given and nothing from the environment.
   for (const name of [
     'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'GROQ_API_KEY',
-    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY', 'LITELLM_API_KEY',
+    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'MINIMAX_API_KEY', 'LITELLM_API_KEY',
   ]) vi.stubEnv(name, '');
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -629,7 +629,8 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     ['groq', 'llama-3.3-70b-versatile', 'https://api.groq.com/openai/v1/chat/completions'],
     ['together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'https://api.together.xyz/v1/chat/completions'],
     ['mistral', 'mistral-large-latest', 'https://api.mistral.ai/v1/chat/completions'],
-    ['xai', 'grok-2', 'https://api.x.ai/v1/chat/completions'],
+    ['xai', 'grok-4.20-0309-non-reasoning', 'https://api.x.ai/v1/chat/completions'],
+    ['venice', 'z-ai-glm-5-3-flash', 'https://api.venice.ai/api/v1/chat/completions'],
     ['minimax', 'MiniMax-M3.1-Flash', 'https://api.minimax.io/v1/chat/completions'],
   ] as const;
 

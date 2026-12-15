@@ -1,7 +1,7 @@
 /**
  * @fileoverview Unit tests for the OpenAI-compatible provider wrappers.
  *
- * Validates that Groq, Together, Mistral, and xAI providers:
+ * Validates that Groq, Together, Mistral, xAI, and Venice providers:
  * - Initialize correctly with proper base URLs
  * - Delegate to the underlying OpenAI provider
  * - Have correct model defaults in their catalogs
@@ -43,6 +43,7 @@ import { GroqProvider } from '../implementations/GroqProvider';
 import { TogetherProvider } from '../implementations/TogetherProvider';
 import { MistralProvider } from '../implementations/MistralProvider';
 import { XAIProvider } from '../implementations/XAIProvider';
+import { VeniceProvider } from '../implementations/VeniceProvider';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from '../../../../api/runtime/provider-defaults';
 
 // ---------------------------------------------------------------------------
@@ -219,7 +220,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       expect(provider.providerId).toBe('xai');
     });
 
-    it('initializes with xAI base URL', async () => {
+    it('initializes with xAI base URL and servedAs transport identity', async () => {
       const provider = new XAIProvider();
       await provider.initialize({ apiKey: 'xai-test-key' });
 
@@ -227,6 +228,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       const config = initializeMock.mock.calls[0][0];
       expect(config.apiKey).toBe('xai-test-key');
       expect(config.baseURL).toBe('https://api.x.ai/v1');
+      expect(config.servedAs).toEqual({ providerId: 'xai' });
     });
 
     it('throws when API key is missing', async () => {
@@ -234,25 +236,216 @@ describe('OpenAI-compatible provider wrappers', () => {
       await expect(provider.initialize({ apiKey: '' })).rejects.toThrow('API key is required');
     });
 
-    it('defaults to grok-2 model', async () => {
+    it('defaults to grok-4.20-0309-non-reasoning model', async () => {
       const provider = new XAIProvider();
       await provider.initialize({ apiKey: 'xai-test' });
-      expect(provider.defaultModelId).toBe('grok-2');
+      expect(provider.defaultModelId).toBe('grok-4.20-0309-non-reasoning');
     });
 
-    it('lists known xAI Grok models', async () => {
+    it('lists active Grok 4.x models and marks legacy grok-2 models deprecated', async () => {
       const provider = new XAIProvider();
       await provider.initialize({ apiKey: 'xai-test' });
       const models = await provider.listAvailableModels();
-      expect(models.length).toBeGreaterThanOrEqual(2);
-      const ids = models.map(m => m.modelId);
-      expect(ids).toContain('grok-2');
-      expect(ids).toContain('grok-2-mini');
+      const byId = new Map(models.map((m) => [m.modelId, m]));
+      for (const activeId of [
+        'grok-4.20-0309-non-reasoning',
+        'grok-4.20-0309-reasoning',
+        'grok-4.3',
+        'grok-4.6',
+        'grok-4.7',
+      ]) {
+        expect(byId.get(activeId)?.status).toBe('active');
+        expect(byId.get(activeId)?.capabilities).toEqual(['chat', 'tool_use', 'json_mode']);
+      }
+      expect(byId.get('grok-4.20-0309-non-reasoning')?.contextWindowSize).toBe(2_000_000);
+      expect(byId.get('grok-4.3')?.contextWindowSize).toBe(1_000_000);
+      expect(byId.get('grok-4.6')?.contextWindowSize).toBe(500_000);
+      expect(byId.get('grok-4.7')?.contextWindowSize).toBe(500_000);
+      expect(byId.get('grok-2')?.status).toBe('deprecated');
+      expect(byId.get('grok-2-mini')?.status).toBe('deprecated');
     });
 
     it('rejects embeddings (not supported)', async () => {
       const provider = new XAIProvider();
       await provider.initialize({ apiKey: 'xai-test' });
+      await expect(provider.generateEmbeddings('model', ['text'])).rejects.toThrow('embeddings');
+    });
+  });
+
+  // =========================================================================
+  // VeniceProvider
+  // =========================================================================
+
+  describe('VeniceProvider', () => {
+    it('has providerId "venice"', () => {
+      const provider = new VeniceProvider();
+      expect(provider.providerId).toBe('venice');
+    });
+
+    it('initializes with Venice base URL and servedAs vendorParamKeys', async () => {
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test-key' });
+
+      expect(initializeMock).toHaveBeenCalledTimes(1);
+      const config = initializeMock.mock.calls[0][0];
+      expect(config.apiKey).toBe('venice-test-key');
+      expect(config.baseURL).toBe('https://api.venice.ai/api/v1');
+      expect(config.defaultModelId).toBe('z-ai-glm-5-3-flash');
+      expect(config.servedAs).toEqual({
+        providerId: 'venice',
+        vendorParamKeys: ['venice_parameters'],
+      });
+    });
+
+    it('throws when API key is missing', async () => {
+      const provider = new VeniceProvider();
+      await expect(provider.initialize({ apiKey: '' })).rejects.toThrow('API key is required');
+    });
+
+    it('defaults to z-ai-glm-5-3-flash model', async () => {
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test' });
+      expect(provider.defaultModelId).toBe('z-ai-glm-5-3-flash');
+    });
+
+    it('syncs isInitialized with delegate when reinitialization fails', async () => {
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'good-key' });
+      expect(provider.isInitialized).toBe(true);
+
+      const delegate = (provider as any).delegate as { isInitialized: boolean };
+      initializeMock.mockImplementationOnce(async () => {
+        delegate.isInitialized = false;
+        throw new Error('401 Unauthorized');
+      });
+      await expect(provider.initialize({ apiKey: 'bad-key' })).rejects.toThrow('401 Unauthorized');
+      expect(provider.isInitialized).toBe(false);
+
+      initializeMock.mockImplementationOnce(async () => {
+        delegate.isInitialized = true;
+      });
+      await provider.initialize({ apiKey: 'good-key' });
+      expect(provider.isInitialized).toBe(true);
+
+      initializeMock.mockImplementationOnce(async () => {
+        throw new Error('Invalid config');
+      });
+      await expect(provider.initialize({ apiKey: 'good-key' })).rejects.toThrow('Invalid config');
+      expect(provider.isInitialized).toBe(true);
+    });
+
+    it('lists active Venice models with prose-only vs tool-capable capabilities', async () => {
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test' });
+      const models = await provider.listAvailableModels();
+      const byId = new Map(models.map((m) => [m.modelId, m]));
+
+      expect(byId.get('venice-uncensored-1-2')).toMatchObject({
+        providerId: 'venice',
+        capabilities: ['chat', 'json_mode'],
+        contextWindowSize: 128_000,
+        status: 'active',
+      });
+      expect(byId.get('venice-uncensored-role-play')).toMatchObject({
+        providerId: 'venice',
+        capabilities: ['chat', 'json_mode'],
+        contextWindowSize: 128_000,
+        status: 'active',
+      });
+      expect(byId.get('olafangensan-glm-4.7-flash-heretic')).toMatchObject({
+        providerId: 'venice',
+        capabilities: ['chat', 'tool_use', 'json_mode'],
+        contextWindowSize: 200_000,
+        status: 'active',
+      });
+      expect(byId.get('z-ai-glm-5-3')).toMatchObject({
+        providerId: 'venice',
+        capabilities: ['chat', 'tool_use', 'json_mode'],
+        contextWindowSize: 1_000_000,
+        status: 'active',
+      });
+      expect(byId.get('z-ai-glm-5-3-flash')).toMatchObject({
+        providerId: 'venice',
+        capabilities: ['chat', 'tool_use', 'json_mode'],
+        contextWindowSize: 1_048_576,
+        status: 'active',
+      });
+    });
+
+    it('injects venice_parameters with include_venice_system_prompt: false by default on completion and stream', async () => {
+      generateCompletionMock.mockResolvedValue({ choices: [], modelId: 'venice-uncensored-1-2' });
+      generateCompletionStreamMock.mockImplementation(async function* () {
+        yield { isFinal: true, choices: [] };
+      });
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test' });
+
+      await provider.generateCompletion('venice-uncensored-1-2', [], { temperature: 0.7 });
+      expect(generateCompletionMock).toHaveBeenCalledWith(
+        'venice-uncensored-1-2',
+        [],
+        expect.objectContaining({
+          temperature: 0.7,
+          customModelParams: {
+            venice_parameters: { include_venice_system_prompt: false },
+          },
+        }),
+      );
+
+      for await (const _chunk of provider.generateCompletionStream('venice-uncensored-1-2', [], {
+        customModelParams: {
+          top_k: 40,
+          venice_parameters: { strip_thinking_response: true },
+        },
+      })) {
+        // drain
+      }
+      expect(generateCompletionStreamMock).toHaveBeenCalledWith(
+        'venice-uncensored-1-2',
+        [],
+        expect.objectContaining({
+          customModelParams: {
+            top_k: 40,
+            venice_parameters: {
+              include_venice_system_prompt: false,
+              strip_thinking_response: true,
+            },
+          },
+        }),
+      );
+    });
+
+    it('respects includeVeniceSystemPrompt config and allows per-call override', async () => {
+      generateCompletionMock.mockResolvedValue({ choices: [], modelId: 'venice-uncensored-1-2' });
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test', includeVeniceSystemPrompt: true });
+
+      await provider.generateCompletion('venice-uncensored-1-2', [], {});
+      expect(generateCompletionMock.mock.calls[0][2].customModelParams).toEqual({
+        venice_parameters: { include_venice_system_prompt: true },
+      });
+
+      await provider.generateCompletion('venice-uncensored-1-2', [], {
+        customModelParams: {
+          venice_parameters: { include_venice_system_prompt: false },
+        },
+      });
+      expect(generateCompletionMock.mock.calls[1][2].customModelParams).toEqual({
+        venice_parameters: { include_venice_system_prompt: false },
+      });
+    });
+
+    it('strips OpenAI store parameter via withoutOpenAiStore', async () => {
+      generateCompletionMock.mockResolvedValue({ choices: [], modelId: 'venice-uncensored-1-2' });
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test' });
+      await provider.generateCompletion('venice-uncensored-1-2', [], { store: true });
+      expect(generateCompletionMock.mock.calls[0][2].store).toBeUndefined();
+    });
+
+    it('rejects embeddings (not supported)', async () => {
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'venice-test' });
       await expect(provider.generateEmbeddings('model', ['text'])).rejects.toThrow('embeddings');
     });
   });
@@ -282,8 +475,14 @@ describe('OpenAI-compatible provider wrappers', () => {
 
     it('includes xai with correct defaults', () => {
       expect(PROVIDER_DEFAULTS.xai).toBeDefined();
-      expect(PROVIDER_DEFAULTS.xai.text).toBe('grok-2');
-      expect(PROVIDER_DEFAULTS.xai.cheap).toBe('grok-2-mini');
+      expect(PROVIDER_DEFAULTS.xai.text).toBe('grok-4.20-0309-non-reasoning');
+      expect(PROVIDER_DEFAULTS.xai.cheap).toBe('grok-4.3');
+    });
+
+    it('includes venice with correct defaults', () => {
+      expect(PROVIDER_DEFAULTS.venice).toBeDefined();
+      expect(PROVIDER_DEFAULTS.venice.text).toBe('z-ai-glm-5-3-flash');
+      expect(PROVIDER_DEFAULTS.venice.cheap).toBe('z-ai-glm-5-3-flash');
     });
 
     it('still has anthropic defaults', () => {
@@ -311,6 +510,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       delete process.env.TOGETHER_API_KEY;
       delete process.env.MISTRAL_API_KEY;
       delete process.env.XAI_API_KEY;
+      delete process.env.VENICE_API_KEY;
       delete process.env.OLLAMA_BASE_URL;
       delete process.env.STABILITY_API_KEY;
       delete process.env.REPLICATE_API_TOKEN;
@@ -338,6 +538,17 @@ describe('OpenAI-compatible provider wrappers', () => {
 
     it('detects xai when XAI_API_KEY is set', () => {
       process.env.XAI_API_KEY = 'xai-test';
+      expect(autoDetectProvider()).toBe('xai');
+    });
+
+    it('detects venice when VENICE_API_KEY is set', () => {
+      process.env.VENICE_API_KEY = 'venice-test';
+      expect(autoDetectProvider()).toBe('venice');
+    });
+
+    it('prefers xai over venice when both are set', () => {
+      process.env.XAI_API_KEY = 'xai-test';
+      process.env.VENICE_API_KEY = 'venice-test';
       expect(autoDetectProvider()).toBe('xai');
     });
 

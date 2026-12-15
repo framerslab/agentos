@@ -41,6 +41,7 @@ const PROVIDER_VARIABLES = [
   'GROQ_API_KEY',
   'TOGETHER_API_KEY',
   'XAI_API_KEY',
+  'VENICE_API_KEY',
   'MINIMAX_API_KEY',
   'MINIMAX_BASE_URL',
   'STABILITY_API_KEY',
@@ -352,6 +353,12 @@ describe('embedText refuses a provider with no embeddings before any request', (
       target: { provider: 'xai', model: 'embedding-model' },
       env: { XAI_API_KEY: 'xai-test-key' },
       error: 'xAI publishes no embeddings endpoint',
+    },
+    {
+      label: 'Venice AI',
+      target: { provider: 'venice', model: 'embedding-model' },
+      env: { VENICE_API_KEY: 'venice-test-key' },
+      error: 'Venice AI publishes no embeddings endpoint',
     },
     {
       label: 'MiniMax',

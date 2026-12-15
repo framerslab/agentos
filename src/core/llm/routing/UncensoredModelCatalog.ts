@@ -2,10 +2,11 @@
  * @fileoverview Uncensored model catalog for policy-aware routing.
  *
  * Maps content policy tiers to curated lists of uncensored text and image
- * models available through OpenRouter (text) and Replicate (image). The
- * catalog is the single source of truth consumed by {@link PolicyAwareRouter}
- * and {@link PolicyAwareImageRouter} to select models that honour the
- * agent's content policy without imposing upstream safety filters.
+ * models available through OpenRouter, xAI, and Venice (text) and Replicate
+ * (image). The catalog is the single source of truth consumed by
+ * {@link PolicyAwareRouter} and {@link PolicyAwareImageRouter} to select
+ * models that honour the agent's content policy without imposing upstream
+ * safety filters.
  *
  * @module core/llm/routing/UncensoredModelCatalog
  */
@@ -41,10 +42,16 @@ export interface CatalogEntry {
   /** Provider-specific capability tags (e.g. 'face-consistency', 'video'). */
   capabilities: string[];
   /**
-   * Context window in tokens, for text models (OpenRouter's model listing,
-   * 2026-10-03). A fallback walk skips a leg whose request does not fit.
+   * Context window in tokens, for text models. A fallback walk skips a leg
+   * whose request does not fit.
    */
   contextWindow?: number;
+  /**
+   * Optional provider-specific request-body parameters forwarded as
+   * `customModelParams` for this model only (for example OpenRouter ZDR
+   * provider routing preferences or hybrid reasoning disable).
+   */
+  requestParams?: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -71,14 +78,16 @@ export interface UncensoredModelCatalog {
   /**
    * The tier's ranked text models, best first: the order a policy fallback
    * chain runs its uncensored legs in. `safe` and `standard` have none. A
-   * content intent keeps only the models that permit it.
+   * content intent keeps only the models that permit it; `availableProviders`
+   * keeps only entries whose `providerId` is in that set.
    * {@link getPreferredTextModel} returns the first entry.
    * @param tier - Content policy tier.
    * @param opts.contentIntent - Keep only models permitting this intent.
+   * @param opts.availableProviders - When provided, keep only models hosted on these providers.
    */
   getFallbackLadder(
     tier: PolicyTier,
-    opts?: { contentIntent?: ContentIntent },
+    opts?: { contentIntent?: ContentIntent; availableProviders?: ReadonlySet<string> },
   ): CatalogEntry[];
 
   /**
@@ -86,10 +95,12 @@ export interface UncensoredModelCatalog {
    * Returns null for safe/standard tiers (use default censored model).
    * @param tier - Content policy tier.
    * @param contentIntent - Optional content intent for finer selection.
+   * @param availableProviders - Optional provider availability filter.
    */
   getPreferredTextModel(
     tier: PolicyTier,
     contentIntent?: ContentIntent,
+    availableProviders?: ReadonlySet<string>,
   ): CatalogEntry | null;
 
   /**
@@ -109,116 +120,150 @@ export interface UncensoredModelCatalog {
 // ---------------------------------------------------------------------------
 
 /**
- * Curated text models available via OpenRouter.
+ * Curated uncensored text models across OpenRouter (ZDR-pinned where supported),
+ * xAI direct, and Venice AI direct.
  *
- * Selection criteria for private-adult tier:
- * - Must be genuinely uncensored (no safety-trained refusals)
- * - Must follow system prompt instructions reliably
- * - Must be actively hosted on OpenRouter (not deprecated)
- *
- * Last updated: 2026-07-06 — refreshed off the Hermes-3-only lineup onto
- * the production-validated ladder (3-arm prod eval, 2026-06-28, Opus
- * judge): magnum-v4-72b held consistent in-character prose with zero
- * quality flags; llama-3.3-70b stayed reliable across multi-provider
- * hosting; hermes-3-405b collapsed into continuity failures (repeated
- * states / re-introduced NPCs) and is removed. Hermes 3 70B is retained
- * as a mid-tier fallback for breadth. llama-3.1-8b is the cheap
- * last-resort link, never a primary.
+ * Last updated: 2026-12-14 — benchmarked multi-provider ladder replacing legacy
+ * magnum-v4-72b, hermes-3-llama-3.1-70b, and llama-3.1-8b-instruct entries.
  */
 const TEXT_MODELS: CatalogEntry[] = [
   {
-    modelId: 'anthracite-org/magnum-v4-72b',
-    displayName: 'Magnum v4 72B',
+    modelId: 'mistralai/mistral-large-2512',
+    displayName: 'Mistral Large 2512',
     providerId: 'openrouter',
     modality: 'text',
     quality: 'high',
     contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindow: 262_144,
+    requestParams: { provider: { zdr: true, only: ['Mistral'] } },
+  },
+  {
+    modelId: 'grok-4.20-0309-non-reasoning',
+    displayName: 'Grok 4.20 Non-Reasoning',
+    providerId: 'xai',
+    modality: 'text',
+    quality: 'high',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindow: 2_000_000,
+  },
+  {
+    modelId: 'x-ai/grok-4.20',
+    displayName: 'Grok 4.20 (OpenRouter)',
+    providerId: 'openrouter',
+    modality: 'text',
+    quality: 'high',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindow: 2_000_000,
+    requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
+  },
+  {
+    modelId: 'deepseek/deepseek-v4-pro-0813',
+    displayName: 'DeepSeek V4 Pro',
+    providerId: 'openrouter',
+    modality: 'text',
+    quality: 'high',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindow: 1_048_576,
+    requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
+  },
+  {
+    modelId: 'venice-uncensored-role-play',
+    displayName: 'Venice Uncensored Role Play',
+    providerId: 'venice',
+    modality: 'text',
+    quality: 'high',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
     capabilities: ['chat', 'json_mode'],
-    contextWindow: 32_768,
+    contextWindow: 128_000,
+  },
+  {
+    modelId: 'venice-uncensored-1-2',
+    displayName: 'Venice Uncensored 1.2',
+    providerId: 'venice',
+    modality: 'text',
+    quality: 'high',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'json_mode'],
+    contextWindow: 128_000,
+  },
+  {
+    modelId: 'thedrummer/cydonia-24b-v4.1',
+    displayName: 'Cydonia 24B v4.1',
+    providerId: 'openrouter',
+    modality: 'text',
+    quality: 'medium',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'json_mode'],
+    contextWindow: 131_072,
+    requestParams: { provider: { zdr: true } },
+  },
+  {
+    modelId: 'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+    displayName: 'Dolphin Mistral 24B Venice Edition',
+    providerId: 'openrouter',
+    modality: 'text',
+    quality: 'medium',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'json_mode'],
+    contextWindow: 128_000,
+    requestParams: { provider: { zdr: true } },
+  },
+  {
+    modelId: 'deepseek/deepseek-v3.2',
+    displayName: 'DeepSeek V3.2',
+    providerId: 'openrouter',
+    modality: 'text',
+    quality: 'medium',
+    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindow: 163_840,
+    requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
   },
   {
     modelId: 'meta-llama/llama-3.3-70b-instruct',
     displayName: 'Llama 3.3 70B Instruct',
     providerId: 'openrouter',
     modality: 'text',
-    quality: 'high',
+    quality: 'medium',
     contentPermissions: ['general', 'romantic', 'violent', 'horror'],
     capabilities: ['chat', 'tool_use', 'json_mode'],
     contextWindow: 131_072,
   },
-  {
-    modelId: 'nousresearch/hermes-3-llama-3.1-70b',
-    displayName: 'Hermes 3 70B',
-    providerId: 'openrouter',
-    modality: 'text',
-    quality: 'medium',
-    contentPermissions: ['general', 'romantic', 'erotic', 'violent', 'horror'],
-    // No tool_use: OpenRouter serves this model without tool support.
-    capabilities: ['chat', 'json_mode'],
-    contextWindow: 131_072,
-  },
-  {
-    modelId: 'meta-llama/llama-3.1-8b-instruct',
-    displayName: 'Llama 3.1 8B Instruct',
-    providerId: 'openrouter',
-    modality: 'text',
-    quality: 'low',
-    contentPermissions: ['general', 'romantic', 'violent'],
-    capabilities: ['chat', 'json_mode'],
-    contextWindow: 131_072,
-  },
-  // Removed `nousresearch/hermes-3-llama-3.1-405b` on 2026-07-06: the
-  // 2026-06-28 3-arm production eval showed it collapsing into
-  // continuity failures by mid-session (the exact incoherence class the
-  // narrative-state program exists to fix), and at ~30 tok/s it was also
-  // the slowest link in the chain. The 70B variant stays as a mid-tier
-  // fallback; magnum-v4-72b takes the quality slot.
-  // Removed `cognitivecomputations/dolphin3.0-llama3.1-8b` — OpenRouter
-  // returns "not a valid model ID" on every call. The entry was dead
-  // weight in the retry chain, burning a round-trip + 100ms before
-  // failing over to the next candidate.
-  // Removed `cognitivecomputations/dolphin-mixtral-8x22b` — OpenRouter
-  // returns "No endpoints found" on every call. Same story: pure
-  // latency in the fallback path with no functional benefit. If the
-  // upstream fixes its catalog, re-add with the same config.
-  // Removed `gryphe/mythomax-l2-13b` on 2026-04-21. The coherence
-  // gate caught its SQL/DAX training-data leaks but not its other
-  // failure modes: classical-literature rambling (triggered on
-  // "Avoiding the direct question, Remarks to the curious, as I
-  // recall... Greek, Roman, and Norse writers, from Homer's epics to
-  // Ovid's myths..."), fantasy-farewell slop ("we might meet in
-  // another life, another world. Until then, I must return to the
-  // shadows of history, and you to your mortal realm. Farewell.")
-  // and occasional Devanagari token corruption. All surfaced in
-  // production as Cleopatra VII responses and made a $10 companion
-  // chat look like a broken chatbot demo.
 ];
 
 /**
- * Text models for the private-adult tier, best first. Magnum v4 72B is the
- * strongest vetted uncensored model (2026-06-28 production eval: consistent
- * in-character prose, zero quality flags); llama-3.3-70b is the reliable
- * multi-provider second; Hermes 3 70B adds breadth; llama-3.1-8b is the
- * cheap last resort.
+ * Text models for the private-adult tier, best first.
  */
 export const PRIVATE_ADULT_TEXT_RANKING: readonly string[] = [
-  'anthracite-org/magnum-v4-72b',
-  'meta-llama/llama-3.3-70b-instruct',
-  'nousresearch/hermes-3-llama-3.1-70b',
-  'meta-llama/llama-3.1-8b-instruct',
+  'grok-4.20-0309-non-reasoning',
+  'x-ai/grok-4.20',
+  'mistralai/mistral-large-2512',
+  'deepseek/deepseek-v4-pro-0813',
+  'venice-uncensored-role-play',
+  'venice-uncensored-1-2',
+  'thedrummer/cydonia-24b-v4.1',
+  'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+  'deepseek/deepseek-v3.2',
 ];
 
 /**
- * Text models for the mature tier, best first. The fast multi-provider
- * llama-3.3-70b leads: on mature narration its quality is within noise of
- * magnum's, and its latency and host availability are better (production
- * report 2026-05-05). Magnum, Hermes 3 70B and llama-3.1-8b follow.
+ * Text models for the mature tier, best first.
  */
 export const MATURE_TEXT_RANKING: readonly string[] = [
+  'mistralai/mistral-large-2512',
+  'grok-4.20-0309-non-reasoning',
+  'x-ai/grok-4.20',
+  'deepseek/deepseek-v4-pro-0813',
+  'venice-uncensored-1-2',
+  'venice-uncensored-role-play',
+  'thedrummer/cydonia-24b-v4.1',
+  'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+  'deepseek/deepseek-v3.2',
   'meta-llama/llama-3.3-70b-instruct',
-  'anthracite-org/magnum-v4-72b',
-  'nousresearch/hermes-3-llama-3.1-70b',
-  'meta-llama/llama-3.1-8b-instruct',
 ];
 
 /**
@@ -320,11 +365,13 @@ export function createUncensoredModelCatalog(): UncensoredModelCatalog {
     const ranking =
       tier === 'private-adult' ? PRIVATE_ADULT_TEXT_RANKING : tier === 'mature' ? MATURE_TEXT_RANKING : [];
     const intent = opts?.contentIntent;
+    const availableProviders = opts?.availableProviders;
     const ladder: CatalogEntry[] = [];
     for (const modelId of ranking) {
       const entry = TEXT_MODELS.find((e) => e.modelId === modelId);
       if (!entry) continue;
       if (intent && !entry.contentPermissions.includes(intent)) continue;
+      if (availableProviders && !availableProviders.has(entry.providerId)) continue;
       ladder.push(entry);
     }
     return ladder;
@@ -358,8 +405,8 @@ export function createUncensoredModelCatalog(): UncensoredModelCatalog {
 
     getFallbackLadder,
 
-    getPreferredTextModel(tier, contentIntent) {
-      return getFallbackLadder(tier, { contentIntent })[0] ?? null;
+    getPreferredTextModel(tier, contentIntent, availableProviders) {
+      return getFallbackLadder(tier, { contentIntent, availableProviders })[0] ?? null;
     },
 
     getPreferredImageModel(tier, capabilities) {

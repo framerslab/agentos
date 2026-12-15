@@ -33,13 +33,19 @@ const console = createContentSafeConsole('xai_provider');
 // Configuration
 // ---------------------------------------------------------------------------
 
+/** Default xAI API base URL. */
+export const XAI_DEFAULT_BASE_URL = 'https://api.x.ai/v1';
+
+/** Default xAI model used when a call names none. */
+export const XAI_DEFAULT_MODEL = 'grok-4.20-0309-non-reasoning';
+
 /**
  * Configuration for the XAIProvider.
  *
  * @example
  * const config: XAIProviderConfig = {
  *   apiKey: process.env.XAI_API_KEY!,
- *   defaultModelId: 'grok-2',
+ *   defaultModelId: 'grok-4.20-0309-non-reasoning',
  * };
  */
 export interface XAIProviderConfig {
@@ -52,7 +58,7 @@ export interface XAIProviderConfig {
   baseURL?: string;
   /**
    * Default model to use when none is specified.
-   * @default "grok-2"
+   * @default "grok-4.20-0309-non-reasoning"
    */
   defaultModelId?: string;
   /** Request timeout in milliseconds. @default 60000 */
@@ -69,27 +75,77 @@ export interface XAIProviderConfig {
 // Known model catalog
 // ---------------------------------------------------------------------------
 
-/** Static catalog of well-known xAI Grok models. */
+/** Static catalog of well-known xAI Grok models (verified live on api.x.ai/v1/models 2026-12-14). */
 const XAI_MODELS: ModelInfo[] = [
+  {
+    modelId: 'grok-4.20-0309-non-reasoning',
+    providerId: 'xai',
+    displayName: 'Grok 4.20 Non-Reasoning',
+    description: 'xAI Grok 4.20 non-reasoning model with 2M context, tool calling, and structured outputs.',
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindowSize: 2_000_000,
+    supportsStreaming: true,
+    status: 'active',
+  },
+  {
+    modelId: 'grok-4.20-0309-reasoning',
+    providerId: 'xai',
+    displayName: 'Grok 4.20 Reasoning',
+    description: 'xAI Grok 4.20 reasoning model with 2M context, tool calling, and structured outputs.',
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindowSize: 2_000_000,
+    supportsStreaming: true,
+    status: 'active',
+  },
+  {
+    modelId: 'grok-4.3',
+    providerId: 'xai',
+    displayName: 'Grok 4.3',
+    description: 'Fast, cost-effective xAI Grok 4.3 model with 1M context and native tool calling.',
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindowSize: 1_000_000,
+    supportsStreaming: true,
+    status: 'active',
+  },
+  {
+    modelId: 'grok-4.6',
+    providerId: 'xai',
+    displayName: 'Grok 4.6',
+    description: 'xAI Grok 4.6 model with 500K context and native tool calling.',
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindowSize: 500_000,
+    supportsStreaming: true,
+    status: 'active',
+  },
+  {
+    modelId: 'grok-4.7',
+    providerId: 'xai',
+    displayName: 'Grok 4.7',
+    description: 'xAI Grok 4.7 model with 500K context and native tool calling.',
+    capabilities: ['chat', 'tool_use', 'json_mode'],
+    contextWindowSize: 500_000,
+    supportsStreaming: true,
+    status: 'active',
+  },
   {
     modelId: 'grok-2',
     providerId: 'xai',
     displayName: 'Grok 2',
-    description: 'xAI flagship model with strong reasoning and real-time knowledge.',
+    description: 'Deprecated xAI Grok 2 model; prefer grok-4.20-0309-non-reasoning.',
     capabilities: ['chat', 'tool_use'],
     contextWindowSize: 131072,
     supportsStreaming: true,
-    status: 'active',
+    status: 'deprecated',
   },
   {
     modelId: 'grok-2-mini',
     providerId: 'xai',
     displayName: 'Grok 2 Mini',
-    description: 'Smaller, faster xAI model for cost-effective everyday tasks.',
+    description: 'Deprecated smaller xAI Grok 2 model; prefer grok-4.3.',
     capabilities: ['chat', 'tool_use'],
     contextWindowSize: 131072,
     supportsStreaming: true,
-    status: 'active',
+    status: 'deprecated',
   },
 ];
 
@@ -108,7 +164,7 @@ const XAI_MODELS: ModelInfo[] = [
  * @example
  * const xai = new XAIProvider();
  * await xai.initialize({ apiKey: process.env.XAI_API_KEY! });
- * const res = await xai.generateCompletion('grok-2', messages, {});
+ * const res = await xai.generateCompletion('grok-4.20-0309-non-reasoning', messages, {});
  */
 export class XAIProvider implements IProvider {
   /** @inheritdoc */
@@ -139,17 +195,20 @@ export class XAIProvider implements IProvider {
       throw new Error('API key is required for XAIProvider. Set XAI_API_KEY.');
     }
 
-    this.defaultModelId = config.defaultModelId ?? 'grok-2';
+    this.defaultModelId = config.defaultModelId ?? XAI_DEFAULT_MODEL;
 
     // Delegate to OpenAI provider with xAI's endpoint
     await this.delegate.initialize({
       apiKey: config.apiKey,
-      baseURL: config.baseURL ?? 'https://api.x.ai/v1',
+      baseURL: config.baseURL ?? XAI_DEFAULT_BASE_URL,
       defaultModelId: this.defaultModelId,
       requestTimeout: config.requestTimeout ?? 60000,
       // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
       // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
       keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('xai').strategy ?? 'round-robin' },
+      servedAs: {
+        providerId: 'xai',
+      },
     });
 
     this.isInitialized = true;

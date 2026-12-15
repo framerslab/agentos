@@ -249,6 +249,10 @@ export function compileParallel(
         provider: agencyConfig.provider,
         apiKey: agencyConfig.apiKey,
         baseUrl: agencyConfig.baseUrl,
+        ...(agencyConfig.router !== undefined ? { router: agencyConfig.router } : {}),
+        ...(agencyConfig.policyTier !== undefined ? { policyTier: agencyConfig.policyTier } : {}),
+        ...(agencyConfig.hostPolicy !== undefined ? { hostPolicy: agencyConfig.hostPolicy } : {}),
+        ...(agencyConfig.routerParams !== undefined ? { routerParams: agencyConfig.routerParams } : {}),
         maxSteps: 1,
         ...ownAgentInternals(mask),
       });

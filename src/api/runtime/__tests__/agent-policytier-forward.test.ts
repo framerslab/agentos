@@ -50,7 +50,14 @@ vi.mock('../../model.js', () => ({
 import { agent } from '../../agent.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 
-const ENV_KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const;
+const ENV_KEYS = [
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GEMINI_API_KEY',
+  'XAI_API_KEY',
+  'VENICE_API_KEY',
+] as const;
 
 function finalChunk(text: string, modelId: string) {
   return {
@@ -96,6 +103,8 @@ describe('agent policyTier passthrough', () => {
     delete process.env.OPENAI_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.XAI_API_KEY;
+    delete process.env.VENICE_API_KEY;
     process.env.OPENROUTER_API_KEY = 'test-or-key';
   });
 
@@ -175,7 +184,7 @@ describe('agent policyTier passthrough', () => {
         throw new Error('[429] rate limited');
       })
       .mockImplementationOnce(async function* () {
-        yield finalChunk('served by leg', 'anthracite-org/magnum-v4-72b');
+        yield finalChunk('served by leg', 'x-ai/grok-4.20');
       });
     const a = agent({
       provider: 'openai',
@@ -185,10 +194,10 @@ describe('agent policyTier passthrough', () => {
     });
     const text = await drain(a.stream('hello').textStream);
     expect(text).toBe('served by leg');
-    // Call 0 is the primary; call 1 must be the private-adult ladder's
-    // lead (magnum), not the availability-only leg.
+    // Call 0 is the primary; call 1 must be the private-adult OpenRouter ladder
+    // lead (x-ai/grok-4.20), not the availability-only leg.
     expect(hoisted.resolveProvider.mock.calls[1]![0]).toBe('openrouter');
-    expect(hoisted.resolveProvider.mock.calls[1]![1]).toBe('anthracite-org/magnum-v4-72b');
+    expect(hoisted.resolveProvider.mock.calls[1]![1]).toBe('x-ai/grok-4.20');
   });
 
   it('keeps the availability-only chain when policyTier is absent (legacy)', async () => {
@@ -204,10 +213,13 @@ describe('agent policyTier passthrough', () => {
     expect(text).toBe('served by leg');
     const legModels = hoisted.resolveProvider.mock.calls.map((call) => call[1]);
     for (const uncensored of [
-      'anthracite-org/magnum-v4-72b',
+      'mistralai/mistral-large-2512',
+      'x-ai/grok-4.20',
+      'deepseek/deepseek-v4-pro-0813',
+      'thedrummer/cydonia-24b-v4.1',
+      'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+      'deepseek/deepseek-v3.2',
       'meta-llama/llama-3.3-70b-instruct',
-      'nousresearch/hermes-3-llama-3.1-70b',
-      'meta-llama/llama-3.1-8b-instruct',
     ]) {
       expect(legModels).not.toContain(uncensored);
     }

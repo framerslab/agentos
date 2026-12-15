@@ -10,16 +10,22 @@ describe('vendorOf', () => {
     ['xai', 'grok-4', 'xai'], ['mistral', 'mistral-large-latest', 'mistral'],
     ['openrouter', 'anthropic/claude-opus-5-5', 'anthropic'], ['openrouter', 'meta-llama/llama-3.3-70b-instruct:free', 'meta'], ['openrouter', 'x-ai/grok-4', 'xai'],
     ['together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'meta'], ['together', 'mistralai/Mixtral-8x7B', 'mistral'], ['groq', 'openai/gpt-oss-120b', 'openai'],
+    ['venice', 'venice-uncensored-1-2', 'venice'], ['venice', 'venice-uncensored-role-play', 'venice'],
+    ['venice', 'z-ai-glm-5-3-flash', 'zai'], ['venice', 'z-ai-glm-5-3', 'zai'], ['venice', 'zai-glm-5', 'zai'], ['venice', 'olafangensan-glm-4.7-flash-heretic', 'zai'],
+    ['venice', 'qwen-2.5-vl', 'qwen'], ['venice', 'qwen3-235b', 'qwen'], ['venice', 'deepseek-r1-671b', 'deepseek'],
+    ['venice', 'llama-3.3-70b', 'meta'], ['venice', 'meta-llama-3.3-70b', 'meta'],
+    ['venice', 'mistral-31-24b', 'mistral'], ['venice', 'dolphin-mistral-24b', 'mistral'],
   ])('%s %s is %s', (provider, model, vendor) => {
     expect(vendorOf(provider, model)).toBe(vendor);
   });
-  it.each([['openrouter', 'openrouter/auto'], ['openrouter', 'gpt-4o'], ['groq', 'llama-3.3-70b-versatile'], ['ollama', 'llama3.2'], ['ollama', 'mistral:7b']])('%s %s is unknown', (provider, model) => {
+  it.each([['openrouter', 'openrouter/auto'], ['openrouter', 'gpt-4o'], ['groq', 'llama-3.3-70b-versatile'], ['ollama', 'llama3.2'], ['ollama', 'mistral:7b'], ['venice', 'custom-unprefixed-model']])('%s %s is unknown', (provider, model) => {
     expect(vendorOf(provider, model)).toBeUndefined();
   });
   it('a declared vendor wins, in any letter case and through the alias table', () => {
     expect(vendorOf('ollama', 'llama3.2', { vendor: 'Meta' })).toBe('meta');
     expect(vendorOf('together', 'meta-llama/x', { vendor: 'meta-llama' })).toBe('meta');
     expect(vendorOf('groq', 'x', { vendor: 'Alibaba' })).toBe('alibaba');
+    expect(vendorOf('venice', 'custom-unprefixed-model', { vendor: 'Z-AI' })).toBe('zai');
   });
   it('a custom base URL, from the config or from the provider URL variable, makes a native provider unknown', () => {
     expect(vendorOf('openai', 'gpt-4.1', { baseUrl: 'https://proxy.local/v1' })).toBeUndefined();

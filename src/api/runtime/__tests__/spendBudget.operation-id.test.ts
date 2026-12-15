@@ -28,6 +28,7 @@ import { MistralProvider } from '../../../core/llm/providers/implementations/Mis
 import { OpenAIProvider } from '../../../core/llm/providers/implementations/OpenAIProvider.js';
 import { OpenRouterProvider } from '../../../core/llm/providers/implementations/OpenRouterProvider.js';
 import { TogetherProvider } from '../../../core/llm/providers/implementations/TogetherProvider.js';
+import { VeniceProvider } from '../../../core/llm/providers/implementations/VeniceProvider.js';
 import { XAIProvider } from '../../../core/llm/providers/implementations/XAIProvider.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { SqlSpendMeter } from '../../../safety/runtime/SqlSpendMeter.js';
@@ -287,6 +288,7 @@ describe("a metered call's operation id", () => {
     ['minimax', () => new MiniMaxProvider()],
     ['mistral', () => new MistralProvider()],
     ['together', () => new TogetherProvider()],
+    ['venice', () => new VeniceProvider()],
     ['xai', () => new XAIProvider()],
   ] as const)('goes through %s, which sends through the OpenAI provider', async (_name, make) => {
     const provider: IProvider = make();

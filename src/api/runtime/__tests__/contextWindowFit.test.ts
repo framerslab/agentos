@@ -4,66 +4,66 @@ import { ContextWindowExceededError } from '../../../core/llm/providers/errors/C
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../../../core/llm/providers/errors/errorCodes.js';
 import { isRetryableError } from '../../generateText.js';
 
-const MAGNUM = 'anthracite-org/magnum-v4-72b';
-const LLAMA = 'meta-llama/llama-3.3-70b-instruct';
+const DOLPHIN = 'cognitivecomputations/dolphin-mistral-24b-venice-edition';
+const MISTRAL = 'mistralai/mistral-large-2512';
 
 /**
  * One user message of `chars` characters. The estimate is chars / 4 plus
- * 10%, rounded up: 145_452 chars -> 40_000 tokens; 112_727 -> 31_000;
- * 105_454 -> 29_000. A message's `role` is not counted.
+ * 10%, rounded up: 545_452 chars -> 150_000 tokens; 459_996 -> 126_499;
+ * 454_544 -> 125_000. A message's `role` is not counted.
  */
 function messagesOf(chars: number) {
   return [{ role: 'user', content: 'x'.repeat(chars) }];
 }
 
 describe('checkContextFit', () => {
-  it('rejects 40k estimated tokens on magnum and accepts them on llama-3.3-70b', () => {
-    const magnum = checkContextFit({ provider: 'openrouter', model: MAGNUM, messages: messagesOf(145_452), maxTokens: 800 });
-    expect(magnum).toEqual({ fits: false, contextWindow: 32_768, estimatedInputTokens: 40_000, outputTokens: 800 });
-    const llama = checkContextFit({ provider: 'openrouter', model: LLAMA, messages: messagesOf(145_452), maxTokens: 800 });
-    expect(llama.fits).toBe(true);
+  it('rejects 150k estimated tokens on dolphin (128k) and accepts them on mistral-large-2512 (262k)', () => {
+    const dolphin = checkContextFit({ provider: 'openrouter', model: DOLPHIN, messages: messagesOf(545_452), maxTokens: 800 });
+    expect(dolphin).toEqual({ fits: false, contextWindow: 128_000, estimatedInputTokens: 150_000, outputTokens: 800 });
+    const mistral = checkContextFit({ provider: 'openrouter', model: MISTRAL, messages: messagesOf(545_452), maxTokens: 800 });
+    expect(mistral.fits).toBe(true);
   });
 
   it('counts the hop output budget: headroom can tip a request over', () => {
-    const plain = checkContextFit({ provider: 'openrouter', model: MAGNUM, messages: messagesOf(112_727), maxTokens: 800 });
-    expect(plain).toMatchObject({ fits: true, estimatedInputTokens: 31_000 });
+    const plain = checkContextFit({ provider: 'openrouter', model: DOLPHIN, messages: messagesOf(459_996), maxTokens: 800 });
+    expect(plain).toMatchObject({ fits: true, estimatedInputTokens: 126_499 });
     const withHeadroom = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(112_727),
+      model: DOLPHIN,
+      messages: messagesOf(459_996),
       maxTokens: 1_824,
     });
     expect(withHeadroom.fits).toBe(false);
   });
 
   it('counts the provider default when the call sets no maxTokens', () => {
-    const fit = checkContextFit({ provider: 'openrouter', model: MAGNUM, messages: messagesOf(105_454) });
-    expect(fit).toMatchObject({ fits: false, estimatedInputTokens: 29_000, outputTokens: 4_096 });
+    const fit = checkContextFit({ provider: 'openrouter', model: DOLPHIN, messages: messagesOf(454_544) });
+    expect(fit).toMatchObject({ fits: false, estimatedInputTokens: 125_000, outputTokens: 4_096 });
   });
 
   it('lets customModelParams.max_tokens win, as in the payload', () => {
     const raised = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(105_454),
+      model: DOLPHIN,
+      messages: messagesOf(454_544),
       maxTokens: 800,
       customModelParams: { max_tokens: 8_000 },
     });
     expect(raised).toMatchObject({ fits: false, outputTokens: 8_000 });
     const lowered = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(105_454),
+      model: DOLPHIN,
+      messages: messagesOf(454_544),
       customModelParams: { max_tokens: 1_000 },
     });
     expect(lowered).toMatchObject({ fits: true, outputTokens: 1_000 });
   });
 
   it('counts system blocks and tool schemas, not image parts', () => {
-    const base = checkContextFit({ provider: 'openrouter', model: LLAMA, messages: [{ role: 'user', content: 'hi' }] });
+    const base = checkContextFit({ provider: 'openrouter', model: MISTRAL, messages: [{ role: 'user', content: 'hi' }] });
     const withSystem = checkContextFit({
       provider: 'openrouter',
-      model: LLAMA,
+      model: MISTRAL,
       messages: [
         { role: 'system', content: [{ type: 'text', text: 'y'.repeat(4_000), cache_control: { type: 'ephemeral' } }] },
         { role: 'user', content: 'hi' },
@@ -72,14 +72,14 @@ describe('checkContextFit', () => {
     expect(withSystem.estimatedInputTokens).toBeGreaterThan(base.estimatedInputTokens + 1_000);
     const withTools = checkContextFit({
       provider: 'openrouter',
-      model: LLAMA,
+      model: MISTRAL,
       messages: [{ role: 'user', content: 'hi' }],
       tools: [{ type: 'function', function: { name: 'lookup', description: 'd'.repeat(4_000), parameters: {} } }],
     });
     expect(withTools.estimatedInputTokens).toBeGreaterThan(base.estimatedInputTokens + 1_000);
     const withImage = checkContextFit({
       provider: 'openrouter',
-      model: LLAMA,
+      model: MISTRAL,
       messages: [
         {
           role: 'user',
@@ -95,7 +95,7 @@ describe('checkContextFit', () => {
 
   it('does not count Gemini thought signatures, which OpenRouter never receives', () => {
     const turn = (thoughtSignature?: string) => [
-      { role: 'user', content: 'x'.repeat(90_909) },
+      { role: 'user', content: 'x'.repeat(363_636) },
       {
         role: 'assistant',
         content: null,
@@ -109,8 +109,8 @@ describe('checkContextFit', () => {
         ],
       },
     ];
-    const without = checkContextFit({ provider: 'openrouter', model: MAGNUM, messages: turn() });
-    const withSignature = checkContextFit({ provider: 'openrouter', model: MAGNUM, messages: turn('s'.repeat(16_000)) });
+    const without = checkContextFit({ provider: 'openrouter', model: DOLPHIN, messages: turn() });
+    const withSignature = checkContextFit({ provider: 'openrouter', model: DOLPHIN, messages: turn('s'.repeat(160_000)) });
     expect(withSignature.estimatedInputTokens).toBe(without.estimatedInputTokens);
     expect(withSignature.fits).toBe(true);
   });
@@ -118,22 +118,22 @@ describe('checkContextFit', () => {
   it("takes a request as fitting when the call enables OpenRouter's context compression", () => {
     const compressed = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(145_452),
+      model: DOLPHIN,
+      messages: messagesOf(545_452),
       customModelParams: { plugins: [{ id: 'context-compression' }] },
     });
-    expect(compressed).toMatchObject({ fits: true, contextWindow: 32_768, estimatedInputTokens: 40_000 });
+    expect(compressed).toMatchObject({ fits: true, contextWindow: 128_000, estimatedInputTokens: 150_000 });
     const disabled = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(145_452),
+      model: DOLPHIN,
+      messages: messagesOf(545_452),
       customModelParams: { plugins: [{ id: 'context-compression', enabled: false }] },
     });
     expect(disabled.fits).toBe(false);
     const otherPlugin = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(145_452),
+      model: DOLPHIN,
+      messages: messagesOf(545_452),
       customModelParams: { plugins: [{ id: 'web' }] },
     });
     expect(otherPlugin.fits).toBe(false);
@@ -142,16 +142,16 @@ describe('checkContextFit', () => {
   it('counts an OpenRouter customModelParams messages or tools override, as the payload sends it', () => {
     const overridden = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      messages: messagesOf(145_452),
+      model: DOLPHIN,
+      messages: messagesOf(545_452),
       maxTokens: 800,
       customModelParams: { messages: [{ role: 'user', content: 'hi' }] },
     });
     expect(overridden).toMatchObject({ fits: true, estimatedInputTokens: 1 });
-    const base = checkContextFit({ provider: 'openrouter', model: LLAMA, messages: [{ role: 'user', content: 'hi' }] });
+    const base = checkContextFit({ provider: 'openrouter', model: MISTRAL, messages: [{ role: 'user', content: 'hi' }] });
     const toolsOverridden = checkContextFit({
       provider: 'openrouter',
-      model: LLAMA,
+      model: MISTRAL,
       messages: [{ role: 'user', content: 'hi' }],
       customModelParams: {
         tools: [{ type: 'function', function: { name: 'lookup', description: 'd'.repeat(4_000), parameters: {} } }],
@@ -163,17 +163,17 @@ describe('checkContextFit', () => {
   it('reads the window of an OpenRouter customModelParams model override, the model the payload names', () => {
     const narrowed = checkContextFit({
       provider: 'openrouter',
-      model: LLAMA,
-      customModelParams: { model: MAGNUM },
-      messages: messagesOf(145_452),
+      model: MISTRAL,
+      customModelParams: { model: DOLPHIN },
+      messages: messagesOf(545_452),
       maxTokens: 800,
     });
-    expect(narrowed).toEqual({ fits: false, contextWindow: 32_768, estimatedInputTokens: 40_000, outputTokens: 800 });
+    expect(narrowed).toEqual({ fits: false, contextWindow: 128_000, estimatedInputTokens: 150_000, outputTokens: 800 });
     const widened = checkContextFit({
       provider: 'openrouter',
-      model: MAGNUM,
-      customModelParams: { model: LLAMA },
-      messages: messagesOf(145_452),
+      model: DOLPHIN,
+      customModelParams: { model: MISTRAL },
+      messages: messagesOf(545_452),
       maxTokens: 800,
     });
     expect(widened.fits).toBe(true);
@@ -182,11 +182,11 @@ describe('checkContextFit', () => {
     const clamped = checkContextFit({
       provider: 'openrouter',
       model: 'openai/gpt-4o',
-      customModelParams: { model: MAGNUM },
+      customModelParams: { model: DOLPHIN },
       messages: messagesOf(18_180),
       maxTokens: 32_000,
     });
-    expect(clamped).toEqual({ fits: true, contextWindow: 32_768, estimatedInputTokens: 5_000, outputTokens: 16_384 });
+    expect(clamped).toEqual({ fits: true, contextWindow: 128_000, estimatedInputTokens: 5_000, outputTokens: 16_384 });
   });
 
   it('takes a model without a known window as fitting', () => {
@@ -194,7 +194,7 @@ describe('checkContextFit', () => {
     expect(fit.fits).toBe(true);
     expect(fit).not.toHaveProperty('contextWindow');
     // A catalog model id on another provider is not the catalog entry.
-    expect(checkContextFit({ provider: 'openai', model: MAGNUM, messages: messagesOf(145_452) }).fits).toBe(true);
+    expect(checkContextFit({ provider: 'openai', model: DOLPHIN, messages: messagesOf(545_452) }).fits).toBe(true);
   });
 });
 
@@ -202,9 +202,9 @@ describe('ContextWindowExceededError', () => {
   it('carries the retryable code and no HTTP status', () => {
     const err = new ContextWindowExceededError({
       provider: 'openrouter',
-      model: MAGNUM,
-      contextWindow: 32_768,
-      estimatedInputTokens: 40_000,
+      model: DOLPHIN,
+      contextWindow: 128_000,
+      estimatedInputTokens: 150_000,
       outputTokens: 800,
     });
     expect(err.code).toBe(CONTEXT_WINDOW_EXCEEDED_CODE);

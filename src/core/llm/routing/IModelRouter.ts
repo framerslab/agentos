@@ -83,6 +83,23 @@ export interface ModelRouteParams {
    * vs. romance has different model preferences.
    */
   contentIntent?: 'general' | 'romantic' | 'erotic' | 'violent' | 'horror';
+
+  /**
+   * Optional explicit set or list of provider IDs currently available to serve
+   * routed requests (e.g. providers with runtime credentials). When provided,
+   * routers such as {@link PolicyAwareRouter} filter catalog candidates to this
+   * set.
+   */
+  availableProviders?: ReadonlySet<string> | readonly string[];
+
+  /**
+   * When true on a mature/private-adult tier, keep general turns (absent or
+   * `'general'` `contentIntent`) on the mainstream/base router and escalate to
+   * the uncensored catalog only when `contentIntent` is `'romantic'`,
+   * `'erotic'`, `'violent'`, or `'horror'`. When explicitly `false`, forces
+   * immediate tier routing even on an `'on-demand'` {@link PolicyAwareRouter}.
+   */
+  preferMainstream?: boolean;
 }
 
 /**
@@ -124,6 +141,14 @@ export interface IModelRouter {
    * default leave it undefined.
    */
   readonly policyTier?: 'safe' | 'standard' | 'mature' | 'private-adult';
+
+  /**
+   * Escalation mode for policy-aware routers: `'tier-default'` routes every
+   * mature/private-adult call to the uncensored catalog, while `'on-demand'`
+   * keeps general turns on the mainstream/base router and escalates only on
+   * non-general content intents.
+   */
+  readonly escalationMode?: 'tier-default' | 'on-demand';
 
   /**
    * Initializes the model router with its configuration and necessary dependencies,

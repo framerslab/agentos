@@ -75,10 +75,19 @@ export const OPENAI_FORMAT_PARAM_KEYS = ['response_format'] as const;
  */
 export const ANTHROPIC_ONLY_PARAM_KEYS = ['output_config'] as const;
 
+/**
+ * Venice's request-body extension (`venice_parameters`, e.g.
+ * `include_venice_system_prompt`), per https://docs.venice.ai/api-reference/endpoint/chat/completions.
+ * VeniceProvider keeps it; every other provider strips it, so a Venice leg's
+ * extras never reach the next leg of a fallback chain.
+ */
+export const VENICE_ONLY_PARAM_KEYS = ['venice_parameters'] as const;
+
 /** Keys no native provider other than their own vendor accepts. */
 const FOREIGN_VENDOR_PARAM_KEYS: readonly string[] = [
   ...OPENROUTER_ONLY_PARAM_KEYS,
   ...GEMINI_ONLY_PARAM_KEYS,
+  ...VENICE_ONLY_PARAM_KEYS,
 ];
 
 /**
@@ -110,13 +119,14 @@ export function stripOpenRouterOnlyParams(
 }
 
 /**
- * A copy of `params` without Gemini's request fields, for OpenRouterProvider
- * (which keeps its own routing controls).
+ * A copy of `params` without Gemini's request fields and Venice's
+ * `venice_parameters`, for OpenRouterProvider (which keeps its own routing
+ * controls).
  */
 export function stripGeminiOnlyParams(
   params: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
-  return withoutKeys(params, GEMINI_ONLY_PARAM_KEYS);
+  return withoutKeys(params, [...GEMINI_ONLY_PARAM_KEYS, ...VENICE_ONLY_PARAM_KEYS]);
 }
 
 /**
@@ -142,24 +152,32 @@ export function stripParamsForAnthropic(
 
 /**
  * A copy of `params` for OpenAIProvider: without OpenRouter's routing
- * controls, Gemini's request fields and Anthropic's `output_config`.
+ * controls, Gemini's request fields, Venice's `venice_parameters` and
+ * Anthropic's `output_config`.
+ *
+ * @param params - The call's `customModelParams`.
+ * @param keep - Keys the endpoint behind the transport accepts as its own and
+ *   so keeps, as VeniceProvider keeps `venice_parameters`.
  */
 export function stripParamsForOpenAI(
   params: Record<string, unknown> | undefined,
+  keep?: readonly string[],
 ): Record<string, unknown> | undefined {
-  return withoutKeys(params, [...FOREIGN_VENDOR_PARAM_KEYS, ...ANTHROPIC_ONLY_PARAM_KEYS]);
+  const keys = [...FOREIGN_VENDOR_PARAM_KEYS, ...ANTHROPIC_ONLY_PARAM_KEYS];
+  return withoutKeys(params, keep?.length ? keys.filter((key) => !keep.includes(key)) : keys);
 }
 
 /**
  * A copy of `params` for GeminiProvider's request root: without OpenRouter's
- * routing controls, OpenAI's `response_format` and Anthropic's
- * `output_config` (GeminiProvider handles its own Gemini fields).
+ * routing controls, Venice's `venice_parameters`, OpenAI's `response_format`
+ * and Anthropic's `output_config` (GeminiProvider handles its own Gemini fields).
  */
 export function stripParamsForGemini(
   params: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   return withoutKeys(params, [
     ...OPENROUTER_ONLY_PARAM_KEYS,
+    ...VENICE_ONLY_PARAM_KEYS,
     ...OPENAI_FORMAT_PARAM_KEYS,
     ...ANTHROPIC_ONLY_PARAM_KEYS,
   ]);
@@ -176,7 +194,7 @@ export function stripParamsForGemini(
  *    fields, last, so a passthrough `tools` replaces the tools it built and a
  *    passthrough `response_format` replaces its structured-output field.
  *    OpenAI and the providers that send through its request builder (MiniMax,
- *    Groq, Mistral, Together, xAI, LiteLLM), OpenRouter, Requesty, Anthropic
+ *    Groq, Mistral, Together, xAI, Venice, LiteLLM), OpenRouter, Requesty, Anthropic
  *    and Gemini do (Anthropic and Gemini strip `response_format` first, and
  *    still send their own structured output); Ollama writes them into its
  *    `options` bag, where they replace nothing of that kind.
@@ -200,6 +218,8 @@ export function customModelParamsAsSent(
     case 'xai':
     case 'litellm':
       return { params: stripParamsForOpenAI(params), atRoot: true };
+    case 'venice':
+      return { params: stripParamsForOpenAI(params, VENICE_ONLY_PARAM_KEYS), atRoot: true };
     case 'openrouter':
       return { params: stripGeminiOnlyParams(params), atRoot: true };
     case 'requesty':

@@ -66,6 +66,7 @@ const ENV_KEY_MAP: Record<string, string> = {
   together: 'TOGETHER_API_KEY',
   mistral: 'MISTRAL_API_KEY',
   xai: 'XAI_API_KEY',
+  venice: 'VENICE_API_KEY',
   stability: 'STABILITY_API_KEY',
   replicate: 'REPLICATE_API_TOKEN',
   fal: 'FAL_API_KEY',

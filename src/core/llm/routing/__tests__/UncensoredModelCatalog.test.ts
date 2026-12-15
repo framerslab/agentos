@@ -9,6 +9,19 @@ import {
   type UncensoredModelCatalog,
 } from '../UncensoredModelCatalog';
 
+const MISTRAL = 'mistralai/mistral-large-2512';
+const GROK_DIRECT = 'grok-4.20-0309-non-reasoning';
+const GROK_OR = 'x-ai/grok-4.20';
+const DEEPSEEK_V4 = 'deepseek/deepseek-v4-pro-0813';
+const VENICE_RP = 'venice-uncensored-role-play';
+const VENICE_12 = 'venice-uncensored-1-2';
+const CYDONIA = 'thedrummer/cydonia-24b-v4.1';
+const DOLPHIN = 'cognitivecomputations/dolphin-mistral-24b-venice-edition';
+const DEEPSEEK_V32 = 'deepseek/deepseek-v3.2';
+const LLAMA = 'meta-llama/llama-3.3-70b-instruct';
+
+const ids = (entries: Array<{ modelId: string }>) => entries.map((e) => e.modelId);
+
 describe('UncensoredModelCatalog', () => {
   let catalog: UncensoredModelCatalog;
 
@@ -21,43 +34,41 @@ describe('UncensoredModelCatalog', () => {
   // -------------------------------------------------------------------------
 
   describe('getTextModels', () => {
-    it('returns all live text models with no filter', () => {
-      // Current catalog (2026-07-06 refresh): magnum-v4-72b,
-      // llama-3.3-70b-instruct, hermes-3-70b, llama-3.1-8b-instruct.
-      // hermes-3-405b was removed for continuity collapse (2026-06-28
-      // 3-arm prod eval); Dolphin Mixtral / Dolphin 3.0 / MythoMax were
-      // removed earlier — see the TEXT_MODELS comments.
+    it('returns all 10 live text models across openrouter, xai, and venice', () => {
       const models = catalog.getTextModels();
-      expect(models).toHaveLength(4);
+      expect(models).toHaveLength(10);
       expect(models.every((m) => m.modality === 'text')).toBe(true);
-      expect(models.every((m) => m.providerId === 'openrouter')).toBe(true);
-      expect(models.map((m) => m.modelId)).toContain('anthracite-org/magnum-v4-72b');
-      expect(models.map((m) => m.modelId)).not.toContain('nousresearch/hermes-3-llama-3.1-405b');
+      expect(new Set(models.map((m) => m.providerId))).toEqual(
+        new Set(['openrouter', 'xai', 'venice']),
+      );
+      const modelIds = models.map((m) => m.modelId);
+      expect(modelIds).toContain(MISTRAL);
+      expect(modelIds).toContain(GROK_DIRECT);
+      expect(modelIds).toContain(VENICE_12);
+      expect(modelIds).not.toContain('anthracite-org/magnum-v4-72b');
+      expect(modelIds).not.toContain('nousresearch/hermes-3-llama-3.1-70b');
+      expect(modelIds).not.toContain('meta-llama/llama-3.1-8b-instruct');
+      expect(modelIds).not.toContain('nousresearch/hermes-4-405b');
     });
 
     it('filters by quality', () => {
-      // High tier: magnum + llama-3.3-70b.
       const high = catalog.getTextModels({ quality: 'high' });
-      expect(high).toHaveLength(2);
+      expect(high).toHaveLength(6);
       expect(high.every((m) => m.quality === 'high')).toBe(true);
 
-      // Low tier: the llama-3.1-8b last-resort link.
-      const low = catalog.getTextModels({ quality: 'low' });
-      expect(low).toHaveLength(1);
-      expect(low[0].modelId).toBe('meta-llama/llama-3.1-8b-instruct');
+      const medium = catalog.getTextModels({ quality: 'medium' });
+      expect(medium).toHaveLength(4);
+      expect(medium.every((m) => m.quality === 'medium')).toBe(true);
     });
 
     it('filters by contentPermissions', () => {
       const erotic = catalog.getTextModels({
         contentPermissions: ['erotic'],
       });
-      // Only the genuinely-uncensored entries carry the erotic
-      // permission (magnum + hermes-70b); the stock Llama instruct
-      // links serve mature-but-not-explicit traffic.
-      expect(erotic).toHaveLength(2);
-      expect(erotic.every((m) => m.contentPermissions.includes('erotic'))).toBe(
-        true,
-      );
+      // Every entry except meta-llama/llama-3.3-70b-instruct carries erotic permission.
+      expect(erotic).toHaveLength(9);
+      expect(erotic.every((m) => m.contentPermissions.includes('erotic'))).toBe(true);
+      expect(erotic.map((m) => m.modelId)).not.toContain(LLAMA);
     });
 
     it('filters by quality + contentPermissions together', () => {
@@ -65,8 +76,34 @@ describe('UncensoredModelCatalog', () => {
         quality: 'high',
         contentPermissions: ['erotic'],
       });
-      expect(highErotic).toHaveLength(1);
-      expect(highErotic[0].modelId).toBe('anthracite-org/magnum-v4-72b');
+      expect(highErotic).toHaveLength(6);
+      expect(highErotic[0].modelId).toBe(MISTRAL);
+    });
+
+    it('carries ZDR and reasoning-disable requestParams on OpenRouter legs', () => {
+      expect(findCatalogTextModel(MISTRAL, 'openrouter')?.requestParams).toEqual({
+        provider: { zdr: true, only: ['Mistral'] },
+      });
+      expect(findCatalogTextModel(GROK_OR, 'openrouter')?.requestParams).toEqual({
+        provider: { zdr: true },
+        reasoning: { enabled: false },
+      });
+      expect(findCatalogTextModel(DEEPSEEK_V4, 'openrouter')?.requestParams).toEqual({
+        provider: { zdr: true },
+        reasoning: { enabled: false },
+      });
+      expect(findCatalogTextModel(CYDONIA, 'openrouter')?.requestParams).toEqual({
+        provider: { zdr: true },
+      });
+      expect(findCatalogTextModel(DOLPHIN, 'openrouter')?.requestParams).toEqual({
+        provider: { zdr: true },
+      });
+      expect(findCatalogTextModel(DEEPSEEK_V32, 'openrouter')?.requestParams).toEqual({
+        provider: { zdr: true },
+        reasoning: { enabled: false },
+      });
+      expect(findCatalogTextModel(GROK_DIRECT, 'xai')?.requestParams).toBeUndefined();
+      expect(findCatalogTextModel(VENICE_12, 'venice')?.requestParams).toBeUndefined();
     });
   });
 
@@ -113,25 +150,26 @@ describe('UncensoredModelCatalog', () => {
       expect(catalog.getPreferredTextModel('standard')).toBeNull();
     });
 
-    it('returns the magnum primary for private-adult tier', () => {
+    it('returns Grok 4.20 direct primary for private-adult tier', () => {
       const model = catalog.getPreferredTextModel('private-adult');
       expect(model).not.toBeNull();
-      expect(model!.modelId).toBe('anthracite-org/magnum-v4-72b');
+      expect(model!.modelId).toBe(GROK_DIRECT);
       expect(model!.quality).toBe('high');
-      expect(model!.providerId).toBe('openrouter');
+      expect(model!.providerId).toBe('xai');
     });
 
-    it('returns the fast multi-provider llama-3.3-70b for mature tier', () => {
+    it('returns Mistral Large 2512 primary for mature tier', () => {
       const model = catalog.getPreferredTextModel('mature');
       expect(model).not.toBeNull();
-      expect(model!.modelId).toBe('meta-llama/llama-3.3-70b-instruct');
+      expect(model!.modelId).toBe(MISTRAL);
+      expect(model!.providerId).toBe('openrouter');
       expect(model!.quality).toBe('high');
     });
 
     it('respects contentIntent — erotic narrows to models with erotic permission', () => {
       const model = catalog.getPreferredTextModel('private-adult', 'erotic');
       expect(model).not.toBeNull();
-      expect(model!.modelId).toBe('anthracite-org/magnum-v4-72b');
+      expect(model!.modelId).toBe(GROK_DIRECT);
       expect(model!.contentPermissions).toContain('erotic');
       expect(model!.quality).toBe('high');
     });
@@ -140,15 +178,13 @@ describe('UncensoredModelCatalog', () => {
       const model = catalog.getPreferredTextModel('mature', 'horror');
       expect(model).not.toBeNull();
       expect(model!.contentPermissions).toContain('horror');
-      expect(model!.modelId).toBe('meta-llama/llama-3.3-70b-instruct');
+      expect(model!.modelId).toBe(MISTRAL);
     });
 
-    it('erotic intent on mature tier skips the non-erotic llama links', () => {
-      const model = catalog.getPreferredTextModel('mature', 'erotic');
-      expect(model).not.toBeNull();
-      // llama-3.3-70b leads the mature ranking but carries no erotic
-      // permission; the intent filter must drop it before ranking.
-      expect(model!.modelId).toBe('anthracite-org/magnum-v4-72b');
+    it('erotic intent on mature tier excludes the non-erotic llama entry', () => {
+      const ladder = catalog.getFallbackLadder('mature', { contentIntent: 'erotic' });
+      expect(ladder[0]?.modelId).toBe(MISTRAL);
+      expect(ids(ladder)).not.toContain(LLAMA);
     });
   });
 
@@ -194,32 +230,67 @@ describe('UncensoredModelCatalog', () => {
     });
   });
 
-  it('lists no tool use for hermes-3-llama-3.1-70b: OpenRouter serves it without tool support', () => {
-    const hermes = catalog.getTextModels().find((m) => m.modelId === 'nousresearch/hermes-3-llama-3.1-70b');
-    expect(hermes).toBeDefined();
-    expect(hermes!.capabilities).not.toContain('tool_use');
+  it('marks prose-only uncensored models without tool_use', () => {
+    for (const modelId of [VENICE_RP, VENICE_12, CYDONIA, DOLPHIN]) {
+      const entry = catalog.getTextModels().find((m) => m.modelId === modelId);
+      expect(entry, modelId).toBeDefined();
+      expect(entry!.capabilities, modelId).not.toContain('tool_use');
+    }
   });
 });
-
-const LLAMA = 'meta-llama/llama-3.3-70b-instruct';
-const MAGNUM = 'anthracite-org/magnum-v4-72b';
-const HERMES = 'nousresearch/hermes-3-llama-3.1-70b';
-const EIGHT_B = 'meta-llama/llama-3.1-8b-instruct';
-const ids = (entries: Array<{ modelId: string }>) => entries.map((e) => e.modelId);
 
 describe('getFallbackLadder', () => {
   const catalog = createUncensoredModelCatalog();
 
-  it('ranks the mature tier llama-3.3-70b, magnum, hermes-3-70b, 8B', () => {
-    expect(ids(catalog.getFallbackLadder('mature'))).toEqual([LLAMA, MAGNUM, HERMES, EIGHT_B]);
+  it('ranks the mature tier in benchmarked order', () => {
+    expect(ids(catalog.getFallbackLadder('mature'))).toEqual([
+      MISTRAL,
+      GROK_DIRECT,
+      GROK_OR,
+      DEEPSEEK_V4,
+      VENICE_12,
+      VENICE_RP,
+      CYDONIA,
+      DOLPHIN,
+      DEEPSEEK_V32,
+      LLAMA,
+    ]);
   });
 
-  it('ranks the private-adult tier magnum first', () => {
-    expect(ids(catalog.getFallbackLadder('private-adult'))).toEqual([MAGNUM, LLAMA, HERMES, EIGHT_B]);
+  it('ranks the private-adult tier in benchmarked order', () => {
+    expect(ids(catalog.getFallbackLadder('private-adult'))).toEqual([
+      GROK_DIRECT,
+      GROK_OR,
+      MISTRAL,
+      DEEPSEEK_V4,
+      VENICE_RP,
+      VENICE_12,
+      CYDONIA,
+      DOLPHIN,
+      DEEPSEEK_V32,
+    ]);
+  });
+
+  it('filters by availableProviders when given and returns full catalog without it', () => {
+    expect(
+      ids(catalog.getFallbackLadder('mature', { availableProviders: new Set(['venice']) })),
+    ).toEqual([VENICE_12, VENICE_RP]);
+    expect(
+      ids(catalog.getFallbackLadder('private-adult', { availableProviders: new Set(['venice']) })),
+    ).toEqual([VENICE_RP, VENICE_12]);
+    expect(
+      ids(catalog.getFallbackLadder('private-adult', { availableProviders: new Set(['openrouter']) })),
+    ).toEqual([GROK_OR, MISTRAL, DEEPSEEK_V4, CYDONIA, DOLPHIN, DEEPSEEK_V32]);
+    expect(
+      ids(catalog.getFallbackLadder('private-adult', { availableProviders: new Set(['xai']) })),
+    ).toEqual([GROK_DIRECT]);
   });
 
   it('keeps only the models that permit a content intent', () => {
-    expect(ids(catalog.getFallbackLadder('private-adult', { contentIntent: 'erotic' }))).toEqual([MAGNUM, HERMES]);
+    expect(ids(catalog.getFallbackLadder('mature', { contentIntent: 'erotic' }))).not.toContain(LLAMA);
+    expect(ids(catalog.getFallbackLadder('private-adult', { contentIntent: 'erotic' }))).toEqual(
+      PRIVATE_ADULT_TEXT_RANKING,
+    );
   });
 
   it('has no ladder for safe and standard', () => {
@@ -227,16 +298,21 @@ describe('getFallbackLadder', () => {
     expect(catalog.getFallbackLadder('standard')).toEqual([]);
   });
 
-  it('never lists a removed model', () => {
+  it('never lists removed models', () => {
     for (const tier of ['mature', 'private-adult'] as const) {
-      expect(ids(catalog.getFallbackLadder(tier))).not.toContain('nousresearch/hermes-3-llama-3.1-405b');
+      const ladderIds = ids(catalog.getFallbackLadder(tier));
+      expect(ladderIds).not.toContain('anthracite-org/magnum-v4-72b');
+      expect(ladderIds).not.toContain('nousresearch/hermes-3-llama-3.1-70b');
+      expect(ladderIds).not.toContain('meta-llama/llama-3.1-8b-instruct');
+      expect(ladderIds).not.toContain('nousresearch/hermes-4-405b');
     }
   });
 
-  it('ranks every catalog text model on both tiers, and only catalog models', () => {
+  it('ranks every catalog text model on mature and every erotic-permitted model on private-adult', () => {
     const textIds = ids(catalog.getTextModels()).sort();
+    const eroticIds = ids(catalog.getTextModels({ contentPermissions: ['erotic'] })).sort();
     expect([...MATURE_TEXT_RANKING].sort()).toEqual(textIds);
-    expect([...PRIVATE_ADULT_TEXT_RANKING].sort()).toEqual(textIds);
+    expect([...PRIVATE_ADULT_TEXT_RANKING].sort()).toEqual(eroticIds);
   });
 });
 
@@ -244,14 +320,16 @@ describe('getPreferredTextModel is the first ladder entry', () => {
   const catalog = createUncensoredModelCatalog();
 
   it.each([
-    ['mature', undefined, LLAMA],
-    ['private-adult', undefined, MAGNUM],
-    ['mature', 'erotic', MAGNUM],
-    ['private-adult', 'erotic', MAGNUM],
-    ['mature', 'violent', LLAMA],
+    ['mature', undefined, MISTRAL],
+    ['private-adult', undefined, GROK_DIRECT],
+    ['mature', 'erotic', MISTRAL],
+    ['private-adult', 'erotic', GROK_DIRECT],
+    ['mature', 'violent', MISTRAL],
   ] as const)('%s / %s -> %s', (tier, intent, expected) => {
     expect(catalog.getPreferredTextModel(tier, intent)?.modelId).toBe(expected);
-    expect(catalog.getPreferredTextModel(tier, intent)).toBe(catalog.getFallbackLadder(tier, { contentIntent: intent })[0]);
+    expect(catalog.getPreferredTextModel(tier, intent)).toBe(
+      catalog.getFallbackLadder(tier, { contentIntent: intent })[0],
+    );
   });
 });
 
@@ -260,24 +338,37 @@ describe('context windows and capabilities', () => {
 
   it('lists the context window of every text model', () => {
     const windows = Object.fromEntries(catalog.getTextModels().map((e) => [e.modelId, e.contextWindow]));
-    expect(windows).toEqual({ [MAGNUM]: 32_768, [LLAMA]: 131_072, [HERMES]: 131_072, [EIGHT_B]: 131_072 });
+    expect(windows).toEqual({
+      [MISTRAL]: 262_144,
+      [GROK_DIRECT]: 2_000_000,
+      [GROK_OR]: 2_000_000,
+      [DEEPSEEK_V4]: 1_048_576,
+      [VENICE_RP]: 128_000,
+      [VENICE_12]: 128_000,
+      [CYDONIA]: 131_072,
+      [DOLPHIN]: 128_000,
+      [DEEPSEEK_V32]: 163_840,
+      [LLAMA]: 131_072,
+    });
   });
 
   it('reads function_calling and tool_use as one capability', () => {
     expect(canonicalCapability('function_calling')).toBe('tool_use');
     expect(canonicalCapability('json_mode')).toBe('json_mode');
-    const llama = findCatalogTextModel(LLAMA, 'openrouter')!;
-    const magnum = findCatalogTextModel(MAGNUM, 'openrouter')!;
-    expect(catalogEntryHasCapability(llama, 'function_calling')).toBe(true);
-    expect(catalogEntryHasCapability(llama, 'tool_use')).toBe(true);
-    expect(catalogEntryHasCapability(magnum, 'function_calling')).toBe(false);
-    expect(catalogEntryHasCapability(magnum, 'json_mode')).toBe(true);
+    const mistral = findCatalogTextModel(MISTRAL, 'openrouter')!;
+    const venice = findCatalogTextModel(VENICE_12, 'venice')!;
+    expect(catalogEntryHasCapability(mistral, 'function_calling')).toBe(true);
+    expect(catalogEntryHasCapability(mistral, 'tool_use')).toBe(true);
+    expect(catalogEntryHasCapability(venice, 'function_calling')).toBe(false);
+    expect(catalogEntryHasCapability(venice, 'json_mode')).toBe(true);
   });
 
   it('finds a text model by id and provider', () => {
-    expect(findCatalogTextModel(MAGNUM, 'openrouter')?.contextWindow).toBe(32_768);
-    expect(findCatalogTextModel(MAGNUM)?.modelId).toBe(MAGNUM);
-    expect(findCatalogTextModel(MAGNUM, 'openai')).toBeUndefined();
+    expect(findCatalogTextModel(MISTRAL, 'openrouter')?.contextWindow).toBe(262_144);
+    expect(findCatalogTextModel(GROK_DIRECT, 'xai')?.contextWindow).toBe(2_000_000);
+    expect(findCatalogTextModel(VENICE_12, 'venice')?.contextWindow).toBe(128_000);
+    expect(findCatalogTextModel(MISTRAL)?.modelId).toBe(MISTRAL);
+    expect(findCatalogTextModel(MISTRAL, 'openai')).toBeUndefined();
     expect(findCatalogTextModel('openai/gpt-5.6-sol', 'openrouter')).toBeUndefined();
   });
 });

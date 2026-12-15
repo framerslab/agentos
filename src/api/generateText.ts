@@ -39,6 +39,7 @@ import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistr
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { OPENROUTER_ONLY_PARAM_KEYS } from '../core/llm/providers/openrouter-only-params.js';
+import type { ModelRouteResult } from '../core/llm/routing/IModelRouter.js';
 import {
   catalogEntryHasCapability,
   createUncensoredModelCatalog,
@@ -408,6 +409,13 @@ export interface FallbackProviderEntry {
    * request.
    */
   group?: 'uncensored';
+  /**
+   * Per-hop provider request parameters applied ONLY when THIS entry serves
+   * the call, merged under the caller's original `customModelParams` (for
+   * example OpenRouter ZDR routing preferences or hybrid reasoning disable).
+   * Never leaks onto later fallback legs.
+   */
+  requestParams?: Record<string, unknown>;
 }
 
 /**
@@ -421,6 +429,7 @@ export interface FallbackHopBase {
   maxTokens?: number;
   effort?: string;
   cache?: { ttl?: '5m' | '1h'; tail?: boolean } | false;
+  customModelParams?: Record<string, unknown>;
 }
 
 /**
@@ -1995,7 +2004,8 @@ const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; envKey: string; cap
   { provider: 'groq', envKey: 'GROQ_API_KEY', capabilities: ['chat', 'tool_use'] },
   { provider: 'together', envKey: 'TOGETHER_API_KEY', capabilities: ['chat', 'tool_use'] },
   { provider: 'mistral', envKey: 'MISTRAL_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
-  { provider: 'xai', envKey: 'XAI_API_KEY', capabilities: ['chat', 'tool_use'] },
+  { provider: 'xai', envKey: 'XAI_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
+  { provider: 'venice', envKey: 'VENICE_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
   { provider: 'requesty', envKey: 'REQUESTY_API_KEY', capabilities: [] },
   { provider: 'minimax', envKey: 'MINIMAX_API_KEY', capabilities: ['chat', 'tool_use', 'vision_input'] },
 ];
@@ -2027,9 +2037,9 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  * 4. Gemini (`GEMINI_API_KEY`, `gemini-3.1-pro-preview` at effort `low`, with
  *    1024 tokens of output headroom)
  * 5. Groq (`GROQ_API_KEY`), 6. Together (`TOGETHER_API_KEY`), 7. Mistral
- *    (`MISTRAL_API_KEY`), 8. xAI (`XAI_API_KEY`), 9. Requesty
- *    (`REQUESTY_API_KEY`) and 10. MiniMax (`MINIMAX_API_KEY`), each on its
- *    provider's default text model in {@link PROVIDER_DEFAULTS}
+ *    (`MISTRAL_API_KEY`), 8. xAI (`XAI_API_KEY`), 9. Venice (`VENICE_API_KEY`),
+ *    10. Requesty (`REQUESTY_API_KEY`) and 11. MiniMax (`MINIMAX_API_KEY`), each
+ *    on its provider's default text model in {@link PROVIDER_DEFAULTS}
  *
  * The providers configured by a base URL or a binary on `PATH` (Ollama,
  * LiteLLM, the Claude Code and Gemini CLI bridges) are not keyed and are left
@@ -2120,28 +2130,133 @@ export function buildFallbackChain(
 }
 
 
+function isPlainParamObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Merge per-route or per-leg `requestParams` under caller `customModelParams`.
+ * Caller keys win field-by-field, and nested `provider` / `reasoning` objects
+ * merge field-by-field so caller preferences compose with leg defaults.
+ *
+ * @internal
+ */
+export function mergeRequestParams(
+  legParams?: Record<string, unknown>,
+  callerParams?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!legParams && !callerParams) return undefined;
+  if (!legParams) return callerParams;
+  if (!callerParams) return { ...legParams };
+  const merged: Record<string, unknown> = { ...legParams, ...callerParams };
+  if (isPlainParamObject(legParams.provider) && isPlainParamObject(callerParams.provider)) {
+    merged.provider = { ...legParams.provider, ...callerParams.provider };
+  }
+  if (isPlainParamObject(legParams.reasoning) && isPlainParamObject(callerParams.reasoning)) {
+    merged.reasoning = { ...legParams.reasoning, ...callerParams.reasoning };
+  }
+  return merged;
+}
+
+/**
+ * Applies a model router's selection onto the initially resolved
+ * `(providerId, modelId)` pair without ever returning the `'router-default'`
+ * sentinel or pairing a newly selected provider with the previous provider's
+ * model. Shared by `generateText`, `streamText`, and `CompletionGateway`.
+ */
+export function applyRoutedSelection(
+  initial: { providerId: string; modelId: string },
+  routeResult: ModelRouteResult | null | undefined,
+  fallbackCredentials?: { apiKey?: string; baseUrl?: string },
+): {
+  providerId: string;
+  modelId: string;
+  omitTools: boolean;
+  requestParams?: Record<string, unknown>;
+} {
+  let providerId = initial.providerId;
+  let modelId = initial.modelId;
+  let omitTools = false;
+  let requestParams: Record<string, unknown> | undefined;
+
+  const resolveProviderDefault = (targetProvider: string, keepCredentials: boolean): void => {
+    const providerDefault = PROVIDER_DEFAULTS[targetProvider]?.text;
+    if (providerDefault) {
+      modelId = providerDefault;
+      return;
+    }
+    const concrete = resolveModelOption(
+      {
+        provider: targetProvider,
+        ...(keepCredentials
+          ? { apiKey: fallbackCredentials?.apiKey, baseUrl: fallbackCredentials?.baseUrl }
+          : {}),
+      },
+      'text',
+    );
+    providerId = concrete.providerId;
+    modelId = concrete.modelId;
+  };
+
+  if (routeResult) {
+    const routedProvider =
+      routeResult.modelInfo?.providerId ?? routeResult.provider?.providerId;
+    const providerChanged = Boolean(routedProvider && routedProvider !== providerId);
+    if (routedProvider) {
+      providerId = routedProvider;
+    }
+
+    const routedModel = routeResult.modelId;
+    const isSentinelOrMissing = !routedModel || routedModel === 'router-default';
+    if (!isSentinelOrMissing) {
+      modelId = routedModel;
+    } else if (providerChanged || modelId === 'router-default' || !modelId) {
+      resolveProviderDefault(providerId, !providerChanged);
+    }
+
+    if (routeResult.metadata?.omitTools === true) {
+      omitTools = true;
+    }
+    if (isPlainParamObject(routeResult.metadata?.requestParams)) {
+      requestParams = routeResult.metadata.requestParams;
+    }
+  } else if (modelId === 'router-default' || !modelId) {
+    resolveProviderDefault(providerId, true);
+  }
+
+  return {
+    providerId,
+    modelId,
+    omitTools,
+    ...(requestParams ? { requestParams } : {}),
+  };
+}
+
 /**
  * The options a fallback hop runs with where its entry can override the
- * call: `effort`, `cache` and the output budget. Each is the entry's own
- * value when it has one and the ORIGINAL call's otherwise, with the original
- * values carried along as `__hopBase` so a fallback of the fallback starts
- * from them again. The budget is the original `maxTokens` plus the entry's
- * {@link FallbackProviderEntry.maxTokensHeadroom}; a call without `maxTokens`
- * stays uncapped. Shared by the `generateText` and `streamText` walkers.
+ * call: `effort`, `cache`, `customModelParams` (from `requestParams`), and the
+ * output budget. Each is the entry's own value when it has one and the ORIGINAL
+ * call's otherwise, with the original values carried along as `__hopBase` so a
+ * fallback of the fallback starts from them again. The budget is the original
+ * `maxTokens` plus the entry's {@link FallbackProviderEntry.maxTokensHeadroom};
+ * a call without `maxTokens` stays uncapped. Shared by the `generateText` and
+ * `streamText` walkers.
  */
 export function fallbackHopOverrides(
-  opts: Pick<GenerateTextOptions, 'maxTokens' | 'effort' | 'cache' | '__hopBase'>,
-  entry: Pick<FallbackProviderEntry, 'effort' | 'cache' | 'maxTokensHeadroom'>,
+  opts: Pick<GenerateTextOptions, 'maxTokens' | 'effort' | 'cache' | 'customModelParams' | '__hopBase'>,
+  entry: Pick<FallbackProviderEntry, 'effort' | 'cache' | 'maxTokensHeadroom' | 'requestParams'>,
 ): {
   maxTokens: number | undefined;
   effort: string | undefined;
   cache: { ttl?: '5m' | '1h'; tail?: boolean } | false | undefined;
+  customModelParams: Record<string, unknown> | undefined;
   __hopBase: FallbackHopBase;
 } {
   const base: FallbackHopBase = opts.__hopBase ?? {
     maxTokens: opts.maxTokens,
     effort: opts.effort,
     cache: opts.cache,
+    customModelParams: opts.customModelParams,
   };
   const headroom =
     typeof entry.maxTokensHeadroom === 'number' && entry.maxTokensHeadroom > 0
@@ -2151,6 +2266,7 @@ export function fallbackHopOverrides(
     maxTokens: typeof base.maxTokens === 'number' ? base.maxTokens + headroom : base.maxTokens,
     effort: entry.effort !== undefined ? entry.effort : base.effort,
     cache: entry.cache !== undefined ? entry.cache : base.cache,
+    customModelParams: mergeRequestParams(entry.requestParams, base.customModelParams),
     __hopBase: base,
   };
 }
@@ -2539,13 +2655,18 @@ export function buildPolicyAwareFallbackChain(
   }
 
   const chain: FallbackProviderEntry[] = [];
-  if (process.env.OPENROUTER_API_KEY) {
+  const availableProviders = new Set<string>();
+  if (process.env.OPENROUTER_API_KEY) availableProviders.add('openrouter');
+  if (process.env.XAI_API_KEY) availableProviders.add('xai');
+  if (process.env.VENICE_API_KEY) availableProviders.add('venice');
+
+  if (availableProviders.size > 0) {
     // A blank intent from an untyped caller counts as none.
     const intent = call?.contentIntent || undefined;
-    const ladder = POLICY_CATALOG.getFallbackLadder(
-      tier,
-      tier === 'private-adult' ? { contentIntent: 'erotic' } : undefined,
-    ).filter((entry) => !intent || entry.contentPermissions.includes(intent));
+    const ladder = POLICY_CATALOG.getFallbackLadder(tier, {
+      ...(tier === 'private-adult' ? { contentIntent: 'erotic' } : {}),
+      availableProviders,
+    }).filter((entry) => !intent || entry.contentPermissions.includes(intent));
     for (const entry of ladder) {
       if (entry.modelId === NEVER_A_LEG_MODEL) continue;
       chain.push({
@@ -2553,6 +2674,7 @@ export function buildPolicyAwareFallbackChain(
         model: entry.modelId,
         origin: 'policy-default',
         group: 'uncensored',
+        ...(entry.requestParams ? { requestParams: entry.requestParams } : {}),
       });
     }
   }
@@ -2782,6 +2904,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
       // --- Model routing (optional) ---
       let routeOmitTools = false;
+      let routeRequestParams: Record<string, unknown> | undefined;
       if (opts.router) {
         try {
           const toolNames = toolInputNames(opts.tools);
@@ -2813,14 +2936,15 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             routeParams,
             undefined,
           );
-          if (routeResult) {
-            providerId =
-              routeResult.modelInfo?.providerId ?? providerId;
-            modelId = routeResult.modelId;
-            if (routeResult.metadata?.omitTools === true) {
-              routeOmitTools = true;
-            }
-          }
+          const applied = applyRoutedSelection(
+            { providerId, modelId },
+            routeResult,
+            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+          );
+          providerId = applied.providerId;
+          modelId = applied.modelId;
+          routeOmitTools = applied.omitTools;
+          routeRequestParams = applied.requestParams;
         } catch (routerErr) {
           console.warn(
             '[agentos] Model router error, falling back to standard resolution:',
@@ -2828,6 +2952,16 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           );
         }
       }
+      if (modelId === 'router-default') {
+        const applied = applyRoutedSelection(
+          { providerId, modelId },
+          undefined,
+          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+        );
+        providerId = applied.providerId;
+        modelId = applied.modelId;
+      }
+      const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
 
       // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
       const ownCredentials =
@@ -3038,7 +3172,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           messages: sent.messages,
           tools: sent.tools,
           maxTokens: opts.maxTokens,
-          customModelParams: opts.customModelParams,
+          customModelParams: effectiveCustomModelParams,
         });
         if (!fit.fits && fit.contextWindow !== undefined) {
           throw new ContextWindowExceededError({
@@ -3096,7 +3230,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
             ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
             ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
-            ...(opts.customModelParams !== undefined ? { customModelParams: opts.customModelParams } : {}),
+            ...(effectiveCustomModelParams !== undefined ? { customModelParams: effectiveCustomModelParams } : {}),
             // The planning request carries the caller's messages, so it takes the call's `store` too.
             ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
           },
@@ -3173,7 +3307,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               shimSendChecked = true;
               assertFitsContextWindow({ messages: msgs });
             }
-            const shimCall: HelperCall = { what: 'generate_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
+            const shimCall: HelperCall = { what: 'generate_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
             const r = await withReservation(budget, shimCall, (held) => provider.generateCompletion(resolved.modelId, msgs as any, {
               temperature: opts.temperature,
               ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
@@ -3206,8 +3340,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
               // Forward provider-specific top-level payload params (e.g.
               // OpenRouter provider-routing preferences) on the shim path too.
-              ...(opts.customModelParams !== undefined
-                ? { customModelParams: opts.customModelParams }
+              ...(effectiveCustomModelParams !== undefined
+                ? { customModelParams: effectiveCustomModelParams }
                 : {}),
               // Forward per-call requestTimeout so the prompt-tool-calling shim
               // (toolMode:'prompt') honors the caller's timeout like the native
@@ -3380,7 +3514,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           messages: effectiveMessages,
           tools: toolSchemas,
           maxTokens: opts.maxTokens,
-          options: { ...opts, responseFormat },
+          options: { ...opts, responseFormat, ...(effectiveCustomModelParams !== undefined ? { customModelParams: effectiveCustomModelParams } : {}) },
           onAttempt: opts.onAttempt,
           abortSignal: opts.abortSignal,
         });
@@ -3437,8 +3571,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 // Forward provider-specific top-level payload params (e.g.
                 // OpenRouter provider-routing preferences); providers spread
                 // them onto the request body.
-                ...(opts.customModelParams !== undefined
-                  ? { customModelParams: opts.customModelParams }
+                ...(effectiveCustomModelParams !== undefined
+                  ? { customModelParams: effectiveCustomModelParams }
                   : {}),
                 // Forward caller toolChoice so orchestrators can force tool_use
                 // (e.g. ai-codegen); models narrate under tool_choice: 'auto'.

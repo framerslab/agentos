@@ -8,7 +8,8 @@
  */
 
 import type { AdaptableToolInput } from './runtime/toolAdapter.js';
-import type { FallbackProviderEntry, FallbackSignal } from './generateText.js';
+import type { FallbackProviderEntry, FallbackSignal, GenerateTextOptions, HostLLMPolicy } from './generateText.js';
+import type { IModelRouter, ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { MemoryRecallConfig } from '../cognition/memory/core/config.js';
@@ -1639,6 +1640,29 @@ export interface BaseAgentConfig {
    * ```
    */
   customModelParams?: Record<string, unknown>;
+  /**
+   * Model router for intelligent provider selection per call. When set on an
+   * `agency()`, child agents inherit this router (including its `policyTier`
+   * and `escalationMode`) unless they declare their own `router`.
+   */
+  router?: IModelRouter;
+  /**
+   * Host-level routing hints forwarded to the high-level generation helpers.
+   * Inherited by child agents in an `agency()` unless overridden per seat.
+   */
+  hostPolicy?: HostLLMPolicy;
+  /**
+   * Content policy tier governing model selection and policy-aware fallback
+   * chains (`'safe' | 'standard' | 'mature' | 'private-adult'`). Inherited by
+   * child agents in an `agency()` unless overridden per seat.
+   */
+  policyTier?: GenerateTextOptions['policyTier'];
+  /**
+   * Routing hints passed to `router.selectModel()` (e.g. `contentIntent`,
+   * `preferMainstream`, `requiredCapabilities`). When set on an `agency()`,
+   * child agents inherit and shallow-merge these hints under their own.
+   */
+  routerParams?: Partial<ModelRouteParams>;
   /**
    * Memory configuration. With `runtime: 'gmi'`, `true` or a `MemoryConfig` turns
    * on cognitive memory for the agent's sessions (its `embedding`, `consolidation`,

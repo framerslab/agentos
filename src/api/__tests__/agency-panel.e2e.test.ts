@@ -576,11 +576,11 @@ describe('7. keys on the first call', () => {
   });
   it('a fixed seat on another provider with no key is unseated under panel; a provider-only fixed seat runs on that provider default model', async () => {
     vi.stubEnv('XAI_API_KEY', K.xai);
-    route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiText('B')], [ANTHROPIC, [anthropicText('A'), anthropicText('Merged')]], [GEMINI, geminiText('C')], [XAI_LIST, openaiListing], [XAI_CHAT, openaiText('Grok view', 'stop', 'grok-2')]]);
+    route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiText('B')], [ANTHROPIC, [anthropicText('A'), anthropicText('Merged')]], [GEMINI, geminiText('C')], [XAI_LIST, openaiListing], [XAI_CHAT, openaiText('Grok view', 'stop', 'grok-4.20-0309-non-reasoning')]]);
     const result = await panel({ agents: { ...SEATS(), nokey: { provider: 'mistral', model: 'mistral-large-latest', instructions: 'x' }, grok: { provider: 'xai', instructions: 'x' } }, quorum: { minAgents: 2 } }).generate('review');
     expect(result.seats.find((s) => s.seat === 'nokey')).toMatchObject({ status: 'unseated', error: 'no key (MISTRAL_API_KEY)' });
-    expect(result.seats.find((s) => s.seat === 'grok')).toMatchObject({ status: 'ok', provider: 'xai', model: 'grok-2', vendor: 'xai' });
-    expect(calls(XAI_CHAT, 'POST')[0].body!.model).toBe('grok-2');
+    expect(result.seats.find((s) => s.seat === 'grok')).toMatchObject({ status: 'ok', provider: 'xai', model: 'grok-4.20-0309-non-reasoning', vendor: 'xai' });
+    expect(calls(XAI_CHAT, 'POST')[0].body!.model).toBe('grok-4.20-0309-non-reasoning');
   });
 });
 

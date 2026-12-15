@@ -16,13 +16,18 @@ vi.stubGlobal(
 
 import {
   OPENROUTER_ONLY_PARAM_KEYS,
+  VENICE_ONLY_PARAM_KEYS,
+  customModelParamsAsSent,
   stripForeignVendorParams,
   stripGeminiOnlyParams,
   stripOpenRouterOnlyParams,
+  stripParamsForOpenAI,
 } from '../openrouter-only-params';
 import { AnthropicProvider } from '../implementations/AnthropicProvider';
 import { GeminiProvider } from '../implementations/GeminiProvider';
 import { OpenAIProvider } from '../implementations/OpenAIProvider';
+import { VeniceProvider } from '../implementations/VeniceProvider';
+import { XAIProvider } from '../implementations/XAIProvider';
 import type { ChatMessage } from '../IProvider';
 
 /**
@@ -183,5 +188,74 @@ describe('native providers strip OpenRouter-only params from their payloads', ()
     }) as Record<string, unknown>;
     expect(payload).not.toHaveProperty('output_config');
     expect(payload.metadata).toEqual({ user_id: 'u1' });
+  });
+});
+
+describe('Venice and xAI vendor-specific parameter stripping', () => {
+  const MIXED_PARAMS = {
+    ...LEAKY_PARAMS,
+    venice_parameters: { include_venice_system_prompt: false },
+    topK: 32,
+  };
+
+  it('names venice_parameters as the Venice-only key', () => {
+    expect([...VENICE_ONLY_PARAM_KEYS]).toEqual(['venice_parameters']);
+  });
+
+  it('strips venice_parameters from OpenRouter, OpenAI, Anthropic, Gemini, and xAI', () => {
+    expect(stripForeignVendorParams(MIXED_PARAMS)).toEqual({ metadata: { user_id: 'u1' } });
+    expect(stripGeminiOnlyParams(MIXED_PARAMS)).toEqual(LEAKY_PARAMS);
+    expect(stripParamsForOpenAI(MIXED_PARAMS)).toEqual({ metadata: { user_id: 'u1' } });
+    expect(customModelParamsAsSent('xai', MIXED_PARAMS)).toEqual({
+      params: { metadata: { user_id: 'u1' } },
+      atRoot: true,
+    });
+    expect(customModelParamsAsSent('openrouter', MIXED_PARAMS)).toEqual({
+      params: LEAKY_PARAMS,
+      atRoot: true,
+    });
+  });
+
+  it('keeps venice_parameters on Venice while stripping OpenRouter provider and Gemini fields', () => {
+    expect(stripParamsForOpenAI(MIXED_PARAMS, VENICE_ONLY_PARAM_KEYS)).toEqual({
+      venice_parameters: { include_venice_system_prompt: false },
+      metadata: { user_id: 'u1' },
+    });
+    expect(customModelParamsAsSent('venice', MIXED_PARAMS)).toEqual({
+      params: {
+        venice_parameters: { include_venice_system_prompt: false },
+        metadata: { user_id: 'u1' },
+      },
+      atRoot: true,
+    });
+  });
+
+  it('VeniceProvider delegate payload preserves venice_parameters and drops OpenRouter provider; XAIProvider drops both', async () => {
+    const venice = new VeniceProvider();
+    await venice.initialize({ apiKey: 'test-venice-key' });
+    const veniceDelegate = (venice as any).delegate as any;
+    const venicePayload = veniceDelegate.buildChatCompletionPayload(
+      'venice-uncensored-1-2',
+      MESSAGES,
+      { customModelParams: { ...MIXED_PARAMS } },
+      false,
+    ) as Record<string, unknown>;
+    expect(venicePayload.venice_parameters).toEqual({ include_venice_system_prompt: false });
+    expect(venicePayload.provider).toBeUndefined();
+    expect(venicePayload.models).toBeUndefined();
+    expect(venicePayload.metadata).toEqual({ user_id: 'u1' });
+
+    const xai = new XAIProvider();
+    await xai.initialize({ apiKey: 'test-xai-key' });
+    const xaiDelegate = (xai as any).delegate as any;
+    const xaiPayload = xaiDelegate.buildChatCompletionPayload(
+      'grok-4.20-0309-non-reasoning',
+      MESSAGES,
+      { customModelParams: { ...MIXED_PARAMS } },
+      false,
+    ) as Record<string, unknown>;
+    expect(xaiPayload.venice_parameters).toBeUndefined();
+    expect(xaiPayload.provider).toBeUndefined();
+    expect(xaiPayload.metadata).toEqual({ user_id: 'u1' });
   });
 });

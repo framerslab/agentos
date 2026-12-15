@@ -2,7 +2,7 @@
 
 A `policyTier` of `'mature'` or `'private-adult'` routes a call to models that accept adult content. What it changes depends on the API:
 
-- **Text** (`generateText`, `generateObject`, [`streamText`](https://github.com/framerslab/agentos/blob/master/src/api/streamText.ts), `agent()`): the fallback chain built from the environment leads with uncensored OpenRouter models, and a content-policy error from the primary model moves the call onto them. The first model changes only when the call carries a [`PolicyAwareRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/PolicyAwareRouter.ts).
+- **Text** (`generateText`, `generateObject`, [`streamText`](https://github.com/framerslab/agentos/blob/master/src/api/streamText.ts), `agent()`): the fallback chain built from the environment leads with uncensored models from whichever of OpenRouter, xAI, and Venice AI have keys configured, and a content-policy error from the primary model moves the call onto them. The first model changes only when the call carries a [`PolicyAwareRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/PolicyAwareRouter.ts).
 - **Images** (`generateImage`, `editImage`): the call moves to a Replicate model from the uncensored catalog, and Replicate's safety checker is turned off.
 
 This document covers:
@@ -37,7 +37,7 @@ const result = await generateText({
 });
 ```
 
-When the call names no `fallbackProviders`, it builds its chain with `buildPolicyAwareFallbackChain(tier)`: with `OPENROUTER_API_KEY` set, the tier's ranked uncensored models come first, then the availability chain. A content-policy error from a provider (an error code or type of `content_policy_violation`, `content_filter` or `safety_violations`) counts as retryable, so the call moves on to those models.
+When the call names no `fallbackProviders`, it builds its chain with `buildPolicyAwareFallbackChain(tier)`: for whichever of `OPENROUTER_API_KEY`, `XAI_API_KEY`, and `VENICE_API_KEY` are set, the tier's ranked uncensored models for those providers come first (carrying per-leg `requestParams` such as OpenRouter ZDR routing and hybrid-reasoning disable flags), then the availability chain. A content-policy error from a provider (an error code or type of `content_policy_violation`, `content_filter` or `safety_violations`) counts as retryable, so the call moves on to those models.
 
 To send the first call to an uncensored model, pass a `PolicyAwareRouter`, which picks from the [`UncensoredModelCatalog`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/UncensoredModelCatalog.ts):
 
@@ -58,49 +58,68 @@ const result = await generateText({
   prompt: 'Describe the scene the way you want me to see it.',
 });
 
-// Option 2 — a router on an agent
+// Option 2 — mainstream-first escalation on an agent or agency
+const onDemandRouter = new PolicyAwareRouter(
+  createUncensoredModelCatalog(),
+  undefined,
+  undefined,
+  'mature',
+  { escalationMode: 'on-demand' },
+);
 const a = agent({
   instructions: 'You are Cleopatra, confident and direct.',
-  router: new PolicyAwareRouter(createUncensoredModelCatalog(), undefined, undefined, 'mature'),
+  router: onDemandRouter,
+  policyTier: 'mature',
 });
+// General calls stay on the base router / configured mainstream model.
 const reply = await a.generate('Tell me about the court intrigue.');
+// Explicit contentIntent ('romantic' | 'erotic' | 'violent' | 'horror') routes to the uncensored catalog.
+const intense = await a.generate('Continue the dramatic scene.', {
+  routerParams: { contentIntent: 'romantic' },
+});
 ```
 
-A `policyTier` on the call overrides the router's default tier. On `mature` and `private-adult` the router returns, in order:
+A `policyTier` on the call overrides the router's default tier. On `mature` and `private-adult`:
 
-1. the per-tier override model, when one is set (on OpenRouter);
-2. with required capabilities, the best-quality catalog model that lists each of them and permits the content intent (`erotic` on `private-adult` and `romantic` on `mature` when the call names none). A capability matches under either spelling: a call whose tools come as an array or a `Map` requires `function_calling`, which the catalog lists as `tool_use`. `meta-llama/llama-3.3-70b-instruct` is the one catalog model that lists `tool_use`, and it does not permit `erotic`, so a tool call gets it unless the intent is `erotic` (the `private-adult` default). When no catalog model lists every required capability and permits the intent, the router hands the call to its base router, or returns no route and the configured model answers;
-3. otherwise `getPreferredTextModel(tier, contentIntent)`, the first model of the tier's ranking.
+- **Escalation mode**: the optional 5th constructor argument `{ escalationMode: 'tier-default' | 'on-demand' }` defaults to `'tier-default'`. In `'on-demand'` mode, or when a call passes `routerParams: { preferMainstream: true }`, calls with no `contentIntent` or `contentIntent: 'general'` delegate to the base router (or return `null` so the configured mainstream model serves them). Only `'romantic'`, `'erotic'`, `'violent'`, or `'horror'` routes to the uncensored catalog. Child agents inside an `agency()` inherit the parent's `router` (with its `escalationMode`), `policyTier`, `hostPolicy`, and `routerParams`.
+- **Provider availability**: `PolicyAwareRouter` filters catalog entries to explicit `params.availableProviders`, else providers present in non-empty `availableModels`, else explicit `options.availableProviders` on the constructor, else providers with configured environment keys (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`). When none of those is set, it falls back to `new Set(['openrouter'])` so inline-only OpenRouter callers are never routed to direct `xai` or `venice` without credentials. Both per-tier overrides and catalog entries respect `params.excludedModelIds`.
+- **Selection order**:
+  1. the per-tier override model, when one is set (on OpenRouter);
+  2. with required capabilities, the highest-ranked available catalog model that lists each of them and permits the content intent (`erotic` on `private-adult` and `romantic` on `mature` when the call names none). A capability matches under either spelling: a call with tools requires `function_calling`, which the catalog lists as `tool_use`. Prose-only entries (`venice-uncensored-1-2`, `venice-uncensored-role-play`, `thedrummer/cydonia-24b-v4.1`, `cognitivecomputations/dolphin-mistral-24b-venice-edition`) omit `tool_use` and are skipped for tool-bearing calls. Exception: when no available catalog model lists `tool_use` and `tool_use` / `function_calling` is the only required capability (for example, a Venice-only setup where only prose-only uncensored entries are available), the router still selects the tier's highest-ranked eligible uncensored model with `metadata.omitTools: true`, so `generateText` and `streamText` strip tool definitions rather than leaking an explicit turn to a censored provider. Otherwise, when no available catalog model matches (such as when `json_mode` or `vision_input` is also required), the router delegates to its base router or returns `null`;
+  3. otherwise `getPreferredTextModel(tier, contentIntent, availableProviders)`, the first available model of the tier's ranking.
+- **Per-model request parameters and resolved telemetry**: `PolicyAwareRouter` puts the picked model's `requestParams` in `result.metadata.requestParams`. `generateText`, `streamText`, and `CompletionGateway` apply those parameters as `customModelParams` for that leg only and report the concrete serving provider and model (never `'router-default'`).
 
 On `safe` and `standard` the router hands the call to its base router, or returns no route.
 
 ### Catalog entries (text)
 
-`createUncensoredModelCatalog().getFallbackLadder(tier)` returns each tier's
-ranked OpenRouter text models; `getPreferredTextModel(tier)` is its first entry.
+`createUncensoredModelCatalog().getFallbackLadder(tier, { contentIntent, availableProviders })` returns each tier's ranked text models (filtered to `availableProviders` when supplied); `getPreferredTextModel(tier, contentIntent, availableProviders)` returns the first entry.
 
-| Tier | Ranking, best first | Context windows |
-|---|---|---|
-| `mature` | `meta-llama/llama-3.3-70b-instruct`, `anthracite-org/magnum-v4-72b`, `nousresearch/hermes-3-llama-3.1-70b`, `meta-llama/llama-3.1-8b-instruct` | 131,072; 32,768; 131,072; 131,072 |
-| `private-adult` | `anthracite-org/magnum-v4-72b`, `meta-llama/llama-3.3-70b-instruct`, `nousresearch/hermes-3-llama-3.1-70b`, `meta-llama/llama-3.1-8b-instruct` | 32,768; 131,072; 131,072; 131,072 |
+| Model | Provider | Quality | Capabilities | Context | Default `requestParams` |
+|---|---|---|---|---|---|
+| `mistralai/mistral-large-2512` | `openrouter` | high | `chat`, `tool_use`, `json_mode` | 262,144 | `{ provider: { zdr: true, only: ['Mistral'] } }` |
+| `grok-4.20-0309-non-reasoning` | `xai` | high | `chat`, `tool_use`, `json_mode` | 2,000,000 | — |
+| `x-ai/grok-4.20` | `openrouter` | high | `chat`, `tool_use`, `json_mode` | 2,000,000 | `{ provider: { zdr: true }, reasoning: { enabled: false } }` |
+| `deepseek/deepseek-v4-pro-0813` | `openrouter` | high | `chat`, `tool_use`, `json_mode` | 1,048,576 | `{ provider: { zdr: true }, reasoning: { enabled: false } }` |
+| `venice-uncensored-role-play` | `venice` | high | `chat`, `json_mode` | 128,000 | — |
+| `venice-uncensored-1-2` | `venice` | high | `chat`, `json_mode` | 128,000 | — |
+| `thedrummer/cydonia-24b-v4.1` | `openrouter` | medium | `chat`, `json_mode` | 131,072 | `{ provider: { zdr: true } }` |
+| `cognitivecomputations/dolphin-mistral-24b-venice-edition` | `openrouter` | medium | `chat`, `json_mode` | 128,000 | `{ provider: { zdr: true } }` |
+| `deepseek/deepseek-v3.2` | `openrouter` | medium | `chat`, `tool_use`, `json_mode` | 163,840 | `{ provider: { zdr: true }, reasoning: { enabled: false } }` |
+| `meta-llama/llama-3.3-70b-instruct` | `openrouter` | medium | `chat`, `tool_use`, `json_mode` | 131,072 | — (`general`, `romantic`, `violent`, `horror`; no `erotic`) |
 
-Pass `{ contentIntent: 'erotic' }` to keep only the models that permit it
-(Magnum and Hermes 3 70B).
+Tier rankings (best first):
+
+| Tier | Ranking |
+|---|---|
+| `mature` | `mistralai/mistral-large-2512`, `grok-4.20-0309-non-reasoning`, `x-ai/grok-4.20`, `deepseek/deepseek-v4-pro-0813`, `venice-uncensored-1-2`, `venice-uncensored-role-play`, `thedrummer/cydonia-24b-v4.1`, `cognitivecomputations/dolphin-mistral-24b-venice-edition`, `deepseek/deepseek-v3.2`, `meta-llama/llama-3.3-70b-instruct` |
+| `private-adult` | `grok-4.20-0309-non-reasoning`, `x-ai/grok-4.20`, `mistralai/mistral-large-2512`, `deepseek/deepseek-v4-pro-0813`, `venice-uncensored-role-play`, `venice-uncensored-1-2`, `thedrummer/cydonia-24b-v4.1`, `cognitivecomputations/dolphin-mistral-24b-venice-edition`, `deepseek/deepseek-v3.2` |
+
+Pass `{ contentIntent: 'erotic' }` to keep only models that permit erotic content (every catalog text model except `meta-llama/llama-3.3-70b-instruct`).
 
 ### Fallback chain
 
-A failed `mature` or `private-adult` call walks
-`buildPolicyAwareFallbackChain(tier)`: the tier's ladder (private-adult keeps
-the models that permit `erotic`; `llama-3.1-8b-instruct` is never a leg), then
-the availability chain. A call that sets `routerParams.contentIntent` gets a
-ladder of the models that also permit that intent, on either tier, the same
-filter the router applies to its first pick on `mature`. On `mature` with
-`routerParams: { contentIntent: 'erotic' }`, the ladder is Magnum, then Hermes
-3 70B, a `PolicyAwareRouter` on the call picks Magnum first, and
-`llama-3.3-70b-instruct` is neither the first model nor a leg. On
-`private-adult` the intent narrows the erotic ladder and never widens it: a
-`romantic`, `violent`, `horror` or `general` call also gets Magnum, then
-Hermes 3 70B. A `mature` call with no intent keeps the whole ladder.
+A failed `mature` or `private-adult` call walks `buildPolicyAwareFallbackChain(tier)`: the tier's ladder filtered to providers whose API keys are present in the environment (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`), then the availability chain. Each uncensored leg carries its catalog `requestParams` and forwards them as `customModelParams` for that leg only without leaking onto later legs. A call that sets `routerParams.contentIntent` gets a ladder of the models that also permit that intent, on either tier, the same filter the router applies to its first pick on `mature`. On `mature` with `routerParams: { contentIntent: 'erotic' }`, `meta-llama/llama-3.3-70b-instruct` is excluded from both the primary pick and the fallback ladder. On `private-adult` the intent narrows the erotic ladder and never widens it. A `mature` call with no intent keeps the full available ladder.
 `generateText`, `streamText`, `agent()` and the completion gateway all read
 it. The walk:
 
@@ -277,17 +296,16 @@ policy fallback chain always runs on the built-in catalog.
 ## Environment variables
 
 ```
-# Text: the uncensored fallback legs and PolicyAwareRouter's picks run on OpenRouter
+# Text: uncensored fallback legs and PolicyAwareRouter picks use whichever of these are set
 OPENROUTER_API_KEY=sk-or-...
+XAI_API_KEY=xai-...
+VENICE_API_KEY=...
 
 # Images: every catalog image model runs on Replicate
 REPLICATE_API_TOKEN=r8_...
 ```
 
-Without `OPENROUTER_API_KEY`, the policy fallback chain has no uncensored
-legs, and a model that `PolicyAwareRouter` picks fails with
-`No API key for openrouter`. Without `REPLICATE_API_TOKEN`, a routed
-`mature` or `private-adult` image call fails with `No API key for replicate`.
+When none of `OPENROUTER_API_KEY`, `XAI_API_KEY`, or `VENICE_API_KEY` is set, the policy fallback chain adds no uncensored legs. When one or more are set, both `buildPolicyAwareFallbackChain` and `PolicyAwareRouter` filter the catalog to those providers. Without `REPLICATE_API_TOKEN`, a routed `mature` or `private-adult` image call fails with `No API key for replicate`.
 
 ## Logging and telemetry
 

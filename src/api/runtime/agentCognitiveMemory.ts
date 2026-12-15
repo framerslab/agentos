@@ -79,6 +79,7 @@ const PROVIDERS_WITHOUT_EMBEDDINGS: ReadonlyMap<string, string> = new Map([
   ['groq', 'Groq'],
   ['together', 'Together AI'],
   ['xai', 'xAI'],
+  ['venice', 'Venice AI'],
   ['minimax', 'MiniMax'],
   ['claude-code-cli', 'The Claude Code CLI'],
   ['gemini-cli', 'The Gemini CLI'],

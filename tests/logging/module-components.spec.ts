@@ -28,6 +28,7 @@ const origins = {
   'src/core/llm/providers/implementations/RequestyProvider.ts': 'requesty_provider',
   'src/core/llm/providers/implementations/TogetherProvider.ts': 'together_provider',
   'src/core/llm/providers/implementations/XAIProvider.ts': 'xai_provider',
+  'src/core/llm/providers/implementations/VeniceProvider.ts': 'venice_provider',
   'src/core/llm/providers/implementations/cacheLeakDetector.ts': 'cache_leak_detector',
   'src/io/voice-pipeline/ListenSession.ts': 'listen_session',
   'src/io/voice-pipeline/ReconnectingSTT.ts': 'reconnecting_stt',

@@ -1838,6 +1838,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     get policyTier() {
       return router.policyTier;
     },
+    get escalationMode() {
+      return router.escalationMode;
+    },
     initialize: (config, providerManager, promptEngine) => router.initialize(config, providerManager, promptEngine),
     selectModel: async (params, availableModels) => {
       const picked = await router.selectModel(params, availableModels);

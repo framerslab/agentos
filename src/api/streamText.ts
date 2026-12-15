@@ -24,9 +24,11 @@ import {
   explicitRequiredCapabilities,
   extractStartUserText,
   fallbackEntrySentAs,
+  applyRoutedSelection,
   fallbackHopOverrides,
   gateFallbackEntry,
   INITIAL_FALLBACK_WALK,
+  mergeRequestParams,
   resolveFallbackChain,
   resolvePolicyTier,
   addModelUsage,
@@ -262,17 +264,19 @@ export interface StreamTextResult {
   /** Resolves to the ordered list of {@link ToolCallRecord}s when the stream completes. */
   toolCalls: Promise<ToolCallRecord[]>;
   /**
-   * Resolves to the resolved provider id (e.g. `openrouter`, `anthropic`)
-   * once the stream has started. Available eagerly because routing happens
-   * before the first chunk; exposed as a Promise so the type lines up with
-   * the rest of this contract and so callers don't see undefined while the
-   * stream is still spinning up. Used by wilds-ai's `[llm-call]` telemetry
-   * line for per-step latency attribution (production fix 2026-05-05:
-   * narrator-stream rows were logging `provider=unknown model=unknown`,
-   * which made model-routing audits significantly harder).
+   * Resolves to the actual serving provider id (e.g. `openrouter`, `anthropic`,
+   * `xai`, `venice`) once the serving attempt delivers its first stream part
+   * (text, tool-call, tool-result, prompt-shim output, or terminal error), or
+   * when a zero-part stream finishes. Settling at first delivery guarantees
+   * pre-output failovers report the leg that answered while never blocking a
+   * consumer that awaits `provider` inside a part handler.
    */
   provider: Promise<string>;
-  /** Resolves to the resolved model id once the stream has started. */
+  /**
+   * Resolves to the actual serving model id on the same delivery boundary as
+   * {@link provider} (reflecting the serving fallback leg after pre-output
+   * failover, never `'router-default'`).
+   */
   model: Promise<string>;
   /**
    * The failover trail, resolved when the stream ends: `fired` is true when a
@@ -460,8 +464,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   let resolveServiceTier: (v: string | undefined) => void;
   let lastServiceTier: string | undefined;
   let resolveToolCalls: (v: ToolCallRecord[]) => void;
-  let resolveProviderId: (v: string) => void;
-  let resolveModelId: (v: string) => void;
+  let resolveProviderId: (v: string | PromiseLike<string>) => void;
+  let resolveModelId: (v: string | PromiseLike<string>) => void;
   let resolveFinishReason: (v: StreamFinishReason) => void;
 
   const textPromise = new Promise<string>((r) => {
@@ -484,11 +488,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   const serviceTierPromise = new Promise<string | undefined>((r) => {
     resolveServiceTier = r;
   });
-  // Provider + model resolution lives inside the lazy async generator,
-  // so we expose them as Deferred Promises that the generator resolves
-  // once routing completes (well before the first text chunk lands).
-  // Allows wilds-ai's [llm-call] telemetry to log accurate per-call
-  // attribution for streaming paths instead of `unknown/unknown`.
+  // Provider + model resolution lives inside the lazy async generator and
+  // settles before the first delivered stream part (or in `finally` on
+  // zero-part/failed streams) so pre-output fallbacks report the serving leg
+  // while consumers awaiting `provider`/`model` inside any part handler never
+  // block.
   const providerPromise = new Promise<string>((r) => {
     resolveProviderId = r;
   });
@@ -550,6 +554,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // yield nothing until the end, so firstPartAt cannot show them. A stream
   // whose tools ran is not restarted on a fallback provider.
   let shimRanTool = false;
+  let recordedProviderId: string | undefined;
+  let recordedModelId: string | undefined;
+  // The leg whose run answered: one that served, or one whose output
+  // reached the consumer before it failed.
+  let answeredBy: { provider: string; model: string } | undefined;
 
   async function* runStream(): AsyncGenerator<StreamPart> {
     // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
@@ -624,16 +633,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     // What the failed attempt consumed before a fallback leg took over. The
     // leg meters itself, so this is what the outer stream meters then.
     let attemptUsage: TokenUsage | undefined;
-    let recordedProviderId: string | undefined;
     /** The id this attempt's health is recorded under: see providerHealthKey. */
     let healthProviderId: string | undefined;
-    let recordedModelId: string | undefined;
     // The failover trail `fallback` reports once the walk runs: this
     // attempt first, then each leg's own trail, in the order the walk ran.
     const hopsTried: FallbackSignal['hops'] = [];
-    // The leg whose run answered: one that served, or one whose output
-    // reached the consumer before it failed.
-    let answeredBy: { provider: string; model: string } | undefined;
     // Settles `fallback` from what this stream ran (first settle wins).
     // `primaryOk` is the primary's hop status when no walk ran. Undefined
     // only when the stream ended before routing.
@@ -701,6 +705,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
       // --- Model routing (optional) ---
       let routeOmitTools = false;
+      let routeRequestParams: Record<string, unknown> | undefined;
       if (opts.router) {
         try {
           const toolNames = toolInputNames(opts.tools);
@@ -732,14 +737,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             routeParams,
             undefined,
           );
-          if (routeResult) {
-            providerId =
-              routeResult.modelInfo?.providerId ?? providerId;
-            modelId = routeResult.modelId;
-            if (routeResult.metadata?.omitTools === true) {
-              routeOmitTools = true;
-            }
-          }
+          const applied = applyRoutedSelection(
+            { providerId, modelId },
+            routeResult,
+            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+          );
+          providerId = applied.providerId;
+          modelId = applied.modelId;
+          routeOmitTools = applied.omitTools;
+          routeRequestParams = applied.requestParams;
         } catch (routerErr) {
           console.warn(
             '[agentos] Model router error, falling back to standard resolution:',
@@ -747,6 +753,16 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           );
         }
       }
+      if (modelId === 'router-default') {
+        const applied = applyRoutedSelection(
+          { providerId, modelId },
+          undefined,
+          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+        );
+        providerId = applied.providerId;
+        modelId = applied.modelId;
+      }
+      const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
 
       // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
       const ownCredentials =
@@ -777,10 +793,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         ownCredentials || strict ? () => resolveProvider(providerId, modelId, { quiet: true }) : undefined,
       );
       healthProviderId = healthId;
-      // Resolve the eagerly-exposed routing Promises so callers
-      // logging telemetry don't have to wait for the stream to drain.
-      resolveProviderId!(resolved.providerId);
-      resolveModelId!(resolved.modelId);
+      // Note: `provider` and `model` Promises settle once the serving attempt
+      // delivers output or completes (or in `finally` on failure) so a fallback
+      // leg reports its actual serving provider and model rather than the failed
+      // primary.
 
       // Provider-health circuit-breaker check. See
       // {@link LLMProviderHealthRegistry} for the policy. Mirrors the
@@ -901,7 +917,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           messages: sent.messages,
           tools: sent.tools,
           maxTokens: opts.maxTokens,
-          customModelParams: opts.customModelParams,
+          customModelParams: effectiveCustomModelParams,
         });
         if (!fit.fits && fit.contextWindow !== undefined) {
           throw new ContextWindowExceededError({
@@ -942,7 +958,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
             ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
             ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
-            ...(opts.customModelParams !== undefined ? { customModelParams: opts.customModelParams } : {}),
+            ...(effectiveCustomModelParams !== undefined ? { customModelParams: effectiveCustomModelParams } : {}),
             // The planning call's usage report counts into `usage` too.
             ...(opts.__onUsageReport ? { onUsageReport: opts.__onUsageReport } : {}),
             // The planning request carries the caller's messages, so it takes the call's `store` too.
@@ -1017,7 +1033,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               shimSendChecked = true;
               assertFitsContextWindow({ messages: msgs });
             }
-            const shimCall: HelperCall = { what: 'stream_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
+            const shimCall: HelperCall = { what: 'stream_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
             // provider is guaranteed non-undefined by the `if (!provider) throw`
             // guard above; the closure just loses TS's flow-narrowing.
             const r = await withReservation(budget, shimCall, (held) => provider!.generateCompletion(resolved.modelId, msgs as any, {
@@ -1062,8 +1078,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
               // Forward provider-specific top-level payload params (e.g.
               // OpenRouter provider-routing preferences) on the shim path too.
-              ...(opts.customModelParams !== undefined
-                ? { customModelParams: opts.customModelParams }
+              ...(effectiveCustomModelParams !== undefined
+                ? { customModelParams: effectiveCustomModelParams }
                 : {}),
             } as any));
             budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'stream_text.shim');
@@ -1197,7 +1213,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           messages: effectiveMessages,
           tools: toolSchemas,
           maxTokens: opts.maxTokens,
-          options: opts,
+          options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts,
           onAttempt: opts.onAttempt,
           abortSignal: opts.abortSignal,
         });
@@ -1271,8 +1287,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // Forward provider-specific top-level payload params (e.g.
             // OpenRouter provider-routing preferences); providers spread
             // them onto the streaming request body.
-            ...(opts.customModelParams !== undefined
-              ? { customModelParams: opts.customModelParams }
+            ...(effectiveCustomModelParams !== undefined
+              ? { customModelParams: effectiveCustomModelParams }
               : {}),
           } as any
         ));
@@ -2038,7 +2054,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
                   legError = fbPart.error;
                   continue;
                 }
-                legDelivered = true;
+                if (!legDelivered) {
+                  legDelivered = true;
+                  resolveProviderId!(fallbackResult.provider);
+                  resolveModelId!(fallbackResult.model);
+                }
                 // An error part after the leg's output ends this stream too;
                 // marked before it is handed over, so a consumer that stops
                 // reading at it finds the stream failed.
@@ -2149,12 +2169,16 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         }
 
         if (outcome === 'served') {
+          resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+          resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
           resolveText!(finalText);
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
           resolveToolCalls!(allToolCalls);
           resolveFinishReason!(fallbackFinishReason);
           settleFallback(false);
         } else if (outcome === 'failed-after-output') {
+          resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+          resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
           metricStatus = 'error';
           resolveText!(finalText);
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
@@ -2215,8 +2239,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       resolveText!(stepTextSoFar || finalText);
       resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
       resolveToolCalls!(allToolCalls);
-      resolveProviderId!(recordedProviderId ?? '');
-      resolveModelId!(recordedModelId ?? '');
+      resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+      resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
       // Belt-and-suspenders like the routing Promises above: every
       // normal terminal already settled finishReason with a specific
       // value (Promise semantics make this a no-op there); this covers
@@ -2348,14 +2372,19 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     }
   }
 
-  // Single timing chokepoint: stamp `firstPartAt` when the first part
-  // reaches the consumer instead of instrumenting every yield site
-  // inside runStream. The wrapper delegates verbatim otherwise, and
-  // runStream's finally (where the usage observer fires) still runs on
-  // generator completion because the wrapper drains it with for-await.
+  // Single delivery chokepoint: stamp `firstPartAt` and settle the serving
+  // `provider`/`model` promises before the very first part of ANY kind
+  // (native text, prompt-shim text, tool-call, tool-result, or terminal error)
+  // reaches the consumer. For fallback legs, `runStream` already locked both
+  // promises to `fallbackResult.provider`/`model` prior to yielding `fbPart`,
+  // so first-settle Promise semantics keep the serving leg's identity intact.
   async function* runStreamTimed(): AsyncGenerator<StreamPart> {
     for await (const part of runStream()) {
-      if (firstPartAt === undefined) firstPartAt = Date.now();
+      if (firstPartAt === undefined) {
+        firstPartAt = Date.now();
+        resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+        resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
+      }
       yield part;
     }
   }

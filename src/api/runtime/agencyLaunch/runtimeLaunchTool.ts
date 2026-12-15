@@ -131,6 +131,7 @@ const OWN_ENDPOINTS: Readonly<Record<string, string>> = {
   together: 'https://api.together.xyz/v1',
   mistral: 'https://api.mistral.ai/v1',
   xai: 'https://api.x.ai/v1',
+  venice: 'https://api.venice.ai/api/v1',
   gemini: 'https://generativelanguage.googleapis.com/v1beta',
   minimax: 'https://api.minimax.io/v1',
   litellm: 'http://localhost:4000/v1',

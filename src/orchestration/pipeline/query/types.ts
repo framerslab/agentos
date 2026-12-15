@@ -830,6 +830,7 @@ function resolveDefaultProvider(): string {
       ['TOGETHER_API_KEY', 'together'],
       ['MISTRAL_API_KEY', 'mistral'],
       ['XAI_API_KEY', 'xai'],
+      ['VENICE_API_KEY', 'venice'],
       ['OPENROUTER_API_KEY', 'openrouter'],
       ['MINIMAX_API_KEY', 'minimax'],
     ];
@@ -852,7 +853,7 @@ function resolveDefaultProvider(): string {
  */
 function resolveDefaultEmbeddingProvider(): string {
   const provider = resolveDefaultProvider();
-  return provider === 'minimax' ? 'openai' : provider;
+  return provider === 'minimax' || provider === 'venice' ? 'openai' : provider;
 }
 
 /** Provider → cheap model mapping for classifier/T0-T1 generation. */
@@ -865,7 +866,8 @@ const CHEAP_MODELS: Record<string, string> = {
   groq: 'gemma2-9b-it',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   mistral: 'mistral-small-latest',
-  xai: 'grok-2-mini',
+  xai: 'grok-4.3',
+  venice: 'z-ai-glm-5-3-flash',
   ollama: 'llama3.2',
   minimax: 'MiniMax-M3.1-Flash',
   'claude-code-cli': 'claude-haiku-5-5',
@@ -881,7 +883,8 @@ const STRONG_MODELS: Record<string, string> = {
   groq: 'llama-3.3-70b-versatile',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   mistral: 'mistral-large-latest',
-  xai: 'grok-2',
+  xai: 'grok-4.20-0309-non-reasoning',
+  venice: 'z-ai-glm-5-3',
   ollama: 'llama3.2',
   // MiniMax's default text model, as in PROVIDER_DEFAULTS and the mission planner.
   minimax: 'MiniMax-M3.1-Flash',

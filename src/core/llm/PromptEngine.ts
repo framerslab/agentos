@@ -173,7 +173,7 @@ const USER_TEXT_PART_PROVIDERS: ReadonlySet<string> = new Set(['anthropic', 'gem
  * (`OpenAITransportIdentity.toolCallSignatures`), so it is not listed.
  */
 const STANDARD_TOOL_CALL_FIELDS_PROVIDERS: ReadonlySet<string> = new Set([
-  'openai', 'minimax', 'groq', 'mistral', 'together', 'xai', 'litellm', 'openrouter', 'ollama',
+  'openai', 'minimax', 'groq', 'mistral', 'together', 'xai', 'venice', 'litellm', 'openrouter', 'ollama',
 ]);
 
 /**
