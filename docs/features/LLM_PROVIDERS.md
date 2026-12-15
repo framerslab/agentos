@@ -59,7 +59,8 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **Groq** | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Yes | Yes | No | No | Enterprise contracts only |
 | **Together** | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | Yes | Yes | No | No | $1.04 / $1.04 |
 | **Mistral** | `MISTRAL_API_KEY` | `mistral-large-latest` | Yes | Yes | No | Yes | $0.50 / $1.50 |
-| **xAI** | `XAI_API_KEY` | `grok-2` | Yes | Yes | Yes | No | Not on xAI's model list |
+| **xAI** | `XAI_API_KEY` | `grok-4.20-0309-non-reasoning` | Yes | Yes | Yes | No | See [xAI models](https://docs.x.ai/developers/models) |
+| **Venice AI** | `VENICE_API_KEY` | `venice-uncensored-1-2` | Yes | Model-dep. | No | No | See [Venice models](https://docs.venice.ai/overview/models) |
 | **MiniMax** | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash` | Yes | Yes | Yes | No | Not read here |
 | **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | Yes | Yes | Yes* | Yes* | $0.15 / $0.60 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
@@ -126,12 +127,13 @@ order and uses the first one found:
 6. `TOGETHER_API_KEY` → Together AI
 7. `MISTRAL_API_KEY` → Mistral
 8. `XAI_API_KEY` → xAI
-9. `REQUESTY_API_KEY` → Requesty
-10. `MINIMAX_API_KEY` → MiniMax (text)
-11. `OPPER_API_KEY` → Opper
-12. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
-13. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
-14. `OLLAMA_BASE_URL` → Ollama
+9. `VENICE_API_KEY` → Venice AI
+10. `REQUESTY_API_KEY` → Requesty
+11. `MINIMAX_API_KEY` → MiniMax (text)
+12. `OPPER_API_KEY` → Opper
+13. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
+14. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
+15. `OLLAMA_BASE_URL` → Ollama
 
 An `OLLAMA_BASE_URL` that is empty or whitespace alone is unset, as the call reads it, so detection passes over Ollama.
 
@@ -263,7 +265,9 @@ Together meta-llama/Llama-3.3-70B-Instruct-Turbo  (if TOGETHER_API_KEY is set)
   ↓ fails
 Mistral mistral-large-latest                      (if MISTRAL_API_KEY is set)
   ↓ fails
-xAI grok-2                                        (if XAI_API_KEY is set)
+xAI grok-4.20-0309-non-reasoning                  (if XAI_API_KEY is set)
+  ↓ fails
+Venice venice-uncensored-1-2                      (if VENICE_API_KEY is set)
   ↓ fails
 Requesty openai/gpt-4o                            (if REQUESTY_API_KEY is set)
   ↓ fails
@@ -278,14 +282,15 @@ leaves out the primary's own provider: OpenAI `gpt-6.2-sol`, Anthropic
 `claude-sonnet-5-5` (effort `low`, 1024 tokens of output headroom), OpenRouter
 `openai/gpt-6.2-sol` (effort `low`), Gemini `gemini-3.1-pro-preview` (effort
 `low`, 1024 tokens of output headroom), then Groq, Together, Mistral, xAI,
-Requesty and MiniMax, each on its provider's default text model
+Venice, Requesty and MiniMax, each on its provider's default text model
 ([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
 the order auto-detection reads their keys in. The walk passes over a leg that
 cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
 the call excludes, or one without a capability the call requires
-(`routerParams.requiredCapabilities` or the host policy's). Those six legs are
+(`routerParams.requiredCapabilities` or the host policy's). Those seven legs are
 checked against the capabilities their provider publishes for the model, so a
-call that requires `vision_input` skips Groq's `llama-3.3-70b-versatile`;
+call that requires `vision_input` skips Groq's `llama-3.3-70b-versatile` and a
+tool call skips Venice's prose-only `venice-uncensored-1-2`;
 Requesty's leg publishes none and is skipped whenever the call requires one.
 Sonnet 5.5 uses `auto` with an instruction for required or named tools.
 Eligible tool schemas use strict validation. Tool invocation is best effort. No
@@ -296,7 +301,8 @@ configured by a base URL or a binary on `PATH` (Ollama, LiteLLM, the Claude
 Code and Gemini CLI bridges) are not in the auto-built chain; list one in
 `fallbackProviders` to use it. For a call whose policy tier is `mature` or
 `private-adult`, the chain starts with the policy catalog's fallback ladder for
-that tier when `OPENROUTER_API_KEY` is set
+that tier filtered to whichever of `OPENROUTER_API_KEY`, `XAI_API_KEY`, and
+`VENICE_API_KEY` are set
 ([`buildPolicyAwareFallbackChain()`](https://github.com/framerslab/agentos/blob/master/src/api/generateText.ts)).
 
 ### Configuring Fallback
@@ -345,7 +351,7 @@ Every provider reports each call's token usage. Whether the result also carries 
 | OpenRouter, Requesty | The cost the gateway returns with the response |
 | Opper | The cost Opper reports with the response (the `X-Opper-Cost` header, or `cost` on a streamed answer's usage chunk); none when the response reports none. A spend budget prices a call with no reported cost at the row a host registered for `opper` with `registerModelPricing()`, where it registered one |
 | Ollama, Claude Code CLI, Gemini CLI | `0` |
-| Groq, Together, Mistral, xAI, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-4o-mini`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
+| Groq, Together, Mistral, xAI, Venice, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI, Venice or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-4o-mini`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
 
 Prices for a host: `openAIModelPricing(modelId)` and `anthropicModelPricing(modelId)`, exported from `@framers/agentos/safety/runtime` and from the package root with the types `OpenAIModelPrice` and `AnthropicModelPrice`, give a spend guard a call's list price in USD per 1K tokens before the call is made, without loading a provider: `{ input, output, cachedInput? }` for OpenAI, `cachedInput` being the cached-input rate [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing) lists for the model (absent where it lists none, for the pro models, or no longer lists the model; such a model's cache reads are billed at `input`), and `{ input, output, cacheRead, cacheWrite, cacheWriteOneHour, longContext? }` for Claude, `cacheWrite` and `cacheWriteOneHour` being the 5-minute and 1-hour prompt-cache writes at 1.25x and 2x the input rate. `modelPricing(providerId, modelId)` reads both tables, and a table a host registers for any other provider with `registerModelPricing()`, in one shape in USD per million tokens with every tier a request can reach; `estimateMaxCallCostUSD()` bounds a call's cost with it ([Pricing a call before it is sent](../safety/SAFETY_PRIMITIVES.md#pricing-a-call-before-it-is-sent)). `anthropicModelPricing` resolves an exact catalog id, a dated snapshot of a bare id (`claude-sonnet-5-5-20261001`) and the bare alias of a dated row (`claude-opus-4-5`), and answers `undefined` for any other id (`claude-opus-4`, `claude-sonnet-4`, `claude`), never a prefix guess; a retired snapshot (`claude-opus-4-20250514`) prices by its exact id alone. `longContext` is present on a model priced by prompt length (Claude Haiku 5.5: `{ fromTokens: 100000, input, output, cacheRead, cacheWrite, cacheWriteOneHour }`) and names the prompt size above which its long `input`, `output` and `cacheRead` rates apply; `estimateAnthropicCostUSD` bills a response whose prompt, cached tokens included, is over that size at the same long rates.
 
@@ -365,7 +371,8 @@ The list prices of the default text models, in USD per 1M tokens, as each vendor
 | Requesty | `openai/gpt-4o` | $2.50 | $10.00 | [Requesty model list](https://router.requesty.ai/v1/models) |
 | Opper | `gpt-4o` | $2.50 | $10.00 | [Opper: GPT-4o](https://opper.ai/openai/gpt-4o) (read 2026-11-05) |
 | Groq | `llama-3.3-70b-versatile` | On request | On request | [Groq models](https://console.groq.com/docs/models): enterprise contracts only ([Groq](#groq)) |
-| xAI | `grok-2` | Not listed | Not listed | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
+| xAI | `grok-4.20-0309-non-reasoning` | See source | See source | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
+| Venice AI | `venice-uncensored-1-2` | See source | See source | [Venice models](https://docs.venice.ai/overview/models) ([Venice AI](#venice-ai)) |
 | LiteLLM | none; pass `model` | Your proxy's upstream | Your proxy's upstream | |
 
 ### Cost-Aware Caps
@@ -576,7 +583,31 @@ Each alias's model and context window are from its page in [Mistral's model list
 export XAI_API_KEY=xai-...
 ```
 
-`provider: 'xai'` without a model uses `grok-2`. [xAI's model list](https://docs.x.ai/developers/models) names neither `grok-2` nor `grok-2-mini` on 2026-10-12, so name a model from that list.
+`provider: 'xai'` without a model uses `grok-4.20-0309-non-reasoning` (cheap tier: `grok-4.3`).
+
+| Model | Context | Tool Calling | Notes |
+|-------|---------|-------------|-------|
+| `grok-4.20-0309-non-reasoning` | 2M | Yes | Default text model |
+| `grok-4.20-0309-reasoning` | 2M | Yes | Reasoning variant |
+| `grok-4.3` | 1M | Yes | Cheap-tier default |
+| `grok-4.6` | 500K | Yes | General-purpose chat and tools |
+| `grok-4.7` | 500K | Yes | General-purpose chat and tools |
+
+### Venice AI
+
+```bash
+export VENICE_API_KEY=...
+```
+
+`provider: 'venice'` talks to `https://api.venice.ai/api/v1` and defaults to `venice-uncensored-1-2`. On every completion and stream call, `VeniceProvider` injects `venice_parameters: { include_venice_system_prompt: false }` unless configured otherwise (`includeVeniceSystemPrompt: true`) or overridden in `customModelParams.venice_parameters`. Other providers strip `venice_parameters` on failover.
+
+| Model | Context | Tool Calling | Notes |
+|-------|---------|-------------|-------|
+| `venice-uncensored-1-2` | 128K | No | Default prose model |
+| `venice-uncensored-role-play` | 128K | No | Prose role-play model |
+| `olafangensan-glm-4.7-flash-heretic` | 200K | Yes | Tool-capable model |
+| `z-ai-glm-5-3` | 1M | Yes | Long-context tool-capable model |
+| `z-ai-glm-5-3-flash` | 1M | Yes | Fast long-context tool-capable model |
 
 ### OpenRouter
 
@@ -613,10 +644,15 @@ names another model. Name the model for a stronger one.
 five levels goes as given: OpenRouter maps a level the model does not take to
 the nearest one it does
 ([Reasoning Tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)).
+Setting `thinking: false` on OpenRouter hybrid-reasoning slugs (`deepseek/deepseek-v4*`,
+`deepseek/deepseek-v3.2*`, `x-ai/grok-4.20*`) sends `reasoning: { enabled: false }`
+unless `customModelParams.reasoning` or `customModelParams.reasoning_effort` is
+set; always-reasoning slugs such as `x-ai/grok-4.7` and `z-ai/glm-5.4` never
+receive `reasoning: { enabled: false }`.
 Other models get no `reasoning` field from `effort`; on Anthropic models
 OpenRouter would turn it into a thinking budget sized from `max_tokens`. A
 `reasoning` object or a `reasoning_effort` passed through `customModelParams`
-takes the place of the one `effort` sets, for any model (OpenRouter refuses
+takes the place of the one `effort` or `thinking: false` sets, for any model (OpenRouter refuses
 `reasoning_effort` beside a different `reasoning.effort`), and a
 `customModelParams.model` is the model that decides.
 
