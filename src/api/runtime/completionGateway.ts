@@ -30,6 +30,7 @@ import {
   INITIAL_FALLBACK_WALK,
   isContentPolicyRefusal,
   isRetryableError,
+  mergeRequestParams,
   resolveFallbackChain,
   resolvePolicyTier,
   usageOfError,
@@ -135,6 +136,8 @@ export interface CompletionHop {
   ownCredentials?: boolean;
   /** True when the router picked a non-tool_use uncensored model and tools must be stripped. */
   omitTools?: boolean;
+  /** Per-hop request parameters from the router (for hop 0) or fallback entry. */
+  requestParams?: Record<string, unknown>;
 }
 
 /** A hop that is ready to serve: its provider is initialised and its window is known. */
@@ -158,6 +161,8 @@ export interface CompletionResolution {
   optionOverrides: Partial<ModelCompletionOptions>;
   /** True when the router picked a non-tool_use uncensored model and tools/toolChoice must be stripped. */
   omitTools?: boolean;
+  /** Per-hop provider request parameters merged under caller `customModelParams` in `stream()`. */
+  requestParams?: Record<string, unknown>;
   /** The hop list fixed by the route's first `resolve()`; later calls walk it. */
   readonly chain: ReadonlyArray<CompletionHop>;
   /**
@@ -361,7 +366,7 @@ function circuitOpenError(providerId: string, healthId: string = providerId): Er
 }
 
 /** Primary selection, the same as streamText's: explicit model and provider, then the router when one is set. */
-async function selectPrimary(route: CompletionRoute): Promise<{ provider: string; model: string; ownCredentials: boolean; omitTools?: boolean }> {
+async function selectPrimary(route: CompletionRoute): Promise<{ provider: string; model: string; ownCredentials: boolean; omitTools?: boolean; requestParams?: Record<string, unknown> }> {
   // With the route's own key or base URL, so a model prefix that names
   // another provider than the route's is refused rather than handed the key.
   let { providerId, modelId } = resolveModelOption(
@@ -372,6 +377,7 @@ async function selectPrimary(route: CompletionRoute): Promise<{ provider: string
   // another serves the primary on that provider's own credentials.
   const credentialProviderId = providerId;
   let omitTools = false;
+  let requestParams: Record<string, unknown> | undefined;
   if (route.router) {
     try {
       const toolNames = toolNamesOf(route.tools);
@@ -391,19 +397,34 @@ async function selectPrimary(route: CompletionRoute): Promise<{ provider: string
       } as ModelRouteParams;
       const routed = await route.router.selectModel(params, undefined);
       if (routed) {
-        providerId = routed.modelInfo?.providerId ?? providerId;
-        modelId = routed.modelId;
+        providerId = routed.modelInfo?.providerId ?? routed.provider?.providerId ?? providerId;
+        if (routed.modelId && routed.modelId !== 'router-default') {
+          modelId = routed.modelId;
+        }
         if (routed.metadata?.omitTools === true) omitTools = true;
+        const rp = routed.metadata?.requestParams;
+        if (rp !== null && typeof rp === 'object' && !Array.isArray(rp)) {
+          requestParams = rp as Record<string, unknown>;
+        }
       }
     } catch (routerErr) {
       console.warn('[agentos] Model router error, falling back to standard resolution:', routerErr);
     }
+  }
+  if (modelId === 'router-default') {
+    const concrete = resolveModelOption(
+      { provider: providerId, apiKey: route.apiKey, baseUrl: route.baseUrl } as ModelOption,
+      'text',
+    );
+    providerId = concrete.providerId;
+    modelId = concrete.modelId;
   }
   return {
     provider: providerId,
     model: modelId,
     ownCredentials: providerId === credentialProviderId,
     ...(omitTools ? { omitTools: true } : {}),
+    ...(requestParams ? { requestParams } : {}),
   };
 }
 
@@ -848,8 +869,14 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
           model: primary.model,
           ownCredentials: primary.ownCredentials,
           ...(primary.omitTools ? { omitTools: true } : {}),
+          ...(primary.requestParams ? { requestParams: primary.requestParams } : {}),
         },
-        ...resolved.map((entry) => ({ provider: entry.provider, model: entry.model, entry })),
+        ...resolved.map((entry) => ({
+          provider: entry.provider,
+          model: entry.model,
+          entry,
+          ...(entry.requestParams ? { requestParams: entry.requestParams } : {}),
+        })),
       ];
       walk = INITIAL_FALLBACK_WALK;
     }
@@ -918,6 +945,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
             ? (definedOnly({ maxTokens: overrides.maxTokens, effort: overrides.effort, cache: overrides.cache }) as Partial<ModelCompletionOptions>)
             : {},
           ...(h.omitTools ? { omitTools: true } : {}),
+          ...(h.requestParams ? { requestParams: h.requestParams } : {}),
           chain,
           walk,
           ...(hop === 0 && pendingSkips.length > 0 ? { pendingSkips } : {}),
@@ -985,9 +1013,11 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
     let schemaInPayload = structured ? responseFormatCarriesSchema(structured.responseFormat) : undefined;
     // A hop whose payload carries no schema gets it in its system prompt, unless the prompt carries it already.
     const hopMessages = structured?.schemaInstruction && !schemaInPrompt ? withSystemMessage(messages, structured.schemaInstruction) : messages;
+    const mergedCustomModelParams = mergeRequestParams(resolution.requestParams, options.customModelParams);
     const callOptions: ModelCompletionOptions = {
       ...options,
       ...resolution.optionOverrides,
+      ...(mergedCustomModelParams !== undefined ? { customModelParams: mergedCustomModelParams } : {}),
       ...(resolution.omitTools ? { tools: undefined, toolChoice: undefined } : {}),
       ...(structured
         ? { responseFormat: structured.responseFormat as ModelCompletionOptions['responseFormat'], tools: undefined, toolChoice: undefined }

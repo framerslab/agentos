@@ -548,6 +548,10 @@ export function compileHierarchical(
         provider: agencyConfig.provider,
         apiKey: agencyConfig.apiKey,
         baseUrl: agencyConfig.baseUrl,
+        ...(agencyConfig.router !== undefined ? { router: agencyConfig.router } : {}),
+        ...(agencyConfig.policyTier !== undefined ? { policyTier: agencyConfig.policyTier } : {}),
+        ...(agencyConfig.hostPolicy !== undefined ? { hostPolicy: agencyConfig.hostPolicy } : {}),
+        ...(agencyConfig.routerParams !== undefined ? { routerParams: agencyConfig.routerParams } : {}),
         instructions: managerInstructions,
         tools: mergedTools ? agentTools : undefined,
         // Higher maxSteps than default because the manager needs room to

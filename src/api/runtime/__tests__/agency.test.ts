@@ -1398,3 +1398,104 @@ describe('Adaptive Mode', () => {
     expect(managerConfig.instructions).toContain('Your default strategy is "sequential"');
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* Policy & Router Inheritance                                         */
+/* ------------------------------------------------------------------ */
+
+describe('Policy & Router Inheritance', () => {
+  beforeEach(() => {
+    hoisted.agentGenerate.mockReset();
+  });
+
+  it('mergeDefaults inherits parent policyTier, router (with escalationMode), hostPolicy, and merges routerParams', () => {
+    const parentRouter = {
+      routerId: 'policy-aware-router',
+      escalationMode: 'on-demand' as const,
+      initialize: vi.fn(),
+      selectModel: vi.fn(),
+    };
+    const agencyConfig = {
+      agents: {},
+      model: 'openai:gpt-4o',
+      policyTier: 'mature' as const,
+      router: parentRouter,
+      hostPolicy: { policyTier: 'mature' as const },
+      routerParams: { optimizationPreference: 'quality' as const, contentIntent: 'romantic' as const },
+    } as AgencyOptions;
+
+    const inherited = mergeDefaults({ instructions: 'Child seat.' }, agencyConfig);
+    expect(inherited.policyTier).toBe('mature');
+    expect(inherited.router).toBe(parentRouter);
+    expect(inherited.router?.escalationMode).toBe('on-demand');
+    expect(inherited.hostPolicy).toEqual({ policyTier: 'mature' });
+    expect(inherited.routerParams).toEqual({
+      optimizationPreference: 'quality',
+      contentIntent: 'romantic',
+    });
+
+    const overridden = mergeDefaults(
+      {
+        instructions: 'Overriding child.',
+        policyTier: 'standard',
+        routerParams: { contentIntent: 'general', preferMainstream: true },
+      },
+      agencyConfig,
+    );
+    expect(overridden.policyTier).toBe('standard');
+    expect(overridden.router).toBe(parentRouter);
+    expect(overridden.routerParams).toEqual({
+      optimizationPreference: 'quality',
+      contentIntent: 'general',
+      preferMainstream: true,
+    });
+  });
+
+  it('forwards parent policyTier, router, hostPolicy, and routerParams to hierarchical manager and parallel synthesizer', async () => {
+    const agentA = mockAgent('worker A');
+    const agentB = mockAgent('worker B');
+    const parentRouter = {
+      routerId: 'policy-aware-router',
+      escalationMode: 'on-demand' as const,
+      initialize: vi.fn(),
+      selectModel: vi.fn(),
+    };
+    hoisted.agentGenerate.mockResolvedValue({
+      text: 'synthesized',
+      usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+      toolCalls: [],
+    });
+
+    const agencyConfig = {
+      agents: { a: agentA, b: agentB },
+      model: 'openai:gpt-4o',
+      policyTier: 'mature' as const,
+      router: parentRouter,
+      hostPolicy: { policyTier: 'mature' as const },
+      routerParams: { preferMainstream: true },
+    } as AgencyOptions;
+
+    const { agent: agentFactory } = await import('../agent.js');
+    const factoryMock = agentFactory as ReturnType<typeof vi.fn>;
+    factoryMock.mockClear();
+
+    await compileParallel({ a: agentA, b: agentB }, agencyConfig).execute('synthesize');
+    const synthConfig = factoryMock.mock.calls.at(-1)?.[0];
+    expect(synthConfig).toMatchObject({
+      policyTier: 'mature',
+      router: parentRouter,
+      hostPolicy: { policyTier: 'mature' },
+      routerParams: { preferMainstream: true },
+    });
+
+    factoryMock.mockClear();
+    await compileHierarchical({ a: agentA }, agencyConfig).execute('manage');
+    const managerConfig = factoryMock.mock.calls.at(-1)?.[0];
+    expect(managerConfig).toMatchObject({
+      policyTier: 'mature',
+      router: parentRouter,
+      hostPolicy: { policyTier: 'mature' },
+      routerParams: { preferMainstream: true },
+    });
+  });
+});

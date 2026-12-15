@@ -17,7 +17,7 @@
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Readable } from 'node:stream';
-import { OpenRouterProvider } from '../OpenRouterProvider';
+import { OpenRouterProvider, openRouterSupportsReasoningDisable } from '../OpenRouterProvider';
 import type { ChatMessage } from '../../IProvider';
 
 type ApiCall = [
@@ -196,6 +196,68 @@ describe('OpenRouter options.effort', () => {
   it('keeps the request unchanged for slugs outside the OpenAI reasoning families', async () => {
     for (const model of ['anthropic/claude-sonnet-4-6', 'openai/gpt-4o', 'meta-llama/llama-3.3-70b-instruct']) {
       expect('reasoning' in (await sendCompletion(model, { effort: 'high' }))).toBe(false);
+    }
+  });
+});
+
+describe('OpenRouter options.thinking: false on hybrid reasoning slugs', () => {
+  it('identifies supported hybrid reasoning slugs and excludes always-reasoning slugs', () => {
+    expect(openRouterSupportsReasoningDisable('deepseek/deepseek-v4-pro-0813')).toBe(true);
+    expect(openRouterSupportsReasoningDisable('deepseek/deepseek-v3.2')).toBe(true);
+    expect(openRouterSupportsReasoningDisable('x-ai/grok-4.20')).toBe(true);
+    expect(openRouterSupportsReasoningDisable('x-ai/grok-4.20:free')).toBe(true);
+
+    expect(openRouterSupportsReasoningDisable('x-ai/grok-4.7')).toBe(false);
+    expect(openRouterSupportsReasoningDisable('z-ai/glm-5.4')).toBe(false);
+    expect(openRouterSupportsReasoningDisable('mistralai/mistral-large-2512')).toBe(false);
+  });
+
+  it.each([
+    'deepseek/deepseek-v4-pro-0813',
+    'deepseek/deepseek-v3.2',
+    'x-ai/grok-4.20',
+  ])('sends reasoning: { enabled: false } on %s when thinking is false (completion and stream)', async (model) => {
+    for (const send of [sendCompletion, sendStream]) {
+      const payload = await send(model, { thinking: false });
+      expect(payload.reasoning).toEqual({ enabled: false });
+    }
+  });
+
+  it.each(['x-ai/grok-4.7', 'z-ai/glm-5.4'])(
+    'never sends reasoning: { enabled: false } to %s even when thinking is false',
+    async (model) => {
+      for (const send of [sendCompletion, sendStream]) {
+        const payload = await send(model, { thinking: false });
+        expect('reasoning' in payload).toBe(false);
+      }
+    },
+  );
+
+  it('respects caller customModelParams.reasoning and reasoning_effort overrides', async () => {
+    for (const send of [sendCompletion, sendStream]) {
+      const withReasoning = await send('deepseek/deepseek-v4-pro-0813', {
+        thinking: false,
+        customModelParams: { reasoning: { effort: 'low' } },
+      });
+      expect(withReasoning.reasoning).toEqual({ effort: 'low' });
+
+      const withEffort = await send('x-ai/grok-4.20', {
+        thinking: false,
+        customModelParams: { reasoning_effort: 'minimal' },
+      });
+      expect(withEffort.reasoning_effort).toBe('minimal');
+      expect('reasoning' in withEffort).toBe(false);
+    }
+  });
+
+  it('preserves customModelParams.provider alongside reasoning: { enabled: false }', async () => {
+    for (const send of [sendCompletion, sendStream]) {
+      const payload = await send('deepseek/deepseek-v4-pro-0813', {
+        thinking: false,
+        customModelParams: { provider: { zdr: true, only: ['DeepSeek'] } },
+      });
+      expect(payload.provider).toEqual({ zdr: true, only: ['DeepSeek'] });
+      expect(payload.reasoning).toEqual({ enabled: false });
     }
   });
 });

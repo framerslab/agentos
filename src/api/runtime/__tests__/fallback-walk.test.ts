@@ -12,10 +12,22 @@ import { PolicyAwareRouter } from '../../../core/llm/routing/PolicyAwareRouter.j
 import { createUncensoredModelCatalog } from '../../../core/llm/routing/UncensoredModelCatalog.js';
 import { PROVIDER_DEFAULTS } from '../provider-defaults.js';
 
+const MISTRAL = 'mistralai/mistral-large-2512';
+const GROK_DIRECT = 'grok-4.20-0309-non-reasoning';
+const GROK_OR = 'x-ai/grok-4.20';
+const DEEPSEEK_V4 = 'deepseek/deepseek-v4-pro-0813';
+const CYDONIA = 'thedrummer/cydonia-24b-v4.1';
+const DOLPHIN = 'cognitivecomputations/dolphin-mistral-24b-venice-edition';
+const DEEPSEEK_V32 = 'deepseek/deepseek-v3.2';
 const LLAMA = 'meta-llama/llama-3.3-70b-instruct';
-const MAGNUM = 'anthracite-org/magnum-v4-72b';
-const HERMES = 'nousresearch/hermes-3-llama-3.1-70b';
-const ENV_KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const;
+const ENV_KEYS = [
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GEMINI_API_KEY',
+  'XAI_API_KEY',
+  'VENICE_API_KEY',
+] as const;
 
 function coded(code: string, message = 'failed') {
   const err = new Error(message) as Error & { code?: string };
@@ -34,7 +46,11 @@ describe('resolveFallbackChain', () => {
   let saved: Array<[string, string | undefined]>;
   beforeEach(() => {
     saved = ENV_KEYS.map((k) => [k, process.env[k]] as [string, string | undefined]);
-    for (const k of ENV_KEYS) process.env[k] = 'test';
+    for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const) {
+      process.env[k] = 'test';
+    }
+    delete process.env.XAI_API_KEY;
+    delete process.env.VENICE_API_KEY;
   });
   afterEach(() => {
     for (const [k, v] of saved) {
@@ -43,38 +59,63 @@ describe('resolveFallbackChain', () => {
     }
   });
 
-  it('mature after a Claude first model: two standing legs, then the refill, then the suffix', () => {
+  it('mature after a Claude first model: two standing legs, then refills, then the suffix', () => {
     const chain = resolveFallbackChain(buildPolicyAwareFallbackChain('mature', 'anthropic'), {
       primary: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
     });
     expect(roles(chain)).toEqual([
-      `${LLAMA}(standing)`,
-      `${MAGNUM}(standing)`,
-      `${HERMES}(refill)`,
+      `${MISTRAL}(standing)`,
+      `${GROK_OR}(standing)`,
+      `${DEEPSEEK_V4}(refill)`,
+      `${CYDONIA}(refill)`,
+      `${DOLPHIN}(refill)`,
+      `${DEEPSEEK_V32}(refill)`,
+      `${LLAMA}(refill)`,
       'gpt-6.2-sol',
       'openai/gpt-6.2-sol',
       'gemini-3.1-pro-preview',
     ]);
   });
 
-  it('mature after llama-3.3-70b failed: its leg dropped, magnum and hermes standing, no refill', () => {
+  it('mature after mistral-large-2512 failed: its leg dropped, grok and deepseek-v4 standing, rest refills', () => {
     const skipped: string[] = [];
     const chain = resolveFallbackChain(buildPolicyAwareFallbackChain('mature', 'openrouter'), {
-      primary: { provider: 'openrouter', model: LLAMA },
+      primary: { provider: 'openrouter', model: MISTRAL },
       onSkip: (entry, reason) => skipped.push(`${entry.model}:${reason}`),
     });
-    expect(roles(chain).slice(0, 2)).toEqual([`${MAGNUM}(standing)`, `${HERMES}(standing)`]);
-    expect(chain.some((e) => e.walkRole === 'refill')).toBe(false);
-    expect(skipped).toEqual([`${LLAMA}:failed_primary`]);
+    expect(roles(chain).slice(0, 3)).toEqual([
+      `${GROK_OR}(standing)`,
+      `${DEEPSEEK_V4}(standing)`,
+      `${CYDONIA}(refill)`,
+    ]);
+    expect(skipped).toEqual([`${MISTRAL}:failed_primary`]);
   });
 
-  it('private-adult after magnum failed: hermes stands alone', () => {
+  it('private-adult after x-ai/grok-4.20 failed: mistral and deepseek-v4 standing, rest refills', () => {
     const chain = resolveFallbackChain(buildPolicyAwareFallbackChain('private-adult', 'openrouter'), {
-      primary: { provider: 'openrouter', model: MAGNUM },
+      primary: { provider: 'openrouter', model: GROK_OR },
     });
     expect(chain.filter((e) => e.group === 'uncensored').map((e) => `${e.model}(${e.walkRole})`)).toEqual([
-      `${HERMES}(standing)`,
+      `${MISTRAL}(standing)`,
+      `${DEEPSEEK_V4}(standing)`,
+      `${CYDONIA}(refill)`,
+      `${DOLPHIN}(refill)`,
+      `${DEEPSEEK_V32}(refill)`,
     ]);
+  });
+
+  it('includes xai and venice legs when XAI_API_KEY and VENICE_API_KEY are set', () => {
+    process.env.XAI_API_KEY = 'xai-test';
+    process.env.VENICE_API_KEY = 'venice-test';
+    const chain = buildPolicyAwareFallbackChain('private-adult', 'anthropic');
+    const uncensored = chain.filter((e) => e.group === 'uncensored');
+    expect(uncensored[0]).toMatchObject({ provider: 'xai', model: GROK_DIRECT });
+    expect(uncensored[1]).toMatchObject({
+      provider: 'openrouter',
+      model: GROK_OR,
+      requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
+    });
+    expect(uncensored.some((e) => e.provider === 'venice' && e.model === 'venice-uncensored-role-play')).toBe(true);
   });
 
   it('drops a policy-default suffix entry naming the failed first model, keeps a caller entry naming it', () => {
@@ -96,26 +137,27 @@ describe('resolveFallbackChain', () => {
         onSkip: (entry, reason) => skipped.push(`${entry.model}:${reason}`),
       });
       const models = chain.map((e) => e.model);
-      expect(models).toContain(LLAMA);
-      expect(models).not.toContain(MAGNUM);
-      expect(models).not.toContain(HERMES);
+      expect(models).toContain(MISTRAL);
+      expect(models).toContain(GROK_OR);
+      expect(models).not.toContain(CYDONIA);
+      expect(models).not.toContain(DOLPHIN);
       expect(models).toContain('gpt-6.2-sol');
-      expect(skipped).toEqual([`${MAGNUM}:missing_capability`, `${HERMES}:missing_capability`]);
+      expect(skipped).toEqual([`${CYDONIA}:missing_capability`, `${DOLPHIN}:missing_capability`]);
     }
   });
 
   it('skips an excluded model', () => {
     const chain = resolveFallbackChain(buildPolicyAwareFallbackChain('mature', 'anthropic'), {
       primary: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-      excludedModelIds: [MAGNUM],
+      excludedModelIds: [GROK_OR],
     });
-    expect(roles(chain).slice(0, 2)).toEqual([`${LLAMA}(standing)`, `${HERMES}(standing)`]);
+    expect(roles(chain).slice(0, 2)).toEqual([`${MISTRAL}(standing)`, `${DEEPSEEK_V4}(standing)`]);
   });
 
   it('checks a leg as it will be sent: a provider default model, a provider-qualified id', () => {
     const skipped: string[] = [];
     const chain = resolveFallbackChain(
-      [{ provider: 'openai' }, { provider: 'openrouter', model: `openrouter:${MAGNUM}` }, { provider: 'openrouter', model: LLAMA }],
+      [{ provider: 'openai' }, { provider: 'openrouter', model: `openrouter:${DOLPHIN}` }, { provider: 'openrouter', model: MISTRAL }],
       {
         primary: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
         excludedModelIds: [PROVIDER_DEFAULTS.openai!.text!],
@@ -123,33 +165,33 @@ describe('resolveFallbackChain', () => {
         onSkip: (entry, reason) => skipped.push(`${entry.model ?? `${entry.provider} default`}:${reason}`),
       },
     );
-    expect(chain.map((e) => e.model)).toEqual([LLAMA]);
-    expect(skipped).toEqual(['openai default:excluded_model', `openrouter:${MAGNUM}:missing_capability`]);
+    expect(chain.map((e) => e.model)).toEqual([MISTRAL]);
+    expect(skipped).toEqual(['openai default:excluded_model', `openrouter:${DOLPHIN}:missing_capability`]);
   });
 
   it('matches an exclusion by the model as written and as sent, with or without a provider prefix', () => {
     const skipped: string[] = [];
     const chain = resolveFallbackChain(
       [
-        { provider: 'openrouter', model: `openrouter:${MAGNUM}` },
-        { provider: 'openrouter', model: MAGNUM },
-        { provider: 'openrouter', model: `openrouter:${HERMES}` },
+        { provider: 'openrouter', model: `openrouter:${DOLPHIN}` },
+        { provider: 'openrouter', model: DOLPHIN },
+        { provider: 'openrouter', model: `openrouter:${CYDONIA}` },
         // Sent as `gpt-6.2-sol` (the prefix repeats the provider): the
         // exclusion matches it as written and after its known `openai/` prefix.
         { provider: 'openai', model: 'openai/gpt-6.2-sol' },
-        { provider: 'openrouter', model: LLAMA },
+        { provider: 'openrouter', model: MISTRAL },
       ],
       {
         primary: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-        excludedModelIds: [`openrouter:${MAGNUM}`, HERMES, 'openai/gpt-6.2-sol'],
+        excludedModelIds: [`openrouter:${DOLPHIN}`, CYDONIA, 'openai/gpt-6.2-sol'],
         onSkip: (entry, reason) => skipped.push(`${entry.model}:${reason}`),
       },
     );
-    expect(chain.map((e) => e.model)).toEqual([LLAMA]);
+    expect(chain.map((e) => e.model)).toEqual([MISTRAL]);
     expect(skipped).toEqual([
-      `openrouter:${MAGNUM}:excluded_model`,
-      `${MAGNUM}:excluded_model`,
-      `openrouter:${HERMES}:excluded_model`,
+      `openrouter:${DOLPHIN}:excluded_model`,
+      `${DOLPHIN}:excluded_model`,
+      `openrouter:${CYDONIA}:excluded_model`,
       'openai/gpt-6.2-sol:excluded_model',
     ]);
   });
@@ -163,7 +205,7 @@ describe('resolveFallbackChain', () => {
 describe('gateFallbackEntry and advanceFallbackWalk', () => {
   const refill: ResolvedFallbackEntry = {
     provider: 'openrouter',
-    model: HERMES,
+    model: DEEPSEEK_V4,
     origin: 'policy-default',
     group: 'uncensored',
     walkRole: 'refill',

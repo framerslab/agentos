@@ -131,7 +131,12 @@ export { exportAgent } from './exportAgent.js';
 // --- Model routing ---
 export type { IModelRouter, ModelRouteParams, ModelRouteResult } from '../core/llm/routing/IModelRouter.js';
 export { ModelRouter } from '../core/llm/routing/ModelRouter.js';
-export { PolicyAwareRouter, type PolicyOverrides } from '../core/llm/routing/PolicyAwareRouter.js';
+export {
+  PolicyAwareRouter,
+  type PolicyOverrides,
+  type EscalationMode,
+  type PolicyAwareRouterOptions,
+} from '../core/llm/routing/PolicyAwareRouter.js';
 export {
   createUncensoredModelCatalog,
   MATURE_TEXT_RANKING,

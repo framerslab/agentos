@@ -421,6 +421,13 @@ export function mergeDefaults(
   // with none does, so the agency's key never goes, for want of that URL, to
   // the provider's own endpoint.
   const blankSeatBaseUrl = typeof agentConfig.baseUrl === 'string' && baseUrlIfSet(agentConfig.baseUrl) === undefined;
+  const router = agentConfig.router ?? agencyConfig.router;
+  const policyTier = agentConfig.policyTier ?? agencyConfig.policyTier;
+  const hostPolicy = agentConfig.hostPolicy ?? agencyConfig.hostPolicy;
+  const routerParams =
+    agencyConfig.routerParams || agentConfig.routerParams
+      ? { ...agencyConfig.routerParams, ...agentConfig.routerParams }
+      : undefined;
   return {
     // Agency-level model/provider/apiKey/baseUrl serve as defaults.
     // They are placed BEFORE the spread of agentConfig so that agent-level
@@ -435,6 +442,10 @@ export function mergeDefaults(
     // (agency tools + agent tools) rather than wholesale replacement.
     tools: mergeAdaptableTools(agencyConfig.tools, agentConfig.tools),
     ...(runtime !== undefined ? { runtime } : {}),
+    ...(router !== undefined ? { router } : {}),
+    ...(policyTier !== undefined ? { policyTier } : {}),
+    ...(hostPolicy !== undefined ? { hostPolicy } : {}),
+    ...(routerParams !== undefined ? { routerParams } : {}),
   };
 }
 

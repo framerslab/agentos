@@ -3,8 +3,9 @@
  * The fallback walk on streamText for mature calls: legs run as named when a
  * policy router picked the first model, the refusal record travels into the
  * nested walks so the policy chain's Claude leg is passed over, a standing
- * leg that cannot hold the request is replaced by the refill, and a catalog
- * first model over its window is never streamed.
+ * leg that cannot hold the request is replaced by the refill, resolved
+ * provider/model reflect the actual serving leg, and a catalog first model
+ * over its window is never streamed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -40,16 +41,26 @@ import { createUncensoredModelCatalog } from '../../../core/llm/routing/Uncensor
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { adaptTools } from '../toolAdapter.js';
 import { renderToolSystemBlock } from '../tool-emulation/renderer.js';
-import { between, fitsMagnum, userTurn } from './windowBoundary.js';
+import { between, fitsDolphin, userTurn } from './windowBoundary.js';
 
+const MISTRAL = 'mistralai/mistral-large-2512';
+const GROK_OR = 'x-ai/grok-4.20';
+const DEEPSEEK_V4 = 'deepseek/deepseek-v4-pro-0813';
+const CYDONIA = 'thedrummer/cydonia-24b-v4.1';
+const DOLPHIN = 'cognitivecomputations/dolphin-mistral-24b-venice-edition';
 const LLAMA = 'meta-llama/llama-3.3-70b-instruct';
-const MAGNUM = 'anthracite-org/magnum-v4-72b';
-const HERMES = 'nousresearch/hermes-3-llama-3.1-70b';
-const ENV_KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const;
-/** 145_452 characters estimate to 40_000 tokens: over magnum's 32_768 window. */
-const FORTY_K = 'x'.repeat(145_452);
-// Legs on OpenRouter fail with 503 so a walk never trips the health
-// registry's 429 streak (3) by accident.
+const ENV_KEYS = [
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GEMINI_API_KEY',
+  'XAI_API_KEY',
+  'VENICE_API_KEY',
+] as const;
+/** 545_452 characters estimate to 150_000 tokens: over Dolphin's 128_000 window, fits Mistral (262_144). */
+const ONE_FIFTY_K = 'x'.repeat(545_452);
+/** 1_090_908 characters estimate to 300_000 tokens: over Mistral's 262_144 window, fits Grok 4.20 (2M) & DeepSeek V4 (1M). */
+const THREE_HUNDRED_K = 'x'.repeat(1_090_908);
 
 const LOOKUP = {
   lookup: {
@@ -123,11 +134,11 @@ describe('fallback walk on streamText', () => {
     globalLLMProviderHealth.reset();
   });
 
-  it('agent.stream: legs run as named when a policy router picked the first model', async () => {
+  it('agent.stream: legs run as named with per-leg requestParams and expose serving model on fallback', async () => {
     keys('OPENROUTER_API_KEY');
     hoisted.generateCompletionStream
       .mockImplementationOnce(failing(status(429)))
-      .mockImplementationOnce(serving('from magnum', MAGNUM));
+      .mockImplementationOnce(serving('from grok', GROK_OR));
     const a = agent({
       provider: 'openrouter',
       model: 'openai/gpt-6.2-sol',
@@ -136,17 +147,25 @@ describe('fallback walk on streamText', () => {
       router: new PolicyAwareRouter(createUncensoredModelCatalog()),
       tools: LOOKUP,
     });
-    expect(await drain(a.stream('hello').textStream)).toBe('from magnum');
-    expect(streamed()).toEqual([LLAMA, MAGNUM]);
+    const stream = a.stream('hello');
+    expect(await drain(stream.textStream)).toBe('from grok');
+    expect(await stream.provider).toBe('openrouter');
+    expect(await stream.model).toBe(GROK_OR);
+    expect(streamed()).toEqual([MISTRAL, GROK_OR]);
+    expect(hoisted.generateCompletionStream.mock.calls[0]?.[2]?.customModelParams).toEqual({
+      provider: { zdr: true, only: ['Mistral'] },
+    });
+    expect(hoisted.generateCompletionStream.mock.calls[1]?.[2]?.customModelParams).toEqual({
+      provider: { zdr: true },
+      reasoning: { enabled: false },
+    });
   });
 
   it('agent.stream: routerParams.contentIntent picks the first model and filters the fallback ladder alike', async () => {
-    // The catalog marks llama-3.3-70b as not permitting `erotic`: with that
-    // intent it is neither the first model nor a fallback leg.
     keys('OPENROUTER_API_KEY');
     hoisted.generateCompletionStream
       .mockImplementationOnce(failing(status(503)))
-      .mockImplementationOnce(serving('from hermes', HERMES));
+      .mockImplementationOnce(serving('from grok', GROK_OR));
     const a = agent({
       provider: 'openrouter',
       model: 'openai/gpt-6.2-sol',
@@ -155,8 +174,8 @@ describe('fallback walk on streamText', () => {
       routerParams: { contentIntent: 'erotic' },
       router: new PolicyAwareRouter(createUncensoredModelCatalog()),
     });
-    expect(await drain(a.stream('please continue').textStream)).toBe('from hermes');
-    expect(streamed()).toEqual([MAGNUM, HERMES]);
+    expect(await drain(a.stream('please continue').textStream)).toBe('from grok');
+    expect(streamed()).toEqual([MISTRAL, GROK_OR]);
     expect(attempted()).not.toContain(LLAMA);
   });
 
@@ -167,16 +186,18 @@ describe('fallback walk on streamText', () => {
       .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(failing(status(503)))
+      .mockImplementationOnce(failing(status(503)))
+      .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(serving('from the suffix', 'openai/gpt-6.2-sol'));
     const result = streamText({
       provider: 'openrouter',
-      model: LLAMA,
+      model: MISTRAL,
       prompt: 'hi',
       policyTier: 'mature',
       fallbackProviders: buildPolicyAwareFallbackChain('mature'),
     });
     expect(await drain(result.textStream)).toBe('from the suffix');
-    expect(streamed()).toEqual([LLAMA, MAGNUM, HERMES, 'gpt-6.2-sol', 'openai/gpt-6.2-sol']);
+    expect(streamed()).toEqual([MISTRAL, GROK_OR, DEEPSEEK_V4, CYDONIA, DOLPHIN, 'gpt-6.2-sol', 'openai/gpt-6.2-sol']);
   });
 
   it('a standing leg that cannot hold a long stream request is replaced by the refill', async () => {
@@ -184,60 +205,59 @@ describe('fallback walk on streamText', () => {
     hoisted.generateCompletionStream
       .mockImplementationOnce(failing(status(429)))
       .mockImplementationOnce(failing(decline('content_filter')))
-      .mockImplementationOnce(serving('from hermes', HERMES));
-    const result = streamText({ provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: FORTY_K, policyTier: 'mature' });
-    expect(await drain(result.textStream)).toBe('from hermes');
-    // llama declined, which owes no refill; magnum was skipped before sending,
-    // which owes the one hermes fills.
-    expect(streamed()).toEqual(['claude-sonnet-5-5', LLAMA, HERMES]);
-    expect(attempted()).toContain(MAGNUM);
+      .mockImplementationOnce(serving('from deepseek', DEEPSEEK_V4));
+    const result = streamText({ provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: THREE_HUNDRED_K, policyTier: 'mature' });
+    expect(await drain(result.textStream)).toBe('from deepseek');
+    // mistral (262k) skipped pre-send -> owes 1 refill; grok declined -> owes 0; deepseek-v4 fills the refill.
+    expect(streamed()).toEqual(['claude-sonnet-5-5', GROK_OR, DEEPSEEK_V4]);
+    expect(attempted()).toContain(MISTRAL);
   });
 
   it("counts a leg's maxTokensHeadroom toward its window", async () => {
     keys('OPENROUTER_API_KEY');
     const chars = between(
-      (n) => fitsMagnum({ messages: userTurn(n), maxTokens: 1_824 }),
-      (n) => fitsMagnum({ messages: userTurn(n), maxTokens: 800 }),
+      (n) => fitsDolphin({ messages: userTurn(n), maxTokens: 1_824 }),
+      (n) => fitsDolphin({ messages: userTurn(n), maxTokens: 800 }),
     );
-    expect(fitsMagnum({ messages: userTurn(chars), maxTokens: 800 })).toBe(true);
-    expect(fitsMagnum({ messages: userTurn(chars), maxTokens: 1_824 })).toBe(false);
+    expect(fitsDolphin({ messages: userTurn(chars), maxTokens: 800 })).toBe(true);
+    expect(fitsDolphin({ messages: userTurn(chars), maxTokens: 1_824 })).toBe(false);
     hoisted.generateCompletionStream
       .mockImplementationOnce(failing(status(429)))
-      .mockImplementationOnce(serving('from hermes', HERMES));
+      .mockImplementationOnce(serving('from mistral', MISTRAL));
     const result = streamText({
       provider: 'openai',
       model: 'gpt-5.5',
       prompt: 'x'.repeat(chars),
       maxTokens: 800,
       fallbackProviders: [
-        { provider: 'openrouter', model: MAGNUM, maxTokensHeadroom: 1_024 },
-        { provider: 'openrouter', model: HERMES },
+        { provider: 'openrouter', model: DOLPHIN, maxTokensHeadroom: 1_024 },
+        { provider: 'openrouter', model: MISTRAL },
       ],
     });
-    expect(await drain(result.textStream)).toBe('from hermes');
-    expect(attempted()).toContain(MAGNUM);
-    expect(streamed()).toEqual(['gpt-5.5', HERMES]);
+    expect(await drain(result.textStream)).toBe('from mistral');
+    expect(attempted()).toContain(DOLPHIN);
+    expect(streamed()).toEqual(['gpt-5.5', MISTRAL]);
   });
 
   it('counts a customModelParams.max_tokens override as the output allowance', async () => {
     keys('OPENROUTER_API_KEY');
     const override = { max_tokens: 1_000 };
     const chars = between(
-      (n) => fitsMagnum({ messages: userTurn(n) }),
-      (n) => fitsMagnum({ messages: userTurn(n), customModelParams: override }),
+      (n) => fitsDolphin({ messages: userTurn(n) }),
+      (n) => fitsDolphin({ messages: userTurn(n), customModelParams: override }),
     );
-    expect(fitsMagnum({ messages: userTurn(chars), customModelParams: override })).toBe(true);
-    expect(fitsMagnum({ messages: userTurn(chars) })).toBe(false);
-    hoisted.generateCompletionStream.mockImplementationOnce(serving('from magnum', MAGNUM));
+    expect(fitsDolphin({ messages: userTurn(chars), customModelParams: override })).toBe(true);
+    expect(fitsDolphin({ messages: userTurn(chars) })).toBe(false);
+    hoisted.generateCompletionStream.mockImplementationOnce(serving('from dolphin', DOLPHIN));
     const result = streamText({
       provider: 'openrouter',
-      model: MAGNUM,
+      model: DOLPHIN,
       prompt: 'x'.repeat(chars),
       policyTier: 'mature',
       customModelParams: override,
     });
-    expect(await drain(result.textStream)).toBe('from magnum');
-    expect(streamed()).toEqual([MAGNUM]);
+    expect(await drain(result.textStream)).toBe('from dolphin');
+    expect(streamed()).toEqual([DOLPHIN]);
   });
 
   it('toolMode auto: after the provider rejects native tools on a stream, the shim send is checked on its own', async () => {
@@ -249,33 +269,33 @@ describe('fallback walk on streamText', () => {
     }));
     const shimSystem = { role: 'system', content: renderToolSystemBlock(tools) };
     const chars = between(
-      (n) => fitsMagnum({ messages: [shimSystem, ...userTurn(n)] }),
-      (n) => fitsMagnum({ messages: userTurn(n), tools: nativeSchemas }),
+      (n) => fitsDolphin({ messages: [shimSystem, ...userTurn(n)] }),
+      (n) => fitsDolphin({ messages: userTurn(n), tools: nativeSchemas }),
     );
-    expect(fitsMagnum({ messages: userTurn(chars), tools: nativeSchemas })).toBe(true);
-    expect(fitsMagnum({ messages: [shimSystem, ...userTurn(chars)] })).toBe(false);
+    expect(fitsDolphin({ messages: userTurn(chars), tools: nativeSchemas })).toBe(true);
+    expect(fitsDolphin({ messages: [shimSystem, ...userTurn(chars)] })).toBe(false);
     hoisted.generateCompletionStream
       .mockImplementationOnce(failing(new Error('No endpoints found that support tool use')))
-      .mockImplementationOnce(serving('from hermes', HERMES));
+      .mockImplementationOnce(serving('from grok', GROK_OR));
     const result = streamText({
       provider: 'openrouter',
-      model: MAGNUM,
+      model: DOLPHIN,
       prompt: 'x'.repeat(chars),
       policyTier: 'private-adult',
       tools: LOOKUP,
       toolMode: 'auto',
     });
-    expect(await drain(result.textStream)).toBe('from hermes');
-    expect(streamed()).toEqual([MAGNUM, HERMES]);
-    // The shim sends through generateCompletion; it never reached magnum.
+    expect(await drain(result.textStream)).toBe('from grok');
+    expect(streamed()).toEqual([DOLPHIN, GROK_OR]);
+    // The shim sends through generateCompletion; it never reached dolphin.
     expect(hoisted.generateCompletion).not.toHaveBeenCalled();
   });
 
   it('a pinned catalog first model over its window starts the walk without streaming', async () => {
     keys('OPENROUTER_API_KEY');
-    hoisted.generateCompletionStream.mockImplementationOnce(serving('from llama', LLAMA));
-    const result = streamText({ provider: 'openrouter', model: MAGNUM, prompt: FORTY_K, policyTier: 'mature' });
-    expect(await drain(result.textStream)).toBe('from llama');
-    expect(streamed()).toEqual([LLAMA]);
+    hoisted.generateCompletionStream.mockImplementationOnce(serving('from mistral', MISTRAL));
+    const result = streamText({ provider: 'openrouter', model: DOLPHIN, prompt: ONE_FIFTY_K, policyTier: 'mature' });
+    expect(await drain(result.textStream)).toBe('from mistral');
+    expect(streamed()).toEqual([MISTRAL]);
   });
 });

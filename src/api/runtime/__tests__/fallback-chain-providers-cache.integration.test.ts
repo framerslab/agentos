@@ -21,6 +21,7 @@ import { GroqProvider } from '../../../core/llm/providers/implementations/GroqPr
 import { TogetherProvider } from '../../../core/llm/providers/implementations/TogetherProvider.js';
 import { MistralProvider } from '../../../core/llm/providers/implementations/MistralProvider.js';
 import { XAIProvider } from '../../../core/llm/providers/implementations/XAIProvider.js';
+import { VeniceProvider } from '../../../core/llm/providers/implementations/VeniceProvider.js';
 import { MiniMaxProvider } from '../../../core/llm/providers/implementations/MiniMaxProvider.js';
 
 type Json = Record<string, any>;
@@ -28,7 +29,7 @@ type Json = Record<string, any>;
 /** Every variable that configures a leg of the automatic chain, cleared so only what a test sets is configured. */
 const CHAIN_VARIABLES = [
   'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
-  'MISTRAL_API_KEY', 'XAI_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
+  'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
   'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'OPENROUTER_BASE_URL', 'REQUESTY_BASE_URL', 'MINIMAX_BASE_URL',
   'AGENTOS_ANTHROPIC_AUTO_CACHE',
 ];
@@ -38,7 +39,8 @@ const TAIL = [
   ['groq', 'GROQ_API_KEY', 'llama-3.3-70b-versatile', 'api.groq.com'],
   ['together', 'TOGETHER_API_KEY', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'api.together.xyz'],
   ['mistral', 'MISTRAL_API_KEY', 'mistral-large-latest', 'api.mistral.ai'],
-  ['xai', 'XAI_API_KEY', 'grok-2', 'api.x.ai'],
+  ['xai', 'XAI_API_KEY', 'grok-4.20-0309-non-reasoning', 'api.x.ai'],
+  ['venice', 'VENICE_API_KEY', 'venice-uncensored-1-2', 'api.venice.ai'],
   ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-4o', 'router.requesty.ai'],
   ['minimax', 'MINIMAX_API_KEY', 'MiniMax-M3.1-Flash', 'api.minimax.io'],
 ] as const;
@@ -195,6 +197,7 @@ describe('a keyed leg that cannot serve the call', () => {
     ['together', TogetherProvider],
     ['mistral', MistralProvider],
     ['xai', XAIProvider],
+    ['venice', VeniceProvider],
     ['minimax', MiniMaxProvider],
   ] as const)("holds each tail leg's capabilities to what %s publishes for its default text model", async (providerId, Provider) => {
     route();

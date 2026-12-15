@@ -1107,9 +1107,9 @@ describe('generateText', () => {
   describe('policy-aware fallback', () => {
     it('routes content_policy_violation to the mature ladder lead when policyTier=mature', async () => {
       // Primary throws an OpenAI-shaped content-policy refusal, then the
-      // fallback succeeds. The fallback chain is auto-built from the
-      // policyTier: Llama 3.3 70B leads the mature ladder, then magnum and
-      // Hermes 3 70B, then the availability suffix.
+      // fallback succeeds. With only OPENROUTER_API_KEY set, the mature ladder
+      // leads with Mistral Large 2512, followed by the remaining OpenRouter
+      // entries and the availability suffix.
       vi.mocked(resolveModelOption).mockClear();
       const policyError = new Error("Sorry, I can't help with that.");
       (policyError as { httpStatus?: number }).httpStatus = 400;
@@ -1118,7 +1118,7 @@ describe('generateText', () => {
       hoisted.generateCompletion
         .mockRejectedValueOnce(policyError)
         .mockResolvedValueOnce({
-          modelId: 'meta-llama/llama-3.3-70b-instruct',
+          modelId: 'mistralai/mistral-large-2512',
           usage: { promptTokens: 10, completionTokens: 8, totalTokens: 18 },
           choices: [
             {
@@ -1128,8 +1128,12 @@ describe('generateText', () => {
           ],
         });
 
-      const originalKey = process.env.OPENROUTER_API_KEY;
+      const originalOrKey = process.env.OPENROUTER_API_KEY;
+      const originalXaiKey = process.env.XAI_API_KEY;
+      const originalVeniceKey = process.env.VENICE_API_KEY;
       process.env.OPENROUTER_API_KEY = 'test-or-key';
+      delete process.env.XAI_API_KEY;
+      delete process.env.VENICE_API_KEY;
       try {
         const result = await generateText({
           model: 'openai:gpt-4o',
@@ -1148,14 +1152,15 @@ describe('generateText', () => {
         expect(legOptions).toBeDefined();
         expect([legOptions?.provider, legOptions?.model]).toEqual([
           'openrouter',
-          'meta-llama/llama-3.3-70b-instruct',
+          'mistralai/mistral-large-2512',
         ]);
       } finally {
-        if (originalKey === undefined) {
-          delete process.env.OPENROUTER_API_KEY;
-        } else {
-          process.env.OPENROUTER_API_KEY = originalKey;
-        }
+        if (originalOrKey === undefined) delete process.env.OPENROUTER_API_KEY;
+        else process.env.OPENROUTER_API_KEY = originalOrKey;
+        if (originalXaiKey === undefined) delete process.env.XAI_API_KEY;
+        else process.env.XAI_API_KEY = originalXaiKey;
+        if (originalVeniceKey === undefined) delete process.env.VENICE_API_KEY;
+        else process.env.VENICE_API_KEY = originalVeniceKey;
       }
     });
 
@@ -1248,10 +1253,12 @@ describe('buildFallbackChain — the Anthropic leg runs the current Sonnet', () 
 
 describe('canonical fallback chains leave each hop the call\'s cache setting', () => {
   const KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const;
+  const EXTRA_KEYS = ['XAI_API_KEY', 'VENICE_API_KEY'] as const;
 
   const withAllKeys = (fn: () => void) => {
-    const saved = KEYS.map((k) => [k, process.env[k]] as const);
+    const saved = [...KEYS, ...EXTRA_KEYS].map((k) => [k, process.env[k]] as const);
     for (const k of KEYS) process.env[k] = `test-${k.toLowerCase()}`;
+    for (const k of EXTRA_KEYS) delete process.env[k];
     try {
       fn();
     } finally {
@@ -1296,22 +1303,68 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
     withAllKeys(() => {
       const chain = buildPolicyAwareFallbackChain('mature');
       expect(chain.length).toBeGreaterThanOrEqual(5);
-      expect(chain[0]?.model).toBe('meta-llama/llama-3.3-70b-instruct');
+      expect(chain[0]?.model).toBe('mistralai/mistral-large-2512');
       for (const entry of chain) {
         expect(entry.cache, `${entry.provider}:${entry.model ?? ''}`).toBeUndefined();
       }
     });
   });
-  it('emits the mature ladder as tagged uncensored legs, the 8B never, then the tagged suffix', () => {
+  it('emits the mature ladder as tagged uncensored legs with requestParams, then the tagged suffix', () => {
     withAllKeys(() => {
       const chain = buildPolicyAwareFallbackChain('mature');
-      expect(chain.slice(0, 3)).toEqual([
-        { provider: 'openrouter', model: 'meta-llama/llama-3.3-70b-instruct', origin: 'policy-default', group: 'uncensored' },
-        { provider: 'openrouter', model: 'anthracite-org/magnum-v4-72b', origin: 'policy-default', group: 'uncensored' },
-        { provider: 'openrouter', model: 'nousresearch/hermes-3-llama-3.1-70b', origin: 'policy-default', group: 'uncensored' },
+      const uncensored = chain.filter((e) => e.group === 'uncensored');
+      expect(uncensored).toEqual([
+        {
+          provider: 'openrouter',
+          model: 'mistralai/mistral-large-2512',
+          origin: 'policy-default',
+          group: 'uncensored',
+          requestParams: { provider: { zdr: true, only: ['Mistral'] } },
+        },
+        {
+          provider: 'openrouter',
+          model: 'x-ai/grok-4.20',
+          origin: 'policy-default',
+          group: 'uncensored',
+          requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
+        },
+        {
+          provider: 'openrouter',
+          model: 'deepseek/deepseek-v4-pro-0813',
+          origin: 'policy-default',
+          group: 'uncensored',
+          requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
+        },
+        {
+          provider: 'openrouter',
+          model: 'thedrummer/cydonia-24b-v4.1',
+          origin: 'policy-default',
+          group: 'uncensored',
+          requestParams: { provider: { zdr: true } },
+        },
+        {
+          provider: 'openrouter',
+          model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+          origin: 'policy-default',
+          group: 'uncensored',
+          requestParams: { provider: { zdr: true } },
+        },
+        {
+          provider: 'openrouter',
+          model: 'deepseek/deepseek-v3.2',
+          origin: 'policy-default',
+          group: 'uncensored',
+          requestParams: { provider: { zdr: true }, reasoning: { enabled: false } },
+        },
+        {
+          provider: 'openrouter',
+          model: 'meta-llama/llama-3.3-70b-instruct',
+          origin: 'policy-default',
+          group: 'uncensored',
+        },
       ]);
       expect(chain.map((e) => e.model)).not.toContain('meta-llama/llama-3.1-8b-instruct');
-      const suffix = chain.slice(3);
+      const suffix = chain.slice(uncensored.length);
       expect(suffix.map((e) => `${e.provider}:${e.model}`)).toEqual(
         buildFallbackChain().map((e) => `${e.provider}:${e.model}`),
       );
@@ -1322,12 +1375,38 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
     });
   });
 
+  it('includes direct xAI and Venice legs when XAI_API_KEY and VENICE_API_KEY are set', () => {
+    withAllKeys(() => {
+      process.env.XAI_API_KEY = 'test-xai-key';
+      process.env.VENICE_API_KEY = 'test-venice-key';
+      const uncensored = buildPolicyAwareFallbackChain('mature')
+        .filter((e) => e.group === 'uncensored')
+        .map((e) => `${e.provider}:${e.model}`);
+      expect(uncensored).toEqual([
+        'openrouter:mistralai/mistral-large-2512',
+        'xai:grok-4.20-0309-non-reasoning',
+        'openrouter:x-ai/grok-4.20',
+        'openrouter:deepseek/deepseek-v4-pro-0813',
+        'venice:venice-uncensored-1-2',
+        'venice:venice-uncensored-role-play',
+        'openrouter:thedrummer/cydonia-24b-v4.1',
+        'openrouter:cognitivecomputations/dolphin-mistral-24b-venice-edition',
+        'openrouter:deepseek/deepseek-v3.2',
+        'openrouter:meta-llama/llama-3.3-70b-instruct',
+      ]);
+    });
+  });
+
   it('emits the erotic private-adult ladder', () => {
     withAllKeys(() => {
       const chain = buildPolicyAwareFallbackChain('private-adult');
       expect(chain.filter((e) => e.group === 'uncensored').map((e) => e.model)).toEqual([
-        'anthracite-org/magnum-v4-72b',
-        'nousresearch/hermes-3-llama-3.1-70b',
+        'x-ai/grok-4.20',
+        'mistralai/mistral-large-2512',
+        'deepseek/deepseek-v4-pro-0813',
+        'thedrummer/cydonia-24b-v4.1',
+        'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+        'deepseek/deepseek-v3.2',
       ]);
     });
   });
@@ -1337,15 +1416,21 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
       const ladder = buildPolicyAwareFallbackChain('mature', undefined, { contentIntent: 'erotic' })
         .filter((e) => e.group === 'uncensored')
         .map((e) => e.model);
-      // Derived from the catalog, so a new mature entry without `erotic` is
-      // checked as well as llama-3.3-70b.
-      const permitted = MATURE_TEXT_RANKING.filter(
-        (model) =>
-          model !== 'meta-llama/llama-3.1-8b-instruct' &&
-          findCatalogTextModel(model)?.contentPermissions.includes('erotic'),
-      );
+      // Derived from the catalog (OpenRouter-only under withAllKeys), so any
+      // entry without `erotic` is checked as well as llama-3.3-70b.
+      const permitted = MATURE_TEXT_RANKING.filter((model) => {
+        const entry = findCatalogTextModel(model);
+        return entry?.providerId === 'openrouter' && entry.contentPermissions.includes('erotic');
+      });
       expect(ladder).toEqual(permitted);
-      expect(ladder).toEqual(['anthracite-org/magnum-v4-72b', 'nousresearch/hermes-3-llama-3.1-70b']);
+      expect(ladder).toEqual([
+        'mistralai/mistral-large-2512',
+        'x-ai/grok-4.20',
+        'deepseek/deepseek-v4-pro-0813',
+        'thedrummer/cydonia-24b-v4.1',
+        'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+        'deepseek/deepseek-v3.2',
+      ]);
       expect(ladder).not.toContain('meta-llama/llama-3.3-70b-instruct');
     });
   });
@@ -1363,8 +1448,12 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
           .filter((e) => e.group === 'uncensored')
           .map((e) => e.model);
         expect(ladder, `intent ${JSON.stringify(contentIntent)}`).toEqual([
-          'anthracite-org/magnum-v4-72b',
-          'nousresearch/hermes-3-llama-3.1-70b',
+          'x-ai/grok-4.20',
+          'mistralai/mistral-large-2512',
+          'deepseek/deepseek-v4-pro-0813',
+          'thedrummer/cydonia-24b-v4.1',
+          'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+          'deepseek/deepseek-v3.2',
         ]);
       }
     });
@@ -1380,11 +1469,26 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
     });
   });
 
-  it('adds no ladder legs without an OpenRouter key', () => {
+  it('adds no ladder legs when no uncensored provider key is configured, and emits direct legs when only xAI or Venice is configured', () => {
     withAllKeys(() => {
       delete process.env.OPENROUTER_API_KEY;
       // withAllKeys restores every key afterwards.
       expect(buildPolicyAwareFallbackChain('mature').some((e) => e.group === 'uncensored')).toBe(false);
+
+      process.env.XAI_API_KEY = 'test-xai-key';
+      expect(
+        buildPolicyAwareFallbackChain('mature')
+          .filter((e) => e.group === 'uncensored')
+          .map((e) => `${e.provider}:${e.model}`),
+      ).toEqual(['xai:grok-4.20-0309-non-reasoning']);
+
+      delete process.env.XAI_API_KEY;
+      process.env.VENICE_API_KEY = 'test-venice-key';
+      expect(
+        buildPolicyAwareFallbackChain('mature')
+          .filter((e) => e.group === 'uncensored')
+          .map((e) => `${e.provider}:${e.model}`),
+      ).toEqual(['venice:venice-uncensored-1-2', 'venice:venice-uncensored-role-play']);
     });
   });
 });

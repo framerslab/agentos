@@ -27,6 +27,7 @@ import {
   fallbackHopOverrides,
   gateFallbackEntry,
   INITIAL_FALLBACK_WALK,
+  mergeRequestParams,
   resolveFallbackChain,
   resolvePolicyTier,
   addModelUsage,
@@ -460,8 +461,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   let resolveServiceTier: (v: string | undefined) => void;
   let lastServiceTier: string | undefined;
   let resolveToolCalls: (v: ToolCallRecord[]) => void;
-  let resolveProviderId: (v: string) => void;
-  let resolveModelId: (v: string) => void;
+  let resolveProviderId: (v: string | PromiseLike<string>) => void;
+  let resolveModelId: (v: string | PromiseLike<string>) => void;
   let resolveFinishReason: (v: StreamFinishReason) => void;
 
   const textPromise = new Promise<string>((r) => {
@@ -701,6 +702,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
       // --- Model routing (optional) ---
       let routeOmitTools = false;
+      let routeRequestParams: Record<string, unknown> | undefined;
       if (opts.router) {
         try {
           const toolNames = toolInputNames(opts.tools);
@@ -734,10 +736,16 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           );
           if (routeResult) {
             providerId =
-              routeResult.modelInfo?.providerId ?? providerId;
-            modelId = routeResult.modelId;
+              routeResult.modelInfo?.providerId ?? routeResult.provider?.providerId ?? providerId;
+            if (routeResult.modelId && routeResult.modelId !== 'router-default') {
+              modelId = routeResult.modelId;
+            }
             if (routeResult.metadata?.omitTools === true) {
               routeOmitTools = true;
+            }
+            const rp = routeResult.metadata?.requestParams;
+            if (rp !== null && typeof rp === 'object' && !Array.isArray(rp)) {
+              routeRequestParams = rp as Record<string, unknown>;
             }
           }
         } catch (routerErr) {
@@ -747,6 +755,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           );
         }
       }
+      if (modelId === 'router-default') {
+        const concrete = resolveModelOption(
+          { provider: providerId, apiKey: opts.apiKey, baseUrl: opts.baseUrl },
+          'text',
+        );
+        providerId = concrete.providerId;
+        modelId = concrete.modelId;
+      }
+      const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
 
       // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
       const ownCredentials =
@@ -777,10 +794,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         ownCredentials || strict ? () => resolveProvider(providerId, modelId, { quiet: true }) : undefined,
       );
       healthProviderId = healthId;
-      // Resolve the eagerly-exposed routing Promises so callers
-      // logging telemetry don't have to wait for the stream to drain.
-      resolveProviderId!(resolved.providerId);
-      resolveModelId!(resolved.modelId);
+      // Note: `provider` and `model` Promises settle once the serving attempt
+      // delivers output or completes (or in `finally` on failure) so a fallback
+      // leg reports its actual serving provider and model rather than the failed
+      // primary.
 
       // Provider-health circuit-breaker check. See
       // {@link LLMProviderHealthRegistry} for the policy. Mirrors the
@@ -901,7 +918,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           messages: sent.messages,
           tools: sent.tools,
           maxTokens: opts.maxTokens,
-          customModelParams: opts.customModelParams,
+          customModelParams: effectiveCustomModelParams,
         });
         if (!fit.fits && fit.contextWindow !== undefined) {
           throw new ContextWindowExceededError({
@@ -942,7 +959,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
             ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
             ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
-            ...(opts.customModelParams !== undefined ? { customModelParams: opts.customModelParams } : {}),
+            ...(effectiveCustomModelParams !== undefined ? { customModelParams: effectiveCustomModelParams } : {}),
             // The planning call's usage report counts into `usage` too.
             ...(opts.__onUsageReport ? { onUsageReport: opts.__onUsageReport } : {}),
             // The planning request carries the caller's messages, so it takes the call's `store` too.
@@ -1062,8 +1079,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
               // Forward provider-specific top-level payload params (e.g.
               // OpenRouter provider-routing preferences) on the shim path too.
-              ...(opts.customModelParams !== undefined
-                ? { customModelParams: opts.customModelParams }
+              ...(effectiveCustomModelParams !== undefined
+                ? { customModelParams: effectiveCustomModelParams }
                 : {}),
             } as any));
             budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'stream_text.shim');
@@ -1197,7 +1214,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           messages: effectiveMessages,
           tools: toolSchemas,
           maxTokens: opts.maxTokens,
-          options: opts,
+          options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts,
           onAttempt: opts.onAttempt,
           abortSignal: opts.abortSignal,
         });
@@ -1271,8 +1288,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // Forward provider-specific top-level payload params (e.g.
             // OpenRouter provider-routing preferences); providers spread
             // them onto the streaming request body.
-            ...(opts.customModelParams !== undefined
-              ? { customModelParams: opts.customModelParams }
+            ...(effectiveCustomModelParams !== undefined
+              ? { customModelParams: effectiveCustomModelParams }
               : {}),
           } as any
         ));
@@ -1316,6 +1333,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
             const textDelta = chunk.responseTextDelta ?? '';
             if (textDelta) {
+              resolveProviderId!(resolved.providerId);
+              resolveModelId!(resolved.modelId);
               const part: StreamPart = { type: 'text', text: textDelta };
               parts.push(part);
               stepTextSoFar += textDelta;
@@ -2038,7 +2057,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
                   legError = fbPart.error;
                   continue;
                 }
-                legDelivered = true;
+                if (!legDelivered) {
+                  legDelivered = true;
+                  resolveProviderId!(fallbackResult.provider);
+                  resolveModelId!(fallbackResult.model);
+                }
                 // An error part after the leg's output ends this stream too;
                 // marked before it is handed over, so a consumer that stops
                 // reading at it finds the stream failed.
@@ -2149,12 +2172,16 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         }
 
         if (outcome === 'served') {
+          resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+          resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
           resolveText!(finalText);
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
           resolveToolCalls!(allToolCalls);
           resolveFinishReason!(fallbackFinishReason);
           settleFallback(false);
         } else if (outcome === 'failed-after-output') {
+          resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+          resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
           metricStatus = 'error';
           resolveText!(finalText);
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
@@ -2215,8 +2242,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       resolveText!(stepTextSoFar || finalText);
       resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
       resolveToolCalls!(allToolCalls);
-      resolveProviderId!(recordedProviderId ?? '');
-      resolveModelId!(recordedModelId ?? '');
+      resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
+      resolveModelId!(answeredBy?.model ?? recordedModelId ?? '');
       // Belt-and-suspenders like the routing Promises above: every
       // normal terminal already settled finishReason with a specific
       // value (Promise semantics make this a no-op there); this covers

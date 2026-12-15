@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import type { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager.js';
-import { MATURE_TEXT_RANKING } from '../../../core/llm/routing/UncensoredModelCatalog.js';
+import { MATURE_TEXT_RANKING, findCatalogTextModel } from '../../../core/llm/routing/UncensoredModelCatalog.js';
 import { buildFallbackChain } from '../../generateText.js';
 import { PROVIDER_DEFAULTS } from '../provider-defaults.js';
 
@@ -199,7 +199,9 @@ describe('CompletionGateway.resolve', () => {
 // standing leg is owed one, the policy chain's Claude legs passed over after a
 // refusal. The ladder is the real catalog's; llama-3.1-8b is never a leg.
 describe('CompletionGateway.resolve: the walk', () => {
-  const LADDER = MATURE_TEXT_RANKING.filter((model) => model !== 'meta-llama/llama-3.1-8b-instruct');
+  const LADDER = MATURE_TEXT_RANKING.filter(
+    (model) => findCatalogTextModel(model)?.providerId === 'openrouter',
+  );
   // The walk's rule: the uncensored group's first two entries stand, the rest are refills.
   const STANDING = LADDER.slice(0, 2);
   const REFILLS = LADDER.slice(2);
@@ -207,7 +209,7 @@ describe('CompletionGateway.resolve: the walk', () => {
 
   beforeEach(() => {
     // Only the keys a case names: the policy chain's availability suffix follows the environment.
-    for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY']) vi.stubEnv(k, '');
+    for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY']) vi.stubEnv(k, '');
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -373,7 +375,14 @@ describe('CompletionGateway.resolve: the walk', () => {
       routerParams: { contentIntent: 'erotic' },
     });
     const ladder = r?.chain.filter((h) => h.entry?.group === 'uncensored').map((h) => h.model);
-    expect(ladder).toEqual(['anthracite-org/magnum-v4-72b', 'nousresearch/hermes-3-llama-3.1-70b']);
+    expect(ladder).toEqual([
+      'mistralai/mistral-large-2512',
+      'x-ai/grok-4.20',
+      'deepseek/deepseek-v4-pro-0813',
+      'thedrummer/cydonia-24b-v4.1',
+      'cognitivecomputations/dolphin-mistral-24b-venice-edition',
+      'deepseek/deepseek-v3.2',
+    ]);
   });
 
   it('onFallback receives the error the previous hop failed with', async () => {
@@ -539,6 +548,24 @@ describe('CompletionGateway.stream', () => {
     const res = resolutionWith(async function* (options) { seen = options; yield { responseTextDelta: 'x' }; }, { optionOverrides: { maxTokens: 400, cache: false } as never });
     await drain(createCompletionGateway().stream(res, [], { temperature: 0.2, maxTokens: 100 }));
     expect(seen).toMatchObject({ temperature: 0.2, maxTokens: 400, cache: false, stream: true });
+  });
+
+  it('forwards hop requestParams into customModelParams without overwriting caller overrides', async () => {
+    let seen: Record<string, unknown> = {};
+    const res = resolutionWith(
+      async function* (options) { seen = options; yield { responseTextDelta: 'x' }; },
+      { requestParams: { provider: { zdr: true, only: ['Mistral'] }, reasoning: { enabled: false } } },
+    );
+    await drain(
+      createCompletionGateway().stream(res, [], {
+        customModelParams: { top_k: 40 },
+      }),
+    );
+    expect(seen.customModelParams).toEqual({
+      provider: { zdr: true, only: ['Mistral'] },
+      reasoning: { enabled: false },
+      top_k: 40,
+    });
   });
 
   it('settles abandoned when the consumer stops reading', async () => {

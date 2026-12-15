@@ -237,22 +237,56 @@ export function openRouterReasoningEffort(modelId: string, effort: unknown): Eff
 }
 
 /**
- * The `reasoning` request field for {@link openRouterReasoningEffort}, or an
- * empty object. Decided on the model the request carries: a string
- * `customModelParams.model` replaces `modelId` on the wire, so it decides.
- * Nothing is added when the caller passes `customModelParams.reasoning`
- * (which replaces it anyway) or `customModelParams.reasoning_effort`:
- * OpenRouter's chat reference says that shorthand "Cannot be used
- * simultaneously with reasoning.effort if they differ"
+ * Whether an OpenRouter model slug is a hybrid reasoning model that accepts
+ * `reasoning: { enabled: false }` when the caller passes `thinking: false`.
+ *
+ * Supported model families (optional `~` alias prefix):
+ * - `deepseek/deepseek-v4` (including dated variants such as `deepseek/deepseek-v4-pro-0813`)
+ * - `deepseek/deepseek-v3.2`
+ * - `x-ai/grok-4.20`
+ *
+ * Models that do not accept reasoning disable (such as `x-ai/grok-4.7` and
+ * `z-ai/glm-5.4`) return `false`.
+ *
+ * @param modelId OpenRouter model slug.
+ */
+export function openRouterSupportsReasoningDisable(modelId: string): boolean {
+  const normalized = modelId.replace(/^~/, '').toLowerCase();
+  return (
+    normalized === 'deepseek/deepseek-v4' ||
+    normalized.startsWith('deepseek/deepseek-v4-') ||
+    normalized.startsWith('deepseek/deepseek-v4:') ||
+    normalized === 'deepseek/deepseek-v3.2' ||
+    normalized.startsWith('deepseek/deepseek-v3.2-') ||
+    normalized.startsWith('deepseek/deepseek-v3.2:') ||
+    normalized === 'x-ai/grok-4.20' ||
+    normalized.startsWith('x-ai/grok-4.20-') ||
+    normalized.startsWith('x-ai/grok-4.20:')
+  );
+}
+
+/**
+ * The `reasoning` request field for {@link openRouterReasoningEffort} and
+ * {@link openRouterSupportsReasoningDisable}, or an empty object. Decided on
+ * the model the request carries: a string `customModelParams.model` replaces
+ * `modelId` on the wire, so it decides. Nothing is added when the caller
+ * passes `customModelParams.reasoning` (which replaces it anyway) or
+ * `customModelParams.reasoning_effort`: OpenRouter's chat reference says that
+ * shorthand "Cannot be used simultaneously with reasoning.effort if they
+ * differ"
  * (https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion).
  */
 function reasoningField(
   modelId: string,
   effort: unknown,
+  thinking: ModelCompletionOptions['thinking'],
   customModelParams: Record<string, unknown> | undefined,
-): { reasoning?: { effort: EffortLevel } } {
+): { reasoning?: { effort: EffortLevel } | { enabled: false } } {
   if (customModelParams?.reasoning !== undefined || customModelParams?.reasoning_effort !== undefined) return {};
   const wireModel = typeof customModelParams?.model === 'string' ? customModelParams.model : modelId;
+  if (thinking === false && openRouterSupportsReasoningDisable(wireModel)) {
+    return { reasoning: { enabled: false } };
+  }
   const level = openRouterReasoningEffort(wireModel, effort);
   return level ? { reasoning: { effort: level } } : {};
 }
@@ -840,10 +874,10 @@ export class OpenRouterProvider implements IProvider {
       // usage chunk on streams). Placed before the customModelParams spread
       // so callers can override it.
       usage: { include: true },
-      // Reasoning depth for OpenAI reasoning slugs (see
-      // openRouterReasoningEffort). Before the customModelParams spread so a
-      // caller's own `reasoning` object replaces it.
-      ...reasoningField(modelId, options.effort, options.customModelParams),
+      // Reasoning depth for OpenAI reasoning slugs and reasoning-disable for
+      // hybrid slugs (see openRouterReasoningEffort / openRouterSupportsReasoningDisable).
+      // Before the customModelParams spread so a caller's own `reasoning` object replaces it.
+      ...reasoningField(modelId, options.effort, options.thinking, options.customModelParams),
       // Gemini's request fields never apply here (a Gemini call that fell
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
@@ -1091,10 +1125,10 @@ export class OpenRouterProvider implements IProvider {
       // usage chunk on streams). Placed before the customModelParams spread
       // so callers can override it.
       usage: { include: true },
-      // Reasoning depth for OpenAI reasoning slugs (see
-      // openRouterReasoningEffort). Before the customModelParams spread so a
-      // caller's own `reasoning` object replaces it.
-      ...reasoningField(modelId, options.effort, options.customModelParams),
+      // Reasoning depth for OpenAI reasoning slugs and reasoning-disable for
+      // hybrid slugs (see openRouterReasoningEffort / openRouterSupportsReasoningDisable).
+      // Before the customModelParams spread so a caller's own `reasoning` object replaces it.
+      ...reasoningField(modelId, options.effort, options.thinking, options.customModelParams),
       // Gemini's request fields never apply here (a Gemini call that fell
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
