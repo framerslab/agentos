@@ -295,6 +295,11 @@
       "default": "./dist/cognition/relationship/index.js",
       "types": "./dist/cognition/relationship/index.d.ts"
     },
+    "./cognition/social-simulation": {
+      "import": "./dist/cognition/social-simulation/index.js",
+      "default": "./dist/cognition/social-simulation/index.js",
+      "types": "./dist/cognition/social-simulation/index.d.ts"
+    },
     "./cognition/substrate": {
       "import": "./dist/cognition/substrate/index.js",
       "default": "./dist/cognition/substrate/index.js",
@@ -609,6 +614,11 @@
       "import": "./dist/io/channels/social-posting/index.js",
       "default": "./dist/io/channels/social-posting/index.js",
       "types": "./dist/io/channels/social-posting/index.d.ts"
+    },
+    "./social-simulation": {
+      "import": "./dist/cognition/social-simulation/index.js",
+      "default": "./dist/cognition/social-simulation/index.js",
+      "types": "./dist/cognition/social-simulation/index.d.ts"
     },
     "./emergent": {
       "import": "./dist/cognition/emergent/index.js",
