@@ -263,6 +263,8 @@ export interface MemoryAssemblerInput {
   mechanismsEngine?: import('../../mechanisms/CognitiveMechanismsEngine.js').CognitiveMechanismsEngine;
   /** All available traces for involuntary recall pool. */
   allTraces?: import('../types.js').MemoryTrace[];
+  /** Include traces stamped with `supersededBy` in involuntary recall pool (B1). @default false */
+  includeSuperseded?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -600,8 +602,8 @@ interface InvoluntarySection {
   id: string;
 }
 
-/** What every trace line of one block is rendered with: the time ages are measured from and the turn's person. */
-type LineOptions = Pick<FormatMemoryTraceOptions, 'now' | 'person'>;
+/** What every trace line of one block is rendered with: the time ages are measured from, the turn's person, and historical supersession visibility. */
+type LineOptions = Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'includeSuperseded'>;
 
 /** The involuntary-recall section for `trace` within `budgetTokens`, its line whole, or null when the whole line does not fit. */
 function renderInvoluntary(
@@ -727,7 +729,11 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   const budget = Number.isFinite(input.totalTokenBudget) ? Math.max(0, Math.floor(input.totalTokenBudget)) : 0;
   const style = selectFormattingStyle(input.traits);
   const now = input.now ?? Date.now();
-  const lineOptions: LineOptions = { now, ...(input.person ? { person: input.person } : {}) };
+  const lineOptions: LineOptions = {
+    now,
+    ...(input.person ? { person: input.person } : {}),
+    ...(input.includeSuperseded !== undefined ? { includeSuperseded: input.includeSuperseded } : {}),
+  };
 
   let totalTokens = 0;
 
@@ -760,8 +766,11 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   /** The most tokens the involuntary memory was offered: its tenth, or what the sections left unspent. */
   let involuntaryOffered = 0;
   if (input.mechanismsEngine && input.allTraces) {
+    const eligibleAllTraces = input.includeSuperseded
+      ? input.allTraces
+      : input.allTraces.filter((trace) => !trace.supersededBy);
     const retrievedSet = new Set((pooled ?? input.retrievedTraces ?? []).map((trace) => trace.id));
-    const picked = input.mechanismsEngine.onPromptAssembly(input.allTraces, retrievedSet).involuntaryMemory;
+    const picked = input.mechanismsEngine.onPromptAssembly(eligibleAllTraces, retrievedSet).involuntaryMemory;
     involuntaryTrace = picked ? asShownInMemoryBlock(picked) : null;
     if (involuntaryTrace) {
       involuntaryOffered = Math.floor(afterPreamble * INVOLUNTARY_MAX_SHARE);

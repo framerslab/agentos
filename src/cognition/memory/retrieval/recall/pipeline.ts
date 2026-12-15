@@ -20,6 +20,7 @@ import type { LegQuery } from './legs/leg.js';
 import { recencyLeg } from './legs/recency.js';
 import { oncePerProcess, recallLog } from './log.js';
 import { isMemoryQuestion, reserveFor } from './memoryQuestion.js';
+import { isHistoricalPriorQuery } from '../hybrid/HybridRetriever.js';
 import { RecallReranker, RERANK_DEFAULTS } from './rerank.js';
 import {
   filterVerifiedGraphRagContextItems,
@@ -211,6 +212,7 @@ async function verifyRecallOutputs(
       // On Brain-backed baseline paths without a secondary durable read, `traceCache` may lag behind
       // row-level word edits returned by `loadTracesForRecall`, so only enforce liveness and scope here.
       if (!current.isActive) return false;
+      if (!eligibility.includeSuperseded && Boolean(current.supersededBy)) return false;
       if (allowedScopeKeys && !allowedScopeKeys.has(`${current.scope}:${current.scopeId}`)) return false;
       return true;
     }
@@ -394,21 +396,28 @@ export class RecallPipeline {
       ? Math.min(this.reranker!.maxCandidates, maxWidenedDenseTopK)
       : safeDenseTopK;
     const denseNow = input.options.at ?? Date.now();
+    const includeSuperseded =
+      input.options.includeSuperseded ?? isHistoricalPriorQuery(denseQueryText);
+    const effectiveOptions: CognitiveRetrievalOptions = {
+      ...input.options,
+      includeSuperseded,
+    };
     const denseGraphRagQuery: LegQuery = {
       query: denseQueryText,
-      scopes: input.options.scopes ?? [],
-      types: input.options.types,
-      minConfidence: input.options.minConfidence,
-      after: input.options.timeRange?.after,
+      scopes: effectiveOptions.scopes ?? [],
+      types: effectiveOptions.types,
+      minConfidence: effectiveOptions.minConfidence,
+      after: effectiveOptions.timeRange?.after,
       // Over-fetch so 1-hop GraphRAG discoveries are not crowded out by direct hits already found by denseLeg.
       limit: Math.max(denseFetchTopK, safeDenseTopK * RECALL_CONSTANTS.overFetch),
       now: denseNow,
+      includeSuperseded,
       usableFor:
-        input.options.usableFor === undefined
+        effectiveOptions.usableFor === undefined
           ? undefined
-          : Array.isArray(input.options.usableFor)
-            ? input.options.usableFor
-            : [input.options.usableFor],
+          : Array.isArray(effectiveOptions.usableFor)
+            ? effectiveOptions.usableFor
+            : [effectiveOptions.usableFor],
     };
     const graphRagPromise: Promise<GraphRagLegResult | null> = graphRag
       ? graphRag
@@ -427,7 +436,7 @@ export class RecallPipeline {
           )
       : Promise.resolve(null);
 
-    const denseOpts = denseOptionsFor(input.options, settings?.order);
+    const denseOpts = denseOptionsFor(effectiveOptions, settings?.order);
     const denseWidened = denseFetchTopK > safeDenseTopK;
     const denseLegOpts =
       denseWidened || denseFetchTopK > denseTopK ? { ...denseOpts, topK: denseFetchTopK } : denseOpts;
@@ -538,6 +547,7 @@ export class RecallPipeline {
       after: denseGraphRagQuery.after,
       now: denseGraphRagQuery.now,
       usableFor: denseGraphRagQuery.usableFor,
+      includeSuperseded,
     };
     // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
     // exact baseline dense hits and GraphRAG slots within `safeDenseTopK`. Revalidate liveness, content version, scope,
@@ -577,7 +587,13 @@ export class RecallPipeline {
     const finalPartial = !rerankApplied && dense.baseline ? dense.baseline.partial : dense.partial;
 
     return {
-      scored: finalScored.filter((trace) => isLive(store, trace.id)),
+      scored: finalScored.filter(
+        (trace) =>
+          isLive(store, trace.id) &&
+          (includeSuperseded ||
+            !((typeof store.getTrace === 'function' ? store.getTrace(trace.id)?.supersededBy : undefined) ??
+              trace.supersededBy)),
+      ),
       denseOrder,
       partial: finalPartial,
       storeTimings: dense.storeTimings,
@@ -628,15 +644,28 @@ export class RecallPipeline {
     // Keep leg fetch and supplied admission strictly bounded by `safeTopK * c.overFetch` so fusion, dedupe, reserve,
     // and skipped-rerank fallback stay bit-for-bit identical to baseline recall even when `maxCandidates` is large.
     const fetch = safeTopK * c.overFetch;
+    const queryText = input.query ?? input.denseQuery;
+    const includeSuperseded =
+      options.includeSuperseded ?? isHistoricalPriorQuery(queryText);
+    const effectiveOptions: CognitiveRetrievalOptions = {
+      ...options,
+      includeSuperseded,
+    };
     const legQuery: LegQuery = {
-      query: input.query ?? input.denseQuery,
-      scopes: options.scopes ?? [],
-      types: options.types,
-      minConfidence: options.minConfidence,
-      after: options.timeRange?.after,
+      query: queryText,
+      scopes: effectiveOptions.scopes ?? [],
+      types: effectiveOptions.types,
+      minConfidence: effectiveOptions.minConfidence,
+      after: effectiveOptions.timeRange?.after,
       limit: fetch,
       now,
-      usableFor: options.usableFor === undefined ? undefined : Array.isArray(options.usableFor) ? options.usableFor : [options.usableFor],
+      includeSuperseded,
+      usableFor:
+        effectiveOptions.usableFor === undefined
+          ? undefined
+          : Array.isArray(effectiveOptions.usableFor)
+            ? effectiveOptions.usableFor
+            : [effectiveOptions.usableFor],
     };
     const lexical = this.lexicalIndex(store);
     const graphRag = this.deps.graphRag?.() ?? null;
@@ -645,7 +674,7 @@ export class RecallPipeline {
       // The order sets the dense leg's list alone: the other legs, the fusion and the scores of what only they found read
       // the call's options as given.
       denseLeg({ store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() }, input.denseQuery, input.mood, {
-        ...denseOptionsFor(options, settings.order),
+        ...denseOptionsFor(effectiveOptions, settings.order),
         topK: fetch,
       }).catch(
         (error: unknown): DenseLegResult => ({
@@ -729,7 +758,7 @@ export class RecallPipeline {
       const floor = pool.reduce((low, entry) => Math.min(low, entry.fusedScore), pool.length > 0 ? Number.POSITIVE_INFINITY : 0);
       const notHeld = supplied.kept.filter(({ trace }) => !held.has(trace.id));
       const fresh = notHeld
-        .filter(({ trace }) => store.getTrace(trace.id) === undefined)
+        .filter(({ trace }) => (typeof store.getTrace === 'function' ? store.getTrace(trace.id) : undefined) === undefined)
         .sort((a, b) => (b.score ?? Number.NEGATIVE_INFINITY) - (a.score ?? Number.NEGATIVE_INFINITY) || 0);
       const admitted = fresh.slice(0, fetch);
       supplied.ineligible += notHeld.length - admitted.length;
@@ -793,6 +822,7 @@ export class RecallPipeline {
       after: legQuery.after,
       now: legQuery.now,
       usableFor: legQuery.usableFor,
+      includeSuperseded,
     };
     const storedPoolIds = pool.filter((entry) => !shownSupplied.has(entry.id)).map((entry) => entry.id);
     const baselineHybridIds = new Set<string>([

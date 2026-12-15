@@ -290,6 +290,37 @@ export interface ContentFeatures {
 // The universal memory envelope
 // ---------------------------------------------------------------------------
 
+/** Compact provenance record of one claim superseded by this trace. */
+export interface TraceSupersessionRecord {
+  /** ID of the older trace whose claim was superseded. */
+  traceId: string;
+  /** ID of the winning trace that introduced `currentValue` (enables GDPR scrubbing across carried multi-hop chains). */
+  currentTraceId?: string;
+  /** Canonical `${subject}:${predicate}` slot key when known (e.g. `"user:livesIn"`). */
+  factKey?: string;
+  /** Short literal prior value/phrase (<= 60 chars) for compact `X -> Y` prompt provenance. */
+  previousValue: string;
+  /** Short literal current value/phrase (<= 60 chars); omitted when obvious from content. */
+  currentValue?: string;
+  /** `createdAt` of the superseded trace (Unix ms). */
+  previousTimestamp: number;
+  /** Unix ms when supersession was resolved. */
+  supersededAt: number;
+}
+
+/** Zero-PII ownership link tracking `(loserTraceId, factKey)` superseded by a winning trace independently of capped display provenance. */
+export interface TraceSupersededSlotLink {
+  traceId: string;
+  factKey: string;
+}
+
+/** Extracted canonical (subject, predicate, object) slot attached to a trace. */
+export interface TraceFactSlot {
+  subject: string;
+  predicate: string;
+  object: string;
+}
+
 export interface MemoryTrace {
   id: string;
   type: MemoryType;
@@ -365,6 +396,24 @@ export interface MemoryTrace {
   updatedAt: number;
   consolidatedAt?: number;
   isActive: boolean;
+
+  // --- Supersession & slot provenance (B1) ---
+  /** ID of the newer trace that superseded this entire trace (single-claim / all-slots superseded). */
+  supersededBy?: string;
+  /** Unix ms when whole-trace supersession was stamped. */
+  supersededAt?: number;
+  /**
+   * For multi-fact traces where only a subset of claims were updated:
+   * canonical `${subject}:${predicate}` keys superseded on this trace while other
+   * unrelated facts on the same trace remain live (`supersededBy` remains undefined).
+   */
+  supersededSlots?: string[];
+  /** Compact provenance of earlier claims superseded by this trace (max 5 entries, newest last). */
+  supersedes?: TraceSupersessionRecord[];
+  /** Uncapped zero-PII `(traceId, factKey)` ownership links so winner deletion releases every superseded slot even past `maxProvenanceHistory`. */
+  supersededSlotLinks?: TraceSupersededSlotLink[];
+  /** Extracted canonical fact slots for O(1) post-turn supersession matching. */
+  factSlots?: TraceFactSlot[];
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +567,12 @@ export interface CognitiveRetrievalOptions {
    * carries no label, and what the person said otherwise does.
    */
   person?: MemoryBlockPerson;
+  /** Include traces stamped with `supersededBy` (for historical-prior queries / audits). @default false */
+  includeSuperseded?: boolean;
+  /** Forwarded to `MemoryPromptAssembler` for strict-prefix spill isolation. */
+  isolateStaticPrefix?: boolean;
+  /** Pinned deterministic ceiling for `persistentMemory` under `isolateStaticPrefix: true`. */
+  staticPrefixMaxTokens?: number;
 }
 
 /**

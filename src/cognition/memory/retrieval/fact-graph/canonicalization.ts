@@ -10,7 +10,7 @@
  * @module agentos/memory/retrieval/fact-graph/canonicalization
  */
 
-import { createHash } from 'node:crypto';
+import { sha256Hex } from '../../../../core/utils/sha256.js';
 
 const FIRST_PERSON = new Set(['i', 'my', 'me', 'mine', 'myself']);
 
@@ -74,10 +74,10 @@ export function isValidPredicate(predicate: string): boolean {
 
 /** Stable 16-hex-char hash of a canonical subject. */
 export function hashSubject(canonicalSubject: string): string {
-  return createHash('sha256').update(`subj:${canonicalSubject}`).digest('hex').slice(0, 16);
+  return sha256Hex(`subj:${canonicalSubject}`).slice(0, 16);
 }
 
 /** Stable 16-hex-char hash of a predicate. */
 export function hashPredicate(predicate: string): string {
-  return createHash('sha256').update(`pred:${predicate}`).digest('hex').slice(0, 16);
+  return sha256Hex(`pred:${predicate}`).slice(0, 16);
 }

@@ -148,6 +148,8 @@ export class GraphologyMemoryGraph implements IMemoryGraph {
         if (!g.hasNode(nodeId)) return [];
         const neighbors: Array<{ id: string; weight: number }> = [];
         g.forEachEdge(nodeId, (_edge: string, attrs: Record<string, unknown>, source: string, target: string) => {
+          const edgeType = attrs.type as MemoryEdgeType | undefined;
+          if (edgeType === 'SUPERSEDES' || edgeType === 'CONTRADICTS') return;
           const neighborId = source === nodeId ? target : source;
           neighbors.push({ id: neighborId, weight: attrs.weight as number });
         });
@@ -169,7 +171,8 @@ export class GraphologyMemoryGraph implements IMemoryGraph {
         try {
           const existing = g.edge(validIds[i], validIds[j]);
           if (existing) {
-            const attrs = g.getEdgeAttributes(existing) as { weight: number };
+            const attrs = g.getEdgeAttributes(existing) as { weight: number; type?: MemoryEdgeType };
+            if (attrs.type === 'SUPERSEDES' || attrs.type === 'CONTRADICTS') continue;
             // Hebbian: strengthen existing connection
             g.setEdgeAttribute(existing, 'weight', Math.min(1.0, attrs.weight + learningRate));
           } else {

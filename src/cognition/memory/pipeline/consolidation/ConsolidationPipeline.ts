@@ -18,7 +18,27 @@ import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import { computeCurrentStrength, findPrunableTraces } from '../../core/decay/DecayModel.js';
 import type { IMemoryGraph, MemoryCluster } from '../../retrieval/graph/IMemoryGraph.js';
 import type { MemoryStore } from '../../retrieval/store/MemoryStore.js';
+import { AsyncFactSupersession } from '../../retrieval/fact-supersession/AsyncFactSupersession.js';
 import { uuid } from '../../core/util/crossPlatformCrypto.js';
+
+function truncateProvenanceValue(text: string): string {
+  let collapsed = '';
+  let inSpace = true;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 32) {
+      if (!inSpace && collapsed.length > 0) {
+        collapsed += ' ';
+        inSpace = true;
+      }
+    } else {
+      collapsed += text[i]!;
+      inSpace = false;
+    }
+  }
+  const trimmed = collapsed.endsWith(' ') ? collapsed.slice(0, -1) : collapsed;
+  return trimmed.length <= 60 ? trimmed : trimmed.slice(0, 60).trimEnd();
+}
 
 /** Append `value` to `list` (creating it if absent) without producing a duplicate. */
 function uniqueAppend(list: string[] | undefined, value: string): string[] {
@@ -48,6 +68,8 @@ export interface ConsolidationResult {
   durationMs: number;
   /** Archived traces dropped by retention sweep. */
   archivedPruned: number;
+  /** Async (subject, predicate) supersessions applied during Step 4b scope sweep. */
+  supersessionsApplied?: number;
   /** Optional persona drift proposals surfaced from CognitiveMechanismsEngine.onConsolidation(). */
   driftProposals?: import('../../mechanisms/PersonaDriftMechanism.js').PersonalityDriftProposal[];
 }
@@ -71,13 +93,18 @@ export interface ConsolidationPipelineConfig {
   getRelationshipDeltas?: (
     batch: MemoryTrace[],
   ) => Promise<import('../../mechanisms/PersonaDriftMechanism.js').RelationshipDriftInput | undefined>;
+  /** Optional shared async fact-supersession worker (owned by CognitiveMemoryManager when present). */
+  asyncSupersession?: AsyncFactSupersession;
 }
 
 // ---------------------------------------------------------------------------
 // Defaults
 // ---------------------------------------------------------------------------
 
-const DEFAULT_CONSOLIDATION: Required<ConsolidationConfig> = {
+type ResolvedConsolidationSettings = Required<Omit<ConsolidationConfig, 'asyncSupersession'>> &
+  Pick<ConsolidationConfig, 'asyncSupersession'>;
+
+const DEFAULT_CONSOLIDATION: ResolvedConsolidationSettings = {
   enabled: true,
   intervalMs: 3_600_000,
   maxTracesPerCycle: 500,
@@ -98,11 +125,13 @@ const DEFAULT_CONSOLIDATION: Required<ConsolidationConfig> = {
 
 export class ConsolidationPipeline {
   private config: ConsolidationPipelineConfig;
-  private consolidationConfig: Required<ConsolidationConfig>;
+  private consolidationConfig: ResolvedConsolidationSettings;
   private decayConfig: DecayConfig;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastRunAt: number = 0;
   private readonly activeRuns = new Set<Promise<ConsolidationResult>>();
+  private asyncSupersession: AsyncFactSupersession | null;
+  private readonly ownsAsyncSupersession: boolean;
 
   constructor(config: ConsolidationPipelineConfig) {
     this.config = config;
@@ -111,6 +140,30 @@ export class ConsolidationPipeline {
       ...config.consolidation,
     };
     this.decayConfig = { ...DEFAULT_DECAY_CONFIG, ...config.decay };
+    if (config.asyncSupersession) {
+      this.asyncSupersession = config.asyncSupersession;
+      this.ownsAsyncSupersession = false;
+    } else if (config.consolidation?.asyncSupersession?.enabled !== false) {
+      this.asyncSupersession = this.createOwnedAsyncSupersession();
+      this.ownsAsyncSupersession = true;
+    } else {
+      this.asyncSupersession = null;
+      this.ownsAsyncSupersession = false;
+    }
+  }
+
+  private createOwnedAsyncSupersession(): AsyncFactSupersession {
+    return new AsyncFactSupersession({
+      store: this.config.store,
+      graph: () => this.config.graph ?? null,
+      config: this.config.consolidation?.asyncSupersession,
+    });
+  }
+
+  private ensureOwnedAsyncSupersessionReady(): void {
+    if (this.ownsAsyncSupersession && (!this.asyncSupersession || this.asyncSupersession.isStopped())) {
+      this.asyncSupersession = this.createOwnedAsyncSupersession();
+    }
   }
 
   /**
@@ -126,6 +179,7 @@ export class ConsolidationPipeline {
    */
   start(): void {
     if (this.timer) return;
+    this.ensureOwnedAsyncSupersessionReady();
     this.timer = setInterval(
       () => {
         void this.run().catch((error) => {
@@ -148,6 +202,9 @@ export class ConsolidationPipeline {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.ownsAsyncSupersession) {
+      this.asyncSupersession?.stop();
+    }
   }
 
   /**
@@ -157,6 +214,9 @@ export class ConsolidationPipeline {
   async waitForIdle(): Promise<void> {
     while (this.activeRuns.size > 0) {
       await Promise.allSettled([...this.activeRuns]);
+    }
+    if (this.ownsAsyncSupersession) {
+      await this.asyncSupersession?.waitForIdle();
     }
   }
 
@@ -209,6 +269,15 @@ export class ConsolidationPipeline {
     // --- Step 4: Conflict resolution ---
     if (this.config.graph) {
       result.conflictsResolved = await this.resolveConflicts(batch);
+    }
+
+    // --- Step 4b: Async (subject, predicate) supersession sweep over known scopes (bounded by maxTracesPerCycle) ---
+    this.ensureOwnedAsyncSupersessionReady();
+    if (this.asyncSupersession && typeof this.config.store.listKnownScopes === 'function') {
+      const sweep = await this.asyncSupersession.sweepAllKnownScopes({
+        maxTraces: this.consolidationConfig.maxTracesPerCycle,
+      });
+      result.supersessionsApplied = sweep.supersessionsApplied;
     }
 
     // --- Step 5: Spaced repetition reinforcement ---
@@ -460,39 +529,79 @@ export class ConsolidationPipeline {
       loser.provenance.lastVerifiedAt = now;
     };
 
+    const supersededInRun = new Set<string>();
+    const supersedeLoser = async (winner: MemoryTrace, loser: MemoryTrace): Promise<boolean> => {
+      const now = Date.now();
+      if (typeof this.config.store.applySupersession === 'function') {
+        const res = await this.config.store.applySupersession(
+          winner.id,
+          loser.id,
+          {
+            traceId: loser.id,
+            currentTraceId: winner.id,
+            previousValue: truncateProvenanceValue(loser.content),
+            currentValue: truncateProvenanceValue(winner.content),
+            previousTimestamp: loser.createdAt,
+            supersededAt: now,
+          },
+          {
+            mode: 'whole-trace',
+            allowOlderWinner: true,
+            provenanceAudit: {
+              contradictedByEachOther: true,
+              verifiedAt: now,
+            },
+          },
+        );
+        if (!res.applied) {
+          // Honor scope, user, filing-subject, and winner-liveness fences without soft-deleting or writing audit noise.
+          return false;
+        }
+        // Keep in-memory mock/un-cached provenance aligned when the store mock did not mutate cached provenance.
+        winner.provenance.contradictedBy = uniqueAppend(winner.provenance.contradictedBy, loser.id);
+        winner.provenance.lastVerifiedAt = now;
+        loser.provenance.contradictedBy = uniqueAppend(loser.provenance.contradictedBy, winner.id);
+        loser.provenance.lastVerifiedAt = now;
+        supersededInRun.add(loser.id);
+        return true;
+      }
+
+      // Compatibility fallback for minimal test/custom stores lacking `applySupersession`.
+      recordContradiction(winner, loser);
+      await this.config.store.persistTraceMetadata(winner.id);
+      await this.config.store.persistTraceMetadata(loser.id);
+      await this.config.store.softDelete(loser.id);
+      supersededInRun.add(loser.id);
+      return true;
+    };
+
     for (const trace of traces) {
-      if (!trace.isActive) continue;
+      if (!trace.isActive || trace.supersededBy || supersededInRun.has(trace.id)) continue;
       const conflicts = this.config.graph.getConflicts(trace.id);
 
       for (const conflict of conflicts) {
+        if (supersededInRun.has(trace.id) || trace.supersededBy || !trace.isActive) break;
         const otherId = conflict.sourceId === trace.id ? conflict.targetId : conflict.sourceId;
+        if (supersededInRun.has(otherId)) continue;
         const other = this.config.store.getTrace(otherId);
-        if (!other || !other.isActive) continue;
+        if (!other || !other.isActive || other.supersededBy) continue;
 
         // Determine which trace to keep
         if (honesty > 0.6) {
           // High honesty: prefer newer information
           const loser = trace.createdAt > other.createdAt ? other : trace;
           const winner = loser === trace ? other : trace;
-          recordContradiction(winner, loser);
-          // Persist the winner's updated audit trail before the loser is
-          // dropped. The loser keeps its symmetric record in-memory; the
-          // softDelete also writes the deletion to SQL so future loads see
-          // both sides of the contradiction.
-          await this.config.store.persistTraceMetadata(winner.id);
-          await this.config.store.persistTraceMetadata(loser.id);
-          await this.config.store.softDelete(loser.id);
-          resolved++;
+          if (await supersedeLoser(winner, loser)) {
+            resolved++;
+          }
         } else {
           // Default: prefer higher confidence
           if (Math.abs(trace.provenance.confidence - other.provenance.confidence) > 0.2) {
             const loser = trace.provenance.confidence < other.provenance.confidence ? trace : other;
             const winner = loser === trace ? other : trace;
-            recordContradiction(winner, loser);
-            await this.config.store.persistTraceMetadata(winner.id);
-            await this.config.store.persistTraceMetadata(loser.id);
-            await this.config.store.softDelete(loser.id);
-            resolved++;
+            if (await supersedeLoser(winner, loser)) {
+              resolved++;
+            }
           }
           // If confidence is similar, let both coexist
         }
@@ -510,7 +619,7 @@ export class ConsolidationPipeline {
     let reinforced = 0;
 
     for (const trace of traces) {
-      if (!trace.isActive) continue;
+      if (!trace.isActive || trace.supersededBy) continue;
       if (!trace.nextReinforcementAt) continue;
       if (now < trace.nextReinforcementAt) continue;
 
