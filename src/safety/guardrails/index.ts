@@ -136,6 +136,47 @@ export {
   type ImageUnderReview,
 } from './builtin/ImageGuardrail';
 
+// Unicode-safe reversible profanity masking, financial integrity, broadcast sink gate, escalation & degraded failover
+export {
+  DEFAULT_MILD_PROFANITY_TERMS,
+  DEFAULT_STRONG_PROFANITY_TERMS,
+  ProfanityMaskGuardrail,
+  buildNormalizedOffsetMap,
+  maskProfanityText,
+  type ProfanityMaskGuardrailOptions,
+  type ProfanityMaskOptions,
+  type ProfanityMaskResult,
+} from './builtin/ProfanityMaskGuardrail';
+
+export {
+  FINANCIAL_INTEGRITY_REASON_CODES,
+  FinancialIntegrityGuardrail,
+  type FinancialIntegrityGuardrailOptions,
+  type FinancialIntegrityReasonCode,
+} from './builtin/FinancialIntegrityGuardrail';
+
+export {
+  BROADCAST_SAFE_REASON_CODES,
+  BroadcastSafeGuardrail,
+  type BroadcastSafeGuardrailOptions,
+} from './builtin/BroadcastSafeGuardrail';
+
+export {
+  ModerationEscalationTracker,
+  OPAQUE_SAFETY_BLOCK_MESSAGE,
+  type EscalationTier,
+  type ModerationEscalationDecision,
+  type ModerationEscalationOptions,
+} from './ModerationEscalationTracker';
+
+export {
+  resolveDegradedModeration,
+  type DegradedModerationOptions,
+  type DegradedModerationPolicy,
+  type DegradedResolution,
+  type ModerationHealthState,
+} from './degradedModeration';
+
 // Active false-premise contradiction guard: cue-gated two-stage verification and Phase-1 sanitization
 export {
   DEFAULT_PRIOR_CLAIM_CUES,
