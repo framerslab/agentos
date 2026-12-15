@@ -13,6 +13,7 @@ const NATIVE_VENDORS: Record<string, string> = {
   gemini: 'google',
   'gemini-cli': 'google',
   xai: 'xai',
+  venice: 'venice',
   mistral: 'mistral',
 };
 
@@ -26,6 +27,7 @@ const VENDOR_ALIASES: Record<string, string> = {
   mistral: 'mistral',
   'x-ai': 'xai',
   xai: 'xai',
+  venice: 'venice',
   google: 'google',
   anthropic: 'anthropic',
   openai: 'openai',
@@ -47,6 +49,7 @@ const OWN_ENDPOINTS: Record<string, RegExp> = {
   anthropic: /^https:\/\/api\.anthropic\.com(\/|$)/i,
   gemini: /^https:\/\/generativelanguage\.googleapis\.com(\/|$)/i,
   xai: /^https:\/\/api\.x\.ai(\/|$)/i,
+  venice: /^https:\/\/api\.venice\.ai(\/|$)/i,
   mistral: /^https:\/\/api\.mistral\.ai(\/|$)/i,
 };
 

@@ -58,7 +58,7 @@ import { createAgentOSConfig, FACTORY_PROVIDER_ORDER } from '../../core/config/A
 /** Every provider variable the factory reads, cleared so only what a test sets is configured. */
 const PROVIDER_VARIABLES = [
   'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
-  'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'OLLAMA_BASE_URL',
+  'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'OLLAMA_BASE_URL',
 ];
 
 function onlyEnv(values: Record<string, string>): void {
@@ -114,7 +114,7 @@ describe('the order the factory ranks providers in', () => {
   it('lists every configured provider in the documented order, the first one the only default', async () => {
     const all = await defaultsFor({
       OPENAI_API_KEY: 'k', ANTHROPIC_API_KEY: 'k', OPENROUTER_API_KEY: 'k', REQUESTY_API_KEY: 'k', MINIMAX_API_KEY: 'k',
-      GEMINI_API_KEY: 'k', GROQ_API_KEY: 'k', TOGETHER_API_KEY: 'k', MISTRAL_API_KEY: 'k', XAI_API_KEY: 'k',
+      GEMINI_API_KEY: 'k', GROQ_API_KEY: 'k', TOGETHER_API_KEY: 'k', MISTRAL_API_KEY: 'k', XAI_API_KEY: 'k', VENICE_API_KEY: 'k',
       OLLAMA_BASE_URL: 'http://ollama.internal:11434',
     });
     expect(all.order).toEqual([...FACTORY_PROVIDER_ORDER]);
@@ -126,7 +126,8 @@ describe('the order the factory ranks providers in', () => {
     ['GROQ_API_KEY', 'groq', 'llama-3.3-70b-versatile'],
     ['TOGETHER_API_KEY', 'together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo'],
     ['MISTRAL_API_KEY', 'mistral', 'mistral-large-latest'],
-    ['XAI_API_KEY', 'xai', 'grok-2'],
+    ['XAI_API_KEY', 'xai', 'grok-4.20-0309-non-reasoning'],
+    ['VENICE_API_KEY', 'venice', 'venice-uncensored-1-2'],
   ] as const)('makes the provider of a lone %s the default, on its default model', async (variable, providerId, modelId) => {
     const { defaultEntry, gmi } = await defaultsFor({ [variable]: 'k' });
     expect(defaultEntry).toEqual([providerId]);

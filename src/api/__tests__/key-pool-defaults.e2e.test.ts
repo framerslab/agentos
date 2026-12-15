@@ -141,7 +141,8 @@ describe('key pool defaults on the generateText path', () => {
     ['groq', 'GROQ_API_KEY', 'llama-3.3-70b-versatile'],
     ['mistral', 'MISTRAL_API_KEY', 'mistral-large-latest'],
     ['together', 'TOGETHER_API_KEY', 'meta-llama/Llama-3.3-70B-Instruct-Turbo'],
-    ['xai', 'XAI_API_KEY', 'grok-2'],
+    ['xai', 'XAI_API_KEY', 'grok-4.20-0309-non-reasoning'],
+    ['venice', 'VENICE_API_KEY', 'venice-uncensored-1-2'],
   ])("forwards the defaults and the pool id into the OpenAIProvider that %s sends through", async (providerId, envVar, modelId) => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     vi.stubEnv(envVar, `${providerId}_pooltest_a_0011,${providerId}_pooltest_b_0012`);

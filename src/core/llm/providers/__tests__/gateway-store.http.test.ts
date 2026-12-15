@@ -35,6 +35,7 @@ import { MiniMaxProvider } from '../implementations/MiniMaxProvider';
 import { MistralProvider } from '../implementations/MistralProvider';
 import { OpperProvider } from '../implementations/OpperProvider';
 import { TogetherProvider } from '../implementations/TogetherProvider';
+import { VeniceProvider } from '../implementations/VeniceProvider';
 import { XAIProvider } from '../implementations/XAIProvider';
 
 const USER: ChatMessage[] = [{ role: 'user', content: 'x' }];
@@ -181,7 +182,8 @@ interface Gateway {
 
 const GATEWAYS: Gateway[] = [
   { name: 'groq', model: 'llama-3.3-70b-versatile', make: () => new GroqProvider() },
-  { name: 'xai', model: 'grok-4', make: () => new XAIProvider() },
+  { name: 'xai', model: 'grok-4.20-0309-non-reasoning', make: () => new XAIProvider() },
+  { name: 'venice', model: 'venice-uncensored-1-2', make: () => new VeniceProvider() },
   { name: 'together', model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', make: () => new TogetherProvider() },
   { name: 'mistral', model: 'mistral-large-latest', make: () => new MistralProvider() },
   { name: 'litellm', model: 'gpt-4o-mini', make: () => new LiteLLMProvider() },

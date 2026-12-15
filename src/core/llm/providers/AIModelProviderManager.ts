@@ -29,6 +29,7 @@ import { GroqProvider, GroqProviderConfig } from './implementations/GroqProvider
 import { TogetherProvider, TogetherProviderConfig } from './implementations/TogetherProvider';
 import { MistralProvider, MistralProviderConfig } from './implementations/MistralProvider';
 import { XAIProvider, XAIProviderConfig } from './implementations/XAIProvider';
+import { VeniceProvider, VeniceProviderConfig } from './implementations/VeniceProvider';
 import { GeminiProvider, GeminiProviderConfig } from './implementations/GeminiProvider';
 import { ClaudeCodeProvider, ClaudeCodeProviderConfig } from './implementations/ClaudeCodeProvider';
 import { GeminiCLIProvider, GeminiCLIProviderConfig } from './implementations/GeminiCLIProvider';
@@ -50,7 +51,7 @@ const log = moduleLogger('llm.manager', 'provider_manager');
 export interface ProviderConfigEntry {
   providerId: string;
   enabled: boolean;
-  config: Partial<OpenAIProviderConfig | OpenRouterProviderConfig | RequestyProviderConfig | OpperProviderConfig | OllamaProviderConfig | AnthropicProviderConfig | GroqProviderConfig | TogetherProviderConfig | MistralProviderConfig | XAIProviderConfig | GeminiProviderConfig | ClaudeCodeProviderConfig | GeminiCLIProviderConfig | MiniMaxProviderConfig | Record<string, any>>;
+  config: Partial<OpenAIProviderConfig | OpenRouterProviderConfig | RequestyProviderConfig | OpperProviderConfig | OllamaProviderConfig | AnthropicProviderConfig | GroqProviderConfig | TogetherProviderConfig | MistralProviderConfig | XAIProviderConfig | VeniceProviderConfig | GeminiProviderConfig | ClaudeCodeProviderConfig | GeminiCLIProviderConfig | MiniMaxProviderConfig | Record<string, any>>;
   isDefault?: boolean;
 }
 
@@ -181,6 +182,9 @@ export class AIModelProviderManager {
             break;
           case 'xai':
             providerInstance = new XAIProvider();
+            break;
+          case 'venice':
+            providerInstance = new VeniceProvider();
             break;
           case 'gemini':
             providerInstance = new GeminiProvider();

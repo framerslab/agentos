@@ -407,6 +407,11 @@ export interface OpenAITransportIdentity {
    * thinking model accepts the conversation's next turn. OpenAI's own API defines no such field and is never sent it.
    */
   toolCallSignatures?: boolean;
+  /**
+   * Request-body fields only this provider's API defines (Venice's `venice_parameters`). The transport strips every
+   * other vendor's fields from `customModelParams`; these it keeps and sends.
+   */
+  vendorParamKeys?: readonly string[];
 }
 
 /**
@@ -2143,7 +2148,7 @@ export class OpenAIProvider implements IProvider {
     }
     {
       // Strip OpenRouter routing controls, Gemini request fields and Anthropic's output_config; see openrouter-only-params.
-      const passthrough = stripParamsForOpenAI(options?.customModelParams);
+      const passthrough = stripParamsForOpenAI(options?.customModelParams, this.servedAs?.vendorParamKeys);
       if (passthrough) {
         Object.assign(payload, passthrough);
       }
@@ -2369,7 +2374,7 @@ export class OpenAIProvider implements IProvider {
 
     {
       // Strip OpenRouter routing controls, Gemini request fields and Anthropic's output_config; see openrouter-only-params.
-      const passthrough = stripParamsForOpenAI(options.customModelParams);
+      const passthrough = stripParamsForOpenAI(options.customModelParams, this.servedAs?.vendorParamKeys);
       if (passthrough) {
         Object.assign(payload, passthrough);
       }
@@ -2488,7 +2493,7 @@ export class OpenAIProvider implements IProvider {
     // Strip OpenRouter routing controls, Gemini request fields and Anthropic's output_config; see openrouter-only-params.
     // The /responses body rejects unknown top-level fields just like
     // /chat/completions.
-    const passthrough = stripParamsForOpenAI(options.customModelParams);
+    const passthrough = stripParamsForOpenAI(options.customModelParams, this.servedAs?.vendorParamKeys);
     // A `customModelParams.messages` override replaces the chat body's
     // `messages`. Responses has no `messages` key and refuses one, so the
     // override is what `input` is built from here.

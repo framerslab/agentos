@@ -18,7 +18,7 @@ describe('resolveSeatCredentials', () => {
   });
   it('model: own, else the agency model on the agency provider, else the provider default text model', () => {
     vi.stubEnv('XAI_API_KEY', 'x'); vi.stubEnv('ANTHROPIC_API_KEY', 'a');
-    expect(resolveSeatCredentials({ provider: 'xai', inherits: true }, agency({ provider: 'anthropic', model: 'claude-opus-5-5' }))).toMatchObject({ ok: true, value: { provider: 'xai', model: 'grok-2' } });
+    expect(resolveSeatCredentials({ provider: 'xai', inherits: true }, agency({ provider: 'anthropic', model: 'claude-opus-5-5' }))).toMatchObject({ ok: true, value: { provider: 'xai', model: 'grok-4.20-0309-non-reasoning' } });
     expect(resolveSeatCredentials({ provider: 'anthropic', inherits: true }, agency({ provider: 'anthropic', model: 'claude-opus-5-5' }))).toMatchObject({ ok: true, value: { model: 'claude-opus-5-5' } });
     expect(resolveSeatCredentials({ provider: 'stability', inherits: true }, agency({}))).toMatchObject({ ok: false, reason: 'no model' });
   });

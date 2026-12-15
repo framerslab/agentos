@@ -1490,7 +1490,7 @@ function tokenCount(value: unknown): number {
  * computed, not one the gateway or the vendor billed. Opper sends through the OpenAI provider too and is not among
  * them: its calls carry the cost Opper's API reported, or none.
  */
-const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 'xai', 'minimax']);
+const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 'xai', 'venice', 'minimax']);
 
 /**
  * A finished call's cost: the provider's own `costUSD` when it reported one, else its tokens at the table's rates

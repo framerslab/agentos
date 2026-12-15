@@ -31,6 +31,7 @@ import { OpenAIProvider } from '../core/llm/providers/implementations/OpenAIProv
 import { OpenRouterProvider } from '../core/llm/providers/implementations/OpenRouterProvider.js';
 import { RequestyProvider } from '../core/llm/providers/implementations/RequestyProvider.js';
 import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/MistralProvider.js';
+import { VENICE_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/VeniceProvider.js';
 import { operationIdHeaderNamed, resolveOperationIdHeader } from '../core/llm/providers/implementations/operation-id.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { keyFingerprint } from '../core/providers/ApiKeyPool.js';
@@ -41,11 +42,11 @@ export type ProviderKeyState = 'ok' | 'exhausted' | 'invalid' | 'throttled' | 'u
 
 /**
  * The providers `probeProviderKey()` has a probe for: every LLM provider that takes an API key, the ones whose key
- * pools probe their failed keys. Groq, Together, Mistral, xAI, MiniMax and LiteLLM send through an OpenAI-compatible
+ * pools probe their failed keys. Groq, Together, Mistral, xAI, Venice, MiniMax and LiteLLM send through an OpenAI-compatible
  * client, and their probe is that client's, sent to their own endpoint.
  */
 export const PROBEABLE_KEY_PROVIDERS = [
-  'anthropic', 'openai', 'gemini', 'openrouter', 'requesty', 'groq', 'together', 'mistral', 'xai', 'minimax', 'litellm',
+  'anthropic', 'openai', 'gemini', 'openrouter', 'requesty', 'groq', 'together', 'mistral', 'xai', 'venice', 'minimax', 'litellm',
 ] as const;
 
 /** A provider `probeProviderKey()` has a probe for. */
@@ -61,8 +62,8 @@ export interface ProbeProviderKeyOptions {
    * The model the billable request goes to. Default: Anthropic `claude-haiku-5-5`, Gemini
    * `gemini-3.5-flash-lite`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a
    * price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price
-   * above zero, Groq, Together, Mistral, xAI and MiniMax their default text model (`llama-3.3-70b-versatile`,
-   * `meta-llama/Llama-3.3-70B-Instruct-Turbo`, `mistral-large-latest`, `grok-2`, `MiniMax-M3.1-Flash`), LiteLLM the
+   * above zero, Groq, Together, Mistral, xAI, Venice and MiniMax their default text model (`llama-3.3-70b-versatile`,
+   * `meta-llama/Llama-3.3-70B-Instruct-Turbo`, `mistral-large-latest`, `grok-4.20-0309-non-reasoning`, `venice-uncensored-1-2`, `MiniMax-M3.1-Flash`), LiteLLM the
    * first GPT model the proxy's `GET /models` lists, by the id's last segment (`openai/gpt-4o-mini` counts), else its
    * first model that is not an embedding, speech, image, moderation or rerank model. A model the key may not use
    * answers 403 or 404, which reads as `unknown`, so name one the account can call.
@@ -72,7 +73,7 @@ export interface ProbeProviderKeyOptions {
    * The provider's API base, as its `baseURL` takes it (`https://api.anthropic.com`, `https://api.openai.com/v1`,
    * `https://generativelanguage.googleapis.com/v1beta`, `https://openrouter.ai/api/v1`, `https://router.requesty.ai/v1`,
    * `https://api.groq.com/openai/v1`, `https://api.together.xyz/v1`, `https://api.mistral.ai/v1`, `https://api.x.ai/v1`,
-   * `https://api.minimax.io/v1` are the defaults; LiteLLM's is `http://localhost:4000/v1`, the proxy's own default
+   * `https://api.venice.ai/api/v1`, `https://api.minimax.io/v1` are the defaults; LiteLLM's is `http://localhost:4000/v1`, the proxy's own default
    * address, so name the proxy you run). An empty or whitespace-only string is unset.
    */
   baseUrl?: string;
@@ -185,6 +186,7 @@ const PROBES: Record<ProbeableKeyProvider, (apiKey: string, options: KeyProbeOpt
   together: openAICompatibleProbe('together', 'https://api.together.xyz/v1'),
   mistral: openAICompatibleProbe('mistral', MISTRAL_DEFAULT_BASE_URL),
   xai: openAICompatibleProbe('xai', 'https://api.x.ai/v1'),
+  venice: openAICompatibleProbe('venice', VENICE_DEFAULT_BASE_URL),
   minimax: openAICompatibleProbe('minimax', 'https://api.minimax.io/v1'),
   litellm: liteLLMProbe,
 };
@@ -241,7 +243,7 @@ function detailOf(state: ProviderKeyState, answer: KeyProbeAnswer, timeoutMs: nu
  * No key is read from the environment and no pool takes part: the probe sends the key it is given to the provider's
  * own endpoint, or to `baseUrl`. The one variable that changes what it sends is `AGENTOS_OPERATION_ID_HEADER`: on
  * Anthropic, OpenRouter, OpenAI and the providers probed through the OpenAI-compatible client (Groq, Together,
- * Mistral, xAI, MiniMax, LiteLLM) it names the header each of the probe's requests carries an operation id in. It
+ * Mistral, xAI, Venice, MiniMax, LiteLLM) it names the header each of the probe's requests carries an operation id in. It
  * never throws for an answer; it throws before any request for a provider it has no probe for (`RangeError`), a
  * missing key or a comma-separated list (`TypeError`), a `timeoutMs` that is not a positive finite number
  * (`RangeError`), and an `AGENTOS_OPERATION_ID_HEADER` those providers refuse as a header name (`RangeError`).

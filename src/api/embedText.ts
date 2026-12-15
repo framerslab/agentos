@@ -541,6 +541,7 @@ const NO_EMBEDDINGS_REASONS: ReadonlyMap<string, string> = new Map([
   ['groq', 'Groq publishes no embeddings endpoint'],
   ['together', 'Together AI serves no embedding model'],
   ['xai', 'xAI publishes no embeddings endpoint'],
+  ['venice', 'Venice AI publishes no embeddings endpoint'],
   ['minimax', 'MiniMax publishes no embedding model'],
 ]);
 

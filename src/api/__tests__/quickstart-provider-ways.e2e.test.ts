@@ -23,7 +23,7 @@ import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegi
 /** The variables provider detection and credential resolution read, cleared so a case has only what it sets. */
 const PROVIDER_VARIABLES = [
   'OPENROUTER_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
-  'MISTRAL_API_KEY', 'XAI_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'OLLAMA_BASE_URL',
+  'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'OLLAMA_BASE_URL',
   'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'OPENROUTER_BASE_URL',
 ];
 

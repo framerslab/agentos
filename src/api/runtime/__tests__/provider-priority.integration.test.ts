@@ -21,6 +21,7 @@ const ENV_KEYS = [
   'TOGETHER_API_KEY',
   'MISTRAL_API_KEY',
   'XAI_API_KEY',
+  'VENICE_API_KEY',
   'OLLAMA_BASE_URL',
 ] as const;
 
