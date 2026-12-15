@@ -220,7 +220,7 @@ function isMissingDependency(error: unknown): boolean {
  * `backoffMs`. `rerank()` never throws.
  */
 export class RecallReranker {
-  private readonly kind: 'local' | 'llm';
+  public readonly kind: 'local' | 'llm';
   private readonly service: RerankerService;
   private readonly provider: RecallRerankProvider;
   private state: 'idle' | 'loading' | 'ready' | 'unavailable' = 'idle';

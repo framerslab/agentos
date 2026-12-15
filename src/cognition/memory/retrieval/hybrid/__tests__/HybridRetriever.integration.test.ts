@@ -111,4 +111,97 @@ describe('HybridRetriever (integration)', () => {
       expect(r1.retrieved[0].id).toBe(r2.retrieved[0].id);
     }
   });
+
+  it('end-to-end F1: hydrates sparse-only exact hit outside dense top-30 via real MemoryStore and promotes to #1', async () => {
+    class OrthogonalNeedleEmbedder {
+      private vecFor(text: string): number[] {
+        const vec = new Array(16).fill(0);
+        if (text.includes('Emergency vault override')) {
+          // Orthogonal to query vector [1, 0, ...] -> cosine similarity = 0
+          vec[1] = 1;
+          return vec;
+        }
+        if (text === 'KESTREL-7741-BLUE') {
+          vec[0] = 1;
+          return vec;
+        }
+        // Distractors closely aligned with axis 0 -> cosine similarity ~0.99
+        const idx = Number((text.match(/distractor-(\d+)/)?.[1]) ?? '0');
+        const angle = 0.02 + idx * 0.005;
+        vec[0] = Math.cos(angle);
+        vec[2] = Math.sin(angle);
+        return vec;
+      }
+      async generateEmbeddings(input: { texts: string | string[] }) {
+        const texts = Array.isArray(input.texts) ? input.texts : [input.texts];
+        return {
+          embeddings: texts.map((t) => this.vecFor(t)),
+          model: 'controlled',
+          usage: { promptTokens: 0, totalTokens: 0 },
+        };
+      }
+      async generateEmbedding(text: string) {
+        return {
+          embedding: this.vecFor(text),
+          model: 'controlled',
+          usage: { promptTokens: 0, totalTokens: 0 },
+        };
+      }
+      getEmbeddingDimension() { return 16; }
+      getModel() { return 'controlled'; }
+    }
+
+    const memoryStore = new MemoryStore({
+      vectorStore: await mkVectorStore(),
+      embeddingManager: new OrthogonalNeedleEmbedder() as unknown as IEmbeddingManager,
+      knowledgeGraph: new NoopKG() as unknown as IKnowledgeGraph,
+      collectionPrefix: 'cogmem',
+    });
+
+    const hybrid = HybridRetriever.createTiered({
+      memoryStore,
+      localRerankDeps: {
+        createProvider: () => ({
+          providerId: 'local',
+          isAvailable: async () => true,
+          initialize: async () => undefined,
+          dispose: async () => undefined,
+          rerank: async (input) => ({
+            results: input.documents.map((d) => ({
+              id: d.id,
+              content: d.content,
+              relevanceScore: d.content.includes('KESTREL-7741-BLUE') ? 0.99 : 0.05,
+              originalScore: d.originalScore,
+            })),
+          }),
+        }),
+      },
+    });
+    await hybrid.ready();
+
+    for (let i = 0; i < 42; i++) {
+      const id = `d-${i}`;
+      const content = `General conversation distractor-${i} about routine project status.`;
+      await memoryStore.store(mkTrace(id, content));
+      hybrid.bm25.addDocument(id, content);
+    }
+    const needleContent = 'Emergency vault override code is KESTREL-7741-BLUE.';
+    await memoryStore.store(mkTrace('t-needle', needleContent));
+    hybrid.bm25.addDocument('t-needle', needleContent);
+
+    const result = await hybrid.retrieve('KESTREL-7741-BLUE', neutralMood, scope, {
+      recallTopK: 10,
+    });
+
+    expect(result.diagnostics.stageIds?.dense).toHaveLength(30);
+    expect(result.diagnostics.stageIds?.dense).not.toContain('t-needle');
+    expect(result.diagnostics.sparseHydration).toMatchObject({
+      sparseOnlyCount: 1,
+      hydratedCount: 1,
+      reservedInRerank: 1,
+    });
+    expect(result.retrieved[0].id).toBe('t-needle');
+
+    await hybrid.dispose();
+  });
 });

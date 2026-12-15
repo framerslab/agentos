@@ -99,8 +99,10 @@ export interface RerankerRequestConfig {
   /**
    * Ends the request at its abort. `RerankerService.rerank()` passes it to the provider. Cohere's provider joins it
    * with its timer: an abort before the request is sent sends nothing, and one while it runs ends the request or
-   * its body read and closes the connection; the call rejects with the signal's reason. The local cross-encoder
-   * and the LLM judge do not read it.
+   * its body read and closes the connection; the call rejects with the signal's reason. `LlmJudgeReranker` checks
+   * `config.signal` (or `config.params.signal`) before each pointwise batch and before listwise ranking, races each
+   * `llmCallFn` call against the signal's abort (passing `signal` as the fourth argument), and rejects with the
+   * signal's reason.
    */
   signal?: AbortSignal;
   /** Provider-specific parameters */

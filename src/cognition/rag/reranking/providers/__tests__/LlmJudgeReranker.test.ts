@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { describe, it, expect, vi } from 'vitest';
 import { LlmJudgeReranker } from '../LlmJudgeReranker.js';
 import { RerankerService } from '../../RerankerService.js';
@@ -196,5 +197,159 @@ describe('LlmJudgeReranker substitution metrics', () => {
       return '["doc-2", "doc-0"]';
     }, 3);
     expect(metrics).toEqual({ scoringFailures: 0, listwiseFailed: false });
+  });
+});
+
+describe('LlmJudgeReranker AbortSignal cancellation', () => {
+  it('sends zero LLM calls and rejects with signal.reason when signal is already aborted', async () => {
+    const llmCallFn = vi.fn();
+    const reranker = new LlmJudgeReranker({ llmCallFn });
+    const controller = new AbortController();
+    const reason = new Error('pre-aborted');
+    controller.abort(reason);
+
+    await expect(
+      reranker.rerank(makeInput(20), { providerId: 'llm-judge', modelId: '', signal: controller.signal }),
+    ).rejects.toBe(reason);
+    expect(llmCallFn).toHaveBeenCalledTimes(0);
+  });
+
+  it('stops batch 2+ and Phase 2 listwise immediately when signal aborts during batch 1', async () => {
+    const receivedSignals: Array<AbortSignal | undefined> = [];
+    const llmCallFn = vi.fn(
+      (_system: string, _user: string, _model?: string, signal?: AbortSignal) => {
+        receivedSignals.push(signal);
+        return new Promise<string>(() => {});
+      },
+    );
+    const reranker = new LlmJudgeReranker({ llmCallFn, batchSize: 10, timeoutMs: 60_000 });
+    const controller = new AbortController();
+    const reason = new Error('rerank deadline exceeded');
+
+    const pending = reranker.rerank(makeInput(25), {
+      providerId: 'llm-judge',
+      modelId: 'gpt-4o-mini',
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(reason), 20);
+
+    await expect(pending).rejects.toBe(reason);
+    // Strict count: batch 1 started, batch 2, batch 3, and listwise Phase 2 never ran.
+    expect(llmCallFn).toHaveBeenCalledTimes(1);
+    expect(receivedSignals).toEqual([controller.signal]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('honors config.params.signal fallback and stops before Phase 2 when aborted after pointwise batch', async () => {
+    const controller = new AbortController();
+    const reason = new Error('params signal aborted');
+    const llmCallFn = vi.fn(async (system: string) => {
+      if (system.includes('relevance scorer')) {
+        controller.abort(reason);
+        return '[8, 7, 6]';
+      }
+      return '["doc-0", "doc-1", "doc-2"]';
+    });
+
+    const reranker = new LlmJudgeReranker({ llmCallFn, batchSize: 10 });
+    await expect(
+      reranker.rerank(makeInput(3), {
+        providerId: 'llm-judge',
+        modelId: '',
+        params: { signal: controller.signal },
+      }),
+    ).rejects.toBe(reason);
+    expect(llmCallFn).toHaveBeenCalledTimes(1);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('cancels in-flight Phase 2 listwise call on signal abort and leaves zero listeners', async () => {
+    const controller = new AbortController();
+    const reason = new Error('aborted during listwise');
+    const llmCallFn = vi.fn((system: string) => {
+      if (system.includes('relevance scorer')) {
+        return Promise.resolve('[9, 4, 7]');
+      }
+      setTimeout(() => controller.abort(reason), 15);
+      return new Promise<string>(() => {});
+    });
+
+    const reranker = new LlmJudgeReranker({ llmCallFn, timeoutMs: 60_000 });
+    await expect(
+      reranker.rerank(makeInput(3), {
+        providerId: 'llm-judge',
+        modelId: '',
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(llmCallFn).toHaveBeenCalledTimes(2);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('cleans up abort listeners after a normal non-aborted completion and logs debug via RerankerService on abort', async () => {
+    const okController = new AbortController();
+    const okJudge = new LlmJudgeReranker({
+      llmCallFn: async (system) =>
+        system.includes('relevance scorer') ? '[9, 5]' : '["doc-0", "doc-1"]',
+    });
+    const okOut = await okJudge.rerank(makeInput(2), {
+      providerId: 'llm-judge',
+      modelId: '',
+      signal: okController.signal,
+    });
+    expect(okOut.results.map((r) => r.id)).toEqual(['doc-0', 'doc-1']);
+    expect(getEventListeners(okController.signal, 'abort')).toHaveLength(0);
+
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const service = new RerankerService({
+      config: { providers: [{ providerId: 'llm-judge' }], defaultProviderId: 'llm-judge' },
+      logger: logger as never,
+    });
+    service.registerProvider(
+      new LlmJudgeReranker({ llmCallFn: () => new Promise<string>(() => {}) }),
+    );
+    const stop = new AbortController();
+    const stopReason = new Error('caller cancelled');
+    const call = service.rerank(makeInput(15), { signal: stop.signal });
+    setTimeout(() => stop.abort(stopReason), 15);
+    await expect(call).rejects.toBe(stopReason);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('rejects when listwise callback aborts synchronously and returns valid JSON, while same JSON without abort succeeds', async () => {
+    const abortController = new AbortController();
+    const abortReason = new Error('sync abort inside listwise');
+    const abortingJudge = new LlmJudgeReranker({
+      llmCallFn: (system) => {
+        if (system.includes('relevance scorer')) {
+          return Promise.resolve('[8, 6]');
+        }
+        abortController.abort(abortReason);
+        return Promise.resolve('["doc-1", "doc-0"]');
+      },
+    });
+    await expect(
+      abortingJudge.rerank(makeInput(2), {
+        providerId: 'llm-judge',
+        modelId: '',
+        signal: abortController.signal,
+      }),
+    ).rejects.toBe(abortReason);
+    expect(getEventListeners(abortController.signal, 'abort')).toHaveLength(0);
+
+    const liveController = new AbortController();
+    const succeedingJudge = new LlmJudgeReranker({
+      llmCallFn: (system) =>
+        system.includes('relevance scorer')
+          ? Promise.resolve('[8, 6]')
+          : Promise.resolve('["doc-1", "doc-0"]'),
+    });
+    const out = await succeedingJudge.rerank(makeInput(2), {
+      providerId: 'llm-judge',
+      modelId: '',
+      signal: liveController.signal,
+    });
+    expect(out.results.map((r) => r.id)).toEqual(['doc-1', 'doc-0']);
+    expect(getEventListeners(liveController.signal, 'abort')).toHaveLength(0);
   });
 });
