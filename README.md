@@ -14,16 +14,16 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://github.com/framerslab/agentos/blob/master/LICENSE)
 [![NVIDIA Inception](https://img.shields.io/badge/NVIDIA_Inception-Member-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://www.nvidia.com/en-us/startups/)
 
-[**Quick Start**](#quick-start) · [**Docs**](https://docs.agentos.sh) · [**Evals Hub**](https://agentos.sh/evals) · [**Benchmarks**](#benchmarks) · [**Examples**](#examples) · [**Workbench**](https://github.com/framerslab/agentos-workbench) · [Website](https://agentos.sh) · [Discord](https://wilds.ai/discord)
+[**Quick Start**](#quick-start) · [**Docs**](https://docs.agentos.sh) · [**Personas**](https://docs.agentos.sh/features/personas) · [**Anti-Gaslighting**](https://docs.agentos.sh/features/premise-contradiction-guardrail) · [**Evals Hub**](https://agentos.sh/evals) · [**Benchmarks**](#benchmarks) · [**Examples**](#examples) · [**Workbench**](https://github.com/framerslab/agentos-workbench) · [Website](https://agentos.sh) · [Discord](https://wilds.ai/discord)
 
 </div>
 
 ---
 
-- **Verified Memory Accuracy:** **85.6%** on LongMemEval-S (`$0.0090`/correct, `3.6s` p50) and **70.2%** on LongMemEval-M (`1.5M`-token / 500-session haystacks) on the open, reproducible [`agentos-bench`](https://github.com/framerslab/agentos-bench) harness. Apache-2.0.
-- **Generalized Mind Instances (GMIs):** Persistent session agents with cognitive memory (Ebbinghaus decay, reconsolidation, hybrid search, Layer 1 entity graph, [Stacked GraphRAG](https://github.com/framerslab/agentos/blob/master/docs/memory/STACKED_GRAPHRAG.md), local cross-encoder reranking), HEXACO personality, `SOUL.md` workspaces, and opt-in [`RelationshipEngine`](https://github.com/framerslab/agentos/blob/master/docs/memory/RELATIONSHIP_ENGINE.md).
-- **Full Production Runtime:** **15** LLM providers, **7** multi-agent orchestration strategies, `QuickJS` WASM runtime tool forging, streaming guardrails, voice/telephony, **100+** extensions, **88** skills, and cross-platform SQL storage (SQLite, PostgreSQL, IndexedDB, Capacitor).
-- **Proven in Production:** Powers [Wilds.ai](https://wilds.ai) (persistent AI worlds), [Paracosm](https://paracosm.agentos.sh) (agent swarm simulation — [live demo](https://paracosm.agentos.sh/sim)), and [Wunderland](https://wunderland.sh).
+- **Default-ON Anti-Gaslighting Guardrail ([`PremiseContradictionGuardrail`](https://docs.agentos.sh/features/premise-contradiction-guardrail)):** **`0%` → `84.4%–100%`** false-premise pushback (`27/32 = 84.4%` Claude blind judge, `29/32 = 90.6%` OpenAI blind judge, `16/16 = 100%` invented prior claims on both; blind rollover cut from `100%` to **`0%–3.1%`**) at **`+$0.0014`** per 16-turn chat (`~$0.009` / 100 turns) and **`$0` / `< 0.1 ms`** on normal turns.
+- **Generalized Mind Instances (GMIs) & Persistent Personas:** **`96.9%–99.0%`** multi-session persona recall (`+50` points over keyword FTS5 on paraphrased callbacks) with [`SOUL.md`](https://docs.agentos.sh/features/personas) workspaces, HEXACO personality, Ebbinghaus cognitive memory, hybrid search, Layer 1 entity graph, [Stacked GraphRAG](https://github.com/framerslab/agentos/blob/master/docs/memory/STACKED_GRAPHRAG.md), local cross-encoder reranking, and opt-in [`RelationshipEngine`](https://github.com/framerslab/agentos/blob/master/docs/memory/RELATIONSHIP_ENGINE.md).
+- **Verified Long-Horizon Memory:** **`100.0%` (`20/20`)** & **`93.3%` (`28/30`)** on unseen `LongMemEval-S` vendor head-to-head slices (tying 115K-token Oracle at `1.5x–9.8x` faster than Mastra, ElizaOS, and Mem0), plus **85.6%** on full `N=500` LongMemEval-S (`$0.0090`/correct, `3.6s` p50) and **70.2%** on `1.5M`-token LongMemEval-M (**`4.65x`** faster bounded 500-session graph walk) on [`agentos-bench`](https://github.com/framerslab/agentos-bench). Apache-2.0.
+- **Full Production Runtime:** **15** LLM providers, **7** multi-agent orchestration strategies, `QuickJS` WASM runtime tool forging, streaming guardrails, voice/telephony, **100+** extensions, **88** skills, and cross-platform SQL storage (SQLite, PostgreSQL, IndexedDB, Capacitor) — powering [Wilds.ai](https://wilds.ai), [Paracosm](https://paracosm.agentos.sh) ([live demo](https://paracosm.agentos.sh/sim)), and [Wunderland](https://wunderland.sh).
 
 ## Quick Start
 
