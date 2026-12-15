@@ -39,6 +39,7 @@ const LEETSPEAK: Record<string, string> = {
 const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/u;
 const COMBINING_MARK_RE = /\p{M}/u;
 
+/** Default strong profanity terms masked in clean/default views. */
 export const DEFAULT_STRONG_PROFANITY_TERMS: readonly string[] = Object.freeze([
   'fuck',
   'fucker',
@@ -59,6 +60,7 @@ export const DEFAULT_STRONG_PROFANITY_TERMS: readonly string[] = Object.freeze([
   'slut',
 ]);
 
+/** Optional mild profanity terms masked when strict ad-safe posture is enabled. */
 export const DEFAULT_MILD_PROFANITY_TERMS: readonly string[] = Object.freeze([
   'damn',
   'dammit',
@@ -67,6 +69,7 @@ export const DEFAULT_MILD_PROFANITY_TERMS: readonly string[] = Object.freeze([
   'crap',
 ]);
 
+/** Configuration options for {@link maskProfanityText}. */
 export interface ProfanityMaskOptions {
   /** Word-boundary terms to mask. Defaults to `DEFAULT_STRONG_PROFANITY_TERMS`. */
   terms?: readonly string[];
@@ -82,6 +85,7 @@ export interface ProfanityMaskOptions {
   maskToken?: string;
 }
 
+/** Result returned by {@link maskProfanityText}. */
 export interface ProfanityMaskResult {
   maskedText: string;
   hasProfanity: boolean;
@@ -145,11 +149,20 @@ export function buildNormalizedOffsetMap(
       }
       if (useCollapse && chars.length >= 2 && chars[chars.length - 1] === mapped && chars[chars.length - 2] === mapped) {
         // Extend previous normalized char's original span so stretched letters mask cleanly as one unit
-        spans[spans.length - 1][1] = g.end;
+        const prevSpan = spans[spans.length - 1];
+        if (prevSpan) {
+          const prevStart = prevSpan[0];
+          for (let k = spans.length - 1; k >= 0 && spans[k][0] === prevStart; k--) {
+            spans[k][1] = g.end;
+          }
+        }
         continue;
       }
       chars.push(mapped);
-      spans.push([g.start, g.end]);
+      // Populate one offset-map entry per UTF-16 code unit so regex match indices align after supplementary chars/emojis
+      for (let u = 0; u < mapped.length; u++) {
+        spans.push([g.start, g.end]);
+      }
     }
   }
   return { normalized: chars.join(''), spans };
@@ -267,6 +280,7 @@ export function maskProfanityText(text: string, options: ProfanityMaskOptions = 
   };
 }
 
+/** Configuration options for {@link ProfanityMaskGuardrail}. */
 export interface ProfanityMaskGuardrailOptions extends ProfanityMaskOptions {
   id?: string;
   stages?: Array<'input' | 'output'>;

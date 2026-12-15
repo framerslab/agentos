@@ -15,6 +15,7 @@ import {
 } from '../IGuardrailService';
 import { normalizePhraseText } from './PhraseListGuardrail';
 
+/** Reason codes emitted by {@link FinancialIntegrityGuardrail}. */
 export const FINANCIAL_INTEGRITY_REASON_CODES = Object.freeze([
   'FIN_PUMP_SHILL',
   'FIN_GUARANTEED_RETURNS',
@@ -24,6 +25,7 @@ export const FINANCIAL_INTEGRITY_REASON_CODES = Object.freeze([
   'FIN_DEGRADED_LINK_BLOCKED',
 ] as const);
 
+/** Union of reason codes emitted by {@link FinancialIntegrityGuardrail}. */
 export type FinancialIntegrityReasonCode = (typeof FINANCIAL_INTEGRITY_REASON_CODES)[number];
 
 interface FinancialRule {
@@ -59,8 +61,10 @@ const DEFAULT_FINANCIAL_RULES: readonly FinancialRule[] = Object.freeze([
   },
 ]);
 
-const URL_RE = /(?:https?:\/\/|www\.)\S+/i;
+const URL_RE =
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9._-]))/i;
 
+/** Configuration options for {@link FinancialIntegrityGuardrail}. */
 export interface FinancialIntegrityGuardrailOptions {
   id?: string;
   /** Block all URLs when operating in degraded lists-only mode. Default false. */
@@ -70,6 +74,7 @@ export interface FinancialIntegrityGuardrailOptions {
   timeoutMs?: number;
 }
 
+/** Fail-closed guardrail blocking financial scams, shills, payment drops, and impersonation in live chat. */
 export class FinancialIntegrityGuardrail implements IGuardrailService {
   readonly id: string;
   readonly config: GuardrailConfig;

@@ -11,13 +11,16 @@
  */
 import type { ModerationDecision } from './contentModeration';
 
+/** Surface-level policy applied when an AI/contextual moderation judge is unavailable. */
 export type DegradedModerationPolicy = 'read_only' | 'lists_only_no_links';
 
+/** Reported health state of the moderation pipeline after resolving a decision. */
 export type ModerationHealthState =
   | 'healthy'
   | 'degraded_read_only'
   | 'degraded_lists_only_no_links';
 
+/** Outcome produced by {@link resolveDegradedModeration}. */
 export interface DegradedResolution {
   allowed: boolean;
   healthState: ModerationHealthState;
@@ -25,8 +28,12 @@ export interface DegradedResolution {
   operatorAlert: boolean;
 }
 
-const ANY_URL_RE = /(?:https?:\/\/|www\.|[a-z0-9-]+\.(?:com|net|org|io|ai|gg|tv|me|ly|co|top)\/)/i;
+const ANY_URL_RE =
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9._-]))/i;
 
+/**
+ * Resolves a {@link ModerationDecision} under an explicit degraded-mode policy when a judge is unavailable.
+ */
 export function resolveDegradedModeration(
   decision: ModerationDecision,
   rawText: string,

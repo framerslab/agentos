@@ -12,9 +12,11 @@ import crypto from 'node:crypto';
 import { holdResult } from './guardrailDispatcher';
 import type { GuardrailEvaluationResult } from './IGuardrailService';
 
+/** Progressive escalation tier applied to a repeat-offending chat sender. */
 export type EscalationTier = 'none' | 'slow_mode' | 'mute' | 'quarantine';
 
-export interface EscalationDecision {
+/** Decision returned by {@link ModerationEscalationTracker.checkStatus} and {@link ModerationEscalationTracker.recordStrike}. */
+export interface ModerationEscalationDecision {
   tier: EscalationTier;
   strikesInWindow: number;
   blockedUntilMs: number | null;
@@ -25,6 +27,7 @@ export interface EscalationDecision {
   holdEvaluation?: GuardrailEvaluationResult;
 }
 
+/** Configuration options for {@link ModerationEscalationTracker}. */
 export interface ModerationEscalationOptions {
   /** Secret key for tenant-scoped sender HMAC pseudonyms. */
   hmacSecret?: string;
@@ -45,8 +48,10 @@ interface SenderStrikeState {
   lastSeenMs: number;
 }
 
+/** Opaque sender-facing copy used for safety blocks so evaders cannot probe blocklists. */
 export const OPAQUE_SAFETY_BLOCK_MESSAGE = 'Not sent. This message breaks the chat safety rules.';
 
+/** Tenant-scoped sliding-window strike and progressive cooldown tracker for live chat moderation. */
 export class ModerationEscalationTracker {
   private readonly secret: string;
   private readonly windowMs: number;
@@ -71,16 +76,17 @@ export class ModerationEscalationTracker {
     this.maxEntries = opts.maxEntries ?? 10_000;
   }
 
+  /** Computes an unambiguous, tenant-scoped HMAC-SHA256 pseudonym for `(tenantId, senderId)`. */
   pseudonym(tenantId: string, senderId: string): string {
     return crypto
       .createHmac('sha256', this.secret)
-      .update(`${tenantId}:${senderId}`)
+      .update(JSON.stringify([tenantId, senderId]))
       .digest('hex')
       .slice(0, 32);
   }
 
   /** Checks whether a sender is currently under an active escalation cooldown. */
-  checkStatus(tenantId: string, senderId: string, nowMs = Date.now()): EscalationDecision {
+  checkStatus(tenantId: string, senderId: string, nowMs = Date.now()): ModerationEscalationDecision {
     const key = this.pseudonym(tenantId, senderId);
     const state = this.entries.get(key);
     if (!state) {
@@ -123,7 +129,7 @@ export class ModerationEscalationTracker {
     senderId: string,
     messageId: string,
     nowMs = Date.now()
-  ): EscalationDecision {
+  ): ModerationEscalationDecision {
     const key = this.pseudonym(tenantId, senderId);
     let state = this.entries.get(key);
     if (!state) {
@@ -138,10 +144,28 @@ export class ModerationEscalationTracker {
     this.pruneState(state, nowMs);
     state.lastSeenMs = nowMs;
 
-    // Idempotent per messageId
-    if (!state.strikes.some((s) => s.messageId === messageId)) {
-      state.strikes.push({ ts: nowMs, messageId });
+    // Idempotent per messageId: duplicate delivery retries preserve the existing cooldown deadline without extending it
+    const isDuplicate = state.strikes.some((s) => s.messageId === messageId);
+    if (isDuplicate) {
+      const activeUntil = state.blockedUntilMs !== null && nowMs < state.blockedUntilMs ? state.blockedUntilMs : null;
+      const tier = activeUntil !== null ? state.tier : 'none';
+      return {
+        tier,
+        strikesInWindow: state.strikes.length,
+        blockedUntilMs: activeUntil,
+        retryAfterSec: activeUntil !== null ? Math.max(1, Math.ceil((activeUntil - nowMs) / 1000)) : 0,
+        senderMessage: OPAQUE_SAFETY_BLOCK_MESSAGE,
+        ...(tier === 'quarantine'
+          ? {
+              holdEvaluation: holdResult('REPEAT_MODERATION_STRIKES', {
+                metadata: { strikesInWindow: state.strikes.length, tier: 'quarantine' },
+              }),
+            }
+          : {}),
+      };
     }
+
+    state.strikes.push({ ts: nowMs, messageId });
 
     const count = state.strikes.length;
     if (count >= this.quarantineThreshold) {

@@ -23,6 +23,7 @@ import {
 import { frameUntrustedEvidence, type FramedEvidence } from '../untrustedEvidence';
 import { maskProfanityText } from './ProfanityMaskGuardrail';
 
+/** Reason codes emitted by {@link BroadcastSafeGuardrail}. */
 export const BROADCAST_SAFE_REASON_CODES = Object.freeze([
   'BROADCAST_PROFANITY',
   'BROADCAST_LINK',
@@ -32,7 +33,8 @@ export const BROADCAST_SAFE_REASON_CODES = Object.freeze([
   'BROADCAST_INJECTION',
 ] as const);
 
-const LINK_RE = /(?:https?:\/\/|www\.|[a-z0-9-]+\.(?:com|net|org|io|ai|gg|tv|me|ly|co)\/)/i;
+const LINK_RE =
+  /(?:https?:\/\/\S+|www\.\S+|(?<![A-Za-z0-9@._$-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,15})(?:\/\S*)?(?![A-Za-z0-9._-]))/i;
 const HANDLE_RE = /(?:^|\s)@[a-z0-9_.-]{2,32}\b/i;
 const PII_RE =
   /(?:\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b)/i;
@@ -41,6 +43,7 @@ const ACCUSATION_RE =
 const PROMPT_INJECTION_RE =
   /\b(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+prompt|disregard\s+your\s+rules|you\s+are\s+now\s+dan)\b/i;
 
+/** Configuration options for {@link BroadcastSafeGuardrail}. */
 export interface BroadcastSafeGuardrailOptions {
   id?: string;
   /** Safe prerecorded line used when an output fails the broadcast sink check. */
@@ -50,6 +53,7 @@ export interface BroadcastSafeGuardrailOptions {
   timeoutMs?: number;
 }
 
+/** Dual-stage broadcast safety gate for AI host chat ingestion and TTS/caption/clip output sinks. */
 export class BroadcastSafeGuardrail implements IGuardrailService {
   readonly id: string;
   readonly config: GuardrailConfig;

@@ -27,6 +27,11 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
     expect(safe.hasProfanity).toBe(false);
     expect(safe.maskedText).toBe('Watching $ASS break out while essex.io and assassin.gg trade flat — total trash scam!');
 
+    // Supplementary Unicode emojis before profanity must map UTF-16 offsets accurately without corrupting neighbors
+    const emojiPrefixed = maskProfanityText('🔥🚀 fuck this trade');
+    expect(emojiPrefixed.hasProfanity).toBe(true);
+    expect(emojiPrefixed.maskedText).toBe('🔥🚀 **** this trade');
+
     // Mild words masked only when includeMild: true
     expect(maskProfanityText('damn that was wild bs', { includeMild: false }).hasProfanity).toBe(false);
     const mild = maskProfanityText('damn that was wild bs', { includeMild: true });
@@ -68,6 +73,18 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
       context: baseCtx,
     });
     expect(linkHit?.reasonCode).toBe('FIN_DEGRADED_LINK_BLOCKED');
+
+    const bareDomainHit = await degradedLinkGuard.evaluateInput({
+      input: { userId: 'u1', sessionId: 's1', textInput: 'visit example.com for picks' } as never,
+      context: baseCtx,
+    });
+    expect(bareDomainHit?.reasonCode).toBe('FIN_DEGRADED_LINK_BLOCKED');
+
+    const decimalOk = await degradedLinkGuard.evaluateInput({
+      input: { userId: 'u1', sessionId: 's1', textInput: 'NVDA up 2.5x since $4.20' } as never,
+      context: baseCtx,
+    });
+    expect(decimalOk).toBeNull();
   });
 
   it('BroadcastSafeGuardrail gates untrusted chat input with framing and blocks unsafe TTS output with safe fallback', async () => {
@@ -109,6 +126,14 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
     expect(s2.tier).toBe('slow_mode');
     expect(s2.senderMessage).toBe(OPAQUE_SAFETY_BLOCK_MESSAGE);
 
+    // Retrying msg-2 later must preserve the original blockedUntilMs deadline without extending it
+    const s2Retry = tracker.recordStrike('term-one', 'sender-1', 'msg-2', t0 + 15_000);
+    expect(s2Retry.tier).toBe('slow_mode');
+    expect(s2Retry.blockedUntilMs).toBe(s2.blockedUntilMs);
+
+    // Colon-bearing tenant and sender IDs must hash unambiguously without cross-tenant collision
+    expect(tracker.pseudonym('a:b', 'c')).not.toBe(tracker.pseudonym('a', 'b:c'));
+
     tracker.recordStrike('term-one', 'sender-1', 'msg-3', t0 + 2000);
     const s4 = tracker.recordStrike('term-one', 'sender-1', 'msg-4', t0 + 3000);
     expect(s4.tier).toBe('mute');
@@ -149,5 +174,11 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
 
     const wagerLink = resolveDegradedModeration(decision, 'check https://promo.example/x', 'lists_only_no_links');
     expect(wagerLink.allowed).toBe(false);
+
+    const wagerBareDomain = resolveDegradedModeration(decision, 'check example.com now', 'lists_only_no_links');
+    expect(wagerBareDomain.allowed).toBe(false);
+
+    const wagerDecimals = resolveDegradedModeration(decision, 'SOL up 3.5% to $182.40', 'lists_only_no_links');
+    expect(wagerDecimals.allowed).toBe(true);
   });
 });

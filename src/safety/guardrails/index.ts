@@ -164,8 +164,8 @@ export {
 export {
   ModerationEscalationTracker,
   OPAQUE_SAFETY_BLOCK_MESSAGE,
-  type EscalationDecision,
   type EscalationTier,
+  type ModerationEscalationDecision,
   type ModerationEscalationOptions,
 } from './ModerationEscalationTracker';
 
