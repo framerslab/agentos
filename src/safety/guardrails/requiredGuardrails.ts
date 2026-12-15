@@ -10,7 +10,12 @@
  */
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import { safeWord } from '../../core/logging/events.js';
-import { GuardrailAction, type GuardrailEvaluationResult, type IGuardrailService } from './IGuardrailService';
+import {
+  GuardrailAction,
+  type GuardrailEvaluationResult,
+  type GuardrailOutputPreflightResult,
+  type IGuardrailService,
+} from './IGuardrailService';
 import { guardrailLog } from './log.js';
 import { carryGuardFailure, markGuardFailure } from './guardFailure';
 
@@ -82,6 +87,7 @@ export function assertRequiredGuardrails(active: readonly ActiveGuardrail[], req
 }
 
 const ACTIONS = new Set<string>(Object.values(GuardrailAction));
+const PREFLIGHT_DECISIONS = new Set<string>(['release', 'hold']);
 
 /**
  * A well-formed answer as it came. `null` is an allow. An answer whose action is not one of {@link GuardrailAction}
@@ -100,6 +106,32 @@ function settled(evaluation: GuardrailEvaluationResult | null, guardrailId: stri
 }
 
 /**
+ * Validates a `preflightOutput()` answer: `null` or `{ decision: 'release' | 'hold' }` passes through;
+ * any other return value logs `guardrail.failed` (`cause: 'malformed'`) and resolves to a fail-closed hold
+ * when `closed === true` or `null` when `closed === false`.
+ */
+function settledPreflight(
+  result: unknown,
+  guardrailId: string | undefined,
+  closed: boolean,
+): GuardrailOutputPreflightResult | null {
+  if (result === null) return null;
+  const decision: unknown =
+    typeof result === 'object' && result !== null ? (result as GuardrailOutputPreflightResult).decision : undefined;
+  if (typeof decision === 'string' && PREFLIGHT_DECISIONS.has(decision)) {
+    return result as GuardrailOutputPreflightResult;
+  }
+  guardrailLog.warn('guardrail.failed', {
+    guardrailId: safeWord(guardrailId),
+    stage: 'output',
+    posture: closed ? 'closed' : 'open',
+    cause: 'malformed',
+  });
+  if (!closed) return null;
+  return { decision: 'hold', handle: { preflightError: true, cause: 'malformed' } };
+}
+
+/**
  * The guard as a required one runs: under its id, fail-closed, with the spec's deadline, with a malformed answer
  * turned into a block, and at the stages it declares (`stages`), so a guard that implements both methods but declares
  * one stage is not run at the other. The original service is not changed.
@@ -107,7 +139,7 @@ function settled(evaluation: GuardrailEvaluationResult | null, guardrailId: stri
 export function withRequiredPosture(id: string, svc: IGuardrailService, spec: RequiredGuardrailSpec): IGuardrailService {
   const wrapped: IGuardrailService = {
     id,
-    config: { ...svc.config, failClosed: true, timeoutMs: spec.timeoutMs },
+    config: { ...svc.config, failClosed: true, timeoutMs: spec.timeoutMs, microBufferOverflow: 'hold' },
     ...(svc.stages !== undefined ? { stages: svc.stages } : {}),
   };
   if (typeof svc.evaluateInput === 'function') {
@@ -115,6 +147,21 @@ export function withRequiredPosture(id: string, svc: IGuardrailService, spec: Re
   }
   if (typeof svc.evaluateOutput === 'function') {
     wrapped.evaluateOutput = async (payload) => settled(await svc.evaluateOutput!(payload), id, 'output', true);
+  }
+  if (typeof svc.preflightOutput === 'function') {
+    wrapped.preflightOutput = async (payload) => {
+      try {
+        return settledPreflight(await svc.preflightOutput!(payload), id, true);
+      } catch {
+        guardrailLog.warn('guardrail.failed', {
+          guardrailId: safeWord(id),
+          stage: 'output',
+          posture: 'closed',
+          cause: 'error',
+        });
+        return { decision: 'hold', handle: { preflightError: true, cause: 'error' } };
+      }
+    };
   }
   if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
     wrapped.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
@@ -145,10 +192,11 @@ const positive = (value: unknown): number | undefined => (typeof value === 'numb
 export function withModerationPosture(svc: IGuardrailService, options: ModerationPostureOptions = {}): IGuardrailService {
   const closed = svc.config?.failClosed !== false;
   const timeoutMs = positive(svc.config?.timeoutMs) ?? positive(options.timeoutMs) ?? MODERATION_TIMEOUT_MS;
+  const microBufferOverflow = closed ? 'hold' : (svc.config?.microBufferOverflow ?? 'flush_and_flag');
   const wrapped: IGuardrailService = {
     ...(svc.id !== undefined ? { id: svc.id } : {}),
     ...(svc.stages !== undefined ? { stages: svc.stages } : {}),
-    config: { ...svc.config, failClosed: closed, timeoutMs },
+    config: { ...svc.config, failClosed: closed, timeoutMs, microBufferOverflow },
   };
   const finish = (evaluation: GuardrailEvaluationResult | null, stage: GuardrailStage): GuardrailEvaluationResult | null => {
     const answer = settled(evaluation, svc.id, stage, closed);
@@ -157,6 +205,22 @@ export function withModerationPosture(svc: IGuardrailService, options: Moderatio
   };
   if (typeof svc.evaluateInput === 'function') wrapped.evaluateInput = async (payload) => finish(await svc.evaluateInput!(payload), 'input');
   if (typeof svc.evaluateOutput === 'function') wrapped.evaluateOutput = async (payload) => finish(await svc.evaluateOutput!(payload), 'output');
+  if (typeof svc.preflightOutput === 'function') {
+    wrapped.preflightOutput = async (payload) => {
+      try {
+        return settledPreflight(await svc.preflightOutput!(payload), svc.id, closed);
+      } catch {
+        guardrailLog.warn('guardrail.failed', {
+          guardrailId: safeWord(svc.id),
+          stage: 'output',
+          posture: closed ? 'closed' : 'open',
+          cause: 'error',
+        });
+        if (!closed) return null;
+        return { decision: 'hold', handle: { preflightError: true, cause: 'error' } };
+      }
+    };
+  }
   if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
     wrapped.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
   }
@@ -173,6 +237,7 @@ export function namedGuard(svc: IGuardrailService, index: number): IGuardrailSer
   };
   if (typeof svc.evaluateInput === 'function') named.evaluateInput = (payload) => svc.evaluateInput!(payload);
   if (typeof svc.evaluateOutput === 'function') named.evaluateOutput = (payload) => svc.evaluateOutput!(payload);
+  if (typeof svc.preflightOutput === 'function') named.preflightOutput = (payload) => svc.preflightOutput!(payload);
   if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
     named.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
   }

@@ -122,6 +122,79 @@ describe('SpendBudget', () => {
     budget.recordExternal(0.0095, 'stt');
     expect(() => budget.assertCanSpend(0.001, 0, 'next')).toThrow(CostCapExceededError);
   });
+
+  it('counts reserveInFlight tokens and USD in assertCanSpend and releases idempotently', () => {
+    const budget = new SpendBudget({ maxCostUSD: 0.01, maxTotalTokens: 1000 });
+    const releaseA = budget.reserveInFlight(0.007, 700);
+    // Concurrent call that would pass either the USD or token cap with the in-flight reservation is refused
+    expect(() => budget.assertCanSpend(0.004, 100, 'concurrent.usd')).toThrow(CostCapExceededError);
+    expect(() => budget.assertCanSpend(0.001, 400, 'concurrent.tokens')).toThrow(CostCapExceededError);
+    // A small call that still fits alongside the reservation passes
+    expect(() => budget.assertCanSpend(0.002, 200, 'concurrent.fits')).not.toThrow();
+
+    // Overlapping second reservation + idempotent double-release on A never frees B
+    const releaseB = budget.reserveInFlight(0.002, 200);
+    releaseA();
+    releaseA();
+    expect(() => budget.assertCanSpend(0.009, 100, 'still.held.by.b')).toThrow(CostCapExceededError);
+    expect(() => budget.assertCanSpend(0.001, 850, 'tokens.held.by.b')).toThrow(CostCapExceededError);
+    expect(() => budget.assertCanSpend(0.007, 700, 'fits.with.b')).not.toThrow();
+
+    // Releasing B restores full capacity with zero floating-point drift
+    releaseB();
+    expect(() => budget.assertCanSpend(0.01, 1000, 'full.capacity')).not.toThrow();
+    expect(budget.tokensUsed()).toBe(0);
+    expect(budget.spentUSD()).toBe(0);
+  });
+
+  it('propagates reserveInFlight through parent chains and bothBudgets without double-counting shared ancestors', () => {
+    const sharedParent = new SpendBudget({ maxCostUSD: 0.02, maxTotalTokens: 1000 });
+    const childA = new SpendBudget({ maxCostUSD: 0.02, maxTotalTokens: 1000, parent: sharedParent });
+    const childB = new SpendBudget({ maxCostUSD: 0.02, maxTotalTokens: 1000, parent: sharedParent });
+    const combined = bothBudgets(childA, childB);
+
+    const release = combined.reserveInFlight(0.012, 600);
+    // Shared parent was reserved once (600 tokens, $0.012), NOT twice (1200 tokens, $0.024)
+    expect(() => sharedParent.assertCanSpend(0.008, 400, 'fits.once')).not.toThrow();
+    expect(() => sharedParent.assertCanSpend(0.009, 100, 'over.usd')).toThrow(CostCapExceededError);
+    expect(() => sharedParent.assertCanSpend(0.001, 401, 'over.tokens')).toThrow(CostCapExceededError);
+    expect(() => childA.assertCanSpend(0.001, 401, 'childA.over')).toThrow(CostCapExceededError);
+    expect(() => childB.assertCanSpend(0.001, 401, 'childB.over')).toThrow(CostCapExceededError);
+
+    release();
+    expect(() => sharedParent.assertCanSpend(0.02, 1000, 'freed')).not.toThrow();
+  });
+
+  it('applies reserveInFlight to cumulative session/daily caps without inflating the single-operation cap', () => {
+    const guard = new CostGuard({
+      maxSingleOperationCostUsd: 0.01,
+      maxSessionCostUsd: 0.02,
+      maxDailyCostUsd: 0.025,
+    });
+    const parentBudget = new SpendBudget({ maxCostUSD: 0.02, guard, budgetId: 'op-parent' });
+    const childBudget = new SpendBudget({ maxCostUSD: 0.02, parent: parentBudget });
+
+    // First $0.006 call is reserved in-flight
+    const release1 = childBudget.reserveInFlight(0.006, 100);
+    // Second concurrent $0.006 call fits both the $0.01 single-operation cap ($0.006 <= $0.01)
+    // and the $0.02 cumulative session cap ($0.012 <= $0.02)
+    expect(() => childBudget.assertCanSpend(0.006, 100, 'second.concurrent')).not.toThrow();
+
+    const release2 = childBudget.reserveInFlight(0.006, 100);
+    // Third $0.009 call fits single-operation cap ($0.009 <= $0.01) but fails cumulative session cap ($0.021 > $0.02)
+    expect(thrownBy(() => childBudget.assertCanSpend(0.009, 100, 'third.session'))).toMatchObject({
+      name: 'CostCapExceededError',
+      capType: 'session',
+    });
+    // Single $0.011 call still fails the single-operation cap even when cumulative session has room
+    release2();
+    expect(thrownBy(() => childBudget.assertCanSpend(0.011, 100, 'too.big.single'))).toMatchObject({
+      name: 'CostCapExceededError',
+      capType: 'single_operation',
+    });
+
+    release1();
+  });
 });
 
 describe('bothBudgets', () => {

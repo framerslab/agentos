@@ -198,6 +198,39 @@ describe('generateObject', () => {
     }
   });
 
+  it('forwards usageLedger through generateText and records usage into SqlUsageLedger on every attempt', async () => {
+    hoisted.generateCompletion
+      .mockResolvedValueOnce(mockResponse('not valid json', { promptTokens: 12, completionTokens: 4, totalTokens: 16 }))
+      .mockResolvedValueOnce(mockResponse('{"name": "Alice", "age": 28}', { promptTokens: 18, completionTokens: 6, totalTokens: 24 }));
+
+    const { resolveStorageAdapter } = await import('@framers/sql-storage-adapter');
+    const { SqlUsageLedger, getRecordedAgentOSUsage } = await import('../usageLedger.js');
+    const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+    try {
+      const ledger = new SqlUsageLedger(db);
+      const res = await generateObject({
+        schema: personSchema,
+        prompt: 'Extract person info',
+        maxRetries: 1,
+        usageLedger: { ledger, sessionId: 'obj-ledger-session', source: 'premise_verifier' },
+      });
+      expect(res.object).toEqual({ name: 'Alice', age: 28 });
+
+      const agg = await getRecordedAgentOSUsage({ ledger, sessionId: 'obj-ledger-session' });
+      expect(agg).toMatchObject({
+        calls: 2,
+        promptTokens: 30,
+        completionTokens: 10,
+        totalTokens: 40,
+      });
+      const events = await ledger.readAll();
+      expect(events).toHaveLength(2);
+      expect(events.every((e) => e.source === 'premise_verifier' && e.sessionId === 'obj-ledger-session')).toBe(true);
+    } finally {
+      await db.close();
+    }
+  });
+
   it('omits sessionId from provider options when the caller did not set it', async () => {
     hoisted.generateCompletion.mockResolvedValue(mockResponse('{"name": "Alice", "age": 28}'));
 

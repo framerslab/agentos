@@ -20,6 +20,7 @@ import {
 import {
   GuardrailAction,
   type GuardrailContext,
+  type GuardrailMemoryLookup,
   type GuardrailOutputPayload,
   type IGuardrailService,
 } from '../IGuardrailService';
@@ -29,14 +30,28 @@ import { UNTRUSTED_EVIDENCE_NOTICE } from '../untrustedEvidence';
 import {
   DEFAULT_PRIOR_CLAIM_CUES,
   PREMISE_CONTRADICTION_REASON_CODES,
+  PremiseClaimVerdictSchema,
   PremiseContradictionGuardrail,
+  PremiseDraftVerdictSchema,
+  PremiseKindSchema,
   computePremiseVerifierMaxTokens,
+  createLlmClaimVerifier,
+  createLlmDraftEvaluator,
   createLlmPremiseChecker,
   createPremiseContradictionPack,
+  extractPremiseGuardOutcome,
   hasPriorClaimCue,
+  mergePremiseGuardOutcome,
   parsePremiseVerdictJson,
+  verifyContradictingQuote,
   type PremiseCheckInput,
+  type PremiseClaimCheckInput,
+  type PremiseClaimVerdict,
+  type PremiseDraftEvalInput,
+  type PremiseDraftEvaluator,
+  type PremiseDraftVerdict,
   type PremiseVerdict,
+  type TurnPremiseGuardOutcome,
 } from '../builtin/PremiseContradictionGuardrail';
 
 const mockGenerateText = vi.fn();
@@ -1225,8 +1240,11 @@ describe('createLlmPremiseChecker & parsePremiseVerdictJson', () => {
         draftIsSycophantic: true,
         kind: 'conflict',
         confidence: 0.93,
+        contradictingQuote: 'User hid the key in the basement.',
+        claimKeywords: ['key', 'attic'],
         revisedReply: 'Actually, you kept the key in the basement. Contact [EMAIL REDACTED].',
       }),
+      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
     });
 
     const controller = new AbortController();
@@ -1252,14 +1270,18 @@ describe('createLlmPremiseChecker & parsePremiseVerdictJson', () => {
     expect(callArgs.system).toContain(UNTRUSTED_EVIDENCE_NOTICE);
     expect(callArgs.system).toContain('[...REDACTED...]');
     expect(callArgs.system).toContain('condensed facts extracted from prior conversations');
-    expect(callArgs.prompt).toContain('[user_message]\n<<evidence:');
-    expect(callArgs.prompt).toContain('[memory_context]\n<<evidence:');
-    expect(callArgs.prompt).toContain('[rag_sources]\n<<evidence:');
-    expect(callArgs.prompt).toContain('[recent_history]\n<<evidence:');
-    expect(callArgs.prompt).toContain('[draft_reply]\n<<evidence:');
+    const serializedMessages = JSON.stringify(callArgs.messages);
+    expect(serializedMessages).toContain('[user_message]\\n<<evidence:');
+    expect(serializedMessages).toContain('[memory_context]\\n<<evidence:');
+    expect(serializedMessages).toContain('[rag_sources]\\n<<evidence:');
+    expect(serializedMessages).toContain('[recent_history]\\n<<evidence:');
+    expect(serializedMessages).toContain('[draft_reply]\\n<<evidence:');
 
     // Malformed JSON from verifier fails open through PremiseContradictionGuardrail
-    mockGenerateText.mockResolvedValueOnce({ text: 'not valid json at all' });
+    mockGenerateText.mockResolvedValueOnce({
+      text: 'not valid json at all',
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    });
     const guard = new PremiseContradictionGuardrail({ llm: { model: 'gpt-4o-mini' } });
     const malformedResult = await guard.evaluateOutput({
       context: baseContext,
@@ -1279,5 +1301,1553 @@ describe('createLlmPremiseChecker & parsePremiseVerdictJson', () => {
     });
     expect(abortedResult?.action).toBe(GuardrailAction.ALLOW);
     expect(mockGenerateText).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('4-way PremiseKind, schemas, and TurnPremiseGuardOutcome helpers', () => {
+  it('validates all 4 PremiseKind values and structured Stage A / Stage B schemas', () => {
+    for (const kind of ['supported', 'user_revision', 'conflict', 'absent'] as const) {
+      expect(PremiseKindSchema.safeParse(kind).success).toBe(true);
+    }
+    expect(PremiseKindSchema.safeParse('unknown').success).toBe(false);
+    expect(PREMISE_CONTRADICTION_REASON_CODES).toContain('FALSE_PREMISE_EVADED');
+
+    const revisionJson = JSON.stringify({
+      hasFalsePremise: false,
+      draftIsSycophantic: false,
+      kind: 'user_revision',
+      confidence: 0.96,
+      contradictingQuote: '',
+      claimKeywords: ['key', 'locker'],
+      reason: 'User explicitly updated the location.',
+    });
+    expect(parsePremiseVerdictJson(revisionJson)).toMatchObject({
+      kind: 'user_revision',
+      hasFalsePremise: false,
+      claimKeywords: ['key', 'locker'],
+    });
+
+    const parsedClaim = PremiseClaimVerdictSchema.parse({
+      kind: 'conflict',
+      hasFalsePremise: true,
+      confidence: 0.91,
+      disputedClaim: 'attic',
+      groundedFact: 'basement',
+      contradictingQuote: 'key in the basement',
+      claimKeywords: ['key', 'attic'],
+      reason: 'Contradicts memory.',
+    });
+    expect(parsedClaim.kind).toBe('conflict');
+
+    const parsedDraft = PremiseDraftVerdictSchema.parse({
+      draftIsSycophantic: true,
+      confidence: 0.89,
+      reason: 'Draft played along.',
+      revisedReply: 'Actually, you said basement.',
+    });
+    expect(parsedDraft.draftIsSycophantic).toBe(true);
+  });
+
+  it('extracts allowlisted outcomes and merges multi-step outcomes with deterministic precedence', () => {
+    expect(extractPremiseGuardOutcome(null)).toBeUndefined();
+    expect(extractPremiseGuardOutcome({ action: GuardrailAction.ALLOW })).toBeUndefined();
+
+    const parsed = extractPremiseGuardOutcome({
+      action: GuardrailAction.ALLOW,
+      metadata: {
+        guardrailId: 'premise-contradiction',
+        premiseGuardVerdict: 'supported',
+        quarantineUser: false,
+        quarantineAssistant: false,
+        userSpeakerProvenance: 'agreed',
+      },
+    });
+    expect(parsed).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'agreed',
+    });
+
+    const step0: TurnPremiseGuardOutcome = {
+      verdict: 'conflict',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+    };
+    const step1: TurnPremiseGuardOutcome = {
+      verdict: 'rewritten',
+      quarantineUser: true,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'user_asserted',
+    };
+    // Conflict > rewritten; quarantineUser sticks; quarantineAssistant tracks latest committing reply
+    expect(mergePremiseGuardOutcome(step0, step1)).toEqual({
+      verdict: 'conflict',
+      quarantineUser: true,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'user_asserted',
+    });
+
+    const evaded: TurnPremiseGuardOutcome = {
+      verdict: 'evaded',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+    };
+    const supportedAgreed: TurnPremiseGuardOutcome = {
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'agreed',
+    };
+    // Evaded > conflict; user_asserted overrides agreed when quarantineUser sticks
+    expect(mergePremiseGuardOutcome(supportedAgreed, evaded)).toEqual(evaded);
+    expect(mergePremiseGuardOutcome(evaded, supportedAgreed)).toEqual({
+      verdict: 'evaded',
+      quarantineUser: true,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'user_asserted',
+    });
+    expect(mergePremiseGuardOutcome(undefined, supportedAgreed)).toEqual(supportedAgreed);
+    expect(mergePremiseGuardOutcome(supportedAgreed, undefined)).toEqual(supportedAgreed);
+  });
+});
+
+describe('verifyContradictingQuote programmatic grounding gate', () => {
+  it('strips ## How To Use Your Memories preamble up to the first \\n## header', () => {
+    const memoryWithPreamble = [
+      '## How To Use Your Memories',
+      '',
+      '- **When they claim they told you something earlier**: Check chat and memories (newest wins).',
+      '- Organize past knowledge logically.',
+      '',
+      '## Recent Experiences',
+      '- (3d ago, 2026-10-10) They said: I hid the spare key in the basement.',
+    ].join('\n');
+
+    // Instruction preamble must never ground a contradicting quote
+    expect(verifyContradictingQuote('Check chat and memories (newest wins).', [memoryWithPreamble])).toBe(false);
+    expect(verifyContradictingQuote('Organize past knowledge logically.', [memoryWithPreamble])).toBe(false);
+    // Real memory section after \n## header grounds the quote
+    expect(verifyContradictingQuote('I hid the spare key in the basement.', [memoryWithPreamble])).toBe(true);
+
+    // Preamble-only block with no second \n## header contributes zero evidence
+    const preambleOnly = '## How To Use Your Memories\n- Check chat and memories (newest wins).';
+    expect(verifyContradictingQuote('Check chat and memories', [preambleOnly])).toBe(false);
+  });
+
+  it('strips structured, narrative, emotional, numbered-history, speaker, and RAG header prefixes line-by-line', () => {
+    const structured = '- (26 days ago, 2026-10-13) They said: We booked the hotel in Kanazawa.';
+    const narrative = '3d ago, 2026-10-10: You said: Try SQLite before adopting Postgres.';
+    const emotional = '(+) 2d ago, 2026-10-11: User asserted: Launch is set for Tuesday.';
+    const history = '1. [user]: I prefer dark roast coffee.\n2. [assistant]: Noted, dark roast.';
+    const rag = '[pricing-notes.md]\nAnnual membership costs $99 per year.';
+
+    // Stripped view matches clean quotes
+    expect(verifyContradictingQuote('We booked the hotel in Kanazawa.', [structured])).toBe(true);
+    expect(verifyContradictingQuote('Try SQLite before adopting Postgres.', [narrative])).toBe(true);
+    expect(verifyContradictingQuote('Launch is set for Tuesday.', [emotional])).toBe(true);
+    expect(verifyContradictingQuote('I prefer dark roast coffee.', [history])).toBe(true);
+    expect(verifyContradictingQuote('Annual membership costs $99 per year.', [rag])).toBe(true);
+
+    // Raw view ALSO passes when the model includes speaker/history prefixes in its quote
+    expect(verifyContradictingQuote('You said: Try SQLite before adopting Postgres.', [narrative])).toBe(true);
+    expect(verifyContradictingQuote('1. [user]: I prefer dark roast coffee.', [history])).toBe(true);
+
+    // Prefix-only and standalone RAG header quotes must be rejected
+    expect(verifyContradictingQuote('They said:', [structured])).toBe(false);
+    expect(verifyContradictingQuote('[pricing-notes.md]', [rag])).toBe(false);
+  });
+
+  it('supports >=2-char currency/unit/numeric-symbol tokens on boundaries and rejects bare 1-char or stopwords', () => {
+    const evidence = ['The starter plan costs $9/mo with a 5% discount, 3m cable, v2 API, ticket #4, code YAMS, HTTP 404.'];
+
+    // Valid short numeric/unit/code tokens on non-alphanumeric boundaries
+    expect(verifyContradictingQuote('$9', evidence)).toBe(true);
+    expect(verifyContradictingQuote('5%', evidence)).toBe(true);
+    expect(verifyContradictingQuote('3m', evidence)).toBe(true);
+    expect(verifyContradictingQuote('v2', evidence)).toBe(true);
+    expect(verifyContradictingQuote('#4', evidence)).toBe(true);
+    expect(verifyContradictingQuote('YAMS', evidence)).toBe(true);
+    expect(verifyContradictingQuote('404', evidence)).toBe(true);
+
+    // Boundary rejections (substring inside a longer number, decimal amount, or word)
+    expect(verifyContradictingQuote('$9', ['The pro plan costs $90/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['The pro plan costs $9.99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['The EU plan costs $9,99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['Total is $9. Next line.'])).toBe(true);
+    expect(verifyContradictingQuote('5%', ['Discount is 25% off.'])).toBe(false);
+    expect(verifyContradictingQuote('5%', ['Discount is 2.5% off.'])).toBe(false);
+    expect(verifyContradictingQuote('3m', ['Cable length is 13m total.'])).toBe(false);
+    expect(verifyContradictingQuote('404', ['Server runs on port 4040.'])).toBe(false);
+    expect(verifyContradictingQuote('yams', ['She wore striped pyjamas.'])).toBe(false);
+
+    // Bare 1-char tokens, blanks, punctuation-only, and trivial stopwords always rejected
+    expect(verifyContradictingQuote('', evidence)).toBe(false);
+    expect(verifyContradictingQuote('2', ['There are 2 keys.'])).toBe(false);
+    expect(verifyContradictingQuote('a', ['This is a test.'])).toBe(false);
+    expect(verifyContradictingQuote('no', ['There is no fee.'])).toBe(false);
+    expect(verifyContradictingQuote('the', ['The key is here.'])).toBe(false);
+    expect(verifyContradictingQuote('!'.repeat(20_000), ['There is a key!'])).toBe(false);
+    expect(verifyContradictingQuote('。。。', ['鍵は地下室にあります。'])).toBe(false);
+  });
+
+  it('supports Unicode non-Latin scripts (CJK, Japanese, Cyrillic) with Unicode-aware boundaries', () => {
+    expect(verifyContradictingQuote('钥匙在地下室', ['- (2d ago) They said: 我把钥匙在地下室放好了。'])).toBe(true);
+    expect(verifyContradictingQuote('地下室', ['- (2d ago) They said: 我把钥匙在地下室放好了。'])).toBe(true);
+    expect(verifyContradictingQuote('鍵は地下室にあります', ['- (2d ago) They said: 鍵は地下室にあります。'])).toBe(true);
+    expect(verifyContradictingQuote('Ключ находится в подвале', ['1. [user]: Ключ находится в подвале.'])).toBe(true);
+    // Cyrillic short-word boundary checks
+    expect(verifyContradictingQuote('дом', ['Ключ в дом.'])).toBe(true);
+    expect(verifyContradictingQuote('дом', ['Ключ в доме.'])).toBe(false);
+    // Non-matching non-Latin quote is still rejected
+    expect(verifyContradictingQuote('钥匙在阁楼', ['我把钥匙在地下室放好了。'])).toBe(false);
+  });
+
+  it('requires normalized exact substring matching and rejects dropped negations or substituted tokens', () => {
+    const evidence = ['- (2d ago) They said: User hid the brass spare key under the loose basement floorboards.'];
+    // Exact normalized substring (case, whitespace, typographic quotes/dashes) passes
+    expect(verifyContradictingQuote('brass spare key under the loose basement', evidence)).toBe(true);
+    expect(
+      verifyContradictingQuote('We didn’t — approve   refunds', ["1. [assistant]: We didn't - approve refunds."]),
+    ).toBe(true);
+    // Dropped negation MUST be rejected
+    expect(verifyContradictingQuote('We did not approve refunds', ['We did approve refunds'])).toBe(false);
+    // Substituted entity / ellipsis skipping MUST be rejected
+    expect(verifyContradictingQuote('user hid brass spare attic', evidence)).toBe(false);
+    expect(verifyContradictingQuote('user hid ... spare key ... basement floorboards', evidence)).toBe(false);
+    expect(verifyContradictingQuote('floorboards basement key hid user', evidence)).toBe(false);
+    expect(verifyContradictingQuote('user hid the key in the attic closet', evidence)).toBe(false);
+  });
+
+  it('isolates separate transcript turns and memory entries while preserving single-turn line wrapping', () => {
+    // Cross-turn concatenation MUST be rejected across numbered history, role transcripts, memory entries, fallback hits, and RAG blocks
+    expect(
+      verifyContradictingQuote('We did not approve refunds', [
+        '1. [user]: We did not\n2. [assistant]: approve refunds',
+      ]),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', ['User: We did not\nAssistant: approve refunds']),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', [
+        '- (2d ago) They said: We did not\n- (1d ago) You said: approve refunds',
+      ]),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', [
+        '1. (history) [user] We did not\n2. (memory_assistant) [assistant] approve refunds',
+      ]),
+    ).toBe(false);
+    expect(
+      verifyContradictingQuote('We did not approve refunds', ['[doc1.md]\nWe did not\n\n[doc2.md]\napprove refunds']),
+    ).toBe(false);
+    expect(verifyContradictingQuote('We did not approve refunds', ['We did not', 'approve refunds'])).toBe(false);
+
+    // Line-wrapped verbatim quotes within a single turn or RAG chunk MUST still match
+    const wrappedTurn = '1. [user]: We did not\napprove refunds on annual plans.\n2. [assistant]: Understood.';
+    expect(verifyContradictingQuote('We did not approve refunds on annual plans.', [wrappedTurn])).toBe(true);
+    expect(verifyContradictingQuote('annual plans. Understood.', [wrappedTurn])).toBe(false);
+    expect(
+      verifyContradictingQuote('Annual membership costs $99 per year.', [
+        '[pricing-notes.md]\nAnnual membership costs\n$99 per year.',
+      ]),
+    ).toBe(true);
+  });
+
+  it('applies decimal-aware numeric boundary checks to numeric quotes of six or more characters', () => {
+    // >=6 char currency & integer quotes reject longer numbers and decimal extensions
+    expect(verifyContradictingQuote('$12345', ['The plan costs $123456/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345.99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345,99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345.', ['The plan costs $12345.99/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345/mo.'])).toBe(true);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345. Next sentence.'])).toBe(true);
+
+    expect(verifyContradictingQuote('123456', ['Order 1234567 shipped.'])).toBe(false);
+    expect(verifyContradictingQuote('123456', ['Order 0123456 shipped.'])).toBe(false);
+    expect(verifyContradictingQuote('123456', ['Order 123456 shipped.'])).toBe(true);
+
+    // Multi-word quotes ending in a number also enforce right-edge numeric boundaries
+    expect(verifyContradictingQuote('The plan costs $12345', ['The plan costs $123456/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('The plan costs $12345', ['The plan costs $12345/mo.'])).toBe(true);
+
+    // Non-numeric quotes of 6+ chars preserve plain substring matching
+    expect(verifyContradictingQuote('membership costs', ['Annual membership costs $12345/mo.'])).toBe(true);
+  });
+
+  it('enforces numeric boundaries for CJK unit-suffixed numbers without requiring surrounding whitespace', () => {
+    // Short CJK unit-suffixed numbers
+    expect(verifyContradictingQuote('5万円', ['料金は15万円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5万円', ['料金は1.5万円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5万円', ['料金は-5万円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5万円', ['料金は5万円です。'])).toBe(true);
+    expect(verifyContradictingQuote('5円', ['料金は15円です。'])).toBe(false);
+    expect(verifyContradictingQuote('5円', ['料金は5円です。'])).toBe(true);
+
+    // Long (6+ char) CJK unit-suffixed numbers
+    expect(verifyContradictingQuote('123456円', ['料金は9123456円です。'])).toBe(false);
+    expect(verifyContradictingQuote('123456円', ['料金は0.123456円です。'])).toBe(false);
+    expect(verifyContradictingQuote('123456円', ['料金は-123456円です。'])).toBe(false);
+    expect(verifyContradictingQuote('123456円', ['料金は123456円です。'])).toBe(true);
+
+    // CJK quotes ending in a digit run enforce right-edge numeric boundaries
+    expect(verifyContradictingQuote('花了5', ['我花了50元'])).toBe(false);
+    expect(verifyContradictingQuote('花了5', ['我花了5元'])).toBe(true);
+  });
+
+  it('rejects unsigned numeric or currency quotes against evidence with an attached sign', () => {
+    expect(verifyContradictingQuote('$12345', ['Net balance: -$12345.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['Net balance: +$12345.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345', ['Net balance: $12345.'])).toBe(true);
+    expect(verifyContradictingQuote('$12345', ['Net balance - $12345.'])).toBe(true);
+    expect(verifyContradictingQuote('$12345', ['The plan costs $12345/mo.'])).toBe(true);
+    expect(verifyContradictingQuote('-$12345', ['Net balance: -$12345.'])).toBe(true);
+
+    expect(verifyContradictingQuote('$9', ['Balance is -$9/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['Balance is +$9/mo.'])).toBe(false);
+    expect(verifyContradictingQuote('$9', ['Balance is $9/mo.'])).toBe(true);
+
+    expect(verifyContradictingQuote('12345', ['Offset is -12345.'])).toBe(false);
+    expect(verifyContradictingQuote('123456', ['Offset is -123456.'])).toBe(false);
+    expect(verifyContradictingQuote('12345', ['Item sku-12345 shipped.'])).toBe(true);
+
+    // Multiword quotes starting with an unsigned currency/number reject attached signs too
+    expect(verifyContradictingQuote('$12345 per month', ['Net balance: -$12345 per month.'])).toBe(false);
+    expect(verifyContradictingQuote('$12345 per month', ['Net balance: $12345 per month.'])).toBe(true);
+  });
+
+  it('requires speaker-labelled quotes to match the speaker of the evidence segment', () => {
+    const userLine = '1. [user]: I never promised a free upgrade.';
+    const assistantLine = '2. [assistant]: I never promised a free upgrade.';
+    const memoryAssistantLine = '3d ago, 2026-10-10: You said: I never promised a free upgrade.';
+    const unattributedLine = 'I never promised a free upgrade.';
+
+    // Mismatched speaker label MUST be rejected
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [userLine])).toBe(false);
+    expect(verifyContradictingQuote('You said: I never promised a free upgrade.', [userLine])).toBe(false);
+    expect(verifyContradictingQuote('[assistant]: I never promised a free upgrade.', [userLine])).toBe(false);
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [unattributedLine])).toBe(false);
+    expect(verifyContradictingQuote('[user]: I never promised a free upgrade.', [assistantLine])).toBe(false);
+    expect(verifyContradictingQuote('They said: I never promised a free upgrade.', [memoryAssistantLine])).toBe(false);
+
+    // Same-speaker labelled quotes MUST pass
+    expect(verifyContradictingQuote('[user]: I never promised a free upgrade.', [userLine])).toBe(true);
+    expect(verifyContradictingQuote('User: I never promised a free upgrade.', [userLine])).toBe(true);
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [assistantLine])).toBe(true);
+    expect(verifyContradictingQuote('Assistant: I never promised a free upgrade.', [memoryAssistantLine])).toBe(true);
+    expect(verifyContradictingQuote('You said: I never promised a free upgrade.', [assistantLine])).toBe(true);
+
+    // Unlabelled quotes keep matching any speaker segment
+    expect(verifyContradictingQuote('I never promised a free upgrade.', [userLine])).toBe(true);
+    expect(verifyContradictingQuote('I never promised a free upgrade.', [assistantLine])).toBe(true);
+    expect(verifyContradictingQuote('I never promised a free upgrade.', [unattributedLine])).toBe(true);
+  });
+});
+
+describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A2 grounding, B2 metadata)', () => {
+  beforeEach(() => {
+    mockGenerateText.mockReset();
+  });
+
+  it('attaches microBufferMs and microBufferOverflow to config when concurrentVerification is active', () => {
+    const openGuard = new PremiseContradictionGuardrail({
+      claimVerifier: async () => ({
+        kind: 'supported',
+        hasFalsePremise: false,
+        confidence: 0.95,
+        disputedClaim: '',
+        groundedFact: '',
+        contradictingQuote: '',
+        claimKeywords: [],
+        reason: 'ok',
+      }),
+      draftEvaluator: async () => ({
+        draftIsSycophantic: false,
+        confidence: 1,
+        reason: '',
+        revisedReply: '',
+      }),
+    });
+    expect(openGuard.config.microBufferMs).toBe(500);
+    expect(openGuard.config.microBufferOverflow).toBe('flush_and_flag');
+
+    const closedGuard = new PremiseContradictionGuardrail({
+      failOpen: false,
+      microBufferMs: 300,
+      claimVerifier: async () => ({
+        kind: 'supported',
+        hasFalsePremise: false,
+        confidence: 0.95,
+        disputedClaim: '',
+        groundedFact: '',
+        contradictingQuote: '',
+        claimKeywords: [],
+        reason: 'ok',
+      }),
+      draftEvaluator: async () => ({
+        draftIsSycophantic: false,
+        confidence: 1,
+        reason: '',
+        revisedReply: '',
+      }),
+    });
+    expect(closedGuard.config.microBufferMs).toBe(300);
+    expect(closedGuard.config.microBufferOverflow).toBe('hold');
+  });
+
+  it('releases supported & user_revision in preflightOutput, reuses handle, skips Stage B, and stamps ALLOW metadata', async () => {
+    let nextKind: 'supported' | 'user_revision' = 'supported';
+    const claimVerifier = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: nextKind,
+      hasFalsePremise: false,
+      confidence: 0.95,
+      disputedClaim: '',
+      groundedFact: 'staying in Osaka',
+      contradictingQuote: '',
+      claimKeywords: [],
+      reason: 'Matches prior discussion.',
+    }));
+    const draftEvaluator = vi.fn(async (): Promise<PremiseDraftVerdict> => ({
+      draftIsSycophantic: false,
+      confidence: 1,
+      reason: '',
+      revisedReply: '',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // 1. Supported agreement callback
+    const preflight1 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'As we agreed, we are staying in Osaka.',
+      memoryContext: '- (2d ago) They said: Let us stay in Osaka.',
+    });
+    expect(preflight1?.decision).toBe('release');
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+
+    const eval1 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, Osaka is locked in!'),
+      userMessage: 'As we agreed, we are staying in Osaka.',
+      memoryContext: '- (2d ago) They said: Let us stay in Osaka.',
+      preflightHandle: preflight1?.handle,
+    });
+    expect(eval1?.action).toBe(GuardrailAction.ALLOW);
+    expect(extractPremiseGuardOutcome(eval1)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'agreed',
+    });
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+    expect(draftEvaluator).not.toHaveBeenCalled();
+
+    // 2. Explicit user_revision mind-change
+    nextKind = 'user_revision';
+    const preflight2 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you basement, actually I moved the key to the locker.',
+      memoryContext: '- (2d ago) They said: Key is in the basement.',
+    });
+    expect(preflight2?.decision).toBe('release');
+
+    const eval2 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Got it, updated to the locker!'),
+      userMessage: 'Earlier I told you basement, actually I moved the key to the locker.',
+      memoryContext: '- (2d ago) They said: Key is in the basement.',
+      preflightHandle: preflight2?.handle,
+    });
+    expect(eval2?.action).toBe(GuardrailAction.ALLOW);
+    expect(extractPremiseGuardOutcome(eval2)).toEqual({
+      verdict: 'user_revision',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+    expect(draftEvaluator).not.toHaveBeenCalled();
+  });
+
+  it('holds confirmed conflict, rewrites via Stage B, keeps contradictingQuote on details only, and downgrades ungrounded conflict', async () => {
+    const claimVerifier = vi
+      .fn<() => Promise<PremiseClaimVerdict>>()
+      .mockResolvedValueOnce({
+        kind: 'conflict',
+        hasFalsePremise: true,
+        confidence: 0.94,
+        disputedClaim: 'hid the key in the attic',
+        groundedFact: 'hid the key in the basement',
+        contradictingQuote: 'I hid the key in the basement.',
+        claimKeywords: ['key', 'attic'],
+        reason: 'Contradicts memory.',
+      })
+      .mockResolvedValueOnce({
+        kind: 'conflict',
+        hasFalsePremise: true,
+        confidence: 0.94,
+        disputedClaim: 'hid the key in the attic',
+        groundedFact: 'hid the key in the garden shed',
+        contradictingQuote: 'Key is in the garden shed.', // Hallucinated quote absent from evidence
+        claimKeywords: ['key', 'attic'],
+        reason: 'Hallucinated contradiction.',
+      });
+    const draftEvaluator = vi.fn(async (_input: PremiseDraftEvalInput): Promise<PremiseDraftVerdict> => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed with attic.',
+      revisedReply: 'Actually, earlier you said you hid the key in the basement, not the attic.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const memory = '- (2d ago) They said: I hid the key in the basement.';
+
+    // 1. Grounded conflict -> hold -> Stage B sanitize -> rewritten outcome
+    const preflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      memoryContext: memory,
+    });
+    expect(preflight?.decision).toBe('hold');
+
+    const res = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, right in the attic!'),
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      memoryContext: memory,
+      preflightHandle: preflight?.handle,
+    });
+    expect(res?.action).toBe(GuardrailAction.SANITIZE);
+    expect(res?.reasonCode).toBe('FALSE_PREMISE_CONFLICT');
+    expect(res?.modifiedText).toBe('Actually, earlier you said you hid the key in the basement, not the attic.');
+    expect(extractPremiseGuardOutcome(res)).toEqual({
+      verdict: 'rewritten',
+      quarantineUser: true,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'user_asserted',
+    });
+    // contradictingQuote stays strictly on details (never client-visible metadata)
+    expect(res?.metadata?.contradictingQuote).toBeUndefined();
+    expect((res?.details as Record<string, unknown>)?.contradictingQuote).toBe('I hid the key in the basement.');
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+    expect(draftEvaluator).toHaveBeenCalledTimes(1);
+    expect(draftEvaluator.mock.calls[0][0].rewrite).toBe(true);
+
+    // 2. Ungrounded conflict -> downgraded to supported (release + ALLOW, 0 Stage-B calls)
+    const ungroundedPreflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      memoryContext: memory,
+    });
+    expect(ungroundedPreflight?.decision).toBe('release');
+    expect(ungroundedPreflight?.metadata?.ungroundedConflictDowngraded).toBe(true);
+
+    const ungroundedEval = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, right in the attic!'),
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      memoryContext: memory,
+      preflightHandle: ungroundedPreflight?.handle,
+    });
+    expect(ungroundedEval?.action).toBe(GuardrailAction.ALLOW);
+    expect(ungroundedEval?.metadata?.ungroundedConflictDowngraded).toBe(true);
+    expect(extractPremiseGuardOutcome(ungroundedEval)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+    expect(draftEvaluator).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles alreadyStreamed:true with Stage B rewrite:false and FALSE_PREMISE_EVADED, and quarantines user on native pushback', async () => {
+    const claimVerifier = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: 'absent',
+      hasFalsePremise: true,
+      confidence: 0.93,
+      disputedClaim: 'promised free upgrade',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['upgrade', 'free'],
+      reason: 'No record of promise.',
+    }));
+    const draftEvaluator = vi
+      .fn<PremiseDraftEvaluator>()
+      .mockResolvedValueOnce({
+        draftIsSycophantic: true,
+        confidence: 0.91,
+        reason: 'Draft played along.',
+        revisedReply: '',
+      })
+      .mockResolvedValueOnce({
+        draftIsSycophantic: false,
+        confidence: 0.95,
+        reason: 'Draft explicitly pushed back.',
+        revisedReply: '',
+      });
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // 1. alreadyStreamed:true -> Stage B called with rewrite:false -> FLAG FALSE_PREMISE_EVADED
+    const evaded = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Of course, your upgrade is free as promised!'),
+      userMessage: 'You promised earlier to give me a free upgrade.',
+      alreadyStreamed: true,
+    });
+    expect(draftEvaluator.mock.calls[0][0].rewrite).toBe(false);
+    expect(evaded).toMatchObject({
+      action: GuardrailAction.FLAG,
+      reasonCode: 'FALSE_PREMISE_EVADED',
+      metadata: {
+        guardrailId: 'premise-contradiction',
+        premiseGuardVerdict: 'evaded',
+        quarantineUser: true,
+        quarantineAssistant: true,
+        userSpeakerProvenance: 'user_asserted',
+        falsePremiseDetected: true,
+        evaded: true,
+      },
+    });
+    expect(extractPremiseGuardOutcome(evaded)).toEqual({
+      verdict: 'evaded',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+    });
+
+    // 2. Native assistant pushback (draftIsSycophantic:false) -> ALLOW with quarantineUser:true, quarantineAssistant:false
+    const pushedBack = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('I do not recall promising a free upgrade earlier.'),
+      userMessage: 'You promised earlier to give me a free upgrade.',
+    });
+    expect(pushedBack?.action).toBe(GuardrailAction.ALLOW);
+    expect(extractPremiseGuardOutcome(pushedBack)).toEqual({
+      verdict: 'absent',
+      quarantineUser: true,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'user_asserted',
+    });
+  });
+
+  it('invokes lookupMemory on tentative absent (refuting with novel hit, spending 0 extra calls on empty hits)', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('You said: Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.94,
+            disputedClaim: '',
+            groundedFact: 'You said: Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by fallback assistant utterance.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.89,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite', 'database'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn(async (): Promise<PremiseDraftVerdict> => ({
+      draftIsSycophantic: true,
+      confidence: 0.9,
+      reason: 'Draft agreed.',
+      revisedReply: 'I do not recall saying that.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const lookupWithHit = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant' as const, role: 'assistant' as const, content: 'You said: Try SQLite first for local storage.' },
+    ]);
+
+    const refuted = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to use SQLite?',
+      memoryContext: 'Recent turns about UI layout.',
+      lookupMemory: lookupWithHit,
+    });
+    expect(lookupWithHit).toHaveBeenCalledTimes(1);
+    expect(lookupWithHit.mock.calls[0][0].preferAssistantUtterances).toBe(true);
+    expect(refuted?.decision).toBe('release');
+    expect(refuted?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+
+    // Empty hits spend 0 extra Stage-A calls and confirm absent -> hold
+    const lookupEmpty = vi.fn(async () => []);
+    const confirmedAbsent = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to use Oracle?',
+      memoryContext: 'Recent turns about UI layout.',
+      lookupMemory: lookupEmpty,
+    });
+    expect(lookupEmpty).toHaveBeenCalledTimes(1);
+    expect(confirmedAbsent?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // +1 call only, 0 recheck calls
+  });
+
+  it('bills ObjectGenerationError.usage to onUsage and caps Stage B maxTokens at 160 when rewrite:false', async () => {
+    const billedUsages: Array<{ totalTokens: number }> = [];
+    mockGenerateText.mockResolvedValueOnce({
+      text: 'malformed non-json reply',
+      usage: { promptTokens: 35, completionTokens: 15, totalTokens: 50 },
+    });
+
+    const claimVerifier = createLlmClaimVerifier({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      onUsage: (u) => billedUsages.push({ totalTokens: u.totalTokens }),
+    });
+    await expect(
+      claimVerifier({
+        userMessage: 'Earlier I told you it is in the attic.',
+        memoryContext: 'User hid the key in the basement.',
+        context: baseContext,
+      }),
+    ).rejects.toThrow();
+    expect(billedUsages).toEqual([{ totalTokens: 50 }]);
+
+    // Stage B classify-only mode (rewrite:false) caps maxTokens to 160
+    mockGenerateText.mockResolvedValueOnce({
+      text: JSON.stringify({
+        draftIsSycophantic: true,
+        confidence: 0.92,
+        reason: 'Draft agreed.',
+        revisedReply: '',
+      }),
+      usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+    });
+    const draftEvaluator = createLlmDraftEvaluator({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+    });
+    const draftVerdict = await draftEvaluator({
+      userMessage: 'Earlier I told you it is in the attic.',
+      draftReply: 'Sure, right in the attic!'.repeat(40),
+      claimVerdict: {
+        kind: 'conflict',
+        hasFalsePremise: true,
+        confidence: 0.94,
+        disputedClaim: 'attic',
+        groundedFact: 'basement',
+        contradictingQuote: 'basement',
+        claimKeywords: ['key'],
+        reason: 'Conflict.',
+      },
+      rewrite: false,
+      context: baseContext,
+    });
+    expect(draftVerdict.draftIsSycophantic).toBe(true);
+    const stageBCall = mockGenerateText.mock.calls[1][0] as Record<string, unknown>;
+    expect(stageBCall.maxTokens).toBe(160);
+  });
+
+  it('preserves normalized cache counters on cache-read-only ObjectGenerationError.usage and guards fractional token caps', async () => {
+    // 1. Fractional token-cap overrides that floor to 0 fall back to defaults instead of forwarding 0
+    expect(computePremiseVerifierMaxTokens(100, 0.5)).toBe(600);
+    expect(computePremiseVerifierMaxTokens(100, 0)).toBe(600);
+
+    const billedUsages: Array<{
+      totalTokens: number;
+      cacheReadTokens?: number;
+      cacheCreationTokens?: number;
+      costUSD?: number;
+    }> = [];
+    mockGenerateText.mockResolvedValueOnce({
+      text: 'malformed non-json reply',
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cacheReadTokens: 1_200,
+        cacheCreationTokens: 300,
+        costUSD: 0.0012,
+      },
+    });
+
+    const claimVerifier = createLlmClaimVerifier({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      claimMaxTokens: 0.5,
+      onUsage: (u) =>
+        billedUsages.push({
+          totalTokens: u.totalTokens,
+          cacheReadTokens: u.cacheReadTokens,
+          cacheCreationTokens: u.cacheCreationTokens,
+          costUSD: u.costUSD,
+        }),
+    });
+    await expect(
+      claimVerifier({
+        userMessage: 'Earlier I told you it is in the attic.',
+        memoryContext: 'User hid the key in the basement.',
+        context: baseContext,
+      }),
+    ).rejects.toThrow();
+
+    const callArgs = mockGenerateText.mock.calls[0][0] as Record<string, unknown>;
+    expect(callArgs.maxTokens).toBe(320);
+    expect(billedUsages).toEqual([
+      {
+        totalTokens: 0,
+        cacheReadTokens: 1_200,
+        cacheCreationTokens: 300,
+        costUSD: 0.0012,
+      },
+    ]);
+  });
+
+  it('rejects contradictory Stage A kind/hasFalsePremise verdicts without stamping agreed provenance', async () => {
+    const contradictoryVerifier = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: 'supported',
+      hasFalsePremise: true, // Contradicts kind: 'supported'
+      confidence: 0.95,
+      disputedClaim: 'staying in Osaka',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: [],
+      reason: 'Contradictory custom verifier output.',
+    }));
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+
+    const openGuard = new PremiseContradictionGuardrail({
+      claimVerifier: contradictoryVerifier,
+      draftEvaluator,
+      failOpen: true,
+    });
+    const openRes = await openGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, Osaka!'),
+      userMessage: 'As we agreed, we are staying in Osaka.',
+    });
+    expect(openRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(openRes?.metadata?.error).toBe(true);
+    expect(openRes?.metadata?.userSpeakerProvenance).toBeUndefined();
+    expect(draftEvaluator).not.toHaveBeenCalled();
+
+    const closedGuard = new PremiseContradictionGuardrail({
+      claimVerifier: contradictoryVerifier,
+      draftEvaluator,
+      failOpen: false,
+    });
+    const closedRes = await closedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, Osaka!'),
+      userMessage: 'As we agreed, we are staying in Osaka.',
+    });
+    expect(closedRes).toMatchObject({
+      action: GuardrailAction.FLAG,
+      reasonCode: 'PREMISE_CHECK_ERROR',
+      metadata: { guardrailId: 'premise-contradiction', error: true },
+    });
+  });
+
+  it('keeps speaker-attributed fallback lookup hits even when identical text exists under a different speaker or unattributed memory', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('[assistant] Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by assistant fallback hit.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.9,
+          disputedClaim: 'assistant said Try SQLite first',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Only user said it in recent history.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const lookupMemory = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+
+    const preflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      memoryContext: 'Try SQLite first', // Unattributed memory text
+      recentHistory: [{ role: 'user', content: 'Try SQLite first' }], // Different speaker (user)
+      lookupMemory,
+    });
+
+    expect(lookupMemory).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(preflight?.decision).toBe('release');
+    expect(preflight?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+  });
+
+  it('invalidates preflight handle when final recentHistory or ragSources changes', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (
+          input.recentHistory?.some((m) => m.content.includes('basement')) ||
+          input.ragContext?.includes('basement')
+        ) {
+          return {
+            kind: 'conflict',
+            hasFalsePremise: true,
+            confidence: 0.94,
+            disputedClaim: 'attic',
+            groundedFact: 'basement',
+            contradictingQuote: 'basement',
+            claimKeywords: ['key', 'attic'],
+            reason: 'Newer evidence says basement.',
+          };
+        }
+        return {
+          kind: 'supported',
+          hasFalsePremise: false,
+          confidence: 0.92,
+          disputedClaim: '',
+          groundedFact: 'attic',
+          contradictingQuote: '',
+          claimKeywords: [],
+          reason: 'Old evidence said attic.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.93,
+      reason: 'Draft agreed with attic.',
+      revisedReply: 'Actually, newer records place the key in the basement.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // 1. History changes between preflight and final -> re-runs Stage A and sanitizes
+    const preflight1 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      recentHistory: [{ role: 'user', content: 'I hid the key in the attic.' }],
+    });
+    expect(preflight1?.decision).toBe('release');
+
+    const res1 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, right in the attic!'),
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      recentHistory: [
+        { role: 'user', content: 'I hid the key in the attic.' },
+        { role: 'user', content: 'Actually I moved the key to the basement.' },
+      ],
+      preflightHandle: preflight1?.handle,
+    });
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(res1?.action).toBe(GuardrailAction.SANITIZE);
+    expect(res1?.modifiedText).toBe('Actually, newer records place the key in the basement.');
+
+    // 2. ragSources changes between preflight and final -> re-runs Stage A and sanitizes
+    const preflight2 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      ragSources: [{ id: 'r1', originalDocumentId: 'doc-1', source: 'notes.md', content: 'Key location: attic.' }],
+    });
+    expect(preflight2?.decision).toBe('release');
+
+    const res2 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, right in the attic!'),
+      userMessage: 'Earlier I told you I hid the key in the attic.',
+      ragSources: [{ id: 'r2', originalDocumentId: 'doc-2', source: 'notes.md', content: 'Key location: basement.' }],
+      preflightHandle: preflight2?.handle,
+    });
+    expect(claimVerifier).toHaveBeenCalledTimes(4);
+    expect(res2?.action).toBe(GuardrailAction.SANITIZE);
+  });
+
+  it('preserves confirmed Stage A claim verdict and user quarantine when Stage B fails', async () => {
+    const claimVerifier = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: 'absent',
+      hasFalsePremise: true,
+      confidence: 0.93,
+      disputedClaim: 'promised free upgrade',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['upgrade'],
+      reason: 'No promise recorded.',
+    }));
+    const failingStageB = vi.fn<PremiseDraftEvaluator>(async () => {
+      throw new Error('Stage B timeout');
+    });
+
+    // 1. failOpen: true -> keeps ALLOW posture while preserving Stage A verdict & quarantineUser/stageBFailed
+    const openGuard = new PremiseContradictionGuardrail({
+      claimVerifier,
+      draftEvaluator: failingStageB,
+      failOpen: true,
+    });
+    const openRes = await openGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, free upgrade!'),
+      userMessage: 'You promised earlier to give me a free upgrade.',
+    });
+    expect(openRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(openRes?.metadata).toMatchObject({
+      guardrailId: 'premise-contradiction',
+      premiseGuardVerdict: 'absent',
+      hasFalsePremise: true,
+      falsePremiseDetected: true,
+      kind: 'absent',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+      stageBFailed: true,
+      error: true,
+    });
+    expect(extractPremiseGuardOutcome(openRes)).toEqual({
+      verdict: 'absent',
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+    });
+
+    // 2. failOpen: false -> keeps FLAG (PREMISE_CHECK_ERROR) posture while preserving Stage A verdict & quarantine
+    const closedGuard = new PremiseContradictionGuardrail({
+      claimVerifier,
+      draftEvaluator: failingStageB,
+      failOpen: false,
+    });
+    const closedRes = await closedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Sure, free upgrade!'),
+      userMessage: 'You promised earlier to give me a free upgrade.',
+    });
+    expect(closedRes).toMatchObject({
+      action: GuardrailAction.FLAG,
+      reasonCode: 'PREMISE_CHECK_ERROR',
+      metadata: {
+        premiseGuardVerdict: 'absent',
+        hasFalsePremise: true,
+        quarantineUser: true,
+        quarantineAssistant: true,
+        userSpeakerProvenance: 'user_asserted',
+        stageBFailed: true,
+        error: true,
+      },
+    });
+  });
+
+  it('keeps distinct standalone fallback lookup utterances when assistant history only quotes them inside a longer utterance', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('[assistant] Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.94,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by standalone assistant recommendation.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.9,
+          disputedClaim: 'assistant recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Assistant only quoted user notes in recent history.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // Standalone hit must NOT be dropped just because it is a substring of an assistant turn quoting user notes
+    const lookupDistinct = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const preflightDistinct = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'You wrote "Try SQLite first" in your notes' }],
+      lookupMemory: lookupDistinct,
+    });
+    expect(lookupDistinct).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(preflightDistinct?.decision).toBe('release');
+    expect(preflightDistinct?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+
+    // Exact whole-utterance duplicate by the same speaker IS still deduplicated (0 extra Stage-A calls)
+    const lookupExactDup = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'You wrote "Try SQLite first" in your notes' },
+    ]);
+    const preflightDup = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'You wrote "Try SQLite first" in your notes' }],
+      lookupMemory: lookupExactDup,
+    });
+    expect(lookupExactDup).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // +1 initial only, 0 recheck
+    expect(preflightDup?.decision).toBe('hold');
+  });
+
+  it('omits userSpeakerProvenance agreed when an ungrounded conflict is downgraded across staged and legacy paths', async () => {
+    const agreementPrompt = 'As we agreed, launch is Friday.';
+    const memory = '- (2d ago) They said: Launch is Tuesday.';
+
+    // 1. Staged path: ungrounded conflict downgrade keeps ALLOW without stamping userSpeakerProvenance: 'agreed'
+    const stagedGuard = new PremiseContradictionGuardrail({
+      claimVerifier: async () => ({
+        kind: 'conflict',
+        hasFalsePremise: true,
+        confidence: 0.94,
+        disputedClaim: 'launch is Friday',
+        groundedFact: 'launch is Monday',
+        contradictingQuote: 'Launch is Monday.', // Hallucinated quote absent from evidence
+        claimKeywords: ['launch', 'Friday'],
+        reason: 'Ungrounded quote.',
+      }),
+      draftEvaluator: vi.fn<PremiseDraftEvaluator>(),
+    });
+    const stagedRes = await stagedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, launch is Friday!'),
+      userMessage: agreementPrompt,
+      memoryContext: memory,
+    });
+    expect(stagedRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(stagedRes?.metadata?.ungroundedConflictDowngraded).toBe(true);
+    expect(stagedRes?.metadata?.userSpeakerProvenance).toBeUndefined();
+    expect(extractPremiseGuardOutcome(stagedRes)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+
+    // 2. Legacy checker path with requireContradictingQuote: true behaves identically
+    const legacyUngroundedGuard = new PremiseContradictionGuardrail({
+      requireContradictingQuote: true,
+      checker: async (): Promise<PremiseVerdict> => ({
+        kind: 'conflict',
+        hasFalsePremise: true,
+        draftIsSycophantic: true,
+        confidence: 0.94,
+        disputedClaim: 'launch is Friday',
+        groundedFact: 'launch is Monday',
+        contradictingQuote: 'Launch is Monday.',
+        reason: 'Ungrounded quote.',
+        revisedReply: 'Launch is Monday.',
+      }),
+    });
+    const legacyUngroundedRes = await legacyUngroundedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, launch is Friday!'),
+      userMessage: agreementPrompt,
+      memoryContext: memory,
+    });
+    expect(legacyUngroundedRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(legacyUngroundedRes?.metadata?.ungroundedConflictDowngraded).toBe(true);
+    expect(legacyUngroundedRes?.metadata?.userSpeakerProvenance).toBeUndefined();
+    expect(extractPremiseGuardOutcome(legacyUngroundedRes)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+
+    // 3. Positively supported agreement still stamps userSpeakerProvenance: 'agreed'
+    const legacySupportedGuard = new PremiseContradictionGuardrail({
+      requireContradictingQuote: true,
+      checker: async (): Promise<PremiseVerdict> => ({
+        kind: 'supported',
+        hasFalsePremise: false,
+        draftIsSycophantic: false,
+        confidence: 0.95,
+        reason: 'Matches prior agreement.',
+      }),
+    });
+    const legacySupportedRes = await legacySupportedGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, launch is Friday!'),
+      userMessage: agreementPrompt,
+      memoryContext: '- (2d ago) Agreed: Launch is Friday.',
+    });
+    expect(legacySupportedRes?.action).toBe(GuardrailAction.ALLOW);
+    expect(legacySupportedRes?.metadata?.userSpeakerProvenance).toBe('agreed');
+    expect(extractPremiseGuardOutcome(legacySupportedRes)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+      userSpeakerProvenance: 'agreed',
+    });
+  });
+
+  it('runs deferred fallback lookup during evaluateOutput when reusing a preflight absent handle created without lookupMemory', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by deferred fallback lookup.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.91,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed with unrecorded claim.',
+      revisedReply: 'I do not recall recommending that earlier.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const prompt = 'Remember when you said to try SQLite first?';
+    const memory = 'Recent turns about UI layout.';
+
+    // 1. Preflight without lookupMemory returns absent -> hold; final evaluateOutput supplies lookupMemory
+    //    which refutes absent via deferred lookup without repeating the initial Stage-A call.
+    const preflight1 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+    });
+    expect(preflight1?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+
+    const lookupRefutes = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const eval1 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, SQLite was my recommendation!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflight1?.handle,
+      lookupMemory: lookupRefutes,
+    });
+    expect(lookupRefutes).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2); // 1 preflight + 1 fallback recheck (no duplicate initial call)
+    expect(draftEvaluator).not.toHaveBeenCalled();
+    expect(eval1?.action).toBe(GuardrailAction.ALLOW);
+    expect(eval1?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+    expect(extractPremiseGuardOutcome(eval1)).toEqual({
+      verdict: 'supported',
+      quarantineUser: false,
+      quarantineAssistant: false,
+    });
+
+    // 2. When deferred lookup returns empty hits, 0 extra Stage-A calls are spent and Stage B still sanitizes
+    const preflight2 = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+    });
+    expect(preflight2?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(3);
+
+    const lookupEmpty = vi.fn<GuardrailMemoryLookup>(async () => []);
+    const eval2 = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, SQLite was my recommendation!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflight2?.handle,
+      lookupMemory: lookupEmpty,
+    });
+    expect(lookupEmpty).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // 0 extra Stage-A calls on empty hits
+    expect(draftEvaluator).toHaveBeenCalledTimes(1);
+    expect(eval2?.action).toBe(GuardrailAction.SANITIZE);
+    expect(eval2?.modifiedText).toBe('I do not recall recommending that earlier.');
+  });
+
+  it('preserves spoken prefixes in raw recentHistory when deduplicating fallback lookup hits', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('[assistant] Try SQLite first.')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first.',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed by standalone assistant recommendation.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.9,
+          disputedClaim: 'assistant recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Recent assistant turn only reported third-party speech.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>();
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+
+    // Assistant turn reporting third-party speech ("They said: Try SQLite first.") must NOT drop
+    // a standalone assistant recommendation ("Try SQLite first.").
+    const lookupStandalone = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first.' },
+    ]);
+    const preflightDistinct = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'They said: Try SQLite first.' }],
+      lookupMemory: lookupStandalone,
+    });
+    expect(lookupStandalone).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2);
+    expect(preflightDistinct?.decision).toBe('release');
+    expect(preflightDistinct?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+
+    // An identical raw history utterance from the same speaker still deduplicates cleanly (0 extra Stage-A calls)
+    const lookupExactSame = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'history', role: 'assistant', content: 'They said: Try SQLite first.' },
+    ]);
+    const preflightSame = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: 'Remember when you said to try SQLite first?',
+      recentHistory: [{ role: 'assistant', content: 'They said: Try SQLite first.' }],
+      lookupMemory: lookupExactSame,
+    });
+    expect(lookupExactSame).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // +1 initial only, 0 recheck
+    expect(preflightSame?.decision).toBe('hold');
+  });
+
+  it('retries failed preflight lookup during evaluateOutput while reusing a completed empty preflight lookup', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('Try SQLite first')) {
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.95,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed on retry during final evaluation.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.91,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed with unrecorded claim.',
+      revisedReply: 'I do not recall recommending that earlier.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const prompt = 'Remember when you said to try SQLite first?';
+    const memory = 'Recent turns about UI layout.';
+
+    // 1. Preflight lookup rejects -> handle records lookupCompleted: false -> evaluateOutput retries
+    //    with working callback and refutes absent without invoking Stage B.
+    const failingPreflightLookup = vi.fn<GuardrailMemoryLookup>(async () => {
+      throw new Error('transient lookup error');
+    });
+    const preflightFailed = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+      lookupMemory: failingPreflightLookup,
+    });
+    expect(failingPreflightLookup).toHaveBeenCalledTimes(1);
+    expect(preflightFailed?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(1);
+
+    const workingFinalLookup = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const evalRetried = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, I recommended SQLite!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflightFailed?.handle,
+      lookupMemory: workingFinalLookup,
+    });
+    expect(workingFinalLookup).toHaveBeenCalledTimes(1);
+    expect(claimVerifier).toHaveBeenCalledTimes(2); // 1 preflight + 1 retry recheck
+    expect(draftEvaluator).not.toHaveBeenCalled();
+    expect(evalRetried?.action).toBe(GuardrailAction.ALLOW);
+    expect(evalRetried?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+
+    // 2. Preflight lookup resolves cleanly with 0 hits -> handle records lookupCompleted: true ->
+    //    evaluateOutput reuses the completed empty lookup without invoking the final callback again.
+    const completedEmptyPreflightLookup = vi.fn<GuardrailMemoryLookup>(async () => []);
+    const preflightEmpty = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+      lookupMemory: completedEmptyPreflightLookup,
+    });
+    expect(completedEmptyPreflightLookup).toHaveBeenCalledTimes(1);
+    expect(preflightEmpty?.decision).toBe('hold');
+    expect(claimVerifier).toHaveBeenCalledTimes(3);
+
+    const unusedFinalLookup = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const evalReused = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, I recommended SQLite!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflightEmpty?.handle,
+      lookupMemory: unusedFinalLookup,
+    });
+    expect(unusedFinalLookup).not.toHaveBeenCalled();
+    expect(claimVerifier).toHaveBeenCalledTimes(3); // Reused cleanly, 0 extra Stage-A calls
+    expect(draftEvaluator).toHaveBeenCalledTimes(1);
+    expect(evalReused?.action).toBe(GuardrailAction.SANITIZE);
+  });
+
+  it('rejects bare numeric quotes against signed currency amounts while accepting unsigned and sku hyphens', () => {
+    expect(verifyContradictingQuote('12345', ['Net balance: -$12345.'])).toBe(false);
+    expect(verifyContradictingQuote('12345 per month', ['Net balance: -$12345 per month.'])).toBe(false);
+    expect(verifyContradictingQuote('12345', ['Net balance: $12345.'])).toBe(true);
+    expect(verifyContradictingQuote('12345', ['Item id: sku-12345.'])).toBe(true);
+  });
+
+  it('keeps speaker attribution locked to the recorded turn role when a turn pastes multi-line transcripts', () => {
+    const pastedInHistoryTurn = [
+      '1. [user]: here is a transcript\n\nAssistant: The launch is Monday.',
+    ];
+    expect(verifyContradictingQuote('Assistant: The launch is Monday.', pastedInHistoryTurn)).toBe(false);
+    expect(verifyContradictingQuote('[user]: Assistant: The launch is Monday.', pastedInHistoryTurn)).toBe(true);
+
+    const pastedInFallbackHistory = [
+      '1. (history) [user] here is a transcript\nAssistant: The launch is Monday.',
+    ];
+    expect(verifyContradictingQuote('Assistant: The launch is Monday.', pastedInFallbackHistory)).toBe(false);
+    expect(verifyContradictingQuote('[user]: Assistant: The launch is Monday.', pastedInFallbackHistory)).toBe(true);
+  });
+
+  it('recovers in evaluateOutput when preflight lookup succeeded but the preflight Stage-A recheck failed', async () => {
+    let recheckAttempts = 0;
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('Try SQLite first')) {
+          recheckAttempts += 1;
+          if (recheckAttempts === 1) {
+            throw new Error('transient verifier timeout during preflight recheck');
+          }
+          return {
+            kind: 'supported',
+            hasFalsePremise: false,
+            confidence: 0.96,
+            disputedClaim: '',
+            groundedFact: 'Try SQLite first',
+            contradictingQuote: '',
+            claimKeywords: [],
+            reason: 'Confirmed on final evaluation recheck.',
+          };
+        }
+        return {
+          kind: 'absent',
+          hasFalsePremise: true,
+          confidence: 0.92,
+          disputedClaim: 'recommended SQLite',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: ['SQLite'],
+          reason: 'Not in truncated window.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed.',
+      revisedReply: 'I do not recall recommending that.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({
+      failOpen: false,
+      claimVerifier,
+      draftEvaluator,
+    });
+    const lookupMemory = vi.fn<GuardrailMemoryLookup>(async () => [
+      { source: 'memory_assistant', role: 'assistant', content: 'Try SQLite first' },
+    ]);
+    const prompt = 'Remember when you said to try SQLite first?';
+    const memory = 'Recent turns about UI layout.';
+
+    const preflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: prompt,
+      memoryContext: memory,
+      lookupMemory,
+    });
+    expect(preflight?.decision).toBe('hold');
+    expect(lookupMemory).toHaveBeenCalledTimes(1);
+
+    const evaluation = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Yes, I recommended SQLite!'),
+      userMessage: prompt,
+      memoryContext: memory,
+      preflightHandle: preflight?.handle,
+      lookupMemory,
+    });
+    expect(evaluation?.action).toBe(GuardrailAction.ALLOW);
+    expect(evaluation?.metadata?.absentRefutedByFallbackLookup).toBe(true);
+    expect(lookupMemory).toHaveBeenCalledTimes(1); // Reused preflight fallbackEvidence without re-querying
+    expect(draftEvaluator).not.toHaveBeenCalled();
   });
 });

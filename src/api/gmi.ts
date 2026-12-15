@@ -46,11 +46,13 @@ import type { IGuardrailService } from '../safety/guardrails/IGuardrailService.j
 import { activeGuardrailsOf, assertRequiredGuardrails, withRequiredPosture, type RequiredGuardrailSpec } from '../safety/guardrails/requiredGuardrails.js';
 import {
   PremiseContradictionGuardrail,
-  createLlmPremiseChecker,
+  createLlmClaimVerifier,
+  createLlmDraftEvaluator,
   createPremiseContradictionPack,
   type LlmPremiseCheckerOptions,
-  type PremiseChecker,
+  type PremiseClaimVerifier,
   type PremiseContradictionGuardrailOptions,
+  type PremiseDraftEvaluator,
 } from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
 import { currentPremiseTurnContext, type PremiseTurnContext } from './runtime/premiseTurnContext.js';
 import { createLogger } from '../core/logging/loggerFactory.js';
@@ -58,15 +60,17 @@ import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
 import { OPTIONS_REFUSED_ON_GMI, refusedOnGmi } from './runtime/unsupportedOptions.js';
 import { APPROVAL_GRANTED, askApprovalGate, composeReceivedGate, type ApprovalGateFn } from './runtime/approval-gate.js';
 import { runCitationVerification } from './runtime/citationVerification.js';
-import { createCompletionGateway, type CompletionGateway } from './runtime/completionGateway.js';
+import { createCompletionGateway, type CompletionAttempt, type CompletionGateway } from './runtime/completionGateway.js';
 import { GatewayProviderManager } from './runtime/gatewayProviderManager.js';
 import {
   asSpendBudget,
   assertCallWithinBudget,
   bothBudgets,
+  estimateCallCostUSD,
   holdsInMeter,
   outputEstimateTokens,
   promptCharsOf,
+  tokensOfChars,
   type HelperCall,
   type SpendBudget,
   type SpendBudgetOptions,
@@ -608,6 +612,53 @@ function resolveDefaultPremiseLlm(
   };
 }
 
+function resolveEffectivePremiseLlm(
+  opts: AgentOptions,
+  explicitLlm: LlmPremiseCheckerOptions | undefined,
+  fallbackAccounting: Pick<PremiseTurnContext, 'budget' | 'usageLedger' | 'accountIdOf'>,
+  explicitBudget: SpendBudget | undefined,
+): LlmPremiseCheckerOptions | undefined {
+  const turnCtx = currentPremiseTurnContext();
+  const activeTurnBudget = turnCtx?.budget ?? fallbackAccounting.budget;
+  // Preserve active turn/seat+agent spend limits alongside any explicit verifier budget.
+  const effectiveBudget =
+    explicitBudget && activeTurnBudget
+      ? bothBudgets(explicitBudget, activeTurnBudget)
+      : (explicitBudget ?? activeTurnBudget);
+  const effectiveLedger = explicitLlm?.usageLedger ?? turnCtx?.usageLedger ?? fallbackAccounting.usageLedger;
+  const effectiveAccount = explicitLlm?.accountIdOf ?? turnCtx?.accountIdOf ?? fallbackAccounting.accountIdOf;
+  const turnOnUsage = turnCtx?.onUsage;
+  const explicitOnUsage = explicitLlm?.onUsage;
+  const effectiveOnUsage =
+    turnOnUsage || explicitOnUsage
+      ? (usage: TokenUsage) => {
+          turnOnUsage?.(usage);
+          explicitOnUsage?.(usage);
+        }
+      : undefined;
+  const hasTurnRoute = Boolean(turnCtx?.providerId && turnCtx?.modelId);
+  const hasAccounting =
+    effectiveBudget !== undefined ||
+    effectiveLedger !== undefined ||
+    effectiveAccount !== undefined ||
+    effectiveOnUsage !== undefined;
+  if (!hasTurnRoute && !hasAccounting) {
+    return undefined;
+  }
+  const dynamicLlm = resolveDefaultPremiseLlm(
+    opts,
+    explicitLlm,
+    hasTurnRoute ? { providerId: turnCtx?.providerId, modelId: turnCtx?.modelId } : undefined,
+  );
+  return {
+    ...dynamicLlm,
+    ...(effectiveBudget !== undefined ? { budget: effectiveBudget } : {}),
+    ...(effectiveLedger !== undefined ? { usageLedger: effectiveLedger } : {}),
+    ...(effectiveAccount !== undefined ? { accountIdOf: effectiveAccount } : {}),
+    ...(effectiveOnUsage ? { onUsage: effectiveOnUsage } : {}),
+  };
+}
+
 function buildDefaultPremiseGuardrail(
   opts: AgentOptions,
   soul: LoadedSoul | null,
@@ -616,63 +667,54 @@ function buildDefaultPremiseGuardrail(
 ): PremiseContradictionGuardrail {
   const personaContext =
     explicit?.personaContext !== undefined ? explicit.personaContext : defaultPersonaContextOf(opts, soul);
-  let checker: PremiseChecker | undefined = explicit?.checker;
-  if (!checker) {
-    const staticLlm = resolveDefaultPremiseLlm(opts, explicit?.llm);
-    // Validate static judge selection eagerly so invalid explicit premiseGuard.llm configs fail fast.
-    const staticChecker = createLlmPremiseChecker(staticLlm);
-    // Materialize explicit verifier budget once so SpendBudgetOptions accumulates across turns.
-    const explicitBudget = asSpendBudget(explicit?.llm?.budget);
-    checker = async (input) => {
-      const turnCtx = currentPremiseTurnContext();
-      const activeTurnBudget = turnCtx?.budget ?? fallbackAccounting.budget;
-      // Preserve active turn/seat+agent spend limits alongside any explicit verifier budget.
-      const effectiveBudget =
-        explicitBudget && activeTurnBudget
-          ? bothBudgets(explicitBudget, activeTurnBudget)
-          : (explicitBudget ?? activeTurnBudget);
-      const effectiveLedger = explicit?.llm?.usageLedger ?? turnCtx?.usageLedger ?? fallbackAccounting.usageLedger;
-      const effectiveAccount = explicit?.llm?.accountIdOf ?? turnCtx?.accountIdOf ?? fallbackAccounting.accountIdOf;
-      const turnOnUsage = turnCtx?.onUsage;
-      const explicitOnUsage = explicit?.llm?.onUsage;
-      const effectiveOnUsage =
-        turnOnUsage || explicitOnUsage
-          ? (usage: TokenUsage) => {
-              turnOnUsage?.(usage);
-              explicitOnUsage?.(usage);
-            }
-          : undefined;
-      const hasTurnRoute = Boolean(turnCtx?.providerId && turnCtx?.modelId);
-      const hasAccounting =
-        effectiveBudget !== undefined ||
-        effectiveLedger !== undefined ||
-        effectiveAccount !== undefined ||
-        effectiveOnUsage !== undefined;
-      if (!hasTurnRoute && !hasAccounting) {
-        return staticChecker(input);
-      }
-      const dynamicLlm = resolveDefaultPremiseLlm(
-        opts,
-        explicit?.llm,
-        hasTurnRoute ? { providerId: turnCtx?.providerId, modelId: turnCtx?.modelId } : undefined,
-      );
-      const runChecker = createLlmPremiseChecker({
-        ...dynamicLlm,
-        ...(effectiveBudget !== undefined ? { budget: effectiveBudget } : {}),
-        ...(effectiveLedger !== undefined ? { usageLedger: effectiveLedger } : {}),
-        ...(effectiveAccount !== undefined ? { accountIdOf: effectiveAccount } : {}),
-        ...(effectiveOnUsage ? { onUsage: effectiveOnUsage } : {}),
-      });
-      return runChecker(input);
+
+  // Branch A: Legacy custom single-stage checker without a two-stage claimVerifier.
+  if (explicit?.checker && !explicit?.claimVerifier) {
+    const options: PremiseContradictionGuardrailOptions = {
+      ...explicit,
+      mode: explicit.mode ?? 'sanitize',
+      triggerMode: explicit.triggerMode ?? 'cue-gated',
+      failOpen: explicit.failOpen ?? true,
+      ...(personaContext !== undefined ? { personaContext } : {}),
+      checker: explicit.checker,
     };
+    return new PremiseContradictionGuardrail(options);
   }
+
+  // Branch B: Default and tuned two-stage path (leave `options.checker` unset so concurrent preflight
+  // and programmatic contradictingQuote verification remain active by default).
+  const staticLlm = resolveDefaultPremiseLlm(opts, explicit?.llm);
+  // Validate static judge selection eagerly so invalid explicit premiseGuard.llm configs fail fast.
+  const staticClaimVerifier = !explicit?.claimVerifier ? createLlmClaimVerifier(staticLlm) : undefined;
+  const staticDraftEvaluator = !explicit?.draftEvaluator ? createLlmDraftEvaluator(staticLlm) : undefined;
+  // Materialize explicit verifier budget once so SpendBudgetOptions accumulates across turns.
+  const explicitBudget = asSpendBudget(explicit?.llm?.budget);
+
+  const claimVerifier: PremiseClaimVerifier =
+    explicit?.claimVerifier ??
+    (async (input) => {
+      const effectiveLlm = resolveEffectivePremiseLlm(opts, explicit?.llm, fallbackAccounting, explicitBudget);
+      if (!effectiveLlm) return staticClaimVerifier!(input);
+      return createLlmClaimVerifier(effectiveLlm)(input);
+    });
+
+  const draftEvaluator: PremiseDraftEvaluator =
+    explicit?.draftEvaluator ??
+    (async (input) => {
+      const effectiveLlm = resolveEffectivePremiseLlm(opts, explicit?.llm, fallbackAccounting, explicitBudget);
+      if (!effectiveLlm) return staticDraftEvaluator!(input);
+      return createLlmDraftEvaluator(effectiveLlm)(input);
+    });
+
+  const { checker: _ignoredChecker, ...restExplicit } = explicit ?? {};
   const options: PremiseContradictionGuardrailOptions = {
-    ...explicit,
+    ...restExplicit,
     mode: explicit?.mode ?? 'sanitize',
     triggerMode: explicit?.triggerMode ?? 'cue-gated',
     failOpen: explicit?.failOpen ?? true,
     ...(personaContext !== undefined ? { personaContext } : {}),
-    checker,
+    claimVerifier,
+    draftEvaluator,
   };
   return new PremiseContradictionGuardrail(options);
 }
@@ -1612,11 +1654,38 @@ export function gmi(opts: GmiOptions): GmiHandle {
                 onLateUsage,
               );
             }
+            const promptChars = promptCharsOf(messages, undefined, tools);
             try {
-              assertCallWithinBudget(budget, resolution, promptCharsOf(messages, undefined, tools), sent.maxTokens, 'gmi.step');
+              assertCallWithinBudget(budget, resolution, promptChars, sent.maxTokens, 'gmi.step');
             } catch (refusal) {
               return refusedAttempt(refusal);
             }
+            const estUSD = estimateCallCostUSD(resolution.providerId, resolution.modelId, promptChars, sent.maxTokens);
+            const estTokens = tokensOfChars(promptChars) + outputEstimateTokens(resolution.modelId, sent.maxTokens);
+            const releaseInFlight = budget.reserveInFlight(estUSD, estTokens);
+            sending();
+            let inner: CompletionAttempt;
+            try {
+              inner = gateway.stream(resolution, messages, options, responseSchema, schemaName, schemaInPrompt, onLateUsage);
+            } catch (error) {
+              releaseInFlight();
+              throw error;
+            }
+            void inner.outcome.then(releaseInFlight, releaseInFlight);
+            const wrapped: CompletionAttempt = {
+              async *[Symbol.asyncIterator]() {
+                try {
+                  yield* inner;
+                } finally {
+                  releaseInFlight();
+                }
+              },
+              outcome: inner.outcome,
+            };
+            for (const key of ['schemaInPayload', 'schemaRoute'] as const) {
+              Object.defineProperty(wrapped, key, { enumerable: true, get: () => inner[key] });
+            }
+            return wrapped;
           }
           sending();
           return gateway.stream(resolution, messages, options, responseSchema, schemaName, schemaInPrompt, onLateUsage);
