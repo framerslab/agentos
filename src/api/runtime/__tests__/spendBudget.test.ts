@@ -122,6 +122,48 @@ describe('SpendBudget', () => {
     budget.recordExternal(0.0095, 'stt');
     expect(() => budget.assertCanSpend(0.001, 0, 'next')).toThrow(CostCapExceededError);
   });
+
+  it('counts reserveInFlight tokens and USD in assertCanSpend and releases idempotently', () => {
+    const budget = new SpendBudget({ maxCostUSD: 0.01, maxTotalTokens: 1000 });
+    const releaseA = budget.reserveInFlight(0.007, 700);
+    // Concurrent call that would pass either the USD or token cap with the in-flight reservation is refused
+    expect(() => budget.assertCanSpend(0.004, 100, 'concurrent.usd')).toThrow(CostCapExceededError);
+    expect(() => budget.assertCanSpend(0.001, 400, 'concurrent.tokens')).toThrow(CostCapExceededError);
+    // A small call that still fits alongside the reservation passes
+    expect(() => budget.assertCanSpend(0.002, 200, 'concurrent.fits')).not.toThrow();
+
+    // Overlapping second reservation + idempotent double-release on A never frees B
+    const releaseB = budget.reserveInFlight(0.002, 200);
+    releaseA();
+    releaseA();
+    expect(() => budget.assertCanSpend(0.009, 100, 'still.held.by.b')).toThrow(CostCapExceededError);
+    expect(() => budget.assertCanSpend(0.001, 850, 'tokens.held.by.b')).toThrow(CostCapExceededError);
+    expect(() => budget.assertCanSpend(0.007, 700, 'fits.with.b')).not.toThrow();
+
+    // Releasing B restores full capacity with zero floating-point drift
+    releaseB();
+    expect(() => budget.assertCanSpend(0.01, 1000, 'full.capacity')).not.toThrow();
+    expect(budget.tokensUsed()).toBe(0);
+    expect(budget.spentUSD()).toBe(0);
+  });
+
+  it('propagates reserveInFlight through parent chains and bothBudgets without double-counting shared ancestors', () => {
+    const sharedParent = new SpendBudget({ maxCostUSD: 0.02, maxTotalTokens: 1000 });
+    const childA = new SpendBudget({ maxCostUSD: 0.02, maxTotalTokens: 1000, parent: sharedParent });
+    const childB = new SpendBudget({ maxCostUSD: 0.02, maxTotalTokens: 1000, parent: sharedParent });
+    const combined = bothBudgets(childA, childB);
+
+    const release = combined.reserveInFlight(0.012, 600);
+    // Shared parent was reserved once (600 tokens, $0.012), NOT twice (1200 tokens, $0.024)
+    expect(() => sharedParent.assertCanSpend(0.008, 400, 'fits.once')).not.toThrow();
+    expect(() => sharedParent.assertCanSpend(0.009, 100, 'over.usd')).toThrow(CostCapExceededError);
+    expect(() => sharedParent.assertCanSpend(0.001, 401, 'over.tokens')).toThrow(CostCapExceededError);
+    expect(() => childA.assertCanSpend(0.001, 401, 'childA.over')).toThrow(CostCapExceededError);
+    expect(() => childB.assertCanSpend(0.001, 401, 'childB.over')).toThrow(CostCapExceededError);
+
+    release();
+    expect(() => sharedParent.assertCanSpend(0.02, 1000, 'freed')).not.toThrow();
+  });
 });
 
 describe('bothBudgets', () => {

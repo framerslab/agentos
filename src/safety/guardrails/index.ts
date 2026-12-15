@@ -54,7 +54,12 @@ export {
   type GuardrailEvaluationResult,
   type GuardrailHold,
   type GuardrailInputPayload,
+  type GuardrailMemoryLookup,
+  type GuardrailMemoryLookupHit,
+  type GuardrailMemoryLookupQuery,
   type GuardrailOutputPayload,
+  type GuardrailOutputPreflightPayload,
+  type GuardrailOutputPreflightResult,
   type IGuardrailService,
 } from './IGuardrailService';
 
@@ -131,22 +136,38 @@ export {
   type ImageUnderReview,
 } from './builtin/ImageGuardrail';
 
-// Active false-premise contradiction guard: cue-gated verification and Phase-1 sanitization
+// Active false-premise contradiction guard: cue-gated two-stage verification and Phase-1 sanitization
 export {
   DEFAULT_PRIOR_CLAIM_CUES,
   PREMISE_CONTRADICTION_REASON_CODES,
+  PremiseClaimVerdictSchema,
   PremiseContradictionGuardrail,
+  PremiseDraftVerdictSchema,
+  PremiseKindSchema,
   computePremiseVerifierMaxTokens,
+  createLlmClaimVerifier,
+  createLlmDraftEvaluator,
   createLlmPremiseChecker,
   createPremiseContradictionPack,
+  extractPremiseGuardOutcome,
   hasPriorClaimCue,
+  mergePremiseGuardOutcome,
   parsePremiseVerdictJson,
+  verifyContradictingQuote,
   type LlmPremiseCheckerOptions,
   type PremiseCheckInput,
   type PremiseChecker,
+  type PremiseClaimCheckInput,
+  type PremiseClaimVerdict,
+  type PremiseClaimVerifier,
   type PremiseContradictionGuardrailOptions,
+  type PremiseDraftEvalInput,
+  type PremiseDraftEvaluator,
+  type PremiseDraftVerdict,
+  type PremiseGuardVerdict,
   type PremiseKind,
   type PremiseVerdict,
+  type TurnPremiseGuardOutcome,
 } from './builtin/PremiseContradictionGuardrail';
 
 // Cross-agent guardrail interface and types

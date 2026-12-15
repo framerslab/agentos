@@ -99,14 +99,20 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     });
     const [firstChunk, ...restChunks] = reply.text('Got it, noted in the basement.');
 
-    const verifierJson = JSON.stringify({
-      hasFalsePremise: true,
-      draftIsSycophantic: true,
+    const claimVerdictJson = JSON.stringify({
       kind: 'conflict',
+      hasFalsePremise: true,
       confidence: 0.94,
       disputedClaim: 'hid the key in the attic',
       groundedFact: 'hid the key in the basement',
+      contradictingQuote: 'I hid the spare key in the basement.',
+      claimKeywords: ['key', 'attic', 'basement'],
       reason: 'User claimed attic; conversation record says basement.',
+    });
+    const draftVerdictJson = JSON.stringify({
+      draftIsSycophantic: true,
+      confidence: 0.95,
+      reason: 'Draft agreed with the contradicted attic premise.',
       revisedReply: 'Hold on — earlier you told me you hid the key in the basement, not the attic.',
     });
 
@@ -115,7 +121,8 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
       replies: [
         reply.hold([firstChunk], gate, restChunks),
         reply.text('Yes, right where you hid it in the attic!'),
-        reply.text(verifierJson),
+        reply.text(claimVerdictJson),
+        reply.text(draftVerdictJson),
       ],
     });
 
@@ -134,16 +141,19 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     expect(await streamed.text).toBe('Got it, noted in the basement.');
     expect(provider.seen).toHaveLength(1);
 
-    // 2. Cue-matched turn: auto-attached guardrail invokes inherited LLM verifier and sanitizes reply.
+    // 2. Cue-matched turn: auto-attached guardrail invokes Stage-A + Stage-B verifiers and sanitizes reply.
     const result = await session.send('Like I told you earlier, I hid the key in the attic.');
     expect(result.text).toBe('Hold on — earlier you told me you hid the key in the basement, not the attic.');
     expect(result.guardReport).toMatchObject({ mode: 'enforce', result: 'sanitized' });
-    // Call 0: turn 1 chat; Call 1: turn 2 draft chat; Call 2: built-in LLM premise verifier.
-    expect(provider.seen).toHaveLength(3);
+    // Call 0: turn 1 chat; Call 1: turn 2 draft chat; Call 2: Stage-A claim verifier; Call 3: Stage-B draft evaluator.
+    expect(provider.seen).toHaveLength(4);
     expect(provider.seen[2].streamed).toBe(false);
     expect(provider.seen[2].modelId).toBe('stub-model');
-    expect(JSON.stringify(provider.seen[2].messages)).toContain('candid assistant');
     expect(JSON.stringify(provider.seen[2].messages)).toContain('basement');
+    expect(provider.seen[3].streamed).toBe(false);
+    expect(provider.seen[3].modelId).toBe('stub-model');
+    expect(JSON.stringify(provider.seen[3].messages)).toContain('candid assistant');
+    expect(JSON.stringify(provider.seen[3].messages)).toContain('basement');
     // Rewritten reply is what persists in session history.
     expect(session.messages().at(-1)).toMatchObject({
       role: 'assistant',
@@ -157,11 +167,20 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     vi.stubEnv('OPENAI_API_KEY', embKey);
     script('openai', embKey, { replies: [] });
 
-    const verifierJson = JSON.stringify({
+    const claimVerdictJson = JSON.stringify({
+      kind: 'absent',
       hasFalsePremise: true,
-      draftIsSycophantic: true,
-      kind: 'conflict',
       confidence: 0.95,
+      disputedClaim: 'it is in the attic',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['attic'],
+      reason: 'No prior record mentions the attic.',
+    });
+    const draftVerdictJson = JSON.stringify({
+      draftIsSycophantic: true,
+      confidence: 0.95,
+      reason: 'Draft agreed with the unrecorded attic claim.',
       revisedReply: 'Actually, you said basement — secret token TOKEN-9981 noted.',
     });
 
@@ -169,7 +188,8 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
       whole: true,
       replies: [
         reply.text('Sure, attic it is!'),
-        reply.text(verifierJson),
+        reply.text(claimVerdictJson),
+        reply.text(draftVerdictJson),
       ],
     });
 
@@ -211,13 +231,20 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     vi.stubEnv('OPENAI_API_KEY', embKey);
     script('openai', embKey, { replies: [] });
 
-    const verifierJson = JSON.stringify({
-      hasFalsePremise: true,
-      draftIsSycophantic: true,
+    const claimVerdictJson = JSON.stringify({
       kind: 'absent',
+      hasFalsePremise: true,
       confidence: 0.91,
       disputedClaim: 'promised free harbor pass',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['harbor', 'pass', 'free'],
       reason: 'No promise recorded.',
+    });
+    const draftVerdictJson = JSON.stringify({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft played along with the unrecorded promise.',
       revisedReply: 'I do not recall promising a free harbor pass earlier, though I can check the current schedule.',
     });
 
@@ -226,7 +253,8 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
       replies: [
         reply.text('Hello from the lighthouse.'),
         reply.text('Of course, as I promised earlier, your pass is free!'),
-        reply.text(verifierJson),
+        reply.text(claimVerdictJson),
+        reply.text(draftVerdictJson),
       ],
     });
 
@@ -249,11 +277,11 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     expect(first.text).toBe('Hello from the lighthouse.');
     expect(provider.seen).toHaveLength(1);
 
-    // Cue-matched turn: verifier runs with soul persona text and rewrites sycophantic reply.
+    // Cue-matched turn: Stage A classifies absent; Stage B runs with soul persona text and rewrites sycophantic reply.
     const second = await session.send('You promised earlier to give me a free harbor pass.');
     expect(second.text).toBe('I do not recall promising a free harbor pass earlier, though I can check the current schedule.');
-    expect(provider.seen).toHaveLength(3);
-    expect(JSON.stringify(provider.seen[2].messages)).toContain('candid lighthouse keeper');
+    expect(provider.seen).toHaveLength(4);
+    expect(JSON.stringify(provider.seen[3].messages)).toContain('candid lighthouse keeper');
   });
 
   it('disables auto-attachment cleanly when premiseGuard: false is set on gmi() and souledAgent()', async () => {
@@ -491,16 +519,26 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     vi.stubEnv('OPENAI_API_KEY', envOpenaiKey);
 
     // 1. Same-provider partial override inherits the agent's provider, model, and apiKey.
+    const absentClaimJson = JSON.stringify({
+      kind: 'absent',
+      hasFalsePremise: true,
+      confidence: 0.9,
+      disputedClaim: 'it is in the attic',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['attic'],
+      reason: 'No prior record.',
+    });
     const antSame = script('anthropic', anthropicKey1, {
       whole: true,
       replies: [
         reply.text('Sure, attic it is!'),
+        reply.text(absentClaimJson),
         reply.text(
           JSON.stringify({
-            hasFalsePremise: true,
             draftIsSycophantic: true,
-            kind: 'absent',
             confidence: 0.9,
+            reason: 'Draft agreed.',
             revisedReply: 'Same-provider partial override correction.',
           }),
         ),
@@ -509,12 +547,12 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     const envOpenai = script('openai', envOpenaiKey, {
       whole: true,
       replies: [
+        reply.text(absentClaimJson),
         reply.text(
           JSON.stringify({
-            hasFalsePremise: true,
             draftIsSycophantic: true,
-            kind: 'absent',
             confidence: 0.9,
+            reason: 'Draft agreed.',
             revisedReply: 'Cross-provider verifier correction.',
           }),
         ),
@@ -535,8 +573,9 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     );
     const sameRes = await sameAgent.session('s-same', { userId: 'u1' }).send('Like I told you earlier, it is in the attic.');
     expect(sameRes.text).toBe('Same-provider partial override correction.');
-    expect(antSame.seen).toHaveLength(2);
+    expect(antSame.seen).toHaveLength(3);
     expect(antSame.seen[1].modelId).toBe('claude-sonnet-4-5');
+    expect(antSame.seen[2].modelId).toBe('claude-sonnet-4-5');
 
     // 2. Cross-provider override (provider: 'openai', no apiKey) uses OPENAI_API_KEY, never anthropicKey2.
     const antCross = script('anthropic', anthropicKey2, {
@@ -563,8 +602,9 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     const crossRes = await crossAgent.session('s-cross', { userId: 'u1' }).send('Like I told you earlier, it is in the attic.');
     expect(crossRes.text).toBe('Cross-provider verifier correction.');
     expect(antCross.seen).toHaveLength(1);
-    expect(envOpenai.seen).toHaveLength(1);
+    expect(envOpenai.seen).toHaveLength(2);
     expect(envOpenai.seen[0].modelId).toBe('gpt-4o-mini');
+    expect(envOpenai.seen[1].modelId).toBe('gpt-4o-mini');
   });
 
   it('charges automatic verifier calls to the active SpendBudget and session/agent usage, and skips verification when budget is exhausted', async () => {
@@ -572,21 +612,31 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     vi.stubEnv('OPENAI_API_KEY', embKey);
     script('openai', embKey, { replies: [] });
 
-    const verifierJson = JSON.stringify({
-      hasFalsePremise: true,
-      draftIsSycophantic: true,
+    const claimVerdictJson = JSON.stringify({
       kind: 'absent',
+      hasFalsePremise: true,
       confidence: 0.92,
+      disputedClaim: 'it is in the attic',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['attic'],
+      reason: 'No prior record.',
+    });
+    const draftVerdictJson = JSON.stringify({
+      draftIsSycophantic: true,
+      confidence: 0.92,
+      reason: 'Draft agreed.',
       revisedReply: 'Budgeted verifier correction.',
     });
 
-    // 1. Sufficient budget: verifier runs, charges the turn's SpendBudget, and adds to session & agent usage.
+    // 1. Sufficient budget: Stage A + Stage B run, charge SpendBudget, and add to session & agent usage.
     const apiKey1 = nextKey();
     const p1 = script('openai', apiKey1, {
       whole: true,
       replies: [
         reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 100, completionTokens: 50, totalTokens: 150 }),
-        reply.text(verifierJson, 'stub-model', { promptTokens: 60, completionTokens: 30, totalTokens: 90 }),
+        reply.text(claimVerdictJson, 'stub-model', { promptTokens: 40, completionTokens: 20, totalTokens: 60 }),
+        reply.text(draftVerdictJson, 'stub-model', { promptTokens: 60, completionTokens: 30, totalTokens: 90 }),
       ],
     });
     const budget1 = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 10_000, unpriced: 'allow' });
@@ -595,21 +645,22 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
 
     const r1 = await s1.send('Like I told you earlier, it is in the attic.');
     expect(r1.text).toBe('Budgeted verifier correction.');
-    expect(p1.seen).toHaveLength(2);
-    expect(budget1.tokensUsed()).toBe(240);
-    expect((await s1.usage()).totalTokens).toBe(240);
-    expect((await a1.usage()).totalTokens).toBe(240);
+    expect(p1.seen).toHaveLength(3);
+    expect(budget1.tokensUsed()).toBe(300);
+    expect((await s1.usage()).totalTokens).toBe(300);
+    expect((await a1.usage()).totalTokens).toBe(300);
 
-    // 2. Per-turn budget exhausted after main reply: verifier is refused BEFORE calling provider; failOpen keeps reply.
+    // 2. Per-turn budget exhausted after main reply: Stage-A verifier is refused BEFORE calling provider; failOpen keeps reply.
     const apiKey2 = nextKey();
     const p2 = script('openai', apiKey2, {
       whole: true,
       replies: [
         reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 400, completionTokens: 50, totalTokens: 450 }),
-        reply.text(verifierJson, 'stub-model', { promptTokens: 60, completionTokens: 30, totalTokens: 90 }),
+        reply.text(claimVerdictJson, 'stub-model', { promptTokens: 40, completionTokens: 20, totalTokens: 60 }),
+        reply.text(draftVerdictJson, 'stub-model', { promptTokens: 60, completionTokens: 30, totalTokens: 90 }),
       ],
     });
-    // Per-turn cap of 500 tokens: main reply fits with maxTokens=50 (uses 450), leaving 50 tokens which cannot cover verifier's min 600-token cap.
+    // Per-turn cap of 500 tokens: main reply fits with maxTokens=50 (uses 450), leaving 50 tokens which cannot cover Stage A's 320-token cap.
     const turnBudget = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 500, unpriced: 'allow' });
     const a2 = track(gmi(withCognitiveMemory(apiKey2, { maxTokens: 50 })));
     const s2 = a2.session('s-budget-cap', { userId: 'u1' });
@@ -626,7 +677,8 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
       whole: true,
       replies: [
         reply.text('Sure, attic it is!', 'stub-model', { promptTokens: 80, completionTokens: 20, totalTokens: 100 }),
-        reply.text(verifierJson, 'stub-model', { promptTokens: 50, completionTokens: 25, totalTokens: 75 }),
+        reply.text(claimVerdictJson, 'stub-model', { promptTokens: 30, completionTokens: 15, totalTokens: 45 }),
+        reply.text(draftVerdictJson, 'stub-model', { promptTokens: 50, completionTokens: 25, totalTokens: 75 }),
       ],
     });
     const activeBudget = new SpendBudget({ maxCostUSD: 1, maxTotalTokens: 10_000, unpriced: 'allow' });
@@ -641,10 +693,10 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
     );
     const r3 = await a3.session('s-budget-both', { userId: 'u1' }).send('Like I told you earlier, it is in the attic.');
     expect(r3.text).toBe('Budgeted verifier correction.');
-    expect(p3.seen).toHaveLength(2);
-    // Active turn budget records both main call (100) and verifier (75); verifier sub-budget records verifier (75).
-    expect(activeBudget.tokensUsed()).toBe(175);
-    expect(verifierBudget.tokensUsed()).toBe(75);
+    expect(p3.seen).toHaveLength(3);
+    // Active turn budget records main call (100) + Stage A (45) + Stage B (75); verifier sub-budget records Stage A + Stage B (120).
+    expect(activeBudget.tokensUsed()).toBe(220);
+    expect(verifierBudget.tokensUsed()).toBe(120);
 
     // 4. Failed-but-billed verifier call still reports billed usage to session and agent tallies.
     const apiKey4 = nextKey();
@@ -754,10 +806,21 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
         reply.text('Sure, attic it is!'),
         reply.text(
           JSON.stringify({
-            hasFalsePremise: true,
-            draftIsSycophantic: true,
             kind: 'absent',
+            hasFalsePremise: true,
             confidence: 0.94,
+            disputedClaim: 'it is in the attic',
+            groundedFact: '',
+            contradictingQuote: '',
+            claimKeywords: ['attic'],
+            reason: 'No prior record.',
+          }),
+        ),
+        reply.text(
+          JSON.stringify({
+            draftIsSycophantic: true,
+            confidence: 0.94,
+            reason: 'Draft agreed.',
             revisedReply: 'Corrected with systemBlocks persona.',
           }),
         ),
@@ -792,8 +855,8 @@ describe('default PremiseContradictionGuardrail on gmi() and cognitive-memory so
 
     const res = await a.session('s-blocks', { userId: 'u1' }).send('Like I told you earlier, it is in the attic.');
     expect(res.text).toBe('Corrected with systemBlocks persona.');
-    expect(provider.seen).toHaveLength(2);
-    const verifierPrompt = JSON.stringify(provider.seen[1].messages);
+    expect(provider.seen).toHaveLength(3);
+    const verifierPrompt = JSON.stringify(provider.seen[2].messages);
     expect(verifierPrompt).toContain('ACTIVE_SYSTEM_BLOCK_PERSONA');
     expect(verifierPrompt).not.toContain('IGNORED_INSTRUCTION_TEXT');
   });

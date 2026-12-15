@@ -301,6 +301,20 @@ function reachOnce(kind: 'check' | 'charge', work: () => void): void {
   }
 }
 
+/** Budgets already reached during the current synchronous `reserveInFlight` traversal. */
+let reservingBudgets: Set<SpendBudget> | undefined;
+
+function withinReserve<T>(work: (seen: Set<SpendBudget>) => T): T {
+  if (reservingBudgets) return work(reservingBudgets);
+  const seen = new Set<SpendBudget>();
+  reservingBudgets = seen;
+  try {
+    return work(seen);
+  } finally {
+    reservingBudgets = undefined;
+  }
+}
+
 /** A budget for a run of calls; pass one instance to every call that should share it. */
 export class SpendBudget {
   /** The id its spending is kept under. */
@@ -309,6 +323,9 @@ export class SpendBudget {
   readonly options: Readonly<SpendBudgetOptions>;
   private readonly guard: CostGuard;
   private tokens = 0;
+  private inFlightTokens = 0;
+  private inFlightUSD = 0;
+  private inFlightCount = 0;
 
   /**
    * @param options - The budget's settings.
@@ -377,6 +394,38 @@ export class SpendBudget {
     const usd = Math.max(0, this.options.maxCostUSD - this.spentUSD());
     const max = this.options.maxTotalTokens;
     return max === undefined ? { usd } : { usd, tokens: Math.max(0, max - this.tokens) };
+  }
+
+  /**
+   * Reserves an estimated in-flight call's tokens and USD against this budget (and its parent chain)
+   * until the returned idempotent release callback runs. Included in synchronous {@link assertCanSpend}
+   * checks so concurrent fail-open helper calls cannot starve an already-admitted primary turn.
+   */
+  reserveInFlight(estUSD: number | undefined, estTokens: number): () => void {
+    return withinReserve((seen) => {
+      if (seen.has(this)) return () => undefined;
+      seen.add(this);
+      const tokens = typeof estTokens === 'number' && Number.isFinite(estTokens) && estTokens > 0 ? estTokens : 0;
+      const usd = typeof estUSD === 'number' && Number.isFinite(estUSD) && estUSD > 0 ? estUSD : 0;
+      this.inFlightCount += 1;
+      this.inFlightTokens += tokens;
+      this.inFlightUSD += usd;
+      const releaseParent = this.options.parent?.reserveInFlight(estUSD, estTokens);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        this.inFlightCount = Math.max(0, this.inFlightCount - 1);
+        if (this.inFlightCount === 0) {
+          this.inFlightTokens = 0;
+          this.inFlightUSD = 0;
+        } else {
+          this.inFlightTokens = Math.max(0, this.inFlightTokens - tokens);
+          this.inFlightUSD = Math.max(0, this.inFlightUSD - usd);
+        }
+        releaseParent?.();
+      };
+    });
   }
 
   /**
@@ -467,8 +516,9 @@ export class SpendBudget {
       return;
     }
     const max = this.options.maxTotalTokens;
-    if (max !== undefined && this.tokens + estimateTokens > max) {
-      const reason = `${this.tokens + estimateTokens} tokens would pass ${max}`;
+    const projectedTokens = this.tokens + this.inFlightTokens + estimateTokens;
+    if (max !== undefined && projectedTokens > max) {
+      const reason = `${projectedTokens} tokens would pass ${max}`;
       this.refuse({ budgetId: this.id, capType: 'tokens', what, reason }, () => {
         // CostCapExceededError's cap types are the guard's and its numbers are dollars, so the token cap's refusal says
         // which cap it was in its message.
@@ -480,7 +530,7 @@ export class SpendBudget {
     }
     // A call allowed without a price row is checked as costing nothing, so a budget already past its cap (through a
     // cost a provider reported, or one recorded from outside) still stops it.
-    const verdict = this.guard.canAfford(this.id, estimateUSD ?? 0);
+    const verdict = this.guard.canAfford(this.id, this.inFlightUSD + (estimateUSD ?? 0));
     if (verdict.allowed) return;
     const capType = verdict.capType ?? 'session';
     this.refuse({ budgetId: this.id, capType, what, reason: verdict.reason ?? 'the budget is spent' }, () => {
@@ -615,6 +665,22 @@ class BothBudgets extends SpendBudget {
     const usd = Math.min(a.usd, b.usd);
     if (a.tokens === undefined) return b.tokens === undefined ? { usd } : { usd, tokens: b.tokens };
     return { usd, tokens: b.tokens === undefined ? a.tokens : Math.min(a.tokens, b.tokens) };
+  }
+
+  override reserveInFlight(estUSD: number | undefined, estTokens: number): () => void {
+    return withinReserve((seen) => {
+      if (seen.has(this)) return () => undefined;
+      seen.add(this);
+      const releaseFirst = this.first.reserveInFlight(estUSD, estTokens);
+      const releaseSecond = this.second.reserveInFlight(estUSD, estTokens);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        releaseFirst();
+        releaseSecond();
+      };
+    });
   }
 
   protected override assertWithinCaps(estimateUSD: number | undefined, estimateTokens: number, what: string, model?: { providerId: string; modelId: string }): void {

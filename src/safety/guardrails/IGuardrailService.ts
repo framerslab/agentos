@@ -268,6 +268,69 @@ export interface GuardrailOutputPayload {
    * into free-form prose by text sanitizers.
    */
   structured?: boolean;
+
+  /**
+   * Opaque per-turn handle returned by {@link IGuardrailService.preflightOutput} and echoed back
+   * during final output evaluation so guards can reuse concurrent preflight work.
+   */
+  preflightHandle?: unknown;
+
+  /**
+   * True when streaming deltas for this turn have already been flushed to the caller
+   * (rewriting is no longer possible; guards may still classify/flag for post-turn quarantine).
+   */
+  alreadyStreamed?: boolean;
+
+  /**
+   * Optional scoped read-only lookup into untruncated session history and exact-words / assistant memory.
+   */
+  lookupMemory?: GuardrailMemoryLookup;
+}
+
+/** Targeted read-only lookup query into untruncated history and exact-words / assistant memory. */
+export interface GuardrailMemoryLookupQuery {
+  claimText: string;
+  keywords: readonly string[];
+  preferAssistantUtterances?: boolean;
+  limit?: number;
+}
+
+/** Single hit returned by {@link GuardrailMemoryLookup}. */
+export interface GuardrailMemoryLookupHit {
+  source: 'history' | 'memory_exact' | 'memory_assistant';
+  role?: 'user' | 'assistant';
+  content: string;
+  createdAt?: number;
+}
+
+/** Targeted read-only lookup callback supplied to output guardrails. */
+export type GuardrailMemoryLookup = (
+  query: GuardrailMemoryLookupQuery,
+) => Promise<readonly GuardrailMemoryLookupHit[]>;
+
+/** Payload passed to {@link IGuardrailService.preflightOutput} once turn evidence is assembled. */
+export interface GuardrailOutputPreflightPayload {
+  context: GuardrailContext;
+  userMessage?: string;
+  memoryContext?: string;
+  ragSources?: import('../../cognition/rag').RagRetrievedChunk[];
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+  structured?: boolean;
+  lookupMemory?: GuardrailMemoryLookup;
+  /** Combined guard deadline signal + caller/turn abortSignal + context.vendorSignal. */
+  deadlineSignal?: AbortSignal;
+}
+
+/** Result returned by {@link IGuardrailService.preflightOutput}. */
+export interface GuardrailOutputPreflightResult {
+  /**
+   * - `'release'`: Claim preflight cleared (supported, user_revision, low confidence, or fail-open error).
+   * - `'hold'`: Potential false premise (conflict or absent) or fail-closed error; retain buffered deltas until final.
+   */
+  decision: 'release' | 'hold';
+  /** Opaque per-turn handle echoed back on {@link GuardrailOutputPayload.preflightHandle}. */
+  handle?: unknown;
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -459,6 +522,21 @@ export interface GuardrailConfig {
    * @default undefined
    */
   reasonCodes?: readonly string[];
+
+  /**
+   * Micro-buffer cap in milliseconds anchored at first streaming delta arrival while waiting for
+   * {@link IGuardrailService.preflightOutput} to settle.
+   * @default undefined
+   */
+  microBufferMs?: number;
+
+  /**
+   * Overflow policy when {@link microBufferMs} expires before {@link IGuardrailService.preflightOutput} settles:
+   * - `'flush_and_flag'`: release buffered deltas immediately and run non-rewriting final audit (`alreadyStreamed: true`).
+   * - `'hold'`: keep holding deltas until preflight and final evaluation settle.
+   * @default undefined
+   */
+  microBufferOverflow?: 'flush_and_flag' | 'hold';
 }
 
 /**
@@ -592,6 +670,15 @@ export interface IGuardrailService {
    * - Streaming evaluation adds latency; use only when real-time filtering is required
    */
   evaluateOutput?(payload: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null>;
+
+  /**
+   * Optional concurrent pre-draft check invoked once turn evidence (`memoryContext`, `ragSources`,
+   * `recentHistory`) is ready, overlapping verification with primary generation.
+   *
+   * Returning `{ decision: 'release' }` lets streaming runtimes flush micro-buffered deltas early;
+   * returning `{ decision: 'hold' }` retains deltas until final evaluation completes.
+   */
+  preflightOutput?(payload: GuardrailOutputPreflightPayload): Promise<GuardrailOutputPreflightResult | null>;
 
   /**
    * Optional fast pre-check deciding whether this guard needs to evaluate output

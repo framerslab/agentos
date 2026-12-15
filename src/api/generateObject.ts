@@ -31,6 +31,7 @@ import {
   summarizeZodErrors,
 } from './runtime/structuredReply.js';
 import { asSpendBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
+import type { AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 
 /**
  * Detect whether a Zod schema's outer type is `ZodArray`. We support
@@ -368,6 +369,12 @@ export interface GenerateObjectOptions<T extends ZodType> {
    * surfaced on the global LLM usage observer event as `accountId`.
    */
   accountIdOf?: GenerateTextOptions['accountIdOf'];
+
+  /**
+   * Optional durable usage ledger options forwarded to {@link GenerateTextOptions.usageLedger}
+   * on every attempt (including validation retries).
+   */
+  usageLedger?: AgentOSUsageLedgerOptions;
 
   /**
    * A spend budget for this call and, when the same {@link SpendBudget} instance is passed to several calls, for all of
@@ -739,6 +746,7 @@ export async function generateObject<T extends ZodType>(
       // Observer source label (see GenerateObjectOptions.source).
       ...(opts.source !== undefined ? { source: opts.source } : {}),
       ...(opts.accountIdOf !== undefined ? { accountIdOf: opts.accountIdOf } : {}),
+      ...(opts.usageLedger !== undefined ? { usageLedger: opts.usageLedger } : {}),
       _responseFormat: responseFormat,
       // Fallback legs rebuild the payload for THEIR provider via this
       // callback (see generateText's fallback loop) instead of inheriting

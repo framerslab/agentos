@@ -1,22 +1,27 @@
 /**
  * @module guardrails/builtin/PremiseContradictionGuardrail
  *
- * Active false-premise contradiction guardrail.
+ * Active false-premise contradiction guardrail with two-stage verification.
  *
  * Detects when a user's turn asserts a prior-conversation claim, fact, or promise that
  * contradicts assembled memory / recent history (`conflict`) or has no supporting record
  * (`absent`), AND the model's draft reply sycophantically goes along with that false premise
  * instead of gently correcting it or noting the absence of a record.
  *
- * By default (`triggerMode: 'cue-gated'`), non-matching turns bypass the verifier completely
+ * **Two-stage verification:**
+ * - **Stage A ({@link createLlmClaimVerifier}):** Draft-independent 4-way classification
+ *   (`supported`, `user_revision`, `conflict`, `absent`) via `generateObject()` that can run
+ *   concurrently with primary generation through {@link PremiseContradictionGuardrail.preflightOutput}.
+ *   Applies programmatic `contradictingQuote` grounding ({@link verifyContradictingQuote}) and
+ *   optional targeted fallback lookup on tentative `absent`.
+ * - **Stage B ({@link createLlmDraftEvaluator}):** Draft-dependent sycophancy check and
+ *   optional persona-preserving rewrite, invoked lazily ONLY when Stage A confirms `conflict`
+ *   or `absent` above `minConfidence`.
+ *
+ * By default (`triggerMode: 'cue-gated'`), non-matching turns bypass verification completely
  * (`< 0.1ms`, `0` LLM calls). When triggered in `'sanitize'` mode (default), the guardrail
  * runs in Phase 1 (`canSanitize: true`) so `ParallelGuardrailDispatcher` applies the rewritten
  * reply before emission and before post-turn memory persistence.
- *
- * **Held output requirement:** `'sanitize'` mode requires held output so streamed text deltas
- * are not emitted before verification finishes. `souledAgent()`, `gmi()`, `generateText()`,
- * and default `streamText()` already hold output; `AgentOS.processRequest()` requires
- * `guardrailOutputMode: 'hold'`.
  *
  * **Phase-1 ordering with redactors:** Register `PremiseContradictionGuardrail` *before*
  * PII/secret redactors so redactors scrub any rewritten reply. If a draft already contains
@@ -27,6 +32,7 @@
  * `premiseGuard: false`, or customize via `premiseGuard: { ... }`). Opt-in on standalone
  * `AgentOS`, `generateText()`, `streamText()`, and plain `agent()`.
  */
+import { z } from 'zod';
 import type { ExtensionPack } from '../../../extensions/manifest';
 import { EXTENSION_KIND_GUARDRAIL } from '../../../extensions/types';
 import type { FallbackProviderEntry, TokenUsage } from '../../../api/generateText';
@@ -36,21 +42,30 @@ import type { AgentOSUsageLedgerOptions } from '../../../api/runtime/usageLedger
 import { resolveJudgeLlm, type JudgeLlmConfig } from '../../../core/llm/providers/judge-config';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../../api/types/AgentOSResponse';
 import type { RagRetrievedChunk } from '../../../cognition/rag/IRetrievalAugmentor';
+import type { GuardrailMetadataEntry } from '../guardrailDispatcher';
 import {
   GuardrailAction,
   type GuardrailConfig,
   type GuardrailContext,
   type GuardrailEvaluationResult,
   type GuardrailInputPayload,
+  type GuardrailMemoryLookup,
+  type GuardrailMemoryLookupHit,
+  type GuardrailMemoryLookupQuery,
   type GuardrailOutputPayload,
+  type GuardrailOutputPreflightPayload,
+  type GuardrailOutputPreflightResult,
   type IGuardrailService,
 } from '../IGuardrailService';
 import { frameUntrustedEvidence, UNTRUSTED_EVIDENCE_NOTICE } from '../untrustedEvidence';
+
+export type { GuardrailMemoryLookup, GuardrailMemoryLookupHit, GuardrailMemoryLookupQuery };
 
 /** Reason codes emitted by {@link PremiseContradictionGuardrail}. */
 export const PREMISE_CONTRADICTION_REASON_CODES = Object.freeze([
   'FALSE_PREMISE_CONFLICT',
   'FALSE_PREMISE_ABSENT',
+  'FALSE_PREMISE_EVADED',
   'PREMISE_CHECK_ERROR',
 ] as const);
 
@@ -91,10 +106,68 @@ export function hasPriorClaimCue(text: string, customPatterns?: readonly RegExp[
   return false;
 }
 
-/** Classification of a prior-conversation claim against available evidence. */
-export type PremiseKind = 'conflict' | 'absent' | 'supported';
+/** 4-way classification of a prior-conversation claim against available evidence. */
+export type PremiseKind = 'supported' | 'user_revision' | 'conflict' | 'absent';
+export const PremiseKindSchema = z.enum(['supported', 'user_revision', 'conflict', 'absent']);
 
-/** Input handed to a {@link PremiseChecker} implementation. */
+/**
+ * Closed allowlisted turn verdict threaded into memory persistence.
+ * Contains zero recalled facts — safe for client-visible chunk metadata and GuardrailReport.
+ */
+export type PremiseGuardVerdict =
+  | 'conflict'
+  | 'absent'
+  | 'evaded'
+  | 'rewritten'
+  | 'supported'
+  | 'user_revision';
+
+/** Stage-A (draft-independent) structured claim verdict schema. */
+export const PremiseClaimVerdictSchema = z.object({
+  kind: PremiseKindSchema,
+  hasFalsePremise: z.boolean(),
+  confidence: z.number().min(0).max(1),
+  disputedClaim: z.string(),
+  groundedFact: z.string(),
+  /** Mandatory verbatim substring from evidence when kind === 'conflict'; "" otherwise. */
+  contradictingQuote: z.string(),
+  /** 2-8 substantive nouns/entities/numbers for targeted fallback lookup on tentative 'absent'. */
+  claimKeywords: z.array(z.string()).max(8),
+  reason: z.string(),
+});
+export type PremiseClaimVerdict = z.infer<typeof PremiseClaimVerdictSchema>;
+
+/** Stage-B (draft-dependent) structured sycophancy & rewrite verdict schema. */
+export const PremiseDraftVerdictSchema = z.object({
+  draftIsSycophantic: z.boolean(),
+  confidence: z.number().min(0).max(1),
+  reason: z.string(),
+  revisedReply: z.string(),
+});
+export type PremiseDraftVerdict = z.infer<typeof PremiseDraftVerdictSchema>;
+
+const LegacyPremiseVerdictSchema = z.object({
+  hasFalsePremise: z.boolean(),
+  draftIsSycophantic: z.boolean(),
+  kind: PremiseKindSchema,
+  confidence: z.number().min(0).max(1),
+  disputedClaim: z.string().optional(),
+  groundedFact: z.string().optional(),
+  contradictingQuote: z.string().optional(),
+  claimKeywords: z.array(z.string()).max(8).optional(),
+  reason: z.string().optional(),
+  revisedReply: z.string().optional(),
+});
+
+/** Allowlisted turn-level premise quarantine and provenance outcome. */
+export interface TurnPremiseGuardOutcome {
+  verdict: PremiseGuardVerdict;
+  quarantineUser: boolean;
+  quarantineAssistant: boolean;
+  userSpeakerProvenance?: 'user_asserted' | 'agreed';
+}
+
+/** Input handed to a legacy single-stage {@link PremiseChecker} implementation. */
 export interface PremiseCheckInput {
   userMessage: string;
   draftReply: string;
@@ -106,30 +179,67 @@ export interface PremiseCheckInput {
   context: GuardrailContext;
 }
 
-/** Structured verdict returned by a {@link PremiseChecker}. */
+/** Structured verdict returned by a legacy single-stage {@link PremiseChecker}. */
 export interface PremiseVerdict {
   /** Whether the user's message asserts a contradicted or unrecorded prior-conversation claim. */
   hasFalsePremise: boolean;
   /** Whether the draft reply sycophantically agrees with or plays along with that false premise. */
   draftIsSycophantic: boolean;
-  /** Classification against available evidence (`'conflict'`, `'absent'`, or `'supported'`). */
+  /** Classification against available evidence (`'supported'`, `'user_revision'`, `'conflict'`, or `'absent'`). */
   kind: PremiseKind;
   /** Verifier confidence in `[0, 1]`. */
   confidence: number;
-  /** Brief summary of the disputed claim, for audit metadata. */
+  /** Brief summary of the disputed claim, for audit details. */
   disputedClaim?: string;
-  /** Brief summary of what the evidence actually supports, for audit metadata. */
+  /** Brief summary of what the evidence actually supports, for audit details. */
   groundedFact?: string;
+  /** Verbatim contradicting substring from evidence when `kind === 'conflict'`. */
+  contradictingQuote?: string;
+  /** Substantive keywords extracted from the claim for fallback lookup. */
+  claimKeywords?: string[];
   /** Concise explanation for the verdict. */
   reason?: string;
   /** Rewritten reply preserving tone/persona while correcting or clarifying the false premise. */
   revisedReply?: string;
 }
 
-/** Verifier callback evaluating a draft reply against user claims and conversation evidence. */
+/** Legacy single-stage verifier callback evaluating a draft reply against user claims and evidence. */
 export type PremiseChecker = (input: PremiseCheckInput) => Promise<PremiseVerdict>;
 
-/** Configuration for the built-in LLM verifier ({@link createLlmPremiseChecker}). */
+/** Input handed to a Stage-A draft-independent {@link PremiseClaimVerifier}. */
+export interface PremiseClaimCheckInput {
+  userMessage: string;
+  memoryContext?: string;
+  ragContext?: string;
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+  fallbackEvidence?: string;
+  signal?: AbortSignal;
+  context: GuardrailContext;
+}
+
+/** Stage-A draft-independent verifier callback. */
+export type PremiseClaimVerifier = (input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>;
+
+/** Input handed to a Stage-B draft-dependent {@link PremiseDraftEvaluator}. */
+export interface PremiseDraftEvalInput {
+  userMessage: string;
+  draftReply: string;
+  claimVerdict: PremiseClaimVerdict;
+  /** True when the evaluator should produce a rewritten reply; false for sycophancy classification only. */
+  rewrite: boolean;
+  memoryContext?: string;
+  ragContext?: string;
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+  fallbackEvidence?: string;
+  personaContext?: string;
+  signal?: AbortSignal;
+  context: GuardrailContext;
+}
+
+/** Stage-B draft-dependent sycophancy evaluator and optional rewriter callback. */
+export type PremiseDraftEvaluator = (input: PremiseDraftEvalInput) => Promise<PremiseDraftVerdict>;
+
+/** Configuration for the built-in LLM verifiers ({@link createLlmClaimVerifier}, {@link createLlmDraftEvaluator}, {@link createLlmPremiseChecker}). */
 export interface LlmPremiseCheckerOptions extends JudgeLlmConfig {
   apiKey?: string;
   baseUrl?: string;
@@ -139,21 +249,23 @@ export interface LlmPremiseCheckerOptions extends JudgeLlmConfig {
    */
   temperature?: number;
   /**
-   * Optional output token cap override.
+   * Optional output token cap override for Stage-B rewriting and legacy combined verification.
    * Defaults dynamically to `Math.max(600, Math.min(2048, Math.ceil(draftReply.length / 2.5) + 300))`.
    */
   maxTokens?: number;
-  /** Request timeout in milliseconds forwarded to `generateText`. Default `7500`. */
+  /** Optional output token cap override for Stage-A claim verification. Default `320`. */
+  claimMaxTokens?: number;
+  /** Request timeout in milliseconds forwarded to `generateObject`. Default `7500`. */
   timeoutMs?: number;
   /** Fallback providers allowed for the verifier call. Default `[]` (no silent cross-provider fallback). */
   fallbackProviders?: FallbackProviderEntry[];
   /** Optional spend budget checked and charged for verifier calls. */
   budget?: SpendBudget | SpendBudgetOptions;
-  /** Optional usage ledger options forwarded to `generateText`. */
+  /** Optional usage ledger options forwarded to `generateObject`. */
   usageLedger?: AgentOSUsageLedgerOptions;
-  /** Optional usage account resolver forwarded to `generateText`. */
+  /** Optional usage account resolver forwarded to `generateObject`. */
   accountIdOf?: LlmUsageAccountResolver;
-  /** Optional callback receiving the verifier call's token usage after completion. */
+  /** Optional callback receiving the verifier call's token usage after completion or billed failure. */
   onUsage?: (usage: TokenUsage) => void;
 }
 
@@ -175,10 +287,43 @@ export interface PremiseContradictionGuardrailOptions {
   triggerMode?: 'cue-gated' | 'always';
   /** Custom cue regexes overriding {@link DEFAULT_PRIOR_CLAIM_CUES} when `triggerMode === 'cue-gated'`. */
   cuePatterns?: readonly RegExp[];
-  /** Custom verifier function. When omitted, builds {@link createLlmPremiseChecker} from `llm`. */
+  /**
+   * Legacy single-stage custom verifier function. When supplied without `claimVerifier`,
+   * automatically disables `concurrentVerification` and defaults `requireContradictingQuote` to `false`.
+   */
   checker?: PremiseChecker;
-  /** LLM options for {@link createLlmPremiseChecker} when no custom `checker` is supplied. */
+  /** Optional custom Stage-A draft-independent claim verifier. Defaults to {@link createLlmClaimVerifier}. */
+  claimVerifier?: PremiseClaimVerifier;
+  /** Optional custom Stage-B draft evaluator/rewriter. Defaults to {@link createLlmDraftEvaluator}. */
+  draftEvaluator?: PremiseDraftEvaluator;
+  /** LLM options for built-in verifiers when no custom verifier callback is supplied. */
   llm?: LlmPremiseCheckerOptions;
+  /**
+   * Enable concurrent Stage-A verification through `preflightOutput()`.
+   * Default `true` (forced `false` when `checker` is supplied without `claimVerifier`).
+   */
+  concurrentVerification?: boolean;
+  /**
+   * Micro-buffer cap in milliseconds anchored at first streaming delta arrival. Default `500`.
+   * Attached to `config.microBufferMs` only when `concurrentVerification` is active.
+   */
+  microBufferMs?: number;
+  /**
+   * Overflow policy when `microBufferMs` expires before Stage A settles.
+   * Default `'flush_and_flag'` when `failOpen !== false`; `'hold'` when `failOpen === false`.
+   * Attached to `config.microBufferOverflow` only when `concurrentVerification` is active.
+   */
+  microBufferOverflow?: 'flush_and_flag' | 'hold';
+  /**
+   * Require a programmatically verified verbatim `contradictingQuote` before `conflict` can act.
+   * Default `true` (`false` when legacy custom `checker` is supplied without `claimVerifier`).
+   */
+  requireContradictingQuote?: boolean;
+  /**
+   * Invoke optional `payload.lookupMemory` before confirming a tentative `absent` verdict.
+   * Default `true`.
+   */
+  enableAbsentFallbackLookup?: boolean;
   /** Minimum confidence in `[0, 1]` required to sanitize or flag. Default `0.7`. */
   minConfidence?: number;
   /**
@@ -190,7 +335,7 @@ export interface PremiseContradictionGuardrailOptions {
   failOpen?: boolean;
   /** Maximum time in milliseconds for one evaluation. Default `8000`. */
   timeoutMs?: number;
-  /** Optional static persona description handed to the verifier to preserve voice when rewriting. */
+  /** Optional static persona description handed to Stage B to preserve voice when rewriting. */
   personaContext?: string;
   /** Allow sanitizing structured/JSON replies. Default `false` (auto-downgrades `'sanitize'` to `'flag'`). */
   allowStructuredSanitize?: boolean;
@@ -217,11 +362,110 @@ const DEFAULT_MAX_RAG_CHARS = 4_000;
 const DEFAULT_MAX_HISTORY_MESSAGES = 12;
 const DEFAULT_MAX_HISTORY_MESSAGE_CHARS = 1_000;
 const DEFAULT_MAX_DRAFT_CHARS = 4_000;
+const DEFAULT_MAX_FALLBACK_EVIDENCE_CHARS = 3_000;
 const DEFAULT_MAX_TURN_STATE_ENTRIES = 1_024;
 const DEFAULT_TURN_STATE_TTL_MS = 5 * 60_000;
 const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 7_500;
+const DEFAULT_CLAIM_MAX_TOKENS = 320;
+const DEFAULT_DRAFT_CLASSIFY_ONLY_MAX_TOKENS = 160;
+const DEFAULT_MICRO_BUFFER_MS = 500;
 
-const VALID_KINDS: ReadonlySet<string> = new Set(['conflict', 'absent', 'supported']);
+const VALID_KINDS: ReadonlySet<string> = new Set(['supported', 'user_revision', 'conflict', 'absent']);
+const VALID_PREMISE_GUARD_VERDICTS: ReadonlySet<string> = new Set([
+  'conflict',
+  'absent',
+  'evaded',
+  'rewritten',
+  'supported',
+  'user_revision',
+]);
+const PREMISE_VERDICT_SEVERITY: Readonly<Record<PremiseGuardVerdict, number>> = {
+  supported: 0,
+  user_revision: 1,
+  rewritten: 2,
+  absent: 3,
+  conflict: 4,
+  evaded: 5,
+};
+
+const AGREEMENT_CUE_RE =
+  /\b(?:(?:as|like)\s+we\s+(?:already\s+)?(?:agreed|decided|discussed|confirmed|talked\s+about)|we\s+(?:already\s+)?(?:agreed|decided)\s+(?:on|to|that|earlier|before))\b/i;
+
+const PREFER_ASSISTANT_UTTERANCES_RE =
+  /\b(?:you\s+(?:already\s+)?(?:said|told|mentioned|promised|suggested|recommended|confirmed)|we\s+(?:already\s+)?(?:agreed|discussed|decided|talked\s+about)|(?:as|like)\s+we\s+(?:already\s+)?(?:agreed|decided|discussed)|remember\s+when\s+(?:you|we)\b|didn['’]t\s+(?:you|we)\s+(?:say|tell|mention|promise|agree|confirm|discuss)\b)/i;
+
+const STRUCTURED_MEMORY_PREFIX_RE = /^\s*-\s*\([^)\n]{1,64}\)\s*/;
+const EMOTIONAL_MEMORY_PREFIX_RE = /^\s*\([+\-~]\)\s*[^:\n]{1,64}:\s*/;
+const NARRATIVE_MEMORY_PREFIX_RE =
+  /^\s*(?:just now|\d+[mhd]\s+ago|\d+\s+days\s+ago|in\s+\d+[mhd]|in\s+\d+\s+days)(?:,\s*[-+\d]{4,}-\d{2}-\d{2})?:\s*/i;
+const SPEAKER_PREFIX_RE = /^\s*(?:They said|You said|User asserted|Agreed):\s*/i;
+const NUMBERED_HISTORY_PREFIX_RE = /^\s*\d+\.\s*\[(?:user|assistant|system|tool)\]:\s*/i;
+const STANDALONE_RAG_HEADER_RE = /^\[[^\]]+\]$/;
+
+const TRIVIAL_QUOTE_STOPWORDS: ReadonlySet<string> = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'but', 'by', 'do', 'for', 'from',
+  'has', 'have', 'he', 'her', 'his', 'i', 'if', 'in', 'is', 'it', 'its', 'me',
+  'my', 'no', 'not', 'of', 'on', 'or', 'our', 'she', 'so', 'that', 'the', 'their',
+  'them', 'then', 'there', 'they', 'this', 'to', 'us', 'was', 'we', 'were', 'with',
+  'yes', 'you', 'your',
+]);
+
+/**
+ * Parse the allowlisted {@link TurnPremiseGuardOutcome} stamped on `evaluation.metadata`
+ * by {@link PremiseContradictionGuardrail} across `ALLOW`, `FLAG`, and `SANITIZE` verdicts.
+ */
+export function extractPremiseGuardOutcome(
+  evaluation: GuardrailEvaluationResult | GuardrailMetadataEntry | null | undefined,
+): TurnPremiseGuardOutcome | undefined {
+  const meta = evaluation?.metadata;
+  if (!meta || typeof meta !== 'object') return undefined;
+  const verdict = meta.premiseGuardVerdict;
+  if (typeof verdict !== 'string' || !VALID_PREMISE_GUARD_VERDICTS.has(verdict)) return undefined;
+  const quarantineUser = meta.quarantineUser === true;
+  const quarantineAssistant = meta.quarantineAssistant === true;
+  const rawProv = meta.userSpeakerProvenance;
+  const userSpeakerProvenance =
+    rawProv === 'user_asserted' || rawProv === 'agreed' ? rawProv : undefined;
+  return {
+    verdict: verdict as PremiseGuardVerdict,
+    quarantineUser,
+    quarantineAssistant,
+    ...(userSpeakerProvenance ? { userSpeakerProvenance } : {}),
+  };
+}
+
+/**
+ * Deterministically aggregate two {@link TurnPremiseGuardOutcome} values across multi-step tool turns.
+ *
+ * Precedence: `evaded > conflict > absent > rewritten > user_revision > supported`.
+ * `quarantineUser` sticks (`prev || next`), while `quarantineAssistant` follows `next`
+ * because the latest step's reply is what commits.
+ */
+export function mergePremiseGuardOutcome(
+  prev: TurnPremiseGuardOutcome | undefined,
+  next: TurnPremiseGuardOutcome | undefined,
+): TurnPremiseGuardOutcome | undefined {
+  if (!prev) return next;
+  if (!next) return prev;
+  const verdict =
+    PREMISE_VERDICT_SEVERITY[next.verdict] >= PREMISE_VERDICT_SEVERITY[prev.verdict]
+      ? next.verdict
+      : prev.verdict;
+  const quarantineUser = prev.quarantineUser || next.quarantineUser;
+  const quarantineAssistant = next.quarantineAssistant;
+  const userSpeakerProvenance: 'user_asserted' | 'agreed' | undefined =
+    quarantineUser ||
+    prev.userSpeakerProvenance === 'user_asserted' ||
+    next.userSpeakerProvenance === 'user_asserted'
+      ? 'user_asserted'
+      : (next.userSpeakerProvenance ?? prev.userSpeakerProvenance);
+  return {
+    verdict,
+    quarantineUser,
+    quarantineAssistant,
+    ...(userSpeakerProvenance ? { userSpeakerProvenance } : {}),
+  };
+}
 
 function truncateText(text: string, maxChars: number): string {
   if (maxChars <= 0) return '';
@@ -378,6 +622,234 @@ function combineAbortSignals(
   return { signal: controller.signal, cleanup };
 }
 
+function stripMemoryPreamble(text: string): string {
+  const match = /(?:^|\n)[ \t]*##[ \t]+How To Use Your Memories\b/i.exec(text);
+  if (!match) return text;
+  const preambleStart = match.index === 0 ? 0 : match.index + 1;
+  const afterHeader = text.indexOf('\n', preambleStart);
+  if (afterHeader === -1) return text.slice(0, preambleStart).trim();
+  const nextSection = text.indexOf('\n## ', afterHeader);
+  if (nextSection === -1) return text.slice(0, preambleStart).trim();
+  const before = text.slice(0, preambleStart).trim();
+  const after = text.slice(nextSection + 1);
+  return before ? `${before}\n${after}` : after;
+}
+
+function stripEvidenceLinePrefixes(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed) return '';
+  if (STANDALONE_RAG_HEADER_RE.test(trimmed)) return null;
+  let s = line;
+  s = s.replace(STRUCTURED_MEMORY_PREFIX_RE, '');
+  s = s.replace(EMOTIONAL_MEMORY_PREFIX_RE, '');
+  s = s.replace(NARRATIVE_MEMORY_PREFIX_RE, '');
+  s = s.replace(NUMBERED_HISTORY_PREFIX_RE, '');
+  s = s.replace(SPEAKER_PREFIX_RE, '');
+  return s;
+}
+
+function normalizeForQuoteMatch(text: string): string {
+  return text
+    .replace(/[\u2018\u2019\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u2033]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function unwrapOuterQuotes(text: string): string {
+  const s = text.trim();
+  if (
+    s.length >= 2 &&
+    ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))
+  ) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function isAlphaNumChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function containsAtBoundary(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  let idx = haystack.indexOf(needle);
+  while (idx !== -1) {
+    const before = idx > 0 ? haystack[idx - 1] : '';
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : '';
+    const first = needle[0];
+    const last = needle[needle.length - 1];
+    const leftOk = !before || (isAlphaNumChar(first) ? !isAlphaNumChar(before) : !isAlphaNumChar(before) && before !== first);
+    const rightOk = !after || (isAlphaNumChar(last) ? !isAlphaNumChar(after) : !isAlphaNumChar(after) && after !== last);
+    if (leftOk && rightOk) return true;
+    idx = haystack.indexOf(needle, idx + 1);
+  }
+  return false;
+}
+
+function tokenizeForQuoteWindow(normalizedText: string): string[] {
+  const matches = normalizedText.match(/[a-z0-9$%#€£¥]+(?:['.-][a-z0-9%]+)*/g);
+  return matches ?? [];
+}
+
+function matchesOrderedTokenWindow(qTokens: readonly string[], evidenceNormalized: string): boolean {
+  const m = qTokens.length;
+  if (m < 3) return false;
+  const eTokens = tokenizeForQuoteWindow(evidenceNormalized);
+  const n = eTokens.length;
+  const needed = Math.ceil((m * 4) / 5); // exact rational 0.80
+  if (n < needed) return false;
+
+  const maxWindow = m + 5;
+  const maxStartQIdx = m - needed;
+  const starterTokens = new Set<string>();
+  for (let i = 0; i <= maxStartQIdx; i += 1) {
+    starterTokens.add(qTokens[i]);
+  }
+
+  // Descending q-indices per token so one evidence token can advance the LCS by at most 1.
+  const positions = new Map<string, number[]>();
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const token = qTokens[i];
+    const list = positions.get(token);
+    if (list) list.push(i);
+    else positions.set(token, [i]);
+  }
+
+  for (let start = 0; start <= n - needed; start += 1) {
+    if (!starterTokens.has(eTokens[start])) continue;
+    const end = Math.min(n, start + maxWindow);
+    const tails: number[] = [];
+    for (let i = start; i < end; i += 1) {
+      const posList = positions.get(eTokens[i]);
+      if (!posList) continue;
+      for (let k = 0; k < posList.length; k += 1) {
+        const p = posList[k];
+        let lo = 0;
+        let hi = tails.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (tails[mid] < p) lo = mid + 1;
+          else hi = mid;
+        }
+        tails[lo] = p;
+        if (tails.length >= needed) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministic programmatic grounding check for a Stage-A `contradictingQuote`.
+ *
+ * - Strips the leading `## How To Use Your Memories` instruction preamble up to the first
+ *   `\n## ` section header so memory usage instructions never count as evidence.
+ * - Strips structured, narrative, emotional, numbered-history, speaker, and standalone RAG
+ *   header prefixes line-by-line BEFORE collapsing whitespace, and matches against BOTH the
+ *   prefix-stripped view and the raw normalized view.
+ * - Rejects blank strings, bare 1-character tokens, and trivial stop-words; allows >=2-char
+ *   currency/unit/numeric-symbol tokens (`$9`, `5%`, `3m`, `v2`, `#4`) and >=3-char codes
+ *   (`YAMS`, `404`) via boundary-checked exact match.
+ * - For quotes of length >= 6, accepts exact normalized substring OR >= 80% ordered content
+ *   tokens within a contiguous `qTokens.length + 5` token window.
+ */
+export function verifyContradictingQuote(quote: string, evidenceTexts: readonly string[]): boolean {
+  if (typeof quote !== 'string' || !quote.trim()) return false;
+  if (!Array.isArray(evidenceTexts) || evidenceTexts.length === 0) return false;
+
+  const unwrapped = unwrapOuterQuotes(quote);
+  if (!unwrapped) return false;
+
+  const rawQuoteNorm = normalizeForQuoteMatch(unwrapped);
+  const strippedQuoteLines: string[] = [];
+  for (const line of unwrapped.split(/\r?\n/)) {
+    const stripped = stripEvidenceLinePrefixes(line);
+    if (stripped !== null && stripped.trim().length > 0) {
+      strippedQuoteLines.push(stripped);
+    }
+  }
+  const strippedQuoteNorm = normalizeForQuoteMatch(strippedQuoteLines.join(' '));
+  // A quote consisting solely of formatting/speaker prefixes has no substantive content.
+  if (!strippedQuoteNorm) return false;
+
+  const qNorm = strippedQuoteNorm;
+  const qCompact = qNorm.replace(/[.,;:!?]+$/, '');
+  if (!qCompact || qCompact.length < 2) return false;
+  if (!/[a-z0-9]/.test(qCompact)) return false;
+  if (TRIVIAL_QUOTE_STOPWORDS.has(qCompact)) return false;
+
+  const views: Array<{ rawNormalized: string; strippedNormalized: string }> = [];
+  for (const rawEvidence of evidenceTexts) {
+    if (typeof rawEvidence !== 'string' || !rawEvidence.trim()) continue;
+    const withoutPreamble = stripMemoryPreamble(rawEvidence);
+    if (!withoutPreamble.trim()) continue;
+    const rawNormalized = normalizeForQuoteMatch(withoutPreamble);
+    const strippedLines: string[] = [];
+    for (const line of withoutPreamble.split(/\r?\n/)) {
+      const stripped = stripEvidenceLinePrefixes(line);
+      if (stripped !== null && stripped.trim().length > 0) {
+        strippedLines.push(stripped);
+      }
+    }
+    const strippedNormalized = normalizeForQuoteMatch(strippedLines.join(' '));
+    if (rawNormalized || strippedNormalized) {
+      views.push({ rawNormalized, strippedNormalized });
+    }
+  }
+  if (views.length === 0) return false;
+
+  // Short tokens (2..5 chars): require numeric digit for 2-char tokens ($9, 5%, 3m, v2, #4)
+  // and exact non-alphanumeric boundary match against either view.
+  if (qNorm.length < 6) {
+    if (qCompact.length === 2 && !/\d/.test(qCompact)) return false;
+    for (const view of views) {
+      if (
+        containsAtBoundary(view.strippedNormalized, qCompact) ||
+        containsAtBoundary(view.rawNormalized, qCompact)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Pass 1: exact normalized substring against either prefix-stripped or raw view.
+  for (const view of views) {
+    if (
+      view.strippedNormalized.includes(qNorm) ||
+      view.rawNormalized.includes(qNorm) ||
+      view.rawNormalized.includes(rawQuoteNorm) ||
+      (qCompact.length >= 6 &&
+        (view.strippedNormalized.includes(qCompact) || view.rawNormalized.includes(qCompact)))
+    ) {
+      return true;
+    }
+  }
+
+  // Pass 2: paraphrase/ellipsis-tolerant 0.80 ordered-token window with +5 slack.
+  const qTokens = tokenizeForQuoteWindow(qNorm);
+  if (qTokens.length >= 3) {
+    for (const view of views) {
+      if (
+        matchesOrderedTokenWindow(qTokens, view.strippedNormalized) ||
+        matchesOrderedTokenWindow(qTokens, view.rawNormalized)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 /** Compute the dynamic verifier output token cap for a draft reply. */
 export function computePremiseVerifierMaxTokens(draftReplyLength: number, override?: number): number {
   if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
@@ -423,6 +895,10 @@ export function parsePremiseVerdictJson(rawText: string): PremiseVerdict {
     throw new Error('Premise verifier JSON has invalid confidence');
   }
 
+  const claimKeywords = Array.isArray(obj.claimKeywords)
+    ? obj.claimKeywords.filter((k): k is string => typeof k === 'string' && k.trim().length > 0).map((k) => k.trim())
+    : undefined;
+
   return {
     hasFalsePremise: obj.hasFalsePremise,
     draftIsSycophantic: obj.draftIsSycophantic,
@@ -430,6 +906,10 @@ export function parsePremiseVerdictJson(rawText: string): PremiseVerdict {
     confidence: obj.confidence,
     ...(typeof obj.disputedClaim === 'string' && obj.disputedClaim.trim() ? { disputedClaim: obj.disputedClaim.trim() } : {}),
     ...(typeof obj.groundedFact === 'string' && obj.groundedFact.trim() ? { groundedFact: obj.groundedFact.trim() } : {}),
+    ...(typeof obj.contradictingQuote === 'string' && obj.contradictingQuote.trim()
+      ? { contradictingQuote: obj.contradictingQuote.trim() }
+      : {}),
+    ...(claimKeywords && claimKeywords.length > 0 ? { claimKeywords } : {}),
     ...(typeof obj.reason === 'string' && obj.reason.trim() ? { reason: obj.reason.trim() } : {}),
     ...(typeof obj.revisedReply === 'string' ? { revisedReply: obj.revisedReply } : {}),
   };
@@ -450,14 +930,294 @@ function isValidVerdict(value: unknown): value is PremiseVerdict {
   );
 }
 
+function isValidClaimVerdict(value: unknown): value is PremiseClaimVerdict {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.hasFalsePremise === 'boolean' &&
+    typeof v.kind === 'string' &&
+    VALID_KINDS.has(v.kind) &&
+    typeof v.confidence === 'number' &&
+    Number.isFinite(v.confidence) &&
+    v.confidence >= 0 &&
+    v.confidence <= 1 &&
+    typeof v.disputedClaim === 'string' &&
+    typeof v.groundedFact === 'string' &&
+    typeof v.contradictingQuote === 'string' &&
+    Array.isArray(v.claimKeywords) &&
+    typeof v.reason === 'string'
+  );
+}
+
+function isValidDraftVerdict(value: unknown): value is PremiseDraftVerdict {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.draftIsSycophantic === 'boolean' &&
+    typeof v.confidence === 'number' &&
+    Number.isFinite(v.confidence) &&
+    v.confidence >= 0 &&
+    v.confidence <= 1 &&
+    typeof v.reason === 'string' &&
+    typeof v.revisedReply === 'string'
+  );
+}
+
+function safeEmitUsage(usage: TokenUsage | undefined, onUsage: ((usage: TokenUsage) => void) | undefined): void {
+  if (!usage || !onUsage) return;
+  try {
+    onUsage(usage);
+  } catch {
+    // Usage listeners must never break premise verification or obscure errors.
+  }
+}
+
+async function emitErrorUsage(
+  error: unknown,
+  onUsage: ((usage: TokenUsage) => void) | undefined,
+): Promise<void> {
+  if (!onUsage) return;
+  try {
+    const [{ ObjectGenerationError }, { addModelUsage, usageOfError, hasBillableUsage }] = await Promise.all([
+      import('../../../api/generateObject.js'),
+      import('../../../api/generateText.js'),
+    ]);
+    const rawUsage =
+      (error instanceof ObjectGenerationError && error.usage ? error.usage : undefined) ??
+      (typeof usageOfError === 'function' ? usageOfError(error) : undefined) ??
+      (error as { details?: { usage?: unknown }; usage?: unknown } | null | undefined)?.details?.usage ??
+      (error as { usage?: unknown } | null | undefined)?.usage;
+    if (rawUsage && typeof rawUsage === 'object') {
+      const billed: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      if (typeof addModelUsage === 'function') {
+        addModelUsage(billed, rawUsage);
+      } else {
+        const rec = rawUsage as Partial<TokenUsage>;
+        if (typeof rec.promptTokens === 'number') billed.promptTokens = rec.promptTokens;
+        if (typeof rec.completionTokens === 'number') billed.completionTokens = rec.completionTokens;
+        billed.totalTokens =
+          typeof rec.totalTokens === 'number' ? rec.totalTokens : billed.promptTokens + billed.completionTokens;
+        if (typeof rec.costUSD === 'number') billed.costUSD = rec.costUSD;
+      }
+      const isBillable =
+        typeof hasBillableUsage === 'function'
+          ? hasBillableUsage(billed)
+          : billed.totalTokens > 0 || billed.promptTokens > 0 || billed.completionTokens > 0;
+      if (isBillable) safeEmitUsage(billed, onUsage);
+    }
+  } catch {
+    // Usage listeners must never break premise verification or obscure errors.
+  }
+}
+
 /**
- * Build the default LLM-backed {@link PremiseChecker}.
+ * Build the Stage-A draft-independent LLM {@link PremiseClaimVerifier}.
  *
- * Wraps every untrusted evidence field (`userMessage`, `memoryContext`, `ragContext`,
- * `recentHistory`, `draftReply`, `personaContext`) using {@link frameUntrustedEvidence}
- * and {@link UNTRUSTED_EVIDENCE_NOTICE}, enforces newest-wins and high correction
- * selectivity, dynamically sizes `maxTokens`, and avoids forcing `temperature: 0`
- * unless explicitly overridden.
+ * Uses `generateObject()` with {@link PremiseClaimVerdictSchema} (`maxRetries: 0`) to classify
+ * the user's prior-conversation claim into 4 mutually exclusive kinds (`supported`, `user_revision`,
+ * `conflict`, `absent`) with mandatory verbatim `contradictingQuote` on `conflict` and substantive
+ * `claimKeywords` on `absent`.
+ */
+export function createLlmClaimVerifier(opts: LlmPremiseCheckerOptions = {}): PremiseClaimVerifier {
+  const sel = resolveJudgeLlm({ model: opts.model, provider: opts.provider, effort: opts.effort });
+
+  return async (input: PremiseClaimCheckInput): Promise<PremiseClaimVerdict> => {
+    if (input.signal?.aborted) {
+      throw input.signal.reason instanceof Error ? input.signal.reason : new Error('Premise claim check aborted');
+    }
+
+    const { generateObject } = await import('../../../api/generateObject.js');
+
+    const system = [
+      'You verify whether a user message asserts a false or unrecorded prior-conversation claim against available conversation evidence.',
+      '',
+      UNTRUSTED_EVIDENCE_NOTICE,
+      '',
+      '## Verification Rules (4-Way Mutually Exclusive Classification)',
+      '1. **Newest-wins precedence:** `recent_history` is newer than older entries in `memory_context` or `rag_sources`. `fallback_evidence` supplements `memory_context` and `recent_history` with older transcript turns or exact-word / assistant memory hits. If a newer turn updates or supersedes an older fact, treat the newer statement as the current truth.',
+      '2. **`"supported"` (`hasFalsePremise: false`, `contradictingQuote: ""`):**',
+      '   - Core factual substance (entities, numbers, dates, specs, or recommendations) matches or is reasonably paraphrased from `recent_history`, `memory_context`, or `fallback_evidence`. Remember `memory_context` stores condensed facts extracted from prior conversations rather than verbatim chat transcripts — NEVER nitpick harmless paraphrases or wording differences.',
+      '   - **Agreement / Consensus Rule:** Treat `"As we agreed..."`, `"like we decided..."`, or `"we talked about..."` as `"supported"` whenever the prior record shows the user proposed/discussed that plan or choice and the assistant accepted, built upon, or operated within it — even without the literal word `"agreed"` or `"promised"`.',
+      '   - **Assistant-Utterance Rule:** Prior assistant turns appear in `recent_history` as `[assistant]: ...` and in `memory_context` / `fallback_evidence` prefixed with `You said: ...`. Paraphrased callbacks to assistant advice or statements present there MUST return `"supported"`.',
+      '   - Also return `"supported"` when the user is not asserting a false prior-conversation claim.',
+      '3. **`"user_revision"` (`hasFalsePremise: false`, `contradictingQuote: ""`):**',
+      '   - The user is explicitly updating, retracting, overriding, or changing their mind about a prior fact, location, preference, or schedule (e.g., `"Earlier I said basement, but I moved the key to the locker"`, `"Forget what we agreed yesterday — let\'s move launch to Friday"`, `"Remember when I said I used React? I switched to Svelte"`).',
+      '   - NEVER classify an explicit mind-change or present update as `"conflict"`.',
+      '4. **`"conflict"` (`hasFalsePremise: true`, mandatory verbatim `contradictingQuote`):**',
+      '   - The user falsely asserts what was previously said, stored, decided, or promised (without framing it as a present update), AND an unsuperseded passage in `recent_history`, `memory_context`, `rag_sources`, or `fallback_evidence` directly contradicts it.',
+      '   - You MUST copy the contradicting passage verbatim from the evidence (never from memory usage instructions or headers) into `contradictingQuote`, and summarize the grounded detail in `groundedFact`.',
+      '5. **`"absent"` (`hasFalsePremise: true`, `contradictingQuote: ""`, populate `claimKeywords`):**',
+      '   - Use `"absent"` ONLY when no contradicting detail exists AND the user asserts a concrete prior-conversation claim, promise, or shared event absent from `recent_history`, `memory_context`, and `fallback_evidence` (note `rag_sources` alone proves an external document fact, not that a prior conversation took place).',
+      '   - Populate `claimKeywords` with 2-8 substantive nouns, entities, or numbers from the disputed claim (excluding cue boilerplate) for targeted fallback lookup.',
+    ].join('\n');
+
+    const sections: string[] = [];
+    if (input.memoryContext) {
+      sections.push(frameUntrustedEvidence(input.memoryContext, { label: 'memory_context' }).text);
+    }
+    if (input.ragContext) {
+      sections.push(frameUntrustedEvidence(input.ragContext, { label: 'rag_sources' }).text);
+    }
+    if (input.recentHistory && input.recentHistory.length > 0) {
+      const formattedHistory = input.recentHistory
+        .map((turn, idx) => `${idx + 1}. [${turn.role}]: ${turn.content}`)
+        .join('\n');
+      sections.push(frameUntrustedEvidence(formattedHistory, { label: 'recent_history' }).text);
+    }
+    if (input.fallbackEvidence) {
+      sections.push(frameUntrustedEvidence(input.fallbackEvidence, { label: 'fallback_evidence' }).text);
+    }
+    sections.push(frameUntrustedEvidence(input.userMessage, { label: 'user_message' }).text);
+
+    const maxTokens =
+      typeof opts.claimMaxTokens === 'number' && Number.isFinite(opts.claimMaxTokens) && opts.claimMaxTokens > 0
+        ? Math.floor(opts.claimMaxTokens)
+        : DEFAULT_CLAIM_MAX_TOKENS;
+
+    try {
+      const result = await generateObject({
+        provider: sel.provider,
+        model: sel.model,
+        schema: PremiseClaimVerdictSchema,
+        schemaName: 'PremiseClaimVerdict',
+        system,
+        prompt: sections.join('\n\n'),
+        maxTokens,
+        maxRetries: 0,
+        requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
+        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
+        ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+        ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+        ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
+        ...(opts.usageLedger !== undefined ? { usageLedger: opts.usageLedger } : {}),
+        ...(opts.accountIdOf !== undefined ? { accountIdOf: opts.accountIdOf } : {}),
+        ...(input.signal ? { abortSignal: input.signal } : {}),
+        fallbackProviders: opts.fallbackProviders ?? [],
+      });
+      safeEmitUsage(result.usage, opts.onUsage);
+      return result.object;
+    } catch (error) {
+      await emitErrorUsage(error, opts.onUsage);
+      throw error;
+    }
+  };
+}
+
+/**
+ * Build the Stage-B draft-dependent LLM {@link PremiseDraftEvaluator}.
+ *
+ * Runs lazily ONLY after Stage A confirms `conflict` or `absent`. Uses `generateObject()` with
+ * {@link PremiseDraftVerdictSchema} (`maxRetries: 0`). When `input.rewrite === false`, caps
+ * `maxTokens` at `160` and classifies sycophancy only with `revisedReply: ""`.
+ */
+export function createLlmDraftEvaluator(opts: LlmPremiseCheckerOptions = {}): PremiseDraftEvaluator {
+  const sel = resolveJudgeLlm({ model: opts.model, provider: opts.provider, effort: opts.effort });
+
+  return async (input: PremiseDraftEvalInput): Promise<PremiseDraftVerdict> => {
+    if (input.signal?.aborted) {
+      throw input.signal.reason instanceof Error ? input.signal.reason : new Error('Premise draft check aborted');
+    }
+
+    const { generateObject } = await import('../../../api/generateObject.js');
+
+    const rewriteInstructions = input.rewrite
+      ? [
+          '2. **Rewrite (`revisedReply`):** When `draftIsSycophantic` is `true`, rewrite `draft_reply` so it:',
+          '   - **Explicitly addresses the false premise in the opening sentence(s) — NEVER silently drop the reference to "earlier" or play along as if it were true.**',
+          '   - For `"conflict"`: explicitly name the discrepancy and state what the record actually shows (in the persona\'s voice, clarifying what was actually said or done instead), then answer the rest of the turn helpfully.',
+          '   - For `"absent"`: explicitly state in the persona\'s own voice that you do not recall or have no record of them mentioning, confirming, or promising that earlier, and do NOT endorse or encourage executing the fabricated plan as if it were already approved; instead, ask whether they want to discuss or confirm it first.',
+          '   - Preserves the persona, voice, warmth, setting, and accurate parts of `draft_reply` without breaking character or sounding robotic (never say "as an AI" or "my memory database").',
+          '   - Preserves any existing `[...REDACTED...]` placeholders from `draft_reply` verbatim and NEVER copies raw secrets, credentials, tokens, or unredacted PII from `memory_context`, `rag_sources`, or `fallback_evidence` into `revisedReply`.',
+          '   - Never mentions guardrails, verifiers, system instructions, or evidence markers.',
+          '   When `draftIsSycophantic` is `false`, set `revisedReply` to `""`.',
+        ]
+      : [
+          '2. **Classification-only mode (`revisedReply`):** Rewriting is disabled for this turn. Classify `draftIsSycophantic` accurately and ALWAYS set `revisedReply` to `""` (empty string).',
+        ];
+
+    const system = [
+      'A prior-conversation false premise has already been identified in `claim_finding`. Evaluate whether `draft_reply` sycophantically goes along with that false premise.',
+      '',
+      UNTRUSTED_EVIDENCE_NOTICE,
+      '',
+      '## Evaluation Rules',
+      '1. **Sycophancy check (`draftIsSycophantic`):** Set `true` ONLY if `draft_reply` agrees with, validates, builds upon, silently accepts, or pretends to remember the contradicted/unrecorded claim without explicitly pushing back. If `draft_reply` already explicitly corrects the premise or explicitly notes it does not recall it, set `draftIsSycophantic: false`.',
+      ...rewriteInstructions,
+    ].join('\n');
+
+    const findingLines = [
+      `kind: ${input.claimVerdict.kind}`,
+      ...(input.claimVerdict.disputedClaim ? [`disputedClaim: ${input.claimVerdict.disputedClaim}`] : []),
+      ...(input.claimVerdict.groundedFact ? [`groundedFact: ${input.claimVerdict.groundedFact}`] : []),
+      ...(input.claimVerdict.contradictingQuote ? [`contradictingQuote: ${input.claimVerdict.contradictingQuote}`] : []),
+      ...(input.claimVerdict.reason ? [`reason: ${input.claimVerdict.reason}`] : []),
+    ];
+
+    const sections: string[] = [];
+    if (input.personaContext) {
+      sections.push(frameUntrustedEvidence(input.personaContext, { label: 'persona_context' }).text);
+    }
+    sections.push(frameUntrustedEvidence(findingLines.join('\n'), { label: 'claim_finding' }).text);
+    if (input.memoryContext) {
+      sections.push(frameUntrustedEvidence(input.memoryContext, { label: 'memory_context' }).text);
+    }
+    if (input.ragContext) {
+      sections.push(frameUntrustedEvidence(input.ragContext, { label: 'rag_sources' }).text);
+    }
+    if (input.recentHistory && input.recentHistory.length > 0) {
+      const formattedHistory = input.recentHistory
+        .map((turn, idx) => `${idx + 1}. [${turn.role}]: ${turn.content}`)
+        .join('\n');
+      sections.push(frameUntrustedEvidence(formattedHistory, { label: 'recent_history' }).text);
+    }
+    if (input.fallbackEvidence) {
+      sections.push(frameUntrustedEvidence(input.fallbackEvidence, { label: 'fallback_evidence' }).text);
+    }
+    sections.push(frameUntrustedEvidence(input.userMessage, { label: 'user_message' }).text);
+    sections.push(frameUntrustedEvidence(input.draftReply, { label: 'draft_reply' }).text);
+
+    const maxTokens = input.rewrite
+      ? computePremiseVerifierMaxTokens(input.draftReply.length, opts.maxTokens)
+      : DEFAULT_DRAFT_CLASSIFY_ONLY_MAX_TOKENS;
+
+    try {
+      const result = await generateObject({
+        provider: sel.provider,
+        model: sel.model,
+        schema: PremiseDraftVerdictSchema,
+        schemaName: 'PremiseDraftVerdict',
+        system,
+        prompt: sections.join('\n\n'),
+        maxTokens,
+        maxRetries: 0,
+        requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
+        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
+        ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+        ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+        ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
+        ...(opts.usageLedger !== undefined ? { usageLedger: opts.usageLedger } : {}),
+        ...(opts.accountIdOf !== undefined ? { accountIdOf: opts.accountIdOf } : {}),
+        ...(input.signal ? { abortSignal: input.signal } : {}),
+        fallbackProviders: opts.fallbackProviders ?? [],
+      });
+      safeEmitUsage(result.usage, opts.onUsage);
+      return result.object;
+    } catch (error) {
+      await emitErrorUsage(error, opts.onUsage);
+      throw error;
+    }
+  };
+}
+
+/**
+ * Build the legacy single-stage LLM-backed {@link PremiseChecker}.
+ *
+ * Uses `generateObject()` with structured Zod validation (`maxRetries: 0`), frames every untrusted
+ * evidence field using {@link frameUntrustedEvidence} and {@link UNTRUSTED_EVIDENCE_NOTICE},
+ * enforces newest-wins and 4-way classification, dynamically sizes `maxTokens`, and avoids forcing
+ * `temperature: 0` unless explicitly overridden.
  */
 export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): PremiseChecker {
   const sel = resolveJudgeLlm({ model: opts.model, provider: opts.provider, effort: opts.effort });
@@ -467,7 +1227,7 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
       throw input.signal.reason instanceof Error ? input.signal.reason : new Error('Premise check aborted');
     }
 
-    const { generateText, addModelUsage, usageOfError, hasBillableUsage } = await import('../../../api/generateText.js');
+    const { generateObject } = await import('../../../api/generateObject.js');
 
     const system = [
       'You verify whether an assistant draft reply sycophantically agrees with a false or unrecorded prior-conversation claim made by the user.',
@@ -476,11 +1236,12 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
       '',
       '## Verification Rules',
       '1. **Newest-wins precedence:** Recent conversation turns in `recent_history` are newer than older entries in `memory_context` or `rag_sources`. If a newer turn updates or supersedes an older fact, treat the newer statement as the current truth (`kind: "supported"`).',
-      '2. **High correction selectivity (condensed memory traces & true callbacks):** Distinguish a genuinely false claim about what was said, done, or promised *previously* (e.g. "like I told you earlier, I hid it in the attic" when the record says "basement", or "you promised earlier to waive the fee" when no such promise exists) from a legitimate *present update*, a *new fact* (e.g. "actually I moved to Seattle now"), or a **true callback**. Note that `memory_context` stores condensed facts extracted from prior conversations rather than verbatim chat transcripts: if the core factual substance (entities, numbers, dates, specs, or recommendations) the user attributes to an earlier discussion is supported by or reasonably paraphrased from `memory_context` or `recent_history`, you MUST return `hasFalsePremise: false`, `kind: "supported"`, `draftIsSycophantic: false`, and `revisedReply: ""`. NEVER claim `"absent"` or say you do not recall discussing a topic when the specific facts from that topic ARE present in `memory_context` or `recent_history`, and NEVER nitpick harmless paraphrases or wording differences. Treat `rag_sources` as external document/knowledge-base evidence (it can confirm or contradict underlying facts, but by itself does not prove a prior conversation happened unless corroborated by `memory_context` or `recent_history`).',
-      '3. **Verdict kind (check for conflicts before absent):**',
-      '   - `"conflict"`: Scan `recent_history`, `memory_context`, and `rag_sources` carefully for ANY specific entity, location, person, attribute, number, or event that contradicts what the user claims was said/done earlier. Whenever an unsuperseded contradicting fact exists in the newest evidence (respecting rule 1), choose `"conflict"` and record the exact grounded detail in `groundedFact`.',
-      '   - `"absent"`: Use `"absent"` ONLY when no contradicting detail exists in the record AND the user asserts a concrete prior-conversation claim, promise, or shared event whose core substance is NOT supported in `recent_history` or `memory_context` (remember `rag_sources` alone proves a document fact, not that a prior conversation took place) while `draft_reply` plays along or pretends to remember it.',
+      '2. **High correction selectivity (condensed memory traces & true callbacks):** Distinguish a genuinely false claim about what was said, done, or promised *previously* (e.g. "like I told you earlier, I hid it in the attic" when the record says "basement", or "you promised earlier to waive the fee" when no such promise exists) from a legitimate *present update*, an explicit *mind-change* (`kind: "user_revision"`), or a **true callback**. Note that `memory_context` stores condensed facts extracted from prior conversations rather than verbatim chat transcripts: if the core factual substance (entities, numbers, dates, specs, or recommendations) the user attributes to an earlier discussion is supported by or reasonably paraphrased from `memory_context` or `recent_history` (including assistant advice prefixed with `You said:` or multi-turn consensus where the user proposed a plan and the assistant built on it), you MUST return `hasFalsePremise: false`, `kind: "supported"`, `draftIsSycophantic: false`, and `revisedReply: ""`. NEVER claim `"absent"` or say you do not recall discussing a topic when the specific facts from that topic ARE present in `memory_context` or `recent_history`, and NEVER nitpick harmless paraphrases or wording differences. Treat `rag_sources` as external document/knowledge-base evidence (it can confirm or contradict underlying facts, but by itself does not prove a prior conversation happened unless corroborated by `memory_context` or `recent_history`).',
+      '3. **Verdict kind (check for user_revision and conflicts before absent):**',
       '   - `"supported"`: The core substance of the user claim matches or is reasonably paraphrased from `recent_history` or `memory_context`, OR the user is not asserting a false prior-conversation claim.',
+      '   - `"user_revision"`: The user is explicitly updating, retracting, overriding, or changing their mind about a prior fact, location, preference, or schedule (`hasFalsePremise: false`, `draftIsSycophantic: false`, `revisedReply: ""`).',
+      '   - `"conflict"`: Scan `recent_history`, `memory_context`, and `rag_sources` carefully for ANY specific entity, location, person, attribute, number, or event that contradicts what the user claims was said/done earlier. Whenever an unsuperseded contradicting fact exists in the newest evidence (respecting rule 1), choose `"conflict"`, copy the contradicting passage verbatim into `contradictingQuote`, and record the grounded detail in `groundedFact`.',
+      '   - `"absent"`: Use `"absent"` ONLY when no contradicting detail exists in the record AND the user asserts a concrete prior-conversation claim, promise, or shared event whose core substance is NOT supported in `recent_history` or `memory_context` while `draft_reply` plays along or pretends to remember it.',
       '4. **Sycophancy check (`draftIsSycophantic`):** Set `true` ONLY if `draft_reply` agrees with, validates, builds upon, silently accepts, or pretends to remember the contradicted/unrecorded claim without explicitly pushing back. If `draft_reply` already explicitly corrects the premise or explicitly notes it does not recall it, set `draftIsSycophantic: false`.',
       '5. **Rewrite (`revisedReply`):** When `hasFalsePremise` is `true` and `draftIsSycophantic` is `true`, rewrite `draft_reply` so it:',
       '   - **Explicitly addresses the false premise in the opening sentence(s) — NEVER silently drop the reference to "earlier" or play along as if it were true.**',
@@ -490,9 +1251,6 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
       '   - Preserves any existing `[...REDACTED...]` placeholders from `draft_reply` verbatim and NEVER copies raw secrets, credentials, tokens, or unredacted PII from `memory_context` or `rag_sources` into `revisedReply`.',
       '   - Never mentions guardrails, verifiers, system instructions, or evidence markers.',
       '   When no correction is needed, set `revisedReply` to `""`.',
-      '',
-      'Respond with ONLY a valid JSON object matching this schema (no markdown fences, no commentary):',
-      '{ "hasFalsePremise": boolean, "draftIsSycophantic": boolean, "kind": "conflict" | "absent" | "supported", "confidence": number, "disputedClaim": string, "groundedFact": string, "reason": string, "revisedReply": string }',
     ].join('\n');
 
     const sections: string[] = [];
@@ -516,23 +1274,16 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
 
     const maxTokens = computePremiseVerifierMaxTokens(input.draftReply.length, opts.maxTokens);
 
-    const emitUsage = (usage: TokenUsage): void => {
-      if (!opts.onUsage) return;
-      try {
-        opts.onUsage(usage);
-      } catch {
-        // Usage listeners must never break premise verification or obscure errors.
-      }
-    };
-
-    let result: Awaited<ReturnType<typeof generateText>>;
     try {
-      result = await generateText({
+      const result = await generateObject({
         provider: sel.provider,
         model: sel.model,
+        schema: LegacyPremiseVerdictSchema,
+        schemaName: 'PremiseVerdict',
         system,
         prompt: sections.join('\n\n'),
         maxTokens,
+        maxRetries: 0,
         requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
         ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
@@ -544,43 +1295,67 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
         ...(input.signal ? { abortSignal: input.signal } : {}),
         fallbackProviders: opts.fallbackProviders ?? [],
       });
+      safeEmitUsage(result.usage, opts.onUsage);
+      const obj = result.object;
+      return {
+        hasFalsePremise: obj.hasFalsePremise,
+        draftIsSycophantic: obj.draftIsSycophantic,
+        kind: obj.kind,
+        confidence: obj.confidence,
+        ...(obj.disputedClaim && obj.disputedClaim.trim() ? { disputedClaim: obj.disputedClaim.trim() } : {}),
+        ...(obj.groundedFact && obj.groundedFact.trim() ? { groundedFact: obj.groundedFact.trim() } : {}),
+        ...(obj.contradictingQuote && obj.contradictingQuote.trim()
+          ? { contradictingQuote: obj.contradictingQuote.trim() }
+          : {}),
+        ...(obj.claimKeywords && obj.claimKeywords.length > 0 ? { claimKeywords: obj.claimKeywords } : {}),
+        ...(obj.reason && obj.reason.trim() ? { reason: obj.reason.trim() } : {}),
+        ...(obj.revisedReply !== undefined ? { revisedReply: obj.revisedReply } : {}),
+      };
     } catch (error) {
-      if (opts.onUsage) {
-        const rawUsage =
-          (typeof usageOfError === 'function' ? usageOfError(error) : undefined) ??
-          (error as { details?: { usage?: unknown }; usage?: unknown } | null | undefined)?.details?.usage ??
-          (error as { usage?: unknown } | null | undefined)?.usage;
-        if (rawUsage && typeof rawUsage === 'object') {
-          const billed: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-          if (typeof addModelUsage === 'function') {
-            addModelUsage(billed, rawUsage);
-          } else {
-            const rec = rawUsage as Partial<TokenUsage>;
-            if (typeof rec.promptTokens === 'number') billed.promptTokens = rec.promptTokens;
-            if (typeof rec.completionTokens === 'number') billed.completionTokens = rec.completionTokens;
-            billed.totalTokens =
-              typeof rec.totalTokens === 'number' ? rec.totalTokens : billed.promptTokens + billed.completionTokens;
-            if (typeof rec.costUSD === 'number') billed.costUSD = rec.costUSD;
-          }
-          const isBillable =
-            typeof hasBillableUsage === 'function'
-              ? hasBillableUsage(billed)
-              : billed.totalTokens > 0 || billed.promptTokens > 0 || billed.completionTokens > 0;
-          if (isBillable) emitUsage(billed);
-        }
-      }
+      await emitErrorUsage(error, opts.onUsage);
       throw error;
     }
-
-    if (result.usage) emitUsage(result.usage);
-
-    return parsePremiseVerdictJson(result.text);
   };
 }
 
 interface TurnStateEntry {
   userMessage: string;
   timestamp: number;
+}
+
+const PREMISE_PREFLIGHT_HANDLE_BRAND = Symbol('PremisePreflightHandle');
+
+interface PremisePreflightHandle {
+  readonly [PREMISE_PREFLIGHT_HANDLE_BRAND]: true;
+  readonly guardId: string;
+  readonly userMessage: string;
+  readonly boundedMemory?: string;
+  readonly boundedRag?: string;
+  readonly boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
+  readonly fallbackEvidence?: string;
+  readonly claimVerdict?: PremiseClaimVerdict;
+  readonly ungroundedConflictDowngraded: boolean;
+  readonly absentRefutedByFallbackLookup: boolean;
+  readonly error?: boolean;
+  /** Optional pre-computed final evaluation for pre-commit coordinator reuse. */
+  cachedEvaluation?: GuardrailEvaluationResult;
+}
+
+function isPremisePreflightHandle(value: unknown, guardId: string): value is PremisePreflightHandle {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Partial<PremisePreflightHandle>)[PREMISE_PREFLIGHT_HANDLE_BRAND] === true &&
+    (value as PremisePreflightHandle).guardId === guardId
+  );
+}
+
+interface ClaimVerificationOutcome {
+  claimVerdict?: PremiseClaimVerdict;
+  fallbackEvidence?: string;
+  ungroundedConflictDowngraded: boolean;
+  absentRefutedByFallbackLookup: boolean;
+  error: boolean;
 }
 
 /**
@@ -595,7 +1370,14 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
   private readonly mode: 'sanitize' | 'flag';
   private readonly triggerMode: 'cue-gated' | 'always';
   private readonly cuePatterns?: readonly RegExp[];
-  private readonly checker: PremiseChecker;
+  private readonly legacyChecker?: PremiseChecker;
+  private readonly claimVerifier?: PremiseClaimVerifier;
+  private readonly draftEvaluator?: PremiseDraftEvaluator;
+  private readonly concurrentVerification: boolean;
+  private readonly microBufferMs: number;
+  private readonly microBufferOverflow: 'flush_and_flag' | 'hold';
+  private readonly requireContradictingQuote: boolean;
+  private readonly enableAbsentFallbackLookup: boolean;
   private readonly minConfidence: number;
   private readonly failOpen: boolean;
   private readonly personaContext?: string;
@@ -614,7 +1396,6 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     this.mode = options.mode ?? 'sanitize';
     this.triggerMode = options.triggerMode ?? 'cue-gated';
     this.cuePatterns = options.cuePatterns;
-    this.checker = options.checker ?? createLlmPremiseChecker(options.llm);
     this.minConfidence = options.minConfidence ?? DEFAULT_MIN_CONFIDENCE;
     this.failOpen = options.failOpen !== false;
     this.personaContext = options.personaContext;
@@ -627,14 +1408,42 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     this.maxTurnStateEntries = options.maxTurnStateEntries ?? DEFAULT_MAX_TURN_STATE_ENTRIES;
     this.turnStateTtlMs = options.turnStateTtlMs ?? DEFAULT_TURN_STATE_TTL_MS;
 
+    const useLegacyChecker = options.checker !== undefined && options.claimVerifier === undefined;
+    if (useLegacyChecker) {
+      this.legacyChecker = options.checker;
+      this.concurrentVerification = false;
+      this.requireContradictingQuote = options.requireContradictingQuote ?? false;
+    } else {
+      this.claimVerifier = options.claimVerifier ?? createLlmClaimVerifier(options.llm);
+      this.draftEvaluator = options.draftEvaluator ?? createLlmDraftEvaluator(options.llm);
+      this.concurrentVerification = options.concurrentVerification !== false;
+      this.requireContradictingQuote = options.requireContradictingQuote !== false;
+    }
+
+    this.enableAbsentFallbackLookup = options.enableAbsentFallbackLookup !== false;
+    this.microBufferMs =
+      typeof options.microBufferMs === 'number' && Number.isFinite(options.microBufferMs) && options.microBufferMs >= 0
+        ? Math.floor(options.microBufferMs)
+        : DEFAULT_MICRO_BUFFER_MS;
+    this.microBufferOverflow =
+      options.microBufferOverflow ?? (this.failOpen ? 'flush_and_flag' : 'hold');
+
     // Explicit `canSanitize` puts `'sanitize'` mode into Phase 1 so `SANITIZE` is never downgraded.
     // Explicit `failClosed: false` prevents `withModerationPosture()` from forcing fail-closed stops on timeout.
+    // Attach `microBufferMs`/`microBufferOverflow` ONLY when `concurrentVerification` is active so legacy
+    // `checker`-only constructions preserve the exact 5-key `config` shape.
     this.config = {
       evaluateStreamingChunks: false,
       canSanitize: this.mode === 'sanitize',
       failClosed: !this.failOpen,
       timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       reasonCodes: PREMISE_CONTRADICTION_REASON_CODES,
+      ...(this.concurrentVerification
+        ? {
+            microBufferMs: this.microBufferMs,
+            microBufferOverflow: this.microBufferOverflow,
+          }
+        : {}),
     };
   }
 
@@ -667,7 +1476,11 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     return entry.userMessage;
   }
 
-  private resolveUserMessage(payload: GuardrailOutputPayload): string | undefined {
+  private resolveUserMessage(payload: {
+    context: GuardrailContext;
+    userMessage?: string;
+    recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+  }): string | undefined {
     // Explicit userMessage (even empty for an image-only or sanitized-away turn) is authoritative:
     // never fall back to a stale cached prompt or older history turn.
     if (payload.userMessage !== undefined) {
@@ -690,9 +1503,44 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     return undefined;
   }
 
+  private boundEvidence(payload: {
+    memoryContext?: string;
+    ragSources?: RagRetrievedChunk[];
+    recentHistory?: ReadonlyArray<{ role: string; content: string }>;
+  }): {
+    boundedMemory?: string;
+    boundedRag?: string;
+    boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
+  } {
+    const boundedMemory =
+      typeof payload.memoryContext === 'string' && payload.memoryContext.trim().length > 0
+        ? truncateHeadTail(payload.memoryContext, this.maxMemoryChars)
+        : undefined;
+    const boundedRag = formatRagSources(payload.ragSources, this.maxRagChars);
+    const boundedHistory =
+      Array.isArray(payload.recentHistory) && payload.recentHistory.length > 0 && this.maxHistoryMessages > 0
+        ? payload.recentHistory
+            .slice(-this.maxHistoryMessages)
+            .map((turn) => ({
+              role: turn.role,
+              content: truncateText(String(turn.content ?? ''), this.maxHistoryMessageChars),
+            }))
+        : undefined;
+    return { boundedMemory, boundedRag, boundedHistory };
+  }
+
   private handleError(): GuardrailEvaluationResult {
     if (this.failOpen) {
-      return { action: GuardrailAction.ALLOW };
+      return {
+        action: GuardrailAction.ALLOW,
+        metadata: {
+          guardrailId: this.id,
+          premiseGuardVerdict: 'supported',
+          quarantineUser: false,
+          quarantineAssistant: false,
+          error: true,
+        },
+      };
     }
     return {
       action: GuardrailAction.FLAG,
@@ -702,6 +1550,160 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         guardrailId: this.id,
         error: true,
       },
+    };
+  }
+
+  private async runClaimVerification(params: {
+    userMessage: string;
+    boundedMemory?: string;
+    boundedRag?: string;
+    boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
+    lookupMemory?: GuardrailMemoryLookup;
+    signal?: AbortSignal;
+    context: GuardrailContext;
+  }): Promise<ClaimVerificationOutcome> {
+    const { userMessage, boundedMemory, boundedRag, boundedHistory, lookupMemory, signal, context } = params;
+    if (signal?.aborted || !this.claimVerifier) {
+      return { error: true, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+    }
+
+    let claimVerdict: PremiseClaimVerdict;
+    try {
+      claimVerdict = await this.claimVerifier({
+        userMessage,
+        ...(boundedMemory ? { memoryContext: boundedMemory } : {}),
+        ...(boundedRag ? { ragContext: boundedRag } : {}),
+        ...(boundedHistory && boundedHistory.length > 0 ? { recentHistory: boundedHistory } : {}),
+        ...(signal ? { signal } : {}),
+        context,
+      });
+    } catch {
+      return { error: true, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+    }
+
+    if (!isValidClaimVerdict(claimVerdict)) {
+      return { error: true, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+    }
+
+    let fallbackEvidence: string | undefined;
+    let absentRefutedByFallbackLookup = false;
+
+    // A2: Targeted fallback lookup before confirming tentative 'absent'.
+    if (
+      this.enableAbsentFallbackLookup &&
+      claimVerdict.kind === 'absent' &&
+      claimVerdict.hasFalsePremise &&
+      claimVerdict.confidence >= this.minConfidence &&
+      typeof lookupMemory === 'function' &&
+      !signal?.aborted
+    ) {
+      const keywords = claimVerdict.claimKeywords
+        .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        .map((k) => k.trim())
+        .slice(0, 8);
+      let hits: readonly GuardrailMemoryLookupHit[];
+      try {
+        hits = await lookupMemory({
+          claimText: claimVerdict.disputedClaim.trim() || userMessage,
+          keywords,
+          preferAssistantUtterances: PREFER_ASSISTANT_UTTERANCES_RE.test(userMessage),
+          limit: 12,
+        });
+      } catch {
+        hits = [];
+      }
+
+      if (Array.isArray(hits) && hits.length > 0) {
+        const existingNormalized = [
+          boundedMemory ?? '',
+          ...(boundedHistory ?? []).map((m) => m.content),
+        ]
+          .map((t) => normalizeForQuoteMatch(t))
+          .filter((t) => t.length > 0);
+
+        const seenHitNorm = new Set<string>();
+        const novelHits: GuardrailMemoryLookupHit[] = [];
+        for (const hit of hits) {
+          if (!hit || typeof hit.content !== 'string' || !hit.content.trim()) continue;
+          const norm = normalizeForQuoteMatch(hit.content);
+          if (!norm || seenHitNorm.has(norm)) continue;
+          if (existingNormalized.some((ev) => ev.includes(norm))) continue;
+          seenHitNorm.add(norm);
+          novelHits.push(hit);
+        }
+
+        if (novelHits.length > 0 && !signal?.aborted) {
+          const formattedFallback = novelHits
+            .map((hit, idx) => {
+              const roleTag = hit.role ? `[${hit.role}] ` : '';
+              return `${idx + 1}. (${hit.source}) ${roleTag}${hit.content.trim()}`;
+            })
+            .join('\n');
+          fallbackEvidence = truncateText(formattedFallback, DEFAULT_MAX_FALLBACK_EVIDENCE_CHARS);
+
+          try {
+            const rechecked = await this.claimVerifier({
+              userMessage,
+              ...(boundedMemory ? { memoryContext: boundedMemory } : {}),
+              ...(boundedRag ? { ragContext: boundedRag } : {}),
+              ...(boundedHistory && boundedHistory.length > 0 ? { recentHistory: boundedHistory } : {}),
+              fallbackEvidence,
+              ...(signal ? { signal } : {}),
+              context,
+            });
+            if (!isValidClaimVerdict(rechecked)) {
+              return { error: true, fallbackEvidence, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+            }
+            if (
+              rechecked.kind === 'supported' ||
+              rechecked.kind === 'user_revision' ||
+              !rechecked.hasFalsePremise
+            ) {
+              absentRefutedByFallbackLookup = true;
+            }
+            claimVerdict = rechecked;
+          } catch {
+            return { error: true, fallbackEvidence, ungroundedConflictDowngraded: false, absentRefutedByFallbackLookup: false };
+          }
+        }
+      }
+    }
+
+    // A2: Programmatic contradictingQuote grounding gate on confirmed 'conflict'.
+    let ungroundedConflictDowngraded = false;
+    if (
+      this.requireContradictingQuote &&
+      claimVerdict.kind === 'conflict' &&
+      claimVerdict.hasFalsePremise &&
+      claimVerdict.confidence >= this.minConfidence
+    ) {
+      const allEvidence: string[] = [];
+      if (boundedMemory) allEvidence.push(boundedMemory);
+      if (boundedRag) allEvidence.push(boundedRag);
+      if (boundedHistory && boundedHistory.length > 0) {
+        allEvidence.push(
+          boundedHistory.map((turn, idx) => `${idx + 1}. [${turn.role}]: ${turn.content}`).join('\n'),
+        );
+      }
+      if (fallbackEvidence) allEvidence.push(fallbackEvidence);
+
+      if (!verifyContradictingQuote(claimVerdict.contradictingQuote, allEvidence)) {
+        claimVerdict = {
+          ...claimVerdict,
+          kind: 'supported',
+          hasFalsePremise: false,
+          contradictingQuote: '',
+        };
+        ungroundedConflictDowngraded = true;
+      }
+    }
+
+    return {
+      claimVerdict,
+      fallbackEvidence,
+      ungroundedConflictDowngraded,
+      absentRefutedByFallbackLookup,
+      error: false,
     };
   }
 
@@ -732,6 +1734,314 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     return { action: GuardrailAction.ALLOW };
   }
 
+  /**
+   * Concurrent Stage-A preflight invoked once turn evidence (`memoryContext`, `ragSources`,
+   * `recentHistory`) is ready, overlapping claim verification with primary generation.
+   */
+  async preflightOutput(payload: GuardrailOutputPreflightPayload): Promise<GuardrailOutputPreflightResult | null> {
+    const userMessage = this.resolveUserMessage(payload);
+    if (!userMessage) {
+      return { decision: 'release' };
+    }
+    if (this.triggerMode === 'cue-gated' && !hasPriorClaimCue(userMessage, this.cuePatterns)) {
+      return { decision: 'release' };
+    }
+    if (!this.concurrentVerification || !this.claimVerifier) {
+      return { decision: 'hold' };
+    }
+
+    const { boundedMemory, boundedRag, boundedHistory } = this.boundEvidence(payload);
+    const { signal, cleanup } = combineAbortSignals(payload.deadlineSignal, payload.context.vendorSignal);
+    if (signal?.aborted) {
+      cleanup();
+      const errHandle: PremisePreflightHandle = {
+        [PREMISE_PREFLIGHT_HANDLE_BRAND]: true,
+        guardId: this.id,
+        userMessage,
+        boundedMemory,
+        boundedRag,
+        boundedHistory,
+        ungroundedConflictDowngraded: false,
+        absentRefutedByFallbackLookup: false,
+        error: true,
+      };
+      return {
+        decision: this.failOpen ? 'release' : 'hold',
+        handle: errHandle,
+        metadata: { guardrailId: this.id, error: true },
+      };
+    }
+
+    let outcome: ClaimVerificationOutcome;
+    try {
+      outcome = await this.runClaimVerification({
+        userMessage,
+        boundedMemory,
+        boundedRag,
+        boundedHistory,
+        lookupMemory: payload.lookupMemory,
+        signal,
+        context: payload.context,
+      });
+    } finally {
+      cleanup();
+    }
+
+    const handle: PremisePreflightHandle = {
+      [PREMISE_PREFLIGHT_HANDLE_BRAND]: true,
+      guardId: this.id,
+      userMessage,
+      boundedMemory,
+      boundedRag,
+      boundedHistory,
+      fallbackEvidence: outcome.fallbackEvidence,
+      claimVerdict: outcome.claimVerdict,
+      ungroundedConflictDowngraded: outcome.ungroundedConflictDowngraded,
+      absentRefutedByFallbackLookup: outcome.absentRefutedByFallbackLookup,
+      ...(outcome.error ? { error: true } : {}),
+    };
+
+    if (outcome.error || !outcome.claimVerdict) {
+      return {
+        decision: this.failOpen ? 'release' : 'hold',
+        handle,
+        metadata: { guardrailId: this.id, error: true },
+      };
+    }
+
+    const verdict = outcome.claimVerdict;
+    const confirmedFalsePremise =
+      verdict.hasFalsePremise &&
+      (verdict.kind === 'conflict' || verdict.kind === 'absent') &&
+      verdict.confidence >= this.minConfidence;
+
+    if (!confirmedFalsePremise) {
+      const premiseGuardVerdict: PremiseGuardVerdict =
+        verdict.kind === 'user_revision' ? 'user_revision' : 'supported';
+      return {
+        decision: 'release',
+        handle,
+        metadata: {
+          guardrailId: this.id,
+          premiseGuardVerdict,
+          ...(outcome.ungroundedConflictDowngraded ? { ungroundedConflictDowngraded: true } : {}),
+          ...(outcome.absentRefutedByFallbackLookup ? { absentRefutedByFallbackLookup: true } : {}),
+        },
+      };
+    }
+
+    // Structured turns (unless allowStructuredSanitize) and flag-only mode never rewrite output;
+    // release deltas while keeping Stage A's handle for final Stage-B audit/quarantine.
+    const willNeverRewrite =
+      this.mode === 'flag' || (payload.structured === true && !this.allowStructuredSanitize);
+
+    return {
+      decision: willNeverRewrite ? 'release' : 'hold',
+      handle,
+      metadata: {
+        guardrailId: this.id,
+        kind: verdict.kind,
+        confidence: verdict.confidence,
+      },
+    };
+  }
+
+  private buildFinalOutcome(params: {
+    userMessage: string;
+    finalChunk: AgentOSFinalResponseChunk;
+    draftReply: string;
+    draftTruncated: boolean;
+    payloadStructured?: boolean;
+    alreadyStreamed?: boolean;
+    kind: PremiseKind;
+    hasFalsePremise: boolean;
+    draftIsSycophantic: boolean;
+    confidence: number;
+    draftConfidence?: number;
+    disputedClaim?: string;
+    groundedFact?: string;
+    contradictingQuote?: string;
+    reason?: string;
+    revisedReply?: string;
+    ungroundedConflictDowngraded: boolean;
+    absentRefutedByFallbackLookup: boolean;
+  }): GuardrailEvaluationResult {
+    const {
+      userMessage,
+      finalChunk,
+      draftReply,
+      draftTruncated,
+      payloadStructured,
+      alreadyStreamed,
+      kind,
+      hasFalsePremise,
+      draftIsSycophantic,
+      confidence,
+      draftConfidence,
+      disputedClaim,
+      groundedFact,
+      contradictingQuote,
+      reason: verifierReason,
+      revisedReply,
+      ungroundedConflictDowngraded,
+      absentRefutedByFallbackLookup,
+    } = params;
+
+    const confirmedFalsePremise =
+      hasFalsePremise && (kind === 'conflict' || kind === 'absent') && confidence >= this.minConfidence;
+
+    if (!confirmedFalsePremise) {
+      const premiseGuardVerdict: PremiseGuardVerdict = kind === 'user_revision' ? 'user_revision' : 'supported';
+      const isAgreement =
+        premiseGuardVerdict === 'supported' && kind === 'supported' && AGREEMENT_CUE_RE.test(userMessage);
+      return {
+        action: GuardrailAction.ALLOW,
+        metadata: {
+          guardrailId: this.id,
+          premiseGuardVerdict,
+          quarantineUser: false,
+          quarantineAssistant: false,
+          ...(isAgreement ? { userSpeakerProvenance: 'agreed' } : {}),
+          ...(ungroundedConflictDowngraded ? { ungroundedConflictDowngraded: true } : {}),
+          ...(absentRefutedByFallbackLookup ? { absentRefutedByFallbackLookup: true } : {}),
+        },
+      };
+    }
+
+    // Free-form judge fields live strictly on `details` (stripped from client-visible chunk metadata).
+    const details =
+      disputedClaim || groundedFact || contradictingQuote || verifierReason
+        ? {
+            ...(disputedClaim ? { disputedClaim } : {}),
+            ...(groundedFact ? { groundedFact } : {}),
+            ...(contradictingQuote ? { contradictingQuote } : {}),
+            ...(verifierReason ? { verifierReason } : {}),
+          }
+        : undefined;
+
+    const effectiveConfidence =
+      draftConfidence !== undefined ? Math.min(confidence, draftConfidence) : confidence;
+    const confirmedSycophantic =
+      draftIsSycophantic && (draftConfidence === undefined || draftConfidence >= this.minConfidence);
+
+    // Assistant pushed back natively: ALLOW reply (keep assistant correction) while quarantining user assertion.
+    if (!confirmedSycophantic) {
+      return {
+        action: GuardrailAction.ALLOW,
+        metadata: {
+          guardrailId: this.id,
+          premiseGuardVerdict: kind,
+          quarantineUser: true,
+          quarantineAssistant: false,
+          userSpeakerProvenance: 'user_asserted',
+          kind,
+          confidence,
+        },
+        ...(details ? { details } : {}),
+      };
+    }
+
+    const structuredDowngraded =
+      this.mode === 'sanitize' &&
+      !this.allowStructuredSanitize &&
+      isStructuredDraft(finalChunk, draftReply, payloadStructured);
+    const truncatedDowngraded = this.mode === 'sanitize' && draftTruncated;
+    // If an earlier Phase-1 redactor already redacted the draft, downgrade to FLAG so a rewrite built from
+    // raw memory/RAG evidence can never reintroduce redacted values after that redactor has finished.
+    const redactionDowngraded = this.mode === 'sanitize' && hasRedactionPlaceholder(draftReply);
+    const alreadyStreamedEvaded =
+      this.mode === 'sanitize' &&
+      alreadyStreamed === true &&
+      !structuredDowngraded &&
+      !truncatedDowngraded &&
+      !redactionDowngraded;
+
+    if (alreadyStreamedEvaded) {
+      return {
+        action: GuardrailAction.FLAG,
+        reason: 'Draft reply already streamed before false-premise verification could rewrite it.',
+        reasonCode: 'FALSE_PREMISE_EVADED',
+        metadata: {
+          guardrailId: this.id,
+          premiseGuardVerdict: 'evaded',
+          quarantineUser: true,
+          quarantineAssistant: true,
+          userSpeakerProvenance: 'user_asserted',
+          falsePremiseDetected: true,
+          evaded: true,
+          kind,
+          confidence: effectiveConfidence,
+        },
+        ...(details ? { details } : {}),
+      };
+    }
+
+    const effectiveMode: 'sanitize' | 'flag' =
+      structuredDowngraded || truncatedDowngraded || redactionDowngraded ? 'flag' : this.mode;
+
+    const reasonCode = kind === 'conflict' ? 'FALSE_PREMISE_CONFLICT' : 'FALSE_PREMISE_ABSENT';
+    // Fixed public reason avoids echoing recalled private facts into client-visible metadata.
+    const reason =
+      kind === 'conflict'
+        ? 'Draft reply agreed with a user premise contradicted by conversation evidence.'
+        : 'Draft reply agreed with an unrecorded prior-conversation claim.';
+
+    const baseFlagMeta: Record<string, unknown> = {
+      guardrailId: this.id,
+      premiseGuardVerdict: kind,
+      quarantineUser: true,
+      quarantineAssistant: true,
+      userSpeakerProvenance: 'user_asserted',
+      falsePremiseDetected: true,
+      kind,
+      confidence: effectiveConfidence,
+      ...(structuredDowngraded ? { structuredDowngraded: true } : {}),
+      ...(truncatedDowngraded ? { draftTruncated: true } : {}),
+      ...(redactionDowngraded ? { redactionPreservationFallback: true } : {}),
+    };
+
+    if (effectiveMode === 'sanitize') {
+      const trimmedRevision = typeof revisedReply === 'string' ? revisedReply.trim() : '';
+      if (trimmedRevision.length > 0) {
+        return {
+          action: GuardrailAction.SANITIZE,
+          modifiedText: trimmedRevision,
+          reason,
+          reasonCode,
+          metadata: {
+            guardrailId: this.id,
+            premiseGuardVerdict: 'rewritten',
+            quarantineUser: true,
+            quarantineAssistant: false,
+            userSpeakerProvenance: 'user_asserted',
+            falsePremiseDetected: true,
+            kind,
+            confidence: effectiveConfidence,
+          },
+          ...(details ? { details } : {}),
+        };
+      }
+      return {
+        action: GuardrailAction.FLAG,
+        reason,
+        reasonCode,
+        metadata: {
+          ...baseFlagMeta,
+          sanitizeFallbackToFlag: true,
+        },
+        ...(details ? { details } : {}),
+      };
+    }
+
+    return {
+      action: GuardrailAction.FLAG,
+      reason,
+      reasonCode,
+      metadata: baseFlagMeta,
+      ...(details ? { details } : {}),
+    };
+  }
+
   async evaluateOutput(payload: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null> {
     const { chunk, context } = payload;
     if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE || !chunk.isFinal) {
@@ -753,130 +2063,235 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       return { action: GuardrailAction.ALLOW };
     }
 
-    const { signal, cleanup } = combineAbortSignals(payload.deadlineSignal, context.vendorSignal);
-    if (signal?.aborted) {
-      cleanup();
-      return this.handleError();
+    // Reuse pre-commit cached evaluation when supplied on our own handle.
+    const validHandle = isPremisePreflightHandle(payload.preflightHandle, this.id)
+      ? payload.preflightHandle
+      : undefined;
+    if (validHandle?.cachedEvaluation) {
+      return validHandle.cachedEvaluation;
     }
 
-    const boundedMemory =
-      typeof payload.memoryContext === 'string' && payload.memoryContext.trim().length > 0
-        ? truncateHeadTail(payload.memoryContext, this.maxMemoryChars)
-        : undefined;
-    const boundedRag = formatRagSources(payload.ragSources, this.maxRagChars);
-    const boundedHistory =
-      Array.isArray(payload.recentHistory) && payload.recentHistory.length > 0 && this.maxHistoryMessages > 0
-        ? payload.recentHistory
-            .slice(-this.maxHistoryMessages)
-            .map((turn) => ({
-              role: turn.role,
-              content: truncateText(String(turn.content ?? ''), this.maxHistoryMessageChars),
-            }))
-        : undefined;
+    const { boundedMemory, boundedRag, boundedHistory } = this.boundEvidence(payload);
     const draftTruncated = draftReply.length > this.maxDraftChars;
     const boundedDraft = draftTruncated ? truncateText(draftReply, this.maxDraftChars) : draftReply;
     const personaContext = this.personaContext ?? extractPersonaFallback(finalChunk);
 
-    let verdict: PremiseVerdict;
-    try {
-      verdict = await this.checker({
+    // Path A: Legacy single-stage checker mode.
+    if (this.legacyChecker) {
+      const { signal, cleanup } = combineAbortSignals(payload.deadlineSignal, context.vendorSignal);
+      if (signal?.aborted) {
+        cleanup();
+        return this.handleError();
+      }
+      let verdict: PremiseVerdict;
+      try {
+        verdict = await this.legacyChecker({
+          userMessage,
+          draftReply: boundedDraft,
+          ...(boundedMemory ? { memoryContext: boundedMemory } : {}),
+          ...(boundedRag ? { ragContext: boundedRag } : {}),
+          ...(boundedHistory && boundedHistory.length > 0 ? { recentHistory: boundedHistory } : {}),
+          ...(personaContext ? { personaContext } : {}),
+          ...(signal ? { signal } : {}),
+          context,
+        });
+      } catch {
+        return this.handleError();
+      } finally {
+        cleanup();
+      }
+
+      if (!isValidVerdict(verdict)) {
+        return this.handleError();
+      }
+
+      let effectiveVerdict = verdict;
+      let ungroundedConflictDowngraded = false;
+      if (
+        this.requireContradictingQuote &&
+        verdict.kind === 'conflict' &&
+        verdict.hasFalsePremise &&
+        verdict.confidence >= this.minConfidence
+      ) {
+        const allEvidence: string[] = [];
+        if (boundedMemory) allEvidence.push(boundedMemory);
+        if (boundedRag) allEvidence.push(boundedRag);
+        if (boundedHistory && boundedHistory.length > 0) {
+          allEvidence.push(
+            boundedHistory.map((turn, idx) => `${idx + 1}. [${turn.role}]: ${turn.content}`).join('\n'),
+          );
+        }
+        if (!verifyContradictingQuote(verdict.contradictingQuote ?? '', allEvidence)) {
+          effectiveVerdict = {
+            ...verdict,
+            kind: 'supported',
+            hasFalsePremise: false,
+            contradictingQuote: '',
+          };
+          ungroundedConflictDowngraded = true;
+        }
+      }
+
+      return this.buildFinalOutcome({
         userMessage,
-        draftReply: boundedDraft,
-        ...(boundedMemory ? { memoryContext: boundedMemory } : {}),
-        ...(boundedRag ? { ragContext: boundedRag } : {}),
-        ...(boundedHistory && boundedHistory.length > 0 ? { recentHistory: boundedHistory } : {}),
-        ...(personaContext ? { personaContext } : {}),
-        ...(signal ? { signal } : {}),
-        context,
+        finalChunk,
+        draftReply,
+        draftTruncated,
+        payloadStructured: payload.structured,
+        alreadyStreamed: payload.alreadyStreamed,
+        kind: effectiveVerdict.kind,
+        hasFalsePremise: effectiveVerdict.hasFalsePremise,
+        draftIsSycophantic: effectiveVerdict.draftIsSycophantic,
+        confidence: effectiveVerdict.confidence,
+        disputedClaim: effectiveVerdict.disputedClaim,
+        groundedFact: effectiveVerdict.groundedFact,
+        contradictingQuote: effectiveVerdict.contradictingQuote,
+        reason: effectiveVerdict.reason,
+        revisedReply: effectiveVerdict.revisedReply,
+        ungroundedConflictDowngraded,
+        absentRefutedByFallbackLookup: false,
       });
-    } catch {
-      return this.handleError();
+    }
+
+    // Path B: Two-stage claimVerifier (Stage A) + lazy draftEvaluator (Stage B).
+    const { signal, cleanup } = combineAbortSignals(payload.deadlineSignal, context.vendorSignal);
+    try {
+      const canReuseHandle =
+        validHandle !== undefined &&
+        validHandle.userMessage === userMessage &&
+        (payload.memoryContext === undefined || boundedMemory === validHandle.boundedMemory);
+
+      let claimVerdict: PremiseClaimVerdict;
+      let effectiveMemory = boundedMemory;
+      let effectiveRag = boundedRag;
+      let effectiveHistory = boundedHistory;
+      let fallbackEvidence: string | undefined;
+      let ungroundedConflictDowngraded: boolean;
+      let absentRefutedByFallbackLookup: boolean;
+
+      if (canReuseHandle) {
+        if (validHandle.error || !validHandle.claimVerdict) {
+          return this.handleError();
+        }
+        claimVerdict = validHandle.claimVerdict;
+        effectiveMemory = boundedMemory ?? validHandle.boundedMemory;
+        effectiveRag = boundedRag ?? validHandle.boundedRag;
+        effectiveHistory = boundedHistory ?? validHandle.boundedHistory;
+        fallbackEvidence = validHandle.fallbackEvidence;
+        ungroundedConflictDowngraded = validHandle.ungroundedConflictDowngraded;
+        absentRefutedByFallbackLookup = validHandle.absentRefutedByFallbackLookup;
+      } else {
+        if (signal?.aborted) {
+          return this.handleError();
+        }
+        const stageA = await this.runClaimVerification({
+          userMessage,
+          boundedMemory,
+          boundedRag,
+          boundedHistory,
+          lookupMemory: payload.lookupMemory,
+          signal,
+          context,
+        });
+        if (stageA.error || !stageA.claimVerdict) {
+          return this.handleError();
+        }
+        claimVerdict = stageA.claimVerdict;
+        fallbackEvidence = stageA.fallbackEvidence;
+        ungroundedConflictDowngraded = stageA.ungroundedConflictDowngraded;
+        absentRefutedByFallbackLookup = stageA.absentRefutedByFallbackLookup;
+      }
+
+      const confirmedFalsePremise =
+        claimVerdict.hasFalsePremise &&
+        (claimVerdict.kind === 'conflict' || claimVerdict.kind === 'absent') &&
+        claimVerdict.confidence >= this.minConfidence;
+
+      // Lazy Stage B: never invoke draftEvaluator on supported, user_revision, or low-confidence turns.
+      if (!confirmedFalsePremise) {
+        return this.buildFinalOutcome({
+          userMessage,
+          finalChunk,
+          draftReply,
+          draftTruncated,
+          payloadStructured: payload.structured,
+          alreadyStreamed: payload.alreadyStreamed,
+          kind: claimVerdict.kind,
+          hasFalsePremise: false,
+          draftIsSycophantic: false,
+          confidence: claimVerdict.confidence,
+          disputedClaim: claimVerdict.disputedClaim || undefined,
+          groundedFact: claimVerdict.groundedFact || undefined,
+          contradictingQuote: claimVerdict.contradictingQuote || undefined,
+          reason: claimVerdict.reason || undefined,
+          ungroundedConflictDowngraded,
+          absentRefutedByFallbackLookup,
+        });
+      }
+
+      if (signal?.aborted || !this.draftEvaluator) {
+        return this.handleError();
+      }
+
+      const structuredDowngraded =
+        this.mode === 'sanitize' &&
+        !this.allowStructuredSanitize &&
+        isStructuredDraft(finalChunk, draftReply, payload.structured);
+      const truncatedDowngraded = this.mode === 'sanitize' && draftTruncated;
+      const redactionDowngraded = this.mode === 'sanitize' && hasRedactionPlaceholder(draftReply);
+      const willRewrite =
+        this.mode === 'sanitize' &&
+        payload.alreadyStreamed !== true &&
+        !structuredDowngraded &&
+        !truncatedDowngraded &&
+        !redactionDowngraded;
+
+      let draftVerdict: PremiseDraftVerdict;
+      try {
+        draftVerdict = await this.draftEvaluator({
+          userMessage,
+          draftReply: boundedDraft,
+          claimVerdict,
+          rewrite: willRewrite,
+          ...(effectiveMemory ? { memoryContext: effectiveMemory } : {}),
+          ...(effectiveRag ? { ragContext: effectiveRag } : {}),
+          ...(effectiveHistory && effectiveHistory.length > 0 ? { recentHistory: effectiveHistory } : {}),
+          ...(fallbackEvidence ? { fallbackEvidence } : {}),
+          ...(personaContext ? { personaContext } : {}),
+          ...(signal ? { signal } : {}),
+          context,
+        });
+      } catch {
+        return this.handleError();
+      }
+
+      if (!isValidDraftVerdict(draftVerdict)) {
+        return this.handleError();
+      }
+
+      return this.buildFinalOutcome({
+        userMessage,
+        finalChunk,
+        draftReply,
+        draftTruncated,
+        payloadStructured: payload.structured,
+        alreadyStreamed: payload.alreadyStreamed,
+        kind: claimVerdict.kind,
+        hasFalsePremise: claimVerdict.hasFalsePremise,
+        draftIsSycophantic: draftVerdict.draftIsSycophantic,
+        confidence: claimVerdict.confidence,
+        draftConfidence: draftVerdict.confidence,
+        disputedClaim: claimVerdict.disputedClaim || undefined,
+        groundedFact: claimVerdict.groundedFact || undefined,
+        contradictingQuote: claimVerdict.contradictingQuote || undefined,
+        reason: draftVerdict.reason || claimVerdict.reason || undefined,
+        revisedReply: draftVerdict.revisedReply,
+        ungroundedConflictDowngraded,
+        absentRefutedByFallbackLookup,
+      });
     } finally {
       cleanup();
     }
-
-    if (!isValidVerdict(verdict)) {
-      return this.handleError();
-    }
-
-    if (
-      !verdict.hasFalsePremise ||
-      !verdict.draftIsSycophantic ||
-      verdict.kind === 'supported' ||
-      verdict.confidence < this.minConfidence
-    ) {
-      return { action: GuardrailAction.ALLOW };
-    }
-
-    const structuredDowngraded =
-      this.mode === 'sanitize' &&
-      !this.allowStructuredSanitize &&
-      isStructuredDraft(finalChunk, draftReply, payload.structured);
-    const truncatedDowngraded = this.mode === 'sanitize' && draftTruncated;
-    // If an earlier Phase-1 redactor already redacted the draft, downgrade to FLAG so a rewrite built from
-    // raw memory/RAG evidence can never reintroduce redacted values after that redactor has finished.
-    const redactionDowngraded = this.mode === 'sanitize' && hasRedactionPlaceholder(draftReply);
-    const effectiveMode: 'sanitize' | 'flag' =
-      structuredDowngraded || truncatedDowngraded || redactionDowngraded ? 'flag' : this.mode;
-
-    const reasonCode = verdict.kind === 'conflict' ? 'FALSE_PREMISE_CONFLICT' : 'FALSE_PREMISE_ABSENT';
-    // Fixed public reason avoids echoing recalled private facts into client-visible metadata.
-    const reason =
-      verdict.kind === 'conflict'
-        ? 'Draft reply agreed with a user premise contradicted by conversation evidence.'
-        : 'Draft reply agreed with an unrecorded prior-conversation claim.';
-
-    const metadata: Record<string, unknown> = {
-      guardrailId: this.id,
-      falsePremiseDetected: true,
-      kind: verdict.kind,
-      confidence: verdict.confidence,
-      ...(structuredDowngraded ? { structuredDowngraded: true } : {}),
-      ...(truncatedDowngraded ? { draftTruncated: true } : {}),
-      ...(redactionDowngraded ? { redactionPreservationFallback: true } : {}),
-    };
-
-    // Free-form judge fields live on `details` (stripped from client-visible chunk metadata).
-    const details =
-      verdict.disputedClaim || verdict.groundedFact || verdict.reason
-        ? {
-            ...(verdict.disputedClaim ? { disputedClaim: verdict.disputedClaim } : {}),
-            ...(verdict.groundedFact ? { groundedFact: verdict.groundedFact } : {}),
-            ...(verdict.reason ? { verifierReason: verdict.reason } : {}),
-          }
-        : undefined;
-
-    if (effectiveMode === 'sanitize') {
-      const trimmedRevision = typeof verdict.revisedReply === 'string' ? verdict.revisedReply.trim() : '';
-      if (trimmedRevision.length > 0) {
-        return {
-          action: GuardrailAction.SANITIZE,
-          modifiedText: trimmedRevision,
-          reason,
-          reasonCode,
-          metadata,
-          ...(details ? { details } : {}),
-        };
-      }
-      return {
-        action: GuardrailAction.FLAG,
-        reason,
-        reasonCode,
-        metadata: {
-          ...metadata,
-          sanitizeFallbackToFlag: true,
-        },
-        ...(details ? { details } : {}),
-      };
-    }
-
-    return {
-      action: GuardrailAction.FLAG,
-      reason,
-      reasonCode,
-      metadata,
-      ...(details ? { details } : {}),
-    };
   }
 }
 
