@@ -43,7 +43,7 @@ export function clampNumber(value: number, min: number, max: number): number {
 }
 
 /** Safe `Object.prototype.hasOwnProperty` check compatible with ES2020 targets. */
-export function hasOwnKey<T extends object>(obj: T, key: PropertyKey): key is keyof T {
+export function hasOwnKey(obj: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 

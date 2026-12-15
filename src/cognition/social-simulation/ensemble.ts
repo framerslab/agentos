@@ -356,11 +356,11 @@ export function validateMultiTurnBanter(
   ctx: MultiTurnBanterValidationContext
 ): string[] {
   const errors: string[] = [];
-  const turns = exchange.turns;
-  if (!Array.isArray(turns) || turns.length < 3 || turns.length > 6) {
+  if (!Array.isArray(exchange.turns) || exchange.turns.length < 3 || exchange.turns.length > 6) {
     errors.push('turn_count_must_be_3_to_6');
     return errors;
   }
+  const turns: ReadonlyArray<MultiTurnBanterTurn> = exchange.turns;
   if (turns[0].move !== 'setup') {
     errors.push('must_open_with_setup');
   }
@@ -398,7 +398,9 @@ export function validateMultiTurnBanter(
       }
     }
     for (const ref of turn.refs) {
-      const bucket = ctx.knownRefIds[ref.kind];
+      const bucket = hasOwnKey(ctx.knownRefIds, ref.kind)
+        ? ctx.knownRefIds[ref.kind]
+        : undefined;
       if (!bucket || !bucket.has(ref.id)) {
         errors.push(`unverified_ref:${ref.kind}:${ref.id}`);
       }
