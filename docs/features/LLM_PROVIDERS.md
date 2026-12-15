@@ -60,7 +60,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **Together** | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | Yes | Yes | No | No | $1.04 / $1.04 |
 | **Mistral** | `MISTRAL_API_KEY` | `mistral-large-latest` | Yes | Yes | No | Yes | $0.50 / $1.50 |
 | **xAI** | `XAI_API_KEY` | `grok-4.20-0309-non-reasoning` | Yes | Yes | Yes | No | See [xAI models](https://docs.x.ai/developers/models) |
-| **Venice AI** | `VENICE_API_KEY` | `venice-uncensored-1-2` | Yes | Model-dep. | No | No | See [Venice models](https://docs.venice.ai/overview/models) |
+| **Venice AI** | `VENICE_API_KEY` | `z-ai-glm-5-3-flash` | Yes | Model-dep. | No | No | See [Venice models](https://docs.venice.ai/overview/models) |
 | **MiniMax** | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash` | Yes | Yes | Yes | No | Not read here |
 | **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | Yes | Yes | Yes* | Yes* | $0.15 / $0.60 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
@@ -267,7 +267,7 @@ Mistral mistral-large-latest                      (if MISTRAL_API_KEY is set)
   ↓ fails
 xAI grok-4.20-0309-non-reasoning                  (if XAI_API_KEY is set)
   ↓ fails
-Venice venice-uncensored-1-2                      (if VENICE_API_KEY is set)
+Venice z-ai-glm-5-3-flash                         (if VENICE_API_KEY is set)
   ↓ fails
 Requesty openai/gpt-4o                            (if REQUESTY_API_KEY is set)
   ↓ fails
@@ -287,10 +287,14 @@ Venice, Requesty and MiniMax, each on its provider's default text model
 the order auto-detection reads their keys in. The walk passes over a leg that
 cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
 the call excludes, or one without a capability the call requires
-(`routerParams.requiredCapabilities` or the host policy's). Those seven legs are
-checked against the capabilities their provider publishes for the model, so a
-call that requires `vision_input` skips Groq's `llama-3.3-70b-versatile` and a
-tool call skips Venice's prose-only `venice-uncensored-1-2`;
+(`routerParams.requiredCapabilities` or the host policy's; passing `tools` alone
+does not add `function_calling` to this filter). Those seven legs are checked
+against the capabilities their provider publishes for the model, so a call that
+explicitly requires `vision_input` skips Groq's `llama-3.3-70b-versatile` and
+Venice's default `z-ai-glm-5-3-flash` (which lists `chat`, `tool_use`, and
+`json_mode`, whereas Venice's prose-only uncensored catalog entries
+`venice-uncensored-1-2` and `venice-uncensored-role-play` omit `tool_use` and
+are skipped when `function_calling` or `tool_use` is explicitly required);
 Requesty's leg publishes none and is skipped whenever the call requires one.
 Sonnet 5.5 uses `auto` with an instruction for required or named tools.
 Eligible tool schemas use strict validation. Tool invocation is best effort. No
@@ -372,7 +376,7 @@ The list prices of the default text models, in USD per 1M tokens, as each vendor
 | Opper | `gpt-4o` | $2.50 | $10.00 | [Opper: GPT-4o](https://opper.ai/openai/gpt-4o) (read 2026-11-05) |
 | Groq | `llama-3.3-70b-versatile` | On request | On request | [Groq models](https://console.groq.com/docs/models): enterprise contracts only ([Groq](#groq)) |
 | xAI | `grok-4.20-0309-non-reasoning` | See source | See source | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
-| Venice AI | `venice-uncensored-1-2` | See source | See source | [Venice models](https://docs.venice.ai/overview/models) ([Venice AI](#venice-ai)) |
+| Venice AI | `z-ai-glm-5-3-flash` | See source | See source | [Venice models](https://docs.venice.ai/overview/models) ([Venice AI](#venice-ai)) |
 | LiteLLM | none; pass `model` | Your proxy's upstream | Your proxy's upstream | |
 
 ### Cost-Aware Caps
@@ -599,15 +603,15 @@ export XAI_API_KEY=xai-...
 export VENICE_API_KEY=...
 ```
 
-`provider: 'venice'` talks to `https://api.venice.ai/api/v1` and defaults to `venice-uncensored-1-2`. On every completion and stream call, `VeniceProvider` injects `venice_parameters: { include_venice_system_prompt: false }` unless configured otherwise (`includeVeniceSystemPrompt: true`) or overridden in `customModelParams.venice_parameters`. Other providers strip `venice_parameters` on failover.
+`provider: 'venice'` talks to `https://api.venice.ai/api/v1` and defaults to `z-ai-glm-5-3-flash` (tool-capable). On every completion and stream call, `VeniceProvider` injects `venice_parameters: { include_venice_system_prompt: false }` unless configured otherwise (`includeVeniceSystemPrompt: true`) or overridden in `customModelParams.venice_parameters`. Other providers strip `venice_parameters` on failover.
 
 | Model | Context | Tool Calling | Notes |
 |-------|---------|-------------|-------|
-| `venice-uncensored-1-2` | 128K | No | Default prose model |
-| `venice-uncensored-role-play` | 128K | No | Prose role-play model |
-| `olafangensan-glm-4.7-flash-heretic` | 200K | Yes | Tool-capable model |
+| `z-ai-glm-5-3-flash` | 1M | Yes | Default tool-capable model |
 | `z-ai-glm-5-3` | 1M | Yes | Long-context tool-capable model |
-| `z-ai-glm-5-3-flash` | 1M | Yes | Fast long-context tool-capable model |
+| `olafangensan-glm-4.7-flash-heretic` | 200K | Yes | Uncensored tool-capable model |
+| `venice-uncensored-1-2` | 128K | No | Prose-only uncensored model |
+| `venice-uncensored-role-play` | 128K | No | Prose-only role-play model |
 
 ### OpenRouter
 

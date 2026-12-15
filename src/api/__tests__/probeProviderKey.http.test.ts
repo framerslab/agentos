@@ -630,7 +630,7 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     ['together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'https://api.together.xyz/v1/chat/completions'],
     ['mistral', 'mistral-large-latest', 'https://api.mistral.ai/v1/chat/completions'],
     ['xai', 'grok-4.20-0309-non-reasoning', 'https://api.x.ai/v1/chat/completions'],
-    ['venice', 'venice-uncensored-1-2', 'https://api.venice.ai/api/v1/chat/completions'],
+    ['venice', 'z-ai-glm-5-3-flash', 'https://api.venice.ai/api/v1/chat/completions'],
     ['minimax', 'MiniMax-M3.1-Flash', 'https://api.minimax.io/v1/chat/completions'],
   ] as const;
 

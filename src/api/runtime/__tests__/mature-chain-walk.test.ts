@@ -686,7 +686,7 @@ describe('fallback walk on generateText', () => {
     );
     expect(veniceSwitch).toEqual({
       providerId: 'venice',
-      modelId: 'venice-uncensored-1-2',
+      modelId: 'z-ai-glm-5-3-flash',
       omitTools: false,
     });
 
@@ -723,7 +723,7 @@ describe('fallback walk on generateText', () => {
       omitTools: false,
     });
 
-    // End-to-end on generateText: switching from openai/gpt-4o to venice + router-default sends venice-uncensored-1-2.
+    // End-to-end on generateText: switching from openai/gpt-4o to venice + router-default sends z-ai-glm-5-3-flash.
     hoisted.generateCompletion.mockResolvedValueOnce(ok('from venice'));
     const res = await generateText({
       provider: 'openai',
@@ -742,7 +742,7 @@ describe('fallback walk on generateText', () => {
       } as any,
     });
     expect(res.provider).toBe('venice');
-    expect(res.model).toBe('venice-uncensored-1-2');
-    expect(sent()).toEqual(['venice-uncensored-1-2']);
+    expect(res.model).toBe('z-ai-glm-5-3-flash');
+    expect(sent()).toEqual(['z-ai-glm-5-3-flash']);
   });
 });

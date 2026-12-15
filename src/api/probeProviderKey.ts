@@ -63,7 +63,7 @@ export interface ProbeProviderKeyOptions {
    * `gemini-3.5-flash-lite`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a
    * price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price
    * above zero, Groq, Together, Mistral, xAI, Venice and MiniMax their default text model (`llama-3.3-70b-versatile`,
-   * `meta-llama/Llama-3.3-70B-Instruct-Turbo`, `mistral-large-latest`, `grok-4.20-0309-non-reasoning`, `venice-uncensored-1-2`, `MiniMax-M3.1-Flash`), LiteLLM the
+   * `meta-llama/Llama-3.3-70B-Instruct-Turbo`, `mistral-large-latest`, `grok-4.20-0309-non-reasoning`, `z-ai-glm-5-3-flash`, `MiniMax-M3.1-Flash`), LiteLLM the
    * first GPT model the proxy's `GET /models` lists, by the id's last segment (`openai/gpt-4o-mini` counts), else its
    * first model that is not an embedding, speech, image, moderation or rerank model. A model the key may not use
    * answers 403 or 404, which reads as `unknown`, so name one the account can call.

@@ -37,7 +37,7 @@ const console = createContentSafeConsole('venice_provider');
 export const VENICE_DEFAULT_BASE_URL = 'https://api.venice.ai/api/v1';
 
 /** Default model used when a Venice call names none. */
-export const VENICE_DEFAULT_MODEL = 'venice-uncensored-1-2';
+export const VENICE_DEFAULT_MODEL = 'z-ai-glm-5-3-flash';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -49,7 +49,7 @@ export const VENICE_DEFAULT_MODEL = 'venice-uncensored-1-2';
  * @example
  * const config: VeniceProviderConfig = {
  *   apiKey: process.env.VENICE_API_KEY!,
- *   defaultModelId: 'venice-uncensored-1-2',
+ *   defaultModelId: 'z-ai-glm-5-3-flash',
  * };
  */
 export interface VeniceProviderConfig {
@@ -62,7 +62,7 @@ export interface VeniceProviderConfig {
   baseURL?: string;
   /**
    * Default model to use when none is specified.
-   * @default "venice-uncensored-1-2"
+   * @default "z-ai-glm-5-3-flash"
    */
   defaultModelId?: string;
   /** Request timeout in milliseconds. @default 60000 */
@@ -157,7 +157,7 @@ const VENICE_MODELS: ModelInfo[] = [
  * @example
  * const venice = new VeniceProvider();
  * await venice.initialize({ apiKey: process.env.VENICE_API_KEY! });
- * const res = await venice.generateCompletion('venice-uncensored-1-2', messages, {});
+ * const res = await venice.generateCompletion('z-ai-glm-5-3-flash', messages, {});
  */
 export class VeniceProvider implements IProvider {
   /** @inheritdoc */
@@ -194,24 +194,27 @@ export class VeniceProvider implements IProvider {
     this.defaultModelId = config.defaultModelId ?? VENICE_DEFAULT_MODEL;
     this.includeVeniceSystemPrompt = config.includeVeniceSystemPrompt ?? false;
 
-    await this.delegate.initialize({
-      apiKey: config.apiKey,
-      baseURL: config.baseURL ?? VENICE_DEFAULT_BASE_URL,
-      defaultModelId: this.defaultModelId,
-      requestTimeout: config.requestTimeout ?? 60000,
-      // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
-      // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
-      keyPool: {
-        ...config.keyPool,
-        strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('venice').strategy ?? 'round-robin',
-      },
-      servedAs: {
-        providerId: 'venice',
-        vendorParamKeys: VENICE_ONLY_PARAM_KEYS,
-      },
-    });
+    try {
+      await this.delegate.initialize({
+        apiKey: config.apiKey,
+        baseURL: config.baseURL ?? VENICE_DEFAULT_BASE_URL,
+        defaultModelId: this.defaultModelId,
+        requestTimeout: config.requestTimeout ?? 60000,
+        // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
+        // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
+        keyPool: {
+          ...config.keyPool,
+          strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('venice').strategy ?? 'round-robin',
+        },
+        servedAs: {
+          providerId: 'venice',
+          vendorParamKeys: VENICE_ONLY_PARAM_KEYS,
+        },
+      });
+    } finally {
+      this.isInitialized = this.delegate.isInitialized;
+    }
 
-    this.isInitialized = true;
     console.log(`VeniceProvider initialized. Default model: ${this.defaultModelId}.`);
   }
 

@@ -40,7 +40,7 @@ const TAIL = [
   ['together', 'TOGETHER_API_KEY', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'api.together.xyz'],
   ['mistral', 'MISTRAL_API_KEY', 'mistral-large-latest', 'api.mistral.ai'],
   ['xai', 'XAI_API_KEY', 'grok-4.20-0309-non-reasoning', 'api.x.ai'],
-  ['venice', 'VENICE_API_KEY', 'venice-uncensored-1-2', 'api.venice.ai'],
+  ['venice', 'VENICE_API_KEY', 'z-ai-glm-5-3-flash', 'api.venice.ai'],
   ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-4o', 'router.requesty.ai'],
   ['minimax', 'MINIMAX_API_KEY', 'MiniMax-M3.1-Flash', 'api.minimax.io'],
 ] as const;

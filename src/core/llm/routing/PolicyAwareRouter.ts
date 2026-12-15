@@ -185,7 +185,7 @@ export class PolicyAwareRouter implements IModelRouter {
     const useOnDemand = params.preferMainstream ?? (this._escalationMode === 'on-demand');
     if (useOnDemand && (!params.contentIntent || params.contentIntent === 'general')) {
       if (this.baseRouter) {
-        return this.baseRouter.selectModel(params, availableModels);
+        return this.baseRouter.selectModel({ ...params, preferMainstream: true }, availableModels);
       }
       return null;
     }
@@ -300,7 +300,7 @@ export class PolicyAwareRouter implements IModelRouter {
    * 2. Providers named by non-empty `availableModels`.
    * 3. Explicit `options.availableProviders` passed to the router constructor.
    * 4. Providers with configured credentials in `process.env`
-   *    (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`) or `params.userApiKeys`.
+   *    (`OPENROUTER_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`).
    * 5. Legacy fallback: `new Set(['openrouter'])` so inline-only OpenRouter
    *    callers are never unexpectedly routed to direct `xai` or `venice`
    *    without credentials.
@@ -324,13 +324,6 @@ export class PolicyAwareRouter implements IModelRouter {
       if (process.env.OPENROUTER_API_KEY) envProviders.add('openrouter');
       if (process.env.XAI_API_KEY) envProviders.add('xai');
       if (process.env.VENICE_API_KEY) envProviders.add('venice');
-    }
-    if (params.userApiKeys) {
-      for (const [provider, key] of Object.entries(params.userApiKeys)) {
-        if (key && key.trim().length > 0) {
-          envProviders.add(provider.trim().toLowerCase());
-        }
-      }
     }
     return envProviders.size > 0 ? envProviders : DEFAULT_OPENROUTER_PROVIDERS;
   }

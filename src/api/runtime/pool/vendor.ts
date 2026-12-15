@@ -1,8 +1,9 @@
 /**
  * @fileoverview Who trained the model a seat runs on. A native provider on
  * its own endpoint gives its maker; a host of other makers' models gives the
- * model id's `<maker>/` prefix; Ollama, a custom endpoint and an id with no
- * prefix give undefined, and undefined never counts as a vendor.
+ * model id's `<maker>/` prefix (or Venice's hyphenated maker prefix); Ollama,
+ * a custom endpoint and an id with no known prefix give undefined, and
+ * undefined never counts as a vendor.
  */
 import { baseUrlIfSet, providerEnvVars } from '../../model.js';
 
@@ -13,7 +14,6 @@ const NATIVE_VENDORS: Record<string, string> = {
   gemini: 'google',
   'gemini-cli': 'google',
   xai: 'xai',
-  venice: 'venice',
   mistral: 'mistral',
 };
 
@@ -28,6 +28,8 @@ const VENDOR_ALIASES: Record<string, string> = {
   'x-ai': 'xai',
   xai: 'xai',
   venice: 'venice',
+  'z-ai': 'zai',
+  zai: 'zai',
   google: 'google',
   anthropic: 'anthropic',
   openai: 'openai',
@@ -49,7 +51,6 @@ const OWN_ENDPOINTS: Record<string, RegExp> = {
   anthropic: /^https:\/\/api\.anthropic\.com(\/|$)/i,
   gemini: /^https:\/\/generativelanguage\.googleapis\.com(\/|$)/i,
   xai: /^https:\/\/api\.x\.ai(\/|$)/i,
-  venice: /^https:\/\/api\.venice\.ai(\/|$)/i,
   mistral: /^https:\/\/api\.mistral\.ai(\/|$)/i,
 };
 
@@ -84,6 +85,24 @@ export function makerOfHostedModel(model: string): string | undefined {
   return normalizeVendor(prefix);
 }
 
+/**
+ * The maker a Venice AI model id names, or undefined when unknown.
+ * Venice hosts models from multiple makers using hyphenated prefixes rather
+ * than `<maker>/` slugs (for example `z-ai-glm-5-3-flash`, `venice-uncensored-1-2`).
+ */
+export function makerOfVeniceModel(model: string): string | undefined {
+  const slashMaker = makerOfHostedModel(model);
+  if (slashMaker) return slashMaker;
+  const lower = model.trim().toLowerCase();
+  if (lower.startsWith('venice-')) return 'venice';
+  if (lower.startsWith('z-ai-') || lower.startsWith('zai-') || lower.startsWith('olafangensan-')) return 'zai';
+  if (/^qwen\d*-/.test(lower)) return 'qwen';
+  if (lower.startsWith('deepseek-')) return 'deepseek';
+  if (lower.startsWith('llama-') || lower.startsWith('meta-')) return 'meta';
+  if (lower.startsWith('mistral-') || lower.startsWith('dolphin-mistral-')) return 'mistral';
+  return undefined;
+}
+
 /** Two ids are one model when the text after the last `/` matches, ignoring case. */
 export function sameModelId(a: string, b: string): boolean {
   const tail = (s: string) => s.slice(s.lastIndexOf('/') + 1).toLowerCase();
@@ -114,5 +133,6 @@ export function vendorOf(provider: string, model: string, opts: { vendor?: strin
     return native;
   }
   if (HOST_PROVIDERS.has(provider)) return makerOfHostedModel(model);
+  if (provider === 'venice') return makerOfVeniceModel(model);
   return undefined;
 }

@@ -867,7 +867,7 @@ const CHEAP_MODELS: Record<string, string> = {
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   mistral: 'mistral-small-latest',
   xai: 'grok-4.3',
-  venice: 'venice-uncensored-1-2',
+  venice: 'z-ai-glm-5-3-flash',
   ollama: 'llama3.2',
   minimax: 'MiniMax-M3.1-Flash',
   'claude-code-cli': 'claude-haiku-5-5',
@@ -884,7 +884,7 @@ const STRONG_MODELS: Record<string, string> = {
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   mistral: 'mistral-large-latest',
   xai: 'grok-4.20-0309-non-reasoning',
-  venice: 'venice-uncensored-1-2',
+  venice: 'z-ai-glm-5-3',
   ollama: 'llama3.2',
   // MiniMax's default text model, as in PROVIDER_DEFAULTS and the mission planner.
   minimax: 'MiniMax-M3.1-Flash',

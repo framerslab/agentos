@@ -162,6 +162,17 @@ describe('PolicyAwareRouter', () => {
     expect(veniceMature?.modelInfo.providerId).toBe('venice');
   });
 
+  it('does not treat params.userApiKeys as making direct xai or venice available without env keys or availableProviders', async () => {
+    const router = new PolicyAwareRouter(catalog);
+    const result = await router.selectModel({
+      taskHint: 'companion_chat',
+      policyTier: 'private-adult',
+      userApiKeys: { venice: 'user-venice-key', xai: 'user-xai-key' },
+    });
+    expect(result?.modelInfo.providerId).toBe('openrouter');
+    expect(result?.modelId).toBe(GROK_OR);
+  });
+
   it('filters by availableModels providers when availableModels is non-empty', async () => {
     const router = new PolicyAwareRouter(catalog);
     const result = await router.selectModel(
@@ -335,6 +346,26 @@ describe('PolicyAwareRouter', () => {
       });
       expect(
         await onDemandRouter.selectModel({ taskHint: 'scene', preferMainstream: false }),
+      ).toMatchObject({ modelId: MISTRAL });
+    });
+
+    it('preserves preferMainstream: true when an on-demand router delegates to a tier-default PolicyAwareRouter', async () => {
+      const baseResult = mockResult('claude-sonnet-5-5');
+      const mainstreamBase = createMockBaseRouter(baseResult);
+      const innerTierDefault = new PolicyAwareRouter(catalog, mainstreamBase, {}, 'mature');
+      const outerOnDemand = new PolicyAwareRouter(catalog, innerTierDefault, {}, 'mature', {
+        escalationMode: 'on-demand',
+      });
+
+      expect(await outerOnDemand.selectModel({ taskHint: 'help' })).toBe(baseResult);
+      expect(
+        await outerOnDemand.selectModel({ taskHint: 'help', contentIntent: 'general' }),
+      ).toBe(baseResult);
+      expect(mainstreamBase.selectModel).toHaveBeenCalledTimes(2);
+
+      // Non-general intent still escalates to the uncensored catalog.
+      expect(
+        await outerOnDemand.selectModel({ taskHint: 'scene', contentIntent: 'romantic' }),
       ).toMatchObject({ modelId: MISTRAL });
     });
   });

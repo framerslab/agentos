@@ -127,7 +127,7 @@ describe('the order the factory ranks providers in', () => {
     ['TOGETHER_API_KEY', 'together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo'],
     ['MISTRAL_API_KEY', 'mistral', 'mistral-large-latest'],
     ['XAI_API_KEY', 'xai', 'grok-4.20-0309-non-reasoning'],
-    ['VENICE_API_KEY', 'venice', 'venice-uncensored-1-2'],
+    ['VENICE_API_KEY', 'venice', 'z-ai-glm-5-3-flash'],
   ] as const)('makes the provider of a lone %s the default, on its default model', async (variable, providerId, modelId) => {
     const { defaultEntry, gmi } = await defaultsFor({ [variable]: 'k' });
     expect(defaultEntry).toEqual([providerId]);

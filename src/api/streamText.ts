@@ -1033,7 +1033,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               shimSendChecked = true;
               assertFitsContextWindow({ messages: msgs });
             }
-            const shimCall: HelperCall = { what: 'stream_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
+            const shimCall: HelperCall = { what: 'stream_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
             // provider is guaranteed non-undefined by the `if (!provider) throw`
             // guard above; the closure just loses TS's flow-narrowing.
             const r = await withReservation(budget, shimCall, (held) => provider!.generateCompletion(resolved.modelId, msgs as any, {

@@ -190,8 +190,8 @@ describe('CompletionGateway.resolve', () => {
 
     const r = await gateway.resolve({ providerId: 'openai', modelId: 'gpt-4o', messages: [], fallbackProviders: [] });
 
-    expect(r).toMatchObject({ providerId: 'venice', modelId: 'venice-uncensored-1-2', hop: 0 });
-    expect(created).toEqual([{ providerId: 'venice', modelId: 'venice-uncensored-1-2', apiKey: 'env-key-venice', baseUrl: undefined }]);
+    expect(r).toMatchObject({ providerId: 'venice', modelId: 'z-ai-glm-5-3-flash', hop: 0 });
+    expect(created).toEqual([{ providerId: 'venice', modelId: 'z-ai-glm-5-3-flash', apiKey: 'env-key-venice', baseUrl: undefined }]);
   });
 
   it('refuses route credentials whose model prefix names another provider than the route', async () => {

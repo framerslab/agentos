@@ -152,8 +152,8 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     cheap: 'grok-4.3',
   },
   venice: {
-    text: 'venice-uncensored-1-2',
-    cheap: 'venice-uncensored-1-2',
+    text: 'z-ai-glm-5-3-flash',
+    cheap: 'z-ai-glm-5-3-flash',
   },
 };
 

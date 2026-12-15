@@ -16,9 +16,10 @@ import type { ProviderStrategyConfig, NodeProviderAssignment, ExplicitAssignment
 /**
  * Each provider's strong (`text`) and cheap model: the models of PROVIDER_DEFAULTS
  * in api/runtime/provider-defaults.ts, inlined to avoid a circular dependency
- * across package boundaries, except OpenRouter's strong model. PROVIDER_DEFAULTS
- * gives a model-less OpenRouter call the low-cost `openai/gpt-4o-mini`; the
- * `best` strategy and the strong tier keep `openai/gpt-4o`.
+ * across package boundaries, except OpenRouter's and Venice's strong models.
+ * PROVIDER_DEFAULTS gives a model-less OpenRouter call `openai/gpt-4o-mini`
+ * and a model-less Venice call `z-ai-glm-5-3-flash`; the `best` strategy and
+ * strong tier keep `openai/gpt-4o` and `z-ai-glm-5-3`.
  */
 const DEFAULTS: Record<string, { text: string; cheap: string }> = {
   openai: { text: 'gpt-4o', cheap: 'gpt-4o-mini' },
@@ -34,7 +35,7 @@ const DEFAULTS: Record<string, { text: string; cheap: string }> = {
   },
   mistral: { text: 'mistral-large-latest', cheap: 'mistral-small-latest' },
   xai: { text: 'grok-4.20-0309-non-reasoning', cheap: 'grok-4.3' },
-  venice: { text: 'venice-uncensored-1-2', cheap: 'venice-uncensored-1-2' },
+  venice: { text: 'z-ai-glm-5-3', cheap: 'z-ai-glm-5-3-flash' },
   minimax: { text: 'MiniMax-M3.1-Flash', cheap: 'MiniMax-M3.1-Flash' },
 };
 

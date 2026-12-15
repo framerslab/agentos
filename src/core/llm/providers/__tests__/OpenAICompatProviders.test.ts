@@ -290,7 +290,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       const config = initializeMock.mock.calls[0][0];
       expect(config.apiKey).toBe('venice-test-key');
       expect(config.baseURL).toBe('https://api.venice.ai/api/v1');
-      expect(config.defaultModelId).toBe('venice-uncensored-1-2');
+      expect(config.defaultModelId).toBe('z-ai-glm-5-3-flash');
       expect(config.servedAs).toEqual({
         providerId: 'venice',
         vendorParamKeys: ['venice_parameters'],
@@ -302,10 +302,36 @@ describe('OpenAI-compatible provider wrappers', () => {
       await expect(provider.initialize({ apiKey: '' })).rejects.toThrow('API key is required');
     });
 
-    it('defaults to venice-uncensored-1-2 model', async () => {
+    it('defaults to z-ai-glm-5-3-flash model', async () => {
       const provider = new VeniceProvider();
       await provider.initialize({ apiKey: 'venice-test' });
-      expect(provider.defaultModelId).toBe('venice-uncensored-1-2');
+      expect(provider.defaultModelId).toBe('z-ai-glm-5-3-flash');
+    });
+
+    it('syncs isInitialized with delegate when reinitialization fails', async () => {
+      const provider = new VeniceProvider();
+      await provider.initialize({ apiKey: 'good-key' });
+      expect(provider.isInitialized).toBe(true);
+
+      const delegate = (provider as any).delegate as { isInitialized: boolean };
+      initializeMock.mockImplementationOnce(async () => {
+        delegate.isInitialized = false;
+        throw new Error('401 Unauthorized');
+      });
+      await expect(provider.initialize({ apiKey: 'bad-key' })).rejects.toThrow('401 Unauthorized');
+      expect(provider.isInitialized).toBe(false);
+
+      initializeMock.mockImplementationOnce(async () => {
+        delegate.isInitialized = true;
+      });
+      await provider.initialize({ apiKey: 'good-key' });
+      expect(provider.isInitialized).toBe(true);
+
+      initializeMock.mockImplementationOnce(async () => {
+        throw new Error('Invalid config');
+      });
+      await expect(provider.initialize({ apiKey: 'good-key' })).rejects.toThrow('Invalid config');
+      expect(provider.isInitialized).toBe(true);
     });
 
     it('lists active Venice models with prose-only vs tool-capable capabilities', async () => {
@@ -455,8 +481,8 @@ describe('OpenAI-compatible provider wrappers', () => {
 
     it('includes venice with correct defaults', () => {
       expect(PROVIDER_DEFAULTS.venice).toBeDefined();
-      expect(PROVIDER_DEFAULTS.venice.text).toBe('venice-uncensored-1-2');
-      expect(PROVIDER_DEFAULTS.venice.cheap).toBe('venice-uncensored-1-2');
+      expect(PROVIDER_DEFAULTS.venice.text).toBe('z-ai-glm-5-3-flash');
+      expect(PROVIDER_DEFAULTS.venice.cheap).toBe('z-ai-glm-5-3-flash');
     });
 
     it('still has anthropic defaults', () => {

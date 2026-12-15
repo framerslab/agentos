@@ -543,6 +543,23 @@ export function compileHierarchical(
       const mergedTools = mergeAdaptableTools(agencyConfig.tools, agentTools);
       if (mergedTools) Object.assign(agentTools, mergedTools);
 
+      // The manager orchestrates via `delegate_to_<name>` tools, so keep it on
+      // mainstream / tool-capable routing unless the caller explicitly disables
+      // `preferMainstream`. Workers still receive the agency's full routerParams
+      // (including non-general contentIntent) through buildHierarchicalTools.
+      const managerRouterParams: AgencyOptions['routerParams'] =
+        agencyConfig.router !== undefined ||
+        agencyConfig.policyTier !== undefined ||
+        agencyConfig.routerParams !== undefined
+          ? {
+              ...agencyConfig.routerParams,
+              preferMainstream: agencyConfig.routerParams?.preferMainstream ?? true,
+              ...(agencyConfig.routerParams?.preferMainstream === false
+                ? {}
+                : { contentIntent: 'general' as const }),
+            }
+          : undefined;
+
       const manager = createAgent({
         model: agencyConfig.model,
         provider: agencyConfig.provider,
@@ -551,7 +568,7 @@ export function compileHierarchical(
         ...(agencyConfig.router !== undefined ? { router: agencyConfig.router } : {}),
         ...(agencyConfig.policyTier !== undefined ? { policyTier: agencyConfig.policyTier } : {}),
         ...(agencyConfig.hostPolicy !== undefined ? { hostPolicy: agencyConfig.hostPolicy } : {}),
-        ...(agencyConfig.routerParams !== undefined ? { routerParams: agencyConfig.routerParams } : {}),
+        ...(managerRouterParams !== undefined ? { routerParams: managerRouterParams } : {}),
         instructions: managerInstructions,
         tools: mergedTools ? agentTools : undefined,
         // Higher maxSteps than default because the manager needs room to
@@ -560,7 +577,23 @@ export function compileHierarchical(
         ...ownAgentInternals(mask),
       });
 
-      const result = (await manager.generate(prompt, opts)) as unknown as Record<string, unknown>;
+      const callRouterParams = (opts as { routerParams?: AgencyOptions['routerParams'] } | undefined)?.routerParams;
+      let managerGenerateOpts = opts;
+      if (callRouterParams !== undefined) {
+        const effectivePreferMainstream =
+          callRouterParams.preferMainstream ?? managerRouterParams?.preferMainstream ?? true;
+        managerGenerateOpts = {
+          ...opts,
+          routerParams: {
+            ...managerRouterParams,
+            ...callRouterParams,
+            preferMainstream: effectivePreferMainstream,
+            ...(effectivePreferMainstream === false ? {} : { contentIntent: 'general' as const }),
+          },
+        };
+      }
+
+      const result = (await manager.generate(prompt, managerGenerateOpts)) as unknown as Record<string, unknown>;
 
       // Merge manager usage with the accumulated sub-agent usage so the
       // returned `usage` reflects the entire run (manager + delegates).

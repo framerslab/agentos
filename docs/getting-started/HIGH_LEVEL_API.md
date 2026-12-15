@@ -108,7 +108,7 @@ for the requested task automatically:
 | `together`               | Cloud | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | —                 | —                        | `TOGETHER_API_KEY`                |
 | `mistral`                | Cloud | `mistral-large-latest`     | —                                | —                        | `MISTRAL_API_KEY`                 |
 | `xai`                    | Cloud | `grok-4.20-0309-non-reasoning` | —                            | —                        | `XAI_API_KEY`                     |
-| `venice`                 | Cloud | `venice-uncensored-1-2`    | —                                | —                        | `VENICE_API_KEY`                  |
+| `venice`                 | Cloud | `z-ai-glm-5-3-flash`       | —                                | —                        | `VENICE_API_KEY`                  |
 | `requesty`               | Cloud | `openai/gpt-4o`            | —                                | —                        | `REQUESTY_API_KEY`                |
 | `opper`                  | Cloud | `gpt-4o`                   | —                                | —                        | `OPPER_API_KEY`                   |
 | `bfl`                    | Cloud | —                          | `flux-pro-1.1`                   | —                        | `BFL_API_KEY`                     |

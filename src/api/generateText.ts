@@ -2005,7 +2005,7 @@ const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; envKey: string; cap
   { provider: 'together', envKey: 'TOGETHER_API_KEY', capabilities: ['chat', 'tool_use'] },
   { provider: 'mistral', envKey: 'MISTRAL_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
   { provider: 'xai', envKey: 'XAI_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
-  { provider: 'venice', envKey: 'VENICE_API_KEY', capabilities: ['chat', 'json_mode'] },
+  { provider: 'venice', envKey: 'VENICE_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
   { provider: 'requesty', envKey: 'REQUESTY_API_KEY', capabilities: [] },
   { provider: 'minimax', envKey: 'MINIMAX_API_KEY', capabilities: ['chat', 'tool_use', 'vision_input'] },
 ];

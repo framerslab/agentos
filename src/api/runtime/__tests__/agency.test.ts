@@ -1497,5 +1497,40 @@ describe('Policy & Router Inheritance', () => {
       hostPolicy: { policyTier: 'mature' },
       routerParams: { preferMainstream: true },
     });
+
+    // A hierarchical manager defaults to preferMainstream: true + contentIntent: 'general'
+    // so a Venice-only erotic agency does not strip delegation tools from the manager.
+    factoryMock.mockClear();
+    hoisted.agentGenerate.mockClear();
+    await compileHierarchical({ a: agentA }, {
+      agents: { a: agentA },
+      model: 'venice:z-ai-glm-5-3-flash',
+      policyTier: 'private-adult',
+      router: parentRouter,
+      routerParams: { contentIntent: 'erotic' },
+    } as AgencyOptions).execute('manage', { routerParams: { contentIntent: 'erotic' } });
+    const eroticManagerConfig = factoryMock.mock.calls.at(-1)?.[0];
+    expect(eroticManagerConfig?.routerParams).toEqual({
+      contentIntent: 'general',
+      preferMainstream: true,
+    });
+    expect(hoisted.agentGenerate.mock.calls.at(-1)?.[1]).toMatchObject({
+      routerParams: { contentIntent: 'general', preferMainstream: true },
+    });
+
+    // Explicit preferMainstream: false on agencyConfig is preserved.
+    factoryMock.mockClear();
+    await compileHierarchical({ a: agentA }, {
+      agents: { a: agentA },
+      model: 'venice:z-ai-glm-5-3-flash',
+      policyTier: 'private-adult',
+      router: parentRouter,
+      routerParams: { contentIntent: 'erotic', preferMainstream: false },
+    } as AgencyOptions).execute('manage');
+    const overrideManagerConfig = factoryMock.mock.calls.at(-1)?.[0];
+    expect(overrideManagerConfig?.routerParams).toEqual({
+      contentIntent: 'erotic',
+      preferMainstream: false,
+    });
   });
 });
