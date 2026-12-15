@@ -554,6 +554,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // yield nothing until the end, so firstPartAt cannot show them. A stream
   // whose tools ran is not restarted on a fallback provider.
   let shimRanTool = false;
+  let recordedProviderId: string | undefined;
+  let recordedModelId: string | undefined;
+  // The leg whose run answered: one that served, or one whose output
+  // reached the consumer before it failed.
+  let answeredBy: { provider: string; model: string } | undefined;
 
   async function* runStream(): AsyncGenerator<StreamPart> {
     // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
@@ -628,16 +633,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     // What the failed attempt consumed before a fallback leg took over. The
     // leg meters itself, so this is what the outer stream meters then.
     let attemptUsage: TokenUsage | undefined;
-    let recordedProviderId: string | undefined;
     /** The id this attempt's health is recorded under: see providerHealthKey. */
     let healthProviderId: string | undefined;
-    let recordedModelId: string | undefined;
     // The failover trail `fallback` reports once the walk runs: this
     // attempt first, then each leg's own trail, in the order the walk ran.
     const hopsTried: FallbackSignal['hops'] = [];
-    // The leg whose run answered: one that served, or one whose output
-    // reached the consumer before it failed.
-    let answeredBy: { provider: string; model: string } | undefined;
     // Settles `fallback` from what this stream ran (first settle wins).
     // `primaryOk` is the primary's hop status when no walk ran. Undefined
     // only when the stream ended before routing.
