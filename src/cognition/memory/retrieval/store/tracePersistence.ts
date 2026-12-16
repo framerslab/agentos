@@ -311,31 +311,283 @@ export interface TraceSnapshot {
   scopeIdForm?: 'plain' | 'encoded';
 }
 
-/** The two calls of a storage adapter, a Brain or a transaction the snapshot helpers use. */
+/** The calls of a storage adapter, a Brain or a transaction the snapshot helpers use. */
 export interface SnapshotDb {
   tables?: BrainTableNames;
   get<T>(sql: string, params?: unknown[]): Promise<T | null | undefined>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+  all?<T>(sql: string, params?: unknown[]): Promise<T[]>;
 }
 
 /**
- * Deletes trace rows of one brain for good, 400 ids a statement, with the rows that name them first, as the Brain's
- * foreign keys require: a trace's `retrieval_feedback` rows, each holding the query that recalled it, are deleted, and
- * a `document_chunks` row the trace was filed from lets go of it (`trace_id` set to NULL) and keeps its text, which
- * belongs to its document.
- *
- * @returns How many trace rows it deleted.
+ * Collects `(loserTraceId -> Set<factKey>)` ownership links from both `meta.supersedes`
+ * and `meta.supersededSlotLinks`, ignoring losers in `deletedSet`.
  */
-export async function deleteTraceRows(
-  db: Pick<SnapshotDb, 'run' | 'tables'>,
+export function collectSlotOwnershipFromMetadata(
+  meta: Record<string, unknown>,
+  deletedSet: ReadonlySet<string>,
+  targetMap: Map<string, Set<string>>,
+): void {
+  const addLink = (loserId: unknown, factKey: unknown): void => {
+    if (
+      typeof loserId === 'string' &&
+      loserId.length > 0 &&
+      !deletedSet.has(loserId) &&
+      typeof factKey === 'string' &&
+      factKey.length > 0
+    ) {
+      let bucket = targetMap.get(loserId);
+      if (!bucket) {
+        bucket = new Set();
+        targetMap.set(loserId, bucket);
+      }
+      bucket.add(factKey);
+    }
+  };
+
+  if (Array.isArray(meta.supersedes)) {
+    for (const entry of meta.supersedes) {
+      if (isRecord(entry)) {
+        addLink(entry.traceId, entry.factKey);
+      }
+    }
+  }
+  if (Array.isArray(meta.supersededSlotLinks)) {
+    for (const link of meta.supersededSlotLinks) {
+      if (isRecord(link)) {
+        addLink(link.traceId, link.factKey);
+      }
+    }
+  }
+}
+
+/**
+ * Scrubs references to `deletedSet` from a parsed trace `metadata` object in place:
+ * - Removes `supersedes[]` entries naming any deleted `traceId` OR `currentTraceId`
+ *   (erasing literal `previousValue` and carried `currentValue` across multi-hop chains).
+ * - Removes `supersededSlotLinks[]` entries naming any deleted `traceId`.
+ * - Clears `supersededBy` and `supersededAt` when `supersededBy` names a deleted winner.
+ * - Releases `supersededSlots` keys released by deleted winners unless another surviving winner still holds that slot.
+ * - Removes deleted IDs from `provenance.contradictedBy`.
+ *
+ * @returns `true` if `meta` was mutated and needs to be persisted.
+ */
+export function scrubSupersessionFromMetadataObject(
+  rowId: string,
+  meta: Record<string, unknown>,
+  deletedSet: ReadonlySet<string>,
+  releasedSlotsByLoser?: ReadonlyMap<string, ReadonlySet<string>>,
+  stillHeldSlotsByLoser?: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  let changed = false;
+
+  if (Array.isArray(meta.supersedes)) {
+    const filtered = meta.supersedes.filter((entry) => {
+      if (!isRecord(entry) || typeof entry.traceId !== 'string') return false;
+      if (deletedSet.has(entry.traceId)) return false;
+      if (typeof entry.currentTraceId === 'string' && deletedSet.has(entry.currentTraceId)) {
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length !== meta.supersedes.length) {
+      changed = true;
+      if (filtered.length === 0) {
+        delete meta.supersedes;
+      } else {
+        meta.supersedes = filtered;
+      }
+    }
+  }
+
+  if (Array.isArray(meta.supersededSlotLinks)) {
+    const filteredLinks = meta.supersededSlotLinks.filter((link) => {
+      if (!isRecord(link) || typeof link.traceId !== 'string' || typeof link.factKey !== 'string') {
+        return false;
+      }
+      return !deletedSet.has(link.traceId);
+    });
+    if (filteredLinks.length !== meta.supersededSlotLinks.length) {
+      changed = true;
+      if (filteredLinks.length === 0) {
+        delete meta.supersededSlotLinks;
+      } else {
+        meta.supersededSlotLinks = filteredLinks;
+      }
+    }
+  }
+
+  if (typeof meta.supersededBy === 'string' && deletedSet.has(meta.supersededBy)) {
+    delete meta.supersededBy;
+    delete meta.supersededAt;
+    changed = true;
+  }
+
+  const releasedSlots = releasedSlotsByLoser?.get(rowId);
+  if (releasedSlots && releasedSlots.size > 0 && Array.isArray(meta.supersededSlots)) {
+    const stillHeld = stillHeldSlotsByLoser?.get(rowId);
+    const filteredSlots = meta.supersededSlots.filter(
+      (slot): slot is string =>
+        typeof slot === 'string' && !(releasedSlots.has(slot) && !stillHeld?.has(slot)),
+    );
+    if (filteredSlots.length !== meta.supersededSlots.length) {
+      changed = true;
+      if (filteredSlots.length === 0) {
+        delete meta.supersededSlots;
+      } else {
+        meta.supersededSlots = filteredSlots;
+      }
+    }
+  }
+
+  if (isRecord(meta.provenance) && Array.isArray(meta.provenance.contradictedBy)) {
+    const prev = meta.provenance.contradictedBy;
+    const filtered = prev.filter(
+      (id): id is string => typeof id === 'string' && !deletedSet.has(id),
+    );
+    if (filtered.length !== prev.length) {
+      changed = true;
+      const nextProv: Record<string, unknown> = { ...meta.provenance };
+      if (filtered.length === 0) {
+        delete nextProv.contradictedBy;
+      } else {
+        nextProv.contradictedBy = filtered;
+      }
+      meta.provenance = nextProv;
+    }
+  }
+
+  return changed;
+}
+
+/** Optional output collector populated by {@link deleteTraceRows} during durable GDPR scrubbing. */
+export interface DeleteTraceRowsScrubReport {
+  scrubbedSurvivorIds: Set<string>;
+  releasedSlotsByLoser: Map<string, Set<string>>;
+  stillHeldSlotsByLoser: Map<string, Set<string>>;
+}
+
+const SURVIVOR_SCAN_PAGE_SIZE = 400;
+
+async function deleteTraceRowsInTx(
+  db: Pick<SnapshotDb, 'run' | 'tables'> & Partial<Pick<SnapshotDb, 'all'>>,
   brainId: string,
-  traceIds: readonly string[],
-  tables: BrainTableNames = db.tables ?? brainTableNames(),
+  ids: readonly string[],
+  tables: BrainTableNames,
+  scrubReport?: DeleteTraceRowsScrubReport,
 ): Promise<number> {
-  const ids = [...new Set(traceIds)];
+  if (typeof db.all === 'function') {
+    const deletedSet = new Set(ids);
+    const releasedSlotsByLoser = scrubReport?.releasedSlotsByLoser ?? new Map<string, Set<string>>();
+    const stillHeldSlotsByLoser = scrubReport?.stillHeldSlotsByLoser ?? new Map<string, Set<string>>();
+
+    for (let offset = 0; offset < ids.length; offset += SURVIVOR_SCAN_PAGE_SIZE) {
+      const chunk = ids.slice(offset, offset + SURVIVOR_SCAN_PAGE_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const targetRows = await db.all<{ id: string; metadata: string | null }>(
+        `SELECT id, metadata FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`,
+        [brainId, ...chunk],
+      );
+      for (const targetRow of targetRows) {
+        const targetMeta = parseTraceMetadata(targetRow.metadata);
+        collectSlotOwnershipFromMetadata(targetMeta, deletedSet, releasedSlotsByLoser);
+      }
+    }
+
+    const survivorWhere = `WHERE brain_id = ?
+          AND id > ?
+          AND (metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ?)
+        ORDER BY id ASC
+        LIMIT ${SURVIVOR_SCAN_PAGE_SIZE}`;
+    const likeParams = [
+      '%"supersedes"%',
+      '%"supersededSlotLinks"%',
+      '%"supersededBy"%',
+      '%"supersededSlots"%',
+      '%"contradictedBy"%',
+    ];
+
+    // Pass 1 (paged): compute authoritative surviving slot ownership only when deleted traces released slots.
+    if (releasedSlotsByLoser.size > 0) {
+      let cursor = '';
+      for (;;) {
+        const page = await db.all<{ id: string; metadata: string | null }>(
+          `SELECT id, metadata FROM ${tables.memory_traces} ${survivorWhere}`,
+          [brainId, cursor, ...likeParams],
+        );
+        if (page.length === 0) break;
+        for (const row of page) {
+          if (deletedSet.has(row.id)) continue;
+          const meta = parseTraceMetadata(row.metadata);
+          collectSlotOwnershipFromMetadata(meta, deletedSet, stillHeldSlotsByLoser);
+        }
+        cursor = page[page.length - 1]!.id;
+        if (page.length < SURVIVOR_SCAN_PAGE_SIZE) break;
+      }
+    }
+
+    // Pass 2 (paged): collect surviving rows that require supersession scrubbing.
+    const survivorUpdates: Array<[string, string]> = [];
+    let cursor = '';
+    for (;;) {
+      const page = await db.all<{ id: string; metadata: string | null }>(
+        `SELECT id, metadata FROM ${tables.memory_traces} ${survivorWhere}`,
+        [brainId, cursor, ...likeParams],
+      );
+      if (page.length === 0) break;
+      for (const row of page) {
+        if (deletedSet.has(row.id)) continue;
+        const meta = parseTraceMetadata(row.metadata);
+        if (
+          scrubSupersessionFromMetadataObject(
+            row.id,
+            meta,
+            deletedSet,
+            releasedSlotsByLoser,
+            stillHeldSlotsByLoser,
+          )
+        ) {
+          survivorUpdates.push([JSON.stringify(meta), row.id]);
+        }
+      }
+      cursor = page[page.length - 1]!.id;
+      if (page.length < SURVIVOR_SCAN_PAGE_SIZE) break;
+    }
+
+    if (survivorUpdates.length > 0) {
+      const runMutations = async (runner: Pick<SnapshotDb, 'run'>): Promise<number> => {
+        for (const [nextMetaJson, survivorId] of survivorUpdates) {
+          await runner.run(
+            `UPDATE ${tables.memory_traces} SET metadata = ? WHERE brain_id = ? AND id = ?`,
+            [nextMetaJson, brainId, survivorId],
+          );
+          scrubReport?.scrubbedSurvivorIds.add(survivorId);
+        }
+        let count = 0;
+        for (let offset = 0; offset < ids.length; offset += SURVIVOR_SCAN_PAGE_SIZE) {
+          const chunk = ids.slice(offset, offset + SURVIVOR_SCAN_PAGE_SIZE);
+          const placeholders = chunk.map(() => '?').join(', ');
+          const params = [brainId, ...chunk];
+          await runner.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+          await runner.run(`UPDATE ${tables.document_chunks} SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+          count += (await runner.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
+        }
+        return count;
+      };
+      const maybeBrain = db as {
+        brainId?: unknown;
+        transaction?: <T>(fn: (trx: SnapshotDb) => Promise<T>) => Promise<T>;
+      };
+      if (typeof maybeBrain.brainId === 'string' && typeof maybeBrain.transaction === 'function') {
+        return maybeBrain.transaction((trx) => runMutations(trx));
+      }
+      return runMutations(db);
+    }
+  }
+
   let deleted = 0;
-  for (let offset = 0; offset < ids.length; offset += 400) {
-    const chunk = ids.slice(offset, offset + 400);
+  for (let offset = 0; offset < ids.length; offset += SURVIVOR_SCAN_PAGE_SIZE) {
+    const chunk = ids.slice(offset, offset + SURVIVOR_SCAN_PAGE_SIZE);
     const placeholders = chunk.map(() => '?').join(', ');
     const params = [brainId, ...chunk];
     await db.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
@@ -343,6 +595,27 @@ export async function deleteTraceRows(
     deleted += (await db.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
   }
   return deleted;
+}
+
+/**
+ * Deletes trace rows of one brain for good, 400 ids a statement, scrubbing any
+ * supersession provenance (`supersedes[]`, `supersededSlotLinks[]`, `supersededBy`,
+ * `supersededSlots`, `provenance.contradictedBy`) on surviving rows first inside an
+ * atomic transaction when surviving rows require scrubbing, and deleting dependent
+ * `retrieval_feedback` / unlinking `document_chunks` rows as foreign keys require.
+ *
+ * @returns How many trace rows it deleted.
+ */
+export async function deleteTraceRows(
+  db: Pick<SnapshotDb, 'run' | 'tables'> & Partial<Pick<SnapshotDb, 'all'>>,
+  brainId: string,
+  traceIds: readonly string[],
+  tables: BrainTableNames = db.tables ?? brainTableNames(),
+  scrubReport?: DeleteTraceRowsScrubReport,
+): Promise<number> {
+  const ids = [...new Set(traceIds)];
+  if (ids.length === 0) return 0;
+  return deleteTraceRowsInTx(db, brainId, ids, tables, scrubReport);
 }
 
 /** How many times {@link readTraceSnapshot} reads a row while a re-file changes the brain's form under it. */

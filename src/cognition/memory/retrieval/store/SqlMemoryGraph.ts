@@ -488,6 +488,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
         const nonSeedIncident: Array<{ id: string; weight: number }> = [];
         const distinctNeighbors = new Set<string>();
         for (const edge of this._edges.values()) {
+          if (edge.type === 'SUPERSEDES' || edge.type === 'CONTRADICTS') continue;
           let neighbourId: string | null = null;
           if (edge.sourceId === nodeId) {
             neighbourId = edge.targetId;
@@ -604,16 +605,30 @@ export class SqlMemoryGraph implements IMemoryGraph {
       for (let j = i + 1; j < memoryIds.length; j++) {
         const sourceId = memoryIds[i]!;
         const targetId = memoryIds[j]!;
-        const key = `${sourceId}:${targetId}`;
-        const existing = this._edges.get(key);
+        if (sourceId === targetId) continue;
+        const forwardKey = `${sourceId}:${targetId}`;
+        const reverseKey = `${targetId}:${sourceId}`;
+        const forward = this._edges.get(forwardKey);
+        const reverse = this._edges.get(reverseKey);
 
-        if (existing && existing.type === 'CO_ACTIVATED') {
-          // Increment weight, capped at 1.0.
-          const newWeight = Math.min(1.0, existing.weight + learningRate);
-          existing.weight = newWeight;
+        // Preserve SUPERSEDES and CONTRADICTS edges in either direction so co-activation
+        // during historical recall never overwrites or routes around them.
+        if (
+          forward?.type === 'SUPERSEDES' ||
+          forward?.type === 'CONTRADICTS' ||
+          reverse?.type === 'SUPERSEDES' ||
+          reverse?.type === 'CONTRADICTS'
+        ) {
+          continue;
+        }
 
-          // Update SQLite row weight in-place.
-          const edgeId = await this._edgeId(sourceId, targetId);
+        const existingEdge = forward ?? reverse;
+        if (existingEdge) {
+          // Increment weight in-place without clobbering existing edge type (CO_ACTIVATED, SHARED_ENTITY, etc.).
+          const newWeight = Math.min(1.0, existingEdge.weight + learningRate);
+          existingEdge.weight = newWeight;
+
+          const edgeId = await this._edgeId(existingEdge.sourceId, existingEdge.targetId);
           await this.brain.run(
             `UPDATE ${this.tables.knowledge_edges} SET weight = ? WHERE brain_id = ? AND id = ?`,
             [newWeight, this.brain.brainId, edgeId],

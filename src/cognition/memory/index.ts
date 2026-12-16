@@ -26,6 +26,8 @@ export type {
   EmotionalContext,
   ContentFeatures,
   MemoryTrace,
+  TraceSupersessionRecord,
+  TraceFactSlot,
   WorkingMemorySlot,
   EncodingWeights,
   EncodingResult,
@@ -71,6 +73,7 @@ export type {
   ReflectorConfig,
   MemoryGraphConfig,
   ConsolidationConfig,
+  AsyncSupersessionConfig,
   MemoryRecallConfig,
   ManagerRecallConfig,
 } from './core/config.js';
@@ -131,7 +134,13 @@ export type { CognitiveWorkingMemoryConfig } from './core/working/CognitiveWorki
 // --- Prompt Assembly ---
 export { assembleMemoryContext, MEMORY_BUDGET_SPILL_ORDER } from './core/prompt/MemoryPromptAssembler.js';
 export type { MemoryAssemblerInput, MemoryGraphAssociation } from './core/prompt/MemoryPromptAssembler.js';
-export { formatMemoryTrace, formatMemoryTraces, MEMORY_CUT_MARKER } from './core/prompt/MemoryFormatters.js';
+export {
+  formatMemoryTrace,
+  formatMemoryTraces,
+  formatSupersessionSuffix,
+  projectCurrentTraceContent,
+  MEMORY_CUT_MARKER,
+} from './core/prompt/MemoryFormatters.js';
 export type { FormattingStyle, FormatMemoryTraceOptions } from './core/prompt/MemoryFormatters.js';
 
 // --- Persistent Markdown Working Memory ---
@@ -146,7 +155,12 @@ export { ReadWorkingMemoryTool } from './core/working/ReadWorkingMemoryTool.js';
 
 // --- Store ---
 export { MemoryStore, isQueryEmbeddingFailure } from './retrieval/store/MemoryStore.js';
-export type { MemoryStoreConfig, MemoryStoreTraceEvent } from './retrieval/store/MemoryStore.js';
+export type {
+  MemoryStoreConfig,
+  MemoryStoreTraceEvent,
+  ApplySupersessionOptions,
+  ApplySupersessionResult,
+} from './retrieval/store/MemoryStore.js';
 
 // --- SQLite Storage ---
 export { Brain } from './retrieval/store/Brain.js';
@@ -239,7 +253,10 @@ export type {
 // scored dense retrieval via Reciprocal Rank Fusion. Optional rerank
 // applied to merged pool. Targets failure modes (exact-term matches,
 // specific-value questions) that pure semantic embedding misses.
-export { HybridRetriever } from './retrieval/hybrid/HybridRetriever.js';
+export {
+  HybridRetriever,
+  isHistoricalPriorQuery,
+} from './retrieval/hybrid/HybridRetriever.js';
 export type {
   HybridRetrieverOptions,
   HybridRetrieveOptions,
@@ -482,12 +499,23 @@ export type {
   HEXACOTrait,
 } from './mechanisms/PersonaDriftMechanism.js';
 
-// Step-5: FactSupersession post-retrieval filter.
-export { FactSupersession } from './retrieval/fact-supersession/index.js';
+// Step-5 & B1: FactSupersession post-retrieval filter + browser-safe async post-turn supersession.
+export {
+  FactSupersession,
+  AsyncFactSupersession,
+  EXCLUSIVE_PREDICATES,
+  canonicalSlotKey,
+  extractDeterministicFactSlots,
+  hasAdditiveCue,
+  hasMindChangeCue,
+  passesSupersessionFence,
+} from './retrieval/fact-supersession/index.js';
 export type {
   FactSupersessionOptions,
   FactSupersessionInput,
   FactSupersessionResult,
+  AsyncFactSupersessionOptions,
+  SupersessionCycleResult,
 } from './retrieval/fact-supersession/index.js';
 
 // Stage E: Hindsight 4-network typed observer module. Re-exported here so

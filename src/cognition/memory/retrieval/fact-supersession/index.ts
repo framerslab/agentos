@@ -11,3 +11,23 @@ export type {
   FactSupersessionInput,
   FactSupersessionResult,
 } from './FactSupersession.js';
+export {
+  AsyncFactSupersession,
+  EXCLUSIVE_PREDICATES,
+  analyzeDeterministicFactExtraction,
+  canonicalSlotKey,
+  extractDeterministicFactSlots,
+  hasAdditiveCue,
+  hasMindChangeCue,
+  isEligibleFactAssertionTrace,
+  passesSupersessionFence,
+  projectActiveClauseContent,
+  tokenizeLowerWords,
+} from './AsyncFactSupersession.js';
+export type {
+  AsyncFactSupersessionOptions,
+  ClauseSegment,
+  DeterministicExtractionAnalysis,
+  ExtractedClauseSlot,
+  SupersessionCycleResult,
+} from './AsyncFactSupersession.js';

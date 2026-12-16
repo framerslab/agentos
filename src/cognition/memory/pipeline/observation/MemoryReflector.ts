@@ -38,6 +38,8 @@ export interface MemoryReflectionResult {
      * passed to `CognitiveMemoryManager.encode()` for storage.
      */
     reasoning?: string;
+    /** IDs of existing traces specifically superseded by this reflected trace item. */
+    supersededTraceIds?: string[];
   })[];
   /** IDs of existing traces that should be superseded. */
   supersededTraceIds: string[];
@@ -321,6 +323,12 @@ export class MemoryReflector {
           ? parsed.scope
           : 'user') as MemoryScope;
 
+        const itemSuperseded = Array.isArray(parsed.supersedes)
+          ? parsed.supersedes.filter(
+              (id: unknown): id is string => typeof id === 'string' && id.length > 0,
+            )
+          : undefined;
+
         traces.push({
           type,
           scope,
@@ -346,10 +354,13 @@ export class MemoryReflector {
           // Preserve reasoning for devtools — CognitiveMemoryManager strips
           // this before passing to encode() since it's not part of MemoryTrace.
           reasoning: typeof parsed.reasoning === 'string' ? parsed.reasoning : undefined,
+          ...(itemSuperseded && itemSuperseded.length > 0
+            ? { supersededTraceIds: itemSuperseded }
+            : {}),
         });
 
-        if (Array.isArray(parsed.supersedes)) {
-          supersededTraceIds.push(...parsed.supersedes);
+        if (itemSuperseded && itemSuperseded.length > 0) {
+          supersededTraceIds.push(...itemSuperseded);
         }
         if (Array.isArray(parsed.consumedNotes)) {
           consumedNoteIds.push(...parsed.consumedNotes);

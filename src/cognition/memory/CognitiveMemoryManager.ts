@@ -76,7 +76,10 @@ import {
   type MemoryAssemblerInput,
   type MemoryGraphAssociation,
 } from './core/prompt/MemoryPromptAssembler.js';
-import { asShownInMemoryBlock } from './core/prompt/MemoryFormatters.js';
+import {
+  asShownInMemoryBlock,
+  projectCurrentTraceContent,
+} from './core/prompt/MemoryFormatters.js';
 
 // Batch 2 imports
 import type { IMemoryGraph, ActivatedNode } from './retrieval/graph/IMemoryGraph.js';
@@ -92,6 +95,12 @@ import {
   ConsolidationPipeline,
   type ConsolidationResult,
 } from './pipeline/consolidation/ConsolidationPipeline.js';
+import { FactStore } from './retrieval/fact-graph/FactStore.js';
+import {
+  AsyncFactSupersession,
+  type SupersessionCycleResult,
+} from './retrieval/fact-supersession/AsyncFactSupersession.js';
+import { isHistoricalPriorQuery } from './retrieval/hybrid/HybridRetriever.js';
 import {
   TypedNetworkStore,
   TypedNetworkObserver,
@@ -275,6 +284,12 @@ export interface ICognitiveMemoryManager {
 
   /** Run consolidation cycle (Batch 2). */
   runConsolidation?(): Promise<ConsolidationResult>;
+
+  /** Flush all debounced per-scope async fact supersession queues immediately. */
+  flushSupersession?(): Promise<SupersessionCycleResult>;
+
+  /** Access the attached FactStore synchronized by async supersession and GDPR deletions. */
+  getFactStore?(): FactStore | null;
 
   /** Get memory health diagnostics. */
   getMemoryHealth(): Promise<MemoryHealthReport>;
@@ -464,6 +479,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private reflector: MemoryReflector | null = null;
   private prospective: ProspectiveMemoryManager | null = null;
   private consolidation: ConsolidationPipeline | null = null;
+  private asyncSupersession: AsyncFactSupersession | null = null;
+  private factStore: FactStore | null = null;
+  private unregisterFactStoreDeleteListener: (() => void) | null = null;
 
   // Batch 3: Infinite Context (optional)
   private contextWindow: ContextWindowManager | null = null;
@@ -684,6 +702,25 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // --- Batch 2: Prospective Memory ---
     this.prospective = new ProspectiveMemoryManager(config.embeddingManager);
 
+    // --- B1: Browser-Safe Decoupled Async FactSupersession & FactStore ---
+    // Decoupled from `consolidation.enabled` (which only gates the periodic setInterval timer)
+    // and never auto-inherits reflector/observer/featureDetection LLM invokers (`F11`).
+    this.factStore = config.factStore ?? new FactStore();
+    if (typeof this.store.addHardDeleteListener === 'function') {
+      const attachedFactStore = this.factStore;
+      this.unregisterFactStoreDeleteListener = this.store.addHardDeleteListener((deletedTraceId) => {
+        attachedFactStore.deleteByTraceIds([deletedTraceId]);
+      });
+    }
+    if (config.consolidation?.asyncSupersession?.enabled !== false) {
+      this.asyncSupersession = new AsyncFactSupersession({
+        store: this.store,
+        graph: () => this.graph,
+        factStore: this.factStore,
+        config: config.consolidation?.asyncSupersession,
+      });
+    }
+
     // --- Batch 2: Consolidation Pipeline ---
     // We construct the pipeline whenever consolidation config is
     // supplied OR a graph is present (so `runConsolidation()` is
@@ -704,6 +741,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         llmInvoker: config.reflector?.llmInvoker ?? config.featureDetectionLlmInvoker,
         mechanismsEngine: this.mechanismsEngine ?? undefined,
         getRelationshipDeltas: config.getRelationshipDeltas,
+        asyncSupersession: this.asyncSupersession ?? undefined,
       });
     }
 
@@ -1072,6 +1110,20 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // --- Layer 2: Buffer for per-scope GraphRAG lazy batch ingestion (O(1)) ---
     this.graphRag?.enqueue(trace);
 
+    // --- B1: Fire-and-forget post-turn async fact supersession (0 ms hot-path tax) ---
+    const isAssistantReply =
+      resolvedSourceType === 'agent_inference' &&
+      Array.isArray(trace.tags) &&
+      trace.tags.includes('assistant');
+    if (
+      !isAssistantReply &&
+      (resolvedSourceType === 'user_statement' ||
+        resolvedSourceType === 'fact_graph' ||
+        trace.type === 'semantic')
+    ) {
+      this.asyncSupersession?.enqueue(trace);
+    }
+
     // --- Stage E: typed-network extraction (optional, OFF by default) ---
     // Gated on `config.typedNetwork.extractAtEncode` (default false). When
     // false, the consumer is responsible for invoking
@@ -1160,11 +1212,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // activation), and under `retrieval: 'hybrid'` the exact-words and recency legs fused with it into one deduped
     // pool, with each leg's report for the recall capture.
     const hydeMs = capturing ? performance.now() - denseStartedAt : 0;
+    const includeSuperseded = options.includeSuperseded ?? isHistoricalPriorQuery(query);
     const run = await this.recall.run({
       denseQuery: effectiveQuery,
       query,
       mood,
-      options: { ...options, topK: effectiveTopK },
+      options: { ...options, topK: effectiveTopK, includeSuperseded },
     });
     const { scored, partial, storeTimings } = run;
     const denseMs = capturing ? hydeMs + (run.legs.find((leg) => leg.leg === 'dense')?.ms ?? 0) : 0;
@@ -1363,7 +1416,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // retrieval. The auxiliary stages never reject: each degrades to its
     // empty value so a rejected retrieval is the only fatal path (unchanged)
     // and no auxiliary promise is left to reject unhandled behind it.
-    const retrievePromise = retrieve(query, mood, options);
+    const includeSuperseded = options.includeSuperseded ?? isHistoricalPriorQuery(query);
+    const effectiveOptions: CognitiveRetrievalOptions = {
+      ...options,
+      includeSuperseded,
+    };
+    const retrievePromise = retrieve(query, mood, effectiveOptions);
 
     const persistentPromise: Promise<string | undefined> = this.config.persistentMemory
       ? Promise.resolve()
@@ -1448,12 +1506,14 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         // reads may reach its context.
         const recallableIds = await this.store.filterRecallableTraceIds(
           activated.map((node) => node.memoryId),
-          options.scopes,
+          effectiveOptions.scopes,
+          { includeSuperseded },
         );
         for (const node of activated) {
           const trace = this.store.getTrace(node.memoryId);
           if (
             trace?.isActive &&
+            (includeSuperseded || !trace.supersededBy) &&
             recallableIds.has(node.memoryId) &&
             !this.store.isDeleted(node.memoryId) &&
             !repeatsPooled(trace.content)
@@ -1461,9 +1521,11 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
             // Whole: the assembler shows an association whole or leaves it out when it does not fit its section, and
             // leaves it out when the block already holds its trace (a retrieved trace past the three seeds may be
             // associated). The agent's own earlier reply reads as its words there too.
+            const shownTrace = asShownInMemoryBlock(trace);
+            const shownContent = projectCurrentTraceContent(shownTrace, { includeSuperseded });
             graphContext.push({
               traceId: node.memoryId,
-              text: `[associated, activation=${node.activation.toFixed(2)}] ${asShownInMemoryBlock(trace).content}`,
+              text: `[associated, activation=${node.activation.toFixed(2)}] ${shownContent}`,
             });
             associationContents.set(node.memoryId, trace.content);
             textTraces?.set(trace.id, trace);
@@ -1477,17 +1539,18 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const baseGraphContext: Array<string | MemoryGraphAssociation> = [...graphContext];
     const recallEligibility: GraphRagContextEligibilityQuery | undefined = selection
       ? (selection.graphRagEligibility ?? {
-          scopes: options.scopes ?? [],
-          types: options.types,
-          minConfidence: options.minConfidence,
-          after: options.timeRange?.after,
+          scopes: effectiveOptions.scopes ?? [],
+          types: effectiveOptions.types,
+          minConfidence: effectiveOptions.minConfidence,
+          after: effectiveOptions.timeRange?.after,
           now: at ?? Date.now(),
+          includeSuperseded,
           usableFor:
-            options.usableFor === undefined
+            effectiveOptions.usableFor === undefined
               ? undefined
-              : Array.isArray(options.usableFor)
-                ? options.usableFor
-                : [options.usableFor],
+              : Array.isArray(effectiveOptions.usableFor)
+                ? effectiveOptions.usableFor
+                : [effectiveOptions.usableFor],
         })
       : undefined;
     let verifiedGraphRagItems: GraphRagContextItem[] | undefined;
@@ -1525,6 +1588,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(at !== undefined ? { now: at } : {}),
       // Kept too, so a rendering again names a line's speaker as this one does.
       ...(options.person ? { person: { ...options.person } } : {}),
+      includeSuperseded,
     };
 
     const context = assembleMemoryContext(input);
@@ -1710,6 +1774,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       if (loadedById && !current) return false;
       if (!current) return true;
       if (!current.isActive) return false;
+      if (!kept.input.includeSuperseded && Boolean(current.supersededBy)) return false;
       const expectedContent = kept.associationContents.get(item.traceId);
       if (expectedContent !== undefined && current.content !== expectedContent) return false;
       if (
@@ -1895,10 +1960,14 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     if (notes && notes.length > 0 && this.reflector) {
       const reflectionResult = await this.reflector.addNotes(notes);
 
-      // If reflection produced traces, encode them
+      // If reflection produced traces, encode them and mark superseded traces via applySupersession
       if (reflectionResult) {
+        const pairedReplacements: Array<{
+          winner: MemoryTrace;
+          supersededIds: readonly string[];
+        }> = [];
         for (const traceData of reflectionResult.traces) {
-          await this.encode(
+          const encoded = await this.encode(
             traceData.content,
             mood ?? { valence: 0, arousal: 0, dominance: 0 },
             '',
@@ -1912,12 +1981,16 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
               contentSentiment: options?.contentSentiment,
             }
           );
+          pairedReplacements.push({
+            winner: encoded,
+            supersededIds: traceData.supersededTraceIds ?? [],
+          });
         }
 
-        // Soft-delete superseded traces
-        for (const id of reflectionResult.supersededTraceIds) {
-          await this.store.softDelete(id);
-        }
+        await this.supersedeReflectedTraces(
+          pairedReplacements,
+          reflectionResult.supersededTraceIds,
+        );
       }
     }
 
@@ -2035,6 +2108,29 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       };
     }
     return this.consolidation.run();
+  }
+
+  /**
+   * Immediately drains all debounced per-scope async fact-supersession queues and awaits any
+   * in-flight background passes. Used by deterministic tests and batch ingestion pipelines.
+   */
+  async flushSupersession(): Promise<SupersessionCycleResult> {
+    if (this.lifecycleState === 'shutting-down' || !this.asyncSupersession) {
+      return {
+        scopesProcessed: 0,
+        tracesInspected: 0,
+        supersessionsApplied: 0,
+        slotOnlyUpdates: 0,
+        llmCalls: 0,
+      };
+    }
+    this.ensureInitialized();
+    return this.asyncSupersession.flush();
+  }
+
+  /** Returns the FactStore synchronized by async supersession and GDPR deletions. */
+  getFactStore(): FactStore | null {
+    return this.factStore;
   }
 
   // =========================================================================
@@ -2231,6 +2327,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       });
       const targets = this.affectedGraphRags();
       if (options.turnUserId === undefined) {
+        this.factStore?.deleteScope(scope, scopeId);
         await Promise.all(targets.map((target) => target.deleteScope(scope, scopeId)));
       } else if (targets.length > 0 && fencedIds.size > 0) {
         // Re-purge only the IDs selected for `turnUserId` across every attached GraphRAG manager.
@@ -2308,6 +2405,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private async forgetTraces(traceIds: readonly string[]): Promise<void> {
     const graph = this.graph;
     if (graph) for (const id of traceIds) await graph.removeNode(id);
+    this.factStore?.deleteByTraceIds(traceIds);
     const graphRags = this.affectedGraphRags();
     if (graphRags.length > 0) {
       await Promise.all(graphRags.map((target) => target.forgetTraces(traceIds)));
@@ -2399,6 +2497,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         compressionRatio: reflection.compressionRatio,
       };
     }
+    const pairedReplacements: Array<{
+      winner: MemoryTrace;
+      supersededIds: readonly string[];
+    }> = [];
     const encodedIds: string[] = [];
     const effMood = mood ?? { valence: 0, arousal: 0, dominance: 0 };
     for (const traceData of reflection.traces) {
@@ -2415,16 +2517,102 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           entities: traceData.entities,
         },
       );
+      pairedReplacements.push({
+        winner: encoded,
+        supersededIds: traceData.supersededTraceIds ?? [],
+      });
       encodedIds.push(encoded.id);
     }
-    for (const id of reflection.supersededTraceIds) {
-      await this.store.softDelete(id);
-    }
+    await this.supersedeReflectedTraces(pairedReplacements, reflection.supersededTraceIds);
     return {
       encodedTraceIds: encodedIds,
       supersededTraceIds: reflection.supersededTraceIds,
       compressionRatio: reflection.compressionRatio,
     };
+  }
+
+  /**
+   * Stamps `applySupersession(winner.id, loserId, ...)` using each reflected item's explicit
+   * `supersededIds` pairing so unrelated replacements in the same scope never link to the wrong
+   * loser. Isolates storage faults after replacement encoding, honors store fence rejections,
+   * and falls back to `softDelete` only when reflection produced zero replacement traces or the
+   * backing store lacks `applySupersession`.
+   */
+  private async supersedeReflectedTraces(
+    pairedReplacements: ReadonlyArray<{
+      winner: MemoryTrace;
+      supersededIds: readonly string[];
+    }>,
+    supersededTraceIds: readonly string[],
+  ): Promise<void> {
+    if (supersededTraceIds.length === 0) return;
+    const clip = (value: string): string => {
+      let compact = '';
+      let inSpace = true;
+      for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 32) {
+          if (!inSpace && compact.length > 0) {
+            compact += ' ';
+            inSpace = true;
+          }
+        } else {
+          compact += value[i]!;
+          inSpace = false;
+        }
+      }
+      const trimmed = compact.endsWith(' ') ? compact.slice(0, -1) : compact;
+      return trimmed.length <= 60 ? trimmed : trimmed.slice(0, 60).trimEnd();
+    };
+
+    const winnerByLoserId = new Map<string, MemoryTrace>();
+    for (const { winner, supersededIds } of pairedReplacements) {
+      for (const loserId of supersededIds) {
+        if (loserId) winnerByLoserId.set(loserId, winner);
+      }
+    }
+
+    const now = Date.now();
+    for (const loserId of supersededTraceIds) {
+      if (pairedReplacements.length === 0 || typeof this.store.applySupersession !== 'function') {
+        try {
+          await this.store.softDelete(loserId);
+        } catch {
+          // Non-critical: replacements are already persisted.
+        }
+        continue;
+      }
+
+      // Use explicit item-level winner pairing; fall back to single replacement ONLY when reflection
+      // produced exactly one replacement trace (legacy/custom reflector without per-item `supersededTraceIds`).
+      const explicitWinner = winnerByLoserId.get(loserId);
+      const winner =
+        explicitWinner ??
+        (pairedReplacements.length === 1 ? pairedReplacements[0]!.winner : undefined);
+      if (!winner) {
+        // Multiple replacements with no explicit pairing for `loserId`: never fabricate an unrelated link.
+        continue;
+      }
+
+      const loser = this.store.getTrace(loserId);
+      try {
+        await this.store.applySupersession(
+          winner.id,
+          loserId,
+          {
+            traceId: loserId,
+            currentTraceId: winner.id,
+            previousValue: clip(loser?.content ?? loserId),
+            currentValue: clip(winner.content),
+            previousTimestamp: loser?.createdAt ?? winner.createdAt,
+            supersededAt: now,
+          },
+          { mode: 'whole-trace', allowOlderWinner: true },
+        );
+      } catch {
+        // Non-critical: keep loser intact if transaction rejects so already-encoded replacements never fail observe()/flushReflection().
+      }
+    }
   }
 
   getProspective(): ProspectiveMemoryManager | null {
@@ -2535,18 +2723,25 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   }
 
   private async cleanupResources(): Promise<void> {
+    const asyncSupersession = this.asyncSupersession;
     const consolidation = this.consolidation;
     const graph = this.graph;
     const graphRag = this.graphRag;
     const store = this.store;
     try {
       try {
+        asyncSupersession?.stop();
         consolidation?.stop();
-        await consolidation?.waitForIdle();
+        await Promise.all([
+          asyncSupersession?.waitForIdle(5_000),
+          consolidation?.waitForIdle(),
+        ]);
       } finally {
         try {
           await graph?.shutdown();
         } finally {
+          this.unregisterFactStoreDeleteListener?.();
+          this.unregisterFactStoreDeleteListener = null;
           this.unregisterBrainListener?.();
           this.unregisterBrainListener = null;
           this.unregisterBrainGraphRag?.();
@@ -2566,6 +2761,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         this.reflector = null;
         this.prospective = null;
         this.consolidation = null;
+        this.asyncSupersession = null;
+        this.factStore = null;
         this.contextWindow = null;
         this.mechanismsEngine = null;
         this.rerankerService = null;

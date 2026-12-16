@@ -101,7 +101,7 @@ export interface GraphRagContextItem {
 /** Eligibility filters needed to re-verify {@link GraphRagContextItem}s at final consumption or budget rerender. */
 export type GraphRagContextEligibilityQuery = Pick<
   LegQuery,
-  'scopes' | 'types' | 'minConfidence' | 'after' | 'now' | 'usableFor'
+  'scopes' | 'types' | 'minConfidence' | 'after' | 'now' | 'usableFor' | 'includeSuperseded'
 >;
 
 /** Result of one GraphRAG recall pass across the turn's requested scopes. */
@@ -303,6 +303,7 @@ export function filterVerifiedGraphRagContextItems(
     limit: items.length,
     now: eligibilityQuery.now,
     usableFor: eligibilityQuery.usableFor,
+    includeSuperseded: eligibilityQuery.includeSuperseded,
   };
 
   return items.filter((item) => {

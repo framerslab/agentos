@@ -13,7 +13,7 @@
  * @module agentos/memory/retrieval/fact-graph/FactExtractor
  */
 
-import { createHash } from 'node:crypto';
+import { sha256Hex } from '../../../../core/utils/sha256.js';
 import type { Fact } from './types.js';
 import { isValidPredicate } from './canonicalization.js';
 
@@ -58,7 +58,6 @@ export class FactExtractor {
   private readonly cache = new Map<string, Fact[]>();
   private readonly llmInvoker: FactExtractorOptions['llmInvoker'];
   private readonly fingerprint: string;
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   private readonly maxOutputTokens: number;
 
   constructor(opts: FactExtractorOptions) {
@@ -82,7 +81,7 @@ export class FactExtractor {
 
   private hashSession(session: FactExtractorSession): string {
     const content = session.turns.map((t) => `${t.role}:${t.content}`).join('\n');
-    return createHash('sha256').update(`${this.fingerprint}|${content}`).digest('hex');
+    return sha256Hex(`${this.fingerprint}|${content}`);
   }
 
   private buildUserPrompt(session: FactExtractorSession): string {

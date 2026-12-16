@@ -49,6 +49,7 @@ const LABEL_TO_EDGE_TYPE: Record<string, MemoryEdgeType> = {
 function labelToEdgeType(label: string, properties?: Record<string, unknown>): MemoryEdgeType {
   // Prefer explicit memoryEdgeType stored in properties
   if (properties?.memoryEdgeType) return properties.memoryEdgeType as MemoryEdgeType;
+  if (label in EDGE_TYPE_TO_LABEL) return label as MemoryEdgeType;
   return LABEL_TO_EDGE_TYPE[label] ?? 'SHARED_ENTITY';
 }
 
@@ -179,9 +180,13 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
         if (!this.nodeCache.has(nodeId)) return [];
 
         try {
-          const { entities, relations } = await this.kg.getNeighborhood(nodeId, 1);
+          const { relations } = await this.kg.getNeighborhood(nodeId, 1);
           return relations
-            .filter((r) => r.sourceId === nodeId || r.targetId === nodeId)
+            .filter((r) => {
+              if (r.sourceId !== nodeId && r.targetId !== nodeId) return false;
+              const edgeType = labelToEdgeType(r.label || r.type, r.properties);
+              return edgeType !== 'SUPERSEDES' && edgeType !== 'CONTRADICTS' && r.type !== 'opposite_of';
+            })
             .map((r) => ({
               id: r.sourceId === nodeId ? r.targetId : r.sourceId,
               weight: r.weight,
@@ -203,19 +208,63 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
 
     for (let i = 0; i < validIds.length; i++) {
       for (let j = i + 1; j < validIds.length; j++) {
-        const existingEdges = this.getEdges(validIds[i]).filter(
-          (e) => e.targetId === validIds[j] || e.sourceId === validIds[j],
+        const idA = validIds[i]!;
+        const idB = validIds[j]!;
+        if (idA === idB) continue;
+
+        let existingEdges = this.getEdges(idA).filter(
+          (e) => e.targetId === idB || e.sourceId === idB,
         );
 
+        // If `edgeCache` is cold (e.g. after process restart), inspect persisted relations before writing
+        // so co-activation never creates a `CO_ACTIVATED` bypass across a durable `SUPERSEDES` / `CONTRADICTS` pair.
+        if (existingEdges.length === 0) {
+          try {
+            const persisted = await this.kg.getRelations(idA, { direction: 'both' });
+            const between = persisted.filter(
+              (rel) =>
+                (rel.sourceId === idA && rel.targetId === idB) ||
+                (rel.sourceId === idB && rel.targetId === idA),
+            );
+            if (
+              between.some((rel) => {
+                const edgeType = labelToEdgeType(rel.label || rel.type, rel.properties);
+                return (
+                  edgeType === 'SUPERSEDES' ||
+                  edgeType === 'CONTRADICTS' ||
+                  rel.type === 'opposite_of'
+                );
+              })
+            ) {
+              continue;
+            }
+            existingEdges = between.map((rel) => ({
+              sourceId: rel.sourceId,
+              targetId: rel.targetId,
+              type: labelToEdgeType(rel.label || rel.type, rel.properties),
+              weight: rel.weight,
+              createdAt: now,
+            }));
+          } catch {
+            // Fall through if backend relation lookup is unavailable.
+          }
+        }
+
+        if (
+          existingEdges.some((e) => e.type === 'SUPERSEDES' || e.type === 'CONTRADICTS')
+        ) {
+          continue;
+        }
+
         if (existingEdges.length > 0) {
-          // Strengthen existing edge
-          const edge = existingEdges[0];
+          // Strengthen existing associative edge
+          const edge = existingEdges[0]!;
           const newWeight = Math.min(1.0, edge.weight + learningRate);
           await this.addEdge({ ...edge, weight: newWeight });
         } else {
           await this.addEdge({
-            sourceId: validIds[i],
-            targetId: validIds[j],
+            sourceId: idA,
+            targetId: idB,
             type: 'CO_ACTIVATED',
             weight: learningRate,
             createdAt: now,

@@ -25,6 +25,8 @@ export interface LegQuery {
   limit: number;
   /** The turn's one clock, in milliseconds. */
   now: number;
+  /** Include traces stamped with `supersededBy` (for historical-prior queries / audits). @default false */
+  includeSuperseded?: boolean;
 }
 
 /** What a leg answers. `traces` are eligible, best first; `ineligible` is a count, never an id. */

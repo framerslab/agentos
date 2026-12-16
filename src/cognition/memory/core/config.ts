@@ -147,6 +147,33 @@ export const DEFAULT_GRAPH_CONFIG: Required<Omit<MemoryGraphConfig, 'disabled'>>
   hebbianLearningRate: 0.1,
 };
 
+export interface AsyncSupersessionConfig {
+  /**
+   * Enable async post-turn (subject, predicate) supersession resolution.
+   * Decoupled from `consolidation.enabled` (which only controls the hourly `setInterval` timer):
+   * runs even when `consolidation: { enabled: false }` or `graph: { disabled: true }`.
+   * @default true
+   */
+  enabled?: boolean;
+  /** Per-scope debounce window (ms) to coalesce multi-message bursts. @default 250 */
+  debounceMs?: number;
+  /**
+   * Explicit LLM invoker for ambiguous multi-valued / mind-change adjudication (never called at
+   * query time). NEVER auto-inherited from `reflector.llmInvoker` or `featureDetectionLlmInvoker`
+   * so existing managers incur zero surprise LLM spend.
+   * Omit for pure 0-LLM deterministic singleton supersession.
+   */
+  llmInvoker?: (systemPrompt: string, userPrompt: string, signal?: AbortSignal) => Promise<string>;
+  /** Max semantic neighbor candidates checked per new trace via `findSimilarByTraceId()`. @default 8 */
+  maxSemanticNeighbors?: number;
+  /** Cosine similarity floor for implicit mind-change candidate matching. @default 0.65 */
+  neighborSimilarityThreshold?: number;
+  /** Timeout (ms) for background LLM adjudication call. @default 8000 */
+  llmTimeoutMs?: number;
+  /** Max provenance entries kept on a winning trace's `supersedes[]`. @default 5 */
+  maxProvenanceHistory?: number;
+}
+
 export interface ConsolidationConfig {
   /**
    * Whether the periodic consolidation timer is active. Set to false
@@ -215,6 +242,12 @@ export interface ConsolidationConfig {
    * @default 10
    */
   maxDerivedPerCycle?: number;
+
+  /**
+   * Async post-turn (subject, predicate) supersession configuration.
+   * Decoupled from `consolidation.enabled` (which gates only the periodic timer).
+   */
+  asyncSupersession?: AsyncSupersessionConfig;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +562,13 @@ export interface CognitiveMemoryConfig {
    * @default undefined (a 6400-token block, dense retrieval in the cognitive order, no rerank, capture `'metadata'`, no ids in the reasoning trace)
    */
   recall?: ManagerRecallConfig;
+
+  /**
+   * Optional shared `FactStore` synchronized by async supersession and scrubbed on
+   * `deleteTraces` / `deleteScope`. When omitted, `CognitiveMemoryManager` maintains
+   * an internal `FactStore` accessible via `getFactStore()`.
+   */
+  factStore?: import('../retrieval/fact-graph/FactStore.js').FactStore;
 }
 
 /**

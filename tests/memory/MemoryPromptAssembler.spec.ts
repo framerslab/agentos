@@ -14,6 +14,7 @@ import {
 import {
   formatMemoryAge,
   formatMemoryTrace,
+  formatSupersessionSuffix,
   memoryTraceLineLength,
   MEMORY_CUT_MARKER,
   MIN_CUT_CONTENT_CHARS,
@@ -1997,5 +1998,134 @@ describe('shownRecallTraceIds', () => {
     lines.splice(lines.indexOf(twinLine), 1);
     expect(lines).toContain(twinLine);
     expect([...shownRecallTraceIds(context, [lines.join('\n')])]).toEqual(['cage']);
+  });
+});
+
+describe('supersession provenance and involuntary recall fencing', () => {
+  it('renders compact inline provenance suffix (<= 96 chars, newlines stripped) and counts exact bytes in memoryTraceLineLength', () => {
+    const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+    const trace = makeScoredTrace({
+      id: 'winner-1',
+      content: 'I moved to Berlin',
+      createdAt: now,
+      supersedes: [
+        {
+          traceId: 'loser-1',
+          factKey: 'user:livesIn',
+          previousValue: 'Austin\nTexas\u2028Central',
+          currentValue: 'Berlin\r\nGermany\u2029Mitte',
+          previousTimestamp: now - DAY_MS,
+          supersededAt: now,
+        },
+      ],
+    });
+
+    const suffix = formatSupersessionSuffix(trace);
+    expect(suffix).toBe(' [updated: Austin Texas Central -> Berlin Germany Mitte]');
+    expect(suffix.length).toBeLessThanOrEqual(96);
+    expect(suffix).not.toContain('\n');
+    expect(suffix).not.toContain('\r');
+    expect(suffix).not.toContain('\u2028');
+    expect(suffix).not.toContain('\u2029');
+
+    for (const style of ['structured', 'narrative', 'emotional'] as const) {
+      const rendered = formatMemoryTrace(trace, style, { now });
+      expect(rendered).toContain(' [updated: Austin Texas Central -> Berlin Germany Mitte]');
+      expect(memoryTraceLineLength(trace, style, { now })).toBe(rendered.length);
+    }
+
+    // Long values are clipped cleanly so the suffix never exceeds 96 characters
+    const longTrace = makeScoredTrace({
+      id: 'winner-long',
+      content: 'Updated long fact',
+      createdAt: now,
+      supersedes: [
+        {
+          traceId: 'loser-long',
+          previousValue: 'A'.repeat(120),
+          currentValue: 'B'.repeat(120),
+          previousTimestamp: now - DAY_MS,
+          supersededAt: now,
+        },
+      ],
+    });
+    const clippedSuffix = formatSupersessionSuffix(longTrace);
+    expect(clippedSuffix.length).toBeLessThanOrEqual(96);
+    expect(clippedSuffix.startsWith(' [updated: ')).toBe(true);
+    expect(clippedSuffix.endsWith(']')).toBe(true);
+  });
+
+  it('excludes supersededBy traces from involuntary recall unless includeSuperseded is true', () => {
+    const now = Date.now();
+    const supersededVivid = makeScoredTrace({
+      id: 'superseded-vivid',
+      type: 'episodic',
+      createdAt: now - 45 * DAY_MS,
+      content: 'I used to live in NYC years ago.',
+      supersededBy: 'winner-berlin',
+      supersededAt: now - DAY_MS,
+      emotionalContext: { valence: 0.85, arousal: 0.9, dominance: 0.5, intensity: 0.8, gmiMood: 'FOCUSED' },
+    });
+
+    const excluded = assembleMemoryContext({
+      totalTokenBudget: 1600,
+      traits: { conscientiousness: 0.9 },
+      mechanismsEngine: new CognitiveMechanismsEngine({ involuntaryRecall: { probability: 1 } }),
+      allTraces: [supersededVivid],
+    });
+    expect(excluded.contextText).not.toContain('Something This Reminds Me Of');
+    expect(excluded.includedMemoryIds).not.toContain('superseded-vivid');
+
+    const included = assembleMemoryContext({
+      totalTokenBudget: 1600,
+      traits: { conscientiousness: 0.9 },
+      includeSuperseded: true,
+      mechanismsEngine: new CognitiveMechanismsEngine({ involuntaryRecall: { probability: 1 } }),
+      allTraces: [supersededVivid],
+    });
+    expect(included.contextText).toContain('Something This Reminds Me Of');
+    expect(included.includedMemoryIds).toContain('superseded-vivid');
+  });
+
+  it('strips or annotates supersededSlots in current-memory rendering while preserving unaffected clauses and exact memoryTraceLineLength', () => {
+    const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+    const slotSuperseded = makeScoredTrace({
+      id: 'multi-slot-1',
+      content: 'I live in NYC and work at Stripe',
+      createdAt: now - DAY_MS,
+      supersededSlots: ['user:livesIn'],
+    });
+
+    for (const style of ['structured', 'narrative', 'emotional'] as const) {
+      const currentLine = formatMemoryTrace(slotSuperseded, style, { now });
+      expect(currentLine).toContain('I work at Stripe');
+      expect(currentLine).not.toContain('I live in NYC');
+      expect(memoryTraceLineLength(slotSuperseded, style, { now })).toBe(currentLine.length);
+
+      const historicalLine = formatMemoryTrace(slotSuperseded, style, {
+        now,
+        includeSuperseded: true,
+      });
+      expect(historicalLine).toContain('I live in NYC and work at Stripe');
+      expect(
+        memoryTraceLineLength(slotSuperseded, style, { now, includeSuperseded: true }),
+      ).toBe(historicalLine.length);
+    }
+
+    // Fallback structuredData.supersession.supersededSlots with non-deterministic wording receives explicit annotation
+    const structuredFallback = makeScoredTrace({
+      id: 'multi-slot-2',
+      content: 'Python has been my primary stack; our office closes at six.',
+      createdAt: now - DAY_MS,
+      structuredData: {
+        supersession: {
+          supersededSlots: ['user:prefers'],
+        },
+      },
+    });
+    const annotated = formatMemoryTrace(structuredFallback, 'structured', { now });
+    expect(annotated).toContain('our office closes at six');
+    expect(annotated).toContain('[superseded slot: user:prefers]');
+    expect(memoryTraceLineLength(structuredFallback, 'structured', { now })).toBe(annotated.length);
   });
 });

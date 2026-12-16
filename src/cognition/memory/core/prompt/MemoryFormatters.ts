@@ -46,6 +46,7 @@
  */
 
 import type { MemoryBlockPerson, MemoryTrace, ScoredMemoryTrace } from '../types.js';
+import { projectActiveClauseContent } from '../../retrieval/fact-supersession/AsyncFactSupersession.js';
 
 export type FormattingStyle = 'structured' | 'narrative' | 'emotional';
 type FormatTrace = MemoryTrace & Partial<Pick<ScoredMemoryTrace, 'retrievalScore'>>;
@@ -69,6 +70,12 @@ export interface FormatMemoryTraceOptions {
    * person said otherwise does.
    */
   person?: MemoryBlockPerson;
+  /**
+   * When `false` (default), projects out or annotates obsolete clauses recorded in
+   * `supersededSlots` so current-state prompts never present superseded slot claims as live facts.
+   * When `true` (historical-prior recall), renders `trace.content` verbatim.
+   */
+  includeSuperseded?: boolean;
 }
 
 /** Ends the content of a trace the formatter cut to fit a caller's `maxChars`. No line of the memory block carries it. */
@@ -286,15 +293,133 @@ function formatEmotional(trace: FormatTrace, content: string, now: number, perso
   return text;
 }
 
+const MAX_SUPERSESSION_SUFFIX_CHARS = 96;
+const MAX_PROVENANCE_PART_CHARS = 40;
+
+/**
+ * Collapse ASCII/Unicode line separators and control characters (`<= U+0020`, `U+007F..U+009F`,
+ * `U+2028`, `U+2029`) to single spaces in linear O(n) time without regular expressions.
+ */
+function sanitizeSingleLine(value: string): string {
+  let out = '';
+  let prevSpace = false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    const isWsOrCtrl =
+      code <= 32 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029;
+    if (isWsOrCtrl) {
+      if (!prevSpace && out.length > 0) {
+        out += ' ';
+        prevSpace = true;
+      }
+    } else {
+      out += value[i];
+      prevSpace = false;
+    }
+  }
+  return prevSpace ? out.slice(0, -1) : out;
+}
+
+function readSupersededSlots(
+  trace: Pick<MemoryTrace, 'supersededSlots' | 'structuredData'>,
+): readonly string[] {
+  if (Array.isArray(trace.supersededSlots) && trace.supersededSlots.length > 0) {
+    return trace.supersededSlots.filter((s): s is string => typeof s === 'string' && s.length > 0);
+  }
+  const sd = trace.structuredData;
+  if (sd && typeof sd === 'object') {
+    const nested = (sd as { supersession?: unknown }).supersession;
+    if (nested && typeof nested === 'object') {
+      const slots = (nested as { supersededSlots?: unknown }).supersededSlots;
+      if (Array.isArray(slots) && slots.length > 0) {
+        return slots.filter((s): s is string => typeof s === 'string' && s.length > 0);
+      }
+    }
+  }
+  return [];
+}
+
+/**
+ * Projects `trace.content` for ordinary (non-historical) current-memory rendering when
+ * `trace` carries `supersededSlots` (slot-only supersession, `Codex P2 #3`).
+ *
+ * - Strips clauses matching superseded slot keys while preserving unaffected clauses
+ *   (e.g. `"I live in NYC and work at Stripe"` -> `"I work at Stripe"`,
+ *   `"I live in NYC. My dog is called Fido."` -> `"My dog is called Fido"`).
+ * - Appends `[superseded slot: ...]` when an adjudicated slot could not be isolated to a
+ *   deterministic clause so obsolete claims are never rendered unmarked as current state.
+ * - Preserves `trace.content` verbatim when `options.includeSuperseded === true`.
+ */
+export function projectCurrentTraceContent(
+  trace: Pick<MemoryTrace, 'content' | 'supersededSlots' | 'structuredData'>,
+  options?: Pick<FormatMemoryTraceOptions, 'includeSuperseded'>,
+): string {
+  if (options?.includeSuperseded) return trace.content;
+  const supersededSlots = readSupersededSlots(trace);
+  if (supersededSlots.length === 0) return trace.content;
+
+  const hasOwnWordsPrefix = trace.content.startsWith(OWN_WORDS_PREFIX);
+  const rawBody = hasOwnWordsPrefix
+    ? trace.content.slice(OWN_WORDS_PREFIX.length)
+    : trace.content;
+
+  const projected = projectActiveClauseContent(rawBody, supersededSlots);
+  const cleanedSlots = supersededSlots
+    .map((s) => sanitizeSingleLine(s))
+    .filter((s) => s.length > 0)
+    .slice(0, 4);
+  const slotTag =
+    cleanedSlots.length > 0 ? `[superseded slot: ${cleanedSlots.join(', ')}]` : '[superseded slot]';
+
+  let nextBody: string;
+  if (projected.strippedAny && !projected.allStripped && projected.text.length > 0) {
+    nextBody = projected.text;
+  } else if (projected.allStripped) {
+    nextBody = slotTag;
+  } else {
+    nextBody = `${rawBody} ${slotTag}`;
+  }
+  return hasOwnWordsPrefix ? `${OWN_WORDS_PREFIX}${nextBody}` : nextBody;
+}
+
+/**
+ * Compact inline provenance suffix (` [updated: X -> Y]`, capped at `<= 96` chars,
+ * newlines stripped) rendered on winning traces carrying `supersedes` history.
+ */
+export function formatSupersessionSuffix(trace: Pick<MemoryTrace, 'content' | 'supersedes'>): string {
+  if (!Array.isArray(trace.supersedes) || trace.supersedes.length === 0) return '';
+  const latest = trace.supersedes[trace.supersedes.length - 1];
+  if (!latest || typeof latest.previousValue !== 'string') return '';
+  const prev = sliceWholeCodePoints(
+    sanitizeSingleLine(latest.previousValue),
+    MAX_PROVENANCE_PART_CHARS,
+  );
+  if (!prev) return '';
+  const rawCurr =
+    typeof latest.currentValue === 'string' && latest.currentValue.length > 0
+      ? latest.currentValue
+      : trace.content;
+  const curr = sliceWholeCodePoints(sanitizeSingleLine(rawCurr), MAX_PROVENANCE_PART_CHARS);
+  if (!curr) return '';
+  const suffix = ` [updated: ${prev} -> ${curr}]`;
+  return suffix.length <= MAX_SUPERSESSION_SUFFIX_CHARS
+    ? suffix
+    : `${sliceWholeCodePoints(suffix, MAX_SUPERSESSION_SUFFIX_CHARS - 1)}]`;
+}
+
 function render(trace: FormatTrace, style: FormattingStyle, content: string, now: number, person?: MemoryBlockPerson): string {
+  const suffix = formatSupersessionSuffix(trace);
   switch (style) {
     case 'narrative':
-      return formatNarrative(trace, content, now, person);
+      return formatNarrative(trace, content, now, person) + suffix;
     case 'emotional':
-      return formatEmotional(trace, content, now, person);
+      return formatEmotional(trace, content, now, person) + suffix;
     case 'structured':
     default:
-      return formatStructured(trace, content, now, person);
+      return formatStructured(trace, content, now, person) + suffix;
   }
 }
 
@@ -310,9 +435,10 @@ function render(trace: FormatTrace, style: FormattingStyle, content: string, now
 export function memoryTraceLineLength(
   trace: FormatTrace,
   style: FormattingStyle,
-  options: Pick<FormatMemoryTraceOptions, 'now' | 'person'> = {},
+  options: Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'includeSuperseded'> = {},
 ): number {
-  return render(trace, style, '', options.now ?? Date.now(), options.person).length + trace.content.length;
+  const effectiveContent = projectCurrentTraceContent(trace, options);
+  return render(trace, style, '', options.now ?? Date.now(), options.person).length + effectiveContent.length;
 }
 
 /**
@@ -343,12 +469,13 @@ export function formatMemoryTrace(
 ): string {
   const now = options.now ?? Date.now();
   const { maxChars, person } = options;
-  if (maxChars === undefined) return render(trace, style, trace.content, now, person);
+  const effectiveContent = projectCurrentTraceContent(trace, options);
+  if (maxChars === undefined) return render(trace, style, effectiveContent, now, person);
 
   const bare = render(trace, style, '', now, person).length;
-  if (bare + trace.content.length <= maxChars) return render(trace, style, trace.content, now, person);
+  if (bare + effectiveContent.length <= maxChars) return render(trace, style, effectiveContent, now, person);
 
-  const cut = cutMemoryContent(trace.content, Math.floor(maxChars) - bare);
+  const cut = cutMemoryContent(effectiveContent, Math.floor(maxChars) - bare);
   if (!cut) return '';
   return render(trace, style, cut, now, person);
 }
@@ -363,7 +490,7 @@ export function formatMemoryTrace(
 export function formatMemoryTraces(
   traces: FormatTrace[],
   style: FormattingStyle,
-  options: Pick<FormatMemoryTraceOptions, 'now' | 'person'> = {},
+  options: Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'includeSuperseded'> = {},
 ): string {
   return traces.map((t) => formatMemoryTrace(t, style, options)).join('\n');
 }
