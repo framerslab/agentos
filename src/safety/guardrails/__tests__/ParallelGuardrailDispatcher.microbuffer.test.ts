@@ -1210,23 +1210,27 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
       'Rewritten after final RAG contradiction.',
     );
 
-    // Tool-boundary per-draft sanitization: after step 1 streams early before tool call 1,
+    // Tool-boundary + terminal per-draft sanitization: after step 1 streams early before tool call 1,
     // an evidence update switching preflight to `hold` keeps draft 2 buffered and applies
-    // sanitization to draft 2 before tool call 2.
+    // sanitization to draft 2 BEFORE tool call 2, and also sanitizes a held terminal draft after tool call 2.
     const multiToolGuard: IGuardrailService = {
       id: 'multi-tool-draft-sanitize',
       config: { canSanitize: true, microBufferMs: 200 },
       preflightOutput: async ({ memoryContext }) => ({
         decision: memoryContext?.includes('contradict') ? 'hold' : 'release',
       }),
-      evaluateOutput: async ({ chunk, memoryContext }) => {
+      evaluateOutput: async ({ chunk, memoryContext, alreadyStreamed: draftStreamed }) => {
         if (
           chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE &&
-          memoryContext?.includes('contradict')
+          memoryContext?.includes('contradict') &&
+          !draftStreamed
         ) {
+          const text = (chunk as AgentOSFinalResponseChunk).finalResponseText ?? '';
           return {
             action: GuardrailAction.SANITIZE,
-            modifiedText: 'Sanitized second tool preamble.',
+            modifiedText: text.includes('final')
+              ? 'Sanitized final draft.'
+              : 'Sanitized second tool preamble.',
           };
         }
         return null;
@@ -1260,7 +1264,8 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
         executionMode: 'external',
         requiresExternalToolResult: true,
       } as AgentOSResponse;
-      yield makeFinal('Done.', 's-multi-tool');
+      yield makeDelta('Unsanitized final draft.', 's-multi-tool');
+      yield makeFinal('Unsanitized final draft.', 's-multi-tool');
     }
 
     const multiToolOut = await collectAll(
@@ -1269,12 +1274,63 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
         holdUntilFinal: true,
       }),
     );
-    const multiToolDeltas = multiToolOut
-      .filter((c): c is AgentOSTextDeltaChunk => c.type === AgentOSResponseChunkType.TEXT_DELTA)
-      .map((c) => c.textDelta);
-    expect(multiToolDeltas).toEqual([
-      'Clean first preamble.',
-      'Sanitized second tool preamble.',
+    const multiToolSequence = multiToolOut.flatMap((c) => {
+      if (c.type === AgentOSResponseChunkType.TEXT_DELTA) {
+        return [`delta:${(c as AgentOSTextDeltaChunk).textDelta}`];
+      }
+      if (c.type === AgentOSResponseChunkType.TOOL_CALL_REQUEST) {
+        return ((c as unknown as { toolCalls?: Array<{ id: string }> }).toolCalls ?? []).map(
+          (tc) => `tool:${tc.id}`,
+        );
+      }
+      if (c.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
+        return [`final:${(c as AgentOSFinalResponseChunk).finalResponseText}`];
+      }
+      return [];
+    });
+    expect(multiToolSequence).toEqual([
+      'delta:Clean first preamble.',
+      'tool:tc-1',
+      'delta:Sanitized second tool preamble.',
+      'tool:tc-2',
+      'final:Sanitized final draft.',
     ]);
+
+    // Initial recentHistory-only evidence starts Stage-A preflight immediately before the first TEXT_DELTA arrives.
+    let historyOnlyPreflightStarted = false;
+    let releaseHistoryOnlyDelta!: () => void;
+    const historyOnlyDeltaGate = new Promise<void>((resolve) => {
+      releaseHistoryOnlyDelta = resolve;
+    });
+    const historyOnlyGuard: IGuardrailService = {
+      id: 'history-only-preflight-guard',
+      config: { canSanitize: true, microBufferMs: 200 },
+      preflightOutput: async ({ recentHistory }) => {
+        if (recentHistory && recentHistory.length > 0) {
+          historyOnlyPreflightStarted = true;
+          releaseHistoryOnlyDelta();
+        }
+        return { decision: 'release' };
+      },
+      evaluateOutput: async () => null,
+    };
+
+    async function* historyOnlySource(): AsyncGenerator<AgentOSResponse, void, undefined> {
+      await historyOnlyDeltaGate;
+      yield makeDelta('History-backed clean reply.', 's-hist-only');
+      yield makeFinal('History-backed clean reply.', 's-hist-only');
+    }
+
+    const historyOnlyOut = await collectAll(
+      wrapOutputGuardrails([historyOnlyGuard], baseContext, historyOnlySource(), {
+        streamId: 's-hist-only',
+        holdUntilFinal: true,
+        recentHistory: [{ role: 'user', content: 'Earlier turn fact.' }],
+      }),
+    );
+    expect(historyOnlyPreflightStarted).toBe(true);
+    expect(
+      historyOnlyOut.filter((c) => c.type === AgentOSResponseChunkType.TEXT_DELTA),
+    ).toHaveLength(1);
   });
 });

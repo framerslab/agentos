@@ -62,6 +62,7 @@ import {
 } from './runtime/AgentOSOrchestrator';
 import {
   createPremiseTurnCoordinator,
+  isTurnOrPersonaStructured,
   type PremiseTurnCoordinator,
 } from './runtime/premiseTurnCoordinator';
 import { GMIManager, GMIManagerConfig } from '../cognition/substrate/GMIManager';
@@ -1635,6 +1636,15 @@ export class AgentOS implements IAgentOS {
     return this.config.extensionOverrides?.guardrails?.['config-guardrail-service']?.enabled === false;
   }
 
+  private personaDefaultCompletionOptionsOf(
+    personaId: string | undefined,
+  ): { responseFormat?: unknown; customModelParams?: Record<string, unknown> } | undefined {
+    if (!personaId) return undefined;
+    return this.gmiManager?.getPersonaDefinition?.(personaId)?.defaultModelCompletionOptions as
+      | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+      | undefined;
+  }
+
   private async registerConfigGuardrailService(context: ExtensionLifecycleContext): Promise<void> {
     if (!this.config.guardrailService || this.configGuardrailDisabled()) {
       return;
@@ -2435,11 +2445,20 @@ export class AgentOS implements IAgentOS {
       const priorSnapshot = emitGuardrailMemory
         ? await this.snapshotGuardrailConversation(conversationKey)
         : { recentHistory: [] };
+      const requestStructured =
+        Boolean(structuredSpec) ||
+        isTurnOrPersonaStructured(
+          orchestratorInput.options as
+            | { structuredReply?: unknown; responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+            | undefined,
+          this.personaDefaultCompletionOptionsOf(effectivePersonaId),
+        );
       const premiseCoordinator = createPremiseTurnCoordinator({
         services: guardrailServices,
         context: guardrailContext,
         userMessage,
         ...(priorSnapshot.recentHistory.length > 0 ? { recentHistory: priorSnapshot.recentHistory } : {}),
+        ...(requestStructured ? { structured: true } : {}),
         holdUntilFinal,
         personaId: effectivePersonaId,
       });
@@ -2764,6 +2783,12 @@ export class AgentOS implements IAgentOS {
       // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
       // calls judge each call the continuation runs itself, before it runs.
       const continuationHold = this.holdsOutputUntilFinal();
+      const continuationStructured =
+        identity?.structured ??
+        isTurnOrPersonaStructured(
+          undefined,
+          this.personaDefaultCompletionOptionsOf(identity?.personaId),
+        );
       const continuationCoordinator = createPremiseTurnCoordinator({
         services: continuationServices,
         context: continuationContext,
@@ -2773,6 +2798,7 @@ export class AgentOS implements IAgentOS {
         ...(continuationSnapshot.recentHistory.length > 0
           ? { recentHistory: continuationSnapshot.recentHistory }
           : {}),
+        ...(continuationStructured ? { structured: true } : {}),
         holdUntilFinal: continuationHold,
         personaId: identity?.personaId,
       });
@@ -3053,11 +3079,20 @@ export class AgentOS implements IAgentOS {
         : { recentHistory: [] };
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeHold = this.holdsOutputUntilFinal();
+      const pausedIdentity = this.agentOSOrchestrator.getStreamIdentity(pendingRequest.streamId);
+      const resumeStructured =
+        pendingRequest.structured ??
+        pausedIdentity?.structured ??
+        isTurnOrPersonaStructured(
+          undefined,
+          this.personaDefaultCompletionOptionsOf(pendingRequest.personaId),
+        );
       const resumeCoordinator = createPremiseTurnCoordinator({
         services: resumeServices,
         context: resumeContext,
         ...(resumeSnapshot.lastUserMessage !== undefined ? { userMessage: resumeSnapshot.lastUserMessage } : {}),
         ...(resumeSnapshot.recentHistory.length > 0 ? { recentHistory: resumeSnapshot.recentHistory } : {}),
+        ...(resumeStructured ? { structured: true } : {}),
         holdUntilFinal: resumeHold,
         personaId: pendingRequest.personaId,
       });

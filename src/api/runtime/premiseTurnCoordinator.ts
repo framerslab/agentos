@@ -18,6 +18,7 @@ import { markGuardFailure } from '../../safety/guardrails/guardFailure.js';
 import {
   computePreflightEvidenceDigest,
   hasEvaluateOutput,
+  isJsonResponseFormatOption,
 } from '../../safety/guardrails/guardrailDispatcher.js';
 import {
   GuardrailAction,
@@ -43,6 +44,46 @@ import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../typ
 import { renderPlainText } from './turnFinalResponse.js';
 
 const COORDINATOR_TIMEOUT = Symbol('premise-coordinator-timeout');
+
+/**
+ * Return `true` when turn processing options or the active persona's default model
+ * completion options require a structured / JSON-formatted reply.
+ */
+export function isTurnOrPersonaStructured(
+  processingOptions?: {
+    structuredReply?: unknown;
+    responseFormat?: unknown;
+    customModelParams?: Record<string, unknown>;
+  },
+  personaDefaultCompletionOptions?: {
+    responseFormat?: unknown;
+    customModelParams?: Record<string, unknown>;
+  },
+): boolean {
+  if (processingOptions?.structuredReply) {
+    return true;
+  }
+  if (
+    processingOptions?.customModelParams &&
+    typeof processingOptions.customModelParams === 'object' &&
+    'response_format' in processingOptions.customModelParams
+  ) {
+    return isJsonResponseFormatOption(processingOptions.customModelParams.response_format);
+  }
+  if (processingOptions && 'responseFormat' in processingOptions) {
+    return isJsonResponseFormatOption(processingOptions.responseFormat);
+  }
+  if (
+    personaDefaultCompletionOptions?.customModelParams &&
+    typeof personaDefaultCompletionOptions.customModelParams === 'object' &&
+    'response_format' in personaDefaultCompletionOptions.customModelParams
+  ) {
+    return isJsonResponseFormatOption(
+      personaDefaultCompletionOptions.customModelParams.response_format,
+    );
+  }
+  return isJsonResponseFormatOption(personaDefaultCompletionOptions?.responseFormat);
+}
 
 /** Shared state for a single guard's Stage-A preflight execution within a coordinated turn. */
 export interface CoordinatedPreflightState {
@@ -181,6 +222,7 @@ export class PremiseTurnCoordinator {
   private microBufferExceeded = false;
   private preCommitOriginalText?: string;
   private preCommitCommittedText?: string;
+  private hopJsonFormat?: boolean;
   private readonly states = new Map<CoordinatedGuardEntry, CoordinatedPreflightState>();
 
   constructor(entries: readonly CoordinatedGuardEntry[], options: PremiseTurnCoordinatorOptions) {
@@ -229,6 +271,11 @@ export class PremiseTurnCoordinator {
     return this.preCommitCommittedText;
   }
 
+  /** True when the turn or serving hop requires structured / JSON-formatted output. */
+  public isStructured(): boolean {
+    return Boolean(this.structured) || this.hopJsonFormat === true;
+  }
+
   /** Handle `GMI`'s early turn-evidence callback by updating evidence and starting Stage-A preflight immediately. */
   public onMemoryContextReady(info: GMIMemoryContextReadyInfo): void {
     this.currentMemoryContext =
@@ -238,6 +285,9 @@ export class PremiseTurnCoordinator {
     }
     if (info.lookupMemory) {
       this.currentLookupMemory = info.lookupMemory;
+    }
+    if ('responseFormat' in info) {
+      this.hopJsonFormat = isJsonResponseFormatOption(info.responseFormat);
     }
     for (const entry of this.entries) {
       this.startOrReusePreflight(entry);
@@ -297,6 +347,7 @@ export class PremiseTurnCoordinator {
 
     let workingText = draftText;
     let mergedOutcome: TurnPremiseGuardOutcome | undefined;
+    let draftQuarantineAssistant = false;
 
     for (const entry of this.entries) {
       const state = this.startOrReusePreflight(entry);
@@ -348,6 +399,9 @@ export class PremiseTurnCoordinator {
               userSpeakerProvenance: 'user_asserted',
             } as const)
           : extractPremiseGuardOutcome(evaluation);
+        if (extracted?.quarantineAssistant) {
+          draftQuarantineAssistant = true;
+        }
         mergedOutcome = mergePremiseGuardOutcome(mergedOutcome, extracted);
 
         if (evaluation.action === GuardrailAction.BLOCK) {
@@ -360,10 +414,15 @@ export class PremiseTurnCoordinator {
       }
     }
 
+    const finalOutcome =
+      mergedOutcome && draftQuarantineAssistant && !mergedOutcome.quarantineAssistant
+        ? { ...mergedOutcome, quarantineAssistant: true }
+        : mergedOutcome;
+
     return {
       kind: 'accepted',
       text: workingText,
-      ...(mergedOutcome ? { premiseGuardOutcome: mergedOutcome } : {}),
+      ...(finalOutcome ? { premiseGuardOutcome: finalOutcome } : {}),
     };
   }
 
@@ -401,7 +460,6 @@ export class PremiseTurnCoordinator {
           ...(this.currentMemoryContext !== undefined ? { memoryContext: this.currentMemoryContext } : {}),
           ...(this.currentRagSources !== undefined ? { ragSources: this.currentRagSources } : {}),
           ...(this.recentHistory !== undefined ? { recentHistory: this.recentHistory } : {}),
-          ...(this.structured !== undefined ? { structured: this.structured } : {}),
           ...(this.currentLookupMemory !== undefined ? { lookupMemory: this.currentLookupMemory } : {}),
           ...(signal ? { deadlineSignal: signal } : {}),
         });
@@ -516,7 +574,7 @@ export class PremiseTurnCoordinator {
         ...(this.userMessage !== undefined ? { userMessage: this.userMessage } : {}),
         ...(this.currentMemoryContext !== undefined ? { memoryContext: this.currentMemoryContext } : {}),
         ...(this.recentHistory !== undefined ? { recentHistory: this.recentHistory } : {}),
-        ...(this.structured !== undefined ? { structured: this.structured } : {}),
+        ...(this.isStructured() ? { structured: true } : {}),
         ...(state.handle !== undefined && !state.failedOpen ? { preflightHandle: state.handle } : {}),
         ...(alreadyStreamed ? { alreadyStreamed: true } : {}),
         ...(microBufferExceeded ? { microBufferExceeded: true } : {}),

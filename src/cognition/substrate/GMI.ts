@@ -1362,6 +1362,20 @@ export class GMI implements IGMI {
    *   `estimateTokenCount`, or its count failed or was not a finite number of at least 0 (one reasoning-trace
    *   warning), so the prompt is built with nothing reserved.
    */
+  private effectiveSentResponseFormatOf(
+    providerId: string | undefined,
+    responseFormat: ModelCompletionOptions['responseFormat'] | undefined,
+    passthrough: ModelCompletionOptions['customModelParams'] | undefined,
+  ): unknown {
+    const given = passthrough && typeof passthrough === 'object' ? (passthrough as Record<string, unknown>) : undefined;
+    const asSent = providerId === undefined ? { params: given, atRoot: false } : customModelParamsAsSent(providerId, given);
+    const sentPassthrough = asSent.params && Object.keys(asSent.params).length > 0 ? asSent.params : undefined;
+    if (asSent.atRoot && jsonOrEmpty(sentPassthrough) !== '' && sentPassthrough?.response_format !== undefined) {
+      return sentPassthrough.response_format;
+    }
+    return responseFormat;
+  }
+
   private async reservedTokensOf(
     providerId: string | undefined,
     modelId: string,
@@ -2947,6 +2961,7 @@ export class GMI implements IGMI {
         let stepHistoryOmitted: PromptHistoryOmission | undefined;
         let stepMemoryContextText: string | undefined;
         let stepResponseFormat: unknown;
+        let stepHasConfiguredFormat = false;
 
         // One attempt per hop. A failure before any output moves to the next
         // hop and rebuilds the prompt for that hop's model; after output
@@ -3000,15 +3015,38 @@ export class GMI implements IGMI {
           // The options as this hop is sent them: a fallback entry's replace the turn's. A response schema the gateway
           // lowers replaces the forwarded response format where the gateway says so.
           const hopOptions = resolution ? { ...llmOptions, ...resolution.optionOverrides } : llmOptions;
-          const hopResponseFormat = this.formatReplacedOn(resolution, responseSchema) ? undefined : hopOptions.responseFormat;
+          const hopWriterProviderId =
+            modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined;
+          const hopBaseResponseFormat = this.formatReplacedOn(resolution, responseSchema)
+            ? undefined
+            : hopOptions.responseFormat;
+          const hopResponseFormat = this.effectiveSentResponseFormatOf(
+            hopWriterProviderId,
+            hopBaseResponseFormat,
+            hopOptions.customModelParams,
+          );
+          const hopHasConfiguredFormat =
+            hopResponseFormat !== undefined ||
+            llmOptions.responseFormat !== undefined ||
+            Boolean(
+              llmOptions.customModelParams &&
+                typeof llmOptions.customModelParams === 'object' &&
+                'response_format' in (llmOptions.customModelParams as Record<string, unknown>),
+            ) ||
+            Boolean(
+              hopOptions.customModelParams &&
+                typeof hopOptions.customModelParams === 'object' &&
+                'response_format' in (hopOptions.customModelParams as Record<string, unknown>),
+            );
           stepResponseFormat = hopResponseFormat;
+          stepHasConfiguredFormat = hopHasConfiguredFormat;
           const requestReservedTokens = await this.reservedTokensOf(
-            modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined,
+            hopWriterProviderId,
             modelTargetInfo.modelId,
             this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
             hopSchemaInstruction,
             hopSchemaPayload,
-            hopResponseFormat,
+            hopBaseResponseFormat,
             hopOptions.customModelParams,
             hopOptions.toolChoice,
             promptComponents.conversationHistory,
@@ -3331,9 +3369,7 @@ export class GMI implements IGMI {
                   hop: resolution?.hop ?? 0,
                   ...(stepMemoryContextText !== undefined ? { memoryContext: stepMemoryContextText } : {}),
                   ...(effectiveRagSources ? { ragSources: effectiveRagSources } : {}),
-                  ...(hopResponseFormat !== undefined || llmOptions.responseFormat !== undefined
-                    ? { responseFormat: hopResponseFormat }
-                    : {}),
+                  ...(hopHasConfiguredFormat ? { responseFormat: hopResponseFormat } : {}),
                   providerId: modelTargetInfo.providerId,
                   modelId: modelTargetInfo.modelId,
                 });
@@ -3527,9 +3563,7 @@ export class GMI implements IGMI {
           ...(stepRefusal !== undefined ? { refused: true as const, refusal: stepRefusal } : {}),
           ...(currentIterationThinkingBlocks.length > 0 ? { thinkingBlocks: [...currentIterationThinkingBlocks] } : {}),
           ...(stepMemoryContextText ? { memoryContext: stepMemoryContextText } : {}),
-          ...(stepResponseFormat !== undefined || llmOptions.responseFormat !== undefined
-            ? { responseFormat: stepResponseFormat }
-            : {}),
+          ...(stepHasConfiguredFormat ? { responseFormat: stepResponseFormat } : {}),
         };
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
           ...(stepFinishReason ? { finishReason: stepFinishReason } : {}),

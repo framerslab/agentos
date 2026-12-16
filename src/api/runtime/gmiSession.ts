@@ -49,7 +49,10 @@ import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryShownItem, type
 import { beginTurnGuards, contentWithTurnText, type TurnGuards, type TurnPreflightSession } from './textGuardrails.js';
 import { withPremiseTurnContext, type PremiseTurnContext } from './premiseTurnContext.js';
 import type { GuardrailMemoryLookup, IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
-import { computePreflightEvidenceDigest } from '../../safety/guardrails/guardrailDispatcher.js';
+import {
+  computePreflightEvidenceDigest,
+  isJsonResponseFormatOption,
+} from '../../safety/guardrails/guardrailDispatcher.js';
 import {
   mergePremiseGuardOutcome,
   type TurnPremiseGuardOutcome,
@@ -59,15 +62,6 @@ import { hostApplicationNote } from './applicationNote.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
 const MAX_GUARDRAIL_RECENT_HISTORY = 16;
-
-function isJsonResponseFormatOption(format: unknown): boolean {
-  if (format === 'json_object' || format === 'json_schema') return true;
-  if (typeof format === 'object' && format !== null) {
-    const t = (format as { type?: unknown }).type;
-    return t === 'json_object' || t === 'json_schema';
-  }
-  return false;
-}
 
 /** Bounded tail of prior user/assistant transcript turns for output guardrail evidence. */
 function recentHistoryOf(messages: readonly SessionTranscriptMessage[]): ReadonlyArray<{ role: string; content: string }> {
@@ -766,13 +760,29 @@ export async function* runGmiTurn(
     const turnSoul = heldSoul?.view ?? deps.soulMemory;
     // The host's note as the GMI sends it: trimmed, and none when blank.
     const applicationNote = hostApplicationNote(turn.applicationNote);
-    const personaDefaultResponseFormat = (
-      gmi.getPersona?.()?.defaultModelCompletionOptions as { responseFormat?: unknown } | undefined
-    )?.responseFormat;
+    const personaDefaultOptions = gmi.getPersona?.()?.defaultModelCompletionOptions as
+      | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+      | undefined;
+    const turnCustomParams =
+      turn.options?.customModelParams && typeof turn.options.customModelParams === 'object'
+        ? (turn.options.customModelParams as Record<string, unknown>)
+        : undefined;
+    const personaCustomParams =
+      personaDefaultOptions?.customModelParams && typeof personaDefaultOptions.customModelParams === 'object'
+        ? personaDefaultOptions.customModelParams
+        : undefined;
+    const initialCustomResponseFormat =
+      turnCustomParams && 'response_format' in turnCustomParams
+        ? turnCustomParams.response_format
+        : personaCustomParams && 'response_format' in personaCustomParams
+          ? personaCustomParams.response_format
+          : undefined;
     const initialResponseFormat =
-      turn.options && 'responseFormat' in turn.options
-        ? turn.options.responseFormat
-        : personaDefaultResponseFormat;
+      initialCustomResponseFormat !== undefined
+        ? initialCustomResponseFormat
+        : turn.options && 'responseFormat' in turn.options
+          ? turn.options.responseFormat
+          : personaDefaultOptions?.responseFormat;
     const hasJsonResponseFormat = isJsonResponseFormatOption(initialResponseFormat);
     const hasTurnSchema = turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
     let stepJsonResponseFormat = hasJsonResponseFormat;
@@ -800,6 +810,7 @@ export async function* runGmiTurn(
     let activePreflight:
       | {
           memoryDigest: string;
+          structured: boolean;
           session: TurnPreflightSession;
           ragSources?: RagRetrievedChunk[];
           lookupMemory?: GuardrailMemoryLookup;
@@ -821,7 +832,12 @@ export async function* runGmiTurn(
           .filter((part): part is string => typeof part === 'string' && part.length > 0)
           .join('\n\n') || undefined;
       const digest = computePreflightEvidenceDigest(combinedMemory, info.ragSources, recentHistory);
-      if (activePreflight && activePreflight.memoryDigest === digest) {
+      const stepStructured = isCurrentStepStructured();
+      if (
+        activePreflight &&
+        activePreflight.memoryDigest === digest &&
+        activePreflight.structured === stepStructured
+      ) {
         if (info.lookupMemory && !activePreflight.lookupMemory) {
           activePreflight.lookupMemory = info.lookupMemory;
         }
@@ -841,13 +857,14 @@ export async function* runGmiTurn(
           ...(combinedMemory ? { memoryContext: combinedMemory } : {}),
           ...(info.ragSources && info.ragSources.length > 0 ? { ragSources: info.ragSources } : {}),
           ...(recentHistory.length > 0 ? { recentHistory } : {}),
-          ...(isCurrentStepStructured() ? { structured: true } : {}),
+          ...(stepStructured ? { structured: true } : {}),
           ...(info.lookupMemory ? { lookupMemory: info.lookupMemory } : {}),
           ...(turn.abortSignal ? { abortSignal: turn.abortSignal } : {}),
         }),
       );
       activePreflight = {
         memoryDigest: digest,
+        structured: stepStructured,
         session,
         ...(info.ragSources && info.ragSources.length > 0 ? { ragSources: info.ragSources } : {}),
         ...(info.lookupMemory ? { lookupMemory: info.lookupMemory } : {}),
@@ -1102,8 +1119,11 @@ export async function* runGmiTurn(
             heldText.push(chunk);
             continue;
           }
-          if (!activePreflight) {
-            startOrReuseTurnPreflight({});
+          if (!activePreflight || activePreflight.structured !== isCurrentStepStructured()) {
+            startOrReuseTurnPreflight({
+              ...(activePreflight?.ragSources ? { ragSources: activePreflight.ragSources } : {}),
+              ...(activePreflight?.lookupMemory ? { lookupMemory: activePreflight.lookupMemory } : {}),
+            });
           }
           const settledDecision = activePreflight?.session.settledDecision();
           if (stepBufferState === 'PreflightPending' || stepBufferState === 'MicroBuffering') {
@@ -1237,7 +1257,9 @@ export async function* runGmiTurn(
                 recentHistory,
               );
               const matchingPreflight =
-                activePreflight && activePreflight.memoryDigest === stepDigest
+                activePreflight &&
+                activePreflight.memoryDigest === stepDigest &&
+                activePreflight.structured === isStructuredReply
                   ? activePreflight.session
                   : undefined;
               const replyEvidence = {

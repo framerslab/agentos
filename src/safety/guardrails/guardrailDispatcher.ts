@@ -68,6 +68,19 @@ export function normalizeServices(
     : [];
 }
 
+/**
+ * Return `true` when a model `responseFormat` (or OpenAI `response_format` passthrough value)
+ * requests JSON output (`'json_object'` or `'json_schema'`).
+ */
+export function isJsonResponseFormatOption(format: unknown): boolean {
+  if (format === 'json_object' || format === 'json_schema') return true;
+  if (typeof format === 'object' && format !== null) {
+    const t = (format as { type?: unknown }).type;
+    return t === 'json_object' || t === 'json_schema';
+  }
+  return false;
+}
+
 function appendLengthPrefixed(hash: ReturnType<typeof createHash>, value: string): void {
   hash.update(`${value.length}:`);
   hash.update(value);

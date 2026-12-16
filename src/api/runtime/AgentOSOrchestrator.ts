@@ -65,7 +65,10 @@ import {
 // CapabilityContextAssembler, filterCapabilityDiscoveryResultByDisabledSkills — now used by GMIChunkTransformer
 import { ExternalToolResultHandler } from './ExternalToolResultHandler';
 import { GMIChunkTransformer } from './GMIChunkTransformer';
-import type { PremiseTurnCoordinator } from './premiseTurnCoordinator';
+import {
+  isTurnOrPersonaStructured,
+  type PremiseTurnCoordinator,
+} from './premiseTurnCoordinator';
 import { TurnExecutionPipeline } from './TurnExecutionPipeline';
 import { gmiToolCallGateFor } from './toolCallGate';
 import { externalToolPauseCalls, streamedRequestForPause, streamsActionableToolCalls } from './externalToolPause';
@@ -519,10 +522,30 @@ export class AgentOSOrchestrator {
   }
 
   /** Who a live stream belongs to, for the guardrails that judge its continuation; null once the stream has ended. */
-  public getStreamIdentity(streamId: StreamId): { userId: string; sessionId: string; personaId: string; conversationId: string } | null {
+  public getStreamIdentity(streamId: StreamId): {
+    userId: string;
+    sessionId: string;
+    personaId: string;
+    conversationId: string;
+    structured: boolean;
+  } | null {
     const ctx = this.activeStreamContexts.get(streamId);
     if (!ctx) return null;
-    return { userId: ctx.userId, sessionId: ctx.sessionId, personaId: ctx.personaId, conversationId: ctx.conversationId };
+    const personaDefaults = ctx.gmi.getPersona?.()?.defaultModelCompletionOptions as
+      | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+      | undefined;
+    return {
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      personaId: ctx.personaId,
+      conversationId: ctx.conversationId,
+      structured: isTurnOrPersonaStructured(
+        ctx.processingOptions as
+          | { structuredReply?: unknown; responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+          | undefined,
+        personaDefaults,
+      ),
+    };
   }
 
   /**

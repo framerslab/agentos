@@ -1032,7 +1032,8 @@ export class ParallelGuardrailDispatcher {
       preflightGuards.length > 0 &&
       (options.preflightEntries !== undefined ||
         options.memoryContext !== undefined ||
-        options.ragSources !== undefined)
+        options.ragSources !== undefined ||
+        Boolean(options.recentHistory?.length))
     ) {
       ensureAllPreflightsStarted();
     }
@@ -1066,12 +1067,17 @@ export class ParallelGuardrailDispatcher {
     ): Promise<GuardrailEvaluationResult | null> => {
       const effectiveStreamed = evalState ? evalState.alreadyStreamed : alreadyStreamed;
       const effectiveExceeded = evalState ? evalState.microBufferExceeded : microBufferExceeded;
+      const coordinatorStructured =
+        isFinalEval && options.structured === undefined && options.premiseCoordinator?.isStructured()
+          ? true
+          : undefined;
       return withCombinedAbortSignal(deadlineSignal, options.abortSignal, (signal) =>
         svc.evaluateOutput!({
           context,
           chunk: chunkForEval,
           ragSources: currentRagSources,
           ...currentOutputEvidence(),
+          ...(coordinatorStructured ? { structured: true } : {}),
           ...(isFinalEval && preflightHandle !== undefined ? { preflightHandle } : {}),
           ...(isFinalEval && effectiveStreamed ? { alreadyStreamed: true } : {}),
           ...(isFinalEval && effectiveExceeded ? { microBufferExceeded: true } : {}),
@@ -1308,6 +1314,8 @@ export class ParallelGuardrailDispatcher {
     let pendingNextSettled = false;
     let streamDone = false;
     let stepDraftText = '';
+    let toolBoundaryResetOccurred = false;
+    let priorStreamedPreambleText = '';
 
     const takeNext = (): Promise<IteratorResult<AgentOSResponse, void>> => {
       if (!pendingNext) {
@@ -1789,6 +1797,10 @@ export class ParallelGuardrailDispatcher {
               markStreamed(false);
               for (const h of held) yield h;
             }
+            priorStreamedPreambleText += verdict.sanitized && !currentDraftStreamed
+              ? (finalTextOf(verdict.chunk) ?? '')
+              : text;
+            toolBoundaryResetOccurred = true;
             held = [];
             stepDraftText = '';
             currentDraftStreamed = false;
@@ -1798,6 +1810,7 @@ export class ParallelGuardrailDispatcher {
             yield currentChunk;
             continue;
           }
+          toolBoundaryResetOccurred = true;
           currentDraftStreamed = false;
           currentDraftMicroBufferExceeded = false;
           bufferState = 'PreflightPending';
@@ -1875,7 +1888,20 @@ export class ParallelGuardrailDispatcher {
         ) {
           const originalText =
             options.premiseCoordinator?.getPreCommitOriginalText() ?? finalTextOf(currentChunk);
-          const verdict = await evaluateFinal(currentChunk);
+          const currentFinalText = finalTextOf(currentChunk) ?? '';
+          const finalIncludesPriorStreamedPreamble =
+            toolBoundaryResetOccurred &&
+            priorStreamedPreambleText.length > 0 &&
+            (stepDraftText.length > 0
+              ? currentFinalText === priorStreamedPreambleText + stepDraftText
+              : currentFinalText === priorStreamedPreambleText);
+          const terminalEvalState = finalIncludesPriorStreamedPreamble
+            ? { alreadyStreamed, microBufferExceeded }
+            : {
+                alreadyStreamed: currentDraftStreamed,
+                microBufferExceeded: currentDraftMicroBufferExceeded,
+              };
+          const verdict = await evaluateFinal(currentChunk, terminalEvalState);
           if (verdict.outcome === 'block') {
             held = [];
             await notify({

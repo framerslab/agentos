@@ -40,7 +40,10 @@ import { turnContentText } from '../../cognition/substrate/turnContent';
 import type { RagRetrievedChunk } from '../../cognition/rag/IRetrievalAugmentor';
 import { refusedToolCallResult } from '../../cognition/substrate/toolCallGate';
 import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
-import type { PremiseTurnCoordinator } from './premiseTurnCoordinator';
+import {
+  isTurnOrPersonaStructured,
+  type PremiseTurnCoordinator,
+} from './premiseTurnCoordinator';
 import { gmiToolCallGateFor } from './toolCallGate';
 import { externalToolPauseCalls } from './externalToolPause';
 import { hostApplicationNote } from './applicationNote';
@@ -69,7 +72,13 @@ export interface ActiveStreamContext {
   organizationId?: string;
   conversationContext: ConversationContext;
   userApiKeys?: Record<string, string>;
-  processingOptions?: { preferredModelId?: string; preferredProviderId?: string };
+  processingOptions?: {
+    preferredModelId?: string;
+    preferredProviderId?: string;
+    structuredReply?: unknown;
+    responseFormat?: unknown;
+    customModelParams?: Record<string, unknown>;
+  };
   languageNegotiation?: any;
   /**
    * The sources the stream's turn retrieved, as the stream announced them (`METADATA_UPDATE.updates.ragSources`);
@@ -1452,6 +1461,7 @@ export class ExternalToolResultHandler {
         ? hostApplicationNote(options.applicationNote)
         : this.activeStreamContexts.get(pendingRequest.streamId)?.applicationNote;
 
+    const pausedOptions = this.activeStreamContexts.get(pendingRequest.streamId)?.processingOptions;
     const streamContext: ActiveStreamContext = {
       gmi,
       userId: pendingRequest.userId,
@@ -1464,6 +1474,17 @@ export class ExternalToolResultHandler {
       processingOptions: {
         preferredModelId: options.preferredModelId,
         preferredProviderId: options.preferredProviderId,
+        ...(pausedOptions?.structuredReply !== undefined
+          ? { structuredReply: pausedOptions.structuredReply }
+          : pendingRequest.structured
+            ? { structuredReply: true }
+            : {}),
+        ...(pausedOptions && 'responseFormat' in pausedOptions
+          ? { responseFormat: pausedOptions.responseFormat }
+          : {}),
+        ...(pausedOptions?.customModelParams !== undefined
+          ? { customModelParams: pausedOptions.customModelParams }
+          : {}),
       },
       ...(emitGuardrailMemory ? { emitGuardrailMemory: true } : {}),
       // the pause stores the calls and never the documents its turn retrieved, nor the GMI's own tool rounds; the
@@ -1500,6 +1521,10 @@ export class ExternalToolResultHandler {
     toolCalls: ToolCallRequest[],
     rationale?: string,
   ): AgentOSPendingExternalToolRequest {
+    const personaDefaults = streamContext.gmi.getPersona?.()?.defaultModelCompletionOptions as
+      | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+      | undefined;
+    const isStructured = isTurnOrPersonaStructured(streamContext.processingOptions, personaDefaults);
     return {
       streamId: agentOSStreamId,
       sessionId: streamContext.sessionId,
@@ -1510,6 +1535,7 @@ export class ExternalToolResultHandler {
       toolCalls,
       rationale,
       requestedAt: new Date().toISOString(),
+      ...(isStructured ? { structured: true } : {}),
     };
   }
 
