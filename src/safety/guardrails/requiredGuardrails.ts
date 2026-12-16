@@ -9,7 +9,7 @@
  * guard's config says `failClosed: false`, with a deadline.
  */
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
-import { safeWord } from '../../core/logging/events.js';
+import { listedErrorFields, safeWord } from '../../core/logging/events.js';
 import {
   GuardrailAction,
   type GuardrailEvaluationResult,
@@ -88,6 +88,55 @@ export function assertRequiredGuardrails(active: readonly ActiveGuardrail[], req
 
 const ACTIONS = new Set<string>(Object.values(GuardrailAction));
 const PREFLIGHT_DECISIONS = new Set<string>(['release', 'hold']);
+const UNDERLYING_GUARD = new WeakMap<IGuardrailService, IGuardrailService>();
+const PREFLIGHT_FAILURE_CAUSE = new WeakMap<object, 'error' | 'malformed'>();
+
+function makeClosedPreflightFailureHandle(cause: 'error' | 'malformed'): {
+  preflightError: true;
+  cause: 'error' | 'malformed';
+} {
+  const handle = { preflightError: true as const, cause };
+  PREFLIGHT_FAILURE_CAUSE.set(handle, cause);
+  return handle;
+}
+
+/**
+ * Convert a fail-closed preflight error handle returned by {@link settledPreflight},
+ * {@link withRequiredPosture}, or {@link withModerationPosture} into its synthetic
+ * fail-closed {@link GuardrailAction.BLOCK} evaluation; returns `undefined` for ordinary handles.
+ */
+export function preflightFailureBlockOf(
+  handle: unknown,
+  guardrailId: string | undefined,
+): GuardrailEvaluationResult | undefined {
+  if (typeof handle !== 'object' || handle === null) return undefined;
+  const cause = PREFLIGHT_FAILURE_CAUSE.get(handle);
+  if (!cause) return undefined;
+  const isMalformed = cause === 'malformed';
+  return markGuardFailure({
+    action: GuardrailAction.BLOCK,
+    reason: isMalformed
+      ? 'The guardrail preflight answered with no recognised decision.'
+      : 'Guardrail preflight threw an error',
+    reasonCode: isMalformed ? 'GUARDRAIL_MALFORMED' : 'GUARDRAIL_ERROR',
+    metadata: {
+      failClosed: true,
+      cause,
+      ...(guardrailId ? { guardrailId } : {}),
+    },
+  });
+}
+
+/** Unwrap posture/naming wrappers to inspect the underlying guardrail service instance. */
+export function unwrapGuardrailService(svc: IGuardrailService): IGuardrailService {
+  let current = svc;
+  for (let depth = 0; depth < 8; depth += 1) {
+    const inner = UNDERLYING_GUARD.get(current);
+    if (!inner || inner === current) break;
+    current = inner;
+  }
+  return current;
+}
 
 /**
  * A well-formed answer as it came. `null` is an allow. An answer whose action is not one of {@link GuardrailAction}
@@ -110,7 +159,7 @@ function settled(evaluation: GuardrailEvaluationResult | null, guardrailId: stri
  * any other return value logs `guardrail.failed` (`cause: 'malformed'`) and resolves to a fail-closed hold
  * when `closed === true` or `null` when `closed === false`.
  */
-function settledPreflight(
+export function settledPreflight(
   result: unknown,
   guardrailId: string | undefined,
   closed: boolean,
@@ -128,7 +177,7 @@ function settledPreflight(
     cause: 'malformed',
   });
   if (!closed) return null;
-  return { decision: 'hold', handle: { preflightError: true, cause: 'malformed' } };
+  return { decision: 'hold', handle: makeClosedPreflightFailureHandle('malformed') };
 }
 
 /**
@@ -146,26 +195,32 @@ export function withRequiredPosture(id: string, svc: IGuardrailService, spec: Re
     wrapped.evaluateInput = async (payload) => settled(await svc.evaluateInput!(payload), id, 'input', true);
   }
   if (typeof svc.evaluateOutput === 'function') {
-    wrapped.evaluateOutput = async (payload) => settled(await svc.evaluateOutput!(payload), id, 'output', true);
+    wrapped.evaluateOutput = async (payload) => {
+      const preflightFail = preflightFailureBlockOf(payload.preflightHandle, id);
+      if (preflightFail) return preflightFail;
+      return settled(await svc.evaluateOutput!(payload), id, 'output', true);
+    };
   }
   if (typeof svc.preflightOutput === 'function') {
     wrapped.preflightOutput = async (payload) => {
       try {
         return settledPreflight(await svc.preflightOutput!(payload), id, true);
-      } catch {
+      } catch (error) {
         guardrailLog.warn('guardrail.failed', {
           guardrailId: safeWord(id),
           stage: 'output',
           posture: 'closed',
           cause: 'error',
+          ...listedErrorFields(error),
         });
-        return { decision: 'hold', handle: { preflightError: true, cause: 'error' } };
+        return { decision: 'hold', handle: makeClosedPreflightFailureHandle('error') };
       }
     };
   }
   if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
     wrapped.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
   }
+  UNDERLYING_GUARD.set(wrapped, unwrapGuardrailService(svc));
   return wrapped;
 }
 
@@ -204,26 +259,36 @@ export function withModerationPosture(svc: IGuardrailService, options: Moderatio
     return carryGuardFailure(answer, { ...answer, metadata: { ...(answer.metadata ?? {}), guardrailId: svc.id } });
   };
   if (typeof svc.evaluateInput === 'function') wrapped.evaluateInput = async (payload) => finish(await svc.evaluateInput!(payload), 'input');
-  if (typeof svc.evaluateOutput === 'function') wrapped.evaluateOutput = async (payload) => finish(await svc.evaluateOutput!(payload), 'output');
+  if (typeof svc.evaluateOutput === 'function') {
+    wrapped.evaluateOutput = async (payload) => {
+      if (closed) {
+        const preflightFail = preflightFailureBlockOf(payload.preflightHandle, svc.id);
+        if (preflightFail) return preflightFail;
+      }
+      return finish(await svc.evaluateOutput!(payload), 'output');
+    };
+  }
   if (typeof svc.preflightOutput === 'function') {
     wrapped.preflightOutput = async (payload) => {
       try {
         return settledPreflight(await svc.preflightOutput!(payload), svc.id, closed);
-      } catch {
+      } catch (error) {
         guardrailLog.warn('guardrail.failed', {
           guardrailId: safeWord(svc.id),
           stage: 'output',
           posture: closed ? 'closed' : 'open',
           cause: 'error',
+          ...listedErrorFields(error),
         });
         if (!closed) return null;
-        return { decision: 'hold', handle: { preflightError: true, cause: 'error' } };
+        return { decision: 'hold', handle: makeClosedPreflightFailureHandle('error') };
       }
     };
   }
   if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
     wrapped.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
   }
+  UNDERLYING_GUARD.set(wrapped, unwrapGuardrailService(svc));
   return wrapped;
 }
 
@@ -241,5 +306,6 @@ export function namedGuard(svc: IGuardrailService, index: number): IGuardrailSer
   if (typeof svc.shouldEvaluateOutputForTurn === 'function') {
     named.shouldEvaluateOutputForTurn = (userMessage) => svc.shouldEvaluateOutputForTurn!(userMessage);
   }
+  UNDERLYING_GUARD.set(named, unwrapGuardrailService(svc));
   return named;
 }

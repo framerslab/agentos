@@ -40,6 +40,7 @@ import { turnContentText } from '../../cognition/substrate/turnContent';
 import type { RagRetrievedChunk } from '../../cognition/rag/IRetrievalAugmentor';
 import { refusedToolCallResult } from '../../cognition/substrate/toolCallGate';
 import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
+import type { PremiseTurnCoordinator } from './premiseTurnCoordinator';
 import { gmiToolCallGateFor } from './toolCallGate';
 import { externalToolPauseCalls } from './externalToolPause';
 import { hostApplicationNote } from './applicationNote';
@@ -462,6 +463,7 @@ export class ExternalToolResultHandler {
     toolCallGate?: GuardrailToolCallGate,
     onContinuationTaken?: (conversationId: string) => void,
     emitGuardrailMemory?: boolean,
+    premiseCoordinator?: PremiseTurnCoordinator,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -483,7 +485,7 @@ export class ExternalToolResultHandler {
         })),
       });
     }
-    if (emitGuardrailMemory) {
+    if (emitGuardrailMemory || premiseCoordinator) {
       streamContext.emitGuardrailMemory = true;
     }
     if (this.isBlockedStream(agentOSStreamId)) {
@@ -501,7 +503,14 @@ export class ExternalToolResultHandler {
     }
     const takenPause = this.takeStreamPause(agentOSStreamId, streamContext, toolResults, onContinuationTaken);
 
-    await this.continueWithToolResults(agentOSStreamId, streamContext, takenPause, toolResults, toolCallGate);
+    await this.continueWithToolResults(
+      agentOSStreamId,
+      streamContext,
+      takenPause,
+      toolResults,
+      toolCallGate,
+      premiseCoordinator,
+    );
   }
 
   /**
@@ -569,6 +578,7 @@ export class ExternalToolResultHandler {
     takenPause: AgentOSPendingExternalToolRequest,
     toolResults: AgentOSToolResultInput[],
     toolCallGate?: GuardrailToolCallGate,
+    premiseCoordinator?: PremiseTurnCoordinator,
   ): Promise<void> {
     const startedAt = Date.now();
     const { userId, personaId, conversationContext, userApiKeys } = streamContext;
@@ -627,12 +637,50 @@ export class ExternalToolResultHandler {
           // the host's note of the stream's turn goes with the results too: the GMI keeps no note between calls
           const { applicationNote } = streamContext;
           const continuationOptions: GMIToolResultOptions | undefined =
-            continuationGate || preferredModelId || preferredProviderId || applicationNote
+            continuationGate || preferredModelId || preferredProviderId || applicationNote || premiseCoordinator
               ? {
                   ...(continuationGate ? { toolCallGate: continuationGate } : {}),
                   ...(preferredModelId ? { preferredModelId } : {}),
                   ...(preferredProviderId ? { preferredProviderId } : {}),
                   ...(applicationNote ? { applicationNote } : {}),
+                  ...(premiseCoordinator
+                    ? {
+                        onMemoryContextReady: (info) => {
+                          premiseCoordinator.onMemoryContextReady(info);
+                          void this.chunks
+                            .pushChunk(
+                              agentOSStreamId,
+                              AgentOSResponseChunkType.METADATA_UPDATE,
+                              gmiInstanceIdForChunks,
+                              personaId,
+                              false,
+                              {
+                                updates: {
+                                  __guardrailMemoryContext: info.memoryContext ?? '',
+                                },
+                              },
+                            )
+                            .catch(() => undefined);
+                          if (info.ragSources && info.ragSources.length > 0) {
+                            void this.chunks
+                              .pushChunk(
+                                agentOSStreamId,
+                                AgentOSResponseChunkType.METADATA_UPDATE,
+                                gmiInstanceIdForChunks,
+                                personaId,
+                                false,
+                                {
+                                  updates: {
+                                    ragSources: info.ragSources,
+                                  },
+                                },
+                              )
+                              .catch(() => undefined);
+                          }
+                        },
+                        onTurnReply: (_canRepair, draftText) => premiseCoordinator.onTurnReply(draftText ?? ''),
+                      }
+                    : {}),
                 }
               : undefined;
           // The caller took the pause; the store keeps that before the results reach the GMI, since the GMI takes
@@ -1210,6 +1258,7 @@ export class ExternalToolResultHandler {
     options: AgentOSResumeExternalToolRequestOptions,
     toolCallGate?: GuardrailToolCallGate,
     emitGuardrailMemory?: boolean,
+    premiseCoordinator?: PremiseTurnCoordinator,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -1267,7 +1316,7 @@ export class ExternalToolResultHandler {
       gmi,
       conversationContext,
       toolCallGate,
-      emitGuardrailMemory,
+      emitGuardrailMemory || Boolean(premiseCoordinator),
     );
     // Remove the claimed pause before closing the old stream, which can wait on its clients.
     conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
@@ -1290,7 +1339,14 @@ export class ExternalToolResultHandler {
       },
     );
 
-    await this.continueWithToolResults(agentOSStreamId, streamContext, heldRequest!, toolResults, toolCallGate);
+    await this.continueWithToolResults(
+      agentOSStreamId,
+      streamContext,
+      heldRequest!,
+      toolResults,
+      toolCallGate,
+      premiseCoordinator,
+    );
   }
 
   /** Puts `takenPause` back as the conversation's pending request, unless the conversation holds another one. */

@@ -282,6 +282,12 @@ export interface GuardrailOutputPayload {
   alreadyStreamed?: boolean;
 
   /**
+   * True when {@link alreadyStreamed} occurred specifically because {@link GuardrailConfig.microBufferMs}
+   * expired under `microBufferOverflow: 'flush_and_flag'` before preflight settled.
+   */
+  microBufferExceeded?: boolean;
+
+  /**
    * Optional scoped read-only lookup into untruncated session history and exact-words / assistant memory.
    */
   lookupMemory?: GuardrailMemoryLookup;

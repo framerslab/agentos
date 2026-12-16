@@ -43,10 +43,17 @@ import {
   type GuardrailContext,
   type GuardrailEvaluationResult,
   type GuardrailOutputPayload,
+  type GuardrailOutputPreflightResult,
   type IGuardrailService,
 } from './IGuardrailService';
-import type { GuardrailInputOutcome, GuardrailOutputOptions, GuardrailOutputVerdict } from './guardrailDispatcher';
+import type {
+  GuardrailInputOutcome,
+  GuardrailOutputOptions,
+  GuardrailOutputVerdict,
+  GuardrailPreflightEntryState,
+} from './guardrailDispatcher';
 import {
+  computePreflightEvidenceDigest,
   serializeEvaluation,
   withGuardrailMetadata,
   createGuardrailBlockedStream,
@@ -54,6 +61,12 @@ import {
   hasEvaluateOutput,
   isGuardrailHold,
 } from './guardrailDispatcher';
+import {
+  extractPremiseGuardOutcome,
+  mergePremiseGuardOutcome,
+  type TurnPremiseGuardOutcome,
+} from './builtin/PremiseContradictionGuardrail';
+import { preflightFailureBlockOf, settledPreflight } from './requiredGuardrails';
 import { renderPlainText } from '../../api/runtime/turnFinalResponse';
 import { sanitizedFinalResponse } from './sanitizedFinalResponse';
 import { listedErrorFields, safeWord } from '../../core/logging/events.js';
@@ -319,10 +332,28 @@ const INTERNAL_GUARDRAIL_META_KEYS: ReadonlySet<string> = new Set([
   '__guardrailRecentHistory',
 ]);
 
-function isInternalGuardrailMetadataOnly(meta: Record<string, unknown> | undefined): boolean {
-  if (!meta) return false;
+function stripInternalGuardrailMetadata(chunk: AgentOSResponse): AgentOSResponse | null {
+  const meta = (chunk as { updates?: Record<string, unknown> }).updates;
+  if (!meta || typeof meta !== 'object') return chunk;
   const keys = Object.keys(meta);
-  return keys.length > 0 && keys.every((k) => INTERNAL_GUARDRAIL_META_KEYS.has(k));
+  if (!keys.some((k) => INTERNAL_GUARDRAIL_META_KEYS.has(k))) {
+    return chunk;
+  }
+  const publicUpdates: Record<string, unknown> = {};
+  let publicCount = 0;
+  for (const key of keys) {
+    if (!INTERNAL_GUARDRAIL_META_KEYS.has(key)) {
+      publicUpdates[key] = meta[key];
+      publicCount += 1;
+    }
+  }
+  if (publicCount === 0) {
+    return null;
+  }
+  return {
+    ...(chunk as any),
+    updates: publicUpdates,
+  } as AgentOSResponse;
 }
 
 /** Combine an optional per-guard deadline signal with an optional caller abort signal without leaking listeners. */
@@ -696,10 +727,10 @@ export class ParallelGuardrailDispatcher {
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     if (services.length === 0) {
       for await (const chunk of stream) {
-        if (
-          chunk.type === AgentOSResponseChunkType.METADATA_UPDATE &&
-          isInternalGuardrailMetadataOnly((chunk as any).updates as Record<string, unknown> | undefined)
-        ) {
+        if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) {
+          const stripped = stripInternalGuardrailMetadata(chunk);
+          if (!stripped) continue;
+          yield stripped;
           continue;
         }
         yield chunk;
@@ -716,6 +747,8 @@ export class ParallelGuardrailDispatcher {
     const finalSanitizers: { svc: IGuardrailService; registrationIndex: number }[] = [];
     /** Final classifiers: Phase 2 for isFinal chunks */
     const finalParallel: { svc: IGuardrailService; registrationIndex: number }[] = [];
+    /** Active output services for this turn after `shouldEvaluateOutputForTurn` cue gating */
+    const activeOutputServices: IGuardrailService[] = [];
     /** Tool-call guards: the services that opted in to TOOL_CALL_REQUEST chunks */
     const toolCallGuards = toolCallGuardsOf(services);
 
@@ -724,6 +757,16 @@ export class ParallelGuardrailDispatcher {
       if (!hasEvaluateOutput(svc)) {
         continue;
       }
+
+      const appliesToTurn =
+        options.userMessage === undefined ||
+        typeof svc.shouldEvaluateOutputForTurn !== 'function' ||
+        svc.shouldEvaluateOutputForTurn(options.userMessage);
+      if (!appliesToTurn) {
+        continue;
+      }
+
+      activeOutputServices.push(svc);
 
       const isStreaming = svc.config?.evaluateStreamingChunks === true;
       // phase 1 of output: the guards that can sanitize and the guards that ask to run first
@@ -735,7 +778,7 @@ export class ParallelGuardrailDispatcher {
         streamingParallel.push({ svc, registrationIndex: i });
       }
 
-      // All services with evaluateOutput participate in final evaluation
+      // All active services with evaluateOutput participate in final evaluation
       if (isSanitizer) {
         finalSanitizers.push({ svc, registrationIndex: i });
       } else {
@@ -766,24 +809,260 @@ export class ParallelGuardrailDispatcher {
       ...(options.structured !== undefined ? { structured: options.structured } : {}),
     });
 
-    const invokeOutput = (svc: IGuardrailService, chunkForEval: AgentOSResponse, deadlineSignal?: AbortSignal): Promise<GuardrailEvaluationResult | null> =>
+    // -- Hold mode & concurrent Stage-A preflight / ~500 ms micro-buffer ----
+    const hold = options.holdUntilFinal === true && activeOutputServices.length > 0;
+    let held: AgentOSResponse[] = [];
+    let alreadyStreamed = options.alreadyStreamed === true;
+    let microBufferExceeded = options.microBufferExceeded === true;
+
+    const preflightGuards = activeOutputServices.filter((svc) => typeof svc.preflightOutput === 'function');
+    const allActiveSupportPreflight =
+      preflightGuards.length > 0 && preflightGuards.length === activeOutputServices.length;
+    // Co-registered PII safety rule: if ANY active output guard lacks `preflightOutput()`
+    // (or whole-reply evaluation explicitly disables micro-buffer early release), enter FullHold
+    // so zero unredacted deltas ever leak while preflight-capable guards still run concurrently.
+    const otherGuardsRequireFullHold =
+      hold && (!allActiveSupportPreflight || options.disableMicroBufferEarlyRelease === true);
+
+    const DEFAULT_MICRO_BUFFER_MS = 500;
+    let effectiveMicroBufferMs = DEFAULT_MICRO_BUFFER_MS;
+    let hasExplicitMicroBuffer = false;
+    for (const svc of preflightGuards) {
+      const candidate = svc.config?.microBufferMs;
+      if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+        effectiveMicroBufferMs = hasExplicitMicroBuffer
+          ? Math.min(effectiveMicroBufferMs, Math.floor(candidate))
+          : Math.floor(candidate);
+        hasExplicitMicroBuffer = true;
+      }
+    }
+    const effectiveOverflow: 'flush_and_flag' | 'hold' = preflightGuards.some(
+      (svc) => svc.config?.microBufferOverflow === 'hold' || svc.config?.failClosed === true,
+    )
+      ? 'hold'
+      : 'flush_and_flag';
+
+    type MicroBufferState =
+      | 'PreflightPending'
+      | 'MicroBuffering'
+      | 'Passthrough'
+      | 'OverflowFlushed'
+      | 'HoldingForFinal';
+
+    let bufferState: MicroBufferState = 'PreflightPending';
+    let firstDeltaAt: number | undefined;
+
+    const preflightStates = new Map<IGuardrailService, { digest: string; entry: GuardrailPreflightEntryState }>();
+    let currentBatchDigest: string | undefined;
+    let currentBatchId = 0;
+    let aggregatedPreflight: Promise<'release' | 'hold'> | undefined;
+    let settledPreflightDecision: 'release' | 'hold' | undefined;
+
+    /** Full-content Stage-A preflight reuse key; any change in memory, RAG content, or history invalidates reuse. */
+    const evidenceDigestOf = (): string =>
+      computePreflightEvidenceDigest(currentMemoryContext, currentRagSources, currentRecentHistory);
+
+    const runLocalPreflight = (svc: IGuardrailService): GuardrailPreflightEntryState => {
+      let handle: unknown;
+      let failureBlock: GuardrailEvaluationResult | undefined;
+      let failedOpen = false;
+      const closed = svc.config?.failClosed === true;
+      const timeoutMs = svc.config?.timeoutMs;
+
+      const decisionPromise = (async (): Promise<'release' | 'hold'> => {
+        const deadline = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const invokePreflight = (): Promise<GuardrailOutputPreflightResult | null> =>
+            withCombinedAbortSignal(deadline?.signal, options.abortSignal, (signal) =>
+              svc.preflightOutput!({
+                context,
+                ...(options.userMessage !== undefined ? { userMessage: options.userMessage } : {}),
+                ...(currentMemoryContext !== undefined ? { memoryContext: currentMemoryContext } : {}),
+                ...(currentRagSources !== undefined ? { ragSources: currentRagSources } : {}),
+                ...(currentRecentHistory !== undefined ? { recentHistory: currentRecentHistory } : {}),
+                ...(options.structured !== undefined ? { structured: options.structured } : {}),
+                ...(options.lookupMemory !== undefined ? { lookupMemory: options.lookupMemory } : {}),
+                ...(signal ? { deadlineSignal: signal } : {}),
+              }),
+            );
+
+          const raw: GuardrailOutputPreflightResult | null | typeof GUARDRAIL_TIMEOUT =
+            timeoutMs && timeoutMs > 0
+              ? await Promise.race([
+                  invokePreflight(),
+                  new Promise<typeof GUARDRAIL_TIMEOUT>((resolve) => {
+                    timer = setTimeout(() => {
+                      resolve(GUARDRAIL_TIMEOUT);
+                      deadline?.abort();
+                    }, timeoutMs);
+                  }),
+                ])
+              : await invokePreflight();
+
+          if (raw === GUARDRAIL_TIMEOUT) {
+            failed(svc, 'output', 'timeout');
+            if (closed) {
+              failureBlock = guardrailErrorBlock('Guardrail evaluation timed out', 'timeout', svc);
+              return 'hold';
+            }
+            failedOpen = true;
+            return 'release';
+          }
+
+          const validated = settledPreflight(raw, svc.id, closed);
+          if (!validated) {
+            return 'release';
+          }
+          const wrappedFailure = preflightFailureBlockOf(validated.handle, svc.id);
+          if (wrappedFailure) {
+            failureBlock = wrappedFailure;
+            return 'hold';
+          }
+          if (validated.handle !== undefined) {
+            handle = validated.handle;
+          }
+          return validated.decision;
+        } catch (error) {
+          failed(svc, 'output', 'error', error);
+          if (closed) {
+            failureBlock = guardrailErrorBlock('Guardrail evaluation threw an error', 'error', svc);
+            return 'hold';
+          }
+          failedOpen = true;
+          return 'release';
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      })();
+
+      return {
+        decisionPromise,
+        getHandle: () => handle,
+        getFailureBlock: () => failureBlock,
+        isFailedOpen: () => failedOpen,
+      };
+    };
+
+    const startOrGetPreflightFor = (svc: IGuardrailService, digest: string): GuardrailPreflightEntryState => {
+      const preStarted = options.preflightEntries?.get(svc);
+      if (preStarted) {
+        return preStarted;
+      }
+      if (options.premiseCoordinator) {
+        const coordinated = options.premiseCoordinator.getOrStartPreflight(svc, {
+          memoryContext: currentMemoryContext,
+          ragSources: currentRagSources,
+          lookupMemory: options.lookupMemory,
+        });
+        if (coordinated) {
+          return {
+            decisionPromise: coordinated.decisionPromise,
+            getHandle: () => options.premiseCoordinator!.getHandleFor(svc),
+            getFailureBlock: () => coordinated.timedOutOrErrorBlock,
+            isFailedOpen: () => Boolean(coordinated.failedOpen),
+          };
+        }
+      }
+      const existing = preflightStates.get(svc);
+      if (existing && existing.digest === digest) {
+        return existing.entry;
+      }
+      const entry = runLocalPreflight(svc);
+      preflightStates.set(svc, { digest, entry });
+      return entry;
+    };
+
+    const ensureAllPreflightsStarted = (): Promise<'release' | 'hold'> | undefined => {
+      if (preflightGuards.length === 0) return undefined;
+      const digest = evidenceDigestOf();
+      if (aggregatedPreflight && currentBatchDigest === digest) {
+        return aggregatedPreflight;
+      }
+      if (currentBatchDigest !== undefined && currentBatchDigest !== digest && bufferState === 'Passthrough') {
+        bufferState = 'PreflightPending';
+      }
+      currentBatchDigest = digest;
+      currentBatchId += 1;
+      const batchId = currentBatchId;
+      settledPreflightDecision = undefined;
+      const entries = preflightGuards.map((svc) => startOrGetPreflightFor(svc, digest));
+      const batchPromise = new Promise<'release' | 'hold'>((resolve) => {
+        let remaining = entries.length;
+        let resolved = false;
+        for (const entry of entries) {
+          void entry.decisionPromise.then((decision) => {
+            if (resolved) return;
+            if (decision === 'hold') {
+              resolved = true;
+              resolve('hold');
+              return;
+            }
+            remaining -= 1;
+            if (remaining <= 0) {
+              resolved = true;
+              resolve('release');
+            }
+          });
+        }
+      });
+      void batchPromise.then((decision) => {
+        if (currentBatchId === batchId) {
+          settledPreflightDecision = decision;
+        }
+      });
+      aggregatedPreflight = batchPromise;
+      return batchPromise;
+    };
+
+    if (
+      preflightGuards.length > 0 &&
+      (options.preflightEntries !== undefined ||
+        options.memoryContext !== undefined ||
+        options.ragSources !== undefined)
+    ) {
+      ensureAllPreflightsStarted();
+    }
+
+    const resolvePreflightBeforeFinal = async (
+      svc: IGuardrailService,
+    ): Promise<{ failureBlock?: GuardrailEvaluationResult; preflightHandle?: unknown }> => {
+      if (typeof svc.preflightOutput !== 'function') {
+        return {};
+      }
+      const entry = startOrGetPreflightFor(svc, evidenceDigestOf());
+      await entry.decisionPromise;
+      const failBlock = entry.getFailureBlock?.();
+      if (failBlock) {
+        return { failureBlock: failBlock };
+      }
+      if (entry.isFailedOpen?.()) {
+        return {};
+      }
+      const preflightHandle = entry.getHandle();
+      return preflightHandle !== undefined ? { preflightHandle } : {};
+    };
+
+    const invokeOutput = async (
+      svc: IGuardrailService,
+      chunkForEval: AgentOSResponse,
+      deadlineSignal?: AbortSignal,
+      isFinalEval = false,
+      preflightHandle?: unknown,
+    ): Promise<GuardrailEvaluationResult | null> =>
       withCombinedAbortSignal(deadlineSignal, options.abortSignal, (signal) =>
         svc.evaluateOutput!({
           context,
           chunk: chunkForEval,
           ragSources: currentRagSources,
           ...currentOutputEvidence(),
+          ...(isFinalEval && preflightHandle !== undefined ? { preflightHandle } : {}),
+          ...(isFinalEval && alreadyStreamed ? { alreadyStreamed: true } : {}),
+          ...(isFinalEval && microBufferExceeded ? { microBufferExceeded: true } : {}),
+          ...(options.lookupMemory !== undefined ? { lookupMemory: options.lookupMemory } : {}),
           ...(signal ? { deadlineSignal: signal } : {}),
         }),
       );
-
-    // -- Hold mode: the reply's text deltas wait for the final verdict ----
-    // With `holdUntilFinal`, no TEXT_DELTA reaches the caller before the
-    // final guards have passed the whole reply: the deltas are buffered and
-    // flushed only when the final chunk is allowed (or flagged). A block or a
-    // sanitize drops them, since they carry the text the guards refused.
-    const hold = options.holdUntilFinal === true;
-    let held: AgentOSResponse[] = [];
 
     // Which evaluation of a phase ends the reply: the caller's picker, else the first refusal, else the first hold.
     const pick = options.pickBlock ?? decidingBlock;
@@ -805,8 +1084,14 @@ export class ParallelGuardrailDispatcher {
     const evaluateFinal = async (
       chunkIn: AgentOSResponse,
     ): Promise<
-      | { outcome: 'block'; evaluation: GuardrailEvaluationResult }
-      | { outcome: 'pass'; chunk: AgentOSResponse; sanitized: boolean; worst: GuardrailAction }
+      | { outcome: 'block'; evaluation: GuardrailEvaluationResult; evaluations: GuardrailEvaluationResult[] }
+      | {
+          outcome: 'pass';
+          chunk: AgentOSResponse;
+          sanitized: boolean;
+          worst: GuardrailAction;
+          evaluations: GuardrailEvaluationResult[];
+        }
     > => {
       const outputEvaluations: GuardrailEvaluationResult[] = [];
       // the registration index of each answer, so the picker and the metadata read them in registration order
@@ -820,11 +1105,14 @@ export class ParallelGuardrailDispatcher {
           continue;
         }
 
-        const raw = await callWithTimeout(
-          (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
-          svc,
-          'output',
-        );
+        const pre = await resolvePreflightBeforeFinal(svc);
+        const raw = pre.failureBlock
+          ? pre.failureBlock
+          : await callWithTimeout(
+              (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle),
+              svc,
+              'output',
+            );
 
         if (!raw) {
           continue;
@@ -839,7 +1127,8 @@ export class ParallelGuardrailDispatcher {
 
         // BLOCK terminates the stream; a caller's picker is shown it after what the guards before it answered
         if (evaluation.action === GuardrailAction.BLOCK) {
-          return { outcome: 'block', evaluation: pick(outputEvaluations) ?? evaluation };
+          const ordered = inRegistrationOrder(outputEvaluations, outputOrder);
+          return { outcome: 'block', evaluation: pick(ordered) ?? evaluation, evaluations: ordered };
         }
 
         // SANITIZE: modify every text field of the final response, or the textDelta
@@ -863,11 +1152,16 @@ export class ParallelGuardrailDispatcher {
             return Promise.resolve({ evaluation: null, registrationIndex, svc });
           }
 
-          return callWithTimeout(
-            (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
-            svc,
-            'output',
-          ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
+          return resolvePreflightBeforeFinal(svc).then((pre) => {
+            if (pre.failureBlock) {
+              return { evaluation: pre.failureBlock, registrationIndex, svc };
+            }
+            return callWithTimeout(
+              (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle),
+              svc,
+              'output',
+            ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
+          });
         });
 
         const results = await Promise.allSettled(tasks);
@@ -894,22 +1188,31 @@ export class ParallelGuardrailDispatcher {
         // A BLOCK terminates the stream: a refusal outranks a hold wherever it sits in registration order. The picker
         // is shown phase 1's answers too, in registration order; none of them is a BLOCK, so the default picks from
         // this phase.
-        const block = pick(inRegistrationOrder(outputEvaluations, outputOrder));
+        const ordered = inRegistrationOrder(outputEvaluations, outputOrder);
+        const block = pick(ordered);
         if (block) {
-          return { outcome: 'block', evaluation: block };
+          return { outcome: 'block', evaluation: block, evaluations: ordered };
         }
       }
 
+      const orderedEvaluations = inRegistrationOrder(outputEvaluations, outputOrder);
+
       // Attach output evaluation metadata
-      if (outputEvaluations.length > 0) {
+      if (orderedEvaluations.length > 0) {
         workingChunk = withGuardrailMetadata(workingChunk, {
-          output: inRegistrationOrder(outputEvaluations, outputOrder).map(serializeEvaluation),
+          output: orderedEvaluations.map(serializeEvaluation),
         });
       }
 
       // the reply goes out: a BLOCK the caller's picker declined did not decide it, so the verdict is the worst of the rest
-      const delivered = outputEvaluations.filter((evaluation) => evaluation.action !== GuardrailAction.BLOCK);
-      return { outcome: 'pass', chunk: workingChunk, sanitized, worst: worstAction(delivered) };
+      const delivered = orderedEvaluations.filter((evaluation) => evaluation.action !== GuardrailAction.BLOCK);
+      return {
+        outcome: 'pass',
+        chunk: workingChunk,
+        sanitized,
+        worst: worstAction(delivered),
+        evaluations: orderedEvaluations,
+      };
     };
 
     /**
@@ -946,256 +1249,533 @@ export class ParallelGuardrailDispatcher {
     const finalTextOf = (chunk: AgentOSResponse): string | null =>
       chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE ? ((chunk as AgentOSFinalResponseChunk).finalResponseText ?? null) : null;
 
-    // -- Main stream loop ----------------------------------------------
-    for await (const chunk of stream) {
-      let currentChunk = chunk;
-
-      // Sniff internal guardrail-only metadata updates first and consume them before attaching input metadata
-      // so internal memory/history evidence never leaks to stream consumers.
-      if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) {
-        const meta = (chunk as any).updates as Record<string, unknown> | undefined;
-        if (meta && Array.isArray(meta.ragSources) && meta.ragSources.length > 0) {
-          currentRagSources = meta.ragSources as typeof currentRagSources;
-        }
-        if (typeof meta?.__guardrailMemoryContext === 'string') {
-          currentMemoryContext = meta.__guardrailMemoryContext.length > 0 ? meta.__guardrailMemoryContext : undefined;
-        } else if (typeof meta?.memoryContext === 'string' && meta.memoryContext.length > 0) {
-          currentMemoryContext = meta.memoryContext;
-        }
-        if (meta && Array.isArray(meta.__guardrailRecentHistory)) {
-          currentRecentHistory = meta.__guardrailRecentHistory as typeof currentRecentHistory;
-        }
-        if (isInternalGuardrailMetadataOnly(meta)) {
-          continue;
-        }
-      } else if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
-        const finalRag = (chunk as any).ragSources;
-        if (Array.isArray(finalRag) && finalRag.length > 0) {
-          currentRagSources = finalRag as typeof currentRagSources;
-        }
+    const verdictExtrasOf = (
+      evaluations: readonly GuardrailEvaluationResult[],
+      decidingAction: GuardrailAction,
+    ): Pick<GuardrailOutputVerdict, 'reasonCode' | 'evaluations' | 'premiseGuardVerdict'> => {
+      let mergedOutcome: TurnPremiseGuardOutcome | undefined;
+      for (const ev of evaluations) {
+        mergedOutcome = mergePremiseGuardOutcome(mergedOutcome, extractPremiseGuardOutcome(ev));
       }
-
-      // Attach input evaluation metadata to the first output chunk
-      if (!inputMetadataApplied && serializedInputEvaluations.length > 0) {
-        currentChunk = withGuardrailMetadata(currentChunk, { input: serializedInputEvaluations });
-        inputMetadataApplied = true;
+      let reasonCode: string | undefined;
+      if (decidingAction === GuardrailAction.SANITIZE) {
+        reasonCode = evaluations.find((e) => e.action === GuardrailAction.SANITIZE && e.reasonCode)?.reasonCode;
+      } else if (decidingAction === GuardrailAction.FLAG) {
+        reasonCode = evaluations.find((e) => e.action === GuardrailAction.FLAG && e.reasonCode)?.reasonCode;
       }
+      return {
+        ...(reasonCode !== undefined ? { reasonCode } : {}),
+        ...(evaluations.length > 0 ? { evaluations } : {}),
+        ...(mergedOutcome ? { premiseGuardVerdict: mergedOutcome.verdict } : {}),
+      };
+    };
 
-      // ---------------------------------------------------------------
-      // TEXT_DELTA (non-final): streaming guardrails
-      // ---------------------------------------------------------------
-      if (
-        chunk.type === AgentOSResponseChunkType.TEXT_DELTA &&
-        !chunk.isFinal &&
-        (streamingSanitizers.length > 0 || streamingParallel.length > 0)
-      ) {
-        const outputEvaluations: GuardrailEvaluationResult[] = [];
-        const outputOrder: number[] = [];
-        let workingChunk = currentChunk;
+    const markStreamed = (overflowed = false): void => {
+      alreadyStreamed = true;
+      if (overflowed) {
+        microBufferExceeded = true;
+      }
+      options.premiseCoordinator?.markAlreadyStreamed(
+        overflowed || microBufferExceeded ? { microBufferExceeded: true } : undefined,
+      );
+    };
 
-        // Phase 1: sequential streaming sanitizers
-        for (const { svc, registrationIndex } of streamingSanitizers) {
-          // an unnamed guard is counted under its place in the registration order, as in phase 2
-          const svcId = svc.id || (svc as any).id || `svc-${registrationIndex}`;
-          const currentCount = streamingEvaluationCounts.get(svcId) || 0;
-          const maxEvals = svc.config?.maxStreamingEvaluations;
+    // -- Main stream loop (supports concurrent micro-buffer early release) --
+    const iterator = stream[Symbol.asyncIterator]();
+    let pendingNext: Promise<IteratorResult<AgentOSResponse, void>> | undefined;
+    let pendingNextSettled = false;
+    let streamDone = false;
 
-          // Skip if this service has hit its rate limit
-          if (maxEvals !== undefined && currentCount >= maxEvals) {
+    const takeNext = (): Promise<IteratorResult<AgentOSResponse, void>> => {
+      if (!pendingNext) {
+        pendingNextSettled = false;
+        pendingNext = iterator.next().then(
+          (res) => {
+            pendingNextSettled = true;
+            return res;
+          },
+          (err) => {
+            pendingNextSettled = true;
+            throw err;
+          },
+        );
+      }
+      return pendingNext;
+    };
+
+    try {
+      while (true) {
+        let nextChunkFromIter: AgentOSResponse;
+        if (
+          allActiveSupportPreflight &&
+          !otherGuardsRequireFullHold &&
+          (bufferState === 'MicroBuffering' || bufferState === 'PreflightPending') &&
+          held.length > 0 &&
+          aggregatedPreflight !== undefined
+        ) {
+          const activeNext = takeNext();
+
+          type RaceOutcome =
+            | { kind: 'next'; res: IteratorResult<AgentOSResponse, void> }
+            | { kind: 'preflight'; decision: 'release' | 'hold' }
+            | { kind: 'overflow' };
+
+          let overflowTimer: ReturnType<typeof setTimeout> | undefined;
+          const competitors: Array<Promise<RaceOutcome>> = [
+            activeNext.then((res) => ({ kind: 'next' as const, res })),
+            aggregatedPreflight.then((decision) => ({ kind: 'preflight' as const, decision })),
+          ];
+          if (effectiveOverflow === 'flush_and_flag') {
+            const remainingMs = Math.max(
+              0,
+              (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs - Date.now(),
+            );
+            competitors.push(
+              new Promise<RaceOutcome>((resolve) => {
+                overflowTimer = setTimeout(() => resolve({ kind: 'overflow' }), remainingMs);
+              }),
+            );
+          }
+
+          let raceWinner: RaceOutcome;
+          try {
+            raceWinner = await Promise.race(competitors);
+          } finally {
+            if (overflowTimer !== undefined) clearTimeout(overflowTimer);
+          }
+
+          if (raceWinner.kind === 'preflight') {
+            if (raceWinner.decision === 'release') {
+              bufferState = 'Passthrough';
+              markStreamed(false);
+              for (const h of held) yield h;
+              held = [];
+            } else {
+              bufferState = 'HoldingForFinal';
+            }
             continue;
           }
 
-          const raw = await callWithTimeout(
-            (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
-            svc,
-            'output',
-          );
-
-          streamingEvaluationCounts.set(svcId, currentCount + 1);
-
-          if (!raw) {
-            continue;
-          }
-
-          noteIgnoredHold(raw, svc, 'output');
-          let evaluation = stampGuardrailId(raw, svc);
-          // a guard that only asks to run first cannot rewrite: its SANITIZE is a FLAG, as a phase 2 guard's is
-          if (svc.config?.canSanitize !== true) evaluation = downgradePhase2Sanitize(evaluation, svc, 'output');
-          outputEvaluations.push(evaluation);
-          outputOrder.push(registrationIndex);
-
-          // BLOCK terminates the stream immediately; a caller's picker is shown it after what the guards before it answered
-          if (evaluation.action === GuardrailAction.BLOCK) {
-            const block = pick(outputEvaluations) ?? evaluation;
+          if (raceWinner.kind === 'overflow') {
+            bufferState = 'OverflowFlushed';
+            markStreamed(true);
+            for (const h of held) yield h;
             held = [];
-            await notify({ streamId: options.streamId, ...blockVerdictOf(block), finalText: block.replacementText ?? null, originalText: null });
-            yield* blockedOutput(context, block, options);
-            return;
+            continue;
           }
 
-          // SANITIZE: modify the textDelta for downstream services
-          if (evaluation.action === GuardrailAction.SANITIZE && evaluation.modifiedText !== undefined) {
-            workingChunk = {
-              ...(workingChunk as any),
-              textDelta: evaluation.modifiedText,
-            };
+          pendingNext = undefined;
+          pendingNextSettled = false;
+          if (raceWinner.res.done) {
+            streamDone = true;
+            break;
+          }
+          nextChunkFromIter = raceWinner.res.value;
+        } else {
+          const stepRes = pendingNext ? await pendingNext : await iterator.next();
+          pendingNext = undefined;
+          pendingNextSettled = false;
+          if (stepRes.done) {
+            streamDone = true;
+            break;
+          }
+          nextChunkFromIter = stepRes.value;
+        }
+
+        const chunk = nextChunkFromIter;
+        let currentChunk = chunk;
+
+        // Sniff internal guardrail-only metadata updates first and consume them before attaching input metadata
+        // so internal memory/history evidence never leaks to stream consumers.
+        if (chunk.type === AgentOSResponseChunkType.METADATA_UPDATE) {
+          const meta = (chunk as any).updates as Record<string, unknown> | undefined;
+          let evidenceUpdated = false;
+          if (meta && Array.isArray(meta.ragSources) && meta.ragSources.length > 0) {
+            currentRagSources = meta.ragSources as typeof currentRagSources;
+            evidenceUpdated = true;
+          }
+          if (typeof meta?.__guardrailMemoryContext === 'string') {
+            currentMemoryContext = meta.__guardrailMemoryContext.length > 0 ? meta.__guardrailMemoryContext : undefined;
+            evidenceUpdated = true;
+          } else if (typeof meta?.memoryContext === 'string' && meta.memoryContext.length > 0) {
+            currentMemoryContext = meta.memoryContext;
+            evidenceUpdated = true;
+          }
+          if (meta && Array.isArray(meta.__guardrailRecentHistory)) {
+            currentRecentHistory = meta.__guardrailRecentHistory as typeof currentRecentHistory;
+            evidenceUpdated = true;
+          }
+          if (evidenceUpdated && preflightGuards.length > 0) {
+            ensureAllPreflightsStarted();
+          }
+          const stripped = stripInternalGuardrailMetadata(currentChunk);
+          if (!stripped) {
+            continue;
+          }
+          currentChunk = stripped;
+        } else if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
+          const finalRag = (chunk as any).ragSources;
+          if (Array.isArray(finalRag) && finalRag.length > 0) {
+            currentRagSources = finalRag as typeof currentRagSources;
+            if (preflightGuards.length > 0) {
+              ensureAllPreflightsStarted();
+            }
           }
         }
 
-        // Phase 2: parallel streaming classifiers
-        if (streamingParallel.length > 0) {
-          const tasks = streamingParallel.map(({ svc, registrationIndex }) => {
+        // Attach input evaluation metadata to the first output chunk
+        if (!inputMetadataApplied && serializedInputEvaluations.length > 0) {
+          currentChunk = withGuardrailMetadata(currentChunk, { input: serializedInputEvaluations });
+          inputMetadataApplied = true;
+        }
+
+        // ---------------------------------------------------------------
+        // TEXT_DELTA (non-final): streaming guardrails
+        // ---------------------------------------------------------------
+        if (
+          chunk.type === AgentOSResponseChunkType.TEXT_DELTA &&
+          !chunk.isFinal &&
+          (streamingSanitizers.length > 0 || streamingParallel.length > 0)
+        ) {
+          const outputEvaluations: GuardrailEvaluationResult[] = [];
+          const outputOrder: number[] = [];
+          let workingChunk = currentChunk;
+
+          // Phase 1: sequential streaming sanitizers
+          for (const { svc, registrationIndex } of streamingSanitizers) {
+            // an unnamed guard is counted under its place in the registration order, as in phase 2
             const svcId = svc.id || (svc as any).id || `svc-${registrationIndex}`;
             const currentCount = streamingEvaluationCounts.get(svcId) || 0;
             const maxEvals = svc.config?.maxStreamingEvaluations;
 
-            // Rate-limited services return null immediately
+            // Skip if this service has hit its rate limit
             if (maxEvals !== undefined && currentCount >= maxEvals) {
-              return Promise.resolve({ evaluation: null, registrationIndex, svcId, svc });
+              continue;
             }
 
-            return callWithTimeout(
+            const raw = await callWithTimeout(
               (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
               svc,
               'output',
-            ).then((evaluation) => {
-              streamingEvaluationCounts.set(svcId, currentCount + 1);
-              return { evaluation, registrationIndex, svcId, svc };
-            });
-          });
+            );
 
-          const results = await Promise.allSettled(tasks);
+            streamingEvaluationCounts.set(svcId, currentCount + 1);
 
-          for (let k = 0; k < results.length; k++) {
-            const result = results[k];
-            if (result.status === 'rejected') {
-              failed(streamingParallel[k].svc, 'output', 'error', result.reason);
+            if (!raw) {
               continue;
             }
 
-            const { evaluation: rawEvaluation, svc, registrationIndex } = result.value;
-            if (!rawEvaluation) {
-              continue;
-            }
-
-            noteIgnoredHold(rawEvaluation, svc, 'output');
-            // Downgrade SANITIZE → FLAG in Phase 2
-            const evaluation = stampGuardrailId(downgradePhase2Sanitize(rawEvaluation, svc, 'output'), svc);
+            noteIgnoredHold(raw, svc, 'output');
+            let evaluation = stampGuardrailId(raw, svc);
+            // a guard that only asks to run first cannot rewrite: its SANITIZE is a FLAG, as a phase 2 guard's is
+            if (svc.config?.canSanitize !== true) evaluation = downgradePhase2Sanitize(evaluation, svc, 'output');
             outputEvaluations.push(evaluation);
             outputOrder.push(registrationIndex);
+
+            // BLOCK terminates the stream immediately; a caller's picker is shown it after what the guards before it answered
+            if (evaluation.action === GuardrailAction.BLOCK) {
+              const block = pick(outputEvaluations) ?? evaluation;
+              held = [];
+              await notify({ streamId: options.streamId, ...blockVerdictOf(block), finalText: block.replacementText ?? null, originalText: null });
+              yield* blockedOutput(context, block, options);
+              return;
+            }
+
+            // SANITIZE: modify the textDelta for downstream services
+            if (evaluation.action === GuardrailAction.SANITIZE && evaluation.modifiedText !== undefined) {
+              workingChunk = {
+                ...(workingChunk as any),
+                textDelta: evaluation.modifiedText,
+              };
+            }
           }
 
-          // A BLOCK terminates the stream immediately: a refusal outranks a hold wherever it sits in registration order
-          const block = pick(inRegistrationOrder(outputEvaluations, outputOrder));
-          if (block) {
+          // Phase 2: parallel streaming classifiers
+          if (streamingParallel.length > 0) {
+            const tasks = streamingParallel.map(({ svc, registrationIndex }) => {
+              const svcId = svc.id || (svc as any).id || `svc-${registrationIndex}`;
+              const currentCount = streamingEvaluationCounts.get(svcId) || 0;
+              const maxEvals = svc.config?.maxStreamingEvaluations;
+
+              // Rate-limited services return null immediately
+              if (maxEvals !== undefined && currentCount >= maxEvals) {
+                return Promise.resolve({ evaluation: null, registrationIndex, svcId, svc });
+              }
+
+              return callWithTimeout(
+                (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
+                svc,
+                'output',
+              ).then((evaluation) => {
+                streamingEvaluationCounts.set(svcId, currentCount + 1);
+                return { evaluation, registrationIndex, svcId, svc };
+              });
+            });
+
+            const results = await Promise.allSettled(tasks);
+
+            for (let k = 0; k < results.length; k++) {
+              const result = results[k];
+              if (result.status === 'rejected') {
+                failed(streamingParallel[k].svc, 'output', 'error', result.reason);
+                continue;
+              }
+
+              const { evaluation: rawEvaluation, svc, registrationIndex } = result.value;
+              if (!rawEvaluation) {
+                continue;
+              }
+
+              noteIgnoredHold(rawEvaluation, svc, 'output');
+              // Downgrade SANITIZE → FLAG in Phase 2
+              const evaluation = stampGuardrailId(downgradePhase2Sanitize(rawEvaluation, svc, 'output'), svc);
+              outputEvaluations.push(evaluation);
+              outputOrder.push(registrationIndex);
+            }
+
+            // A BLOCK terminates the stream immediately: a refusal outranks a hold wherever it sits in registration order
+            const block = pick(inRegistrationOrder(outputEvaluations, outputOrder));
+            if (block) {
+              held = [];
+              await notify({ streamId: options.streamId, ...blockVerdictOf(block), finalText: block.replacementText ?? null, originalText: null });
+              yield* blockedOutput(context, block, options);
+              return;
+            }
+          }
+
+          // Attach output evaluation metadata
+          if (outputEvaluations.length > 0) {
+            workingChunk = withGuardrailMetadata(workingChunk, {
+              output: inRegistrationOrder(outputEvaluations, outputOrder).map(serializeEvaluation),
+            });
+          }
+
+          currentChunk = workingChunk;
+        }
+
+        // TEXT_DELTA streaming vs micro-buffer vs full hold routing
+        if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA && !chunk.isFinal) {
+          if (preflightGuards.length > 0 && !aggregatedPreflight) {
+            ensureAllPreflightsStarted();
+          }
+
+          if (!hold) {
+            markStreamed(false);
+            yield currentChunk;
+            continue;
+          }
+
+          if (otherGuardsRequireFullHold) {
+            held.push(currentChunk);
+            continue;
+          }
+
+          // All active output guards support `preflightOutput()`
+          if (bufferState === 'PreflightPending' || bufferState === 'MicroBuffering') {
+            if (settledPreflightDecision === 'release') {
+              bufferState = 'Passthrough';
+            } else if (settledPreflightDecision === 'hold') {
+              bufferState = 'HoldingForFinal';
+            }
+          }
+
+          if (bufferState === 'Passthrough' || bufferState === 'OverflowFlushed') {
+            markStreamed(bufferState === 'OverflowFlushed');
+            if (held.length > 0) {
+              for (const h of held) yield h;
+              held = [];
+            }
+            yield currentChunk;
+            continue;
+          }
+
+          if (bufferState === 'PreflightPending') {
+            firstDeltaAt = Date.now();
+            bufferState = 'MicroBuffering';
+          }
+          held.push(currentChunk);
+          continue;
+        }
+
+        // ---------------------------------------------------------------
+        // TOOL_CALL_REQUEST (non-final): the guards that evaluate tool calls
+        // ---------------------------------------------------------------
+        // A block ends the stream with the verdict in place of the chunk, so the
+        // stream never hands a host an actionable call it would execute; in hold
+        // mode the text held before the call is dropped with it.
+        if (isToolCallRequestChunk(chunk) && !chunk.isFinal && toolCallGuards.length > 0) {
+          const verdict = await evaluateToolCall(currentChunk);
+          if (verdict.outcome === 'block') {
             held = [];
-            await notify({ streamId: options.streamId, ...blockVerdictOf(block), finalText: block.replacementText ?? null, originalText: null });
-            yield* blockedOutput(context, block, options);
+            await notify({ streamId: options.streamId, ...blockVerdictOf(verdict.evaluation), finalText: verdict.evaluation.replacementText ?? null, originalText: null, ...withheldCallsOf(chunk) });
+            yield* blockedOutput(context, verdict.evaluation, options);
             return;
           }
+          currentChunk = verdict.chunk;
         }
 
-        // Attach output evaluation metadata
-        if (outputEvaluations.length > 0) {
-          workingChunk = withGuardrailMetadata(workingChunk, {
-            output: inRegistrationOrder(outputEvaluations, outputOrder).map(serializeEvaluation),
+        // Actionable TOOL_CALL_REQUEST chunks always escalate to HoldingForFinal so unjudged text never precedes an external tool call.
+        if (hold && isActionableToolCallRequestChunk(chunk)) {
+          if (bufferState === 'MicroBuffering' || bufferState === 'PreflightPending') {
+            bufferState = 'HoldingForFinal';
+          }
+          if (held.length > 0) {
+            const text = held.map((h) => String((h as any).textDelta ?? '')).join('');
+            const synthetic: AgentOSFinalResponseChunk = {
+              type: AgentOSResponseChunkType.FINAL_RESPONSE,
+              streamId: chunk.streamId,
+              gmiInstanceId: chunk.gmiInstanceId,
+              personaId: chunk.personaId,
+              isFinal: true,
+              timestamp: chunk.timestamp,
+              finalResponseText: text,
+              // the plain text a final reply carries, so a guard judges this reply as it judges one
+              finalResponseTextPlain: renderPlainText(text),
+            };
+            const verdict = await evaluateFinal(synthetic);
+            if (verdict.outcome === 'block') {
+              held = [];
+              await notify({
+                streamId: options.streamId,
+                ...blockVerdictOf(verdict.evaluation),
+                finalText: verdict.evaluation.replacementText ?? null,
+                originalText: text,
+                ...withheldCallsOf(chunk),
+                ...(verdict.evaluations.length > 0 ? { evaluations: verdict.evaluations } : {}),
+              });
+              yield* blockedOutput(context, verdict.evaluation, options);
+              return;
+            }
+            if (verdict.sanitized) {
+              held = [{ ...(held[0] as any), textDelta: finalTextOf(verdict.chunk) ?? '' }];
+            }
+            for (const h of held) yield h;
+            held = [];
+            yield currentChunk;
+            continue;
+          }
+        }
+
+        // ---------------------------------------------------------------
+        // ShortReplyRace: FINAL_RESPONSE arrived while MicroBuffering is still waiting on preflight
+        // ---------------------------------------------------------------
+        if (
+          chunk.isFinal &&
+          chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE &&
+          allActiveSupportPreflight &&
+          !otherGuardsRequireFullHold &&
+          (bufferState === 'MicroBuffering' || bufferState === 'PreflightPending') &&
+          held.length > 0 &&
+          aggregatedPreflight !== undefined
+        ) {
+          if (effectiveOverflow === 'flush_and_flag') {
+            const remainingMs = Math.max(
+              0,
+              (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs - Date.now(),
+            );
+            let shortTimer: ReturnType<typeof setTimeout> | undefined;
+            type ShortRace =
+              | { kind: 'preflight'; decision: 'release' | 'hold' }
+              | { kind: 'overflow' };
+            let shortWinner: ShortRace;
+            try {
+              shortWinner = await Promise.race([
+                aggregatedPreflight.then((decision) => ({ kind: 'preflight' as const, decision })),
+                new Promise<ShortRace>((resolve) => {
+                  shortTimer = setTimeout(() => resolve({ kind: 'overflow' }), remainingMs);
+                }),
+              ]);
+            } finally {
+              if (shortTimer !== undefined) clearTimeout(shortTimer);
+            }
+
+            if (shortWinner.kind === 'preflight') {
+              if (shortWinner.decision === 'release') {
+                bufferState = 'Passthrough';
+                markStreamed(false);
+                for (const h of held) yield h;
+                held = [];
+              } else {
+                bufferState = 'HoldingForFinal';
+              }
+            } else {
+              // Remaining microBufferMs expired: flush deltas immediately to preserve <= microBufferMs TTFT,
+              // then run final evaluation with alreadyStreamed=true, microBufferExceeded=true.
+              bufferState = 'OverflowFlushed';
+              markStreamed(true);
+              for (const h of held) yield h;
+              held = [];
+            }
+          } else {
+            bufferState = 'HoldingForFinal';
+          }
+        }
+
+        // ---------------------------------------------------------------
+        // isFinal chunks: all guardrails participate
+        // ---------------------------------------------------------------
+        if (
+          chunk.isFinal &&
+          (finalSanitizers.length > 0 || finalParallel.length > 0)
+        ) {
+          const originalText =
+            options.premiseCoordinator?.getPreCommitOriginalText() ?? finalTextOf(currentChunk);
+          const verdict = await evaluateFinal(currentChunk);
+          if (verdict.outcome === 'block') {
+            held = [];
+            await notify({
+              streamId: options.streamId,
+              ...blockVerdictOf(verdict.evaluation),
+              finalText: verdict.evaluation.replacementText ?? null,
+              originalText,
+              ...(verdict.evaluations.length > 0 ? { evaluations: verdict.evaluations } : {}),
+            });
+            yield* blockedOutput(context, verdict.evaluation, options);
+            return;
+          }
+          // the deltas carry the text a sanitizer changed: only the final chunk's text stands
+          if (verdict.sanitized) held = [];
+          const decidingAction = verdict.sanitized ? GuardrailAction.SANITIZE : verdict.worst;
+          await notify({
+            streamId: options.streamId,
+            action: decidingAction,
+            finalText: finalTextOf(verdict.chunk),
+            originalText,
+            ...verdictExtrasOf(verdict.evaluations, decidingAction),
           });
+          currentChunk = verdict.chunk;
         }
 
-        currentChunk = workingChunk;
-      }
-
-      // In hold mode a text delta waits for the final verdict.
-      if (hold && chunk.type === AgentOSResponseChunkType.TEXT_DELTA && !chunk.isFinal) {
-        held.push(currentChunk);
-        continue;
-      }
-
-      // ---------------------------------------------------------------
-      // TOOL_CALL_REQUEST (non-final): the guards that evaluate tool calls
-      // ---------------------------------------------------------------
-      // A block ends the stream with the verdict in place of the chunk, so the
-      // stream never hands a host an actionable call it would execute; in hold
-      // mode the text held before the call is dropped with it.
-      if (isToolCallRequestChunk(chunk) && !chunk.isFinal && toolCallGuards.length > 0) {
-        const verdict = await evaluateToolCall(currentChunk);
-        if (verdict.outcome === 'block') {
+        if (chunk.isFinal && held.length > 0) {
+          // held text is sent only beside the final response the guards judged; a turn that ended in an error drops it unjudged
+          if (currentChunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
+            for (const h of held) yield h;
+          }
           held = [];
-          await notify({ streamId: options.streamId, ...blockVerdictOf(verdict.evaluation), finalText: verdict.evaluation.replacementText ?? null, originalText: null, ...withheldCallsOf(chunk) });
-          yield* blockedOutput(context, verdict.evaluation, options);
-          return;
         }
-        currentChunk = verdict.chunk;
-      }
 
-      // An actionable tool call ends the turn's text for now: in hold mode the
-      // text so far is judged as a final reply before the tool call goes out.
-      if (hold && isActionableToolCallRequestChunk(chunk) && held.length > 0) {
-        const text = held.map((h) => String((h as any).textDelta ?? '')).join('');
-        const synthetic: AgentOSFinalResponseChunk = {
-          type: AgentOSResponseChunkType.FINAL_RESPONSE,
-          streamId: chunk.streamId,
-          gmiInstanceId: chunk.gmiInstanceId,
-          personaId: chunk.personaId,
-          isFinal: true,
-          timestamp: chunk.timestamp,
-          finalResponseText: text,
-          // the plain text a final reply carries, so a guard judges this reply as it judges one
-          finalResponseTextPlain: renderPlainText(text),
-        };
-        const verdict = await evaluateFinal(synthetic);
-        if (verdict.outcome === 'block') {
-          held = [];
-          await notify({ streamId: options.streamId, ...blockVerdictOf(verdict.evaluation), finalText: verdict.evaluation.replacementText ?? null, originalText: text, ...withheldCallsOf(chunk) });
-          yield* blockedOutput(context, verdict.evaluation, options);
-          return;
-        }
-        if (verdict.sanitized) {
-          held = [{ ...(held[0] as any), textDelta: finalTextOf(verdict.chunk) ?? '' }];
-        }
-        for (const h of held) yield h;
-        held = [];
         yield currentChunk;
-        continue;
       }
-
-      // ---------------------------------------------------------------
-      // isFinal chunks: all guardrails participate
-      // ---------------------------------------------------------------
-      if (
-        chunk.isFinal &&
-        (finalSanitizers.length > 0 || finalParallel.length > 0)
-      ) {
-        const originalText = finalTextOf(currentChunk);
-        const verdict = await evaluateFinal(currentChunk);
-        if (verdict.outcome === 'block') {
-          held = [];
-          await notify({ streamId: options.streamId, ...blockVerdictOf(verdict.evaluation), finalText: verdict.evaluation.replacementText ?? null, originalText });
-          yield* blockedOutput(context, verdict.evaluation, options);
-          return;
+      // A stream that ended without a final chunk leaves its held text unjudged; it is dropped, never sent.
+    } finally {
+      if (!streamDone) {
+        options.onCancelPendingRead?.();
+        if (pendingNext && !pendingNextSettled) {
+          await Promise.race([pendingNext.catch(() => undefined), Promise.resolve()]);
         }
-        // the deltas carry the text a sanitizer changed: only the final chunk's text stands
-        if (verdict.sanitized) held = [];
-        await notify({
-          streamId: options.streamId,
-          action: verdict.sanitized ? GuardrailAction.SANITIZE : verdict.worst,
-          finalText: finalTextOf(verdict.chunk),
-          originalText,
-        });
-        currentChunk = verdict.chunk;
-      }
-
-      if (chunk.isFinal && held.length > 0) {
-        // held text is sent only beside the final response the guards judged; a turn that ended in an error drops it unjudged
-        if (currentChunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
-          for (const h of held) yield h;
+        if (pendingNext && !pendingNextSettled) {
+          pendingNext.catch(() => undefined);
+          void Promise.resolve(iterator.return?.()).catch(() => undefined);
+        } else {
+          if (pendingNext) {
+            pendingNext.catch(() => undefined);
+          }
+          await iterator.return?.();
         }
-        held = [];
+      } else if (pendingNext) {
+        pendingNext.catch(() => undefined);
       }
-
-      yield currentChunk;
     }
-    // A stream that ended without a final chunk leaves its held text unjudged; it is dropped, never sent.
   }
 }
 

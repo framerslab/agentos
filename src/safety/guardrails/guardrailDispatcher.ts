@@ -30,6 +30,7 @@
  * );
  * ```
  */
+import { createHash } from 'node:crypto';
 import { uuidv4 } from '../../core/utils/uuid.js';
 import type { AgentOSInput } from '../../api/types/AgentOSInput';
 import {
@@ -43,6 +44,7 @@ import {
   type GuardrailContext,
   type GuardrailEvaluationResult,
   type GuardrailHold,
+  type GuardrailMemoryLookup,
   type GuardrailOutputPayload,
   type IGuardrailService,
 } from './IGuardrailService';
@@ -64,6 +66,44 @@ export function normalizeServices(
     : service
     ? [service]
     : [];
+}
+
+function appendLengthPrefixed(hash: ReturnType<typeof createHash>, value: string): void {
+  hash.update(`${value.length}:`);
+  hash.update(value);
+  hash.update(';');
+}
+
+/**
+ * Compute a collision-free, length-prefixed SHA-256 evidence digest over full `memoryContext`,
+ * all `ragSources` (`id` and full `content`), and all `recentHistory` entries (`role` and full `content`).
+ *
+ * **Stage-A Preflight Reuse Rule:** `PremiseTurnCoordinator`, `ParallelGuardrailDispatcher`, and
+ * `gmiSession` reuse an in-flight or settled Stage-A preflight handle if and only if this digest
+ * matches the turn's current evidence. Any replacement of a RAG chunk (even with identical ID and
+ * character length) or edit to an earlier history entry changes the digest and forces a fresh preflight.
+ */
+export function computePreflightEvidenceDigest(
+  memoryContext: string | undefined,
+  ragSources: ReadonlyArray<{ id?: string; content?: string }> | undefined,
+  recentHistory?: ReadonlyArray<{ role: string; content: string }>,
+): string {
+  const hash = createHash('sha256');
+  hash.update('v1|mem|');
+  appendLengthPrefixed(hash, memoryContext ?? '');
+  const rag = ragSources ?? [];
+  hash.update(`rag|${rag.length}|`);
+  for (const chunk of rag) {
+    appendLengthPrefixed(hash, String(chunk.id ?? ''));
+    appendLengthPrefixed(hash, String(chunk.content ?? ''));
+  }
+  const hist = recentHistory ?? [];
+  hash.update(`hist|${hist.length}|`);
+  for (const entry of hist) {
+    appendLengthPrefixed(hash, String(entry.role ?? ''));
+    appendLengthPrefixed(hash, String(entry.content ?? ''));
+  }
+  return hash.digest('hex');
 }
 
 /**
@@ -128,6 +168,9 @@ export interface GuardrailOutputOptions {
   /** True when the reply is a structured/schema-constrained output that sanitizers should not rewrite as prose. */
   structured?: boolean;
 
+  /** Optional scoped read-only lookup into untruncated session history and exact-words / assistant memory. */
+  lookupMemory?: GuardrailMemoryLookup;
+
   /** Caller abort signal combined with each guardrail's deadline signal during output evaluation. */
   abortSignal?: AbortSignal;
 
@@ -137,6 +180,32 @@ export interface GuardrailOutputOptions {
    * refused. An actionable tool call closes the window: the text so far is judged as a final reply before it.
    */
   holdUntilFinal?: boolean;
+
+  /**
+   * When `true` alongside `holdUntilFinal: true`, disables early micro-buffer delta flushing
+   * (including short-reply overflow flushing) while keeping concurrent Stage-A `preflightOutput()` active.
+   * Used when evaluating a non-streamed whole reply or refusal wrapped in a synthetic single-chunk stream.
+   */
+  disableMicroBufferEarlyRelease?: boolean;
+
+  /** True when streaming deltas were already flushed to the caller prior to final output evaluation. */
+  alreadyStreamed?: boolean;
+
+  /** True when streaming deltas flushed specifically because `microBufferMs` expired under `flush_and_flag`. */
+  microBufferExceeded?: boolean;
+
+  /** Pre-started Stage-A preflight states keyed by guardrail service instance. */
+  preflightEntries?: ReadonlyMap<IGuardrailService, GuardrailPreflightEntryState>;
+
+  /** Per-turn premise preflight & pre-commit coordinator shared with `AgentOSOrchestrator`. */
+  premiseCoordinator?: import('../../api/runtime/premiseTurnCoordinator').PremiseTurnCoordinator;
+
+  /**
+   * Optional hook invoked when `wrapOutput` exits early (e.g. consumer `break`) while a speculative
+   * micro-buffer `iterator.next()` read is still in flight, allowing upstream adapters to cancel
+   * their own wrapped source read before `iterator.return()` runs.
+   */
+  onCancelPendingRead?: () => void;
 
   /** Called once with the final verdict on the reply: blocked, sanitized, flagged or allowed. A throw is logged and ignored. */
   onVerdict?: (verdict: GuardrailOutputVerdict) => void | Promise<void>;
@@ -149,6 +218,18 @@ export interface GuardrailOutputOptions {
    * reply the picker lets pass reaches `onVerdict` as flagged or allowed, never as blocked.
    */
   pickBlock?: (evaluations: readonly GuardrailEvaluationResult[]) => GuardrailEvaluationResult | undefined;
+}
+
+/** Pre-started Stage-A preflight state passed into output evaluation when preflight began before streaming. */
+export interface GuardrailPreflightEntryState {
+  /** Resolves to `'release'` or `'hold'` once Stage-A preflight settles or times out. */
+  readonly decisionPromise: Promise<'release' | 'hold'>;
+  /** Latest opaque handle returned by `preflightOutput()`. */
+  readonly getHandle: () => unknown;
+  /** Synthetic fail-closed BLOCK when Stage-A preflight exceeded `config.timeoutMs` or threw under `failClosed`. */
+  readonly getFailureBlock?: () => GuardrailEvaluationResult | undefined;
+  /** True when Stage-A preflight exceeded `config.timeoutMs` or threw under fail-open posture. */
+  readonly isFailedOpen?: () => boolean;
 }
 
 /** The verdict on a reply, as {@link GuardrailOutputOptions.onVerdict} receives it. */
@@ -172,6 +253,10 @@ export interface GuardrailOutputVerdict {
    * and never offers it meanwhile.
    */
   toolCallIds?: string[];
+  /** All final output guardrail evaluations in registration order, when final evaluation ran. */
+  evaluations?: readonly GuardrailEvaluationResult[];
+  /** Closed allowlisted premise verdict extracted from final output evaluations, when present. */
+  premiseGuardVerdict?: import('./builtin/PremiseContradictionGuardrail').PremiseGuardVerdict;
 }
 
 /**

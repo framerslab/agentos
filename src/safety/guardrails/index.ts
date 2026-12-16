@@ -65,6 +65,7 @@ export {
 
 // Guardrail dispatcher functions
 export {
+  computePreflightEvidenceDigest,
   createGuardrailBlockedStream,
   createToolCallGate,
   evaluateInputGuardrails,
@@ -77,6 +78,7 @@ export {
   type GuardrailOutcome,
   type GuardrailOutputOptions,
   type GuardrailOutputVerdict,
+  type GuardrailPreflightEntryState,
   type GuardrailToolCallGate,
   type ModerationEvaluation,
   wrapOutputGuardrails,
@@ -86,6 +88,9 @@ export {
 export {
   assertRequiredGuardrails,
   checkRequiredGuardrails,
+  preflightFailureBlockOf,
+  settledPreflight,
+  unwrapGuardrailService,
   withModerationPosture,
   withRequiredPosture,
   type ActiveGuardrail,

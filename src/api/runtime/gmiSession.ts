@@ -46,13 +46,28 @@ import { GmiTurnFolder, streamFromGmiTurn } from './gmiResults.js';
 import { stepToTranscript, transcriptToConversation } from './gmiTranscript.js';
 import { observeWithoutWaiting } from './memoryObserveFailures.js';
 import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryShownItem, type MemoryWriteEntry, type MemoryWriteRecord } from './memoryWriteRecord.js';
-import { beginTurnGuards, contentWithTurnText, type TurnGuards } from './textGuardrails.js';
+import { beginTurnGuards, contentWithTurnText, type TurnGuards, type TurnPreflightSession } from './textGuardrails.js';
 import { withPremiseTurnContext, type PremiseTurnContext } from './premiseTurnContext.js';
-import type { IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
+import type { GuardrailMemoryLookup, IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
+import { computePreflightEvidenceDigest } from '../../safety/guardrails/guardrailDispatcher.js';
+import {
+  mergePremiseGuardOutcome,
+  type TurnPremiseGuardOutcome,
+} from '../../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
+import type { RagRetrievedChunk } from '../../cognition/rag/IRetrievalAugmentor.js';
 import { hostApplicationNote } from './applicationNote.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
 const MAX_GUARDRAIL_RECENT_HISTORY = 16;
+
+function isJsonResponseFormatOption(format: unknown): boolean {
+  if (format === 'json_object' || format === 'json_schema') return true;
+  if (typeof format === 'object' && format !== null) {
+    const t = (format as { type?: unknown }).type;
+    return t === 'json_object' || t === 'json_schema';
+  }
+  return false;
+}
 
 /** Bounded tail of prior user/assistant transcript turns for output guardrail evidence. */
 function recentHistoryOf(messages: readonly SessionTranscriptMessage[]): ReadonlyArray<{ role: string; content: string }> {
@@ -599,6 +614,8 @@ export async function* runGmiTurn(
   let keepFilings: ((verdict: FilingVerdict) => void) | undefined;
   // The turn's usage ledger writes, awaited before the turn ends.
   const ledgerWrites: Array<Promise<void>> = [];
+  // Hoisted so `finally` can abort/drain detached Stage-A/Stage-B verifier work before releasing `TurnLock`.
+  let guards: TurnGuards | undefined;
   const validation = turn.validation;
   let repairsLeft = validation?.maxRetries ?? 0;
   let validationFailure: { error: unknown } | undefined;
@@ -640,7 +657,6 @@ export async function* runGmiTurn(
     const recentHistory = recentHistoryOf(priorMessages);
 
     // The turn's guards: the agent's own, from its extension packs, then the call's. Each set is a run of its own.
-    let guards: TurnGuards | undefined;
     if (deps.guardServices || turn.guards) {
       // A turn stopped while it waited for the lock ends here: its input reaches no guard.
       turn.abortSignal?.throwIfAborted();
@@ -750,6 +766,66 @@ export async function* runGmiTurn(
     const turnSoul = heldSoul?.view ?? deps.soulMemory;
     // The host's note as the GMI sends it: trimmed, and none when blank.
     const applicationNote = hostApplicationNote(turn.applicationNote);
+    const hasJsonResponseFormat = isJsonResponseFormatOption(turn.options?.responseFormat);
+    const turnStructured =
+      turn.responseSchema !== undefined || turn.schemaInstruction !== undefined || hasJsonResponseFormat;
+
+    let activePreflight:
+      | {
+          memoryDigest: string;
+          session: TurnPreflightSession;
+          ragSources?: RagRetrievedChunk[];
+          lookupMemory?: GuardrailMemoryLookup;
+        }
+      | undefined;
+    let turnPremiseGuardOutcome: TurnPremiseGuardOutcome | undefined;
+
+    const startOrReuseTurnPreflight = (info: {
+      memoryContext?: string;
+      ragSources?: RagRetrievedChunk[];
+      providerId?: string;
+      modelId?: string;
+      lookupMemory?: GuardrailMemoryLookup;
+    }): void => {
+      if (!turnJudgesOutput || !guards?.startPreflight) return;
+      const combinedMemory =
+        [info.memoryContext, memoryContext]
+          .filter((part): part is string => typeof part === 'string' && part.length > 0)
+          .join('\n\n') || undefined;
+      const digest = computePreflightEvidenceDigest(combinedMemory, info.ragSources, recentHistory);
+      if (activePreflight && activePreflight.memoryDigest === digest) {
+        if (info.lookupMemory && !activePreflight.lookupMemory) {
+          activePreflight.lookupMemory = info.lookupMemory;
+        }
+        return;
+      }
+      const earlyTurnCtx: PremiseTurnContext = {
+        ...(turn.budget ? { budget: turn.budget } : {}),
+        ...(deps.ledger ? { usageLedger: deps.ledger } : {}),
+        ...(usageAccount.accountIdOf ? { accountIdOf: usageAccount.accountIdOf } : {}),
+        onUsage: deps.onUsage,
+        ...(info.providerId ? { providerId: info.providerId } : {}),
+        ...(info.modelId ? { modelId: info.modelId } : {}),
+      };
+      const session = withPremiseTurnContext(earlyTurnCtx, () =>
+        guards!.startPreflight!({
+          userMessage: userText,
+          ...(combinedMemory ? { memoryContext: combinedMemory } : {}),
+          ...(info.ragSources && info.ragSources.length > 0 ? { ragSources: info.ragSources } : {}),
+          ...(recentHistory.length > 0 ? { recentHistory } : {}),
+          ...(turnStructured ? { structured: true } : {}),
+          ...(info.lookupMemory ? { lookupMemory: info.lookupMemory } : {}),
+          ...(turn.abortSignal ? { abortSignal: turn.abortSignal } : {}),
+        }),
+      );
+      activePreflight = {
+        memoryDigest: digest,
+        session,
+        ...(info.ragSources && info.ragSources.length > 0 ? { ragSources: info.ragSources } : {}),
+        ...(info.lookupMemory ? { lookupMemory: info.lookupMemory } : {}),
+      };
+    };
+
     const turnInput: GMITurnInput = {
       interactionId: `turn-${randomUUID()}`,
       userId: deps.userId,
@@ -760,16 +836,33 @@ export async function* runGmiTurn(
       content: input as GMITurnInput['content'],
       metadata: {
         onTurnCommitted: () => folder.markCommitted(),
+        ...(turnJudgesOutput && guards?.startPreflight
+          ? {
+              onMemoryContextReady: (info) => {
+                startOrReuseTurnPreflight(info);
+              },
+            }
+          : {}),
         onTurnReply: validation || guards?.judgesOutput || Boolean(deps.opts.onAfterGeneration) ? (canRepair) => {
           // With no validation, the reply is accepted as the session keeps the last step's text: an output guard's
           // rewrite of it (or the host hook's replacement the guards judged) is what the GMI's own history and memory get.
           if (!validation) {
             const last = folder.steps.at(-1);
-            return { kind: 'accepted', text: last ? folder.stepText(last) : '' };
+            return {
+              kind: 'accepted',
+              text: last ? folder.stepText(last) : '',
+              ...(turnPremiseGuardOutcome ? { premiseGuardOutcome: turnPremiseGuardOutcome } : {}),
+            };
           }
           try {
             const invalid = validation.check(folder);
-            if (!invalid) return { kind: 'accepted', text: folder.replyText() };
+            if (!invalid) {
+              return {
+                kind: 'accepted',
+                text: folder.replyText(),
+                ...(turnPremiseGuardOutcome ? { premiseGuardOutcome: turnPremiseGuardOutcome } : {}),
+              };
+            }
             if (!canRepair || repairsLeft === 0) throw invalid;
             repairsLeft -= 1;
             const last = folder.steps.at(-1);
@@ -777,6 +870,10 @@ export async function* runGmiTurn(
             if (pending?.calls.length) flush();
             pending = undefined;
             folder.startRepair();
+            // Reset assistant quarantine for the fresh schema repair attempt while preserving `quarantineUser`.
+            if (turnPremiseGuardOutcome) {
+              turnPremiseGuardOutcome = { ...turnPremiseGuardOutcome, quarantineAssistant: false };
+            }
             return { kind: 'repair', text, prompt: validationRepairPrompt(invalid) };
           } catch (error) {
             validationFailure = { error };
@@ -803,11 +900,35 @@ export async function* runGmiTurn(
     };
 
     let stepCalls: ToolCallRequest[] = [];
-    // With an enforced output stage active for this turn, a step's text deltas wait here until the step's text has been judged.
+    // With an enforced output stage active for this turn, a step's text deltas wait here until the step's text has been judged
+    // (or flush early via the ~500 ms micro-buffer when every active enforcing output guard implements `preflightOutput()`).
     const holdText = turnHoldsOutput;
     let heldText: GMIOutputChunk[] = [];
+    const preflightSupport =
+      surface === 'streamText' && holdText ? guards?.supportsStreamingPreflightFor?.(userText) : undefined;
+    const canEarlyRelease =
+      Boolean(preflightSupport?.supported) && !validation && !deps.opts.onAfterGeneration;
+
+    type StepMicroBufferState =
+      | 'PreflightPending'
+      | 'MicroBuffering'
+      | 'Passthrough'
+      | 'OverflowFlushed'
+      | 'HoldingForFinal';
+    let stepBufferState: StepMicroBufferState = 'PreflightPending';
+    let stepFirstDeltaAt: number | undefined;
+    let stepAlreadyStreamed = false;
+    let stepMicroBufferExceeded = false;
+
+    const resetStepBufferState = (): void => {
+      stepBufferState = 'PreflightPending';
+      stepFirstDeltaAt = undefined;
+      stepAlreadyStreamed = false;
+      stepMicroBufferExceeded = false;
+    };
+
     // The GMI's output, the generator's return value, carries the turn's recall capture to the result.
-    for await (const chunk of withReturn(gmi.processTurnStream(turnInput), (output) => {
+    const gmiStream = withReturn(gmi.processTurnStream(turnInput), (output) => {
       if (!output || (providerShownInTurn.size === 0 && providerShownInStep.length === 0)) {
         folder.finish(output);
         return;
@@ -822,134 +943,367 @@ export async function* runGmiTurn(
         ...(when ? { at: when } : {}),
       }));
       folder.finish({ ...output, memoryShown: [...(output.memoryShown ?? []), ...providerItems] });
-    })) {
-      folder.push(chunk);
-      // The text a judged step delivers, yielded before the step's own chunk.
-      let released: GMIOutputChunk[] = [];
-      if (holdText && chunk.type === GMIOutputChunkType.TEXT_DELTA) {
-        heldText.push(chunk);
-        continue;
+    });
+
+    const gmiIterator = gmiStream[Symbol.asyncIterator]();
+    let pendingGmiNext: Promise<IteratorResult<GMIOutputChunk, void>> | undefined;
+    let pendingGmiNextSettled = false;
+    let gmiStreamDone = false;
+
+    const takeGmiNext = (): Promise<IteratorResult<GMIOutputChunk, void>> => {
+      if (!pendingGmiNext) {
+        pendingGmiNextSettled = false;
+        pendingGmiNext = gmiIterator.next().then(
+          (res) => {
+            pendingGmiNextSettled = true;
+            return res;
+          },
+          (err) => {
+            pendingGmiNextSettled = true;
+            throw err;
+          },
+        );
       }
-      switch (chunk.type) {
-        case GMIOutputChunkType.TOOL_CALL_REQUEST:
-          stepCalls.push(...((chunk.content as ToolCallRequest[]) ?? []));
-          break;
-        case GMIOutputChunkType.STEP_FINISHED: {
-          for (const item of providerShownInStep) providerShownInTurn.add(item);
-          providerShownInStep = [];
-          flush();
-          const step = chunk.content as StepFinishedChunkPayload;
-          await afterGeneration(deps.opts, folder, step, stepCalls, turn.abortSignal);
-          pending = { step, calls: stepCalls, results: [] };
-          stepCalls = [];
-          ledgerWrites.push(
-            meterCall(deps.ledger, surface, {
-              providerId: step.providerId,
-              modelId: step.modelId,
-              usage: step.usage,
-              hop: step.hop,
-              // A schema answer is the step's reply, whatever stop reason carried it.
-              finishReason: step.structuredOutput !== undefined ? 'stop' : normalizeStreamFinishReason(step.finishReason),
-              startedAt: callStartedAt,
-            }, usageAccount),
-          );
-          chargeBudget(turn.budget, step.providerId, step.modelId, step.usage, 'gmi.step');
-          if (turnJudgesOutput && guards) {
-            // The output stage, over the step's text as the result reports it (after the host's hook), while the GMI
-            // waits before its commit point: a stop ends the turn here, and nothing of it is kept or filed.
-            const text = folder.stepText(step);
-            const spent = folder.totalUsage();
-            const combinedMemoryContext = [step.memoryContext, memoryContext]
-              .filter((part): part is string => typeof part === 'string' && part.length > 0)
-              .join('\n\n') || undefined;
-            const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
-            const replyEvidence = {
-              userMessage: userText,
-              ...(combinedMemoryContext ? { memoryContext: combinedMemoryContext } : {}),
-              ...(recentHistory.length > 0 ? { recentHistory } : {}),
-              ...(schemaTurn ? { structured: true } : {}),
-              ...(turn.abortSignal ? { abortSignal: turn.abortSignal } : {}),
-            };
-            const premiseTurnCtx: PremiseTurnContext = {
-              ...(turn.budget ? { budget: turn.budget } : {}),
-              ...(deps.ledger ? { usageLedger: deps.ledger } : {}),
-              ...(usageAccount.accountIdOf ? { accountIdOf: usageAccount.accountIdOf } : {}),
-              onUsage: deps.onUsage,
-              ...(step.providerId ? { providerId: step.providerId } : {}),
-              ...(step.modelId ? { modelId: step.modelId } : {}),
-            };
-            let delivered = text;
-            try {
-              if (text) {
-                // A schema answer (the step's structured output, or the JSON a schema turn asks for) is checked as
-                // written: a guard's rewrite of it stops the turn.
-                const judged = await untilStopped(
-                  withPremiseTurnContext(premiseTurnCtx, () => guards.judgeReply(text, !schemaTurn, spent, replyEvidence)),
-                  turn.abortSignal,
-                );
-                if (judged.kind === 'stopped') throw judged.error;
-                if (judged.text !== undefined) {
-                  folder.overrideStepText(step.stepIndex, judged.text);
-                  delivered = judged.text;
-                }
-              }
-              // The model's refusal message is text the model wrote: judged as the reply is, and never rewritten.
-              if (step.refused === true && step.refusal) {
-                const judged = await untilStopped(
-                  withPremiseTurnContext(premiseTurnCtx, () => guards.judgeReply(step.refusal!, false, spent, { ...replyEvidence, structured: true })),
-                  turn.abortSignal,
-                );
-                if (judged.kind === 'stopped') throw judged.error;
-              }
-            } catch (error) {
-              guardStopped = error instanceof GuardrailStopError;
-              // A step whose judgment did not finish (a guard's stop, the turn's abort, a guard that failed) reaches no
-              // result and no history: its text is withheld (a stream's text resolves after the stop), and no pending
-              // step of it is left for the turn's end to write.
-              folder.withholdStep(step.stepIndex);
-              pending = undefined;
-              throw error;
-            }
-            if (holdText) {
-              // The held deltas go out as they came when they are the judged text; else the judged text, as one piece.
-              const streamed = heldText.map((held) => String(held.content ?? '')).join('');
-              released = streamed === delivered
-                ? heldText
-                : delivered ? [{ type: GMIOutputChunkType.TEXT_DELTA, content: delivered, interactionId: chunk.interactionId, timestamp: new Date() }] : [];
+      return pendingGmiNext;
+    };
+
+    try {
+      while (true) {
+        let chunk: GMIOutputChunk;
+        if (
+          canEarlyRelease &&
+          stepBufferState === 'MicroBuffering' &&
+          heldText.length > 0 &&
+          activePreflight !== undefined
+        ) {
+          const activeNext = takeGmiNext();
+          type GmiRace =
+            | { kind: 'next'; res: IteratorResult<GMIOutputChunk, void> }
+            | { kind: 'preflight'; decision: 'release' | 'hold' }
+            | { kind: 'overflow' };
+
+          let overflowTimer: ReturnType<typeof setTimeout> | undefined;
+          const competitors: Array<Promise<GmiRace>> = [
+            activeNext.then((res) => ({ kind: 'next' as const, res })),
+            activePreflight.session.decisionPromise.then((decision) => ({ kind: 'preflight' as const, decision })),
+          ];
+          if (preflightSupport!.microBufferOverflow === 'flush_and_flag') {
+            const remainingMs = Math.max(
+              0,
+              (stepFirstDeltaAt ?? Date.now()) + preflightSupport!.microBufferMs - Date.now(),
+            );
+            competitors.push(
+              new Promise<GmiRace>((resolve) => {
+                overflowTimer = setTimeout(() => resolve({ kind: 'overflow' }), remainingMs);
+              }),
+            );
+          }
+
+          let winner: GmiRace;
+          try {
+            winner = await untilStopped(Promise.race(competitors), turn.abortSignal);
+          } finally {
+            if (overflowTimer !== undefined) clearTimeout(overflowTimer);
+          }
+
+          if (winner.kind === 'preflight') {
+            if (winner.decision === 'release') {
+              stepBufferState = 'Passthrough';
+              stepAlreadyStreamed = true;
+              for (const h of heldText) yield h;
               heldText = [];
+            } else {
+              stepBufferState = 'HoldingForFinal';
+            }
+            continue;
+          }
+
+          if (winner.kind === 'overflow') {
+            stepBufferState = 'OverflowFlushed';
+            stepAlreadyStreamed = true;
+            stepMicroBufferExceeded = true;
+            for (const h of heldText) yield h;
+            heldText = [];
+            continue;
+          }
+
+          pendingGmiNext = undefined;
+          pendingGmiNextSettled = false;
+          if (winner.res.done) {
+            gmiStreamDone = true;
+            break;
+          }
+          chunk = winner.res.value;
+        } else {
+          const nextRes = await untilStopped(takeGmiNext(), turn.abortSignal);
+          pendingGmiNext = undefined;
+          pendingGmiNextSettled = false;
+          if (nextRes.done) {
+            gmiStreamDone = true;
+            break;
+          }
+          chunk = nextRes.value;
+        }
+
+        folder.push(chunk);
+        // The text a judged step delivers, yielded before the step's own chunk.
+        let released: GMIOutputChunk[] = [];
+        if (holdText && chunk.type === GMIOutputChunkType.TEXT_DELTA) {
+          if (!canEarlyRelease) {
+            heldText.push(chunk);
+            continue;
+          }
+          if (!activePreflight) {
+            startOrReuseTurnPreflight({});
+          }
+          const settledDecision = activePreflight?.session.settledDecision();
+          if (stepBufferState === 'PreflightPending' || stepBufferState === 'MicroBuffering') {
+            if (settledDecision === 'release') {
+              stepBufferState = 'Passthrough';
+            } else if (settledDecision === 'hold') {
+              stepBufferState = 'HoldingForFinal';
             }
           }
-          callStartedAt = Date.now();
-          break;
+          if (stepBufferState === 'Passthrough' || stepBufferState === 'OverflowFlushed') {
+            stepAlreadyStreamed = true;
+            if (heldText.length > 0) {
+              for (const h of heldText) yield h;
+              heldText = [];
+            }
+            yield chunk;
+            continue;
+          }
+          if (stepBufferState === 'PreflightPending') {
+            stepFirstDeltaAt = Date.now();
+            stepBufferState = 'MicroBuffering';
+          }
+          heldText.push(chunk);
+          continue;
         }
-        case GMIOutputChunkType.TOOL_RESULT:
-          pending?.results.push(chunk.content as ToolResultChunkPayload);
-          callStartedAt = Date.now();
-          break;
-        case GMIOutputChunkType.USAGE_UPDATE: {
-          // A failed attempt that was billed (before any output, or a step that failed after it): no step carries it.
-          const meta = chunk.metadata as { attemptFailed?: boolean; providerId?: string; modelId?: string; hop?: number } | undefined;
-          if (meta?.attemptFailed) {
+        switch (chunk.type) {
+          case GMIOutputChunkType.TOOL_CALL_REQUEST:
+            if (stepBufferState === 'MicroBuffering' || stepBufferState === 'PreflightPending') {
+              stepBufferState = 'HoldingForFinal';
+            }
+            stepCalls.push(...((chunk.content as ToolCallRequest[]) ?? []));
+            break;
+          case GMIOutputChunkType.STEP_FINISHED: {
+            for (const item of providerShownInStep) providerShownInTurn.add(item);
+            providerShownInStep = [];
+            flush();
+            const step = chunk.content as StepFinishedChunkPayload;
+            await afterGeneration(deps.opts, folder, step, stepCalls, turn.abortSignal);
+            pending = { step, calls: stepCalls, results: [] };
+            stepCalls = [];
             ledgerWrites.push(
               meterCall(deps.ledger, surface, {
-                providerId: meta.providerId,
-                modelId: meta.modelId,
-                usage: chunk.content,
-                hop: meta.hop,
-                finishReason: 'error',
+                providerId: step.providerId,
+                modelId: step.modelId,
+                usage: step.usage,
+                hop: step.hop,
+                // A schema answer is the step's reply, whatever stop reason carried it.
+                finishReason: step.structuredOutput !== undefined ? 'stop' : normalizeStreamFinishReason(step.finishReason),
                 startedAt: callStartedAt,
               }, usageAccount),
             );
-            chargeBudget(turn.budget, meta.providerId, meta.modelId, chunk.content, 'gmi.step');
+            chargeBudget(turn.budget, step.providerId, step.modelId, step.usage, 'gmi.step');
+
+            // ShortReplyRace: fast/short reply reached STEP_FINISHED while MicroBuffering is still waiting on Stage A.
+            if (
+              canEarlyRelease &&
+              stepBufferState === 'MicroBuffering' &&
+              heldText.length > 0 &&
+              activePreflight !== undefined
+            ) {
+              if (preflightSupport!.microBufferOverflow === 'flush_and_flag') {
+                const remainingMs = Math.max(
+                  0,
+                  (stepFirstDeltaAt ?? Date.now()) + preflightSupport!.microBufferMs - Date.now(),
+                );
+                let shortTimer: ReturnType<typeof setTimeout> | undefined;
+                type ShortGmiRace =
+                  | { kind: 'preflight'; decision: 'release' | 'hold' }
+                  | { kind: 'overflow' };
+                let shortWinner: ShortGmiRace;
+                try {
+                  shortWinner = await untilStopped(
+                    Promise.race([
+                      activePreflight.session.decisionPromise.then((decision) => ({
+                        kind: 'preflight' as const,
+                        decision,
+                      })),
+                      new Promise<ShortGmiRace>((resolve) => {
+                        shortTimer = setTimeout(() => resolve({ kind: 'overflow' }), remainingMs);
+                      }),
+                    ]),
+                    turn.abortSignal,
+                  );
+                } finally {
+                  if (shortTimer !== undefined) clearTimeout(shortTimer);
+                }
+
+                if (shortWinner.kind === 'preflight') {
+                  if (shortWinner.decision === 'release') {
+                    stepBufferState = 'Passthrough';
+                    stepAlreadyStreamed = true;
+                    for (const h of heldText) yield h;
+                    heldText = [];
+                  } else {
+                    stepBufferState = 'HoldingForFinal';
+                  }
+                } else {
+                  stepBufferState = 'OverflowFlushed';
+                  stepAlreadyStreamed = true;
+                  stepMicroBufferExceeded = true;
+                  for (const h of heldText) yield h;
+                  heldText = [];
+                }
+              } else {
+                stepBufferState = 'HoldingForFinal';
+              }
+            }
+            if (turnJudgesOutput && guards) {
+              // The output stage, over the step's text as the result reports it (after the host's hook), while the GMI
+              // waits before its commit point: a stop ends the turn here, and nothing of it is kept or filed.
+              const text = folder.stepText(step);
+              const spent = folder.totalUsage();
+              const combinedMemoryContext = [step.memoryContext, memoryContext]
+                .filter((part): part is string => typeof part === 'string' && part.length > 0)
+                .join('\n\n') || undefined;
+              const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
+              const isStructuredReply = schemaTurn || hasJsonResponseFormat;
+              const stepDigest = computePreflightEvidenceDigest(
+                combinedMemoryContext,
+                activePreflight?.ragSources,
+                recentHistory,
+              );
+              const matchingPreflight =
+                activePreflight && activePreflight.memoryDigest === stepDigest
+                  ? activePreflight.session
+                  : undefined;
+              const replyEvidence = {
+                userMessage: userText,
+                ...(combinedMemoryContext ? { memoryContext: combinedMemoryContext } : {}),
+                ...(activePreflight?.ragSources ? { ragSources: activePreflight.ragSources } : {}),
+                ...(recentHistory.length > 0 ? { recentHistory } : {}),
+                ...(isStructuredReply ? { structured: true } : {}),
+                ...(activePreflight?.lookupMemory ? { lookupMemory: activePreflight.lookupMemory } : {}),
+                ...(stepAlreadyStreamed ? { alreadyStreamed: true } : {}),
+                ...(stepMicroBufferExceeded ? { microBufferExceeded: true } : {}),
+                ...(matchingPreflight ? { preflightSession: matchingPreflight } : {}),
+                ...(turn.abortSignal ? { abortSignal: turn.abortSignal } : {}),
+              };
+              const premiseTurnCtx: PremiseTurnContext = {
+                ...(turn.budget ? { budget: turn.budget } : {}),
+                ...(deps.ledger ? { usageLedger: deps.ledger } : {}),
+                ...(usageAccount.accountIdOf ? { accountIdOf: usageAccount.accountIdOf } : {}),
+                onUsage: deps.onUsage,
+                ...(step.providerId ? { providerId: step.providerId } : {}),
+                ...(step.modelId ? { modelId: step.modelId } : {}),
+              };
+              let delivered = text;
+              try {
+                if (text) {
+                  // A schema or JSON-format answer (the step's structured output, or the JSON a schema / responseFormat turn asks for)
+                  // is checked as written: a guard's rewrite of it stops the turn.
+                  const judged = await untilStopped(
+                    withPremiseTurnContext(premiseTurnCtx, () => guards!.judgeReply(text, !isStructuredReply, spent, replyEvidence)),
+                    turn.abortSignal,
+                  );
+                  if (judged.kind === 'stopped') throw judged.error;
+                  turnPremiseGuardOutcome = mergePremiseGuardOutcome(
+                    turnPremiseGuardOutcome,
+                    judged.premiseGuardOutcome,
+                  );
+                  if (judged.text !== undefined) {
+                    folder.overrideStepText(step.stepIndex, judged.text);
+                    delivered = judged.text;
+                  }
+                }
+                // The model's refusal message is text the model wrote: judged as the reply is, and never rewritten.
+                if (step.refused === true && step.refusal) {
+                  const judged = await untilStopped(
+                    withPremiseTurnContext(premiseTurnCtx, () => guards!.judgeReply(step.refusal!, false, spent, { ...replyEvidence, structured: true })),
+                    turn.abortSignal,
+                  );
+                  if (judged.kind === 'stopped') throw judged.error;
+                  turnPremiseGuardOutcome = mergePremiseGuardOutcome(
+                    turnPremiseGuardOutcome,
+                    judged.premiseGuardOutcome,
+                  );
+                }
+              } catch (error) {
+                guardStopped = error instanceof GuardrailStopError;
+                // A step whose judgment did not finish (a guard's stop, the turn's abort, a guard that failed) reaches no
+                // result and no history: its text is withheld (a stream's text resolves after the stop), and no pending
+                // step of it is left for the turn's end to write.
+                folder.withholdStep(step.stepIndex);
+                pending = undefined;
+                throw error;
+              }
+              if (holdText) {
+                if (stepAlreadyStreamed) {
+                  heldText = [];
+                } else {
+                  // The held deltas go out as they came when they are the judged text; else the judged text, as one piece.
+                  const streamed = heldText.map((held) => String(held.content ?? '')).join('');
+                  released = streamed === delivered
+                    ? heldText
+                    : delivered ? [{ type: GMIOutputChunkType.TEXT_DELTA, content: delivered, interactionId: chunk.interactionId, timestamp: new Date() }] : [];
+                  heldText = [];
+                }
+              }
+            }
+            resetStepBufferState();
             callStartedAt = Date.now();
+            break;
           }
-          break;
+          case GMIOutputChunkType.TOOL_RESULT:
+            pending?.results.push(chunk.content as ToolResultChunkPayload);
+            callStartedAt = Date.now();
+            break;
+          case GMIOutputChunkType.USAGE_UPDATE: {
+            // A failed attempt that was billed (before any output, or a step that failed after it): no step carries it.
+            const meta = chunk.metadata as { attemptFailed?: boolean; providerId?: string; modelId?: string; hop?: number } | undefined;
+            if (meta?.attemptFailed) {
+              ledgerWrites.push(
+                meterCall(deps.ledger, surface, {
+                  providerId: meta.providerId,
+                  modelId: meta.modelId,
+                  usage: chunk.content,
+                  hop: meta.hop,
+                  finishReason: 'error',
+                  startedAt: callStartedAt,
+                }, usageAccount),
+              );
+              chargeBudget(turn.budget, meta.providerId, meta.modelId, chunk.content, 'gmi.step');
+              callStartedAt = Date.now();
+            }
+            break;
+          }
+          default:
+            break;
         }
-        default:
-          break;
+        for (const held of released) yield held;
+        yield chunk;
       }
-      for (const held of released) yield held;
-      yield chunk;
+    } finally {
+      if (!gmiStreamDone) {
+        if (pendingGmiNext && !pendingGmiNextSettled) {
+          await Promise.race([pendingGmiNext.catch(() => undefined), Promise.resolve()]);
+        }
+        if (pendingGmiNext && !pendingGmiNextSettled) {
+          pendingGmiNext.catch(() => undefined);
+          void Promise.resolve(gmiIterator.return?.()).catch(() => undefined);
+        } else {
+          if (pendingGmiNext) {
+            pendingGmiNext.catch(() => undefined);
+          }
+          await gmiIterator.return?.();
+        }
+      } else if (pendingGmiNext) {
+        pendingGmiNext.catch(() => undefined);
+      }
     }
     if (validationFailure) throw validationFailure.error;
     flush();
@@ -997,6 +1351,12 @@ export async function* runGmiTurn(
       }
       const usage = folder.totalUsage();
       if (usage.totalTokens > 0 || usage.promptTokens > 0 || usage.completionTokens > 0) deps.onUsage(usage);
+      // Cancel any still-in-flight detached preflight tasks (e.g. when a stream consumer broke early)
+      // and drain all pending Stage-A/Stage-B verifier promises & ledger writes before releasing TurnLock.
+      guards?.abortPending?.();
+      if (guards?.drainPending) {
+        await guards.drainPending();
+      }
       // The ledger holds the turn before the turn ends, as it holds a call before
       // generateText returns: with the ledger enabled, usage() reads it alone, and
       // a process that exits once the call returns keeps the turn's rows.
