@@ -1640,9 +1640,13 @@ export class AgentOS implements IAgentOS {
     personaId: string | undefined,
   ): { responseFormat?: unknown; customModelParams?: Record<string, unknown> } | undefined {
     if (!personaId) return undefined;
-    return this.gmiManager?.getPersonaDefinition?.(personaId)?.defaultModelCompletionOptions as
-      | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
-      | undefined;
+    try {
+      return this.gmiManager?.getPersonaDefinition?.(personaId)?.defaultModelCompletionOptions as
+        | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+        | undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async registerConfigGuardrailService(context: ExtensionLifecycleContext): Promise<void> {

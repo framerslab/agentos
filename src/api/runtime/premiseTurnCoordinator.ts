@@ -66,17 +66,17 @@ export function isTurnOrPersonaStructured(
   if (
     processingOptions?.customModelParams &&
     typeof processingOptions.customModelParams === 'object' &&
-    'response_format' in processingOptions.customModelParams
+    processingOptions.customModelParams.response_format !== undefined
   ) {
     return isJsonResponseFormatOption(processingOptions.customModelParams.response_format);
   }
-  if (processingOptions && 'responseFormat' in processingOptions) {
+  if (processingOptions?.responseFormat !== undefined) {
     return isJsonResponseFormatOption(processingOptions.responseFormat);
   }
   if (
     personaDefaultCompletionOptions?.customModelParams &&
     typeof personaDefaultCompletionOptions.customModelParams === 'object' &&
-    'response_format' in personaDefaultCompletionOptions.customModelParams
+    personaDefaultCompletionOptions.customModelParams.response_format !== undefined
   ) {
     return isJsonResponseFormatOption(
       personaDefaultCompletionOptions.customModelParams.response_format,

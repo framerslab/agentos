@@ -1521,9 +1521,16 @@ export class ExternalToolResultHandler {
     toolCalls: ToolCallRequest[],
     rationale?: string,
   ): AgentOSPendingExternalToolRequest {
-    const personaDefaults = streamContext.gmi.getPersona?.()?.defaultModelCompletionOptions as
+    let personaDefaults:
       | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
       | undefined;
+    try {
+      personaDefaults = streamContext.gmi?.getPersona?.()?.defaultModelCompletionOptions as
+        | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+        | undefined;
+    } catch {
+      personaDefaults = undefined;
+    }
     const isStructured = isTurnOrPersonaStructured(streamContext.processingOptions, personaDefaults);
     return {
       streamId: agentOSStreamId,

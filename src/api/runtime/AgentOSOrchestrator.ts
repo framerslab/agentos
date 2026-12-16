@@ -531,9 +531,16 @@ export class AgentOSOrchestrator {
   } | null {
     const ctx = this.activeStreamContexts.get(streamId);
     if (!ctx) return null;
-    const personaDefaults = ctx.gmi.getPersona?.()?.defaultModelCompletionOptions as
+    let personaDefaults:
       | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
       | undefined;
+    try {
+      personaDefaults = ctx.gmi?.getPersona?.()?.defaultModelCompletionOptions as
+        | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+        | undefined;
+    } catch {
+      personaDefaults = undefined;
+    }
     return {
       userId: ctx.userId,
       sessionId: ctx.sessionId,
