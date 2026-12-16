@@ -1362,6 +1362,20 @@ export class GMI implements IGMI {
    *   `estimateTokenCount`, or its count failed or was not a finite number of at least 0 (one reasoning-trace
    *   warning), so the prompt is built with nothing reserved.
    */
+  private effectiveSentResponseFormatOf(
+    providerId: string | undefined,
+    responseFormat: ModelCompletionOptions['responseFormat'] | undefined,
+    passthrough: ModelCompletionOptions['customModelParams'] | undefined,
+  ): unknown {
+    const given = passthrough && typeof passthrough === 'object' ? (passthrough as Record<string, unknown>) : undefined;
+    const asSent = providerId === undefined ? { params: given, atRoot: false } : customModelParamsAsSent(providerId, given);
+    const sentPassthrough = asSent.params && Object.keys(asSent.params).length > 0 ? asSent.params : undefined;
+    if (asSent.atRoot && jsonOrEmpty(sentPassthrough) !== '' && sentPassthrough?.response_format !== undefined) {
+      return sentPassthrough.response_format;
+    }
+    return responseFormat;
+  }
+
   private async reservedTokensOf(
     providerId: string | undefined,
     modelId: string,
@@ -2568,7 +2582,7 @@ export class GMI implements IGMI {
       let safetyBreak = 0;
       const maxToolLoopIterations = this.config.maxToolLoopIterations ?? 5;
       const checkTurnReply = turnInput.metadata?.onTurnReply;
-      let replyCheck: ReturnType<NonNullable<typeof checkTurnReply>> | undefined;
+      let replyCheck: Awaited<ReturnType<NonNullable<typeof checkTurnReply>>> | undefined;
       let schemaRepairPrompt: string | undefined;
       // Prompt-cache diagnostics run through the turn's steps as they run through
       // generateText's: the first step compares against the message the turn (or
@@ -2946,6 +2960,8 @@ export class GMI implements IGMI {
         // The history the attempt's prompt left out, set with each hop's prompt; the serving hop's is the step's.
         let stepHistoryOmitted: PromptHistoryOmission | undefined;
         let stepMemoryContextText: string | undefined;
+        let stepResponseFormat: unknown;
+        let stepHasConfiguredFormat = false;
 
         // One attempt per hop. A failure before any output moves to the next
         // hop and rebuilds the prompt for that hop's model; after output
@@ -2999,13 +3015,38 @@ export class GMI implements IGMI {
           // The options as this hop is sent them: a fallback entry's replace the turn's. A response schema the gateway
           // lowers replaces the forwarded response format where the gateway says so.
           const hopOptions = resolution ? { ...llmOptions, ...resolution.optionOverrides } : llmOptions;
+          const hopWriterProviderId =
+            modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined;
+          const hopBaseResponseFormat = this.formatReplacedOn(resolution, responseSchema)
+            ? undefined
+            : hopOptions.responseFormat;
+          const hopResponseFormat = this.effectiveSentResponseFormatOf(
+            hopWriterProviderId,
+            hopBaseResponseFormat,
+            hopOptions.customModelParams,
+          );
+          const hopHasConfiguredFormat =
+            hopResponseFormat !== undefined ||
+            llmOptions.responseFormat !== undefined ||
+            Boolean(
+              llmOptions.customModelParams &&
+                typeof llmOptions.customModelParams === 'object' &&
+                'response_format' in (llmOptions.customModelParams as Record<string, unknown>),
+            ) ||
+            Boolean(
+              hopOptions.customModelParams &&
+                typeof hopOptions.customModelParams === 'object' &&
+                'response_format' in (hopOptions.customModelParams as Record<string, unknown>),
+            );
+          stepResponseFormat = hopResponseFormat;
+          stepHasConfiguredFormat = hopHasConfiguredFormat;
           const requestReservedTokens = await this.reservedTokensOf(
-            modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined,
+            hopWriterProviderId,
             modelTargetInfo.modelId,
             this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
             hopSchemaInstruction,
             hopSchemaPayload,
-            this.formatReplacedOn(resolution, responseSchema) ? undefined : hopOptions.responseFormat,
+            hopBaseResponseFormat,
             hopOptions.customModelParams,
             hopOptions.toolChoice,
             promptComponents.conversationHistory,
@@ -3292,7 +3333,55 @@ export class GMI implements IGMI {
           // The usage on the error chunk that ended the step, when it carried one.
           let errorChunkUsage: ModelUsage | undefined;
           try {
-            for await (const chunk of attempt) {
+            // Prime the primary completion stream iterator before firing `onMemoryContextReady` so the primary
+            // request synchronously opens its provider stream (and initiates metered reservation) ahead of any
+            // concurrent Stage-A guardrail preflight call.
+            const attemptIterator = attempt[Symbol.asyncIterator]();
+            let firstStep: Promise<IteratorResult<ModelCompletionResponse>> | undefined = attemptIterator.next();
+            const primedAttempt: AsyncIterable<ModelCompletionResponse> = {
+              [Symbol.asyncIterator]() {
+                return {
+                  next() {
+                    if (firstStep) {
+                      const p = firstStep;
+                      firstStep = undefined;
+                      return p;
+                    }
+                    return attemptIterator.next();
+                  },
+                  return(value?: unknown) {
+                    return attemptIterator.return
+                      ? attemptIterator.return(value)
+                      : Promise.resolve({ value: undefined, done: true as const });
+                  },
+                  throw(err?: unknown) {
+                    return attemptIterator.throw ? attemptIterator.throw(err) : Promise.reject(err);
+                  },
+                };
+              },
+            };
+
+            if ((gatewayAttempt as { refused?: boolean } | undefined)?.refused !== true && !stop.signal.aborted) {
+              try {
+                const effectiveRagSources = lastRagSources ?? continuedTurnSources;
+                turnInput.metadata?.onMemoryContextReady?.({
+                  stepIndex: safetyBreak - 1,
+                  hop: resolution?.hop ?? 0,
+                  ...(stepMemoryContextText !== undefined ? { memoryContext: stepMemoryContextText } : {}),
+                  ...(effectiveRagSources ? { ragSources: effectiveRagSources } : {}),
+                  ...(hopHasConfiguredFormat ? { responseFormat: hopResponseFormat } : {}),
+                  providerId: modelTargetInfo.providerId,
+                  modelId: modelTargetInfo.modelId,
+                });
+              } catch (readyErr) {
+                this.addTraceEntry(
+                  ReasoningEntryType.WARNING,
+                  `onMemoryContextReady callback failed: ${readyErr instanceof Error ? readyErr.message : String(readyErr)}`,
+                );
+              }
+            }
+
+            for await (const chunk of primedAttempt) {
               if (chunk.error) {
                 errorChunkUsage = asUsageReport(chunk.usage);
                 throw new GMIError(`LLM stream error: ${chunk.error.message}`, GMIErrorCode.LLM_PROVIDER_ERROR, chunk.error.details);
@@ -3474,6 +3563,7 @@ export class GMI implements IGMI {
           ...(stepRefusal !== undefined ? { refused: true as const, refusal: stepRefusal } : {}),
           ...(currentIterationThinkingBlocks.length > 0 ? { thinkingBlocks: [...currentIterationThinkingBlocks] } : {}),
           ...(stepMemoryContextText ? { memoryContext: stepMemoryContextText } : {}),
+          ...(stepHasConfiguredFormat ? { responseFormat: stepResponseFormat } : {}),
         };
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
           ...(stepFinishReason ? { finishReason: stepFinishReason } : {}),
@@ -3669,7 +3759,8 @@ export class GMI implements IGMI {
         // A repair continues this turn. Its messages are prompt context only, and the history budget protects them
         // along with the original question and tool results. Only the accepted answer goes to after-turn work.
         if (checkTurnReply && !stop.signal.aborted) {
-          replyCheck = checkTurnReply(true);
+          replyCheck = await checkTurnReply(true, aggregatedResponseText);
+          if (stop.signal.aborted) break main_processing_loop;
           if (replyCheck.kind === 'rejected') break main_processing_loop;
           if (replyCheck.kind === 'repair') {
             if (currentIterationToolCallRequests.length === 0) {
@@ -3694,7 +3785,15 @@ export class GMI implements IGMI {
       if (stop.signal.aborted) {
         throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
       }
-      if (safetyBreak === 0) replyCheck = checkTurnReply?.(false);
+      if (safetyBreak === 0) {
+        replyCheck = await checkTurnReply?.(false, aggregatedResponseText);
+        if (stop.signal.aborted) {
+          throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
+        }
+        if (replyCheck?.kind === 'accepted') {
+          aggregatedResponseText = replyCheck.text;
+        }
+      }
       if (replyCheck?.kind === 'rejected') {
         return { isFinal: true, responseText: null, usage: aggregatedUsage };
       }
@@ -3712,10 +3811,17 @@ export class GMI implements IGMI {
       );
       const memoryWrite = synced?.write;
 
-      await this.performPostTurnIngestion(
-        this.stringifyTurnContent(turnInput.content) ?? '',
-        aggregatedResponseText
-      );
+      const turnPremiseOutcome =
+        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
+      const skipPostTurnIngestion =
+        turnPremiseOutcome?.quarantineUser === true ||
+        turnPremiseOutcome?.quarantineAssistant === true;
+      if (!skipPostTurnIngestion) {
+        await this.performPostTurnIngestion(
+          this.stringifyTurnContent(turnInput.content) ?? '',
+          aggregatedResponseText
+        );
+      }
 
       // Check and trigger all metaprompts (turn_interval, event_based, manual).
       // Only user messages count toward turn_interval triggers: tool
@@ -3961,6 +4067,8 @@ export class GMI implements IGMI {
               ? { organizationId: this.reasoningTrace.organizationId }
               : {}),
             ...(options?.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
+            ...(options?.onMemoryContextReady ? { onMemoryContextReady: options.onMemoryContextReady } : {}),
+            ...(options?.onTurnReply ? { onTurnReply: options.onTurnReply } : {}),
             // the note of the turn the results continue, which the caller keeps: this GMI keeps none between calls
             ...(options?.applicationNote ? { applicationNote: options.applicationNote } : {}),
             // and that turn's time, at which the continuation files its reply

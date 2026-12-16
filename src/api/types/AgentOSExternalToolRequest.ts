@@ -14,6 +14,8 @@ export interface AgentOSPendingExternalToolRequest {
   toolCalls: ToolCallRequest[];
   rationale?: string;
   requestedAt: string;
+  /** Whether the paused turn requires a structured / JSON-formatted reply, when true. */
+  structured?: boolean;
 }
 
 /**

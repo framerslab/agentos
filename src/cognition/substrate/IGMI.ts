@@ -23,6 +23,8 @@ import type { HexacoTraitValues } from './personas/hexaco';
 import type { ILearnerSession } from '../learning/types.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
 import type { SoulTurnMemory } from './soulTurnMemory';
+import type { GuardrailMemoryLookup } from '../../safety/guardrails/IGuardrailService';
+import type { TurnPremiseGuardOutcome } from '../../safety/guardrails/builtin/PremiseContradictionGuardrail';
 
 /**
  * Defines the possible moods a GMI can be in, influencing its behavior and responses.
@@ -157,6 +159,31 @@ export interface GMIToolCallGateContext {
  */
 export type GMIToolCallGate = (call: ToolCallRequest, context?: GMIToolCallGateContext) => Promise<GMIToolCallRefusal | null>;
 
+/** Early turn-evidence notification fired once a model step's memory/RAG context and route are ready. */
+export interface GMIMemoryContextReadyInfo {
+  stepIndex: number;
+  hop: number;
+  memoryContext?: string;
+  ragSources?: import('../rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
+  /** Effective `responseFormat` sent to the provider on this hop, when configured or overridden. */
+  responseFormat?: unknown;
+  providerId: string;
+  modelId: string;
+  lookupMemory?: GuardrailMemoryLookup;
+}
+
+/** Pre-commit reply check decision returned synchronously or asynchronously by `onTurnReply`. */
+export type GMITurnReplyDecision =
+  | { kind: 'accepted'; text: string; premiseGuardOutcome?: TurnPremiseGuardOutcome }
+  | { kind: 'repair'; text: string; prompt: string }
+  | { kind: 'rejected' };
+
+/** Pre-commit reply check callback invoked before a turn commits to history and memory persistence. */
+export type GMITurnReplyHook = (
+  canRepair: boolean,
+  draftText?: string,
+) => GMITurnReplyDecision | Promise<GMITurnReplyDecision>;
+
 /**
  * Options for the continuation a tool result starts.
  * @interface GMIToolResultOptions
@@ -183,6 +210,10 @@ export interface GMIToolResultOptions {
    * calls; unset, the reply is filed now.
    */
   turnTime?: number;
+  /** Optional early evidence callback invoked once continuation memory/RAG context and route are ready. @internal */
+  onMemoryContextReady?: (info: GMIMemoryContextReadyInfo) => void;
+  /** Optional sync or async pre-commit reply hook invoked before continuation memory persistence commits. @internal */
+  onTurnReply?: GMITurnReplyHook;
 }
 
 /**
@@ -421,11 +452,10 @@ export interface GMITurnInput {
      * their own session id, which is no user's. A learning layer reads such a turn's user as `null`.
      */
     noTurnUser?: boolean;
+    /** Early evidence notification invoked once step memory/RAG context and serving route are ready. @internal */
+    onMemoryContextReady?: (info: GMIMemoryContextReadyInfo) => void;
     /** Checks a completed reply after the host's generation hook, before the turn commits. @internal */
-    onTurnReply?: (canRepair: boolean) =>
-      | { kind: 'accepted'; text: string }
-      | { kind: 'repair'; text: string; prompt: string }
-      | { kind: 'rejected' };
+    onTurnReply?: GMITurnReplyHook;
     /** Called at the GMI's commit point, before after-turn work starts. @internal */
     onTurnCommitted?: () => void;
     /**
@@ -600,6 +630,8 @@ export interface StepFinishedChunkPayload {
   thinkingBlocks?: ThinkingBlock[];
   /** The assembled cognitive memory block sent on the hop that served this step, if any. */
   memoryContext?: string;
+  /** Effective `responseFormat` sent to the provider on the hop that served this step, when configured or overridden. */
+  responseFormat?: unknown;
 }
 
 /** Content of a TOOL_RESULT chunk. */

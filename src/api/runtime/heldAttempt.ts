@@ -18,12 +18,14 @@ function refusedOutcome(refusal: unknown): CompletionOutcome {
  * turn (`LLM_PROVIDER_ERROR`, the budget's message) without trying a fallback hop.
  */
 export function refusedAttempt(refusal: unknown): CompletionAttempt {
-  return {
+  const attempt: CompletionAttempt = {
     async *[Symbol.asyncIterator]() {
       // Nothing is sent.
     },
     outcome: Promise.resolve(refusedOutcome(refusal)),
   };
+  Object.defineProperty(attempt, 'refused', { value: true });
+  return attempt;
 }
 
 /** What a held attempt saw of its chunks: the last usage, whether output came, and the error chunk that ended it. */

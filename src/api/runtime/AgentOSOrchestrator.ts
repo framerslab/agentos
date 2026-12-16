@@ -65,6 +65,10 @@ import {
 // CapabilityContextAssembler, filterCapabilityDiscoveryResultByDisabledSkills — now used by GMIChunkTransformer
 import { ExternalToolResultHandler } from './ExternalToolResultHandler';
 import { GMIChunkTransformer } from './GMIChunkTransformer';
+import {
+  isTurnOrPersonaStructured,
+  type PremiseTurnCoordinator,
+} from './premiseTurnCoordinator';
 import { TurnExecutionPipeline } from './TurnExecutionPipeline';
 import { gmiToolCallGateFor } from './toolCallGate';
 import { externalToolPauseCalls, streamedRequestForPause, streamsActionableToolCalls } from './externalToolPause';
@@ -267,6 +271,8 @@ export interface AgentOSOrchestratorGuards {
   onContinuationTaken?: (conversationId: string) => void;
   /** Emit internal-only `__guardrailMemoryContext` updates for output guardrails on this stream. */
   emitGuardrailMemory?: boolean;
+  /** Per-turn premise preflight and pre-commit `onTurnReply` coordinator. */
+  premiseCoordinator?: PremiseTurnCoordinator;
 }
 
 type ResolvedAgentOSOrchestratorConfig = Required<
@@ -516,10 +522,37 @@ export class AgentOSOrchestrator {
   }
 
   /** Who a live stream belongs to, for the guardrails that judge its continuation; null once the stream has ended. */
-  public getStreamIdentity(streamId: StreamId): { userId: string; sessionId: string; personaId: string; conversationId: string } | null {
+  public getStreamIdentity(streamId: StreamId): {
+    userId: string;
+    sessionId: string;
+    personaId: string;
+    conversationId: string;
+    structured: boolean;
+  } | null {
     const ctx = this.activeStreamContexts.get(streamId);
     if (!ctx) return null;
-    return { userId: ctx.userId, sessionId: ctx.sessionId, personaId: ctx.personaId, conversationId: ctx.conversationId };
+    let personaDefaults:
+      | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+      | undefined;
+    try {
+      personaDefaults = ctx.gmi?.getPersona?.()?.defaultModelCompletionOptions as
+        | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+        | undefined;
+    } catch {
+      personaDefaults = undefined;
+    }
+    return {
+      userId: ctx.userId,
+      sessionId: ctx.sessionId,
+      personaId: ctx.personaId,
+      conversationId: ctx.conversationId,
+      structured: isTurnOrPersonaStructured(
+        ctx.processingOptions as
+          | { structuredReply?: unknown; responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+          | undefined,
+        personaDefaults,
+      ),
+    };
   }
 
   /**
@@ -565,6 +598,7 @@ export class AgentOSOrchestrator {
       guards.toolCallGate,
       guards.spendAttempt,
       guards.emitGuardrailMemory,
+      guards.premiseCoordinator,
     );
 
     const promise = rootSpan ? runWithSpanContext(rootSpan, run) : run();
@@ -657,6 +691,7 @@ export class AgentOSOrchestrator {
           options,
           guards.toolCallGate,
           guards.emitGuardrailMemory,
+          guards.premiseCoordinator,
         );
       } finally {
         releasePause();
@@ -823,6 +858,7 @@ export class AgentOSOrchestrator {
     toolCallGate?: GuardrailToolCallGate,
     spendAttempt?: number,
     emitGuardrailMemory?: boolean,
+    premiseCoordinator?: PremiseTurnCoordinator,
   ): Promise<void> {
     const turnStartedAt = Date.now();
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
@@ -878,12 +914,46 @@ export class AgentOSOrchestrator {
       if (toolCallGate) {
         streamContext.toolCallGate = toolCallGate;
       }
-      if (emitGuardrailMemory) {
+      if (emitGuardrailMemory || premiseCoordinator) {
         streamContext.emitGuardrailMemory = true;
       }
       const gmiToolCallGate = gmiToolCallGateFor(toolCallGate, agentOSStreamId, gmiInstanceIdForChunks, streamContext);
       if (gmiToolCallGate) {
         gmiInput.metadata = { ...(gmiInput.metadata ?? {}), toolCallGate: gmiToolCallGate };
+      }
+      if (premiseCoordinator) {
+        premiseCoordinator.bindStreamId(agentOSStreamId);
+        const prevReady = gmiInput.metadata?.onMemoryContextReady;
+        const prevReply = gmiInput.metadata?.onTurnReply;
+        gmiInput.metadata = {
+          ...(gmiInput.metadata ?? {}),
+          onMemoryContextReady: (info) => {
+            prevReady?.(info);
+            premiseCoordinator.onMemoryContextReady(info);
+            void this.chunks
+              .pushChunk(
+                agentOSStreamId,
+                AgentOSResponseChunkType.METADATA_UPDATE,
+                gmiInstanceIdForChunks,
+                streamContext.personaId,
+                false,
+                {
+                  updates: {
+                    __guardrailMemoryContext: info.memoryContext ?? '',
+                  },
+                },
+              )
+              .catch(() => undefined);
+          },
+          onTurnReply: async (canRepair, draftText) => {
+            if (prevReply) {
+              const prior = await prevReply(canRepair, draftText);
+              if (prior.kind !== 'accepted') return prior;
+              return premiseCoordinator.onTurnReply(prior.text);
+            }
+            return premiseCoordinator.onTurnReply(draftText ?? '');
+          },
+        };
       }
 
       let currentToolCallIteration = 0;
@@ -979,6 +1049,15 @@ export class AgentOSOrchestrator {
               streamedHostToolCallRequests.push(gmiChunk);
             } else {
               await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, gmiChunk);
+              if (
+                premiseCoordinator &&
+                !premiseCoordinator.holdUntilFinal &&
+                gmiChunk.type === GMIOutputChunkType.TEXT_DELTA &&
+                typeof gmiChunk.content === 'string' &&
+                gmiChunk.content.length > 0
+              ) {
+                premiseCoordinator.markAlreadyStreamed();
+              }
             }
 
             // NOTE: Tool calls may be executed internally by the GMI/tool orchestrator. Do not stop
@@ -1399,6 +1478,7 @@ export class AgentOSOrchestrator {
       guards.toolCallGate,
       guards.onContinuationTaken,
       guards.emitGuardrailMemory,
+      guards.premiseCoordinator,
     );
   }
 

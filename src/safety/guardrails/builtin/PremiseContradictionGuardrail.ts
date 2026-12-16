@@ -555,6 +555,94 @@ function hasRedactionPlaceholder(text: string): boolean {
   return false;
 }
 
+function nextRedactionSpan(text: string, from: number): { start: number; end: number } | undefined {
+  let cursor = from;
+  while (cursor < text.length) {
+    const ch = text.charCodeAt(cursor);
+    if (ch === 42 || ch === 9608 || ch === 8226) {
+      let end = cursor + 1;
+      while (end < text.length && text.charCodeAt(end) === ch) {
+        end += 1;
+      }
+      if (end - cursor >= 3) {
+        return { start: cursor, end };
+      }
+      cursor = end;
+      continue;
+    }
+    if (ch === 91) {
+      const maxClose = Math.min(text.length, cursor + 66);
+      let close = -1;
+      for (let k = cursor + 1; k < maxClose; k += 1) {
+        if (text.charCodeAt(k) === 93) {
+          close = k;
+          break;
+        }
+      }
+      if (close !== -1) {
+        const len = close - cursor - 1;
+        if (len >= 8 && len <= 64) {
+          let valid = true;
+          for (let i = cursor + 1; i < close; i += 1) {
+            if (!isAllowedPlaceholderInnerChar(text.charCodeAt(i))) {
+              valid = false;
+              break;
+            }
+          }
+          if (valid && text.slice(cursor + 1, close).includes('REDACTED')) {
+            return { start: cursor, end: close + 1 };
+          }
+        }
+      }
+    }
+    cursor += 1;
+  }
+  return undefined;
+}
+
+/**
+ * True when `candidateText` was produced by replacing one or more spans of `committedText`
+ * with redaction placeholders/masks while keeping all non-redacted literal segments intact.
+ */
+function isRedactionOf(committedText: string, candidateText: string): boolean {
+  if (!committedText || !candidateText || committedText === candidateText) return false;
+  const spans: Array<{ start: number; end: number }> = [];
+  let cursor = 0;
+  while (cursor < candidateText.length) {
+    const span = nextRedactionSpan(candidateText, cursor);
+    if (!span) break;
+    spans.push(span);
+    cursor = span.end;
+  }
+  if (spans.length === 0) return false;
+
+  const segments: string[] = [];
+  let prevEnd = 0;
+  for (const span of spans) {
+    segments.push(candidateText.slice(prevEnd, span.start));
+    prevEnd = span.end;
+  }
+  segments.push(candidateText.slice(prevEnd));
+
+  if (segments[0].length > 0 && !committedText.startsWith(segments[0])) {
+    return false;
+  }
+  const lastSeg = segments[segments.length - 1];
+  if (lastSeg.length > 0 && !committedText.endsWith(lastSeg)) {
+    return false;
+  }
+
+  let searchFrom = segments[0].length;
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.length === 0) continue;
+    const found = committedText.indexOf(seg, searchFrom);
+    if (found === -1) return false;
+    searchFrom = found + seg.length;
+  }
+  return true;
+}
+
 function formatRagSources(ragSources: readonly RagRetrievedChunk[] | undefined, maxChars: number): string | undefined {
   if (!ragSources || ragSources.length === 0 || maxChars <= 0) return undefined;
   const parts: string[] = [];
@@ -1692,6 +1780,14 @@ function historyDigestOf(history: ReadonlyArray<{ role: string; content: string 
   return history && history.length > 0 ? JSON.stringify(history) : '';
 }
 
+interface CachedPremiseEvaluation {
+  readonly evaluation: GuardrailEvaluationResult;
+  readonly evaluatedDraftText?: string;
+  readonly committedText?: string;
+  readonly alreadyStreamed?: boolean;
+  readonly microBufferExceeded?: boolean;
+}
+
 interface PremisePreflightHandle {
   readonly [PREMISE_PREFLIGHT_HANDLE_BRAND]: true;
   readonly guardId: string;
@@ -1707,8 +1803,10 @@ interface PremisePreflightHandle {
   readonly ungroundedConflictDowngraded: boolean;
   readonly absentRefutedByFallbackLookup: boolean;
   readonly error?: boolean;
-  /** Optional pre-computed final evaluation for pre-commit coordinator reuse. */
-  cachedEvaluation?: GuardrailEvaluationResult;
+  /** True when minted solely to carry a cached pre-commit evaluation without a Stage-A preflight result. */
+  readonly cacheOnly?: boolean;
+  /** Optional pre-computed final evaluation entry for pre-commit coordinator reuse. */
+  cachedEntry?: CachedPremiseEvaluation;
 }
 
 function isPremisePreflightHandle(value: unknown, guardId: string): value is PremisePreflightHandle {
@@ -2470,6 +2568,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     draftTruncated: boolean;
     payloadStructured?: boolean;
     alreadyStreamed?: boolean;
+    microBufferExceeded?: boolean;
     kind: PremiseKind;
     hasFalsePremise: boolean;
     draftIsSycophantic: boolean;
@@ -2490,6 +2589,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       draftTruncated,
       payloadStructured,
       alreadyStreamed,
+      microBufferExceeded,
       kind,
       hasFalsePremise,
       draftIsSycophantic,
@@ -2589,6 +2689,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           userSpeakerProvenance: 'user_asserted',
           falsePremiseDetected: true,
           evaded: true,
+          ...(microBufferExceeded ? { microBufferExceeded: true } : {}),
           kind,
           confidence: effectiveConfidence,
         },
@@ -2662,6 +2763,49 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     };
   }
 
+  /**
+   * Attach a pre-commit evaluation onto an existing preflight handle (or mint a branded
+   * handle bound to this guard, `userMessage`, and the evaluated/committed text + streaming flags)
+   * so `ParallelGuardrailDispatcher` reuses the pre-commit verdict in `0 ms` with zero duplicate
+   * verifier calls while preserving upstream sanitizer redactions and late overflow flags.
+   * @internal
+   */
+  cacheEvaluationForTurn(
+    existingHandle: unknown,
+    userMessage: string,
+    evaluation: GuardrailEvaluationResult,
+    meta?: {
+      evaluatedDraftText?: string;
+      committedText?: string;
+      alreadyStreamed?: boolean;
+      microBufferExceeded?: boolean;
+    },
+  ): unknown {
+    const entry: CachedPremiseEvaluation = {
+      evaluation,
+      ...(meta?.evaluatedDraftText !== undefined ? { evaluatedDraftText: meta.evaluatedDraftText } : {}),
+      ...(meta?.committedText !== undefined ? { committedText: meta.committedText } : {}),
+      ...(meta?.alreadyStreamed !== undefined ? { alreadyStreamed: meta.alreadyStreamed } : {}),
+      ...(meta?.microBufferExceeded !== undefined ? { microBufferExceeded: meta.microBufferExceeded } : {}),
+    };
+    if (isPremisePreflightHandle(existingHandle, this.id) && existingHandle.userMessage === userMessage) {
+      existingHandle.cachedEntry = entry;
+      return existingHandle;
+    }
+    const minted: PremisePreflightHandle = {
+      [PREMISE_PREFLIGHT_HANDLE_BRAND]: true,
+      guardId: this.id,
+      userMessage,
+      historyDigest: '',
+      lookupCompleted: true,
+      ungroundedConflictDowngraded: false,
+      absentRefutedByFallbackLookup: false,
+      cacheOnly: true,
+      cachedEntry: entry,
+    };
+    return minted;
+  }
+
   async evaluateOutput(payload: GuardrailOutputPayload): Promise<GuardrailEvaluationResult | null> {
     const { chunk, context } = payload;
     if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE || !chunk.isFinal) {
@@ -2669,26 +2813,98 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     }
 
     const finalChunk = chunk as AgentOSFinalResponseChunk;
+    const userMessage = this.resolveUserMessage(payload);
+
+    // Reuse pre-commit cached evaluation when supplied on our own handle.
+    const validHandle = isPremisePreflightHandle(payload.preflightHandle, this.id)
+      ? payload.preflightHandle
+      : undefined;
+    if (validHandle?.cachedEntry && (!userMessage || validHandle.userMessage === userMessage)) {
+      const cached = validHandle.cachedEntry;
+      if (cached.evaluation.action === GuardrailAction.BLOCK) {
+        return cached.evaluation;
+      }
+
+      const currentAlreadyStreamed = Boolean(payload.alreadyStreamed);
+      const currentMicroBufferExceeded = Boolean(payload.microBufferExceeded);
+      const currentText = typeof finalChunk.finalResponseText === 'string' ? finalChunk.finalResponseText : '';
+      const matchesCachedDraftOrRewrite =
+        (cached.committedText === undefined && cached.evaluatedDraftText === undefined) ||
+        currentText === cached.committedText ||
+        currentText === cached.evaluatedDraftText ||
+        (cached.committedText !== undefined && isRedactionOf(cached.committedText, currentText)) ||
+        (cached.evaluatedDraftText !== undefined && isRedactionOf(cached.evaluatedDraftText, currentText));
+
+      if (
+        cached.evaluation.action === GuardrailAction.SANITIZE &&
+        cached.alreadyStreamed === false &&
+        currentAlreadyStreamed &&
+        matchesCachedDraftOrRewrite
+      ) {
+        const prevMeta = (cached.evaluation.metadata ?? {}) as Record<string, unknown>;
+        return {
+          action: GuardrailAction.FLAG,
+          reason: 'Draft reply already streamed before false-premise verification could rewrite it.',
+          reasonCode: 'FALSE_PREMISE_EVADED',
+          metadata: {
+            ...prevMeta,
+            guardrailId: this.id,
+            premiseGuardVerdict: 'evaded',
+            quarantineUser: true,
+            quarantineAssistant: true,
+            userSpeakerProvenance: 'user_asserted',
+            falsePremiseDetected: true,
+            evaded: true,
+            ...(currentMicroBufferExceeded ? { microBufferExceeded: true } : {}),
+          },
+          ...(cached.evaluation.details ? { details: cached.evaluation.details } : {}),
+        };
+      }
+
+      const flagsMatch =
+        (cached.alreadyStreamed === undefined || currentAlreadyStreamed === cached.alreadyStreamed) &&
+        (cached.microBufferExceeded === undefined || currentMicroBufferExceeded === cached.microBufferExceeded);
+
+      if (flagsMatch) {
+        if (cached.evaluation.action === GuardrailAction.SANITIZE) {
+          if (
+            (cached.committedText === undefined &&
+              cached.evaluatedDraftText === undefined &&
+              !hasRedactionPlaceholder(currentText)) ||
+            currentText === cached.committedText ||
+            currentText === cached.evaluatedDraftText
+          ) {
+            return cached.evaluation;
+          }
+          if (
+            cached.committedText !== undefined &&
+            isRedactionOf(cached.committedText, currentText)
+          ) {
+            return {
+              ...cached.evaluation,
+              modifiedText: currentText,
+            };
+          }
+        } else if (
+          cached.evaluatedDraftText === undefined ||
+          currentText === cached.evaluatedDraftText
+        ) {
+          return cached.evaluation;
+        }
+      }
+    }
+
     const draftReply = finalChunk.finalResponseText;
     if (typeof draftReply !== 'string' || !draftReply.trim()) {
       return { action: GuardrailAction.ALLOW };
     }
 
-    const userMessage = this.resolveUserMessage(payload);
     if (!userMessage) {
       return { action: GuardrailAction.ALLOW };
     }
 
     if (this.triggerMode === 'cue-gated' && !hasPriorClaimCue(userMessage, this.cuePatterns)) {
       return { action: GuardrailAction.ALLOW };
-    }
-
-    // Reuse pre-commit cached evaluation when supplied on our own handle.
-    const validHandle = isPremisePreflightHandle(payload.preflightHandle, this.id)
-      ? payload.preflightHandle
-      : undefined;
-    if (validHandle?.cachedEvaluation) {
-      return validHandle.cachedEvaluation;
     }
 
     const { boundedMemory, boundedRag, boundedHistory } = this.boundEvidence(payload);
@@ -2760,6 +2976,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         draftTruncated,
         payloadStructured: payload.structured,
         alreadyStreamed: payload.alreadyStreamed,
+        microBufferExceeded: payload.microBufferExceeded,
         kind: effectiveVerdict.kind,
         hasFalsePremise: effectiveVerdict.hasFalsePremise,
         draftIsSycophantic: effectiveVerdict.draftIsSycophantic,
@@ -2786,6 +3003,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         historyDigestOf(boundedHistory) === validHandle?.historyDigest;
       const canReuseHandle =
         validHandle !== undefined &&
+        !validHandle.cacheOnly &&
         validHandle.userMessage === userMessage &&
         memoryMatches &&
         ragMatches &&
@@ -2884,6 +3102,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           draftTruncated,
           payloadStructured: payload.structured,
           alreadyStreamed: payload.alreadyStreamed,
+          microBufferExceeded: payload.microBufferExceeded,
           kind: claimVerdict.kind,
           hasFalsePremise: false,
           draftIsSycophantic: false,
@@ -2944,6 +3163,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         draftTruncated,
         payloadStructured: payload.structured,
         alreadyStreamed: payload.alreadyStreamed,
+        microBufferExceeded: payload.microBufferExceeded,
         kind: claimVerdict.kind,
         hasFalsePremise: claimVerdict.hasFalsePremise,
         draftIsSycophantic: draftVerdict.draftIsSycophantic,

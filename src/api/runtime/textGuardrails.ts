@@ -18,12 +18,41 @@ import {
 } from '../types/AgentOSResponse.js';
 import type { VisionInputData } from '../../cognition/substrate/IGMI.js';
 import type { CacheDiagnostics } from '../../core/llm/providers/IProvider.js';
-import { listedErrorFields } from '../../core/logging/events.js';
-import { GuardrailAction, type GuardrailContext, type GuardrailEvaluationResult, type GuardrailHold, type IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
-import { toModerationEvaluation, wrapOutputGuardrails, type GuardrailOutputVerdict, type ModerationEvaluation } from '../../safety/guardrails/guardrailDispatcher.js';
+import type { RagRetrievedChunk } from '../../cognition/rag/IRetrievalAugmentor.js';
+import { listedErrorFields, safeWord } from '../../core/logging/events.js';
+import {
+  GuardrailAction,
+  type GuardrailContext,
+  type GuardrailEvaluationResult,
+  type GuardrailHold,
+  type GuardrailMemoryLookup,
+  type GuardrailOutputPreflightResult,
+  type IGuardrailService,
+} from '../../safety/guardrails/IGuardrailService.js';
+import {
+  computePreflightEvidenceDigest,
+  toModerationEvaluation,
+  wrapOutputGuardrails,
+  type GuardrailOutputVerdict,
+  type GuardrailPreflightEntryState,
+  type ModerationEvaluation,
+} from '../../safety/guardrails/guardrailDispatcher.js';
 import { ParallelGuardrailDispatcher } from '../../safety/guardrails/ParallelGuardrailDispatcher.js';
 import { assertModerationContext } from '../../safety/guardrails/ModerationContext.js';
-import { namedGuard, withModerationPosture } from '../../safety/guardrails/requiredGuardrails.js';
+import {
+  namedGuard,
+  preflightFailureBlockOf,
+  settledPreflight,
+  unwrapGuardrailService,
+  withModerationPosture,
+} from '../../safety/guardrails/requiredGuardrails.js';
+import { markGuardFailure } from '../../safety/guardrails/guardFailure.js';
+import {
+  PremiseContradictionGuardrail,
+  extractPremiseGuardOutcome,
+  mergePremiseGuardOutcome,
+  type TurnPremiseGuardOutcome,
+} from '../../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
 import { pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
 import { guardrailLog } from '../../safety/guardrails/log.js';
 import { AgentOptionUnsupportedError, GuardrailStopError } from '../errors.js';
@@ -175,6 +204,16 @@ function imagesOf(content: MessageContent): VisionInputData[] {
   }
   return images;
 }
+/** Active concurrent Stage-A preflight handle for one model step of a GMI turn. */
+export interface TurnPreflightSession {
+  /** Resolves to `'release'` when all active enforcing preflight guards clear, else `'hold'`. */
+  readonly decisionPromise: Promise<'release' | 'hold'>;
+  /** Synchronously readable decision once `decisionPromise` has settled. */
+  readonly settledDecision: () => 'release' | 'hold' | undefined;
+  /** Per-run map of per-service preflight states echoed into final output evaluation. */
+  readonly entriesByRun: ReadonlyMap<object, ReadonlyMap<IGuardrailService, GuardrailPreflightEntryState>>;
+}
+
 /** Evidence threaded from the runtime to output guardrails on a reply evaluation. */
 export interface OutputGuardrailEvidence {
   /** Raw user message for the current turn (empty string when the turn has no text). */
@@ -183,12 +222,24 @@ export interface OutputGuardrailEvidence {
   memoryContext?: string;
   /** Lazy memory context reader for streaming paths where memory recall resolves during generation. */
   getMemoryContext?: () => string | undefined;
+  /** Retrieved RAG chunks for the turn, when available. */
+  ragSources?: RagRetrievedChunk[];
   /** Bounded recent conversation turns prior to the draft reply (oldest to newest). */
   recentHistory?: ReadonlyArray<{ role: string; content: string }>;
   /** Lazy history reader for streaming paths where session history loads via `__historyAtStart`. */
   getRecentHistory?: () => ReadonlyArray<{ role: string; content: string }> | undefined;
   /** True when the reply is a structured/schema-constrained output that sanitizers should not rewrite as prose. */
   structured?: boolean;
+  /** Optional scoped read-only lookup into untruncated session history and exact-words / assistant memory. */
+  lookupMemory?: GuardrailMemoryLookup;
+  /** True when streaming deltas for this turn have already been flushed to the caller. */
+  alreadyStreamed?: boolean;
+  /** True when streaming deltas flushed specifically because `microBufferMs` expired under `flush_and_flag`. */
+  microBufferExceeded?: boolean;
+  /** Pre-started Stage-A preflight session for this model step. */
+  preflightSession?: TurnPreflightSession;
+  /** Internal signal resolved as soon as `onBeforeGeneration` populates recall evidence on `streamText()`. */
+  earlyEvidenceReady?: Promise<void>;
   /** Caller abort signal forwarded to output guards so canceled turns abort in-flight verifiers. */
   abortSignal?: AbortSignal;
 }
@@ -265,6 +316,44 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T | PromiseLike<
   return { promise, resolve };
 }
 
+const PREFLIGHT_TIMEOUT = Symbol('text-guardrail-preflight-timeout');
+const PREFLIGHT_ABORTED = Symbol('text-guardrail-preflight-aborted');
+
+function combineAbortSignals(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined,
+): { signal?: AbortSignal; cleanup: () => void } {
+  if (!a && !b) return { signal: undefined, cleanup: () => {} };
+  if (a && !b) return { signal: a, cleanup: () => {} };
+  if (!a && b) return { signal: b, cleanup: () => {} };
+  const controller = new AbortController();
+  if (a!.aborted) {
+    controller.abort(a!.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  if (b!.aborted) {
+    controller.abort(b!.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onA = (): void => {
+    b!.removeEventListener('abort', onB);
+    controller.abort(a!.reason);
+  };
+  const onB = (): void => {
+    a!.removeEventListener('abort', onA);
+    controller.abort(b!.reason);
+  };
+  a!.addEventListener('abort', onA, { once: true });
+  b!.addEventListener('abort', onB, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      a!.removeEventListener('abort', onA);
+      b!.removeEventListener('abort', onB);
+    },
+  };
+}
+
 class GuardRun implements TextGuardRun {
   readonly mode: 'enforce' | 'dryRun';
   readonly report: TextGuardrailReport;
@@ -275,7 +364,10 @@ class GuardRun implements TextGuardRun {
   private readonly outputGuards: IGuardrailService[];
   private readonly toolGuards: IGuardrailService[];
   /** The verdict on the model's refusal message, judged once however often it is asked for. */
-  private refusalJudged?: { message: string; judged: Promise<{ end: OutputEnd; text: string }> };
+  private refusalJudged?: {
+    message: string;
+    judged: Promise<{ end: OutputEnd; text: string; evaluations: readonly GuardrailEvaluationResult[] }>;
+  };
   /** Lazy turn-evidence resolver registered by guardedGenerateText/guardedStreamText before generation runs. */
   private resolveTurnEvidence?: () => OutputGuardrailEvidence;
 
@@ -309,6 +401,7 @@ class GuardRun implements TextGuardRun {
     action: GuardrailAction,
     unavailable: boolean,
     extra: Partial<Pick<TextGuardrailVerdict, 'toolCallId' | 'toolName' | 'originalText' | 'finalText' | 'enforced'>> = {},
+    abortSignal?: AbortSignal,
   ): Promise<void> {
     const reported = toModerationEvaluation(evaluation);
     writeVerdictLine({
@@ -334,10 +427,41 @@ class GuardRun implements TextGuardRun {
       finalText: null,
       ...extra,
     };
+    const effectiveAbort = abortSignal ?? this.resolveTurnEvidence?.().abortSignal;
+    const cbPromise = Promise.resolve().then(() => this.options.onVerdict!(verdict));
+    if (!effectiveAbort) {
+      try {
+        await cbPromise;
+      } catch (error) {
+        guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+      }
+      return;
+    }
+    if (effectiveAbort.aborted) {
+      cbPromise.catch((error) => {
+        guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+      });
+      return;
+    }
+    const VERDICT_ABORTED = Symbol('verdict-cb-aborted');
+    let onAbort: (() => void) | undefined;
     try {
-      await this.options.onVerdict(verdict);
+      const raced = await Promise.race([
+        cbPromise,
+        new Promise<typeof VERDICT_ABORTED>((resolve) => {
+          onAbort = () => resolve(VERDICT_ABORTED);
+          effectiveAbort.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+      if (raced === VERDICT_ABORTED) {
+        cbPromise.catch((error) => {
+          guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+        });
+      }
     } catch (error) {
       guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+    } finally {
+      if (onAbort) effectiveAbort.removeEventListener('abort', onAbort);
     }
   }
 
@@ -367,6 +491,221 @@ class GuardRun implements TextGuardRun {
     return this.outputGuards.some(
       (svc) => typeof svc.shouldEvaluateOutputForTurn !== 'function' || svc.shouldEvaluateOutputForTurn(userMessage),
     );
+  }
+
+  /** Inspect active enforcing output guards for `userMessage` to determine streaming preflight / micro-buffer eligibility. */
+  inspectStreamingPreflight(userMessage: string | undefined): {
+    activeEnforcingCount: number;
+    allSupportPreflight: boolean;
+    microBuffers: number[];
+    requiresHoldOverflow: boolean;
+  } {
+    if (this.mode !== 'enforce') {
+      return {
+        activeEnforcingCount: 0,
+        allSupportPreflight: true,
+        microBuffers: [],
+        requiresHoldOverflow: false,
+      };
+    }
+    const active = this.outputGuards.filter(
+      (svc) => typeof svc.shouldEvaluateOutputForTurn !== 'function' || svc.shouldEvaluateOutputForTurn(userMessage),
+    );
+    if (active.length === 0) {
+      return {
+        activeEnforcingCount: 0,
+        allSupportPreflight: true,
+        microBuffers: [],
+        requiresHoldOverflow: false,
+      };
+    }
+    const allSupportPreflight = active.every((svc) => typeof svc.preflightOutput === 'function');
+    const microBuffers = active
+      .map((svc) => svc.config?.microBufferMs)
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0);
+    const requiresHoldOverflow = active.some(
+      (svc) => svc.config?.microBufferOverflow === 'hold' || svc.config?.failClosed === true,
+    );
+    return {
+      activeEnforcingCount: active.length,
+      allSupportPreflight,
+      microBuffers,
+      requiresHoldOverflow,
+    };
+  }
+
+  /** Start concurrent Stage-A `preflightOutput()` across all preflight-capable active output guards in this run. */
+  startPreflight(
+    evidence: OutputGuardrailEvidence,
+    abortSignal: AbortSignal | undefined,
+    trackTask: <T>(p: Promise<T>) => Promise<T>,
+  ): ReadonlyMap<IGuardrailService, GuardrailPreflightEntryState> {
+    const entries = new Map<IGuardrailService, GuardrailPreflightEntryState>();
+    const active =
+      'userMessage' in evidence
+        ? this.outputGuards.filter(
+            (svc) =>
+              typeof svc.shouldEvaluateOutputForTurn !== 'function' ||
+              svc.shouldEvaluateOutputForTurn(evidence.userMessage),
+          )
+        : this.outputGuards;
+
+    const entryDigest = computePreflightEvidenceDigest(
+      evidence.memoryContext,
+      evidence.ragSources,
+      evidence.recentHistory,
+    );
+    for (const svc of active) {
+      if (typeof svc.preflightOutput !== 'function') continue;
+      let handle: unknown;
+      let failureBlock: GuardrailEvaluationResult | undefined;
+      let failedOpen = false;
+      const closed = svc.config?.failClosed === true;
+      const timeoutMs = svc.config?.timeoutMs;
+      const isBuiltInPremise = unwrapGuardrailService(svc) instanceof PremiseContradictionGuardrail;
+      const postCancelDrainGraceMs = isBuiltInPremise ? 150 : 30;
+
+      const decisionPromise = trackTask(
+        (async (): Promise<'release' | 'hold'> => {
+          const deadline = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
+          const { signal, cleanup } = combineAbortSignals(deadline?.signal, abortSignal);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let onCallerAbort: (() => void) | undefined;
+          try {
+            const callPromise = svc.preflightOutput!({
+              context: this.context,
+              ...(evidence.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
+              ...(evidence.memoryContext !== undefined ? { memoryContext: evidence.memoryContext } : {}),
+              ...(evidence.ragSources !== undefined ? { ragSources: evidence.ragSources } : {}),
+              ...(evidence.recentHistory !== undefined ? { recentHistory: evidence.recentHistory } : {}),
+              ...(evidence.structured !== undefined ? { structured: evidence.structured } : {}),
+              ...(evidence.lookupMemory !== undefined ? { lookupMemory: evidence.lookupMemory } : {}),
+              ...(signal ? { deadlineSignal: signal } : {}),
+            });
+
+            const abortCompetitor: Array<Promise<typeof PREFLIGHT_ABORTED>> = abortSignal
+              ? [
+                  abortSignal.aborted
+                    ? Promise.resolve(PREFLIGHT_ABORTED)
+                    : new Promise<typeof PREFLIGHT_ABORTED>((resolve) => {
+                        onCallerAbort = () => resolve(PREFLIGHT_ABORTED);
+                        abortSignal.addEventListener('abort', onCallerAbort, { once: true });
+                      }),
+                ]
+              : [];
+            const timeoutCompetitor: Array<Promise<typeof PREFLIGHT_TIMEOUT>> =
+              timeoutMs && timeoutMs > 0
+                ? [
+                    new Promise<typeof PREFLIGHT_TIMEOUT>((resolve) => {
+                      timer = setTimeout(() => {
+                        resolve(PREFLIGHT_TIMEOUT);
+                        deadline?.abort();
+                      }, timeoutMs);
+                    }),
+                  ]
+                : [];
+
+            const raw:
+              | GuardrailOutputPreflightResult
+              | null
+              | typeof PREFLIGHT_TIMEOUT
+              | typeof PREFLIGHT_ABORTED =
+              abortCompetitor.length > 0 || timeoutCompetitor.length > 0
+                ? await Promise.race([callPromise, ...timeoutCompetitor, ...abortCompetitor])
+                : await callPromise;
+
+            const trackDetachedVerifierDrain = (): void => {
+              let graceTimer: ReturnType<typeof setTimeout> | undefined;
+              void trackTask(
+                Promise.race([
+                  callPromise.then(
+                    () => undefined,
+                    () => undefined,
+                  ),
+                  new Promise<void>((resolve) => {
+                    graceTimer = setTimeout(resolve, postCancelDrainGraceMs);
+                    graceTimer.unref?.();
+                  }),
+                ]).finally(() => {
+                  if (graceTimer !== undefined) clearTimeout(graceTimer);
+                }),
+              );
+            };
+
+            if (raw === PREFLIGHT_ABORTED) {
+              trackDetachedVerifierDrain();
+              return closed ? 'hold' : 'release';
+            }
+
+            if (raw === PREFLIGHT_TIMEOUT) {
+              trackDetachedVerifierDrain();
+              guardrailLog.warn('guardrail.failed', {
+                guardrailId: safeWord(svc.id),
+                stage: 'output',
+                posture: closed ? 'closed' : 'open',
+                cause: 'timeout',
+              });
+              if (closed) {
+                failureBlock = markGuardFailure({
+                  action: GuardrailAction.BLOCK,
+                  reason: 'Guardrail evaluation timed out',
+                  reasonCode: 'GUARDRAIL_ERROR',
+                  metadata: { failClosed: true, cause: 'timeout', ...(svc.id ? { guardrailId: svc.id } : {}) },
+                });
+                return 'hold';
+              }
+              failedOpen = true;
+              return 'release';
+            }
+
+            const validated = settledPreflight(raw, svc.id, closed);
+            if (!validated) return 'release';
+            const wrappedFailure = preflightFailureBlockOf(validated.handle, svc.id);
+            if (wrappedFailure) {
+              failureBlock = wrappedFailure;
+              return 'hold';
+            }
+            if (validated.handle !== undefined) {
+              handle = validated.handle;
+            }
+            return validated.decision;
+          } catch (error) {
+            guardrailLog.warn('guardrail.failed', {
+              guardrailId: safeWord(svc.id),
+              stage: 'output',
+              posture: closed ? 'closed' : 'open',
+              cause: 'error',
+              ...listedErrorFields(error),
+            });
+            if (closed) {
+              failureBlock = markGuardFailure({
+                action: GuardrailAction.BLOCK,
+                reason: 'Guardrail evaluation threw an error',
+                reasonCode: 'GUARDRAIL_ERROR',
+                metadata: { failClosed: true, cause: 'error', ...(svc.id ? { guardrailId: svc.id } : {}) },
+              });
+              return 'hold';
+            }
+            failedOpen = true;
+            return 'release';
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+            if (onCallerAbort && abortSignal) abortSignal.removeEventListener('abort', onCallerAbort);
+            cleanup();
+          }
+        })(),
+      );
+
+      entries.set(svc, {
+        digest: entryDigest,
+        decisionPromise,
+        getHandle: () => handle,
+        getFailureBlock: () => failureBlock,
+        isFailedOpen: () => failedOpen,
+      });
+    }
+
+    return entries;
   }
 
   /** Whether a guard of the run judges tool calls. */
@@ -475,10 +814,45 @@ class GuardRun implements TextGuardRun {
     source: AsyncIterable<StreamPart>,
     hold: boolean,
     evidence?: OutputGuardrailEvidence,
-  ): { parts: AsyncGenerator<StreamPart, void, undefined>; end(): OutputEnd } {
+    guardOptions?: { disableMicroBufferEarlyRelease?: boolean },
+  ): {
+    parts: AsyncGenerator<StreamPart, void, undefined>;
+    end(): OutputEnd;
+    evaluations(): readonly GuardrailEvaluationResult[];
+    isSourceDetached(): boolean;
+  } {
     let end: OutputEnd = { kind: 'passed' };
-    // the nested generator below cannot see `this`
+    let finalEvaluations: readonly GuardrailEvaluationResult[] = [];
+    let sourceDetached = false;
+    let readCancelled = false;
+    const cancelListeners = new Set<() => void>();
+    const cancelPendingRead = (): void => {
+      if (readCancelled) return;
+      readCancelled = true;
+      for (const fn of [...cancelListeners]) {
+        cancelListeners.delete(fn);
+        fn();
+      }
+    };
+    const raceWithCancel = async <T>(
+      work: Promise<T>,
+    ): Promise<{ kind: 'cancelled' } | { kind: 'ok'; value: T }> => {
+      if (readCancelled) return { kind: 'cancelled' };
+      let onCancel: (() => void) | undefined;
+      try {
+        return await Promise.race([
+          work.then((value) => ({ kind: 'ok' as const, value })),
+          new Promise<{ kind: 'cancelled' }>((resolve) => {
+            onCancel = () => resolve({ kind: 'cancelled' });
+            cancelListeners.add(onCancel);
+          }),
+        ]);
+      } finally {
+        if (onCancel) cancelListeners.delete(onCancel);
+      }
+    };
     const { mode, report, context, streamId, outputGuards } = this;
+    const preflightEntries = evidence?.preflightSession?.entriesByRun.get(this);
     const activeOutputGuards =
       evidence !== undefined && 'userMessage' in evidence
         ? outputGuards.filter(
@@ -516,20 +890,94 @@ class GuardRun implements TextGuardRun {
           }
           return undefined;
         };
-        for await (const part of source) {
-          const evChunk = maybeAnnounceEvidence();
-          if (evChunk) yield evChunk;
-          const timestamp = new Date().toISOString();
-          if (part.type === 'text') {
-            original += part.text;
-            yield { ...base, type: AgentOSResponseChunkType.TEXT_DELTA, isFinal: false, timestamp, textDelta: part.text } as AgentOSResponse;
-          } else if (part.type === 'error') {
-            failed = part.error;
-            return; // no final chunk: text the guards held is dropped unjudged
-          } else {
-            yield { ...base, type: AgentOSResponseChunkType.METADATA_UPDATE, isFinal: false, timestamp, updates: { streamPart: part } } as AgentOSResponse;
+
+        const sourceIterator = source[Symbol.asyncIterator]();
+        let pendingSourceNext: Promise<IteratorResult<StreamPart>> | undefined;
+        let pendingSourceNextSettled = false;
+        let sourceDone = false;
+        let checkedEarlySignal = !evidence?.earlyEvidenceReady;
+
+        const takeSourceNext = (): Promise<IteratorResult<StreamPart>> => {
+          if (!pendingSourceNext) {
+            pendingSourceNextSettled = false;
+            pendingSourceNext = sourceIterator.next().then(
+              (res) => {
+                pendingSourceNextSettled = true;
+                return res;
+              },
+              (err) => {
+                pendingSourceNextSettled = true;
+                throw err;
+              },
+            );
+          }
+          return pendingSourceNext;
+        };
+
+        try {
+          while (true) {
+            if (!checkedEarlySignal && evidence?.earlyEvidenceReady) {
+              checkedEarlySignal = true;
+              const firstRace = await raceWithCancel(
+                Promise.race([
+                  takeSourceNext().then((res) => ({ kind: 'part' as const, res })),
+                  evidence.earlyEvidenceReady.then(() => ({ kind: 'early' as const })),
+                ]),
+              );
+              if (firstRace.kind === 'cancelled') {
+                break;
+              }
+              if (firstRace.value.kind === 'early') {
+                const earlyEvChunk = maybeAnnounceEvidence();
+                if (earlyEvChunk) yield earlyEvChunk;
+              }
+            }
+
+            const racedStep = await raceWithCancel(takeSourceNext());
+            if (racedStep.kind === 'cancelled') {
+              break;
+            }
+            const nextStep = racedStep.value;
+            pendingSourceNext = undefined;
+            pendingSourceNextSettled = false;
+            if (nextStep.done) {
+              sourceDone = true;
+              break;
+            }
+            const part = nextStep.value;
+            const evChunk = maybeAnnounceEvidence();
+            if (evChunk) yield evChunk;
+            const timestamp = new Date().toISOString();
+            if (part.type === 'text') {
+              original += part.text;
+              yield { ...base, type: AgentOSResponseChunkType.TEXT_DELTA, isFinal: false, timestamp, textDelta: part.text } as AgentOSResponse;
+            } else if (part.type === 'error') {
+              failed = part.error;
+              return; // no final chunk: text the guards held is dropped unjudged
+            } else {
+              yield { ...base, type: AgentOSResponseChunkType.METADATA_UPDATE, isFinal: false, timestamp, updates: { streamPart: part } } as AgentOSResponse;
+            }
+          }
+        } finally {
+          if (!sourceDone) {
+            if (pendingSourceNext && !pendingSourceNextSettled) {
+              await Promise.race([pendingSourceNext.catch(() => undefined), Promise.resolve()]);
+            }
+            if (pendingSourceNext && !pendingSourceNextSettled) {
+              sourceDetached = true;
+              pendingSourceNext.catch(() => undefined);
+              void Promise.resolve(sourceIterator.return?.()).catch(() => undefined);
+            } else {
+              if (pendingSourceNext) {
+                pendingSourceNext.catch(() => undefined);
+              }
+              await sourceIterator.return?.();
+            }
+          } else if (pendingSourceNext) {
+            pendingSourceNext.catch(() => undefined);
           }
         }
+
         // an empty reply is not judged
         if (original.length > 0) {
           const evChunk = maybeAnnounceEvidence();
@@ -564,35 +1012,52 @@ class GuardRun implements TextGuardRun {
       const finish = async (): Promise<void> => {
         if (finished) return;
         finished = true;
+        const allEvals = blocked ? [...attached, ...phase] : (verdict?.evaluations ? [...verdict.evaluations] : attached);
+        finalEvaluations = allEvals;
         // what every guard answered: the evaluations carried by the chunks that went out, then the phase that decided a block
         report.output.push(...(blocked ? [...attached, ...phase] : attached).map(toModerationEvaluation));
         const judged = verdict?.originalText ?? null;
         if (blocked) {
           const decided = decide(phase) as Decided;
-          await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null });
+          await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null }, evidence?.abortSignal);
           end = replacement !== undefined ? { kind: 'replaced' } : { kind: 'stopped', decided };
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE);
-          if (rewrite) await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: judged, finalText: verdict.finalText, ...(rewritten === undefined ? { enforced: false } : {}) });
+          const reportedFinalText =
+            mode === 'dryRun' || rewritten !== undefined
+              ? verdict.finalText
+              : out.length > 0
+                ? out
+                : evidence?.alreadyStreamed
+                  ? judged
+                  : null;
+          if (rewrite) await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: judged, finalText: reportedFinalText, ...(rewritten === undefined ? { enforced: false } : {}) }, evidence?.abortSignal);
           if (rewritten !== undefined) end = { kind: 'sanitized' };
         } else if (!failed && out !== original && attached.some((e) => e.action === GuardrailAction.SANITIZE)) {
           // a sanitizer rewrote the streamed deltas and the final guards passed: the reply is what went out
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE) as GuardrailEvaluationResult;
-          await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: original, finalText: out });
+          await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: original, finalText: out }, evidence?.abortSignal);
           end = { kind: 'sanitized' };
         } else {
           const flagged = decide(attached);
-          if (flagged) await emit('output', flagged.evaluation, GuardrailAction.FLAG, false, { originalText: judged, finalText: judged });
+          if (flagged) await emit('output', flagged.evaluation, GuardrailAction.FLAG, false, { originalText: judged, finalText: judged }, evidence?.abortSignal);
         }
         if (mode === 'enforce' && (end.kind === 'replaced' || end.kind === 'sanitized')) report.result = end.kind;
       };
       const guarded = wrapOutputGuardrails(activeOutputGuards, context, chunks(), {
         streamId,
         holdUntilFinal: hold,
+        ...(guardOptions?.disableMicroBufferEarlyRelease ? { disableMicroBufferEarlyRelease: true } : {}),
+        onCancelPendingRead: cancelPendingRead,
         ...(evidence?.userMessage !== undefined ? { userMessage: evidence.userMessage } : {}),
         ...(evidence?.memoryContext !== undefined ? { memoryContext: evidence.memoryContext } : {}),
+        ...(evidence?.ragSources !== undefined ? { ragSources: evidence.ragSources } : {}),
         ...(evidence?.recentHistory !== undefined ? { recentHistory: evidence.recentHistory } : {}),
         ...(evidence?.structured !== undefined ? { structured: evidence.structured } : {}),
+        ...(evidence?.lookupMemory !== undefined ? { lookupMemory: evidence.lookupMemory } : {}),
+        ...(evidence?.alreadyStreamed ? { alreadyStreamed: true } : {}),
+        ...(evidence?.microBufferExceeded ? { microBufferExceeded: true } : {}),
+        ...(preflightEntries ? { preflightEntries } : {}),
         ...(evidence?.abortSignal !== undefined ? { abortSignal: evidence.abortSignal } : {}),
         onVerdict: (v) => { verdict = v; },
         pickBlock: (evaluations) => {
@@ -618,15 +1083,15 @@ class GuardRun implements TextGuardRun {
         if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) continue; // the error chunk of a block: the dispatcher ends the stream after it
         const finalText = (chunk as AgentOSFinalResponseChunk).finalResponseText ?? '';
         if (blocked) {
-          // a block that carries a fixed reply; in stream mode the text is already out and nothing can take its place
-          if (hold) {
+          // a block that carries a fixed reply; in stream mode (or after early micro-buffer flush) the text is already out and nothing can take its place
+          if (hold && out.length === 0 && !evidence?.alreadyStreamed) {
             replacement = finalText;
             await finish();
             if (mode === 'enforce') yield { type: 'text', text: finalText };
           }
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           // the held deltas were dropped; the rewritten reply is one part. In stream mode the original is already out.
-          if (hold) {
+          if (hold && out.length === 0 && !evidence?.alreadyStreamed) {
             rewritten = finalText;
             await finish();
             if (mode === 'enforce') yield { type: 'text', text: finalText };
@@ -637,11 +1102,19 @@ class GuardRun implements TextGuardRun {
       await finish();
       if (failed) end = { kind: 'failed', error: failed };
     }
-    return { parts: parts(), end: () => end };
+    return {
+      parts: parts(),
+      end: () => end,
+      evaluations: () => finalEvaluations,
+      isSourceDetached: () => sourceDetached,
+    };
   }
 
   /** The output guards over the model's refusal message, as over a whole reply; one judgement per message. */
-  judgeRefusalMessage(message: string, evidence?: OutputGuardrailEvidence): Promise<{ end: OutputEnd; text: string }> {
+  judgeRefusalMessage(
+    message: string,
+    evidence?: OutputGuardrailEvidence,
+  ): Promise<{ end: OutputEnd; text: string; evaluations: readonly GuardrailEvaluationResult[] }> {
     if (this.refusalJudged?.message !== message) {
       this.refusalJudged = { message, judged: this.judgeReply(message, evidence ?? this.resolveTurnEvidence?.()) };
     }
@@ -654,12 +1127,15 @@ class GuardRun implements TextGuardRun {
   }
 
   /** The output guards over one whole reply: how it ended, and the text the guards deliver. */
-  async judgeReply(text: string, evidence?: OutputGuardrailEvidence): Promise<{ end: OutputEnd; text: string }> {
+  async judgeReply(
+    text: string,
+    evidence?: OutputGuardrailEvidence,
+  ): Promise<{ end: OutputEnd; text: string; evaluations: readonly GuardrailEvaluationResult[] }> {
     const one = (async function* (): AsyncGenerator<StreamPart, void, undefined> { yield { type: 'text', text }; })();
-    const out = this.guardOutput(one, true, evidence);
+    const out = this.guardOutput(one, true, evidence, { disableMicroBufferEarlyRelease: true });
     let delivered = '';
     for await (const part of out.parts) if (part.type === 'text') delivered += part.text;
-    return { end: out.end(), text: delivered };
+    return { end: out.end(), text: delivered, evaluations: out.evaluations() };
   }
 }
 
@@ -702,7 +1178,7 @@ export async function judgeTurnInput(guards: NonNullable<GenerateTextOptions['gu
 /** What the output stage decided for one piece of text a GMI turn is about to deliver and keep. */
 export type TurnReplyJudgement =
   /** `text`: the text as a guard rewrote or replaced it; unset when it goes as the model wrote it. */
-  | { kind: 'pass'; text?: string }
+  | { kind: 'pass'; text?: string; premiseGuardOutcome?: TurnPremiseGuardOutcome }
   | { kind: 'stopped'; error: GuardrailStopError };
 
 /**
@@ -720,6 +1196,16 @@ export interface TurnGuards {
   holdsOutputFor?(userMessage: string | undefined): boolean;
   /** Whether a set judges the output stage for a turn with `userMessage`, enforced or in a dry run. */
   judgesOutputFor?(userMessage: string | undefined): boolean;
+  /** Inspects whether all active enforcing output guards support concurrent `preflightOutput()` + ~500 ms micro-buffering. */
+  supportsStreamingPreflightFor?(
+    userMessage: string | undefined,
+  ): { supported: boolean; microBufferMs: number; microBufferOverflow: 'flush_and_flag' | 'hold' };
+  /** Starts concurrent Stage-A `preflightOutput()` across all active preflight-capable output guards. */
+  startPreflight?(evidence: OutputGuardrailEvidence): TurnPreflightSession;
+  /** Immediately aborts any still-in-flight detached preflight tasks (e.g. on consumer `break`). */
+  abortPending?(): void;
+  /** Awaits settlement of all detached Stage-A / Stage-B tasks and their ledger writes before turn lock release. */
+  drainPending?(): Promise<void>;
   /** Whether a set judges tool calls. */
   readonly judgesToolCalls: boolean;
   /** The input stage over the turn's own user message, once, before any model call. */
@@ -782,12 +1268,112 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
   // The strongest change any set made to any of the turn's replies: a later step a set only rewrote never makes the
   // report forget an earlier step another set replaced.
   let outputChange: 'sanitized' | 'replaced' | undefined;
+  const pendingTasks = new Set<Promise<unknown>>();
+  const preflightControllers = new Set<AbortController>();
+  const trackTask = <T>(p: Promise<T>): Promise<T> => {
+    const tracked = p.finally(() => {
+      pendingTasks.delete(tracked);
+    });
+    pendingTasks.add(tracked);
+    return tracked;
+  };
   return {
     report: last.report,
     holdsOutput: runs.some((run) => run.mode === 'enforce' && run.judgesOutput),
     judgesOutput: runs.some((run) => run.judgesOutput),
     holdsOutputFor: (userMessage) => runs.some((run) => run.mode === 'enforce' && run.judgesOutputFor(userMessage)),
     judgesOutputFor: (userMessage) => runs.some((run) => run.judgesOutputFor(userMessage)),
+    supportsStreamingPreflightFor(userMessage) {
+      let totalEnforcing = 0;
+      let allSupport = true;
+      const microBuffers: number[] = [];
+      let holdOverflow = false;
+      for (const run of runs) {
+        const info = run.inspectStreamingPreflight(userMessage);
+        totalEnforcing += info.activeEnforcingCount;
+        if (!info.allSupportPreflight) allSupport = false;
+        microBuffers.push(...info.microBuffers);
+        if (info.requiresHoldOverflow) holdOverflow = true;
+      }
+      const minBuffer =
+        microBuffers.length > 0 ? Math.floor(Math.min(...microBuffers)) : 500;
+      return {
+        supported: totalEnforcing > 0 && allSupport,
+        microBufferMs: minBuffer,
+        microBufferOverflow: holdOverflow ? 'hold' : 'flush_and_flag',
+      };
+    },
+    startPreflight(evidence) {
+      const controller = new AbortController();
+      preflightControllers.add(controller);
+      const { signal, cleanup } = combineAbortSignals(evidence.abortSignal, controller.signal);
+      const entriesByRun = new Map<object, ReadonlyMap<IGuardrailService, GuardrailPreflightEntryState>>();
+      const enforcingPromises: Array<Promise<'release' | 'hold'>> = [];
+      const allPromises: Array<Promise<'release' | 'hold'>> = [];
+
+      for (const run of runs) {
+        const runEntries = run.startPreflight(evidence, signal, trackTask);
+        if (runEntries.size > 0) {
+          entriesByRun.set(run, runEntries);
+          for (const entry of runEntries.values()) {
+            allPromises.push(entry.decisionPromise);
+            if (run.mode === 'enforce') {
+              enforcingPromises.push(entry.decisionPromise);
+            }
+          }
+        }
+      }
+
+      void Promise.allSettled(allPromises).finally(() => {
+        preflightControllers.delete(controller);
+        cleanup();
+      });
+
+      let settledVal: 'release' | 'hold' | undefined;
+      const decisionPromise: Promise<'release' | 'hold'> =
+        enforcingPromises.length === 0
+          ? Promise.resolve('release')
+          : new Promise<'release' | 'hold'>((resolve) => {
+              let remaining = enforcingPromises.length;
+              let done = false;
+              for (const p of enforcingPromises) {
+                void p.then((d) => {
+                  if (done) return;
+                  if (d === 'hold') {
+                    done = true;
+                    resolve('hold');
+                    return;
+                  }
+                  remaining -= 1;
+                  if (remaining <= 0) {
+                    done = true;
+                    resolve('release');
+                  }
+                });
+              }
+            });
+
+      void decisionPromise.then((d) => {
+        settledVal = d;
+      });
+
+      return {
+        decisionPromise,
+        settledDecision: () => settledVal,
+        entriesByRun,
+      };
+    },
+    abortPending() {
+      for (const c of preflightControllers) {
+        c.abort();
+      }
+      preflightControllers.clear();
+    },
+    async drainPending() {
+      while (pendingTasks.size > 0) {
+        await Promise.allSettled([...pendingTasks]);
+      }
+    },
     judgesToolCalls: runs.some((run) => run.judgesToolCalls),
     async judgeInput(input) {
       const images = imagesOf(input);
@@ -815,32 +1401,45 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
       return null;
     },
     async judgeReply(text, rewritable, usage, evidence) {
-      let current = text;
-      // What the sets did to the reply: a replacement outranks a rewrite, so the report never calls a reply another
-      // set replaced merely sanitized.
-      let changed: 'sanitized' | 'replaced' | undefined;
-      for (const run of runs) {
-        const applicable =
-          evidence !== undefined && 'userMessage' in evidence
-            ? run.judgesOutputFor(evidence.userMessage)
-            : run.judgesOutput;
-        if (!applicable) continue;
-        const judged = await run.judgeReply(current, evidence);
-        // A dry run reports and changes nothing.
-        if (run.mode === 'dryRun') continue;
-        if (judged.end.kind === 'stopped') return { kind: 'stopped', error: run.stop('output', judged.end.decided, usage) };
-        if (judged.end.kind === 'failed') throw judged.end.error;
-        if (judged.end.kind === 'replaced' || judged.end.kind === 'sanitized') {
-          if (!rewritable) return { kind: 'stopped', error: run.refuseRewrite(usage) };
-          current = judged.text;
-          if (changed !== 'replaced') changed = judged.end.kind;
-        }
-      }
-      if (changed === 'replaced' || (changed === 'sanitized' && outputChange === undefined)) outputChange = changed;
-      if (outputChange && (last.report.result === 'passed' || (outputChange === 'replaced' && last.report.result === 'sanitized'))) {
-        last.report.result = outputChange;
-      }
-      return { kind: 'pass', ...(changed ? { text: current } : {}) };
+      return trackTask(
+        (async (): Promise<TurnReplyJudgement> => {
+          let current = text;
+          // What the sets did to the reply: a replacement outranks a rewrite, so the report never calls a reply another
+          // set replaced merely sanitized.
+          let changed: 'sanitized' | 'replaced' | undefined;
+          let premiseGuardOutcome: TurnPremiseGuardOutcome | undefined;
+          for (const run of runs) {
+            const applicable =
+              evidence !== undefined && 'userMessage' in evidence
+                ? run.judgesOutputFor(evidence.userMessage)
+                : run.judgesOutput;
+            if (!applicable) continue;
+            const judged = await run.judgeReply(current, evidence);
+            // A dry run reports and changes nothing.
+            if (run.mode === 'dryRun') continue;
+            for (const ev of judged.evaluations) {
+              const extracted = extractPremiseGuardOutcome(ev);
+              premiseGuardOutcome = mergePremiseGuardOutcome(premiseGuardOutcome, extracted);
+            }
+            if (judged.end.kind === 'stopped') return { kind: 'stopped', error: run.stop('output', judged.end.decided, usage) };
+            if (judged.end.kind === 'failed') throw judged.end.error;
+            if (judged.end.kind === 'replaced' || judged.end.kind === 'sanitized') {
+              if (!rewritable) return { kind: 'stopped', error: run.refuseRewrite(usage) };
+              current = judged.text;
+              if (changed !== 'replaced') changed = judged.end.kind;
+            }
+          }
+          if (changed === 'replaced' || (changed === 'sanitized' && outputChange === undefined)) outputChange = changed;
+          if (outputChange && (last.report.result === 'passed' || (outputChange === 'replaced' && last.report.result === 'sanitized'))) {
+            last.report.result = outputChange;
+          }
+          return {
+            kind: 'pass',
+            ...(changed ? { text: current } : {}),
+            ...(premiseGuardOutcome ? { premiseGuardOutcome } : {}),
+          };
+        })(),
+      );
     },
   };
 }
@@ -927,6 +1526,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
     // the model's refusal message as the output guards deliver it
     let deliveredRefusal: string | undefined;
     let finish: StreamFinishReason | undefined;
+    let guardOut: ReturnType<GuardRun['guardOutput']> | undefined;
     try {
       run = new GuardRun(guards);
       const turn = userTurnOf(opts);
@@ -973,9 +1573,17 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         };
       };
       run.setTurnEvidence(currentOutputEvidence);
+      const earlyEvidence = deferred<void>();
+      const priorOnBefore = opts.onBeforeGeneration;
+      const wrappedOnBefore: GenerateTextOptions['onBeforeGeneration'] = async (ctx) => {
+        const nextCtx = priorOnBefore ? ((await priorOnBefore(ctx)) ?? ctx) : ctx;
+        earlyEvidence.resolve();
+        return nextCtx;
+      };
       const innerOpts: GenerateTextOptions = {
         ...(input.text !== undefined ? withTurnText(opts, input.text) : opts),
         ...(wrappedHistoryAtStart ? { __historyAtStart: wrappedHistoryAtStart } : {}),
+        onBeforeGeneration: wrappedOnBefore,
         guards: undefined,
         __guardRun: run,
       };
@@ -1009,7 +1617,11 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         if (finish !== 'error') opts.abortSignal?.throwIfAborted();
         return;
       }
-      const out = run.guardOutput(source.fullStream, hold, currentOutputEvidence());
+      const out = run.guardOutput(source.fullStream, hold, {
+        ...currentOutputEvidence(),
+        earlyEvidenceReady: earlyEvidence.promise,
+      });
+      guardOut = out;
       let inText = false;
       for await (const part of out.parts) {
         // held text goes out only once the guards judged it: a caller's abort while they judged ends the stream before
@@ -1060,20 +1672,21 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
       finish = 'error';
       yield { type: 'error', error: error instanceof Error ? error : new Error(String(error)) };
     } finally {
+      const detached = guardOut?.isSourceDetached() === true;
       text.resolve(delivered);
       guardReport.resolve(run?.report);
-      finishReason.resolve(finish ?? source?.finishReason ?? 'stop');
+      finishReason.resolve(finish ?? (detached ? 'stop' : source?.finishReason ?? 'stop'));
       // the call's refusal message as the output guards delivered it, when the stream did not end on an error
       refusal.resolve(finish === undefined ? deliveredRefusal : undefined);
-      usage.resolve(source ? source.usage : { ...NO_USAGE });
-      toolCalls.resolve(source ? source.toolCalls : []);
-      provider.resolve(source ? source.provider : '');
-      model.resolve(source ? source.model : '');
-      responseModel.resolve(source ? source.responseModel : undefined);
-      serviceTier.resolve(source ? source.serviceTier : undefined);
-      fallback.resolve(source?.fallback ?? undefined);
-      cacheDiagnostics.resolve(source ? source.cacheDiagnostics : null);
-      providerMessageId.resolve(source ? source.providerMessageId : null);
+      usage.resolve(source && !detached ? source.usage : { ...NO_USAGE });
+      toolCalls.resolve(source && !detached ? source.toolCalls : []);
+      provider.resolve(source && !detached ? source.provider : '');
+      model.resolve(source && !detached ? source.model : '');
+      responseModel.resolve(source && !detached ? source.responseModel : undefined);
+      serviceTier.resolve(source && !detached ? source.serviceTier : undefined);
+      fallback.resolve(source && !detached ? source.fallback : undefined);
+      cacheDiagnostics.resolve(source && !detached ? source.cacheDiagnostics : null);
+      providerMessageId.resolve(source && !detached ? source.providerMessageId : null);
     }
   }
 

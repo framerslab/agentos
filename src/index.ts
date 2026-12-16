@@ -6,6 +6,12 @@
 
 export * from './api/AgentOS.js';
 export * from './api/runtime/AgentOSOrchestrator';
+export {
+  PremiseTurnCoordinator,
+  createPremiseTurnCoordinator,
+  type CoordinatedPreflightState,
+  type PremiseTurnCoordinatorOptions,
+} from './api/runtime/premiseTurnCoordinator';
 export * from './api/types/AgentOSInput';
 export * from './api/types/AgentOSResponse';
 export * from './api/types/AgentOSExternalToolRequest';

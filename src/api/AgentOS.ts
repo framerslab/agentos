@@ -60,6 +60,11 @@ import {
   type AgentOSOrchestratorConfig,
   type ITaskOutcomeTelemetryStore,
 } from './runtime/AgentOSOrchestrator';
+import {
+  createPremiseTurnCoordinator,
+  isTurnOrPersonaStructured,
+  type PremiseTurnCoordinator,
+} from './runtime/premiseTurnCoordinator';
 import { GMIManager, GMIManagerConfig } from '../cognition/substrate/GMIManager';
 import { createLearningLayer } from '../cognition/learning/LearningLayer.js';
 import { resolveLearningConfig } from '../cognition/learning/config.js';
@@ -150,6 +155,7 @@ import {
   evaluateInputGuardrails,
   createGuardrailBlockedStream,
   createToolCallGate,
+  normalizeServices,
   wrapOutputGuardrails,
 } from '../safety/guardrails/guardrailDispatcher';
 import type { IPersonaLoader } from '../cognition/substrate/personas/IPersonaLoader';
@@ -602,8 +608,8 @@ export interface AgentOSConfig {
   authService?: IAuthService;
   /** Optional subscription service implementing `ISubscriptionService`. Provide via the auth extension or your own adapter. */
   subscriptionService?: ISubscriptionService;
-  /** Optional guardrail service implementation used for policy enforcement. */
-  guardrailService?: IGuardrailService;
+  /** Optional guardrail service implementation (or ordered array of guardrail services) used for policy enforcement. */
+  guardrailService?: IGuardrailService | IGuardrailService[];
   /**
    * Guards the deployment cannot run without, by id and stage. `initialize()` refuses to finish when one is missing
    * or does not implement a named stage; `processRequest()` refuses a request (`SYS_GUARDRAIL_REQUIRED_MISSING`) when
@@ -928,7 +934,7 @@ export class AgentOS implements IAgentOS {
   private gmiManager!: GMIManager;
   private agentOSOrchestrator!: AgentOSOrchestrator;
   private languageService?: import('../cognition/nlp/language').LanguageService;
-  private guardrailService?: IGuardrailService;
+  private guardrailService?: IGuardrailService | IGuardrailService[];
   private workflowFacade?: WorkflowFacade;
   private discoveryInitializer?: CapabilityDiscoveryInitializer;
   /** The learning layer the runtime's GMIs use: built from `learning`, or passed in `gmiManagerConfig`. */
@@ -1630,21 +1636,42 @@ export class AgentOS implements IAgentOS {
     return this.config.extensionOverrides?.guardrails?.['config-guardrail-service']?.enabled === false;
   }
 
+  private personaDefaultCompletionOptionsOf(
+    personaId: string | undefined,
+  ): { responseFormat?: unknown; customModelParams?: Record<string, unknown> } | undefined {
+    if (!personaId) return undefined;
+    try {
+      return this.gmiManager?.getPersonaDefinition?.(personaId)?.defaultModelCompletionOptions as
+        | { responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+        | undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async registerConfigGuardrailService(context: ExtensionLifecycleContext): Promise<void> {
     if (!this.config.guardrailService || this.configGuardrailDisabled()) {
       return;
     }
+    const services = normalizeServices(this.config.guardrailService);
+    if (services.length === 0) {
+      return;
+    }
     const registry = this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL);
-    await registry.register(
-      {
-        id: 'config-guardrail-service',
-        kind: EXTENSION_KIND_GUARDRAIL,
-        payload: this.config.guardrailService,
-        priority: Number.MAX_SAFE_INTEGER,
-        metadata: { origin: 'config' },
-      },
-      context
-    );
+    for (let i = 0; i < services.length; i++) {
+      const svc = services[i];
+      const descriptorId = services.length === 1 ? 'config-guardrail-service' : `config-guardrail-service-${i}`;
+      await registry.register(
+        {
+          id: descriptorId,
+          kind: EXTENSION_KIND_GUARDRAIL,
+          payload: svc,
+          priority: Number.MAX_SAFE_INTEGER - i,
+          metadata: { origin: 'config' },
+        },
+        context
+      );
+    }
   }
 
   /** Every active guard with the id a required guard is named by: its own `id`, else its descriptor's. */
@@ -1655,8 +1682,15 @@ export class AgentOS implements IAgentOS {
       active.push(...activeGuardrailsOf(this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL)));
     }
 
-    if (this.guardrailService && !this.configGuardrailDisabled() && !active.some((a) => a.service === this.guardrailService)) {
-      active.push({ id: this.guardrailService.id ?? 'config-guardrail-service', service: this.guardrailService });
+    if (this.guardrailService && !this.configGuardrailDisabled()) {
+      const services = normalizeServices(this.guardrailService);
+      for (let i = 0; i < services.length; i++) {
+        const svc = services[i];
+        if (!active.some((a) => a.service === svc)) {
+          const fallbackId = services.length === 1 ? 'config-guardrail-service' : `config-guardrail-service-${i}`;
+          active.push({ id: svc.id ?? fallbackId, service: svc });
+        }
+      }
     }
 
     return active;
@@ -1688,7 +1722,11 @@ export class AgentOS implements IAgentOS {
    * that refuses the save of the dropped pause is logged: the stream is closed all the same, and the stored
    * conversation keeps the pause until the conversation is saved again. Nothing here throws into the stream.
    */
-  private async onOutputVerdict(conversationKey: string, verdict: GuardrailOutputVerdict): Promise<void> {
+  private async onOutputVerdict(
+    conversationKey: string,
+    verdict: GuardrailOutputVerdict,
+    premiseCoordinator?: PremiseTurnCoordinator,
+  ): Promise<void> {
     if (verdict.action === GuardrailAction.BLOCK) {
       const withheld = verdict.toolCallIds ?? [];
       const dropped = this.dropBlockedPause(verdict, withheld);
@@ -1698,7 +1736,7 @@ export class AgentOS implements IAgentOS {
         await dropped;
       }
     }
-    await this.recordGuardedReply(conversationKey, verdict);
+    await this.recordGuardedReply(conversationKey, verdict, premiseCoordinator?.getPreCommitCommittedText());
   }
 
   /**
@@ -1737,7 +1775,11 @@ export class AgentOS implements IAgentOS {
    * a guard replaced or rewrote it, the stored message is made to hold what the person saw, so the history never
    * carries a reply the guards refused. A reply blocked with no replacement is emptied, with the reason recorded.
    */
-  private async recordGuardedReply(conversationKey: string, verdict: GuardrailOutputVerdict): Promise<void> {
+  private async recordGuardedReply(
+    conversationKey: string,
+    verdict: GuardrailOutputVerdict,
+    preCommittedText?: string,
+  ): Promise<void> {
     const rewritten = verdict.action === GuardrailAction.SANITIZE || verdict.action === GuardrailAction.BLOCK;
     // a verdict on a streamed delta judged no whole reply, and the orchestrator stores the reply only once the turn
     // ends: that case is left to hold mode, where nothing streams before the final verdict
@@ -1751,9 +1793,16 @@ export class AgentOS implements IAgentOS {
           reasonCode: verdict.reasonCode ?? verdict.action,
         });
       }
-      // the message the verdict was about, by its text (the orchestrator stored the same string the guards judged):
+      // the message the verdict was about, by its text (the orchestrator stored the same string the guards judged,
+      // or the pre-commit rewritten text when `PremiseTurnCoordinator` already sanitized it inside GMI):
       // the newest such message is this turn's, and an earlier turn's reply is never touched
-      const stored = [...context.getAllMessages()].reverse().find((m) => m.role === MessageRole.ASSISTANT && m.metadata?.source === 'agentos_output' && m.content === verdict.originalText);
+      const stored = [...context.getAllMessages()].reverse().find(
+        (m) =>
+          m.role === MessageRole.ASSISTANT &&
+          m.metadata?.source === 'agentos_output' &&
+          (m.content === verdict.originalText ||
+            (preCommittedText !== undefined && m.content === preCommittedText)),
+      );
       if (!stored) return;
       context.replaceMessageContent(stored.id, verdict.finalText ?? '', {
         modificationInfo: { strategy: 'filtered', reason: `guardrail:${verdict.reasonCode ?? verdict.action}` },
@@ -2394,19 +2443,40 @@ export class AgentOS implements IAgentOS {
       } as any;
       const conversationKey = orchestratorInput.conversationId || orchestratorInput.sessionId;
       const emitGuardrailMemory = guardrailServices.length > 0;
+      const holdUntilFinal = this.holdsOutputUntilFinal();
+      const userMessage = typeof orchestratorInput.textInput === 'string' ? orchestratorInput.textInput : '';
       // Snapshot prior history BEFORE orchestration starts so it excludes the current turn and draft reply.
       const priorSnapshot = emitGuardrailMemory
         ? await this.snapshotGuardrailConversation(conversationKey)
         : { recentHistory: [] };
+      const requestStructured =
+        Boolean(structuredSpec) ||
+        isTurnOrPersonaStructured(
+          orchestratorInput.options as
+            | { structuredReply?: unknown; responseFormat?: unknown; customModelParams?: Record<string, unknown> }
+            | undefined,
+          this.personaDefaultCompletionOptionsOf(effectivePersonaId),
+        );
+      const premiseCoordinator = createPremiseTurnCoordinator({
+        services: guardrailServices,
+        context: guardrailContext,
+        userMessage,
+        ...(priorSnapshot.recentHistory.length > 0 ? { recentHistory: priorSnapshot.recentHistory } : {}),
+        ...(requestStructured ? { structured: true } : {}),
+        holdUntilFinal,
+        personaId: effectivePersonaId,
+      });
       const toolCallGate = createToolCallGate(guardrailServices, guardrailContext);
       const spendAttempt = meteredOperationId ? meteredAttempt : undefined;
-      streamIdToListen = toolCallGate || spendAttempt !== undefined || emitGuardrailMemory
+      streamIdToListen = toolCallGate || spendAttempt !== undefined || emitGuardrailMemory || premiseCoordinator
         ? await this.agentOSOrchestrator.orchestrateTurn(turnInput, {
             ...(toolCallGate ? { toolCallGate } : {}),
             ...(spendAttempt !== undefined ? { spendAttempt } : {}),
             ...(emitGuardrailMemory ? { emitGuardrailMemory: true } : {}),
+            ...(premiseCoordinator ? { premiseCoordinator } : {}),
           })
         : await this.agentOSOrchestrator.orchestrateTurn(turnInput);
+      premiseCoordinator?.bindStreamId(streamIdToListen);
       await this.streamingManager.registerClient(streamIdToListen, bridge);
       this.logger.debug?.('Bridge registered', { bridgeId: bridge.id, streamId: streamIdToListen });
 
@@ -2418,10 +2488,11 @@ export class AgentOS implements IAgentOS {
           streamId: streamIdToListen!,
           personaId: effectivePersonaId,
           inputEvaluations: guardrailInputOutcome.evaluations ?? [],
-          userMessage: typeof orchestratorInput.textInput === 'string' ? orchestratorInput.textInput : '',
+          userMessage,
           ...(priorSnapshot.recentHistory.length > 0 ? { recentHistory: priorSnapshot.recentHistory } : {}),
-          holdUntilFinal: this.holdsOutputUntilFinal(),
-          onVerdict: (verdict) => this.onOutputVerdict(conversationKey, verdict),
+          holdUntilFinal,
+          ...(premiseCoordinator ? { premiseCoordinator } : {}),
+          onVerdict: (verdict) => this.onOutputVerdict(conversationKey, verdict, premiseCoordinator),
         }
       );
       if (orchestratorInput.workflowRequest) {
@@ -2715,10 +2786,32 @@ export class AgentOS implements IAgentOS {
       // This call is `async Promise<void>`; it triggers the orchestrator to process the tool result(s)
       // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
       // calls judge each call the continuation runs itself, before it runs.
+      const continuationHold = this.holdsOutputUntilFinal();
+      const continuationStructured =
+        identity?.structured ??
+        isTurnOrPersonaStructured(
+          undefined,
+          this.personaDefaultCompletionOptionsOf(identity?.personaId),
+        );
+      const continuationCoordinator = createPremiseTurnCoordinator({
+        services: continuationServices,
+        context: continuationContext,
+        ...(continuationSnapshot.lastUserMessage !== undefined
+          ? { userMessage: continuationSnapshot.lastUserMessage }
+          : {}),
+        ...(continuationSnapshot.recentHistory.length > 0
+          ? { recentHistory: continuationSnapshot.recentHistory }
+          : {}),
+        ...(continuationStructured ? { structured: true } : {}),
+        holdUntilFinal: continuationHold,
+        personaId: identity?.personaId,
+      });
+      continuationCoordinator?.bindStreamId(streamId);
       const continuationGate = createToolCallGate(continuationServices, continuationContext);
       await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, {
         toolCallGate: continuationGate,
         ...(continuationServices.length > 0 ? { emitGuardrailMemory: true } : {}),
+        ...(continuationCoordinator ? { premiseCoordinator: continuationCoordinator } : {}),
         onContinuationTaken: (conversationId) => {
           releaseContinuation = this.markContinuationRunning(conversationId);
         },
@@ -2730,8 +2823,9 @@ export class AgentOS implements IAgentOS {
         personaId: identity?.personaId,
         ...(continuationSnapshot.lastUserMessage !== undefined ? { userMessage: continuationSnapshot.lastUserMessage } : {}),
         ...(continuationSnapshot.recentHistory.length > 0 ? { recentHistory: continuationSnapshot.recentHistory } : {}),
-        holdUntilFinal: this.holdsOutputUntilFinal(),
-        onVerdict: (verdict) => this.onOutputVerdict(continuationKey, verdict),
+        holdUntilFinal: continuationHold,
+        ...(continuationCoordinator ? { premiseCoordinator: continuationCoordinator } : {}),
+        onVerdict: (verdict) => this.onOutputVerdict(continuationKey, verdict, continuationCoordinator),
       });
       for await (const chunk of guardedContinuation) {
         yield chunk;
@@ -2988,6 +3082,24 @@ export class AgentOS implements IAgentOS {
         ? await this.snapshotGuardrailConversation(pendingRequest.conversationId)
         : { recentHistory: [] };
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
+      const resumeHold = this.holdsOutputUntilFinal();
+      const pausedIdentity = this.agentOSOrchestrator.getStreamIdentity(pendingRequest.streamId);
+      const resumeStructured =
+        pendingRequest.structured ??
+        pausedIdentity?.structured ??
+        isTurnOrPersonaStructured(
+          undefined,
+          this.personaDefaultCompletionOptionsOf(pendingRequest.personaId),
+        );
+      const resumeCoordinator = createPremiseTurnCoordinator({
+        services: resumeServices,
+        context: resumeContext,
+        ...(resumeSnapshot.lastUserMessage !== undefined ? { userMessage: resumeSnapshot.lastUserMessage } : {}),
+        ...(resumeSnapshot.recentHistory.length > 0 ? { recentHistory: resumeSnapshot.recentHistory } : {}),
+        ...(resumeStructured ? { structured: true } : {}),
+        holdUntilFinal: resumeHold,
+        personaId: pendingRequest.personaId,
+      });
       const resumeGate = createToolCallGate(resumeServices, resumeContext);
       streamIdToListen = await this.agentOSOrchestrator.orchestrateResumedToolResults(
         pendingRequest,
@@ -2996,11 +3108,13 @@ export class AgentOS implements IAgentOS {
         {
           toolCallGate: resumeGate,
           ...(resumeServices.length > 0 ? { emitGuardrailMemory: true } : {}),
+          ...(resumeCoordinator ? { premiseCoordinator: resumeCoordinator } : {}),
           onContinuationTaken: (conversationId) => {
             releaseContinuation = this.markContinuationRunning(conversationId);
           },
         }
       );
+      resumeCoordinator?.bindStreamId(streamIdToListen);
       producerCompletion = this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen)
         .finally(() => releaseContinuation?.());
       await this.streamingManager.registerClient(streamIdToListen, bridge);
@@ -3011,8 +3125,9 @@ export class AgentOS implements IAgentOS {
         personaId: pendingRequest.personaId,
         ...(resumeSnapshot.lastUserMessage !== undefined ? { userMessage: resumeSnapshot.lastUserMessage } : {}),
         ...(resumeSnapshot.recentHistory.length > 0 ? { recentHistory: resumeSnapshot.recentHistory } : {}),
-        holdUntilFinal: this.holdsOutputUntilFinal(),
-        onVerdict: (verdict) => this.onOutputVerdict(pendingRequest.conversationId, verdict),
+        holdUntilFinal: resumeHold,
+        ...(resumeCoordinator ? { premiseCoordinator: resumeCoordinator } : {}),
+        onVerdict: (verdict) => this.onOutputVerdict(pendingRequest.conversationId, verdict, resumeCoordinator),
       });
       for await (const chunk of guardedResume) {
         const endsRead = isActionableToolCallRequestChunk(chunk) ||
