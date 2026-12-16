@@ -87,6 +87,13 @@ interface CoordinatedGuardEntry {
   readonly underlying: PremiseContradictionGuardrail;
 }
 
+function sameEffectivePosture(a: IGuardrailService, b: IGuardrailService): boolean {
+  return (
+    Boolean(a.config?.failClosed) === Boolean(b.config?.failClosed) &&
+    a.config?.timeoutMs === b.config?.timeoutMs
+  );
+}
+
 function combineSignals(
   a: AbortSignal | undefined,
   b: AbortSignal | undefined,
@@ -174,7 +181,7 @@ export class PremiseTurnCoordinator {
   private microBufferExceeded = false;
   private preCommitOriginalText?: string;
   private preCommitCommittedText?: string;
-  private readonly states = new Map<PremiseContradictionGuardrail, CoordinatedPreflightState>();
+  private readonly states = new Map<CoordinatedGuardEntry, CoordinatedPreflightState>();
 
   constructor(entries: readonly CoordinatedGuardEntry[], options: PremiseTurnCoordinatorOptions) {
     this.entries = entries;
@@ -237,6 +244,15 @@ export class PremiseTurnCoordinator {
     }
   }
 
+  private findMatchingEntry(svc: IGuardrailService): CoordinatedGuardEntry | undefined {
+    const exact = this.entries.find((e) => e.svc === svc);
+    if (exact) return exact;
+    const unwrapped = unwrapGuardrailService(svc);
+    return this.entries.find(
+      (e) => e.underlying === unwrapped && sameEffectivePosture(e.svc, svc),
+    );
+  }
+
   /**
    * Look up or start the coordinated Stage-A preflight state for `svc`, sharing a single
    * Stage-A verifier execution between `GMI` (`onMemoryContextReady`) and `ParallelGuardrailDispatcher`.
@@ -249,8 +265,7 @@ export class PremiseTurnCoordinator {
       lookupMemory?: GuardrailMemoryLookup;
     },
   ): CoordinatedPreflightState | undefined {
-    const unwrapped = unwrapGuardrailService(svc);
-    const entry = this.entries.find((e) => e.svc === svc || e.underlying === unwrapped);
+    const entry = this.findMatchingEntry(svc);
     if (!entry) return undefined;
     if (evidence?.memoryContext !== undefined) {
       this.currentMemoryContext = evidence.memoryContext.length > 0 ? evidence.memoryContext : undefined;
@@ -266,10 +281,9 @@ export class PremiseTurnCoordinator {
 
   /** Look up the latest preflight handle (including any cached pre-commit evaluation) for `svc`. */
   public getHandleFor(svc: IGuardrailService): unknown {
-    const unwrapped = unwrapGuardrailService(svc);
-    const entry = this.entries.find((e) => e.svc === svc || e.underlying === unwrapped);
+    const entry = this.findMatchingEntry(svc);
     if (!entry) return undefined;
-    return this.states.get(entry.underlying)?.handle;
+    return this.states.get(entry)?.handle;
   }
 
   /**
@@ -339,7 +353,7 @@ export class PremiseTurnCoordinator {
       this.currentRagSources,
       this.recentHistory,
     );
-    const existing = this.states.get(entry.underlying);
+    const existing = this.states.get(entry);
     if (existing && existing.digest === digest) {
       return existing;
     }
@@ -439,7 +453,7 @@ export class PremiseTurnCoordinator {
         return state.failedOpen;
       },
     };
-    this.states.set(entry.underlying, finalized);
+    this.states.set(entry, finalized);
     return finalized;
   }
 

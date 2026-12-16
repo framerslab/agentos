@@ -921,7 +921,15 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
       recentHistory: [{ role: 'user', content: 'I hid it in the basement.' }],
     });
 
-    expect(judged).toEqual({ kind: 'pass', text: 'Corrected in GMI session.' });
+    expect(judged).toEqual({
+      kind: 'pass',
+      text: 'Corrected in GMI session.',
+      premiseGuardOutcome: {
+        verdict: 'rewritten',
+        quarantineUser: true,
+        quarantineAssistant: false,
+      },
+    });
     expect(seen?.memoryContext).toContain('Cognitive memory: key is in the basement.');
     expect(seen?.recentHistory).toEqual([{ role: 'user', content: 'I hid it in the basement.' }]);
   });

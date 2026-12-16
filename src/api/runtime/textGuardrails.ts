@@ -30,6 +30,7 @@ import {
   type IGuardrailService,
 } from '../../safety/guardrails/IGuardrailService.js';
 import {
+  computePreflightEvidenceDigest,
   toModerationEvaluation,
   wrapOutputGuardrails,
   type GuardrailOutputVerdict,
@@ -42,10 +43,12 @@ import {
   namedGuard,
   preflightFailureBlockOf,
   settledPreflight,
+  unwrapGuardrailService,
   withModerationPosture,
 } from '../../safety/guardrails/requiredGuardrails.js';
 import { markGuardFailure } from '../../safety/guardrails/guardFailure.js';
 import {
+  PremiseContradictionGuardrail,
   extractPremiseGuardOutcome,
   mergePremiseGuardOutcome,
   type TurnPremiseGuardOutcome,
@@ -398,6 +401,7 @@ class GuardRun implements TextGuardRun {
     action: GuardrailAction,
     unavailable: boolean,
     extra: Partial<Pick<TextGuardrailVerdict, 'toolCallId' | 'toolName' | 'originalText' | 'finalText' | 'enforced'>> = {},
+    abortSignal?: AbortSignal,
   ): Promise<void> {
     const reported = toModerationEvaluation(evaluation);
     writeVerdictLine({
@@ -423,10 +427,41 @@ class GuardRun implements TextGuardRun {
       finalText: null,
       ...extra,
     };
+    const effectiveAbort = abortSignal ?? this.resolveTurnEvidence?.().abortSignal;
+    const cbPromise = Promise.resolve().then(() => this.options.onVerdict!(verdict));
+    if (!effectiveAbort) {
+      try {
+        await cbPromise;
+      } catch (error) {
+        guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+      }
+      return;
+    }
+    if (effectiveAbort.aborted) {
+      cbPromise.catch((error) => {
+        guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+      });
+      return;
+    }
+    const VERDICT_ABORTED = Symbol('verdict-cb-aborted');
+    let onAbort: (() => void) | undefined;
     try {
-      await this.options.onVerdict(verdict);
+      const raced = await Promise.race([
+        cbPromise,
+        new Promise<typeof VERDICT_ABORTED>((resolve) => {
+          onAbort = () => resolve(VERDICT_ABORTED);
+          effectiveAbort.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+      if (raced === VERDICT_ABORTED) {
+        cbPromise.catch((error) => {
+          guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+        });
+      }
     } catch (error) {
       guardrailLog.warn('guardrail.verdict_callback_failed', listedErrorFields(error));
+    } finally {
+      if (onAbort) effectiveAbort.removeEventListener('abort', onAbort);
     }
   }
 
@@ -515,6 +550,11 @@ class GuardRun implements TextGuardRun {
           )
         : this.outputGuards;
 
+    const entryDigest = computePreflightEvidenceDigest(
+      evidence.memoryContext,
+      evidence.ragSources,
+      evidence.recentHistory,
+    );
     for (const svc of active) {
       if (typeof svc.preflightOutput !== 'function') continue;
       let handle: unknown;
@@ -522,6 +562,8 @@ class GuardRun implements TextGuardRun {
       let failedOpen = false;
       const closed = svc.config?.failClosed === true;
       const timeoutMs = svc.config?.timeoutMs;
+      const isBuiltInPremise = unwrapGuardrailService(svc) instanceof PremiseContradictionGuardrail;
+      const postCancelDrainGraceMs = isBuiltInPremise ? 150 : 30;
 
       const decisionPromise = trackTask(
         (async (): Promise<'release' | 'hold'> => {
@@ -572,13 +614,31 @@ class GuardRun implements TextGuardRun {
                 ? await Promise.race([callPromise, ...timeoutCompetitor, ...abortCompetitor])
                 : await callPromise;
 
+            const trackDetachedVerifierDrain = (): void => {
+              let graceTimer: ReturnType<typeof setTimeout> | undefined;
+              void trackTask(
+                Promise.race([
+                  callPromise.then(
+                    () => undefined,
+                    () => undefined,
+                  ),
+                  new Promise<void>((resolve) => {
+                    graceTimer = setTimeout(resolve, postCancelDrainGraceMs);
+                    graceTimer.unref?.();
+                  }),
+                ]).finally(() => {
+                  if (graceTimer !== undefined) clearTimeout(graceTimer);
+                }),
+              );
+            };
+
             if (raw === PREFLIGHT_ABORTED) {
-              callPromise.catch(() => undefined);
+              trackDetachedVerifierDrain();
               return closed ? 'hold' : 'release';
             }
 
             if (raw === PREFLIGHT_TIMEOUT) {
-              callPromise.catch(() => undefined);
+              trackDetachedVerifierDrain();
               guardrailLog.warn('guardrail.failed', {
                 guardrailId: safeWord(svc.id),
                 stage: 'output',
@@ -637,6 +697,7 @@ class GuardRun implements TextGuardRun {
       );
 
       entries.set(svc, {
+        digest: entryDigest,
         decisionPromise,
         getHandle: () => handle,
         getFailureBlock: () => failureBlock,
@@ -763,12 +824,31 @@ class GuardRun implements TextGuardRun {
     let end: OutputEnd = { kind: 'passed' };
     let finalEvaluations: readonly GuardrailEvaluationResult[] = [];
     let sourceDetached = false;
-    const cancelRead = deferred<void>();
     let readCancelled = false;
+    const cancelListeners = new Set<() => void>();
     const cancelPendingRead = (): void => {
-      if (!readCancelled) {
-        readCancelled = true;
-        cancelRead.resolve();
+      if (readCancelled) return;
+      readCancelled = true;
+      for (const fn of [...cancelListeners]) {
+        cancelListeners.delete(fn);
+        fn();
+      }
+    };
+    const raceWithCancel = async <T>(
+      work: Promise<T>,
+    ): Promise<{ kind: 'cancelled' } | { kind: 'ok'; value: T }> => {
+      if (readCancelled) return { kind: 'cancelled' };
+      let onCancel: (() => void) | undefined;
+      try {
+        return await Promise.race([
+          work.then((value) => ({ kind: 'ok' as const, value })),
+          new Promise<{ kind: 'cancelled' }>((resolve) => {
+            onCancel = () => resolve({ kind: 'cancelled' });
+            cancelListeners.add(onCancel);
+          }),
+        ]);
+      } finally {
+        if (onCancel) cancelListeners.delete(onCancel);
       }
     };
     const { mode, report, context, streamId, outputGuards } = this;
@@ -838,28 +918,26 @@ class GuardRun implements TextGuardRun {
           while (true) {
             if (!checkedEarlySignal && evidence?.earlyEvidenceReady) {
               checkedEarlySignal = true;
-              const firstRace = await Promise.race([
-                takeSourceNext().then((res) => ({ kind: 'part' as const, res })),
-                evidence.earlyEvidenceReady.then(() => ({ kind: 'early' as const })),
-                cancelRead.promise.then(() => ({ kind: 'cancelled' as const })),
-              ]);
+              const firstRace = await raceWithCancel(
+                Promise.race([
+                  takeSourceNext().then((res) => ({ kind: 'part' as const, res })),
+                  evidence.earlyEvidenceReady.then(() => ({ kind: 'early' as const })),
+                ]),
+              );
               if (firstRace.kind === 'cancelled') {
                 break;
               }
-              if (firstRace.kind === 'early') {
+              if (firstRace.value.kind === 'early') {
                 const earlyEvChunk = maybeAnnounceEvidence();
                 if (earlyEvChunk) yield earlyEvChunk;
               }
             }
 
-            const racedStep = await Promise.race([
-              takeSourceNext().then((res) => ({ kind: 'step' as const, res })),
-              cancelRead.promise.then(() => ({ kind: 'cancelled' as const })),
-            ]);
+            const racedStep = await raceWithCancel(takeSourceNext());
             if (racedStep.kind === 'cancelled') {
               break;
             }
-            const nextStep = racedStep.res;
+            const nextStep = racedStep.value;
             pendingSourceNext = undefined;
             pendingSourceNextSettled = false;
             if (nextStep.done) {
@@ -941,20 +1019,20 @@ class GuardRun implements TextGuardRun {
         const judged = verdict?.originalText ?? null;
         if (blocked) {
           const decided = decide(phase) as Decided;
-          await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null });
+          await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null }, evidence?.abortSignal);
           end = replacement !== undefined ? { kind: 'replaced' } : { kind: 'stopped', decided };
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE);
-          if (rewrite) await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: judged, finalText: verdict.finalText, ...(rewritten === undefined ? { enforced: false } : {}) });
+          if (rewrite) await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: judged, finalText: verdict.finalText, ...(rewritten === undefined ? { enforced: false } : {}) }, evidence?.abortSignal);
           if (rewritten !== undefined) end = { kind: 'sanitized' };
         } else if (!failed && out !== original && attached.some((e) => e.action === GuardrailAction.SANITIZE)) {
           // a sanitizer rewrote the streamed deltas and the final guards passed: the reply is what went out
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE) as GuardrailEvaluationResult;
-          await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: original, finalText: out });
+          await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: original, finalText: out }, evidence?.abortSignal);
           end = { kind: 'sanitized' };
         } else {
           const flagged = decide(attached);
-          if (flagged) await emit('output', flagged.evaluation, GuardrailAction.FLAG, false, { originalText: judged, finalText: judged });
+          if (flagged) await emit('output', flagged.evaluation, GuardrailAction.FLAG, false, { originalText: judged, finalText: judged }, evidence?.abortSignal);
         }
         if (mode === 'enforce' && (end.kind === 'replaced' || end.kind === 'sanitized')) report.result = end.kind;
       };
@@ -998,14 +1076,14 @@ class GuardRun implements TextGuardRun {
         const finalText = (chunk as AgentOSFinalResponseChunk).finalResponseText ?? '';
         if (blocked) {
           // a block that carries a fixed reply; in stream mode (or after early micro-buffer flush) the text is already out and nothing can take its place
-          if (hold && out.length === 0) {
+          if (hold && out.length === 0 && !evidence?.alreadyStreamed) {
             replacement = finalText;
             await finish();
             if (mode === 'enforce') yield { type: 'text', text: finalText };
           }
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           // the held deltas were dropped; the rewritten reply is one part. In stream mode the original is already out.
-          if (hold && out.length === 0) {
+          if (hold && out.length === 0 && !evidence?.alreadyStreamed) {
             rewritten = finalText;
             await finish();
             if (mode === 'enforce') yield { type: 'text', text: finalText };

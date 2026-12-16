@@ -907,7 +907,10 @@ export async function* runGmiTurn(
     const preflightSupport =
       surface === 'streamText' && holdText ? guards?.supportsStreamingPreflightFor?.(userText) : undefined;
     const canEarlyRelease =
-      Boolean(preflightSupport?.supported) && !validation && !deps.opts.onAfterGeneration;
+      Boolean(preflightSupport?.supported) &&
+      !validation &&
+      !turnStructured &&
+      !deps.opts.onAfterGeneration;
 
     type StepMicroBufferState =
       | 'PreflightPending'
@@ -976,6 +979,18 @@ export async function* runGmiTurn(
           heldText.length > 0 &&
           activePreflight !== undefined
         ) {
+          if (
+            preflightSupport!.microBufferOverflow === 'flush_and_flag' &&
+            Date.now() >= (stepFirstDeltaAt ?? Date.now()) + preflightSupport!.microBufferMs
+          ) {
+            stepBufferState = 'OverflowFlushed';
+            stepAlreadyStreamed = true;
+            stepMicroBufferExceeded = true;
+            for (const h of heldText) yield h;
+            heldText = [];
+            continue;
+          }
+
           const activeNext = takeGmiNext();
           type GmiRace =
             | { kind: 'next'; res: IteratorResult<GMIOutputChunk, void> }
@@ -1001,7 +1016,7 @@ export async function* runGmiTurn(
 
           let winner: GmiRace;
           try {
-            winner = await untilStopped(Promise.race(competitors), turn.abortSignal);
+            winner = await Promise.race(competitors);
           } finally {
             if (overflowTimer !== undefined) clearTimeout(overflowTimer);
           }
@@ -1035,7 +1050,7 @@ export async function* runGmiTurn(
           }
           chunk = winner.res.value;
         } else {
-          const nextRes = await untilStopped(takeGmiNext(), turn.abortSignal);
+          const nextRes = await takeGmiNext();
           pendingGmiNext = undefined;
           pendingGmiNextSettled = false;
           if (nextRes.done) {
@@ -1092,9 +1107,9 @@ export async function* runGmiTurn(
             providerShownInStep = [];
             flush();
             const step = chunk.content as StepFinishedChunkPayload;
-            await afterGeneration(deps.opts, folder, step, stepCalls, turn.abortSignal);
-            pending = { step, calls: stepCalls, results: [] };
+            const completedStepCalls = stepCalls;
             stepCalls = [];
+            await afterGeneration(deps.opts, folder, step, completedStepCalls, turn.abortSignal);
             ledgerWrites.push(
               meterCall(deps.ledger, surface, {
                 providerId: step.providerId,
@@ -1254,6 +1269,7 @@ export async function* runGmiTurn(
                 }
               }
             }
+            pending = { step, calls: completedStepCalls, results: [] };
             resetStepBufferState();
             callStartedAt = Date.now();
             break;

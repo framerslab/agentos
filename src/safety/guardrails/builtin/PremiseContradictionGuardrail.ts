@@ -571,7 +571,14 @@ function nextRedactionSpan(text: string, from: number): { start: number; end: nu
       continue;
     }
     if (ch === 91) {
-      const close = text.indexOf(']', cursor + 1);
+      const maxClose = Math.min(text.length, cursor + 66);
+      let close = -1;
+      for (let k = cursor + 1; k < maxClose; k += 1) {
+        if (text.charCodeAt(k) === 93) {
+          close = k;
+          break;
+        }
+      }
       if (close !== -1) {
         const len = close - cursor - 1;
         if (len >= 8 && len <= 64) {
@@ -2820,11 +2827,19 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
 
       const currentAlreadyStreamed = Boolean(payload.alreadyStreamed);
       const currentMicroBufferExceeded = Boolean(payload.microBufferExceeded);
+      const currentText = typeof finalChunk.finalResponseText === 'string' ? finalChunk.finalResponseText : '';
+      const matchesCachedDraftOrRewrite =
+        (cached.committedText === undefined && cached.evaluatedDraftText === undefined) ||
+        currentText === cached.committedText ||
+        currentText === cached.evaluatedDraftText ||
+        (cached.committedText !== undefined && isRedactionOf(cached.committedText, currentText)) ||
+        (cached.evaluatedDraftText !== undefined && isRedactionOf(cached.evaluatedDraftText, currentText));
 
       if (
         cached.evaluation.action === GuardrailAction.SANITIZE &&
         cached.alreadyStreamed === false &&
-        currentAlreadyStreamed
+        currentAlreadyStreamed &&
+        matchesCachedDraftOrRewrite
       ) {
         const prevMeta = (cached.evaluation.metadata ?? {}) as Record<string, unknown>;
         return {
@@ -2851,7 +2866,6 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         (cached.microBufferExceeded === undefined || currentMicroBufferExceeded === cached.microBufferExceeded);
 
       if (flagsMatch) {
-        const currentText = typeof finalChunk.finalResponseText === 'string' ? finalChunk.finalResponseText : '';
         if (cached.evaluation.action === GuardrailAction.SANITIZE) {
           if (
             (cached.committedText === undefined &&

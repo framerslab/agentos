@@ -85,7 +85,14 @@ function appendLengthPrefixed(hash: ReturnType<typeof createHash>, value: string
  */
 export function computePreflightEvidenceDigest(
   memoryContext: string | undefined,
-  ragSources: ReadonlyArray<{ id?: string; content?: string }> | undefined,
+  ragSources:
+    | ReadonlyArray<{
+        id?: string;
+        source?: string;
+        originalDocumentId?: string;
+        content?: string;
+      }>
+    | undefined,
   recentHistory?: ReadonlyArray<{ role: string; content: string }>,
 ): string {
   const hash = createHash('sha256');
@@ -94,7 +101,9 @@ export function computePreflightEvidenceDigest(
   const rag = ragSources ?? [];
   hash.update(`rag|${rag.length}|`);
   for (const chunk of rag) {
+    const effectiveLabel = String(chunk.source || chunk.originalDocumentId || chunk.id || '');
     appendLengthPrefixed(hash, String(chunk.id ?? ''));
+    appendLengthPrefixed(hash, effectiveLabel);
     appendLengthPrefixed(hash, String(chunk.content ?? ''));
   }
   const hist = recentHistory ?? [];
@@ -222,6 +231,8 @@ export interface GuardrailOutputOptions {
 
 /** Pre-started Stage-A preflight state passed into output evaluation when preflight began before streaming. */
 export interface GuardrailPreflightEntryState {
+  /** Optional evidence digest snapshot for which this pre-started entry was launched. */
+  readonly digest?: string;
   /** Resolves to `'release'` or `'hold'` once Stage-A preflight settles or times out. */
   readonly decisionPromise: Promise<'release' | 'hold'>;
   /** Latest opaque handle returned by `preflightOutput()`. */

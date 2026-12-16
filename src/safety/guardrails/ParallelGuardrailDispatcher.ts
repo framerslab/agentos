@@ -861,6 +861,11 @@ export class ParallelGuardrailDispatcher {
     /** Full-content Stage-A preflight reuse key; any change in memory, RAG content, or history invalidates reuse. */
     const evidenceDigestOf = (): string =>
       computePreflightEvidenceDigest(currentMemoryContext, currentRagSources, currentRecentHistory);
+    const initialEvidenceDigest = computePreflightEvidenceDigest(
+      options.memoryContext,
+      options.ragSources,
+      options.recentHistory,
+    );
 
     const runLocalPreflight = (svc: IGuardrailService): GuardrailPreflightEntryState => {
       let handle: unknown;
@@ -946,7 +951,7 @@ export class ParallelGuardrailDispatcher {
 
     const startOrGetPreflightFor = (svc: IGuardrailService, digest: string): GuardrailPreflightEntryState => {
       const preStarted = options.preflightEntries?.get(svc);
-      if (preStarted) {
+      if (preStarted && (preStarted.digest ?? initialEvidenceDigest) === digest) {
         return preStarted;
       }
       if (options.premiseCoordinator) {
@@ -957,8 +962,9 @@ export class ParallelGuardrailDispatcher {
         });
         if (coordinated) {
           return {
+            digest: coordinated.digest,
             decisionPromise: coordinated.decisionPromise,
-            getHandle: () => options.premiseCoordinator!.getHandleFor(svc),
+            getHandle: () => coordinated.handle,
             getFailureBlock: () => coordinated.timedOutOrErrorBlock,
             isFailedOpen: () => Boolean(coordinated.failedOpen),
           };
@@ -1285,6 +1291,7 @@ export class ParallelGuardrailDispatcher {
     let pendingNext: Promise<IteratorResult<AgentOSResponse, void>> | undefined;
     let pendingNextSettled = false;
     let streamDone = false;
+    let stepDraftText = '';
 
     const takeNext = (): Promise<IteratorResult<AgentOSResponse, void>> => {
       if (!pendingNext) {
@@ -1313,6 +1320,17 @@ export class ParallelGuardrailDispatcher {
           held.length > 0 &&
           aggregatedPreflight !== undefined
         ) {
+          if (
+            effectiveOverflow === 'flush_and_flag' &&
+            Date.now() >= (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs
+          ) {
+            bufferState = 'OverflowFlushed';
+            markStreamed(true);
+            for (const h of held) yield h;
+            held = [];
+            continue;
+          }
+
           const activeNext = takeNext();
 
           type RaceOutcome =
@@ -1437,124 +1455,176 @@ export class ParallelGuardrailDispatcher {
           !chunk.isFinal &&
           (streamingSanitizers.length > 0 || streamingParallel.length > 0)
         ) {
-          const outputEvaluations: GuardrailEvaluationResult[] = [];
-          const outputOrder: number[] = [];
-          let workingChunk = currentChunk;
+          const runStreamingEval = async (): Promise<
+            | { kind: 'block'; block: GuardrailEvaluationResult }
+            | { kind: 'ok'; chunk: AgentOSResponse }
+          > => {
+            const outputEvaluations: GuardrailEvaluationResult[] = [];
+            const outputOrder: number[] = [];
+            let workingChunk = currentChunk;
 
-          // Phase 1: sequential streaming sanitizers
-          for (const { svc, registrationIndex } of streamingSanitizers) {
-            // an unnamed guard is counted under its place in the registration order, as in phase 2
-            const svcId = svc.id || (svc as any).id || `svc-${registrationIndex}`;
-            const currentCount = streamingEvaluationCounts.get(svcId) || 0;
-            const maxEvals = svc.config?.maxStreamingEvaluations;
-
-            // Skip if this service has hit its rate limit
-            if (maxEvals !== undefined && currentCount >= maxEvals) {
-              continue;
-            }
-
-            const raw = await callWithTimeout(
-              (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
-              svc,
-              'output',
-            );
-
-            streamingEvaluationCounts.set(svcId, currentCount + 1);
-
-            if (!raw) {
-              continue;
-            }
-
-            noteIgnoredHold(raw, svc, 'output');
-            let evaluation = stampGuardrailId(raw, svc);
-            // a guard that only asks to run first cannot rewrite: its SANITIZE is a FLAG, as a phase 2 guard's is
-            if (svc.config?.canSanitize !== true) evaluation = downgradePhase2Sanitize(evaluation, svc, 'output');
-            outputEvaluations.push(evaluation);
-            outputOrder.push(registrationIndex);
-
-            // BLOCK terminates the stream immediately; a caller's picker is shown it after what the guards before it answered
-            if (evaluation.action === GuardrailAction.BLOCK) {
-              const block = pick(outputEvaluations) ?? evaluation;
-              held = [];
-              await notify({ streamId: options.streamId, ...blockVerdictOf(block), finalText: block.replacementText ?? null, originalText: null });
-              yield* blockedOutput(context, block, options);
-              return;
-            }
-
-            // SANITIZE: modify the textDelta for downstream services
-            if (evaluation.action === GuardrailAction.SANITIZE && evaluation.modifiedText !== undefined) {
-              workingChunk = {
-                ...(workingChunk as any),
-                textDelta: evaluation.modifiedText,
-              };
-            }
-          }
-
-          // Phase 2: parallel streaming classifiers
-          if (streamingParallel.length > 0) {
-            const tasks = streamingParallel.map(({ svc, registrationIndex }) => {
+            // Phase 1: sequential streaming sanitizers
+            for (const { svc, registrationIndex } of streamingSanitizers) {
+              // an unnamed guard is counted under its place in the registration order, as in phase 2
               const svcId = svc.id || (svc as any).id || `svc-${registrationIndex}`;
               const currentCount = streamingEvaluationCounts.get(svcId) || 0;
               const maxEvals = svc.config?.maxStreamingEvaluations;
 
-              // Rate-limited services return null immediately
+              // Skip if this service has hit its rate limit
               if (maxEvals !== undefined && currentCount >= maxEvals) {
-                return Promise.resolve({ evaluation: null, registrationIndex, svcId, svc });
+                continue;
               }
 
-              return callWithTimeout(
+              const raw = await callWithTimeout(
                 (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
                 svc,
                 'output',
-              ).then((evaluation) => {
-                streamingEvaluationCounts.set(svcId, currentCount + 1);
-                return { evaluation, registrationIndex, svcId, svc };
-              });
-            });
+              );
 
-            const results = await Promise.allSettled(tasks);
+              streamingEvaluationCounts.set(svcId, currentCount + 1);
 
-            for (let k = 0; k < results.length; k++) {
-              const result = results[k];
-              if (result.status === 'rejected') {
-                failed(streamingParallel[k].svc, 'output', 'error', result.reason);
+              if (!raw) {
                 continue;
               }
 
-              const { evaluation: rawEvaluation, svc, registrationIndex } = result.value;
-              if (!rawEvaluation) {
-                continue;
-              }
-
-              noteIgnoredHold(rawEvaluation, svc, 'output');
-              // Downgrade SANITIZE → FLAG in Phase 2
-              const evaluation = stampGuardrailId(downgradePhase2Sanitize(rawEvaluation, svc, 'output'), svc);
+              noteIgnoredHold(raw, svc, 'output');
+              let evaluation = stampGuardrailId(raw, svc);
+              // a guard that only asks to run first cannot rewrite: its SANITIZE is a FLAG, as a phase 2 guard's is
+              if (svc.config?.canSanitize !== true) evaluation = downgradePhase2Sanitize(evaluation, svc, 'output');
               outputEvaluations.push(evaluation);
               outputOrder.push(registrationIndex);
+
+              // BLOCK terminates the stream immediately; a caller's picker is shown it after what the guards before it answered
+              if (evaluation.action === GuardrailAction.BLOCK) {
+                return { kind: 'block', block: pick(outputEvaluations) ?? evaluation };
+              }
+
+              // SANITIZE: modify the textDelta for downstream services
+              if (evaluation.action === GuardrailAction.SANITIZE && evaluation.modifiedText !== undefined) {
+                workingChunk = {
+                  ...(workingChunk as any),
+                  textDelta: evaluation.modifiedText,
+                };
+              }
             }
 
-            // A BLOCK terminates the stream immediately: a refusal outranks a hold wherever it sits in registration order
-            const block = pick(inRegistrationOrder(outputEvaluations, outputOrder));
-            if (block) {
+            // Phase 2: parallel streaming classifiers
+            if (streamingParallel.length > 0) {
+              const tasks = streamingParallel.map(({ svc, registrationIndex }) => {
+                const svcId = svc.id || (svc as any).id || `svc-${registrationIndex}`;
+                const currentCount = streamingEvaluationCounts.get(svcId) || 0;
+                const maxEvals = svc.config?.maxStreamingEvaluations;
+
+                // Rate-limited services return null immediately
+                if (maxEvals !== undefined && currentCount >= maxEvals) {
+                  return Promise.resolve({ evaluation: null, registrationIndex, svcId, svc });
+                }
+
+                return callWithTimeout(
+                  (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
+                  svc,
+                  'output',
+                ).then((evaluation) => {
+                  streamingEvaluationCounts.set(svcId, currentCount + 1);
+                  return { evaluation, registrationIndex, svcId, svc };
+                });
+              });
+
+              const results = await Promise.allSettled(tasks);
+
+              for (let k = 0; k < results.length; k++) {
+                const result = results[k];
+                if (result.status === 'rejected') {
+                  failed(streamingParallel[k].svc, 'output', 'error', result.reason);
+                  continue;
+                }
+
+                const { evaluation: rawEvaluation, svc, registrationIndex } = result.value;
+                if (!rawEvaluation) {
+                  continue;
+                }
+
+                noteIgnoredHold(rawEvaluation, svc, 'output');
+                // Downgrade SANITIZE → FLAG in Phase 2
+                const evaluation = stampGuardrailId(downgradePhase2Sanitize(rawEvaluation, svc, 'output'), svc);
+                outputEvaluations.push(evaluation);
+                outputOrder.push(registrationIndex);
+              }
+
+              // A BLOCK terminates the stream immediately: a refusal outranks a hold wherever it sits in registration order
+              const block = pick(inRegistrationOrder(outputEvaluations, outputOrder));
+              if (block) {
+                return { kind: 'block', block };
+              }
+            }
+
+            // Attach output evaluation metadata
+            if (outputEvaluations.length > 0) {
+              workingChunk = withGuardrailMetadata(workingChunk, {
+                output: inRegistrationOrder(outputEvaluations, outputOrder).map(serializeEvaluation),
+              });
+            }
+
+            return { kind: 'ok', chunk: workingChunk };
+          };
+
+          const evalPromise = runStreamingEval();
+
+          // Keep the first-delta overflow deadline active while evaluating subsequent deltas:
+          // flush ONLY already-evaluated `held` deltas on expiry while the in-flight delta finishes its own evaluation.
+          if (
+            allActiveSupportPreflight &&
+            !otherGuardsRequireFullHold &&
+            bufferState === 'MicroBuffering' &&
+            held.length > 0 &&
+            effectiveOverflow === 'flush_and_flag'
+          ) {
+            const remainingMs = Math.max(
+              0,
+              (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs - Date.now(),
+            );
+            let evalOverflowTimer: ReturnType<typeof setTimeout> | undefined;
+            type EvalRace =
+              | { kind: 'eval'; res: Awaited<typeof evalPromise> }
+              | { kind: 'overflow' };
+            let evalRace: EvalRace;
+            try {
+              evalRace = await Promise.race([
+                evalPromise.then((res) => ({ kind: 'eval' as const, res })),
+                new Promise<EvalRace>((resolve) => {
+                  evalOverflowTimer = setTimeout(() => resolve({ kind: 'overflow' }), remainingMs);
+                }),
+              ]);
+            } finally {
+              if (evalOverflowTimer !== undefined) clearTimeout(evalOverflowTimer);
+            }
+            if (evalRace.kind === 'overflow') {
+              bufferState = 'OverflowFlushed';
+              markStreamed(true);
+              for (const h of held) yield h;
               held = [];
-              await notify({ streamId: options.streamId, ...blockVerdictOf(block), finalText: block.replacementText ?? null, originalText: null });
-              yield* blockedOutput(context, block, options);
-              return;
             }
           }
 
-          // Attach output evaluation metadata
-          if (outputEvaluations.length > 0) {
-            workingChunk = withGuardrailMetadata(workingChunk, {
-              output: inRegistrationOrder(outputEvaluations, outputOrder).map(serializeEvaluation),
+          const evalOutcome = await evalPromise;
+          if (evalOutcome.kind === 'block') {
+            held = [];
+            stepDraftText = '';
+            await notify({
+              streamId: options.streamId,
+              ...blockVerdictOf(evalOutcome.block),
+              finalText: evalOutcome.block.replacementText ?? null,
+              originalText: null,
             });
+            yield* blockedOutput(context, evalOutcome.block, options);
+            return;
           }
-
-          currentChunk = workingChunk;
+          currentChunk = evalOutcome.chunk;
         }
 
         // TEXT_DELTA streaming vs micro-buffer vs full hold routing
         if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA && !chunk.isFinal) {
+          stepDraftText += String((currentChunk as any).textDelta ?? '');
           if (preflightGuards.length > 0 && !aggregatedPreflight) {
             ensureAllPreflightsStarted();
           }
@@ -1614,13 +1684,15 @@ export class ParallelGuardrailDispatcher {
           currentChunk = verdict.chunk;
         }
 
-        // Actionable TOOL_CALL_REQUEST chunks always escalate to HoldingForFinal so unjudged text never precedes an external tool call.
+        // Actionable TOOL_CALL_REQUEST chunks always judge the full preceding draft (independently of `held`) before forwarding.
         if (hold && isActionableToolCallRequestChunk(chunk)) {
           if (bufferState === 'MicroBuffering' || bufferState === 'PreflightPending') {
             bufferState = 'HoldingForFinal';
           }
-          if (held.length > 0) {
-            const text = held.map((h) => String((h as any).textDelta ?? '')).join('');
+          if (stepDraftText.length > 0 || held.length > 0) {
+            const text = stepDraftText.length > 0
+              ? stepDraftText
+              : held.map((h) => String((h as any).textDelta ?? '')).join('');
             const synthetic: AgentOSFinalResponseChunk = {
               type: AgentOSResponseChunkType.FINAL_RESPONSE,
               streamId: chunk.streamId,
@@ -1635,6 +1707,7 @@ export class ParallelGuardrailDispatcher {
             const verdict = await evaluateFinal(synthetic);
             if (verdict.outcome === 'block') {
               held = [];
+              stepDraftText = '';
               await notify({
                 streamId: options.streamId,
                 ...blockVerdictOf(verdict.evaluation),
@@ -1646,11 +1719,12 @@ export class ParallelGuardrailDispatcher {
               yield* blockedOutput(context, verdict.evaluation, options);
               return;
             }
-            if (verdict.sanitized) {
+            if (verdict.sanitized && !alreadyStreamed && held.length > 0) {
               held = [{ ...(held[0] as any), textDelta: finalTextOf(verdict.chunk) ?? '' }];
             }
             for (const h of held) yield h;
             held = [];
+            stepDraftText = '';
             yield currentChunk;
             continue;
           }

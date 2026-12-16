@@ -3717,6 +3717,7 @@ export class GMI implements IGMI {
         // along with the original question and tool results. Only the accepted answer goes to after-turn work.
         if (checkTurnReply && !stop.signal.aborted) {
           replyCheck = await checkTurnReply(true, aggregatedResponseText);
+          if (stop.signal.aborted) break main_processing_loop;
           if (replyCheck.kind === 'rejected') break main_processing_loop;
           if (replyCheck.kind === 'repair') {
             if (currentIterationToolCallRequests.length === 0) {
@@ -3743,6 +3744,9 @@ export class GMI implements IGMI {
       }
       if (safetyBreak === 0) {
         replyCheck = await checkTurnReply?.(false, aggregatedResponseText);
+        if (stop.signal.aborted) {
+          throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
+        }
         if (replyCheck?.kind === 'accepted') {
           aggregatedResponseText = replyCheck.text;
         }

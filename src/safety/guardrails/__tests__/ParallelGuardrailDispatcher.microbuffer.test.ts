@@ -969,15 +969,23 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
     expect(sepOut).toHaveLength(1);
     expect(sepOut[0].type).toBe(AgentOSResponseChunkType.FINAL_RESPONSE);
 
-    // 4. Mid-stream evidence update after Passthrough release re-buffers subsequent deltas under hold overflow
+    // 4. Mid-stream evidence update after Passthrough release genuinely re-buffers subsequent deltas under hold overflow
     let preflightCall = 0;
+    let resolveSecondPreflightDone!: () => void;
+    const secondPreflightDone = new Promise<void>((resolve) => {
+      resolveSecondPreflightDone = resolve;
+    });
     const midStreamGuard: IGuardrailService = {
       id: 'mid-stream-evidence-guard',
       config: { canSanitize: true, microBufferMs: 40, microBufferOverflow: 'hold' },
       preflightOutput: async ({ memoryContext }) => {
         preflightCall += 1;
         await sleep(15);
-        return { decision: memoryContext?.includes('CONFLICT') ? 'hold' : 'release' };
+        const holdDecision = memoryContext?.includes('CONFLICT') ? 'hold' : 'release';
+        if (holdDecision === 'hold') {
+          resolveSecondPreflightDone();
+        }
+        return { decision: holdDecision };
       },
       evaluateOutput: async ({ chunk }) => {
         if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
@@ -990,11 +998,22 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
       },
     };
 
+    let openAfterPart1!: () => void;
+    const afterPart1Gate = new Promise<void>((resolve) => {
+      openAfterPart1 = resolve;
+    });
+    let openFinal!: () => void;
+    const finalChunkGate = new Promise<void>((resolve) => {
+      openFinal = resolve;
+    });
+
     async function* midStreamSource(): AsyncGenerator<AgentOSResponse, void, undefined> {
       yield makeInternalMemoryUpdate('CLEAN_EVIDENCE', 's-mid');
       yield makeDelta('Part 1 ', 's-mid');
+      await afterPart1Gate;
       yield makeInternalMemoryUpdate('CONFLICT_EVIDENCE', 's-mid');
       yield makeDelta('Part 2', 's-mid');
+      await finalChunkGate;
       yield makeFinal('Part 1 Part 2', 's-mid');
     }
 
@@ -1007,14 +1026,75 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
       type: AgentOSResponseChunkType.TEXT_DELTA,
       textDelta: 'Part 1 ',
     });
+    // Only send CONFLICT_EVIDENCE + Part 2 AFTER Part 1 reached the caller!
+    openAfterPart1();
+
+    const pendingSecondRead = midIter.next();
+    await secondPreflightDone;
+    // Part 2 MUST remain buffered (not passed through early) until FINAL_RESPONSE arrives!
+    const stateBeforeFinal = await Promise.race([
+      pendingSecondRead.then(() => 'emitted_early' as const),
+      sleep(35).then(() => 'still_held' as const),
+    ]);
+    expect(stateBeforeFinal).toBe('still_held');
+
+    openFinal();
+    const secondMid = await pendingSecondRead;
+    expect(secondMid.value).toMatchObject({
+      type: AgentOSResponseChunkType.TEXT_DELTA,
+      textDelta: 'Part 2',
+    });
     const restMid = await collectAll(midIter);
     expect(preflightCall).toBe(2);
-    expect(restMid.map((c) => c.type)).toEqual([
-      AgentOSResponseChunkType.TEXT_DELTA,
-      AgentOSResponseChunkType.FINAL_RESPONSE,
-    ]);
+    expect(restMid.map((c) => c.type)).toEqual([AgentOSResponseChunkType.FINAL_RESPONSE]);
 
-    // 5. Cache-only minted handle runs Stage A on cache miss, and unrelated upstream replacement re-evaluates Stage B
+    // 5a. Cache-only minted handle exclusion WITHOUT memory/RAG/history mismatch (absent claim, no quote-grounding dependency)
+    const stageACacheOnlyNoEv = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
+      kind: 'absent',
+      hasFalsePremise: true,
+      confidence: 0.96,
+      disputedClaim: 'free upgrade',
+      groundedFact: '',
+      contradictingQuote: '',
+      claimKeywords: ['free', 'upgrade'],
+      reason: 'Unrecorded claim.',
+    }));
+    const stageBCacheOnlyNoEv = vi.fn(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.95,
+      reason: 'Draft agreed with unrecorded claim.',
+      revisedReply: 'No free upgrade was ever promised.',
+    }));
+    const cacheOnlyGuard = new PremiseContradictionGuardrail({
+      concurrentVerification: false,
+      enableAbsentFallbackLookup: false,
+      claimVerifier: stageACacheOnlyNoEv,
+      draftEvaluator: stageBCacheOnlyNoEv,
+    });
+    const mintedNoEv = cacheOnlyGuard.cacheEvaluationForTurn(
+      undefined,
+      'As you promised earlier, apply my free upgrade.',
+      { action: GuardrailAction.ALLOW },
+      {
+        evaluatedDraftText: 'Initial draft.',
+        alreadyStreamed: false,
+        microBufferExceeded: false,
+      },
+    );
+    const cacheOnlyResult = await cacheOnlyGuard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinal('Changed draft agreeing with free upgrade!', 's-cache-only-no-ev'),
+      userMessage: 'As you promised earlier, apply my free upgrade.',
+      preflightHandle: mintedNoEv,
+    });
+    expect(stageACacheOnlyNoEv).toHaveBeenCalledTimes(1);
+    expect(stageBCacheOnlyNoEv).toHaveBeenCalledTimes(1);
+    expect(cacheOnlyResult).toMatchObject({
+      action: GuardrailAction.SANITIZE,
+      modifiedText: 'No free upgrade was ever promised.',
+    });
+
+    // 5b. Unrelated upstream replacement with explicit memoryContext also re-evaluates Stage B
     const stageAForCacheMiss = vi.fn(async (): Promise<PremiseClaimVerdict> => ({
       kind: 'conflict',
       hasFalsePremise: true,
@@ -1064,5 +1144,61 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
       action: GuardrailAction.SANITIZE,
       modifiedText: 'Correction: spare key is in the basement.',
     });
+
+    // 6. RAG source label in digest & prestarted preflightEntries invalidation when FINAL_RESPONSE updates ragSources
+    expect(
+      computePreflightEvidenceDigest('mem', [{ id: 'doc-1', source: 'Archived notes', content: 'same' }]),
+    ).not.toBe(
+      computePreflightEvidenceDigest('mem', [{ id: 'doc-1', source: 'Current notes', content: 'same' }]),
+    );
+
+    const finalRagGuard: IGuardrailService = {
+      id: 'final-rag-refresh-guard',
+      config: { canSanitize: true, microBufferMs: 200 },
+      preflightOutput: async ({ ragSources }) => ({
+        decision: ragSources && ragSources.length > 0 ? 'hold' : 'release',
+      }),
+      evaluateOutput: async ({ chunk }) => {
+        if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
+          return {
+            action: GuardrailAction.SANITIZE,
+            modifiedText: 'Rewritten after final RAG contradiction.',
+            reasonCode: 'FINAL_RAG_REWRITE',
+          };
+        }
+        return null;
+      },
+    };
+
+    const stalePrestarted = new Map([
+      [
+        finalRagGuard,
+        {
+          digest: computePreflightEvidenceDigest(undefined, undefined, undefined),
+          decisionPromise: Promise.resolve('release' as const),
+          getHandle: () => undefined,
+        },
+      ],
+    ]);
+
+    async function* finalRagSource(): AsyncGenerator<AgentOSResponse, void, undefined> {
+      yield makeDelta('Sycophantic short draft', 's-final-rag');
+      yield {
+        ...makeFinal('Sycophantic short draft', 's-final-rag'),
+        ragSources: [{ id: 'r1', source: 'Current notes', content: 'Contradicting note.' }],
+      } as AgentOSResponse;
+    }
+
+    const finalRagOut = await collectAll(
+      wrapOutputGuardrails([finalRagGuard], baseContext, finalRagSource(), {
+        streamId: 's-final-rag',
+        holdUntilFinal: true,
+        preflightEntries: stalePrestarted,
+      }),
+    );
+    expect(finalRagOut).toHaveLength(1);
+    expect((finalRagOut[0] as AgentOSFinalResponseChunk).finalResponseText).toBe(
+      'Rewritten after final RAG contradiction.',
+    );
   });
 });
