@@ -7,6 +7,7 @@
 import type { ManagerRecallConfig, MemoryGraphConfig, MemoryRecallConfig, PADState } from '../../core/config.js';
 import type { ScoringWeights } from '../../core/decay/RetrievalPriorityScorer.js';
 import type { CognitiveRetrievalOptions, MemoryTrace, PartiallyRetrievedTrace, ScoredMemoryTrace } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { IMemoryGraph } from '../graph/IMemoryGraph.js';
 import { isQueryEmbeddingFailure, type MemoryStore } from '../store/MemoryStore.js';
 import type { MemoryRecallCapture, MemoryRecallReranker, RankedRecallCandidate } from './capture.js';
@@ -622,6 +623,7 @@ export class RecallPipeline {
   /**
    * Read-only evidence lookup. It never embeds the query, focuses a trace or records an
    * access. Assistant callbacks get an independent window so six user hits cannot hide a reply.
+   * Rejects an unavailable search so the guard can distinguish it from a completed miss.
    */
   async searchExactWords(
     query: string,
@@ -633,7 +635,9 @@ export class RecallPipeline {
     const q: LegQuery = { ...opts, query, scopes, limit: Math.min(opts.limit ?? 6, 6), now: opts.now ?? Date.now() };
     if (q.limit <= 0) return [];
     if (!opts.assistantOnly) {
-      return (await exactWordsLeg({ store, lexical: this.lexicalIndex(store) }, q)).traces;
+      const result = await exactWordsLeg({ store, lexical: this.lexicalIndex(store) }, q);
+      if (!result.ran) throw new Error(`Exact-words lookup failed (${result.reason})`);
+      return result.traces;
     }
 
     const brain = store.getBrain();
@@ -647,7 +651,7 @@ export class RecallPipeline {
         [brain.brainId, ...filter.params, '%"assistant"%'],
       );
       const loaded = await eligibleTracesOf(store, rows.map(({ id }) => id), q);
-      if (loaded === 'query_error') return [];
+      if (loaded === 'query_error') throw new Error('Assistant lookup failed (query_error)');
       candidates = loaded.traces;
     } else {
       const groups = await Promise.all(scopes.map(({ scope, scopeId }) => store.getByScope(scope, scopeId)));
@@ -655,7 +659,7 @@ export class RecallPipeline {
     }
     return matchingUtterances(query, candidates.filter((trace) =>
       trace.provenance?.sourceType === 'agent_inference' && trace.tags.includes('assistant') &&
-      !store.isDeleted(trace.id) && isEligibleForRecall(trace, q),
+      !isQuarantinedFromSemanticPromotion(trace) && !store.isDeleted(trace.id) && isEligibleForRecall(trace, q),
     )).slice(0, q.limit);
   }
 

@@ -186,6 +186,28 @@ describe('ConsolidationLoop — Prune', () => {
 // ---------------------------------------------------------------------------
 
 describe('ConsolidationLoop — Merge', () => {
+  it('does not merge, derive from or compact tagged and metadata-only episodes', async () => {
+    const { brain, graph } = await createTestEnv();
+    const old = { createdAt: Date.now() - 9 * 86_400_000, retrievalCount: 8, lastAccessed: Date.now() };
+    await insertTrace(brain, { id: 'known', content: 'Violet', ...old });
+    await insertTrace(brain, { id: 'duplicate', content: 'Violet', tags: ['premise:quarantined'], ...old });
+    await insertTrace(brain, { id: 'disputed', content: 'Orange', ...old });
+    await brain.run('UPDATE memory_traces SET metadata = ? WHERE id = ?', [
+      JSON.stringify({ structuredData: { premiseGuard: { quarantinedFromSemanticPromotion: true } } }), 'disputed',
+    ]);
+    vi.spyOn(graph, 'detectClusters').mockResolvedValue([{
+      clusterId: 'colors', memberIds: ['known', 'duplicate', 'disputed'], density: 1,
+    }]);
+    const llmInvoker = vi.fn(async () => 'Derived color');
+    const result = await new ConsolidationLoop(brain, graph, { llmInvoker }).run({ pruneThreshold: 0, minClusterSize: 2 });
+    expect(result.merged).toBe(0);
+    expect(llmInvoker).not.toHaveBeenCalled();
+    expect(await getTrace(brain, 'known')).toMatchObject({ type: 'semantic', deleted: 0 });
+    for (const id of ['duplicate', 'disputed']) {
+      expect(await getTrace(brain, id)).toMatchObject({ type: 'episodic', deleted: 0, retrieval_count: 8 });
+    }
+  });
+
   it('merges traces with identical content, keeping the one with more retrievals', async () => {
     const { brain, graph } = await createTestEnv();
 

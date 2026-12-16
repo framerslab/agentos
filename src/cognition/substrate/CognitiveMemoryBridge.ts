@@ -15,6 +15,7 @@ import type { GuardrailMemoryLookupHit, GuardrailMemoryLookupQuery } from '../..
 import { asShownInMemoryBlock, projectCurrentTraceContent } from '../memory/core/prompt/MemoryFormatters.js';
 import type { TurnPremiseGuardOutcome } from '../../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
 import {
+  isQuarantinedFromSemanticPromotion,
   PREMISE_QUARANTINE_TAG, PROVENANCE_USER_ASSERTED_TAG, PROVENANCE_AGREED_TAG,
 } from '../memory/core/types.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
@@ -639,11 +640,15 @@ export class CognitiveMemoryBridge {
     if (!words) return [];
     const options = { scopes, now: turn?.at };
     const search = this.cognitiveMemory.searchExactWordsForGuardrail.bind(this.cognitiveMemory);
+    // A failed leg must reach the guard so final evaluation can retry an incomplete preflight.
     const [exact, replies] = await Promise.all([
-      search(words, options).catch(() => []),
-      query.preferAssistantUtterances ? search(words, { ...options, assistantOnly: true }).catch(() => []) : [],
+      search(words, options),
+      query.preferAssistantUtterances
+        ? search(words, { ...options, assistantOnly: true })
+        : Promise.resolve<MemoryTrace[]>([]),
     ]);
     const hits: GuardrailMemoryLookupHit[] = [];
+    const replyIds = new Set(replies.map(({ id }) => id));
     const seen = new Set<string>();
     const person = this.blockPersonOf(turn);
     const userId = person?.turnUserId ?? (person?.sharedScope ? undefined : this.getUserContext()?.userId);
@@ -653,9 +658,11 @@ export class CognitiveMemoryBridge {
       seen.add(trace.id);
       const shown = asShownInMemoryBlock(trace);
       const assistant = shown !== trace;
+      // The exact-words leg can find a held reply even when no assistant scan was requested.
+      if (assistant && isQuarantinedFromSemanticPromotion(trace)) continue;
       const user = trace.provenance.sourceType === 'user_statement' && trace.tags[0] === 'user';
       hits.push({
-        source: assistant && replies.includes(trace) ? 'memory_assistant' : 'memory_exact',
+        source: assistant && replyIds.has(trace.id) ? 'memory_assistant' : 'memory_exact',
         ...(assistant ? { role: 'assistant' as const } : user ? { role: 'user' as const } : {}),
         content: projectCurrentTraceContent(shown),
         createdAt: trace.createdAt,
@@ -1072,15 +1079,16 @@ export class CognitiveMemoryBridge {
     const held = role === 'user' ? premiseGuard?.quarantineUser : role === 'assistant' && premiseGuard?.quarantineAssistant;
     const provenance = role === 'user' ? (held ? 'user_asserted' : premiseGuard?.userSpeakerProvenance) : undefined;
     const baseTags = tags ?? this.buildTags(role);
+    const quarantined = held || isQuarantinedFromSemanticPromotion({ tags: baseTags });
     return {
-      type: held ? 'episodic' as const : type,
+      type: quarantined ? 'episodic' as const : type,
       tags: [
         ...baseTags,
         ...(held ? [PREMISE_QUARANTINE_TAG, `premise:verdict:${premiseGuard!.verdict}`] : []),
         ...(provenance === 'user_asserted' ? [PROVENANCE_USER_ASSERTED_TAG] : []),
         ...(provenance === 'agreed' ? [PROVENANCE_AGREED_TAG] : []),
       ],
-      ...(held ? { quarantinedFromSemanticPromotion: true } : {}),
+      ...(quarantined ? { quarantinedFromSemanticPromotion: true } : {}),
       ...(held || provenance ? { premiseGuardVerdict: premiseGuard?.verdict } : {}),
       ...(provenance ? { speakerProvenance: provenance } : {}),
     };

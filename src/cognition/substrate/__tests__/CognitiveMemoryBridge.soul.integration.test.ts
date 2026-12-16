@@ -485,6 +485,47 @@ describe("a GMI on the mind's manager", () => {
     expect(sent).toHaveLength(before);
   });
 
+  it('propagates exact and assistant lookup failures while a successful miss returns no hits', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const soul = seamFor('alice').seam;
+    const turn = { soul, soulAnswer: { recall: true, sentiment: false, reconsolidation: false } };
+    const query = { claimText: 'juniper', keywords: ['juniper'], preferAssistantUtterances: false };
+    vi.spyOn(brain, 'all').mockRejectedValueOnce(new Error('lookup unavailable'));
+    await expect(bridge.lookupExactForPremiseGuard(query, turn)).rejects.toThrow();
+    expect(await bridge.lookupExactForPremiseGuard(query, turn)).toEqual([]);
+
+    await writeOf(await syncWith(bridge, userTurn('What should I plant?'), 'Plant juniper.', soul));
+    vi.spyOn(manager.getStore(), 'loadTracesForRecall').mockResolvedValueOnce({ traces: new Map(), unread: 1 });
+    await expect(manager.searchExactWordsForGuardrail('juniper', {
+      scopes: [soul.scope], assistantOnly: true,
+    })).rejects.toThrow();
+    const search = vi.spyOn(manager, 'searchExactWordsForGuardrail');
+    search.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('assistant lookup unavailable'));
+    await expect(bridge.lookupExactForPremiseGuard({ ...query, preferAssistantUtterances: true }, turn))
+      .rejects.toThrow('assistant lookup unavailable');
+  });
+
+  it('keeps a caller-tagged assistant episode out of observation and both premise evidence paths', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const observe = vi.spyOn(manager, 'observe');
+    const soul = seamFor('alice').seam;
+    await bridge.encode('We agreed on juniper.', {
+      role: 'assistant', type: 'semantic', sourceType: 'agent_inference', tags: ['assistant', 'premise:quarantined'], soul,
+    });
+    expect(await rowsOf(brain)).toHaveLength(1);
+    expect(observe).not.toHaveBeenCalled();
+    const turn = { soul, soulAnswer: { recall: true, sentiment: false, reconsolidation: false } };
+    for (const preferAssistantUtterances of [false, true]) {
+      expect(await bridge.lookupExactForPremiseGuard({
+        claimText: 'juniper', keywords: ['juniper'], preferAssistantUtterances,
+      }, turn)).toEqual([]);
+    }
+  });
+
   it('persists a quarantined exchange as two episodes without notifying the observer', async () => {
     const brain = await openBrain();
     const { manager } = await managerOn(brain);

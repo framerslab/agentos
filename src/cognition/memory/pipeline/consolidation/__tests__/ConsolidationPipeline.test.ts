@@ -33,6 +33,37 @@ function makeTrace(overrides: Partial<MemoryTrace> & Pick<MemoryTrace, 'id' | 'c
 }
 
 describe('ConsolidationPipeline', () => {
+  it('excludes a disputed newer claim from schema sources and both directions of conflict resolution', async () => {
+    const current = makeTrace({ id: 'known', content: 'I live in Kyoto', createdAt: Date.now() - 1000 });
+    const disputed = makeTrace({
+      id: 'held', content: 'I live in Berlin', type: 'episodic', createdAt: Date.now(),
+      structuredData: { premiseGuard: { quarantinedFromSemanticPromotion: true } },
+    });
+    const traces = [current, disputed];
+    const store = {
+      getByScope: async () => traces,
+      getTrace: (id: string) => traces.find((trace) => trace.id === id),
+      store: vi.fn(), applySupersession: vi.fn(), softDelete: vi.fn(), recordAccess: vi.fn(),
+    };
+    const graph = {
+      detectClusters: async () => [{ clusterId: 'homes', memberIds: ['known', 'held'], density: 1 }],
+      getConflicts: () => [{ sourceId: 'known', targetId: 'held', type: 'CONTRADICTS' }],
+      hasNode: () => true, addNode: vi.fn(), addEdge: vi.fn(),
+    };
+    const summarize = vi.fn(async () => 'Residence');
+    const pipeline = new ConsolidationPipeline({
+      store: store as never, graph: graph as never, traits: { honesty: 0.9 }, agentId: 'agent',
+      consolidation: { minClusterSize: 1, asyncSupersession: { enabled: false } }, llmInvoker: summarize,
+    });
+    await pipeline.run();
+    expect(summarize).toHaveBeenCalledWith(expect.any(String), current.content);
+    expect(store.store).toHaveBeenCalledWith(expect.objectContaining({
+      associatedTraceIds: ['known'], provenance: expect.objectContaining({ verificationCount: 1 }),
+    }));
+    expect(store.applySupersession).not.toHaveBeenCalled();
+    expect(store.softDelete).not.toHaveBeenCalled();
+  });
+
   it('uses unique schema IDs across overlapping cycles in the same millisecond', async () => {
     const storedIds: string[] = [];
     const store = {

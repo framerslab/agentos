@@ -67,6 +67,24 @@ export interface MemoryTurn {
   context: MemoryHookContext;
 }
 
+// Keep the parent private to the runtime. Providers can retain each side's context independently.
+const observationTurns = new WeakMap<MemoryHookContext, MemoryHookContext>();
+
+/** Add one side's verdict while preserving the identity used for recall and policy decisions. @internal */
+export function observationContext(
+  turn: MemoryHookContext,
+  verdict: Pick<MemoryHookContext, 'premiseGuardVerdict' | 'quarantinedFromSemanticPromotion'>,
+): MemoryHookContext {
+  const context = { ...turn, ...verdict };
+  observationTurns.set(context, turn);
+  return context;
+}
+
+/** The original hook context shared by recall and both writes of one turn. @internal */
+export function memoryTurnContext(context: MemoryHookContext): MemoryHookContext {
+  return observationTurns.get(context) ?? context;
+}
+
 /**
  * The key of a memory provider's turn check (a souled agent's): a session of the default runtime calls it with the
  * turn's hook context and the session handle the turn runs on, once a turn, before it reads the session's history, so

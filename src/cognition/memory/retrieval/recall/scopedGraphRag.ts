@@ -954,8 +954,12 @@ export class ScopedGraphRagManager {
           params,
         );
         for (const row of rows) {
+          // A durable quarantine overrides an older in-process copy in the extra-cache pass below.
+          if (isQuarantinedFromSemanticPromotion(row)) {
+            sqlSeenIds.add(row.id);
+            continue;
+          }
           if (
-            !isQuarantinedFromSemanticPromotion(row) &&
             typeof row.content === 'string' &&
             row.content.trim().length > 0 &&
             !store.isDeleted(row.id) &&
@@ -984,10 +988,10 @@ export class ScopedGraphRagManager {
             } else {
               idsNeedingLoad.add(row.id);
             }
-            if (sqlSeenIds.size >= MAX_TRACES_PER_SCOPE) break;
+            if (verifiedUnchanged.length + idsNeedingLoad.size >= MAX_TRACES_PER_SCOPE) break;
           }
         }
-        if (sqlSeenIds.size >= MAX_TRACES_PER_SCOPE || rows.length < MAX_TRACES_PER_SCOPE) {
+        if (verifiedUnchanged.length + idsNeedingLoad.size >= MAX_TRACES_PER_SCOPE || rows.length < MAX_TRACES_PER_SCOPE) {
           break;
         }
         offset += rows.length;

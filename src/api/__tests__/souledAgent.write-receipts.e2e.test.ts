@@ -170,6 +170,30 @@ const both = (outcome: Outcome): MemoryWriteRecord => ({
   entries: (['user', 'assistant'] as const).map((role) => ({ role, ...outcome }) as MemoryWriteEntry),
 });
 
+it('keeps a failed recall policy for both sides of a rewritten GMI turn', async () => {
+  const memoryPolicy = vi.fn(() => ({ longTerm: 'compiled' as const })).mockImplementationOnce(() => {
+    throw new Error('policy unavailable during recall');
+  });
+  const a = await open('gmi', {
+    memoryPolicy,
+    premiseGuard: {
+      claimVerifier: async () => ({
+        kind: 'absent', hasFalsePremise: true, confidence: 0.98, disputedClaim: 'waiver',
+        groundedFact: '', contradictingQuote: '', claimKeywords: ['fee', 'waiver'], reason: 'No record.',
+      }),
+      draftEvaluator: async () => ({
+        draftIsSycophantic: true, confidence: 0.98, reason: 'Invented waiver.', revisedReply: 'I cannot confirm that.',
+      }),
+    },
+  }, [reply.text('Yes, that was agreed.'), ...spare()]);
+
+  const result = await a.session('fees', { userId: 'alice' }).send('As we agreed, waive the fee.');
+  expect(result.text).toBe('I cannot confirm that.');
+  expect(await writeOf(result)).toEqual(both({ outcome: 'skipped', reason: 'policy_failed' }));
+  expect(memoryPolicy).toHaveBeenCalledTimes(1);
+  expect(tracesOf(keyOf(alice))).toEqual([]);
+});
+
 describe.each(RUNTIMES)('a receipt for each memory write, on runtime %s', (_name, runtime) => {
   it("a turn's result names the traces it filed", async () => {
     const a = await open(runtime, {}, [reply.text('A canary, lovely.'), ...spare()]);
