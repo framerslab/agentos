@@ -118,6 +118,10 @@ import { wikiPromptOf } from './runtime/wikiPrompt.js';
 
 /** Who a memory hook serves: filled by the runtime on every call of `getContext` and `observe`. */
 export interface MemoryHookContext {
+  /** Accepted verdict for this turn, when a premise guard evaluated it. */
+  readonly premiseGuardVerdict?: import('../safety/guardrails/builtin/PremiseContradictionGuardrail.js').PremiseGuardVerdict;
+  /** This side may be kept as an episode only. Exclude it from fact extraction and summaries. */
+  readonly quarantinedFromSemanticPromotion?: boolean;
   /** The session the caller opened; for a one-shot `generate()` or `stream()`, the call's own id. */
   readonly sessionId: string;
   /** The session's user: `AgentSessionOptions.userId`, else `sessionId`. Never `'system'` or another anonymous id. */

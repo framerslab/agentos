@@ -576,6 +576,8 @@ export interface CognitiveMemoryConfig {
  * persona's `cognitiveMemoryConfig.recall`, and of a manager's `recall`.
  */
 export interface MemoryRecallConfig {
+  /** Label ordinary user statements "User asserted" instead of the default "They said". */
+  speakerLabelStyle?: 'default' | 'provenance';
   /**
    * `totalTokens`: the budget of the whole memory block a GMI turn sends, its
    * preamble included, in tokens of about 4 characters. An integer of at least

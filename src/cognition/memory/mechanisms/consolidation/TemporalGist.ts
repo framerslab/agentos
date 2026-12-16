@@ -12,6 +12,7 @@
  */
 
 import type { MemoryTrace } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { ResolvedTemporalGistConfig, MechanismMetadata } from '../types.js';
 import { CORRECTION_TAG } from '../types.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
@@ -84,6 +85,7 @@ export async function applyTemporalGist(
     if (!trace.isActive) continue;
 
     // A correction keeps the words the person gave it.
+    if (isQuarantinedFromSemanticPromotion(trace)) continue;
     if (trace.tags.includes(CORRECTION_TAG)) continue;
 
     // Skip traces that aren't old enough

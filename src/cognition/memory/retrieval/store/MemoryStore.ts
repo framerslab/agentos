@@ -33,6 +33,7 @@ import type {
   TraceSupersededSlotLink,
   TraceFactSlot,
 } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { PADState, DecayConfig } from '../../core/config.js';
 import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import {
@@ -324,6 +325,9 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
     // vector-store metadata layer cannot represent nested objects with
     // mixed types portably across backends (Pinecone, Qdrant, Postgres).
     // Read back via metadataToTracePartial.
+    ...(trace.structuredData?.premiseGuard
+      ? { premiseGuardJson: JSON.stringify(trace.structuredData.premiseGuard) }
+      : {}),
     policyJson: trace.policy ? JSON.stringify(trace.policy) : undefined,
     createdAt: trace.createdAt,
     isActive: trace.isActive ? 1 : 0,
@@ -891,7 +895,11 @@ function takeAccessState(trace: MemoryTrace, from: MemoryTrace): void {
  *   holds them.
  */
 function metadataToTracePartial(metadata: Record<string, any>, accessState: boolean): Partial<MemoryTrace> {
+  const premiseGuard = typeof metadata.premiseGuardJson === 'string'
+    ? safeParseJson<Record<string, unknown>>(metadata.premiseGuardJson)
+    : undefined;
   return {
+    ...(premiseGuard ? { structuredData: { premiseGuard } } : {}),
     ...(accessState ? reinforcementSchedule(metadata) : {}),
     type: metadata.type as MemoryType,
     scope: metadata.scope as MemoryScope,
@@ -6193,6 +6201,7 @@ export class MemoryStore {
 
   /** Records a trace's episodic copy in the knowledge graph. Non-critical: a graph error never fails a write. */
   private async recordGraphCopy(trace: MemoryTrace, embedding: number[] | undefined): Promise<void> {
+    if (isQuarantinedFromSemanticPromotion(trace)) return;
     // The trace's entities, slugified as `ingestEntityGraph` writes their nodes, feed the graph-activation signal.
     const entityIds = [
       ...new Set((trace.entities ?? []).map(slugifyEntityId).filter((id) => id.length > 0)),
@@ -6435,6 +6444,7 @@ export class MemoryStore {
    * @param trace - The memory trace just persisted via `store`.
    */
   private async ingestEntityGraph(trace: MemoryTrace): Promise<void> {
+    if (isQuarantinedFromSemanticPromotion(trace)) return;
     const labels = trace.entities ?? [];
     if (labels.length === 0) return;
 

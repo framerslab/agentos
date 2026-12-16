@@ -1406,11 +1406,17 @@ export async function* runGmiTurn(
         else folder.wrote(deps.soulMemory ? Promise.resolve(emptyMemoryWriteRecord()) : noSubjectRecord(userText, reply));
       } else if (memoryProvider?.observe) {
         // The turn does not wait for its writes: their record is a promise the turn's result carries.
-        const user = observeTurn(memoryProvider, 'user', userText, deps.memoryHook);
+        const outcome = turnPremiseGuardOutcome;
+        const hookFor = (role: 'user' | 'assistant'): MemoryHookContext => outcome ? {
+          ...deps.memoryHook,
+          premiseGuardVerdict: outcome.verdict,
+          quarantinedFromSemanticPromotion: role === 'user' ? outcome.quarantineUser : outcome.quarantineAssistant,
+        } : deps.memoryHook;
+        const user = observeTurn(memoryProvider, 'user', userText, hookFor('user'));
         // A message with no text (an image alone) is observed as before and has no entry of its own.
         const sides = userText ? [user] : [];
         const reply = folder.text();
-        if (reply) sides.push(observeTurn(memoryProvider, 'assistant', reply, deps.memoryHook));
+        if (reply) sides.push(observeTurn(memoryProvider, 'assistant', reply, hookFor('assistant')));
         folder.wrote(memoryWriteRecordOf(sides));
       }
     }

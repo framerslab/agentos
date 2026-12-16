@@ -298,6 +298,8 @@ export interface GuardrailMemoryLookupQuery {
   claimText: string;
   keywords: readonly string[];
   preferAssistantUtterances?: boolean;
+  /** Number of recent transcript messages already provided to this verifier. */
+  recentHistoryCount?: number;
   limit?: number;
 }
 

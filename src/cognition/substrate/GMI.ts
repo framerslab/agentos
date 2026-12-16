@@ -92,6 +92,8 @@ import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reason
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
 import { FORGE_TRACE_HOOK_BOUND_MS } from '../emergent/ForgeTrace.js';
 import { turnContentText } from './turnContent';
+import { matchingUtterances } from '../memory/retrieval/recall/lexical.js';
+import type { GuardrailMemoryLookup, GuardrailMemoryLookupHit } from '../../safety/guardrails/IGuardrailService.js';
 import { moduleLogger } from '../../core/logging/loggerFactory';
 import { errorFields } from '../../core/logging/events.js';
 import { memoryLog } from '../memory/log.js';
@@ -2667,17 +2669,43 @@ export class GMI implements IGMI {
         // On a souled agent's mind the turn recalls only when its rules' answer allows it: an answer that keeps no
         // memory, a failed policy hook and a forgotten person read nothing, and no recall query is embedded.
         const soulAllowsRecall = !this.memoryBridge?.usesSoul(turnSoul) || soulAnswer?.recall === true;
+        const memoryTurn: CognitiveMemoryTurnScope = {
+          ...this.memoryTurnScope(turnInput),
+          ...(turnLearning.memory ? { learning: turnLearning.memory } : {}),
+          ...(turnSoul ? { soul: turnSoul } : {}),
+          ...(soulAnswer ? { soulAnswer } : {}),
+        };
+        const bridge = this.memoryBridge;
+        let lookupMemory: GuardrailMemoryLookup | undefined;
+        if (isUserInitiatedTurn && soulAllowsRecall && (!turnSoul || soulAnswer?.recall === true) &&
+            (!bridge || bridge.allowsPremiseLookup(memoryTurn))) {
+          lookupMemory = async (query) => {
+            if (!ownsState() || stop.signal.aborted) return [];
+            // The session hydrates priorMessages before the GMI trims its prompt. Search that snapshot
+            // only on a tentative absence, excluding the exact tail already supplied to Stage A.
+            const prior: GuardrailMemoryLookupHit[] = [];
+            for (const message of messagesBeforeInput) {
+              if (message.role !== 'user' && message.role !== 'assistant') continue;
+              const content = turnContentText(message.content as GMITurnInput['content']);
+              if (content) prior.push({ source: 'history', role: message.role, content });
+            }
+            const count = query.recentHistoryCount ?? 12;
+            const history = matchingUtterances(
+              [query.claimText, ...query.keywords].join(' '),
+              prior.slice(0, Math.max(0, prior.length - count)).reverse(),
+              query.preferAssistantUtterances,
+            );
+            const memory = await bridge?.lookupExactForPremiseGuard(query, memoryTurn) ?? [];
+            if (!ownsState() || stop.signal.aborted) return [];
+            return [...history, ...memory].slice(0, query.limit ?? 12);
+          };
+        }
         if (isUserInitiatedTurn && currentTurnText && soulAllowsRecall) {
           // Recall is limited to this turn's user, session and conversation scopes; with a learning layer's scope ids, to
           // the turn's own.
           // On a souled agent's mind, to the person's key that the turn's view of the soul names, and with no drift of
           // what it reads unless the view's answer allows it.
-          turnMemoryContext = await this.memoryBridge?.assembleContext(currentTurnText, {
-            ...this.memoryTurnScope(turnInput),
-            ...(turnLearning.memory ? { learning: turnLearning.memory } : {}),
-            ...(turnSoul ? { soul: turnSoul } : {}),
-            ...(soulAnswer ? { soulAnswer } : {}),
-          }) ?? null;
+          turnMemoryContext = await bridge?.assembleContext(currentTurnText, memoryTurn) ?? null;
           const capture = turnMemoryContext?.capture;
           if (capture) {
             turnMemoryRecall = capture;
@@ -3366,6 +3394,7 @@ export class GMI implements IGMI {
                 const effectiveRagSources = lastRagSources ?? continuedTurnSources;
                 turnInput.metadata?.onMemoryContextReady?.({
                   stepIndex: safetyBreak - 1,
+                  ...(lookupMemory ? { lookupMemory } : {}),
                   hop: resolution?.hop ?? 0,
                   ...(stepMemoryContextText !== undefined ? { memoryContext: stepMemoryContextText } : {}),
                   ...(effectiveRagSources ? { ragSources: effectiveRagSources } : {}),
@@ -3803,16 +3832,17 @@ export class GMI implements IGMI {
       // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
       // of the soul, and the turn does not wait for it: the output carries the record of the write.
       const memorySessionId = this.turnMemoryScope?.sessionId;
+      const turnPremiseOutcome =
+        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
       const synced = await this.memoryBridge?.syncForTurn(
         memorySessionId ? { ...turnInput, sessionId: taggedScopeId(memorySessionId, '') } : turnInput,
         aggregatedResponseText,
         turnLearning.memory,
         turnSoul,
+        turnPremiseOutcome,
       );
       const memoryWrite = synced?.write;
 
-      const turnPremiseOutcome =
-        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
       const skipPostTurnIngestion =
         turnPremiseOutcome?.quarantineUser === true ||
         turnPremiseOutcome?.quarantineAssistant === true;

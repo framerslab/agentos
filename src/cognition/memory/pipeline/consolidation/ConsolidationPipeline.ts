@@ -13,6 +13,7 @@
  */
 
 import type { MemoryTrace, MemoryType, MemoryScope } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { ConsolidationConfig, DecayConfig, HexacoTraits } from '../../core/config.js';
 import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import { computeCurrentStrength, findPrunableTraces } from '../../core/decay/DecayModel.js';
@@ -347,7 +348,7 @@ export class ConsolidationPipeline {
 
     let edgesCreated = 0;
     const recentTraces = traces.filter(
-      (t) => t.isActive && (now - t.createdAt) < 86_400_000, // last 24 hours
+      (t) => t.isActive && !isQuarantinedFromSemanticPromotion(t) && (now - t.createdAt) < 86_400_000, // last 24 hours
     );
 
     // Find traces that share entities → create SHARED_ENTITY edges
@@ -412,9 +413,12 @@ export class ConsolidationPipeline {
     for (const cluster of clusters) {
       // Gather content from cluster members
       const contents: string[] = [];
+      const members: string[] = [];
       for (const id of cluster.memberIds) {
         const trace = this.config.store.getTrace(id);
-        if (trace) contents.push(trace.content);
+        if (!trace || isQuarantinedFromSemanticPromotion(trace)) continue;
+        members.push(id);
+        contents.push(trace.content);
       }
       if (contents.length < this.consolidationConfig.minClusterSize) continue;
 
@@ -445,7 +449,7 @@ export class ConsolidationPipeline {
           sourceType: 'reflection',
           sourceTimestamp: now,
           confidence: 0.8,
-          verificationCount: cluster.memberIds.length,
+          verificationCount: members.length,
         },
         emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: '' },
         encodingStrength: 0.7,
@@ -454,7 +458,7 @@ export class ConsolidationPipeline {
         lastAccessedAt: now,
         accessCount: 0,
         reinforcementInterval: 7_200_000,
-        associatedTraceIds: cluster.memberIds,
+        associatedTraceIds: members,
         createdAt: now,
         updatedAt: now,
         consolidatedAt: now,
@@ -473,7 +477,7 @@ export class ConsolidationPipeline {
           createdAt: now,
         });
 
-        for (const memberId of cluster.memberIds) {
+        for (const memberId of members) {
           if (this.config.graph.hasNode(memberId)) {
             await this.config.graph.addEdge({
               sourceId: memberId,
@@ -576,6 +580,7 @@ export class ConsolidationPipeline {
     };
 
     for (const trace of traces) {
+      if (isQuarantinedFromSemanticPromotion(trace)) continue;
       if (!trace.isActive || trace.supersededBy || supersededInRun.has(trace.id)) continue;
       const conflicts = this.config.graph.getConflicts(trace.id);
 
@@ -584,7 +589,7 @@ export class ConsolidationPipeline {
         const otherId = conflict.sourceId === trace.id ? conflict.targetId : conflict.sourceId;
         if (supersededInRun.has(otherId)) continue;
         const other = this.config.store.getTrace(otherId);
-        if (!other || !other.isActive || other.supersededBy) continue;
+        if (!other || !other.isActive || other.supersededBy || isQuarantinedFromSemanticPromotion(other)) continue;
 
         // Determine which trace to keep
         if (honesty > 0.6) {

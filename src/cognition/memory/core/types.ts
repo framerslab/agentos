@@ -21,6 +21,36 @@ import type {
 // Memory classification
 // ---------------------------------------------------------------------------
 
+/** Marks an episode that must never contribute facts or derived knowledge. */
+export const PREMISE_QUARANTINE_TAG = 'premise:quarantined';
+/** Identifies an assertion attributed to the person who made it. */
+export const PROVENANCE_USER_ASSERTED_TAG = 'provenance:user_asserted';
+/** Identifies an agreement supported by the conversation. */
+export const PROVENANCE_AGREED_TAG = 'provenance:agreed';
+
+function decoded(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Check either durable marker, including the JSON columns of a raw Brain row. */
+export function isQuarantinedFromSemanticPromotion(value: {
+  tags?: unknown;
+  structuredData?: unknown;
+  metadata?: unknown;
+}): boolean {
+  const tags = decoded(value.tags);
+  if (Array.isArray(tags) && tags.includes(PREMISE_QUARANTINE_TAG)) return true;
+  const held = (data: unknown): boolean =>
+    (data as { premiseGuard?: { quarantinedFromSemanticPromotion?: unknown } } | undefined)
+      ?.premiseGuard?.quarantinedFromSemanticPromotion === true;
+  return held(value.structuredData) || held((decoded(value.metadata) as { structuredData?: unknown } | undefined)?.structuredData);
+}
+
 /** Long-term memory subtypes (Tulving's taxonomy + extensions). */
 export type MemoryType = 'episodic' | 'semantic' | 'procedural' | 'prospective' | 'relational';
 

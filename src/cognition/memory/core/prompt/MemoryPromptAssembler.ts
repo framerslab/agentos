@@ -183,6 +183,8 @@ export interface MemoryGraphAssociation {
 }
 
 export interface MemoryAssemblerInput {
+  /** How to attribute unmarked user statements when sizing and rendering each line. */
+  speakerLabelStyle?: FormatMemoryTraceOptions['speakerLabelStyle'];
   /** Token budget for all memory context. */
   totalTokenBudget: number;
   /**
@@ -603,7 +605,7 @@ interface InvoluntarySection {
 }
 
 /** What every trace line of one block is rendered with: the time ages are measured from, the turn's person, and historical supersession visibility. */
-type LineOptions = Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'includeSuperseded'>;
+type LineOptions = Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'speakerLabelStyle' | 'includeSuperseded'>;
 
 /** The involuntary-recall section for `trace` within `budgetTokens`, its line whole, or null when the whole line does not fit. */
 function renderInvoluntary(
@@ -731,6 +733,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   const now = input.now ?? Date.now();
   const lineOptions: LineOptions = {
     now,
+    speakerLabelStyle: input.speakerLabelStyle,
     ...(input.person ? { person: input.person } : {}),
     ...(input.includeSuperseded !== undefined ? { includeSuperseded: input.includeSuperseded } : {}),
   };

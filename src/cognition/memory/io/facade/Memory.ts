@@ -40,6 +40,7 @@ async function _getOs(): Promise<typeof import('node:os')> {
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { MemoryTrace } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { CompileResult } from '../../../substrate/memory/wiki/types.js';
 import type { WikiCompilerStorePort } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { ITool } from '../../../../core/tools/ITool.js';
@@ -3487,7 +3488,9 @@ export class Memory {
           WHERE brain_id = ? AND deleted = 0 AND scope = ? AND scope_id = ? AND id IN (${slice.map(() => '?').join(', ')})`,
         [this._brain.brainId, CONVERSATION_SCOPE, scopeId, ...slice],
       );
-      for (const row of rows) if (!isPageChunkTags(row.tags)) traces.push(this._buildCompileTrace(row));
+      for (const row of rows) {
+        if (!isPageChunkTags(row.tags) && !isQuarantinedFromSemanticPromotion(row)) traces.push(this._buildCompileTrace(row));
+      }
     }
     return traces;
   }
@@ -3722,6 +3725,8 @@ export class Memory {
           (a, b) => Number(a.createdAt) - Number(b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
         );
       }
+      // Advance the watermark over the original batch, including episodes withheld from compilation.
+      traces = traces.filter((trace) => !isQuarantinedFromSemanticPromotion(trace));
       if (traces.length > 0) {
         if (wiki.validateStoredDay && traces.some((trace) => wikiUtcDay(trace.createdAt) === undefined)) return 'invalid_page';
         let llm: ((prompt: string) => Promise<string>) | undefined;
@@ -4760,6 +4765,8 @@ export class Memory {
       scopeId,
       ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
       content: row.content,
+      ...(metadata.structuredData && typeof metadata.structuredData === 'object'
+        ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
       entities,
       tags,
       provenance: {

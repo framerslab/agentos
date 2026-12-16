@@ -21,6 +21,27 @@ export function recallTokens(text: string): string[] {
 }
 
 /**
+ * Rank older utterances by distinct matching words. Input order breaks ties, so callers
+ * pass newest first. Repeating a keyword in one long reply earns no extra credit.
+ */
+export function matchingUtterances<T extends { content: string; role?: string }>(
+  query: string,
+  candidates: readonly T[],
+  preferAssistant = false,
+): T[] {
+  const words = new Set(recallTokens(query));
+  if (!words.size) return [];
+  return candidates.map((item) => {
+    let matches = 0;
+    for (const word of new Set(recallTokens(item.content))) if (words.has(word)) matches++;
+    return { item, score: matches * (preferAssistant && item.role === 'assistant' ? 1.35 : 1) };
+  }).filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map(({ item }) => item);
+}
+
+/**
  * The in-process exact-words index of a store with no Brain: one BM25 index per scope, as the store keeps one vector
  * collection per scope, so a search reads only the scopes asked and the scope applies before the limit. It holds a
  * trace's content and tags, the columns the Brain's index holds, and follows the store through

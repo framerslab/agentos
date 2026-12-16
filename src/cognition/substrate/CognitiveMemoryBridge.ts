@@ -11,6 +11,12 @@
  * @module cognitive_substrate/CognitiveMemoryBridge
  */
 
+import type { GuardrailMemoryLookupHit, GuardrailMemoryLookupQuery } from '../../safety/guardrails/IGuardrailService.js';
+import { asShownInMemoryBlock, projectCurrentTraceContent } from '../memory/core/prompt/MemoryFormatters.js';
+import type { TurnPremiseGuardOutcome } from '../../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
+import {
+  PREMISE_QUARANTINE_TAG, PROVENANCE_USER_ASSERTED_TAG, PROVENANCE_AGREED_TAG,
+} from '../memory/core/types.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { ManagerRecallConfig, PADState } from '../memory/core/config.js';
 import type { MemoryRecallCapture, RecallCaptureMode } from '../memory/retrieval/recall/capture.js';
@@ -210,6 +216,8 @@ export function contextLeftOutForBudget(context: AssembledMemoryContext, budget:
  * Options for encoding a piece of content into cognitive memory.
  */
 export interface CognitiveMemoryEncodeOptions {
+  /** The accepted turn's verdict, applied independently to each side before storage. */
+  premiseGuard?: TurnPremiseGuardOutcome;
   /** The semantic type of the memory trace (e.g., 'episodic', 'semantic'). */
   type: MemoryType;
   /** What produced the content (e.g., 'user_statement', 'agent_inference'). */
@@ -596,6 +604,11 @@ export class CognitiveMemoryBridge {
     return soul !== undefined && this.isMindManager();
   }
 
+  /** A mind without an allowed subject must expose neither transcript nor store lookups. */
+  public allowsPremiseLookup(turn: CognitiveMemoryTurnScope): boolean {
+    return !this.isMindManager() || (turn.soulAnswer?.recall === true && Boolean(turn.soul?.scope));
+  }
+
   /** The memory manager's recall settings, or undefined when it has none or cannot be read. */
   private recallConfig(): ManagerRecallConfig | undefined {
     try {
@@ -612,6 +625,43 @@ export class CognitiveMemoryBridge {
    */
   public captureMode(): RecallCaptureMode {
     return this.recallConfig()?.capture ?? 'metadata';
+  }
+
+  /** Return only current evidence from the scopes this turn could read during normal recall. */
+  public async lookupExactForPremiseGuard(
+    query: GuardrailMemoryLookupQuery,
+    turn?: CognitiveMemoryTurnScope,
+  ): Promise<GuardrailMemoryLookupHit[]> {
+    if ((this.isMindManager() || this.usesSoul(turn?.soul)) && turn?.soulAnswer?.recall !== true) return [];
+    const scopes = this.buildRetrievalScopes(turn);
+    if (!scopes.length || !this.cognitiveMemory.searchExactWordsForGuardrail) return [];
+    const words = [query.claimText, ...query.keywords].join(' ').trim();
+    if (!words) return [];
+    const options = { scopes, now: turn?.at };
+    const search = this.cognitiveMemory.searchExactWordsForGuardrail.bind(this.cognitiveMemory);
+    const [exact, replies] = await Promise.all([
+      search(words, options).catch(() => []),
+      query.preferAssistantUtterances ? search(words, { ...options, assistantOnly: true }).catch(() => []) : [],
+    ]);
+    const hits: GuardrailMemoryLookupHit[] = [];
+    const seen = new Set<string>();
+    const person = this.blockPersonOf(turn);
+    const userId = person?.turnUserId ?? (person?.sharedScope ? undefined : this.getUserContext()?.userId);
+    for (const trace of [...replies, ...exact]) {
+      if (seen.has(trace.id) || (!trace.filing && trace.turnUserId && trace.turnUserId !== userId)) continue;
+      if (!scopes.some(({ scope, scopeId }) => scope === trace.scope && scopeId === trace.scopeId)) continue;
+      seen.add(trace.id);
+      const shown = asShownInMemoryBlock(trace);
+      const assistant = shown !== trace;
+      const user = trace.provenance.sourceType === 'user_statement' && trace.tags[0] === 'user';
+      hits.push({
+        source: assistant && replies.includes(trace) ? 'memory_assistant' : 'memory_exact',
+        ...(assistant ? { role: 'assistant' as const } : user ? { role: 'user' as const } : {}),
+        content: projectCurrentTraceContent(shown),
+        createdAt: trace.createdAt,
+      });
+    }
+    return hits.slice(0, query.limit ?? 10);
   }
 
   /**
@@ -873,16 +923,17 @@ export class CognitiveMemoryBridge {
         ? relSalience
         : undefined;
     const padForWrite = this.getPadState(relCtx ? undefined : null);
+    const filingOptions = this.filingOptions(options);
     const observe = async (): Promise<void> => {
+      if (filingOptions.quarantinedFromSemanticPromotion) return;
       await this.cognitiveMemory.observe?.(options.role, content, padForWrite);
     };
     const file = async (): Promise<MemoryTrace> =>
       this.cognitiveMemory.encode(content, padForWrite, this.getMood(), {
-        type: options.type,
+        ...filingOptions,
         scope: 'user',
         scopeId,
         sourceType: options.sourceType,
-        tags: options.tags ?? this.buildTags(options.role),
         ...(learning?.turnUserId ? { turnUserId: learning.turnUserId } : {}),
         ...(options.at !== undefined ? { at: options.at } : {}),
         ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
@@ -959,6 +1010,7 @@ export class CognitiveMemoryBridge {
     responseText: string,
     learning?: CognitiveMemoryTurnLearning,
     soul?: SoulTurnMemory,
+    premiseGuard?: TurnPremiseGuardOutcome,
   ): Promise<{ write: Promise<MemoryWriteRecord> } | undefined> {
     const inputText = this.stringifyTurnContent(turnInput.content);
     const userCtx = this.getUserContext();
@@ -966,6 +1018,7 @@ export class CognitiveMemoryBridge {
     const turnTime = turnInput.metadata?.turnTime;
     const turnRelUserId = nonBlank(turnInput.userId);
     const dated = {
+      ...(premiseGuard ? { premiseGuard } : {}),
       ...(turnTime !== undefined ? { at: turnTime } : {}),
       ...(turnRelUserId !== undefined ? { relationshipUserId: turnRelUserId } : {}),
     };
@@ -1014,6 +1067,25 @@ export class CognitiveMemoryBridge {
   // Private helpers
   // ---------------------------------------------------------------------------
 
+  /** Keep the role at index zero. Both ordinary writes and delayed soul filings use the same verdict. */
+  private filingOptions({ role, type, tags, premiseGuard }: CognitiveMemoryEncodeOptions) {
+    const held = role === 'user' ? premiseGuard?.quarantineUser : role === 'assistant' && premiseGuard?.quarantineAssistant;
+    const provenance = role === 'user' ? (held ? 'user_asserted' : premiseGuard?.userSpeakerProvenance) : undefined;
+    const baseTags = tags ?? this.buildTags(role);
+    return {
+      type: held ? 'episodic' as const : type,
+      tags: [
+        ...baseTags,
+        ...(held ? [PREMISE_QUARANTINE_TAG, `premise:verdict:${premiseGuard!.verdict}`] : []),
+        ...(provenance === 'user_asserted' ? [PROVENANCE_USER_ASSERTED_TAG] : []),
+        ...(provenance === 'agreed' ? [PROVENANCE_AGREED_TAG] : []),
+      ],
+      ...(held ? { quarantinedFromSemanticPromotion: true } : {}),
+      ...(held || provenance ? { premiseGuardVerdict: premiseGuard?.verdict } : {}),
+      ...(provenance ? { speakerProvenance: provenance } : {}),
+    };
+  }
+
   /**
    * Starts one filing through a souled agent's view of the turn and resolves with what became of it; never rejects.
    * The view is called at once, so filings started in order reach the person's chain in that order. Its gate decides
@@ -1050,17 +1122,16 @@ export class CognitiveMemoryBridge {
       typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
         ? relSalience
         : undefined;
-    const tags = options.tags ?? this.buildTags(options.role);
+    const filingOptions = this.filingOptions(options);
     let kept: { text: string; pad: PADState } | undefined;
     const write = async (filing: SoulFiling): Promise<MemoryTrace> => {
       const stamped = filing.stamp === 'mood';
       const filedPad: PADState = stamped ? pad : { ...NEUTRAL_PAD };
       const trace = await this.cognitiveMemory.encode(filing.text, filedPad, stamped ? mood : GMIMood.NEUTRAL, {
-        type: options.type,
+        ...filingOptions,
         scope: 'conversation',
         scopeId: own.scopeId,
         sourceType: options.sourceType,
-        tags,
         filing: filing.filing,
         ...(filing.turnUserId ? { turnUserId: filing.turnUserId } : {}),
         ...(options.at !== undefined ? { at: options.at } : {}),
@@ -1089,7 +1160,7 @@ export class CognitiveMemoryBridge {
       async (answer) => {
         // The view's answer as the record keeps it: the side's own role, and nothing else the view put on it.
         const entry = writeEntryOf(role, answer) ?? failedWriteEntry(role, new TypeError('the soul gave no write entry'));
-        if (entry.outcome === 'written' && kept) {
+        if (entry.outcome === 'written' && kept && !filingOptions.quarantinedFromSemanticPromotion) {
           // Started here and not awaited: the record settles on the gate's answer, never on the observer's model call.
           void this.observeKept(options.role, kept.text, kept.pad, role).catch(() => undefined);
         } else if (entry.outcome !== 'written') {

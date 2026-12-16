@@ -24,7 +24,7 @@ import type {
   MemoryHealthReport,
   ContentFeatures,
 } from './core/types.js';
-import { DEFAULT_TRUST_POLICY_BY_SOURCE } from './core/types.js';
+import { DEFAULT_TRUST_POLICY_BY_SOURCE, isQuarantinedFromSemanticPromotion, PREMISE_QUARANTINE_TAG } from './core/types.js';
 import type { CognitiveMemoryConfig, ManagerRecallConfig, PADState, HexacoTraits } from './core/config.js';
 import type {
   ExtractionCallOptions,
@@ -150,7 +150,16 @@ export interface MemoryDeletion {
   graph: 'reached' | 'not_supported';
 }
 
+/** Limits a guard's read to the scopes already authorized for this turn. */
+interface GuardrailSearchOptions {
+  scopes: NonNullable<CognitiveRetrievalOptions['scopes']>;
+  assistantOnly?: boolean;
+  now?: number;
+}
+
 export interface ICognitiveMemoryManager {
+  /** Read exact words for premise verification without triggering ordinary recall side effects. */
+  searchExactWordsForGuardrail?(query: string, options: GuardrailSearchOptions): Promise<MemoryTrace[]>;
   initialize(config: CognitiveMemoryConfig): Promise<void>;
 
   /**
@@ -175,6 +184,12 @@ export interface ICognitiveMemoryManager {
       scopeId?: string;
       sourceType?: MemoryTrace['provenance']['sourceType'];
       contentSentiment?: number;
+      /** Keep this trace as an episode only, even if the caller requested a fact. */
+      quarantinedFromSemanticPromotion?: boolean;
+      /** The verdict and speaker classification contain no turn text. */
+      premiseGuardVerdict?: import('../../safety/guardrails/builtin/PremiseContradictionGuardrail.js').PremiseGuardVerdict;
+      speakerProvenance?: 'user_asserted' | 'agreed';
+      confidence?: number;
       tags?: string[];
       entities?: string[];
       /** {@link MemoryTrace.turnUserId}: set on a trace a turn with no learner files for a second user. */
@@ -253,7 +268,7 @@ export interface ICognitiveMemoryManager {
     role: ExtractionRole,
     content: string,
     mood?: PADState,
-    options?: ExtractionObservationOptions & { contentSentiment?: number }
+    options?: ExtractionObservationOptions & { contentSentiment?: number; quarantinedFromSemanticPromotion?: boolean }
   ): Promise<ObservationNote[] | null>;
 
   /** Check prospective memory triggers (Batch 2). */
@@ -1026,25 +1041,30 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
     // Create trace
     const resolvedSourceType = options.sourceType ?? 'user_statement';
+    const quarantined = options.quarantinedFromSemanticPromotion === true || isQuarantinedFromSemanticPromotion(options);
+    const tags = options.tags ?? [];
     const trace: MemoryTrace = {
       id: generateTraceId(),
-      type: options.type ?? 'episodic',
+      type: quarantined ? 'episodic' : options.type ?? 'episodic',
       scope: options.scope ?? 'user',
       scopeId: options.scopeId ?? this.config.agentId,
       content: input,
       entities: resolvedEntities,
-      tags: options.tags ?? [],
+      tags: quarantined && !tags.includes(PREMISE_QUARANTINE_TAG) ? [...tags, PREMISE_QUARANTINE_TAG] : tags,
       provenance: {
         sourceType: resolvedSourceType,
         sourceTimestamp: filedAt,
-        confidence: 0.8,
+        confidence: quarantined ? Math.min(options.confidence ?? 0.25, 0.35) : options.confidence ?? 0.8,
         verificationCount: 0,
       },
       // Stamp trust policy from the source-type defaults table so callers
       // can immediately gate `usableForAuthorization` / `usableForFactClaim`
       // checks without writing a policy manually. Callers can mutate the
       // returned trace if they need a tighter policy.
-      policy: { ...DEFAULT_TRUST_POLICY_BY_SOURCE[resolvedSourceType] },
+      policy: {
+        ...DEFAULT_TRUST_POLICY_BY_SOURCE[resolvedSourceType],
+        ...(quarantined ? { usableForAuthorization: false, usableForFactClaim: false } : {}),
+      },
       emotionalContext,
       encodingStrength: encoding.initialStrength,
       stability: encoding.stability,
@@ -1057,6 +1077,15 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       updatedAt: now,
       isActive: true,
     };
+    if (quarantined || options.speakerProvenance) {
+      trace.structuredData = {
+        premiseGuard: {
+          quarantinedFromSemanticPromotion: quarantined,
+          ...(options.premiseGuardVerdict ? { verdict: options.premiseGuardVerdict } : {}),
+          ...(options.speakerProvenance ? { speakerProvenance: options.speakerProvenance } : {}),
+        },
+      };
+    }
     if (options.turnUserId) trace.turnUserId = options.turnUserId;
     // A copy, so the caller's object never changes the stored trace; the store checks its shape.
     if (options.filing) trace.filing = { ...options.filing, subject: { ...options.filing.subject } };
@@ -1079,7 +1108,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
 
     // Cognitive mechanisms: schema encoding (before store, so adjusted strength persists)
-    if (this.mechanismsEngine) {
+    if (!quarantined && this.mechanismsEngine) {
       try {
         const embedding =
           this.store.preparedEmbeddingOf(input) ??
@@ -1095,6 +1124,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
     // Add to working memory
     await workingMemory.focus(trace.id, encoding.initialStrength);
+
+    // Episodes remain recallable, but no graph, supersession or typed fact may be derived from them.
+    if (quarantined) return trace;
 
     // --- Batch 2: Register in memory graph ---
     if (this.graph) {
@@ -1158,6 +1190,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   // =========================================================================
   // Retrieve
   // =========================================================================
+
+  /** Read up to six exact matches or four matching assistant replies for this turn. */
+  async searchExactWordsForGuardrail(query: string, { scopes, ...opts }: GuardrailSearchOptions): Promise<MemoryTrace[]> {
+    this.ensureInitialized();
+    return this.recall.searchExactWords(query, scopes, opts);
+  }
 
   async retrieve(
     query: string,
@@ -1588,6 +1626,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(at !== undefined ? { now: at } : {}),
       // Kept too, so a rendering again names a line's speaker as this one does.
       ...(options.person ? { person: { ...options.person } } : {}),
+      speakerLabelStyle: this.config.recall?.speakerLabelStyle,
       includeSuperseded,
     };
 
@@ -1950,9 +1989,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     role: ExtractionRole,
     content: string,
     mood?: PADState,
-    options?: ExtractionObservationOptions & { contentSentiment?: number }
+    options?: ExtractionObservationOptions & { contentSentiment?: number; quarantinedFromSemanticPromotion?: boolean }
   ): Promise<ObservationNote[] | null> {
-    if (!this.observer) return null;
+    if (options?.quarantinedFromSemanticPromotion || !this.observer) return null;
 
     const notes = await this.observer.observe(role, content, mood);
 

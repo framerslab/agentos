@@ -2224,6 +2224,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           claimText: claimVerdict.disputedClaim.trim() || userMessage,
           keywords,
           preferAssistantUtterances: PREFER_ASSISTANT_UTTERANCES_RE.test(userMessage),
+          recentHistoryCount: boundedHistory?.length ?? 0,
           limit: 12,
         });
         if (Array.isArray(rawHits)) {

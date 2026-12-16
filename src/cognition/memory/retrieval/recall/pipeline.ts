@@ -13,9 +13,9 @@ import type { MemoryRecallCapture, MemoryRecallReranker, RankedRecallCandidate }
 import { dedupePool } from './dedupe.js';
 import { isEligibleForRecall } from './eligibility.js';
 import { fuseLegs, RECALL_CONSTANTS, type PoolEntry, type RecallConstants } from './fuse.js';
-import { ScopedLexicalIndex } from './lexical.js';
+import { matchingUtterances, ScopedLexicalIndex } from './lexical.js';
 import { denseLeg, type DenseLegResult } from './legs/dense.js';
-import { exactWordsLeg, lexicalBackendOf } from './legs/exactWords.js';
+import { eligibleTracesOf, exactWordsLeg, lexicalBackendOf, scopeAndFilterSql } from './legs/exactWords.js';
 import type { LegQuery } from './legs/leg.js';
 import { recencyLeg } from './legs/recency.js';
 import { oncePerProcess, recallLog } from './log.js';
@@ -619,7 +619,47 @@ export class RecallPipeline {
     this.reranker = null;
   }
 
-  /** The in-process exact-words index of `store`, built at its first hybrid turn; null for a store with a Brain. */
+  /**
+   * Read-only evidence lookup. It never embeds the query, focuses a trace or records an
+   * access. Assistant callbacks get an independent window so six user hits cannot hide a reply.
+   */
+  async searchExactWords(
+    query: string,
+    scopes: LegQuery['scopes'],
+    opts: Partial<Omit<LegQuery, 'query' | 'scopes'>> & { assistantOnly?: boolean } = {},
+  ): Promise<MemoryTrace[]> {
+    if (!scopes.length || !query.trim()) return [];
+    const store = this.deps.store();
+    const q: LegQuery = { ...opts, query, scopes, limit: Math.min(opts.limit ?? 6, 6), now: opts.now ?? Date.now() };
+    if (q.limit <= 0) return [];
+    if (!opts.assistantOnly) {
+      return (await exactWordsLeg({ store, lexical: this.lexicalIndex(store) }, q)).traces;
+    }
+
+    const brain = store.getBrain();
+    let candidates: MemoryTrace[];
+    if (brain) {
+      const filter = scopeAndFilterSql(q, store);
+      const rows = await brain.all<{ id: string }>(
+        `SELECT mt.id FROM ${brain.tables.memory_traces} mt
+          WHERE mt.brain_id = ? AND mt.deleted = 0 AND ${filter.sql} AND mt.tags LIKE ?
+          ORDER BY mt.created_at DESC, mt.id LIMIT 200`,
+        [brain.brainId, ...filter.params, '%"assistant"%'],
+      );
+      const loaded = await eligibleTracesOf(store, rows.map(({ id }) => id), q);
+      if (loaded === 'query_error') return [];
+      candidates = loaded.traces;
+    } else {
+      const groups = await Promise.all(scopes.map(({ scope, scopeId }) => store.getByScope(scope, scopeId)));
+      candidates = groups.flat().sort((a, b) => b.createdAt - a.createdAt);
+    }
+    return matchingUtterances(query, candidates.filter((trace) =>
+      trace.provenance?.sourceType === 'agent_inference' && trace.tags.includes('assistant') &&
+      !store.isDeleted(trace.id) && isEligibleForRecall(trace, q),
+    )).slice(0, q.limit);
+  }
+
+  /** One lazy lexical index per store, shared by hybrid recall and dense-mode guard lookups. */
   private lexicalIndex(store: MemoryStore): ScopedLexicalIndex | null {
     if (store.getBrain()) return null;
     if (this.lexical?.store !== store) {

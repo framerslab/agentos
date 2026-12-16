@@ -6,7 +6,7 @@ import type { StreamTextResult } from '../streamText.js';
 import type { IModelRouter } from '../../core/llm/routing/IModelRouter.js';
 import type { Memory, AttachedWiki, ScoredTrace, SubjectWriteGuard, listNamedMemoryUsers, readStoredTraceRefs } from '../../cognition/memory/io/facade/Memory.js';
 import type { AttachMemoryWikiOptions, AttachMemoryWikiResult } from '../../cognition/memory/io/attachMemoryWiki.js';
-import type { MemoryTrace } from '../../cognition/memory/core/types.js';
+import { isQuarantinedFromSemanticPromotion, PREMISE_QUARANTINE_TAG, type MemoryTrace } from '../../cognition/memory/core/types.js';
 import { brainOf } from '../../cognition/memory/io/facade/handedBrain.js';
 import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive.js';
 import type { ForgottenLedger, SuppressionSubject } from '../../cognition/memory/suppression/ForgottenLedger.js';
@@ -1083,7 +1083,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 // and never undoes the write, so the tombstone is still read again once the trace is stored.
                 try {
                   await ensureScopeRow(soulBrain, soulBrain.brainId, scopeId, Date.now(), soulBrain.tables);
-                  await namedForNextCompile(scopeId, trace.id);
+                  if (!isQuarantinedFromSemanticPromotion(trace)) await namedForNextCompile(scopeId, trace.id);
                 } catch (err) {
                   reportMindWriteFailure(mindFailures, err);
                 }
@@ -1464,6 +1464,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           async (filed) => {
             const trace = await memory.remember(filed, {
               type: 'episodic',
+              ...(context.quarantinedFromSemanticPromotion ? { tags: [PREMISE_QUARANTINE_TAG], keepDuplicates: true } : {}),
               scope: 'conversation',
               scopeId,
               metadata: {
@@ -1479,7 +1480,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             // not named again. The trace is stored: a failure here is the provider's, and leaves the row written.
             if (at !== undefined && Number(trace.createdAt) === at) {
               try {
-                await namedForNextCompile(scopeId, trace.id);
+                if (!isQuarantinedFromSemanticPromotion(trace)) await namedForNextCompile(scopeId, trace.id);
               } catch (err) {
                 reportObserveFailure(provider, err);
               }
