@@ -104,6 +104,7 @@ export function computePreflightEvidenceDigest(
     const effectiveLabel = String(chunk.source || chunk.originalDocumentId || chunk.id || '');
     appendLengthPrefixed(hash, String(chunk.id ?? ''));
     appendLengthPrefixed(hash, effectiveLabel);
+    appendLengthPrefixed(hash, String(chunk.originalDocumentId ?? ''));
     appendLengthPrefixed(hash, String(chunk.content ?? ''));
   }
   const hist = recentHistory ?? [];

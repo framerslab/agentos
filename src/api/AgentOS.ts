@@ -154,6 +154,7 @@ import {
   evaluateInputGuardrails,
   createGuardrailBlockedStream,
   createToolCallGate,
+  normalizeServices,
   wrapOutputGuardrails,
 } from '../safety/guardrails/guardrailDispatcher';
 import type { IPersonaLoader } from '../cognition/substrate/personas/IPersonaLoader';
@@ -606,8 +607,8 @@ export interface AgentOSConfig {
   authService?: IAuthService;
   /** Optional subscription service implementing `ISubscriptionService`. Provide via the auth extension or your own adapter. */
   subscriptionService?: ISubscriptionService;
-  /** Optional guardrail service implementation used for policy enforcement. */
-  guardrailService?: IGuardrailService;
+  /** Optional guardrail service implementation (or ordered array of guardrail services) used for policy enforcement. */
+  guardrailService?: IGuardrailService | IGuardrailService[];
   /**
    * Guards the deployment cannot run without, by id and stage. `initialize()` refuses to finish when one is missing
    * or does not implement a named stage; `processRequest()` refuses a request (`SYS_GUARDRAIL_REQUIRED_MISSING`) when
@@ -932,7 +933,7 @@ export class AgentOS implements IAgentOS {
   private gmiManager!: GMIManager;
   private agentOSOrchestrator!: AgentOSOrchestrator;
   private languageService?: import('../cognition/nlp/language').LanguageService;
-  private guardrailService?: IGuardrailService;
+  private guardrailService?: IGuardrailService | IGuardrailService[];
   private workflowFacade?: WorkflowFacade;
   private discoveryInitializer?: CapabilityDiscoveryInitializer;
   /** The learning layer the runtime's GMIs use: built from `learning`, or passed in `gmiManagerConfig`. */
@@ -1638,17 +1639,25 @@ export class AgentOS implements IAgentOS {
     if (!this.config.guardrailService || this.configGuardrailDisabled()) {
       return;
     }
+    const services = normalizeServices(this.config.guardrailService);
+    if (services.length === 0) {
+      return;
+    }
     const registry = this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL);
-    await registry.register(
-      {
-        id: 'config-guardrail-service',
-        kind: EXTENSION_KIND_GUARDRAIL,
-        payload: this.config.guardrailService,
-        priority: Number.MAX_SAFE_INTEGER,
-        metadata: { origin: 'config' },
-      },
-      context
-    );
+    for (let i = 0; i < services.length; i++) {
+      const svc = services[i];
+      const descriptorId = services.length === 1 ? 'config-guardrail-service' : `config-guardrail-service-${i}`;
+      await registry.register(
+        {
+          id: descriptorId,
+          kind: EXTENSION_KIND_GUARDRAIL,
+          payload: svc,
+          priority: Number.MAX_SAFE_INTEGER - i,
+          metadata: { origin: 'config' },
+        },
+        context
+      );
+    }
   }
 
   /** Every active guard with the id a required guard is named by: its own `id`, else its descriptor's. */
@@ -1659,8 +1668,15 @@ export class AgentOS implements IAgentOS {
       active.push(...activeGuardrailsOf(this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL)));
     }
 
-    if (this.guardrailService && !this.configGuardrailDisabled() && !active.some((a) => a.service === this.guardrailService)) {
-      active.push({ id: this.guardrailService.id ?? 'config-guardrail-service', service: this.guardrailService });
+    if (this.guardrailService && !this.configGuardrailDisabled()) {
+      const services = normalizeServices(this.guardrailService);
+      for (let i = 0; i < services.length; i++) {
+        const svc = services[i];
+        if (!active.some((a) => a.service === svc)) {
+          const fallbackId = services.length === 1 ? 'config-guardrail-service' : `config-guardrail-service-${i}`;
+          active.push({ id: svc.id ?? fallbackId, service: svc });
+        }
+      }
     }
 
     return active;

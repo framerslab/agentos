@@ -1079,7 +1079,7 @@ describe('Spec 1 PR 2 (A1) — streamText() + applyMemoryProvider early prefligh
           const replyCheck = await turnInput.metadata?.onTurnReply?.(true, draft);
           return {
             isFinal: true,
-            responseText: replyCheck?.kind === 'accepted' ? replyCheck.text : null,
+            responseText: replyCheck ? (replyCheck.kind === 'accepted' ? replyCheck.text : null) : draft,
           };
         },
       },

@@ -1151,6 +1151,15 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
     ).not.toBe(
       computePreflightEvidenceDigest('mem', [{ id: 'doc-1', source: 'Current notes', content: 'same' }]),
     );
+    expect(
+      computePreflightEvidenceDigest('mem', [
+        { id: 'doc-1', source: 'Same source', originalDocumentId: 'orig-a', content: 'same' },
+      ]),
+    ).not.toBe(
+      computePreflightEvidenceDigest('mem', [
+        { id: 'doc-1', source: 'Same source', originalDocumentId: 'orig-b', content: 'same' },
+      ]),
+    );
 
     const finalRagGuard: IGuardrailService = {
       id: 'final-rag-refresh-guard',
@@ -1175,7 +1184,7 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
         finalRagGuard,
         {
           digest: computePreflightEvidenceDigest(undefined, undefined, undefined),
-          decisionPromise: Promise.resolve('release' as const),
+          decisionPromise: sleep(25).then(() => 'release' as const),
           getHandle: () => undefined,
         },
       ],
@@ -1200,5 +1209,72 @@ describe('ParallelGuardrailDispatcher ~500 ms streaming micro-buffer & settledPr
     expect((finalRagOut[0] as AgentOSFinalResponseChunk).finalResponseText).toBe(
       'Rewritten after final RAG contradiction.',
     );
+
+    // Tool-boundary per-draft sanitization: after step 1 streams early before tool call 1,
+    // an evidence update switching preflight to `hold` keeps draft 2 buffered and applies
+    // sanitization to draft 2 before tool call 2.
+    const multiToolGuard: IGuardrailService = {
+      id: 'multi-tool-draft-sanitize',
+      config: { canSanitize: true, microBufferMs: 200 },
+      preflightOutput: async ({ memoryContext }) => ({
+        decision: memoryContext?.includes('contradict') ? 'hold' : 'release',
+      }),
+      evaluateOutput: async ({ chunk, memoryContext }) => {
+        if (
+          chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE &&
+          memoryContext?.includes('contradict')
+        ) {
+          return {
+            action: GuardrailAction.SANITIZE,
+            modifiedText: 'Sanitized second tool preamble.',
+          };
+        }
+        return null;
+      },
+    };
+
+    async function* multiToolSource(): AsyncGenerator<AgentOSResponse, void, undefined> {
+      yield makeInternalMemoryUpdate('clean step 1', 's-multi-tool');
+      yield makeDelta('Clean first preamble.', 's-multi-tool');
+      yield {
+        type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
+        streamId: 's-multi-tool',
+        gmiInstanceId: 'gmi-1',
+        personaId: 'persona-a1',
+        isFinal: false,
+        timestamp: new Date().toISOString(),
+        toolCalls: [{ id: 'tc-1', name: 'lookup', arguments: {} }],
+        executionMode: 'external',
+        requiresExternalToolResult: true,
+      } as AgentOSResponse;
+      yield makeInternalMemoryUpdate('contradict step 2', 's-multi-tool');
+      yield makeDelta('Unsanitized second preamble.', 's-multi-tool');
+      yield {
+        type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
+        streamId: 's-multi-tool',
+        gmiInstanceId: 'gmi-1',
+        personaId: 'persona-a1',
+        isFinal: false,
+        timestamp: new Date().toISOString(),
+        toolCalls: [{ id: 'tc-2', name: 'lookup2', arguments: {} }],
+        executionMode: 'external',
+        requiresExternalToolResult: true,
+      } as AgentOSResponse;
+      yield makeFinal('Done.', 's-multi-tool');
+    }
+
+    const multiToolOut = await collectAll(
+      wrapOutputGuardrails([multiToolGuard], baseContext, multiToolSource(), {
+        streamId: 's-multi-tool',
+        holdUntilFinal: true,
+      }),
+    );
+    const multiToolDeltas = multiToolOut
+      .filter((c): c is AgentOSTextDeltaChunk => c.type === AgentOSResponseChunkType.TEXT_DELTA)
+      .map((c) => c.textDelta);
+    expect(multiToolDeltas).toEqual([
+      'Clean first preamble.',
+      'Sanitized second tool preamble.',
+    ]);
   });
 });

@@ -1023,7 +1023,15 @@ class GuardRun implements TextGuardRun {
           end = replacement !== undefined ? { kind: 'replaced' } : { kind: 'stopped', decided };
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE);
-          if (rewrite) await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: judged, finalText: verdict.finalText, ...(rewritten === undefined ? { enforced: false } : {}) }, evidence?.abortSignal);
+          const reportedFinalText =
+            mode === 'dryRun' || rewritten !== undefined
+              ? verdict.finalText
+              : out.length > 0
+                ? out
+                : evidence?.alreadyStreamed
+                  ? judged
+                  : null;
+          if (rewrite) await emit('output', rewrite, GuardrailAction.SANITIZE, false, { originalText: judged, finalText: reportedFinalText, ...(rewritten === undefined ? { enforced: false } : {}) }, evidence?.abortSignal);
           if (rewritten !== undefined) end = { kind: 'sanitized' };
         } else if (!failed && out !== original && attached.some((e) => e.action === GuardrailAction.SANITIZE)) {
           // a sanitizer rewrote the streamed deltas and the final guards passed: the reply is what went out

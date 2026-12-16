@@ -766,9 +766,36 @@ export async function* runGmiTurn(
     const turnSoul = heldSoul?.view ?? deps.soulMemory;
     // The host's note as the GMI sends it: trimmed, and none when blank.
     const applicationNote = hostApplicationNote(turn.applicationNote);
-    const hasJsonResponseFormat = isJsonResponseFormatOption(turn.options?.responseFormat);
-    const turnStructured =
-      turn.responseSchema !== undefined || turn.schemaInstruction !== undefined || hasJsonResponseFormat;
+    const personaDefaultResponseFormat = (
+      gmi.getPersona?.()?.defaultModelCompletionOptions as { responseFormat?: unknown } | undefined
+    )?.responseFormat;
+    const initialResponseFormat =
+      turn.options && 'responseFormat' in turn.options
+        ? turn.options.responseFormat
+        : personaDefaultResponseFormat;
+    const hasJsonResponseFormat = isJsonResponseFormatOption(initialResponseFormat);
+    const hasTurnSchema = turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
+    let stepJsonResponseFormat = hasJsonResponseFormat;
+    const isCurrentStepStructured = (): boolean => hasTurnSchema || stepJsonResponseFormat;
+
+    type StepMicroBufferState =
+      | 'PreflightPending'
+      | 'MicroBuffering'
+      | 'Passthrough'
+      | 'OverflowFlushed'
+      | 'HoldingForFinal';
+    let stepBufferState: StepMicroBufferState = 'PreflightPending';
+    let stepFirstDeltaAt: number | undefined;
+    let stepAlreadyStreamed = false;
+    let stepMicroBufferExceeded = false;
+
+    const resetStepBufferState = (): void => {
+      stepBufferState = 'PreflightPending';
+      stepFirstDeltaAt = undefined;
+      stepAlreadyStreamed = false;
+      stepMicroBufferExceeded = false;
+      stepJsonResponseFormat = hasJsonResponseFormat;
+    };
 
     let activePreflight:
       | {
@@ -783,6 +810,7 @@ export async function* runGmiTurn(
     const startOrReuseTurnPreflight = (info: {
       memoryContext?: string;
       ragSources?: RagRetrievedChunk[];
+      responseFormat?: unknown;
       providerId?: string;
       modelId?: string;
       lookupMemory?: GuardrailMemoryLookup;
@@ -813,7 +841,7 @@ export async function* runGmiTurn(
           ...(combinedMemory ? { memoryContext: combinedMemory } : {}),
           ...(info.ragSources && info.ragSources.length > 0 ? { ragSources: info.ragSources } : {}),
           ...(recentHistory.length > 0 ? { recentHistory } : {}),
-          ...(turnStructured ? { structured: true } : {}),
+          ...(isCurrentStepStructured() ? { structured: true } : {}),
           ...(info.lookupMemory ? { lookupMemory: info.lookupMemory } : {}),
           ...(turn.abortSignal ? { abortSignal: turn.abortSignal } : {}),
         }),
@@ -836,10 +864,21 @@ export async function* runGmiTurn(
       content: input as GMITurnInput['content'],
       metadata: {
         onTurnCommitted: () => folder.markCommitted(),
-        ...(turnJudgesOutput && guards?.startPreflight
+        ...(turnJudgesOutput
           ? {
               onMemoryContextReady: (info) => {
-                startOrReuseTurnPreflight(info);
+                if ('responseFormat' in info) {
+                  stepJsonResponseFormat = isJsonResponseFormatOption(info.responseFormat);
+                  if (
+                    stepJsonResponseFormat &&
+                    (stepBufferState === 'PreflightPending' || stepBufferState === 'MicroBuffering')
+                  ) {
+                    stepBufferState = 'HoldingForFinal';
+                  }
+                }
+                if (guards?.startPreflight) {
+                  startOrReuseTurnPreflight(info);
+                }
               },
             }
           : {}),
@@ -906,29 +945,12 @@ export async function* runGmiTurn(
     let heldText: GMIOutputChunk[] = [];
     const preflightSupport =
       surface === 'streamText' && holdText ? guards?.supportsStreamingPreflightFor?.(userText) : undefined;
-    const canEarlyRelease =
+    const canEarlyReleaseBase =
       Boolean(preflightSupport?.supported) &&
       !validation &&
-      !turnStructured &&
+      !hasTurnSchema &&
       !deps.opts.onAfterGeneration;
-
-    type StepMicroBufferState =
-      | 'PreflightPending'
-      | 'MicroBuffering'
-      | 'Passthrough'
-      | 'OverflowFlushed'
-      | 'HoldingForFinal';
-    let stepBufferState: StepMicroBufferState = 'PreflightPending';
-    let stepFirstDeltaAt: number | undefined;
-    let stepAlreadyStreamed = false;
-    let stepMicroBufferExceeded = false;
-
-    const resetStepBufferState = (): void => {
-      stepBufferState = 'PreflightPending';
-      stepFirstDeltaAt = undefined;
-      stepAlreadyStreamed = false;
-      stepMicroBufferExceeded = false;
-    };
+    const canEarlyReleaseStep = (): boolean => canEarlyReleaseBase && !stepJsonResponseFormat;
 
     // The GMI's output, the generator's return value, carries the turn's recall capture to the result.
     const gmiStream = withReturn(gmi.processTurnStream(turnInput), (output) => {
@@ -974,11 +996,23 @@ export async function* runGmiTurn(
       while (true) {
         let chunk: GMIOutputChunk;
         if (
-          canEarlyRelease &&
+          canEarlyReleaseStep() &&
           stepBufferState === 'MicroBuffering' &&
           heldText.length > 0 &&
           activePreflight !== undefined
         ) {
+          const preDecision = activePreflight.session.settledDecision();
+          if (preDecision === 'hold') {
+            stepBufferState = 'HoldingForFinal';
+            continue;
+          }
+          if (preDecision === 'release') {
+            stepBufferState = 'Passthrough';
+            stepAlreadyStreamed = true;
+            for (const h of heldText) yield h;
+            heldText = [];
+            continue;
+          }
           if (
             preflightSupport!.microBufferOverflow === 'flush_and_flag' &&
             Date.now() >= (stepFirstDeltaAt ?? Date.now()) + preflightSupport!.microBufferMs
@@ -1064,7 +1098,7 @@ export async function* runGmiTurn(
         // The text a judged step delivers, yielded before the step's own chunk.
         let released: GMIOutputChunk[] = [];
         if (holdText && chunk.type === GMIOutputChunkType.TEXT_DELTA) {
-          if (!canEarlyRelease) {
+          if (!canEarlyReleaseStep()) {
             heldText.push(chunk);
             continue;
           }
@@ -1125,12 +1159,20 @@ export async function* runGmiTurn(
 
             // ShortReplyRace: fast/short reply reached STEP_FINISHED while MicroBuffering is still waiting on Stage A.
             if (
-              canEarlyRelease &&
+              canEarlyReleaseStep() &&
               stepBufferState === 'MicroBuffering' &&
               heldText.length > 0 &&
               activePreflight !== undefined
             ) {
-              if (preflightSupport!.microBufferOverflow === 'flush_and_flag') {
+              const preShortDecision = activePreflight.session.settledDecision();
+              if (preShortDecision === 'hold') {
+                stepBufferState = 'HoldingForFinal';
+              } else if (preShortDecision === 'release') {
+                stepBufferState = 'Passthrough';
+                stepAlreadyStreamed = true;
+                for (const h of heldText) yield h;
+                heldText = [];
+              } else if (preflightSupport!.microBufferOverflow === 'flush_and_flag') {
                 const remainingMs = Math.max(
                   0,
                   (stepFirstDeltaAt ?? Date.now()) + preflightSupport!.microBufferMs - Date.now(),
@@ -1185,8 +1227,10 @@ export async function* runGmiTurn(
               const combinedMemoryContext = [step.memoryContext, memoryContext]
                 .filter((part): part is string => typeof part === 'string' && part.length > 0)
                 .join('\n\n') || undefined;
-              const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
-              const isStructuredReply = schemaTurn || hasJsonResponseFormat;
+              const stepHasJsonFormat =
+                'responseFormat' in step ? isJsonResponseFormatOption(step.responseFormat) : stepJsonResponseFormat;
+              const schemaTurn = step.structuredOutput !== undefined || hasTurnSchema;
+              const isStructuredReply = schemaTurn || stepHasJsonFormat;
               const stepDigest = computePreflightEvidenceDigest(
                 combinedMemoryContext,
                 activePreflight?.ragSources,

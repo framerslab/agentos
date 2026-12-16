@@ -814,6 +814,8 @@ export class ParallelGuardrailDispatcher {
     let held: AgentOSResponse[] = [];
     let alreadyStreamed = options.alreadyStreamed === true;
     let microBufferExceeded = options.microBufferExceeded === true;
+    let currentDraftStreamed = options.alreadyStreamed === true;
+    let currentDraftMicroBufferExceeded = options.microBufferExceeded === true;
 
     const preflightGuards = activeOutputServices.filter((svc) => typeof svc.preflightOutput === 'function');
     const allActiveSupportPreflight =
@@ -985,8 +987,13 @@ export class ParallelGuardrailDispatcher {
       if (aggregatedPreflight && currentBatchDigest === digest) {
         return aggregatedPreflight;
       }
-      if (currentBatchDigest !== undefined && currentBatchDigest !== digest && bufferState === 'Passthrough') {
+      if (
+        currentBatchDigest !== undefined &&
+        currentBatchDigest !== digest &&
+        (bufferState === 'Passthrough' || bufferState === 'OverflowFlushed')
+      ) {
         bufferState = 'PreflightPending';
+        firstDeltaAt = undefined;
       }
       currentBatchDigest = digest;
       currentBatchId += 1;
@@ -1055,20 +1062,24 @@ export class ParallelGuardrailDispatcher {
       deadlineSignal?: AbortSignal,
       isFinalEval = false,
       preflightHandle?: unknown,
-    ): Promise<GuardrailEvaluationResult | null> =>
-      withCombinedAbortSignal(deadlineSignal, options.abortSignal, (signal) =>
+      evalState?: { alreadyStreamed: boolean; microBufferExceeded: boolean },
+    ): Promise<GuardrailEvaluationResult | null> => {
+      const effectiveStreamed = evalState ? evalState.alreadyStreamed : alreadyStreamed;
+      const effectiveExceeded = evalState ? evalState.microBufferExceeded : microBufferExceeded;
+      return withCombinedAbortSignal(deadlineSignal, options.abortSignal, (signal) =>
         svc.evaluateOutput!({
           context,
           chunk: chunkForEval,
           ragSources: currentRagSources,
           ...currentOutputEvidence(),
           ...(isFinalEval && preflightHandle !== undefined ? { preflightHandle } : {}),
-          ...(isFinalEval && alreadyStreamed ? { alreadyStreamed: true } : {}),
-          ...(isFinalEval && microBufferExceeded ? { microBufferExceeded: true } : {}),
+          ...(isFinalEval && effectiveStreamed ? { alreadyStreamed: true } : {}),
+          ...(isFinalEval && effectiveExceeded ? { microBufferExceeded: true } : {}),
           ...(options.lookupMemory !== undefined ? { lookupMemory: options.lookupMemory } : {}),
           ...(signal ? { deadlineSignal: signal } : {}),
         }),
       );
+    };
 
     // Which evaluation of a phase ends the reply: the caller's picker, else the first refusal, else the first hold.
     const pick = options.pickBlock ?? decidingBlock;
@@ -1089,6 +1100,7 @@ export class ParallelGuardrailDispatcher {
      */
     const evaluateFinal = async (
       chunkIn: AgentOSResponse,
+      evalState?: { alreadyStreamed: boolean; microBufferExceeded: boolean },
     ): Promise<
       | { outcome: 'block'; evaluation: GuardrailEvaluationResult; evaluations: GuardrailEvaluationResult[] }
       | {
@@ -1115,7 +1127,8 @@ export class ParallelGuardrailDispatcher {
         const raw = pre.failureBlock
           ? pre.failureBlock
           : await callWithTimeout(
-              (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle),
+              (deadlineSignal) =>
+                invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle, evalState),
               svc,
               'output',
             );
@@ -1163,7 +1176,8 @@ export class ParallelGuardrailDispatcher {
               return { evaluation: pre.failureBlock, registrationIndex, svc };
             }
             return callWithTimeout(
-              (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle),
+              (deadlineSignal) =>
+                invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle, evalState),
               svc,
               'output',
             ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
@@ -1278,8 +1292,10 @@ export class ParallelGuardrailDispatcher {
 
     const markStreamed = (overflowed = false): void => {
       alreadyStreamed = true;
+      currentDraftStreamed = true;
       if (overflowed) {
         microBufferExceeded = true;
+        currentDraftMicroBufferExceeded = true;
       }
       options.premiseCoordinator?.markAlreadyStreamed(
         overflowed || microBufferExceeded ? { microBufferExceeded: true } : undefined,
@@ -1320,6 +1336,17 @@ export class ParallelGuardrailDispatcher {
           held.length > 0 &&
           aggregatedPreflight !== undefined
         ) {
+          if (settledPreflightDecision === 'hold') {
+            bufferState = 'HoldingForFinal';
+            continue;
+          }
+          if (settledPreflightDecision === 'release') {
+            bufferState = 'Passthrough';
+            markStreamed(false);
+            for (const h of held) yield h;
+            held = [];
+            continue;
+          }
           if (
             effectiveOverflow === 'flush_and_flag' &&
             Date.now() >= (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs
@@ -1571,7 +1598,8 @@ export class ParallelGuardrailDispatcher {
           const evalPromise = runStreamingEval();
 
           // Keep the first-delta overflow deadline active while evaluating subsequent deltas:
-          // flush ONLY already-evaluated `held` deltas on expiry while the in-flight delta finishes its own evaluation.
+          // flush ONLY already-evaluated `held` deltas on expiry while the in-flight delta finishes its own evaluation,
+          // and honor a settled Stage-A `hold` so held deltas are never released after `hold`.
           if (
             allActiveSupportPreflight &&
             !otherGuardsRequireFullHold &&
@@ -1579,30 +1607,62 @@ export class ParallelGuardrailDispatcher {
             held.length > 0 &&
             effectiveOverflow === 'flush_and_flag'
           ) {
-            const remainingMs = Math.max(
-              0,
-              (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs - Date.now(),
-            );
-            let evalOverflowTimer: ReturnType<typeof setTimeout> | undefined;
-            type EvalRace =
-              | { kind: 'eval'; res: Awaited<typeof evalPromise> }
-              | { kind: 'overflow' };
-            let evalRace: EvalRace;
-            try {
-              evalRace = await Promise.race([
+            if (settledPreflightDecision === 'hold') {
+              bufferState = 'HoldingForFinal';
+            } else if (settledPreflightDecision === 'release') {
+              bufferState = 'Passthrough';
+              markStreamed(false);
+              for (const h of held) yield h;
+              held = [];
+            } else {
+              const remainingMs = Math.max(
+                0,
+                (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs - Date.now(),
+              );
+              let evalOverflowTimer: ReturnType<typeof setTimeout> | undefined;
+              type EvalRace =
+                | { kind: 'eval'; res: Awaited<typeof evalPromise> }
+                | { kind: 'preflight'; decision: 'release' | 'hold' }
+                | { kind: 'overflow' };
+              const evalCompetitors: Array<Promise<EvalRace>> = [
                 evalPromise.then((res) => ({ kind: 'eval' as const, res })),
+                ...(aggregatedPreflight
+                  ? [aggregatedPreflight.then((decision) => ({ kind: 'preflight' as const, decision }))]
+                  : []),
                 new Promise<EvalRace>((resolve) => {
                   evalOverflowTimer = setTimeout(() => resolve({ kind: 'overflow' }), remainingMs);
                 }),
-              ]);
-            } finally {
-              if (evalOverflowTimer !== undefined) clearTimeout(evalOverflowTimer);
-            }
-            if (evalRace.kind === 'overflow') {
-              bufferState = 'OverflowFlushed';
-              markStreamed(true);
-              for (const h of held) yield h;
-              held = [];
+              ];
+              let evalRace: EvalRace;
+              try {
+                evalRace = await Promise.race(evalCompetitors);
+              } finally {
+                if (evalOverflowTimer !== undefined) clearTimeout(evalOverflowTimer);
+              }
+              if (evalRace.kind === 'preflight') {
+                if (evalRace.decision === 'hold') {
+                  bufferState = 'HoldingForFinal';
+                } else {
+                  bufferState = 'Passthrough';
+                  markStreamed(false);
+                  for (const h of held) yield h;
+                  held = [];
+                }
+              } else if (evalRace.kind === 'overflow') {
+                if (settledPreflightDecision === 'hold') {
+                  bufferState = 'HoldingForFinal';
+                } else if (settledPreflightDecision === 'release') {
+                  bufferState = 'Passthrough';
+                  markStreamed(false);
+                  for (const h of held) yield h;
+                  held = [];
+                } else {
+                  bufferState = 'OverflowFlushed';
+                  markStreamed(true);
+                  for (const h of held) yield h;
+                  held = [];
+                }
+              }
             }
           }
 
@@ -1704,7 +1764,10 @@ export class ParallelGuardrailDispatcher {
               // the plain text a final reply carries, so a guard judges this reply as it judges one
               finalResponseTextPlain: renderPlainText(text),
             };
-            const verdict = await evaluateFinal(synthetic);
+            const verdict = await evaluateFinal(synthetic, {
+              alreadyStreamed: currentDraftStreamed,
+              microBufferExceeded: currentDraftMicroBufferExceeded,
+            });
             if (verdict.outcome === 'block') {
               held = [];
               stepDraftText = '';
@@ -1719,15 +1782,26 @@ export class ParallelGuardrailDispatcher {
               yield* blockedOutput(context, verdict.evaluation, options);
               return;
             }
-            if (verdict.sanitized && !alreadyStreamed && held.length > 0) {
+            if (verdict.sanitized && !currentDraftStreamed && held.length > 0) {
               held = [{ ...(held[0] as any), textDelta: finalTextOf(verdict.chunk) ?? '' }];
             }
-            for (const h of held) yield h;
+            if (held.length > 0) {
+              markStreamed(false);
+              for (const h of held) yield h;
+            }
             held = [];
             stepDraftText = '';
+            currentDraftStreamed = false;
+            currentDraftMicroBufferExceeded = false;
+            bufferState = 'PreflightPending';
+            firstDeltaAt = undefined;
             yield currentChunk;
             continue;
           }
+          currentDraftStreamed = false;
+          currentDraftMicroBufferExceeded = false;
+          bufferState = 'PreflightPending';
+          firstDeltaAt = undefined;
         }
 
         // ---------------------------------------------------------------
@@ -1742,7 +1816,14 @@ export class ParallelGuardrailDispatcher {
           held.length > 0 &&
           aggregatedPreflight !== undefined
         ) {
-          if (effectiveOverflow === 'flush_and_flag') {
+          if (settledPreflightDecision === 'hold') {
+            bufferState = 'HoldingForFinal';
+          } else if (settledPreflightDecision === 'release') {
+            bufferState = 'Passthrough';
+            markStreamed(false);
+            for (const h of held) yield h;
+            held = [];
+          } else if (effectiveOverflow === 'flush_and_flag') {
             const remainingMs = Math.max(
               0,
               (firstDeltaAt ?? Date.now()) + effectiveMicroBufferMs - Date.now(),

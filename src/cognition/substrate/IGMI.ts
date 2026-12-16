@@ -165,6 +165,8 @@ export interface GMIMemoryContextReadyInfo {
   hop: number;
   memoryContext?: string;
   ragSources?: import('../rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
+  /** Effective `responseFormat` sent to the provider on this hop, when configured or overridden. */
+  responseFormat?: unknown;
   providerId: string;
   modelId: string;
   lookupMemory?: GuardrailMemoryLookup;
@@ -628,6 +630,8 @@ export interface StepFinishedChunkPayload {
   thinkingBlocks?: ThinkingBlock[];
   /** The assembled cognitive memory block sent on the hop that served this step, if any. */
   memoryContext?: string;
+  /** Effective `responseFormat` sent to the provider on the hop that served this step, when configured or overridden. */
+  responseFormat?: unknown;
 }
 
 /** Content of a TOOL_RESULT chunk. */

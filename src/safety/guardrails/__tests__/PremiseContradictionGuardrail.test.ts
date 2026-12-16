@@ -928,6 +928,7 @@ describe('ParallelGuardrailDispatcher & textGuardrails integration', () => {
         verdict: 'rewritten',
         quarantineUser: true,
         quarantineAssistant: false,
+        userSpeakerProvenance: 'user_asserted',
       },
     });
     expect(seen?.memoryContext).toContain('Cognitive memory: key is in the basement.');

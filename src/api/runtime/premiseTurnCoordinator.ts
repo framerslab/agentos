@@ -301,17 +301,30 @@ export class PremiseTurnCoordinator {
     for (const entry of this.entries) {
       const state = this.startOrReusePreflight(entry);
       const evaluatedDraftText = workingText;
-      const evaluation = await this.evaluateEntryPreCommit(entry, state, evaluatedDraftText);
+      const preEvalAlreadyStreamed = this.alreadyStreamed;
+      const preEvalMicroBufferExceeded = this.microBufferExceeded;
+      const evaluation = await this.evaluateEntryPreCommit(
+        entry,
+        state,
+        evaluatedDraftText,
+        preEvalAlreadyStreamed,
+        preEvalMicroBufferExceeded,
+      );
       const effectiveUserMessage = this.userMessage ?? '';
 
       let committedTextForEntry: string | undefined;
+      let lateStreamedEvaded = false;
       if (evaluation?.action === GuardrailAction.SANITIZE && typeof evaluation.modifiedText === 'string') {
-        if (this.preCommitOriginalText === undefined) {
-          this.preCommitOriginalText = draftText;
+        if (!this.alreadyStreamed) {
+          if (this.preCommitOriginalText === undefined) {
+            this.preCommitOriginalText = draftText;
+          }
+          workingText = evaluation.modifiedText;
+          this.preCommitCommittedText = workingText;
+          committedTextForEntry = workingText;
+        } else {
+          lateStreamedEvaded = true;
         }
-        workingText = evaluation.modifiedText;
-        this.preCommitCommittedText = workingText;
-        committedTextForEntry = workingText;
       }
 
       state.handle = entry.underlying.cacheEvaluationForTurn(
@@ -321,13 +334,20 @@ export class PremiseTurnCoordinator {
         {
           evaluatedDraftText,
           ...(committedTextForEntry !== undefined ? { committedText: committedTextForEntry } : {}),
-          alreadyStreamed: this.alreadyStreamed,
-          microBufferExceeded: this.microBufferExceeded,
+          alreadyStreamed: preEvalAlreadyStreamed,
+          microBufferExceeded: preEvalMicroBufferExceeded,
         },
       );
 
       if (evaluation) {
-        const extracted = extractPremiseGuardOutcome(evaluation);
+        const extracted = lateStreamedEvaded
+          ? ({
+              verdict: 'evaded',
+              quarantineUser: true,
+              quarantineAssistant: true,
+              userSpeakerProvenance: 'user_asserted',
+            } as const)
+          : extractPremiseGuardOutcome(evaluation);
         mergedOutcome = mergePremiseGuardOutcome(mergedOutcome, extracted);
 
         if (evaluation.action === GuardrailAction.BLOCK) {
@@ -461,6 +481,8 @@ export class PremiseTurnCoordinator {
     entry: CoordinatedGuardEntry,
     state: CoordinatedPreflightState,
     draftText: string,
+    alreadyStreamed: boolean,
+    microBufferExceeded: boolean,
   ): Promise<GuardrailEvaluationResult | null> {
     const { svc } = entry;
     const closed = svc.config?.failClosed === true;
@@ -496,8 +518,8 @@ export class PremiseTurnCoordinator {
         ...(this.recentHistory !== undefined ? { recentHistory: this.recentHistory } : {}),
         ...(this.structured !== undefined ? { structured: this.structured } : {}),
         ...(state.handle !== undefined && !state.failedOpen ? { preflightHandle: state.handle } : {}),
-        ...(this.alreadyStreamed ? { alreadyStreamed: true } : {}),
-        ...(this.microBufferExceeded ? { microBufferExceeded: true } : {}),
+        ...(alreadyStreamed ? { alreadyStreamed: true } : {}),
+        ...(microBufferExceeded ? { microBufferExceeded: true } : {}),
         ...(this.currentLookupMemory !== undefined ? { lookupMemory: this.currentLookupMemory } : {}),
         ...(signal ? { deadlineSignal: signal } : {}),
       });
