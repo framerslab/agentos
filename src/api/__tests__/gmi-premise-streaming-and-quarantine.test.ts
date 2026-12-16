@@ -577,6 +577,7 @@ describe('Spec 1 PR 2 (A1) — streamText() + applyMemoryProvider early prefligh
           sessionId: 's-st',
           userId: 'u-st',
           subject: { kind: 'user', id: 'u-st' },
+          call: 'one-shot',
         },
       },
     ) as GenerateTextOptions;
@@ -739,7 +740,7 @@ describe('Spec 1 PR 2 (A1) — streamText() + applyMemoryProvider early prefligh
             preservedSources: [],
           }),
         } as never,
-      } as AgentOSConfig);
+      } as unknown as AgentOSConfig);
 
       vi.spyOn(
         (agentos as unknown as { conversationManager: { getConversation: (id: string) => Promise<ConversationContext> } })
