@@ -67,7 +67,7 @@ const tutor = agent({
 // 2. Provider, model and key in code, from any secret store:
 // const tutor = agent({
 //   provider: 'openai',
-//   model: 'gpt-6.2-sol', // or model: 'openai:gpt-6.2-sol' with no provider
+//   model: 'gpt-6.3-astra', // or model: 'openai:gpt-6.3-astra' with no provider
 //   apiKey: process.env.MY_OPENAI_KEY,
 //   instructions: 'You are a patient CS tutor.',
 // });
@@ -256,7 +256,7 @@ Every entry point (`generateText`, [`streamText`](https://github.com/framerslab/
 | Field | Required? | Default | Notes |
 |---|---|---|---|
 | `provider` | no | auto-detected from the environment ([Environment Setup](#environment-setup)) | One of `openai`, `anthropic`, `gemini`, `openrouter`, `requesty`, `opper`, `groq`, `together`, `mistral`, `xai`, `venice`, `minimax`, `ollama`, `litellm`, and the CLI bridges `claude-code-cli` and `gemini-cli`. `litellm` is never auto-detected and needs a `model` and an `apiKey`, on the call or in `setDefaultProvider()`, because it has no default model and reads no environment variable ([LiteLLM](../features/LLM_PROVIDERS.md#litellm)). Another OpenAI-compatible service runs through `openai` with `baseUrl`. |
-| `model` | no | provider-specific (`gpt-4o`, `claude-sonnet-5-5`, `gemini-3.8-flash`, `llama3.2` for Ollama, etc.) | Pin explicitly for stability across package upgrades. Use a current model id; retired snapshots return 404. |
+| `model` | no | provider-specific (`gpt-6.3-astra`, `claude-sonnet-5-5`, `gemini-3.8-flash`, `llama3.2` for Ollama, etc.) | Pin explicitly for stability across package upgrades. Use a current model id; retired snapshots return 404. |
 | `apiKey` | no | env auto-detect (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.; full chain in [Environment Setup](#environment-setup)) | Pass explicitly for multi-tenant apps and to avoid coupling code to env var names. |
 
 The examples below use the same explicit shape across all three levels. If you would rather rely on the auto-detect chain plus the provider's default model, omit `model` and `apiKey` — the calls still work as long as the env var is set.

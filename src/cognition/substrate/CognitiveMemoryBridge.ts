@@ -18,6 +18,7 @@ import {
   isQuarantinedFromSemanticPromotion,
   PREMISE_QUARANTINE_TAG, PROVENANCE_USER_ASSERTED_TAG, PROVENANCE_AGREED_TAG,
 } from '../memory/core/types.js';
+import { memoryPreambleTokens, persistentMemoryShare } from '../memory/core/prompt/MemoryPromptAssembler.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { ManagerRecallConfig, PADState } from '../memory/core/config.js';
 import type { MemoryRecallCapture, RecallCaptureMode } from '../memory/retrieval/recall/capture.js';
@@ -56,6 +57,10 @@ const NEUTRAL_PAD: Readonly<PADState> = Object.freeze({ valence: 0, arousal: 0, 
  * read.
  */
 export interface CognitiveMemoryTurnScope {
+  /** Reserve writable notes outside the per-turn recall spill passes. */
+  isolateStaticPrefix?: boolean;
+  /** Persistent section ceiling pinned for every rendering of this turn. */
+  staticPrefixMaxTokens?: number;
   /** Session the turn belongs to. */
   sessionId?: string;
   /** Conversation thread of the turn (defaults to the session upstream). */
@@ -188,6 +193,13 @@ export function contextLeftOutForBudget(context: AssembledMemoryContext, budget:
   return {
     ...context,
     contextText: '',
+    staticMemoryPreambleText: '',
+    persistentMemoryPrefixText: '',
+    staticPrefixText: '',
+    staticPrefixClamped: false,
+    staticPrefixTokens: 0,
+    volatileSuffixText: '',
+    volatileSuffixTokens: 0,
     tokensUsed: 0,
     includedMemoryIds: [],
     ...(context.lineOutcomes
@@ -319,6 +331,8 @@ export class CognitiveMemoryBridge {
     AssembledMemoryContext,
     {
       query: string;
+      isolateStaticPrefix?: boolean;
+      staticPrefixMaxTokens?: number;
       scopes: Array<{ scope: MemoryScope; scopeId: string }>;
       skipReconsolidation: boolean;
       at?: number;
@@ -610,13 +624,18 @@ export class CognitiveMemoryBridge {
     return !this.isMindManager() || (turn.soulAnswer?.recall === true && Boolean(turn.soul?.scope));
   }
 
-  /** The memory manager's recall settings, or undefined when it has none or cannot be read. */
-  private recallConfig(): ManagerRecallConfig | undefined {
+  /** A custom manager can omit its configuration or throw while it is unavailable. */
+  private memoryConfig() {
     try {
-      return this.cognitiveMemory.getConfig?.()?.recall;
+      return this.cognitiveMemory.getConfig?.();
     } catch {
       return undefined;
     }
+  }
+
+  /** The memory manager's recall settings, when available. */
+  private recallConfig(): ManagerRecallConfig | undefined {
+    return this.memoryConfig()?.recall;
   }
 
   /**
@@ -719,12 +738,16 @@ export class CognitiveMemoryBridge {
           ? relSalience
           : undefined;
       // The manager's recall.budget.totalTokens, 6400 when unset: the whole block, its preamble included.
+      const prefix = turn?.isolateStaticPrefix
+        ? { isolateStaticPrefix: true, staticPrefixMaxTokens: turn.staticPrefixMaxTokens }
+        : {};
       const context = await this.cognitiveMemory.assembleForPrompt(
         query,
         recallBudgetTokens(this.recallConfig()),
         this.getPadState(relCtx ? undefined : null),
         {
           scopes,
+          ...prefix,
           ...(skipReconsolidation ? { skipReconsolidation: true } : {}),
           ...(at !== undefined ? { at } : {}),
           ...(person ? { person } : {}),
@@ -754,6 +777,7 @@ export class CognitiveMemoryBridge {
       }
       this.turns.set(context, {
         query,
+        ...prefix,
         scopes,
         skipReconsolidation,
         ...(at !== undefined ? { at } : {}),
@@ -790,12 +814,27 @@ export class CognitiveMemoryBridge {
     const userId = this.getUserContext()?.userId;
     if (typeof userId !== 'string' || !userId.trim()) return;
     context.contextText = withoutShownTag(context.contextText, userId);
+    for (const key of ['staticPrefixText', 'persistentMemoryPrefixText', 'volatileSuffixText'] as const) {
+      const text = context[key];
+      if (text) context[key] = withoutShownTag(text, userId);
+    }
     if (context.renderedRecallSections) {
       context.renderedRecallSections = context.renderedRecallSections.map(({ header, entries }) => ({
         header,
         entries: entries.map((entry) => ({ ...entry, text: withoutShownTag(entry.text, userId) })),
       }));
     }
+  }
+
+  /** The manager's normalized persistent grant, calculated before any hop clamps. */
+  public staticPrefixMaxTokens(): number {
+    // Read one snapshot. Older managers may expose only part of the configuration.
+    const config = this.memoryConfig();
+    const configured = recallBudgetTokens(config?.recall);
+    const budget = Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : 0;
+    const preamble = memoryPreambleTokens(config?.traits ?? {}, budget);
+    const share = persistentMemoryShare(config?.tokenBudget, config?.recall?.retrieval === 'hybrid');
+    return Math.floor(Math.max(0, budget - preamble) * share);
   }
 
   /** The configured budget of the memory block: the manager's `recall.budget.totalTokens`, 6400 when unset. */
@@ -865,6 +904,7 @@ export class CognitiveMemoryBridge {
           this.getPadState(turn.relationshipUserId),
           {
           scopes: turn.scopes,
+          ...(turn.isolateStaticPrefix ? { isolateStaticPrefix: true, staticPrefixMaxTokens: turn.staticPrefixMaxTokens } : {}),
           ...(turn.skipReconsolidation ? { skipReconsolidation: true } : {}),
           ...(turn.at !== undefined ? { at: turn.at } : {}),
           ...(turn.person ? { person: turn.person } : {}),

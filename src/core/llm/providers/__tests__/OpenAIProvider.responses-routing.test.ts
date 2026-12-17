@@ -295,6 +295,28 @@ describe('OpenAIProvider routes to /v1/responses', () => {
     ]);
   });
 
+  it.each(['gpt-6.3-astra', 'gpt-6.3-astra-healthcare'])('routes %s with the effort and cache settings for each endpoint', async (model) => {
+    serve([
+      () => jsonResponse({
+        id: 'c', object: 'chat.completion', created: 1, model,
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }),
+      () => jsonResponse({ ...RESPONSE_META, model, status: 'completed', output: [fnItem()] }),
+      () => sseResponse(sseText([created(model), textDelta('ok'), completed([messageItem('ok')], { model })])),
+    ]);
+    const provider = await initializedProvider();
+
+    await provider.generateCompletion(model, USER, { effort: 'max', promptCacheRetention: '24h' });
+    await provider.generateCompletion(model, USER, { tools: pingTool, effort: 'max', promptCacheRetention: '30m' });
+    await collect(provider.generateCompletionStream(model, USER, { tools: pingTool, effort: 'xhigh' }));
+
+    expect(posts()).toMatchObject([
+      { url: CHAT_URL, body: { model, reasoning_effort: 'xhigh', prompt_cache_retention: '24h' } },
+      { url: RESPONSES_URL, body: { model, reasoning: { effort: 'max' }, prompt_cache_options: { ttl: '30m' } } },
+      { url: RESPONSES_URL, body: { model, stream: true, reasoning: { effort: 'xhigh' } } },
+    ]);
+  });
+
   it('sends max to gpt-6-luna and xhigh to gpt-6-sol (probed 2026-09-30)', async () => {
     serve([
       () => jsonResponse({ ...RESPONSE_META, status: 'completed', output: [fnItem()] }),
@@ -644,7 +666,7 @@ describe('OpenAIProvider routes to /v1/responses', () => {
     const calls: Array<{ model: string; maxTokens?: number; customModelParams?: Record<string, unknown> }> = [
       { model: 'gpt-5.1', maxTokens: 8 },
       { model: 'gpt-5.1', customModelParams: { max_completion_tokens: 8 } },
-      { model: 'gpt-6.2-sol', maxTokens: 1 },
+      { model: 'gpt-6.3-astra', maxTokens: 1 },
     ];
     serve(calls.map(() => reply));
     const provider = await initializedProvider();

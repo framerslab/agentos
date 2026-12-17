@@ -183,6 +183,10 @@ export interface MemoryGraphAssociation {
 }
 
 export interface MemoryAssemblerInput {
+  /** Keep persistent notes out of the volatile budget's spill passes. Defaults to false. */
+  isolateStaticPrefix?: boolean;
+  /** Token ceiling for the persistent section, pinned before hop-specific clamps. */
+  staticPrefixMaxTokens?: number;
   /** How to attribute unmarked user statements when sizing and rendering each line. */
   speakerLabelStyle?: FormatMemoryTraceOptions['speakerLabelStyle'];
   /** Token budget for all memory context. */
@@ -440,11 +444,12 @@ function sectionText(section: Section): string {
  * @internal
  */
 export function shownRecallTraceIds(context: AssembledMemoryContext, textParts: readonly string[]): Set<string> {
-  const block = context.contextText.trim();
+  // Remove the whole block first. Its suffix is part of the same rendering, never a second copy.
+  const blocks = [...new Set([context.contextText.trim(), context.volatileSuffixText?.trim() ?? ''].filter(Boolean))];
   const rendered = context.renderedRecallSections;
   // Managers with a custom assembler can still report IDs when their entire block survives.
   if (!rendered) {
-    return block && textParts.some((text) => text.includes(block))
+    return blocks.some((block) => textParts.some((text) => text.includes(block)))
       ? new Set(context.shownTexts?.map(({ id }) => id))
       : new Set();
   }
@@ -452,8 +457,7 @@ export function shownRecallTraceIds(context: AssembledMemoryContext, textParts: 
   // The block sent whole, wherever it sits: the application note's opening line and the person's words, or other
   // retrieved context after a horizontal rule, can stand around it.
   let intactBlocks = 0;
-  const rest = textParts.map((text) => {
-    if (!block) return text;
+  const rest = textParts.map((part) => blocks.reduce((text, block) => {
     let kept = '';
     let from = 0;
     let at = text.indexOf(block);
@@ -469,7 +473,7 @@ export function shownRecallTraceIds(context: AssembledMemoryContext, textParts: 
       }
     }
     return kept + text.slice(from);
-  });
+  }, part));
 
   const entryTexts = new Map(rendered.map(({ header, entries }) => [
     header,
@@ -625,7 +629,9 @@ function renderInvoluntary(
  * Assemble memory context into a single formatted string within the given
  * token budget.
  *
- * The preamble's tokens come off the budget first, then an involuntary
+ * With isolation enabled, persistent notes take a single grant immediately
+ * after the preamble. Only the remaining sections share the rest and spill.
+ * In the default layout, the preamble comes first, then an involuntary
  * memory's (at most {@link INVOLUNTARY_MAX_SHARE} of the rest) when a host
  * passes the mechanisms engine. Each section is then granted its share of
  * what remains (`allocation` over {@link DEFAULT_BUDGET_ALLOCATION}, where a
@@ -707,22 +713,55 @@ export function assembleMemoryContextFirstPass(input: MemoryAssemblerInput): Ass
   return assemble(input, false);
 }
 
-/** The block for `input`: the first pass, then, with `secondPass`, the second pass and a late involuntary memory. */
-function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMemoryContext {
+/**
+ * Normalize the configured shares once, using the same hybrid pool for the turn's
+ * pinned ceiling and for the individual renderings. Only an explicit zero disables spill.
+ */
+function memoryBudgetShares(allocation: MemoryAssemblerInput['allocation'], pooled: boolean) {
   const alloc: MemoryBudgetAllocation = { ...DEFAULT_BUDGET_ALLOCATION };
   for (const key of BLOCK_ORDER) {
-    const share = input.allocation?.[key];
+    const share = allocation?.[key];
     if (share != null) alloc[key] = share;
   }
   // A hybrid block: one section for every recalled trace, on the `recall` share, or the two shares it replaces.
-  const pooled = input.recallTraces ?? null;
   if (pooled) {
-    const share = input.allocation?.recall;
+    const share = allocation?.recall;
     // A share that counts as 0 (not a finite positive number) adds nothing to the one it is merged with.
     const valid = (n: number): number => (Number.isFinite(n) && n > 0 ? n : 0);
     alloc.semanticRecall = share != null ? share : valid(alloc.semanticRecall) + valid(alloc.recentEpisodic);
     alloc.recentEpisodic = 0;
   }
+  const shareOf = (key: SectionKey): number => {
+    const share = alloc[key];
+    return Number.isFinite(share) && share > 0 ? share : 0;
+  };
+  const shareSum = BLOCK_ORDER.reduce((sum, key) => sum + shareOf(key), 0);
+  const scale = shareSum > 1 ? 1 / shareSum : 1;
+  const effective = {} as MemoryBudgetAllocation;
+  for (const key of BLOCK_ORDER) effective[key] = shareOf(key) * scale;
+  return { alloc, effective };
+}
+
+/** Persistent notes' share of the configured budget after the immutable usage instructions. */
+export function persistentMemoryShare(allocation: MemoryAssemblerInput['allocation'], pooled: boolean): number {
+  return memoryBudgetShares(allocation, pooled).effective.persistentMemory;
+}
+
+/** Leave at least 100 tokens for actual memories when including the usage instructions. */
+function preambleCharge(preamble: string, budget: number): number {
+  const tokens = estimateMemoryTokens(preamble);
+  return budget >= tokens + 100 ? tokens : 0;
+}
+
+/** Charge for the usage instructions at the configured budget, before any hop clamp. */
+export function memoryPreambleTokens(traits: HexacoTraits, budget: number): number {
+  return preambleCharge(buildMemoryPreamble(traits), budget);
+}
+
+/** The block for `input`: the first pass, then, with `secondPass`, the second pass and a late involuntary memory. */
+function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMemoryContext {
+  const pooled = input.recallTraces ?? null;
+  const { alloc, effective } = memoryBudgetShares(input.allocation, Boolean(pooled));
   /** A section the caller turned off by setting its share to exactly 0. */
   const off = (key: SectionKey): boolean => alloc[key] === 0;
   /** Semantic Recall's header, or the one recall section's in a hybrid block. */
@@ -745,9 +784,9 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   // Deducted from the budget before the sections are granted theirs. Skipped
   // when the budget is too small to fit the preamble meaningfully.
   const preamble = buildMemoryPreamble(input.traits);
-  const preambleTokens = estimateTokens(preamble);
-  const includePreamble = budget >= preambleTokens + 100;
-  if (includePreamble) totalTokens += preambleTokens;
+  const preambleTokens = preambleCharge(preamble, budget);
+  const includePreamble = preambleTokens > 0;
+  totalTokens += preambleTokens;
   const afterPreamble = budget - totalTokens;
 
   // --- Candidates per section ---
@@ -761,26 +800,6 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
       semanticTraces.push(trace);
     }
   }
-
-  // --- Involuntary Recall (Cognitive Mechanisms) ---
-  // Chosen from the traces this turn did not retrieve, and set aside first.
-  let involuntaryTrace: MemoryTrace | null = null;
-  let involuntary: InvoluntarySection | null = null;
-  /** The most tokens the involuntary memory was offered: its tenth, or what the sections left unspent. */
-  let involuntaryOffered = 0;
-  if (input.mechanismsEngine && input.allTraces) {
-    const eligibleAllTraces = input.includeSuperseded
-      ? input.allTraces
-      : input.allTraces.filter((trace) => !trace.supersededBy);
-    const retrievedSet = new Set((pooled ?? input.retrievedTraces ?? []).map((trace) => trace.id));
-    const picked = input.mechanismsEngine.onPromptAssembly(eligibleAllTraces, retrievedSet).involuntaryMemory;
-    involuntaryTrace = picked ? asShownInMemoryBlock(picked) : null;
-    if (involuntaryTrace) {
-      involuntaryOffered = Math.floor(afterPreamble * INVOLUNTARY_MAX_SHARE);
-      involuntary = renderInvoluntary(involuntaryTrace, style, lineOptions, involuntaryOffered);
-    }
-  }
-  const available = afterPreamble - (involuntary?.tokens ?? 0);
 
   const bullets = (items: string[] | undefined): string[] => (items ?? []).map((item) => `- ${item}`);
   const prospectiveLines = bullets(input.prospectiveAlerts);
@@ -812,22 +831,6 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   };
   for (const key of BLOCK_ORDER) if (off(key)) demand[key] = 0;
 
-  // --- Grants: each section's share, capped at its demand ---
-  const shareOf = (key: SectionKey): number => {
-    const share = alloc[key];
-    return Number.isFinite(share) && share > 0 ? share : 0;
-  };
-  const shareSum = BLOCK_ORDER.reduce((sum, key) => sum + shareOf(key), 0);
-  const scale = shareSum > 1 ? 1 / shareSum : 1;
-  const grant = {} as Record<SectionKey, number>;
-  const effective = {} as MemoryBudgetAllocation;
-  let granted = 0;
-  for (const key of BLOCK_ORDER) {
-    effective[key] = shareOf(key) * scale;
-    grant[key] = Math.min(demand[key], Math.floor(available * effective[key]));
-    granted += grant[key];
-  }
-
   /** A retrieved trace's line in `style`, shown whole or not at all. */
   const traceLine = (trace: ScoredMemoryTrace): Candidate => ({
     id: trace.id,
@@ -843,6 +846,50 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     graphAssociations: createSection(HEADERS.graphAssociations, graphItems.map(associationLine)),
     observationNotes: createSection(HEADERS.observationNotes, observationLines.map(wholeLine)),
   };
+
+  // Pinned notes get one grant, before even spontaneous recall. Charge only what
+  // actually fit (a cut may lose a code point or leave no usable text at all).
+  const isolated = input.isolateStaticPrefix === true;
+  const requested = input.staticPrefixMaxTokens ?? Math.floor(afterPreamble * effective.persistentMemory);
+  const targetStaticMax = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+  const persistentGrant = Math.min(demand.persistentMemory, targetStaticMax, afterPreamble);
+  const staticPrefixClamped = isolated && demand.persistentMemory > persistentGrant && targetStaticMax > afterPreamble;
+  if (isolated) fillSection(sections.persistentMemory, persistentGrant);
+  const afterStatic = afterPreamble - shownTokens(sections.persistentMemory);
+
+  // --- Involuntary Recall (Cognitive Mechanisms) ---
+  // Chosen from the traces this turn did not retrieve, after reserving any pinned notes.
+  let involuntaryTrace: MemoryTrace | null = null;
+  let involuntary: InvoluntarySection | null = null;
+  /** The most tokens the involuntary memory was offered: its tenth, or what the sections left unspent. */
+  let involuntaryOffered = 0;
+  if (input.mechanismsEngine && input.allTraces) {
+    const eligibleAllTraces = input.includeSuperseded
+      ? input.allTraces
+      : input.allTraces.filter((trace) => !trace.supersededBy);
+    const retrievedSet = new Set((pooled ?? input.retrievedTraces ?? []).map((trace) => trace.id));
+    const picked = input.mechanismsEngine.onPromptAssembly(eligibleAllTraces, retrievedSet).involuntaryMemory;
+    involuntaryTrace = picked ? asShownInMemoryBlock(picked) : null;
+    if (involuntaryTrace) {
+      involuntaryOffered = Math.floor(afterStatic * INVOLUNTARY_MAX_SHARE);
+      involuntary = renderInvoluntary(involuntaryTrace, style, lineOptions, involuntaryOffered);
+    }
+  }
+  const available = afterStatic - (involuntary?.tokens ?? 0);
+
+  // With a pinned section the other shares divide the remaining pool. In the
+  // default layout unallocated tokens still enter the first pass as spare.
+  const spillOrder = isolated
+    ? MEMORY_BUDGET_SPILL_ORDER.filter((key) => key !== 'persistentMemory')
+    : MEMORY_BUDGET_SPILL_ORDER;
+  const poolShare = isolated ? spillOrder.reduce((sum, key) => sum + effective[key], 0) : 1;
+  const grant = {} as Record<SectionKey, number>;
+  let granted = 0;
+  for (const key of spillOrder) {
+    const share = poolShare > 0 ? effective[key] / poolShare : 0;
+    grant[key] = Math.min(demand[key], Math.floor(available * share), available - granted);
+    granted += grant[key];
+  }
 
   /**
    * What section `key` passes over so a trace appears once: Related Context an association to a trace the block holds
@@ -882,7 +929,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
 
   // --- Pass 1, in spill order: each section on its grant and whatever the sections before it left unspent ---
   let spare = Math.max(0, available - granted);
-  for (const key of MEMORY_BUDGET_SPILL_ORDER) {
+  for (const key of spillOrder) {
     spare += grant[key];
     spare -= grow(key, spare);
   }
@@ -891,7 +938,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     // --- Pass 2, same order: what is still unspent goes to the sections with content left out ---
     // Each section keeps every line it shows and may only add lines (or lengthen persistent memory's cut text), so no
     // room comes back and one pass through the order spends all a section can take.
-    for (const key of MEMORY_BUDGET_SPILL_ORDER) {
+    for (const key of spillOrder) {
       if (spare <= 0) break;
       spare -= grow(key, spare);
     }
@@ -909,8 +956,14 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     }
   }
 
-  const blocks: string[] = includePreamble ? [preamble] : [];
+  const staticMemoryPreambleText = includePreamble ? preamble : '';
+  const persistentMemoryPrefixText = sectionText(sections.persistentMemory);
+  const staticPrefixText = [staticMemoryPreambleText, persistentMemoryPrefixText].filter(Boolean).join('\n\n');
+  totalTokens += shownTokens(sections.persistentMemory);
+  const staticPrefixTokens = totalTokens;
+  const blocks: string[] = [];
   for (const key of BLOCK_ORDER) {
+    if (key === 'persistentMemory') continue;
     const text = sectionText(sections[key]);
     if (!text) continue;
     blocks.push(text);
@@ -981,8 +1034,17 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     );
   }
 
+  const volatileSuffixText = blocks.join('\n\n');
   return {
-    contextText: blocks.join('\n\n'),
+    contextText: [staticPrefixText, volatileSuffixText].filter(Boolean).join('\n\n'),
+    staticMemoryPreambleText,
+    persistentMemoryPrefixText,
+    staticPrefixText,
+    staticPrefixTokens,
+    staticPrefixClamped,
+    volatileSuffixText,
+    volatileSuffixTokens: totalTokens - staticPrefixTokens,
+    assembledAt: now,
     tokensUsed: totalTokens,
     // A hybrid block reports the share its one recall section was granted from as `recall`.
     allocation: pooled ? { ...effective, recall: effective.semanticRecall, semanticRecall: 0, recentEpisodic: 0 } : effective,

@@ -112,7 +112,7 @@ describe('MiniMax Chat Completions transport', () => {
     expect(await instance.getModelInfo(FLASH)).toMatchObject({ contextWindowSize: 1_000_000, isDefaultModel: true });
     expect(requests).toEqual([]);
     expect(PROVIDER_DEFAULTS.minimax).toMatchObject({ text: FLASH, cheap: FLASH, image: 'image-01' });
-    expect(PROVIDER_DEFAULTS.openai.text).toBe('gpt-4o');
+    expect(PROVIDER_DEFAULTS.openai.text).toBe('gpt-6.3-astra');
     const assignments = new ProviderAssignmentEngine(['minimax']).assign([{ id: 'work', type: 'agent' } as any], { strategy: 'best' });
     expect(assignments[0]).toMatchObject({ provider: 'minimax', model: FLASH });
   });

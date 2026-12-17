@@ -47,6 +47,16 @@ afterEach(() => {
 });
 
 describe('quick start way 1: the key from the environment', () => {
+  it('uses Astra when the caller names OpenAI without a model', async () => {
+    const envKey = key();
+    vi.stubEnv('OPENAI_API_KEY', envKey);
+    const openai = script('openai', envKey, { whole: true, replies: [reply.text('Hello.')] });
+
+    await tutor({ provider: 'openai' }).session('student-1').send(PROMPT);
+
+    expect(openai.seen.map((s) => s.modelId)).toEqual(['gpt-6.3-astra']);
+  });
+
   it("agent({ provider: 'anthropic' }) reads ANTHROPIC_API_KEY and runs on Anthropic's default text model", async () => {
     const envKey = key();
     vi.stubEnv('ANTHROPIC_API_KEY', envKey);
@@ -75,10 +85,10 @@ describe('quick start way 2: provider, model and key in code', () => {
     const inlineKey = key();
     const openai = script('openai', inlineKey, { whole: true, replies: [reply.text('From the inline key.')] });
 
-    const first = await tutor({ provider: 'openai', model: 'gpt-6.2-sol', apiKey: inlineKey }).session('student-1').send(PROMPT);
+    const first = await tutor({ provider: 'openai', model: 'gpt-6.3-astra', apiKey: inlineKey }).session('student-1').send(PROMPT);
 
     expect(first.text).toBe('From the inline key.');
-    expect(openai.seen.map((s) => s.modelId)).toEqual(['gpt-6.2-sol']);
+    expect(openai.seen.map((s) => s.modelId)).toEqual(['gpt-6.3-astra']);
   });
 
   it("an inline key wins over the provider's key in the environment", async () => {
@@ -86,7 +96,7 @@ describe('quick start way 2: provider, model and key in code', () => {
     vi.stubEnv('OPENAI_API_KEY', key()); // no script: a call on this key fails
     const openai = script('openai', inlineKey, { whole: true, replies: [reply.text('The inline key won.')] });
 
-    const first = await tutor({ provider: 'openai', model: 'gpt-6.2-sol', apiKey: inlineKey }).session('student-1').send(PROMPT);
+    const first = await tutor({ provider: 'openai', model: 'gpt-6.3-astra', apiKey: inlineKey }).session('student-1').send(PROMPT);
 
     expect(first.text).toBe('The inline key won.');
     expect(openai.seen).toHaveLength(1);
@@ -96,10 +106,10 @@ describe('quick start way 2: provider, model and key in code', () => {
     const inlineKey = key();
     const openai = script('openai', inlineKey, { whole: true, replies: [reply.text('From the model string.')] });
 
-    const first = await tutor({ model: 'openai:gpt-6.2-sol', apiKey: inlineKey }).session('student-1').send(PROMPT);
+    const first = await tutor({ model: 'openai:gpt-6.3-astra', apiKey: inlineKey }).session('student-1').send(PROMPT);
 
     expect(first.text).toBe('From the model string.');
-    expect(openai.seen.map((s) => s.modelId)).toEqual(['gpt-6.2-sol']);
+    expect(openai.seen.map((s) => s.modelId)).toEqual(['gpt-6.3-astra']);
   });
 });
 

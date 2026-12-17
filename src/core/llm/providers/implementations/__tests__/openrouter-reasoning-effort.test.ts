@@ -39,7 +39,7 @@ function chatBody(model: string) {
   };
 }
 
-async function makeProvider(model: string): Promise<{
+async function makeProvider(model: string, contextLength?: number | null): Promise<{
   provider: OpenRouterProvider;
   calls: () => ApiCall[];
 }> {
@@ -56,7 +56,9 @@ async function makeProvider(model: string): Promise<{
   const spy = vi
     .spyOn(seam, 'makeApiRequest')
     .mockImplementation(async (endpoint, _method, _timeout, _payload, isStream) => {
-      if (endpoint === '/models') return { data: [] };
+      if (endpoint === '/models') {
+        return { data: contextLength === undefined ? [] : [{ id: model, name: model, context_length: contextLength, pricing: {} }] };
+      }
       if (isStream) return Readable.from(['data: [DONE]\n\n']);
       return chatBody(model);
     });
@@ -105,39 +107,67 @@ afterEach(() => {
 });
 
 describe('OpenRouter options.effort', () => {
+  it.each([
+    ['openai/gpt-6.3-astra', null, 1_050_000],
+    ['openai/gpt-6.3-astra-healthcare', 128_000, 128_000],
+  ] as const)('lists %s with tools, JSON mode and the gateway context limit when supplied', async (model, limit, expected) => {
+    const { provider } = await makeProvider(model, limit);
+    expect(await provider.listAvailableModels({ capability: 'tool_use' })).toMatchObject([{
+      modelId: model,
+      capabilities: expect.arrayContaining(['chat', 'tool_use', 'json_mode']),
+      contextWindowSize: expected,
+    }]);
+  });
+
   it('sends reasoning.effort on a tool-bearing call to an OpenAI reasoning slug', async () => {
-    const payload = await sendCompletion('openai/gpt-6.2-astra', { effort: 'xhigh', tools });
+    const payload = await sendCompletion('openai/gpt-6.3-astra', { effort: 'xhigh', tools });
     expect(payload.reasoning).toEqual({ effort: 'xhigh' });
     expect(payload.tools).toEqual(tools);
   });
 
   it('sends reasoning.effort on the streaming builder too', async () => {
-    const payload = await sendStream('openai/gpt-6.2-sol', { effort: 'low', tools });
+    const payload = await sendStream('openai/gpt-6.3-astra', { effort: 'low', tools });
     expect(payload.reasoning).toEqual({ effort: 'low' });
   });
 
-  it.each([sendCompletion, sendStream])('omits unsupported Sol controls and keeps tools on OpenRouter', async (send) => {
-    const payload = await send('openai/gpt-6.2-sol', {
-      effort: 'low',
-      maxTokens: 64,
-      temperature: 0.3,
-      topP: 0.8,
-      stopSequences: ['END'],
-      frequencyPenalty: 0.4,
-      presencePenalty: 0.2,
-      customModelParams: { n: 2 },
-      tools,
-    });
+  it.each(['openai/gpt-6.3-astra', 'openai/gpt-6.3-astra-healthcare', 'openai/gpt-6.2-sol'])('omits unsupported controls and keeps tools for %s', async (model) => {
+    for (const send of [sendCompletion, sendStream]) {
+      const payload = await send(model, {
+        effort: 'low',
+        maxTokens: 64,
+        temperature: 0.3,
+        topP: 0.8,
+        stopSequences: ['END'],
+        frequencyPenalty: 0.4,
+        presencePenalty: 0.2,
+        customModelParams: { n: 2 },
+        tools,
+      });
 
-    expect(payload).toMatchObject({ max_tokens: 64, reasoning: { effort: 'low' }, tools });
-    for (const field of ['temperature', 'top_p', 'stop', 'n', 'frequency_penalty', 'presence_penalty']) {
-      expect(payload).not.toHaveProperty(field);
+      expect(payload).toMatchObject({ model, max_tokens: 64, reasoning: { effort: 'low' }, tools });
+      for (const field of ['temperature', 'top_p', 'stop', 'n', 'frequency_penalty', 'presence_penalty']) {
+        expect(payload).not.toHaveProperty(field);
+      }
     }
+  });
+
+  it('filters sampling controls using the final OpenRouter model, including aliases', async () => {
+    const payload = await sendStream('openai/gpt-4o', {
+      temperature: 0.3,
+      customModelParams: { model: '~openai/gpt-6.3-astra-healthcare', top_p: 0.8 },
+    });
+    expect(payload).not.toHaveProperty('temperature');
+    expect(payload).not.toHaveProperty('top_p');
+    const legacy = await sendCompletion('openai/gpt-6.3-astra', {
+      temperature: 0.3,
+      customModelParams: { model: 'openai/gpt-4o' },
+    });
+    expect(legacy.temperature).toBe(0.3);
   });
 
   it('passes every agentos level through unchanged (OpenRouter maps to the nearest supported level)', async () => {
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
-      const payload = await sendCompletion('openai/gpt-6.2-astra', { effort });
+      const payload = await sendCompletion('openai/gpt-6.3-astra', { effort });
       expect(payload.reasoning).toEqual({ effort });
     }
   });
@@ -150,7 +180,7 @@ describe('OpenRouter options.effort', () => {
   });
 
   it("leaves a caller's customModelParams.reasoning in charge", async () => {
-    const payload = await sendCompletion('openai/gpt-6.2-astra', {
+    const payload = await sendCompletion('openai/gpt-6.3-astra', {
       effort: 'low',
       customModelParams: { reasoning: { effort: 'high', exclude: true } },
     });
@@ -163,7 +193,7 @@ describe('OpenRouter options.effort', () => {
   // https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion
   it("sends no reasoning object beside a caller's customModelParams.reasoning_effort", async () => {
     for (const send of [sendCompletion, sendStream]) {
-      const payload = await send('openai/gpt-6.2-astra', {
+      const payload = await send('openai/gpt-6.3-astra', {
         effort: 'low',
         customModelParams: { reasoning_effort: 'high' },
       });
@@ -189,8 +219,8 @@ describe('OpenRouter options.effort', () => {
   });
 
   it('omits reasoning when effort is unset or not an agentos level', async () => {
-    expect('reasoning' in (await sendCompletion('openai/gpt-6.2-astra', {}))).toBe(false);
-    expect('reasoning' in (await sendCompletion('openai/gpt-6.2-astra', { effort: 'ultra' }))).toBe(false);
+    expect('reasoning' in (await sendCompletion('openai/gpt-6.3-astra', {}))).toBe(false);
+    expect('reasoning' in (await sendCompletion('openai/gpt-6.3-astra', { effort: 'ultra' }))).toBe(false);
   });
 
   it('keeps the request unchanged for slugs outside the OpenAI reasoning families', async () => {

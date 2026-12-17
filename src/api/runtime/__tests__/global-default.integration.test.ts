@@ -40,7 +40,7 @@ describe('setDefaultProvider flows into resolveModelOption + resolveProvider', (
     setDefaultProvider({ provider: 'openai', apiKey: 'sk-default' });
     const parsed = resolveModelOption({}, 'text');
     expect(parsed.providerId).toBe('openai');
-    expect(parsed.modelId).toBe('gpt-4o');
+    expect(parsed.modelId).toBe('gpt-6.3-astra');
   });
 
   it('uses the global default model alongside provider', () => {

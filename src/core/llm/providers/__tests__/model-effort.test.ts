@@ -130,14 +130,12 @@ describe('mapEffortToOpenAiResponsesEffort (model-aware /v1/responses effort)', 
     expect(mapEffortToOpenAiReasoningEffortForModel('max', 'gpt-6-astra')).toBe('xhigh');
   });
 
-  it('passes xhigh and max through on /v1/responses for gpt-6.2-sol and gpt-6.2-astra (live-probed 2026-11-17)', () => {
-    // Before the allow-lists named them, an effort of max reached both models as `high`.
-    for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+  it('passes xhigh and max through on /v1/responses for GPT-6.3 Astra and the GPT-6.2 models', () => {
+    for (const model of ['gpt-6.3-astra', 'gpt-6.3-astra-healthcare', 'gpt-6.2-sol', 'gpt-6.2-astra']) {
       expect(modelAcceptsXhighResponsesEffort(model)).toBe(true);
       expect(modelAcceptsMaxResponsesEffort(model)).toBe(true);
       expect(mapEffortToOpenAiResponsesEffort(model, 'max')).toBe('max');
       expect(mapEffortToOpenAiResponsesEffort(model, 'xhigh')).toBe('xhigh');
-      // Chat Completions refused max on both ("Supported values are: 'low', 'medium', 'high', and 'xhigh'").
       expect(mapEffortToOpenAiReasoningEffortForModel('max', model)).toBe('xhigh');
     }
   });
@@ -163,6 +161,8 @@ describe('mapEffortToOpenAiResponsesEffort (model-aware /v1/responses effort)', 
   });
 
   it('keeps unprobed gpt-6 siblings off both allow-lists (exact-id discipline)', () => {
+    expect(modelAcceptsMaxResponsesEffort('gpt-6.3-astra-unknown')).toBe(false);
+    expect(modelAcceptsXhighResponsesEffort('gpt-6.3-astra-unknown')).toBe(false);
     expect(modelAcceptsMaxResponsesEffort('gpt-6-astra-pro')).toBe(false);
     expect(modelAcceptsMaxResponsesEffort('gpt-6-nova')).toBe(false);
     expect(modelAcceptsXhighResponsesEffort('gpt-6-nova')).toBe(false);

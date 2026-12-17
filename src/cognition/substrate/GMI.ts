@@ -179,7 +179,7 @@ const SENTIMENT_SETTLE_BUDGET_MS = 2_000;
 /** The completion options a persona's defaults and a turn's `metadata.options` may set. */
 const FORWARDED_COMPLETION_OPTION_KEYS = [
   'temperature', 'maxTokens', 'topP', 'frequencyPenalty', 'presencePenalty', 'thinking', 'effort', 'cache',
-  'promptCacheKey', 'promptCacheRetention', 'serviceTier', 'requestTimeout', 'customModelParams',
+  'promptCacheKey', 'promptCacheSessionId', 'promptCacheRetention', 'serviceTier', 'requestTimeout', 'customModelParams',
   'stopSequences', 'responseFormat', 'toolChoice',
 ] as const;
 
@@ -273,6 +273,39 @@ function countCacheMarkers(value: unknown): number {
 /** The cache marker on a content part, or undefined when the part carries none. */
 function cacheMarkerOf(part: MessageContentPart | undefined): unknown {
   return part && 'cache_control' in part ? part.cache_control : undefined;
+}
+
+/**
+ * Remember a generated marker before the hook runs. A host can copy the
+ * messages, replace the marker or change its TTL in place. Prefer identity,
+ * then recognize a verbatim copy in the same role.
+ */
+function trackCachePart(message: ChatMessage | undefined, kind: 'system' | 'history') {
+  if (!message || !Array.isArray(message.content)) return undefined;
+  const original = [...message.content].reverse().find((part) => cacheMarkerOf(part) !== undefined);
+  if (!original) return undefined;
+  const role = message.role;
+  const { type, ttl } = cacheMarkerOf(original) as { type?: unknown; ttl?: unknown };
+  const lastsAnHour = ttl === '1h';
+  const matches = (part: MessageContentPart): boolean => {
+    const marker = cacheMarkerOf(part) as { type?: unknown; ttl?: unknown } | undefined;
+    return marker !== undefined && marker?.type === type && marker?.ttl === ttl;
+  };
+  // Compare just the payload when the host clones a part. Marker key order
+  // has no bearing on ownership, but a different TTL belongs to the hook.
+  const payload = (part: MessageContentPart): string => {
+    if (part.type === 'text' && 'text' in part) return part.text;
+    if (!('cache_control' in part)) return JSON.stringify(part);
+    const { cache_control: _marker, ...rest } = part;
+    return JSON.stringify(rest);
+  };
+  const snapshot = payload(original);
+  const find = (messages: readonly ChatMessage[]): MessageContentPart | undefined => {
+    const parts = messages.flatMap((msg) => msg.role === role && Array.isArray(msg.content) ? msg.content : []);
+    if (parts.includes(original)) return matches(original) ? original : undefined;
+    return parts.find((part) => part.type === original.type && matches(part) && payload(part) === snapshot);
+  };
+  return { kind, lastsAnHour, find };
 }
 
 /** Whether `value` holds, at any depth, a `cache_control` marker whose lifetime `test` accepts. */
@@ -2610,6 +2643,9 @@ export class GMI implements IGMI {
       let structuredResult: StructuredReplyOutput | undefined;
       // The context the turn's one retrieval returned: every model call of the turn sends it, the call after a tool
       // round or a repair as the first call did, since the system prompt is built again for each call.
+      const strictPrefix = this.config.promptCacheLayout === 'strict-prefix' && this.promptEngine.acceptsStrictPrefixLayout === true;
+      // Pin once per turn using the manager's configured traits and shares, before the first hop clamp.
+      const pinnedStaticPrefixMaxTokens = strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         safetyBreak++;
@@ -2671,6 +2707,8 @@ export class GMI implements IGMI {
         const soulAllowsRecall = !this.memoryBridge?.usesSoul(turnSoul) || soulAnswer?.recall === true;
         const memoryTurn: CognitiveMemoryTurnScope = {
           ...this.memoryTurnScope(turnInput),
+          ...(pinnedStaticPrefixMaxTokens !== undefined
+            ? { isolateStaticPrefix: true, staticPrefixMaxTokens: pinnedStaticPrefixMaxTokens } : {}),
           ...(turnLearning.memory ? { learning: turnLearning.memory } : {}),
           ...(turnSoul ? { soul: turnSoul } : {}),
           ...(soulAnswer ? { soulAnswer } : {}),
@@ -2815,6 +2853,7 @@ export class GMI implements IGMI {
         });
 
         const promptComponents: PromptComponents = {
+          ...(strictPrefix ? { promptCacheLayout: 'strict-prefix' as const } : {}),
           systemPrompts,
           conversationHistory: promptConversation.conversationHistory,
           currentTurnMessageCount: promptConversation.currentTurnMessageCount,
@@ -2885,9 +2924,14 @@ export class GMI implements IGMI {
           : turnInput.metadata && 'providerUserId' in turnInput.metadata
             ? turnInput.metadata.providerUserId
             : this.currentUserContext.userId;
+        // The tool catalog precedes the system prefix on the wire. Never sort the host's array in place.
+        toolsForLLM = [...toolsForLLM].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         const llmOptions: ModelCompletionOptions = {
           ...pickCompletionOptions(personaOptions),
           ...pickCompletionOptions(turnOptions),
+          promptCacheSessionId: (turnOptions.promptCacheSessionId as string | undefined)
+            ?? (personaOptions.promptCacheSessionId as string | undefined)
+            ?? turnInput.sessionId ?? this.reasoningTrace?.sessionId,
           ...(stepCacheDiagnostics ? { cacheDiagnostics: { ...stepCacheDiagnostics } } : {}),
           // The turn's stop (the caller's abort signal or shutdown()): aborting it ends
           // the model call in progress with the provider's abort chunk, and every
@@ -3020,14 +3064,19 @@ export class GMI implements IGMI {
           let hopCapture: MemoryRecallCapture | undefined = assembledMemoryContext?.capture;
           // What this hop's request carries beside the prompt PromptEngine builds, which PromptEngine cannot count: the
           // tool schemas, where the request carries them, and the turn's response schema. The response schema's
-          // instruction, where this hop's prompt carries the schema, is sent as a system message after the prompt is
-          // built. A lowering that throws here throws again below, where the instruction is written into the prompt.
+          // instruction goes in the strict turn envelope. Legacy engines receive
+          // it as a system message after construction, so reserve it separately there.
           let hopSchemaInstruction: string | undefined;
           try {
             hopSchemaInstruction = this.schemaInstructionFor(resolution, responseSchema, schemaName, schemaInPrompt);
-          } catch {
+          } catch (error) {
+            if (strictPrefix) throw error;
             hopSchemaInstruction = undefined;
           }
+          // The same entries feed sizing and rendering. Never append this instruction to shared turn state.
+          const hopBase: PromptComponents = strictPrefix && hopSchemaInstruction
+            ? { ...promptComponents, systemPrompts: [...systemPrompts, { content: hopSchemaInstruction, priority: 901, stability: 'turn' }] }
+            : promptComponents;
           // The schema's payload, where this hop's request carries the schema as a parameter, is sent beside the
           // prompt, as the tool schemas are. A lowering that throws here throws again in the gateway, where the
           // payload is built for the request.
@@ -3068,11 +3117,12 @@ export class GMI implements IGMI {
             );
           stepResponseFormat = hopResponseFormat;
           stepHasConfiguredFormat = hopHasConfiguredFormat;
+          const hopTools = this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined;
           const requestReservedTokens = await this.reservedTokensOf(
             hopWriterProviderId,
             modelTargetInfo.modelId,
-            this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
-            hopSchemaInstruction,
+            hopTools,
+            strictPrefix ? undefined : hopSchemaInstruction,
             hopSchemaPayload,
             hopBaseResponseFormat,
             hopOptions.customModelParams,
@@ -3103,7 +3153,7 @@ export class GMI implements IGMI {
             // so the turn's block sent again is never left out or shrunk for room that text would give up. A first
             // call keeps its sizing: there the block is assembled beside that text.
             const fixedParts = await this.fixedPromptPartsOf(
-              { ...promptComponents, assembledMemoryContext, ...(isLaterCall ? { retrievedContext: undefined } : {}) },
+              { ...hopBase, assembledMemoryContext, ...(isLaterCall ? { retrievedContext: undefined } : {}) },
               modelTargetInfo,
               promptExecContext,
               hopReservedTokens,
@@ -3145,13 +3195,23 @@ export class GMI implements IGMI {
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
           const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
           const hopComponents: PromptComponents = {
-            ...promptComponents,
+            ...hopBase,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),
-            ...(hopMemoryText
-              ? this.promptEngine.acceptsMemoryContextText === true
-                ? { memoryContextText: hopMemoryText }
-                : { retrievedContext: [hopMemoryText, promptComponents.retrievedContext].filter(Boolean).join("\n\n---\n\n") }
-              : {}),
+            ...(strictPrefix ? {
+              toolSchemas: hopTools,
+              cacheHistory: !(hopOptions.cache && hopOptions.cache.tail === false),
+            } : {}),
+            ...(strictPrefix && hopMemoryContext?.volatileSuffixText !== undefined
+              ? {
+                  staticMemoryPreambleText: hopMemoryContext.staticMemoryPreambleText,
+                  persistentMemoryPrefixText: hopMemoryContext.persistentMemoryPrefixText,
+                  memoryContextText: hopMemoryContext.volatileSuffixText,
+                }
+              : hopMemoryText
+                ? this.promptEngine.acceptsMemoryContextText === true
+                  ? { memoryContextText: hopMemoryText }
+                  : { retrievedContext: [hopMemoryText, promptComponents.retrievedContext].filter(Boolean).join("\n\n---\n\n") }
+                : {}),
             ...(hopMemoryContext ? { assembledMemoryContext: hopMemoryContext } : {}),
             ...(hopReservedTokens ? { reservedTokens: hopReservedTokens } : {}),
           };
@@ -3219,8 +3279,8 @@ export class GMI implements IGMI {
           // call of its own), so a hook that removes it removes it, and the gateway
           // adds no second copy on that hop.
           let promptForHook: ChatMessage[] = promptMessages;
-          let attemptSchemaInPrompt = schemaInPrompt;
-          if (gateway && resolution && responseSchema && !schemaInPrompt) {
+          let attemptSchemaInPrompt = schemaInPrompt || (strictPrefix && Boolean(hopSchemaInstruction));
+          if (!strictPrefix && gateway && resolution && responseSchema && !schemaInPrompt) {
             const instruction = hopSchemaInstruction ?? gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
             if (instruction) {
               promptForHook = withSystemMessage(promptMessages, instruction);
@@ -3228,20 +3288,11 @@ export class GMI implements IGMI {
             }
           }
 
-          // The text part of the fixed first system block that carries this GMI's cache marker, when the prompt has
-          // one, with the marker as the GMI set it. The hook gets a copy of the message list, not of the messages, so
-          // a hook that keeps the block keeps this very part, and the GMI can tell its own marker from the host's
-          // after the hook: the marker is the GMI's while the part carries the same marker object, unchanged. A
-          // marker the hook sets on the part, or changes in place, is the host's, except that in a request Anthropic
-          // would refuse, a marker equal to the GMI's on a part with the fixed text counts as the GMI's (below).
-          const firstSystemContent = promptForHook.find((message) => message.role === 'system')?.content;
-          const markedSystemPart = promptEngineResult.metadata?.systemSplit?.marked === true && Array.isArray(firstSystemContent)
-            ? firstSystemContent.find((part) => 'cache_control' in part && part.cache_control !== undefined)
+          const markedSystemPart = promptEngineResult.metadata?.systemSplit?.marked
+            ? trackCachePart(promptForHook.find((message) => message.role === 'system'), 'system')
             : undefined;
-          const ownMarker = cacheMarkerOf(markedSystemPart);
-          const ownMarkerText = JSON.stringify(ownMarker);
-          const carriesOwnMarker = (part: MessageContentPart): boolean =>
-            part === markedSystemPart && cacheMarkerOf(part) === ownMarker && JSON.stringify(cacheMarkerOf(part)) === ownMarkerText;
+          const historyIndex = promptEngineResult.metadata?.cachePrefix?.historyBreakpointIndex;
+          const markedHistoryPart = historyIndex === undefined ? undefined : trackCachePart(promptForHook[historyIndex], 'history');
 
           // The host's hook sees each attempt's prompt, a fallback hop's rebuilt one
           // included, and may replace it for that attempt; the history is untouched.
@@ -3272,50 +3323,40 @@ export class GMI implements IGMI {
               this.addTraceEntry(ReasoningEntryType.WARNING, `beforeModelCall hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
             }
           }
-          // Anthropic takes at most four cache markers a request, and no one-hour marker after a shorter one. When the
-          // hook's messages keep the GMI's own marker (the hook kept the fixed block and its marker) and carry more
-          // than four, or put the GMI's marker out of lifetime order with one of the hook's (a one-hour marker after
-          // the GMI's five-minute one, or a shorter marker before the GMI's one-hour one), the GMI removes its own and
-          // leaves the host's markers as they are. It adds no marker to messages the hook built itself.
-          const keepsOwnByIdentity = markedSystemPart !== undefined
-            && sendMessages.some((message) => Array.isArray(message.content) && message.content.some(carriesOwnMarker));
-          // A hook that copies the parts (structuredClone, or a map that spreads each part) returns another object for
-          // the GMI's part, with the same text and an equal marker. Only where the request would otherwise be refused,
-          // the GMI also takes as its own the first system part whose text is the fixed text and whose marker equals
-          // its own by value.
-          const fixedText = markedSystemPart && 'text' in markedSystemPart ? markedSystemPart.text : undefined;
-          const copiedOwnPart = keepsOwnByIdentity || fixedText === undefined
-            ? undefined
-            : sendMessages
-              .filter((message) => message.role === 'system' && Array.isArray(message.content))
-              .flatMap((message) => message.content as MessageContentPart[])
-              .find((part) => part.type === 'text' && 'text' in part && part.text === fixedText
-                && cacheMarkerOf(part) !== undefined && JSON.stringify(cacheMarkerOf(part)) === ownMarkerText);
-          const isOwnMarker = keepsOwnByIdentity ? carriesOwnMarker : (part: MessageContentPart): boolean => part === copiedOwnPart;
-          const keepsOwnMarker = keepsOwnByIdentity || copiedOwnPart !== undefined;
-          const ownLastsAnHour = (ownMarker as { ttl?: unknown } | undefined)?.ttl === '1h';
-          const overMarkerCap = keepsOwnMarker && countCacheMarkers(sendMessages) > 4;
-          const outOfLifetimeOrder = keepsOwnMarker && !overMarkerCap
-            && breaksLifetimeOrder(sendMessages, isOwnMarker, ownLastsAnHour);
-          if (overMarkerCap || outOfLifetimeOrder) {
+          // Prefer the fixed system prefix. Re-evaluate the cap and TTL order
+          // after each removal, preserving every marker the hook owns.
+          for (const owned of [markedHistoryPart, markedSystemPart]) {
+            const part = owned?.find(sendMessages);
+            if (!owned || !part) continue;
+            const overMarkerCap = countCacheMarkers(sendMessages) > 4;
+            if (!overMarkerCap && !breaksLifetimeOrder(sendMessages, (candidate) => candidate === part, owned.lastsAnHour)) continue;
             sendMessages = sendMessages.map((message) => !Array.isArray(message.content) ? message : ({
               ...message,
-              content: message.content.map((part) => {
-                if (!isOwnMarker(part)) return part;
-                const unmarked: Record<string, unknown> = { ...part };
+              content: message.content.map((candidate) => {
+                if (candidate !== part) return candidate;
+                const unmarked: Record<string, unknown> = { ...candidate };
                 delete unmarked.cache_control;
-                return unmarked as typeof part;
+                return unmarked as MessageContentPart;
               }),
             }));
-            this.addTraceEntry(
-              ReasoningEntryType.WARNING,
-              overMarkerCap
-                ? 'Dropped the GMI system cache marker because the hook supplied more than four markers.'
-                : ownLastsAnHour
-                  ? 'Dropped the GMI system cache marker because the hook put a shorter-lived marker before it.'
-                  : 'Dropped the GMI system cache marker because the hook put a one-hour marker after it.',
-            );
+            const reason = overMarkerCap ? 'supplied more than four markers'
+              : owned.lastsAnHour ? 'put a shorter-lived marker before it' : 'put a one-hour marker after it';
+            this.addTraceEntry(ReasoningEntryType.WARNING,
+              `Dropped the GMI ${owned.kind} cache marker because the hook ${reason}.`);
           }
+
+          // The gateway applies option overrides itself. Pass only this hop's
+          // additional cache hints, keeping them out of subsequent fallback hops.
+          const firstSystem = sendMessages.find((message) => message.role === 'system');
+          const firstPart = Array.isArray(firstSystem?.content) ? firstSystem.content[0] : undefined;
+          const floorSystem = firstPart && markedSystemPart?.find(sendMessages) === firstPart;
+          const sendOptions: ModelCompletionOptions = strictPrefix && systemCacheMarker
+            ? {
+                ...llmOptions,
+                strictPrefixCache: true,
+                ...(floorSystem ? { autoCacheFloorSystemBlockIndices: [0] } : {}),
+              }
+            : llmOptions;
 
           if (assembledMemoryContext?.shownTexts) {
             // A fallback can re-render the block or leave it out. A host hook can also remove it.
@@ -3345,7 +3386,7 @@ export class GMI implements IGMI {
           // Initialised through the assertion, as stepSchemaInPayload is.
           let gatewayAttempt = undefined as CompletionAttempt | undefined;
           if (gateway && resolution) {
-            gatewayAttempt = gateway.stream(resolution, sendMessages, llmOptions, responseSchema, schemaName, attemptSchemaInPrompt);
+            gatewayAttempt = gateway.stream(resolution, sendMessages, sendOptions, responseSchema, schemaName, attemptSchemaInPrompt);
             attempt = gatewayAttempt;
             attemptOutcome = gatewayAttempt.outcome;
           } else {
@@ -3353,7 +3394,7 @@ export class GMI implements IGMI {
             if (!provider) {
                 throw new GMIError(`LLM Provider '${modelTargetInfo.providerId}' not found or not initialized.`, GMIErrorCode.LLM_PROVIDER_UNAVAILABLE);
             }
-            attempt = provider.generateCompletionStream(modelTargetInfo.modelId, sendMessages, llmOptions);
+            attempt = provider.generateCompletionStream(modelTargetInfo.modelId, sendMessages, sendOptions);
           }
           this.addTraceEntry(ReasoningEntryType.LLM_CALL_START, `Streaming from ${modelTargetInfo.modelId}${resolution ? ` (hop ${resolution.hop})` : ''}. Tools: ${toolsForLLM.length}.`);
 

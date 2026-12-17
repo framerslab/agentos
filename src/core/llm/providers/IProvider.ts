@@ -266,6 +266,8 @@ export interface ModelCompletionOptions {
    * providers ignore this field.
    */
   autoCacheFloorSystemBlockIndices?: number[];
+  /** @internal The prompt engine owns history placement. Never auto-mark the volatile tail. */
+  strictPrefixCache?: boolean;
   /**
    * Per-conversation affinity key. OpenRouter forwards it as `session_id`
    * to pin provider sticky routing: upstream prompt caches are host-scoped,

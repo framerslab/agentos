@@ -113,7 +113,7 @@ describe('OpenAIProvider: shut-down models on OpenAI\'s endpoint', () => {
   });
 
   it('sends a model that still serves, including one with a shutdown day still to come', async () => {
-    for (const model of ['gpt-4o', 'o3', 'gpt-5-mini', 'gpt-6.2-sol']) {
+    for (const model of ['gpt-4o', 'o3', 'gpt-5-mini', 'gpt-6.3-astra']) {
       const result = await provider.generateCompletion(model, USER, {});
       expect(result.choices[0]?.message.content).toBe('ok');
     }
@@ -142,28 +142,28 @@ describe('OpenAIProvider: the model a call sends is the one checked', () => {
 
   it('sends a call whose override names a served model, shaped for that model', async () => {
     const result = await provider.generateCompletion('gpt-4-turbo', USER, {
-      customModelParams: { model: 'gpt-6.2-sol' },
+      customModelParams: { model: 'gpt-6.3-astra' },
       stopSequences: ['END'],
       temperature: 0.2,
     });
     expect(result.choices[0]?.message.content).toBe('ok');
     expect(sentPaths()).toEqual(['/v1/chat/completions']);
     const [body] = sentBodies();
-    expect(body?.model).toBe('gpt-6.2-sol');
-    // gpt-6.2-sol answers 400 to `stop` and to a temperature other than 1 on Chat Completions.
+    expect(body?.model).toBe('gpt-6.3-astra');
+    // The override uses GPT-6 sampling and stop rules.
     expect(body).not.toHaveProperty('stop');
     expect(body).not.toHaveProperty('temperature');
   });
 
   it('refuses a call whose override names a shut-down model, before sending anything', async () => {
-    const error = await caught(provider.generateCompletion('gpt-6.2-sol', USER, { customModelParams: { model: 'gpt-4-turbo' } }));
+    const error = await caught(provider.generateCompletion('gpt-6.3-astra', USER, { customModelParams: { model: 'gpt-4-turbo' } }));
     expect([error.code, error.httpStatus]).toEqual(['MODEL_RETIRED', 404]);
     expect(error.message).toContain('OpenAI shut down gpt-4-turbo');
     expect(sentPaths()).toEqual([]);
   });
 
   it('refuses a streamed call whose override names a shut-down model, before sending anything', async () => {
-    const stream = provider.generateCompletionStream('gpt-6.2-sol', USER, { customModelParams: { model: 'o4-mini' } });
+    const stream = provider.generateCompletionStream('gpt-6.3-astra', USER, { customModelParams: { model: 'o4-mini' } });
     const error = await caught(stream.next());
     expect([error.code, error.httpStatus]).toEqual(['MODEL_RETIRED', 404]);
     expect(error.message).toContain('Use gpt-6-luna instead');

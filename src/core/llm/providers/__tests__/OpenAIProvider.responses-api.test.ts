@@ -110,7 +110,7 @@ describe('shouldRouteToOpenAiResponsesApi', () => {
   });
 
   it('routes every GPT-6 tool call, with or without an effort, and no GPT-6 call without tools', () => {
-    for (const model of ['gpt-6-sol', 'gpt-6-luna', 'gpt-6-astra', 'gpt-6.1-sol']) {
+    for (const model of ['gpt-6.3-astra', 'gpt-6.3-astra-healthcare', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6-astra', 'gpt-6.1-sol']) {
       expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { tools: toolsOpt })).toBe(true);
       expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { tools: toolsOpt, effort: 'low' })).toBe(true);
       expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { effort: 'high' })).toBe(false);
@@ -225,13 +225,13 @@ describe('OpenAIProvider.buildResponsesPayload', () => {
   it('sends an output cap under 16 as 16, the least max_output_tokens Responses takes', () => {
     // The reference lists `minimum: 16`, and a gpt-6.2-sol call with 8 answered HTTP 400 "Expected a value >= 16, but
     // got 8 instead." (2026-11-17). A GPT-6 tool call always goes to Responses, so a caller's small cap reached it as is.
-    expect(build('gpt-6.2-sol', userMsgs, { tools: toolsOpt, maxTokens: 8 }).max_output_tokens).toBe(16);
-    expect(build('gpt-6.2-sol', userMsgs, { tools: toolsOpt, maxTokens: 16 }).max_output_tokens).toBe(16);
-    expect(build('gpt-6.2-sol', userMsgs, { tools: toolsOpt, maxTokens: 300 }).max_output_tokens).toBe(300);
+    expect(build('gpt-6.3-astra', userMsgs, { tools: toolsOpt, maxTokens: 8 }).max_output_tokens).toBe(16);
+    expect(build('gpt-6.3-astra', userMsgs, { tools: toolsOpt, maxTokens: 16 }).max_output_tokens).toBe(16);
+    expect(build('gpt-6.3-astra', userMsgs, { tools: toolsOpt, maxTokens: 300 }).max_output_tokens).toBe(300);
   });
 
-  it('sends gpt-6.2-sol and gpt-6.2-astra the real max effort on Responses', () => {
-    for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+  it('sends max and xhigh through on Responses for GPT-6.3 and GPT-6.2', () => {
+    for (const model of ['gpt-6.3-astra', 'gpt-6.3-astra-healthcare', 'gpt-6.2-sol', 'gpt-6.2-astra']) {
       expect(build(model, userMsgs, { tools: toolsOpt, effort: 'max' }).reasoning).toEqual({ effort: 'max' });
       expect(build(model, userMsgs, { tools: toolsOpt, effort: 'xhigh' }).reasoning).toEqual({ effort: 'xhigh' });
     }

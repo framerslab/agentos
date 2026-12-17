@@ -32,7 +32,7 @@ import { IWorkingMemory } from '../../cognition/substrate/memory/IWorkingMemory'
 import { ITool } from '../tools/ITool'; // Corrected import path
 import { VisionInputData, AudioInputData } from '../../cognition/substrate/IGMI';
 import { ConversationMessage as Message } from '../conversation/ConversationMessage'; // Corrected import: Used alias
-import { ChatMessage } from './providers/IProvider'; // Standardized ChatMessage from IProvider
+import type { ChatMessage, MessageContentPart } from './providers/IProvider'; // Standardized ChatMessage from IProvider
 
 /**
  * Represents different types of contextual prompt elements that can be dynamically
@@ -118,6 +118,9 @@ export interface PromptExecutionContext {
  */
 export type SystemPromptStability = 'persona' | 'conversation' | 'turn';
 
+/** Keep the leading fixed run (default) or move all turn data behind the cached history. */
+export type PromptCacheLayout = 'system-split' | 'strict-prefix';
+
 /**
  * Core components that form the foundation of any prompt construction.
  * These are gathered from various sources (GMI state, user input, RAG) and then
@@ -126,12 +129,28 @@ export type SystemPromptStability = 'persona' | 'conversation' | 'turn';
  */
 export interface PromptComponents {
   /**
+   * Defaults to system-split. Strict-prefix keeps only persona and conversation
+   * entries in system alongside the trusted memory preamble. Turn entries,
+   * including those without a stability label, become user-level directives.
+   */
+  promptCacheLayout?: PromptCacheLayout;
+  /** Trusted memory usage instructions only. Never supply writable memory here. */
+  staticMemoryPreambleText?: string;
+  /** Writable persistent notes, framed as user data before history in strict mode. */
+  persistentMemoryPrefixText?: string;
+  /** Suppress the history breakpoint when the caller opts out of tail caching. */
+  cacheHistory?: boolean;
+  /**
    * System-level prompts, sent in ascending `priority` order (entries of equal priority keep the order given).
    * `stability` says how long an entry's text stays the same; an entry without one is a `turn` entry.
    */
   systemPrompts?: Array<{ content: string; priority?: number; source?: string; stability?: SystemPromptStability }>;
   /**
-   * Asks the chat template to send the leading run of fixed system entries (`persona` or `conversation`, none of
+   * In strict-prefix, marks the fixed system block and the last cacheable
+   * block of the history message immediately before the turn. OpenRouter
+   * adds the system marker in its request builder.
+   *
+   * In system-split, asks the chat template to send the leading run of fixed system entries (`persona` or `conversation`, none of
    * them blank) apart from the rest, for a target in the Anthropic family: on the `anthropic` provider as a text
    * part that carries a cache marker (`ttl: '1h'` gives it a one-hour lifetime), followed by the rest as a plain
    * system string; on OpenRouter with an `anthropic/` model as two system strings, which that provider marks.
@@ -171,7 +190,8 @@ export interface PromptComponents {
     | string
     | Array<{ source: string; content: string; relevance?: number; type?: string }>;
   /**
-   * The turn's cognitive memory block, set by the GMI: the text of the rendering the serving model's budget allows.
+   * The cognitive memory text that fits the serving model's budget. In strict-prefix
+   * this field holds only the volatile suffix when the assembler supports splitting.
    * PromptEngine counts it into the prompt's tokens and never summarises or truncates it; when the prompt must be
    * reduced, only `retrievedContext` is. With `assembledMemoryContext` the built-in chat templates send the block in
    * a framed user message immediately before the current user message. Other builds receive the block at the front
@@ -284,7 +304,7 @@ export type FormattedPrompt =
   | string
   | {
       messages: ChatMessage[];
-      system?: string; // For models like Anthropic that separate system prompt
+      system?: string | MessageContentPart[];
       tools?: any[]; // Formatted tools for the specific API
       [key: string]: any; // For other provider-specific top-level fields
     };
@@ -357,15 +377,23 @@ export interface PromptEngineResult {
     historyMessagesIncluded: number;
     ragContextTokensUsed?: number; // Tokens from retrievedContext
     /**
-     * PromptEngine's own counts, by its token estimate: the memory block (`memoryContextText`, never reduced) and the
-     * other retrieved context (`retrievedContext`) before and after the budget step.
+     * The memory charge includes the usage preamble, persistent notes and volatile
+     * recall. The other two counts measure retrieved context before and after sizing.
      */
     contextTokens?: { memory: number; otherBefore: number; otherAfter: number };
-    /**
-     * How the chat template divided the system entries: how many lead the prompt as fixed entries (`fixedEntries`),
-     * how many follow (`restEntries`), and whether the fixed part went out as a text part with a cache marker
-     * (`marked`). Set for the `openai_chat` template only.
-     */
+    /** Digests, counts and the last marked history message in the strict layout. */
+    cachePrefix?: {
+      layout: PromptCacheLayout;
+      staticPrefixDigest: string;
+      historyPrefixDigest: string;
+      staticSystemEntries: number;
+      relocatedTurnEntries: number;
+      hasPersistentMemoryMessage: boolean;
+      historyBreakpointIndex?: number;
+      staticPrefixTokens: number;
+      volatileSuffixTokens: number;
+    };
+    /** Stable and remaining entries and whether the system block carries an explicit marker. */
     systemSplit?: { fixedEntries: number; restEntries: number; marked: boolean };
     [key: string]: unknown; // For other arbitrary metadata
   };
@@ -578,6 +606,8 @@ export interface IPromptEngine {
    * sends the block.
    */
   readonly acceptsMemoryContextText?: boolean;
+  /** True only for engines that keep writable notes in the user data plane. */
+  readonly acceptsStrictPrefixLayout?: boolean;
   /** True if the engine charges CLI history as tagged text and releases that cost when it drops messages. */
   readonly countsCliHistoryTokens?: boolean;
 

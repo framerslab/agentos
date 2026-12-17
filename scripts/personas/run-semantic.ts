@@ -4,7 +4,7 @@ import { generateObject, generateText, SpendBudget } from '@framers/agentos/api'
 import { enableContentSafeTelemetry } from '@framers/agentos/logging';
 import { GroundingVerdict, runSemanticAcceptance } from './semantic.ts';
 
-const writerModel = 'gpt-6.1-sol';
+const writerModel = 'gpt-6.3-astra';
 const judgeModel = 'gpt-6-luna';
 const directory = process.env.PERSONAS_REPORT_DIR;
 if (!directory || !process.env.OPENAI_API_KEY) {

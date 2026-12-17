@@ -488,10 +488,10 @@ describe('leg checks through the walkers', () => {
       provider: 'openrouter',
       model: MODEL,
       prompt: 'Hello?',
-      fallbackProviders: [{ provider: 'openai', model: 'openrouter:openai/gpt-6.2-sol' }, ...CHAIN],
+      fallbackProviders: [{ provider: 'openai', model: 'openrouter:openai/gpt-6.3-astra' }, ...CHAIN],
     });
     expect(result.text).toBe('from the openrouter leg');
-    expect(sentModels()).toEqual([MODEL, 'openai/gpt-6.2-sol']);
+    expect(sentModels()).toEqual([MODEL, 'openai/gpt-6.3-astra']);
     expect(hoisted.state.geminiCalls).toBe(0);
   });
 
@@ -505,11 +505,11 @@ describe('leg checks through the walkers', () => {
         provider: 'openrouter',
         model: MODEL,
         prompt: 'Hello?',
-        fallbackProviders: [{ provider: 'openai', model: 'openrouter:openai/gpt-6.2-sol' }, ...CHAIN],
+        fallbackProviders: [{ provider: 'openai', model: 'openrouter:openai/gpt-6.3-astra' }, ...CHAIN],
       }),
     );
     expect(r.text).toBe('from the openrouter leg');
-    expect(sentModels()).toEqual([MODEL, 'openai/gpt-6.2-sol']);
+    expect(sentModels()).toEqual([MODEL, 'openai/gpt-6.3-astra']);
     expect(hoisted.state.geminiCalls).toBe(0);
   });
 });

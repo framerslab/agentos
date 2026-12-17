@@ -8,7 +8,7 @@
 
 import { IPersonaDefinition } from './personas/IPersonaDefinition';
 import { IWorkingMemory } from './memory/IWorkingMemory';
-import { IPromptEngine } from '../../core/llm/IPromptEngine';
+import type { IPromptEngine, PromptCacheLayout } from '../../core/llm/IPromptEngine';
 import { IRetrievalAugmentor } from '../rag/IRetrievalAugmentor';
 import type { ConversationMessage } from '../../core/conversation/ConversationMessage';
 import type { NormalizedUserFeedback } from './userFeedback';
@@ -315,6 +315,13 @@ export interface GMIModelCallAdditions {
 export interface GMIBaseConfig {
   workingMemory: IWorkingMemory;
   promptEngine: IPromptEngine;
+  /**
+   * Defaults to system-split. On engines that support strict-prefix, opting in
+   * moves turn-specific instructions into a user message after history. Only
+   * persona and conversation instructions, usage guidance and hard limits
+   * retain system authority. Use the default for turn-specific system rules.
+   */
+  promptCacheLayout?: PromptCacheLayout;
   llmProviderManager: AIModelProviderManager;
   utilityAI: IUtilityAI;
   toolOrchestrator: IToolOrchestrator;
