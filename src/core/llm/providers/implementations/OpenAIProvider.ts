@@ -2379,10 +2379,11 @@ export class OpenAIProvider implements IProvider {
         Object.assign(payload, passthrough);
       }
       // Reasoning-family models reject custom temperature/top_p with HTTP 400
-      // even when supplied through customModelParams. Re-check the effective
-      // payload model so an override to a non-reasoning model still passes them.
+      // even when supplied through customModelParams, except when effort is
+      // explicitly 'none' on earlier reasoning families that support it.
       const effectiveFamilyId = this.modelFamilyId(typeof payload.model === 'string' ? payload.model : modelId);
-      if (isOpenAIReasoningModel(effectiveFamilyId)) {
+      const allowsNoneSampling = payload.reasoning_effort === 'none' && !/^gpt-6/i.test(effectiveFamilyId);
+      if (isOpenAIReasoningModel(effectiveFamilyId) && !allowsNoneSampling) {
         delete payload.temperature;
         delete payload.top_p;
       }
@@ -2613,9 +2614,16 @@ export class OpenAIProvider implements IProvider {
       Object.assign(payload, passthrough);
     }
     // Reasoning-family models reject custom temperature/top_p with HTTP 400
-    // even when supplied through customModelParams.
+    // even when supplied through customModelParams, except when effort is
+    // explicitly 'none' on earlier reasoning families that support it.
     const effectiveResponsesFamilyId = this.modelFamilyId(typeof payload.model === 'string' ? payload.model : modelId);
-    if (isOpenAIReasoningModel(effectiveResponsesFamilyId)) {
+    const passedResponsesEffort =
+      payload.reasoning_effort ??
+      (payload.reasoning && typeof payload.reasoning === 'object'
+        ? (payload.reasoning as Record<string, unknown>).effort
+        : undefined);
+    const allowsResponsesNoneSampling = passedResponsesEffort === 'none' && !/^gpt-6/i.test(effectiveResponsesFamilyId);
+    if (isOpenAIReasoningModel(effectiveResponsesFamilyId) && !allowsResponsesNoneSampling) {
       delete payload.temperature;
       delete payload.top_p;
     }

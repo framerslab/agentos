@@ -114,7 +114,8 @@ export function mapEffortToOpenAiReasoningEffort(effort: unknown): string | unde
  * `/v1/responses` (covering dated snapshots via the prefix regex below).
  */
 export function modelAcceptsXhighResponsesEffort(modelId: string): boolean {
-  return /^(gpt-5\.[56]|gpt-6-(astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(sol|astra)|gpt-6\.3-astra)/i.test(modelId);
+  return /^(?:gpt-5\.[56]|gpt-6-(?:astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(?:sol|astra))/i.test(modelId)
+    || /^gpt-6\.3-astra(?:-healthcare)?(?:-\d{4}-\d{2}-\d{2})?$/i.test(modelId);
 }
 
 /**
