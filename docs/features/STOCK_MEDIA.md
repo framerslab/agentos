@@ -95,7 +95,7 @@ A title can hold any characters. The `replace` keeps one from ending the script 
 
 ## In `image_search`
 
-[`@framers/agentos-ext-image-search`](https://github.com/framerslab/agentos-extensions/tree/master/registry/curated/media/image-search) searches Pexels, Unsplash and Pixabay with your own keys. With both stock settings there it searches through the stock API instead, whichever provider a call names, and its images carry the same credit, licence and `seo` fields, with `use` when the API names it. It leaves out a photo whose credit goes in the credits of a programme, since its images are shown with their attribution beside them.
+[`@framers/agentos-ext-image-search`](https://github.com/framerslab/agentos-extensions/tree/master/registry/curated/media/image-search) searches Pexels, Unsplash and Pixabay with your own keys. From version 1.1.4, with both stock settings there it searches through the stock API instead, whichever provider a call names, and its images carry the same credit, licence and `seo` fields, with `use` when the API names it. It leaves out a photo whose credit goes in the credits of a programme, since its images are shown with their attribution beside them.
 
 ## Related documentation
 
