@@ -5,7 +5,7 @@
  *
  * @module agentos/cognition/memory/retrieval/recall/legs/exactWords
  */
-import type { MemoryTrace } from '../../../core/types.js';
+import { isQuarantinedFromSemanticPromotion, type MemoryTrace } from '../../../core/types.js';
 import type { Brain } from '../../store/Brain.js';
 import type { MemoryStore } from '../../store/MemoryStore.js';
 import { bindingsFor, buildNaturalLanguageFtsQuery } from '../../store/tracePersistence.js';
@@ -95,7 +95,7 @@ export function scopeAndFilterSql(
 
 /**
  * Loads the traces of `ids` through the store and keeps, in the ids' order, the ones the eligibility gate passes.
- * A read that failed and found nothing is the leg's `query_error`.
+ * Premise checks reject partial reads too, since a missing reply can change the verdict.
  */
 export async function eligibleTracesOf(
   store: MemoryStore,
@@ -104,21 +104,26 @@ export async function eligibleTracesOf(
 ): Promise<{ traces: MemoryTrace[]; ineligible: number } | 'query_error'> {
   if (ids.length === 0) return { traces: [], ineligible: 0 };
   const { traces: loaded, unread } = await store.loadTracesForRecall(ids);
-  if (unread > 0 && loaded.size === 0) return 'query_error';
+  if (unread > 0 && (q.premiseEvidence || loaded.size === 0)) return 'query_error';
   const found = ids.map((id) => loaded.get(id)).filter((trace): trace is NonNullable<typeof trace> => trace !== undefined);
-  const eligible = found.filter((trace) => isEligibleForRecall(trace, q));
+  const eligible = found.filter((trace) =>
+    (!q.premiseEvidence || !isQuarantinedFromSemanticPromotion(trace)) && isEligibleForRecall(trace, q),
+  );
   return { traces: eligible, ineligible: found.length - eligible.length };
 }
 
-/** How many pages of `limit` rows a durable leg reads, at most, to fill its limit with traces the gate passes. */
+/** Maximum number of pages a durable leg reads to fill its limit with eligible traces. */
 export const MAX_GATED_PAGES = 4;
 
+/** Batch size for an assistant scan or a premise lookup that needs to search past excluded rows. */
+export const PREMISE_LOOKUP_PAGE_SIZE = 200;
+
 /**
- * Reads a durable leg's rows a page of `q.limit` at a time, in the query's order, and keeps the traces the eligibility
+ * Reads a durable leg's rows a page at a time, in the query's order, and keeps the traces the eligibility
  * gate passes, until the limit is filled, the rows run out, or {@link MAX_GATED_PAGES} pages are read. Scope, type and
  * time are in the query; confidence and the trust policy live in a row's metadata, so a page's rows can fail them, and
  * the rows after them stand in. `ineligible` counts every row the gate dropped. A first page that fails is the leg's
- * failure; a later one ends the read with what the pages before it found.
+ * failure. Ordinary recall keeps earlier pages on later failures. Premise checks reject incomplete searches.
  *
  * @param page - Reads `size` ids from `offset` in the leg's order.
  */
@@ -132,24 +137,29 @@ export async function readGatedPages(
   let ineligible = 0;
   let offset = 0;
   for (let read = 0; read < MAX_GATED_PAGES && traces.length < q.limit; read += 1) {
+    const size = q.premiseEvidence && read > 0 ? PREMISE_LOOKUP_PAGE_SIZE : q.limit;
+    const checkOverflow = q.premiseEvidence && read === MAX_GATED_PAGES - 1;
     let ids: string[];
     try {
-      ids = await page(offset, q.limit);
+      ids = await page(offset, checkOverflow ? size + 1 : size);
     } catch (error) {
-      if (read === 0) throw error;
+      if (read === 0 || q.premiseEvidence) throw error;
       break;
     }
+    const overflow = ids.length > size;
+    if (overflow) ids = ids.slice(0, size);
     offset += ids.length;
     const fresh = ids.filter((id) => !seen.has(id));
     for (const id of fresh) seen.add(id);
     const gated = await eligibleTracesOf(store, fresh, q);
     if (gated === 'query_error') {
-      if (read === 0) return 'query_error';
+      if (read === 0 || q.premiseEvidence) return 'query_error';
       break;
     }
     traces.push(...gated.traces);
     ineligible += gated.ineligible;
-    if (ids.length < q.limit) break;
+    if (checkOverflow && overflow && traces.length < q.limit) return 'query_error';
+    if (ids.length < size) break;
   }
   return { traces: traces.slice(0, q.limit), ineligible };
 }

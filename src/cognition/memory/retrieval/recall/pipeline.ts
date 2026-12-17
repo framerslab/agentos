@@ -16,7 +16,9 @@ import { isEligibleForRecall } from './eligibility.js';
 import { fuseLegs, RECALL_CONSTANTS, type PoolEntry, type RecallConstants } from './fuse.js';
 import { matchingUtterances, ScopedLexicalIndex } from './lexical.js';
 import { denseLeg, type DenseLegResult } from './legs/dense.js';
-import { eligibleTracesOf, exactWordsLeg, lexicalBackendOf, scopeAndFilterSql } from './legs/exactWords.js';
+import {
+  eligibleTracesOf, exactWordsLeg, lexicalBackendOf, MAX_GATED_PAGES, PREMISE_LOOKUP_PAGE_SIZE, scopeAndFilterSql,
+} from './legs/exactWords.js';
 import type { LegQuery } from './legs/leg.js';
 import { recencyLeg } from './legs/recency.js';
 import { oncePerProcess, recallLog } from './log.js';
@@ -632,7 +634,9 @@ export class RecallPipeline {
   ): Promise<MemoryTrace[]> {
     if (!scopes.length || !query.trim()) return [];
     const store = this.deps.store();
-    const q: LegQuery = { ...opts, query, scopes, limit: Math.min(opts.limit ?? 6, 6), now: opts.now ?? Date.now() };
+    const q: LegQuery = {
+      ...opts, query, scopes, premiseEvidence: true, limit: Math.min(opts.limit ?? 6, 6), now: opts.now ?? Date.now(),
+    };
     if (q.limit <= 0) return [];
     if (!opts.assistantOnly) {
       const result = await exactWordsLeg({ store, lexical: this.lexicalIndex(store) }, q);
@@ -640,27 +644,40 @@ export class RecallPipeline {
       return result.traces;
     }
 
+    const limit = Math.min(q.limit, 4);
+    const isReply = (trace: MemoryTrace) =>
+      trace.provenance?.sourceType === 'agent_inference' && trace.tags.includes('assistant') && !store.isDeleted(trace.id);
     const brain = store.getBrain();
-    let candidates: MemoryTrace[];
-    if (brain) {
-      const filter = scopeAndFilterSql(q, store);
-      const rows = await brain.all<{ id: string }>(
-        `SELECT mt.id FROM ${brain.tables.memory_traces} mt
-          WHERE mt.brain_id = ? AND mt.deleted = 0 AND ${filter.sql} AND mt.tags LIKE ?
-          ORDER BY mt.created_at DESC, mt.id LIMIT 200`,
-        [brain.brainId, ...filter.params, '%"assistant"%'],
-      );
-      const loaded = await eligibleTracesOf(store, rows.map(({ id }) => id), q);
-      if (loaded === 'query_error') throw new Error('Assistant lookup failed (query_error)');
-      candidates = loaded.traces;
-    } else {
+    if (!brain) {
       const groups = await Promise.all(scopes.map(({ scope, scopeId }) => store.getByScope(scope, scopeId)));
-      candidates = groups.flat().sort((a, b) => b.createdAt - a.createdAt);
+      const candidates = groups.flat().filter((trace) =>
+        isReply(trace) && !isQuarantinedFromSemanticPromotion(trace) && isEligibleForRecall(trace, q),
+      ).sort((a, b) => b.createdAt - a.createdAt);
+      return matchingUtterances(query, candidates).slice(0, limit);
     }
-    return matchingUtterances(query, candidates.filter((trace) =>
-      trace.provenance?.sourceType === 'agent_inference' && trace.tags.includes('assistant') &&
-      !isQuarantinedFromSemanticPromotion(trace) && !store.isDeleted(trace.id) && isEligibleForRecall(trace, q),
-    )).slice(0, q.limit);
+
+    // Read one extra ID to distinguish exhaustion from a bounded scan. Held rows take no reply slots.
+    const filter = scopeAndFilterSql(q, store);
+    const pageSize = PREMISE_LOOKUP_PAGE_SIZE;
+    let matches: MemoryTrace[] = [];
+    type AssistantRow = { id: string; created_at: number | string };
+    let cursor: AssistantRow | undefined;
+    for (let page = 0; page < MAX_GATED_PAGES; page++) {
+      const after = cursor ? 'AND (mt.created_at < ? OR (mt.created_at = ? AND mt.id > ?))' : '';
+      const rows: AssistantRow[] = await brain.all<AssistantRow>(
+        `SELECT mt.id, mt.created_at FROM ${brain.tables.memory_traces} mt
+          WHERE mt.brain_id = ? AND mt.deleted = 0 AND ${filter.sql} AND mt.tags LIKE ? ${after}
+          ORDER BY mt.created_at DESC, mt.id ASC LIMIT ?`,
+        [brain.brainId, ...filter.params, '%"assistant"%',
+          ...(cursor ? [cursor.created_at, cursor.created_at, cursor.id] : []), pageSize + 1],
+      );
+      const loaded = await eligibleTracesOf(store, rows.slice(0, pageSize).map(({ id }) => id), q);
+      if (loaded === 'query_error') throw new Error('Assistant lookup failed (query_error)');
+      matches = matchingUtterances(query, [...matches, ...loaded.traces.filter(isReply)]).slice(0, limit);
+      if (matches.length === limit || rows.length <= pageSize) return matches;
+      cursor = rows[pageSize - 1];
+    }
+    throw new Error('Assistant lookup incomplete (page limit)');
   }
 
   /** One lazy lexical index per store, shared by hybrid recall and dense-mode guard lookups. */

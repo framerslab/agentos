@@ -32,6 +32,30 @@ async function insertVectorlessRow(brain: Brain, id: string, content: string, at
 }
 
 describe.each(ENGINES)('loadTracesForRecall on %s', (_engine, open) => {
+  it('never serves a stale clean copy after a durable tag or metadata quarantine', async () => {
+    const db = await open();
+    const store = await storeOver(db.brain, new FlatEmbedder());
+    try {
+      for (const id of ['tagged', 'marked', 'clean']) await store.store(trace(id, 'The harbor pass was waived.'));
+      await db.brain.run('UPDATE memory_traces SET tags = ? WHERE brain_id = ? AND id = ?', [
+        JSON.stringify(['user', 'premise:quarantined']), db.brain.brainId, 'tagged',
+      ]);
+      const row = await db.brain.get<{ metadata: string }>('SELECT metadata FROM memory_traces WHERE brain_id = ? AND id = ?', [
+        db.brain.brainId, 'marked',
+      ]);
+      await db.brain.run('UPDATE memory_traces SET metadata = ? WHERE brain_id = ? AND id = ?', [
+        JSON.stringify({ ...JSON.parse(row!.metadata), structuredData: { premiseGuard: { quarantinedFromSemanticPromotion: true } } }),
+        db.brain.brainId, 'marked',
+      ]);
+      const { traces, unread } = await store.loadTracesForRecall(['tagged', 'marked', 'clean']);
+      expect(unread).toBe(0);
+      expect([...traces.keys()]).toEqual(['clean']);
+    } finally {
+      store.dispose();
+      await db.close();
+    }
+  });
+
   it('a store finds a trace another store wrote after it hydrated, and returns a row with no vector for the call without caching it', async () => {
     const db = await open();
     const first = await storeOver(db.brain, new FlatEmbedder());

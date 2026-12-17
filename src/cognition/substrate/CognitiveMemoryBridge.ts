@@ -653,13 +653,13 @@ export class CognitiveMemoryBridge {
     const person = this.blockPersonOf(turn);
     const userId = person?.turnUserId ?? (person?.sharedScope ? undefined : this.getUserContext()?.userId);
     for (const trace of [...replies, ...exact]) {
+      // Retain disputed words as episodes, but neither side can corroborate a later premise.
+      if (isQuarantinedFromSemanticPromotion(trace)) continue;
       if (seen.has(trace.id) || (!trace.filing && trace.turnUserId && trace.turnUserId !== userId)) continue;
       if (!scopes.some(({ scope, scopeId }) => scope === trace.scope && scopeId === trace.scopeId)) continue;
       seen.add(trace.id);
       const shown = asShownInMemoryBlock(trace);
       const assistant = shown !== trace;
-      // The exact-words leg can find a held reply even when no assistant scan was requested.
-      if (assistant && isQuarantinedFromSemanticPromotion(trace)) continue;
       const user = trace.provenance.sourceType === 'user_statement' && trace.tags[0] === 'user';
       hits.push({
         source: assistant && replyIds.has(trace.id) ? 'memory_assistant' : 'memory_exact',

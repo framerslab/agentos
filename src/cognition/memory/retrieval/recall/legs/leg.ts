@@ -27,6 +27,8 @@ export interface LegQuery {
   now: number;
   /** Include traces stamped with `supersededBy` (for historical-prior queries / audits). @default false */
   includeSuperseded?: boolean;
+  /** Premise checks require complete reads and cannot use held episodes as evidence. */
+  premiseEvidence?: boolean;
 }
 
 /** What a leg answers. `traces` are eligible, best first; `ineligible` is a count, never an id. */

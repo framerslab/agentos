@@ -2537,6 +2537,9 @@ export class MemoryStore {
    * for this call only, and the cached copy keeps what it held. Such a row is read again inside the trace's turn before it is used, so a
    * `store()` of this process that wrote a newer row after the first read keeps what it wrote.
    *
+   * A durable quarantine rules out a stale, unmarked cache entry. Marked episodes remain available for ordinary
+   * recall, with their markers intact so callers that require evidence can exclude them.
+   *
    * A live row with a usable embedding is filed in the cache and the vector index as the store's hydration files
    * one; a row without one is returned for this call only and not cached, since the store holds no vector for it,
    * and is read again when a delete or a move ran after the first read (a `store()` of the same id that ran first
@@ -2577,7 +2580,12 @@ export class MemoryStore {
     const uncached: MemoryTraceRow[] = [];
     const copiedRowIds = new Set<string>();
     const refilesAtRecord = new Map<string, number>();
-    const recordTrace = (id: string, trace: MemoryTrace, isCopiedSnapshot: boolean, refileEpoch: number): void => {
+    // Neither tag-only nor premise-only updates change the trust fields compared by rowChangedSince.
+    const missingHold = (row: MemoryTraceRow, trace: MemoryTrace) =>
+      isQuarantinedFromSemanticPromotion(row) && !isQuarantinedFromSemanticPromotion(trace);
+    const recordTrace = (row: MemoryTraceRow, trace: MemoryTrace, isCopiedSnapshot: boolean, refileEpoch: number): void => {
+      if (missingHold(row, trace)) return;
+      const { id } = row;
       traces.set(id, trace);
       refilesAtRecord.set(id, refileEpoch);
       if (isCopiedSnapshot) copiedRowIds.add(id);
@@ -2597,7 +2605,7 @@ export class MemoryStore {
         // with what this process changed on it, stands. A row written since with another policy or statement is the
         // trace's now, so neither a confidence nor a verification of the earlier copy carries over.
         if (!this.rowChangedSince(cached, row)) {
-          recordTrace(id, cached, false, epochs.refiles);
+          recordTrace(row, cached, false, epochs.refiles);
           continue;
         }
         // The row was read outside the trace's turn, so a store() of this process may have written a newer row and
@@ -2612,14 +2620,14 @@ export class MemoryStore {
             if (!current || !trace || rowFiledElsewhere(current, trace.scope, trace.scopeId)) return;
             if (mindOnly && !isMindRow(current)) return;
             if (!this.rowChangedSince(trace, current)) {
-              recordTrace(id, trace, false, beforeGetRefiles);
+              recordTrace(current, trace, false, beforeGetRefiles);
               return;
             }
             if (!sameRowFields(rowFieldsOf(current), this.rowSeen.get(trace) ?? trace)) {
               // Written again with other words, type or creation time (stored again, or edited by `memory_update`):
               // the row's fields and its trust go together, for this call only, so the gate reads what the leg's query
               // selected. The cached copy and its vector hold what this store wrote or read, with the trust it came with.
-              recordTrace(id, this.rowToTrace(current), true, beforeGetRefiles);
+              recordTrace(current, this.rowToTrace(current), true, beforeGetRefiles);
               return;
             }
             const statement = rowStatementOf(current);
@@ -2634,7 +2642,7 @@ export class MemoryStore {
               trace,
               seenRowOf(rowFieldsOf(current), statement, supersessionDigestOfTrace(trace)),
             );
-            recordTrace(id, trace, false, beforeGetRefiles);
+            recordTrace(current, trace, false, beforeGetRefiles);
           });
         } catch {
           unread += 1;
@@ -2655,7 +2663,7 @@ export class MemoryStore {
     for (const row of uncached) {
       const filed = served(row.id);
       if (filed) {
-        recordTrace(row.id, filed, false, hydrationEpochs(namespace).refiles);
+        recordTrace(row, filed, false, hydrationEpochs(namespace).refiles);
         continue;
       }
       if (this.traceCache.has(row.id)) continue;
@@ -2665,7 +2673,7 @@ export class MemoryStore {
           // A store() of this id that held the turn before this one has filed its own trace and row: that is the trace.
           const stored = served(row.id);
           if (stored) {
-            recordTrace(row.id, stored, false, hydrationEpochs(namespace).refiles);
+            recordTrace(row, stored, false, hydrationEpochs(namespace).refiles);
             return;
           }
           // A delete or a move may have run since the read: the row is read again, as hydration reads one.
@@ -2677,7 +2685,7 @@ export class MemoryStore {
             current = await brain.get<MemoryTraceRow>(liveTraceRowSql(this.tables.memory_traces), [brain.brainId, row.id]);
           }
           if (current && (!mindOnly || isMindRow(current))) {
-            recordTrace(row.id, this.rowToTrace(current), true, snapshotRefiles);
+            recordTrace(current, this.rowToTrace(current), true, snapshotRefiles);
           }
         });
       } catch {
@@ -2705,7 +2713,7 @@ export class MemoryStore {
           traces.set(id, this.rowToTrace(fresh));
         } else {
           const existing = traces.get(id);
-          if (existing && rowFiledElsewhere(fresh, existing.scope, existing.scopeId)) {
+          if (existing && (rowFiledElsewhere(fresh, existing.scope, existing.scopeId) || missingHold(fresh, existing))) {
             traces.delete(id);
           }
         }

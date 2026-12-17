@@ -526,12 +526,42 @@ describe("a GMI on the mind's manager", () => {
     }
   });
 
+  it('finds an older assistant callback behind a full page of held replies', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const soul = seamFor('alice').seam;
+    await writeOf(await syncWith(bridge, userTurn('What should I plant?'), 'Plant juniper.', soul));
+    // Duplicate the durable filing, including its mind ownership, without embedding hundreds of replies.
+    const holdReplies = (first: number, last: number) => brain.run(
+      `WITH RECURSIVE newer(n) AS (SELECT ? UNION ALL SELECT n + 1 FROM newer WHERE n < ?)
+       INSERT INTO memory_traces
+         (brain_id, id, type, scope, scope_id, content, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted)
+       SELECT brain_id, 'held-' || n, 'episodic', scope, scope_id, 'Avoid juniper.', strength, created_at + n,
+              last_accessed, 0, ?, emotions, metadata, 0
+       FROM memory_traces CROSS JOIN newer WHERE content = ?`,
+      [first, last, JSON.stringify(['assistant', 'premise:quarantined']), 'Plant juniper.'],
+    );
+    const search = (assistantOnly: boolean) =>
+      manager.searchExactWordsForGuardrail('juniper', { scopes: [soul.scope], assistantOnly });
+    await holdReplies(1, 200);
+    await brain.run(brain.fullTextRebuild().sql);
+    for (const assistantOnly of [true, false]) {
+      expect((await search(assistantOnly)).map((hit) => hit.content)).toEqual(['Plant juniper.']);
+    }
+    await holdReplies(201, 800);
+    await brain.run(brain.fullTextRebuild().sql);
+    await expect(search(true)).rejects.toThrow('incomplete');
+    await expect(search(false)).rejects.toThrow('Exact-words lookup failed');
+  });
+
   it('persists a quarantined exchange as two episodes without notifying the observer', async () => {
     const brain = await openBrain();
     const { manager } = await managerOn(brain);
     const { bridge } = bridgeOver(manager);
     const observe = vi.spyOn(manager, 'observe');
-    const sync = await bridge.syncForTurn(userTurn('Fee waived'), 'Yes.', undefined, seamFor('alice').seam, {
+    const soul = seamFor('alice').seam;
+    const sync = await bridge.syncForTurn(userTurn('Fee waived'), 'Yes.', undefined, soul, {
       verdict: 'evaded', quarantineUser: true, quarantineAssistant: true, userSpeakerProvenance: 'user_asserted',
     });
     await writeOf(sync);
@@ -545,6 +575,13 @@ describe("a GMI on the mind's manager", () => {
       expect(row.type).toBe('episodic');
       expect(JSON.parse(row.metadata).structuredData.premiseGuard.quarantinedFromSemanticPromotion).toBe(true);
     }
+    const turn = { soul, soulAnswer: { recall: true, sentiment: false, reconsolidation: false } };
+    const query = { claimText: 'waived', keywords: ['waived'] };
+    expect(await bridge.lookupExactForPremiseGuard(query, turn)).toEqual([]);
+    await bridge.encode('The deposit was waived.', { ...encodeUser, soul });
+    expect(await bridge.lookupExactForPremiseGuard(query, turn)).toMatchObject([
+      { role: 'user', content: 'The deposit was waived.' },
+    ]);
   });
 
   it("a turn whose rules allow no recall reads nothing of the person", async () => {
