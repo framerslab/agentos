@@ -45,6 +45,9 @@ const PANEL_DECISION: Record<keyof GenerateTextOptions, 'allow' | 'deny'> = {
   // Added later, and denied: applyMemoryProvider sets it to expose the call's recall block to output guards; a panel
   // call must not share one recall reader across seats.
   __memoryContext: 'deny',
+  // Added later, and denied: the fallback walk sets it on each leg to collect a failed leg's billed usage; a panel
+  // call would hand every seat one collector.
+  __onFailedUsage: 'deny',
 };
 
 describe('the pooled guard (deny list, presence not value)', () => {
