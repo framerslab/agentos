@@ -77,12 +77,25 @@ export function normalizeVendor(name: string): string {
   return VENDOR_ALIASES[lower] ?? lower;
 }
 
-/** The maker a hosted model id names (`meta-llama/...` → `meta`), or undefined (`openrouter/auto`, `bf16/auto`, no prefix). */
+/**
+ * The maker a hosted model id names (`meta-llama/...` → `meta`), or undefined
+ * (`openrouter/auto`, `bf16/auto`, `bf16/auto:fast`, no prefix). A redundant
+ * `bf16/` wrapper around a vendor slug (`bf16/deepseek/...`) is unwrapped so
+ * vendor-distinct seating sees the same maker that `resolveModelOption` sends.
+ */
 export function makerOfHostedModel(model: string): string | undefined {
   const slash = model.indexOf('/');
   if (slash <= 0) return undefined;
   const prefix = model.slice(0, slash).toLowerCase();
-  if (prefix === 'openrouter' || prefix === 'bf16') return undefined;
+  if (prefix === 'bf16') {
+    const rest = model.slice(slash + 1);
+    const innerSlash = rest.indexOf('/');
+    if (innerSlash <= 0) return undefined;
+    const innerPrefix = rest.slice(0, innerSlash).toLowerCase();
+    if (innerPrefix === 'openrouter' || innerPrefix === 'bf16') return undefined;
+    return normalizeVendor(innerPrefix);
+  }
+  if (prefix === 'openrouter') return undefined;
   return normalizeVendor(prefix);
 }
 

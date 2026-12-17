@@ -299,7 +299,14 @@ describe('resolveModelOption', () => {
 
   it('throws when neither provider nor model given and no env', () => {
     const saved: Record<string, string | undefined> = {};
-    const keys = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'OLLAMA_BASE_URL'];
+    const keys = [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'OPENROUTER_API_KEY',
+      'GEMINI_API_KEY',
+      'BF16_API_KEY',
+      'OLLAMA_BASE_URL',
+    ];
     for (const k of keys) {
       saved[k] = process.env[k];
       delete process.env[k];

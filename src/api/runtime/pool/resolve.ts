@@ -7,7 +7,7 @@
  */
 import { PROVIDER_DEFAULTS, isBinaryOnPathCached } from '../provider-defaults.js';
 import { getDefaultProvider } from '../global-default.js';
-import { baseUrlIfSet, knownProviderPrefixOf, providerEnvVars, resolveProvider } from '../../model.js';
+import { baseUrlIfSet, isBF16SmartRouterAlias, knownProviderPrefixOf, providerEnvVars, resolveProvider } from '../../model.js';
 import { providerHealthKey, type ProviderCredentials } from '../providerHealthKey.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import type { AgencyOptions } from '../../types.js';
@@ -33,7 +33,9 @@ const nonEmpty = (v: string | undefined): string | undefined => (v && v.length >
  */
 export function agencyProviderOf(agency: AgencyOptions): string | undefined {
   const prefix = agency.provider === 'ollama' ? undefined : knownProviderPrefixOf(agency.model);
-  return prefix ?? agency.provider;
+  if (prefix) return prefix;
+  if (!agency.provider && isBF16SmartRouterAlias(agency.model)) return 'bf16';
+  return agency.provider;
 }
 
 /** The agency-level model with a known provider prefix stripped; never split under `provider: 'ollama'`. */
@@ -88,7 +90,8 @@ export function resolveSeatCredentials(input: ResolveInput, agency: AgencyOption
     return { ok: false, reason: `model "${input.model}" names provider "${prefix}" while provider is "${input.provider}"` };
   }
   const agencyProvider = agencyProviderOf(agency);
-  const provider = input.provider ?? prefix ?? agencyProvider;
+  const bf16RouterProvider = !input.provider && !prefix && isBF16SmartRouterAlias(input.model) ? 'bf16' : undefined;
+  const provider = input.provider ?? prefix ?? bf16RouterProvider ?? agencyProvider;
   if (!provider) return { ok: false, reason: 'no provider' };
   const ownModel = input.model ? (prefix ? input.model.slice(prefix.length + 1) : input.model) : undefined;
   const model = ownModel ?? (provider === agencyProvider ? agencyModelOf(agency) : undefined) ?? PROVIDER_DEFAULTS[provider]?.text;

@@ -238,6 +238,14 @@ const BF16_MODELS: ModelInfo[] = [
 // Helpers
 // ---------------------------------------------------------------------------
 
+/** Returns a defensive copy of a catalog entry so caller mutations never leak across calls. */
+function cloneModelInfo(model: ModelInfo): ModelInfo {
+  return {
+    ...model,
+    capabilities: [...model.capabilities],
+  };
+}
+
 /**
  * Maps AgentOS's `effort` / `thinking` options onto bf16.ai's 6-level
  * `reasoning_effort` (`off | low | medium | high | xhigh | max`).
@@ -253,7 +261,6 @@ function mapEffortToBF16ReasoningEffort(
     if (normalized === 'none' || normalized === 'off') return 'off';
     if (normalized === 'minimal') return 'low';
     if (BF16_REASONING_EFFORTS.has(normalized)) return normalized;
-    return undefined;
   }
   if (thinking === false) return 'off';
   return undefined;
@@ -390,6 +397,12 @@ export class BF16Provider implements IProvider {
     throw new Error('bf16.ai does not support embeddings. Use a dedicated embedding provider.');
   }
 
+  private ensureInitialized(): void {
+    if (!this.isInitialized) {
+      throw new Error('BF16Provider is not initialized. Call initialize() first.');
+    }
+  }
+
   /**
    * Returns a static catalog of active bf16.ai models and smart-router aliases.
    *
@@ -397,15 +410,18 @@ export class BF16Provider implements IProvider {
    * @returns {Promise<ModelInfo[]>} bf16.ai model catalog.
    */
   public async listAvailableModels(filter?: { capability?: string }): Promise<ModelInfo[]> {
-    if (filter?.capability) {
-      return BF16_MODELS.filter((m) => m.capabilities.includes(filter.capability!));
-    }
-    return [...BF16_MODELS];
+    this.ensureInitialized();
+    const models = filter?.capability
+      ? BF16_MODELS.filter((m) => m.capabilities.includes(filter.capability!))
+      : BF16_MODELS;
+    return models.map(cloneModelInfo);
   }
 
   /** @inheritdoc */
   public async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {
-    return BF16_MODELS.find((m) => m.modelId === modelId);
+    this.ensureInitialized();
+    const found = BF16_MODELS.find((m) => m.modelId === modelId);
+    return found ? cloneModelInfo(found) : undefined;
   }
 
   /**

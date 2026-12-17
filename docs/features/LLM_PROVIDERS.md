@@ -997,7 +997,7 @@ excluded model (`routerParams.excludedModelIds`: a bare id, a
 agentos knows, read as that provider's model) skips every entry that names it
 as written, as the model resolves (the provider's default for an entry with no
 model, the id after a `provider:` or `provider/` prefix) or as it is sent; on
-a gateway that names models `vendor/model` (OpenRouter, Requesty) the sent id
+a gateway that names models `vendor/model` (OpenRouter, Requesty, bf16) the sent id
 is also read after the vendor, and every id also without a `-YYYYMMDD` release
 date and with a Claude version written in dashes, so an exclusion names a model
 by either spelling: `claude-sonnet-5.5` (OpenRouter's) skips

@@ -2425,7 +2425,7 @@ function fallbackEntryRoute(
 }
 
 /** Gateways that name a vendor's model `vendor/model`, as OpenRouter names Claude `anthropic/claude-sonnet-4-6`. */
-const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty']);
+const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty', 'bf16']);
 
 /** A snapshot's release-date suffix (Anthropic's `-20251001`), which OpenRouter's slugs drop. */
 const RELEASE_DATE_SUFFIX = /-\d{8}$/;
@@ -2459,7 +2459,14 @@ function exclusionSpellings(id: string): string[] {
   } else {
     const slash = id.includes(':') ? -1 : id.indexOf('/');
     if (slash > 0 && Object.prototype.hasOwnProperty.call(PROVIDER_DEFAULTS, id.slice(0, slash))) {
-      spellings.push(id.slice(slash + 1));
+      const prefix = id.slice(0, slash);
+      const rest = id.slice(slash + 1);
+      // Native bf16 smart-router slugs (`bf16/auto`) are not a vendor prefix
+      // wrapping another model id; leave them intact so excluding `bf16/auto`
+      // never excludes another provider's `auto` slug.
+      if (prefix !== 'bf16' || rest.includes('/')) {
+        spellings.push(rest);
+      }
     }
   }
   return [...spellings, ...spellings.map(claudeVersionInDashes)];
@@ -2494,7 +2501,10 @@ function legMatchIds(
   add(resolvedModel);
   add(sentAs.model);
   const slash = sentAs.model?.indexOf('/') ?? -1;
-  if (VENDOR_SLUG_GATEWAYS.has(sentAs.provider) && slash > 0) add(sentAs.model!.slice(slash + 1));
+  if (VENDOR_SLUG_GATEWAYS.has(sentAs.provider) && slash > 0) {
+    const vendorPrefix = sentAs.model!.slice(0, slash);
+    if (vendorPrefix !== sentAs.provider) add(sentAs.model!.slice(slash + 1));
+  }
   return ids;
 }
 

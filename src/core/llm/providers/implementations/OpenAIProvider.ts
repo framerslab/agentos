@@ -1525,14 +1525,17 @@ export class OpenAIProvider implements IProvider {
   }
 
   /**
-   * `usage` carrying the cost the provider's API reported for `answer`, when it reported one.
+   * `usage` carrying the cost the provider's API reported for `answer`, when it reported one,
+   * falling back to `fallbackCost` (e.g. a streaming response's reported-cost HTTP header
+   * when an SSE chunk omits an inline `cost`).
    *
    * @param usage The usage mapped from the answer.
    * @param answer The answer the usage came with.
+   * @param fallbackCost Optional response-level reported cost from the stream's headers.
    * @returns The usage, with `costUSD` set to the reported cost when there is one.
    */
-  private withReportedCost(usage: ModelUsage, answer: unknown): ModelUsage {
-    const reported = this.reportedCostUSD(answer);
+  private withReportedCost(usage: ModelUsage, answer: unknown, fallbackCost?: number): ModelUsage {
+    const reported = this.reportedCostUSD(answer) ?? fallbackCost;
     return reported === undefined ? usage : { ...usage, costUSD: reported };
   }
 
@@ -1743,6 +1746,11 @@ export class OpenAIProvider implements IProvider {
     let finished = false;
     // The model a chunk named, kept once one names it, for the abort and cut-off chunks this stream ends with.
     let answeredModel: string | undefined;
+    // Response-header reported cost (e.g. X-BF16-Cost-USD), applied at most once on terminal usage.
+    const streamReportedCost = this.servedAs?.reportedCostHeader ? reportedCosts.get(stream) : undefined;
+    let usageEmitted = false;
+    let lastChunkId: string | undefined;
+    let lastChunkCreated: number | undefined;
 
     for await (const data of this.parseSseStream(stream, abortSignal)) {
       if (abortSignal?.aborted) break;
@@ -1751,12 +1759,20 @@ export class OpenAIProvider implements IProvider {
       let mapped: ModelCompletionResponse;
       try {
         const apiChunk = JSON.parse(data) as OpenAIAPITypes.ChatCompletionStreamResponse;
-        mapped = this.mapApiToStreamChunkResponse(apiChunk, accumulatedToolCalls, accumulatedRefusal);
+        mapped = this.mapApiToStreamChunkResponse(
+          apiChunk,
+          accumulatedToolCalls,
+          accumulatedRefusal,
+          usageEmitted ? undefined : streamReportedCost,
+        );
       } catch {
         log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(data).byteLength, reason: 'json' });
         continue;
       }
+      if (mapped.id) lastChunkId = mapped.id;
+      if (typeof mapped.created === 'number') lastChunkCreated = mapped.created;
       if (mapped.choices[0]?.finishReason) finished = true;
+      if (mapped.isFinal && mapped.usage) usageEmitted = true;
       if (typeof mapped.modelId === 'string' && mapped.modelId !== '' && mapped.modelIdSource !== 'requested') {
         answeredModel = mapped.modelId;
       }
@@ -1778,6 +1794,20 @@ export class OpenAIProvider implements IProvider {
         ...responseModel(answeredModel, modelId),
         choices: [],
         error: { message: 'OpenAI chat stream ended before the refused answer finished', type: 'stream_truncated' },
+        isFinal: true,
+      };
+      return;
+    }
+    // If the stream reported its billed cost solely via the response header and emitted no SSE usage chunk,
+    // surface that charge on a terminal usage-only chunk so callers and budgets record it.
+    if (finished && !usageEmitted && streamReportedCost !== undefined) {
+      yield {
+        id: lastChunkId ?? `openai-usage-${Date.now()}`,
+        object: 'chat.completion.chunk',
+        created: lastChunkCreated ?? Math.floor(Date.now() / 1000),
+        ...responseModel(answeredModel, modelId),
+        choices: [],
+        usage: { totalTokens: 0, costUSD: streamReportedCost },
         isFinal: true,
       };
     }
@@ -1847,6 +1877,7 @@ export class OpenAIProvider implements IProvider {
     // A read that failed mid-body (a dropped connection) ends the event loop
     // like a body cut off before its terminal event.
     const reading: { failure?: OpenAIProviderError } = {};
+    const streamReportedCost = this.servedAs?.reportedCostHeader ? reportedCosts.get(stream) : undefined;
 
     const noteResponse = (response: OpenAIAPITypes.ResponsesResponse | undefined): void => {
       if (!response) return;
@@ -2004,8 +2035,10 @@ export class OpenAIProvider implements IProvider {
           const refused = terminalOutput ? summary.refused : refusalSeen;
 
           const usage = response?.usage
-            ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response)
-            : undefined;
+            ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response, streamReportedCost)
+            : streamReportedCost !== undefined
+              ? { totalTokens: 0, costUSD: streamReportedCost }
+              : undefined;
           const status = response?.status ?? (event.type === 'response.incomplete' ? 'incomplete' : 'completed');
           if (summary.itemCount === 0 && emittedText.length === 0 && !refused && calls.length === 0) {
             // Nothing streamed and nothing in the output: the malformed body
@@ -2061,8 +2094,10 @@ export class OpenAIProvider implements IProvider {
           const message = response?.error?.message ?? 'OpenAI /responses reported the response as failed';
           // A provider that reports its bill (servedAs.reportedCostHeader) charged the failed result what it reported.
           const usage = response?.usage
-            ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response)
-            : undefined;
+            ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response, streamReportedCost)
+            : streamReportedCost !== undefined
+              ? { totalTokens: 0, costUSD: streamReportedCost }
+              : undefined;
           if (!deliveredOutput()) throw responsesFailedError(response, usage);
           yield chunk({
             choices: [],
@@ -2957,6 +2992,7 @@ export class OpenAIProvider implements IProvider {
         apiChunk: OpenAIAPITypes.ChatCompletionStreamResponse,
         accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; }; thoughtSignature?: string }>,
         accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false },
+        fallbackReportedCost?: number,
     ): ModelCompletionResponse {
         const choice = apiChunk.choices?.[0];
         let responseTextDelta: string | undefined;
@@ -2970,7 +3006,7 @@ export class OpenAIProvider implements IProvider {
         // token totals. Treat it as a final usage-only chunk so callers see
         // accurate token counts after the stream resolves.
         if ((!apiChunk.choices || apiChunk.choices.length === 0) && apiChunk.usage) {
-            const usageOnlyUsage = this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model), apiChunk);
+            const usageOnlyUsage = this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model), apiChunk, fallbackReportedCost);
             return {
                 id: apiChunk.id,
                 object: apiChunk.object,
@@ -3051,7 +3087,7 @@ export class OpenAIProvider implements IProvider {
             // OpenAI might send usage in the last chunk or not at all for streams.
             // If `apiChunk.usage` exists (it's optional in stream chunks per some docs), use it.
             if (apiChunk.usage) {
-                 finalUsage = this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model), apiChunk);
+                 finalUsage = this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model), apiChunk, fallbackReportedCost);
             }
         }
         
@@ -3468,6 +3504,13 @@ export class OpenAIProvider implements IProvider {
           if (fromPool && this.keyPool?.has(currentKey)) this.keyPool.markSuccess(currentKey, attemptStartedAt);
           if (!response.body) {
             throw new OpenAIProviderError('Expected a stream response but body was null.', 'STREAM_BODY_NULL');
+          }
+          // Preserve a streaming response's reported cost header beside its body so
+          // terminal streamed usage carries `costUSD` when SSE chunks omit an inline cost.
+          const costHeader = this.servedAs?.reportedCostHeader;
+          if (costHeader) {
+            const reported = costFigure(response.headers?.get(costHeader));
+            if (reported !== undefined) reportedCosts.set(response.body, reported);
           }
           return response.body;
         }

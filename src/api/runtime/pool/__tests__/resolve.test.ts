@@ -15,6 +15,23 @@ describe('resolveSeatCredentials', () => {
     expect(resolveSeatCredentials({ inherits: true }, agency({ model: 'openai:gpt-4.1' }))).toMatchObject({ ok: true, value: { provider: 'openai', model: 'gpt-4.1' } });
     expect(resolveSeatCredentials({ inherits: true }, agency({}))).toMatchObject({ ok: false, reason: 'no provider' });
     expect(agencyProviderOf(agency({ model: 'gemini:gemini-2.5-flash' }))).toBe('gemini');
+    expect(agencyProviderOf(agency({ model: 'bf16/auto:fast' }))).toBe('bf16');
+    expect(resolveSeatCredentials({ model: 'bf16/auto', inherits: true }, agency({}))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto' },
+    });
+    expect(resolveSeatCredentials({ model: 'bf16/auto:fast', inherits: true }, agency({ provider: 'openai' }))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto:fast' },
+    });
+    expect(resolveSeatCredentials({ inherits: true }, agency({ model: 'bf16/auto:coding' }))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto:coding' },
+    });
+    expect(resolveSeatCredentials({ provider: 'bf16', model: 'bf16/auto:fast', inherits: false }, agency({}))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto:fast' },
+    });
   });
   it('model: own, else the agency model on the agency provider, else the provider default text model', () => {
     vi.stubEnv('XAI_API_KEY', 'x'); vi.stubEnv('ANTHROPIC_API_KEY', 'a');

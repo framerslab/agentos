@@ -30,7 +30,8 @@ import {
 } from '../implementations/BF16Provider';
 import { AIModelProviderManager } from '../AIModelProviderManager';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from '../../../../api/runtime/provider-defaults.js';
-import { resolveModelOption } from '../../../../api/model.js';
+import { resolveModelOption, routedProviderOf } from '../../../../api/model.js';
+import { resolveFallbackChain } from '../../../../api/generateText.js';
 import type { ModelCompletionResponse } from '../IProvider';
 
 const ALL_EXPECTED_MODEL_IDS = [
@@ -69,11 +70,14 @@ function modelsListResponse(): Response {
   });
 }
 
-function sseResponse(frames: string[]): Response {
+function sseResponse(
+  frames: string[],
+  extraHeaders: Record<string, string> = {},
+): Response {
   const payload = frames.join('');
   return new Response(payload, {
     status: 200,
-    headers: { 'content-type': 'text/event-stream' },
+    headers: { 'content-type': 'text/event-stream', ...extraHeaders },
   });
 }
 
@@ -141,6 +145,7 @@ describe('BF16Provider', () => {
 
     it('lists all 10 live bf16.ai models with 1M context, 131K output, and accurate capabilities', async () => {
       const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-catalog' });
       const models = await provider.listAvailableModels();
       expect(models.map((m) => m.modelId)).toEqual([...ALL_EXPECTED_MODEL_IDS]);
 
@@ -187,10 +192,12 @@ describe('BF16Provider', () => {
         pricePer1MTokensOutput: 6.9,
         capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'],
       });
+      await provider.shutdown();
     });
 
     it('filters models by capability and looks up individual entries via getModelInfo', async () => {
       const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-filter' });
       const visionModels = await provider.listAvailableModels({ capability: 'vision_input' });
       expect(visionModels).toHaveLength(9);
       expect(visionModels.map((m) => m.modelId)).not.toContain('zai-org/glm-5.3-uncensored');
@@ -201,6 +208,56 @@ describe('BF16Provider', () => {
       const info = await provider.getModelInfo('bf16/auto:coding');
       expect(info?.modelId).toBe('bf16/auto:coding');
       expect(await provider.getModelInfo('nonexistent/model')).toBeUndefined();
+      await provider.shutdown();
+    });
+
+    it('returns defensive copies from listAvailableModels and getModelInfo so caller mutations cannot leak', async () => {
+      const providerA = new BF16Provider();
+      await providerA.initialize({ apiKey: 'sk-bf16-v1-copy-a' });
+      const listed = await providerA.listAvailableModels();
+      listed[0].displayName = 'mutated-display';
+      listed[0].capabilities.push('mutated_cap');
+
+      const info = await providerA.getModelInfo(BF16_DEFAULT_MODEL);
+      expect(info?.displayName).toBe('DeepSeek V4.1 Flash 1214 (Uncensored)');
+      expect(info?.capabilities).not.toContain('mutated_cap');
+
+      info!.displayName = 'mutated-info';
+      info!.capabilities.pop();
+
+      const providerB = new BF16Provider();
+      await providerB.initialize({ apiKey: 'sk-bf16-v1-copy-b' });
+      const fresh = await providerB.getModelInfo(BF16_DEFAULT_MODEL);
+      expect(fresh?.displayName).toBe('DeepSeek V4.1 Flash 1214 (Uncensored)');
+      expect(fresh?.capabilities).toEqual(['chat', 'tool_use', 'json_mode', 'vision_input']);
+
+      await providerA.shutdown();
+      await providerB.shutdown();
+    });
+
+    it('guards listAvailableModels and getModelInfo before initialization, after failed initialization, and after shutdown', async () => {
+      const provider = new BF16Provider();
+      await expect(provider.listAvailableModels()).rejects.toThrow(/not initialized/i);
+      await expect(provider.getModelInfo(BF16_DEFAULT_MODEL)).rejects.toThrow(/not initialized/i);
+
+      await provider.initialize({ apiKey: 'sk-bf16-v1-ok' });
+      expect((await provider.listAvailableModels()).length).toBe(10);
+      expect((await provider.getModelInfo(BF16_DEFAULT_MODEL))?.modelId).toBe(BF16_DEFAULT_MODEL);
+
+      // Failed re-initialization resets isInitialized to false and re-engages the guard.
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ error: { message: 'Invalid API key', type: 'authentication_error' } }, 401),
+      );
+      await expect(provider.initialize({ apiKey: 'sk-bf16-v1-bad' })).rejects.toThrow(/401|Invalid API key/i);
+      await expect(provider.listAvailableModels()).rejects.toThrow(/not initialized/i);
+      await expect(provider.getModelInfo(BF16_DEFAULT_MODEL)).rejects.toThrow(/not initialized/i);
+
+      // Re-initialize cleanly, then verify shutdown re-engages the guard.
+      await provider.initialize({ apiKey: 'sk-bf16-v1-ok2' });
+      expect((await provider.getModelInfo(BF16_DEFAULT_MODEL))?.modelId).toBe(BF16_DEFAULT_MODEL);
+      await provider.shutdown();
+      await expect(provider.listAvailableModels()).rejects.toThrow(/not initialized/i);
+      await expect(provider.getModelInfo(BF16_DEFAULT_MODEL)).rejects.toThrow(/not initialized/i);
     });
   });
 
@@ -261,15 +318,25 @@ describe('BF16Provider', () => {
       await provider.shutdown();
     });
 
-    it('reads key-pool strategy from AGENTOS_KEY_POOL_STRATEGY_BF16, never OPENAI', async () => {
-      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_OPENAI', 'ordered');
-      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_BF16', 'round-robin');
+    it('reads non-default key-pool strategy from AGENTOS_KEY_POOL_STRATEGY_BF16 and ignores OPENAI', async () => {
+      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_OPENAI', 'round-robin');
+      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_BF16', 'ordered');
 
-      const provider = new BF16Provider();
-      await provider.initialize({ apiKey: 'sk-bf16-v1-a,sk-bf16-v1-b' });
-      const delegate = (provider as any).delegate as { config?: { keyPool?: { strategy?: string } } };
-      expect(delegate.config?.keyPool?.strategy).toBe('round-robin');
-      await provider.shutdown();
+      const orderedProvider = new BF16Provider();
+      await orderedProvider.initialize({ apiKey: 'sk-bf16-v1-a,sk-bf16-v1-b' });
+      const orderedDelegate = (orderedProvider as any).delegate as { config?: { keyPool?: { strategy?: string } } };
+      expect(orderedDelegate.config?.keyPool?.strategy).toBe('ordered');
+      await orderedProvider.shutdown();
+
+      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_OPENAI', 'ordered');
+      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_BF16', '');
+      vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY', '');
+
+      const defaultProvider = new BF16Provider();
+      await defaultProvider.initialize({ apiKey: 'sk-bf16-v1-c,sk-bf16-v1-d' });
+      const defaultDelegate = (defaultProvider as any).delegate as { config?: { keyPool?: { strategy?: string } } };
+      expect(defaultDelegate.config?.keyPool?.strategy).toBe('round-robin');
+      await defaultProvider.shutdown();
     });
   });
 
@@ -320,6 +387,26 @@ describe('BF16Provider', () => {
       expect(bodies[2].reasoning_effort).toBe('max');
       expect(bodies[3].reasoning_effort).toBe('off');
       expect(bodies[4].reasoning_effort).toBe('high');
+
+      // Unrecognized effort falls through to `thinking: false` -> reasoning_effort: 'off'.
+      await provider.generateCompletion(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'hi' }], {
+        effort: 'invalid' as never,
+        thinking: false,
+      });
+      await provider.generateCompletion(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'hi' }], {
+        effort: 'invalid' as never,
+      });
+      // Explicit customModelParams.reasoning_effort still takes precedence.
+      await provider.generateCompletion(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'hi' }], {
+        effort: 'invalid' as never,
+        thinking: false,
+        customModelParams: { reasoning_effort: 'high' },
+      });
+
+      const updatedBodies = postCalls().map((c) => c.body);
+      expect(updatedBodies[5].reasoning_effort).toBe('off');
+      expect(updatedBodies[6].reasoning_effort).toBeUndefined();
+      expect(updatedBodies[7].reasoning_effort).toBe('high');
 
       await provider.shutdown();
     });
@@ -499,6 +586,113 @@ describe('BF16Provider', () => {
       expect(last?.isFinal).toBe(true);
       expect(last?.usage?.totalTokens).toBe(12);
       expect(last?.usage?.costUSD).toBeCloseTo(0.0000042, 9);
+
+      await provider.shutdown();
+    });
+
+    it('carries streaming X-BF16-Cost-USD response header onto terminal usage when SSE omits inline cost', async () => {
+      const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-stream-hdr' });
+
+      // Case 1: trailing SSE usage chunk without inline `cost` inherits X-BF16-Cost-USD header.
+      fetchMock.mockResolvedValueOnce(
+        sseResponse(
+          [
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr1',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr1',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [],
+              usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ],
+          { [BF16_COST_HEADER]: '0.000071' },
+        ),
+      );
+
+      const chunksWithUsage: ModelCompletionResponse[] = [];
+      for await (const chunk of provider.generateCompletionStream(
+        BF16_DEFAULT_MODEL,
+        [{ role: 'user', content: 'Hi' }],
+        {},
+      )) {
+        chunksWithUsage.push(chunk);
+      }
+      expect(chunksWithUsage.at(-1)?.isFinal).toBe(true);
+      expect(chunksWithUsage.at(-1)?.usage?.totalTokens).toBe(12);
+      expect(chunksWithUsage.at(-1)?.usage?.costUSD).toBeCloseTo(0.000071, 9);
+
+      // Case 2: inline SSE `usage.cost` takes precedence over header fallback.
+      fetchMock.mockResolvedValueOnce(
+        sseResponse(
+          [
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr2',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr2',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [],
+              usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, cost: 0.000099 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ],
+          { [BF16_COST_HEADER]: '0.000071' },
+        ),
+      );
+
+      const chunksInlineWins: ModelCompletionResponse[] = [];
+      for await (const chunk of provider.generateCompletionStream(
+        BF16_DEFAULT_MODEL,
+        [{ role: 'user', content: 'Hi' }],
+        {},
+      )) {
+        chunksInlineWins.push(chunk);
+      }
+      expect(chunksInlineWins.at(-1)?.usage?.costUSD).toBeCloseTo(0.000099, 9);
+
+      // Case 3: header-only cost when SSE emits no usage chunk at all surfaces on a terminal usage chunk.
+      fetchMock.mockResolvedValueOnce(
+        sseResponse(
+          [
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr3',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ],
+          { [BF16_COST_HEADER]: '0.000055' },
+        ),
+      );
+
+      const chunksHeaderOnly: ModelCompletionResponse[] = [];
+      for await (const chunk of provider.generateCompletionStream(
+        BF16_DEFAULT_MODEL,
+        [{ role: 'user', content: 'Hi' }],
+        {},
+      )) {
+        chunksHeaderOnly.push(chunk);
+      }
+      expect(chunksHeaderOnly.at(-1)?.isFinal).toBe(true);
+      expect(chunksHeaderOnly.at(-1)?.usage?.costUSD).toBeCloseTo(0.000055, 9);
 
       await provider.shutdown();
     });
@@ -685,7 +879,9 @@ describe('BF16Provider', () => {
 
     it('keeps PROVIDER_DEFAULTS in step with the catalog and auto-detects BF16_API_KEY', async () => {
       const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-defaults' });
       const ids = (await provider.listAvailableModels()).map((m) => m.modelId);
+      await provider.shutdown();
       expect(PROVIDER_DEFAULTS.bf16).toEqual({
         text: BF16_DEFAULT_MODEL,
         cheap: BF16_CHEAP_MODEL,
@@ -735,12 +931,59 @@ describe('BF16Provider', () => {
         providerId: 'bf16',
         modelId: 'bf16/auto',
       });
+      expect(resolveModelOption({ model: 'bf16/auto:fast' }, 'text')).toEqual({
+        providerId: 'bf16',
+        modelId: 'bf16/auto:fast',
+      });
+      expect(resolveModelOption({ model: 'bf16/auto:coding' }, 'text')).toEqual({
+        providerId: 'bf16',
+        modelId: 'bf16/auto:coding',
+      });
+      expect(resolveModelOption({ model: 'bf16/auto:reasoning' }, 'text')).toEqual({
+        providerId: 'bf16',
+        modelId: 'bf16/auto:reasoning',
+      });
+      expect(routedProviderOf({ model: 'bf16/auto:fast' })).toBe('bf16');
+      expect(routedProviderOf({ model: 'bf16/auto:coding' })).toBe('bf16');
+      expect(() => resolveModelOption({ model: 'openai/gpt-4o:free' }, 'text')).toThrow(/not a provider/i);
       expect(
         resolveModelOption({ model: 'bf16:deepseek/deepseek-v4.1-flash-uncensored' }, 'text'),
       ).toEqual({
         providerId: 'bf16',
         modelId: 'deepseek/deepseek-v4.1-flash-uncensored',
       });
+    });
+
+    it('honors bare-model excludedModelIds on BF16 vendor-slug legs without collapsing bf16/auto across providers', () => {
+      const skipped: Array<{ provider: string; model?: string; reason: string }> = [];
+      const kept = resolveFallbackChain(
+        [
+          { provider: 'bf16', model: 'deepseek/deepseek-v4.1-flash-uncensored' },
+          { provider: 'bf16', model: 'qwen/qwen4-35b-a3b-uncensored' },
+        ],
+        {
+          primary: { provider: 'openai', model: 'gpt-4o' },
+          excludedModelIds: ['deepseek-v4.1-flash-uncensored'],
+          onSkip: (entry, reason) => skipped.push({ provider: entry.provider, model: entry.model, reason }),
+        },
+      );
+      expect(skipped).toEqual([
+        { provider: 'bf16', model: 'deepseek/deepseek-v4.1-flash-uncensored', reason: 'excluded_model' },
+      ]);
+      expect(kept.map((e) => e.model)).toEqual(['qwen/qwen4-35b-a3b-uncensored']);
+
+      // Excluding `bf16/auto` skips bf16's smart router without excluding OpenRouter's `openrouter/auto`.
+      const routerKept = resolveFallbackChain(
+        [
+          { provider: 'bf16', model: 'bf16/auto' },
+          { provider: 'openrouter', model: 'openrouter/auto' },
+        ],
+        {
+          primary: { provider: 'openai', model: 'gpt-4o' },
+          excludedModelIds: ['bf16/auto'],
+        },
+      );
+      expect(routerKept.map((e) => `${e.provider}:${e.model}`)).toEqual(['openrouter:openrouter/auto']);
     });
   });
 });
