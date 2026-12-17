@@ -291,9 +291,11 @@ function trackCachePart(message: ChatMessage | undefined, kind: 'system' | 'hist
   const lastsAnHour = (marker as { ttl?: unknown }).ttl === '1h';
   const find = (messages: readonly ChatMessage[]): MessageContentPart | undefined => {
     const parts = messages.flatMap((msg) => msg.role === role && Array.isArray(msg.content) ? msg.content : []);
-    if (parts.includes(original)) {
-      return cacheMarkerOf(original) === marker && JSON.stringify(marker) === markerText ? original : undefined;
+    if (parts.includes(original) && cacheMarkerOf(original) === marker && JSON.stringify(marker) === markerText) {
+      return original;
     }
+    // A hook can replace the marker on the original part with an equal
+    // object. Apply the same value check as for a copy of the entire part.
     return parts.find((part) => cacheMarkerOf(part) !== undefined && JSON.stringify(part) === snapshot);
   };
   return { kind, lastsAnHour, find };
