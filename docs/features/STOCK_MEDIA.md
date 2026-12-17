@@ -68,7 +68,7 @@ Until that time the pack answers with the same failure and sends nothing. The wa
 
 ## Credits and licences
 
-- Show `credit.text`, linked to `credit.url`, beside every item you use. Inside a video, put it in the written credits and never on the picture, and skip an item whose `use.creditWhere` is `beside`.
+- Show `credit.text`, linked to `credit.url`, where the item's `use.creditWhere` puts it: beside the item for `beside`, and in the credits of the programme that uses it for `programme`. With neither, show it beside the item, or inside a video in the written credits. Never put a credit on the picture of a video, and skip an item whose credit cannot go where it asks.
 - Show the `notices` beside the results.
 - Keep anything else `credit` holds, such as disclaimers, and follow `use` when the item has one: whether the licence asks for the credit, where it goes, and whether the file may only be shown from its own address.
 - The `licence` names the terms and links to them. Read them before you use an item in an advertisement or on a product.
@@ -94,7 +94,7 @@ A title can hold any characters. The `replace` keeps one from ending the script 
 
 ## In `image_search`
 
-[`@framers/agentos-ext-image-search`](https://github.com/framerslab/agentos-extensions/tree/master/registry/curated/media/image-search) searches Pexels, Unsplash and Pixabay with your own keys. With both stock settings there it searches through the stock API instead, whichever provider a call names, and its images carry the same credit, licence and `seo` fields.
+[`@framers/agentos-ext-image-search`](https://github.com/framerslab/agentos-extensions/tree/master/registry/curated/media/image-search) searches Pexels, Unsplash and Pixabay with your own keys. With both stock settings there it searches through the stock API instead, whichever provider a call names, and its images carry the same credit, licence and `seo` fields. It leaves out a photo whose credit goes in the credits of a programme, since its images are shown with their attribution beside them.
 
 ## Related documentation
 
