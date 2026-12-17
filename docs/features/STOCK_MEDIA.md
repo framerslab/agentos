@@ -16,28 +16,28 @@ npm install @framers/agentos @framers/agentos-ext-stock-media
 ```
 
 ```bash
-STOCK_API_URL=https://stock.example.com/v1
-STOCK_API_KEY=your-key
+export STOCK_API_URL=https://stock.example.com/v1
+export STOCK_API_KEY=your-key
 ```
 
 `STOCK_API_URL` has no default. Without both settings the tools load and answer that they are not configured. The key goes from your server to that address alone: keep it out of a browser. The pack's README lists [the two routes the API has to answer](https://github.com/framerslab/agentos-extensions/tree/master/registry/curated/media/stock-media#the-api-it-calls).
 
 ```typescript
 import { ExtensionManager } from '@framers/agentos';
-import { createExtensionPack } from '@framers/agentos-ext-stock-media';
 
 const extensions = new ExtensionManager({
-  manifest: { packs: [{ factory: () => createExtensionPack({ options: {} }) }] },
+  manifest: { packs: [{ package: '@framers/agentos-ext-stock-media' }] },
 });
 await extensions.loadManifest();
 ```
 
-The pack also reads the address and key from its `apiUrl` and `apiKey` options, and from the secrets `stock.apiUrl` and `stock.apiKey`.
+The pack also reads the address and key from the `apiUrl` and `apiKey` options of its manifest entry, and from the manager's secrets `stock.apiUrl` and `stock.apiKey`.
 
 ## Results
 
+A successful call is `{ success: true, output }`. This is the `output` of `stock_search` for `{ "query": "rain" }`:
+
 ```jsonc
-// stock_search { "query": "rain" }
 {
   "query": "rain",
   "kind": "photo",
@@ -62,11 +62,13 @@ The pack also reads the address and key from its `apiUrl` and `apiKey` options, 
 
 `complete` is true when every source answered and every row could be read. A `note` says in words what to know of a list that is empty, partial or shorter than the API's answer.
 
-A failed search is `{ success: false, error, details }` and never an empty list. The error names the source and its reason, such as `limited`, `budget` or `timeout`, and `details.retryAt`, when it is there, says when to ask again. While the API has asked for a wait the pack sends nothing, and it never asks a photo library directly instead.
+A failed search is `{ success: false, error, details }` and never an empty list. The error names the source and its reason, such as `limited`, `budget` or `timeout`, and `details.retryAt`, when there is one, says when to ask again. An unexpected error has no `details`.
+
+Until that time the pack answers with the same failure and sends nothing. The wait covers that one question when its sources could not answer, and every read with the key after too many requests, a refused key or no answer at all. The pack never asks a photo library directly instead.
 
 ## Credits and licences
 
-- Show `credit.text`, linked to `credit.url`, beside every item you use. For an item used inside a video, put it in the written credits and never on the picture.
+- Show `credit.text`, linked to `credit.url`, beside every item you use. Inside a video, put it in the written credits and never on the picture, and skip an item whose `use.creditWhere` is `beside`.
 - Show the `notices` beside the results.
 - Keep anything else `credit` holds, such as disclaimers, and follow `use` when the item has one: whether the licence asks for the credit, where it goes, and whether the file may only be shown from its own address.
 - The `licence` names the terms and links to them. Read them before you use an item in an advertisement or on a product.
