@@ -265,6 +265,7 @@ export function buildResponseFormat(
 
   switch (input.provider) {
     case 'openai':
+    case 'bf16':
       return {
         type: 'json_schema',
         json_schema: {

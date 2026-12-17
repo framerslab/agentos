@@ -15,10 +15,12 @@ describe('vendorOf', () => {
     ['venice', 'qwen-2.5-vl', 'qwen'], ['venice', 'qwen3-235b', 'qwen'], ['venice', 'deepseek-r1-671b', 'deepseek'],
     ['venice', 'llama-3.3-70b', 'meta'], ['venice', 'meta-llama-3.3-70b', 'meta'],
     ['venice', 'mistral-31-24b', 'mistral'], ['venice', 'dolphin-mistral-24b', 'mistral'],
+    ['bf16', 'deepseek/deepseek-v4.1-flash-uncensored', 'deepseek'], ['bf16', 'qwen/qwen4-35b-a3b-uncensored', 'qwen'],
+    ['bf16', 'zai-org/glm-5.3-flash-uncensored', 'zai'], ['bf16', 'moonshotai/kimi-k3.1-pro-uncensored', 'moonshot'],
   ])('%s %s is %s', (provider, model, vendor) => {
     expect(vendorOf(provider, model)).toBe(vendor);
   });
-  it.each([['openrouter', 'openrouter/auto'], ['openrouter', 'gpt-4o'], ['groq', 'llama-3.3-70b-versatile'], ['ollama', 'llama3.2'], ['ollama', 'mistral:7b'], ['venice', 'custom-unprefixed-model']])('%s %s is unknown', (provider, model) => {
+  it.each([['openrouter', 'openrouter/auto'], ['openrouter', 'gpt-4o'], ['bf16', 'bf16/auto'], ['bf16', 'bf16/auto:fast'], ['groq', 'llama-3.3-70b-versatile'], ['ollama', 'llama3.2'], ['ollama', 'mistral:7b'], ['venice', 'custom-unprefixed-model']])('%s %s is unknown', (provider, model) => {
     expect(vendorOf(provider, model)).toBeUndefined();
   });
   it('a declared vendor wins, in any letter case and through the alias table', () => {

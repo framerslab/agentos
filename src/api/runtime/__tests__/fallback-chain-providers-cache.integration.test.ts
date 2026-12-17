@@ -22,6 +22,7 @@ import { TogetherProvider } from '../../../core/llm/providers/implementations/To
 import { MistralProvider } from '../../../core/llm/providers/implementations/MistralProvider.js';
 import { XAIProvider } from '../../../core/llm/providers/implementations/XAIProvider.js';
 import { VeniceProvider } from '../../../core/llm/providers/implementations/VeniceProvider.js';
+import { BF16Provider } from '../../../core/llm/providers/implementations/BF16Provider.js';
 import { MiniMaxProvider } from '../../../core/llm/providers/implementations/MiniMaxProvider.js';
 
 type Json = Record<string, any>;
@@ -29,7 +30,7 @@ type Json = Record<string, any>;
 /** Every variable that configures a leg of the automatic chain, cleared so only what a test sets is configured. */
 const CHAIN_VARIABLES = [
   'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
-  'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
+  'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
   'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'OPENROUTER_BASE_URL', 'REQUESTY_BASE_URL', 'MINIMAX_BASE_URL',
   'AGENTOS_ANTHROPIC_AUTO_CACHE',
 ];
@@ -41,6 +42,7 @@ const TAIL = [
   ['mistral', 'MISTRAL_API_KEY', 'mistral-large-latest', 'api.mistral.ai'],
   ['xai', 'XAI_API_KEY', 'grok-4.20-0309-non-reasoning', 'api.x.ai'],
   ['venice', 'VENICE_API_KEY', 'z-ai-glm-5-3-flash', 'api.venice.ai'],
+  ['bf16', 'BF16_API_KEY', 'deepseek/deepseek-v4.1-flash-uncensored', 'api.bf16.ai'],
   ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-4o', 'router.requesty.ai'],
   ['minimax', 'MINIMAX_API_KEY', 'MiniMax-M3.1-Flash', 'api.minimax.io'],
 ] as const;
@@ -198,6 +200,7 @@ describe('a keyed leg that cannot serve the call', () => {
     ['mistral', MistralProvider],
     ['xai', XAIProvider],
     ['venice', VeniceProvider],
+    ['bf16', BF16Provider],
     ['minimax', MiniMaxProvider],
   ] as const)("holds each tail leg's capabilities to what %s publishes for its default text model", async (providerId, Provider) => {
     route();

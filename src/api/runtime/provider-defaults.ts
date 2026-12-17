@@ -147,6 +147,10 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     text: 'z-ai-glm-5-3-flash',
     cheap: 'z-ai-glm-5-3-flash',
   },
+  bf16: {
+    text: 'deepseek/deepseek-v4.1-flash-uncensored',
+    cheap: 'qwen/qwen4-35b-a3b-uncensored',
+  },
 };
 
 /**
@@ -194,6 +198,7 @@ const AUTO_DETECT_ORDER: AutoDetectProbe[] = [
   { envKey: 'MISTRAL_API_KEY', provider: 'mistral' },
   { envKey: 'XAI_API_KEY', provider: 'xai' },
   { envKey: 'VENICE_API_KEY', provider: 'venice' },
+  { envKey: 'BF16_API_KEY', provider: 'bf16' },
   { envKey: 'REQUESTY_API_KEY', provider: 'requesty' },
   // A MiniMax key is an API key: for text it comes before the CLI binaries
   // and Ollama, as the documented order puts API keys first. For images it
@@ -270,7 +275,7 @@ const PROBE_BY_PROVIDER: Record<string, AutoDetectProbe> = Object.fromEntries(
  * one is unset, as the call that follows reads it), or whose CLI binary is on
  * PATH, or `undefined` when no recognisable runtime is present.
  *
- * Default priority: openrouter → openai → anthropic → gemini → groq → together → mistral → xai → venice → requesty →
+ * Default priority: openrouter → openai → anthropic → gemini → groq → together → mistral → xai → venice → bf16 → requesty →
  * minimax (text only) → opper → claude-code-cli → gemini-cli → ollama → the image providers, minimax last among them.
  *
  * The order can be overridden process-wide via `setProviderPriority(['anthropic', 'openai', ...])`.

@@ -17,7 +17,7 @@ const NATIVE_VENDORS: Record<string, string> = {
   mistral: 'mistral',
 };
 
-const HOST_PROVIDERS = new Set(['openrouter', 'together', 'groq']);
+const HOST_PROVIDERS = new Set(['openrouter', 'together', 'groq', 'bf16']);
 
 /** Spellings of one maker, lower-cased, mapped to one name. */
 const VENDOR_ALIASES: Record<string, string> = {
@@ -29,6 +29,7 @@ const VENDOR_ALIASES: Record<string, string> = {
   xai: 'xai',
   venice: 'venice',
   'z-ai': 'zai',
+  'zai-org': 'zai',
   zai: 'zai',
   google: 'google',
   anthropic: 'anthropic',
@@ -61,7 +62,7 @@ function isProviderOwnEndpoint(provider: string, baseUrl: string): boolean {
 
 /**
  * Whether a provider hosts other makers' models (`openrouter`, `together`,
- * `groq`), so the maker a model id names says who trained it.
+ * `groq`, `bf16`), so the maker a model id names says who trained it.
  *
  * @param provider - A provider id.
  * @returns True for a host provider.
@@ -76,12 +77,12 @@ export function normalizeVendor(name: string): string {
   return VENDOR_ALIASES[lower] ?? lower;
 }
 
-/** The maker a hosted model id names (`meta-llama/...` → `meta`), or undefined (`openrouter/auto`, no prefix). */
+/** The maker a hosted model id names (`meta-llama/...` → `meta`), or undefined (`openrouter/auto`, `bf16/auto`, no prefix). */
 export function makerOfHostedModel(model: string): string | undefined {
   const slash = model.indexOf('/');
   if (slash <= 0) return undefined;
   const prefix = model.slice(0, slash).toLowerCase();
-  if (prefix === 'openrouter') return undefined;
+  if (prefix === 'openrouter' || prefix === 'bf16') return undefined;
   return normalizeVendor(prefix);
 }
 

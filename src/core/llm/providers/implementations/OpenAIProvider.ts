@@ -412,6 +412,13 @@ export interface OpenAITransportIdentity {
    * other vendor's fields from `customModelParams`; these it keeps and sends.
    */
   vendorParamKeys?: readonly string[];
+  /**
+   * When true, `checkHealth()` queries `GET /models` rather than `GET /models/{defaultModelId}`:
+   * OpenAI-compatible hosts that expose `/models` for listing and key validation but do not serve
+   * per-model `GET /models/{id}` routes (for example `bf16.ai`) keep `defaultModelId` for key-pool
+   * billing probes while still answering health checks on `/models`.
+   */
+  healthCheckListsModels?: boolean;
 }
 
 /**
@@ -2220,7 +2227,9 @@ export class OpenAIProvider implements IProvider {
       // no default is set. No model id is assumed, since OpenAI retires them
       // (gpt-3.5-turbo on 2026-10-23).
       await this.makeApiRequest<unknown>(
-          this.defaultModelId ? `/models/${encodeURIComponent(this.defaultModelId)}` : '/models',
+          this.defaultModelId && !this.servedAs?.healthCheckListsModels
+            ? `/models/${encodeURIComponent(this.defaultModelId)}`
+            : '/models',
           'GET',
           apiKey
       );

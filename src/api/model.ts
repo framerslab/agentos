@@ -67,6 +67,7 @@ const ENV_KEY_MAP: Record<string, string> = {
   mistral: 'MISTRAL_API_KEY',
   xai: 'XAI_API_KEY',
   venice: 'VENICE_API_KEY',
+  bf16: 'BF16_API_KEY',
   stability: 'STABILITY_API_KEY',
   replicate: 'REPLICATE_API_TOKEN',
   fal: 'FAL_API_KEY',
@@ -641,7 +642,14 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
     if (slashIdx > 0) {
       const maybeProvider = opts.model.slice(0, slashIdx);
       if (PROVIDER_DEFAULTS[maybeProvider] && (!opts.provider || opts.provider === maybeProvider)) {
-        return { providerId: maybeProvider, modelId: opts.model.slice(slashIdx + 1) };
+        const rest = opts.model.slice(slashIdx + 1);
+        // BF16 smart-router aliases (`bf16/auto`, `bf16/auto:fast`, ...) are
+        // native model ids on the bf16 endpoint, not a redundant provider
+        // prefix, unless wrapping another vendor slug (`bf16/deepseek/...`).
+        if (maybeProvider === 'bf16' && !rest.includes('/')) {
+          return { providerId: 'bf16', modelId: opts.model };
+        }
+        return { providerId: maybeProvider, modelId: rest };
       }
     }
     // Plain model name with explicit provider

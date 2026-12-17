@@ -542,6 +542,7 @@ const NO_EMBEDDINGS_REASONS: ReadonlyMap<string, string> = new Map([
   ['together', 'Together AI serves no embedding model'],
   ['xai', 'xAI publishes no embeddings endpoint'],
   ['venice', 'Venice AI publishes no embeddings endpoint'],
+  ['bf16', 'bf16.ai publishes no embeddings endpoint'],
   ['minimax', 'MiniMax publishes no embedding model'],
 ]);
 

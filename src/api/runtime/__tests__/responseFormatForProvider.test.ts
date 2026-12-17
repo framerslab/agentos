@@ -42,6 +42,19 @@ describe('buildResponseFormatForProvider', () => {
     expect(rf).toEqual({ type: 'json_object' });
   });
 
+  it('bf16 + plain schema -> strict json_schema; record -> json_object', () => {
+    const strict = buildResponseFormatForProvider(
+      inputs('bf16', 'deepseek/deepseek-v4.1-flash-uncensored', plainSchema),
+    );
+    expect(strict).toMatchObject({ type: 'json_schema' });
+    expect((strict as any).json_schema.strict).toBe(true);
+    expect(
+      buildResponseFormatForProvider(
+        inputs('bf16', 'deepseek/deepseek-v4.1-flash-uncensored', recordSchema),
+      ),
+    ).toEqual({ type: 'json_object' });
+  });
+
   it('anthropic + a model with the JSON output format (Sonnet 4.6) -> marker with route json_schema', () => {
     const rf = buildResponseFormatForProvider(
       inputs('anthropic', 'claude-sonnet-4-6', plainSchema),
