@@ -2383,14 +2383,8 @@ export class OpenAIProvider implements IProvider {
       // payload model so an override to a non-reasoning model still passes them.
       const effectiveFamilyId = this.modelFamilyId(typeof payload.model === 'string' ? payload.model : modelId);
       if (isOpenAIReasoningModel(effectiveFamilyId)) {
-        if ('temperature' in payload) {
-          delete payload.temperature;
-          log.debug('llm.option_ignored', { provider: this.eventProvider, reason: 'reasoning_model_no_temperature' });
-        }
-        if ('top_p' in payload) {
-          delete payload.top_p;
-          log.debug('llm.option_ignored', { provider: this.eventProvider, reason: 'reasoning_model_no_top_p' });
-        }
+        delete payload.temperature;
+        delete payload.top_p;
       }
     }
 
@@ -2622,14 +2616,8 @@ export class OpenAIProvider implements IProvider {
     // even when supplied through customModelParams.
     const effectiveResponsesFamilyId = this.modelFamilyId(typeof payload.model === 'string' ? payload.model : modelId);
     if (isOpenAIReasoningModel(effectiveResponsesFamilyId)) {
-      if ('temperature' in payload) {
-        delete payload.temperature;
-        log.debug('llm.option_ignored', { provider: this.eventProvider, reason: 'reasoning_model_no_temperature' });
-      }
-      if ('top_p' in payload) {
-        delete payload.top_p;
-        log.debug('llm.option_ignored', { provider: this.eventProvider, reason: 'reasoning_model_no_top_p' });
-      }
+      delete payload.temperature;
+      delete payload.top_p;
     }
     if (overrideMessages) delete payload.messages;
     // Chat keys Responses has no parameter for (`stop`, the penalties, `seed`,
