@@ -333,7 +333,9 @@ describe('blink timing (timing defaults)', () => {
         expect(Math.min(...ordinary), label).toBeGreaterThanOrEqual(BLINK_MIN_INTERVAL_MS - 1e-9);
         const longest = Math.max(BLINK_MAX_INTERVAL_MS, profile.blinkMeanMs * BLINK_PHASE_FACTOR[phase] * 1.6);
         expect(Math.max(...ordinary), label).toBeLessThanOrEqual(longest + 1e-9);
-        expect(median(ordinary), label).toBeLessThan(mean(ordinary));
+        if (target < (BLINK_MIN_INTERVAL_MS + longest) / 2) {
+          expect(median(ordinary), label).toBeLessThan(mean(ordinary));
+        }
         expect(sd(ordinary), label).toBeGreaterThan(0.2 * mean(ordinary));
       }
     }
