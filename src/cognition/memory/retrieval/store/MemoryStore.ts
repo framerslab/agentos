@@ -1921,6 +1921,7 @@ export class MemoryStore {
 
   /** Files `trace` in the cache and tells the listeners whether the store now serves it. */
   private cacheTrace(trace: MemoryTrace): void {
+    this.applyDurableQuarantine(trace);
     this.traceCache.set(trace.id, trace);
     this.indexSupersessionLinks(trace);
     this.notifyServing(trace);
@@ -1958,10 +1959,14 @@ export class MemoryStore {
     }
   }
 
-  /** Keep the marker on the actual cached object, which graph and supersession passes also read by ID. */
-  private applyDurableQuarantine(trace: MemoryTrace, row: MemoryTraceRow): void {
-    if (!isQuarantinedFromSemanticPromotion(row) || isQuarantinedFromSemanticPromotion(trace)) return;
-    trace.tags = [...trace.tags, PREMISE_QUARANTINE_TAG];
+  /** A policy refresh can change personalization, but a held episode cannot establish facts or permissions. */
+  private applyDurableQuarantine(trace: MemoryTrace, row?: MemoryTraceRow): void {
+    if (!isQuarantinedFromSemanticPromotion(trace)) {
+      if (!row || !isQuarantinedFromSemanticPromotion(row)) return;
+      // Graph and supersession passes read this same object by ID.
+      trace.tags = [...trace.tags, PREMISE_QUARANTINE_TAG];
+    }
+    if (trace.policy?.usableForAuthorization === false && trace.policy.usableForFactClaim === false) return;
     trace.policy = {
       usableForPersonalization: false,
       ...trace.policy,
@@ -2645,9 +2650,10 @@ export class MemoryStore {
               return;
             }
             const statement = rowStatementOf(current);
-            // A row stored again without a policy holds none: the trace is read as a load of the row reads it.
+            // The row replaces the old policy. A hold still restricts even a row with no policy.
             if (statement.policy) trace.policy = { ...statement.policy };
             else delete trace.policy;
+            this.applyDurableQuarantine(trace, current);
             if (statement.provenance) trace.provenance = { ...statement.provenance };
             const currentMeta = parseTraceMetadata(current.metadata);
             applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(currentMeta));
@@ -2996,6 +3002,7 @@ export class MemoryStore {
     } as MemoryTrace;
     const filing = filingInMetadata(meta);
     if (filing) trace.filing = filing;
+    this.applyDurableQuarantine(trace, row);
     applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(meta));
     this.indexSupersessionLinks(trace);
     syncedDecayStates.set(trace, decay);
@@ -3731,6 +3738,7 @@ export class MemoryStore {
               } as MemoryTrace);
 
             if (!cached && row && Number(row.deleted ?? 0) === 0) {
+              this.applyDurableQuarantine(trace, row);
               applySupersessionFieldsToTrace(
                 trace,
                 parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
@@ -6475,6 +6483,7 @@ export class MemoryStore {
             scopeId,
           } as MemoryTrace);
 
+        if (!cached) this.applyDurableQuarantine(trace, row);
         if (!cached && row && Number(row.deleted ?? 0) === 0) {
           applySupersessionFieldsToTrace(
             trace,

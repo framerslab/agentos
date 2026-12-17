@@ -32,6 +32,43 @@ async function insertVectorlessRow(brain: Brain, id: string, content: string, at
 }
 
 describe.each(ENGINES)('loadTracesForRecall on %s', (_engine, open) => {
+  it('keeps a held episode restricted when another writer replaces or removes its policy', async () => {
+    const db = await open();
+    const store = await storeOver(db.brain, new FlatEmbedder());
+    const reader = await storeOver(null, new FlatEmbedder());
+    try {
+      const tags = ['user', 'premise:quarantined'];
+      const restricted = { usableForAuthorization: false, usableForFactClaim: false };
+      await store.store(trace('held', 'A disputed pass.', {
+        type: 'episodic', tags, policy: { ...restricted, usableForPersonalization: false },
+      }));
+      const row = await db.brain.get<{ metadata: string }>(
+        'SELECT metadata FROM memory_traces WHERE brain_id = ? AND id = ?', [db.brain.brainId, 'held'],
+      );
+      const original = JSON.parse(row!.metadata);
+      const replacePolicy = (policy?: Record<string, boolean>) =>
+        db.brain.run('UPDATE memory_traces SET metadata = ? WHERE brain_id = ? AND id = ?', [
+          JSON.stringify({ ...original, policy }), db.brain.brainId, 'held',
+        ]);
+      await replacePolicy({ usableForAuthorization: true, usableForFactClaim: true, usableForPersonalization: true });
+      reader.setBrain(await db.reopen());
+      for (const source of [store, reader]) {
+        const loaded = await source.loadTracesForRecall(['held']);
+        expect(loaded.traces.get('held')).toMatchObject({
+          tags, policy: { ...restricted, usableForPersonalization: true },
+        });
+      }
+      await replacePolicy();
+      const refreshed = await store.loadTracesForRecall(['held']);
+      expect(refreshed.traces.get('held')).toMatchObject({ tags, policy: restricted });
+      expect(store.getTrace('held')?.policy).toMatchObject(restricted);
+    } finally {
+      reader.dispose();
+      store.dispose();
+      await db.close();
+    }
+  });
+
   it('never serves a stale clean copy after a durable tag or metadata quarantine', async () => {
     const db = await open();
     const store = await storeOver(db.brain, new FlatEmbedder());
