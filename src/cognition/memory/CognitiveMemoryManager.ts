@@ -1440,6 +1440,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     this.ensureInitialized();
     // The call's own time: the recall reads it, and the block's lines are dated from it.
     const at = eventTimeOf(options.at, 'CognitiveMemoryManager.assembleForPrompt');
+    const frozenNow = at ?? Date.now();
     // Under `recall.capture: 'off'` the assembly takes no timings and builds no capture.
     const captureMode = this.recallCaptureMode();
     const capturing = captureMode !== 'off';
@@ -1581,7 +1582,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           types: effectiveOptions.types,
           minConfidence: effectiveOptions.minConfidence,
           after: effectiveOptions.timeRange?.after,
-          now: at ?? Date.now(),
+          now: frozenNow,
           includeSuperseded,
           usableFor:
             effectiveOptions.usableFor === undefined
@@ -1623,7 +1624,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       observationNotes: [], // Filled externally by the GMI turn loop
       captureRecallEntries: textTraces !== undefined,
       // Kept with the input, so a rendering again for a smaller budget dates its lines as this one does.
-      ...(at !== undefined ? { now: at } : {}),
+      now: frozenNow,
+      isolateStaticPrefix: options.isolateStaticPrefix,
+      staticPrefixMaxTokens: options.staticPrefixMaxTokens,
       // Kept too, so a rendering again names a line's speaker as this one does.
       ...(options.person ? { person: { ...options.person } } : {}),
       speakerLabelStyle: this.config.recall?.speakerLabelStyle,

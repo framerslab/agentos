@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
   CacheDiagnostics,
 } from '../IProvider';
+import { anthropicToolResult } from '../anthropicContent';
 import { requestedModel } from '../responseModel';
 import { stripParamsForAnthropic } from '../openrouter-only-params';
 import { AnthropicProviderError } from '../errors/AnthropicProviderError';
@@ -2726,7 +2727,7 @@ export class AnthropicProvider implements IProvider {
       : anthropicMessages.length;
     const explicitTail =
       options.cache && typeof options.cache === 'object' ? options.cache.tail : undefined;
-    const writeTail = explicitTail !== undefined ? explicitTail : wireMessageCount > 1;
+    const writeTail = !options.strictPrefixCache && (explicitTail !== undefined ? explicitTail : wireMessageCount > 1);
     const cacheCaps = resolveCacheCapabilities(capabilityModelId);
     if (options.cache === false) {
       // customModelParams passthrough ran above and may have injected ANY
@@ -3288,6 +3289,12 @@ export class AnthropicProvider implements IProvider {
       if (typeof msg.content === 'string' && msg.content) {
         content.push({ type: 'text', text: msg.content });
       }
+      // A history breakpoint turns a string into a marked text part.
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part.type === 'text' && 'text' in part) content.push({ ...part, type: 'text', text: part.text });
+        }
+      }
       // Add tool_use blocks
       for (const tc of msg.tool_calls) {
         let parsedInput: Record<string, unknown>;
@@ -3310,17 +3317,7 @@ export class AnthropicProvider implements IProvider {
 
     // --- Tool result messages ---
     if (msg.role === 'tool') {
-      const resultContent = typeof msg.content === 'string'
-        ? msg.content
-        : JSON.stringify(msg.content ?? '');
-      return {
-        role: 'user',
-        content: [{
-          type: 'tool_result',
-          tool_use_id: msg.tool_call_id ?? 'unknown',
-          content: resultContent,
-        }],
-      };
+      return { role: 'user', content: [anthropicToolResult(msg)] };
     }
 
     // --- Assistant text turn that carries thinking ---
