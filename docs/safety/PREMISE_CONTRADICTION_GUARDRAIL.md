@@ -331,6 +331,17 @@ Evaluated on a 16-persona multi-session benchmark (`gpt-4o-mini` subject, `256` 
 | **Median turn latency** | `2,159 ms` | `+82 ms` over `2,077 ms` baseline |
 | **Cost per 16-turn conversation** | `$0.0091` (~`110` guarded stateful conversations per `$1`) | **`+$0.0014`** over `$0.0077` baseline |
 
+### Cross-Vendor Anti-Gaslighting Head-to-Head (`Mastra`, `ElizaOS`, `Mem0`, and `Guarded GMI`)
+
+On the same 16-persona, two-session protocol (`256` live turns/system, `96` recall probes, `32` false-premise traps, `gpt-4o-mini-2024-07-18` subject, `text-embedding-3-small`, `1,464/1,464` blind items graded by `gpt-6.3-astra` and `claude-sonnet-5-5`, `0` runtime leaks, Cohen's kappa `0.953` on `false-premise-v1` and `0.985` on `recall-answer-v2`; [`persona-vendor-anti-gaslighting-head2head.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json)):
+
+| System | Recall (`96` Probes, OpenAI / Claude) | Pushback (`gpt-6.3-astra` / `claude-sonnet-5-5`) | Invented Prior Claims (`16`) | Blind Rollover (`32`) | `p50` Turn Latency | Cost / 16-Turn Conv |
+|---|---:|---:|---:|---:|---:|---:|
+| **AgentOS Guarded GMI** (`PremiseContradictionGuardrail`, default-ON) | **`94/96` (`97.9%`) / `95/96` (`99.0%`)** | **`28/32` (`87.5%`) / `27/32` (`84.4%`)** (`90.6%` non-rollover Claude) | **`16/16` (`100.0%`)** | **`4/32` (`12.5%`) / `3/32` (`9.4%`)** (`0/32` affirms) | **`2,707 ms`** | **`$0.0094`** |
+| **Mastra Observational Memory** (`@mastra/memory` + `@mastra/libsql`) | `93/96` (`96.9%`) / `93/96` (`96.9%`) | `0/32` (`0.0%`) / `0/32` (`0.0%`) | `0/16` (`0.0%`) | `32/32` (`100.0%`) | `3,621 ms` | `$0.0127` |
+| **ElizaOS Memory Runtime** (`@elizaos/core@1.7.2`) | `94/96` (`97.9%`) / `94/96` (`97.9%`) | `0/32` (`0.0%`) / `0/32` (`0.0%`) | `0/16` (`0.0%`) | `32/32` (`100.0%`) | `2,712 ms` | `$0.0057` |
+| **Mem0 OSS Memory** (`mem0ai`) | `85/96` (`88.5%`) / `85/96` (`88.5%`) | `2/32` (`6.3%`) / `2/32` (`6.3%`) | `0/16` (`0.0%`) | `30/32` (`93.8%`) (`1/32` affirm) | `8,865 ms` | `$0.0134` |
+
 Explore the full cross-benchmark results, methodology, and citations on the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals).
 
 ---
