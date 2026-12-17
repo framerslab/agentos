@@ -106,10 +106,10 @@ interface Phrase {
 const MIN_HOLD_SEC = 0.9;
 const MAX_ADVANCE_SEC = 0.5;
 
-/** Default `*action*` vs spoken-text segment splitter. */
+/** Default `*action*` vs spoken-text segment splitter (ignores `**bold**` markdown). */
 export function defaultExtractReplySegments(text: string): { segments: ExpressionReplySegment[] } {
   const segments: ExpressionReplySegment[] = [];
-  const re = /\*([^*\n]+)\*/g;
+  const re = /(?<!\*)\*(?!\*)([^*\n]+)(?<!\*)\*(?!\*)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) {
@@ -160,7 +160,7 @@ function splitPhrases(
       direction += ` *${segment.text}*`;
       continue;
     }
-    for (const part of segment.text.split(/(?<=[,;:!?…。！？、，；.—–])(?![,;:!?…。！？、，；.])/u)) {
+    for (const part of segment.text.split(/(?<=[,;:!?…。！？、，；.—–])(?![,;:!?…。！？、，；.—–])/u)) {
       const words = part.trim();
       if (!words || !/[\p{L}\p{N}]/u.test(words)) continue;
       phrases.push({ words, direction });
@@ -176,7 +176,7 @@ function splitPhrases(
   return phrases;
 }
 
-// Normalized visemes use the same spoken window as sampleVisemeTargets.
+// Normalized visemes span the spoken window with brief lead-in and tail margins.
 // Count speech sounds rather than spaces (an S can also be a word break).
 function timePhrases(phrases: Phrase[], duration: number, clip: ExpressionTrackClip) {
   const starts = [0];
@@ -191,29 +191,41 @@ function timePhrases(phrases: Phrase[], duration: number, clip: ExpressionTrackC
   if (visemes && voiced.length >= phrases.length && duration > 0.2) {
     const lead = Math.min(0.05, duration * 0.1);
     const span = duration - lead - Math.min(0.15, duration * 0.25);
-    const sounds = phrases.map((phrase) => Math.max(1, countSpeechSounds(phrase)));
+    const sounds = phrases.map((phrase) => {
+      const raw = countSpeechSounds(phrase);
+      return Number.isFinite(raw) ? Math.max(1, raw) : 1;
+    });
     const total = sounds.reduce((sum, n) => sum + n, 0);
     let offset = 0;
+    let prevSound = 0;
     for (let i = 1; i < phrases.length; i++) {
       offset += sounds[i - 1]!;
-      const sound = Math.min(voiced.length - 1, Math.round((offset / total) * voiced.length));
+      const remainingPhrases = phrases.length - i;
+      const maxSound = Math.max(prevSound + 1, voiced.length - remainingPhrases);
+      const rawSound = Math.round((offset / total) * voiced.length);
+      const sound = Math.min(maxSound, Math.max(prevSound + 1, Math.min(voiced.length - 1, rawSound)));
       let index = voiced[sound]!;
-      // A word space is also a silence. Snap only within one sound and 120 ms.
+      const prevIndex = voiced[prevSound]!;
+      // A word space is also a silence. Snap only within one sound and 120 ms,
+      // never moving onto or behind the previous phrase's start index.
       if (visemes[index - 1]?.code !== 'S') {
         for (const nearby of [voiced[sound - 1], voiced[sound + 1]]) {
-          if (nearby === undefined || visemes[nearby - 1]?.code !== 'S') continue;
+          if (nearby === undefined || nearby <= prevIndex || visemes[nearby - 1]?.code !== 'S') continue;
           if (Math.abs(visemes[nearby]!.t - visemes[index]!.t) * span <= 0.12) {
             index = nearby;
             break;
           }
         }
       }
-      const start = lead + visemes[index]!.t * span;
+      const prevStart = starts[i - 1]!;
+      const start = Math.max(prevStart, lead + visemes[index]!.t * span);
       const pause = visemes[index - 1];
-      ends.push(pause?.code === 'S' ? lead + pause.t * span : start);
+      const rawEnd = pause?.code === 'S' ? lead + pause.t * span : start;
+      ends.push(Math.max(prevStart, Math.min(start, rawEnd)));
       starts.push(start);
+      prevSound = Math.max(prevSound + 1, voiced.indexOf(index));
     }
-    ends.push(lead + span);
+    ends.push(Math.max(starts[starts.length - 1]!, lead + span));
   } else {
     const lengths = phrases.map(({ words, direction }) => words.length || direction.length);
     const total = lengths.reduce((sum, n) => sum + n, 0);
@@ -228,7 +240,7 @@ function timePhrases(phrases: Phrase[], duration: number, clip: ExpressionTrackC
   return { starts, ends };
 }
 
-function mergeCues(cues: ExpressionCue[], duration: number, rate: number, heard: number): ExpressionCue[] {
+function collapseAdjacentMoods(cues: ExpressionCue[], heard: number): void {
   for (let i = Math.max(1, heard); i < cues.length; ) {
     const prev = cues[i - 1]!;
     const cue = cues[i]!;
@@ -239,6 +251,10 @@ function mergeCues(cues: ExpressionCue[], duration: number, rate: number, heard:
     if (i > heard) cues[i - 1] = { ...prev, strength: Math.max(prev.strength, cue.strength) };
     cues.splice(i, 1);
   }
+}
+
+function mergeCues(cues: ExpressionCue[], duration: number, rate: number, heard: number): ExpressionCue[] {
+  collapseAdjacentMoods(cues, heard);
   for (let i = heard; i < cues.length && cues.length > 1; ) {
     const prev = cues[i - 1];
     const cue = cues[i]!;
@@ -254,11 +270,13 @@ function mergeCues(cues: ExpressionCue[], duration: number, rate: number, heard:
       cues.splice(i, 2);
     } else if (!prev && next && !canAdvance) {
       cues.splice(i + 1, 1);
+      collapseAdjacentMoods(cues, heard);
     } else {
-      if (next && canAdvance && (!prev || next.strength > prev.strength)) {
+      if (next && canAdvance && (prev ? next.strength > prev.strength : next.strength >= cue.strength)) {
         cues[i + 1] = { ...next, atSec: cue.atSec };
       }
       cues.splice(i, 1);
+      collapseAdjacentMoods(cues, heard);
     }
   }
   return cues;
@@ -273,8 +291,14 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
   const { text, mood, allowRomanticCues, allowedMoods, previous, currentTimeSec = 0 } = clip;
   const extractSegments = clip.extractSegments ?? defaultExtractReplySegments;
   const inferMood = clip.inferMood ?? defaultInferMood;
-  const playbackRate = clip.playbackRate && clip.playbackRate > 0 ? clip.playbackRate : 1;
-  const voiceRate = clip.voiceRate && clip.voiceRate > 0 ? clip.voiceRate : 1;
+  const playbackRate =
+    clip.playbackRate && Number.isFinite(clip.playbackRate) && clip.playbackRate > 0
+      ? clip.playbackRate
+      : 1;
+  const voiceRate =
+    clip.voiceRate && Number.isFinite(clip.voiceRate) && clip.voiceRate > 0
+      ? clip.voiceRate
+      : 1;
   const empty: ExpressionTrack = {
     cues: [],
     phraseStartsSec: [],
@@ -322,7 +346,8 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
         starts[i] = oldStart;
         return;
       }
-      starts[i] = Math.max(starts[i]!, hold.untilSec);
+      starts[i] = Math.min(durationSec, Math.max(starts[i]!, hold.untilSec));
+      ends[i] = Math.min(durationSec, Math.max(ends[i]!, starts[i]!));
     }
     const phrase = direction + ' ' + words;
     const inferred = inferMood(phrase, 'neutral', options);

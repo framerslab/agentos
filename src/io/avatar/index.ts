@@ -3,8 +3,10 @@
  *
  * Realtime-avatar seam: provider-agnostic control plane
  * ({@link IAvatarProvider}: session minting, and face creation from a
- * portrait), discovery catalog, and the Simli implementation
- * (client-delegated handle + server-driven WS/WebRTC session).
+ * portrait), discovery catalog, the Simli implementation (client-delegated
+ * handle + server-driven WS/WebRTC session), and pure DOM-free client
+ * expression/upper-face scheduling ({@link buildExpressionTrack},
+ * {@link stepUpperFace}).
  */
 
 export type {

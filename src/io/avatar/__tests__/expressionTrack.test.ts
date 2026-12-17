@@ -105,4 +105,66 @@ describe('buildExpressionTrack', () => {
     expect(rebuilt.hold).toBeDefined();
     expect(rebuilt.hold!.untilSec).toBeCloseTo(0.5 + 0.4 * 1.5, 5);
   });
+
+  it('ignores markdown bold double-asterisks in defaultExtractReplySegments', () => {
+    const { segments } = defaultExtractReplySegments('This is **very important** news.');
+    expect(segments).toEqual([{ text: 'This is **very important** news.', isAction: false }]);
+  });
+
+  it('never emits adjacent duplicate moods when pruning a short opening cue', () => {
+    const track = buildExpressionTrack({
+      text: 'Wait! Clever! Wait!',
+      durationSec: 2.5,
+      playbackRate: 1,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      inferMood: sampleInferMood,
+    });
+    for (let i = 1; i < track.cues.length; i++) {
+      expect(track.cues[i]!.mood).not.toBe(track.cues[i - 1]!.mood);
+    }
+  });
+
+  it('keeps viseme-aligned phrase bounds monotonic even under skewed sound counts or NaN', () => {
+    const visemes: ExpressionVisemeCue[] = [
+      { t: 0.0, code: 'A' },
+      { t: 0.05, code: 'S' },
+      { t: 0.1, code: 'E' },
+      { t: 0.25, code: 'L' },
+      { t: 0.4, code: 'O' },
+      { t: 0.6, code: 'M' },
+      { t: 0.8, code: 'E' },
+    ];
+    const counts = [1, 1, 10];
+    let idx = 0;
+    const track = buildExpressionTrack({
+      text: 'One. Two. Three four five six seven eight nine ten.',
+      durationSec: 4.0,
+      visemes,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      countSpeechSounds: () => counts[idx++] ?? Number.NaN,
+    });
+    expect(track.phraseStartsSec).toHaveLength(3);
+    expect(track.phraseEndsSec).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(track.phraseEndsSec[i]!).toBeGreaterThanOrEqual(track.phraseStartsSec[i]!);
+      if (i > 0) {
+        expect(track.phraseStartsSec[i]!).toBeGreaterThanOrEqual(track.phraseStartsSec[i - 1]!);
+      }
+    }
+  });
+
+  it('guards non-finite playbackRate and voiceRate safely', () => {
+    const track = buildExpressionTrack({
+      text: 'Steady pacing here.',
+      durationSec: 2.0,
+      playbackRate: Number.POSITIVE_INFINITY,
+      voiceRate: Number.POSITIVE_INFINITY,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+    });
+    expect(track.playbackRate).toBe(1);
+    expect(Number.isFinite(track.durationSec)).toBe(true);
+  });
 });

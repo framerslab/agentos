@@ -57,9 +57,9 @@ import {
  * curves, saccades, gaze phases, smirk side-glance, and waiting look rules.
  */
 
-const PORTRAIT = '/api/v1/companions/c-1/portrait.png';
-const SEED = upperFaceSeed(PORTRAIT, 0, 7660);
-const SECOND_SEED = upperFaceSeed(PORTRAIT, 0, 7661);
+const PORTRAIT = '/avatars/portrait-a.png';
+const SEED = upperFaceSeed(PORTRAIT, 0, 101);
+const SECOND_SEED = upperFaceSeed(PORTRAIT, 0, 102);
 const PROFILES = UPPER_FACE_MOOD_PROFILES;
 const NEUTRAL_BLINK_MS = PROFILES.neutral.blinkMs;
 
@@ -223,10 +223,10 @@ function expectHeldBetweenMoves(r: Recorded): number {
   return held;
 }
 
-describe('the blink curve (build note 2)', () => {
+describe('the blink curve (timing defaults)', () => {
   it('closes over the first 31% of a blink, accelerating, holds it shut for 8% and opens over the rest with a slower tail', () => {
     expect(BLINK_CLOSE_SHARE + BLINK_CLOSED_SHARE + BLINK_OPEN_SHARE).toBeCloseTo(1, 12);
-    // Build note 2's own numbers at its 260 ms length.
+    // timing defaults
     expect(260 * BLINK_CLOSE_SHARE).toBeCloseTo(80, 9);
     expect(260 * BLINK_CLOSED_SHARE).toBeCloseTo(20, 9);
     expect(260 * BLINK_OPEN_SHARE).toBeCloseTo(160, 9);
@@ -285,7 +285,7 @@ describe('the blink curve (build note 2)', () => {
   });
 
   it('draws every blink fully closed at least once, at 30, 60 and 120 Hz', () => {
-    // Failing input (the cold review): a 20 ms closed moment and a 33 ms frame step missed it two blinks in five.
+    // Regression: a 20 ms closed moment and a 33 ms frame step missed it two blinks in five.
     for (const profile of [PROFILES.neutral, PROFILES.nervous] as const) {
       for (const hz of [30, 60, 120]) {
         const r = record(SEED, hz, 5 * 60_000, () => ({ activity: 'idle', profile }), { keepFrames: true });
@@ -300,7 +300,7 @@ describe('the blink curve (build note 2)', () => {
   });
 });
 
-describe('blink timing (build note 3 on the tone table)', () => {
+describe('blink timing (timing defaults)', () => {
   /** The table's mean gap between closures at rest; the nervous mood's counts its doubles. */
   function tableGap(profile: UpperFaceMoodProfile): number {
     return profile === PROFILES.nervous ? 1600 : profile.blinkMeanMs;
@@ -377,7 +377,7 @@ describe('blink timing (build note 3 on the tone table)', () => {
   });
 
   it('holds the eyes open for the first 1.2 s of surprise', () => {
-    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 7660)]) {
+    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 101)]) {
       const r = record(seed, 60, 40_000, (t) => ({
         activity: 'idle',
         profile: t >= 10_000 ? PROFILES.surprised : PROFILES.neutral,
@@ -490,7 +490,7 @@ describe('blink timing (build note 3 on the tone table)', () => {
   });
 });
 
-describe('a blink a host asks for (build note 3: one request entry point)', () => {
+describe('a blink a host asks for (timing defaults)', () => {
   it('shows an unseen peak even when a permitted frame step passes the entire reopening', () => {
     const state = createUpperFaceState(0);
     const input = { ...BASE, profile: PROFILES.nervous };
@@ -566,7 +566,7 @@ describe('a blink a host asks for (build note 3: one request entry point)', () =
   });
 });
 
-describe('fast held eye movements (build note 5)', () => {
+describe('fast held eye movements (timing defaults)', () => {
   it('jumps in 33 to 67 ms, longer for a longer jump, and holds dead still between jumps', () => {
     expect(saccadeDurationMs(0.05)).toBe(SACCADE_MIN_MS);
     expect(saccadeDurationMs(3)).toBe(SACCADE_MAX_MS);
@@ -582,7 +582,7 @@ describe('fast held eye movements (build note 5)', () => {
   });
 
   it('starts two jumps at least 150 ms apart, whatever comes together', () => {
-    // Failing inputs (the cold review): the first token 20 ms into the look, a pause 50 ms after
+    // Regression: the first token 20 ms into the look, a pause 50 ms after
     // a carried look ends, a draft typed during a look away; each made an out-and-back twitch.
     const busy: Timeline = (t) => {
       const cycle = t % 9000;
@@ -593,7 +593,7 @@ describe('fast held eye movements (build note 5)', () => {
       if (cycle < 8000) return { ...speech(0, 1e9, { pauseEveryMs: 500 })(t), speechRemainingMs: 8003 - cycle };
       return { activity: Math.floor(t / 300) % 2 === 1 ? 'listening' : 'idle' };
     };
-    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 2, 7660)]) {
+    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 2, 101)]) {
       const r = record(seed, 60, 3 * 60_000, busy);
       expect(r.shifts.length).toBeGreaterThan(40);
       for (let i = 1; i < r.shifts.length; i += 1) {
@@ -623,7 +623,7 @@ describe('fast held eye movements (build note 5)', () => {
   });
 
   it("moves to a mood's gaze tendency by a jump, never a glide", () => {
-    // Failing input (the cold review): 'thoughtful' at rest, then speech; the eyes glided 0.35
+    // Regression: 'thoughtful' at rest, then speech; the eyes glided 0.35
     // over 450 ms, and a mood change glided over 800 ms.
     const thoughtful = { moodGazeX: 0.32, moodGazeY: -0.3 };
     const r = record(
@@ -676,7 +676,7 @@ describe('fast held eye movements (build note 5)', () => {
   });
 
   it('darts in the nervous mood: short holds and small quick looks, still between them', () => {
-    // Failing input (the cold review): the nervous darts were page-clock sine waves on the gaze.
+    // Regression: the nervous darts were page-clock sine waves on the gaze.
     const r = record(SEED, 60, 5 * 60_000, () => ({ activity: 'idle', profile: PROFILES.nervous }), {
       keepFrames: true,
     });
@@ -701,7 +701,7 @@ describe('fast held eye movements (build note 5)', () => {
   });
 });
 
-describe('gaze that follows a conversation (build note 6)', () => {
+describe('gaze that follows a conversation (timing defaults)', () => {
   it('while speaking holds the viewer about 3 s, looks aside 0.4 to 0.9 s, at least 2.5 s apart, and holds the last 2 s of the turn', () => {
     const end = 10 * 60_000;
     const r = record(SEED, 60, end, speech(0, end), {
@@ -737,7 +737,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
   });
 
   it('keeps looking aside through a reply narrated as several clips', () => {
-    // Failing input (the cold review): clips of 3 s, 3 s and 12 s, audible throughout. The rule for
+    // Regression: clips of 3 s, 3 s and 12 s, audible throughout. The rule for
     // a turn's last two seconds fired at every clip's end and held the viewer for the rest of the reply.
     const clip = (t: number, endMs: number, last: boolean): Partial<UpperFaceInput> => ({
       activity: 'speaking',
@@ -748,7 +748,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
     });
     const reply: Timeline = (t) =>
       t < 3000 ? clip(t, 3000, false) : t < 6000 ? clip(t, 6000, false) : t < 18_000 ? clip(t, 18_000, true) : idle(t);
-    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 7660)]) {
+    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 101)]) {
       const r = record(seed, 60, 22_000, reply, {
         onFrame: (_, state) => expect(Number.isFinite(state.holdEndMs)).toBe(true),
       });
@@ -860,7 +860,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
   });
 
   it('counts the contact already held when speech ends, so a reply never ends in a long stare', () => {
-    // Failing input (the cold review): a fresh idle hold of up to 5 s began when speech stopped,
+    // Regression: a fresh idle hold of up to 5 s began when speech stopped,
     // on top of the contact held through the reply's last stretch.
     // Listening from the start (holds of 6 s or more), a reply of 2.8 s marked as the turn's last
     // (too short for a look aside), then idle.
@@ -870,7 +870,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
         : t < 7800
           ? { activity: 'speaking', speaking: true, audible: true, speechRemainingMs: 7803 - t, speechEndsTurn: true }
           : { activity: 'idle' };
-    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 7660)]) {
+    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 101)]) {
       const r = record(seed, 60, 12_000, turn);
       const aways = r.shifts.filter((s) => Math.hypot(s.x, s.y) > 0.2);
       expect(aways.filter((a) => a.at < 7800)).toHaveLength(0);
@@ -880,8 +880,8 @@ describe('gaze that follows a conversation (build note 6)', () => {
   });
 
   it('keeps the hold it was in when the person starts typing', () => {
-    // Failing input (the cold review): the first typed letter drew a fresh 6 to 10 s listening hold.
-    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 7660)]) {
+    // Regression: the first typed letter drew a fresh 6 to 10 s listening hold.
+    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 101)]) {
       const alone = record(seed, 60, 8000, idle);
       const typing = record(seed, 60, 8000, (t) => ({ activity: t >= 600 ? 'listening' : 'idle' }));
       expect(typing.shifts[0]!.at).toBe(alone.shifts[0]!.at);
@@ -890,7 +890,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
   });
 
   it('takes no turn from a draft: no blink and no jump to the viewer as it fills or clears', () => {
-    // Failing input (the cold review): typing the first letter blinked and snapped a look away back.
+    // Regression: typing the first letter blinked and snapped a look away back.
     const toggles = Array.from({ length: 92 }, (_, i) => (i + 1) * 1300);
     const typing: Timeline = (t) => ({ activity: Math.floor(t / 1300) % 2 === 1 ? 'listening' : 'idle' });
     const r = record(SEED, 60, 120_000, typing);
@@ -918,7 +918,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
 
   it('a one-word reply does not flick away and back', () => {
     for (const endsTurn of [true, false]) {
-      for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 7660)]) {
+      for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 101)]) {
         // Contact held since the face opened, then a 0.8 s reply.
         const r = record(seed, 60, 6000, (t) => (t < 1100 ? idle(t) : speech(1100, 1900, { endsTurn })(t)));
         expect(r.shifts.filter((s) => s.at >= 1100 && s.at < 1900 && Math.abs(s.x) > 0.05)).toHaveLength(0);
@@ -956,7 +956,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
   });
 
   it("turns the eyes once to a smirk's side and back, as two held jumps", () => {
-    // Failing input (the cold review merge): the smirk's glance was a sine added to the gaze.
+    // Regression: the smirk's glance was a sine added to the gaze.
     const r = record(
       SEED,
       120,
@@ -982,7 +982,7 @@ describe('gaze that follows a conversation (build note 6)', () => {
   });
 });
 
-describe('one waiting look (build note 4)', () => {
+describe('one waiting look (timing defaults)', () => {
   it('draws a fresh delay on mount, even when the first frame already has a pending reply', () => {
     const entries = [0, 1].map((seed) => {
       const brief = record(seed, 120, 1000, (t) => ({ replyPending: t < 150 }));
@@ -1072,9 +1072,9 @@ describe('one waiting look (build note 4)', () => {
   });
 
   it('turns a look barely begun back unseen, and otherwise shows it at least 450 ms', () => {
-    // Failing input (the cold review): pending from 1000 to 1320 ms, then speech; the eyes jumped up
+    // Regression: pending from 1000 to 1320 ms, then speech; the eyes jumped up
     // and back within 100 ms.
-    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 7660), upperFaceSeed(PORTRAIT, 2, 7660)]) {
+    for (const seed of [SEED, SECOND_SEED, upperFaceSeed(PORTRAIT, 1, 101), upperFaceSeed(PORTRAIT, 2, 101)]) {
       const probe = record(seed, 1000, 2000, pendingFor(10_000, thinking));
       const start = probe.shifts.find((s) => s.at > 1000)!.at;
       const cutAfter = (ms: number): Timeline => {
@@ -1118,7 +1118,7 @@ describe('one waiting look (build note 4)', () => {
   });
 
   it("gives a Send after the character's voice its own look, though no typing was seen", () => {
-    // Failing input (the cold review): the person typed during the voice and sent at 8 s; speaking
+    // Regression: the person typed during the voice and sent at 8 s; speaking
     // hid the draft from the face, so the second wait counted as the same turn and showed no look.
     const turn: Timeline = (t) => {
       if (t < 1000) return { activity: 'idle' };
@@ -1134,7 +1134,7 @@ describe('one waiting look (build note 4)', () => {
   });
 
   it('with the host flag, holds one look from Send to the voice: mouthed text does not end it', () => {
-    // Failing input (the cold review): the first streamed words ended the look at once, so the voice
+    // Regression: the first streamed words ended the look at once, so the voice
     // preparation after them showed a stare and the carry into a long reply never happened.
     const turn: Timeline = (t) => {
       if (t < 1000) return { activity: 'idle', replyPending: false };
@@ -1157,7 +1157,7 @@ describe('one waiting look (build note 4)', () => {
   });
 
   it('resumes after a hidden stretch at the reply, with no waiting look replayed', () => {
-    // Failing input (the cold review): back after 60 s with a clip 5 s from its end, the face took
+    // Regression: back after 60 s with a clip 5 s from its end, the face took
     // the speech for a fresh onset and held the up-and-aside look 700 ms into the sentence.
     const state = createUpperFaceState(SEED);
     record(SEED, 60, 3000, pendingFor(10_000, thinking), { state });
@@ -1189,7 +1189,7 @@ describe('one waiting look (build note 4)', () => {
   });
 
   it('starts and relaxes the look at other moments on two faces', () => {
-    for (const session of [7660, 7661, 7662]) {
+    for (const session of [101, 102, 103]) {
       const a = record(upperFaceSeed(PORTRAIT, 0, session), 60, 8000, pendingFor(10_000, thinking));
       const b = record(upperFaceSeed(PORTRAIT, 1, session), 60, 8000, pendingFor(10_000, thinking));
       const [aEnter, aRelax] = a.shifts.filter((s) => s.at > 1000);
@@ -1265,8 +1265,8 @@ describe('one scheduler, three clocks', () => {
     releaseUpperFaceStage(PORTRAIT, 0);
     releaseUpperFaceStage(PORTRAIT, second);
 
-    const a = record(upperFaceSeed(PORTRAIT, 0, 7660), 60, 5 * 60_000, idle);
-    for (const seed of [upperFaceSeed(PORTRAIT, 1, 7660), upperFaceSeed('/api/v1/companions/c-2/portrait.png', 0, 7660)]) {
+    const a = record(upperFaceSeed(PORTRAIT, 0, 101), 60, 5 * 60_000, idle);
+    for (const seed of [upperFaceSeed(PORTRAIT, 1, 101), upperFaceSeed('/avatars/portrait-b.png', 0, 101)]) {
       const b = record(seed, 60, 5 * 60_000, idle);
       const together = a.blinks.filter((x) => b.blinks.some((y) => Math.abs(x.at - y.at) < 150)).length;
       // By chance about 8% fall within 150 ms of each other; one shared clock made it 100%.
@@ -1277,7 +1277,7 @@ describe('one scheduler, three clocks', () => {
   });
 
   it('takes a fresh session seed for every face, and nothing about the person', () => {
-    // Failing input (the cold review): the seed was the portrait and the stage alone, so the same
+    // Regression: the seed was the portrait and the stage alone, so the same
     // character opened again repeated its blinks and glances.
     const sessions = new Set(Array.from({ length: 8 }, () => newUpperFaceSessionSeed()));
     expect(sessions.size).toBe(8);

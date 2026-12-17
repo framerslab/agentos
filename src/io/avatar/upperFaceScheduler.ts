@@ -56,20 +56,20 @@ const TURN_BREAK_GAP_MS = 1000;
 const MEDIA_CLOCK_TOLERANCE_MS = 100;
 
 // ---------------------------------------------------------------------------
-// The blink curve (build note 2; perception study RS3)
+// The blink curve (perception-based timing defaults; anatomical timing defaults)
 
 /**
- * The shape of every blink, from build note 2's 80 ms accelerating close,
+ * The shape of every blink, from perception-based timing defaults
  * 20 ms closed and 160 ms open with a slower tail: the share of a blink's
  * length each part takes. The length itself is the mood's
- * ({@link UpperFaceMoodProfile.blinkMs}).
+ * ({@link UpperFaceMoodSpec.blinkMs}).
  */
 export const BLINK_CLOSE_SHARE = 80 / 260;
 export const BLINK_CLOSED_SHARE = 20 / 260;
 export const BLINK_OPEN_SHARE = 160 / 260;
 
 // ---------------------------------------------------------------------------
-// Blink timing (build note 3; RS1, RS4, RS5, RS7)
+// Blink timing (perception-based timing defaults; )
 
 /** What the face is doing, as the scheduler reads it. */
 export type UpperFacePhase = 'idle' | 'listening' | 'pending' | 'speaking';
@@ -79,7 +79,7 @@ export const BLINK_MIN_INTERVAL_MS = 1000;
 export const BLINK_MAX_INTERVAL_MS = 7000;
 /**
  * The mood's mean gap is the gap at rest; listening and speaking blink more
- * often by build note 3's ratios (3.5 s at rest, 3.3 s listening, 3.0 s
+ * often by perception-based timing defaults
  * speaking).
  */
 export const BLINK_PHASE_FACTOR: Readonly<Record<UpperFacePhase, number>> = {
@@ -104,7 +104,7 @@ export const DOUBLE_BLINK_GAP_MS = 180;
 const LARGE_GAZE_SHIFT = 0.2;
 
 // ---------------------------------------------------------------------------
-// Eye movements (build note 5; RS8, RS9; REALISM row 5)
+// Eye movements (perception-based timing defaults; eye-movement timing)
 
 /** A jump of the eyes lasts 25 ms plus 36 ms per unit of normalized distance, from 33 to 67 ms. */
 export const SACCADE_MIN_MS = 33;
@@ -121,7 +121,7 @@ const LATERAL_JITTER = 0.06;
 const REST_MOVE_MIN = 0.04;
 
 // ---------------------------------------------------------------------------
-// Gaze in a conversation (build note 6; RS9, RS13, RS14)
+// Gaze in a conversation (perception-based timing defaults; )
 
 /** While speaking, a look aside stays within 4% of the eye's width. */
 export const SPEAKING_AWAY_MAX = 0.04 / MAX_EYE_GAZE_X_RATIO;
@@ -232,7 +232,7 @@ export const UPPER_FACE_DARTING_PHASES: Readonly<Record<UpperFacePhase, UpperFac
 };
 
 // ---------------------------------------------------------------------------
-// The waiting look (build note 4; RS15)
+// The waiting look (perception-based timing defaults; )
 
 /** A wait shorter than this (ms) shows nothing... */
 export const WAIT_LOOK_DELAY_MS = 300;
@@ -316,7 +316,7 @@ export interface UpperFaceSkewedRange {
   readonly scaleMs: number;
 }
 
-/** How a mood paces the eyes (the tone table of `docs/operations/free-face.md`). */
+/** How a mood paces the eyes (the tone table of `the mood profile table`). */
 export interface UpperFaceMoodSpec {
   /** The mean gap between ordinary blinks at rest (ms). */
   readonly blinkMeanMs: number;
@@ -528,7 +528,7 @@ export function upperFaceSeed(portraitKey: string, stageIndex: number, sessionSe
  * carries nothing about the person or the conversation.
  */
 export function newUpperFaceSessionSeed(): number {
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
     const value = new Uint32Array(1);
     crypto.getRandomValues(value);
     return value[0]! >>> 0;
@@ -655,7 +655,7 @@ export function createUpperFaceMoodProfile(spec: UpperFaceMoodSpec): UpperFaceMo
 /**
  * The tone table: each mood family's mean blink gap at rest, blink length,
  * doubles, opening hold and gaze style. The renderer picks the family
- * (`resolveUpperFaceMoodProfile`).
+ * (`UPPER_FACE_MOOD_PROFILES lookup`).
  */
 export const UPPER_FACE_MOOD_PROFILES = Object.freeze({
   neutral: createUpperFaceMoodProfile({ blinkMeanMs: 3800, blinkMs: 160, doubleChance: 0, holdOpenMs: 0, gazeStyle: 'steady' }),
@@ -1433,7 +1433,7 @@ function startAway(state: UpperFaceState, at: number, gaze: UpperFaceGazePhase, 
     dx = (draw(state, GAZE_STREAM) < 0.5 ? -1 : 1) * amp;
     dy = (draw(state, GAZE_STREAM) * 2 - 1) * LATERAL_JITTER;
   } else {
-    // Horizontal and vertical looks twice as often as each diagonal (RS9).
+    // Horizontal and vertical looks twice as often as each diagonal ().
     const pick = draw(state, GAZE_STREAM) * 12;
     const up = amp * VERTICAL_AWAY_SHARE;
     const d = amp * Math.SQRT1_2;
