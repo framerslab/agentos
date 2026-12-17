@@ -873,6 +873,17 @@ export interface GenerateTextOptions {
    */
   __fallbackWalk?: FallbackWalkContext;
   /**
+   * Internal — DO NOT set from application code. Set by the fallback walk on
+   * each leg it runs. A leg that rejects calls it once, before it rejects,
+   * with what the leg was billed: its own attempt and every leg of its own
+   * walk that failed. The walk adds that to the usage it returns when a later
+   * leg answers. A leg that answers reports through its result instead, the
+   * legs of its own walk included, so no leg is counted twice.
+   *
+   * @internal
+   */
+  __onFailedUsage?: (billed: TokenUsage) => void;
+  /**
    * Optional model router for intelligent provider/model selection.
    * When provided, the router's `selectModel()` is called before provider
    * resolution.  The router result overrides `model`/`provider`.
@@ -1172,7 +1183,11 @@ export interface GenerateTextResult {
   providerMessageId?: string | null;
   /** Final assistant text after all agentic steps have completed. */
   text: string;
-  /** Aggregated token usage across all steps. */
+  /**
+   * Aggregated token usage across all steps. A call that fell back adds every
+   * attempt its walk was billed for: the failed first attempt, each fallback
+   * leg that failed after it was billed, and the leg that answered, each once.
+   */
   usage: TokenUsage;
   /** Ordered list of every tool call made during the run. */
   toolCalls: ToolCallRecord[];
@@ -2815,6 +2830,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
   // lives outside the span callback so a failed attempt still reports the
   // tokens it was billed for.
   const attemptUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  // What the fallback legs this call ran were billed when they failed. Each
+  // failed leg reports its own attempt and the failed legs of its own walk
+  // (__onFailedUsage), so every leg is counted once.
+  let failedLegsUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   const toolProgress: {
     // Native tool rounds this attempt completed. A failover continues the
     // conversation from them instead of restarting the call, which would
@@ -4282,6 +4301,12 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // Stamp the leg's observer events with its hop depth (see
             // LlmUsageEvent.fallbackDepth).
             __fallbackDepth: (opts.__fallbackDepth ?? 0) + 1,
+            // A leg that fails reports what it was billed, the failed legs of
+            // its own walk included; a leg that answers reports it in its
+            // result.
+            __onFailedUsage: (billed: TokenUsage) => {
+              failedLegsUsage = sumTokenUsage(failedLegsUsage, billed);
+            },
             // Per-hop effort, cache and output budget. An entry's `effort` /
             // `cache` override the call level for THIS hop only, and its
             // `maxTokensHeadroom` is added to the call's maxTokens; an entry
@@ -4350,8 +4375,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           );
           return {
             ...fallbackResult,
-            // The call's usage covers the failed attempt and the leg.
-            usage: sumTokenUsage(attemptUsage, fallbackResult.usage),
+            // The call's usage covers the failed attempt, every leg that
+            // failed after it was billed, and the leg that answered, whose
+            // result holds the legs of its own walk.
+            usage: sumTokenUsage(sumTokenUsage(attemptUsage, failedLegsUsage), fallbackResult.usage),
             ...(toolProgress.completedToolRounds
               ? { toolCalls: [...toolProgress.completedToolRounds.toolCalls, ...fallbackResult.toolCalls] }
               : {}),
@@ -4395,6 +4422,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
     // Marked so a walker that called this one as a fallback leg stops too.
     throw toolProgress.shimRanTool || toolProgress.completedToolRounds ? markToolsRan(error) : error;
   } finally {
+    // A call that rejects tells the walk that ran it as a leg what it was
+    // billed: its own attempt and the legs of its own walk that failed. Each
+    // rejection the catch above makes sets metricStatus to 'error' first.
+    if (metricStatus === 'error') opts.__onFailedUsage?.(sumTokenUsage(attemptUsage, failedLegsUsage));
     try {
       await recordAgentOSUsageLazy({
         providerId: metricProviderId,

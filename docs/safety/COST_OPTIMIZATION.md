@@ -315,6 +315,8 @@ const assistant = agent({
 });
 ```
 
+A call that fell back reports what its whole walk was billed. Its `usage` adds the failed first attempt, each leg that failed after its provider billed it (an answer with no usable output, a refusal), and the leg that answered, each once, with `costUSD` where the providers reported one. `generateText()` and `streamText()` count it the same way. The [usage observer](../observability/OBSERVABILITY.md#the-usage-observer) hears one event from each attempt that was billed, and a `budget` is charged for each billed request once.
+
 An entry whose model id carries a provider prefix goes to that provider, and a structured call is sent that provider's format there: `{ provider: 'anthropic', model: 'openrouter:anthropic/claude-sonnet-5.5' }` is an OpenRouter call at OpenRouter's price ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)).
 
 ## Send fewer tokens
