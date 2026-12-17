@@ -1378,6 +1378,36 @@ describe('Disputed episodes', () => {
     expect(manager.getStore().getTrace(episode.id)?.supersededBy).toBeUndefined();
   });
 
+  it('checks the whole vector scope for callbacks and rejects failed or truncated scans', async () => {
+    const { manager, vectorStore } = await createInitializedManager({ recall: { retrieval: 'dense' } });
+    const scopes = [{ scope: 'user' as const, scopeId: 'alice' }];
+    const search = () => manager.searchExactWordsForGuardrail('juniper', { scopes, assistantOnly: true });
+    expect(await search()).toEqual([]);
+    const clean = await manager.encode('Plant juniper', NEUTRAL_MOOD, 'neutral', {
+      tags: ['assistant'], sourceType: 'agent_inference', scopeId: 'alice',
+    });
+    const scan = vi.spyOn(vectorStore, 'scanByMetadata');
+    const document = {
+      id: clean.id, textContent: clean.content, embedding: [], similarityScore: 1,
+      metadata: {
+        ...scopes[0], type: 'episodic', isActive: 1, tags: 'assistant', sourceType: 'agent_inference',
+        createdAt: clean.createdAt, confidence: 0.8,
+      },
+    };
+    const held = Array.from({ length: 500 }, (_, i) => ({
+      ...document, id: 'held-' + i, metadata: { ...document.metadata, tags: 'assistant,premise:quarantined' },
+    }));
+    scan.mockResolvedValueOnce({ documents: held, nextCursor: 'next' }).mockResolvedValueOnce({ documents: [document] });
+    expect((await search()).map((hit) => hit.id)).toEqual([clean.id]);
+    expect(scan).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ cursor: 'next' }));
+    scan.mockRejectedValueOnce(new Error('provider unavailable'));
+    await expect(search()).rejects.toThrow();
+    scan.mockResolvedValueOnce({ documents: [...held, ...held] });
+    await expect(search()).rejects.toThrow('incomplete');
+    scan.mockResolvedValueOnce({ documents: held });
+    expect(await search()).toEqual([]);
+  });
+
   it('lazily indexes dense stores, respects scope and forgets deleted assistant replies', async () => {
     const { manager, embeddingManager } = await createInitializedManager({ recall: { retrieval: 'dense' } });
     const scopes = [{ scope: 'user' as const, scopeId: 'alice' }];

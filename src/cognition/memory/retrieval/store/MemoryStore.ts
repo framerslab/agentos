@@ -16,6 +16,7 @@ import type {
   VectorDocument,
   QueryOptions,
   MetadataFilter,
+  MetadataScanResult,
   RetrievedVectorDocument,
 } from '../../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../../core/embeddings/IEmbeddingManager.js';
@@ -33,7 +34,7 @@ import type {
   TraceSupersededSlotLink,
   TraceFactSlot,
 } from '../../core/types.js';
-import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion, PREMISE_QUARANTINE_TAG } from '../../core/types.js';
 import type { PADState, DecayConfig } from '../../core/config.js';
 import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import {
@@ -1957,12 +1958,25 @@ export class MemoryStore {
     }
   }
 
+  /** Keep the marker on the actual cached object, which graph and supersession passes also read by ID. */
+  private applyDurableQuarantine(trace: MemoryTrace, row: MemoryTraceRow): void {
+    if (!isQuarantinedFromSemanticPromotion(row) || isQuarantinedFromSemanticPromotion(trace)) return;
+    trace.tags = [...trace.tags, PREMISE_QUARANTINE_TAG];
+    trace.policy = {
+      usableForPersonalization: false,
+      ...trace.policy,
+      usableForAuthorization: false,
+      usableForFactClaim: false,
+    };
+  }
+
   /**
-   * Reconciles durable supersession fields (`supersededBy`, `supersededAt`, `supersededSlots`,
+   * Reconciles quarantine and durable supersession fields (`supersededBy`, `supersededAt`, `supersededSlots`,
    * `supersedes`, `factSlots`) from a Brain row onto a warm cached trace when another store/process
    * updated supersession metadata without rewriting the trace's words, type, or creation time.
    */
-  private reconcileCachedSupersession(trace: MemoryTrace, row: MemoryTraceRow): void {
+  private reconcileCachedState(trace: MemoryTrace, row: MemoryTraceRow): void {
+    this.applyDurableQuarantine(trace, row);
     const seen = this.rowSeen.get(trace);
     if (!sameRowFields(rowFieldsOf(row), seen ?? trace)) return;
     const rowDigest = supersessionDigestOfRow(row);
@@ -2470,7 +2484,7 @@ export class MemoryStore {
         if (row && Number(row.deleted ?? 0) === 0) {
           durableSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
           if (trace) {
-            this.reconcileCachedSupersession(trace, row);
+            this.reconcileCachedState(trace, row);
           }
         }
         return Boolean(
@@ -3697,7 +3711,7 @@ export class MemoryStore {
             if (row && Number(row.deleted ?? 0) === 0) {
               rowSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
               if (cached) {
-                this.reconcileCachedSupersession(cached, row);
+                this.reconcileCachedState(cached, row);
               }
             }
 
@@ -4115,6 +4129,57 @@ export class MemoryStore {
   // =========================================================================
 
   /**
+   * Read a vector-only scope without embedding or changing its cache. A cache hit or an approximate
+   * nearest-neighbour query cannot establish that the scope has no other replies. Providers without
+   * an exhaustive metadata scan, and scans exceeding either limit, leave the premise lookup incomplete.
+   * @internal
+   */
+  async readVectorScopeForGuardrail(
+    scope: MemoryScope,
+    scopeId: string,
+    limits: { maxPages: number; maxDocuments: number },
+  ): Promise<MemoryTrace[]> {
+    this.beginOperation();
+    const { vectorStore, collectionPrefix } = this.config;
+    const collection = collectionName(collectionPrefix, scope, scopeId);
+    if ((await vectorStore.collectionExists?.(collection)) === false) return [];
+    if (!vectorStore.scanByMetadata) throw new Error('Assistant lookup incomplete (no metadata scan)');
+    const namespace = this.coordinationNamespace;
+    const traces = new Map<string, MemoryTrace>();
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    let remaining = limits.maxDocuments;
+    for (let page = 0; page < limits.maxPages; page++) {
+      // Some providers stop at the requested limit without returning a cursor. Ask for one extra.
+      const scan: MetadataScanResult = await vectorStore.scanByMetadata(collection, {
+        limit: remaining + 1, includeMetadata: true, includeTextContent: true,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      remaining -= scan.documents.length;
+      if (remaining < 0) break;
+      for (const doc of scan.documents) {
+        if (this.tombstonedTraceIds.has(doc.id) || isTraceDeletePending(namespace, doc.id) ||
+            hasDeletedTrace(namespace, doc.id)) continue;
+        const cached = this.traceCache.get(doc.id);
+        if (cached && (!cached.isActive || filedElsewhere(cached, scope, scopeId) ||
+            cached.supersededBy || isQuarantinedFromSemanticPromotion(cached))) continue;
+        if (!doc.metadata || typeof doc.textContent !== 'string') {
+          throw new Error('Assistant lookup incomplete (missing fields)');
+        }
+        if (!this.readsDocument(undefined, undefined, doc.metadata)) continue;
+        const trace = this.traceFromVectorDocument(doc);
+        if (!trace.isActive || filedElsewhere(trace, scope, scopeId)) continue;
+        traces.set(doc.id, { ...trace, scope, scopeId });
+      }
+      if (scan.nextCursor === undefined) return [...traces.values()];
+      if (cursors.has(scan.nextCursor)) break;
+      cursor = scan.nextCursor;
+      cursors.add(cursor);
+    }
+    throw new Error('Assistant lookup incomplete (scope scan limit)');
+  }
+
+  /**
    * Get all traces for a scope (for consolidation pipeline).
    *
    * **Limitation**: This primarily returns traces from the in-process cache.
@@ -4158,7 +4223,7 @@ export class MemoryStore {
     results = collectCachedResults().filter((trace) => {
       const row = cachedState.rows.get(trace.id);
       if (row && Number(row.deleted ?? 0) === 0) {
-        this.reconcileCachedSupersession(trace, row);
+        this.reconcileCachedState(trace, row);
       }
       return !(row && rowFiledElsewhere(row, scope, scopeId));
     });
@@ -4204,7 +4269,7 @@ export class MemoryStore {
           if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
           if (cached) {
             if (row && Number(row.deleted ?? 0) === 0) {
-              this.reconcileCachedSupersession(cached, row);
+              this.reconcileCachedState(cached, row);
             }
             // A document left behind in a collection its trace moved out of lists the trace under its own scope only.
             if (cached.isActive && !filedElsewhere(cached, scope, scopeId)) {
@@ -4214,6 +4279,7 @@ export class MemoryStore {
             // A document of this collection is a trace of its scope.
             const trace: MemoryTrace = { ...this.traceFromVectorDocument(doc), scope, scopeId };
             if (row && Number(row.deleted ?? 0) === 0) {
+              this.applyDurableQuarantine(trace, row);
               applySupersessionFieldsToTrace(
                 trace,
                 parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
@@ -6326,7 +6392,7 @@ export class MemoryStore {
         if (!row || (this.mindRowsOnly && !isMindRow(row))) return [];
         const durableSource = this.rowToTrace(row);
         if (sourceTrace) {
-          this.reconcileCachedSupersession(sourceTrace, row);
+          this.reconcileCachedState(sourceTrace, row);
         }
         sourceTrace = durableSource;
         if (!embedding) {
@@ -6392,7 +6458,7 @@ export class MemoryStore {
         if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
 
         if (cached && row && Number(row.deleted ?? 0) === 0) {
-          this.reconcileCachedSupersession(cached, row);
+          this.reconcileCachedState(cached, row);
         }
 
         const trace: MemoryTrace =

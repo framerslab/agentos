@@ -50,6 +50,14 @@ describe.each(ENGINES)('loadTracesForRecall on %s', (_engine, open) => {
       const { traces, unread } = await store.loadTracesForRecall(['tagged', 'marked', 'clean']);
       expect(unread).toBe(0);
       expect([...traces.keys()]).toEqual(['clean']);
+      // Consolidation reads both the scope batch and graph members by ID from the warm cache.
+      const batch = await store.getByScope('user', 'u1');
+      for (const id of ['tagged', 'marked']) {
+        expect(batch.find((entry) => entry.id === id)?.tags).toContain('premise:quarantined');
+        expect(store.getTrace(id)?.tags).toContain('premise:quarantined');
+        expect(store.getTrace(id)?.policy).toMatchObject({ usableForAuthorization: false, usableForFactClaim: false });
+      }
+      expect(store.getTrace('clean')?.tags).not.toContain('premise:quarantined');
     } finally {
       store.dispose();
       await db.close();

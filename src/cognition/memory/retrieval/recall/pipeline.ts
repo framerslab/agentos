@@ -649,7 +649,11 @@ export class RecallPipeline {
       trace.provenance?.sourceType === 'agent_inference' && trace.tags.includes('assistant') && !store.isDeleted(trace.id);
     const brain = store.getBrain();
     if (!brain) {
-      const groups = await Promise.all(scopes.map(({ scope, scopeId }) => store.getByScope(scope, scopeId)));
+      const groups = await Promise.all(scopes.map(({ scope, scopeId }) =>
+        store.readVectorScopeForGuardrail(scope, scopeId, {
+          maxPages: MAX_GATED_PAGES, maxDocuments: MAX_GATED_PAGES * PREMISE_LOOKUP_PAGE_SIZE,
+        }),
+      ));
       const candidates = groups.flat().filter((trace) =>
         isReply(trace) && !isQuarantinedFromSemanticPromotion(trace) && isEligibleForRecall(trace, q),
       ).sort((a, b) => b.createdAt - a.createdAt);
