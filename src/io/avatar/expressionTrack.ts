@@ -128,12 +128,27 @@ export function defaultExtractReplySegments(text: string): { segments: Expressio
   return { segments };
 }
 
+const DEFAULT_ROMANTIC_MOODS: ReadonlySet<string> = new Set([
+  'devilish',
+  'flirty',
+  'breathless',
+  'seductive',
+  'sultry',
+  'wicked',
+  'tantalizing',
+  'moaning',
+  'yearning',
+]);
+
 function defaultInferMood(
   _text: string,
   fallbackMood: string | null | undefined,
+  options: { readonly allowRomanticCues: boolean },
 ): string {
   const trimmed = fallbackMood?.trim().toLowerCase();
-  return trimmed || 'neutral';
+  if (!trimmed) return 'neutral';
+  if (!options.allowRomanticCues && DEFAULT_ROMANTIC_MOODS.has(trimmed)) return 'neutral';
+  return trimmed;
 }
 
 function defaultCountSpeechSounds(phrase: { readonly words: string; readonly direction: string }): number {
@@ -324,7 +339,13 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
     : allowedMoods?.find((key) => inferMood('', key, options) === key);
   if (!fallback) return { ...empty, durationSec };
 
-  const cues = previous?.cues.filter((cue) => cue.atSec <= currentTimeSec) ?? [];
+  const cues =
+    previous?.cues.filter(
+      (cue) =>
+        cue.atSec <= currentTimeSec &&
+        permitted(cue.mood) &&
+        (allowRomanticCues || !DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase())),
+    ) ?? [];
   const heard = cues.length;
   const active = cues[heard - 1];
   let hold: ExpressionTrack['hold'];

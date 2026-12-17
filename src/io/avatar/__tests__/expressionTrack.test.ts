@@ -167,4 +167,25 @@ describe('buildExpressionTrack', () => {
     expect(track.playbackRate).toBe(1);
     expect(Number.isFinite(track.durationSec)).toBe(true);
   });
+
+  it('suppresses romantic fallback and prior cues when allowRomanticCues is false', () => {
+    const romanticTrack = buildExpressionTrack({
+      text: 'First line. Second line.',
+      durationSec: 4.0,
+      mood: 'flirty',
+      allowRomanticCues: true,
+    });
+    expect(romanticTrack.cues[0]?.mood).toBe('flirty');
+
+    const restricted = buildExpressionTrack({
+      text: 'First line. Second line.',
+      durationSec: 4.0,
+      mood: 'flirty',
+      allowRomanticCues: false,
+      currentTimeSec: 0.5,
+      previous: romanticTrack,
+    });
+    expect(restricted.cues.every((c) => c.mood !== 'flirty')).toBe(true);
+    expect(restricted.cues[0]?.mood).toBe('neutral');
+  });
 });

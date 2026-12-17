@@ -65,7 +65,9 @@ const MEDIA_CLOCK_TOLERANCE_MS = 100;
  * ({@link UpperFaceMoodSpec.blinkMs}).
  */
 export const BLINK_CLOSE_SHARE = 80 / 260;
+/** Share of a blink spent fully closed. */
 export const BLINK_CLOSED_SHARE = 20 / 260;
+/** Share of a blink spent reopening with a slower tail. */
 export const BLINK_OPEN_SHARE = 160 / 260;
 
 // ---------------------------------------------------------------------------
@@ -76,6 +78,7 @@ export type UpperFacePhase = 'idle' | 'listening' | 'pending' | 'speaking';
 
 /** Ordinary intervals between blinks are skewed, from 1 s up to 7 s (longer for a mood that blinks rarely). */
 export const BLINK_MIN_INTERVAL_MS = 1000;
+/** Maximum ordinary inter-blink interval (ms). */
 export const BLINK_MAX_INTERVAL_MS = 7000;
 /**
  * The mood's mean gap is the gap at rest; listening and speaking blink more
@@ -108,6 +111,7 @@ const LARGE_GAZE_SHIFT = 0.2;
 
 /** A jump of the eyes lasts 25 ms plus 36 ms per unit of normalized distance, from 33 to 67 ms. */
 export const SACCADE_MIN_MS = 33;
+/** Maximum saccade duration (ms). */
 export const SACCADE_MAX_MS = 67;
 const SACCADE_BASE_MS = 25;
 const SACCADE_MS_PER_UNIT = 36;
@@ -188,6 +192,7 @@ const SPEAKING_GAZE: UpperFaceGazePhase = {
   moodShare: 0.2,
 };
 
+/** Default conversational gaze timings per activity phase. */
 export const UPPER_FACE_GAZE_PHASES: Readonly<Record<UpperFacePhase, UpperFaceGazePhase>> = {
   idle: {
     contactMeanMs: 3200,
@@ -224,6 +229,7 @@ function dartingPhase(phase: UpperFaceGazePhase): UpperFaceGazePhase {
   };
 }
 
+/** Faster darting gaze timings per activity phase for anxious/alert moods. */
 export const UPPER_FACE_DARTING_PHASES: Readonly<Record<UpperFacePhase, UpperFaceGazePhase>> = {
   idle: dartingPhase(UPPER_FACE_GAZE_PHASES.idle),
   listening: dartingPhase(UPPER_FACE_GAZE_PHASES.listening),
@@ -248,6 +254,7 @@ export const WAIT_LOOK_BROW_LIFT = 0.0048 / MAX_BROW_LIFT_FACE_RATIO;
 export const WAIT_LOOK_ENTER_MS = 180;
 /** After 4 s (and up to this much more, drawn per face) the look relaxes once toward rest... */
 export const WAIT_LOOK_RELAX_AFTER_MS = 4000;
+/** Random spread added to the waiting-look relax hold (ms). */
 export const WAIT_LOOK_RELAX_SPREAD_MS = 600;
 /** ...over this long (ms)... */
 export const WAIT_LOOK_RELAX_MS = 250;
@@ -274,6 +281,7 @@ const WAIT_REENTRY_QUIET_MS = 15_000;
 // ---------------------------------------------------------------------------
 // Types
 
+/** Reason a scheduled or requested blink fired. */
 export type UpperFaceBlinkReason = 'ordinary' | 'boundary' | 'turn' | 'gaze' | 'switch' | 'double';
 /** What a host may ask a blink for: a layer switch, or an event the scheduler cannot see. */
 export type UpperFaceBlinkRequestReason = 'switch' | 'boundary' | 'gaze';
@@ -290,8 +298,10 @@ export type UpperFaceBlinkRequest = (reason: UpperFaceBlinkRequestReason) => num
  */
 export type UpperFaceWait = 'none' | 'armed' | 'look' | 'relaxed' | 'carried' | 'suppressed' | 'spent';
 
+/** Active gaze mode of the upper-face scheduler. */
 export type UpperFaceGazeMode = 'contact' | 'away' | 'wait' | 'glance';
 
+/** Mood gaze cadence style (steady or darting). */
 export type UpperFaceGazeStyle = 'steady' | 'darting';
 
 /** Told of every event as it is scheduled (tests and tools; the renderer sets none). */
@@ -330,6 +340,7 @@ export interface UpperFaceMoodSpec {
   readonly gazeStyle: UpperFaceGazeStyle;
 }
 
+/** Resolved mood timing profile consumed by the upper-face scheduler. */
 export interface UpperFaceMoodProfile extends UpperFaceMoodSpec {
   /** Each phase's ordinary blink intervals, solved once when the profile is made. */
   readonly blinkRanges: Readonly<Record<UpperFacePhase, UpperFaceSkewedRange>>;
@@ -734,6 +745,7 @@ export function mediaSpeechRemainingMs(media: MediaClock | null | undefined): nu
 // ---------------------------------------------------------------------------
 // Construction
 
+/** Allocate a fresh seeded {@link UpperFaceState} for a face instance. */
 export function createUpperFaceState(seed: number, observer: UpperFaceObserver | null = null): UpperFaceState {
   const base = (Number.isFinite(seed) ? Math.trunc(seed) : 0) >>> 0;
   return {
@@ -826,6 +838,7 @@ export function createUpperFaceState(seed: number, observer: UpperFaceObserver |
   };
 }
 
+/** Allocate a reusable zero-allocation {@link UpperFaceInput} struct. */
 export function createUpperFaceInput(): UpperFaceInput {
   return {
     activity: 'idle',
@@ -847,6 +860,7 @@ export function createUpperFaceInput(): UpperFaceInput {
   };
 }
 
+/** Allocate a reusable zero-allocation {@link UpperFaceFrame} output struct. */
 export function createUpperFaceFrame(): UpperFaceFrame {
   return { blink: 0, gazeX: 0, gazeY: 0, browLift: 0, glance: 0 };
 }
