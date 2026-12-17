@@ -12,6 +12,13 @@ import {
 import { createHash } from 'node:crypto';
 
 describe('resolveOpenAiCacheRetentionParams', () => {
+  it.each(['gpt-6.3-astra', 'gpt-6.3-astra-healthcare'])('uses the Astra cache settings for %s', (model) => {
+    expect(resolveOpenAiCacheRetentionParams(model, '30m')).toEqual({ prompt_cache_options: { ttl: '30m' } });
+    expect(resolveOpenAiCacheRetentionParams(model, '24h')).toEqual({ prompt_cache_retention: '24h' });
+    expect(resolveOpenAiCacheRetentionParams(model, 'in_memory')).toBeNull();
+    expect(resolveOpenAiCacheRetentionParams(`${model}-unknown`, '24h')).toBeNull();
+  });
+
   it.each([
     ['gpt-5.6',            '30m',       { prompt_cache_options: { ttl: '30m' } }],
     ['gpt-5.6-sol',        '30m',       { prompt_cache_options: { ttl: '30m' } }],

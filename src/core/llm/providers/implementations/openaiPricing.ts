@@ -49,7 +49,11 @@ function frozenRows(rows: Record<string, OpenAIModelPrice>): Readonly<Record<str
  * each of its rows are frozen.
  */
 export const OPENAI_MODEL_PRICING: Readonly<Record<string, OpenAIModelPrice>> = frozenRows({
-  // GPT-6 family (current flagship, Sep 2026). Astra $10/$50, Sol $2/$10,
+  // GPT-6.3 uses the GPT-6.2 Astra tier for both variants. Keep earlier
+  // generations separate so historical usage retains its original rates.
+  'gpt-6.3-astra': { input: 0.008, output: 0.04, cachedInput: 0.0004 },
+  'gpt-6.3-astra-healthcare': { input: 0.008, output: 0.04, cachedInput: 0.0004 },
+  // GPT-6 family (Sep 2026). Astra $10/$50, Sol $2/$10,
   // Luna $0.10/$0.50 per 1M, from developers.openai.com/api/docs/models on
   // 2026-09-23; all three ids are on the first-party GET /v1/models listing.
   // A model with no row here gets costUSD undefined from calculateCost, so

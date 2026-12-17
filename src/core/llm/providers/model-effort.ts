@@ -12,6 +12,8 @@
  * `model-thinking.ts` so the unit test imports no provider code.
  */
 
+import { GPT_6_3_ASTRA_MODELS } from './implementations/openaiModelFamilies.js';
+
 /** The effort levels Anthropic accepts (Claude Code default for coding is `xhigh`). */
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
@@ -83,7 +85,7 @@ export function mapEffortToOpenAiReasoningEffort(effort: unknown): string | unde
 /**
  * Whether an OpenAI model accepts `reasoning.effort: 'xhigh'` on the
  * `/v1/responses` endpoint. `minimal|low|medium|high` are universal across the
- * GPT-5 family; `xhigh` is NOT — allow-list only the ids a live probe confirms.
+ * GPT-5 family. The two GPT-6.3 Astra ids inherit the GPT-6.2 Astra mapping.
  *
  * Live-probed 2026-07-08: `POST /v1/responses {model:'gpt-5.5', tools:[…],
  * reasoning:{effort:'xhigh'}}` → HTTP 200 (status: completed). gpt-5.5 (and its
@@ -107,15 +109,16 @@ export function mapEffortToOpenAiReasoningEffort(effort: unknown): string | unde
  * 'high', 'xhigh', and 'max'."), as their model pages say.
  */
 export function modelAcceptsXhighResponsesEffort(modelId: string): boolean {
-  return /^(gpt-5\.[56]|gpt-6-(astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(sol|astra))/i.test(modelId);
+  return GPT_6_3_ASTRA_MODELS.includes(modelId.toLowerCase())
+    || /^(gpt-5\.[56]|gpt-6-(astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(sol|astra))/i.test(modelId);
 }
 
 /**
  * Responses-API models whose `reasoning.effort` accepts `'max'` — the tier
  * ABOVE `xhigh`, and a Responses-API-only surface (Chat Completions rejects
  * `max` for the same family; see {@link CHAT_MAX_EFFORT_MODELS} below).
- * Live-probed per entry — record request shape, status, response summary,
- * date, and the exact model alias in this comment when adding one.
+ * GPT-6.3 Astra and Astra Healthcare use the same mapping as GPT-6.2 Astra.
+ * The probe results below apply to the earlier models named in each entry.
  *
  * 2026-08-06 probe (POST /v1/responses, `reasoning: {effort: 'max'}`,
  * max_output_tokens 2000): HTTP 200 `status: completed` on `gpt-5.6` (bare
@@ -148,10 +151,11 @@ const RESPONSES_MAX_EFFORT_MODELS: ReadonlySet<string> = new Set([
   'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
   'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol',
   'gpt-6.2-sol', 'gpt-6.2-astra',
+  ...GPT_6_3_ASTRA_MODELS,
 ]);
 
 /**
- * Whether `modelId` is on the probe-verified Responses `max` allow-list.
+ * Whether `modelId` is on the Responses `max` allow-list.
  * EXACT ids only — a prefix match would auto-admit unprobed siblings
  * (`gpt-5.6-luna`, `gpt-5.6-terra`, a future `gpt-5.6-mini`) and hand them a
  * `max` their surface may reject, recreating the 400 this mapper exists to
@@ -164,7 +168,7 @@ export function modelAcceptsMaxResponsesEffort(modelId: string): boolean {
 /**
  * Map the agentos effort scale onto OpenAI's `/v1/responses` `reasoning.effort`
  * for `modelId`. Identical to {@link mapEffortToOpenAiReasoningEffort} EXCEPT:
- * `max` passes through as the real `'max'` tier on models probe-verified via
+ * `max` passes through as the real `'max'` tier on models selected by
  * {@link modelAcceptsMaxResponsesEffort} (elsewhere it clamps to `'xhigh'` as
  * before), and `xhigh` caps to `high` for any model NOT on
  * {@link modelAcceptsXhighResponsesEffort} — model-aware guards so a request

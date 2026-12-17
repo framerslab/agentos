@@ -613,7 +613,7 @@ export function openAiReasoningCapabilities(modelId: string): string[] {
  * @param modelId Provider-side model identifier (e.g. `'o3'`, `'gpt-5.5'`).
  */
 function openAiRejectsPenalties(modelId: string): boolean {
-  return /^(o\d|gpt-5|gpt-6)/i.test(modelId);
+  return isOpenAIReasoningModel(modelId);
 }
 
 /**
@@ -627,7 +627,7 @@ function openAiRejectsPenalties(modelId: string): boolean {
  * call is answered in full instead of refused. The Responses API has no
  * `stop` parameter, and its builder never sends one.
  *
- * @param modelId Provider-side model identifier (e.g. `'gpt-6.2-sol'`).
+ * @param modelId Provider-side model identifier (e.g. `'gpt-6.3-astra'`).
  */
 export function openAiRejectsStop(modelId: string): boolean {
   return /^gpt-6/i.test(modelId);
@@ -1309,7 +1309,7 @@ export class OpenAIProvider implements IProvider {
     // `capabilities: ['chat']` with no context window, and
     // `listAvailableModels({ capability: 'tool_use' })` then omits every
     // current OpenAI model while still returning gpt-4o.
-    if (/^(gpt-5|gpt-6|o\d)/i.test(apiModel.id)) {
+    if (isOpenAIReasoningModel(apiModel.id)) {
         capabilities.push(...openAiReasoningCapabilities(apiModel.id));
         contextWindowSize = openAiReasoningContextWindow(apiModel.id);
         _supportsTools = capabilities.includes('tool_use');

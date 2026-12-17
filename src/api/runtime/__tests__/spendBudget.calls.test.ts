@@ -146,7 +146,7 @@ describe('a spend budget and a failed call', () => {
         budget,
         onFallback,
         fallbackProviders: [
-          { provider: 'openai', model: 'gpt-6.1-sol' },
+          { provider: 'openai', model: 'gpt-6.3-astra' },
           { provider: 'openai', model: 'gpt-6-luna' },
         ],
       }),
@@ -301,7 +301,7 @@ describe("a guard hook under hookErrors: 'throw'", () => {
           onBeforeGeneration: guard,
           hookErrors: 'throw',
           onFallback,
-          fallbackProviders: [{ provider: 'openai', model: 'gpt-6.1-sol' }],
+          fallbackProviders: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
         }),
       ).rejects.toThrow('rate limit for this user reached');
     }

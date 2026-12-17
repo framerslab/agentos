@@ -20,7 +20,10 @@ import { globalLLMProviderHealth } from '../../../safety/LLMProviderHealthRegist
 import { OpenAIProvider, openAiHasLongContextPricing } from '../implementations/OpenAIProvider';
 
 /** Ids the mocked GET /v1/models lists. */
-const LISTED_MODELS = ['gpt-6-sol', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4-mini', 'gpt-4.1'];
+const LISTED_MODELS = [
+  'gpt-6.3-astra', 'gpt-6.3-astra-healthcare', 'gpt-6-sol', 'gpt-6.1-sol',
+  'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4-mini', 'gpt-4.1',
+];
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -135,6 +138,9 @@ describe('OpenAIProvider cost around the 272K threshold', () => {
     ['gpt-6.1-sol', 'gpt-6.1-sol', 1_000, 1_000, 0.012],
     // 500,000 x $4 + 10,000 x $15 per 1M: gpt-6.1-sol carries the long-context tier.
     ['gpt-6.1-sol', 'gpt-6.1-sol', 500_000, 10_000, 2.15],
+    // Both Astra variants use $8/$40 per million, rising to $16/$60 above 272K input tokens.
+    ['gpt-6.3-astra', 'gpt-6.3-astra', 1_000, 1_000, 0.048],
+    ['gpt-6.3-astra-healthcare', 'gpt-6.3-astra-healthcare', 500_000, 10_000, 8.6],
   ] as Array<[string, string, number, number, number]>)(
     '%s served as %s with %i prompt and %i completion tokens costs %f USD',
     async (model, served, promptTokens, completionTokens, usd) => {

@@ -39,7 +39,7 @@ describe('ProviderAssignmentEngine', () => {
       const nodes = [makeGmiNode('researcher', 0.8)];
       const assignments = engine.assign(nodes, { strategy: 'best' });
 
-      expect(assignments[0]!.model).toBe('gpt-4o');
+      expect(assignments[0]!.model).toBe('gpt-6.3-astra');
     });
 
     it('prefers stronger providers when multiple are available', () => {
@@ -60,7 +60,7 @@ describe('ProviderAssignmentEngine', () => {
 
       const hard = assignments.find((a) => a.nodeId === 'hard')!;
       const easy = assignments.find((a) => a.nodeId === 'easy')!;
-      expect(hard.model).toBe('gpt-4o');
+      expect(hard.model).toBe('gpt-6.3-astra');
       expect(easy.model).toBe('gpt-4o-mini');
     });
 
@@ -71,7 +71,7 @@ describe('ProviderAssignmentEngine', () => {
       const assignments = engine.assign([borderLow, borderHigh], { strategy: 'balanced' });
 
       expect(assignments.find((a) => a.nodeId === 'border_low')!.model).toBe('gpt-4o-mini');
-      expect(assignments.find((a) => a.nodeId === 'border_high')!.model).toBe('gpt-4o');
+      expect(assignments.find((a) => a.nodeId === 'border_high')!.model).toBe('gpt-6.3-astra');
     });
   });
 

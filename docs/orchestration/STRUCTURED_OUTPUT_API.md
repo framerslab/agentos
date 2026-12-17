@@ -37,7 +37,7 @@ result.object;       // typed as z.infer<typeof ReviewSchema>
 result.text;         // the raw reply that validated
 result.usage;        // { promptTokens, completionTokens, totalTokens, costUSD?, cacheReadTokens?, cacheCreationTokens? }, summed over every attempt
 result.provider;     // 'openai'
-result.model;        // 'gpt-4o', the provider's default text model
+result.model;        // 'gpt-6.3-astra', the provider's default text model
 result.finishReason; // of the attempt that validated
 result.fallback;     // { fired, finalProvider, finalModel, hops }
 ```

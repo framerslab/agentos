@@ -213,7 +213,7 @@ describe('what a call sends, as its bound counts it', () => {
     // A GPT-5 or GPT-6 tool call and every call to a Responses-only model go to /v1/responses, where the provider
     // sends a cap under 16 as 16: the bound counts what the request can spend.
     expect(maxCostRequestOf(call('gpt-5.1', 8, true)).maxOutputTokens).toBe(16);
-    expect(maxCostRequestOf(call('gpt-6.2-sol', 1, true)).maxOutputTokens).toBe(16);
+    expect(maxCostRequestOf(call('gpt-6.3-astra', 1, true)).maxOutputTokens).toBe(16);
     expect(maxCostRequestOf(call('gpt-5.3-codex', 8, false)).maxOutputTokens).toBe(16);
     expect(maxCostRequestOf(call('gpt-5.1', undefined, true, { max_completion_tokens: 8 })).maxOutputTokens).toBe(16);
     expect(maxCostRequestOf(call('gpt-5.1', 300, true)).maxOutputTokens).toBe(300);

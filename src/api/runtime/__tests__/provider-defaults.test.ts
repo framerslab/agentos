@@ -234,7 +234,7 @@ describe('resolveModelOption', () => {
 
   it('resolves provider-only to default text model', () => {
     const result = resolveModelOption({ provider: 'openai' }, 'text');
-    expect(result).toEqual({ providerId: 'openai', modelId: 'gpt-4o' });
+    expect(result).toEqual({ providerId: 'openai', modelId: 'gpt-6.3-astra' });
   });
 
   it('resolves provider + explicit model override', () => {
@@ -243,9 +243,9 @@ describe('resolveModelOption', () => {
   });
 
   it('keeps a gateway model id under the provider the caller named', () => {
-    expect(resolveModelOption({ provider: 'openrouter', model: 'openai/gpt-6.2-sol' }, 'text')).toEqual({
+    expect(resolveModelOption({ provider: 'openrouter', model: 'openai/gpt-6.3-astra' }, 'text')).toEqual({
       providerId: 'openrouter',
-      modelId: 'openai/gpt-6.2-sol',
+      modelId: 'openai/gpt-6.3-astra',
     });
     expect(resolveModelOption({ provider: 'openrouter', model: 'anthropic/claude-sonnet-5' }, 'text')).toEqual({
       providerId: 'openrouter',

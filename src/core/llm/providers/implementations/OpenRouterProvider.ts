@@ -35,7 +35,7 @@ import {
 import { createGMIErrorFromError, GMIErrorCode } from '../../../utils/errors.js'; // Corrected import path
 import { clampMaxOutputTokens } from '../model-output-limits.js';
 import { isEffortLevel, type EffortLevel } from '../model-effort.js';
-import { isOpenAIReasoningModel } from './openaiModelFamilies.js';
+import { GPT_6_3_ASTRA_MODELS, isOpenAIReasoningModel, openAiReasoningContextWindow } from './openaiModelFamilies.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../errors/errorCodes.js';
 import { stripGeminiOnlyParams } from '../openrouter-only-params';
 import { baseUrlCredentials, redactUrlSecrets } from '../url-secrets.js';
@@ -209,6 +209,21 @@ export function defaultOpenRouterProviderPrefs(
   return undefined;
 }
 
+/** The OpenAI id behind an OpenRouter slug, including a ~ alias or a routing suffix. */
+function openRouterOpenAIModelId(slug: string): string | undefined {
+  return /^~?openai\/([^:]+)/i.exec(slug)?.[1]?.toLowerCase();
+}
+
+/** Apply the upstream restrictions after custom parameters have selected the final model. */
+function omitUnsupportedOpenAIControls(payload: Record<string, unknown>): void {
+  if (typeof payload.model !== 'string') return;
+  const id = openRouterOpenAIModelId(payload.model);
+  if (!id || (id !== 'gpt-6.2-sol' && !GPT_6_3_ASTRA_MODELS.includes(id))) return;
+  for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
+    delete payload[key];
+  }
+}
+
 /**
  * The `reasoning.effort` to send to OpenRouter for `options.effort`, or
  * undefined to leave the field out.
@@ -227,13 +242,13 @@ export function defaultOpenRouterProviderPrefs(
  * a short call cannot hold. A caller's own `customModelParams.reasoning`
  * replaces this value.
  *
- * @param modelId OpenRouter model slug (e.g. `'openai/gpt-6.2-astra'`).
+ * @param modelId OpenRouter model slug (e.g. `'openai/gpt-6.3-astra'`).
  * @param effort Caller-supplied `options.effort`.
  */
 export function openRouterReasoningEffort(modelId: string, effort: unknown): EffortLevel | undefined {
   if (!isEffortLevel(effort)) return undefined;
-  const match = /^~?openai\/(.+)$/i.exec(modelId);
-  return match && isOpenAIReasoningModel(match[1]) ? effort : undefined;
+  const id = openRouterOpenAIModelId(modelId);
+  return id && isOpenAIReasoningModel(id) ? effort : undefined;
 }
 
 /**
@@ -587,6 +602,7 @@ export class OpenRouterProvider implements IProvider {
   }
 
   private mapApiToModelInfo(apiModel: OpenRouterModelAPIObject): ModelInfo {
+    const openAIId = openRouterOpenAIModelId(apiModel.id);
     const capabilities: ModelInfo['capabilities'] = ['chat', 'completion'];
     if (apiModel.architecture?.modality === 'multimodal') {
       capabilities.push('vision_input');
@@ -611,7 +627,9 @@ export class OpenRouterProvider implements IProvider {
       displayName: apiModel.name,
       description: apiModel.description,
       capabilities: Array.from(new Set(capabilities)),
-      contextWindowSize: apiModel.context_length || undefined,
+      contextWindowSize: apiModel.context_length || (
+        openAIId && GPT_6_3_ASTRA_MODELS.includes(openAIId) ? openAiReasoningContextWindow(openAIId) : undefined
+      ),
       pricePer1MTokensInput: parsePrice(apiModel.pricing.prompt),
       pricePer1MTokensOutput: parsePrice(apiModel.pricing.completion),
       supportsStreaming: true,
@@ -882,13 +900,7 @@ export class OpenRouterProvider implements IProvider {
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
     };
-    if (modelId === 'openai/gpt-6.2-sol') {
-      // OpenRouter lists tool support and max_tokens for this slug. Its
-      // upstream does not accept these sampling and stop controls.
-      for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
-        delete payload[key];
-      }
-    }
+    omitUnsupportedOpenAIControls(payload);
     this.applyDefaultProviderPrefs(payload);
     this.applySchemaRoutingPrefs(payload, options);
     this.applyRememberedSchemaRefusal(payload);
@@ -1133,13 +1145,7 @@ export class OpenRouterProvider implements IProvider {
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
     };
-    if (modelId === 'openai/gpt-6.2-sol') {
-      // OpenRouter lists tool support and max_tokens for this slug. Its
-      // upstream does not accept these sampling and stop controls.
-      for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
-        delete payload[key];
-      }
-    }
+    omitUnsupportedOpenAIControls(payload);
     this.applyDefaultProviderPrefs(payload);
     this.applySchemaRoutingPrefs(payload, options);
     // A schema a Claude model refused earlier in the process goes in JSON-object mode at once; the chunks say so.

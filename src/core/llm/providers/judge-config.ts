@@ -6,10 +6,11 @@
  */
 import type { EffortLevel } from './model-effort.js';
 import { resolveDefaultJudgeModel } from './default-judge.js';
+import { OPENAI_DEFAULT_TEXT_MODEL } from './implementations/openaiModelFamilies.js';
 
 /** Shared judge LLM selection fields. */
 export interface JudgeLlmConfig {
-  /** Judge model id. Default: the central resolver (`gpt-6.2-sol`). */
+  /** Judge model id. Defaults to the central resolver's selection. */
   model?: string;
   /** Provider id. Pinning a non-openai provider REQUIRES an explicit model. */
   provider?: string;
@@ -37,14 +38,12 @@ export interface ResolvedJudgeLlm {
  *   a CALLER-pinned model is a config error (never a silent substitution) —
  *   judged against the caller's own fields, not the env-effective default.
  * - A caller pinning only `provider: 'openai'` gets the code-default model
- *   (gpt-6.2-sol), NOT an env-valve model that was set alongside a different
- *   env provider (that pair travels together or not at all).
+ *   when the environment specifies a different provider and model.
  * - Env valves apply only when the caller pinned nothing that contradicts
  *   them.
  */
 export function resolveJudgeLlm(config: JudgeLlmConfig | undefined): ResolvedJudgeLlm {
   const CODE_DEFAULT_PROVIDER = 'openai';
-  const CODE_DEFAULT_MODEL = 'gpt-6.2-sol';
   const def = resolveDefaultJudgeModel();
 
   const callerProvider = config?.provider?.trim().toLowerCase() || undefined;
@@ -69,7 +68,7 @@ export function resolveJudgeLlm(config: JudgeLlmConfig | undefined): ResolvedJud
     // env model valve belongs to ITS OWN provider pair — never misrouted
     // onto the caller's explicit provider choice.
     provider = callerProvider;
-    model = def.provider === callerProvider ? def.model : CODE_DEFAULT_MODEL;
+    model = def.provider === callerProvider ? def.model : OPENAI_DEFAULT_TEXT_MODEL;
   } else {
     // Nothing pinned: the env-resolved (or code) default pair applies whole.
     provider = def.provider;

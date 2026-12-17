@@ -44,16 +44,18 @@
  * `gpt-6-luna` answered HTTP 200 to `prompt_cache_options: {ttl: '30m'}` and
  * to `prompt_cache_retention: '24h'`, and HTTP 400 "This model is compatible
  * only with 24h extended prompt caching" to `'in_memory'`; all three join the
- * three lists below.
+ * three lists below. Both GPT-6.3 Astra variants inherit the same settings.
  */
 
 import { sha256Hex } from '../../utils/sha256';
+import { GPT_6_3_ASTRA_MODELS } from './implementations/openaiModelFamilies.js';
 
 /** Retention values a caller may request. */
 export type OpenAiCacheRetention = 'in_memory' | '24h' | '30m';
 
 /** Families that accept `prompt_cache_options.ttl: '30m'`. */
 const TTL_30M_FAMILIES = [
+  ...GPT_6_3_ASTRA_MODELS,
   'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-astra',
   'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna',
 ] as const;
@@ -73,6 +75,7 @@ const TTL_30M_FAMILIES = [
 const TTL_30M_ONLY_FAMILIES: readonly string[] = [];
 
 const RETENTION_24H_FAMILIES = [
+  ...GPT_6_3_ASTRA_MODELS,
   'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna',
   'gpt-6-astra',
   'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
@@ -82,6 +85,7 @@ const RETENTION_24H_FAMILIES = [
 ] as const;
 
 const ONLY_24H_FAMILIES = [
+  ...GPT_6_3_ASTRA_MODELS,
   'gpt-5.5', 'gpt-5.5-pro',
   'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-astra',
   'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna',

@@ -289,7 +289,7 @@ The [spend meter](./SAFETY_PRIMITIVES.md#spend-meter) is the other limit that ou
 
 ## Choose a cheaper model
 
-A provider named without a model uses that provider's default text model (`gpt-4o` for OpenAI, `claude-sonnet-5-5` for Anthropic; [the full table](../features/LLM_PROVIDERS.md#provider-matrix)). Name the model to choose a cheaper one:
+A provider named without a model uses that provider's default text model (`gpt-6.3-astra` for OpenAI, `claude-sonnet-5-5` for Anthropic; [the full table](../features/LLM_PROVIDERS.md#provider-matrix)). Name the model to choose a cheaper one:
 
 ```typescript
 const assistant = agent({ provider: 'openai', model: 'gpt-4o-mini' });
@@ -304,7 +304,7 @@ Ollama costs nothing per token: it runs models on your own hardware. The Gemini 
 
 ## Know what a fallback costs
 
-When a call fails with a retryable error, the fallback chain retries it on another provider. The chain AgentOS builds from the environment uses flagship models on its first four legs: `gpt-6.2-sol` on OpenAI, `openai/gpt-6.2-sol` on OpenRouter, `claude-sonnet-5-5` on Anthropic and `gemini-3.1-pro-preview` on Gemini; Groq, Together, Mistral, xAI, Requesty and MiniMax, when their keys are set, follow on their default text models ([Fallback Behavior](../features/LLM_PROVIDERS.md#fallback-behavior)). Each hop caches its prompt as the call does, so a call that sets `cache: false` keeps its hops uncached too. A primary on a small model can therefore fail over to a model that costs many times more per token. Set the chain yourself to keep fallbacks in the same price class, or pass an empty array to turn fallback off:
+When a call fails with a retryable error, the fallback chain retries it on another provider. The chain AgentOS builds from the environment uses flagship models on its first four legs: `gpt-6.3-astra` on OpenAI, `openai/gpt-6.3-astra` on OpenRouter, `claude-sonnet-5-5` on Anthropic and `gemini-3.1-pro-preview` on Gemini; Groq, Together, Mistral, xAI, Requesty and MiniMax, when their keys are set, follow on their default text models ([Fallback Behavior](../features/LLM_PROVIDERS.md#fallback-behavior)). Each hop caches its prompt as the call does, so a call that sets `cache: false` keeps its hops uncached too. A primary on a small model can therefore fail over to a model that costs many times more per token. Set the chain yourself to keep fallbacks in the same price class, or pass an empty array to turn fallback off:
 
 ```typescript
 const assistant = agent({

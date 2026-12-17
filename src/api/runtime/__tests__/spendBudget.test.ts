@@ -309,8 +309,10 @@ describe('the estimates', () => {
   });
 
   it("carries OpenAI's cached-input rate on every model its pricing page lists one for, doubled over 272,000 tokens", () => {
-    // https://developers.openai.com/api/docs/pricing, standard tier, read 2026-11-04 (USD per MTok).
+    // Standard tier, USD per million cached tokens.
     const listed: Array<[string, number]> = [
+      ['gpt-6.3-astra', 0.4],
+      ['gpt-6.3-astra-healthcare', 0.4],
       ['gpt-6-astra', 1],
       ['gpt-6.1-sol', 0.1],
       ['gpt-6-luna', 0.01],
