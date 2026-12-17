@@ -493,10 +493,6 @@ export interface EncodingResult {
 // ---------------------------------------------------------------------------
 
 export interface CognitiveRetrievalOptions {
-  /** Reserve the persistent notes before allocating per-turn recall. Used only during assembly. */
-  isolateStaticPrefix?: boolean;
-  /** Persistent section ceiling computed from the configured, unclamped budget. */
-  staticPrefixMaxTokens?: number;
   topK?: number;
   types?: MemoryType[];
   scopes?: Array<{ scope: MemoryScope; scopeId: string }>;
