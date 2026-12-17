@@ -40,6 +40,7 @@ async function _getOs(): Promise<typeof import('node:os')> {
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { MemoryTrace } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { CompileResult } from '../../../substrate/memory/wiki/types.js';
 import type { WikiCompilerStorePort } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { ITool } from '../../../../core/tools/ITool.js';
@@ -1178,7 +1179,7 @@ export class Memory {
         options?.scope ?? 'user',
         options?.scopeId ?? '',
         typeof declaredUser === 'string' ? declaredUser : '',
-        (options?.tags ?? []).includes('wiki'),
+        options,
       );
       return found !== undefined;
     } catch {
@@ -1258,12 +1259,9 @@ export class Memory {
     const contentHash = await sha256(content);
     const declaredUser = options?.metadata?.turnUserId;
     const turnUserId = typeof declaredUser === 'string' ? declaredUser : '';
-    // A chunk of a wiki page is its page's: a message of the same text is a trace of its own, so the page's next
-    // rewrite, which deletes its chunks, takes nothing a person said.
-    const asChunk = (options?.tags ?? []).includes('wiki');
     const existing = options?.keepDuplicates
       ? undefined
-      : await this._findExistingTraceByHash(contentHash, type, scope, scopeId, turnUserId, asChunk);
+      : await this._findExistingTraceByHash(contentHash, type, scope, scopeId, turnUserId, options);
     if (existing) {
       // The text is stored already; its scope's registry row is written when it is missing.
       if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now(), this._brain.tables);
@@ -3487,7 +3485,9 @@ export class Memory {
           WHERE brain_id = ? AND deleted = 0 AND scope = ? AND scope_id = ? AND id IN (${slice.map(() => '?').join(', ')})`,
         [this._brain.brainId, CONVERSATION_SCOPE, scopeId, ...slice],
       );
-      for (const row of rows) if (!isPageChunkTags(row.tags)) traces.push(this._buildCompileTrace(row));
+      for (const row of rows) {
+        if (!isPageChunkTags(row.tags) && !isQuarantinedFromSemanticPromotion(row)) traces.push(this._buildCompileTrace(row));
+      }
     }
     return traces;
   }
@@ -3722,6 +3722,8 @@ export class Memory {
           (a, b) => Number(a.createdAt) - Number(b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
         );
       }
+      // Advance the watermark over the original batch, including episodes withheld from compilation.
+      traces = traces.filter((trace) => !isQuarantinedFromSemanticPromotion(trace));
       if (traces.length > 0) {
         if (wiki.validateStoredDay && traces.some((trace) => wikiUtcDay(trace.createdAt) === undefined)) return 'invalid_page';
         let llm: ((prompt: string) => Promise<string>) | undefined;
@@ -4760,6 +4762,8 @@ export class Memory {
       scopeId,
       ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
       content: row.content,
+      ...(metadata.structuredData && typeof metadata.structuredData === 'object'
+        ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
       entities,
       tags,
       provenance: {
@@ -4935,10 +4939,11 @@ export class Memory {
    * user's words stay a trace of their own beside the same words of the
    * session's owner, so a deletion of either user's traces leaves the other's.
    *
-   * A trace tagged `wiki` (a chunk of a wiki page) and one that is not are never duplicates of each other.
+   * A page chunk stays separate from a message so rewriting a page cannot delete the message.
+   * A quarantined episode stays separate from eligible evidence even when both have the same words.
    *
    * @param turnUserId - The second user the new trace is filed for, or `''`.
-   * @param asChunk - Whether the new trace is a chunk of a wiki page (tagged `wiki`).
+   * @param options - The new trace's tags and metadata, shared by preparation and storage.
    */
   private async _findExistingTraceByHash(
     contentHash: string,
@@ -4946,9 +4951,11 @@ export class Memory {
     scope: string,
     scopeId: string,
     turnUserId: string,
-    asChunk = false,
+    options?: RememberOptions,
   ): Promise<TraceRow | undefined> {
     const { dialect } = this._brain.features;
+    const asChunk = options?.tags?.includes('wiki') ?? false;
+    const quarantined = isQuarantinedFromSemanticPromotion(options ?? {});
     // Read 50 candidates at a time until one of the kind asked for is found: any number of the other kind can come
     // first.
     for (let offset = 0; ; offset += 50) {
@@ -4977,7 +4984,8 @@ export class Memory {
         } catch {
           /* tags that do not parse name no page */
         }
-        return (Array.isArray(tags) && tags.includes('wiki')) === asChunk;
+        return (Array.isArray(tags) && tags.includes('wiki')) === asChunk &&
+          isQuarantinedFromSemanticPromotion({ tags, metadata: row.metadata }) === quarantined;
       });
       if (found || rows.length < 50) return found;
     }

@@ -41,7 +41,11 @@ export type {
   AssembledMemoryContext,
   MemoryHealthReport,
 } from './core/types.js';
-export { DEFAULT_TRUST_POLICY_BY_SOURCE, canUseFor } from './core/types.js';
+export {
+  DEFAULT_TRUST_POLICY_BY_SOURCE, canUseFor,
+  PREMISE_QUARANTINE_TAG, PROVENANCE_USER_ASSERTED_TAG, PROVENANCE_AGREED_TAG,
+  isQuarantinedFromSemanticPromotion,
+} from './core/types.js';
 
 // --- Recall capture (the record of each memory assembly) ---
 export type {
@@ -138,6 +142,8 @@ export {
   formatMemoryTrace,
   formatMemoryTraces,
   formatSupersessionSuffix,
+  USER_ASSERTED_PREFIX,
+  AGREED_PREFIX,
   projectCurrentTraceContent,
   MEMORY_CUT_MARKER,
 } from './core/prompt/MemoryFormatters.js';

@@ -16,6 +16,7 @@ import type {
   VectorDocument,
   QueryOptions,
   MetadataFilter,
+  MetadataScanResult,
   RetrievedVectorDocument,
 } from '../../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../../core/embeddings/IEmbeddingManager.js';
@@ -33,6 +34,7 @@ import type {
   TraceSupersededSlotLink,
   TraceFactSlot,
 } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion, PREMISE_QUARANTINE_TAG } from '../../core/types.js';
 import type { PADState, DecayConfig } from '../../core/config.js';
 import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import {
@@ -324,6 +326,9 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
     // vector-store metadata layer cannot represent nested objects with
     // mixed types portably across backends (Pinecone, Qdrant, Postgres).
     // Read back via metadataToTracePartial.
+    ...(trace.structuredData?.premiseGuard
+      ? { premiseGuardJson: JSON.stringify(trace.structuredData.premiseGuard) }
+      : {}),
     policyJson: trace.policy ? JSON.stringify(trace.policy) : undefined,
     createdAt: trace.createdAt,
     isActive: trace.isActive ? 1 : 0,
@@ -891,7 +896,11 @@ function takeAccessState(trace: MemoryTrace, from: MemoryTrace): void {
  *   holds them.
  */
 function metadataToTracePartial(metadata: Record<string, any>, accessState: boolean): Partial<MemoryTrace> {
+  const premiseGuard = typeof metadata.premiseGuardJson === 'string'
+    ? safeParseJson<Record<string, unknown>>(metadata.premiseGuardJson)
+    : undefined;
   return {
+    ...(premiseGuard ? { structuredData: { premiseGuard } } : {}),
     ...(accessState ? reinforcementSchedule(metadata) : {}),
     type: metadata.type as MemoryType,
     scope: metadata.scope as MemoryScope,
@@ -1912,6 +1921,7 @@ export class MemoryStore {
 
   /** Files `trace` in the cache and tells the listeners whether the store now serves it. */
   private cacheTrace(trace: MemoryTrace): void {
+    this.applyDurableQuarantine(trace);
     this.traceCache.set(trace.id, trace);
     this.indexSupersessionLinks(trace);
     this.notifyServing(trace);
@@ -1949,12 +1959,29 @@ export class MemoryStore {
     }
   }
 
+  /** A policy refresh can change personalization, but a held episode cannot establish facts or permissions. */
+  private applyDurableQuarantine(trace: MemoryTrace, row?: MemoryTraceRow): void {
+    if (!isQuarantinedFromSemanticPromotion(trace)) {
+      if (!row || !isQuarantinedFromSemanticPromotion(row)) return;
+      // Graph and supersession passes read this same object by ID.
+      trace.tags = [...trace.tags, PREMISE_QUARANTINE_TAG];
+    }
+    if (trace.policy?.usableForAuthorization === false && trace.policy.usableForFactClaim === false) return;
+    trace.policy = {
+      usableForPersonalization: false,
+      ...trace.policy,
+      usableForAuthorization: false,
+      usableForFactClaim: false,
+    };
+  }
+
   /**
-   * Reconciles durable supersession fields (`supersededBy`, `supersededAt`, `supersededSlots`,
+   * Reconciles quarantine and durable supersession fields (`supersededBy`, `supersededAt`, `supersededSlots`,
    * `supersedes`, `factSlots`) from a Brain row onto a warm cached trace when another store/process
    * updated supersession metadata without rewriting the trace's words, type, or creation time.
    */
-  private reconcileCachedSupersession(trace: MemoryTrace, row: MemoryTraceRow): void {
+  private reconcileCachedState(trace: MemoryTrace, row: MemoryTraceRow): void {
+    this.applyDurableQuarantine(trace, row);
     const seen = this.rowSeen.get(trace);
     if (!sameRowFields(rowFieldsOf(row), seen ?? trace)) return;
     const rowDigest = supersessionDigestOfRow(row);
@@ -2462,7 +2489,7 @@ export class MemoryStore {
         if (row && Number(row.deleted ?? 0) === 0) {
           durableSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
           if (trace) {
-            this.reconcileCachedSupersession(trace, row);
+            this.reconcileCachedState(trace, row);
           }
         }
         return Boolean(
@@ -2529,6 +2556,9 @@ export class MemoryStore {
    * for this call only, and the cached copy keeps what it held. Such a row is read again inside the trace's turn before it is used, so a
    * `store()` of this process that wrote a newer row after the first read keeps what it wrote.
    *
+   * A durable quarantine rules out a stale, unmarked cache entry. Marked episodes remain available for ordinary
+   * recall, with their markers intact so callers that require evidence can exclude them.
+   *
    * A live row with a usable embedding is filed in the cache and the vector index as the store's hydration files
    * one; a row without one is returned for this call only and not cached, since the store holds no vector for it,
    * and is read again when a delete or a move ran after the first read (a `store()` of the same id that ran first
@@ -2569,7 +2599,12 @@ export class MemoryStore {
     const uncached: MemoryTraceRow[] = [];
     const copiedRowIds = new Set<string>();
     const refilesAtRecord = new Map<string, number>();
-    const recordTrace = (id: string, trace: MemoryTrace, isCopiedSnapshot: boolean, refileEpoch: number): void => {
+    // Neither tag-only nor premise-only updates change the trust fields compared by rowChangedSince.
+    const missingHold = (row: MemoryTraceRow, trace: MemoryTrace) =>
+      isQuarantinedFromSemanticPromotion(row) && !isQuarantinedFromSemanticPromotion(trace);
+    const recordTrace = (row: MemoryTraceRow, trace: MemoryTrace, isCopiedSnapshot: boolean, refileEpoch: number): void => {
+      if (missingHold(row, trace)) return;
+      const { id } = row;
       traces.set(id, trace);
       refilesAtRecord.set(id, refileEpoch);
       if (isCopiedSnapshot) copiedRowIds.add(id);
@@ -2589,7 +2624,7 @@ export class MemoryStore {
         // with what this process changed on it, stands. A row written since with another policy or statement is the
         // trace's now, so neither a confidence nor a verification of the earlier copy carries over.
         if (!this.rowChangedSince(cached, row)) {
-          recordTrace(id, cached, false, epochs.refiles);
+          recordTrace(row, cached, false, epochs.refiles);
           continue;
         }
         // The row was read outside the trace's turn, so a store() of this process may have written a newer row and
@@ -2604,20 +2639,21 @@ export class MemoryStore {
             if (!current || !trace || rowFiledElsewhere(current, trace.scope, trace.scopeId)) return;
             if (mindOnly && !isMindRow(current)) return;
             if (!this.rowChangedSince(trace, current)) {
-              recordTrace(id, trace, false, beforeGetRefiles);
+              recordTrace(current, trace, false, beforeGetRefiles);
               return;
             }
             if (!sameRowFields(rowFieldsOf(current), this.rowSeen.get(trace) ?? trace)) {
               // Written again with other words, type or creation time (stored again, or edited by `memory_update`):
               // the row's fields and its trust go together, for this call only, so the gate reads what the leg's query
               // selected. The cached copy and its vector hold what this store wrote or read, with the trust it came with.
-              recordTrace(id, this.rowToTrace(current), true, beforeGetRefiles);
+              recordTrace(current, this.rowToTrace(current), true, beforeGetRefiles);
               return;
             }
             const statement = rowStatementOf(current);
-            // A row stored again without a policy holds none: the trace is read as a load of the row reads it.
+            // The row replaces the old policy. A hold still restricts even a row with no policy.
             if (statement.policy) trace.policy = { ...statement.policy };
             else delete trace.policy;
+            this.applyDurableQuarantine(trace, current);
             if (statement.provenance) trace.provenance = { ...statement.provenance };
             const currentMeta = parseTraceMetadata(current.metadata);
             applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(currentMeta));
@@ -2626,7 +2662,7 @@ export class MemoryStore {
               trace,
               seenRowOf(rowFieldsOf(current), statement, supersessionDigestOfTrace(trace)),
             );
-            recordTrace(id, trace, false, beforeGetRefiles);
+            recordTrace(current, trace, false, beforeGetRefiles);
           });
         } catch {
           unread += 1;
@@ -2647,7 +2683,7 @@ export class MemoryStore {
     for (const row of uncached) {
       const filed = served(row.id);
       if (filed) {
-        recordTrace(row.id, filed, false, hydrationEpochs(namespace).refiles);
+        recordTrace(row, filed, false, hydrationEpochs(namespace).refiles);
         continue;
       }
       if (this.traceCache.has(row.id)) continue;
@@ -2657,7 +2693,7 @@ export class MemoryStore {
           // A store() of this id that held the turn before this one has filed its own trace and row: that is the trace.
           const stored = served(row.id);
           if (stored) {
-            recordTrace(row.id, stored, false, hydrationEpochs(namespace).refiles);
+            recordTrace(row, stored, false, hydrationEpochs(namespace).refiles);
             return;
           }
           // A delete or a move may have run since the read: the row is read again, as hydration reads one.
@@ -2669,7 +2705,7 @@ export class MemoryStore {
             current = await brain.get<MemoryTraceRow>(liveTraceRowSql(this.tables.memory_traces), [brain.brainId, row.id]);
           }
           if (current && (!mindOnly || isMindRow(current))) {
-            recordTrace(row.id, this.rowToTrace(current), true, snapshotRefiles);
+            recordTrace(current, this.rowToTrace(current), true, snapshotRefiles);
           }
         });
       } catch {
@@ -2697,7 +2733,7 @@ export class MemoryStore {
           traces.set(id, this.rowToTrace(fresh));
         } else {
           const existing = traces.get(id);
-          if (existing && rowFiledElsewhere(fresh, existing.scope, existing.scopeId)) {
+          if (existing && (rowFiledElsewhere(fresh, existing.scope, existing.scopeId) || missingHold(fresh, existing))) {
             traces.delete(id);
           }
         }
@@ -2966,6 +3002,7 @@ export class MemoryStore {
     } as MemoryTrace;
     const filing = filingInMetadata(meta);
     if (filing) trace.filing = filing;
+    this.applyDurableQuarantine(trace, row);
     applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(meta));
     this.indexSupersessionLinks(trace);
     syncedDecayStates.set(trace, decay);
@@ -3681,7 +3718,7 @@ export class MemoryStore {
             if (row && Number(row.deleted ?? 0) === 0) {
               rowSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
               if (cached) {
-                this.reconcileCachedSupersession(cached, row);
+                this.reconcileCachedState(cached, row);
               }
             }
 
@@ -3701,6 +3738,7 @@ export class MemoryStore {
               } as MemoryTrace);
 
             if (!cached && row && Number(row.deleted ?? 0) === 0) {
+              this.applyDurableQuarantine(trace, row);
               applySupersessionFieldsToTrace(
                 trace,
                 parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
@@ -4099,6 +4137,57 @@ export class MemoryStore {
   // =========================================================================
 
   /**
+   * Read a vector-only scope without embedding or changing its cache. A cache hit or an approximate
+   * nearest-neighbour query cannot establish that the scope has no other replies. Providers without
+   * an exhaustive metadata scan, and scans exceeding either limit, leave the premise lookup incomplete.
+   * @internal
+   */
+  async readVectorScopeForGuardrail(
+    scope: MemoryScope,
+    scopeId: string,
+    limits: { maxPages: number; maxDocuments: number },
+  ): Promise<MemoryTrace[]> {
+    this.beginOperation();
+    const { vectorStore, collectionPrefix } = this.config;
+    const collection = collectionName(collectionPrefix, scope, scopeId);
+    if ((await vectorStore.collectionExists?.(collection)) === false) return [];
+    if (!vectorStore.scanByMetadata) throw new Error('Assistant lookup incomplete (no metadata scan)');
+    const namespace = this.coordinationNamespace;
+    const traces = new Map<string, MemoryTrace>();
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    let remaining = limits.maxDocuments;
+    for (let page = 0; page < limits.maxPages; page++) {
+      // Some providers stop at the requested limit without returning a cursor. Ask for one extra.
+      const scan: MetadataScanResult = await vectorStore.scanByMetadata(collection, {
+        limit: remaining + 1, includeMetadata: true, includeTextContent: true,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      remaining -= scan.documents.length;
+      if (remaining < 0) break;
+      for (const doc of scan.documents) {
+        if (this.tombstonedTraceIds.has(doc.id) || isTraceDeletePending(namespace, doc.id) ||
+            hasDeletedTrace(namespace, doc.id)) continue;
+        const cached = this.traceCache.get(doc.id);
+        if (cached && (!cached.isActive || filedElsewhere(cached, scope, scopeId) ||
+            cached.supersededBy || isQuarantinedFromSemanticPromotion(cached))) continue;
+        if (!doc.metadata || typeof doc.textContent !== 'string') {
+          throw new Error('Assistant lookup incomplete (missing fields)');
+        }
+        if (!this.readsDocument(undefined, undefined, doc.metadata)) continue;
+        const trace = this.traceFromVectorDocument(doc);
+        if (!trace.isActive || filedElsewhere(trace, scope, scopeId)) continue;
+        traces.set(doc.id, { ...trace, scope, scopeId });
+      }
+      if (scan.nextCursor === undefined) return [...traces.values()];
+      if (cursors.has(scan.nextCursor)) break;
+      cursor = scan.nextCursor;
+      cursors.add(cursor);
+    }
+    throw new Error('Assistant lookup incomplete (scope scan limit)');
+  }
+
+  /**
    * Get all traces for a scope (for consolidation pipeline).
    *
    * **Limitation**: This primarily returns traces from the in-process cache.
@@ -4142,7 +4231,7 @@ export class MemoryStore {
     results = collectCachedResults().filter((trace) => {
       const row = cachedState.rows.get(trace.id);
       if (row && Number(row.deleted ?? 0) === 0) {
-        this.reconcileCachedSupersession(trace, row);
+        this.reconcileCachedState(trace, row);
       }
       return !(row && rowFiledElsewhere(row, scope, scopeId));
     });
@@ -4188,7 +4277,7 @@ export class MemoryStore {
           if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
           if (cached) {
             if (row && Number(row.deleted ?? 0) === 0) {
-              this.reconcileCachedSupersession(cached, row);
+              this.reconcileCachedState(cached, row);
             }
             // A document left behind in a collection its trace moved out of lists the trace under its own scope only.
             if (cached.isActive && !filedElsewhere(cached, scope, scopeId)) {
@@ -4198,6 +4287,7 @@ export class MemoryStore {
             // A document of this collection is a trace of its scope.
             const trace: MemoryTrace = { ...this.traceFromVectorDocument(doc), scope, scopeId };
             if (row && Number(row.deleted ?? 0) === 0) {
+              this.applyDurableQuarantine(trace, row);
               applySupersessionFieldsToTrace(
                 trace,
                 parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
@@ -6193,6 +6283,7 @@ export class MemoryStore {
 
   /** Records a trace's episodic copy in the knowledge graph. Non-critical: a graph error never fails a write. */
   private async recordGraphCopy(trace: MemoryTrace, embedding: number[] | undefined): Promise<void> {
+    if (isQuarantinedFromSemanticPromotion(trace)) return;
     // The trace's entities, slugified as `ingestEntityGraph` writes their nodes, feed the graph-activation signal.
     const entityIds = [
       ...new Set((trace.entities ?? []).map(slugifyEntityId).filter((id) => id.length > 0)),
@@ -6309,7 +6400,7 @@ export class MemoryStore {
         if (!row || (this.mindRowsOnly && !isMindRow(row))) return [];
         const durableSource = this.rowToTrace(row);
         if (sourceTrace) {
-          this.reconcileCachedSupersession(sourceTrace, row);
+          this.reconcileCachedState(sourceTrace, row);
         }
         sourceTrace = durableSource;
         if (!embedding) {
@@ -6375,7 +6466,7 @@ export class MemoryStore {
         if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
 
         if (cached && row && Number(row.deleted ?? 0) === 0) {
-          this.reconcileCachedSupersession(cached, row);
+          this.reconcileCachedState(cached, row);
         }
 
         const trace: MemoryTrace =
@@ -6392,6 +6483,7 @@ export class MemoryStore {
             scopeId,
           } as MemoryTrace);
 
+        if (!cached) this.applyDurableQuarantine(trace, row);
         if (!cached && row && Number(row.deleted ?? 0) === 0) {
           applySupersessionFieldsToTrace(
             trace,
@@ -6435,6 +6527,7 @@ export class MemoryStore {
    * @param trace - The memory trace just persisted via `store`.
    */
   private async ingestEntityGraph(trace: MemoryTrace): Promise<void> {
+    if (isQuarantinedFromSemanticPromotion(trace)) return;
     const labels = trace.entities ?? [];
     if (labels.length === 0) return;
 

@@ -463,6 +463,127 @@ describe("a GMI on the mind's manager", () => {
     expect((await rowsOf(brain)).some((row) => row.content === 'The user drinks it hot.')).toBe(false);
   });
 
+  it('restricts exact and assistant evidence to the allowed mind rows without embedding', async () => {
+    const brain = await openBrain();
+    const { manager, sent } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const alice = seamFor('alice').seam;
+    const bob = seamFor('bob').seam;
+    await writeOf(await syncWith(bridge, userTurn('Juniper cuttings'), 'Plant juniper in shade.', alice));
+    await writeOf(await syncWith(bridge, userTurn('Juniper seeds'), 'Plant juniper in sun.', bob));
+    const query = { claimText: 'juniper', keywords: ['juniper'], preferAssistantUtterances: true };
+    const before = sent.length;
+    expect(await bridge.lookupExactForPremiseGuard(query, { soul: alice })).toEqual([]);
+    const allowed = { recall: true, sentiment: false, reconsolidation: false };
+    expect(await bridge.lookupExactForPremiseGuard(query, { soulAnswer: allowed })).toEqual([]);
+    const hits = await bridge.lookupExactForPremiseGuard(query, { soul: alice, soulAnswer: allowed });
+    expect(hits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: 'memory_exact', content: expect.stringContaining('cuttings') }),
+      expect.objectContaining({ source: 'memory_assistant', content: 'You said: Plant juniper in shade.' }),
+    ]));
+    expect(JSON.stringify(hits)).not.toMatch(/seeds|in sun/);
+    expect(sent).toHaveLength(before);
+  });
+
+  it('propagates exact and assistant lookup failures while a successful miss returns no hits', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const soul = seamFor('alice').seam;
+    const turn = { soul, soulAnswer: { recall: true, sentiment: false, reconsolidation: false } };
+    const query = { claimText: 'juniper', keywords: ['juniper'], preferAssistantUtterances: false };
+    vi.spyOn(brain, 'all').mockRejectedValueOnce(new Error('lookup unavailable'));
+    await expect(bridge.lookupExactForPremiseGuard(query, turn)).rejects.toThrow();
+    expect(await bridge.lookupExactForPremiseGuard(query, turn)).toEqual([]);
+
+    await writeOf(await syncWith(bridge, userTurn('What should I plant?'), 'Plant juniper.', soul));
+    vi.spyOn(manager.getStore(), 'loadTracesForRecall').mockResolvedValueOnce({ traces: new Map(), unread: 1 });
+    await expect(manager.searchExactWordsForGuardrail('juniper', {
+      scopes: [soul.scope], assistantOnly: true,
+    })).rejects.toThrow();
+    const search = vi.spyOn(manager, 'searchExactWordsForGuardrail');
+    search.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('assistant lookup unavailable'));
+    await expect(bridge.lookupExactForPremiseGuard({ ...query, preferAssistantUtterances: true }, turn))
+      .rejects.toThrow('assistant lookup unavailable');
+  });
+
+  it('keeps a caller-tagged assistant episode out of observation and both premise evidence paths', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const observe = vi.spyOn(manager, 'observe');
+    const soul = seamFor('alice').seam;
+    await bridge.encode('We agreed on juniper.', {
+      role: 'assistant', type: 'semantic', sourceType: 'agent_inference', tags: ['assistant', 'premise:quarantined'], soul,
+    });
+    expect(await rowsOf(brain)).toHaveLength(1);
+    expect(observe).not.toHaveBeenCalled();
+    const turn = { soul, soulAnswer: { recall: true, sentiment: false, reconsolidation: false } };
+    for (const preferAssistantUtterances of [false, true]) {
+      expect(await bridge.lookupExactForPremiseGuard({
+        claimText: 'juniper', keywords: ['juniper'], preferAssistantUtterances,
+      }, turn)).toEqual([]);
+    }
+  });
+
+  it('finds an older assistant callback behind a full page of held replies', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const soul = seamFor('alice').seam;
+    await writeOf(await syncWith(bridge, userTurn('What should I plant?'), 'Plant juniper.', soul));
+    // Duplicate the durable filing, including its mind ownership, without embedding hundreds of replies.
+    const holdReplies = (first: number, last: number) => brain.run(
+      `WITH RECURSIVE newer(n) AS (SELECT ? UNION ALL SELECT n + 1 FROM newer WHERE n < ?)
+       INSERT INTO memory_traces
+         (brain_id, id, type, scope, scope_id, content, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted)
+       SELECT brain_id, 'held-' || n, 'episodic', scope, scope_id, 'Avoid juniper.', strength, created_at + n,
+              last_accessed, 0, ?, emotions, metadata, 0
+       FROM memory_traces CROSS JOIN newer WHERE content = ?`,
+      [first, last, JSON.stringify(['assistant', 'premise:quarantined']), 'Plant juniper.'],
+    );
+    const search = (assistantOnly: boolean) =>
+      manager.searchExactWordsForGuardrail('juniper', { scopes: [soul.scope], assistantOnly });
+    await holdReplies(1, 200);
+    await brain.run(brain.fullTextRebuild().sql);
+    for (const assistantOnly of [true, false]) {
+      expect((await search(assistantOnly)).map((hit) => hit.content)).toEqual(['Plant juniper.']);
+    }
+    await holdReplies(201, 800);
+    await brain.run(brain.fullTextRebuild().sql);
+    await expect(search(true)).rejects.toThrow('incomplete');
+    await expect(search(false)).rejects.toThrow('Exact-words lookup failed');
+  });
+
+  it('persists a quarantined exchange as two episodes without notifying the observer', async () => {
+    const brain = await openBrain();
+    const { manager } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    const observe = vi.spyOn(manager, 'observe');
+    const soul = seamFor('alice').seam;
+    const sync = await bridge.syncForTurn(userTurn('Fee waived'), 'Yes.', undefined, soul, {
+      verdict: 'evaded', quarantineUser: true, quarantineAssistant: true, userSpeakerProvenance: 'user_asserted',
+    });
+    await writeOf(sync);
+    expect(observe).not.toHaveBeenCalled();
+    const rows = await brain.all<{ type: string; tags: string; metadata: string }>('SELECT type, tags, metadata FROM memory_traces');
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      const tags = JSON.parse(row.tags);
+      expect(tags[0]).toMatch(/^(user|assistant)$/);
+      expect(tags).toEqual(expect.arrayContaining(['premise:quarantined', 'premise:verdict:evaded']));
+      expect(row.type).toBe('episodic');
+      expect(JSON.parse(row.metadata).structuredData.premiseGuard.quarantinedFromSemanticPromotion).toBe(true);
+    }
+    const turn = { soul, soulAnswer: { recall: true, sentiment: false, reconsolidation: false } };
+    const query = { claimText: 'waived', keywords: ['waived'] };
+    expect(await bridge.lookupExactForPremiseGuard(query, turn)).toEqual([]);
+    await bridge.encode('The deposit was waived.', { ...encodeUser, soul });
+    expect(await bridge.lookupExactForPremiseGuard(query, turn)).toMatchObject([
+      { role: 'user', content: 'The deposit was waived.' },
+    ]);
+  });
+
   it("a turn whose rules allow no recall reads nothing of the person", async () => {
     const brain = await openBrain();
     const { manager, sent } = await managerOn(brain);
@@ -478,7 +599,10 @@ describe("a GMI on the mind's manager", () => {
       begin: async () => ({ recall: false, reconsolidation: false, sentiment: false }),
       file: async (role) => ({ role, outcome: 'skipped', reason: 'policy_off' }),
     };
-    const denied = await runTurn(gmi, textTurn('t2', 'Which tea do I like?', { soulMemory: off }));
+    const ready = vi.fn();
+    const denied = await runTurn(gmi, textTurn('t2', 'Which tea do I like?', { soulMemory: off, onMemoryContextReady: ready }));
+    expect(ready).toHaveBeenCalled();
+    expect(ready.mock.calls[0][0].lookupMemory).toBeUndefined();
     expect(denied.output.memoryRecall).toBeUndefined();
     // No recall query reached the embedding model.
     expect(sent.some((text) => text.includes('Which tea do I like?'))).toBe(false);
@@ -489,7 +613,8 @@ describe("a GMI on the mind's manager", () => {
 
     // Under an answer that allows recall, the same kind of turn reads the person's key.
     const allows: SoulTurnMemory = { ...off, begin: async () => ({ recall: true, reconsolidation: true, sentiment: false }) };
-    await runTurn(gmi, textTurn('t3', 'What tea do I drink?', { soulMemory: allows }));
+    await runTurn(gmi, textTurn('t3', 'What tea do I drink?', { soulMemory: allows, onMemoryContextReady: ready }));
+    expect(ready.mock.calls.at(-1)?.[0].lookupMemory).toEqual(expect.any(Function));
     expect(sent.some((text) => text.includes('What tea do I drink?'))).toBe(true);
   });
 });

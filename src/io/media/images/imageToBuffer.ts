@@ -210,8 +210,8 @@ export async function imageToBuffer(input: string | Buffer, options: ImageToBuff
  * The most bytes `text` can decode to as base64: three for every four
  * characters that can stand for six bits. Those are the characters of the
  * alphabet, standard or URL-safe (RFC 4648), and every character outside
- * ASCII: Node's decoder falls back to reading each character of a string
- * that holds one by its low byte, so `Ł` decodes as `A`. ASCII padding,
+ * ASCII. Some Node decoders read a character by its low byte, so `Ł` can
+ * decode as `A`. Count it even when the decoder ignores it. ASCII padding,
  * white space and punctuation decode to nothing.
  */
 function base64ByteBound(text: string): number {

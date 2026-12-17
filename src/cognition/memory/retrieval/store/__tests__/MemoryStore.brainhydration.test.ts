@@ -1613,3 +1613,24 @@ describe('MemoryStore — durable recall hydration from Brain', () => {
     }
   });
 });
+
+describe('Premise metadata on cold recall', () => {
+  it.each(['vector', 'sqlite'])('restores role, quarantine and verdict from %s', async (backend) => {
+    const vector = await mkVectorStore();
+    const brain = backend === 'sqlite' ? await Brain.openSqlite(':memory:') : undefined;
+    try {
+      const writer = mkStore(vector);
+      if (brain) writer.setBrain(brain);
+      const trace = mkTrace('held', 'I left the key in the attic');
+      trace.tags = ['user', 'premise:quarantined'];
+      trace.structuredData = { premiseGuard: { verdict: 'conflict', quarantinedFromSemanticPromotion: true } };
+      await writer.store(trace);
+      const reader = mkStore(brain ? await mkVectorStore() : vector);
+      if (brain) reader.setBrain(brain);
+      const result = await reader.query('where is the key', neutralMood, { scopes: [{ scope: 'user', scopeId: 'u1' }] });
+      expect(result.scored[0]).toMatchObject({ tags: trace.tags, structuredData: trace.structuredData });
+    } finally {
+      await brain?.close();
+    }
+  });
+});

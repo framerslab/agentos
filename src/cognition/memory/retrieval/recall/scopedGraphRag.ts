@@ -40,6 +40,7 @@ import type { InMemoryVectorStoreConfig } from '../../../../core/config/VectorSt
 import { contentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
 import { InMemoryVectorStore } from '../../../rag/vector_stores/InMemoryVectorStore.js';
 import type { MemoryScope, MemoryTrace } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import { GraphRAGEngine } from '../graph/graphrag/GraphRAGEngine.js';
 import type { LocalSearchResult } from '../graph/graphrag/IGraphRAG.js';
 import type { MemoryStore } from '../store/MemoryStore.js';
@@ -326,7 +327,7 @@ export function filterVerifiedGraphRagContextItems(
         }
         return true;
       }
-      if (!current.isActive) return false;
+      if (!current.isActive || isQuarantinedFromSemanticPromotion(current)) return false;
       if (current.content !== item.sourceContents[id]) return false;
       const recordedScope = item.sourceScopes?.[id];
       if (recordedScope && (current.scope !== recordedScope.scope || current.scopeId !== recordedScope.scopeId)) {
@@ -450,6 +451,7 @@ export class ScopedGraphRagManager {
 
   /** Buffers a newly encoded trace in O(1) for the next batched flush of its scope. */
   enqueue(trace: MemoryTrace): void {
+    if (isQuarantinedFromSemanticPromotion(trace)) return;
     if (this.disposed || !trace.isActive || this.isDeleting(trace.id) || !trace.content.trim()) return;
     const entry = this.getOrCreateScope(trace.scope, trace.scopeId);
     if (entry.pending.has(trace.id)) entry.pending.delete(trace.id);
@@ -740,7 +742,7 @@ export class ScopedGraphRagManager {
       return { leg: 'graph_rag', ran: false, reason: 'query_error', traces: [], ineligible: 0, ms, contextLines: [], contextItems: [] };
     }
 
-    const eligibleTraces = eligible.traces.filter((t) => !this.isDeleting(t.id));
+    const eligibleTraces = eligible.traces.filter((t) => !this.isDeleting(t.id) && !isQuarantinedFromSemanticPromotion(t));
     const eligibleById = new Map(eligibleTraces.map((t) => [t.id, t]));
     const traces = eligibleTraces.slice(0, q.limit);
 
@@ -943,8 +945,8 @@ export class ScopedGraphRagManager {
         }
         const limitSql = offset > 0 ? 'LIMIT ? OFFSET ?' : 'LIMIT ?';
         const params = offset > 0 ? [...baseParams, MAX_TRACES_PER_SCOPE, offset] : [...baseParams, MAX_TRACES_PER_SCOPE];
-        const rows = await brain.all<{ id: string; content: string; created_at?: number | string | null }>(
-          `SELECT id, content, created_at
+        const rows = await brain.all<{ id: string; content: string; created_at?: number | string | null; tags: string; metadata: string }>(
+          `SELECT id, content, created_at, tags, metadata
              FROM ${brain.tables.memory_traces}
             WHERE ${baseWhere}
             ${orderSql}
@@ -952,6 +954,11 @@ export class ScopedGraphRagManager {
           params,
         );
         for (const row of rows) {
+          // A durable quarantine overrides an older in-process copy in the extra-cache pass below.
+          if (isQuarantinedFromSemanticPromotion(row)) {
+            sqlSeenIds.add(row.id);
+            continue;
+          }
           if (
             typeof row.content === 'string' &&
             row.content.trim().length > 0 &&
@@ -972,6 +979,7 @@ export class ScopedGraphRagManager {
               Number.isFinite(sqlCreatedAt) &&
               cached !== undefined &&
               cached.isActive &&
+              !isQuarantinedFromSemanticPromotion(cached) &&
               cached.scope === scope &&
               cached.scopeId === scopeId &&
               cached.content === row.content;
@@ -980,10 +988,10 @@ export class ScopedGraphRagManager {
             } else {
               idsNeedingLoad.add(row.id);
             }
-            if (sqlSeenIds.size >= MAX_TRACES_PER_SCOPE) break;
+            if (verifiedUnchanged.length + idsNeedingLoad.size >= MAX_TRACES_PER_SCOPE) break;
           }
         }
-        if (sqlSeenIds.size >= MAX_TRACES_PER_SCOPE || rows.length < MAX_TRACES_PER_SCOPE) {
+        if (verifiedUnchanged.length + idsNeedingLoad.size >= MAX_TRACES_PER_SCOPE || rows.length < MAX_TRACES_PER_SCOPE) {
           break;
         }
         offset += rows.length;
@@ -1002,6 +1010,7 @@ export class ScopedGraphRagManager {
         for (const t of loaded.traces.values()) {
           if (
             t.isActive &&
+            !isQuarantinedFromSemanticPromotion(t) &&
             !store.isDeleted(t.id) &&
             !this.isDeleting(t.id) &&
             t.scope === scope &&
@@ -1031,6 +1040,7 @@ export class ScopedGraphRagManager {
       const extraCachedIds: string[] = [];
       for (const cached of store.listTraces({ activeOnly: true, scope, scopeId })) {
         if (
+          isQuarantinedFromSemanticPromotion(cached) ||
           sqlSeenIds.has(cached.id) ||
           store.isDeleted(cached.id) ||
           this.isDeleting(cached.id) ||
@@ -1068,6 +1078,7 @@ export class ScopedGraphRagManager {
       .filter(
         (t) =>
           t.isActive &&
+          !isQuarantinedFromSemanticPromotion(t) &&
           !store.isDeleted(t.id) &&
           !this.isDeleting(t.id) &&
           t.scope === scope &&

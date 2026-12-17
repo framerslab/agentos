@@ -1789,6 +1789,34 @@ describe("the memory block's rule on answering from memory, and its lean line", 
     const SAID = 'I adopted a cat named Miso.';
     const REPLY = 'Miso is a good name for a cat.';
 
+    it('counts attributed words and respects ownership before choosing a label', () => {
+      for (const [style, traits] of STYLES) {
+        for (const [tags, speakerLabelStyle, prefix] of [
+          [['user'], 'default', 'They said: '],
+          [['user'], 'provenance', 'User asserted: '],
+          [['user', 'provenance:agreed'], 'provenance', 'Agreed: '],
+          [['user', 'premise:quarantined', 'provenance:agreed'], 'default', 'User asserted: '],
+          [['user', 'provenance:user_asserted'], 'default', 'User asserted: '],
+        ] as const) {
+          const trace = said('speaker', SAID, { tags: [...tags], turnUserId: 'alice' });
+          const options = { now: NOW, person: { sharedScope: true, turnUserId: 'alice' }, speakerLabelStyle };
+          const line = formatMemoryTrace(trace, style, options);
+          expect(line).toContain(prefix + SAID);
+          expect(memoryTraceLineLength(trace, style, options)).toBe(line.length);
+          expect(formatMemoryTrace(trace, style, { ...options, person: { sharedScope: true, turnUserId: 'bob' } }))
+            .not.toContain(prefix);
+          const result = assembleMemoryContext({
+            ...options, traits, totalTokenBudget: 1600, retrievedTraces: [trace, replied('reply', REPLY)],
+          });
+          expect(result.contextText).toContain(line);
+          expect(result.contextText).toContain('You said: ' + REPLY);
+          expect(result.lineOutcomes?.[0]).toMatchObject({ id: 'speaker', tokens: Math.ceil((1 + line.length) / 4) });
+        }
+        const restored = said('restored', SAID, { structuredData: { premiseGuard: { speakerProvenance: 'agreed' } } });
+        expect(formatMemoryTrace(restored, style)).toContain('Agreed: ' + SAID);
+      }
+    });
+
     it("a person's line and the agent's own reply carry their speaker in every style, and the budget counts the label", () => {
       const lines = {
         structured: [`- (10 days ago, 2023-05-20) They said: ${SAID}`, `- (10 days ago, 2023-05-20) You said: ${REPLY}`],

@@ -59,6 +59,15 @@ function makeTrace(overrides: Partial<MemoryTrace> = {}): MemoryTrace {
 describe('applyTemporalGist', () => {
   const cfg = DEFAULT_MECHANISMS_CONFIG.temporalGist;
 
+  it('withholds disputed episodes from the gist model even after they age', async () => {
+    const trace = makeTrace({ retrievalCount: 0, tags: ['user', 'premise:quarantined'] });
+    const original = trace.content;
+    const summarize = vi.fn(async () => 'Gist');
+    expect(await applyTemporalGist([trace], cfg, summarize)).toBe(0);
+    expect(summarize).not.toHaveBeenCalled();
+    expect(trace.content).toBe(original);
+  });
+
   it('gists old low-retrieval episodic traces', async () => {
     const trace = makeTrace({ retrievalCount: 0 });
     const originalContent = trace.content;

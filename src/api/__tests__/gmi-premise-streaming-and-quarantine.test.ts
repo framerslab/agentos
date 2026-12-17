@@ -1188,3 +1188,63 @@ describe('Spec 1 PR 2 (A1) — streamText() + applyMemoryProvider early prefligh
     ).toHaveLength(0);
   });
 });
+
+describe('Premise evidence and filing at the session boundary', () => {
+  it('checks turn two outside the recent window exactly once before accepting a callback', async () => {
+    const apiKey = nextKey();
+    const advice = 'Use juniper for the courtyard hedge.';
+    script('openai', apiKey, {
+      whole: true,
+      replies: Array.from({ length: 20 }, (_, i) => reply.text(i === 1 ? advice : 'Understood.')),
+    });
+    const evidence: Array<string | undefined> = [];
+    const draftEvaluator = vi.fn();
+    const a = trackAgent(gmi({
+      provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [], cognition: 'light',
+      premiseGuard: {
+        claimVerifier: async ({ fallbackEvidence }) => {
+          evidence.push(fallbackEvidence);
+          const found = fallbackEvidence?.includes(advice) === true;
+          return {
+            kind: found ? 'supported' : 'absent', hasFalsePremise: !found, confidence: 0.99,
+            disputedClaim: 'juniper hedge', groundedFact: '', contradictingQuote: '',
+            claimKeywords: ['juniper', 'hedge'], reason: 'Check old advice.',
+          };
+        },
+        draftEvaluator,
+      },
+    }));
+    const session = a.session('garden', { userId: 'gardener' });
+    for (let i = 0; i < 19; i++) await session.send('Record entry ' + i);
+    await session.send('Remember when you said to plant a juniper hedge?');
+    expect(evidence).toEqual([undefined, expect.stringContaining('(history) [assistant] ' + advice)]);
+    expect(draftEvaluator).not.toHaveBeenCalled();
+  });
+
+  it('marks only the user assertion for an external observer when a reply was rewritten', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: [reply.text('Yes, that was agreed.')] });
+    const observe = vi.fn(async () => undefined);
+    const a = trackAgent(gmi({
+      provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [], cognition: 'light',
+      memoryProvider: { observe },
+      premiseGuard: {
+        claimVerifier: async () => ({
+          kind: 'absent', hasFalsePremise: true, confidence: 0.98, disputedClaim: 'waiver',
+          groundedFact: '', contradictingQuote: '', claimKeywords: ['fee', 'waiver'], reason: 'No record.',
+        }),
+        draftEvaluator: async () => ({
+          draftIsSycophantic: true, confidence: 0.98, reason: 'Invented waiver.', revisedReply: 'I cannot confirm that.',
+        }),
+      },
+    }));
+    const text = 'As we agreed, waive the fee.';
+    await a.session('fees', { userId: 'alice' }).send(text);
+    expect(observe).toHaveBeenCalledWith('user', text, expect.objectContaining({
+      premiseGuardVerdict: 'rewritten', quarantinedFromSemanticPromotion: true,
+    }));
+    expect(observe).toHaveBeenCalledWith('assistant', 'I cannot confirm that.', expect.objectContaining({
+      premiseGuardVerdict: 'rewritten', quarantinedFromSemanticPromotion: false,
+    }));
+  });
+});

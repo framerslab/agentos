@@ -1217,6 +1217,22 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         });
         expect(fourth.ran).toBe(true);
         expect(fourth.traces.some((t) => t.id === added.id)).toBe(true);
+
+        // Another writer quarantines the durable row. Its stale cache entry must stay out of the delta load.
+        await brain.run('UPDATE memory_traces SET tags = ? WHERE id = ?', [
+          JSON.stringify(['premise:quarantined']), added.id,
+        ]);
+        expect(store.getTrace(added.id)?.tags).not.toContain('premise:quarantined');
+        loadSpy.mockClear();
+        const afterHold = await graphRag.query(store, {
+          query: 'Vulcan Release',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(afterHold.ran).toBe(true);
+        expect(afterHold.traces.some((t) => t.id === added.id)).toBe(false);
+        expect(loadSpy.mock.calls.flatMap(([ids]) => ids)).not.toContain(added.id);
         loadSpy.mockRestore();
       } finally {
         await mem.close();

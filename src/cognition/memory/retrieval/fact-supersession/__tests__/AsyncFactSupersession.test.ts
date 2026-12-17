@@ -1341,3 +1341,88 @@ describe('AsyncFactSupersession & Spec 2 B1 Contracts', () => {
     ).not.toContain('Berlin');
   });
 });
+
+describe('Disputed episodes', () => {
+  it('prevents both immediate and swept supersession, graph indexing, extraction and observation', async () => {
+    const { manager, knowledgeGraph } = await createInitializedManager({
+      observer: { llmInvoker: async () => '[]' },
+      typedNetwork: { variant: 'minimal', extractAtEncode: true, observerLLM: { invoke: async () => '[]' } },
+      graphRag: { enabled: true },
+    });
+    const known = await manager.encode('I live in NYC', NEUTRAL_MOOD, 'neutral', {
+      tags: ['user'], at: Date.now() - 60_000,
+    });
+    await manager.flushSupersession();
+    const graph = vi.spyOn(manager.getGraph()!, 'addNode');
+    const enqueue = vi.spyOn(manager.getGraphRag()!, 'enqueue');
+    const copy = vi.spyOn(knowledgeGraph, 'recordMemory');
+    const extract = vi.spyOn(manager.getTypedNetworkObserver()!, 'extract');
+    const observe = vi.spyOn(manager.getObserver()!, 'observe');
+    const options = { quarantinedFromSemanticPromotion: true };
+    const episode = await manager.encode('I moved to Berlin', NEUTRAL_MOOD, 'neutral', {
+      ...options, tags: ['user'], confidence: 0.99, type: 'semantic',
+    });
+    expect(episode).toMatchObject({
+      type: 'episodic', tags: ['user', 'premise:quarantined'],
+      provenance: { confidence: 0.35 }, policy: { usableForFactClaim: false, usableForAuthorization: false },
+      structuredData: { premiseGuard: { quarantinedFromSemanticPromotion: true } },
+    });
+    expect(await manager.observe('user', episode.content, NEUTRAL_MOOD, options)).toBeNull();
+    for (const spy of [graph, copy, enqueue, extract, observe]) expect(spy).not.toHaveBeenCalled();
+    expect((await manager.flushSupersession()).tracesInspected).toBe(0);
+    const next = await manager.encode('I moved to Tokyo', NEUTRAL_MOOD, 'neutral', {
+      tags: ['user'], at: Date.now() + 1000,
+    });
+    await manager.flushSupersession();
+    expect(manager.getStore().getTrace(known.id)?.supersededBy).toBe(next.id);
+    expect(manager.getStore().getTrace(episode.id)?.supersededBy).toBeUndefined();
+  });
+
+  it('checks the whole vector scope for callbacks and rejects failed or truncated scans', async () => {
+    const { manager, vectorStore } = await createInitializedManager({ recall: { retrieval: 'dense' } });
+    const scopes = [{ scope: 'user' as const, scopeId: 'alice' }];
+    const search = () => manager.searchExactWordsForGuardrail('juniper', { scopes, assistantOnly: true });
+    expect(await search()).toEqual([]);
+    const clean = await manager.encode('Plant juniper', NEUTRAL_MOOD, 'neutral', {
+      tags: ['assistant'], sourceType: 'agent_inference', scopeId: 'alice',
+    });
+    const scan = vi.spyOn(vectorStore, 'scanByMetadata');
+    const document = {
+      id: clean.id, textContent: clean.content, embedding: [], similarityScore: 1,
+      metadata: {
+        ...scopes[0], type: 'episodic', isActive: 1, tags: 'assistant', sourceType: 'agent_inference',
+        createdAt: clean.createdAt, confidence: 0.8,
+      },
+    };
+    const held = Array.from({ length: 500 }, (_, i) => ({
+      ...document, id: 'held-' + i, metadata: { ...document.metadata, tags: 'assistant,premise:quarantined' },
+    }));
+    scan.mockResolvedValueOnce({ documents: held, nextCursor: 'next' }).mockResolvedValueOnce({ documents: [document] });
+    expect((await search()).map((hit) => hit.id)).toEqual([clean.id]);
+    expect(scan).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ cursor: 'next' }));
+    scan.mockRejectedValueOnce(new Error('provider unavailable'));
+    await expect(search()).rejects.toThrow();
+    scan.mockResolvedValueOnce({ documents: [...held, ...held] });
+    await expect(search()).rejects.toThrow('incomplete');
+    scan.mockResolvedValueOnce({ documents: held });
+    expect(await search()).toEqual([]);
+  });
+
+  it('lazily indexes dense stores, respects scope and forgets deleted assistant replies', async () => {
+    const { manager, embeddingManager } = await createInitializedManager({ recall: { retrieval: 'dense' } });
+    const scopes = [{ scope: 'user' as const, scopeId: 'alice' }];
+    const replyOptions = { tags: ['assistant'], sourceType: 'agent_inference' as const };
+    const first = await manager.encode('Plant juniper', NEUTRAL_MOOD, 'neutral', { ...replyOptions, scopeId: 'alice' });
+    await manager.encode('Prune juniper', NEUTRAL_MOOD, 'neutral', { ...replyOptions, scopeId: 'bob' });
+    const embed = vi.spyOn(embeddingManager, 'generateEmbeddings');
+    embed.mockClear();
+    const search = (assistantOnly: boolean) =>
+      manager.searchExactWordsForGuardrail('juniper', { scopes, assistantOnly });
+    expect((await search(false)).map((trace) => trace.id)).toEqual([first.id]);
+    expect((await search(true)).map((trace) => trace.id)).toEqual([first.id]);
+    expect(embed).not.toHaveBeenCalled();
+    await manager.deleteTraces([first.id]);
+    expect(await search(true)).toEqual([]);
+    expect(await search(false)).toEqual([]);
+  });
+});

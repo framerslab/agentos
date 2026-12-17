@@ -32,6 +32,7 @@ import type { PersonalityMutationStore } from '../../../emergent/PersonalityMuta
 import { computeCurrentStrength } from '../../core/decay/DecayModel.js';
 import { CONVERSATION_SCOPE } from '../../retrieval/store/conversationScopeKey.js';
 import type { MemoryTrace, MemoryType, MemoryScope } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import {
   buildInitialTraceMetadata,
   parseTraceMetadata,
@@ -282,7 +283,7 @@ export class ConsolidationLoop {
    * @returns Number of traces merged (deleted).
    */
   private async _merge(threshold: number): Promise<number> {
-    const rows = await this.brain.all<TraceRow>(
+    const candidates = await this.brain.all<TraceRow>(
       `SELECT id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted
        FROM ${this.brain.tables.memory_traces}
@@ -290,6 +291,7 @@ export class ConsolidationLoop {
       [this.brain.brainId, CONVERSATION_SCOPE],
     );
 
+    const rows = candidates.filter((row) => !isQuarantinedFromSemanticPromotion(row));
     if (rows.length < 2) return 0;
 
     let merged = 0;
@@ -515,11 +517,11 @@ export class ConsolidationLoop {
       const contents: string[] = [];
       for (const memberId of cluster.memberIds) {
         // A conversation trace is one subject's: its words never go into an insight filed for everyone.
-        const row = await this.brain.get<{ content: string }>(
-          `SELECT content FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
+        const row = await this.brain.get<Pick<TraceRow, 'content' | 'tags' | 'metadata'>>(
+          `SELECT content, tags, metadata FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
           [this.brain.brainId, memberId, CONVERSATION_SCOPE],
         );
-        if (row) contents.push(row.content);
+        if (row && !isQuarantinedFromSemanticPromotion(row)) contents.push(row.content);
       }
 
       if (contents.length < 2) continue;
@@ -584,8 +586,8 @@ export class ConsolidationLoop {
     const cutoff = now - COMPACT_AGE_MS;
 
     const brainId = this.brain.brainId;
-    const rows = await this.brain.all<{ id: string }>(
-      `SELECT id FROM ${this.brain.tables.memory_traces}
+    const candidates = await this.brain.all<Pick<TraceRow, 'id' | 'tags' | 'metadata'>>(
+      `SELECT id, tags, metadata FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND deleted = 0
          AND type = 'episodic'
          AND created_at < ?
@@ -594,8 +596,7 @@ export class ConsolidationLoop {
       [brainId, cutoff, COMPACT_MIN_RETRIEVAL_COUNT, CONVERSATION_SCOPE],
     );
 
-    if (rows.length === 0) return 0;
-
+    const rows = candidates.filter((row) => !isQuarantinedFromSemanticPromotion(row));
     for (const row of rows) {
       await this.brain.run(
         `UPDATE ${this.brain.tables.memory_traces} SET type = 'semantic' WHERE brain_id = ? AND id = ?`,

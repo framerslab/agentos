@@ -6,7 +6,7 @@ import type { StreamTextResult } from '../streamText.js';
 import type { IModelRouter } from '../../core/llm/routing/IModelRouter.js';
 import type { Memory, AttachedWiki, ScoredTrace, SubjectWriteGuard, listNamedMemoryUsers, readStoredTraceRefs } from '../../cognition/memory/io/facade/Memory.js';
 import type { AttachMemoryWikiOptions, AttachMemoryWikiResult } from '../../cognition/memory/io/attachMemoryWiki.js';
-import type { MemoryTrace } from '../../cognition/memory/core/types.js';
+import { isQuarantinedFromSemanticPromotion, PREMISE_QUARANTINE_TAG, type MemoryTrace } from '../../cognition/memory/core/types.js';
 import { brainOf } from '../../cognition/memory/io/facade/handedBrain.js';
 import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive.js';
 import type { ForgottenLedger, SuppressionSubject } from '../../cognition/memory/suppression/ForgottenLedger.js';
@@ -44,7 +44,7 @@ import { estimateTokens } from '../../core/utils/text-utils.js';
 import { errorFields } from '../../core/logging/events.js';
 import { formatMemoryAge } from '../../cognition/memory/core/prompt/MemoryFormatters.js';
 import { parseTraceMetadata } from '../../cognition/memory/retrieval/store/tracePersistence.js';
-import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS, MEMORY_TURN_CHECK, type TurnCheckedMemoryProvider } from './memoryProviderHooks.js';
+import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS, MEMORY_TURN_CHECK, memoryTurnContext, type TurnCheckedMemoryProvider } from './memoryProviderHooks.js';
 import { messageOf, reportMindWriteFailure, reportObserveFailure } from './memoryObserveFailures.js';
 import { ensureScopeRow } from '../../cognition/memory/retrieval/store/conversationScopes.js';
 import type { ICognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
@@ -192,6 +192,17 @@ type LegacyGmiPerson = { subject: { kind: 'user'; id: string }; scopeId: string;
 
 /** Who a turn's memory belongs to: the user its session named, else the session. */
 type MemorySubject = MemoryHookContext['subject'];
+
+/** Embedding preparation and the guarded write must agree on which existing episodes can be reused. */
+function episodeOptions(context: MemoryHookContext, subject: MemorySubject, scopeId: string) {
+  return {
+    type: 'episodic' as const,
+    scope: 'conversation' as const,
+    scopeId,
+    metadata: subject.kind === 'user' ? { turnUserId: subject.id } : {},
+    ...(context.quarantinedFromSemanticPromotion ? { tags: [PREMISE_QUARANTINE_TAG], keepDuplicates: true } : {}),
+  };
+}
 
 /** How many traces a turn's recall reads from its subject's memory, and how many from the operator's pages. */
 const RECALL_LIMIT = 8;
@@ -916,16 +927,17 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     at: 'recall' | 'mind' | 'user' | 'assistant',
   ): Promise<TurnPolicy> => {
     // A recall that comes after its turn asked for its answer (one that timed out and resumed) reads that answer.
-    const asked = at === 'recall' ? mindDecisions.get(context) : undefined;
+    const turn = memoryTurnContext(context);
+    const asked = at === 'recall' ? mindDecisions.get(turn) : undefined;
     if (asked) return asked;
-    const open = at === 'recall' ? undefined : turnDecisions.get(context);
-    const ended = at === 'assistant' && !open ? mindDecisions.get(context) : undefined;
+    const open = at === 'recall' ? undefined : turnDecisions.get(turn);
+    const ended = at === 'assistant' && !open ? mindDecisions.get(turn) : undefined;
     if (ended) return ended;
     const decision = open ?? decide(context, subject, scopeId);
     if (!open) correctionsAtDecision.set(decision, correctionCounts.get(scopeId) ?? 0);
-    if (at === 'mind') mindDecisions.set(context, decision);
-    if (at === 'assistant') turnDecisions.delete(context);
-    else turnDecisions.set(context, decision);
+    if (at === 'mind') mindDecisions.set(turn, decision);
+    if (at === 'assistant') turnDecisions.delete(turn);
+    else turnDecisions.set(turn, decision);
     return decision;
   };
   /**
@@ -1083,7 +1095,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 // and never undoes the write, so the tombstone is still read again once the trace is stored.
                 try {
                   await ensureScopeRow(soulBrain, soulBrain.brainId, scopeId, Date.now(), soulBrain.tables);
-                  await namedForNextCompile(scopeId, trace.id);
+                  if (!isQuarantinedFromSemanticPromotion(trace)) await namedForNextCompile(scopeId, trace.id);
                 } catch (err) {
                   reportMindWriteFailure(mindFailures, err);
                 }
@@ -1265,8 +1277,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             : (text, run) =>
                 memory.withPreparedRemember(
                   text,
-                  // The words of the provider's write, as its remember reads its key for them.
-                  { type: 'episodic', scope: 'conversation', scopeId, metadata: subject.kind === 'user' ? { turnUserId: subject.id } : {} },
+                  episodeOptions(context, subject, scopeId),
                   run,
                   subject,
                 );
@@ -1462,14 +1473,13 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           subject,
           scopeId,
           async (filed) => {
+            const episode = episodeOptions(context, subject, scopeId);
             const trace = await memory.remember(filed, {
-              type: 'episodic',
-              scope: 'conversation',
-              scopeId,
+              ...episode,
               metadata: {
+                ...episode.metadata,
                 [SPEAKER_METADATA_KEY]: role,
                 subject: { kind: subject.kind, id: subject.id },
-                ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
               },
               ...(at !== undefined ? { createdAt: at } : {}),
             });
@@ -1479,7 +1489,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             // not named again. The trace is stored: a failure here is the provider's, and leaves the row written.
             if (at !== undefined && Number(trace.createdAt) === at) {
               try {
-                await namedForNextCompile(scopeId, trace.id);
+                if (!isQuarantinedFromSemanticPromotion(trace)) await namedForNextCompile(scopeId, trace.id);
               } catch (err) {
                 reportObserveFailure(provider, err);
               }

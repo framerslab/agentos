@@ -28,6 +28,7 @@ import type {
   TraceFactSlot,
   TraceSupersessionRecord,
 } from '../../core/types.js';
+import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import {
   canonicalizeSubject,
   isValidPredicate,
@@ -964,7 +965,7 @@ function arePredicatesOpposingPolarity(predA: string, predB: string): boolean {
  * as first-person user statements during sweeps.
  */
 export function isEligibleFactAssertionTrace(trace: MemoryTrace): boolean {
-  if (!trace || !trace.isActive) return false;
+  if (!trace || !trace.isActive || isQuarantinedFromSemanticPromotion(trace)) return false;
   if (trace.filing?.speaker === 'assistant') return false;
   if (
     trace.provenance?.sourceType === 'agent_inference' &&

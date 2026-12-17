@@ -45,6 +45,9 @@
  * @module agentos/memory/prompt/MemoryFormatters
  */
 
+import {
+  isQuarantinedFromSemanticPromotion, PROVENANCE_AGREED_TAG, PROVENANCE_USER_ASSERTED_TAG,
+} from '../types.js';
 import type { MemoryBlockPerson, MemoryTrace, ScoredMemoryTrace } from '../types.js';
 import { projectActiveClauseContent } from '../../retrieval/fact-supersession/AsyncFactSupersession.js';
 
@@ -53,6 +56,8 @@ type FormatTrace = MemoryTrace & Partial<Pick<ScoredMemoryTrace, 'retrievalScore
 
 /** Options for {@link formatMemoryTrace}. */
 export interface FormatMemoryTraceOptions {
+  /** Label ordinary statements as assertions, preserving explicit agreement and quarantine. */
+  speakerLabelStyle?: 'default' | 'provenance';
   /**
    * The longest line, in characters, the caller has room for. When the whole
    * line is longer, the content is cut at a word boundary to fit and ends with
@@ -89,6 +94,11 @@ export const OWN_WORDS_PREFIX = 'You said: ';
 
 /** Starts the text of a line that shows what the person said to the agent. */
 export const THEIR_WORDS_PREFIX = 'They said: ';
+
+/** Labels a person's assertion without endorsing it. */
+export const USER_ASSERTED_PREFIX = 'User asserted: ';
+/** Labels a supported agreement with this person. */
+export const AGREED_PREFIX = 'Agreed: ';
 
 /**
  * The tag a GMI's memory bridge files the person's message under: its role, the first of the tags it stamps (the
@@ -203,14 +213,21 @@ function when(trace: FormatTrace, now: number): string {
  * since an anonymous turn and the session's own user file it alike. So a line never says the person said what they did
  * not. The agent's own reply carries its label in its content ({@link asShownInMemoryBlock}).
  */
-function speakerLabel(trace: FormatTrace, person: MemoryBlockPerson | undefined): string {
+function speakerLabel(trace: FormatTrace, { person, speakerLabelStyle }: FormatMemoryTraceOptions): string {
   if (trace.provenance?.sourceType !== 'user_statement') return '';
   if (!Array.isArray(trace.tags) || trace.tags[0] !== PERSON_STATEMENT_TAG) return '';
-  if (trace.filing) return trace.filing.speaker === 'user' ? THEIR_WORDS_PREFIX : '';
-  if (typeof trace.turnUserId === 'string' && trace.turnUserId !== '') {
-    return trace.turnUserId === person?.turnUserId ? THEIR_WORDS_PREFIX : '';
+  const ownsLine = trace.filing
+    ? trace.filing.speaker === 'user'
+    : typeof trace.turnUserId === 'string' && trace.turnUserId !== ''
+      ? trace.turnUserId === person?.turnUserId
+      : person?.sharedScope !== true;
+  if (!ownsLine) return '';
+  const provenance = (trace.structuredData?.premiseGuard as { speakerProvenance?: unknown } | undefined)?.speakerProvenance;
+  if (isQuarantinedFromSemanticPromotion(trace) || trace.tags.includes(PROVENANCE_USER_ASSERTED_TAG) || provenance === 'user_asserted') {
+    return USER_ASSERTED_PREFIX;
   }
-  return person?.sharedScope === true ? '' : THEIR_WORDS_PREFIX;
+  if (trace.tags.includes(PROVENANCE_AGREED_TAG) || provenance === 'agreed') return AGREED_PREFIX;
+  return speakerLabelStyle === 'provenance' ? USER_ASSERTED_PREFIX : THEIR_WORDS_PREFIX;
 }
 
 function valenceEmoji(valence: number): string {
@@ -265,12 +282,12 @@ export function cutMemoryContent(content: string, maxChars: number): string {
  * The structured line: the trace's age and date, who said it, and its text. Its type, its stored confidence, its
  * retrieval score and its tags are not part of the line.
  */
-function formatStructured(trace: FormatTrace, content: string, now: number, person: MemoryBlockPerson | undefined): string {
-  return `- (${when(trace, now)}) ${speakerLabel(trace, person)}${content}`;
+function formatStructured(trace: FormatTrace, content: string, now: number, options: FormatMemoryTraceOptions): string {
+  return `- (${when(trace, now)}) ${speakerLabel(trace, options)}${content}`;
 }
 
-function formatNarrative(trace: FormatTrace, content: string, now: number, person: MemoryBlockPerson | undefined): string {
-  let text = `${when(trace, now)}: ${speakerLabel(trace, person)}${content}`;
+function formatNarrative(trace: FormatTrace, content: string, now: number, options: FormatMemoryTraceOptions): string {
+  let text = `${when(trace, now)}: ${speakerLabel(trace, options)}${content}`;
   if (trace.associatedTraceIds.length > 0) {
     text += ` [linked to ${trace.associatedTraceIds.length} other memories]`;
   }
@@ -280,11 +297,11 @@ function formatNarrative(trace: FormatTrace, content: string, now: number, perso
   return text;
 }
 
-function formatEmotional(trace: FormatTrace, content: string, now: number, person: MemoryBlockPerson | undefined): string {
+function formatEmotional(trace: FormatTrace, content: string, now: number, options: FormatMemoryTraceOptions): string {
   const emoji = valenceEmoji(trace.emotionalContext.valence);
   const intensity = trace.emotionalContext.intensity;
 
-  let text = `${emoji} ${when(trace, now)}: ${speakerLabel(trace, person)}${content}`;
+  let text = `${emoji} ${when(trace, now)}: ${speakerLabel(trace, options)}${content}`;
   if (intensity > 0.6) {
     text += ` [strongly felt, mood: ${trace.emotionalContext.gmiMood}]`;
   } else if (intensity > 0.3) {
@@ -410,16 +427,16 @@ export function formatSupersessionSuffix(trace: Pick<MemoryTrace, 'content' | 's
     : `${sliceWholeCodePoints(suffix, MAX_SUPERSESSION_SUFFIX_CHARS - 1)}]`;
 }
 
-function render(trace: FormatTrace, style: FormattingStyle, content: string, now: number, person?: MemoryBlockPerson): string {
+function render(trace: FormatTrace, style: FormattingStyle, content: string, now: number, options: FormatMemoryTraceOptions): string {
   const suffix = formatSupersessionSuffix(trace);
   switch (style) {
     case 'narrative':
-      return formatNarrative(trace, content, now, person) + suffix;
+      return formatNarrative(trace, content, now, options) + suffix;
     case 'emotional':
-      return formatEmotional(trace, content, now, person) + suffix;
+      return formatEmotional(trace, content, now, options) + suffix;
     case 'structured':
     default:
-      return formatStructured(trace, content, now, person) + suffix;
+      return formatStructured(trace, content, now, options) + suffix;
   }
 }
 
@@ -435,10 +452,10 @@ function render(trace: FormatTrace, style: FormattingStyle, content: string, now
 export function memoryTraceLineLength(
   trace: FormatTrace,
   style: FormattingStyle,
-  options: Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'includeSuperseded'> = {},
+  options: Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'speakerLabelStyle' | 'includeSuperseded'> = {},
 ): number {
   const effectiveContent = projectCurrentTraceContent(trace, options);
-  return render(trace, style, '', options.now ?? Date.now(), options.person).length + effectiveContent.length;
+  return render(trace, style, '', options.now ?? Date.now(), options).length + effectiveContent.length;
 }
 
 /**
@@ -468,16 +485,16 @@ export function formatMemoryTrace(
   options: FormatMemoryTraceOptions = {},
 ): string {
   const now = options.now ?? Date.now();
-  const { maxChars, person } = options;
+  const { maxChars } = options;
   const effectiveContent = projectCurrentTraceContent(trace, options);
-  if (maxChars === undefined) return render(trace, style, effectiveContent, now, person);
+  if (maxChars === undefined) return render(trace, style, effectiveContent, now, options);
 
-  const bare = render(trace, style, '', now, person).length;
-  if (bare + effectiveContent.length <= maxChars) return render(trace, style, effectiveContent, now, person);
+  const bare = render(trace, style, '', now, options).length;
+  if (bare + effectiveContent.length <= maxChars) return render(trace, style, effectiveContent, now, options);
 
   const cut = cutMemoryContent(effectiveContent, Math.floor(maxChars) - bare);
   if (!cut) return '';
-  return render(trace, style, cut, now, person);
+  return render(trace, style, cut, now, options);
 }
 
 /**
@@ -490,7 +507,7 @@ export function formatMemoryTrace(
 export function formatMemoryTraces(
   traces: FormatTrace[],
   style: FormattingStyle,
-  options: Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'includeSuperseded'> = {},
+  options: Pick<FormatMemoryTraceOptions, 'now' | 'person' | 'speakerLabelStyle' | 'includeSuperseded'> = {},
 ): string {
   return traces.map((t) => formatMemoryTrace(t, style, options)).join('\n');
 }

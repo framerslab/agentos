@@ -44,6 +44,62 @@ afterEach(async () => {
 });
 
 describe('Memory.compileWiki', () => {
+  it('keeps a clean copy of disputed words and deduplicates later clean writes into it', async () => {
+    const mem = await makeMemory(true);
+    const scope = { scope: 'conversation' as const, scopeId: SCOPE };
+    const held = await mem.remember('Tea at four', { ...scope, tags: ['premise:quarantined'] });
+    const clean = await mem.remember('Tea at four', scope);
+    expect(clean.id).not.toBe(held.id);
+    expect((await mem.remember('Tea at four', scope)).id).toBe(clean.id);
+    const disputed = await mem.remember('Tea at four', {
+      ...scope, metadata: { structuredData: { premiseGuard: { quarantinedFromSemanticPromotion: true } } },
+    });
+    expect(disputed.id).not.toBe(clean.id);
+    const seen: string[] = [];
+    mem.attachWiki({
+      storeFor: noPages,
+      compiler: {
+        compile: async ({ traces }) => {
+          seen.push(...traces.map((trace) => trace.id));
+          return { pagesWritten: [], tracesConsumed: traces.length, conflicts: [] };
+        },
+      },
+    });
+    await mem.compileWiki({ reason: 'explicit' });
+    expect(seen).toEqual([clean.id]);
+  });
+
+  it('advances past quarantined rows and excludes backdated rebuild sources', async () => {
+    const mem = await makeMemory(true);
+    const scope = { scope: 'conversation' as const, scopeId: SCOPE };
+    const time = Date.now() - 60_000;
+    await mem.remember('Clean statement', { ...scope, createdAt: time });
+    const held = await mem.remember('Disputed statement', {
+      ...scope, createdAt: time + 1,
+      metadata: { structuredData: { premiseGuard: { quarantinedFromSemanticPromotion: true } } },
+    });
+    const seen: string[] = [];
+    mem.attachWiki({
+      storeFor: noPages,
+      compiler: {
+        compile: async ({ traces }) => {
+          seen.push(...traces.map((trace) => trace.content));
+          return { pagesWritten: [], tracesConsumed: traces.length, conflicts: [] };
+        },
+      },
+    });
+    await mem.compileWiki({ reason: 'explicit' });
+    expect(seen).toEqual(['Clean statement']);
+    expect(await watermarkOf(mem)).toBe(held.createdAt);
+    const earlier = await mem.remember('Earlier disputed statement', {
+      ...scope, createdAt: time - 1, tags: ['premise:quarantined'],
+    });
+    await mem.addRebuildSources(SCOPE, [earlier.id, held.id]);
+    await mem.compileWiki({ reason: 'explicit' });
+    expect(seen).toEqual(['Clean statement']);
+    expect(await watermarkOf(mem)).toBe(held.createdAt);
+  });
+
   it("runs the attached compiler over a scope's new traces, with that scope's page store", async () => {
     const mem = await makeMemory(true);
     await mem.remember('Johnny prefers terse commits.', { type: 'episodic', scope: 'conversation', scopeId: SCOPE });
