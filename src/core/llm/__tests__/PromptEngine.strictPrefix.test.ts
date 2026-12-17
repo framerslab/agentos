@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { promptEngineConfig, systemTextOf } from '../../../cognition/substrate/__tests__/helpers/scriptedGmi';
-import { APPLICATION_NOTE_FRAME, PromptEngine } from '../PromptEngine';
+import { APPLICATION_NOTE_FRAME, extractStaticPrefixBytes, PromptEngine } from '../PromptEngine';
+import { recordCacheUsage, resetCacheLeakDetector } from '../providers/implementations/cacheLeakDetector';
 import type { ModelTargetInfo } from '../IPromptEngine';
 import type { ChatMessage } from '../providers/IProvider';
 
@@ -53,6 +54,41 @@ describe('strict prompt prefix', () => {
     const costs = await Promise.all([components.staticMemoryPreambleText, components.persistentMemoryPrefixText, components.memoryContextText]
       .map((text) => engine.estimateTokenCount(text, target.modelId)));
     expect(result.metadata.contextTokens?.memory).toBe(costs.reduce((sum, cost) => sum + cost, 0));
+  });
+
+  it('replays the full marked history as the next turn grows, across twelve turns', async () => {
+    const history = [{ role: 'summary', content: 'Compacted' }];
+    const tools = [{ name: 'lookup' }];
+    const warnings: string[] = [];
+    let previous = '';
+    let staticDigest: string | undefined;
+    resetCacheLeakDetector();
+    try {
+      for (let turn = 0; turn < 12; turn++) {
+        const result = await engine.constructPrompt({
+          ...components, conversationHistory: history as never[], toolSchemas: tools,
+          staticMemoryPreambleText: 'Immutable instructions. '.repeat(1000),
+          memoryContextText: 'Recall ' + turn, userInput: 'Question ' + turn,
+        }, target);
+        const prefix = extractStaticPrefixBytes(result.prompt, tools);
+        const metadata = result.metadata.cachePrefix!;
+        staticDigest ??= metadata.staticPrefixDigest;
+        expect(metadata.staticPrefixDigest).toBe(staticDigest);
+        expect(metadata.historyPrefixDigest).toBe(prefix.digest);
+        expect(metadata.historyBreakpointIndex).toBe(history.length + 1);
+        const cached = JSON.stringify([prefix.toolsJson, prefix.systemPrefix, prefix.persistentMemoryPrefix]) + prefix.preTurnHistoryJson.slice(0, -1);
+        expect(cached.startsWith(previous)).toBe(true);
+        // Simulate accounting from the actual matching bytes. No provider traffic in CI.
+        const read = cached.startsWith(previous) ? Math.floor(previous.length / 4) : 0;
+        recordCacheUsage({
+          model: target.modelId, systemPrefix: prefix.systemPrefix, uncachedInputTokens: 100,
+          cacheReadTokens: read, cacheCreationTokens: Math.ceil(cached.length / 4) - read,
+        }, (message) => warnings.push(message));
+        previous = cached;
+        history.push({ role: 'user', content: 'Question ' + turn }, { role: 'assistant', content: 'Answer ' + turn });
+      }
+      expect(warnings).toEqual([]);
+    } finally { resetCacheLeakDetector(); }
   });
 
   it.each([false, true])('keeps the Anthropic system field separate (marker %s)', async (marked) => {

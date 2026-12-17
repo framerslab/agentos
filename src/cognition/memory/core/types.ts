@@ -493,6 +493,10 @@ export interface EncodingResult {
 // ---------------------------------------------------------------------------
 
 export interface CognitiveRetrievalOptions {
+  /** Reserve the persistent notes before allocating per-turn recall. Used only during assembly. */
+  isolateStaticPrefix?: boolean;
+  /** Persistent section ceiling computed from the configured, unclamped budget. */
+  staticPrefixMaxTokens?: number;
   topK?: number;
   types?: MemoryType[];
   scopes?: Array<{ scope: MemoryScope; scopeId: string }>;
@@ -794,6 +798,22 @@ export interface AssembledLineOutcome {
 }
 
 export interface AssembledMemoryContext {
+  /** Immutable usage instructions, the only memory text eligible for system authority. */
+  staticMemoryPreambleText?: string;
+  /** Writable markdown section. Always user data. */
+  persistentMemoryPrefixText?: string;
+  /** Preamble and persistent notes joined for legacy consumers. Never a system message. */
+  staticPrefixText?: string;
+  /** Combined charge for the preamble and persistent section. */
+  staticPrefixTokens?: number;
+  /** A smaller hop budget forced the persistent section below its pinned grant. */
+  staticPrefixClamped?: boolean;
+  /** Remaining sections, including all recall and observations. */
+  volatileSuffixText?: string;
+  /** Charge for all volatile sections. */
+  volatileSuffixTokens?: number;
+  /** Unix milliseconds used for every relative age in this turn. */
+  assembledAt?: number;
   contextText: string;
   /** Estimated tokens of `contextText` (about 4 characters a token), headers included; never above the budget. */
   tokensUsed: number;

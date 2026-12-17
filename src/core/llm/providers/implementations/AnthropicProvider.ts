@@ -2726,7 +2726,7 @@ export class AnthropicProvider implements IProvider {
       : anthropicMessages.length;
     const explicitTail =
       options.cache && typeof options.cache === 'object' ? options.cache.tail : undefined;
-    const writeTail = explicitTail !== undefined ? explicitTail : wireMessageCount > 1;
+    const writeTail = !options.strictPrefixCache && (explicitTail !== undefined ? explicitTail : wireMessageCount > 1);
     const cacheCaps = resolveCacheCapabilities(capabilityModelId);
     if (options.cache === false) {
       // customModelParams passthrough ran above and may have injected ANY
@@ -3288,6 +3288,12 @@ export class AnthropicProvider implements IProvider {
       if (typeof msg.content === 'string' && msg.content) {
         content.push({ type: 'text', text: msg.content });
       }
+      // A history breakpoint turns a string into a marked text part.
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part.type === 'text' && 'text' in part) content.push({ ...part, type: 'text', text: part.text });
+        }
+      }
       // Add tool_use blocks
       for (const tc of msg.tool_calls) {
         let parsedInput: Record<string, unknown>;
@@ -3310,15 +3316,20 @@ export class AnthropicProvider implements IProvider {
 
     // --- Tool result messages ---
     if (msg.role === 'tool') {
-      const resultContent = typeof msg.content === 'string'
-        ? msg.content
-        : JSON.stringify(msg.content ?? '');
+      // A pre-turn tool result can be the final cacheable history block.
+      // Put its marker on tool_result itself and preserve the original text.
+      const single = Array.isArray(msg.content) && msg.content.length === 1 ? msg.content[0] : undefined;
+      const marker = single && 'cache_control' in single ? single.cache_control : undefined;
+      const resultContent = marker && single?.type === 'text' && 'text' in single
+        ? single.text
+        : typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
       return {
         role: 'user',
         content: [{
           type: 'tool_result',
           tool_use_id: msg.tool_call_id ?? 'unknown',
           content: resultContent,
+          ...(marker ? { cache_control: marker } : {}),
         }],
       };
     }

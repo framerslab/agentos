@@ -709,13 +709,9 @@ export class OpenRouterProvider implements IProvider {
           typeof entry === 'object' &&
           (entry as Record<string, unknown>).cache_control !== undefined,
       );
-    if (
-      rootMarker !== undefined ||
-      orMessages.some((m) => holdsMarker(m.content)) ||
-      holdsMarker(wireTools)
-    ) {
-      return;
-    }
+    if (rootMarker !== undefined || holdsMarker(wireTools)) return;
+    const hasMessageMarker = orMessages.some((message) => holdsMarker(message.content));
+    if (hasMessageMarker && !options.strictPrefixCache) return;
 
     const marker: { type: 'ephemeral'; ttl?: '1h' } =
       options.cache && options.cache.ttl === '1h'
@@ -760,7 +756,17 @@ export class OpenRouterProvider implements IProvider {
         break;
       }
     }
+    // A strict prompt already owns the end of history. Add only the
+    // leading system marker, and only when the host left room and TTL order.
+    if (hasMessageMarker) {
+      if (systemIdx !== 0 || holdsMarker(orMessages[systemIdx].content)) return;
+      const existing = orMessages.flatMap((message) => Array.isArray(message.content)
+        ? (message.content as WirePart[]).flatMap((part) => part?.cache_control ? [part.cache_control] : [])
+        : []);
+      if (existing.length >= 4 || (!marker.ttl && existing.some((item) => item.ttl === '1h'))) return;
+    }
     if (systemIdx >= 0) markMessage(orMessages[systemIdx]);
+    if (options.strictPrefixCache) return;
 
     // Moving tail: the final message, unless it IS the system message we
     // just marked (single-message requests keep one breakpoint), or the

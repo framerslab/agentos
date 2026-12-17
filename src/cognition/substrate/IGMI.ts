@@ -8,7 +8,7 @@
 
 import { IPersonaDefinition } from './personas/IPersonaDefinition';
 import { IWorkingMemory } from './memory/IWorkingMemory';
-import { IPromptEngine } from '../../core/llm/IPromptEngine';
+import type { IPromptEngine, PromptCacheLayout } from '../../core/llm/IPromptEngine';
 import { IRetrievalAugmentor } from '../rag/IRetrievalAugmentor';
 import type { ConversationMessage } from '../../core/conversation/ConversationMessage';
 import type { NormalizedUserFeedback } from './userFeedback';
@@ -315,6 +315,8 @@ export interface GMIModelCallAdditions {
 export interface GMIBaseConfig {
   workingMemory: IWorkingMemory;
   promptEngine: IPromptEngine;
+  /** Defaults to system-split. Strict-prefix isolates turn data on engines that advertise support. */
+  promptCacheLayout?: PromptCacheLayout;
   llmProviderManager: AIModelProviderManager;
   utilityAI: IUtilityAI;
   toolOrchestrator: IToolOrchestrator;

@@ -32,7 +32,7 @@ import { IWorkingMemory } from '../../cognition/substrate/memory/IWorkingMemory'
 import { ITool } from '../tools/ITool'; // Corrected import path
 import { VisionInputData, AudioInputData } from '../../cognition/substrate/IGMI';
 import { ConversationMessage as Message } from '../conversation/ConversationMessage'; // Corrected import: Used alias
-import { ChatMessage } from './providers/IProvider'; // Standardized ChatMessage from IProvider
+import type { ChatMessage, MessageContentPart } from './providers/IProvider'; // Standardized ChatMessage from IProvider
 
 /**
  * Represents different types of contextual prompt elements that can be dynamically
@@ -118,6 +118,9 @@ export interface PromptExecutionContext {
  */
 export type SystemPromptStability = 'persona' | 'conversation' | 'turn';
 
+/** Keep the leading fixed run (default) or move all turn data behind the cached history. */
+export type PromptCacheLayout = 'system-split' | 'strict-prefix';
+
 /**
  * Core components that form the foundation of any prompt construction.
  * These are gathered from various sources (GMI state, user input, RAG) and then
@@ -125,6 +128,14 @@ export type SystemPromptStability = 'persona' | 'conversation' | 'turn';
  * @interface PromptComponents
  */
 export interface PromptComponents {
+  /** Built-in chat layout. Defaults to system-split. */
+  promptCacheLayout?: PromptCacheLayout;
+  /** Trusted memory usage instructions only. Never supply writable memory here. */
+  staticMemoryPreambleText?: string;
+  /** Writable persistent notes, framed as user data before history in strict mode. */
+  persistentMemoryPrefixText?: string;
+  /** Suppress the history breakpoint when the caller opts out of tail caching. */
+  cacheHistory?: boolean;
   /**
    * System-level prompts, sent in ascending `priority` order (entries of equal priority keep the order given).
    * `stability` says how long an entry's text stays the same; an entry without one is a `turn` entry.
@@ -284,7 +295,7 @@ export type FormattedPrompt =
   | string
   | {
       messages: ChatMessage[];
-      system?: string; // For models like Anthropic that separate system prompt
+      system?: string | MessageContentPart[];
       tools?: any[]; // Formatted tools for the specific API
       [key: string]: any; // For other provider-specific top-level fields
     };
@@ -361,11 +372,19 @@ export interface PromptEngineResult {
      * other retrieved context (`retrievedContext`) before and after the budget step.
      */
     contextTokens?: { memory: number; otherBefore: number; otherAfter: number };
-    /**
-     * How the chat template divided the system entries: how many lead the prompt as fixed entries (`fixedEntries`),
-     * how many follow (`restEntries`), and whether the fixed part went out as a text part with a cache marker
-     * (`marked`). Set for the `openai_chat` template only.
-     */
+    /** Digests, counts and the last marked history message in the strict layout. */
+    cachePrefix?: {
+      layout: PromptCacheLayout;
+      staticPrefixDigest: string;
+      historyPrefixDigest: string;
+      staticSystemEntries: number;
+      relocatedTurnEntries: number;
+      hasPersistentMemoryMessage: boolean;
+      historyBreakpointIndex?: number;
+      staticPrefixTokens: number;
+      volatileSuffixTokens: number;
+    };
+    /** Stable and remaining entries and whether the system block carries an explicit marker. */
     systemSplit?: { fixedEntries: number; restEntries: number; marked: boolean };
     [key: string]: unknown; // For other arbitrary metadata
   };
@@ -578,6 +597,8 @@ export interface IPromptEngine {
    * sends the block.
    */
   readonly acceptsMemoryContextText?: boolean;
+  /** True only for engines that keep writable notes in the user data plane. */
+  readonly acceptsStrictPrefixLayout?: boolean;
   /** True if the engine charges CLI history as tagged text and releases that cost when it drops messages. */
   readonly countsCliHistoryTokens?: boolean;
 
