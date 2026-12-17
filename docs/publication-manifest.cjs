@@ -261,6 +261,7 @@ const publicationManifest = [
   staticDoc('features/audio-generation.md', 'features/audio-generation.md', 'Audio Generation', 'Media Generation', 4),
   staticDoc('features/provider-preferences.md', 'features/provider-preferences.md', 'Provider Preferences', 'Media Generation', 5),
   staticDoc('features/video-pipeline.md', 'features/video-pipeline.md', 'Video Pipeline', 'Media Generation', 6),
+  agentosDoc('features/STOCK_MEDIA.md', 'features/stock-media.md', 'Stock Media', 'Media Generation', 7),
 
   agentosDoc('CHANNELS.md', 'features/channels.md', 'Channels', 'Channels & Social', 1),
   agentosDoc('SOCIAL_POSTING.md', 'features/social-posting.md', 'Social Posting', 'Channels & Social', 2),

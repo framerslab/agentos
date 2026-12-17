@@ -83,6 +83,7 @@
 - [**GMI versus agent() Study**](./evaluation/GMI_VS_AGENT.md): the study that compares a GMI, `agent()` and a bare model loop on companion conversation; its page sets out the design and lists each report set once it is published
 - [**Query Router**](./QUERY_ROUTER.md) — Tiered query classification, retrieval routing, keyword fallback, and grounded answer generation
 - [**Image Generation Guide**](./features/IMAGE_GENERATION.md) — Provider-agnostic image generation across cloud and local backends
+- [**Stock Media**](./features/STOCK_MEDIA.md): licensed stock photos and clips, with credits, licences and schema.org markup
 - [**Capability Discovery Guide**](./extensions/DISCOVERY.md) — Three-tier semantic discovery, CAPABILITY.yaml, meta-tool
 - [**Capability Discovery**](./extensions/CAPABILITY_DISCOVERY.md) — Full architecture reference
 - [**Cost Optimization**](./safety/COST_OPTIMIZATION.md) — Token usage and API cost management
