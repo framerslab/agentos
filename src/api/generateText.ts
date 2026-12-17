@@ -34,6 +34,7 @@ import { listedErrorFields, providerName, safePath } from '../core/logging/event
 import { isCallMask } from './runtime/pool/redact.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 import type { ModelCompletionOptions } from '../core/llm/providers/IProvider.js';
+import { OPENAI_DEFAULT_TEXT_MODEL } from '../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { AgentCallRecord, AgencyTraceEvent } from './types.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
@@ -359,7 +360,7 @@ export interface FallbackProviderEntry {
    * Per-hop reasoning depth applied ONLY when THIS entry serves the call,
    * forwarded as `output_config.effort` (Anthropic) / `reasoning_effort`
    * (OpenAI). Lets a chain run a fallback at a different depth than the primary
-   * — e.g. a gpt-6.2-sol fallback at `'low'` while the primary keeps its
+   * — e.g. a gpt-6.3-astra fallback at `'low'` while the primary keeps its
    * own (or no) effort, so arming the chain is dormant for the primary call.
    * Omitted -> the hop inherits the call-level `effort`.
    */
@@ -2027,13 +2028,11 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  * Auto-discovers available LLM providers from well-known environment variables
  * and builds an ordered fallback chain: one leg for every text provider whose
  * API key is set, in this order, each pinned to a model so a hop never lands on
- * a model nobody chose. The OpenAI legs pin a Sol model, the platform's quality
- * floor for failover traffic, so a primary-provider outage does not silently
- * downgrade user-facing output to a mini-tier model:
- * 1. OpenAI (`OPENAI_API_KEY`, `gpt-6.2-sol`)
+ * a model nobody chose. Both routes to OpenAI pin Astra.
+ * 1. OpenAI (`OPENAI_API_KEY`, `gpt-6.3-astra`)
  * 2. Anthropic (`ANTHROPIC_API_KEY`, `claude-sonnet-5-5` at effort `low`, with
  *    1024 tokens of output headroom for thinking)
- * 3. OpenRouter (`OPENROUTER_API_KEY`, `openai/gpt-6.2-sol` at effort `low`)
+ * 3. OpenRouter (`OPENROUTER_API_KEY`, `openai/gpt-6.3-astra` at effort `low`)
  * 4. Gemini (`GEMINI_API_KEY`, `gemini-3.1-pro-preview` at effort `low`, with
  *    1024 tokens of output headroom)
  * 5. Groq (`GROQ_API_KEY`), 6. Together (`TOGETHER_API_KEY`), 7. Mistral
@@ -2061,7 +2060,7 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  * ```ts
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
- * // => [{ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'openrouter', model: 'openai/gpt-6.2-sol', effort: 'low' }, ...]
+ * // => [{ provider: 'openai', model: 'gpt-6.3-astra' }, { provider: 'openrouter', model: 'openai/gpt-6.3-astra', effort: 'low' }, ...]
  * ```
  */
 export function buildFallbackChain(
@@ -2071,18 +2070,9 @@ export function buildFallbackChain(
   const chain: FallbackProviderEntry[] = [];
 
   if (process.env.OPENAI_API_KEY && excludeProvider !== 'openai') {
-    // gpt-6.2-sol: the current Sol model, at half gpt-5.6-sol's price ($2
-    // input, $0.10 cached input and $10 output per 1M tokens against $4,
-    // $0.40 and $20; developers.openai.com/api/docs/pricing, read
-    // 2026-11-17). It always reasons and refuses temperature, top_p, stop,
-    // the sampling penalties and Chat Completions function tools;
-    // OpenAIProvider sends it none of them and takes its tool calls to the
-    // Responses API.
-    chain.push({ provider: 'openai', model: 'gpt-6.2-sol' });
+    chain.push({ provider: 'openai', model: OPENAI_DEFAULT_TEXT_MODEL });
   }
   if (process.env.ANTHROPIC_API_KEY && excludeProvider !== 'anthropic') {
-    // Sonnet-class, matching the Sol floor on the OpenAI legs — an
-    // OpenAI-primary outage keeps frontier-adjacent quality on the way down.
     // Sonnet 5.5 thinks by default and its thinking shares max_tokens: the hop
     // runs at effort `low` (it skips thinking on most simple requests) with
     // 1024 tokens of headroom over the caller's budget. A caller's
@@ -2095,10 +2085,7 @@ export function buildFallbackChain(
     });
   }
   if (process.env.OPENROUTER_API_KEY && excludeProvider !== 'openrouter') {
-    // Keep the Sol quality floor when the direct OpenAI route is unavailable.
-    // OpenRouter lists this slug with tools and structured outputs, and its
-    // own price is $2 / $10 per million tokens through a 272K prompt.
-    chain.push({ provider: 'openrouter', model: 'openai/gpt-6.2-sol', effort: 'low' });
+    chain.push({ provider: 'openrouter', model: `openai/${OPENAI_DEFAULT_TEXT_MODEL}`, effort: 'low' });
   }
   if (process.env.GEMINI_API_KEY && excludeProvider !== 'gemini') {
     // Pinned at the pro tier, like every other leg: a model-less entry took
@@ -4315,7 +4302,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // already-tried entries). This stops the recursion from rebuilding
             // the default cheap chain (which includes gpt-4o-mini) when a
             // fallback hop also fails — so an explicit frontier-only chain
-            // (e.g. [gpt-6.2-sol, openrouter:gpt-6.2-sol]) is honored
+            // (e.g. [gpt-6.3-astra, openrouter:openai/gpt-6.3-astra]) is honored
             // end-to-end. The final entry passes [] -> explicit opt-out -> throw.
             // When the leg walks these entries and every one fails, it throws a
             // chain-walked error and the loop below stops instead of trying the

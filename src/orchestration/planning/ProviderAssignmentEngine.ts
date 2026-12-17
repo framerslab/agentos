@@ -11,6 +11,7 @@
  */
 
 import type { GraphNode } from '../ir/types.js';
+import { OPENAI_DEFAULT_TEXT_MODEL } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { ProviderStrategyConfig, NodeProviderAssignment, ExplicitAssignment } from './types.js';
 
 /**
@@ -22,7 +23,7 @@ import type { ProviderStrategyConfig, NodeProviderAssignment, ExplicitAssignment
  * strong tier keep `openai/gpt-4o` and `z-ai-glm-5-3`.
  */
 const DEFAULTS: Record<string, { text: string; cheap: string }> = {
-  openai: { text: 'gpt-4o', cheap: 'gpt-4o-mini' },
+  openai: { text: OPENAI_DEFAULT_TEXT_MODEL, cheap: 'gpt-4o-mini' },
   anthropic: { text: 'claude-sonnet-5-5', cheap: 'claude-haiku-5-5' },
   // gemini-2.0-flash is retired (HTTP 404, probed 2026-09-29).
   gemini: { text: 'gemini-3.8-flash', cheap: 'gemini-3.5-flash-lite' },

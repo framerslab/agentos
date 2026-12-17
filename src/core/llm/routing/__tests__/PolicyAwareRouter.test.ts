@@ -222,7 +222,7 @@ describe('PolicyAwareRouter', () => {
   });
 
   it('still falls through to baseRouter when json_mode plus an unsupported capability is required', async () => {
-    const baseResult = mockResult('gpt-6.1-sol');
+    const baseResult = mockResult('gpt-6.3-astra');
     const baseRouter = createMockBaseRouter(baseResult);
     const router = new PolicyAwareRouter(catalog, baseRouter);
 

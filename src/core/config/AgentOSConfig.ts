@@ -24,6 +24,7 @@ import type {
   ProviderConfigEntry,
 } from '../llm/providers/AIModelProviderManager.js';
 import type { OpenAIProviderConfig } from '../llm/providers/implementations/OpenAIProvider.js';
+import { OPENAI_DEFAULT_TEXT_MODEL } from '../llm/providers/implementations/openaiModelFamilies.js';
 import type { OpenRouterProviderConfig } from '../llm/providers/implementations/OpenRouterProvider.js';
 import type { RequestyProviderConfig } from '../llm/providers/implementations/RequestyProvider.js';
 import type { OllamaProviderConfig } from '../llm/providers/implementations/OllamaProvider.js';
@@ -245,7 +246,7 @@ function defaultTextModel(providerId: string): string | undefined {
  * provider manager picks its default) and that entry's `defaultModelId`, else its provider's default text model in
  * {@link PROVIDER_DEFAULTS}. The GMI reads a provider's own default model only when no model is set at all, so the
  * pair names both, from the same entry. With no enabled entry, or none whose model is known, the pair is OpenAI's
- * `gpt-4o`.
+ * default text model.
  *
  * @param providers - The runtime's provider entries (`modelProviderManagerConfig.providers`).
  * @returns The pair for `gmiManagerConfig.defaultGMIBaseConfigDefaults`.
@@ -260,7 +261,7 @@ export function gmiModelDefaultsFor(
     : undefined;
   return entry && modelId
     ? { defaultLlmProviderId: entry.providerId, defaultLlmModelId: modelId }
-    : { defaultLlmProviderId: 'openai', defaultLlmModelId: 'gpt-4o' };
+    : { defaultLlmProviderId: 'openai', defaultLlmModelId: OPENAI_DEFAULT_TEXT_MODEL };
 }
 
 type GmiModelDefaults = { defaultLlmProviderId?: string; defaultLlmModelId?: string };

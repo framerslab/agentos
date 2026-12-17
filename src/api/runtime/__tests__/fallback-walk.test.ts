@@ -71,8 +71,8 @@ describe('resolveFallbackChain', () => {
       `${DOLPHIN}(refill)`,
       `${DEEPSEEK_V32}(refill)`,
       `${LLAMA}(refill)`,
-      'gpt-6.2-sol',
-      'openai/gpt-6.2-sol',
+      'gpt-6.3-astra',
+      'openai/gpt-6.3-astra',
       'gemini-3.1-pro-preview',
     ]);
   });
@@ -120,10 +120,10 @@ describe('resolveFallbackChain', () => {
 
   it('drops a policy-default suffix entry naming the failed first model, keeps a caller entry naming it', () => {
     const chain = resolveFallbackChain(
-      [{ provider: 'openai', model: 'gpt-6.2-sol' }, ...buildPolicyAwareFallbackChain('mature')],
-      { primary: { provider: 'openai', model: 'gpt-6.2-sol' } },
+      [{ provider: 'openai', model: 'gpt-6.3-astra' }, ...buildPolicyAwareFallbackChain('mature')],
+      { primary: { provider: 'openai', model: 'gpt-6.3-astra' } },
     );
-    const openai = chain.filter((e) => e.provider === 'openai' && e.model === 'gpt-6.2-sol');
+    const openai = chain.filter((e) => e.provider === 'openai' && e.model === 'gpt-6.3-astra');
     expect(openai).toHaveLength(1);
     expect(openai[0]!.origin).toBeUndefined();
   });
@@ -141,7 +141,7 @@ describe('resolveFallbackChain', () => {
       expect(models).toContain(GROK_OR);
       expect(models).not.toContain(CYDONIA);
       expect(models).not.toContain(DOLPHIN);
-      expect(models).toContain('gpt-6.2-sol');
+      expect(models).toContain('gpt-6.3-astra');
       expect(skipped).toEqual([`${CYDONIA}:missing_capability`, `${DOLPHIN}:missing_capability`]);
     }
   });
@@ -176,14 +176,14 @@ describe('resolveFallbackChain', () => {
         { provider: 'openrouter', model: `openrouter:${DOLPHIN}` },
         { provider: 'openrouter', model: DOLPHIN },
         { provider: 'openrouter', model: `openrouter:${CYDONIA}` },
-        // Sent as `gpt-6.2-sol` (the prefix repeats the provider): the
+        // Sent as `gpt-6.3-astra` (the prefix repeats the provider): the
         // exclusion matches it as written and after its known `openai/` prefix.
-        { provider: 'openai', model: 'openai/gpt-6.2-sol' },
+        { provider: 'openai', model: 'openai/gpt-6.3-astra' },
         { provider: 'openrouter', model: MISTRAL },
       ],
       {
         primary: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-        excludedModelIds: [`openrouter:${DOLPHIN}`, CYDONIA, 'openai/gpt-6.2-sol'],
+        excludedModelIds: [`openrouter:${DOLPHIN}`, CYDONIA, 'openai/gpt-6.3-astra'],
         onSkip: (entry, reason) => skipped.push(`${entry.model}:${reason}`),
       },
     );
@@ -192,7 +192,7 @@ describe('resolveFallbackChain', () => {
       `openrouter:${DOLPHIN}:excluded_model`,
       `${DOLPHIN}:excluded_model`,
       `openrouter:${CYDONIA}:excluded_model`,
-      'openai/gpt-6.2-sol:excluded_model',
+      'openai/gpt-6.3-astra:excluded_model',
     ]);
   });
 

@@ -161,9 +161,9 @@ describe('a failed call is retried on the other providers whose keys are in the 
     for (const name of CHAIN_VARIABLES.filter((variable) => variable.endsWith('_API_KEY'))) vi.stubEnv(name, 'k');
 
     expect(buildFallbackChain().map((entry) => `${entry.provider}:${entry.model}`)).toEqual([
-      'openai:gpt-6.2-sol',
+      'openai:gpt-6.3-astra',
       'anthropic:claude-sonnet-5-5',
-      'openrouter:openai/gpt-6.2-sol',
+      'openrouter:openai/gpt-6.3-astra',
       'gemini:gemini-3.1-pro-preview',
       ...TAIL.map(([provider, , model]) => `${provider}:${model}`),
     ]);

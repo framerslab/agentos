@@ -141,7 +141,7 @@ describe('fallback walk on streamText', () => {
       .mockImplementationOnce(serving('from grok', GROK_OR));
     const a = agent({
       provider: 'openrouter',
-      model: 'openai/gpt-6.2-sol',
+      model: 'openai/gpt-6.3-astra',
       memory: false,
       policyTier: 'mature',
       router: new PolicyAwareRouter(createUncensoredModelCatalog()),
@@ -168,7 +168,7 @@ describe('fallback walk on streamText', () => {
       .mockImplementationOnce(serving('from grok', GROK_OR));
     const a = agent({
       provider: 'openrouter',
-      model: 'openai/gpt-6.2-sol',
+      model: 'openai/gpt-6.3-astra',
       memory: false,
       policyTier: 'mature',
       routerParams: { contentIntent: 'erotic' },
@@ -188,7 +188,7 @@ describe('fallback walk on streamText', () => {
       .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(failing(status(503)))
-      .mockImplementationOnce(serving('from the suffix', 'openai/gpt-6.2-sol'));
+      .mockImplementationOnce(serving('from the suffix', 'openai/gpt-6.3-astra'));
     const result = streamText({
       provider: 'openrouter',
       model: MISTRAL,
@@ -197,7 +197,7 @@ describe('fallback walk on streamText', () => {
       fallbackProviders: buildPolicyAwareFallbackChain('mature'),
     });
     expect(await drain(result.textStream)).toBe('from the suffix');
-    expect(streamed()).toEqual([MISTRAL, GROK_OR, DEEPSEEK_V4, CYDONIA, DOLPHIN, 'gpt-6.2-sol', 'openai/gpt-6.2-sol']);
+    expect(streamed()).toEqual([MISTRAL, GROK_OR, DEEPSEEK_V4, CYDONIA, DOLPHIN, 'gpt-6.3-astra', 'openai/gpt-6.3-astra']);
   });
 
   it('a standing leg that cannot hold a long stream request is replaced by the refill', async () => {

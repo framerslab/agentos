@@ -26,6 +26,7 @@ import {
 import { openAIModelPricing } from '../implementations/openaiPricing';
 
 const MODEL_IDS = [
+  'gpt-6.3-astra', 'gpt-6.3-astra-healthcare',
   'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra',
   'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol',
   'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.1',
@@ -105,6 +106,7 @@ describe('OpenAI model catalog mapping', () => {
     const toolCapable = (await provider.listAvailableModels({ capability: 'tool_use' })).map(m => m.modelId);
     // Every GPT-6 tool call, streamed or not, goes to /v1/responses.
     expect(toolCapable).toEqual(expect.arrayContaining([
+      'gpt-6.3-astra', 'gpt-6.3-astra-healthcare',
       'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.5', 'o3', 'gpt-4o',
     ]));
     // Responses-only models list as chat only.
@@ -190,6 +192,17 @@ describe('OpenAI model catalog mapping', () => {
       pricePer1MTokensOutput: 10,
       contextWindowSize: 1050000,
     });
+  });
+
+  it.each(['gpt-6.3-astra', 'gpt-6.3-astra-healthcare'])('lists and prices %s at the Astra tier', async (modelId) => {
+    expect(await provider.getModelInfo(modelId)).toMatchObject({
+      modelId,
+      pricePer1MTokensInput: 8,
+      pricePer1MTokensOutput: 40,
+      contextWindowSize: 1_050_000,
+      capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'],
+    });
+    expect(openAIModelPricing(modelId)).toEqual({ input: 0.008, output: 0.04, cachedInput: 0.0004 });
   });
 
   it('lists gpt-6.2-astra at $8 / $40 and gpt-6.2-sol at $2 / $10 per 1M, with a 1.05M window', async () => {

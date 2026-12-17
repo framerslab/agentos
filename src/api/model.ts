@@ -630,7 +630,7 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
     // first "/" is a known provider ID. This avoids misinterpreting OpenRouter
     // model paths like "meta-llama/llama-3.1-8b" as provider "meta-llama".
     // An explicit provider wins over another provider's prefix: a gateway
-    // names models `vendor/model` (OpenRouter's `openai/gpt-6.2-sol`), and
+    // names models `vendor/model` (OpenRouter's `openai/gpt-6.3-astra`), and
     // that id belongs to the gateway, not to the vendor's own API. A prefix
     // that repeats the explicit provider is dropped.
     // A colon id that no known prefix split (an Ollama tag, an OpenRouter

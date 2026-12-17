@@ -679,9 +679,8 @@ describe('launch_agency on gmi()', () => {
         reply.text('Done.'),
       ],
     });
-    // No model named: the agent runs on OpenAI's default, gpt-4o, which writes at most 16,384 tokens a call, so each
-    // seat's own check counts the 32,000 as 16,384.
-    const parent = gmi({ provider: 'openai', apiKey: k, fallbackProviders: [], instructions: 'Coordinate.', maxTokens: 32_000, agencies: { launch: true, maxLaunchTokens: 20_000 } });
+    // Pin gpt-4o to exercise its 16,384-token output ceiling.
+    const parent = gmi({ provider: 'openai', model: 'gpt-4o', apiKey: k, fallbackProviders: [], instructions: 'Coordinate.', maxTokens: 32_000, agencies: { launch: true, maxLaunchTokens: 20_000 } });
 
     const result = await parent.session('p1').send('Go.');
     // 18,000 cannot cover one call: 2,000 for the prompt and the 16,384 a call of the route writes at most.
@@ -743,10 +742,10 @@ describe('launch_agency on gmi()', () => {
     });
     const briefCalls = script('openai', kb, { replies: [reply.text('Short answer.')] });
     const wordyCalls = script('openai', kw, { replies: [reply.text('A long answer.')] });
-    // A member's seat calls run on its own route and maxTokens: 1,000 on stub-model, and 32,000 on OpenAI's default,
+    // A member's seat calls run on its own route and maxTokens: 1,000 on stub-model, and 32,000 on
     // gpt-4o, which writes at most 16,384 tokens a call. The launching agent's own route counts 32,000.
     const brief = gmi({ ...route(kb), instructions: 'Answer briefly.', maxTokens: 1_000 });
-    const wordy = gmi({ provider: 'openai', apiKey: kw, fallbackProviders: [], instructions: 'Answer at length.', maxTokens: 32_000 });
+    const wordy = gmi({ provider: 'openai', model: 'gpt-4o', apiKey: kw, fallbackProviders: [], instructions: 'Answer at length.', maxTokens: 32_000 });
     const parent = gmi({ ...route(k), instructions: 'Coordinate.', maxTokens: 32_000, agencies: { launch: true, members: { brief, wordy } } });
 
     const result = await parent.session('p1').send('Go.');

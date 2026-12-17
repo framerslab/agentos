@@ -10,6 +10,12 @@
 
 import type { ModelCompletionOptions } from '../IProvider.js';
 
+/** OpenAI text model used for provider-only calls, fallback routes and the default judge. */
+export const OPENAI_DEFAULT_TEXT_MODEL = 'gpt-6.3-astra';
+
+/** Exact GPT-6.3 aliases that share Astra's effort and prompt-cache settings. */
+export const GPT_6_3_ASTRA_MODELS: readonly string[] = Object.freeze(['gpt-6.3-astra', 'gpt-6.3-astra-healthcare']);
+
 /**
  * Whether `modelId` is an OpenAI reasoning model — the o1/o3/o4 series or the
  * GPT-5 / GPT-6 families. These models reject custom sampling params
@@ -26,13 +32,13 @@ import type { ModelCompletionOptions } from '../IProvider.js';
  * supported with this model. Use 'max_completion_tokens' instead."). The
  * family therefore behaves exactly like GPT-5 on both guards.
  *
- * `gpt-6` is matched as a bare family prefix (mirroring `gpt-5`) so dated
- * snapshots of `gpt-6-astra` are covered. It is deliberately NOT generalized
+ * The `gpt-6` prefix includes both GPT-6.3 Astra variants, earlier
+ * generations and dated snapshots. It is deliberately NOT generalized
  * to `gpt-\d` — a future family's param contract is unknown, and the
  * conservative default for an unrecognized id is the legacy `max_tokens`
  * path. Widen only for a family that has actually shipped and been probed.
  *
- * @param modelId Provider-side model identifier (e.g. `'o3'`, `'gpt-6-astra'`).
+ * @param modelId Provider-side model identifier (e.g. `'o3'`, `'gpt-6.3-astra'`).
  */
 export function isOpenAIReasoningModel(modelId: string): boolean {
   // o1 / o3 / o4 reasoning models, plus the GPT-5 and GPT-6 families.

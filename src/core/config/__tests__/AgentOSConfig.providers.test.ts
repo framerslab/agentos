@@ -1,6 +1,6 @@
 import axios, { type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAgentOSConfig } from '../AgentOSConfig.js';
+import { createAgentOSConfig, gmiModelDefaultsFor } from '../AgentOSConfig.js';
 import { AIModelProviderManager } from '../../llm/providers/AIModelProviderManager.js';
 import { resolveModelOption } from '../../../api/model.js';
 
@@ -40,8 +40,12 @@ describe('createAgentOSConfig provider defaults', () => {
     vi.unstubAllEnvs();
   });
 
+  it('uses the OpenAI text default when no provider is enabled', () => {
+    expect(gmiModelDefaultsFor([])).toEqual({ defaultLlmProviderId: 'openai', defaultLlmModelId: 'gpt-6.3-astra' });
+  });
+
   it.each([
-    ['openai', 'gpt-4o'],
+    ['openai', 'gpt-6.3-astra'],
     ['openrouter', 'openai/gpt-4o-mini'],
     ['ollama', 'llama3.2'],
   ] as const)('passes the configured default model to %s', async (providerId, modelId) => {
@@ -65,7 +69,7 @@ describe('createAgentOSConfig provider defaults', () => {
   );
 
   it.each([
-    ['OpenAI', { OPENAI_API_KEY: 'test-openai-key' }, 'openai', 'gpt-4o'],
+    ['OpenAI', { OPENAI_API_KEY: 'test-openai-key' }, 'openai', 'gpt-6.3-astra'],
     ['OpenRouter', { OPENAI_API_KEY: '' }, 'openrouter', 'openai/gpt-4o-mini'],
     ['Requesty', { OPENAI_API_KEY: '', OPENROUTER_API_KEY: '', REQUESTY_API_KEY: 'test-requesty-key' }, 'requesty', 'openai/gpt-4o'],
     ['Ollama', { OPENAI_API_KEY: '', OPENROUTER_API_KEY: '', MINIMAX_API_KEY: '' }, 'ollama', 'llama3.2'],

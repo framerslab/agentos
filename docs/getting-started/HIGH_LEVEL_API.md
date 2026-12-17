@@ -74,7 +74,7 @@ const tutor = agent({
 // 2. Provider, model and key in code, from any secret store:
 // const tutor = agent({
 //   provider: 'openai',
-//   model: 'gpt-6.2-sol', // or model: 'openai:gpt-6.2-sol' with no provider
+//   model: 'gpt-6.3-astra', // or model: 'openai:gpt-6.3-astra' with no provider
 //   apiKey: process.env.MY_OPENAI_KEY,
 //   instructions: 'You are a patient CS tutor.',
 // });
@@ -96,7 +96,7 @@ for the requested task automatically:
 
 | Provider                 | Type  | Text default               | Image default                    | Embedding default        | Env var                           |
 | ------------------------ | ----- | -------------------------- | -------------------------------- | ------------------------ | --------------------------------- |
-| `openai`                 | Cloud | `gpt-4o`                   | `gpt-image-2.5-flare`            | `text-embedding-3-small` | `OPENAI_API_KEY`                  |
+| `openai`                 | Cloud | `gpt-6.3-astra`            | `gpt-image-2.5-flare`            | `text-embedding-3-small` | `OPENAI_API_KEY`                  |
 | `anthropic`              | Cloud | `claude-sonnet-5-5`        | —                                | —                        | `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` for another endpoint) |
 | `gemini`                 | Cloud | `gemini-3.8-flash`         | —                                | —                        | `GEMINI_API_KEY`                  |
 | `openrouter`             | Cloud | `openai/gpt-4o-mini`       | —                                | —                        | `OPENROUTER_API_KEY`              |

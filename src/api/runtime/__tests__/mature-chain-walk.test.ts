@@ -128,7 +128,7 @@ describe('fallback walk on generateText', () => {
     hoisted.generateCompletion.mockRejectedValueOnce(status(429)).mockResolvedValueOnce(ok('from grok'));
     const a = agent({
       provider: 'openrouter',
-      model: 'openai/gpt-6.2-sol',
+      model: 'openai/gpt-6.3-astra',
       memory: false,
       policyTier: 'mature',
       router: new PolicyAwareRouter(createUncensoredModelCatalog()),
@@ -254,12 +254,12 @@ describe('fallback walk on generateText', () => {
     firstLeg: string,
   ];
   const TIER_CASES: TierCase[] = [
-    ['explicit route tier', { routerParams: { policyTier: 'standard' }, policyTier: 'mature' }, 'private-adult', 'standard', 'openai/gpt-6.2-sol'],
+    ['explicit route tier', { routerParams: { policyTier: 'standard' }, policyTier: 'mature' }, 'private-adult', 'standard', 'openai/gpt-6.3-astra'],
     ['call tier', { policyTier: 'mature' }, 'private-adult', 'mature', MISTRAL],
-    ['host policy without a tier', { hostPolicy: {} }, 'mature', 'standard', 'openai/gpt-6.2-sol'],
+    ['host policy without a tier', { hostPolicy: {} }, 'mature', 'standard', 'openai/gpt-6.3-astra'],
     ['host policy tier', { hostPolicy: { policyTier: 'private-adult' } }, undefined, 'private-adult', GROK_OR],
     ['router default only', {}, 'mature', undefined, MISTRAL],
-    ['no tier anywhere', {}, undefined, undefined, 'openai/gpt-6.2-sol'],
+    ['no tier anywhere', {}, undefined, undefined, 'openai/gpt-6.3-astra'],
   ];
   it.each(TIER_CASES)('%s: the primary route tier is unchanged and the chain follows the resolved tier', async (_name, extra, routerTier, routeTier, firstLeg) => {
     keys('OPENROUTER_API_KEY');
@@ -328,7 +328,7 @@ describe('fallback walk on generateText', () => {
       .mockRejectedValueOnce(decline('content_policy_violation'))
       .mockResolvedValueOnce(ok('from the suffix'));
     await generateText({ provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: 'hi', policyTier: 'mature' });
-    expect(sent()).toEqual(['claude-sonnet-5-5', MISTRAL, GROK_OR, 'openai/gpt-6.2-sol']);
+    expect(sent()).toEqual(['claude-sonnet-5-5', MISTRAL, GROK_OR, 'openai/gpt-6.3-astra']);
     expect(attempted()).not.toContain(EIGHT_B);
   });
 
@@ -342,7 +342,7 @@ describe('fallback walk on generateText', () => {
       .mockRejectedValueOnce(status(503))
       .mockResolvedValueOnce(ok());
     await generateText({ provider: 'openai', model: 'gpt-5.5', prompt: 'hi', policyTier: 'mature' });
-    expect(sent()).toEqual(['gpt-5.5', MISTRAL, GROK_OR, DEEPSEEK_V4, CYDONIA, 'openai/gpt-6.2-sol']);
+    expect(sent()).toEqual(['gpt-5.5', MISTRAL, GROK_OR, DEEPSEEK_V4, CYDONIA, 'openai/gpt-6.3-astra']);
 
     hoisted.generateCompletion.mockReset();
     globalLLMProviderHealth.reset();

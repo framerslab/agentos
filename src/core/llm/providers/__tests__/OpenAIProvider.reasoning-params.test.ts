@@ -32,6 +32,8 @@ describe('isOpenAIReasoningModel', () => {
     expect(isOpenAIReasoningModel('GPT-6-ASTRA')).toBe(true);
     expect(isOpenAIReasoningModel('gpt-6.2-sol')).toBe(true);
     expect(isOpenAIReasoningModel('gpt-6.2-astra')).toBe(true);
+    expect(isOpenAIReasoningModel('gpt-6.3-astra')).toBe(true);
+    expect(isOpenAIReasoningModel('gpt-6.3-astra-healthcare')).toBe(true);
     // Not generalized to gpt-\d: an unshipped family stays on the
     // conservative legacy max_tokens path until it is probed.
     expect(isOpenAIReasoningModel('gpt-7-whatever')).toBe(false);
@@ -79,7 +81,7 @@ describe('OpenAIProvider — reasoning-model sampling-param guard', () => {
     expect([build('gpt-4o').presence_penalty, build('gpt-4o').frequency_penalty]).toEqual([0.1, 0.1]);
   });
 
-  it('sends the GPT-6 family no sampling penalty, stop sequence, temperature or max_tokens (probed 2026-11-17)', () => {
+  it('sends the GPT-6 family no sampling penalty, stop sequence, temperature or max_tokens', () => {
     // gpt-6.2-sol, gpt-6.2-astra and gpt-6-luna answered each of these with HTTP 400 ("Unsupported parameter:
     // 'presence_penalty' is not supported with this model.", "... 'stop' ...", "... 'max_tokens' ... Use
     // 'max_completion_tokens' instead.", and temperature 0.7 "Only the default (1) value is supported.").
@@ -91,7 +93,7 @@ describe('OpenAIProvider — reasoning-model sampling-param guard', () => {
       { presencePenalty: 0.5, frequencyPenalty: 0.5, stopSequences: ['END'], temperature: 0.7, topP: 0.9, maxTokens: 512 },
       false,
     );
-    for (const modelId of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna', 'gpt-6-sol']) {
+    for (const modelId of ['gpt-6.3-astra', 'gpt-6.3-astra-healthcare', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna', 'gpt-6-sol']) {
       const payload = build(modelId);
       expect([modelId, 'presence_penalty' in payload, 'frequency_penalty' in payload, 'stop' in payload]).toEqual([modelId, false, false, false]);
       expect([modelId, 'temperature' in payload, 'top_p' in payload, 'max_tokens' in payload]).toEqual([modelId, false, false, false]);
