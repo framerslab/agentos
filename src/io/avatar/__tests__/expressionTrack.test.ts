@@ -1,0 +1,211 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildExpressionTrack,
+  defaultExtractReplySegments,
+  type ExpressionVisemeCue,
+} from '../expressionTrack.js';
+
+describe('defaultExtractReplySegments', () => {
+  it('separates asterisk stage directions from spoken prose', () => {
+    const { segments } = defaultExtractReplySegments(
+      '*narrows eyes* You missed a detail. *smiles faintly* Look again.',
+    );
+    expect(segments).toEqual([
+      { text: 'narrows eyes', isAction: true },
+      { text: 'You missed a detail.', isAction: false },
+      { text: 'smiles faintly', isAction: true },
+      { text: 'Look again.', isAction: false },
+    ]);
+  });
+});
+
+describe('buildExpressionTrack', () => {
+  const sampleInferMood = (
+    text: string,
+    fallback: string | null | undefined,
+    options: { readonly allowRomanticCues: boolean },
+  ) => {
+    const lower = text.toLowerCase();
+    if (lower.includes('smirk') || lower.includes('flirt')) {
+      return options.allowRomanticCues ? 'flirty' : 'amused';
+    }
+    if (lower.includes('laugh') || lower.includes('clever')) return 'amused';
+    if (lower.includes('wait') || lower.includes('what')) return 'surprised';
+    return fallback ?? 'neutral';
+  };
+
+  it('returns an empty track for blank text', () => {
+    const track = buildExpressionTrack({ text: '   ', allowRomanticCues: false });
+    expect(track.cues).toEqual([]);
+    expect(track.phraseStartsSec).toEqual([]);
+    expect(track.phraseEndsSec).toEqual([]);
+    expect(track.durationSec).toBe(0);
+  });
+
+  it('builds phrase-by-phrase cues with romantic cue suppression and allowedMoods', () => {
+    const track = buildExpressionTrack({
+      text: '*smirks* Clever deduction! Wait, what did you just say?',
+      durationSec: 4.5,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      allowedMoods: ['thoughtful', 'amused', 'surprised'],
+      inferMood: sampleInferMood,
+    });
+    expect(track.cues.length).toBeGreaterThanOrEqual(2);
+    expect(track.cues[0]!.mood).toBe('amused');
+    expect(track.cues.some((c) => c.mood === 'surprised')).toBe(true);
+    expect(track.cues.every((c) => c.mood !== 'flirty')).toBe(true);
+  });
+
+  it('aligns phrase boundaries to viseme pauses when visemes are provided', () => {
+    const visemes: ExpressionVisemeCue[] = [
+      { t: 0.0, code: 'A' },
+      { t: 0.15, code: 'E' },
+      { t: 0.3, code: 'L' },
+      { t: 0.45, code: 'S' },
+      { t: 0.5, code: 'O' },
+      { t: 0.7, code: 'M' },
+      { t: 0.9, code: 'E' },
+    ];
+    const track = buildExpressionTrack({
+      text: 'First clause here. Second clause now.',
+      durationSec: 4.0,
+      visemes,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+    });
+    expect(track.phraseStartsSec).toHaveLength(2);
+    expect(track.phraseEndsSec).toHaveLength(2);
+    expect(track.phraseStartsSec[0]).toBe(0);
+    expect(track.phraseStartsSec[1]).toBeGreaterThan(0.5);
+    expect(track.phraseEndsSec[0]).toBeLessThanOrEqual(track.phraseStartsSec[1]!);
+  });
+
+  it('preserves elapsed cues and converts remaining hold across playbackRate changes', () => {
+    const initial = buildExpressionTrack({
+      text: '*laughs* That was clever! Wait, what happened next?',
+      durationSec: 6.0,
+      playbackRate: 1,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      inferMood: sampleInferMood,
+    });
+    const rebuilt = buildExpressionTrack({
+      text: '*laughs* That was clever! Wait, what happened next?',
+      durationSec: 6.0,
+      playbackRate: 1.5,
+      currentTimeSec: 0.5,
+      previous: initial,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      inferMood: sampleInferMood,
+    });
+    expect(rebuilt.cues[0]).toEqual(initial.cues[0]);
+    expect(rebuilt.playbackRate).toBe(1.5);
+    expect(rebuilt.hold).toBeDefined();
+    expect(rebuilt.hold!.untilSec).toBeCloseTo(0.5 + 0.4 * 1.5, 5);
+  });
+
+  it('ignores markdown bold double-asterisks in defaultExtractReplySegments', () => {
+    const { segments } = defaultExtractReplySegments('This is **very important** news.');
+    expect(segments).toEqual([{ text: 'This is **very important** news.', isAction: false }]);
+  });
+
+  it('never emits adjacent duplicate moods when pruning a short opening cue', () => {
+    const track = buildExpressionTrack({
+      text: 'Wait! Clever! Wait!',
+      durationSec: 2.5,
+      playbackRate: 1,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      inferMood: sampleInferMood,
+    });
+    for (let i = 1; i < track.cues.length; i++) {
+      expect(track.cues[i]!.mood).not.toBe(track.cues[i - 1]!.mood);
+    }
+  });
+
+  it('keeps viseme-aligned phrase bounds monotonic even under skewed sound counts or NaN', () => {
+    const visemes: ExpressionVisemeCue[] = [
+      { t: 0.0, code: 'A' },
+      { t: 0.05, code: 'S' },
+      { t: 0.1, code: 'E' },
+      { t: 0.25, code: 'L' },
+      { t: 0.4, code: 'O' },
+      { t: 0.6, code: 'M' },
+      { t: 0.8, code: 'E' },
+    ];
+    const counts = [1, 1, 10];
+    let idx = 0;
+    const track = buildExpressionTrack({
+      text: 'One. Two. Three four five six seven eight nine ten.',
+      durationSec: 4.0,
+      visemes,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      countSpeechSounds: () => counts[idx++] ?? Number.NaN,
+    });
+    expect(track.phraseStartsSec).toHaveLength(3);
+    expect(track.phraseEndsSec).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(track.phraseEndsSec[i]!).toBeGreaterThanOrEqual(track.phraseStartsSec[i]!);
+      if (i > 0) {
+        expect(track.phraseStartsSec[i]!).toBeGreaterThanOrEqual(track.phraseStartsSec[i - 1]!);
+      }
+    }
+  });
+
+  it('guards non-finite playbackRate and voiceRate safely', () => {
+    const track = buildExpressionTrack({
+      text: 'Steady pacing here.',
+      durationSec: 2.0,
+      playbackRate: Number.POSITIVE_INFINITY,
+      voiceRate: Number.POSITIVE_INFINITY,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+    });
+    expect(track.playbackRate).toBe(1);
+    expect(Number.isFinite(track.durationSec)).toBe(true);
+  });
+
+  it('suppresses romantic fallback and prior cues when allowRomanticCues is false', () => {
+    const romanticTrack = buildExpressionTrack({
+      text: 'First line. Second line.',
+      durationSec: 4.0,
+      mood: 'flirty',
+      allowRomanticCues: true,
+    });
+    expect(romanticTrack.cues[0]?.mood).toBe('flirty');
+
+    const restricted = buildExpressionTrack({
+      text: 'First line. Second line.',
+      durationSec: 4.0,
+      mood: 'flirty',
+      allowRomanticCues: false,
+      currentTimeSec: 0.5,
+      previous: romanticTrack,
+    });
+    expect(restricted.cues.every((c) => c.mood !== 'flirty')).toBe(true);
+    expect(restricted.cues[0]?.mood).toBe('neutral');
+  });
+
+  it('keeps viseme forward-snap bounded when voiced count equals phrase count', () => {
+    const visemes: ExpressionVisemeCue[] = [
+      { t: 0.0, code: 'A' },
+      { t: 0.2, code: 'E' },
+      { t: 0.22, code: 'S' },
+      { t: 0.24, code: 'O' },
+    ];
+    const track = buildExpressionTrack({
+      text: 'One. Two. Three.',
+      durationSec: 2.0,
+      visemes,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      countSpeechSounds: () => 1,
+    });
+    expect(track.phraseStartsSec).toHaveLength(3);
+    expect(track.phraseEndsSec).toHaveLength(3);
+    expect(track.phraseStartsSec[2]!).toBeGreaterThanOrEqual(track.phraseStartsSec[1]!);
+  });
+});
