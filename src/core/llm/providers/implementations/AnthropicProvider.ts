@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
   CacheDiagnostics,
 } from '../IProvider';
+import { anthropicToolResult } from '../anthropicContent';
 import { requestedModel } from '../responseModel';
 import { stripParamsForAnthropic } from '../openrouter-only-params';
 import { AnthropicProviderError } from '../errors/AnthropicProviderError';
@@ -3316,22 +3317,7 @@ export class AnthropicProvider implements IProvider {
 
     // --- Tool result messages ---
     if (msg.role === 'tool') {
-      // A pre-turn tool result can be the final cacheable history block.
-      // Put its marker on tool_result itself and preserve the original text.
-      const single = Array.isArray(msg.content) && msg.content.length === 1 ? msg.content[0] : undefined;
-      const marker = single && 'cache_control' in single ? single.cache_control : undefined;
-      const resultContent = marker && single?.type === 'text' && 'text' in single
-        ? single.text
-        : typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
-      return {
-        role: 'user',
-        content: [{
-          type: 'tool_result',
-          tool_use_id: msg.tool_call_id ?? 'unknown',
-          content: resultContent,
-          ...(marker ? { cache_control: marker } : {}),
-        }],
-      };
+      return { role: 'user', content: [anthropicToolResult(msg)] };
     }
 
     // --- Assistant text turn that carries thinking ---

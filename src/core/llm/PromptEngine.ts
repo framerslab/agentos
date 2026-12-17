@@ -31,6 +31,7 @@ import {
   IPromptEngineUtilityAI,
   PROMPT_MESSAGE_OVERHEAD_TOKENS,
 } from './IPromptEngine';
+import { anthropicContentPart, anthropicToolResult } from './providers/anthropicContent';
 import { resolveCacheCapabilities } from './providers/model-cache-capabilities';
 import { cliTaggedMessageTextOf, escapeCliText, isCliTextProvider } from './providers/cliRequestText';
 import {
@@ -486,8 +487,9 @@ function prefixText(content: ChatMessage['content'] | undefined): string {
  * transport hints, never the text that a subsequent turn replays. Callers that
  * know the exact turn boundary can supply it even for a prompt with no envelope.
  */
-export function extractStaticPrefixBytes(prompt: FormattedPrompt, tools: readonly unknown[] = [], anchorAt?: number) {
-  const toolsJson = JSON.stringify(tools);
+export function extractStaticPrefixBytes(prompt: FormattedPrompt, tools?: readonly unknown[], anchorAt?: number) {
+  const renderedTools = typeof prompt === 'object' && !Array.isArray(prompt) ? prompt.tools : undefined;
+  const toolsJson = JSON.stringify(renderedTools ?? tools ?? []);
   const messages = typeof prompt === 'string' ? [] : Array.isArray(prompt) ? prompt : prompt.messages;
   const systemMessage = messages[0]?.role === 'system' ? messages[0] : undefined;
   const systemPrefix = typeof prompt === 'string' ? prompt : prefixText(
@@ -723,6 +725,9 @@ export class PromptEngine implements IPromptEngine {
         selectedElements.forEach(el => this.statistics.contextualElementSelections[el.id || el.type] = (this.statistics.contextualElementSelections[el.id || el.type] || 0) + 1);
       }
 
+      const templateFn = this.config.availableTemplates[result.metadata.templateUsed];
+      const native = templateFn === this.defaultTemplates.anthropic_messages;
+      const strict = this.prepareLayout(components, templateFn);
       const augmentedComponents = this.augmentBaseComponents(
         components,
         selectedElements,
@@ -732,20 +737,6 @@ export class PromptEngine implements IPromptEngine {
       const timerIdBudget = 'tokenBudgeting';
       const budgetStart = Date.now();
       this.startPerformanceTimer(timerIdBudget);
-      const templateFn = this.config.availableTemplates[result.metadata.templateUsed];
-      const native = templateFn === this.defaultTemplates.anthropic_messages;
-      const strict = augmentedComponents.promptCacheLayout === 'strict-prefix' && (templateFn === this.chatTemplate || native);
-      if (!strict && augmentedComponents.promptCacheLayout === 'strict-prefix') {
-        // A replacement template may understand only the original unified block.
-        augmentedComponents.promptCacheLayout = 'system-split';
-        augmentedComponents.memoryContextText = [
-          augmentedComponents.staticMemoryPreambleText,
-          augmentedComponents.persistentMemoryPrefixText,
-          augmentedComponents.memoryContextText,
-        ].filter(Boolean).join('\n\n');
-        delete augmentedComponents.staticMemoryPreambleText;
-        delete augmentedComponents.persistentMemoryPrefixText;
-      }
       const separateMemoryMessage = strict || (templateFn === this.chatTemplate && Boolean(augmentedComponents.assembledMemoryContext));
       const turnAnchorOffset = templateFn === this.chatTemplate || strict ? laterCallAnchorOffset : undefined;
       const { optimizedComponents, modifications, contextTokens } = await this.applyTokenBudget(
@@ -798,8 +789,17 @@ export class PromptEngine implements IPromptEngine {
       result.metadata.totalSystemPromptsApplied = optimizedComponents.systemPrompts?.length || 0;
       const { split } = systemMessagesOf(optimizedComponents, modelTargetInfo);
       result.metadata.systemSplit = split;
+      if (optimizedComponents.tools && optimizedComponents.tools.length > 0 && modelTargetInfo.toolSupport.supported) {
+        result.formattedToolSchemas = strict && typeof result.prompt === 'object' && !Array.isArray(result.prompt) && result.prompt.tools
+          ? result.prompt.tools
+          : this.formatToolSchemasForModel(optimizedComponents.tools, modelTargetInfo);
+      }
       if (strict) {
-        const prefix = extractStaticPrefixBytes(result.prompt, optimizedComponents.toolSchemas, boundary.anchorAt);
+        const prefix = extractStaticPrefixBytes(
+          result.prompt,
+          optimizedComponents.toolSchemas ?? result.formattedToolSchemas,
+          boundary.anchorAt,
+        );
         const staticParts = [prefix.toolsJson, prefix.systemPrefix, prefix.persistentMemoryPrefix];
         result.metadata.cachePrefix = {
           layout: 'strict-prefix',
@@ -820,11 +820,6 @@ export class PromptEngine implements IPromptEngine {
           modelTargetInfo.modelId
         );
       }
-
-      if (optimizedComponents.tools && optimizedComponents.tools.length > 0 && modelTargetInfo.toolSupport.supported) {
-        result.formattedToolSchemas = this.formatToolSchemasForModel(optimizedComponents.tools, modelTargetInfo);
-      }
-
     } catch (error: unknown) {
       const err = (error instanceof PromptEngineError) ? error :
         new PromptEngineError(
@@ -911,6 +906,25 @@ export class PromptEngine implements IPromptEngine {
   }
 
   /**
+   * Select the effective layout on the private input copy before adding
+   * contextual elements. Custom templates receive the original unified block
+   * for both fixed sizing and rendering.
+   */
+  private prepareLayout(components: PromptComponents, template: PromptTemplateFunction | undefined): boolean {
+    if (components.promptCacheLayout !== 'strict-prefix') return false;
+    if (template === this.chatTemplate || template === this.defaultTemplates.anthropic_messages) return true;
+    components.promptCacheLayout = 'system-split';
+    components.memoryContextText = [
+      components.staticMemoryPreambleText,
+      components.persistentMemoryPrefixText,
+      components.memoryContextText,
+    ].filter(Boolean).join('\n\n');
+    delete components.staticMemoryPreambleText;
+    delete components.persistentMemoryPrefixText;
+    return false;
+  }
+
+  /**
    * Where the turn being answered starts in `history`: the index of the first of its `currentTurnMessageCount`
    * messages, moved back to the start of the tool round that message belongs to, so a call before the turn whose
    * result the turn holds stays with that result. `history.length` when the turn has no message in the history.
@@ -957,16 +971,17 @@ export class PromptEngine implements IPromptEngine {
     const { assembledMemoryContext, ...fixedInput } = baseComponents;
     // Read before the contextual elements run, as `constructPrompt` reads it.
     const laterCallAnchorOffset = turnAnchorOffsetOf(fixedInput);
+    const templateName = modelTargetInfo.promptFormatType || this.config.defaultTemplateName;
+    const template = this.config.availableTemplates[templateName];
+    const input = JSON.parse(JSON.stringify(fixedInput)) as PromptComponents;
+    const strict = this.prepareLayout(input, template);
     const components = this.augmentBaseComponents(
-      JSON.parse(JSON.stringify(fixedInput)) as PromptComponents,
+      input,
       executionContext ? await this.selectContextualElements(executionContext) : [],
       executionContext,
     );
-    const templateName = modelTargetInfo.promptFormatType || this.config.defaultTemplateName;
-    const chatTemplate = this.config.availableTemplates[templateName] === this.chatTemplate;
-    const strict = components.promptCacheLayout === 'strict-prefix';
-    const separateMemoryMessage = strict || (chatTemplate && Boolean(assembledMemoryContext));
-    const turnAnchorOffset = chatTemplate ? laterCallAnchorOffset : undefined;
+    const separateMemoryMessage = strict || (template === this.chatTemplate && Boolean(assembledMemoryContext));
+    const turnAnchorOffset = strict || template === this.chatTemplate ? laterCallAnchorOffset : undefined;
     const history = components.conversationHistory ?? [];
     let turnStart = this.turnStartOf(history, components.currentTurnMessageCount);
     if (turnStart >= history.length && history.length > 0 && !components.userInput) {
@@ -991,7 +1006,7 @@ export class PromptEngine implements IPromptEngine {
       fixed,
       modelTargetInfo,
       this.thinkingSentFor(history, modelTargetInfo),
-      this.toolCallsAsSent(templateName, modelTargetInfo),
+      this.toolCallsAsSent(templateName, modelTargetInfo, components.promptCacheLayout),
       separateMemoryMessage,
       escaped,
     );
@@ -1092,7 +1107,15 @@ export class PromptEngine implements IPromptEngine {
     const separateMemoryMessage = template === this.chatTemplate && Boolean(components.assembledMemoryContext);
     const escaped = escapesCliText(components, modelTargetInfo, separateMemoryMessage && Boolean(components.memoryContextText));
     if (components.userInput) estimatedTokens += await this.estimateMessageTextTokens(components.userInput, modelTargetInfo, escaped);
-    if (components.conversationHistory) estimatedTokens += await this.calculateTokensForMessages(components.conversationHistory, modelTargetInfo, this.thinkingSentFor(components.conversationHistory, modelTargetInfo), this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo), escaped);
+    if (components.conversationHistory) {
+      estimatedTokens += await this.calculateTokensForMessages(
+        components.conversationHistory,
+        modelTargetInfo,
+        this.thinkingSentFor(components.conversationHistory, modelTargetInfo),
+        this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo, components.promptCacheLayout),
+        escaped,
+      );
+    }
     // The host's note counts as it is sent, as the budget step counts it.
     const hostNote = hostNoteOf(components);
     if (hostNote) estimatedTokens += await this.estimateMessageTextTokens(hostNoteAsSent(hostNote, components, separateMemoryMessage), modelTargetInfo, escaped);
@@ -1325,7 +1348,12 @@ export class PromptEngine implements IPromptEngine {
     })));
 
     for (const element of selectedElements) {
-      switch (element.type) {
+      // A strict tool loop replays the original request verbatim. Send a
+      // contextual addition once in the envelope on every step.
+      const type = augmented.promptCacheLayout === 'strict-prefix' && element.type === ContextualElementType.USER_PROMPT_AUGMENTATION
+        ? ContextualElementType.TASK_SPECIFIC_INSTRUCTION
+        : element.type;
+      switch (type) {
         case ContextualElementType.SYSTEM_INSTRUCTION_ADDON:
         case ContextualElementType.BEHAVIORAL_GUIDANCE:
         case ContextualElementType.TASK_SPECIFIC_INSTRUCTION:
@@ -1520,7 +1548,11 @@ export class PromptEngine implements IPromptEngine {
     const reservedTokens = reservedTokensOf(optimized);
     const promptBudget = await this.promptBudgetOf(optimized, modelInfo, separateMemoryMessage);
     const sendsThinking = this.thinkingSentFor(optimized.conversationHistory, modelInfo);
-    const sendsToolCalls = this.toolCallsAsSent(templateName ?? modelInfo.promptFormatType ?? this.config.defaultTemplateName, modelInfo);
+    const sendsToolCalls = this.toolCallsAsSent(
+      templateName ?? modelInfo.promptFormatType ?? this.config.defaultTemplateName,
+      modelInfo,
+      optimized.promptCacheLayout,
+    );
     const takesParts = USER_TEXT_PART_PROVIDERS.has(modelInfo.providerId);
     // Whether the provider escapes the prompt's message text, read once from the prompt as it comes in: a reduction that
     // leaves one user message only makes the count err high.
@@ -1627,25 +1659,29 @@ export class PromptEngine implements IPromptEngine {
     let otherBefore = 0;
     let otherAfter = 0;
     if (optimized.retrievedContext) {
-      const contextStr = typeof optimized.retrievedContext === 'string' ? optimized.retrievedContext : optimized.retrievedContext.map(r => r.content).join('\n');
+      const strict = optimized.promptCacheLayout === 'strict-prefix';
+      const contextStr = strict ? retrievedContextAsText(optimized.retrievedContext)
+        : typeof optimized.retrievedContext === 'string' ? optimized.retrievedContext : optimized.retrievedContext.map(r => r.content).join('\n');
       let ragTokens = await this.estimateMessageTextTokens(contextStr, modelInfo, escaped);
       otherBefore = ragTokens;
       if (ragTokens + memoryTokens > budgets.rag || currentTokens > promptBudget) {
-        // What the other context may keep: the share less the memory block, less the overrun when the prompt is over
-        // its budget. Where the prompt fits its budget without the other context, the context keeps no more than it
-        // holds less the overrun, so that context under its share still gives the overrun up and the prompt fits.
-        // Without the other context, a prompt with no memory block and no host note opens no note, so that budget
-        // takes no frame line off. Where the prompt is over without the other context too, giving it up does not make
-        // the prompt fit, and the share less the overrun alone applies.
         const overrun = Math.max(0, currentTokens - promptBudget);
-        // Without the other context a later call's note may have no text left, and then is no message either.
-        const noteMessageWithout = laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts)
-          - laterCallMessageTokens({ ...optimized, retrievedContext: undefined }, turnAnchorOffset, separateMemoryMessage, takesParts);
-        const fitsWithout =
-          overrun > 0 && currentTokens - ragTokens - noteMessageWithout <= (await this.promptBudgetOf({ ...optimized, retrievedContext: undefined }, modelInfo, separateMemoryMessage));
-        const target = Math.max(0, Math.floor(
-          fitsWithout ? Math.min(budgets.rag - memoryTokens, ragTokens - overrun) : budgets.rag - memoryTokens - overrun,
-        ));
+        const share = budgets.rag - memoryTokens;
+        // Strict mode already charges the full rendered envelope and all
+        // separators in currentTokens. If the overrun exceeds the retrieved
+        // text, remove it all and let the empty frame disappear on recount.
+        let room = Math.min(share, ragTokens - overrun);
+        if (!strict) {
+          // Without the other context a later call's note may disappear,
+          // returning its message overhead and frame to the prompt budget.
+          const withoutRag = { ...optimized, retrievedContext: undefined };
+          const noteMessageWithout = laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts)
+            - laterCallMessageTokens(withoutRag, turnAnchorOffset, separateMemoryMessage, takesParts);
+          const fitsWithout = overrun > 0 && currentTokens - ragTokens - noteMessageWithout
+            <= await this.promptBudgetOf(withoutRag, modelInfo, separateMemoryMessage);
+          if (!fitsWithout) room = share - overrun;
+        }
+        const target = Math.max(0, Math.floor(room));
         // A target the other context already fits leaves it as it is: nothing is cut, summarised or reported cut.
         if (target < ragTokens) {
           const retrievedBefore = optimized.retrievedContext;
@@ -1671,8 +1707,12 @@ export class PromptEngine implements IPromptEngine {
                 modelInfo,
                 this.config.contextManagement.preserveSourceAttributionInSummary
               );
-              optimized.retrievedContext = summary;
-              modifications.details!.summarizedComponents!.push('retrievedContext');
+              if (strict && await this.estimateMessageTextTokens(summary, modelInfo, escaped) > target) {
+                await truncate();
+              } else {
+                optimized.retrievedContext = summary;
+                modifications.details!.summarizedComponents!.push('retrievedContext');
+              }
             } catch(e){
               issues?.push({type: 'warning', code: 'RAG_SUMMARIZATION_FAILED', message: `RAG summarization failed: ${e instanceof Error ? e.message : String(e)}`});
               await truncate();
@@ -1726,7 +1766,7 @@ export class PromptEngine implements IPromptEngine {
   }
 
   /**
-   * Whether the template a prompt is built with sends an assistant message's tool calls. The built-in Anthropic
+   * Whether the default layout sends an assistant message's tool calls. The built-in Anthropic
    * template sends an assistant message's content alone, and the built-in generic template writes each message as its
    * role and content, so neither sends the calls, and the history's count leaves their arguments out there. Every
    * other template is taken to send them: the OpenAI chat template, and a host's own, a host's own registered under a
@@ -1749,8 +1789,16 @@ export class PromptEngine implements IPromptEngine {
    *
    * @param templateName - The template the prompt is built with.
    * @param modelInfo - The hop's model and provider.
+   * @param layout - The effective layout of the selected template.
    */
-  private toolCallsAsSent(templateName: string | undefined, modelInfo: Readonly<ModelTargetInfo>): ToolCallsAsSent {
+  private toolCallsAsSent(
+    templateName: string | undefined,
+    modelInfo: Readonly<ModelTargetInfo>,
+    layout?: PromptComponents['promptCacheLayout'],
+  ): ToolCallsAsSent {
+    // The strict native template retains the chat renderer's complete calls.
+    if (layout === 'strict-prefix' && templateName &&
+        this.config.availableTemplates[templateName] === this.defaultTemplates.anthropic_messages) return 'whole';
     if (!this.toolCallsSentBy(templateName)) return 'none';
     return modelInfo.requestWrittenByProvider === true && STANDARD_TOOL_CALL_FIELDS_PROVIDERS.has(modelInfo.providerId)
       ? 'standard_fields'
@@ -2077,7 +2125,12 @@ export class PromptEngine implements IPromptEngine {
       }
       const historyStartIndex = messages.length;
       // Each history message becomes one chat message, in order, so the turn anchor stands this far into `messages`.
-      const anchorInHistory = turnAnchorIndexOf(components.conversationHistory, turnAnchorOffset);
+      // A turn can start with a result whose call is outside the reported
+      // count. Move the envelope ahead of the whole protected round.
+      const history = components.conversationHistory ?? [];
+      const anchorInHistory = strict && !components.userInput && (components.currentTurnMessageCount ?? 0) > 0
+        ? this.turnStartOf(history, components.currentTurnMessageCount)
+        : turnAnchorIndexOf(history, turnAnchorOffset);
       const anchorAt = anchorInHistory >= 0 ? messages.length + anchorInHistory : -1;
       if (components.conversationHistory) {
         components.conversationHistory.forEach(msg => {
@@ -2103,7 +2156,7 @@ export class PromptEngine implements IPromptEngine {
 
           // The first call sends text input without a name. Preserve that
           // representation when the same turn replays it after a tool round.
-          if (msg.name && !(strict && messages.length === anchorAt && typeof msg.content === 'string')) chatMsg.name = msg.name;
+          if (msg.name && !(strict && msg.role === MessageRole.USER && messages.length === anchorAt && typeof msg.content === 'string')) chatMsg.name = msg.name;
           if (msg.tool_call_id) chatMsg.tool_call_id = msg.tool_call_id;
           const normalizedToolCalls = this.normalizeToolCalls(msg.tool_calls);
           if (normalizedToolCalls) chatMsg.tool_calls = normalizedToolCalls;
@@ -2186,23 +2239,9 @@ export class PromptEngine implements IPromptEngine {
       if (boundary.historyBreakpointIndex !== undefined) boundary.historyBreakpointIndex--;
     }
     const messages = chat.map((message): ChatMessage => {
-      if (message.role === 'tool') {
-        const marker = Array.isArray(message.content)
-          ? message.content.find((part) => 'cache_control' in part) : undefined;
-        return { role: 'user', content: [{
-          type: 'tool_result', tool_use_id: message.tool_call_id!, content: prefixText(message.content),
-          ...(marker && 'cache_control' in marker ? { cache_control: marker.cache_control } : {}),
-        }] };
-      }
+      if (message.role === 'tool') return { role: 'user', content: [anthropicToolResult(message)] };
       if (!Array.isArray(message.content)) return message;
-      return { ...message, content: message.content.map((part) => {
-        if (part.type !== 'image_url' || !('image_url' in part)) return part;
-        const url: string = part.image_url.url;
-        const data = /^data:([^;]+);base64,(.*)$/.exec(url);
-        return { type: 'image', source: data
-          ? { type: 'base64', media_type: data[1], data: data[2] }
-          : { type: 'url', url } };
-      }) };
+      return { ...message, content: message.content.map(anthropicContentPart) };
     });
     return {
       messages,

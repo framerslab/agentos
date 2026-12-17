@@ -629,7 +629,9 @@ function renderInvoluntary(
  * Assemble memory context into a single formatted string within the given
  * token budget.
  *
- * The preamble's tokens come off the budget first, then an involuntary
+ * With isolation enabled, persistent notes take a single grant immediately
+ * after the preamble. Only the remaining sections share the rest and spill.
+ * In the default layout, the preamble comes first, then an involuntary
  * memory's (at most {@link INVOLUNTARY_MAX_SHARE} of the rest) when a host
  * passes the mechanisms engine. Each section is then granted its share of
  * what remains (`allocation` over {@link DEFAULT_BUDGET_ALLOCATION}, where a
@@ -745,9 +747,15 @@ export function persistentMemoryShare(allocation: MemoryAssemblerInput['allocati
   return memoryBudgetShares(allocation, pooled).effective.persistentMemory;
 }
 
-/** Charge for the exact usage instructions the assembler renders for these traits. */
-export function memoryPreambleTokens(traits: HexacoTraits): number {
-  return estimateMemoryTokens(buildMemoryPreamble(traits));
+/** Leave at least 100 tokens for actual memories when including the usage instructions. */
+function preambleCharge(preamble: string, budget: number): number {
+  const tokens = estimateMemoryTokens(preamble);
+  return budget >= tokens + 100 ? tokens : 0;
+}
+
+/** Charge for the usage instructions at the configured budget, before any hop clamp. */
+export function memoryPreambleTokens(traits: HexacoTraits, budget: number): number {
+  return preambleCharge(buildMemoryPreamble(traits), budget);
 }
 
 /** The block for `input`: the first pass, then, with `secondPass`, the second pass and a late involuntary memory. */
@@ -776,9 +784,9 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   // Deducted from the budget before the sections are granted theirs. Skipped
   // when the budget is too small to fit the preamble meaningfully.
   const preamble = buildMemoryPreamble(input.traits);
-  const preambleTokens = estimateTokens(preamble);
-  const includePreamble = budget >= preambleTokens + 100;
-  if (includePreamble) totalTokens += preambleTokens;
+  const preambleTokens = preambleCharge(preamble, budget);
+  const includePreamble = preambleTokens > 0;
+  totalTokens += preambleTokens;
   const afterPreamble = budget - totalTokens;
 
   // --- Candidates per section ---

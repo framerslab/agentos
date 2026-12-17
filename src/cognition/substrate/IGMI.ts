@@ -315,7 +315,12 @@ export interface GMIModelCallAdditions {
 export interface GMIBaseConfig {
   workingMemory: IWorkingMemory;
   promptEngine: IPromptEngine;
-  /** Defaults to system-split. Strict-prefix isolates turn data on engines that advertise support. */
+  /**
+   * Defaults to system-split. On engines that support strict-prefix, opting in
+   * moves turn-specific instructions into a user message after history. Only
+   * persona and conversation instructions, usage guidance and hard limits
+   * retain system authority. Use the default for turn-specific system rules.
+   */
   promptCacheLayout?: PromptCacheLayout;
   llmProviderManager: AIModelProviderManager;
   utilityAI: IUtilityAI;

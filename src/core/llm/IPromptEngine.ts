@@ -128,7 +128,11 @@ export type PromptCacheLayout = 'system-split' | 'strict-prefix';
  * @interface PromptComponents
  */
 export interface PromptComponents {
-  /** Built-in chat layout. Defaults to system-split. */
+  /**
+   * Defaults to system-split. Strict-prefix keeps only persona and conversation
+   * entries in system alongside the trusted memory preamble. Turn entries,
+   * including those without a stability label, become user-level directives.
+   */
   promptCacheLayout?: PromptCacheLayout;
   /** Trusted memory usage instructions only. Never supply writable memory here. */
   staticMemoryPreambleText?: string;
@@ -142,7 +146,11 @@ export interface PromptComponents {
    */
   systemPrompts?: Array<{ content: string; priority?: number; source?: string; stability?: SystemPromptStability }>;
   /**
-   * Asks the chat template to send the leading run of fixed system entries (`persona` or `conversation`, none of
+   * In strict-prefix, marks the fixed system block and the last cacheable
+   * block of the history message immediately before the turn. OpenRouter
+   * adds the system marker in its request builder.
+   *
+   * In system-split, asks the chat template to send the leading run of fixed system entries (`persona` or `conversation`, none of
    * them blank) apart from the rest, for a target in the Anthropic family: on the `anthropic` provider as a text
    * part that carries a cache marker (`ttl: '1h'` gives it a one-hour lifetime), followed by the rest as a plain
    * system string; on OpenRouter with an `anthropic/` model as two system strings, which that provider marks.
@@ -182,7 +190,8 @@ export interface PromptComponents {
     | string
     | Array<{ source: string; content: string; relevance?: number; type?: string }>;
   /**
-   * The turn's cognitive memory block, set by the GMI: the text of the rendering the serving model's budget allows.
+   * The cognitive memory text that fits the serving model's budget. In strict-prefix
+   * this field holds only the volatile suffix when the assembler supports splitting.
    * PromptEngine counts it into the prompt's tokens and never summarises or truncates it; when the prompt must be
    * reduced, only `retrievedContext` is. With `assembledMemoryContext` the built-in chat templates send the block in
    * a framed user message immediately before the current user message. Other builds receive the block at the front
@@ -368,8 +377,8 @@ export interface PromptEngineResult {
     historyMessagesIncluded: number;
     ragContextTokensUsed?: number; // Tokens from retrievedContext
     /**
-     * PromptEngine's own counts, by its token estimate: the memory block (`memoryContextText`, never reduced) and the
-     * other retrieved context (`retrievedContext`) before and after the budget step.
+     * The memory charge includes the usage preamble, persistent notes and volatile
+     * recall. The other two counts measure retrieved context before and after sizing.
      */
     contextTokens?: { memory: number; otherBefore: number; otherAfter: number };
     /** Digests, counts and the last marked history message in the strict layout. */

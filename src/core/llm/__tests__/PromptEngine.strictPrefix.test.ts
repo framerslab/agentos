@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { promptEngineConfig, systemTextOf } from '../../../cognition/substrate/__tests__/helpers/scriptedGmi';
 import { APPLICATION_NOTE_FRAME, extractStaticPrefixBytes, PromptEngine } from '../PromptEngine';
 import { recordCacheUsage, resetCacheLeakDetector } from '../providers/implementations/cacheLeakDetector';
-import type { ModelTargetInfo } from '../IPromptEngine';
+import { ContextualElementType, type ModelTargetInfo } from '../IPromptEngine';
 import type { ChatMessage } from '../providers/IProvider';
 
 const target: ModelTargetInfo = {
@@ -117,6 +117,23 @@ describe('strict prompt prefix', () => {
     }, target);
     expect(first.prompt).toEqual([{ role: 'user', content: expect.stringContaining('Note') }, { role: 'user', content: 'Question' }]);
     expect((later.prompt as ChatMessage[]).slice(0, 2)).toEqual(first.prompt);
+  });
+
+  it('keeps a contextual instruction with the envelope across tool calls', async () => {
+    const context = { activePersona: { contextualPromptElements: [{
+      id: 'length', type: ContextualElementType.USER_PROMPT_AUGMENTATION, criteria: {}, content: 'One sentence.',
+    }] } } as never;
+    const first = await engine.constructPrompt(components, target, context);
+    const later = await engine.constructPrompt({
+      ...components, userInput: null, currentTurnMessageCount: 3,
+      conversationHistory: [...components.conversationHistory, { role: 'user', content: 'Question' },
+        { role: 'assistant', content: 'Checking' }, { role: 'tool', tool_call_id: 'call', content: 'Result' }] as never[],
+    }, target, context);
+    const messages = first.prompt as ChatMessage[];
+    expect(messages.at(-2)?.content).toContain('One sentence.');
+    expect(messages.at(-1)).toEqual({ role: 'user', content: 'Question' });
+    expect((later.prompt as ChatMessage[]).slice(0, messages.length)).toEqual(messages);
+    expect((later.prompt as ChatMessage[]).at(-1)?.role).toBe('tool');
   });
 
   it('drops a RAG-only frame when it cannot fit beside the request', async () => {

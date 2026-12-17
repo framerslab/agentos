@@ -814,9 +814,10 @@ export interface AssembledMemoryContext {
   /** Estimated tokens of `contextText` (about 4 characters a token), headers included; never above the budget. */
   tokensUsed: number;
   /**
-   * The shares the sections were granted from: the configured shares over the
-   * defaults, 0 for a share that is 0 or not a finite positive number, scaled
-   * down when they add up to more than 1.
+   * Normalized configuration before grants. Nonpositive or nonfinite shares
+   * count as zero and totals above one scale down. With an isolated prefix,
+   * persistent notes have a separate ceiling. The remaining shares are
+   * relative weights within the volatile pool after that charge.
    */
   allocation: MemoryBudgetAllocation;
   /**

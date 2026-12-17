@@ -285,18 +285,25 @@ function trackCachePart(message: ChatMessage | undefined, kind: 'system' | 'hist
   const original = [...message.content].reverse().find((part) => cacheMarkerOf(part) !== undefined);
   if (!original) return undefined;
   const role = message.role;
-  const marker = cacheMarkerOf(original);
-  const markerText = JSON.stringify(marker);
-  const snapshot = JSON.stringify(original);
-  const lastsAnHour = (marker as { ttl?: unknown }).ttl === '1h';
+  const { type, ttl } = cacheMarkerOf(original) as { type?: unknown; ttl?: unknown };
+  const lastsAnHour = ttl === '1h';
+  const matches = (part: MessageContentPart): boolean => {
+    const marker = cacheMarkerOf(part) as { type?: unknown; ttl?: unknown } | undefined;
+    return marker !== undefined && marker?.type === type && marker?.ttl === ttl;
+  };
+  // Compare just the payload when the host clones a part. Marker key order
+  // has no bearing on ownership, but a different TTL belongs to the hook.
+  const payload = (part: MessageContentPart): string => {
+    if (part.type === 'text' && 'text' in part) return part.text;
+    if (!('cache_control' in part)) return JSON.stringify(part);
+    const { cache_control: _marker, ...rest } = part;
+    return JSON.stringify(rest);
+  };
+  const snapshot = payload(original);
   const find = (messages: readonly ChatMessage[]): MessageContentPart | undefined => {
     const parts = messages.flatMap((msg) => msg.role === role && Array.isArray(msg.content) ? msg.content : []);
-    if (parts.includes(original) && cacheMarkerOf(original) === marker && JSON.stringify(marker) === markerText) {
-      return original;
-    }
-    // A hook can replace the marker on the original part with an equal
-    // object. Apply the same value check as for a copy of the entire part.
-    return parts.find((part) => cacheMarkerOf(part) !== undefined && JSON.stringify(part) === snapshot);
+    if (parts.includes(original)) return matches(original) ? original : undefined;
+    return parts.find((part) => part.type === original.type && matches(part) && payload(part) === snapshot);
   };
   return { kind, lastsAnHour, find };
 }
@@ -3110,10 +3117,11 @@ export class GMI implements IGMI {
             );
           stepResponseFormat = hopResponseFormat;
           stepHasConfiguredFormat = hopHasConfiguredFormat;
+          const hopTools = this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined;
           const requestReservedTokens = await this.reservedTokensOf(
             hopWriterProviderId,
             modelTargetInfo.modelId,
-            this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
+            hopTools,
             strictPrefix ? undefined : hopSchemaInstruction,
             hopSchemaPayload,
             hopBaseResponseFormat,
@@ -3190,7 +3198,7 @@ export class GMI implements IGMI {
             ...hopBase,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),
             ...(strictPrefix ? {
-              toolSchemas: llmOptions.tools,
+              toolSchemas: hopTools,
               cacheHistory: !(hopOptions.cache && hopOptions.cache.tail === false),
             } : {}),
             ...(strictPrefix && hopMemoryContext?.volatileSuffixText !== undefined

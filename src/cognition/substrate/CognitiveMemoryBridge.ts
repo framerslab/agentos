@@ -828,10 +828,11 @@ export class CognitiveMemoryBridge {
 
   /** The manager's normalized persistent grant, calculated before any hop clamps. */
   public staticPrefixMaxTokens(): number {
-    const budget = this.budgetTokens();
-    // Older or custom managers may expose only part of the configuration.
+    // Read one snapshot. Older managers may expose only part of the configuration.
     const config = this.memoryConfig();
-    const preamble = memoryPreambleTokens(config?.traits ?? {});
+    const configured = recallBudgetTokens(config?.recall);
+    const budget = Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : 0;
+    const preamble = memoryPreambleTokens(config?.traits ?? {}, budget);
     const share = persistentMemoryShare(config?.tokenBudget, config?.recall?.retrieval === 'hybrid');
     return Math.floor(Math.max(0, budget - preamble) * share);
   }
