@@ -62,7 +62,7 @@ A successful call is `{ success: true, output }`. This is the `output` of `stock
 
 `complete` is true when every source answered and every row could be read. A `note` says in words what to know of a list that is empty, partial or shorter than the API's answer.
 
-A failed search is `{ success: false, error, details }` and never an empty list. The error names the source and its reason, such as `limited`, `budget` or `timeout`, and `details.retryAt`, when there is one, says when to ask again. An unexpected error has no `details`.
+A failed search is `{ success: false, error, details }` and never an empty list. When the API names sources that failed, the error names each with its reason, such as `limited`, `budget` or `timeout`. Otherwise, such as when the API gave no answer or refused the key, the error says what happened and names no source. `details.retryAt`, when there is one, says when to ask again. An unexpected error has no `details`.
 
 Until that time the pack answers with the same failure and sends nothing. The wait covers that one question when its sources could not answer, and every read with the key after too many requests, a refused key or no answer at all. The pack never asks a photo library directly instead.
 
