@@ -118,4 +118,47 @@ describe('strict prompt prefix', () => {
     expect(first.prompt).toEqual([{ role: 'user', content: expect.stringContaining('Note') }, { role: 'user', content: 'Question' }]);
     expect((later.prompt as ChatMessage[]).slice(0, 2)).toEqual(first.prompt);
   });
+
+  it('drops a RAG-only frame when it cannot fit beside the request', async () => {
+    const userInput = 'q'.repeat(3920);
+    const result = await engine.constructPrompt({
+      promptCacheLayout: 'strict-prefix', userInput, retrievedContext: 'r'.repeat(120),
+    }, { ...target, providerId: 'openai', modelId: 'generic', maxContextTokens: 1000 });
+    expect(result.prompt).toEqual([{ role: 'user', content: userInput }]);
+    expect(result.metadata.contextTokens?.otherAfter).toBe(0);
+    expect(result.issues?.some(({ code }) => code === 'TOKEN_BUDGET_EXCEEDED_POST_OPT')).toBe(false);
+  });
+
+  it('hashes the native tool catalog even without external tool schemas', async () => {
+    const native = { ...target, promptFormatType: 'anthropic_messages', toolSupport: { supported: true, format: 'anthropic_tools' } };
+    const build = (type: string) => engine.constructPrompt({
+      ...components, tools: [{ id: 'find', name: 'find', description: 'Find', inputSchema: { type } }] as never[],
+    }, native);
+    const first = await build('object');
+    const second = await build('string');
+    expect(first.metadata.cachePrefix?.staticPrefixDigest).toBeTruthy();
+    expect(first.metadata.cachePrefix?.staticPrefixDigest).not.toBe(second.metadata.cachePrefix?.staticPrefixDigest);
+  });
+
+  it('protects a tool-only continuation and counts the arguments that native messages carry', async () => {
+    const native = { ...target, promptFormatType: 'anthropic_messages' };
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJj' } };
+    const turn = (q: string) => ({
+      ...components, userInput: null, currentTurnMessageCount: 1,
+      conversationHistory: [
+        { role: 'assistant', content: 'Prior' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'find', name: 'lookup', arguments: { q } }] },
+        { role: 'tool', tool_call_id: 'find', content: [image] },
+      ] as never[],
+    });
+    const short = await engine.estimateFixedPromptTokens(turn('x'), native);
+    expect(await engine.estimateFixedPromptTokens(turn('x'.repeat(4200)), native)).toBeGreaterThan(short + 990);
+    const result = await engine.constructPrompt(turn('x'), native);
+    const formatted = result.prompt;
+    if (typeof formatted === 'string' || Array.isArray(formatted)) throw new Error('Expected native messages');
+    expect(result.metadata.cachePrefix?.historyBreakpointIndex).toBe(1);
+    expect(formatted.messages[2].content).toContain(APPLICATION_NOTE_FRAME);
+    expect(formatted.messages[3].role).toBe('assistant');
+    expect(formatted.messages[4].content).toEqual([{ type: 'tool_result', tool_use_id: 'find', content: [image] }]);
+  });
 });

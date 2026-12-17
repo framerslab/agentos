@@ -313,4 +313,58 @@ describe('strict prefix GMI requests', () => {
       staticPrefixTokens: 0, volatileSuffixTokens: 0, tokensUsed: 0,
     });
   });
+
+  it('uses the configured budget before and after the preamble inclusion threshold', () => {
+    const tokenBudget = { persistentMemory: 1, semanticRecall: 0, recentEpisodic: 0, workingMemory: 0,
+      graphAssociations: 0, prospectiveAlerts: 0, observationNotes: 0 };
+    for (const [totalTokens, pinned] of [[100, 100], [282, 282], [283, 100]]) {
+      const manager = { getConfig: () => ({ traits: {}, tokenBudget, recall: { budget: { totalTokens } } }) };
+      const bridge = new CognitiveMemoryBridge(manager as never, () => GMIMood.NEUTRAL,
+        () => ({ userId: 'user' }), () => 'persona', () => 'gmi', vi.fn());
+      expect(bridge.staticPrefixMaxTokens()).toBe(pinned);
+    }
+  });
+
+  it('removes a reordered equal marker from the original part ahead of an identical hook copy', async () => {
+    const script = scriptedProvider([textReply('Done')], 'anthropic');
+    const { gmi } = await createScriptedGmi({
+      provider: script.provider, persona: { defaultModelId: 'claude-sonnet-4-6' },
+      config: { ...strict, beforeModelCall: ({ messages }) => {
+        const part = messages[0].content;
+        if (!Array.isArray(part)) throw new Error('Expected system marker');
+        const copies = Array.from({ length: 4 }, () => structuredClone(messages[0]));
+        Object.assign(part[0], { cache_control: { ttl: '1h', type: 'ephemeral' } });
+        return [...copies, ...messages];
+      } },
+    });
+    try {
+      await runTurn(gmi, textTurn('equal', 'Question', { options: { cache: { ttl: '1h' } } } as never));
+      const sent = script.received[0];
+      expect(markers(sent.slice(0, 4))).toBe(4);
+      expect(markers(sent.slice(4))).toBe(0);
+    } finally { await gmi.shutdown(); }
+  });
+
+  it('preserves tool text after a history marker has been stripped', () => {
+    const messages: ChatMessage[] = [
+      { role: 'tool', tool_call_id: 'call', content: [{ type: 'text', text: 'Pier 3' }] },
+      { role: 'user', content: 'Question' },
+    ];
+    const wire: Record<string, unknown> = payloadFor('anthropic', 'claude-sonnet-4-6', messages, { strictPrefixCache: true });
+    expect((wire.messages as unknown[])[0]).toMatchObject({ content: [{ type: 'tool_result', content: 'Pier 3' }] });
+  });
+
+  it('keeps structured tool output and lifts its breakpoint onto the result', () => {
+    const marker = { type: 'ephemeral' as const };
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJj' } };
+    const messages: ChatMessage[] = [
+      { role: 'tool', tool_call_id: 'call', content: [image, { type: 'text', text: 'Pier 3', cache_control: marker }] },
+      { role: 'user', content: 'Question' },
+    ];
+    const wire: Record<string, unknown> = payloadFor('anthropic', 'claude-sonnet-4-6', messages, { strictPrefixCache: true });
+    expect((wire.messages as unknown[])[0]).toMatchObject({ content: [{
+      type: 'tool_result', tool_use_id: 'call', content: [image, { type: 'text', text: 'Pier 3' }], cache_control: marker,
+    }] });
+    expect(markers(wire.messages)).toBe(1);
+  });
 });
