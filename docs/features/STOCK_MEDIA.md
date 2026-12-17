@@ -2,7 +2,7 @@
 
 The [`@framers/agentos-ext-stock-media`](https://github.com/framerslab/agentos-extensions/tree/master/registry/curated/media/stock-media) extension pack gives an agent licensed stock photos and video clips. Every result carries the credit to show, its licence, and schema.org fields for the page that shows it.
 
-It works through a stock media API that you name. The pack holds no address and no photo library's client of its own.
+You name the stock media API it searches. The pack comes with no address and no key, and it never calls a photo library itself.
 
 | Tool | Does |
 |---|---|
@@ -26,10 +26,10 @@ STOCK_API_KEY=your-key
 import { ExtensionManager } from '@framers/agentos';
 import { createExtensionPack } from '@framers/agentos-ext-stock-media';
 
-const extensions = new ExtensionManager();
-await extensions.loadManifest({
-  packs: [{ factory: async () => createExtensionPack({ options: {} }) }],
+const extensions = new ExtensionManager({
+  manifest: { packs: [{ factory: () => createExtensionPack({ options: {} }) }] },
 });
+await extensions.loadManifest();
 ```
 
 The pack also reads the address and key from its `apiUrl` and `apiKey` options, and from the secrets `stock.apiUrl` and `stock.apiKey`.
@@ -60,9 +60,9 @@ The pack also reads the address and key from its `apiUrl` and `apiKey` options, 
 }
 ```
 
-`complete` is true when every source answered. A `note` says in words what to know of a list that is empty, partial or shorter than the API's answer.
+`complete` is true when every source answered and every row could be read. A `note` says in words what to know of a list that is empty, partial or shorter than the API's answer.
 
-A failed search is `{ success: false, error, details }` and never an empty list. The error names the source and its reason, such as `limited`, `budget` or `timeout`, and `details.retryAt` says when to ask again. While the API has asked for a wait the pack sends nothing, and it never asks a photo library directly instead.
+A failed search is `{ success: false, error, details }` and never an empty list. The error names the source and its reason, such as `limited`, `budget` or `timeout`, and `details.retryAt`, when it is there, says when to ask again. While the API has asked for a wait the pack sends nothing, and it never asks a photo library directly instead.
 
 ## Credits and licences
 
@@ -75,9 +75,11 @@ Items that may only be shown from a saved copy are left out, and the `note` coun
 
 ## Image licence markup
 
-Google reads a picture's licence and credit from [image metadata on the page](https://developers.google.com/search/docs/appearance/structured-data/image-license-metadata): `contentUrl` with `license`, `acquireLicensePage`, `creditText`, `creator` and `copyrightNotice`. Each item's `seo.jsonLd` holds those fields, as an `ImageObject` for a photo and a `VideoObject` for a clip, with `copyrightNotice` when the source gives one. `seo.alt` is the alternative text.
+Google reads a picture's licence and credit from [image metadata on the page](https://developers.google.com/search/docs/appearance/structured-data/image-license-metadata): `contentUrl` with `license`, `acquireLicensePage`, `creditText`, `creator` and `copyrightNotice`. A photo's `seo.jsonLd` holds those fields as an `ImageObject`, with `copyrightNotice` when the source gives one. `seo.alt` is the alternative text. A clip's `seo.jsonLd` is a schema.org `VideoObject` with the same fields, which Google's page does not cover.
 
 Google matches the markup to the picture by `contentUrl`, so write the address of the file the page shows. Write it on every page the picture appears on.
+
+Every item has at least one file in `sizes`, smallest first.
 
 ```typescript
 const shown = item.sizes.find(size => (size.width ?? 0) >= 1200) ?? item.sizes[item.sizes.length - 1];
