@@ -2157,3 +2157,46 @@ describe('supersession provenance and involuntary recall fencing', () => {
     expect(memoryTraceLineLength(structuredFallback, 'structured', { now })).toBe(annotated.length);
   });
 });
+
+describe('isolated persistent memory budget', () => {
+  it('reserves the pinned text before spontaneous recall and both spill passes', () => {
+    const now = Date.now();
+    const vivid = makeScoredTrace({
+      id: 'vivid', type: 'episodic', createdAt: now - 45 * DAY_MS, content: 'A surprise ferry ride.',
+      emotionalContext: { valence: 0.85, arousal: 0.9, dominance: 0.5, intensity: 0.8, gmiMood: 'FOCUSED' },
+    });
+    const traces = Array.from({ length: 20 }, (_, i) => makeScoredTrace({ id: String(i), content: wordsText(350, i) }));
+    const input = {
+      isolateStaticPrefix: true, staticPrefixMaxTokens: 400, now, traits: {},
+      persistentMemoryText: wordsText(8000), totalTokenBudget: 2000,
+    };
+    const first = assembleMemoryContext(input);
+    expect(first.persistentMemoryPrefixText).toContain(PERSISTENT_TRUNCATED);
+    for (const totalTokenBudget of [2000, 1400, 640, 500, 300, 99, 0]) {
+      const block = assembleMemoryContext({
+        ...input, totalTokenBudget, retrievedTraces: traces, allTraces: [vivid],
+        mechanismsEngine: new CognitiveMechanismsEngine({ involuntaryRecall: { probability: 1 } }),
+      });
+      expect(block.assembledAt).toBe(now);
+      expect(block.tokensUsed).toBeLessThanOrEqual(totalTokenBudget);
+      expect(block.staticPrefixTokens! + block.volatileSuffixTokens!).toBe(block.tokensUsed);
+      expect([block.staticPrefixText, block.volatileSuffixText].filter(Boolean).join('\n\n')).toBe(block.contextText);
+      expect(block.staticPrefixClamped).toBe(totalTokenBudget < 600);
+      if (totalTokenBudget >= 600) expect(block.persistentMemoryPrefixText).toBe(first.persistentMemoryPrefixText);
+      if (totalTokenBudget >= 1400) expect(block.includedMemoryIds).toContain('vivid');
+    }
+  });
+
+  it('counts twin traces once per intact full or volatile block', () => {
+    const now = Date.now();
+    const context = assembleMemoryContext({
+      traits: {}, totalTokenBudget: 2000, captureRecallEntries: true, isolateStaticPrefix: true,
+      persistentMemoryText: 'Notes', now,
+      retrievedTraces: ['a', 'b'].map((id) => makeScoredTrace({ id, content: 'Same words.', createdAt: now })),
+    });
+    for (const text of [context.contextText, context.volatileSuffixText!]) {
+      expect(shownRecallTraceIds(context, [`Frame\n${text}\n\n---\n\nNote`])).toEqual(new Set(['a', 'b']));
+    }
+    expect(shownRecallTraceIds(context, [context.contextText, context.volatileSuffixText!])).toEqual(new Set());
+  });
+});

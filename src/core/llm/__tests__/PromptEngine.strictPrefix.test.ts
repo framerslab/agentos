@@ -1,0 +1,85 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { promptEngineConfig, systemTextOf } from '../../../cognition/substrate/__tests__/helpers/scriptedGmi';
+import { APPLICATION_NOTE_FRAME, PromptEngine } from '../PromptEngine';
+import type { ModelTargetInfo } from '../IPromptEngine';
+import type { ChatMessage } from '../providers/IProvider';
+
+const target: ModelTargetInfo = {
+  providerId: 'anthropic', modelId: 'claude-sonnet-4-6', maxContextTokens: 128000,
+  capabilities: ['chat'], promptFormatType: 'openai_chat',
+  toolSupport: { supported: false, format: 'anthropic_tools' },
+};
+const components = {
+  promptCacheLayout: 'strict-prefix' as const,
+  systemPrompts: [
+    { content: 'Policy', priority: 1, stability: 'persona' as const },
+    { content: 'Clock', priority: 5 },
+    { content: 'Limits', priority: Number.MAX_SAFE_INTEGER, stability: 'persona' as const },
+  ],
+  staticMemoryPreambleText: 'Usage',
+  persistentMemoryPrefixText: '## Persistent Memory\nWritable notes',
+  memoryContextText: 'Recall',
+  applicationNote: 'Note',
+  retrievedContext: 'Context',
+  userInput: 'Question',
+  conversationHistory: [
+    { role: 'summary', content: 'Compacted' },
+    { role: 'assistant', content: 'Answer' },
+  ] as never[],
+  systemCacheMarker: { ttl: '1h' as const },
+};
+let engine: PromptEngine;
+beforeEach(async () => {
+  engine = new PromptEngine();
+  await engine.initialize(promptEngineConfig());
+});
+
+describe('strict prompt prefix', () => {
+  it('keeps the last limit after the preamble and marks history before all turn data', async () => {
+    const result = await engine.constructPrompt(components, target);
+    const messages = result.prompt as ChatMessage[];
+    expect(systemTextOf(messages)).toBe('Policy\n\nUsage\n\nLimits');
+    expect(messages[1]).toEqual({ role: 'user', content: expect.stringMatching(/^\[Persistent memory notes .*\]\n## Persistent Memory\nWritable notes$/) });
+    expect(messages[2]).toEqual({ role: 'user', content: 'Conversation summary (older context):\nCompacted' });
+    expect(messages[3]).toEqual({ role: 'assistant', content: [{ type: 'text', text: 'Answer', cache_control: { type: 'ephemeral', ttl: '1h' } }] });
+    expect(messages[4].role).toBe('user');
+    expect(messages[4].content).toContain(APPLICATION_NOTE_FRAME);
+    expect(messages[4].content).toMatch(/## Turn Directives.*Clock.*Recall.*Note.*Context/s);
+    expect(messages[5]).toEqual({ role: 'user', content: 'Question' });
+    expect(result.metadata.systemSplit).toEqual({ fixedEntries: 3, restEntries: 1, marked: true });
+    expect(result.metadata.cachePrefix).toMatchObject({ layout: 'strict-prefix', historyBreakpointIndex: 3, hasPersistentMemoryMessage: true });
+    const fixed = { ...components, staticMemoryPreambleText: undefined, persistentMemoryPrefixText: undefined, memoryContextText: undefined };
+    expect(await engine.estimateFixedPromptTokens(components, target)).toBe(await engine.estimateFixedPromptTokens(fixed, target));
+    const costs = await Promise.all([components.staticMemoryPreambleText, components.persistentMemoryPrefixText, components.memoryContextText]
+      .map((text) => engine.estimateTokenCount(text, target.modelId)));
+    expect(result.metadata.contextTokens?.memory).toBe(costs.reduce((sum, cost) => sum + cost, 0));
+  });
+
+  it.each([false, true])('keeps the Anthropic system field separate (marker %s)', async (marked) => {
+    const result = await engine.constructPrompt({ ...components, systemCacheMarker: marked ? {} : undefined },
+      { ...target, promptFormatType: 'anthropic_messages' });
+    const formatted = result.prompt;
+    if (typeof formatted === 'string' || Array.isArray(formatted)) throw new Error('Expected Anthropic messages');
+    const text = 'Policy\n\nUsage\n\nLimits';
+    expect(formatted.system).toEqual(marked ? [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] : text);
+    expect(formatted.messages.some((message) => message.role === 'system')).toBe(false);
+    expect(formatted.messages.slice(0, 2).map(({ role }) => role)).toEqual(['user', 'user']);
+    expect(JSON.stringify(formatted.messages[0])).toContain('Writable notes');
+    expect(JSON.stringify(formatted.messages[1])).toContain('Compacted');
+    expect(JSON.stringify(formatted.messages[3])).toMatch(/Clock.*Recall.*Note.*Context/);
+    expect(JSON.stringify(formatted.messages[4])).toContain('Question');
+  });
+
+  it('moves a note alone before the original user message, including after a tool round', async () => {
+    const plain = { promptCacheLayout: 'strict-prefix' as const, userInput: 'Question' };
+    expect((await engine.constructPrompt(plain, target)).prompt).toEqual([{ role: 'user', content: 'Question' }]);
+    const first = await engine.constructPrompt({ ...plain, applicationNote: 'Note' }, target);
+    const later = await engine.constructPrompt({
+      ...plain, applicationNote: 'Note', userInput: null, currentTurnMessageCount: 3,
+      conversationHistory: [{ role: 'user', content: 'Question' }, { role: 'assistant', content: 'Calling' },
+        { role: 'tool', tool_call_id: 'call', content: 'Result' }] as never[],
+    }, target);
+    expect(first.prompt).toEqual([{ role: 'user', content: expect.stringContaining('Note') }, { role: 'user', content: 'Question' }]);
+    expect((later.prompt as ChatMessage[]).slice(0, 2)).toEqual(first.prompt);
+  });
+});
