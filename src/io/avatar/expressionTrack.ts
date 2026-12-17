@@ -216,17 +216,20 @@ function timePhrases(phrases: Phrase[], duration: number, clip: ExpressionTrackC
     for (let i = 1; i < phrases.length; i++) {
       offset += sounds[i - 1]!;
       const remainingPhrases = phrases.length - i;
-      const maxSound = Math.max(prevSound + 1, voiced.length - remainingPhrases);
+      const maxSound = Math.min(voiced.length - 1, Math.max(prevSound + 1, voiced.length - remainingPhrases));
       const rawSound = Math.round((offset / total) * voiced.length);
-      const sound = Math.min(maxSound, Math.max(prevSound + 1, Math.min(voiced.length - 1, rawSound)));
-      let index = voiced[sound]!;
-      const prevIndex = voiced[prevSound]!;
+      let chosenSound = Math.min(maxSound, Math.max(prevSound + 1, Math.min(voiced.length - 1, rawSound)));
+      let index = voiced[chosenSound]!;
       // A word space is also a silence. Snap only within one sound and 120 ms,
-      // never moving onto or behind the previous phrase's start index.
+      // staying strictly after prevSound and within maxSound so later phrases remain in bounds.
       if (visemes[index - 1]?.code !== 'S') {
-        for (const nearby of [voiced[sound - 1], voiced[sound + 1]]) {
-          if (nearby === undefined || nearby <= prevIndex || visemes[nearby - 1]?.code !== 'S') continue;
+        for (const delta of [-1, 1] as const) {
+          const candidateSound = chosenSound + delta;
+          if (candidateSound <= prevSound || candidateSound > maxSound) continue;
+          const nearby = voiced[candidateSound];
+          if (nearby === undefined || visemes[nearby - 1]?.code !== 'S') continue;
           if (Math.abs(visemes[nearby]!.t - visemes[index]!.t) * span <= 0.12) {
+            chosenSound = candidateSound;
             index = nearby;
             break;
           }
@@ -238,7 +241,7 @@ function timePhrases(phrases: Phrase[], duration: number, clip: ExpressionTrackC
       const rawEnd = pause?.code === 'S' ? lead + pause.t * span : start;
       ends.push(Math.max(prevStart, Math.min(start, rawEnd)));
       starts.push(start);
-      prevSound = Math.max(prevSound + 1, voiced.indexOf(index));
+      prevSound = chosenSound;
     }
     ends.push(Math.max(starts[starts.length - 1]!, lead + span));
   } else {

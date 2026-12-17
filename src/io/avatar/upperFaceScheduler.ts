@@ -371,7 +371,7 @@ export interface UpperFaceInput {
   speechEndsTurn?: boolean;
   /** A real pause in the speech this frame (a pause cue or confirmed silence). */
   speechPause: boolean;
-  /** Where the playing clip's phrases end, in seconds of the clip. */
+  /** Where the playing clip's phrases end, in chronological ascending seconds of the clip. */
   phraseEndsSec?: readonly number[];
   /** The playing clip's position (s), or `NaN` when no clip is playing. */
   clipSec: number;

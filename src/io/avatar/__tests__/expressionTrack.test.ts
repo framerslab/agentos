@@ -188,4 +188,24 @@ describe('buildExpressionTrack', () => {
     expect(restricted.cues.every((c) => c.mood !== 'flirty')).toBe(true);
     expect(restricted.cues[0]?.mood).toBe('neutral');
   });
+
+  it('keeps viseme forward-snap bounded when voiced count equals phrase count', () => {
+    const visemes: ExpressionVisemeCue[] = [
+      { t: 0.0, code: 'A' },
+      { t: 0.2, code: 'E' },
+      { t: 0.22, code: 'S' },
+      { t: 0.24, code: 'O' },
+    ];
+    const track = buildExpressionTrack({
+      text: 'One. Two. Three.',
+      durationSec: 2.0,
+      visemes,
+      mood: 'thoughtful',
+      allowRomanticCues: false,
+      countSpeechSounds: () => 1,
+    });
+    expect(track.phraseStartsSec).toHaveLength(3);
+    expect(track.phraseEndsSec).toHaveLength(3);
+    expect(track.phraseStartsSec[2]!).toBeGreaterThanOrEqual(track.phraseStartsSec[1]!);
+  });
 });
