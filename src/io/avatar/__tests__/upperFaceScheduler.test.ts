@@ -319,8 +319,8 @@ describe('blink timing (timing defaults)', () => {
         const timeline: Timeline =
           phase === 'idle'
             ? () => ({ activity: 'idle', profile })
-            : (t) => ({ ...speech(0, 40 * 60_000, { pauseEveryMs: 0 })(t), profile });
-        const r = record(SEED, 60, 20 * 60_000, timeline);
+            : (t) => ({ ...speech(0, 60 * 60_000, { pauseEveryMs: 0 })(t), profile });
+        const r = record(SEED, 60, 40 * 60_000, timeline);
         const label = `${profile.blinkMeanMs} ms ${phase}`;
         const all = gaps(r.blinks.map((b) => b.at));
         const target = tableGap(profile) * BLINK_PHASE_FACTOR[phase];
