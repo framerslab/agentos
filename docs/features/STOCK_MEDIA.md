@@ -70,7 +70,7 @@ Until that time the pack answers with the same failure and sends nothing. The wa
 
 - Show `credit.text`, linked to `credit.url`, where the item's `use.creditWhere` puts it: beside the item for `beside`, and in the credits of the programme that uses it for `programme`. With neither, show it beside the item, or inside a video in the written credits. Never put a credit on the picture of a video, and skip an item whose credit cannot go where it asks.
 - Show a file whose `use.hotlinkOnly` is true from its `url`, and never from a copy.
-- Show the `notices` beside the results.
+- Show the `notices` beside the results, and beside an item `stock_item` read. A source can ask for its name and a link wherever its results are shown.
 - Keep anything else `credit` holds, such as disclaimers, and follow `use` when the item has one: whether the licence asks for the credit, where it goes, and whether the file may only be shown from its own address.
 - The `licence` names the terms and links to them. Read them before you use an item in an advertisement or on a product.
 
