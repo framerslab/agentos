@@ -107,10 +107,14 @@ export function mapEffortToOpenAiReasoningEffort(effort: unknown): string | unde
  * `gpt-6.2-sol` and `gpt-6.2-astra` answered HTTP 200 to `xhigh` and `max`
  * and 400 to `none` and `minimal` ("Supported values are: 'low', 'medium',
  * 'high', 'xhigh', and 'max'."), as their model pages say.
+ *
+ * OpenAI model docs read 2026-12-17
+ * (`https://developers.openai.com/api/docs/models/gpt-6.3-astra`): lists fixed
+ * reasoning efforts `low`, `medium`, `high`, `xhigh`, and `max` on
+ * `/v1/responses` (covering dated snapshots via the prefix regex below).
  */
 export function modelAcceptsXhighResponsesEffort(modelId: string): boolean {
-  return GPT_6_3_ASTRA_MODELS.includes(modelId.toLowerCase())
-    || /^(gpt-5\.[56]|gpt-6-(astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(sol|astra))/i.test(modelId);
+  return /^(gpt-5\.[56]|gpt-6-(astra|sol|luna)|gpt-6\.1-sol|gpt-6\.2-(sol|astra)|gpt-6\.3-astra)/i.test(modelId);
 }
 
 /**
@@ -146,6 +150,11 @@ export function modelAcceptsXhighResponsesEffort(modelId: string): boolean {
  * 200 on `gpt-6.2-sol` and `gpt-6.2-astra`, and on `gpt-6-luna` again. Chat
  * Completions refused `max` on all three ("Supported values are: 'low',
  * 'medium', 'high', and 'xhigh'." on the two 6.2 models).
+ *
+ * 2026-12-17 OpenAI model docs (`developers.openai.com/api/docs/models/gpt-6.3-astra`):
+ * documents fixed `reasoning.effort` values `low`, `medium`, `high`, `xhigh`,
+ * and `max` on `/v1/responses` for `gpt-6.3-astra` (same Responses-only `max`
+ * tier as `gpt-6.2-astra` and `gpt-6.1-sol`).
  */
 const RESPONSES_MAX_EFFORT_MODELS: ReadonlySet<string> = new Set([
   'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
