@@ -380,6 +380,11 @@
       "default": "./dist/io/avatar/index.js",
       "types": "./dist/io/avatar/index.d.ts"
     },
+    "./io/avatar/client": {
+      "import": "./dist/io/avatar/client.js",
+      "default": "./dist/io/avatar/client.js",
+      "types": "./dist/io/avatar/client.d.ts"
+    },
     "./io/segmentation": {
       "import": "./dist/io/segmentation/index.js",
       "default": "./dist/io/segmentation/index.js",
