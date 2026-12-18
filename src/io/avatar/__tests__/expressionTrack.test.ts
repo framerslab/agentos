@@ -208,4 +208,20 @@ describe('buildExpressionTrack', () => {
     expect(track.phraseEndsSec).toHaveLength(3);
     expect(track.phraseStartsSec[2]!).toBeGreaterThanOrEqual(track.phraseStartsSec[1]!);
   });
+
+  it('binary-searches cue indices via expressionCueIndex and re-exports from client entrypoint', async () => {
+    const client = await import('../client.js');
+    const cues = [
+      { atSec: 0.5, mood: 'curious', strength: 0.8 },
+      { atSec: 2.0, mood: 'amused', strength: 0.9 },
+      { atSec: 4.5, mood: 'thoughtful', strength: 0.7 },
+    ];
+    expect(client.expressionCueIndex([], 1.0)).toBe(-1);
+    expect(client.expressionCueIndex(cues, 0.2)).toBe(-1);
+    expect(client.expressionCueIndex(cues, 0.5)).toBe(0);
+    expect(client.expressionCueIndex(cues, 1.99)).toBe(0);
+    expect(client.expressionCueIndex(cues, 2.0)).toBe(1);
+    expect(client.expressionCueIndex(cues, 9.0)).toBe(2);
+    expect(typeof client.stepUpperFace).toBe('function');
+  });
 });

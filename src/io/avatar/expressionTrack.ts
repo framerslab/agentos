@@ -393,3 +393,18 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
     hold,
   };
 }
+
+/**
+ * Returns the index of the latest cue reached at `sec` seconds, or `-1` when
+ * `cues` is empty or `sec` precedes the first cue.
+ */
+export function expressionCueIndex(cues: readonly ExpressionCue[], sec: number): number {
+  let lo = 0;
+  let hi = cues.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid]!.atSec <= sec) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
