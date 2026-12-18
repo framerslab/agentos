@@ -32,6 +32,7 @@ import { AIModelProviderManager } from '../AIModelProviderManager';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from '../../../../api/runtime/provider-defaults.js';
 import { resolveModelOption, routedProviderOf } from '../../../../api/model.js';
 import { resolveFallbackChain } from '../../../../api/generateText.js';
+import { reconstructStream } from '../../streaming/StreamingReconstructor';
 import type { ModelCompletionResponse } from '../IProvider';
 
 const ALL_EXPECTED_MODEL_IDS = [
@@ -396,17 +397,21 @@ describe('BF16Provider', () => {
       await provider.generateCompletion(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'hi' }], {
         effort: 'invalid' as never,
       });
-      // Explicit customModelParams.reasoning_effort still takes precedence.
+      // Explicit customModelParams.reasoning_effort still takes precedence, and `minimal` maps to `low`.
       await provider.generateCompletion(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'hi' }], {
         effort: 'invalid' as never,
         thinking: false,
         customModelParams: { reasoning_effort: 'high' },
+      });
+      await provider.generateCompletion(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'hi' }], {
+        effort: 'minimal' as never,
       });
 
       const updatedBodies = postCalls().map((c) => c.body);
       expect(updatedBodies[5].reasoning_effort).toBe('off');
       expect(updatedBodies[6].reasoning_effort).toBeUndefined();
       expect(updatedBodies[7].reasoning_effort).toBe('high');
+      expect(updatedBodies[8].reasoning_effort).toBe('low');
 
       await provider.shutdown();
     });
@@ -666,7 +671,9 @@ describe('BF16Provider', () => {
       }
       expect(chunksInlineWins.at(-1)?.usage?.costUSD).toBeCloseTo(0.000099, 9);
 
-      // Case 3: header-only cost when SSE emits no usage chunk at all surfaces on a terminal usage chunk.
+      // Case 3: header-only cost when SSE emits no usage chunk at all surfaces on a terminal usage chunk
+      // while preserving the answer's finishReason (e.g. `length`) for StreamingReconstructor / streamText
+      // without repeating text or tool-call deltas.
       fetchMock.mockResolvedValueOnce(
         sseResponse(
           [
@@ -675,7 +682,7 @@ describe('BF16Provider', () => {
               object: 'chat.completion.chunk',
               created: 1794506642,
               model: BF16_DEFAULT_MODEL,
-              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: 'length' }],
             })}\n\n`,
             'data: [DONE]\n\n',
           ],
@@ -691,8 +698,36 @@ describe('BF16Provider', () => {
       )) {
         chunksHeaderOnly.push(chunk);
       }
-      expect(chunksHeaderOnly.at(-1)?.isFinal).toBe(true);
-      expect(chunksHeaderOnly.at(-1)?.usage?.costUSD).toBeCloseTo(0.000055, 9);
+      const terminalHeaderChunk = chunksHeaderOnly.at(-1);
+      expect(terminalHeaderChunk?.isFinal).toBe(true);
+      expect(terminalHeaderChunk?.usage?.costUSD).toBeCloseTo(0.000055, 9);
+      expect(terminalHeaderChunk?.choices[0]?.finishReason).toBe('length');
+      expect(terminalHeaderChunk?.choices[0]?.message?.content).toBeNull();
+      expect(terminalHeaderChunk?.responseTextDelta).toBeUndefined();
+      expect(terminalHeaderChunk?.toolCallsDeltas).toBeUndefined();
+
+      // Verify StreamingReconstructor keeps both fullText (no duplicate) and finishReason === 'length'.
+      fetchMock.mockResolvedValueOnce(
+        sseResponse(
+          [
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr4',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Cut off' }, finish_reason: 'length' }],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ],
+          { [BF16_COST_HEADER]: '0.000055' },
+        ),
+      );
+      const reconstructed = await reconstructStream(
+        provider.generateCompletionStream(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'Hi' }], {}),
+      );
+      expect(reconstructed.fullText).toBe('Cut off');
+      expect(reconstructed.finalChunk?.choices[0]?.finishReason).toBe('length');
+      expect(reconstructed.usage?.costUSD).toBeCloseTo(0.000055, 9);
 
       await provider.shutdown();
     });

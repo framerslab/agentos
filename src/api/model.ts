@@ -213,11 +213,40 @@ export function isBF16SmartRouterAlias(model: string | undefined): boolean {
 }
 
 /**
+ * Resolves a `bf16/...` slash-form model id using {@link resolveModelOption}'s
+ * rules:
+ * - Native smart-router aliases (`bf16/auto`, `bf16/auto:fast`, ...) and
+ *   single-segment `bf16/<alias>` ids resolve to `{ providerId: 'bf16', modelId: model }`
+ *   verbatim.
+ * - Wrapped vendor slugs (`bf16/<vendor>/<model>`) resolve to
+ *   `{ providerId: 'bf16', modelId: '<vendor>/<model>' }` with the redundant
+ *   `bf16/` wrapper stripped.
+ *
+ * Explicit non-`bf16` providers (including `ollama`) are respected, and
+ * provider-free colon-bearing ids that are not native smart-router aliases
+ * return `undefined`.
+ *
+ * @param model - A model id, possibly `bf16/...`.
+ * @param provider - Optional explicit provider id.
+ * @returns The resolved `{ providerId: 'bf16', modelId }`, or undefined.
+ */
+export function resolveBF16SlashModel(model: string | undefined, provider?: string): ParsedModel | undefined {
+  if (!model || provider === 'ollama') return undefined;
+  if (provider && provider !== 'bf16') return undefined;
+  if (isBF16SmartRouterAlias(model)) return { providerId: 'bf16', modelId: model };
+  if (!model.startsWith('bf16/')) return undefined;
+  if (model.includes(':') && !provider) return undefined;
+  const rest = model.slice('bf16/'.length);
+  if (!rest) return undefined;
+  return { providerId: 'bf16', modelId: rest.includes('/') ? rest : model };
+}
+
+/**
  * The provider {@link resolveModelOption} sends these options to, without
  * auto-detection: a known `provider:` prefix (never under `ollama`), else a
- * native `bf16/auto*` smart-router slug when `provider` is unset or `'bf16'`,
- * else a known `provider/` prefix when `provider` is unset or repeats it, else
- * `provider`. Undefined when the provider would come from auto-detection.
+ * `bf16/...` slash model when `provider` is unset or `'bf16'`, else a known
+ * `provider/` prefix when `provider` is unset or repeats it, else `provider`.
+ * Undefined when the provider would come from auto-detection.
  *
  * @param opts - A `provider` and a `model`, either of which may be unset.
  * @returns The provider id, or undefined.
@@ -227,7 +256,8 @@ export function routedProviderOf(opts: { provider?: string; model?: string }): s
   if (model && provider !== 'ollama') {
     const prefixed = knownProviderPrefixOf(model);
     if (prefixed) return prefixed;
-    if ((!provider || provider === 'bf16') && isBF16SmartRouterAlias(model)) return 'bf16';
+    const bf16Slash = resolveBF16SlashModel(model, provider);
+    if (bf16Slash) return bf16Slash.providerId;
     // A colon id no known prefix split takes the slash form only when
     // `provider` repeats its prefix, as in resolveModelOption.
     const slash = model.includes(':') && !provider ? -1 : model.indexOf('/');
@@ -644,12 +674,11 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
       const prefixed = knownProviderPrefixOf(opts.model);
       if (prefixed) return { providerId: prefixed, modelId: opts.model.slice(prefixed.length + 1) };
     }
-    // Native bf16 smart-router slugs (`bf16/auto`, `bf16/auto:fast`, ...) may
-    // carry a `:profile` suffix; route them to `bf16` verbatim before the
-    // generic colon exclusion rejects provider-free colon ids.
-    if (opts.provider !== 'ollama' && (!opts.provider || opts.provider === 'bf16') && isBF16SmartRouterAlias(opts.model)) {
-      return { providerId: 'bf16', modelId: opts.model };
-    }
+    // Native bf16 smart-router slugs (`bf16/auto`, `bf16/auto:fast`, ...) and
+    // wrapped vendor slugs (`bf16/<vendor>/<model>`) resolve via one helper
+    // before the generic colon exclusion rejects provider-free colon ids.
+    const bf16Slash = resolveBF16SlashModel(opts.model, opts.provider);
+    if (bf16Slash) return bf16Slash;
     // Alternative "provider/model" format — check if the prefix before the
     // first "/" is a known provider ID. This avoids misinterpreting OpenRouter
     // model paths like "meta-llama/llama-3.1-8b" as provider "meta-llama".

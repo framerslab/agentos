@@ -1744,6 +1744,8 @@ export class OpenAIProvider implements IProvider {
     const accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false };
     // Whether a chunk reported the answer's finish reason.
     let finished = false;
+    let lastFinishReason: string | null = null;
+    let lastFinishChoiceIndex = 0;
     // The model a chunk named, kept once one names it, for the abort and cut-off chunks this stream ends with.
     let answeredModel: string | undefined;
     // Response-header reported cost (e.g. X-BF16-Cost-USD), applied at most once on terminal usage.
@@ -1771,7 +1773,11 @@ export class OpenAIProvider implements IProvider {
       }
       if (mapped.id) lastChunkId = mapped.id;
       if (typeof mapped.created === 'number') lastChunkCreated = mapped.created;
-      if (mapped.choices[0]?.finishReason) finished = true;
+      if (mapped.choices[0]?.finishReason) {
+        finished = true;
+        lastFinishReason = mapped.choices[0].finishReason;
+        lastFinishChoiceIndex = mapped.choices[0].index ?? 0;
+      }
       if (mapped.isFinal && mapped.usage) usageEmitted = true;
       if (typeof mapped.modelId === 'string' && mapped.modelId !== '' && mapped.modelIdSource !== 'requested') {
         answeredModel = mapped.modelId;
@@ -1799,14 +1805,21 @@ export class OpenAIProvider implements IProvider {
       return;
     }
     // If the stream reported its billed cost solely via the response header and emitted no SSE usage chunk,
-    // surface that charge on a terminal usage-only chunk so callers and budgets record it.
+    // surface that charge on a terminal usage-only chunk while preserving the answer's finishReason for
+    // downstream reconstructors (e.g. StreamingReconstructor / streamText) without repeating text or tool deltas.
     if (finished && !usageEmitted && streamReportedCost !== undefined) {
       yield {
         id: lastChunkId ?? `openai-usage-${Date.now()}`,
         object: 'chat.completion.chunk',
         created: lastChunkCreated ?? Math.floor(Date.now() / 1000),
         ...responseModel(answeredModel, modelId),
-        choices: [],
+        choices: [
+          {
+            index: lastFinishChoiceIndex,
+            message: { role: 'assistant', content: null },
+            finishReason: lastFinishReason,
+          },
+        ],
         usage: { totalTokens: 0, costUSD: streamReportedCost },
         isFinal: true,
       };

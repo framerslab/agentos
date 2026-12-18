@@ -7,7 +7,7 @@
  */
 import { PROVIDER_DEFAULTS, isBinaryOnPathCached } from '../provider-defaults.js';
 import { getDefaultProvider } from '../global-default.js';
-import { baseUrlIfSet, isBF16SmartRouterAlias, knownProviderPrefixOf, providerEnvVars, resolveProvider } from '../../model.js';
+import { baseUrlIfSet, knownProviderPrefixOf, providerEnvVars, resolveBF16SlashModel, resolveProvider } from '../../model.js';
 import { providerHealthKey, type ProviderCredentials } from '../providerHealthKey.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import type { AgencyOptions } from '../../types.js';
@@ -34,7 +34,8 @@ const nonEmpty = (v: string | undefined): string | undefined => (v && v.length >
 export function agencyProviderOf(agency: AgencyOptions): string | undefined {
   const prefix = agency.provider === 'ollama' ? undefined : knownProviderPrefixOf(agency.model);
   if (prefix) return prefix;
-  if (!agency.provider && isBF16SmartRouterAlias(agency.model)) return 'bf16';
+  const bf16Slash = resolveBF16SlashModel(agency.model, agency.provider);
+  if (bf16Slash) return bf16Slash.providerId;
   return agency.provider;
 }
 
@@ -42,7 +43,9 @@ export function agencyProviderOf(agency: AgencyOptions): string | undefined {
 export function agencyModelOf(agency: AgencyOptions): string | undefined {
   if (!agency.model) return undefined;
   const prefix = agency.provider === 'ollama' ? undefined : knownProviderPrefixOf(agency.model);
-  return prefix ? agency.model.slice(prefix.length + 1) : agency.model;
+  if (prefix) return agency.model.slice(prefix.length + 1);
+  const bf16Slash = resolveBF16SlashModel(agency.model, agency.provider);
+  return bf16Slash ? bf16Slash.modelId : agency.model;
 }
 
 /** What the resolver reads from one seat, pool entry, hop or chair. */
@@ -90,10 +93,12 @@ export function resolveSeatCredentials(input: ResolveInput, agency: AgencyOption
     return { ok: false, reason: `model "${input.model}" names provider "${prefix}" while provider is "${input.provider}"` };
   }
   const agencyProvider = agencyProviderOf(agency);
-  const bf16RouterProvider = !input.provider && !prefix && isBF16SmartRouterAlias(input.model) ? 'bf16' : undefined;
-  const provider = input.provider ?? prefix ?? bf16RouterProvider ?? agencyProvider;
+  const bf16Slash = !prefix ? resolveBF16SlashModel(input.model, input.provider) : undefined;
+  const provider = input.provider ?? prefix ?? bf16Slash?.providerId ?? agencyProvider;
   if (!provider) return { ok: false, reason: 'no provider' };
-  const ownModel = input.model ? (prefix ? input.model.slice(prefix.length + 1) : input.model) : undefined;
+  const ownModel = input.model
+    ? (prefix ? input.model.slice(prefix.length + 1) : bf16Slash ? bf16Slash.modelId : input.model)
+    : undefined;
   const model = ownModel ?? (provider === agencyProvider ? agencyModelOf(agency) : undefined) ?? PROVIDER_DEFAULTS[provider]?.text;
   if (!model) return { ok: false, reason: 'no model' };
   const onAgencyProvider = input.inherits && provider === agencyProvider;
