@@ -77,7 +77,7 @@ Descriptors can declare `requiredSecrets`. AgentOS resolves secrets from:
 2. `packs[].options.secrets` (if provided), plus
 3. environment variables mapped via the extension secrets catalog (`extension-secrets.json`)
 
-If a descriptor declares a non-optional secret and it can’t be resolved, it’s skipped.
+If a descriptor declares a non-optional secret and it can’t be resolved, it’s skipped. One whose missing secret is optional loads all the same: the [Stock Media](../features/STOCK_MEDIA.md) tools load without their settings and answer that they are not configured.
 
 ## Skills: Prompt Modules + Optional Tooling
 
