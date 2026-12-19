@@ -37,6 +37,7 @@ const DEFAULTS: Record<string, { text: string; cheap: string }> = {
   mistral: { text: 'mistral-large-latest', cheap: 'mistral-small-latest' },
   xai: { text: 'grok-4.20-0309-non-reasoning', cheap: 'grok-4.3' },
   venice: { text: 'z-ai-glm-5-3', cheap: 'z-ai-glm-5-3-flash' },
+  bf16: { text: 'deepseek/deepseek-v4.1-flash-uncensored', cheap: 'qwen/qwen4-35b-a3b-uncensored' },
   minimax: { text: 'MiniMax-M3.1-Flash', cheap: 'MiniMax-M3.1-Flash' },
 };
 
@@ -50,13 +51,13 @@ const DEFAULTS: Record<string, { text: string; cheap: string }> = {
  */
 
 /** The `best` strategy and the balanced strategy's strong tier. */
-const STRONG_ORDER = ['anthropic', 'openai', 'openrouter', 'gemini', 'groq', 'xai', 'venice', 'mistral', 'together', 'minimax', 'ollama'];
+const STRONG_ORDER = ['anthropic', 'openai', 'openrouter', 'gemini', 'groq', 'xai', 'venice', 'bf16', 'mistral', 'together', 'minimax', 'ollama'];
 
 /** The `cheapest` strategy and the balanced strategy's cheap tier. */
-const CHEAP_ORDER = ['groq', 'gemini', 'openai', 'openrouter', 'together', 'mistral', 'xai', 'venice', 'anthropic', 'minimax', 'ollama'];
+const CHEAP_ORDER = ['groq', 'gemini', 'openai', 'openrouter', 'together', 'mistral', 'xai', 'venice', 'bf16', 'anthropic', 'minimax', 'ollama'];
 
 /** The balanced strategy's standard tier. */
-const STANDARD_ORDER = ['openai', 'openrouter', 'anthropic', 'gemini', 'groq', 'mistral', 'xai', 'venice', 'together', 'minimax', 'ollama'];
+const STANDARD_ORDER = ['openai', 'openrouter', 'anthropic', 'gemini', 'groq', 'mistral', 'xai', 'venice', 'bf16', 'together', 'minimax', 'ollama'];
 
 /** Node with an optional complexity annotation from the planner. */
 type AnnotatedNode = GraphNode & { complexity?: number };

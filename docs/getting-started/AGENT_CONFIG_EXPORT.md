@@ -677,7 +677,7 @@ by index; a `/` inside a key is written `~1`, and a `~` is written `~0`.
 An `apiKey` that is exactly `<<REDACTED>>` is a provider key when its
 object names a model provider agentos knows: a `provider` that is one of
 `openai`, `anthropic`, `openrouter`, `requesty`, `opper`, `gemini`, `groq`,
-`together`, `mistral`, `xai`, `venice`, `minimax`, `ollama`, `claude-code-cli`,
+`together`, `mistral`, `xai`, `venice`, `bf16`, `minimax`, `ollama`, `claude-code-cli`,
 `gemini-cli`, `stability`, `replicate`, `stable-diffusion-local`, `bfl` and
 `fal`, or, with no `provider`, a string `model`. With no usable `secrets` entry, import deletes
 it, and the key resolves on each call as an unset key does:

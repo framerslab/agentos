@@ -21,6 +21,8 @@ AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/fra
    - [Together AI](#together-ai)
    - [Mistral AI](#mistral-ai)
    - [xAI (Grok)](#xai-grok)
+   - [Venice AI](#venice-ai)
+   - [bf16.ai](#bf16ai)
    - [OpenRouter](#openrouter)
    - [Requesty](#requesty)
    - [Opper](#opper)
@@ -61,6 +63,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **Mistral** | `MISTRAL_API_KEY` | `mistral-large-latest` | Yes | Yes | No | Yes | $0.50 / $1.50 |
 | **xAI** | `XAI_API_KEY` | `grok-4.20-0309-non-reasoning` | Yes | Yes | Yes | No | See [xAI models](https://docs.x.ai/developers/models) |
 | **Venice AI** | `VENICE_API_KEY` | `z-ai-glm-5-3-flash` | Yes | Model-dep. | No | No | See [Venice models](https://docs.venice.ai/overview/models) |
+| **bf16.ai** | `BF16_API_KEY` | `deepseek/deepseek-v4.1-flash-uncensored` | Yes | Yes | Model-dep. | No | $0.24 / $0.90 (see [bf16.ai models](https://bf16.ai/models)) |
 | **MiniMax** | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash` | Yes | Yes | Yes | No | Not read here |
 | **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | Yes | Yes | Yes* | Yes* | $0.15 / $0.60 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
@@ -128,12 +131,13 @@ order and uses the first one found:
 7. `MISTRAL_API_KEY` → Mistral
 8. `XAI_API_KEY` → xAI
 9. `VENICE_API_KEY` → Venice AI
-10. `REQUESTY_API_KEY` → Requesty
-11. `MINIMAX_API_KEY` → MiniMax (text)
-12. `OPPER_API_KEY` → Opper
-13. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
-14. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
-15. `OLLAMA_BASE_URL` → Ollama
+10. `BF16_API_KEY` → bf16.ai
+11. `REQUESTY_API_KEY` → Requesty
+12. `MINIMAX_API_KEY` → MiniMax (text)
+13. `OPPER_API_KEY` → Opper
+14. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
+15. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
+16. `OLLAMA_BASE_URL` → Ollama
 
 An `OLLAMA_BASE_URL` that is empty or whitespace alone is unset, as the call reads it, so detection passes over Ollama.
 
@@ -617,6 +621,39 @@ export VENICE_API_KEY=...
 | `venice-uncensored-1-2` | 128K | No | Prose-only uncensored model |
 | `venice-uncensored-role-play` | 128K | No | Prose-only role-play model |
 
+### bf16.ai
+
+```bash
+export BF16_API_KEY=sk-bf16-v1-...
+```
+
+`provider: 'bf16'` talks to `https://api.bf16.ai/v1` and defaults to `deepseek/deepseek-v4.1-flash-uncensored` (cheap tier: `qwen/qwen4-35b-a3b-uncensored`). All active endpoints provide a 1M context window, 131K max output tokens, native tool calling, structured outputs (`json_schema` / `json_object`), and zero prompt retention. `BF16Provider` maps AgentOS's `effort` (`none`/`off` → `'off'`, `low`, `medium`, `high`, `xhigh`, `max`) and `thinking: false` onto `reasoning_effort`, preserves smart-router slugs (`bf16/auto`, `bf16/auto:fast`, `bf16/auto:coding`, `bf16/auto:reasoning`), and reads per-request USD cost from `X-BF16-Cost-USD` when reported. See [bf16.ai docs](https://bf16.ai/docs) and [bf16.ai models](https://bf16.ai/models).
+
+```typescript
+import { generateText } from '@framers/agentos';
+
+const { text } = await generateText({
+  provider: 'bf16',
+  model: 'deepseek/deepseek-v4.1-flash-uncensored',
+  prompt: 'Hello',
+});
+```
+
+| Model | Context | Max Output | Vision | Tool Calling | Price (input / output, USD per 1M tokens) | Notes |
+|-------|---------|------------|--------|--------------|-------------------------------------------|-------|
+| `deepseek/deepseek-v4.1-flash-uncensored` | 1M | 131K | Yes | Yes | $0.24 / $0.90 | Default text model |
+| `deepseek/deepseek-v4.1-flash-uncensored-fast` | 1M | 131K | Yes | Yes | $0.28 / $1.12 | High-speed lane |
+| `qwen/qwen4-35b-a3b-uncensored` | 1M | 131K | Yes | Yes | $0.058 / $0.34 | Cheap-tier default |
+| `zai-org/glm-5.3-flash-uncensored` | 1M | 131K | Yes | Yes | $0.30 / $1.12 | Multimodal GLM Flash |
+| `zai-org/glm-5.3-uncensored` | 1M | 131K | No | Yes | $1.35 / $4.20 | GLM flagship |
+| `moonshotai/kimi-k3.1-pro-uncensored` | 1M | 131K | Yes | Yes | $1.95 / $6.90 | Frontier multimodal |
+| `bf16/auto` | 1M | 131K | Yes | Yes | Dynamic | Balanced smart router |
+| `bf16/auto:fast` | 1M | 131K | Yes | Yes | Dynamic | Lowest-latency smart router |
+| `bf16/auto:coding` | 1M | 131K | Yes | Yes | Dynamic | Code and tool-adherence router |
+| `bf16/auto:reasoning` | 1M | 131K | Yes | Yes | Dynamic | Reasoning-capable smart router |
+
+bf16.ai does not publish an embeddings endpoint.
+
 ### OpenRouter
 
 ```bash
@@ -960,7 +997,7 @@ excluded model (`routerParams.excludedModelIds`: a bare id, a
 agentos knows, read as that provider's model) skips every entry that names it
 as written, as the model resolves (the provider's default for an entry with no
 model, the id after a `provider:` or `provider/` prefix) or as it is sent; on
-a gateway that names models `vendor/model` (OpenRouter, Requesty) the sent id
+a gateway that names models `vendor/model` (OpenRouter, Requesty, bf16) the sent id
 is also read after the vendor, and every id also without a `-YYYYMMDD` release
 date and with a Claude version written in dashes, so an exclusion names a model
 by either spelling: `claude-sonnet-5.5` (OpenRouter's) skips
@@ -1091,7 +1128,8 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 | OpenRouter | Strict `json_schema` when the schema fits, otherwise JSON-object mode. On a Claude model (`anthropic/...`), whose strict schema OpenRouter sends on to Anthropic's JSON output format, a strict schema over Anthropic's limits (16 union-typed parameters, each nullable property among them, and 24 optional ones) is sent in JSON-object mode, since Anthropic refuses it with an HTTP 400. When OpenRouter finds no endpoint that serves the strict schema (HTTP 404, "No endpoints found"), the request is sent once more in JSON-object mode with the schema written into its system prompt, unless the system prompt states a schema already. The same holds when a Claude model's endpoint refuses the strict schema as too large for Anthropic's grammar (HTTP 400, streamed or not, "Provider returned error" with Anthropic's "The compiled grammar is too large" in `metadata.raw`); that refusal is remembered for the process by model and schema, so later requests go in JSON-object mode at once, and it writes one `llm.schema_format_refused` line | Sent as `tool_choice`; the routed model decides |
 | Requesty | None | Sent as `tool_choice`; the routed model decides |
 | Opper | JSON-object mode | Sent as `tool_choice`; the routed model decides |
-| Groq, Together, Mistral, xAI, LiteLLM | None | Sent as `tool_choice`; the vendor decides which values it accepts |
+| bf16.ai | Strict `json_schema` when the schema fits OpenAI's strict rules, otherwise JSON-object mode | Sent as `tool_choice` |
+| Groq, Together, Mistral, xAI, Venice, LiteLLM | None | Sent as `tool_choice`; the vendor decides which values it accepts |
 | Ollama | None | Not sent |
 | Claude Code CLI, Gemini CLI | None | Written into the prompt as an instruction; `'none'` leaves the tool schemas out |
 
@@ -1104,7 +1142,7 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 | Mistral | `mistral-embed` | 1024 | 512 |
 | Ollama | `nomic-embed-text`, `mxbai-embed-large` | 768–1024 | 512 |
 
-`embedText()` posts an OpenAI, OpenRouter, Mistral, Requesty or Opper call to that provider's own `/embeddings` endpoint, or to the base URL the caller set, so a key never goes to another provider's host. It refuses Anthropic, Groq, Together, xAI, MiniMax, the image providers and the CLIs before their key is read, and a provider id agentos does not know needs `baseUrl`. [embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext) lists each provider's endpoint and the documentation it comes from.
+`embedText()` posts an OpenAI, OpenRouter, Mistral, Requesty or Opper call to that provider's own `/embeddings` endpoint, or to the base URL the caller set, so a key never goes to another provider's host. It refuses Anthropic, Groq, Together, xAI, Venice, bf16, MiniMax, the image providers and the CLIs before their key is read, and a provider id agentos does not know needs `baseUrl`. [embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext) lists each provider's endpoint and the documentation it comes from.
 
 ---
 
