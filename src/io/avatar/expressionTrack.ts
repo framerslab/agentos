@@ -351,6 +351,13 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
           (!DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase()) &&
             inferMood('', cue.mood, options) === cue.mood)),
     ) ?? [];
+  if (cues.length > 0 && cues[0]!.atSec > 0) {
+    if (cues[0]!.mood === fallback) {
+      cues[0] = { ...cues[0]!, atSec: 0 };
+    } else {
+      cues.unshift({ atSec: 0, mood: fallback, strength: 0.72 });
+    }
+  }
   const heard = cues.length;
   const active = cues[heard - 1];
   let hold: ExpressionTrack['hold'];

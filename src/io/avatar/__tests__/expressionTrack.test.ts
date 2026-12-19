@@ -269,4 +269,56 @@ describe('buildExpressionTrack', () => {
     expect(restricted.cues.every((c) => c.mood !== 'teasing')).toBe(true);
     expect(restricted.cues[0]?.mood).toBe('amused');
   });
+
+  it('retains a permitted 0s anchor cue when rebuild filtering drops an elapsed opening cue while a later elapsed cue survives', () => {
+    const aliasInferMood = (
+      text: string,
+      fallback: string | null | undefined,
+      options: { readonly allowRomanticCues: boolean },
+    ) => {
+      const lower = text.toLowerCase();
+      if (lower.includes('tease')) return options.allowRomanticCues ? 'teasing' : 'amused';
+      if (lower.includes('ponder')) return 'thoughtful';
+      const m = fallback?.trim().toLowerCase() || 'neutral';
+      if (!options.allowRomanticCues && m === 'teasing') return 'amused';
+      return m;
+    };
+
+    const prior = buildExpressionTrack({
+      text: '*teases* First line here. *ponders* Second line here.',
+      durationSec: 4.0,
+      mood: 'teasing',
+      allowRomanticCues: true,
+      inferMood: aliasInferMood,
+    });
+    expect(prior.cues.map((c) => c.mood)).toEqual(['teasing', 'thoughtful']);
+
+    const rebuilt = buildExpressionTrack({
+      text: '*teases* First line here. *ponders* Second line here.',
+      durationSec: 4.0,
+      mood: 'teasing',
+      allowRomanticCues: false,
+      currentTimeSec: 2.5,
+      previous: prior,
+      inferMood: aliasInferMood,
+    });
+    expect(rebuilt.cues[0]?.atSec).toBe(0);
+    expect(rebuilt.cues[0]?.mood).toBe('amused');
+    expect(rebuilt.cues[1]?.mood).toBe('thoughtful');
+    expect(rebuilt.cues.every((c) => c.mood !== 'teasing')).toBe(true);
+
+    const byAllowedMoods = buildExpressionTrack({
+      text: '*teases* First line here. *ponders* Second line here.',
+      durationSec: 4.0,
+      mood: 'neutral',
+      allowRomanticCues: true,
+      allowedMoods: ['neutral', 'thoughtful'],
+      currentTimeSec: 2.5,
+      previous: prior,
+      inferMood: aliasInferMood,
+    });
+    expect(byAllowedMoods.cues[0]?.atSec).toBe(0);
+    expect(byAllowedMoods.cues[0]?.mood).toBe('neutral');
+    expect(byAllowedMoods.cues[1]?.mood).toBe('thoughtful');
+  });
 });
