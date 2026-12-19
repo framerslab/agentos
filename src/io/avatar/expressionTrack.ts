@@ -290,7 +290,7 @@ function mergeCues(cues: ExpressionCue[], duration: number, rate: number, heard:
       cues.splice(i + 1, 1);
       collapseAdjacentMoods(cues, heard);
     } else {
-      if (next && canAdvance && (prev ? next.strength > prev.strength : next.strength >= cue.strength)) {
+      if (next && canAdvance && (!prev || next.strength > prev.strength)) {
         cues[i + 1] = { ...next, atSec: cue.atSec };
       }
       cues.splice(i, 1);
@@ -347,7 +347,9 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
       (cue) =>
         cue.atSec <= currentTimeSec &&
         permitted(cue.mood) &&
-        (allowRomanticCues || !DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase())),
+        (allowRomanticCues ||
+          (!DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase()) &&
+            inferMood('', cue.mood, options) === cue.mood)),
     ) ?? [];
   const heard = cues.length;
   const active = cues[heard - 1];

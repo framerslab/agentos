@@ -224,4 +224,49 @@ describe('buildExpressionTrack', () => {
     expect(client.expressionCueIndex(cues, 9.0)).toBe(2);
     expect(typeof client.stepUpperFace).toBe('function');
   });
+
+  it('snaps the surviving first cue to 0s when a short (<=0.5s) strong opening cue is absorbed', () => {
+    const track = buildExpressionTrack({
+      text: 'Wait! You are standing right outside the front door.',
+      mood: 'thoughtful',
+      durationSec: 4.0,
+      allowRomanticCues: false,
+      inferMood: sampleInferMood,
+    });
+    expect(track.cues.length).toBeGreaterThan(0);
+    expect(track.cues[0]!.atSec).toBe(0);
+    expect(track.cues[0]!.mood).toBe('thoughtful');
+  });
+
+  it('filters custom restricted-alias previous cues via injected inferMood when allowRomanticCues is false', () => {
+    const aliasInferMood = (
+      _text: string,
+      fallback: string | null | undefined,
+      options: { readonly allowRomanticCues: boolean },
+    ) => {
+      const m = fallback?.trim().toLowerCase() || 'neutral';
+      if (!options.allowRomanticCues && m === 'teasing') return 'amused';
+      return m;
+    };
+    const prior = buildExpressionTrack({
+      text: 'First line. Second line.',
+      durationSec: 4.0,
+      mood: 'teasing',
+      allowRomanticCues: true,
+      inferMood: aliasInferMood,
+    });
+    expect(prior.cues[0]?.mood).toBe('teasing');
+
+    const restricted = buildExpressionTrack({
+      text: 'First line. Second line.',
+      durationSec: 4.0,
+      mood: 'teasing',
+      allowRomanticCues: false,
+      currentTimeSec: 0.5,
+      previous: prior,
+      inferMood: aliasInferMood,
+    });
+    expect(restricted.cues.every((c) => c.mood !== 'teasing')).toBe(true);
+    expect(restricted.cues[0]?.mood).toBe('amused');
+  });
 });
