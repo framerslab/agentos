@@ -320,5 +320,37 @@ describe('buildExpressionTrack', () => {
     expect(byAllowedMoods.cues[0]?.atSec).toBe(0);
     expect(byAllowedMoods.cues[0]?.mood).toBe('neutral');
     expect(byAllowedMoods.cues[1]?.mood).toBe('thoughtful');
+
+    const threeClause = '*teases* Alpha beta. *ponders* Gamma delta. *laughs* Epsilon zeta.';
+    const threePrior = buildExpressionTrack({
+      text: threeClause,
+      durationSec: 12.0,
+      playbackRate: 1,
+      mood: 'thoughtful',
+      allowRomanticCues: true,
+      inferMood: (text, fallback, opts) => {
+        if (text.toLowerCase().includes('laugh')) return 'amused';
+        return aliasInferMood(text, fallback, opts);
+      },
+    });
+    const activeTime = threePrior.cues[1]!.atSec;
+    const rateRebuilt = buildExpressionTrack({
+      text: threeClause,
+      durationSec: 12.0,
+      playbackRate: 3,
+      currentTimeSec: activeTime + 0.1,
+      previous: threePrior,
+      mood: 'thoughtful',
+      allowRomanticCues: true,
+      allowedMoods: ['thoughtful', 'amused'],
+      inferMood: (text, fallback, opts) => {
+        if (text.toLowerCase().includes('laugh')) return 'amused';
+        return aliasInferMood(text, fallback, opts);
+      },
+    });
+    expect(rateRebuilt.cues[0]?.atSec).toBe(0);
+    expect(rateRebuilt.cues[0]?.mood).toBe('thoughtful');
+    expect(rateRebuilt.hold?.atSec).toBe(0);
+    expect(rateRebuilt.hold?.untilSec).toBeCloseTo(activeTime + 0.1 + 0.8 * 3, 5);
   });
 });

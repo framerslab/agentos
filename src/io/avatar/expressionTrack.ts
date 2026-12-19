@@ -351,6 +351,7 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
           (!DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase()) &&
             inferMood('', cue.mood, options) === cue.mood)),
     ) ?? [];
+  const rawActive = cues[cues.length - 1];
   if (cues.length > 0 && cues[0]!.atSec > 0) {
     if (cues[0]!.mood === fallback) {
       cues[0] = { ...cues[0]!, atSec: 0 };
@@ -361,12 +362,12 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
   const heard = cues.length;
   const active = cues[heard - 1];
   let hold: ExpressionTrack['hold'];
-  if (previous && active) {
+  if (previous && rawActive && active) {
     // Convert just the remaining hold to the new media speed, even across several changes.
     const until =
-      previous.hold?.atSec === active.atSec
+      previous.hold?.atSec === rawActive.atSec
         ? previous.hold.untilSec
-        : active.atSec + MIN_HOLD_SEC * previous.playbackRate;
+        : rawActive.atSec + MIN_HOLD_SEC * previous.playbackRate;
     const remaining = Math.max(0, (until - currentTimeSec) / previous.playbackRate);
     hold = { atSec: active.atSec, untilSec: currentTimeSec + remaining * playbackRate };
   }
