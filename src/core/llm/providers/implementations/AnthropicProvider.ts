@@ -4276,6 +4276,10 @@ export class AnthropicProvider implements IProvider {
    *   carries `strict: true` (the forced structured-output tool on
    *   strict-capable models; see modelSupportsStrictToolUse).
    *
+   * - `task-budgets-2026-03-13` — when the body carries
+   *   `output_config.task_budget` (a passthrough through `customModelParams`),
+   *   which the API takes only beside that beta.
+   *
    * Empty when no beta applies, so plain traffic is byte-for-byte unchanged.
    */
   private betaHeaders(body: Record<string, unknown>): Record<string, string> {
@@ -4283,7 +4287,22 @@ export class AnthropicProvider implements IProvider {
     if (this.payloadUsesThinking(body)) betas.push('interleaved-thinking-2025-05-14');
     if (body.diagnostics !== undefined) betas.push('cache-diagnosis-2026-04-07');
     if (this.payloadUsesStrictTools(body)) betas.push('structured-outputs-2025-11-13');
+    if (this.payloadUsesTaskBudget(body)) betas.push('task-budgets-2026-03-13');
     return betas.length > 0 ? { 'anthropic-beta': betas.join(',') } : {};
+  }
+
+  /**
+   * True when the request carries a task budget (`output_config.task_budget`,
+   * passed through `customModelParams`): a token total the model sees counted
+   * down while it writes, so it paces its thinking and its answer inside it
+   * instead of being cut at `max_tokens`. The API takes the field only beside
+   * the `task-budgets-2026-03-13` beta.
+   */
+  private payloadUsesTaskBudget(body: Record<string, unknown>): boolean {
+    const config = body.output_config;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
+    const budget = (config as Record<string, unknown>).task_budget;
+    return budget !== undefined && budget !== null;
   }
 
   /** True when any tool definition in the request carries `strict: true`. */
