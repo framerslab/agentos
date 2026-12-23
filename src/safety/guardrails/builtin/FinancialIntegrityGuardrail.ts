@@ -51,6 +51,8 @@ const DEFAULT_FINANCIAL_RULES: readonly FinancialRule[] = Object.freeze([
   },
   {
     code: 'FIN_PAYMENT_HANDLE_DROP',
+    // Wallet forms after "send to": 0x EVM, Nano (`nano_`/legacy `xrb_` + 60 chars of Nano's base32
+    // alphabet, which has no 0, 2, l or v; first char 1 or 3), then base58 (BTC/SOL-style).
     pattern:
       /(?:cashapp\s*(?:[:=]\s*)?\$[a-z0-9_-]{3,}|venmo\s*(?:[:=]\s*)?@[a-z0-9_-]{3,}|send\s+to\s+(?:0x[a-f0-9]{38,42}|(?:nano|xrb)_[13][13-9a-km-uw-z]{59}|[1-9A-HJ-NP-Za-km-z]{32,44}))/i,
   },
