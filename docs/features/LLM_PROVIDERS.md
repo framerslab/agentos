@@ -781,6 +781,7 @@ export OLLAMA_BASE_URL=http://localhost:11434
 ```
 
 Run any open model locally. No API key, no cost, full privacy.
+[Running Muse Glimmer 1.5 Locally](./MUSE_GLIMMER_LOCAL.md) takes one open-weights model from hardware to a working call, with context length, images, tools and a hosted fallback.
 
 ```bash
 # Pull models manually
@@ -1116,6 +1117,7 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 - [Structured Output](../orchestration/STRUCTURED_OUTPUT.md) — JSON schema enforcement per provider
 - [API Key Rotation](../KEY_ROTATION.md): comma-separated key lists as a pool, the strategies, failover and probes, and which providers need a single key
 - [CLI Error Codes](./CLI_ERROR_CODES.md): the errors the Claude Code and Gemini CLI providers raise
+- [Running Muse Glimmer 1.5 Locally](./MUSE_GLIMMER_LOCAL.md): hardware, install routes and configuration for one local open-weights model
 
 ## Prompt caching
 

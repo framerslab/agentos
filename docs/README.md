@@ -87,6 +87,7 @@
 - [**Capability Discovery Guide**](./extensions/DISCOVERY.md) — Three-tier semantic discovery, CAPABILITY.yaml, meta-tool
 - [**Capability Discovery**](./extensions/CAPABILITY_DISCOVERY.md) — Full architecture reference
 - [**Cost Optimization**](./safety/COST_OPTIMIZATION.md) — Token usage and API cost management
+- [**Running Muse Glimmer 1.5 Locally**](./features/MUSE_GLIMMER_LOCAL.md): hardware, install routes, provider configuration, context length, a hosted fallback and a cost comparison for a local open-weights model
 - [**Cache Diagnostics**](./features/CACHE_DIAGNOSTICS.md) — Anthropic cache-miss root-causing: per-step `cache_miss_reason` via auto-threaded request comparison
 
 #### Extensions & Customization

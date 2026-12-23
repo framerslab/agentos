@@ -194,6 +194,8 @@ const { text: local } = await generateText({
 });
 ```
 
+[Running Muse Glimmer 1.5 Locally](../features/MUSE_GLIMMER_LOCAL.md) covers a local model end to end.
+
 A `baseUrl` that is an empty or whitespace-only string is unset, on the call, in `setDefaultProvider()` and in the provider's base-URL variable alike: the next of those sources applies, and with none the call goes to the provider's own endpoint. No request is built on a blank base. Ollama and `stable-diffusion-local`, which have no endpoint of their own, are refused with no request when every source is blank.
 
 All high-level functions support `apiKey`: `generateText`, [`streamText`](https://github.com/framerslab/agentos/blob/master/src/api/streamText.ts), `generateObject`, [`streamObject`](https://github.com/framerslab/agentos/blob/master/src/api/streamObject.ts), `generateImage`, `generateVideo`, `generateMusic`, `generateSFX`, `embedText`, [`agent`](https://github.com/framerslab/agentos/blob/master/src/api/agent.ts), and [`agency`](https://github.com/framerslab/agentos/blob/master/src/api/agency.ts). `performOCR` passes its `apiKey` (and `baseUrl`) to the cloud tier, and needs `provider` (or a `model` prefix such as `openai:gpt-4o`) with them: a key never goes to a provider picked from the environment. An empty or whitespace-only `baseUrl` is unset and needs no provider.
