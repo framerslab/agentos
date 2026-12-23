@@ -68,6 +68,7 @@ describe('SearchApiProvider', () => {
 
     expect(await provider.search('c++ & "rust" é', 2)).toEqual([result(1), result(2)]);
     expect(await provider.search('weather today')).toHaveLength(5);
+    expect(await provider.search('weather today', -1)).toEqual([]);
 
     const [address, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const url = new URL(address);
@@ -109,7 +110,6 @@ describe('SearchApiProvider', () => {
   it.each([
     ["Google's no-results error", { ...done, error: "Google didn't return any results." }],
     ['a completed search without organic_results', done],
-    ['metadata that names no status', { search_metadata: { id: 'search_1' } }],
     ['an empty list', { ...done, organic_results: [] }],
   ])('returns an empty list for %s', async (_name, body) => {
     const provider = new SearchApiProvider('sa-alpha-0001');
@@ -123,6 +123,7 @@ describe('SearchApiProvider', () => {
     ['an error that is an object', { ...done, error: { message: 'SECRET-PAYLOAD' } }],
     ['a search that did not complete', { search_metadata: { status: 'SECRET-PAYLOAD' }, organic_results: [row(1)] }],
     ['neither results nor metadata', { note: 'SECRET-PAYLOAD' }],
+    ['no results and metadata that names no status', { search_metadata: { id: 'SECRET-PAYLOAD' } }],
     ['a list with no usable row', { ...done, organic_results: [{ title: 'SECRET-PAYLOAD' }] }],
     ['organic_results that is not a list', { ...done, organic_results: { note: 'SECRET-PAYLOAD' } }],
     ['a body that is a list', ['SECRET-PAYLOAD']],
@@ -135,6 +136,12 @@ describe('SearchApiProvider', () => {
     expect(message).toMatch(/^SearchApi search failed \(200\): /);
     expect(message).not.toContain('SECRET');
     expect(poolOf(provider).snapshot()[0]).toMatchObject({ status: 'ok', failures: 0 });
+  });
+
+  it('names the status of an unusable 2xx that is not a 200', async () => {
+    const provider = new SearchApiProvider('sa-alpha-0001');
+    fetchMock.mockResolvedValueOnce(answer(202, done.search_metadata));
+    expect(await messageOfFailure(provider)).toMatch(/^SearchApi search failed \(202\): /);
   });
 
   it('marks a rejected key and a throttled one, naming the status alone, and draws another key each time', async () => {

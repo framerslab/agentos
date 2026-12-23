@@ -50,40 +50,40 @@ function toResult(row: unknown): WebSearchResult | null {
   };
 }
 
-/** The error of a 200 that is not a completed search. `reason` is this module's own text, never the answer's. */
-function unusableAnswer(reason: string): Error {
-  return new Error(`SearchApi search failed (200): ${reason}`);
+/** The error of a 2xx that is not a completed search. `reason` is this module's own text, never the answer's. */
+function unusableAnswer(httpStatus: number, reason: string): Error {
+  return new Error(`SearchApi search failed (${httpStatus}): ${reason}`);
 }
 
-/** The results of a 200's body: an empty list when the search found nothing, an error when it did not complete. */
-function resultsOf(body: string): WebSearchResult[] {
+/** The results of a 2xx's body: an empty list when the search found nothing, an error when it did not complete. */
+function resultsOf(body: string, httpStatus: number): WebSearchResult[] {
   let data: unknown;
   try {
     data = JSON.parse(body);
   } catch {
     // The parse error quotes the body.
-    throw unusableAnswer('the answer is not JSON');
+    throw unusableAnswer(httpStatus, 'the answer is not JSON');
   }
-  if (!isRecord(data)) throw unusableAnswer('the answer is not an object');
+  if (!isRecord(data)) throw unusableAnswer(httpStatus, 'the answer is not an object');
 
   const metadata = isRecord(data.search_metadata) ? data.search_metadata : null;
   const status = metadata?.status;
-  if (status !== undefined && status !== null && status !== 'Success') throw unusableAnswer('the search did not complete');
+  if (status !== undefined && status !== null && status !== 'Success') throw unusableAnswer(httpStatus, 'the search did not complete');
 
   if (data.error !== undefined && data.error !== null) {
     if (typeof data.error === 'string' && data.error.startsWith(NO_RESULTS)) return [];
-    throw unusableAnswer('the answer carries an error');
+    throw unusableAnswer(httpStatus, 'the answer carries an error');
   }
 
   const rows = data.organic_results;
   if (rows === undefined || rows === null) {
-    if (metadata) return [];
-    throw unusableAnswer('the answer has no results and no search metadata');
+    if (status === 'Success') return [];
+    throw unusableAnswer(httpStatus, 'the answer has no results and does not say the search completed');
   }
-  if (!Array.isArray(rows)) throw unusableAnswer('organic_results is not a list');
+  if (!Array.isArray(rows)) throw unusableAnswer(httpStatus, 'organic_results is not a list');
 
   const results = rows.map(toResult).filter((result): result is WebSearchResult => result !== null);
-  if (rows.length > 0 && results.length === 0) throw unusableAnswer('no result has a usable link');
+  if (rows.length > 0 && results.length === 0) throw unusableAnswer(httpStatus, 'no result has a usable link');
   return results;
 }
 
@@ -116,7 +116,7 @@ export class SearchApiProvider implements IWebSearchProvider {
   /**
    * Searches with the next key of the pool. A rejected key (401) or a throttle (429) marks the key and throws, naming
    * the status, as does any other answer that is not 2xx; the next search draws another key. A key that cannot go into
-   * a header is marked the same way, without a request. A 200 that reports an error or an unfinished search throws too,
+   * a header is marked the same way, without a request. A 2xx that reports an error or an unfinished search throws too,
    * and leaves the key in rotation, since the API accepted it. No error quotes the key or the answer.
    *
    * @param query - The search query.
@@ -143,6 +143,6 @@ export class SearchApiProvider implements IWebSearchProvider {
       throw new Error(`SearchApi search failed (${res.status})`);
     }
 
-    return resultsOf(await res.text()).slice(0, limit);
+    return resultsOf(await res.text(), res.status).slice(0, Math.max(0, limit));
   }
 }
