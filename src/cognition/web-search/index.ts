@@ -2,7 +2,7 @@
  * @module @framers/agentos/cognition/web-search
  *
  * Multi-provider web search with RRF fusion, semantic dedup, and neural reranking.
- * Supports Firecrawl (primary), SpecStream, Tavily, Serper, and Brave search providers.
+ * Supports Firecrawl (primary), SpecStream, Tavily, Serper, Brave, and SearchApi search providers.
  *
  * @example
  * ```typescript
@@ -35,6 +35,7 @@ export { SpecStreamProvider } from './providers/SpecStreamProvider';
 export { TavilyProvider } from './providers/TavilyProvider';
 export { SerperProvider } from './providers/SerperProvider';
 export { BraveProvider } from './providers/BraveProvider';
+export { SearchApiProvider } from './providers/SearchApiProvider';
 
 // Fusion utilities
 export { normalizeUrl, computeRRF, computeWeightedRRF } from './fusion';

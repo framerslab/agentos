@@ -84,7 +84,7 @@ Every other answer (a bad request, a missing model, a server error, a 403 `permi
 | ElevenLabs TTS and SFX, and the voice pipeline's batch TTS for ElevenLabs, Cartesia and Hume | An error `isQuotaError()` recognizes rests the key, and the request is retried once on the next key | n/a |
 | Cartesia streaming TTS | A key-specific health check refusal advances to another usable key. | A key-specific upgrade refusal retries with another usable key. |
 | ElevenLabs streaming TTS and STT | A key-specific refusal marks the credential so later sessions can draw another usable key. | TTS records an upgrade refusal. STT records a refused transcription request. |
-| Serper, Tavily, Brave and Firecrawl (web search) | No: an answer that names the key (a 401, Serper's 403 "Unauthorized.", Brave's 422 `SUBSCRIPTION_TOKEN_INVALID`, a 402, Tavily's 432 and 433 for a spent key, plan or pay-as-you-go limit, which take the key out as `billing`, and a 429, which rests it) marks the key and the search throws an error naming the provider and the status, as every answer that is not 2xx does; the next search draws another key, and a pool whose every key is out throws without a request. They have no probe: a key out for `auth` or `billing` returns by time, once its recheck delay has run | n/a |
+| Serper, Tavily, Brave, Firecrawl and SearchApi (web search) | No: an answer that names the key (a 401, Serper's 403 "Unauthorized.", Brave's 422 `SUBSCRIPTION_TOKEN_INVALID`, a 402, Tavily's 432 and 433 for a spent key, plan or pay-as-you-go limit, which take the key out as `billing`, and a 429, which rests it) marks the key and the search throws an error naming the provider and the status, as every answer that is not 2xx does; the next search draws another key, and a pool whose every key is out throws without a request. They have no probe: a key out for `auth` or `billing` returns by time, once its recheck delay has run | n/a |
 
 A Deepgram pool with several keys throws `ALL_KEYS_FAILED` when no key is usable, including when all keys are resting. Its error details carry `kinds` and `retryAfterMs`, so the speech chain can try its next provider. Deepgram rechecks keys taken out for auth or billing with an authenticated request to the provider’s projects endpoint. A custom URL and HTTP transport also apply to the recheck. If a custom operation URL has no matching projects endpoint path, keys return after the recheck delay unless the caller configures a probe. [Deepgram API errors](https://developers.deepgram.com/docs/errors) and [List Projects](https://developers.deepgram.com/reference/manage/projects/list) describe the responses.
 
@@ -179,7 +179,7 @@ The variable names Anthropic alone, so a product that also holds a list of OpenA
 - **Video:** Fal, Replicate, Runway, Gemini
 - **Audio:** ElevenLabs SFX, Suno, Udio, Stable Audio, Fal, Replicate
 - **Segmentation:** Replicate
-- **Web Search:** Serper, Tavily, Brave, Firecrawl
+- **Web Search:** Serper, Tavily, Brave, Firecrawl, SearchApi
 
 A provider that is not on this list sends the key it is configured with as given, so give it a single key. That covers Azure Speech (TTS and STT), DeepL translation, the MiniMax image provider and the Cohere reranker, among others.
 
