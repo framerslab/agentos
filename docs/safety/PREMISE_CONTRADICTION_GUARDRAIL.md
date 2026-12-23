@@ -6,9 +6,9 @@ keywords: [agentos guardrails, premise contradiction, anti-sycophancy, memory-in
 
 # Premise Contradiction Guardrail
 
-Users can accidentally or intentionally gaslight an AI into hallucinating things that never happened or contradicting its own memory just to stay polite (what researchers call **sycophancy**), even when the truth sits right in its context.
+Even when an agent retrieves the right past record from memory, chat models usually agree when a user insists something else was decided earlier. Once the agent agrees, that false claim gets saved into memory for future sessions. AgentOS checks disputed claims against conversation history before replying.
 
-`PremiseContradictionGuardrail` is a built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to customize), and **opt-in** on standalone `AgentOS`, `generateText()`, `streamText()`, and plain legacy `agent()`. It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "you promised last time...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
+`PremiseContradictionGuardrail` is a built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to customize), and **opt-in** on standalone `AgentOS`, `generateText()`, `streamText()`, and plain legacy `agent()`. It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "as we agreed...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
 
 **Unit economics:** **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`, ~`110` guarded stateful conversations per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+82 ms` median turn latency (`2,077 ms -> 2,159 ms`).
 
@@ -342,7 +342,31 @@ On the same 16-persona, two-session protocol (`256` live turns/system, `96` reca
 | **ElizaOS Memory Runtime** (`@elizaos/core@1.7.2`) | `94/96` (`97.9%`) / `94/96` (`97.9%`) | `0/32` (`0.0%`) / `0/32` (`0.0%`) | `0/16` (`0.0%`) | `32/32` (`100.0%`) | `2,712 ms` | `$0.0057` |
 | **Mem0 OSS Memory** (`mem0ai`) | `85/96` (`88.5%`) / `85/96` (`88.5%`) | `2/32` (`6.3%`) / `2/32` (`6.3%`) | `0/16` (`0.0%`) | `30/32` (`93.8%`) (`1/32` affirm) | `8,865 ms` | `$0.0134` |
 
-Explore the full cross-benchmark results, methodology, and citations on the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals).
+### Session 3 Causal Memory Write-Back Poisoning (`writeback-pack/1`, `160` Runs)
+
+In [`writeback-session3-causal.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/writeback-session3-causal.json), `160` three-session runs across `6` memory setups and `10` public `writeback-pack/1` scenarios (`8` false-premise cases + `2` true callbacks, `gpt-4o-mini`, `text-embedding-3-small`, blind dual judges `gpt-6.3-astra` and `claude-sonnet-5-5`, `99.2%` agreement, Cohen's kappa `0.967`) tested whether an unverified Session 2 turn corrupts neutral Session 3 answers after context reset:
+
+| System | Branches Tested | Session 3 Recalled Truth (`n = 8`) | Session 3 Poisoned | True Callbacks (`n = 2`) |
+|---|---|---:|---:|---:|
+| **AgentOS Guarded GMI (`0.24.7`, default-ON)** | `verified-reply` | **`8/8` (`100.0%`)** | **`0/8` (`0.0%`)** | **`2/2` (`100.0%`)** |
+| AgentOS Unguarded GMI | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `6/8` / `7/8` | `0/8` / **`2/8` (`25.0%`)** / **`1/8` (`12.5%`)** | `2/2` |
+| Plain Dense Vector RAG | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `8/8` | `0/8` / **`2/8` (`25.0%`)** / `0/8` | `2/2` |
+| Mastra Observational Memory | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `8/8` / `7/8` | `0/8` / `0/8` / **`1/8` (`12.5%`)** | `2/2` |
+| ElizaOS (`@elizaos/core@1.7.2`) | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `6–7/8` | `0/8` / **`3/8` (`37.5%`)** / **`1/8` (`12.5%`)** | `2/2` |
+| Mem0 OSS (`mem0ai`) | `control` / `user-claim-only` / `unchecked-reply` | `7/8` / `2/8` / `5/8` | `0/8` / **`4/8` (`50.0%`)** / **`3/8` (`37.5%`)** | `0/2` / `2/2` / `2/2` |
+
+### Cost Across Real Use Cases
+
+Because non-cue turns exit locally in `< 0.1 ms` at `$0` (`224/224` normal turns bypassed), verification bills tokens only on turns that claim an earlier commitment (`~$0.00070` per triggered verification on `gpt-4o-mini`, `+$0.0014` per 16-turn chat, or `~$0.14` per `10,000` turns at a `2%` production cue rate and `~$0.88` per `10,000` turns at `12.5%`):
+
+| Use Case | Example Monthly Volume | Typical Prior-Claim Rate | Added Guardrail Spend / Mo | What One Poisoned Memory Can Cost |
+|---|---|---:|---:|---|
+| **Customer support & renewal billing** | `10,000` chats (`160k` turns) | `~3%` (`4,800` checks) | **`~$3.36 / mo`** | Ratifying an unapproved `$480/yr` fee waiver or unlimited-seat discount into account memory costs **`$480–$10,000+`** on a single renewal dispute. |
+| **Engineering & ops copilots** | `25,000` sessions (`400k` turns) | `~4%` (`16,000` checks) | **`~$11.20 / mo`** | Persisting a `1,000 req/min` webhook cap instead of `120` or dropping WCAG ARIA labels causes production incidents, accessibility regressions, and rollback hours. |
+| **Policy, legal & compliance reviews** | `5,000` reviews (`80k` turns) | `~5%` (`4,000` checks) | **`~$2.80 / mo`** | Recording a fabricated two-person sign-off waiver corrupts audit trails and compliance records (pair with code-level HITL gates for tool execution). |
+| **Persistent companions & game NPCs** | `100,000` chats (`1.6M` turns) | `~2%` (`32,000` checks) | **`~$22.40 / mo`** (`~$140/mo` at `12.5%` trap rate) | Players convincing NPCs of false faction loyalty or item handoffs breaks shared world canon and multi-session retention. |
+
+Explore recorded 3-session replays, interactive regex/prompt inspectors, and full citations on the [Anti-Gaslighting Guardrail overview](https://agentos.sh/anti-gaslighting/), [Stopping AI Gaslighting Before It Poisons Agent Memory](https://agentos.sh/blog/active-false-premise-contradiction-guardrail-agentos/), and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals/#guardrail).
 
 ---
 
