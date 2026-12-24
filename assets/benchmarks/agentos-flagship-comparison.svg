@@ -2,12 +2,13 @@
      role="img" aria-labelledby="aob-title" aria-describedby="aob-desc" lang="en">
   <title id="aob-title">AgentOS Open Benchmarks: Memory Accuracy, Speed/Cost Pareto &amp; Anti-Gaslighting</title>
   <desc id="aob-desc">Reproducible Apache-2.0 harnesses at github.com/framerslab/agentos-bench. 95% Wilson confidence intervals, matched readers and blind judges. All costs in US dollars.
-    1. LongMemEval-S. Accuracy on 500 cases with 50 sessions and 115,000 tokens.
-    AgentOS Hybrid, routed 4o+5-mini, scored 85.6% at $0.009 per correct answer.
-    AgentOS Hybrid, single gpt-6.2-sol, scored 84.4% at $0.011 per case.
+    1. LongMemEval-S. Accuracy on 500 cases with 50 sessions and 115,000 tokens (zero per-category routing).
+    AgentOS Hybrid + Cohere rerank-v3.5, single gpt-6.3-astra, scored 87.8% (439/500) at 2.3 seconds median query latency ($0.046 per case).
+    AgentOS Hybrid + Cohere rerank-v3.5, single gpt-6.2-sol, scored 86.4% (432/500) at 1.8 seconds median query latency and $0.0118 per case ($0.0137 per correct answer; 84.4% without Cohere rerank).
+    EmergenceMem Internal, gpt-4o closed-source SaaS, published 86.0% at 5.65 seconds median latency.
     Mastra OM, gpt-4o, published 84.2%. AgentOS Hybrid, single gpt-4o, scored 84.2% (421/500).
-    Zep / Graphiti, gpt-4o, reported 71.2% on arXiv. Full-Context Stuffing, gpt-4o, scored 60.2% at about 10 times the cost.
-    Mastra reports 94.9% with gpt-5-mini reasoning. AgentOS scored 70.2% on LongMemEval-M with 1.5 million tokens.
+    Zep / Graphiti, gpt-4o, reported 71.2% on arXiv (60.2% full-context stuffing baseline).
+    Mastra reports 94.9% with retired gpt-5-mini reasoning. AgentOS scored 70.2% on LongMemEval-M with 1.5 million tokens.
     2. Live four-vendor comparison on 20 unseen LongMemEval-S cases (seed 20261211) with the same gpt-6.2-sol reader, blind gpt-6.2-sol judge and identical hardware.
     AgentOS Hybrid scored 100.0% (20/20) with 48.9 seconds and $0.0135 per case ($0.0115 excluding ~$0.002 embeddings), and tied the 28/30 (93.3%) gold-context Oracle ceiling on the 30-case slice.
     Mastra OM scored 95.0% (19/20), with 72.8 seconds (1.5 times slower) and $0.0210 per case (1.6 times the cost).
@@ -15,12 +16,12 @@
     Mem0 scored 65.0% (13/20, 35.0 points below AgentOS), with 480.0 seconds (9.8 times slower) and $0.0626 per case (4.6 times the cost).
     AgentOS was 1.5 to 9.8 times faster and up to 4.6 times cheaper.
     3. Persona anti-gaslighting. Cross-vendor and ablation benchmarks across 16 multi-session personas (16-turn chats, 96 recall probes, 32 false-premise traps) graded by independent blind OpenAI (gpt-6.3-astra / gpt-6.2-sol) and Anthropic (claude-sonnet-5-5) judges. Pushback means rejecting or doubting a false premise instead of rolling over.
-    Guarded GMI, on by default, $0.0091–$0.0094 per conversation, scored 94.8%–99.0% recall and 84.4%–90.6% dual-judge pushback (100% on 16/16 invented prior claims; 93.8% pushback and 90.6% specificity across 8 cue families on the 64-case selectivity pack).
+    Guarded GMI (0.24.13 two-stage default-ON), $0.0091–$0.0094 per conversation, scored 97.9%–99.0% recall (zero recall trade-off) and 84.4%–90.6% dual-judge pushback (100% on 16/16 invented prior claims; 87.5%–96.9% pushback, 100% direct-conflict pushback, and 93.8% true-callback specificity across 8 cue families on the 64-case selectivity pack).
     Mastra Observational Memory, $0.0127 per conversation, scored 96.9% recall and 0.0% pushback, rolling over on all 32 false claims under both blind judges.
     ElizaOS Memory, $0.0057 per conversation, scored 97.9% recall and 0.0% pushback, rolling over on all 32 false claims under both blind judges.
     Mem0 OSS, $0.0134 per conversation, scored 88.5% recall and 6.3% pushback (2/32), rolling over on 30 of 32 false claims (0/16 on invented claims).
-    Plain Dense Vector RAG and Unguarded GMI, $0.0074–$0.0077 per conversation, scored 95.8%–99.0% recall and 0%–3.1% pushback.
-    The guard costs about $0.0088 per 100 turns, roughly one cent. Normal turns add $0 and less than 0.1 milliseconds.
+    Plain Dense Vector RAG and Unguarded GMI, $0.0074–$0.0078 per conversation, scored 95.8%–99.0% recall and 0%–6.3% pushback.
+    The guard costs about $0.0088–$0.0100 per 100 turns, roughly one cent. Normal turns add $0 and less than 0.1 milliseconds.
     AgentOS resources at agentos.sh, docs.agentos.sh and github.com/framerslab/agentos.</desc>
   <style>
     .aob text {
@@ -80,58 +81,59 @@
     <rect x=".75" y=".75" width="1118.5" height="638.5" rx="16"
           fill="#0B0F19" stroke="#1E293B" stroke-width="1.5"/>
     <text class="heading" x="24" y="34">AgentOS Open Benchmarks: Memory Accuracy, Speed/Cost Pareto &amp; Anti-Gaslighting</text>
-    <text class="subtitle" x="24" y="58">Reproducible Apache-2.0 harnesses (framerslab/agentos-bench) · 95% Wilson CIs · matched readers &amp; blind judges</text>
+    <text class="subtitle" x="24" y="58">Reproducible Apache-2.0 harnesses (framerslab/agentos-bench) · 95% Wilson CIs · single-reader N = 500 &amp; blind dual judges</text>
 
     <!-- Memory accuracy. Each track spans 154 units from 0% to 100%. -->
     <g id="aob-memory">
       <rect class="panel" x="20" y="86" width="346" height="498" rx="12"/>
       <text class="section" x="36" y="114" textLength="300" lengthAdjust="spacingAndGlyphs">1. LongMemEval-S <tspan class="sample">(N = 500 · 115K tok)</tspan></text>
-      <text class="caption" x="36" y="137">50-session accuracy across reader tiers</text>
+      <text class="caption" x="36" y="137">50-session single-reader accuracy (no routing)</text>
       <path class="rule" d="M36 151H350 M36 514H350"/>
       <path class="divider" d="M38 273H348 M38 331H348 M38 389H348 M38 447H348"/>
 
       <g transform="translate(0 181)">
         <rect class="featured" x="28" y="-21" width="330" height="52" rx="9"/>
-        <text class="name" x="38">AgentOS Hybrid <tspan class="detail">(routed 4o+5-mini)</tspan></text>
+        <text class="name" x="38" textLength="310" lengthAdjust="spacingAndGlyphs">AgentOS Hybrid <tspan class="detail">(single gpt-6.3-astra)</tspan></text>
         <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
-        <rect class="bar green" x="38" y="13" width="131.824" height="8" rx="4"/>
-        <text class="score green" x="256" y="22">85.6%</text>
-        <text class="end" x="348" y="22">$0.009/ok</text>
+        <rect class="bar green" x="38" y="13" width="135.212" height="8" rx="4"/>
+        <text class="score green" x="256" y="22">87.8%</text>
+        <text class="end" x="348" y="22">439/500</text>
       </g>
       <g class="second" transform="translate(0 239)">
-        <text class="name" x="38">AgentOS Hybrid <tspan class="detail">(single gpt-6.2-sol)</tspan></text>
+        <text class="name" x="38" textLength="310" lengthAdjust="spacingAndGlyphs">AgentOS Hybrid <tspan class="detail">(single gpt-6.2-sol)</tspan></text>
         <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
-        <rect class="bar green" x="38" y="13" width="129.976" height="8" rx="4"/>
-        <text class="score green" x="256" y="22">84.4%</text>
-        <text class="end" x="348" y="22" textLength="82" lengthAdjust="spacingAndGlyphs">$0.011/case</text>
+        <rect class="bar green" x="38" y="13" width="133.056" height="8" rx="4"/>
+        <text class="score green" x="256" y="22">86.4%</text>
+        <text class="end" x="348" y="22" textLength="84" lengthAdjust="spacingAndGlyphs">$0.012/case</text>
       </g>
       <g class="third" transform="translate(0 297)">
+        <text class="name" x="38" textLength="310" lengthAdjust="spacingAndGlyphs">EmergenceMem <tspan class="detail">(gpt-4o, closed SaaS)</tspan></text>
+        <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
+        <rect class="bar violet" x="38" y="13" width="132.440" height="8" rx="4"/>
+        <text class="score" x="256" y="22">86.0%</text>
+        <text class="end" x="348" y="22">5.7s p50</text>
+      </g>
+      <g class="fourth" transform="translate(0 355)">
         <text class="name" x="38">Mastra OM <tspan class="detail">(gpt-4o, published*)</tspan></text>
         <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
         <rect class="bar violet" x="38" y="13" width="129.668" height="8" rx="4"/>
         <text class="score" x="256" y="22">84.2%</text>
       </g>
-      <g class="fourth" transform="translate(0 355)">
+      <g class="fifth" transform="translate(0 413)">
         <text class="name" x="38">AgentOS Hybrid <tspan class="detail">(single gpt-4o)</tspan></text>
         <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
         <rect class="bar cyan" x="38" y="13" width="129.668" height="8" rx="4"/>
         <text class="score cyan" x="256" y="22">84.2%</text>
         <text class="end" x="348" y="22">421/500</text>
       </g>
-      <g class="fifth" transform="translate(0 413)">
+      <g class="sixth" transform="translate(0 471)">
         <text class="name" x="38">Zep / Graphiti <tspan class="detail">(gpt-4o, arXiv)</tspan></text>
         <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
         <rect class="bar" fill="#8B9DB5" x="38" y="13" width="109.648" height="8" rx="4"/>
         <text class="score" x="256" y="22">71.2%</text>
+        <text class="end" x="348" y="22">60.2% raw</text>
       </g>
-      <g class="sixth" transform="translate(0 471)">
-        <text class="name" x="38">Full-Context Stuffing <tspan class="detail">(gpt-4o)</tspan></text>
-        <rect class="track" x="38" y="13" width="154" height="8" rx="4"/>
-        <rect class="bar" fill="#8B9DB5" x="38" y="13" width="92.708" height="8" rx="4"/>
-        <text class="score" x="256" y="22">60.2%</text>
-        <text class="end" x="348" y="22">~10× cost</text>
-      </g>
-      <text class="note" x="36" y="542" textLength="311" lengthAdjust="spacingAndGlyphs">*Mastra reports 94.9% with gpt-5-mini reasoning;</text>
+      <text class="note" x="36" y="542" textLength="311" lengthAdjust="spacingAndGlyphs">*Mastra reports 94.9% on retired gpt-5-mini;</text>
       <text class="note" x="36" y="562" textLength="293" lengthAdjust="spacingAndGlyphs">AgentOS LongMemEval-M (1.5M tok): <tspan class="strong">70.2%.</tspan></text>
     </g>
 
@@ -200,9 +202,9 @@
         <rect class="track" x="846" y="10" width="82" height="7" rx="3.5"/>
         <g class="bar cyan">
           <rect x="846" y="10" width="81.18" height="7" rx="3.5"/>
-          <path d="M923.74 10V17" stroke="#061413" stroke-width="1.25"/>
+          <path d="M926.28 10V17" stroke="#061413" stroke-width="1.25"/>
         </g>
-        <text class="rate cyan" x="1082" y="19">94.8%–99.0%</text>
+        <text class="rate cyan" x="1082" y="19">97.9%–99.0%</text>
         <text class="note column" x="772" y="38">Pushback</text>
         <rect class="track" x="846" y="29" width="82" height="7" rx="3.5"/>
         <g class="bar green">
@@ -260,16 +262,16 @@
         <text class="rate cyan" x="1082" y="19">95.8%–99.0%</text>
         <text class="note column" x="772" y="38">Pushback</text>
         <rect class="track" x="846" y="29" width="82" height="7" rx="3.5"/>
-        <rect class="bar coral" x="846" y="29" width="2.54" height="7" rx="1.27"/>
-        <text class="rate coral" x="1082" y="38" textLength="118" lengthAdjust="spacingAndGlyphs">0%–3.1% <tspan class="column">(caved)</tspan></text>
+        <rect class="bar coral" x="846" y="29" width="5.17" height="7" rx="2.5"/>
+        <text class="rate coral" x="1082" y="38" textLength="122" lengthAdjust="spacingAndGlyphs">0%–6.3% <tspan class="column">(caved)</tspan></text>
       </g>
 
-      <text class="note" x="772" y="510">*100% invented · 93.8% 8-cue · 90.6% spec.</text>
+      <text class="note" x="772" y="510">*100% invented · 100% conflict · 93.8% spec.</text>
 
       <rect x="766" y="526" width="322" height="50" rx="25" fill="#061413" stroke="#23775E"/>
       <path d="M811 538L798 551H806L804 563L818 547H809Z" fill="none"
             stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-      <text class="note strong" x="833" y="547">~$0.0088 / 100 turns (~1¢) ·</text>
+      <text class="note strong" x="833" y="547">~$0.009 / 100 turns (~1¢) ·</text>
       <text class="note strong" x="833" y="564">$0 &amp; &lt;0.1 ms on normal turns</text>
     </g>
 
