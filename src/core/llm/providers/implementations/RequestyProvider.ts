@@ -34,6 +34,8 @@ import {
 } from '../../../providers/keyProbe.js';
 import { createGMIErrorFromError, GMIErrorCode } from '../../../utils/errors.js'; // Corrected import path
 import { clampMaxOutputTokens } from '../model-output-limits.js';
+import { isEffortLevel, type EffortLevel } from '../model-effort.js';
+import { isOpenAIReasoningModel, requestHasFunctionTools } from './openaiModelFamilies.js';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
 import { cheapestPricedChatModel } from './billing-probe-model.js';
 import { isReadableStream, maskCutSecretTail, parseErrorBody, readErrorStream } from '../stream-error-body.js';
@@ -48,6 +50,36 @@ const console = createContentSafeConsole('requesty_provider');
  * (https://docs.requesty.ai/api-reference/endpoint/embeddings-create, read 2026-10-25).
  */
 export const REQUESTY_DEFAULT_BASE_URL = 'https://router.requesty.ai/v1';
+
+/** The model name in a Requesty id: what follows the provider (`openai/gpt-6-luna`), or the whole of a bare one. */
+function requestyModelName(modelId: string): string {
+  return modelId.slice(modelId.indexOf('/') + 1);
+}
+
+/**
+ * The `reasoning_effort` of a call, which Requesty forwards to an OpenAI reasoning model
+ * (https://docs.requesty.ai/features/reasoning, read 2026-12-24). Undefined, so left out, for any other model, which
+ * Requesty would give a thinking budget instead, and beside function tools, with which OpenAI's Chat Completions
+ * refuses it.
+ */
+function requestyReasoningEffort(modelId: string, options: ModelCompletionOptions): EffortLevel | undefined {
+  const { effort, tools, customModelParams } = options;
+  if (!isEffortLevel(effort) || requestHasFunctionTools(tools)) return undefined;
+  const sentModel = typeof customModelParams?.model === 'string' ? customModelParams.model : modelId;
+  return isOpenAIReasoningModel(requestyModelName(sentModel)) ? effort : undefined;
+}
+
+/**
+ * Leaves out what OpenAI's Chat Completions refuses on a GPT-6 model with HTTP 400: `temperature`, `top_p`, `stop` and
+ * the sampling penalties. Requesty sends an `openai/` id through that endpoint, and its reference does not say that it
+ * drops them. Runs after custom parameters have selected the final model.
+ */
+function omitUnsupportedGpt6Controls(payload: Record<string, unknown>): void {
+  if (typeof payload.model !== 'string' || !/^gpt-6/i.test(requestyModelName(payload.model))) return;
+  for (const key of ['temperature', 'top_p', 'stop', 'presence_penalty', 'frequency_penalty']) {
+    delete payload[key];
+  }
+}
 
 /**
  * Configuration specific to the RequestyProvider.
@@ -380,6 +412,7 @@ export class RequestyProvider implements IProvider {
   ): Promise<ModelCompletionResponse> {
     this.ensureInitialized();
     const requestyMessages = this.mapToRequestyMessages(messages);
+    const reasoningEffort = requestyReasoningEffort(modelId, options);
 
     const payload: Record<string, unknown> = {
       model: modelId,
@@ -403,8 +436,10 @@ export class RequestyProvider implements IProvider {
       ...(options.tools !== undefined && { tools: options.tools }),
       ...(options.toolChoice !== undefined && { tool_choice: options.toolChoice }),
       ...(options.responseFormat?.type === 'json_object' && { response_format: { type: 'json_object' } }),
+      ...(reasoningEffort !== undefined && { reasoning_effort: reasoningEffort }),
       ...(options.customModelParams || {}),
     };
+    omitUnsupportedGpt6Controls(payload);
 
     const apiResponseData = await this.makeApiRequest<RequestyChatCompletionAPIResponse>(
       '/chat/completions',
@@ -425,6 +460,7 @@ export class RequestyProvider implements IProvider {
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     this.ensureInitialized();
     const requestyMessages = this.mapToRequestyMessages(messages);
+    const reasoningEffort = requestyReasoningEffort(modelId, options);
 
     const payload: Record<string, unknown> = {
       model: modelId,
@@ -453,8 +489,10 @@ export class RequestyProvider implements IProvider {
       ...(options.tools !== undefined && { tools: options.tools }),
       ...(options.toolChoice !== undefined && { tool_choice: options.toolChoice }),
       ...(options.responseFormat?.type === 'json_object' && { response_format: { type: 'json_object' } }),
+      ...(reasoningEffort !== undefined && { reasoning_effort: reasoningEffort }),
       ...(options.customModelParams || {}),
     };
+    omitUnsupportedGpt6Controls(payload);
 
     const abortSignal = options.abortSignal;
     if (abortSignal?.aborted) {

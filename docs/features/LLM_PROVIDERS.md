@@ -682,7 +682,10 @@ const myAgent = agent({
 });
 ```
 
-`provider: 'requesty'` without a model uses `openai/gpt-6.2-sol`.
+`provider: 'requesty'` without a model uses `openai/gpt-6.2-sol`. `effort`
+reaches the OpenAI reasoning models as `reasoning_effort`, except beside
+function tools. The GPT-6 models refuse `temperature`, `topP`, `stopSequences`
+and the penalties, so the provider leaves those out for them.
 
 ### Opper
 

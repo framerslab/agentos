@@ -8,12 +8,13 @@
  *   2. SSE streams that reach [DONE] without ever sending finish_reason.
  *   3. `/embeddings` responses missing `data` or `usage`.
  *
- * It also covers the `/models` mapping over Requesty's documented response:
+ * It also covers the request body, and the `/models` mapping over Requesty's documented response:
  * prices per token, the context window, the output limit and the capability
  * flags (https://docs.requesty.ai/api-reference/endpoint/models-list).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Readable } from 'node:stream';
+import type { ModelCompletionOptions } from '../IProvider.js';
 import { RequestyProvider } from '../implementations/RequestyProvider.js';
 
 interface MockClient {
@@ -117,6 +118,62 @@ describe('RequestyProvider response shape tolerance', () => {
     await expect(
       provider.generateEmbeddings('openai/text-embedding-3-small', ['hi']),
     ).rejects.toMatchObject({ code: 'API_RESPONSE_MALFORMED' });
+  });
+});
+
+describe('RequestyProvider requests', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const MESSAGES = [{ role: 'user' as const, content: 'hi' }];
+  const CONTROLS = { temperature: 0.2, topP: 0.9, stopSequences: ['END'], presencePenalty: 0.5, frequencyPenalty: 0.5 };
+  const SENT_CONTROLS = { temperature: 0.2, top_p: 0.9, stop: ['END'], presence_penalty: 0.5, frequency_penalty: 0.5 };
+  const TOOL = { type: 'function', function: { name: 'look_up', parameters: { type: 'object', properties: {} } } };
+
+  /** The body one call sends, streamed or read whole. */
+  async function bodyOf(modelId: string, options: ModelCompletionOptions, streamed: boolean): Promise<Record<string, unknown>> {
+    const { provider, client } = await mountProvider([CHAT_MODEL]);
+    if (streamed) {
+      client.request.mockResolvedValueOnce({ data: makeReadableSse(['data: [DONE]\n\n']) });
+      const chunks: unknown[] = [];
+      for await (const chunk of provider.generateCompletionStream(modelId, MESSAGES, options)) chunks.push(chunk);
+      expect(chunks).toHaveLength(1);
+    } else {
+      client.request.mockResolvedValueOnce({
+        data: { id: 'gen-1', object: 'chat.completion', created: 1, model: modelId, choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }] },
+      });
+      await provider.generateCompletion(modelId, MESSAGES, options);
+    }
+    return client.request.mock.calls.at(-1)![0].data;
+  }
+
+  describe.each([false, true])('streamed: %s', (streamed) => {
+    it.each(['openai/gpt-6.2-sol', 'openai/gpt-6-luna', 'azure/gpt-6-luna@swedencentral'])('sends %s none of the controls GPT-6 refuses', async (modelId) => {
+      const body = await bodyOf(modelId, { ...CONTROLS, maxTokens: 200 }, streamed);
+
+      expect(body).toMatchObject({ model: modelId, max_tokens: 200 });
+      for (const key of Object.keys(SENT_CONTROLS)) expect(body).not.toHaveProperty(key);
+    });
+
+    it.each(['openai/gpt-4o', 'anthropic/claude-haiku-5-5'])('sends %s the controls as given', async (modelId) => {
+      expect(await bodyOf(modelId, CONTROLS, streamed)).toMatchObject(SENT_CONTROLS);
+    });
+
+    it('judges the model customModelParams selects', async () => {
+      const body = await bodyOf('openai/gpt-4o', { ...CONTROLS, customModelParams: { model: 'openai/gpt-6-luna' } }, streamed);
+
+      expect(body.model).toBe('openai/gpt-6-luna');
+      expect(body).not.toHaveProperty('temperature');
+      expect(await bodyOf('openai/gpt-6-luna', { effort: 'low', customModelParams: { model: 'anthropic/claude-haiku-5-5' } }, streamed)).not.toHaveProperty('reasoning_effort');
+    });
+
+    it('forwards the effort to an OpenAI reasoning model, without tools', async () => {
+      expect(await bodyOf('openai/gpt-6-luna', { effort: 'low' }, streamed)).toHaveProperty('reasoning_effort', 'low');
+      expect(await bodyOf('openai/gpt-6-luna', { effort: 'low', tools: [TOOL] }, streamed)).not.toHaveProperty('reasoning_effort');
+      expect(await bodyOf('anthropic/claude-haiku-5-5', { effort: 'low' }, streamed)).not.toHaveProperty('reasoning_effort');
+      expect(await bodyOf('openai/gpt-6-luna', {}, streamed)).not.toHaveProperty('reasoning_effort');
+    });
   });
 });
 
