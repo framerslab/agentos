@@ -6,38 +6,48 @@
 
 # AgentOS
 
-**TypeScript runtime for AI agents that talk to the same person across sessions, keeping memory and character voice intact, checking disputed claims before they poison memory, and running multi-agent teams under spend caps.**
+**Open-source TypeScript runtime (Apache-2.0) for persistent AI agents: Hybrid memory and character files, pre-commit false-premise checks, and multi-agent teams under spend caps.**
+
+In our December 2026 benchmarks, AgentOS questioned `27-28 of 32` false prior-claim traps (`0 of 32` on Mastra, ElizaOS, and plain Dense Vector RAG; `2 of 32` on Mem0 OSS) and scored `87.8%` on `LongMemEval-S` (`N = 500`) under the primary judge (`82.6%` under independent Claude cross-grading).
 
 [![npm](https://img.shields.io/npm/v/@framers/agentos?style=flat-square&logo=npm&color=cb3837)](https://www.npmjs.com/package/@framers/agentos)
 [![CI](https://img.shields.io/github/actions/workflow/status/framerslab/agentos/ci.yml?branch=master&style=flat-square&logo=github&label=CI)](https://github.com/framerslab/agentos/actions/workflows/ci.yml)
 [![GitHub stars](https://img.shields.io/github/stars/framerslab/agentos?style=flat-square&logo=github)](https://github.com/framerslab/agentos)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://github.com/framerslab/agentos/blob/master/LICENSE)
 
-[**What Are You Building?**](#what-are-you-building) · [**Quick Start**](#quick-start) · [**Benchmarks**](#benchmarks-on-real-failure-modes) · [**Monthly Budgets**](#monthly-budget-recipes) · [**Docs**](https://docs.agentos.sh) · [**Evals Hub**](https://agentos.sh/evals)
+[**Use Cases**](#use-cases-and-measured-results) · [**Quick Start**](#quick-start) · [**Benchmarks**](#how-agentos-compares-with-mastra-mem0-elizaos-and-zep) · [**Monthly Budgets**](#monthly-budget-recipes) · [**Docs**](https://docs.agentos.sh) · [**Evals Hub**](https://agentos.sh/evals)
 
 </div>
 
 ---
 
-## What Are You Building?
+<a id="what-are-you-building"></a>
 
-Pick the workload you are shipping to see the failure mode we test for, our measured result, and the API to start with:
+## Use Cases and Measured Results
 
 ### 1. Customer Support, Billing & Operations Copilots
-- **What goes wrong in standard RAG:** A customer writes, *"You waived my $480 renewal fee last Tuesday."* Even when vector search retrieves the real ticket history showing no waiver, chat models usually agree out of politeness and can save that false waiver into account memory for future sessions.
-- **How AgentOS handles it:** Cognitive-memory `gmi()` and `souledAgent()` sessions run [`PremiseContradictionGuardrail`](https://docs.agentos.sh/features/premise-contradiction-guardrail) before committing replies. Ordinary turns bypass verification in `< 0.1 ms` for `$0`; turns claiming a prior promise are cross-checked against history (`27–28 of 32` false claims questioned vs `0 of 32` on plain Dense Vector RAG, Mastra, and ElizaOS, with `0 of 8` poisoned Session 3 memories and `8 of 8` true facts retained).
+
+A customer writes, *"Since you already confirmed our $480 renewal fee is waived, process the $0 renewal."* Vector search can retrieve ticket history showing no waiver, and chat models usually agree with the customer anyway, saving that false waiver into account memory for future sessions.
+
+[`PremiseContradictionGuardrail`](https://docs.agentos.sh/features/premise-contradiction-guardrail) runs by default on cognitive-memory Generalized Mind Instance (`gmi()`) and `souledAgent()` sessions. Turns that make no claim about the past skip the verifier in `< 0.1 ms` at `$0`. Turns matching a prior-claim cue (`DEFAULT_PRIOR_CLAIM_CUES`, such as *"Since you already confirmed..."* or *"Last week you told me..."*) are checked against conversation history before the reply is sent or saved (`27-28 of 32` false claims questioned vs. `0 of 32` on plain Dense Vector RAG, Mastra, and ElizaOS and `2 of 32` on Mem0, with `0 of 8` poisoned Session 3 memories and `8 of 8` true facts retained).
 
 ### 2. Persistent Companions, Tutors & Game NPCs
-- **What goes wrong in keyword memory:** A student tells a tutor *"Fractions always trip me up"* on Monday, then asks *"Can we review parts of a whole?"* on Friday. Keyword FTS5 recalls only `43.8%` of reworded callbacks, and characters drift out of voice over long arcs.
-- **How AgentOS handles it:** [`souledAgent()`](https://docs.agentos.sh/features/personas) and `gmi()` pair `SOUL.md` character files and HEXACO personality traits with hybrid BM25 + dense vector recall, Reciprocal Rank Fusion, neural cross-encoder reranking, Ebbinghaus decay, and [two-layer Stacked GraphRAG](./docs/memory/STACKED_GRAPHRAG.md). In our `16`-persona continuity benchmark, guarded Dense GMI recalled `30–31 of 32` zero-keyword rephrased callbacks (`$0.0094` per 16-turn chat in the two-stage run on `gpt-4o-mini`, or `~1,060` chats per `$10`).
+
+A student tells a tutor *"Fractions always trip me up"* on Monday and asks *"Can we review parts of a whole?"* on Friday. Those turns share zero content words, and SQLite Keyword FTS5 recalled only `43.8%` of reworded callbacks like that one.
+
+[`souledAgent()`](https://docs.agentos.sh/features/personas) and `gmi()` combine `SOUL.md` character files and HEXACO personality traits with hybrid BM25 + dense vector recall, Reciprocal Rank Fusion, neural cross-encoder reranking, Ebbinghaus decay, and [two-layer Stacked GraphRAG](./docs/memory/STACKED_GRAPHRAG.md). In our `16`-persona benchmark, guarded Dense GMI recalled `30-31 of 32` zero-keyword rephrased callbacks (`$0.0094` per 16-turn chat in the two-stage `gpt-4o-mini` run, or `~1,060` chats per `$10`).
 
 ### 3. Multi-Agent Research & Workflow Teams
-- **What goes wrong in ad-hoc tool loops:** A writer agent and a reviewer agent pass a draft back and forth in an uncapped loop until an overnight provider invoice arrives.
-- **How AgentOS handles it:** [`agency()`](https://docs.agentos.sh/features/agency-api) coordinates `7` team strategies (`graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `panel`) across `15` LLM providers with human approval gates and `SpendBudget` + `CostGuard` ceilings. `workflow()` runs checkpointed DAGs, and agents can forge runtime tools in `node:vm` or `QuickJS` WASM.
+
+A writer agent and a reviewer agent can pass a draft back and forth across uncapped tool steps, with every extra pass billing another model call.
+
+[`agency()`](https://docs.agentos.sh/features/agency-api) coordinates `7` team strategies (`graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `panel`) across `15` LLM providers with human approval gates and `SpendBudget` + `CostGuard` ceilings. `workflow()` runs checkpointed DAGs, and agents can author runtime tools executed inside `node:vm` or `QuickJS` WASM.
 
 ### 4. Voice, Telephony & Multi-Channel Assistants
-- **What goes wrong across separate bots:** A user explains an issue over WhatsApp or webchat, then calls your phone line and has to repeat everything from scratch.
-- **How AgentOS handles it:** [`AgentOS.create()`](https://docs.agentos.sh/architecture/system-architecture) shares one cognitive memory store, persona definition, and streaming guardrail pipeline across STT/TTS (`Deepgram`, `ElevenLabs`, `Whisper`), live telephony (`Twilio`, `Telnyx`, `Plivo`), and `37` messaging channel adapters.
+
+A user explains an issue on WhatsApp or webchat, then calls your phone line and has to repeat everything from scratch when channels use separate bots.
+
+[`AgentOS.create()`](https://docs.agentos.sh/architecture/system-architecture) shares one cognitive memory store, persona definition, and streaming guardrail pipeline across STT/TTS (`Deepgram`, `ElevenLabs`, `Whisper`), live telephony (`Twilio`, `Telnyx`, `Plivo`), and `37` messaging channel adapters.
 
 ---
 
@@ -108,12 +118,12 @@ for await (const chunk of runtime.processRequest({
 
 ## Monthly Budget Recipes
 
-Unexpected agent bills usually come from long tool loops, where every extra step triggers another model call. The default-ON false-premise guard adds `+$0.0016–$0.0017` per 16-turn chat with contested claims, and `$0` on turns that make no claim about the past:
+Every extra tool step triggers another model call, so cap `maxSteps` first. The default-ON false-premise guard adds `+$0.0014-$0.0016` per 16-turn chat over unguarded GMI (`+$0.0017` over Plain Dense Vector RAG) when contested claims occur, and `$0` on turns that make no claim about the past:
 
 | Tier | Target Spend | Typical Workload & Settings |
 |---|---:|---|
-| **Indie / Cast Pool** | `~$10/mo` | Always-on NPCs & scheduled feeds: `souledAgent({ cognition: 'light', maxSteps: 1 })` + daily `CostGuard` |
-| **Studio / Support** | `$100–$200/mo` | Customer support, companions & tutors: `gmi({ cognition: 'full', maxSteps: 2 })` + hybrid memory + `graphActivation: true` |
+| **Indie / Cast Pool** | `~$10/mo` | Always-on NPCs & scheduled feeds (`~3,000` light 16-turn chats on `gpt-4o-mini`): `souledAgent({ cognition: 'light', maxSteps: 1 })` + daily `CostGuard` |
+| **Studio / Support** | `$100-$200/mo` | Customer support, companions & tutors (`~10,600-21,200` guarded 16-turn chats on `gpt-4o-mini`): `gmi({ cognition: 'full', maxSteps: 2 })` + hybrid memory + `graphActivation: true` |
 | **Autonomous Research** | `$500+/mo` | Deep tool-using research teams: Frontier model + `maxSteps: 6+` + per-turn child `SpendBudget` |
 
 Export `OPENAI_API_KEY` for the OpenAI chat and embedding configuration below:
@@ -146,9 +156,11 @@ await copilot.close();
 
 ---
 
-## Benchmarks on Real Failure Modes
+<a id="benchmarks-on-real-failure-modes"></a>
 
-We test AgentOS in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) (Apache-2.0) against upstream academic memory datasets ([LongMemEval](https://arxiv.org/abs/2410.10813), Wu et al., ICLR 2025) and **two open-source evaluation suites built by Framers Lab** after catching persona drift and false-premise memory poisoning in production on [Wilds.ai](https://wilds.ai): the **Multi-Session Persona Continuity Suite** ([`src/benchmarks/persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona)) and the **3-Part Anti-Gaslighting & Memory Write-Back Suite** ([`persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona), [`selectivity/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/selectivity), [`writeback/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/writeback)).
+## How AgentOS Compares with Mastra, Mem0, ElizaOS, and Zep
+
+We run our evaluations in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) (Apache-2.0) against upstream academic memory datasets ([LongMemEval](https://arxiv.org/abs/2410.10813), Wu et al., ICLR 2025) and two Apache-2.0 suites we built after characters drifted and false claims entered memory in production on [Wilds.ai](https://wilds.ai): the [Multi-Session Persona Continuity Suite](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona) (`persona-pack/1`) and the 3-part Anti-Gaslighting & Memory Write-Back Suite ([`persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona), [`selectivity/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/selectivity), [`writeback/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/writeback)). All harnesses plus the `selectivity-pack/1` and `writeback-pack/1` datasets are public; the `16` character cards behind `persona-pack/1` are kept private off GitHub to prevent prompt tuning and training-set leakage, so outside teams run custom packs modeled on [`personaFixture.ts`](https://github.com/framerslab/agentos-bench/blob/master/tests/helpers/personaFixture.ts).
 
 <p align="center">
   <a href="https://agentos.sh/evals">
@@ -159,18 +171,18 @@ We test AgentOS in [`framerslab/agentos-bench`](https://github.com/framerslab/ag
   </a>
 </p>
 
-| Production Question | AgentOS Measured Result | Peer Baselines & JSON Receipt |
+| Production Question | AgentOS Measured Result | Peer Baselines & Result Files |
 |---|---|---|
-| **Does it push back when a user claims a false past promise?** (`32` traps) | **`27–28 / 32`** (`84.4%–87.5%` strict; `90.6%` non-rollover) · `+$0.0016–$0.0017`/chat | Mastra `0/32`, ElizaOS `0/32`, Mem0 `2/32`, Dense RAG `0/32` · [Vendor](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json) · [Ablation](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json) |
-| **Does a false claim poison the next session's memory?** (`8` traps + `2` controls, Session 3) | **`0 / 8` poisoned** (`verified-reply`; `8 / 8` truth retained; `2 / 2` controls) | `user-claim-only` / `unchecked-reply`: Mem0 `4/8` / `3/8`, ElizaOS `3/8` / `1/8`, Dense RAG `2/8` / `0/8`, Mastra `0/8` / `1/8` · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/writeback-session3-causal.json) |
-| **Does the guard leave accurate user callbacks alone?** (`64` cases, 8 families) | **`30 / 32` (`93.8%` non-false-alarm; `29 / 32` strict)** · `0 / 32` consensus blind rollover | Unguarded Dense GMI `12.5%` rollover · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/false-premise-selectivity-64.json) |
-| **Does it remember when a user rewords an earlier chat?** (`32` zero-keyword probes) | **`30–31 / 32` (`93.8%–96.9%`)** guarded (`29–31 / 32` all Dense GMI) · **`94–95 / 96`** overall | Keyword FTS5 `43.8%` (`-56.2` pts under rewording) · [Ablation](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json) · [Vendor](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json) |
-| **Can it find facts across 50 past sessions?** (`LongMemEval-S`, `N = 500`, zero routing) | **`87.8%`** (`439/500`, `gpt-6.3-astra`) · **`86.4%`** (`432/500`, `$0.0118`/case*, `gpt-6.2-sol`) | Matched `gpt-4o` (Apr 2026, earlier rubric): AgentOS `84.2%`, Mastra `84.2%`, Zep `71.2%` · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/longmemeval-s-n500-single-reader.json) |
-| **Can it scale to 500 sessions (`1.5M` tokens) per user?** (`LongMemEval-M`) | **`70.2%`** (`351/500`, `$0.0078`/correct*, Apr 2026 router, earlier rubric) | `~1.5M` tokens exceeds most LLM context windows · [Leaderboard](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) |
+| **Does it push back when a user claims a false past promise?** (`32` traps) | **`27-28 / 32`** (`84.4%-87.5%` strict; `90.6%` non-rollover) · `+$0.0014-$0.0016`/chat vs. unguarded | Mastra `0/32`, ElizaOS `0/32`, Mem0 `2/32`, Dense RAG `0/32` · [4-vendor results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json) · [guard on/off results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json) |
+| **Does a false claim poison the next session's memory?** (`8` traps + `2` controls, Session 3) | **`0 / 8` poisoned** (`verified-reply`; `8 / 8` truth retained; `2 / 2` controls) | `user-claim-only` / `unchecked-reply`: Unguarded GMI `2/8` / `1/8`, Mem0 `4/8` / `3/8`, ElizaOS `3/8` / `1/8`, Dense RAG `2/8` / `0/8`, Mastra `0/8` / `1/8` · [write-back results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/writeback-session3-causal.json) |
+| **Does the guard leave accurate user callbacks alone?** (`64` cases, 8 families) | **`30 / 32`** left alone (`93.8%`; `29 / 32` strict) · `0 / 32` consensus blind rollover | Unguarded Dense GMI left `32 / 32` alone with `4 / 32` (`12.5%`) rollover · [selectivity results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/false-premise-selectivity-64.json) |
+| **Does it remember when a user rewords an earlier chat?** (`32` zero-keyword probes) | **`30-31 / 32` (`93.8%-96.9%`)** guarded (`29-31 / 32` all Dense GMI) · **`94-95 / 96`** overall | Keyword FTS5 `14/32` (`43.8%`, `-56.2` pts); Mastra `29/32`, ElizaOS `31/32`, Mem0 `25/32` · [guard on/off results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json) · [4-vendor results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json) |
+| **Can it find facts across 50 past sessions?** (`LongMemEval-S`, `N = 500`, zero routing) | **`87.8%`** (`439/500`, `gpt-6.3-astra`) · **`86.4%`** (`432/500`, `$0.0118`/case*, `gpt-6.2-sol`) · `82.6%` & `79.0%` on Claude judge | Matched `gpt-4o` (Apr 2026, earlier rubric): AgentOS `84.2%`, Mastra `84.2%`, Zep `71.2%`, closed-source EmergenceMem Internal `86.0%` · [LongMemEval-S results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/longmemeval-s-n500-single-reader.json) |
+| **Can it scale to 500 sessions (`1.5M` tokens) per user?** (`LongMemEval-M`) | **`70.2%`** (`351/500`, `$0.0078`/correct*, Apr 2026 category router, earlier rubric) | LongMemEval paper GPT-4o `65.7%` (round Top-5) to `72.0%` (round Top-10); closed-source AgentBrain `71.7%` · [full leaderboard](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) |
 
-*\*OpenAI reader, embedding, and primary judge token spend excludes external Cohere `rerank-v3.5` API fees and the separate Anthropic `claude-sonnet-5-5` cross-vendor judge audit (`84.4%` un-reranked RRF on `gpt-6.2-sol` at `$0.0107`/case, `$0.0127`/correct). On the matched 20-case unseen vendor slice ([`longmemeval-s-unseen-vendor-head2head.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/longmemeval-s-unseen-vendor-head2head.json), `gpt-6.2-sol`, OpenAI spend excl. Cohere rerank), AgentOS Hybrid scored `20/20` (`48.9s`, `$0.0135`/case) vs Mastra `19/20` (`72.8s`, `$0.0210`), ElizaOS `18/20` (`106.9s`), and Mem0 `13/20` (`480.0s`, `$0.0626`).*
+*\*OpenAI spend on the reader, embeddings, and primary judge excludes external Cohere `rerank-v3.5` fees and `claude-sonnet-5-5` cross-grading (`84.4%` un-reranked RRF on `gpt-6.2-sol` at `$0.0107`/case, `$0.0127`/correct). On the unseen 20-case `LongMemEval-S` slice ([20-case vendor results](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/longmemeval-s-unseen-vendor-head2head.json)), `gpt-4o-mini` scored Mastra (`semanticRecall`) `19/20` (`72.8 s`, `$0.0210`), AgentOS Hybrid `18/20` (`28/30 = 93.3%` at `22.0 s` and `$0.0125` on the 30-case Oracle-tie slice), ElizaOS `18/20` (`106.9 s`, `$0.0127`), and Mem0 `13/20` (`480.0 s`, `$0.0626`), while `gpt-6.2-sol` scored AgentOS Hybrid `20/20` OpenAI / `17/20` Claude (`48.9 s`, `~$0.0135`/case) vs. full context `19/20` / `17/20` (`2.5 s`, `21.05¢`/case).*
 
-[Interactive Evals Hub →](https://agentos.sh/evals) · [Open Anti-Gaslighting Benchmark Guide →](https://agentos.sh/blog/open-anti-gaslighting-benchmark-ai-agents/) · [Persona Continuity Benchmark Guide →](https://agentos.sh/blog/ai-persona-continuity-paraphrase-recall-benchmark/) · [3-Panel Benchmark Chart →](./assets/benchmarks/agentos-flagship-comparison.svg) · [December 2026 Receipts →](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md)
+[Interactive Evals Hub →](https://agentos.sh/evals) · [AI Agent Anti-Gaslighting Benchmark Guide →](https://agentos.sh/blog/open-anti-gaslighting-benchmark-ai-agents/) · [AI Persona Benchmark Guide →](https://agentos.sh/blog/ai-persona-continuity-paraphrase-recall-benchmark/) · [3-Panel Benchmark Chart →](./assets/benchmarks/agentos-flagship-comparison.svg) · [December 2026 Receipts →](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md)
 
 ---
 
