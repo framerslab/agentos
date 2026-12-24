@@ -85,7 +85,7 @@ export interface IConversation {
  *   role: 'assistant',
  *   content: 'TypeScript is a typed superset of JavaScript...',
  *   timestamp: Date.now(),
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   usage: { promptTokens: 10, completionTokens: 50, totalTokens: 60 }
  * };
  * ```

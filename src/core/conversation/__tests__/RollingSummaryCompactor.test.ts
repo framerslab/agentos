@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import { MessageRole, type ConversationMessage } from '../ConversationMessage';
-import { maybeCompactConversationMessages, type RollingSummaryCompactionConfig } from '../RollingSummaryCompactor';
+import type { ModelCompletionOptions } from '../../llm/providers/IProvider';
+import {
+  DEFAULT_ROLLING_SUMMARY_COMPACTION_CONFIG,
+  maybeCompactConversationMessages,
+  type RollingSummaryCompactionConfig,
+} from '../RollingSummaryCompactor';
 
 const CONFIG: RollingSummaryCompactionConfig = {
   enabled: true,
@@ -269,5 +274,41 @@ describe('maybeCompactConversationMessages', () => {
 
     expect(second.summarized).toEqual([['m2', 'm3', 'm4', 'm5', 'm6']]);
     expect(second.state).toMatchObject({ summaryUptoTimestamp: 10, headMessagesToKeep: 2 });
+  });
+});
+
+describe('the compaction call', () => {
+  /** The model and the options one pass sends its call with, under `config`. */
+  async function callOf(config: Partial<RollingSummaryCompactionConfig>): Promise<{ modelId: string; options: ModelCompletionOptions }> {
+    const calls: Array<{ modelId: string; options: ModelCompletionOptions }> = [];
+    await maybeCompactConversationMessages({
+      messages: Array.from({ length: 20 }, (_, index) => message(`m${index}`, index + 1)),
+      sessionMetadata: {},
+      config: { ...DEFAULT_ROLLING_SUMMARY_COMPACTION_CONFIG, enabled: true, minMessagesToSummarize: 1, ...config },
+      now: 100_000,
+      llmCaller: async ({ modelId, options }) => {
+        calls.push({ modelId, options });
+        return JSON.stringify({ summary_markdown: '- Notes.', memory_json: {} });
+      },
+    });
+    expect(calls).toHaveLength(1);
+    return calls[0];
+  }
+
+  it.each([
+    ['gpt-6-luna', {}],
+    ['openai/gpt-6-luna', { modelId: 'openai/gpt-6-luna' }],
+  ])('asks the default model, %s, for low effort and leaves room for its reasoning beside the 900-token summary', async (named, config) => {
+    const { modelId, options } = await callOf(config);
+
+    expect(modelId).toBe(named);
+    expect(options).toMatchObject({ effort: 'low', maxTokens: 900 + 1024, responseFormat: { type: 'json_object' } });
+  });
+
+  it.each(['openai/gpt-4o-mini', 'claude-haiku-5-5', 'gpt-6.3-astra'])('sends %s, a model the host names, the cap as set and no effort', async (modelId) => {
+    const { options } = await callOf({ modelId });
+
+    expect(options.maxTokens).toBe(900);
+    expect(options).not.toHaveProperty('effort');
   });
 });

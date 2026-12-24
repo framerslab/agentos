@@ -34,7 +34,7 @@ import { listedErrorFields, providerName, safePath } from '../core/logging/event
 import { isCallMask } from './runtime/pool/redact.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 import type { ModelCompletionOptions } from '../core/llm/providers/IProvider.js';
-import { OPENAI_DEFAULT_TEXT_MODEL } from '../core/llm/providers/implementations/openaiModelFamilies.js';
+import { OPENAI_DEFAULT_TEXT_MODEL, openAILowEffort, openAIReasoningRoom } from '../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { AgentCallRecord, AgencyTraceEvent } from './types.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
@@ -469,8 +469,8 @@ export interface GenerateTextOptions {
   provider?: string;
   /**
    * Model identifier.  Accepted in two formats:
-   * - Plain model name (e.g. `"gpt-4o"`) when `provider` is also set. Preferred.
-   * - `"provider:model"` combined string (e.g. `"openai:gpt-4o"`).
+   * - Plain model name (e.g. `"gpt-6.2-sol"`) when `provider` is also set. Preferred.
+   * - `"provider:model"` combined string (e.g. `"openai:gpt-6.2-sol"`).
    *
    * Either `provider` or `model` (or an API key env var for auto-detection) is required.
    */
@@ -798,7 +798,7 @@ export interface GenerateTextOptions {
    *   provider: 'anthropic',
    *   prompt: 'Hello',
    *   fallbackProviders: [
-   *     { provider: 'openai', model: 'gpt-4o-mini' },
+   *     { provider: 'openai', model: 'gpt-6-luna' },
    *     { provider: 'openrouter' },
    *   ],
    * });
@@ -1492,7 +1492,8 @@ export async function createPlan(
 ): Promise<Plan | undefined> {
   const systemPrompt = config?.systemPrompt ?? DEFAULT_PLANNING_SYSTEM_PROMPT;
   const temperature = config?.temperature ?? 0.2;
-  const maxTokens = config?.maxTokens ?? 2048;
+  // The plan's own room; a GPT-6 model gets more for the reasoning that shares it.
+  const maxTokens = config?.maxTokens ?? openAIReasoningRoom(modelId, 2048).maxTokens;
   const requestTimeout = config?.requestTimeout;
   const inheritedParams = planningModelParams(config?.customModelParams);
 
@@ -2076,6 +2077,7 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
  * // => [{ provider: 'openai', model: 'gpt-6.3-astra' }, { provider: 'openrouter', model: 'openai/gpt-6.3-astra', effort: 'low' }, ...]
+ * // A leg on a GPT-6 default (Requesty's) carries `effort: 'low'` and `maxTokensHeadroom: 1024`.
  * ```
  */
 export function buildFallbackChain(
@@ -2122,10 +2124,13 @@ export function buildFallbackChain(
     });
   }
   // The other keyed text providers, in auto-detection order, each on its
-  // provider's default text model.
+  // provider's default text model. Requesty's is a GPT-6 model, whose reasoning
+  // shares the caller's budget, so its leg is bounded as the ones above are.
   for (const { provider, envKey } of KEYED_FALLBACK_TAIL) {
     const model = PROVIDER_DEFAULTS[provider]?.text;
-    if (process.env[envKey] && excludeProvider !== provider && model) chain.push({ provider, model });
+    if (!process.env[envKey] || excludeProvider === provider || !model) continue;
+    const low = openAILowEffort(model);
+    chain.push({ provider, model, ...(low.effort ? { ...low, maxTokensHeadroom: 1024 } : {}) });
   }
 
   return chain;
@@ -2732,7 +2737,7 @@ function buildHelperToolExecutionContext(
  * ```ts
  * const result = await generateText({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   prompt: 'Summarise the history of the Roman Empire in two sentences.',
  * });
  * console.log(result.text);
@@ -4325,8 +4330,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // Preserve the REMAINING resolved chain (entries AFTER the current
             // fb; `attempt` is 1-indexed so slice(attempt) drops fb and all
             // already-tried entries). This stops the recursion from rebuilding
-            // the default cheap chain (which includes gpt-4o-mini) when a
-            // fallback hop also fails — so an explicit frontier-only chain
+            // the default chain when a fallback hop also fails — so an explicit frontier-only chain
             // (e.g. [gpt-6.3-astra, openrouter:openai/gpt-6.3-astra]) is honored
             // end-to-end. The final entry passes [] -> explicit opt-out -> throw.
             // When the leg walks these entries and every one fails, it throws a

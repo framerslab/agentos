@@ -51,6 +51,39 @@ describe('StructuredOutputManager', () => {
     expect(JSON.stringify(warn.mock.calls)).not.toContain(sentinel);
   });
 
+  it('generates on gpt-6.2-sol when neither the host nor the call names a model', async () => {
+    const llmProviderManager = createMockLLMProvider({ content: '{"name":"Ada"}' });
+    const manager = new StructuredOutputManager({ llmProviderManager });
+
+    await manager.generate({
+      prompt: 'Return a name', schema: { type: 'object', properties: { name: { type: 'string' } } }, schemaName: 'Name', strategy: 'json_mode', maxRetries: 0,
+    });
+
+    const provider = llmProviderManager.getProvider('openai') as unknown as { generateCompletion: ReturnType<typeof vi.fn> };
+    expect(provider.generateCompletion.mock.calls[0][0]).toBe('gpt-6.2-sol');
+  });
+
+  it('gives the default model room for its reasoning beside the cap a call names for the JSON, and no other model', async () => {
+    const llmProviderManager = createMockLLMProvider({ content: '{"name":"Ada"}' });
+    const manager = new StructuredOutputManager({ llmProviderManager });
+    const provider = llmProviderManager.getProvider('openai') as unknown as { generateCompletion: ReturnType<typeof vi.fn> };
+    const request = {
+      prompt: 'Return a name', schema: { type: 'object', properties: { name: { type: 'string' } } } as JSONSchema, schemaName: 'Name',
+      strategy: 'json_mode' as const, maxRetries: 0, maxTokens: 300,
+    };
+
+    await manager.generate(request);
+    await manager.generate({ ...request, modelId: 'gpt-4.1' });
+    await manager.generate({ ...request, modelId: 'gpt-6.3-astra' });
+
+    const [onDefault, ...onNamed] = provider.generateCompletion.mock.calls.map((call) => call[2] as Record<string, unknown>);
+    expect(onDefault).toMatchObject({ maxTokens: 300 + 1024, effort: 'low' });
+    for (const options of onNamed) {
+      expect(options.maxTokens).toBe(300);
+      expect(options).not.toHaveProperty('effort');
+    }
+  });
+
   describe('JSON Schema Validation', () => {
     let manager: StructuredOutputManager;
 

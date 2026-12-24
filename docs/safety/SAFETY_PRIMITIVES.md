@@ -63,7 +63,7 @@ const breaker = new CircuitBreaker({
 
 try {
   const response = await breaker.execute(async () => {
-    return await openai.chat.completions.create({ model: 'gpt-4o-mini', messages });
+    return await openai.chat.completions.create({ model: 'gpt-6-luna', messages });
   });
 } catch (err) {
   if (err instanceof CircuitOpenError) {

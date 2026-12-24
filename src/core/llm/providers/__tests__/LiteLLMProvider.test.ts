@@ -87,7 +87,7 @@ describe('LiteLLMProvider', () => {
 
       expect(provider.isInitialized).toBe(true);
       expect(provider.providerId).toBe('litellm');
-      expect(provider.defaultModelId).toBe('gpt-4o-mini');
+      expect(provider.defaultModelId).toBe('gpt-6-luna');
     });
 
     it('uses custom default model', async () => {

@@ -234,7 +234,7 @@ export interface PromptComponents {
  * @interface ModelTargetInfo
  */
 export interface ModelTargetInfo {
-  /** Unique identifier of the target model (e.g., "gpt-4o", "ollama/llama3"). */
+  /** Unique identifier of the target model (e.g., "gpt-6.2-sol", "ollama/llama3"). */
   modelId: string;
   /** Identifier of the provider hosting the model (e.g., "openai", "ollama"). */
   providerId: string;

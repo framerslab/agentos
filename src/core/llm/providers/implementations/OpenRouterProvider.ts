@@ -35,7 +35,7 @@ import {
 import { createGMIErrorFromError, GMIErrorCode } from '../../../utils/errors.js'; // Corrected import path
 import { clampMaxOutputTokens } from '../model-output-limits.js';
 import { isEffortLevel, type EffortLevel } from '../model-effort.js';
-import { GPT_6_3_ASTRA_MODELS, isOpenAIReasoningModel, openAiReasoningContextWindow } from './openaiModelFamilies.js';
+import { GPT_6_3_ASTRA_MODELS, isOpenAIReasoningModel, openAIReasoningRoom, openAiReasoningContextWindow } from './openaiModelFamilies.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../errors/errorCodes.js';
 import { stripGeminiOnlyParams } from '../openrouter-only-params';
 import { baseUrlCredentials, redactUrlSecrets } from '../url-secrets.js';
@@ -214,11 +214,15 @@ function openRouterOpenAIModelId(slug: string): string | undefined {
   return /^~?openai\/([^:]+)/i.exec(slug)?.[1]?.toLowerCase();
 }
 
-/** Apply the upstream restrictions after custom parameters have selected the final model. */
+/**
+ * Leaves out what no host of a GPT-6 model takes, after custom parameters have selected the final model. Beside a strict
+ * schema, which is routed only to hosts that support every parameter sent, one of these is answered with HTTP 404 "No
+ * endpoints found that can handle the requested parameters" (`openai/gpt-6-luna` with a temperature, a stop sequence or
+ * `top_p`, called on 2026-12-24).
+ */
 function omitUnsupportedOpenAIControls(payload: Record<string, unknown>): void {
   if (typeof payload.model !== 'string') return;
-  const id = openRouterOpenAIModelId(payload.model);
-  if (!id || (id !== 'gpt-6.2-sol' && !GPT_6_3_ASTRA_MODELS.includes(id))) return;
+  if (!openRouterOpenAIModelId(payload.model)?.startsWith('gpt-6')) return;
   for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
     delete payload[key];
   }
@@ -880,7 +884,7 @@ export class OpenRouterProvider implements IProvider {
       // Then clamp to the model's output ceiling so a request sized for a
       // flagship model is not rejected when routed to a lower-ceiling OpenAI
       // model (e.g. openai/gpt-4o caps at 16384, not 32000).
-      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? 4096,
+      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? openAIReasoningRoom(modelId, 4096).maxTokens,
       ...(options.presencePenalty !== undefined && { presence_penalty: options.presencePenalty }),
       ...(options.frequencyPenalty !== undefined && { frequency_penalty: options.frequencyPenalty }),
       ...(options.stopSequences !== undefined && { stop: options.stopSequences }),
@@ -1125,7 +1129,7 @@ export class OpenRouterProvider implements IProvider {
       // Then clamp to the model's output ceiling so a request sized for a
       // flagship model is not rejected when routed to a lower-ceiling OpenAI
       // model (e.g. openai/gpt-4o caps at 16384, not 32000).
-      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? 4096,
+      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? openAIReasoningRoom(modelId, 4096).maxTokens,
       ...(options.presencePenalty !== undefined && { presence_penalty: options.presencePenalty }),
       ...(options.frequencyPenalty !== undefined && { frequency_penalty: options.frequencyPenalty }),
       ...(options.stopSequences !== undefined && { stop: options.stopSequences }),

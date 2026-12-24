@@ -8,7 +8,7 @@
  * Key Responsibilities:
  * - Dynamically loading and initializing configured provider instances (e.g., OpenAI, OpenRouter, Ollama).
  * - Providing a unified interface to access specific providers or the default provider.
- * - Mapping model IDs to their respective providers, especially for prefixed model IDs (e.g., "openai/gpt-4o").
+ * - Mapping model IDs to their respective providers, especially for prefixed model IDs (e.g., "openai/gpt-6.2-sol").
  * - Caching and serving lists of all available models across all configured and enabled providers.
  * - Offering methods to retrieve detailed information (`ModelInfo`) for specific models.
  *
@@ -337,10 +337,10 @@ export class AIModelProviderManager {
    * 1. A `vendor/model` id goes to the default provider when the default is a gateway that pins a vendor's endpoint
    *    by such an id ({@link VENDOR_PINNING_GATEWAYS}, Opper), before any catalog: with Opper the default,
    *    `anthropic/claude-sonnet-4-6` goes to Opper and never to Anthropic's provider with its key, and
-   *    `openai/gpt-4o-mini` goes to Opper though OpenRouter's catalog lists it. GMI routes such an id the same way.
+   *    `openai/gpt-6-luna` goes to Opper though OpenRouter's catalog lists it. GMI routes such an id the same way.
    * 2. An id several catalogs list goes to the default provider when the default lists it (OpenAI and Opper both
-   *    list `gpt-4o`; with Opper the default, `gpt-4o` goes to Opper), else to the first-registered provider that
-   *    lists it.
+   *    list `gpt-6-luna`; with Opper the default, `gpt-6-luna` goes to Opper), else to the first-registered provider
+   *    that lists it.
    * 3. A provider whose default model is the id.
    * 4. A `vendor/model` id whose prefix is a served provider's id goes to that provider.
    * 5. The default provider.

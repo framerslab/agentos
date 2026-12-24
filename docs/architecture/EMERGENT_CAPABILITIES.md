@@ -744,7 +744,7 @@ const wrapped = wrapForgeTool({
   agentId: 'agent-1',
   sessionId: 'session-1',
   scope: 'medical',  // optional; propagated onto every CapturedForge
-  author: { provider: 'openai', model: 'gpt-4o' },  // optional; the model the agent runs on, as asked for
+  author: { provider: 'openai', model: 'gpt-6.2-sol' },  // optional; the model the agent runs on, as asked for
   capture: record => {
     stats.recordAttempt(record.approved, record.confidence, record.name, record.errorReason);
     // record.trace is this attempt's trace, the object onForgeTrace receives:
@@ -815,8 +815,8 @@ const agentos = await AgentOS.create({
   emergentConfig: {
     maxSessionTools: 10,
     sandboxTimeoutMs: 5000,
-    judgeModel: 'gpt-4o-mini',
-    promotionJudgeModel: 'gpt-4o',
+    judgeModel: 'gpt-6-luna',
+    promotionJudgeModel: 'gpt-6.2-sol',
   },
 });
 
@@ -968,8 +968,8 @@ const outcome = await otherEngine.syncPersistedTool(imported);
     sandboxMemoryMB: 128,          // Nominal budget; node:vm reports heap delta only
 
     // Judge configuration
-    judgeModel: 'gpt-4o-mini',    // Model for creation reviews
-    promotionJudgeModel: 'gpt-4o', // Model for promotion panels
+    judgeModel: 'gpt-6-luna',    // Model for creation reviews
+    promotionJudgeModel: 'gpt-6.2-sol', // Model for promotion panels
 
     // Promotion criteria
     promotionThreshold: {

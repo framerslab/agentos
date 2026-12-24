@@ -15,6 +15,7 @@
  * - EmergentTool: Unified shape for any runtime-created tool
  */
 
+import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { JSONSchemaObject } from '../../core/tools/ITool.js';
 import type { SelfImprovementConfig, SelfImprovementOverrides } from './SelfImprovementConfig.js';
 import type { ForgedCodeExecutor } from './executor/types.js';
@@ -1048,14 +1049,14 @@ export interface EmergentConfig {
   /**
    * Model ID used by the single LLM judge at forge time ({@link CreationVerdict}).
    * Should be a fast, cost-efficient model — correctness is handled by test cases.
-   * @default "gpt-4o-mini"
+   * @default "gpt-6-luna"
    */
   judgeModel: string;
 
   /**
    * Model ID used by both reviewers in the multi-reviewer promotion panel
    * ({@link PromotionVerdict}). Should be a more capable model than `judgeModel`.
-   * @default "gpt-4o"
+   * @default "gpt-6.2-sol"
    */
   promotionJudgeModel: string;
 
@@ -1141,8 +1142,8 @@ export const DEFAULT_EMERGENT_CONFIG: Readonly<EmergentConfig> = {
     uses: 5,
     confidence: 0.8,
   },
-  judgeModel: 'gpt-4o-mini',
-  promotionJudgeModel: 'gpt-4o',
+  judgeModel: OPENAI_SMALL_TEXT_MODEL,
+  promotionJudgeModel: OPENAI_GENERAL_TEXT_MODEL,
 } as const;
 
 /**

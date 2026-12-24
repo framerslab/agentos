@@ -29,7 +29,7 @@ const MODEL_IDS = [
   'gpt-6.3-astra', 'gpt-6.3-astra-healthcare',
   'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra',
   'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol',
-  'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.1',
+  'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.1',
   'o3', 'o4-mini', 'o3-mini', 'o3-pro', 'o1-mini', 'gpt-5-pro', 'gpt-5.3-chat-latest',
   'gpt-4o', 'gpt-4o-2024-05-13', 'gpt-4.1-nano', 'chatgpt-4o-latest', 'gpt-4', 'text-embedding-3-large',
 ];
@@ -107,56 +107,45 @@ describe('OpenAI model catalog mapping', () => {
     // Every GPT-6 tool call, streamed or not, goes to /v1/responses.
     expect(toolCapable).toEqual(expect.arrayContaining([
       'gpt-6.3-astra', 'gpt-6.3-astra-healthcare',
-      'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.5', 'o3', 'gpt-4o',
+      'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.5', 'gpt-4o',
     ]));
     // Responses-only models list as chat only.
-    for (const id of ['o3-pro', 'gpt-5-pro']) {
-      expect(toolCapable).not.toContain(id);
-    }
+    expect(toolCapable).not.toContain('gpt-5.5-pro');
   });
 
   it('grants vision to image-capable reasoning models', async () => {
     expect((await provider.getModelInfo('gpt-6-astra'))!.capabilities).toContain('vision_input');
     expect((await provider.getModelInfo('gpt-6.2-sol'))!.capabilities).toContain('vision_input');
-    expect((await provider.getModelInfo('o3'))!.capabilities).toContain('vision_input');
+    expect((await provider.getModelInfo('gpt-5.5'))!.capabilities).toContain('vision_input');
   });
 
   it('lists Responses-only GPT-5 models as chat only', async () => {
-    expect((await provider.getModelInfo('gpt-5-pro'))!.capabilities).toEqual(['chat']);
+    expect((await provider.getModelInfo('gpt-5.5-pro'))!.capabilities).toEqual(['chat']);
   });
 
-  it('leaves out o-series ids it cannot call or price', async () => {
-    // o3-pro is Responses-only and o1-mini has no price row, so listing them
-    // would offer a model that fails when called or one that meters as free.
+  it('leaves out an o-series id it cannot price', async () => {
+    // o1-mini has no price row, so listing it would offer a model that meters as free.
     const ids = (await provider.listAvailableModels()).map(m => m.modelId);
-    expect(ids).not.toContain('o3-pro');
     expect(ids).not.toContain('o1-mini');
-    expect(ids).toEqual(expect.arrayContaining(['o3']));
   });
 
   it('leaves out the models OpenAI has shut down, even when a listing names them', async () => {
-    // OpenAI shut down o3-mini, o4-mini, gpt-4.1-nano, gpt-4 and the
-    // gpt-4o-2024-05-13 snapshot on 2026-10-23, gpt-5.3-chat-latest on
-    // 2026-08-10 and chatgpt-4o-latest on 2026-02-17: a call to any of them
-    // answers 404.
+    // OpenAI shut down o3, o3-pro and gpt-5-pro on 2026-12-11, o3-mini,
+    // o4-mini, gpt-4.1-nano, gpt-4 and the gpt-4o-2024-05-13 snapshot on
+    // 2026-10-23, gpt-5.3-chat-latest on 2026-08-10 and chatgpt-4o-latest on
+    // 2026-02-17: a call to any of them answers 404.
     const ids = (await provider.listAvailableModels()).map(m => m.modelId);
-    for (const retired of ['o3-mini', 'o4-mini', 'gpt-4.1-nano', 'chatgpt-4o-latest', 'gpt-4o-2024-05-13', 'gpt-4', 'gpt-5.3-chat-latest']) {
+    for (const retired of ['o3', 'o3-pro', 'gpt-5-pro', 'o3-mini', 'o4-mini', 'gpt-4.1-nano', 'chatgpt-4o-latest', 'gpt-4o-2024-05-13', 'gpt-4', 'gpt-5.3-chat-latest']) {
       expect(ids).not.toContain(retired);
       expect(await provider.getModelInfo(retired)).toBeUndefined();
     }
     // A model with a shutdown day still to come is listed until that day.
-    expect(ids).toEqual(expect.arrayContaining(['o3', 'gpt-5-pro', 'gpt-5.1', 'gpt-4o']));
+    expect(ids).toEqual(expect.arrayContaining(['gpt-5.1', 'gpt-4o']));
   });
 
   it('gives reasoning models a context window', async () => {
     expect((await provider.getModelInfo('gpt-6-astra'))!.contextWindowSize).toBe(1050000);
     expect((await provider.getModelInfo('gpt-5.4-mini'))!.contextWindowSize).toBe(400000);
-    expect((await provider.getModelInfo('o3'))!.contextWindowSize).toBe(200000);
-  });
-
-  it('includes the o-series in the listing', async () => {
-    const ids = (await provider.listAvailableModels()).map(m => m.modelId);
-    expect(ids).toEqual(expect.arrayContaining(['o3']));
   });
 
   it('reports ModelInfo prices per 1M tokens', async () => {
@@ -230,10 +219,8 @@ describe('OpenAI model catalog mapping', () => {
       pricePer1MTokensInput: 1,
       pricePer1MTokensOutput: 5,
     });
-    expect(await provider.getModelInfo('gpt-5-pro')).toMatchObject({
-      pricePer1MTokensInput: 15,
-      pricePer1MTokensOutput: 120,
-    });
+    // OpenAI has shut gpt-5-pro down, so it is priced only for a usage record.
+    expect(openAIModelPricing('gpt-5-pro')).toEqual({ input: 0.015, output: 0.12 });
   });
 
   it('keeps a snapshot that has its own row off the alias rate', () => {

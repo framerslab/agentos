@@ -69,7 +69,7 @@ const tutor: IPersonaDefinition = {
   version: '1.0.0',
   baseSystemPrompt: 'You are a patient programming tutor.',
   defaultProviderId: 'openai',
-  defaultModelId: 'gpt-4o-mini',
+  defaultModelId: 'gpt-6-luna',
   sentimentTracking: {
     enabled: true,
     presets: [
@@ -128,7 +128,7 @@ export interface MetaPromptDefinition {
   modelId?: string;
   /** Provider override (falls back to persona.defaultProviderId, then the GMI's default provider). */
   providerId?: string;
-  /** Max tokens for the metaprompt response. Default 512. */
+  /** Max tokens for the metaprompt response. Default 512; a GPT-6 model gets as many again, at least 1,024, for its reasoning. */
   maxOutputTokens?: number;
   /** Sampling temperature. Default 0.3 for consistent state edits. */
   temperature?: number;
@@ -319,7 +319,7 @@ The merge logic ([`mergeMetapromptPresets()`](https://github.com/framerslab/agen
 sentimentTracking: {
   enabled: true,
   method: 'lexicon_based' | 'llm' | 'trained_classifier',
-  modelId: 'gpt-4o-mini',
+  modelId: 'gpt-6-luna',
   providerId: 'openai',
   historyWindow: 10,
   frustrationThreshold: -0.3,
@@ -462,7 +462,7 @@ const tutor: IPersonaDefinition = {
   version: '1.0.0',
   baseSystemPrompt: 'You are a patient programming tutor. Confirm understanding after each concept.',
   defaultProviderId: 'openai',
-  defaultModelId: 'gpt-4o-mini',
+  defaultModelId: 'gpt-6-luna',
 
   // Adaptive surface 1: opt-in sentiment with three event-based presets
   sentimentTracking: {
@@ -571,7 +571,7 @@ The defaults out of the box are: sentiment off, drift off, no metaprompts define
 
 ### Cost math worked out
 
-Concrete example. Take a tutor agent running on `gpt-4o-mini` (Oct-2024 prices: $0.150 per 1M input tokens, $0.600 per 1M output tokens), configured with:
+Concrete example. Take a tutor agent running on `gpt-6-luna` (December 2026 prices: $0.10 per 1M input tokens, $0.50 per 1M output tokens), configured with:
 
 - `sentimentTracking: { enabled: true, presets: ['frustration_recovery', 'confusion_clarification', 'satisfaction_reinforcement'] }`, scored by a `StatisticalUtilityAI`
 - One `turn_interval` self-trait-adjustment metaprompt with `intervalTurns: 5`
@@ -582,11 +582,11 @@ Over 1000 user turns:
 |---|---|---|---|
 | Regular completions (your existing baseline) | 1000 | varies | (your baseline) |
 | Sentiment scoring (a word lexicon, in code) | 0 LLM calls | — | $0 |
-| `gmi_self_trait_adjustment` firing every 5 turns | 200 | 1500 in / 400 out | $0.045 + $0.048 = **$0.093** |
-| Event-based presets (frustrated, confused and satisfied turns; say ~5% of turns) | ~50 | 1500 in / 400 out | $0.011 + $0.012 = **$0.023** |
-| **Total adaptive overhead** | **~250 extra LLM calls** | | **~$0.12 per 1000 turns** |
+| `gmi_self_trait_adjustment` firing every 5 turns | 200 | 1500 in / 400 out | $0.030 + $0.040 = **$0.070** |
+| Event-based presets (frustrated, confused and satisfied turns; say ~5% of turns) | ~50 | 1500 in / 400 out | $0.0075 + $0.010 = **$0.018** |
+| **Total adaptive overhead** | **~250 extra LLM calls** | | **~$0.09 per 1000 turns** |
 
-Score sentiment with the runtime's default `LLMUtilityAI` instead and you add 1000 small classification calls (~200 in / 100 out each) at ~$0.030 + $0.060 = **$0.09** more per 1000 turns. Swap `gpt-4o-mini` for `gpt-4o` (10x the unit price) and the same overhead becomes ~$1.20 per 1000 turns.
+Score sentiment with the runtime's default `LLMUtilityAI` instead and you add 1000 small classification calls (~200 in / 100 out each) at ~$0.020 + $0.050 = **$0.07** more per 1000 turns. Swap `gpt-6-luna` for `gpt-6.2-sol` (20x the unit price) and the same overhead becomes ~$1.75 per 1000 turns. Both models bill any reasoning they do as output, on top of these figures.
 
 The order of magnitude: with statistical sentiment scoring and a 5-turn self-reflection cadence, adaptive overhead lands at roughly **5-15% of a turn's regular cost on a cheap model**, **0.5-1.5% on a frontier model**, and **0%** if you disable both surfaces.
 

@@ -28,7 +28,7 @@
  *
  * const vision = new LLMVisionAdapter({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   prompt: 'Describe this image for a RAG search index.',
  * });
  *

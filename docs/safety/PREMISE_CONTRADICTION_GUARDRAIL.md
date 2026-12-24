@@ -77,7 +77,7 @@ import { gmi } from '@framers/agentos';
 // Enabled automatically when cognitive memory is active:
 const assistant = gmi({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   instructions: 'You are a grounded, observant companion who remembers past sessions.',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
 });
@@ -94,19 +94,19 @@ Customize defaults or opt out with `premiseGuard`:
 // Tune options (or opt in on a runtime: 'gmi' agent with cognitive memory off):
 const tuned = gmi({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
   premiseGuard: {
     mode: 'flag',
     minConfidence: 0.85,
-    llm: { model: 'gpt-4o-mini', timeoutMs: 5000 },
+    llm: { model: 'gpt-6-luna', timeoutMs: 5000 },
   },
 });
 
 // Opt out explicitly:
 const unguarded = gmi({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
   premiseGuard: false,
 });
@@ -129,7 +129,7 @@ import {
 
 const premiseGuard = new PremiseContradictionGuardrail({
   mode: 'sanitize',
-  llm: { provider: 'openai', model: 'gpt-4o-mini' },
+  llm: { provider: 'openai', model: 'gpt-6-luna' },
 });
 
 const agentos = await AgentOS.create({
@@ -170,7 +170,7 @@ import {
 const auditGuard = new PremiseContradictionGuardrail({
   mode: 'flag',
   triggerMode: 'cue-gated',
-  checker: createLlmPremiseChecker({ provider: 'openai', model: 'gpt-4o-mini' }),
+  checker: createLlmPremiseChecker({ provider: 'openai', model: 'gpt-6-luna' }),
 });
 
 // Custom verifier callback
@@ -282,7 +282,7 @@ If an earlier Phase-1 redactor has already emitted a recognized bracketed `[...R
 |---|---|---|---|
 | `provider` | `string` | Resolved via `resolveJudgeLlm` | LLM provider ID for verification. |
 | `model` | `string` | Resolved via `resolveJudgeLlm` | Verifier model ID. |
-| `effort` | `string` | Resolved via `resolveJudgeLlm` | Optional reasoning effort hint for reasoning models. |
+| `effort` | `string` | Resolved via `resolveJudgeLlm` | Optional reasoning effort hint for reasoning models. A GPT-6 model you name without one runs at `low`, with as many tokens again as the guard's own cap, at least 1,024, for its reasoning. If you name a cap and no effort, the cap is sent as given and the model runs at its own default effort: name both to size a small cap. |
 | `apiKey` | `string` | Env key | Optional explicit API key override. |
 | `baseUrl` | `string` | Provider default | Optional custom endpoint base URL. |
 | `temperature` | `number` | Omitted | Omitted by default so reasoning and provider-managed models use valid defaults. |

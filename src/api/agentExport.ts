@@ -28,7 +28,7 @@
  * import { agent } from '@framers/agentos';
  * import { exportAgentConfigJSON, importAgentFromJSON } from '@framers/agentos/api/agentExport';
  *
- * const myAgent = agent({ provider: 'openai', model: 'gpt-4o', instructions: 'Be helpful.' });
+ * const myAgent = agent({ provider: 'openai', model: 'gpt-6.2-sol', instructions: 'Be helpful.' });
  * const json = exportAgentConfigJSON(myAgent);
  *
  * // Later, in another process; the redacted key resolves from OPENAI_API_KEY there:

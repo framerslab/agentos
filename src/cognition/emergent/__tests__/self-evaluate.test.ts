@@ -8,9 +8,10 @@
  *  4. Adjust a non-personality parameter (temperature)
  *  5. Delegate personality adjustment to AdaptPersonalityTool
  *  6. Generate a report with averages and adjustments
+ *  7. Send the judge the output cap and effort its model needs
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { SelfEvaluateTool, type SelfEvaluateDeps } from '../SelfEvaluateTool.js';
 import { AdaptPersonalityTool } from '../AdaptPersonalityTool.js';
 import type { ToolExecutionContext } from '../../../core/tools/ITool.js';
@@ -464,5 +465,64 @@ describe('SelfEvaluateTool', () => {
     expect(second.success).toBe(true);
     expect(runtimeParams.get('temperature')).toBe(0.6);
     expect(second.output.previousValue).toBe(0.4);
+  });
+});
+
+describe('the evaluation call on the cheap default of the detected provider', () => {
+  /** Every variable auto-detection reads for a text model. */
+  const DETECTED = [
+    'OPENROUTER_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
+    'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY',
+    'OLLAMA_BASE_URL',
+  ];
+
+  beforeEach(() => {
+    vi.mocked(generateText).mockClear();
+    for (const name of DETECTED) vi.stubEnv(name, '');
+    // No CLI provider is found on an empty PATH.
+    vi.stubEnv('PATH', '');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** The options the tool's one judge call was sent with. */
+  async function judgeCall(evaluationModel?: string): Promise<Record<string, unknown>> {
+    const tool = new SelfEvaluateTool(
+      makeDeps({ config: { autoAdjust: false, adjustableParams: [], maxEvaluationsPerSession: 5, evaluationModel } }),
+    );
+    const result = await tool.execute(
+      { action: 'evaluate', response: 'Paris is the capital.', query: 'Capital of France?' },
+      makeContext({ correlationId: `judge-call-${evaluationModel ?? 'default'}` }),
+    );
+    expect(result.success).toBe(true);
+    const calls = vi.mocked(generateText).mock.calls;
+    expect(calls).toHaveLength(1);
+    return calls[0][0] as unknown as Record<string, unknown>;
+  }
+
+  it.each([
+    ['OPENAI_API_KEY', 'openai:gpt-6-luna'],
+    ['OPENROUTER_API_KEY', 'openrouter:openai/gpt-6-luna'],
+    ['REQUESTY_API_KEY', 'requesty:openai/gpt-6-luna'],
+    ['OPPER_API_KEY', 'opper:gpt-6-luna'],
+  ])('with %s asks %s for low effort, with room for its reasoning beside the 200 tokens of scores', async (variable, model) => {
+    vi.stubEnv(variable, 'test-key');
+
+    expect(await judgeCall()).toMatchObject({ model, effort: 'low', maxTokens: 200 + 1024 });
+  });
+
+  it('asks the last resort the same way when no provider is detected', async () => {
+    expect(await judgeCall()).toMatchObject({ model: 'openai:gpt-6-luna', effort: 'low', maxTokens: 200 + 1024 });
+  });
+
+  it('sends Claude Haiku 5.5 the 200 tokens with thinking off and no effort', async () => {
+    vi.stubEnv('ANTHROPIC_API_KEY', 'test-key');
+
+    const options = await judgeCall();
+
+    expect(options).toMatchObject({ model: 'anthropic:claude-haiku-5-5', maxTokens: 200, thinking: false });
+    expect(options).not.toHaveProperty('effort');
   });
 });

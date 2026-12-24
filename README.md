@@ -241,7 +241,7 @@ const companion = gmi({
   name: 'Studio Companion',
   instructions: 'You are a concise, persistent studio assistant.',
   provider: 'openai',
-  model: 'gpt-4o-mini', // add `router` to escalate high-stakes turns to a frontier model
+  model: 'gpt-6-luna', // add `router` to escalate high-stakes turns to a frontier model
   cognition: 'full',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' }, graphActivation: true },
   maxSteps: 2,          // set `maxSteps: 1` for ~$10/mo always-on pools

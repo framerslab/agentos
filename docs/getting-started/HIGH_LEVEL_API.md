@@ -99,7 +99,7 @@ for the requested task automatically:
 | `openai`                 | Cloud | `gpt-6.3-astra`            | `gpt-image-2.5-flare`            | `text-embedding-3-small` | `OPENAI_API_KEY`                  |
 | `anthropic`              | Cloud | `claude-sonnet-5-5`        | —                                | —                        | `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` for another endpoint) |
 | `gemini`                 | Cloud | `gemini-3.8-flash`         | —                                | —                        | `GEMINI_API_KEY`                  |
-| `openrouter`             | Cloud | `openai/gpt-4o-mini`       | —                                | —                        | `OPENROUTER_API_KEY`              |
+| `openrouter`             | Cloud | `openai/gpt-6-luna`        | —                                | —                        | `OPENROUTER_API_KEY`              |
 | `claude-code-cli`        | Local | `claude-sonnet-5-5`        | —                                | —                        | `which claude`                    |
 | `gemini-cli`             | Local | `gemini-3.5-flash`         | —                                | —                        | `which gemini`                    |
 | `stability`              | Cloud | —                          | `stable-diffusion-xl-1024-v1-0`  | —                        | `STABILITY_API_KEY`               |
@@ -109,8 +109,8 @@ for the requested task automatically:
 | `mistral`                | Cloud | `mistral-large-latest`     | —                                | —                        | `MISTRAL_API_KEY`                 |
 | `xai`                    | Cloud | `grok-4.20-0309-non-reasoning` | —                            | —                        | `XAI_API_KEY`                     |
 | `venice`                 | Cloud | `z-ai-glm-5-3-flash`       | —                                | —                        | `VENICE_API_KEY`                  |
-| `requesty`               | Cloud | `openai/gpt-4o`            | —                                | —                        | `REQUESTY_API_KEY`                |
-| `opper`                  | Cloud | `gpt-4o`                   | —                                | —                        | `OPPER_API_KEY`                   |
+| `requesty`               | Cloud | `openai/gpt-6.2-sol`       | —                                | —                        | `REQUESTY_API_KEY`                |
+| `opper`                  | Cloud | `gpt-6.2-sol`              | —                                | —                        | `OPPER_API_KEY`                   |
 | `bfl`                    | Cloud | —                          | `flux-pro-1.1`                   | —                        | `BFL_API_KEY`                     |
 | `fal`                    | Cloud | —                          | `fal-ai/flux/dev`                | —                        | `FAL_API_KEY`                     |
 | `minimax`                | Cloud | `MiniMax-M3.1-Flash`        | `image-01`                       | —                        | `MINIMAX_API_KEY`                 |
@@ -1724,7 +1724,7 @@ import { agent } from '@framers/agentos';
 const assistant = agent({
   runtime: 'gmi',
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   relationship: 'friendly', // or true ('professional'), 'companion', or a RelationshipConfig object
 });
 

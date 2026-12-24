@@ -10,6 +10,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { generateText } from '../../generateText.js';
 import { buildHierarchicalTools } from '../strategies/hierarchical.js';
 import type { AgencyOptions, BaseAgentConfig, ForgeEvent } from '../types.js';
 
@@ -269,6 +270,74 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     expect(roster.approved_specialist).toBeDefined();
     expect(Object.keys(tools)).toContain('delegate_to_approved_specialist');
     expect(spawnedCount.value).toBe(1);
+  });
+
+  it.each([
+    ['an OpenAI agency that names no judge model, on gpt-6-luna', 'openai', undefined, 'gpt-6-luna', 'openai'],
+    ['an Anthropic agency that names gpt-6-luna, on OpenAI', 'anthropic', 'gpt-6-luna', 'gpt-6-luna', 'openai'],
+    // Both gateways serve OpenAI's models by their bare names.
+    ['an Opper agency that names gpt-6-luna, on Opper', 'opper', 'gpt-6-luna', 'gpt-6-luna', 'opper'],
+    ['a LiteLLM agency that names gpt-6-luna, on LiteLLM', 'litellm', 'gpt-6-luna', 'gpt-6-luna', 'litellm'],
+    ['a Requesty agency that names gpt-6-luna, on Requesty', 'requesty', 'gpt-6-luna', 'gpt-6-luna', 'requesty'],
+    // Any other small model an agency on a gateway names goes to its own vendor, as it did.
+    ['an Opper agency that names gpt-4o-mini, on OpenAI', 'opper', 'gpt-4o-mini', 'gpt-4o-mini', 'openai'],
+    // The OpenAI default before gpt-6-luna: a caller that still names it reaches OpenAI.
+    ['an Anthropic agency that names gpt-4o-mini, on OpenAI', 'anthropic', 'gpt-4o-mini', 'gpt-4o-mini', 'openai'],
+  ])('runs the judge of %s', async (_name, provider, judgeModel, expected, on) => {
+    vi.mocked(generateText).mockClear();
+    const { tools } = buildHierarchicalTools(
+      {},
+      buildAgencyConfig({
+        provider,
+        emergent: { enabled: true, judge: true, ...(judgeModel ? { planner: { judgeModel } } : {}) },
+      }),
+    );
+
+    const result = await (tools.spawn_specialist as unknown as SpawnTool).execute({
+      role: 'figures_checker',
+      instructions: 'Check every figure in the report against its source.',
+    });
+
+    expect(result.success).toBe(true);
+    expect(generateText).toHaveBeenCalledTimes(1);
+    const [options] = vi.mocked(generateText).mock.calls[0];
+    expect(options).toMatchObject({ provider: on, model: expected });
+    // The judge call sets no cap, so the model's reasoning cannot cut its verdict short.
+    expect(options).not.toHaveProperty('maxTokens');
+  });
+
+  it('keeps a gpt-6-luna judge on Opper when the agency names Opper in its model string', async () => {
+    vi.mocked(generateText).mockClear();
+    const { tools } = buildHierarchicalTools(
+      {},
+      buildAgencyConfig({
+        provider: undefined,
+        model: 'opper:claude-sonnet-4-6',
+        emergent: { enabled: true, judge: true, planner: { judgeModel: 'gpt-6-luna' } },
+      }),
+    );
+
+    await (tools.spawn_specialist as unknown as SpawnTool).execute({
+      role: 'figures_checker',
+      instructions: 'Check every figure in the report against its source.',
+    });
+
+    const [options] = vi.mocked(generateText).mock.calls[0];
+    expect(options).toMatchObject({ provider: 'opper', model: 'gpt-6-luna' });
+  });
+
+  it('spawns a specialist on gpt-6.2-sol when the agency names no model', async () => {
+    const { tools, roster } = buildHierarchicalTools(
+      {},
+      buildAgencyConfig({ model: undefined, emergent: { enabled: true, judge: false } }),
+    );
+
+    await (tools.spawn_specialist as unknown as SpawnTool).execute({
+      role: 'figures_checker',
+      instructions: 'Check every figure in the report against its source.',
+    });
+
+    expect(roster.figures_checker).toMatchObject({ provider: 'openai', model: 'gpt-6.2-sol' });
   });
 
   // The judge model an Anthropic agency gets when it names none (Claude

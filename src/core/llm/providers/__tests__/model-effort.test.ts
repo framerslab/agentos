@@ -180,6 +180,13 @@ describe('mapEffortToOpenAiResponsesEffort (model-aware /v1/responses effort)', 
     expect(mapEffortToOpenAiResponsesEffort('gpt-5.4', 'high')).toBe('high');
   });
 
+  it('sends a -pro model medium for low, the lowest level it takes', () => {
+    for (const id of ['gpt-5.2-pro', 'gpt-5.4-pro', 'gpt-5.5-pro', 'gpt-5.4-pro-2026-03-05']) {
+      expect(mapEffortToOpenAiResponsesEffort(id, 'low')).toBe('medium');
+      expect(mapEffortToOpenAiResponsesEffort(id, 'high')).toBe('high');
+    }
+  });
+
   it('returns undefined for no/unknown effort', () => {
     expect(mapEffortToOpenAiResponsesEffort('gpt-5.5', undefined)).toBeUndefined();
     expect(mapEffortToOpenAiResponsesEffort('gpt-5.5', 'ultra')).toBeUndefined();

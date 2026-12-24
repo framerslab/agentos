@@ -589,7 +589,7 @@ const turn = await learner.prepareTurn({
   userId: 'user-42',
   namespace: 'acme',
   text: 'Where is my order?',
-  modelIds: ['gpt-4o'],
+  modelIds: ['gpt-6.2-sol'],
   workflowSeat: false,
 });
 // turn.systemPrompts: the personality section at priority 2; turn.learner: 'bound'; turn.mode: 'on'
@@ -753,7 +753,7 @@ import { souledAgent } from '@framers/agentos';
 const guide = await souledAgent({
   soul: './my-soul',
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   relationship: {
     profile: 'friendly',
     onDisclosureDue: ({ reason }) => {
@@ -817,10 +817,11 @@ const poolBudget = new SpendBudget({
 const castMember = await souledAgent({
   soul: './agents/live-cast-host', // structured SQL timeline in memory/.store/memory.sqlite (or pass soulStore)
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   cognition: 'light',              // no per-turn embedding or metaprompt calls
   maxSteps: 1,                     // zero runaway tool loops
-  maxTokens: 512,
+  maxTokens: 1024,                 // for the reply and the reasoning gpt-6-luna does on a harder turn
+  effort: 'low',                   // keeps that reasoning short
   premiseGuard: {},                // cue-gated anti-sycophancy ($0 on normal turns; default-ON when cognitive memory is enabled)
   budget: poolBudget,
 });
@@ -859,7 +860,7 @@ const tieredRouter: IModelRouter | undefined = undefined;
 const companion = await souledAgent({
   soul: './agents/studio-companion',
   provider: 'openai',
-  model: 'gpt-4o-mini',          // fast default for routine turns
+  model: 'gpt-6-luna',          // fast default for routine turns
   ...(tieredRouter ? { router: tieredRouter } : {}),
   cognition: 'full',             // cognitive memory + sentiment tracking + metaprompts
   memory: {
@@ -867,7 +868,8 @@ const companion = await souledAgent({
     graphActivation: true,       // hybrid dense + Layer 1 entity-graph recall (zero extra LLM cost)
   },
   maxSteps: 2,                   // tight step cap prevents tool-loop blowups
-  maxTokens: 1024,
+  maxTokens: 2048,               // for the reply and the reasoning gpt-6-luna does on a harder turn
+  effort: 'low',                 // keeps that reasoning short
   // PremiseContradictionGuardrail is enabled by default on cognitive-memory GMI sessions.
   budget: studioBudget,
 });

@@ -47,7 +47,7 @@ import { gmi } from '@framers/agentos';
 
 const mentor = gmi({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   instructions: 'You are a calm engineering mentor.',
   personality: {
     agreeableness: 0.75,
@@ -75,7 +75,7 @@ import { gmi } from '@framers/agentos';
 
 const companion = gmi({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   instructions: 'You are an ongoing study partner.',
   relationship: {
     profile: 'companion',

@@ -34,6 +34,8 @@ import {
 } from '../../../providers/keyProbe.js';
 import { createGMIErrorFromError, GMIErrorCode } from '../../../utils/errors.js'; // Corrected import path
 import { clampMaxOutputTokens } from '../model-output-limits.js';
+import { isEffortLevel, type EffortLevel } from '../model-effort.js';
+import { isOpenAIReasoningModel, openAIReasoningRoom, requestHasFunctionTools } from './openaiModelFamilies.js';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
 import { cheapestPricedChatModel } from './billing-probe-model.js';
 import { isReadableStream, maskCutSecretTail, parseErrorBody, readErrorStream } from '../stream-error-body.js';
@@ -48,6 +50,45 @@ const console = createContentSafeConsole('requesty_provider');
  * (https://docs.requesty.ai/api-reference/endpoint/embeddings-create, read 2026-10-25).
  */
 export const REQUESTY_DEFAULT_BASE_URL = 'https://router.requesty.ai/v1';
+
+/** The model name in a Requesty id: what follows the provider (`openai/gpt-6-luna`), or the whole of a bare one. */
+function requestyModelName(modelId: string): string {
+  return modelId.slice(modelId.indexOf('/') + 1);
+}
+
+/**
+ * The `reasoning_effort` of a call, which Requesty forwards to an OpenAI reasoning model
+ * (https://docs.requesty.ai/features/reasoning, read 2026-12-24). Undefined, so left out, for any other model, which
+ * Requesty would give a thinking budget instead, and beside function tools, with which OpenAI's Chat Completions
+ * refuses it.
+ */
+function requestyReasoningEffort(modelId: string, options: ModelCompletionOptions): EffortLevel | undefined {
+  const { effort, tools, customModelParams } = options;
+  if (!isEffortLevel(effort) || requestHasFunctionTools(tools)) return undefined;
+  const sentModel = typeof customModelParams?.model === 'string' ? customModelParams.model : modelId;
+  return isOpenAIReasoningModel(requestyModelName(sentModel)) ? effort : undefined;
+}
+
+/**
+ * Leaves out what OpenAI's Chat Completions refuses with HTTP 400: on a GPT-6 model `temperature`, `top_p`, `stop` and
+ * the sampling penalties, and on an earlier reasoning model `temperature` and `top_p` once the call names an effort.
+ * Requesty's reference says an `openai/` id goes through that endpoint and does not say that it drops them, so they
+ * are left out here. Its model list gives these models tool calls and its reasoning page a `max` effort on this
+ * endpoint, neither of which OpenAI's own Chat Completions takes, so Requesty may serve them from the Responses API:
+ * `max_tokens` and function tools are sent on that reading. Neither reading is verified by a call (2026-12-24). Runs
+ * after custom parameters have selected the final model.
+ */
+function omitUnsupportedOpenAIControls(payload: Record<string, unknown>): void {
+  if (typeof payload.model !== 'string') return;
+  const name = requestyModelName(payload.model);
+  const effort = payload.reasoning_effort;
+  if (/^gpt-6/i.test(name)) {
+    for (const key of ['temperature', 'top_p', 'stop', 'presence_penalty', 'frequency_penalty']) delete payload[key];
+  } else if (isOpenAIReasoningModel(name) && effort !== undefined && effort !== 'none') {
+    delete payload.temperature;
+    delete payload.top_p;
+  }
+}
 
 /**
  * Configuration specific to the RequestyProvider.
@@ -380,6 +421,7 @@ export class RequestyProvider implements IProvider {
   ): Promise<ModelCompletionResponse> {
     this.ensureInitialized();
     const requestyMessages = this.mapToRequestyMessages(messages);
+    const reasoningEffort = requestyReasoningEffort(modelId, options);
 
     const payload: Record<string, unknown> = {
       model: modelId,
@@ -391,11 +433,12 @@ export class RequestyProvider implements IProvider {
       // caller doesn't specify a limit, it falls back to the model's full output
       // capacity (e.g. 64000 for claude-haiku-4-5), which causes 402 credit-required
       // errors on accounts without enough buffer. Default to 4096, the same value
-      // AnthropicProvider uses, so short prompts succeed without explicit tuning.
+      // AnthropicProvider uses, so short prompts succeed without explicit tuning;
+      // a GPT-6 model, whose reasoning shares the cap, gets 8192.
       // Then clamp to the model's output ceiling so a request sized for a
       // flagship model is not rejected when routed to a lower-ceiling OpenAI
       // model (e.g. openai/gpt-4o caps at 16384, not 32000).
-      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? 4096,
+      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? openAIReasoningRoom(modelId, 4096).maxTokens,
       ...(options.presencePenalty !== undefined && { presence_penalty: options.presencePenalty }),
       ...(options.frequencyPenalty !== undefined && { frequency_penalty: options.frequencyPenalty }),
       ...(options.stopSequences !== undefined && { stop: options.stopSequences }),
@@ -403,8 +446,10 @@ export class RequestyProvider implements IProvider {
       ...(options.tools !== undefined && { tools: options.tools }),
       ...(options.toolChoice !== undefined && { tool_choice: options.toolChoice }),
       ...(options.responseFormat?.type === 'json_object' && { response_format: { type: 'json_object' } }),
+      ...(reasoningEffort !== undefined && { reasoning_effort: reasoningEffort }),
       ...(options.customModelParams || {}),
     };
+    omitUnsupportedOpenAIControls(payload);
 
     const apiResponseData = await this.makeApiRequest<RequestyChatCompletionAPIResponse>(
       '/chat/completions',
@@ -425,6 +470,7 @@ export class RequestyProvider implements IProvider {
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     this.ensureInitialized();
     const requestyMessages = this.mapToRequestyMessages(messages);
+    const reasoningEffort = requestyReasoningEffort(modelId, options);
 
     const payload: Record<string, unknown> = {
       model: modelId,
@@ -441,11 +487,12 @@ export class RequestyProvider implements IProvider {
       // caller doesn't specify a limit, it falls back to the model's full output
       // capacity (e.g. 64000 for claude-haiku-4-5), which causes 402 credit-required
       // errors on accounts without enough buffer. Default to 4096, the same value
-      // AnthropicProvider uses, so short prompts succeed without explicit tuning.
+      // AnthropicProvider uses, so short prompts succeed without explicit tuning;
+      // a GPT-6 model, whose reasoning shares the cap, gets 8192.
       // Then clamp to the model's output ceiling so a request sized for a
       // flagship model is not rejected when routed to a lower-ceiling OpenAI
       // model (e.g. openai/gpt-4o caps at 16384, not 32000).
-      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? 4096,
+      max_tokens: clampMaxOutputTokens(modelId, options.maxTokens) ?? openAIReasoningRoom(modelId, 4096).maxTokens,
       ...(options.presencePenalty !== undefined && { presence_penalty: options.presencePenalty }),
       ...(options.frequencyPenalty !== undefined && { frequency_penalty: options.frequencyPenalty }),
       ...(options.stopSequences !== undefined && { stop: options.stopSequences }),
@@ -453,8 +500,10 @@ export class RequestyProvider implements IProvider {
       ...(options.tools !== undefined && { tools: options.tools }),
       ...(options.toolChoice !== undefined && { tool_choice: options.toolChoice }),
       ...(options.responseFormat?.type === 'json_object' && { response_format: { type: 'json_object' } }),
+      ...(reasoningEffort !== undefined && { reasoning_effort: reasoningEffort }),
       ...(options.customModelParams || {}),
     };
+    omitUnsupportedOpenAIControls(payload);
 
     const abortSignal = options.abortSignal;
     if (abortSignal?.aborted) {

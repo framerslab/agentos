@@ -113,11 +113,16 @@ describe('OpenAIProvider: shut-down models on OpenAI\'s endpoint', () => {
   });
 
   it('sends a model that still serves, including one with a shutdown day still to come', async () => {
-    for (const model of ['gpt-4o', 'o3', 'gpt-5-mini', 'gpt-6.3-astra']) {
+    for (const model of ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-5.1', 'gpt-6.3-astra']) {
       const result = await provider.generateCompletion(model, USER, {});
       expect(result.choices[0]?.message.content).toBe('ok');
     }
-    expect(sentPaths()).toEqual(Array(4).fill('/v1/chat/completions'));
+    expect(sentPaths()).toEqual(Array(6).fill('/v1/chat/completions'));
+  });
+
+  it('lists a model with a shutdown day still to come, since OpenAI serves it until then', async () => {
+    // initialize() read the catalog, whose one model is gpt-4o.
+    expect((await provider.listAvailableModels()).map((model) => model.modelId)).toEqual(['gpt-4o']);
   });
 });
 
@@ -196,14 +201,19 @@ describe('openAIModelShutdown', () => {
     expect(retiredOpenAIModel('o4-mini')).toMatchObject({ state: 'shut-down', shutdownOn: '2026-10-23', replacement: 'gpt-6-luna' });
     expect(retiredOpenAIModel('gpt-4o-2024-05-13')).toMatchObject({ state: 'shut-down', shutdownOn: '2026-10-23', replacement: 'gpt-6.2-sol' });
     expect(retiredOpenAIModel('gpt-5.3-chat-latest')).toMatchObject({ state: 'shut-down', shutdownOn: '2026-08-10', replacement: 'gpt-6.2-sol' });
-    // OpenAI ends these on 2026-12-11 and serves them until then.
-    expect(openAIModelShutdown('gpt-5-mini')).toMatchObject({ state: 'scheduled', shutdownOn: '2026-12-11', replacement: 'gpt-6-luna' });
-    expect(openAIModelShutdown('o3')).toMatchObject({ state: 'scheduled', shutdownOn: '2026-12-11', replacement: 'gpt-6.2-sol' });
-    expect(openAIModelShutdown('gpt-5-pro')).toMatchObject({ state: 'scheduled', shutdownOn: '2026-12-11', replacement: 'gpt-6.2-astra' });
+    expect(retiredOpenAIModel('gpt-5-mini')).toMatchObject({ state: 'shut-down', shutdownOn: '2026-12-11', replacement: 'gpt-6-luna' });
+    expect(retiredOpenAIModel('o3')).toMatchObject({ state: 'shut-down', shutdownOn: '2026-12-11', replacement: 'gpt-6.2-sol' });
+    expect(retiredOpenAIModel('gpt-5-pro')).toMatchObject({ state: 'shut-down', shutdownOn: '2026-12-11', replacement: 'gpt-6.2-astra' });
     expect(openAIModelShutdown('gpt-4o-2024-08-06')).toMatchObject({ state: 'scheduled', shutdownOn: '2027-01-14' });
-    expect(retiredOpenAIModel('gpt-5-mini')).toBeUndefined();
-    // The deprecations page names only the gpt-4o snapshots for 2027-01-14, not the alias.
-    expect(openAIModelShutdown('gpt-4o')).toBeUndefined();
+    // OpenAI ends the four plain names on 2027-01-14 and serves them until then.
+    expect(openAIModelShutdown('gpt-4o')).toMatchObject({ modelId: 'gpt-4o', state: 'scheduled', shutdownOn: '2027-01-14', replacement: 'gpt-6.2-sol' });
+    expect(openAIModelShutdown('gpt-4.1')).toMatchObject({ modelId: 'gpt-4.1', state: 'scheduled', shutdownOn: '2027-01-14', replacement: 'gpt-6.2-sol' });
+    expect(openAIModelShutdown('gpt-4o-mini')).toMatchObject({ modelId: 'gpt-4o-mini', state: 'scheduled', shutdownOn: '2027-01-14', replacement: 'gpt-6-luna' });
+    expect(openAIModelShutdown('gpt-4.1-mini')).toMatchObject({ modelId: 'gpt-4.1-mini', state: 'scheduled', shutdownOn: '2027-01-14', replacement: 'gpt-6-luna' });
+    for (const model of ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini']) expect(retiredOpenAIModel(model)).toBeUndefined();
+    // A listed snapshot keeps its own row beside its plain name's, and another model whose name starts the same has none.
+    expect(openAIModelShutdown('gpt-4o-mini-2024-07-18')).toMatchObject({ modelId: 'gpt-4o-mini-2024-07-18', shutdownOn: '2027-01-14' });
+    expect(openAIModelShutdown('gpt-4o-mini-transcribe')).toBeUndefined();
     expect(openAIModelShutdown('gpt-6.2-sol')).toBeUndefined();
     expect(openAIModelShutdown(undefined)).toBeUndefined();
   });

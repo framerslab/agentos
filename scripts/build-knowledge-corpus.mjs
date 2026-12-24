@@ -203,21 +203,21 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:add-voice',
       heading: 'How do I add voice to my agent?',
       content:
-        "Use the voice pipeline: agent({ model: 'openai:gpt-4o', voice: { stt: 'openai', tts: 'elevenlabs' } }). Requires OPENAI_API_KEY and ELEVENLABS_API_KEY. See the voice-conversation skill for full setup.",
+        "Use the voice pipeline: agent({ model: 'openai:gpt-6.2-sol', voice: { stt: 'openai', tts: 'elevenlabs' } }). Requires OPENAI_API_KEY and ELEVENLABS_API_KEY. See the voice-conversation skill for full setup.",
       category: 'faq',
     },
     {
       id: 'faq:supported-models',
       heading: 'What LLM models are supported?',
       content:
-        'AgentOS supports 11 LLM providers: OpenAI (gpt-4o, gpt-4o-mini), Anthropic (claude-sonnet-5-5, claude-haiku-5-5, claude-opus-5-5), Google Gemini (gemini-2.5-pro, gemini-3.8-flash), Groq, Together AI, Mistral, xAI, OpenRouter (fans out to 200+ models), and Ollama (any local model), plus CLI bridges for Claude Code and Gemini CLI.',
+        'AgentOS supports 11 LLM providers: OpenAI (gpt-6.3-astra, gpt-6.2-sol, gpt-6-luna), Anthropic (claude-sonnet-5-5, claude-haiku-5-5, claude-opus-5-5), Google Gemini (gemini-2.5-pro, gemini-3.8-flash), Groq, Together AI, Mistral, xAI, OpenRouter (fans out to 200+ models), and Ollama (any local model), plus CLI bridges for Claude Code and Gemini CLI.',
       category: 'faq',
     },
     {
       id: 'faq:add-tools',
       heading: 'How do I add tools to my agent?',
       content:
-        "Pass tools array to agent(): agent({ model: 'openai:gpt-4o', tools: [myTool] }). Tools implement { name, description, inputSchema, execute }. Use createCuratedManifest() from @framers/agentos-extensions-registry to load pre-built extension packs.",
+        "Pass tools array to agent(): agent({ model: 'openai:gpt-6.2-sol', tools: [myTool] }). Tools implement { name, description, inputSchema, execute }. Use createCuratedManifest() from @framers/agentos-extensions-registry to load pre-built extension packs.",
       category: 'faq',
     },
     {
@@ -343,7 +343,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:structured-output',
       heading: 'How do I get structured/JSON output from the LLM?',
       content:
-        "Use the structured-output skill or pass a Zod schema to generateText(): generateText({ model: 'openai:gpt-4o', prompt: '...', schema: z.object({ name: z.string() }) }). The LLM output is validated and parsed automatically.",
+        "Use the structured-output skill or pass a Zod schema to generateText(): generateText({ model: 'openai:gpt-6.2-sol', prompt: '...', schema: z.object({ name: z.string() }) }). The LLM output is validated and parsed automatically.",
       category: 'faq',
     },
     {
@@ -400,7 +400,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:hitl-llm-judge',
       heading: 'How to use LLM as a judge for HITL approvals',
       content:
-        'Use hitl.llmJudge() to route approval decisions through an LLM instead of a human. import { hitl } from "@framers/agentos". agency({ hitl: { handler: hitl.llmJudge({ model: "gpt-4o-mini", criteria: "Is this action safe and relevant?", confidenceThreshold: 0.7 }) } }). In the CLI: wunderland chat --llm-judge. In agent.config.json: { "hitl": { "mode": "llm-judge" } }. Below the confidence threshold, the LLM judge falls back to auto-reject.',
+        'Use hitl.llmJudge() to route approval decisions through an LLM instead of a human. import { hitl } from "@framers/agentos". agency({ hitl: { handler: hitl.llmJudge({ model: "gpt-6-luna", criteria: "Is this action safe and relevant?", confidenceThreshold: 0.7 }) } }). In the CLI: wunderland chat --llm-judge. In agent.config.json: { "hitl": { "mode": "llm-judge" } }. Below the confidence threshold, the LLM judge falls back to auto-reject.',
       category: 'faq',
     },
     {
@@ -414,7 +414,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:humannode-options',
       heading: 'humanNode autoAccept, autoReject, judge, and onTimeout options',
       content:
-        'humanNode() in AgentOS graph orchestration supports: autoAccept (skip human, always approve), autoReject (always deny with optional reason), judge ({ model, criteria, confidenceThreshold } delegates to LLM), onTimeout ("accept" | "reject" | "error" — what happens when timeout expires). Example: humanNode({ prompt: "Deploy?", judge: { model: "gpt-4o-mini" }, onTimeout: "reject", timeout: 300000 }).',
+        'humanNode() in AgentOS graph orchestration supports: autoAccept (skip human, always approve), autoReject (always deny with optional reason), judge ({ model, criteria, confidenceThreshold } delegates to LLM), onTimeout ("accept" | "reject" | "error" — what happens when timeout expires). Example: humanNode({ prompt: "Deploy?", judge: { model: "gpt-6-luna" }, onTimeout: "reject", timeout: 300000 }).',
       category: 'faq',
     },
 
@@ -489,21 +489,21 @@ function getApiReferenceEntries() {
       id: 'api:generateText',
       heading: 'generateText() API',
       content:
-        "import { generateText } from '@framers/agentos'. generateText({ model: 'openai:gpt-4o', prompt: 'Hello', system?: '...', tools?: [...], maxSteps?: 5, temperature?: 0.7 }) -> Promise<{ text, provider, model, usage, toolCalls }>. The core text generation function supporting all 11 LLM providers.",
+        "import { generateText } from '@framers/agentos'. generateText({ model: 'openai:gpt-6.2-sol', prompt: 'Hello', system?: '...', tools?: [...], maxSteps?: 5, temperature?: 0.7 }) -> Promise<{ text, provider, model, usage, toolCalls }>. The core text generation function supporting all 11 LLM providers.",
       category: 'api',
     },
     {
       id: 'api:streamText',
       heading: 'streamText() API',
       content:
-        "import { streamText } from '@framers/agentos'. streamText({ model: 'openai:gpt-4o', prompt: 'Hello', system?: '...' }) -> AsyncIterable<string>. Token-by-token streaming for real-time output. Supports all providers with streaming capability.",
+        "import { streamText } from '@framers/agentos'. streamText({ model: 'openai:gpt-6.2-sol', prompt: 'Hello', system?: '...' }) -> AsyncIterable<string>. Token-by-token streaming for real-time output. Supports all providers with streaming capability.",
       category: 'api',
     },
     {
       id: 'api:agent',
       heading: 'agent() API',
       content:
-        "import { agent } from '@framers/agentos'. agent({ model: 'openai:gpt-4o', instructions: '...', tools?: [...], maxSteps?: 5 }) -> { generate(prompt), stream(prompt), session(id?) }. Creates a reusable agent with built-in tool orchestration and session management.",
+        "import { agent } from '@framers/agentos'. agent({ model: 'openai:gpt-6.2-sol', instructions: '...', tools?: [...], maxSteps?: 5 }) -> { generate(prompt), stream(prompt), session(id?) }. Creates a reusable agent with built-in tool orchestration and session management.",
       category: 'api',
     },
     {
@@ -566,7 +566,7 @@ function getApiReferenceEntries() {
       id: 'api:QueryRouter',
       heading: 'QueryRouter class API',
       content:
-        "import { QueryRouter } from '@framers/agentos/query-router'. new QueryRouter({ knowledgeCorpus: ['./docs'], generationModel: 'gpt-4o-mini' }). Methods: init(), route(query, history?), close(), getCorpusStats(), getEmbeddingStatus(). Intelligent RAG pipeline with classification, retrieval, and grounded generation.",
+        "import { QueryRouter } from '@framers/agentos/query-router'. new QueryRouter({ knowledgeCorpus: ['./docs'], generationModel: 'gpt-6-luna' }). Methods: init(), route(query, history?), close(), getCorpusStats(), getEmbeddingStatus(). Intelligent RAG pipeline with classification, retrieval, and grounded generation.",
       category: 'api',
     },
     {
@@ -608,7 +608,7 @@ function getTroubleshootingEntries() {
       id: 'troubleshoot:no-api-key',
       heading: 'Error: No API key for openai',
       content:
-        "Set OPENAI_API_KEY environment variable or pass apiKey in options: generateText({ apiKey: 'sk-...', model: 'openai:gpt-4o', prompt: '...' }). For other providers, set the corresponding env var (ANTHROPIC_API_KEY, GOOGLE_API_KEY, etc.).",
+        "Set OPENAI_API_KEY environment variable or pass apiKey in options: generateText({ apiKey: 'sk-...', model: 'openai:gpt-6.2-sol', prompt: '...' }). For other providers, set the corresponding env var (ANTHROPIC_API_KEY, GOOGLE_API_KEY, etc.).",
       category: 'troubleshooting',
     },
     {
@@ -622,7 +622,7 @@ function getTroubleshootingEntries() {
       id: 'troubleshoot:model-not-found',
       heading: 'Error: Model not found or unsupported',
       content:
-        "Check the model string format: 'provider:model-name' (e.g., 'openai:gpt-4o', 'anthropic:claude-sonnet-5-5'). For Ollama, ensure the model is pulled locally: ollama pull <model-name>. For OpenRouter, prefix with 'openrouter:'.",
+        "Check the model string format: 'provider:model-name' (e.g., 'openai:gpt-6.2-sol', 'anthropic:claude-sonnet-5-5'). For Ollama, ensure the model is pulled locally: ollama pull <model-name>. For OpenRouter, prefix with 'openrouter:'.",
       category: 'troubleshooting',
     },
     {
