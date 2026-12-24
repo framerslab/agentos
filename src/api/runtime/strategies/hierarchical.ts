@@ -52,7 +52,7 @@ import {
   nestedRunUnanswered,
 } from './shared.js';
 import { isCallMask } from '../pool/redact.js';
-import { resolveSeatCredentials } from '../pool/resolve.js';
+import { agencyProviderOf, resolveSeatCredentials } from '../pool/resolve.js';
 
 type StrategyTotalUsage = {
   promptTokens: number;
@@ -424,7 +424,7 @@ export function buildHierarchicalTools(
             // usual order reads a nameless default ahead of them, as the
             // manager's and the specialists' calls do.
             generateText: async (model, prompt) => {
-              const provider = judgeProviderFor(judgeModel, agencyConfig.provider) ?? agencyConfig.provider;
+              const provider = judgeProviderFor(judgeModel, agencyProviderOf(agencyConfig)) ?? agencyConfig.provider;
               const resolved = resolveSeatCredentials({ provider, model, inherits: true, variables: internals.__strictCredentials === true }, agencyConfig);
               const r = await generateText({
                 ...(resolved.ok

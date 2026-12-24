@@ -305,6 +305,27 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     expect(options).not.toHaveProperty('maxTokens');
   });
 
+  it('keeps a gpt-6-luna judge on Opper when the agency names Opper in its model string', async () => {
+    vi.mocked(generateText).mockClear();
+    const { tools } = buildHierarchicalTools(
+      {},
+      buildAgencyConfig({
+        provider: undefined,
+        model: 'opper:claude-sonnet-4-6',
+        emergent: { enabled: true, judge: true, planner: { judgeModel: 'gpt-6-luna' } },
+      }),
+    );
+
+    await (tools.spawn_specialist as unknown as SpawnTool).execute({
+      role: 'figures_checker',
+      instructions: 'Check every figure in the report against its source.',
+    });
+
+    const [options] = vi.mocked(generateText).mock.calls[0];
+    expect(options.model).toBe('gpt-6-luna');
+    expect(options.provider).not.toBe('openai');
+  });
+
   it('spawns a specialist on gpt-6.2-sol when the agency names no model', async () => {
     const { tools, roster } = buildHierarchicalTools(
       {},
