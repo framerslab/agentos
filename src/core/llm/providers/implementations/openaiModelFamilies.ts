@@ -67,6 +67,9 @@ const REASONING_ROOM_MIN_TOKENS = 1024;
 /** The most output tokens a GPT-6 model takes in one call (its model pages, read 2026-12-24). */
 const GPT_6_MAX_OUTPUT_TOKENS = 128_000;
 
+/** The most output tokens an o-series model takes in one call. */
+const O_SERIES_MAX_OUTPUT_TOKENS = 100_000;
+
 /**
  * Low effort for a GPT-6 model, the family of this package's OpenAI defaults, to spread into an internal call that asks
  * for a short, plain answer. Every GPT-6 model reasons unless told otherwise, and takes `low`.
@@ -87,7 +90,7 @@ export function openAILowEffort(modelId: string | undefined): { effort?: 'low' }
  * An OpenAI reasoning model counts its reasoning against the output cap, so a cap sized for the answer can be used up
  * before the answer starts. Such a model gets as many tokens again as the answer, at least 1,024, for its reasoning (a
  * structured classification by `gpt-6-luna` took about 110 output tokens in all at low effort, measured 2026-12-24),
- * up to the most the GPT-6 family takes. A cap is a limit and not a charge. A GPT-6 model is also asked for `low`
+ * up to the most the model's family takes. A cap is a limit and not a charge. A GPT-6 model is also asked for `low`
  * effort ({@link openAILowEffort}); an earlier one keeps its own. Any other model gets `maxTokens` as it is.
  *
  * @param modelId The model the call names, as {@link openAILowEffort} takes it.
@@ -95,8 +98,10 @@ export function openAILowEffort(modelId: string | undefined): { effort?: 'low' }
  * @returns The options to spread into the call.
  */
 export function openAIReasoningRoom(modelId: string | undefined, maxTokens: number): { maxTokens: number; effort?: 'low' } {
-  if (!modelId?.split(/[:/]/).some(isOpenAIReasoningModel)) return { maxTokens };
-  const room = Math.min(GPT_6_MAX_OUTPUT_TOKENS, maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens));
+  const name = modelId?.split(/[:/]/).find(isOpenAIReasoningModel);
+  if (name === undefined) return { maxTokens };
+  const ceiling = /^o\d/i.test(name) ? O_SERIES_MAX_OUTPUT_TOKENS : GPT_6_MAX_OUTPUT_TOKENS;
+  const room = Math.min(ceiling, maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens));
   return { maxTokens: Math.max(maxTokens, room), ...openAILowEffort(modelId) };
 }
 

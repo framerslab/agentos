@@ -23,6 +23,7 @@ describe('openAIReasoningRoom', () => {
   it('gives a larger cap as many tokens again, up to the most the family takes', () => {
     expect(openAIReasoningRoom('gpt-6.2-sol', 4000)).toEqual({ maxTokens: 8000, effort: 'low' });
     expect(openAIReasoningRoom('gpt-6.2-sol', 100_000)).toEqual({ maxTokens: 128_000, effort: 'low' });
+    expect(openAIReasoningRoom('o4-mini', 60_000)).toEqual({ maxTokens: 100_000 });
   });
 
   it.each([

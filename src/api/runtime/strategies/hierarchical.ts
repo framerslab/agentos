@@ -118,13 +118,16 @@ function defaultJudgeModelFor(provider: string | undefined): string | undefined 
  *
  * Returns undefined when the model is not one of the small-model defaults,
  * so the caller falls back to the agency provider. `gpt-6-luna` on an agency
- * that runs on Opper or LiteLLM stays there too: before it became the OpenAI
+ * that runs on Opper, LiteLLM or Requesty stays there too: before it became the OpenAI
  * default it matched nothing here and ran on the agency's gateway, which
  * serves it by its bare name.
  */
+/** The gateways that serve an OpenAI model by its bare name. */
+const BARE_NAME_GATEWAYS: ReadonlySet<string> = new Set(['opper', 'litellm', 'requesty']);
+
 function judgeProviderFor(judgeModel: string | undefined, agencyProvider: string | undefined): string | undefined {
   if (!judgeModel) return undefined;
-  if (judgeModel === OPENAI_SMALL_TEXT_MODEL) return agencyProvider === 'opper' || agencyProvider === 'litellm' ? undefined : 'openai';
+  if (judgeModel === OPENAI_SMALL_TEXT_MODEL) return BARE_NAME_GATEWAYS.has(agencyProvider ?? '') ? undefined : 'openai';
   // gpt-4o-mini was the OpenAI default before gpt-6-luna: a caller that still
   // names it reaches OpenAI.
   if (judgeModel === 'gpt-4o-mini') return 'openai';
@@ -424,7 +427,8 @@ export function buildHierarchicalTools(
             // usual order reads a nameless default ahead of them, as the
             // manager's and the specialists' calls do.
             generateText: async (model, prompt) => {
-              const provider = judgeProviderFor(judgeModel, agencyProviderOf(agencyConfig)) ?? agencyConfig.provider;
+              const agencyProvider = agencyProviderOf(agencyConfig);
+              const provider = judgeProviderFor(judgeModel, agencyProvider) ?? agencyProvider;
               const resolved = resolveSeatCredentials({ provider, model, inherits: true, variables: internals.__strictCredentials === true }, agencyConfig);
               const r = await generateText({
                 ...(resolved.ok

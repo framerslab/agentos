@@ -278,6 +278,7 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     // Both gateways serve OpenAI's models by their bare names.
     ['an Opper agency that names gpt-6-luna, on Opper', 'opper', 'gpt-6-luna', 'gpt-6-luna', 'opper'],
     ['a LiteLLM agency that names gpt-6-luna, on LiteLLM', 'litellm', 'gpt-6-luna', 'gpt-6-luna', 'litellm'],
+    ['a Requesty agency that names gpt-6-luna, on Requesty', 'requesty', 'gpt-6-luna', 'gpt-6-luna', 'requesty'],
     // Any other small model an agency on a gateway names goes to its own vendor, as it did.
     ['an Opper agency that names gpt-4o-mini, on OpenAI', 'opper', 'gpt-4o-mini', 'gpt-4o-mini', 'openai'],
     // The OpenAI default before gpt-6-luna: a caller that still names it reaches OpenAI.
@@ -322,8 +323,7 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     });
 
     const [options] = vi.mocked(generateText).mock.calls[0];
-    expect(options.model).toBe('gpt-6-luna');
-    expect(options.provider).not.toBe('openai');
+    expect(options).toMatchObject({ provider: 'opper', model: 'gpt-6-luna' });
   });
 
   it('spawns a specialist on gpt-6.2-sol when the agency names no model', async () => {
