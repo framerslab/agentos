@@ -295,10 +295,13 @@ describe('the compaction call', () => {
     return calls[0];
   }
 
-  it('asks the default model for low effort and leaves room for its reasoning beside the 900-token summary', async () => {
-    const { modelId, options } = await callOf({});
+  it.each([
+    ['gpt-6-luna', {}],
+    ['openai/gpt-6-luna', { modelId: 'openai/gpt-6-luna' }],
+  ])('asks the default model, %s, for low effort and leaves room for its reasoning beside the 900-token summary', async (named, config) => {
+    const { modelId, options } = await callOf(config);
 
-    expect(modelId).toBe('gpt-6-luna');
+    expect(modelId).toBe(named);
     expect(options).toMatchObject({ effort: 'low', maxTokens: 900 + 1024, responseFormat: { type: 'json_object' } });
   });
 

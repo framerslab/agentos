@@ -15,9 +15,9 @@ export interface RollingSummaryCompactionConfig {
    *
    * Keep this cheap/fast by default; it runs occasionally.
    *
-   * The default, `gpt-6-luna`, runs at low effort with room for its reasoning on top of `maxOutputTokens`. Any other id
-   * runs with the settings as given: a reasoning model counts its reasoning against `maxOutputTokens`, so size it for
-   * both.
+   * The default, `gpt-6-luna` in either spelling, runs at low effort with room for its reasoning on top of
+   * `maxOutputTokens`. Any other id runs with the settings as given: a reasoning model counts its reasoning against
+   * `maxOutputTokens`, so size it for both.
    */
   modelId: string;
   /** Provider id override (optional). */
@@ -450,7 +450,7 @@ export async function maybeCompactConversationMessages(params: {
   // be stored as it stands. A model the host names gets the host's cap and no effort.
   const maxOutputTokens = Math.max(64, config.maxOutputTokens);
   const outputOptions =
-    config.modelId === DEFAULT_ROLLING_SUMMARY_COMPACTION_CONFIG.modelId
+    config.modelId.split(/[:/]/).includes(DEFAULT_ROLLING_SUMMARY_COMPACTION_CONFIG.modelId)
       ? openAIReasoningRoom(config.modelId, maxOutputTokens)
       : { maxTokens: maxOutputTokens };
 
