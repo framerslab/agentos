@@ -947,7 +947,7 @@ console.log(report.text);
 await researcher.close();
 ```
 
-See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options, and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals) for published accuracy, latency, and cost-per-conversation benchmarks across memory and guardrail configurations.
+See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options. For published recall, anti-gaslighting, latency, and cost-per-conversation measurements on Framers Lab's open Apache-2.0 `persona-pack/1` ([`src/benchmarks/persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona)) and 3-part Anti-Gaslighting suites in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench), see the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals), [Benchmarking Multi-Session AI Persona Recall Beyond Exact Keywords](https://agentos.sh/blog/ai-persona-continuity-paraphrase-recall-benchmark/), [An Open Benchmark for AI Agent Anti-Gaslighting and Memory Poisoning](https://agentos.sh/blog/open-anti-gaslighting-benchmark-ai-agents/), and the companion methodology write-ups on [Frame.dev](https://frame.dev/blog/evaluating-multi-session-ai-persona-continuity).
 
 ## Where things live
 
@@ -964,7 +964,7 @@ See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend m
 - [`src/cognition/emergent/`](https://github.com/framerslab/agentos/tree/master/src/cognition/emergent): emergent tool and agent forging
 - [`src/cognition/learning/`](https://github.com/framerslab/agentos/tree/master/src/cognition/learning): the learning layer (`createLearningLayer()`, learner sessions, the loop manifest, what a tool reads about its turn); [`src/cognition/substrate/personas/personalityPrompt.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/personas/personalityPrompt.ts): the personality section
 - [`src/cognition/relationship/`](https://github.com/framerslab/agentos/tree/master/src/cognition/relationship): opt-in per-user and peer-agent `RelationshipEngine`, presets, pure scoring and decay transitions, and Brain/SQL/in-memory stores
-- [`src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts): opt-in Phase-1 anti-sycophancy verifier with cue-gated fast path and newest-wins memory/history evidence threading
+- [`src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts): default-ON Phase-1 anti-sycophancy verifier on cognitive-memory `gmi()` and `souledAgent()` sessions (opt-in on standalone `AgentOS`, `generateText()`, and `streamText()`) with cue-gated fast path and newest-wins memory/history evidence threading
 
 ## Further reading
 
@@ -974,7 +974,9 @@ See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend m
 - [Skills vs Tools vs Extensions](/architecture/skills-vs-tools-vs-extensions): when each capability system applies
 - [Emergent Capabilities](/features/emergent-capabilities): runtime tool forging and `spawn_specialist`
 - [Guardrails](/features/guardrails): how guardrails intercept tool calls and generation
-- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md): opt-in Phase-1 false-premise anti-sycophancy verification, evidence threading, and blind dual-judge benchmark results
+- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md): default-ON Phase-1 false-premise anti-sycophancy verification on cognitive-memory GMI sessions, evidence threading, and blind dual-judge benchmark results
+- [Persona Continuity & Production Sizing Benchmarks](https://docs.agentos.sh/benchmarks/personas): lexical vs. zero-overlap paraphrased multi-session recall on Framers Lab's `persona-pack/1` harness and monthly budget sizing recipes
+- [Anti-Gaslighting & Selectivity Benchmarks](https://docs.agentos.sh/benchmarks/anti-gaslighting): 4-vendor anti-gaslighting head-to-head, 64-case `selectivity-pack/1`, and 160-run Session 3 `writeback-pack/1` results
 - [LLM Providers](/architecture/llm-providers): the provider implementations
 - [GMI versus agent() Study](./evaluation/GMI_VS_AGENT.md): the study design that compares a GMI with agent() and a bare model loop, and its reports once published
 
