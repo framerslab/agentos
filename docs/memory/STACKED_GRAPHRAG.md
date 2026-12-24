@@ -57,7 +57,7 @@ import { gmi } from '@framers/agentos';
 
 const assistant = gmi({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   instructions: 'You are a concise research partner who remembers prior discussions.',
   memory: {
     graphActivation: true,
@@ -79,7 +79,7 @@ Pass an object to `memory.graphRag` to tune weights, caps, or supply an optional
 ```ts
 const assistant = gmi({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   memory: {
     graphActivation: true,
     graphRag: {

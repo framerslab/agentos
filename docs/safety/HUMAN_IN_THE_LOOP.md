@@ -123,7 +123,7 @@ Delegates the decision to a model (OpenAI and the central judge model by default
 
 ```typescript
 handler: hitl.llmJudge({
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   criteria: 'Approve unless the action would delete data, send messages externally, or spend more than $1.',
   confidenceThreshold: 0.8,
   fallback: hitl.cli(),
@@ -222,7 +222,7 @@ import { humanNode } from '@framers/agentos/orchestration';
 graph.addNode('human-review', humanNode({
   prompt: 'Approve the draft, or reject it with a reason.',
   judge: {
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     criteria: 'Approve unless the draft contains unverified claims or PII.',
     confidenceThreshold: 0.8,
   },
@@ -310,7 +310,7 @@ import { agency, hitl } from '@framers/agentos';
 
 const writer = agency({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   agents: {
     drafter: { instructions: 'Draft a paragraph based on the user input.' },
   },
@@ -345,7 +345,7 @@ import { agency, hitl } from '@framers/agentos';
 
 const guarded = agency({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   agents: {
     worker: {
       instructions: 'Execute requested tasks using the available tools.',
@@ -358,7 +358,7 @@ const guarded = agency({
       beforeReturn: true,
     },
     handler: hitl.llmJudge({
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       criteria: 'Approve unless the action would delete user data, send a message externally, or spend more than $1.',
       confidenceThreshold: 0.8,
       fallback: hitl.cli(),
@@ -378,7 +378,7 @@ import { agency, hitl } from '@framers/agentos';
 
 const teamAgency = agency({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   agents: { worker: { instructions: 'Run the requested operation.' } },
   hitl: {
     approvals: { beforeTool: ['publish-blog-post'] },
@@ -416,7 +416,7 @@ const draftThenReview = new AgentGraph({
   .addNode('review', humanNode({
     prompt: 'Approve the draft (yes/no).',
     judge: {
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       criteria: 'Approve unless the draft contains unverified claims, PII, or marketing fluff.',
       confidenceThreshold: 0.8,
     },

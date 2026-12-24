@@ -25,10 +25,10 @@ Fixed pipelines with explicit stages belong to the mission and workflow compiler
 ```typescript
 import { agency, gmi, sessionSeat } from '@framers/agentos';
 
-const tutor = gmi({ provider: 'openai', model: 'gpt-4o', name: 'Tutor', instructions: 'You are a patient maths tutor.', cognition: 'full' });
+const tutor = gmi({ provider: 'openai', model: 'gpt-6.2-sol', name: 'Tutor', instructions: 'You are a patient maths tutor.', cognition: 'full' });
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   strategy: 'hierarchical',
   agents: { tutor: sessionSeat(tutor, { brief: 'Check each step of the proof.' }) },
 });
@@ -45,7 +45,7 @@ import { gmi } from '@framers/agentos';
 
 const lead = gmi({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   instructions: 'You plan research and hand parts of it to teams.',
   tools: { search },
   maxTokens: 2_000,

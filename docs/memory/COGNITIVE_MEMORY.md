@@ -1506,7 +1506,7 @@ Full setup with all Batch 2 features:
 ```typescript
 const llmInvoker = async (system: string, user: string) => {
   const response = await openai.chat.completions.create({
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
   });
   return response.choices[0].message.content ?? '';

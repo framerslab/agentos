@@ -419,7 +419,7 @@ const researchAssistant: IPersonaDefinition = {
     },
   },
   moodAdaptation: { enabled: true, defaultMood: 'neutral', sensitivityFactor: 0.3 },
-  defaultModelId: 'gpt-4o',
+  defaultModelId: 'gpt-6.2-sol',
   defaultProviderId: 'openai',
 };
 ```
@@ -819,7 +819,7 @@ import { agency } from '@framers/agentos';
 // doesn't cover. EmergentAgentForge validates each spec; EmergentAgentJudge
 // gates it on safety/scope/risk before activation.
 const research = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     researcher: { instructions: 'Find authoritative sources and pull verbatim quotes.' },
     writer: { instructions: 'Write clear, well-cited prose.' },

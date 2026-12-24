@@ -77,7 +77,7 @@ import { gmi } from '@framers/agentos';
 // Enabled automatically when cognitive memory is active:
 const assistant = gmi({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   instructions: 'You are a grounded, observant companion who remembers past sessions.',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
 });
@@ -94,19 +94,19 @@ Customize defaults or opt out with `premiseGuard`:
 // Tune options (or opt in on a runtime: 'gmi' agent with cognitive memory off):
 const tuned = gmi({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
   premiseGuard: {
     mode: 'flag',
     minConfidence: 0.85,
-    llm: { model: 'gpt-4o-mini', timeoutMs: 5000 },
+    llm: { model: 'gpt-6-luna', timeoutMs: 5000 },
   },
 });
 
 // Opt out explicitly:
 const unguarded = gmi({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
   premiseGuard: false,
 });
@@ -129,7 +129,7 @@ import {
 
 const premiseGuard = new PremiseContradictionGuardrail({
   mode: 'sanitize',
-  llm: { provider: 'openai', model: 'gpt-4o-mini' },
+  llm: { provider: 'openai', model: 'gpt-6-luna' },
 });
 
 const agentos = await AgentOS.create({
@@ -170,7 +170,7 @@ import {
 const auditGuard = new PremiseContradictionGuardrail({
   mode: 'flag',
   triggerMode: 'cue-gated',
-  checker: createLlmPremiseChecker({ provider: 'openai', model: 'gpt-4o-mini' }),
+  checker: createLlmPremiseChecker({ provider: 'openai', model: 'gpt-6-luna' }),
 });
 
 // Custom verifier callback

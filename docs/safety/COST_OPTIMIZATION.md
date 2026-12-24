@@ -11,7 +11,7 @@ import { generateText } from '@framers/agentos';
 
 const result = await generateText({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   prompt: 'Summarize the attached notes in three bullets.',
 });
 
@@ -26,7 +26,7 @@ An agent keeps a running total for itself and for each session:
 ```typescript
 import { agent } from '@framers/agentos';
 
-const assistant = agent({ provider: 'openai', model: 'gpt-4o-mini' });
+const assistant = agent({ provider: 'openai', model: 'gpt-6-luna' });
 const session = assistant.session('user-42');
 
 await session.send('What changed in the last release?');
@@ -49,7 +49,7 @@ The import reads the append-only source one line at a time and keeps the source 
 ```typescript
 const assistant = agent({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   usageLedger: { enabled: true }, // ~/.framers/usage-ledger.jsonl
   // usageLedger: { enabled: true, path: './usage.jsonl' },
 });
@@ -80,7 +80,7 @@ import { agency } from '@framers/agentos';
 
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   agents: {
     researcher: { instructions: 'Find the facts.' },
     writer: { instructions: 'Write the summary.' },
@@ -115,7 +115,7 @@ const guard = new CostGuard({
   maxSingleOperationCostUsd: 0.5,  // default 0.50
 });
 
-const assistant = agent({ provider: 'openai', model: 'gpt-4o-mini' });
+const assistant = agent({ provider: 'openai', model: 'gpt-6-luna' });
 
 const ESTIMATED_COST_USD = 0.01; // a conservative estimate for one call
 
@@ -292,10 +292,10 @@ The [spend meter](./SAFETY_PRIMITIVES.md#spend-meter) is the other limit that ou
 A provider named without a model uses that provider's default text model (`gpt-6.3-astra` for OpenAI, `claude-sonnet-5-5` for Anthropic; [the full table](../features/LLM_PROVIDERS.md#provider-matrix)). Name the model to choose a cheaper one:
 
 ```typescript
-const assistant = agent({ provider: 'openai', model: 'gpt-4o-mini' });
+const assistant = agent({ provider: 'openai', model: 'gpt-6-luna' });
 
 // One call on a larger model, the rest on the agent's model:
-const hard = await assistant.generate('Work through this proof.', { model: 'gpt-4o' });
+const hard = await assistant.generate('Work through this proof.', { model: 'gpt-6.2-sol' });
 ```
 
 To choose per request in code, pass a `router`. `generateText()`, `streamText()` and `agent()` call its `selectModel()` at the start of a call with the task hint, required capabilities and `routerParams`, and use the provider and model it returns. A router that returns `null` or throws leaves the configured model in place. A structured session send the router moves to another provider or model is sent the structured-output format of the router's pick, as a fallback provider is ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)). [`IModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/IModelRouter.ts) is the interface, and [`ModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/ModelRouter.ts) is a rule-based implementation.
@@ -309,7 +309,7 @@ When a call fails with a retryable error, the fallback chain retries it on anoth
 ```typescript
 const assistant = agent({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   fallbackProviders: [{ provider: 'anthropic', model: 'claude-haiku-5-5' }],
   onFallback: (error, provider) => console.warn(`fell back to ${provider}: ${error.message}`),
 });

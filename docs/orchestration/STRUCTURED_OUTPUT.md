@@ -21,7 +21,7 @@ import { StructuredOutputManager, type JSONSchema } from '@framers/agentos';
 const manager = new StructuredOutputManager({
   llmProviderManager,          // an initialised AIModelProviderManager
   defaultProviderId: 'openai', // default 'openai'
-  defaultModelId: 'gpt-4o',    // default 'gpt-4o'
+  defaultModelId: 'gpt-6.2-sol', // default 'gpt-6.2-sol'
 });
 
 // Define your schema
