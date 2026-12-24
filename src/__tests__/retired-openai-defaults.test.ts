@@ -60,12 +60,16 @@ const ALLOWED: Record<string, { ids: readonly string[] | 'any'; reason: string }
   },
 };
 
-/** The retired or ending OpenAI model `text` is exactly, without its prefix; undefined for any other text. */
+/**
+ * The shut-down or ending OpenAI model `text` names, without the provider, vendor or routing suffix around it
+ * (`openrouter:openai/gpt-4o:free`); undefined when `text` is not a model id or names another model.
+ */
 function endingModel(text: string): string | undefined {
-  const id = text.slice(Math.max(text.lastIndexOf('/'), text.lastIndexOf(':')) + 1).toLowerCase();
-  const row = openAIModelShutdown(id);
-  if (!row) return undefined;
-  return row.state === 'shut-down' || (row.shutdownOn !== undefined && row.shutdownOn <= horizon) ? id : undefined;
+  if (/\s/.test(text)) return undefined;
+  return text.toLowerCase().split(/[/:]/).find((id) => {
+    const row = openAIModelShutdown(id);
+    return row !== undefined && (row.state === 'shut-down' || (row.shutdownOn !== undefined && row.shutdownOn <= horizon));
+  });
 }
 
 /** The TypeScript, JavaScript and JSON files under `dir` that are not tests. */
@@ -113,6 +117,7 @@ describe('defaults and OpenAI model shutdowns', () => {
   it.each([
     ['a fallback', "const model = config.model ?? 'gpt-4o';", ['gpt-4o']],
     ['a gateway id in a table', "const defaults = { router: { text: 'openai/gpt-4o-mini' } };", ['gpt-4o-mini']],
+    ['a gateway id with a routing suffix', "const model = 'openrouter:openai/gpt-4o:free';", ['gpt-4o']],
     ['a provider:model string in a template', 'const judge = `openai:gpt-4.1`;', ['gpt-4.1']],
     ['a dated snapshot', "const model = 'gpt-4.1-mini-2025-04-14';", ['gpt-4.1-mini-2025-04-14']],
     ['a model already shut down', "const model = 'o4-mini';", ['o4-mini']],
@@ -124,7 +129,7 @@ describe('defaults and OpenAI model shutdowns', () => {
     const source = [
       "// const model = 'gpt-4o';",
       "const small = 'gpt-6-luna';",
-      "const hint = 'Name a model such as gpt-4o.';",
+      "const hint = 'Name a model such as openai/gpt-4o.';",
       // OpenAI ends gpt-5.1 on 2027-04-01.
       "const later = 'gpt-5.1';",
     ].join('\n');
