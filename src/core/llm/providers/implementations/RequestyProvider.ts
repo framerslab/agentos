@@ -70,14 +70,20 @@ function requestyReasoningEffort(modelId: string, options: ModelCompletionOption
 }
 
 /**
- * Leaves out what OpenAI's Chat Completions refuses on a GPT-6 model with HTTP 400: `temperature`, `top_p`, `stop` and
- * the sampling penalties. Requesty sends an `openai/` id through that endpoint, and its reference does not say that it
- * drops them. Runs after custom parameters have selected the final model.
+ * Leaves out what OpenAI's Chat Completions refuses with HTTP 400: on a GPT-6 model `temperature`, `top_p`, `stop` and
+ * the sampling penalties, and on an earlier reasoning model `temperature` and `top_p` once the call names an effort.
+ * Requesty sends an `openai/` id through that endpoint, and its reference does not say that it drops them. Runs after
+ * custom parameters have selected the final model.
  */
-function omitUnsupportedGpt6Controls(payload: Record<string, unknown>): void {
-  if (typeof payload.model !== 'string' || !/^gpt-6/i.test(requestyModelName(payload.model))) return;
-  for (const key of ['temperature', 'top_p', 'stop', 'presence_penalty', 'frequency_penalty']) {
-    delete payload[key];
+function omitUnsupportedOpenAIControls(payload: Record<string, unknown>): void {
+  if (typeof payload.model !== 'string') return;
+  const name = requestyModelName(payload.model);
+  const effort = payload.reasoning_effort;
+  if (/^gpt-6/i.test(name)) {
+    for (const key of ['temperature', 'top_p', 'stop', 'presence_penalty', 'frequency_penalty']) delete payload[key];
+  } else if (isOpenAIReasoningModel(name) && effort !== undefined && effort !== 'none') {
+    delete payload.temperature;
+    delete payload.top_p;
   }
 }
 
@@ -439,7 +445,7 @@ export class RequestyProvider implements IProvider {
       ...(reasoningEffort !== undefined && { reasoning_effort: reasoningEffort }),
       ...(options.customModelParams || {}),
     };
-    omitUnsupportedGpt6Controls(payload);
+    omitUnsupportedOpenAIControls(payload);
 
     const apiResponseData = await this.makeApiRequest<RequestyChatCompletionAPIResponse>(
       '/chat/completions',
@@ -492,7 +498,7 @@ export class RequestyProvider implements IProvider {
       ...(reasoningEffort !== undefined && { reasoning_effort: reasoningEffort }),
       ...(options.customModelParams || {}),
     };
-    omitUnsupportedGpt6Controls(payload);
+    omitUnsupportedOpenAIControls(payload);
 
     const abortSignal = options.abortSignal;
     if (abortSignal?.aborted) {

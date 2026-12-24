@@ -130,7 +130,7 @@ describe('OpenRouter options.effort', () => {
     expect(payload.reasoning).toEqual({ effort: 'low' });
   });
 
-  it.each(['openai/gpt-6.3-astra', 'openai/gpt-6.3-astra-healthcare', 'openai/gpt-6.2-sol'])('omits unsupported controls and keeps tools for %s', async (model) => {
+  it.each(['openai/gpt-6.3-astra', 'openai/gpt-6.3-astra-healthcare', 'openai/gpt-6.2-sol', 'openai/gpt-6-luna'])('omits unsupported controls and keeps tools for %s', async (model) => {
     for (const send of [sendCompletion, sendStream]) {
       const payload = await send(model, {
         effort: 'low',
@@ -148,6 +148,19 @@ describe('OpenRouter options.effort', () => {
       for (const field of ['temperature', 'top_p', 'stop', 'n', 'frequency_penalty', 'presence_penalty']) {
         expect(payload).not.toHaveProperty(field);
       }
+    }
+  });
+
+  // OpenRouter routes a strict schema only to hosts that take every parameter sent, and answers 404 when none does.
+  it('sends openai/gpt-6-luna a strict schema with no sampling setting beside it', async () => {
+    const responseFormat = {
+      type: 'json_schema',
+      json_schema: { name: 'person', strict: true, schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false } },
+    };
+    for (const send of [sendCompletion, sendStream]) {
+      const payload = await send('openai/gpt-6-luna', { temperature: 0, topP: 0.9, stopSequences: ['END'], responseFormat });
+      expect(payload).toMatchObject({ response_format: responseFormat, provider: { require_parameters: true } });
+      for (const field of ['temperature', 'top_p', 'stop']) expect(payload).not.toHaveProperty(field);
     }
   });
 

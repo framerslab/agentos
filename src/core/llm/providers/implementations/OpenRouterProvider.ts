@@ -214,11 +214,15 @@ function openRouterOpenAIModelId(slug: string): string | undefined {
   return /^~?openai\/([^:]+)/i.exec(slug)?.[1]?.toLowerCase();
 }
 
-/** Apply the upstream restrictions after custom parameters have selected the final model. */
+/**
+ * Leaves out what no host of a GPT-6 model takes, after custom parameters have selected the final model. Beside a strict
+ * schema, which is routed only to hosts that support every parameter sent, one of these is answered with HTTP 404 "No
+ * endpoints found that can handle the requested parameters" (`openai/gpt-6-luna` with a temperature, a stop sequence or
+ * `top_p`, called on 2026-12-24).
+ */
 function omitUnsupportedOpenAIControls(payload: Record<string, unknown>): void {
   if (typeof payload.model !== 'string') return;
-  const id = openRouterOpenAIModelId(payload.model);
-  if (!id || (id !== 'gpt-6.2-sol' && !GPT_6_3_ASTRA_MODELS.includes(id))) return;
+  if (!openRouterOpenAIModelId(payload.model)?.startsWith('gpt-6')) return;
   for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
     delete payload[key];
   }

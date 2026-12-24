@@ -470,14 +470,14 @@ AgentOS uses the GPT-6.2 Astra rates for both GPT-6.3 models. The other rows use
 | Shut down 2026-10-23 | `o1`, `gpt-4`, `gpt-4-turbo`, `gpt-4o-2024-05-13` | `gpt-6.2-sol` |
 | Shut down 2026-10-23 | `o1-pro` | `gpt-6.2-astra` |
 | Shut down 2026-10-23 | `o3-mini`, `o4-mini`, `gpt-4.1-nano`, `gpt-3.5-turbo` | `gpt-6-luna` |
-| 2026-12-11 | `gpt-5`, `o3` | `gpt-6.2-sol` |
-| 2026-12-11 | `gpt-5-mini`, `gpt-5-nano` | `gpt-6-luna` |
-| 2026-12-11 | `gpt-5-pro`, `o3-pro` | `gpt-6.2-astra` |
-| 2027-01-14 | `gpt-4o`, `gpt-4.1` and their dated snapshots | `gpt-6.2-sol` |
+| Shut down 2026-12-11 | `gpt-5`, `o3` | `gpt-6.2-sol` |
+| Shut down 2026-12-11 | `gpt-5-mini`, `gpt-5-nano` | `gpt-6-luna` |
+| Shut down 2026-12-11 | `gpt-5-pro`, `o3-pro` | `gpt-6.2-astra` |
+| 2027-01-14 | `gpt-4o`, `gpt-4.1` and their other dated snapshots | `gpt-6.2-sol` |
 | 2027-01-14 | `gpt-4o-mini`, `gpt-4.1-mini` and their dated snapshots | `gpt-6-luna` |
 | 2027-04-01 | `gpt-5.1` | `gpt-6.2-sol` |
 
-The days are from OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations), read 2026-11-17, and on 2026-12-24 for 2027-01-14, when the page names `gpt-6-luna` as the replacement of all four models. The replacement column records the model named by `openAIModelShutdown()`. Selecting a retired model does not trigger an automatic switch. On OpenAI's own endpoint the provider refuses a call to a shut-down model before it sends anything, with an `OpenAIProviderError` whose code is `MODEL_RETIRED` (HTTP status 404 and OpenAI code `model_not_found`, as OpenAI's own answer carries) and whose message names that model, and leaves shut-down models out of `listAvailableModels()`. A model whose day is still to come is served until that day. `openAIModelShutdown(model)` returns a model's row (`state` `shut-down` or `scheduled`, `shutdownOn`, `replacement`, `source`), `OPENAI_MODEL_SHUTDOWNS` holds every row, and both are exported from `@framers/agentos`. The check reads the model the request names, so a `customModelParams.model` override is checked, routed and shaped as that model. A gateway set as `baseURL` keeps its own catalog, so a call through it is sent as written.
+The days are from OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations), read 2026-11-17, and on 2026-12-24 for 2026-12-11 and 2027-01-14. For 2027-01-14 the page names `gpt-6-luna` as the replacement of all four models. The replacement column records the model named by `openAIModelShutdown()`. Selecting a retired model does not trigger an automatic switch. On OpenAI's own endpoint the provider refuses a call to a shut-down model before it sends anything, with an `OpenAIProviderError` whose code is `MODEL_RETIRED` (HTTP status 404 and OpenAI code `model_not_found`, as OpenAI's own answer carries) and whose message names that model, and leaves shut-down models out of `listAvailableModels()`. A model whose day is still to come is served until that day. `openAIModelShutdown(model)` returns a model's row (`state` `shut-down` or `scheduled`, `shutdownOn`, `replacement`, `source`), `OPENAI_MODEL_SHUTDOWNS` holds every row, and both are exported from `@framers/agentos`. The check reads the model the request names, so a `customModelParams.model` override is checked, routed and shaped as that model. A gateway set as `baseURL` keeps its own catalog, so a call through it is sent as written.
 
 The GPT-5, GPT-6 and o-series models reject `temperature` and `top_p` and require `max_completion_tokens`; the provider handles both. `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna` also refuse `stop` and any `presencePenalty` or `frequencyPenalty` but 0 on Chat Completions (HTTP 400, probed 2026-11-17), so the provider sends no GPT-6 model either and a call answers in full; a dropped stop sequence writes a debug line (`llm.option_ignored`, reason `stop_sequences`). For both GPT-6.3 Astra variants, AgentOS maps a requested `max` effort to `max` on Responses and `xhigh` on Chat Completions. On Responses, it raises an output cap below 16 tokens to 16. Both models use the Astra cache settings. The provider forwards `30m` and `24h` and drops `in_memory`.
 
@@ -644,7 +644,9 @@ Popular OpenRouter models:
 `provider: 'openrouter'` without a model uses `openai/gpt-6-luna`, and so does
 a persona that names no model on an `AgentOS` runtime whose default provider is
 OpenRouter, unless the runtime's `gmiManagerConfig.defaultGMIBaseConfigDefaults`
-names another model. Name the model for a stronger one.
+names another model. Name the model for a stronger one. No OpenRouter host of a
+GPT-6 model takes `temperature`, `topP`, `stopSequences` or the penalties, so
+the provider leaves them out for one.
 
 `effort` reaches the OpenAI reasoning models on OpenRouter (`openai/o*`,
 `openai/gpt-5*`, `openai/gpt-6*`, and their `~openai/` aliases) as
@@ -685,7 +687,8 @@ const myAgent = agent({
 `provider: 'requesty'` without a model uses `openai/gpt-6.2-sol`. `effort`
 reaches the OpenAI reasoning models as `reasoning_effort`, except beside
 function tools. The GPT-6 models refuse `temperature`, `topP`, `stopSequences`
-and the penalties, so the provider leaves those out for them.
+and the penalties, and an earlier reasoning model refuses `temperature` and
+`topP` once `effort` is set, so the provider leaves those out.
 
 ### Opper
 
@@ -707,7 +710,9 @@ const myAgent = agent({
 });
 ```
 
-`provider: 'opper'` without a model uses `gpt-6.2-sol`. Keys are created at
+`provider: 'opper'` without a model uses `gpt-6.2-sol`, which takes no
+`temperature`, `topP`, `stopSequences` or penalties: the provider leaves them
+out. Keys are created at
 [platform.opper.ai](https://platform.opper.ai), and the models are listed at
 [opper.ai/models](https://opper.ai/models).
 

@@ -160,6 +160,15 @@ describe('RequestyProvider requests', () => {
       expect(await bodyOf(modelId, CONTROLS, streamed)).toMatchObject(SENT_CONTROLS);
     });
 
+    it('sends GPT-5.4 a temperature until the call names an effort', async () => {
+      expect(await bodyOf('openai/gpt-5.4', CONTROLS, streamed)).toMatchObject(SENT_CONTROLS);
+
+      const body = await bodyOf('openai/gpt-5.4', { ...CONTROLS, effort: 'medium' }, streamed);
+      expect(body).toMatchObject({ reasoning_effort: 'medium', stop: ['END'] });
+      expect(body).not.toHaveProperty('temperature');
+      expect(body).not.toHaveProperty('top_p');
+    });
+
     it('judges the model customModelParams selects', async () => {
       const body = await bodyOf('openai/gpt-4o', { ...CONTROLS, customModelParams: { model: 'openai/gpt-6-luna' } }, streamed);
 
