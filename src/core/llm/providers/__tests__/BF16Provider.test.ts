@@ -3,7 +3,7 @@
  *
  * Runs the real `OpenAIProvider` delegate against a stubbed `fetch` (zero live
  * network calls) and verifies:
- * - Static model catalog (all 10 active models, 1M context, 131K output, pricing, capabilities)
+ * - Static model catalog (all 11 active models, 1M context, 131K output, pricing, capabilities)
  * - Initialization, re-initialization failure sync, and key-pool strategy isolation
  * - Request building: base URL, auth header, `store` stripping, foreign-vendor param stripping,
  *   `effort` / `thinking: false` mapping to 6-level `reasoning_effort`, structured outputs, tools
@@ -41,6 +41,7 @@ const ALL_EXPECTED_MODEL_IDS = [
   'qwen/qwen4-35b-a3b-uncensored',
   'zai-org/glm-5.3-flash-uncensored',
   'zai-org/glm-5.3-uncensored',
+  'zai-org/glm-5.4-uncensored',
   'moonshotai/kimi-k3.1-pro-uncensored',
   'bf16/auto',
   'bf16/auto:fast',
@@ -144,7 +145,7 @@ describe('BF16Provider', () => {
       expect(BF16_CHEAP_MODEL).toBe('qwen/qwen4-35b-a3b-uncensored');
     });
 
-    it('lists all 10 live bf16.ai models with 1M context, 131K output, and accurate capabilities', async () => {
+    it('lists all 11 live bf16.ai models with 1M context, 131K output, and accurate capabilities', async () => {
       const provider = new BF16Provider();
       await provider.initialize({ apiKey: 'sk-bf16-v1-catalog' });
       const models = await provider.listAvailableModels();
@@ -162,8 +163,8 @@ describe('BF16Provider', () => {
       const byId = new Map(models.map((m) => [m.modelId, m]));
       expect(byId.get('deepseek/deepseek-v4.1-flash-uncensored')).toMatchObject({
         isDefaultModel: true,
-        pricePer1MTokensInput: 0.24,
-        pricePer1MTokensOutput: 0.9,
+        pricePer1MTokensInput: 0.14,
+        pricePer1MTokensOutput: 0.55,
         pricePer1MTokensCacheRead: 0.045,
         capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'],
       });
@@ -188,6 +189,13 @@ describe('BF16Provider', () => {
         capabilities: ['chat', 'tool_use', 'json_mode'],
       });
       expect(byId.get('zai-org/glm-5.3-uncensored')?.capabilities).not.toContain('vision_input');
+      expect(byId.get('zai-org/glm-5.4-uncensored')).toMatchObject({
+        pricePer1MTokensInput: 2,
+        pricePer1MTokensOutput: 4.4,
+        pricePer1MTokensCacheRead: 0.28,
+        capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'],
+      });
+      expect(byId.get('zai-org/glm-5.4-uncensored')?.description).toMatch(/slower than GLM-5\.3/i);
       expect(byId.get('moonshotai/kimi-k3.1-pro-uncensored')).toMatchObject({
         pricePer1MTokensInput: 1.95,
         pricePer1MTokensOutput: 6.9,
@@ -200,7 +208,7 @@ describe('BF16Provider', () => {
       const provider = new BF16Provider();
       await provider.initialize({ apiKey: 'sk-bf16-v1-filter' });
       const visionModels = await provider.listAvailableModels({ capability: 'vision_input' });
-      expect(visionModels).toHaveLength(9);
+      expect(visionModels).toHaveLength(10);
       expect(visionModels.map((m) => m.modelId)).not.toContain('zai-org/glm-5.3-uncensored');
 
       const embeddingModels = await provider.listAvailableModels({ capability: 'embeddings' });
@@ -242,7 +250,7 @@ describe('BF16Provider', () => {
       await expect(provider.getModelInfo(BF16_DEFAULT_MODEL)).rejects.toThrow(/not initialized/i);
 
       await provider.initialize({ apiKey: 'sk-bf16-v1-ok' });
-      expect((await provider.listAvailableModels()).length).toBe(10);
+      expect((await provider.listAvailableModels()).length).toBe(11);
       expect((await provider.getModelInfo(BF16_DEFAULT_MODEL))?.modelId).toBe(BF16_DEFAULT_MODEL);
 
       // Failed re-initialization resets isInitialized to false and re-engages the guard.
@@ -632,7 +640,10 @@ describe('BF16Provider', () => {
       )) {
         chunksWithUsage.push(chunk);
       }
+      expect(chunksWithUsage.filter((c) => c.isFinal)).toHaveLength(1);
       expect(chunksWithUsage.at(-1)?.isFinal).toBe(true);
+      expect(chunksWithUsage.at(-1)?.choices[0]?.finishReason).toBe('stop');
+      expect(chunksWithUsage.map((c) => c.responseTextDelta ?? '').join('')).toBe('Hi');
       expect(chunksWithUsage.at(-1)?.usage?.totalTokens).toBe(12);
       expect(chunksWithUsage.at(-1)?.usage?.costUSD).toBeCloseTo(0.000071, 9);
 
@@ -669,11 +680,12 @@ describe('BF16Provider', () => {
       )) {
         chunksInlineWins.push(chunk);
       }
+      expect(chunksInlineWins.filter((c) => c.isFinal)).toHaveLength(1);
       expect(chunksInlineWins.at(-1)?.usage?.costUSD).toBeCloseTo(0.000099, 9);
 
-      // Case 3: header-only cost when SSE emits no usage chunk at all surfaces on a terminal usage chunk
-      // while preserving the answer's finishReason (e.g. `length`) for StreamingReconstructor / streamText
-      // without repeating text or tool-call deltas.
+      // Case 3: header-only cost when SSE emits no usage chunk at all attaches to the retained
+      // finish-bearing chunk so exactly one `isFinal: true` chunk is emitted while preserving
+      // finishReason (e.g. `length`) without repeating text or tool-call deltas.
       fetchMock.mockResolvedValueOnce(
         sseResponse(
           [
@@ -682,7 +694,14 @@ describe('BF16Provider', () => {
               object: 'chat.completion.chunk',
               created: 1794506642,
               model: BF16_DEFAULT_MODEL,
-              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: 'length' }],
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Hi' }, finish_reason: null }],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-hdr3',
+              object: 'chat.completion.chunk',
+              created: 1794506642,
+              model: BF16_DEFAULT_MODEL,
+              choices: [{ index: 0, delta: {}, finish_reason: 'length' }],
             })}\n\n`,
             'data: [DONE]\n\n',
           ],
@@ -698,6 +717,8 @@ describe('BF16Provider', () => {
       )) {
         chunksHeaderOnly.push(chunk);
       }
+      expect(chunksHeaderOnly.filter((c) => c.isFinal)).toHaveLength(1);
+      expect(chunksHeaderOnly.map((c) => c.responseTextDelta ?? '').join('')).toBe('Hi');
       const terminalHeaderChunk = chunksHeaderOnly.at(-1);
       expect(terminalHeaderChunk?.isFinal).toBe(true);
       expect(terminalHeaderChunk?.usage?.costUSD).toBeCloseTo(0.000055, 9);
@@ -706,7 +727,8 @@ describe('BF16Provider', () => {
       expect(terminalHeaderChunk?.responseTextDelta).toBeUndefined();
       expect(terminalHeaderChunk?.toolCallsDeltas).toBeUndefined();
 
-      // Verify StreamingReconstructor keeps both fullText (no duplicate) and finishReason === 'length'.
+      // Verify single-chunk finish-bearing stream with text delta + header-only cost emits
+      // exactly one `isFinal: true` chunk and StreamingReconstructor keeps fullText + finishReason === 'length'.
       fetchMock.mockResolvedValueOnce(
         sseResponse(
           [
@@ -722,9 +744,19 @@ describe('BF16Provider', () => {
           { [BF16_COST_HEADER]: '0.000055' },
         ),
       );
-      const reconstructed = await reconstructStream(
-        provider.generateCompletionStream(BF16_DEFAULT_MODEL, [{ role: 'user', content: 'Hi' }], {}),
-      );
+      const singleChunkFrames: ModelCompletionResponse[] = [];
+      const singleChunkStream = (async function* () {
+        for await (const chunk of provider.generateCompletionStream(
+          BF16_DEFAULT_MODEL,
+          [{ role: 'user', content: 'Hi' }],
+          {},
+        )) {
+          singleChunkFrames.push(chunk);
+          yield chunk;
+        }
+      })();
+      const reconstructed = await reconstructStream(singleChunkStream);
+      expect(singleChunkFrames.filter((c) => c.isFinal)).toHaveLength(1);
       expect(reconstructed.fullText).toBe('Cut off');
       expect(reconstructed.finalChunk?.choices[0]?.finishReason).toBe('length');
       expect(reconstructed.usage?.costUSD).toBeCloseTo(0.000055, 9);

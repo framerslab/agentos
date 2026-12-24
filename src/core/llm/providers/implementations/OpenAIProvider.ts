@@ -1744,15 +1744,15 @@ export class OpenAIProvider implements IProvider {
     const accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false };
     // Whether a chunk reported the answer's finish reason.
     let finished = false;
-    let lastFinishReason: string | null = null;
-    let lastFinishChoiceIndex = 0;
     // The model a chunk named, kept once one names it, for the abort and cut-off chunks this stream ends with.
     let answeredModel: string | undefined;
     // Response-header reported cost (e.g. X-BF16-Cost-USD), applied at most once on terminal usage.
     const streamReportedCost = this.servedAs?.reportedCostHeader ? reportedCosts.get(stream) : undefined;
     let usageEmitted = false;
-    let lastChunkId: string | undefined;
-    let lastChunkCreated: number | undefined;
+    // When a response-level cost header is present and a finish-bearing chunk arrives without inline SSE
+    // usage, hold it until either a trailing SSE usage chunk arrives or the stream ends, so exactly one
+    // terminal `isFinal: true` chunk is emitted with both finishReason and costUSD preserved.
+    let pendingFinishChunk: ModelCompletionResponse | undefined;
 
     for await (const data of this.parseSseStream(stream, abortSignal)) {
       if (abortSignal?.aborted) break;
@@ -1771,21 +1771,44 @@ export class OpenAIProvider implements IProvider {
         log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(data).byteLength, reason: 'json' });
         continue;
       }
-      if (mapped.id) lastChunkId = mapped.id;
-      if (typeof mapped.created === 'number') lastChunkCreated = mapped.created;
       if (mapped.choices[0]?.finishReason) {
         finished = true;
-        lastFinishReason = mapped.choices[0].finishReason;
-        lastFinishChoiceIndex = mapped.choices[0].index ?? 0;
       }
-      if (mapped.isFinal && mapped.usage) usageEmitted = true;
       if (typeof mapped.modelId === 'string' && mapped.modelId !== '' && mapped.modelIdSource !== 'requested') {
         answeredModel = mapped.modelId;
       }
+      if (streamReportedCost !== undefined && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
+        if (pendingFinishChunk) {
+          yield { ...pendingFinishChunk, isFinal: false };
+        }
+        pendingFinishChunk = mapped;
+        continue;
+      }
+      if (pendingFinishChunk) {
+        if (mapped.isFinal && mapped.usage && mapped.choices.length === 0) {
+          usageEmitted = true;
+          const merged: ModelCompletionResponse = {
+            ...pendingFinishChunk,
+            modelId: pendingFinishChunk.modelId || mapped.modelId,
+            usage: mapped.usage,
+            ...(mapped.serviceTier !== undefined ? { serviceTier: mapped.serviceTier } : {}),
+            isFinal: true,
+          };
+          pendingFinishChunk = undefined;
+          yield merged;
+          continue;
+        }
+        yield { ...pendingFinishChunk, isFinal: false };
+        pendingFinishChunk = undefined;
+      }
+      if (mapped.isFinal && mapped.usage) usageEmitted = true;
       yield mapped;
     }
 
     if (abortSignal?.aborted) {
+      if (pendingFinishChunk) {
+        yield { ...pendingFinishChunk, isFinal: false };
+      }
       yield this.abortedStreamChunk(modelId, 'Stream aborted by caller', answeredModel);
       return;
     }
@@ -1805,21 +1828,11 @@ export class OpenAIProvider implements IProvider {
       return;
     }
     // If the stream reported its billed cost solely via the response header and emitted no SSE usage chunk,
-    // surface that charge on a terminal usage-only chunk while preserving the answer's finishReason for
-    // downstream reconstructors (e.g. StreamingReconstructor / streamText) without repeating text or tool deltas.
-    if (finished && !usageEmitted && streamReportedCost !== undefined) {
+    // attach that charge onto the retained finish-bearing chunk and emit a single terminal chunk so callers
+    // see exactly one `isFinal: true` emission with finishReason, deltas, and costUSD intact.
+    if (pendingFinishChunk && !usageEmitted && streamReportedCost !== undefined) {
       yield {
-        id: lastChunkId ?? `openai-usage-${Date.now()}`,
-        object: 'chat.completion.chunk',
-        created: lastChunkCreated ?? Math.floor(Date.now() / 1000),
-        ...responseModel(answeredModel, modelId),
-        choices: [
-          {
-            index: lastFinishChoiceIndex,
-            message: { role: 'assistant', content: null },
-            finishReason: lastFinishReason,
-          },
-        ],
+        ...pendingFinishChunk,
         usage: { totalTokens: 0, costUSD: streamReportedCost },
         isFinal: true,
       };

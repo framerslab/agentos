@@ -63,7 +63,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **Mistral** | `MISTRAL_API_KEY` | `mistral-large-latest` | Yes | Yes | No | Yes | $0.50 / $1.50 |
 | **xAI** | `XAI_API_KEY` | `grok-4.20-0309-non-reasoning` | Yes | Yes | Yes | No | See [xAI models](https://docs.x.ai/developers/models) |
 | **Venice AI** | `VENICE_API_KEY` | `z-ai-glm-5-3-flash` | Yes | Model-dep. | No | No | See [Venice models](https://docs.venice.ai/overview/models) |
-| **bf16.ai** | `BF16_API_KEY` | `deepseek/deepseek-v4.1-flash-uncensored` | Yes | Yes | Model-dep. | No | $0.24 / $0.90 (see [bf16.ai models](https://bf16.ai/models)) |
+| **bf16.ai** | `BF16_API_KEY` | `deepseek/deepseek-v4.1-flash-uncensored` | Yes | Yes | Model-dep. | No | $0.14 / $0.55 (see [bf16.ai models](https://bf16.ai/models)) |
 | **MiniMax** | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash` | Yes | Yes | Yes | No | Not read here |
 | **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-6-luna` | Yes | Yes | Yes* | Yes* | $0.10 / $0.50 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-6.2-sol` | Yes | Yes | Yes* | Yes* | $2.00 / $10.00 |
@@ -642,11 +642,12 @@ const { text } = await generateText({
 
 | Model | Context | Max Output | Vision | Tool Calling | Price (input / output, USD per 1M tokens) | Notes |
 |-------|---------|------------|--------|--------------|-------------------------------------------|-------|
-| `deepseek/deepseek-v4.1-flash-uncensored` | 1M | 131K | Yes | Yes | $0.24 / $0.90 | Default text model |
+| `deepseek/deepseek-v4.1-flash-uncensored` | 1M | 131K | Yes | Yes | $0.14 / $0.55 | Default text model |
 | `deepseek/deepseek-v4.1-flash-uncensored-fast` | 1M | 131K | Yes | Yes | $0.28 / $1.12 | High-speed lane |
 | `qwen/qwen4-35b-a3b-uncensored` | 1M | 131K | Yes | Yes | $0.058 / $0.34 | Cheap-tier default |
 | `zai-org/glm-5.3-flash-uncensored` | 1M | 131K | Yes | Yes | $0.30 / $1.12 | Multimodal GLM Flash |
 | `zai-org/glm-5.3-uncensored` | 1M | 131K | No | Yes | $1.35 / $4.20 | GLM flagship |
+| `zai-org/glm-5.4-uncensored` | 1M | 131K | Yes | Yes | $2.00 / $4.40 | Multimodal GLM-5.4 (output is slower than GLM-5.3) |
 | `moonshotai/kimi-k3.1-pro-uncensored` | 1M | 131K | Yes | Yes | $1.95 / $6.90 | Frontier multimodal |
 | `bf16/auto` | 1M | 131K | Yes | Yes | Dynamic | Balanced smart router |
 | `bf16/auto:fast` | 1M | 131K | Yes | Yes | Dynamic | Lowest-latency smart router |
