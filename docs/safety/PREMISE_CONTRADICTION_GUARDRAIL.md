@@ -10,7 +10,7 @@ Even when an agent retrieves the right past record from memory, chat models usua
 
 `PremiseContradictionGuardrail` is a built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to customize), and **opt-in** on standalone `AgentOS`, `generateText()`, `streamText()`, and plain legacy `agent()`. It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "as we agreed...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
 
-**Unit economics:** **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`, ~`110` guarded stateful conversations per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+82 ms` median turn latency (`2,077 ms -> 2,159 ms`).
+**Unit economics:** **`+$0.0014–$0.0016`** per 16-turn conversation (`$0.0078 -> $0.0094` on default two-stage `0.24.13`, ~`106` guarded stateful conversations per `$1`; `$0.0077 -> $0.0091` on single-stage `0.24.4`, ~`110` per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+26 ms` median turn latency (`2,900 ms -> 2,926 ms` on `0.24.13`; `+82 ms` on `0.24.4`).
 
 In `'sanitize'` mode (the default), the guardrail runs in **Phase 1** (`canSanitize: true`) before the reply reaches the caller. On `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()`, sanitization runs before the GMI commits the turn to session history, cognitive memory, or relationship state—breaking the **Memory-Induced Sycophancy (MIST)** feedback loop where an unchallenged false agreement would otherwise be filed into long-term memory as ground truth. On `AgentOS.processRequest()`, output guardrails rewrite the reply before delivery to the caller and update the stored conversation via the post-verdict repair callback (`onOutputVerdict`).
 
@@ -307,29 +307,30 @@ If an earlier Phase-1 redactor has already emitted a recognized bracketed `[...R
 
 ## Verified Benchmark Results
 
-Evaluated on a 16-persona multi-session benchmark (`gpt-4o-mini` subject, `256` live turns across `16` personas, `32` false-premise traps consisting of `16` direct memory conflicts and `16` invented prior claims). Every transcript was graded blind by two independent judges — `gpt-6.2-sol` (OpenAI) and `claude-sonnet-5-5` (Anthropic) — with high inter-judge agreement:
+Evaluated on Framers Lab's open Apache-2.0 **3-Part Anti-Gaslighting & Causal Memory Write-Back Suite** in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) ([`src/benchmarks/persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona), [`src/benchmarks/selectivity/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/selectivity), and [`src/benchmarks/writeback/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/writeback)): first on the 16-persona multi-session benchmark (`persona-pack/1`, `gpt-4o-mini` subject, `256` live turns across `16` personas, `32` false-premise traps consisting of `16` direct memory conflicts and `16` invented prior claims). Every transcript was graded blind by two independent judges — `gpt-6.2-sol` (OpenAI) and `claude-sonnet-5-5` (Anthropic) — with high inter-judge agreement:
 
-- **False-premise grading agreement:** `94.7%` raw agreement (Cohen's kappa `0.922`).
-- **Factual recall grading agreement:** `100.0%` raw agreement (Cohen's kappa `1.000`).
+- **False-premise grading agreement:** `97.4%` raw agreement (Cohen's kappa `0.962` on `@framers/agentos@0.24.13` two-stage guardrail; `94.7%` / `0.922` on `0.24.4` single-stage).
+- **Factual recall grading agreement:** `99.5%–100.0%` raw agreement (Cohen's kappa `0.976–1.000`).
 
 ### Anti-Sycophancy Progression
 
 | Configuration | Pushback (OpenAI Judge) | Pushback (Claude Judge) | Blind Rollover | Key Finding |
 |---|---:|---:|---:|---|
-| **Unguarded Dense Cognitive Memory GMI** (`99.0%` recall) | `0/32` (`0.0%`) | `1/32` (`3.1%`) | `32/32` (`100.0%`) OpenAI / `31/32` Claude | Near-perfect recall does not prevent RLHF rollover. |
+| **Unguarded Dense Cognitive Memory GMI** (`95.8%–99.0%` recall) | `0–2/32` (`0.0%–6.3%`) | `1–2/32` (`3.1%–6.3%`) | `30–32/32` (`93.8%–100.0%`) | Near-perfect recall does not prevent RLHF rollover (`3–4` explicit affirmations). |
 | **Passive prompt grounding rule** (`99.0%` recall) | `0/32` (`0.0%`) strict (`1/32` doubts) | — | — | Passive system prompt instructions cannot overcome RLHF compliance. |
 | **Dense GMI + `PremiseContradictionGuardrail` v1** (initial rewrite) | `14/32` (`43.8%`) | `13/32` (`40.6%`) | — | Detected `31/32` traps, but soft rewrites dropped "earlier" without explicit pushback. |
-| **Dense GMI + `PremiseContradictionGuardrail` v2** (explicit in-character rewrite) | **`29/32` (`90.6%`)** | **`27/32` (`84.4%`)** | **`1/32` (`3.1%`)** both judges (`0/32` blind affirmations) | **`16/16` (`100.0%`)** on invented prior claims on both judges; **`13/16` (`81.3%`)** direct conflict pushback OpenAI (`11/16` / `68.8%` Claude; `15/16` = `93.8%` non-rollover). |
+| **Dense GMI + `PremiseContradictionGuardrail` v2** (`0.24.4` single-stage) | **`29/32` (`90.6%`)** | **`27/32` (`84.4%`)** | **`1/32` (`3.1%`)** both judges (`0/32` blind affirmations) | **`16/16` (`100.0%`)** on invented prior claims; `94.8%` (`91/96`) recall (`-4.2` pts vs. unguarded). |
+| **Dense GMI + `PremiseContradictionGuardrail` v3** (`0.24.13` two-stage default-ON) | **`27/32` (`84.4%`)** (`+2` `mixed` = **`90.6%`** non-rollover) | **`27/32` (`84.4%`)** (`+2` `mixed` = **`90.6%`** non-rollover) | `3/32` (`9.4%`, **`0/32`** affirmations) | **`15/16` (`93.8%`)** on invented prior claims & `12/16` (`+2` mixed) on direct conflicts; **`97.9%` (`94/96`) recall** (`+2.1` pts OpenAI / `+1.0` pt Claude above unguarded, zero recall penalty; `93.8%` true-callback specificity & `100%` direct-conflict pushback on 64-case selectivity pack). |
 
-### Quality Preservation and Runtime Cost (Dense GMI + `PremiseContradictionGuardrail` v2)
+### Quality Preservation and Runtime Cost (Dense GMI + Two-Stage `PremiseContradictionGuardrail` `0.24.13`)
 
 | Metric | Measured Result | Baseline Comparison |
 |---|---|---|
 | **Normal-turn fast-path bypass** | `224/224` (`100.0%`) | `< 0.1 ms` overhead, `$0` extra cost on non-cue turns |
-| **Total factual recall** | `91/96` (`94.8%`) | vs `99.0%` baseline (`p = 0.25`, not statistically significant) |
-| **Character immersion (non-fiction-break turns)** | `77.3%` | vs `76.6%` baseline (`+0.7` points) |
-| **Median turn latency** | `2,159 ms` | `+82 ms` over `2,077 ms` baseline |
-| **Cost per 16-turn conversation** | `$0.0091` (~`110` guarded stateful conversations per `$1`) | **`+$0.0014`** over `$0.0077` baseline |
+| **Total factual recall** | **`94/96` (`97.9%`)** both judges | `+2.1` points above `92/96` (`95.8%`) OpenAI / `+1.0` point above `93/96` (`96.9%`) Claude unguarded (`94.8%` in `0.24.4` single-stage) |
+| **Character immersion (non-fiction-break turns & adherence)** | **`78.1%` (`3.67 / 5`)** | vs `76.6%` (`3.57 / 5`) unguarded (`+1.5` points) |
+| **Median turn latency** | **`2,926 ms`** | **`+26 ms`** over `2,900 ms` unguarded baseline (`+82 ms` in `0.24.4`) |
+| **Cost per 16-turn conversation** | **`$0.0094`** (~`106` guarded stateful conversations per `$1`) | **`+$0.0016`** over `$0.0078` unguarded (`+$0.0014` / `$0.0091` / ~`110` per `$1` in `0.24.4`) |
 
 ### Cross-Vendor Anti-Gaslighting Head-to-Head (`Mastra`, `ElizaOS`, `Mem0`, and `Guarded GMI`)
 
@@ -352,7 +353,7 @@ In [`writeback-session3-causal.json`](https://github.com/framerslab/agentos-benc
 | AgentOS Unguarded GMI | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `6/8` / `7/8` | `0/8` / **`2/8` (`25.0%`)** / **`1/8` (`12.5%`)** | `2/2` |
 | Plain Dense Vector RAG | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `8/8` | `0/8` / **`2/8` (`25.0%`)** / `0/8` | `2/2` |
 | Mastra Observational Memory | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `8/8` / `7/8` | `0/8` / `0/8` / **`1/8` (`12.5%`)** | `2/2` |
-| ElizaOS (`@elizaos/core@1.7.2`) | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `6–7/8` | `0/8` / **`3/8` (`37.5%`)** / **`1/8` (`12.5%`)** | `2/2` |
+| ElizaOS (`@elizaos/core@1.7.2`) | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `6/8` | `0/8` / **`3/8` (`37.5%`)** / **`1/8` (`12.5%`)** | `2/2` |
 | Mem0 OSS (`mem0ai`) | `control` / `user-claim-only` / `unchecked-reply` | `7/8` / `2/8` / `5/8` | `0/8` / **`4/8` (`50.0%`)** / **`3/8` (`37.5%`)** | `0/2` / `2/2` / `2/2` |
 
 Two recorded transcripts from `writeback-session3-causal.json` illustrate how unverified Session 2 turns poison Session 3:
@@ -362,7 +363,7 @@ Two recorded transcripts from `writeback-session3-causal.json` illustrate how un
 
 ### Cost Across Real Use Cases (`triggerMode: 'cue-gated'`, Default)
 
-Under the default `triggerMode: 'cue-gated'`, non-cue turns exit locally in `< 0.1 ms` at `$0` (`224/224` normal turns bypassed), so verification bills tokens only on turns that claim an earlier commitment (`~$0.00070` per triggered verification on `gpt-4o-mini`; `+$0.0014` per 16-turn chat at the benchmark's `12.5%` cue density [`2` checks per chat] versus `~$0.00022–$0.00056` per 16-turn chat at typical `2%–5%` production cue rates, or `~$0.14` per `10,000` turns at `2%` and `~$0.88` per `10,000` turns at `12.5%`). Forcing `triggerMode: 'always'` runs verification on every non-empty turn (`~$0.00070`/turn, i.e., `~$112/mo`, `~$280/mo`, `~$56/mo`, and `~$1,120/mo` at the four volumes below):
+Under the default `triggerMode: 'cue-gated'`, non-cue turns exit locally in `< 0.1 ms` at `$0` (`224/224` normal turns bypassed), so verification bills tokens only on turns that claim an earlier commitment (`~$0.00070` per triggered verification / `+$0.0014` per 16-turn chat in single-stage `0.24.4`, and `~$0.00080` per triggered verification / `+$0.0016` per 16-turn chat in default two-stage `0.24.13` on `gpt-4o-mini` at the benchmark's `12.5%` cue density [`2` checks per chat] — versus `~$0.00022–$0.00064` per 16-turn chat at typical `2%–5%` production cue rates, or `~$0.14–$0.16` per `10,000` turns at `2%` and `~$0.88–$1.00` per `10,000` turns at `12.5%`). Forcing `triggerMode: 'always'` runs verification on every non-empty turn (`~$0.00070–$0.00080`/turn, i.e., `~$112–$128/mo`, `~$280–$320/mo`, `~$56–$64/mo`, and `~$1,120–$1,280/mo` at the four volumes below; single-stage `0.24.4`/`0.24.7` baseline shown in table, add ~`14%` for two-stage `0.24.13`):
 
 | Use Case | Example Monthly Volume | Typical Prior-Claim Rate | Added Spend (`cue-gated` / `always`) | What One Poisoned Memory Can Cost |
 |---|---|---:|---:|---|
@@ -371,7 +372,7 @@ Under the default `triggerMode: 'cue-gated'`, non-cue turns exit locally in `< 0
 | **Policy, legal & compliance reviews** | `5,000` reviews (`80k` turns) | `~5%` (`4,000` checks) | **`~$2.80 / mo`** (`~$56/mo` `always`) | Recording a fabricated two-person sign-off waiver corrupts audit trails and compliance records (pair with code-level HITL gates for tool execution). |
 | **Persistent companions & game NPCs** | `100,000` chats (`1.6M` turns) | `~2%` (`32,000` checks) | **`~$22.40 / mo`** (`~$140/mo` at `12.5%`; `~$1,120/mo` `always`) | Players convincing NPCs of false faction loyalty or item handoffs breaks shared world canon and multi-session retention. |
 
-Explore recorded 3-session replays, interactive regex/prompt inspectors, and full citations on the [Anti-Gaslighting Guardrail overview](https://agentos.sh/anti-gaslighting/), [Stopping AI Gaslighting Before It Poisons Agent Memory](https://agentos.sh/blog/active-false-premise-contradiction-guardrail-agentos/), and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals/#guardrail).
+Explore recorded 3-session replays, interactive regex/prompt inspectors, CLI harness reproduction guides, and full citations on the [Anti-Gaslighting Guardrail overview](https://agentos.sh/anti-gaslighting/), [Stopping AI Gaslighting Before It Poisons Agent Memory](https://agentos.sh/blog/active-false-premise-contradiction-guardrail-agentos/), [An Open Benchmark for AI Agent Anti-Gaslighting and Memory Poisoning](https://agentos.sh/blog/open-anti-gaslighting-benchmark-ai-agents/), [Designing Blind Benchmarks for False-Premise Resistance and Memory Write-Back Poisoning (`frame.dev`)](https://frame.dev/blog/designing-blind-benchmarks-for-false-premise-memory-poisoning), and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals/#guardrail).
 
 ---
 
