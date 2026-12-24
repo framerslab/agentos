@@ -13,6 +13,7 @@
 import type { ILogger } from '../../../core/logging/ILogger';
 import type { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager';
 import type { ChatMessage } from '../../../core/llm/providers/IProvider';
+import { OPENAI_GENERAL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies';
 import { findDuplicateJsonKey } from '../../../core/utils/jsonDuplicateKeys.js';
 import {
   IStructuredOutputManager,
@@ -76,7 +77,10 @@ export interface StructuredOutputManagerConfig {
   /** Default provider ID */
   defaultProviderId?: string;
 
-  /** Default model ID */
+  /**
+   * Default model ID
+   * @default "gpt-6.2-sol"
+   */
   defaultModelId?: string;
 
   /** Default max retries */
@@ -199,7 +203,7 @@ export class StructuredOutputManager implements IStructuredOutputManager {
   constructor(config: StructuredOutputManagerConfig) {
     this.llmProviderManager = config.llmProviderManager;
     this.defaultProviderId = config.defaultProviderId || 'openai';
-    this.defaultModelId = config.defaultModelId || 'gpt-4o';
+    this.defaultModelId = config.defaultModelId || OPENAI_GENERAL_TEXT_MODEL;
     this.defaultMaxRetries = config.defaultMaxRetries ?? 3;
     this.defaultTimeoutMs = config.defaultTimeoutMs ?? 30000;
     this.logger = config.logger;

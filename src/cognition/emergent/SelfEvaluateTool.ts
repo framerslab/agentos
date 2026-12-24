@@ -353,8 +353,9 @@ export class SelfEvaluateTool implements ITool<SelfEvaluateInput> {
         // default, thinks unless told not to, so the switch below turns it off;
         // models that do not think by default, and other providers, ignore it.
         // gpt-6-luna, the cheap default of OpenAI and its gateways, reasons on
-        // a harder prompt and has no such switch: an OpenAI reasoning model
-        // runs at low effort, with room for its reasoning beside the 200.
+        // a harder prompt, and the switch does not reach it: an OpenAI
+        // reasoning model runs at low effort, with room for its reasoning
+        // beside the 200.
         ...openAIReasoningRoom(model, 200),
         thinking: false,
       });

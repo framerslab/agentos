@@ -15,6 +15,7 @@
  */
 
 import { ChatMessage, ModelCompletionOptions } from '../../core/llm/providers/IProvider';
+import { openAIReasoningRoom } from '../../core/llm/providers/implementations/openaiModelFamilies';
 import { AIModelProviderManager } from '../../core/llm/providers/AIModelProviderManager';
 import { IUtilityAI, ParseJsonOptions } from '../nlp/ai_utilities/IUtilityAI';
 import { IWorkingMemory } from './memory/IWorkingMemory';
@@ -905,7 +906,9 @@ export class MetapromptExecutor {
 
     const completionOptions: ModelCompletionOptions = {
       temperature: metaPrompt.temperature ?? 0.3,
-      maxTokens: metaPrompt.maxOutputTokens ?? 512,
+      // `maxOutputTokens` is the room for the JSON reply. An OpenAI reasoning model, as the GMI's default model may be,
+      // counts its reasoning against the cap too, so it runs at low effort with room for that on top.
+      ...openAIReasoningRoom(modelId, metaPrompt.maxOutputTokens ?? 512),
       responseFormat: { type: 'json_object' },
       // Bounds a stalled provider call before the queue's own deadline does.
       requestTimeout: this.runTimeoutMs,
@@ -1193,7 +1196,7 @@ export class MetapromptExecutor {
         modelId,
         [{ role: 'user', content: metaPromptText }],
         {
-          maxTokens: reflectionMetaPromptDef.maxOutputTokens || 512,
+          ...openAIReasoningRoom(modelId, reflectionMetaPromptDef.maxOutputTokens || 512),
           temperature: reflectionMetaPromptDef.temperature || 0.3,
           responseFormat: { type: 'json_object' },
           requestTimeout: this.runTimeoutMs,

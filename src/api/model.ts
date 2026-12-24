@@ -236,11 +236,11 @@ export function routedProviderOf(opts: { provider?: string; model?: string }): s
  */
 export function parseModelString(model: string): ParsedModel {
   if (!model || typeof model !== 'string') {
-    throw new Error('Invalid model string. Expected "provider:model" (e.g. "openai:gpt-4o").');
+    throw new Error('Invalid model string. Expected "provider:model" (e.g. "openai:gpt-6.2-sol").');
   }
   const colonIdx = model.indexOf(':');
   if (colonIdx <= 0 || colonIdx === model.length - 1) {
-    throw new Error(`Invalid model "${model}". Expected "provider:model" (e.g. "openai:gpt-4o").`);
+    throw new Error(`Invalid model "${model}". Expected "provider:model" (e.g. "openai:gpt-6.2-sol").`);
   }
   return {
     providerId: model.slice(0, colonIdx),

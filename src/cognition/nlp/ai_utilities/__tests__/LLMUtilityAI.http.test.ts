@@ -21,6 +21,8 @@ interface ChatRequest {
     messages: Array<{ role: string; content: string }>;
     response_format?: unknown;
     max_tokens?: number;
+    max_completion_tokens?: number;
+    reasoning_effort?: string;
   };
 }
 
@@ -145,6 +147,23 @@ describe('LLMUtilityAI over a provider manager', () => {
     // and methodOptions.maxTokens over both.
     expect(received.map((request) => request.body.max_tokens)).toEqual([500, 1200, 4000, 4000, 1100, 300]);
     expect(systemPrompt(received[3])).toContain('about 150 sentences');
+  });
+
+  it('gives an OpenAI reasoning model low effort and room for its reasoning beside the reply, unless the call names a cap', async () => {
+    replies = ['One.', 'Two.', 'Three.', 'Four.'];
+    const text = 'The refund goes back to the card that paid.';
+    await utility.summarize(text, { desiredLength: 'short', modelId: 'gpt-6-luna' });
+    await utility.summarize(text, { desiredLength: 40, modelId: 'gpt-6-luna' });
+    await utility.normalizeText(text);
+    await utility.summarize(text, { modelId: 'gpt-6-luna', methodOptions: { maxTokens: 300, effort: 'high' } });
+    const caps = received.map(({ body }) => [body.model, body.max_completion_tokens ?? body.max_tokens, body.reasoning_effort]);
+    expect(caps).toEqual([
+      ['gpt-6-luna', 500 + 1024, 'low'],
+      ['gpt-6-luna', 2400 + 2400, 'low'],
+      // A model that does not reason keeps the 1,024 tokens of a call that sets no cap of its own.
+      ['gpt-4o', 1024, undefined],
+      ['gpt-6-luna', 300, 'high'],
+    ]);
   });
 
   it('asks for a summary in plain words, at the length and in the form the call names', async () => {

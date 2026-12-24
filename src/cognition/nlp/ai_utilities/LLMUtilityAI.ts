@@ -31,6 +31,7 @@ import {
 } from './IUtilityAI';
 import { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager';
 import { ModelCompletionOptions, ChatMessage } from '../../../core/llm/providers/IProvider';
+import { openAIReasoningRoom } from '../../../core/llm/providers/implementations/openaiModelFamilies';
 import { IPromptEngineUtilityAI, ModelTargetInfo } from '../../../core/llm/IPromptEngine';
 import { ConversationMessage as Message, MessageRole } from '../../../core/conversation/ConversationMessage';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
@@ -203,13 +204,19 @@ export class LLMUtilityAI implements IUtilityAI, IPromptEngineUtilityAI {
       return { modelId, providerId: providerId || modelId.split('/')[0] };
   }
 
+  /**
+   * Sends one prompt to a task's model and answers the reply's text. `answerTokens` is the room the reply itself needs,
+   * 1,024 unless given: an OpenAI reasoning model counts its reasoning against the cap too, so it runs at low effort
+   * with room for that on top (`openAIReasoningRoom`). A `maxTokens` or an `effort` in the options, as a caller's
+   * `methodOptions` may name, comes first.
+   */
   private async makeLLMCall(
     prompt: string,
     systemPrompt: string | undefined,
     taskHint: string,
     modelId?: string,
     providerId?: string,
-    completionOptions?: Partial<ModelCompletionOptions>
+    completionOptions?: Partial<ModelCompletionOptions> & { answerTokens?: number }
   ): Promise<string> {
     this.ensureInitialized();
     const { modelId: effectiveModelId, providerId: effectiveProviderId } = this.getModelAndProvider(modelId, providerId);
@@ -223,10 +230,11 @@ export class LLMUtilityAI implements IUtilityAI, IPromptEngineUtilityAI {
       );
     }
 
+    const { answerTokens = 1024, ...namedOptions } = completionOptions ?? {};
     const finalOptions: Record<string, any> = {
       temperature: 0.3,
-      maxTokens: 1024,
-      ...completionOptions,
+      ...openAIReasoningRoom(effectiveModelId, answerTokens),
+      ...namedOptions,
     };
     if(systemPrompt){
         // Pass as messages if provider.generate supports it, or prepend to prompt
@@ -304,7 +312,7 @@ export class LLMUtilityAI implements IUtilityAI, IPromptEngineUtilityAI {
       'summarization',
       options?.modelId || this.config.summarizationModelId,
       LLMUtilityAI.callProviderId(options),
-      { maxTokens: Math.min(SUMMARY_TOKENS_MAX, Math.max(SUMMARY_TOKENS_MIN, room)), ...options?.methodOptions }
+      { answerTokens: Math.min(SUMMARY_TOKENS_MAX, Math.max(SUMMARY_TOKENS_MIN, room)), ...options?.methodOptions }
     );
   }
 
@@ -367,7 +375,7 @@ export class LLMUtilityAI implements IUtilityAI, IPromptEngineUtilityAI {
               'json_fix',
               options.llmModelIdForFix || this.config.jsonFixerModelId,
               options.llmProviderIdForFix,
-              { temperature: 0.0, maxTokens: Math.min(4000, Math.max(500, textToFix.length * 2)) } // Give enough tokens for fixed output
+              { temperature: 0.0, answerTokens: Math.min(4000, Math.max(500, textToFix.length * 2)) } // Give enough tokens for fixed output
             );
           } catch (fixLlmError: any) {
             console.error(`LLMUtilityAI (${this.utilityId}): LLM call to fix JSON failed: ${fixLlmError.message}`);
@@ -753,7 +761,7 @@ Text: "${text.substring(0, 1500)}..."`; // Send a substantial sample
         'conversation_summary',
         this.config.summarizationModelId,
         this.config.defaultProviderId,
-        { maxTokens: Math.max(256, targetTokenCount), temperature: 0.2 }
+        { answerTokens: Math.max(256, targetTokenCount), temperature: 0.2 }
       )
     ).trim();
 
@@ -795,7 +803,7 @@ Text: "${text.substring(0, 1500)}..."`; // Send a substantial sample
         'rag_context_summary',
         this.config.summarizationModelId,
         this.config.defaultProviderId,
-        { maxTokens: Math.max(256, targetTokenCount), temperature: 0.2 }
+        { answerTokens: Math.max(256, targetTokenCount), temperature: 0.2 }
       )
     ).trim();
 
