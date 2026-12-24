@@ -11,24 +11,28 @@
  */
 
 import type { GraphNode } from '../ir/types.js';
-import { OPENAI_DEFAULT_TEXT_MODEL } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
+import {
+  OPENAI_DEFAULT_TEXT_MODEL,
+  OPENAI_GENERAL_TEXT_MODEL,
+  OPENAI_SMALL_TEXT_MODEL,
+} from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { ProviderStrategyConfig, NodeProviderAssignment, ExplicitAssignment } from './types.js';
 
 /**
  * Each provider's strong (`text`) and cheap model: the models of PROVIDER_DEFAULTS
  * in api/runtime/provider-defaults.ts, inlined to avoid a circular dependency
  * across package boundaries, except OpenRouter's and Venice's strong models.
- * PROVIDER_DEFAULTS gives a model-less OpenRouter call `openai/gpt-4o-mini`
+ * PROVIDER_DEFAULTS gives a model-less OpenRouter call `openai/gpt-6-luna`
  * and a model-less Venice call `z-ai-glm-5-3-flash`; the `best` strategy and
- * strong tier keep `openai/gpt-4o` and `z-ai-glm-5-3`.
+ * strong tier use `openai/gpt-6.2-sol` and `z-ai-glm-5-3`.
  */
 const DEFAULTS: Record<string, { text: string; cheap: string }> = {
-  openai: { text: OPENAI_DEFAULT_TEXT_MODEL, cheap: 'gpt-4o-mini' },
+  openai: { text: OPENAI_DEFAULT_TEXT_MODEL, cheap: OPENAI_SMALL_TEXT_MODEL },
   anthropic: { text: 'claude-sonnet-5-5', cheap: 'claude-haiku-5-5' },
   // gemini-2.0-flash is retired (HTTP 404, probed 2026-09-29).
   gemini: { text: 'gemini-3.8-flash', cheap: 'gemini-3.5-flash-lite' },
   ollama: { text: 'llama3.2', cheap: 'llama3.2' },
-  openrouter: { text: 'openai/gpt-4o', cheap: 'openai/gpt-4o-mini' },
+  openrouter: { text: `openai/${OPENAI_GENERAL_TEXT_MODEL}`, cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}` },
   groq: { text: 'llama-3.3-70b-versatile', cheap: 'gemma2-9b-it' },
   together: {
     text: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
@@ -119,7 +123,7 @@ export class ProviderAssignmentEngine {
     return {
       nodeId: node.id,
       provider,
-      model: defaults?.text ?? 'gpt-4o',
+      model: defaults?.text ?? OPENAI_GENERAL_TEXT_MODEL,
       complexity: node.complexity ?? 0.5,
       reason: 'best strategy: top model',
     };
@@ -131,7 +135,7 @@ export class ProviderAssignmentEngine {
     return {
       nodeId: node.id,
       provider,
-      model: defaults?.cheap ?? defaults?.text ?? 'gpt-4o-mini',
+      model: defaults?.cheap ?? defaults?.text ?? OPENAI_SMALL_TEXT_MODEL,
       complexity: node.complexity ?? 0.5,
       reason: 'cheapest strategy: cheapest model',
     };
@@ -155,8 +159,8 @@ export class ProviderAssignmentEngine {
 
     const model =
       tier === 'cheap'
-        ? (defaults?.cheap ?? 'gpt-4o-mini')
-        : (defaults?.text ?? 'gpt-4o');
+        ? (defaults?.cheap ?? OPENAI_SMALL_TEXT_MODEL)
+        : (defaults?.text ?? OPENAI_GENERAL_TEXT_MODEL);
 
     return {
       nodeId: node.id,
@@ -177,7 +181,7 @@ export class ProviderAssignmentEngine {
       return {
         nodeId: node.id,
         provider: explicit.provider,
-        model: explicit.model ?? defaults?.text ?? 'gpt-4o',
+        model: explicit.model ?? defaults?.text ?? OPENAI_GENERAL_TEXT_MODEL,
         complexity: node.complexity ?? 0.5,
         reason: 'explicit assignment',
       };

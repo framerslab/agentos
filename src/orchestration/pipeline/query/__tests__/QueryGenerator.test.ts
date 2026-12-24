@@ -159,4 +159,22 @@ describe('QueryGenerator', () => {
     // T3 instruction about synthesising
     expect(callArgs.system).toContain('Synthesize information from both internal documentation and external research.');
   });
+
+  // -------------------------------------------------------------------------
+  // Test 5: the output cap and effort of each model
+  // -------------------------------------------------------------------------
+  it.each([
+    ['openai:gpt-6-luna', 0, { maxTokens: 512 + 1024, effort: 'low' }],
+    ['openrouter:openai/gpt-6.2-sol', 2, { maxTokens: 1024 + 1024, effort: 'low' }],
+    ['openai:gpt-4.1', 2, { maxTokens: 1024, effort: undefined }],
+    ['anthropic:claude-haiku-5-5', 0, { maxTokens: 512, effort: undefined }],
+  ])('sends %s at tier %i the cap and effort its reasoning needs', async (model, tier, expected) => {
+    const named = new QueryGenerator({ model, modelDeep: model, provider: model.split(':')[0] });
+
+    await named.generate('What is TypeScript?', tier as QueryTier, []);
+
+    const { maxTokens, effort, thinking } = hoisted.generateText.mock.calls[0][0];
+    expect({ maxTokens, effort }).toEqual(expected);
+    expect(thinking).toBe(false);
+  });
 });

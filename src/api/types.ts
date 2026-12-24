@@ -487,7 +487,7 @@ export interface EmergentPlannerConfig {
    * Model identifier the judge calls when `EmergentConfig.judge` is `true`.
    * Defaults to a small, cheap model appropriate for the agency's
    * provider:
-   * - `openai`     → `gpt-4o-mini`
+   * - `openai`     → `gpt-6-luna`
    * - `anthropic`  → `claude-haiku-5-5`
    * - `gemini`     → `gemini-3.8-flash`
    * - `groq`       → `llama-3.3-70b-versatile`

@@ -73,7 +73,7 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
  * knowledge context (topic list, tool list) injected into the system prompt.
  */
 export interface QueryClassifierConfig {
-  /** LLM model identifier (e.g. "gpt-4o-mini"). */
+  /** LLM model identifier (e.g. "gpt-6-luna"). */
   model: string;
 
   /** LLM provider name (e.g. "openai", "anthropic"). */
@@ -476,7 +476,7 @@ export function heuristicClassify(query: string): RetrievalStrategy {
  * @example
  * ```ts
  * const classifier = new QueryClassifier({
- *   model: 'gpt-4o-mini',
+ *   model: 'gpt-6-luna',
  *   provider: 'openai',
  *   confidenceThreshold: 0.7,
  *   maxTier: 3,

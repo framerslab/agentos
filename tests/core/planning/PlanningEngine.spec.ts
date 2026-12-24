@@ -142,6 +142,30 @@ describe('PlanningEngine', () => {
     });
   });
 
+  describe('the planning call', () => {
+    it('runs on gpt-6.2-sol at low effort, with room for its reasoning beside the plan, when the host names no model', async () => {
+      const byDefault = new PlanningEngine({ llmProvider: mockLLMProvider });
+
+      const plan = await byDefault.generatePlan('Research the topic');
+
+      expect(plan.metadata.modelId).toBe('gpt-6.2-sol');
+      const [modelId, , options] = mockGenerateCompletion.mock.calls[0];
+      expect(modelId).toBe('gpt-6.2-sol');
+      expect(options).toMatchObject({ maxTokens: 8000, effort: 'low', responseFormat: { type: 'json_object' } });
+    });
+
+    it('sends a model the host names the 4,000-token cap and no effort', async () => {
+      const named = new PlanningEngine({ llmProvider: mockLLMProvider, defaultModelId: 'gpt-6.3-astra' });
+
+      await named.generatePlan('Research the topic');
+
+      const [modelId, , options] = mockGenerateCompletion.mock.calls[0];
+      expect(modelId).toBe('gpt-6.3-astra');
+      expect(options.maxTokens).toBe(4000);
+      expect(options).not.toHaveProperty('effort');
+    });
+  });
+
   describe('validatePlan', () => {
     it('should validate a correct plan', async () => {
       const plan = await engine.generatePlan('Test goal');

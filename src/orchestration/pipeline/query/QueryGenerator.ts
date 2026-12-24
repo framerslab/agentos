@@ -25,6 +25,7 @@
  */
 
 import { generateText } from '../../../api/generateText.js';
+import { openAIReasoningRoom } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { QueryTier, RetrievedChunk } from './types.js';
 
 // ============================================================================
@@ -37,13 +38,13 @@ import type { QueryTier, RetrievedChunk } from './types.js';
 export interface QueryGeneratorConfig {
   /**
    * Model identifier for T0 and T1 queries (standard complexity).
-   * @example 'openai:gpt-4.1-mini'
+   * @example 'openai:gpt-6-luna'
    */
   model: string;
 
   /**
    * Model identifier for T2 and T3 queries (deep reasoning).
-   * @example 'openai:gpt-4.1'
+   * @example 'openai:gpt-6.2-sol'
    */
   modelDeep: string;
 
@@ -124,8 +125,8 @@ const DEFAULT_MAX_CONTEXT_TOKENS = 4000;
  * @example
  * ```typescript
  * const gen = new QueryGenerator({
- *   model: 'openai:gpt-4.1-mini',
- *   modelDeep: 'openai:gpt-4.1',
+ *   model: 'openai:gpt-6-luna',
+ *   modelDeep: 'openai:gpt-6.2-sol',
  *   provider: 'openai',
  * });
  *
@@ -183,7 +184,11 @@ export class QueryGenerator {
       system: systemPrompt,
       prompt: query,
       temperature,
-      maxTokens,
+      // The OpenAI models of both tiers count their reasoning against the cap
+      // too, and the thinking switch below does not reach them: an OpenAI
+      // reasoning model answers at low effort, with room for its reasoning
+      // beside the answer's tokens.
+      ...openAIReasoningRoom(model, maxTokens),
       // The answer gets all of the 512 or 1024 tokens only when none of them go
       // to thinking: Claude Haiku 5.5 and Claude Sonnet 5.5, the Anthropic
       // models of both tiers, think unless told not to, and their thinking
@@ -233,7 +238,8 @@ export class QueryGenerator {
 
   /**
    * Select the maximum output tokens for the given tier.
-   * T0–T1 cap at 512 tokens; T2–T3 allow 1024 for more detailed answers.
+   * T0–T1 cap at 512 tokens; T2–T3 allow 1024 for more detailed answers. The
+   * call adds room for the reasoning of a model that counts it against the cap.
    *
    * @param tier - The classified query tier.
    * @returns The maxTokens value.

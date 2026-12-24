@@ -29,6 +29,7 @@
  */
 import { agent as createAgent } from '../agent.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
+import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type {
   AgencyOptions,
   CompiledStrategy,
@@ -96,7 +97,7 @@ function getAgentDescription(agentOrConfig: BaseAgentConfig | Agent): string {
 function defaultJudgeModelFor(provider: string | undefined): string | undefined {
   switch (provider) {
     case 'openai':
-      return 'gpt-4o-mini';
+      return OPENAI_SMALL_TEXT_MODEL;
     case 'anthropic':
       return 'claude-haiku-5-5';
     case 'gemini':
@@ -112,7 +113,7 @@ function defaultJudgeModelFor(provider: string | undefined): string | undefined 
  * Provider lookup from a judge model identifier. Handles the small-model
  * defaults above so the generateText call routes to the right provider
  * even when the agency provider does not match (e.g. a Claude-based agency
- * routing the judge call to OpenAI's gpt-4o-mini would need provider
+ * routing the judge call to OpenAI's gpt-6-luna would need provider
  * 'openai', not 'anthropic').
  *
  * Returns undefined when the model is not one of the small-model defaults,
@@ -120,7 +121,9 @@ function defaultJudgeModelFor(provider: string | undefined): string | undefined 
  */
 function judgeProviderFor(judgeModel: string | undefined): string | undefined {
   if (!judgeModel) return undefined;
-  if (judgeModel === 'gpt-4o-mini') return 'openai';
+  // gpt-4o-mini was the OpenAI default before gpt-6-luna: a caller that still
+  // names it reaches OpenAI.
+  if (judgeModel === OPENAI_SMALL_TEXT_MODEL || judgeModel === 'gpt-4o-mini') return 'openai';
   // claude-haiku-4-5-20251001 was the Anthropic default before
   // claude-haiku-5-5: a caller that still names it reaches Anthropic.
   if (judgeModel === 'claude-haiku-5-5' || judgeModel === 'claude-haiku-4-5-20251001') return 'anthropic';
@@ -305,7 +308,7 @@ export function buildHierarchicalTools(
     const requireJustification = planner.requireJustification === true;
     const judgeEnabled = agencyConfig.emergent?.judge === true;
     const maxJudgeCalls = planner.maxJudgeCalls ?? maxSpecialists * 2;
-    const judgeModel = planner.judgeModel ?? defaultJudgeModelFor(agencyConfig.provider) ?? agencyConfig.model ?? 'gpt-4o-mini';
+    const judgeModel = planner.judgeModel ?? defaultJudgeModelFor(agencyConfig.provider) ?? agencyConfig.model ?? OPENAI_SMALL_TEXT_MODEL;
     let judgeCallsUsed = 0;
 
     tools.spawn_specialist = {
@@ -371,7 +374,7 @@ export function buildHierarchicalTools(
         // when emergent is disabled.
         const { EmergentAgentForge } = await import('../../../cognition/emergent/EmergentAgentForge.js');
         const forge = new EmergentAgentForge({
-          defaultModel: agencyConfig.model ?? 'gpt-4o',
+          defaultModel: agencyConfig.model ?? OPENAI_GENERAL_TEXT_MODEL,
           defaultProvider: agencyConfig.provider ?? 'openai',
         });
 
@@ -497,7 +500,7 @@ export function buildHierarchicalTools(
  *     researcher: { instructions: 'Find academic sources.' },
  *     writer: { instructions: 'Write clear prose.' },
  *   },
- *   { model: 'openai:gpt-4o', agents: { ... } },
+ *   { model: 'openai:gpt-6.2-sol', agents: { ... } },
  * );
  * const result = await strategy.execute('Write a literature review on LLMs.');
  * // The manager decided which agents to call and in what order.
