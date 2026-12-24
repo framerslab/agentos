@@ -326,8 +326,13 @@ export class StructuredOutputManager implements IStructuredOutputManager {
     // Build LLM request options based on strategy
     const llmOptions: Record<string, unknown> = {
       temperature: options.temperature ?? 0.1,
-      // The cap is the caller's room for the JSON. The default model reasons, and its reasoning counts against the cap.
-      ...(options.maxTokens === undefined ? {} : openAIReasoningRoom(modelId, options.maxTokens)),
+      // The cap is the caller's room for the JSON. The package's default model always reasons, and its reasoning counts
+      // against the cap, so on it the call asks for low effort and adds room. Any other model gets the cap as given.
+      ...(options.maxTokens === undefined
+        ? {}
+        : modelId === OPENAI_GENERAL_TEXT_MODEL
+          ? openAIReasoningRoom(modelId, options.maxTokens)
+          : { maxTokens: options.maxTokens }),
     };
 
     if (strategy === 'json_mode') {

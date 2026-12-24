@@ -63,7 +63,7 @@ describe('StructuredOutputManager', () => {
     expect(provider.generateCompletion.mock.calls[0][0]).toBe('gpt-6.2-sol');
   });
 
-  it('gives the default model room for its reasoning beside the cap a call names for the JSON', async () => {
+  it('gives the default model room for its reasoning beside the cap a call names for the JSON, and no other model', async () => {
     const llmProviderManager = createMockLLMProvider({ content: '{"name":"Ada"}' });
     const manager = new StructuredOutputManager({ llmProviderManager });
     const provider = llmProviderManager.getProvider('openai') as unknown as { generateCompletion: ReturnType<typeof vi.fn> };
@@ -74,11 +74,14 @@ describe('StructuredOutputManager', () => {
 
     await manager.generate(request);
     await manager.generate({ ...request, modelId: 'gpt-4.1' });
+    await manager.generate({ ...request, modelId: 'gpt-6.3-astra' });
 
-    const [onDefault, onNamed] = provider.generateCompletion.mock.calls.map((call) => call[2] as Record<string, unknown>);
+    const [onDefault, ...onNamed] = provider.generateCompletion.mock.calls.map((call) => call[2] as Record<string, unknown>);
     expect(onDefault).toMatchObject({ maxTokens: 300 + 1024, effort: 'low' });
-    expect(onNamed.maxTokens).toBe(300);
-    expect(onNamed).not.toHaveProperty('effort');
+    for (const options of onNamed) {
+      expect(options.maxTokens).toBe(300);
+      expect(options).not.toHaveProperty('effort');
+    }
   });
 
   describe('JSON Schema Validation', () => {

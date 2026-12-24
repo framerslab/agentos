@@ -154,7 +154,7 @@ const result = await manager.generate({
 
 `recommendStrategy(providerId, modelId, schema)` reads the provider's row in the manager's capability table below. It returns `function_calling` when a top-level property of the schema is an object or an array and the provider supports function calling, else `json_mode` when the provider supports JSON mode, else `prompt_engineering`. A provider id missing from the table gets the `default` row, which supports neither, so `auto` sends it `prompt_engineering`.
 
-With `includeReasoning: true`, the system prompt of `json_mode` and `prompt_engineering` allows a `<reasoning>...</reasoning>` block before the JSON; the manager returns it as `result.reasoning` and parses the rest. Each call sends `temperature` (default 0.1) and `maxTokens` when set; `timeoutMs` and the manager's `defaultTimeoutMs` are not read.
+With `includeReasoning: true`, the system prompt of `json_mode` and `prompt_engineering` allows a `<reasoning>...</reasoning>` block before the JSON; the manager returns it as `result.reasoning` and parses the rest. Each call sends `temperature` (default 0.1) and `maxTokens` when set. On the default model, `gpt-6.2-sol`, a `maxTokens` is the room for the JSON: the call sends as many again, at least 1,024, for the model's reasoning, at low effort; `timeoutMs` and the manager's `defaultTimeoutMs` are not read.
 
 ## JSON Schema Support
 
