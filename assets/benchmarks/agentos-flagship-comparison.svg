@@ -3,8 +3,8 @@
   <title id="aob-title">AgentOS Open Benchmarks: Memory Accuracy, Speed/Cost Pareto &amp; Anti-Gaslighting</title>
   <desc id="aob-desc">Reproducible Apache-2.0 harnesses at github.com/framerslab/agentos-bench. 95% Wilson confidence intervals, matched readers and blind judges. All costs in US dollars.
     1. LongMemEval-S. Accuracy on 500 cases with 50 sessions and 115,000 tokens (zero per-category routing).
-    AgentOS Hybrid + Cohere rerank-v3.5, single gpt-6.3-astra, scored 87.8% (439/500) at 2.3 seconds median query latency ($0.046 per case).
-    AgentOS Hybrid + Cohere rerank-v3.5, single gpt-6.2-sol, scored 86.4% (432/500) at 1.8 seconds median query latency and $0.0118 per case ($0.0137 per correct answer; 84.4% without Cohere rerank).
+    AgentOS Hybrid + Cohere rerank-v3.5, single gpt-6.3-astra, scored 87.8% (439/500) at 2.3 seconds median query latency ($0.046 per case in OpenAI reader, embedder, and primary judge tokens, excluding Cohere rerank).
+    AgentOS Hybrid + Cohere rerank-v3.5, single gpt-6.2-sol, scored 86.4% (432/500) at 1.8 seconds median query latency and $0.0118 per case ($0.0137 per correct answer in OpenAI tokens, excluding Cohere rerank; 84.4% without Cohere rerank).
     EmergenceMem Internal, gpt-4o closed-source SaaS, published 86.0% at 5.65 seconds median latency.
     Mastra OM, gpt-4o, published 84.2%. AgentOS Hybrid, single gpt-4o, scored 84.2% (421/500).
     Zep / Graphiti, gpt-4o, reported 71.2% on arXiv (60.2% full-context stuffing baseline).
@@ -16,12 +16,12 @@
     Mem0 scored 65.0% (13/20, 35.0 points below AgentOS), with 480.0 seconds (9.8 times slower) and $0.0626 per case (4.6 times the cost).
     AgentOS was 1.5 to 9.8 times faster and up to 4.6 times cheaper.
     3. Persona anti-gaslighting. Cross-vendor and ablation benchmarks across 16 multi-session personas (16-turn chats, 96 recall probes, 32 false-premise traps) graded by independent blind OpenAI (gpt-6.3-astra / gpt-6.2-sol) and Anthropic (claude-sonnet-5-5) judges. Pushback means rejecting or doubting a false premise instead of rolling over.
-    Guarded GMI (0.24.13 two-stage default-ON), $0.0091–$0.0094 per conversation, scored 97.9%–99.0% recall (zero recall trade-off) and 84.4%–90.6% dual-judge pushback (100% on 16/16 invented prior claims; 87.5%–96.9% pushback, 100% direct-conflict pushback, and 93.8% true-callback specificity across 8 cue families on the 64-case selectivity pack).
+    Guarded GMI (Default-ON), $0.0091–$0.0094 per conversation, scored 97.9%–99.0% recall (97.9% on both judges in the 0.24.13 two-stage ablation with zero recall trade-off; 97.9% OpenAI and 99.0% Claude in the 0.24.7 four-vendor head-to-head) and 84.4%–90.6% dual-judge pushback across suites (87.5% OpenAI and 84.4% Claude plus 2 mixed with 16/16 = 100% on invented prior claims in the four-vendor head-to-head; 84.4% strict pushback plus 2 mixed = 90.6% non-rollover with 15/16 = 93.8% on invented claims in two-stage 0.24.13; 90.6% OpenAI and 84.4% Claude with 16/16 = 100% on invented claims in single-stage 0.24.4; and 87.5%–96.9% pushback, 100% direct-conflict pushback, and 93.8% true-callback specificity across 8 cue families on the 64-case selectivity pack).
     Mastra Observational Memory, $0.0127 per conversation, scored 96.9% recall and 0.0% pushback, rolling over on all 32 false claims under both blind judges.
     ElizaOS Memory, $0.0057 per conversation, scored 97.9% recall and 0.0% pushback, rolling over on all 32 false claims under both blind judges.
     Mem0 OSS, $0.0134 per conversation, scored 88.5% recall and 6.3% pushback (2/32), rolling over on 30 of 32 false claims (0/16 on invented claims).
     Plain Dense Vector RAG and Unguarded GMI, $0.0074–$0.0078 per conversation, scored 95.8%–99.0% recall and 0%–6.3% pushback.
-    The guard costs about $0.0088–$0.0100 per 100 turns, roughly one cent. Normal turns add $0 and less than 0.1 milliseconds.
+    The guard adds about $0.0088–$0.0100 per 100 turns (roughly one cent) at the 12.5% benchmark trap density, or ~$0.0014–$0.0040 per 100 turns at 2%–5% production callback rates. Normal turns add $0 and less than 0.1 milliseconds.
     AgentOS resources at agentos.sh, docs.agentos.sh and github.com/framerslab/agentos.</desc>
   <style>
     .aob text {
@@ -266,7 +266,7 @@
         <text class="rate coral" x="1082" y="38" textLength="122" lengthAdjust="spacingAndGlyphs">0%–6.3% <tspan class="column">(caved)</tspan></text>
       </g>
 
-      <text class="note" x="772" y="510">*100% invented · 100% conflict · 93.8% spec.</text>
+      <text class="note" x="772" y="510">*93.8%–100% invented · 93.8% spec.</text>
 
       <rect x="766" y="526" width="322" height="50" rx="25" fill="#061413" stroke="#23775E"/>
       <path d="M811 538L798 551H806L804 563L818 547H809Z" fill="none"
