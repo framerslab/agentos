@@ -192,12 +192,13 @@ try {
       'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
     },
     body: JSON.stringify({
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       messages: [
         { role: 'system', content: 'You are a market research analyst. Be concise (2-3 sentences max).' },
         { role: 'user', content: 'What are the top 3 AI agent frameworks in 2026 and their key differentiators?' },
       ],
-      max_tokens: 200,
+      reasoning_effort: 'low',
+      max_completion_tokens: 1200, // the model's reasoning counts against the cap, beside the answer
     }),
   });
 

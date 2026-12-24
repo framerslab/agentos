@@ -31,7 +31,7 @@ const provider = requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai');
 async function main() {
   const researcher = agent({
     provider,
-    model: defaultTextModel(provider), // the provider's default text model: gpt-4o on OpenAI
+    model: defaultTextModel(provider), // the provider's default text model: gpt-6.3-astra on OpenAI
     instructions:
       'You are a research analyst. Find authoritative sources and ' +
       'write concise prose.',
