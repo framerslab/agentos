@@ -150,7 +150,7 @@ export interface GenerateObjectOptions<T extends ZodType> {
    * Model identifier. Prefer the plain model name with `provider` set;
    * the combined `"provider:model"` string is also accepted.
    *
-   * @example `"gpt-4o"` (with `provider: 'openai'`), `"gpt-4o-mini"`
+   * @example `"gpt-6.2-sol"` (with `provider: 'openai'`), `"gpt-6-luna"`
    */
   model?: string;
 
@@ -555,7 +555,7 @@ function escalateForTruncation(current: number): number {
  *
  * const { object } = await generateObject({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   schema: z.object({ name: z.string(), age: z.number() }),
  *   prompt: 'Extract: "John is 30 years old"',
  * });

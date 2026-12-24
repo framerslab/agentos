@@ -257,7 +257,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
    * ```typescript
    * augmentor.setHydeLlmCaller(async (systemPrompt, userPrompt) => {
    *   const response = await openai.chat.completions.create({
-   *     model: 'gpt-4o-mini',
+   *     model: 'gpt-6-luna',
    *     messages: [
    *       { role: 'system', content: systemPrompt },
    *       { role: 'user', content: userPrompt },

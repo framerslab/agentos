@@ -194,12 +194,12 @@ export class LLMUtilityAI implements IUtilityAI, IPromptEngineUtilityAI {
       const providerId = taskSpecificProviderId || this.config.defaultProviderId;
 
       if (!modelId) throw new GMIError("LLMUtilityAI: No modelId configured for task or as default.", GMIErrorCode.CONFIG_ERROR);
-      // ProviderId can sometimes be inferred by AIModelProviderManager if modelId includes it (e.g., "openai/gpt-4o")
+      // ProviderId can sometimes be inferred by AIModelProviderManager if modelId includes it (e.g., "openai/gpt-6.2-sol")
       // but explicit is better if available.
       if (!providerId && !modelId.includes('/')) {
           throw new GMIError(`LLMUtilityAI: No providerId configured for model '${modelId}' and cannot be inferred.`, GMIErrorCode.CONFIG_ERROR);
       }
-      // If modelId is like "openai/gpt-4o", providerId can be extracted if not explicitly given.
+      // If modelId is like "openai/gpt-6.2-sol", providerId can be extracted if not explicitly given.
       // AIModelProviderManager should handle this.
       return { modelId, providerId: providerId || modelId.split('/')[0] };
   }

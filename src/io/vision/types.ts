@@ -336,7 +336,7 @@ export interface VisionPreprocessingConfig {
  *   documentAI: true,
  *   embedding: true,
  *   cloudProvider: 'openai',
- *   cloudModel: 'gpt-4o',
+ *   cloudModel: 'gpt-6.2-sol',
  *   confidenceThreshold: 0.8,
  *   preprocessing: { grayscale: true, sharpen: true },
  * };
@@ -388,7 +388,7 @@ export interface VisionPipelineConfig {
 
   /**
    * Cloud model override. When unset, the provider's default vision model is used.
-   * @example 'gpt-4o', 'claude-sonnet-5-5', 'gemini-3.8-flash'
+   * @example 'gpt-6.2-sol', 'claude-sonnet-5-5', 'gemini-3.8-flash'
    */
   cloudModel?: string;
 
@@ -397,7 +397,7 @@ export interface VisionPipelineConfig {
    * read from its environment variable (`OPENAI_API_KEY` and so on), as
    * {@link generateText} does. `createVisionPipeline` refuses a key, and a
    * base URL, that comes with no `cloudProvider` and no `cloudModel` naming a
-   * provider (`openai:gpt-4o`): it would go to whichever provider the
+   * provider (`openai:gpt-6.2-sol`): it would go to whichever provider the
    * environment names.
    */
   cloudApiKey?: string;

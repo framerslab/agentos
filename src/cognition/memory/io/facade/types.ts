@@ -185,7 +185,7 @@ export interface IngestionConfig {
   /**
    * Vision-capable LLM model identifier used to caption extracted images.
    * Only consulted when `extractImages: true`.
-   * @example 'gpt-4o'
+   * @example 'gpt-6.2-sol'
    */
   visionLlm?: string;
 }

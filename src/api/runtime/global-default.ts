@@ -29,7 +29,7 @@ export interface GlobalDefaultProvider {
   /** Provider identifier (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"ollama"`). */
   provider?: string;
   /**
-   * Default text model for this provider (e.g. `"gpt-4o-mini"`), used by
+   * Default text model for this provider (e.g. `"gpt-6-luna"`), used by
    * `generateText`, `streamText` and agents. Embedding and image calls use it
    * too unless it is recognizably a chat model (GPT, Claude, Gemini, Llama,
    * MiniMax and similar families) sent to the provider's own endpoint, in

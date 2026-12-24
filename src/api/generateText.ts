@@ -469,8 +469,8 @@ export interface GenerateTextOptions {
   provider?: string;
   /**
    * Model identifier.  Accepted in two formats:
-   * - Plain model name (e.g. `"gpt-4o"`) when `provider` is also set. Preferred.
-   * - `"provider:model"` combined string (e.g. `"openai:gpt-4o"`).
+   * - Plain model name (e.g. `"gpt-6.2-sol"`) when `provider` is also set. Preferred.
+   * - `"provider:model"` combined string (e.g. `"openai:gpt-6.2-sol"`).
    *
    * Either `provider` or `model` (or an API key env var for auto-detection) is required.
    */
@@ -798,7 +798,7 @@ export interface GenerateTextOptions {
    *   provider: 'anthropic',
    *   prompt: 'Hello',
    *   fallbackProviders: [
-   *     { provider: 'openai', model: 'gpt-4o-mini' },
+   *     { provider: 'openai', model: 'gpt-6-luna' },
    *     { provider: 'openrouter' },
    *   ],
    * });
@@ -2732,7 +2732,7 @@ function buildHelperToolExecutionContext(
  * ```ts
  * const result = await generateText({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   prompt: 'Summarise the history of the Roman Empire in two sentences.',
  * });
  * console.log(result.text);
@@ -4325,7 +4325,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // Preserve the REMAINING resolved chain (entries AFTER the current
             // fb; `attempt` is 1-indexed so slice(attempt) drops fb and all
             // already-tried entries). This stops the recursion from rebuilding
-            // the default cheap chain (which includes gpt-4o-mini) when a
+            // the default chain when a
             // fallback hop also fails — so an explicit frontier-only chain
             // (e.g. [gpt-6.3-astra, openrouter:openai/gpt-6.3-astra]) is honored
             // end-to-end. The final entry passes [] -> explicit opt-out -> throw.

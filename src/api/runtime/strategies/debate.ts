@@ -96,7 +96,7 @@ type ResultUsageSnapshot = {
  * ```ts
  * const strategy = compileDebate(
  *   { optimist: { instructions: 'Argue the positive case.' }, pessimist: { instructions: 'Argue the risks.' } },
- *   { model: 'openai:gpt-4o', maxRounds: 2, agents: { ... } },
+ *   { model: 'openai:gpt-6.2-sol', maxRounds: 2, agents: { ... } },
  * );
  * const result = await strategy.execute('Should we adopt this new technology?');
  * ```

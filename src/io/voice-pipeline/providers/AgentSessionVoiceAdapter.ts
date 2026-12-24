@@ -30,7 +30,7 @@ import type { IVoicePipelineAgentSession, VoiceTurnMetadata } from '../types.js'
  * import { agent } from '@framers/agentos';
  * import { AgentSessionVoiceAdapter } from '@framers/agentos/io/voice-pipeline';
  *
- * const a = agent({ model: 'gpt-4o' });
+ * const a = agent({ model: 'gpt-6.2-sol' });
  * const session = a.session('voice-session-1');
  * const voiceAdapter = new AgentSessionVoiceAdapter(session);
  *

@@ -49,7 +49,7 @@
  *
  * const myAgency = agency({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   strategy: 'sequential',
  *   agents: {
  *     researcher: { instructions: 'Find relevant information.' },

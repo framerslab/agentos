@@ -242,7 +242,7 @@ function euclideanDistanceSq(a: number[], b: number[]): number {
  * const raptor = new RaptorTree({
  *   llmCaller: async (prompt) => {
  *     const response = await openai.chat.completions.create({
- *       model: 'gpt-4o-mini',
+ *       model: 'gpt-6-luna',
  *       messages: [{ role: 'user', content: prompt }],
  *     });
  *     return response.choices[0].message.content ?? '';
