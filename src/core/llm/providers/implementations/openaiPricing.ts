@@ -118,9 +118,9 @@ export const OPENAI_MODEL_PRICING: Readonly<Record<string, OpenAIModelPrice>> = 
   'gpt-5.3-codex': { input: 0.00175, output: 0.014, cachedInput: 0.000175 },
   // GPT-5.2 family
   'gpt-5.2': { input: 0.00175, output: 0.014, cachedInput: 0.000175 },
-  // GPT-5.1 and GPT-5 base (legacy, same tier pricing). OpenAI ends gpt-5,
-  // gpt-5-mini, gpt-5-nano and gpt-5-pro on 2026-12-11 and gpt-5.1 on
-  // 2027-04-01 (openaiRetirements.ts).
+  // GPT-5.1 and GPT-5 base (legacy, same tier pricing). OpenAI shut down
+  // gpt-5, gpt-5-mini, gpt-5-nano and gpt-5-pro on 2026-12-11 and ends gpt-5.1
+  // on 2027-04-01 (openaiRetirements.ts).
   'gpt-5': { input: 0.00125, output: 0.010, cachedInput: 0.000125 },
   'gpt-5.1': { input: 0.00125, output: 0.010, cachedInput: 0.000125 },
   'gpt-5-mini': { input: 0.00025, output: 0.002, cachedInput: 0.000025 },
@@ -157,7 +157,7 @@ export const OPENAI_MODEL_PRICING: Readonly<Record<string, OpenAIModelPrice>> = 
   // o-series reasoning models. The pricing page lists o3's cached input and
   // none for o3-pro; o3-mini, o4-mini, o1 and o1-pro: UNVERIFIED cached
   // input, the page no longer lists them. OpenAI shut down o1, o3-mini and
-  // o4-mini on 2026-10-23 and ends o3 and o3-pro on 2026-12-11
+  // o4-mini on 2026-10-23, and o3 and o3-pro on 2026-12-11
   // (openaiRetirements.ts).
   'o3': { input: 0.002, output: 0.008, cachedInput: 0.0005 },
   'o3-mini': { input: 0.0011, output: 0.0044 },

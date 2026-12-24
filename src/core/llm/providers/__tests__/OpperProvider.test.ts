@@ -380,17 +380,17 @@ describe('OpperProvider reports the cost Opper billed', () => {
 });
 
 describe('AIModelProviderManager resolves a model id alone to Opper when Opper is the default', () => {
-  /** OpenAI's model list names gpt-6.2-sol, so OpenAI's catalog and Opper's both list it. */
-  function listingSol(): void {
+  /** OpenAI's model list names `id`, so OpenAI's catalog lists it beside Opper's. */
+  function openAILists(id: string): void {
     fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) =>
       (init?.method ?? 'GET') === 'GET'
-        ? json({ object: 'list', data: [{ id: 'gpt-6.2-sol', object: 'model', created: 1, owned_by: 'openai' }] })
-        : json(completion('gpt-6.2-sol')),
+        ? json({ object: 'list', data: [{ id, object: 'model', created: 1, owned_by: 'openai' }] })
+        : json(completion(id)),
     );
   }
 
-  async function managerWith(defaultId: 'openai' | 'opper'): Promise<AIModelProviderManager> {
-    listingSol();
+  async function managerWith(defaultId: 'openai' | 'opper', listed = 'gpt-6.2-sol'): Promise<AIModelProviderManager> {
+    openAILists(listed);
     const manager = new AIModelProviderManager();
     await manager.initialize({
       providers: [
@@ -411,8 +411,8 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
   });
 
   // OpenAI ends both on 2027-01-14. Until then a caller with Opper as its default who names one still reaches Opper.
-  it.each(['gpt-4o', 'gpt-4o-mini'])('still sends %s to the default, Opper', async (id) => {
-    const manager = await managerWith('opper');
+  it.each(['gpt-4o', 'gpt-4o-mini'])('still sends %s to the default, Opper, though OpenAI lists it too', async (id) => {
+    const manager = await managerWith('opper', id);
     try {
       expect(manager.getProviderForModel(id)?.providerId).toBe('opper');
     } finally {

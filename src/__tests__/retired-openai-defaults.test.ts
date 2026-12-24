@@ -1,5 +1,5 @@
 /**
- * No default names an OpenAI model that OpenAI has shut down or is about to. A call that takes such a default answers
+ * No default names an OpenAI text model that OpenAI has shut down or is about to. A call that takes such a default answers
  * 404 on OpenAI's own API from the shutdown day on, whoever makes it.
  *
  * The test reads the source, since a default is a string wherever it is written: a table, a `??` or `||` fallback, a
