@@ -84,20 +84,20 @@ export function openAILowEffort(modelId: string | undefined): { effort?: 'low' }
 /**
  * The output cap and effort of an internal call whose `maxTokens` is sized for its answer alone.
  *
- * A GPT-6 model counts its reasoning against the output cap, so a cap sized for the answer can be used up before the
- * answer starts. On such a model the call asks for `low` effort and gets as many tokens again as the answer, at least
- * 1,024, for its reasoning (a structured classification by `gpt-6-luna` took about 110 output tokens in all at low
- * effort, measured 2026-12-24), up to the most the family takes. A cap is a limit and not a charge. Any other model
- * gets `maxTokens` as it is and no effort ({@link openAILowEffort}).
+ * An OpenAI reasoning model counts its reasoning against the output cap, so a cap sized for the answer can be used up
+ * before the answer starts. Such a model gets as many tokens again as the answer, at least 1,024, for its reasoning (a
+ * structured classification by `gpt-6-luna` took about 110 output tokens in all at low effort, measured 2026-12-24),
+ * up to the most the GPT-6 family takes. A cap is a limit and not a charge. A GPT-6 model is also asked for `low`
+ * effort ({@link openAILowEffort}); an earlier one keeps its own. Any other model gets `maxTokens` as it is.
  *
  * @param modelId The model the call names, as {@link openAILowEffort} takes it.
  * @param maxTokens The most tokens the answer itself needs.
  * @returns The options to spread into the call.
  */
 export function openAIReasoningRoom(modelId: string | undefined, maxTokens: number): { maxTokens: number; effort?: 'low' } {
-  const low = openAILowEffort(modelId);
-  if (!low.effort) return { maxTokens };
-  return { maxTokens: Math.min(GPT_6_MAX_OUTPUT_TOKENS, maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens)), ...low };
+  if (!modelId?.split(/[:/]/).some(isOpenAIReasoningModel)) return { maxTokens };
+  const room = Math.min(GPT_6_MAX_OUTPUT_TOKENS, maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens));
+  return { maxTokens: Math.max(maxTokens, room), ...openAILowEffort(modelId) };
 }
 
 /**

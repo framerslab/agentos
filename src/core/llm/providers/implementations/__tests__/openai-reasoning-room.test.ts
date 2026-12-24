@@ -31,6 +31,13 @@ describe('openAIReasoningRoom', () => {
     // These refuse `low`.
     'gpt-5.2-pro', 'gpt-5.4-pro', 'gpt-5.5-pro',
     'gpt-5.5',
+    'openai/o3',
+  ])('gives %s the room and names no effort', (modelId) => {
+    expect(openAIReasoningRoom(modelId, 200)).toEqual({ maxTokens: 200 + 1024 });
+    expect(openAILowEffort(modelId)).toEqual({});
+  });
+
+  it.each([
     'gpt-4o-mini',
     'openai/gpt-4.1',
     'claude-haiku-5-5',
