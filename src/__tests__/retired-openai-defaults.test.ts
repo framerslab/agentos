@@ -46,6 +46,10 @@ const ALLOWED: Record<string, { ids: readonly string[] | 'any'; reason: string }
     ids: ['gpt-4'],
     reason: "matches part of an id to publish the capabilities of a model Requesty lists",
   },
+  'src/core/llm/providers/implementations/OpperProvider.ts': {
+    ids: ['gpt-4o', 'gpt-4o-mini'],
+    reason: 'lists models Opper serves until OpenAI ends them, so a caller that names one keeps reaching Opper',
+  },
   'src/core/llm/IPromptEngine.ts': { ids: ['gpt-3.5-turbo', 'gpt-4'], reason: 'names a rule for estimating tokens, not a model to call' },
   'src/core/llm/PromptEngine.ts': { ids: ['gpt-4'], reason: 'picks the rule for estimating tokens' },
   'src/core/config/AgentOSConfig.ts': { ids: ['gpt-3.5-turbo'], reason: 'names the rule for estimating tokens' },

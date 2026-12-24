@@ -410,6 +410,16 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
     }
   });
 
+  // OpenAI ends both on 2027-01-14. Until then a caller with Opper as its default who names one still reaches Opper.
+  it.each(['gpt-4o', 'gpt-4o-mini'])('still sends %s to the default, Opper', async (id) => {
+    const manager = await managerWith('opper');
+    try {
+      expect(manager.getProviderForModel(id)?.providerId).toBe('opper');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   it('keeps that id on OpenAI when OpenAI is the default', async () => {
     const manager = await managerWith('openai');
     try {

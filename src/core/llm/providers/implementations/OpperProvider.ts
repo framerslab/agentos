@@ -127,7 +127,7 @@ export interface OpperProviderConfig {
 /**
  * A few of the models Opper serves, each by its bare name (checked against
  * Opper's public catalog, `GET https://api.opper.ai/v3/models`, on
- * 2026-11-05, and on 2026-12-24 for the two OpenAI models). The full list is
+ * 2026-11-05, and on 2026-12-24 for the four OpenAI models). The full list is
  * at https://opper.ai/models; any id there can be passed as the model. No
  * price is listed: Opper bills the rate of the route that served the call,
  * and a call's `costUSD` is the cost Opper reported for it
@@ -151,6 +151,28 @@ const OPPER_MODELS: ModelInfo[] = [
     description: 'OpenAI GPT-6 Luna through Opper.',
     capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'],
     contextWindowSize: 1050000,
+    supportsStreaming: true,
+    status: 'active',
+  },
+  // Opper serves these two through OpenAI, which ends both on 2027-01-14. They stay listed until then, so that a caller
+  // with Opper as its default who names one keeps reaching Opper, and not another provider that lists the same id.
+  {
+    modelId: 'gpt-4o',
+    providerId: 'opper',
+    displayName: 'GPT-4o',
+    description: 'OpenAI GPT-4o through Opper.',
+    capabilities: ['chat', 'tool_use', 'vision_input', 'json_mode'],
+    contextWindowSize: 128000,
+    supportsStreaming: true,
+    status: 'active',
+  },
+  {
+    modelId: 'gpt-4o-mini',
+    providerId: 'opper',
+    displayName: 'GPT-4o mini',
+    description: 'OpenAI GPT-4o mini through Opper.',
+    capabilities: ['chat', 'tool_use', 'vision_input', 'json_mode'],
+    contextWindowSize: 128000,
     supportsStreaming: true,
     status: 'active',
   },
