@@ -4325,8 +4325,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // Preserve the REMAINING resolved chain (entries AFTER the current
             // fb; `attempt` is 1-indexed so slice(attempt) drops fb and all
             // already-tried entries). This stops the recursion from rebuilding
-            // the default chain when a
-            // fallback hop also fails — so an explicit frontier-only chain
+            // the default chain when a fallback hop also fails — so an explicit frontier-only chain
             // (e.g. [gpt-6.3-astra, openrouter:openai/gpt-6.3-astra]) is honored
             // end-to-end. The final entry passes [] -> explicit opt-out -> throw.
             // When the leg walks these entries and every one fails, it throws a
