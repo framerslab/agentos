@@ -134,10 +134,10 @@ describe('AgentOS.create() with only OPENROUTER_API_KEY set', () => {
     expect(error, error ? `${error.code}: ${error.message}` : undefined).toBeUndefined();
     const text = chunks.filter((c) => c.type === AgentOSResponseChunkType.TEXT_DELTA).map((c) => c.textDelta).join('');
     expect(text).toContain('Served by the default provider.');
-    expect(calls.streamed).toEqual([{ providerId: 'openrouter', modelId: 'openai/gpt-4o-mini' }]);
+    expect(calls.streamed).toEqual([{ providerId: 'openrouter', modelId: 'openai/gpt-6-luna' }]);
     // One default for OpenRouter: the GMI turn's model is the one generateText({ provider: 'openrouter' }) sends.
-    expect(PROVIDER_DEFAULTS.openrouter?.text).toBe('openai/gpt-4o-mini');
-    expect(resolveModelOption({ provider: 'openrouter' }, 'text')).toEqual({ providerId: 'openrouter', modelId: 'openai/gpt-4o-mini' });
+    expect(PROVIDER_DEFAULTS.openrouter?.text).toBe('openai/gpt-6-luna');
+    expect(resolveModelOption({ provider: 'openrouter' }, 'text')).toEqual({ providerId: 'openrouter', modelId: 'openai/gpt-6-luna' });
   });
 });
 
@@ -175,7 +175,7 @@ describe('AgentOS.create() given providers of its own', () => {
 
     const error = chunks.find((c) => c.type === AgentOSResponseChunkType.ERROR);
     expect(error, error ? `${error.code}: ${error.message}` : undefined).toBeUndefined();
-    expect(calls.streamed).toEqual([{ providerId: 'openrouter', modelId: 'openai/gpt-4o-mini' }]);
+    expect(calls.streamed).toEqual([{ providerId: 'openrouter', modelId: 'openai/gpt-6-luna' }]);
   });
 
   it('keeps a GMI default the host names', async () => {
@@ -230,7 +230,7 @@ describe('AgentOS.create() given providers of its own', () => {
       userId: 'user-1', sessionId: 's-spread-factory-gmi', selectedPersonaId: persona.id, textInput: 'Say hello.',
     } as any)) { /* drain */ }
 
-    expect(calls.streamed).toEqual([{ providerId: 'openrouter', modelId: 'openai/gpt-4o-mini' }]);
+    expect(calls.streamed).toEqual([{ providerId: 'openrouter', modelId: 'openai/gpt-6-luna' }]);
   });
 
   it('keeps a model the host sets in place on a factory-built config', async () => {

@@ -29,55 +29,55 @@
   "modelTargetPreferences": [
     {
       "taskHint": "voice_conversation",
-      "modelFamily": "gpt-4o-mini",
+      "modelFamily": "gpt-6-luna",
       "minQualityTier": "balanced",
       "providerId": "openrouter",
       "specialInstructions": "Optimize responses for natural speech patterns and TTS compatibility"
     },
     {
       "taskHint": "coding_assistance",
-      "modelId": "openai/gpt-4o",
+      "modelId": "openai/gpt-6.2-sol",
       "minQualityTier": "best",
       "requiredCapabilities": ["code_generation", "debugging"],
       "providerId": "openrouter"
     },
     {
       "taskHint": "system_design",
-      "modelId": "openai/gpt-4o",
+      "modelId": "openai/gpt-6.2-sol",
       "minQualityTier": "best",
       "requiredCapabilities": ["diagram_generation", "architecture_planning"],
       "providerId": "openrouter"
     },
     {
       "taskHint": "rag_synthesis",
-      "modelFamily": "gpt-4o-mini",
+      "modelFamily": "gpt-6-luna",
       "minQualityTier": "balanced",
       "providerId": "openrouter",
       "specialInstructions": "Synthesize information naturally for voice delivery"
     },
     {
       "taskHint": "tool_reasoning",
-      "modelId": "openai/gpt-4o",
+      "modelId": "openai/gpt-6.2-sol",
       "minQualityTier": "best",
       "requiredCapabilities": ["tool_use", "function_calling"],
       "providerId": "openrouter"
     },
     {
       "taskHint": "voice_command_parsing",
-      "modelFamily": "gpt-4o-mini",
+      "modelFamily": "gpt-6-luna",
       "minQualityTier": "fastest",
       "providerId": "openrouter",
       "specialInstructions": "Parse voice commands quickly and accurately"
     },
     {
       "taskHint": "*",
-      "modelFamily": "gpt-4o-mini",
+      "modelFamily": "gpt-6-luna",
       "minQualityTier": "balanced",
       "providerId": "openrouter"
     }
   ],
   "defaultModelCompletionOptions": {
-    "modelId": "openai/gpt-4o-mini",
+    "modelId": "openai/gpt-6-luna",
     "providerId": "openrouter",
     "temperature": 0.7,
     "maxTokens": 2048,
@@ -197,7 +197,7 @@
       "retrievedContextProcessing": {
         "engine": "llm",
         "llmConfig": { 
-          "modelId": "openai/gpt-4o-mini", 
+          "modelId": "openai/gpt-6-luna", 
           "maxOutputTokens": 800, 
           "promptTemplateName": "synthesize_context_for_voice_response" 
         }

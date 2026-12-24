@@ -89,7 +89,7 @@ export interface StreamObjectOptions<T extends ZodType, K extends string = strin
    * Model identifier. Prefer the plain model name with `provider` set;
    * the combined `"provider:model"` string is also accepted.
    *
-   * @example `"gpt-4o"` (with `provider: 'openai'`), `"gpt-4o-mini"`
+   * @example `"gpt-6.2-sol"` (with `provider: 'openai'`), `"gpt-6-luna"`
    */
   model?: string;
 
@@ -715,7 +715,7 @@ const STOPPED_READING = 'reading stopped before the stream ended';
  *
  * const result = streamObject({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   schema: z.object({ name: z.string(), hobbies: z.array(z.string()) }),
  *   prompt: 'Create a profile for a fictional character.',
  * });

@@ -414,6 +414,9 @@ describe('VideoAnalyzer', () => {
     expect(callArgs.prompt).toContain('Scene 1');
     expect(callArgs.prompt).toContain('Scene 2');
     expect(callArgs.prompt).toContain('Scene 3');
+    // The default text model may reason, and its reasoning counts against the cap.
+    expect(callArgs.maxTokens).toBe(500 + 1024);
+    expect(callArgs).not.toHaveProperty('effort');
 
     // Summary should come from the mock
     expect(result.summary).toBe(

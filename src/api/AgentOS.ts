@@ -73,6 +73,7 @@ import {
   AIModelProviderManager,
   AIModelProviderManagerConfig,
 } from '../core/llm/providers/AIModelProviderManager';
+import { OPENAI_SMALL_TEXT_MODEL } from '../core/llm/providers/implementations/openaiModelFamilies';
 import { PromptEngine } from '../core/llm/PromptEngine';
 import { PromptEngineConfig, IPromptEngineUtilityAI } from '../core/llm/IPromptEngine';
 import type { ITool } from '../core/tools/ITool';
@@ -1893,8 +1894,10 @@ export class AgentOS implements IAgentOS {
       this.config.gmiManagerConfig.defaultGMIBaseConfigDefaults?.defaultLlmProviderId ||
       this.config.modelProviderManagerConfig.providers[0]?.providerId ||
       'openai';
+    // Without a host's default model the utility runs on OpenAI's small one: its jobs are a short summary, a
+    // classification, a keyword list or a JSON repair.
     const defaultModelId =
-      this.config.gmiManagerConfig.defaultGMIBaseConfigDefaults?.defaultLlmModelId || 'gpt-4o';
+      this.config.gmiManagerConfig.defaultGMIBaseConfigDefaults?.defaultLlmModelId || OPENAI_SMALL_TEXT_MODEL;
 
     await fallbackUtility.initialize({
       llmProviderManager: this.modelProviderManager,

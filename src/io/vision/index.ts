@@ -159,7 +159,7 @@ function detectCloudProvider(): { provider: string; apiKey?: string } | undefine
  *   documentAI: false,
  *   embedding: true,
  *   cloudProvider: 'openai',
- *   cloudModel: 'gpt-4o',
+ *   cloudModel: 'gpt-6.2-sol',
  *   confidenceThreshold: 0.85,
  * });
  * ```
@@ -225,7 +225,7 @@ export async function createVisionPipeline(
   if (keyed && !named) {
     throw new Error(
       'createVisionPipeline: cloudApiKey and cloudBaseUrl need cloudProvider (or a cloudModel such as ' +
-        "'openai:gpt-4o'): without one, the key would go to whichever provider the environment names.",
+        "'openai:gpt-6.2-sol'): without one, the key would go to whichever provider the environment names.",
     );
   }
   const detected = named ? undefined : detectCloudProvider();

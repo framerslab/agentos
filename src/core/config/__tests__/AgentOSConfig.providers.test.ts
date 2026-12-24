@@ -46,7 +46,7 @@ describe('createAgentOSConfig provider defaults', () => {
 
   it.each([
     ['openai', 'gpt-6.3-astra'],
-    ['openrouter', 'openai/gpt-4o-mini'],
+    ['openrouter', 'openai/gpt-6-luna'],
     ['ollama', 'llama3.2'],
   ] as const)('passes the configured default model to %s', async (providerId, modelId) => {
     const config = await createAgentOSConfig();
@@ -70,8 +70,8 @@ describe('createAgentOSConfig provider defaults', () => {
 
   it.each([
     ['OpenAI', { OPENAI_API_KEY: 'test-openai-key' }, 'openai', 'gpt-6.3-astra'],
-    ['OpenRouter', { OPENAI_API_KEY: '' }, 'openrouter', 'openai/gpt-4o-mini'],
-    ['Requesty', { OPENAI_API_KEY: '', OPENROUTER_API_KEY: '', REQUESTY_API_KEY: 'test-requesty-key' }, 'requesty', 'openai/gpt-4o'],
+    ['OpenRouter', { OPENAI_API_KEY: '' }, 'openrouter', 'openai/gpt-6-luna'],
+    ['Requesty', { OPENAI_API_KEY: '', OPENROUTER_API_KEY: '', REQUESTY_API_KEY: 'test-requesty-key' }, 'requesty', 'openai/gpt-6.2-sol'],
     ['Ollama', { OPENAI_API_KEY: '', OPENROUTER_API_KEY: '', MINIMAX_API_KEY: '' }, 'ollama', 'llama3.2'],
   ] as const)(
     "makes the default entry's provider and default model the GMI default when %s is the default provider",

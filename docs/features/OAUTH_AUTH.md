@@ -220,7 +220,7 @@ import { OpenAIProvider } from '@framers/agentos/core/llm/providers/implementati
 const provider = new OpenAIProvider();
 await provider.initialize({
   apiKey: '',              // not needed when oauthFlow is set
-  defaultModelId: 'gpt-4o',
+  defaultModelId: 'gpt-6.2-sol',
   oauthFlow: flow,         // { getAccessToken(): Promise<string> }
 });
 ```

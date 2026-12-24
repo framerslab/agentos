@@ -273,7 +273,7 @@ export class MissionBuilder {
   /**
    * Set the model used for Tree of Thought planning phases.
    *
-   * Use a strong reasoning model here (e.g., claude-opus-5-5, gpt-4o) for
+   * Use a strong reasoning model here (e.g., claude-opus-5-5, gpt-6.2-sol) for
    * better plan quality. Defaults to the same model as execution if not set.
    *
    * @param model - Model identifier string (e.g., 'claude-opus-5-5').

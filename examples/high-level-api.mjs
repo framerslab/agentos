@@ -35,7 +35,7 @@ async function main() {
   console.log('\n=== generateText() — provider + pinned model ===');
   const pinned = await generateText({
     provider: 'openai',
-    model: 'gpt-4o',
+    model: 'gpt-6.2-sol',
     prompt: 'What is TCP in one sentence?',
   });
   console.log(pinned.text);

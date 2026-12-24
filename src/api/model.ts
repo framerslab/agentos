@@ -26,7 +26,7 @@ const console = createContentSafeConsole('model');
 export interface ParsedModel {
   /** The provider identifier (e.g. `"openai"`, `"anthropic"`, `"ollama"`). */
   providerId: string;
-  /** The model identifier within the provider (e.g. `"gpt-4o"`, `"llama3.2"`). */
+  /** The model identifier within the provider (e.g. `"gpt-6.2-sol"`, `"llama3.2"`). */
   modelId: string;
 }
 
@@ -228,7 +228,7 @@ export function routedProviderOf(opts: { provider?: string; model?: string }): s
  * the model portion by exactly one colon, and the model portion must also be
  * non-empty.
  *
- * @param model - A `provider:model` string such as `"openai:gpt-4o"`,
+ * @param model - A `provider:model` string such as `"openai:gpt-6.2-sol"`,
  *   `"ollama:llama3.2"`, or `"openrouter:anthropic/claude-sonnet-5.5"`.
  * @returns A `ParsedModel` with `providerId` and `modelId` fields.
  * @throws {Error} When the string is missing, not a string, or does not match
@@ -236,11 +236,11 @@ export function routedProviderOf(opts: { provider?: string; model?: string }): s
  */
 export function parseModelString(model: string): ParsedModel {
   if (!model || typeof model !== 'string') {
-    throw new Error('Invalid model string. Expected "provider:model" (e.g. "openai:gpt-4o").');
+    throw new Error('Invalid model string. Expected "provider:model" (e.g. "openai:gpt-6.2-sol").');
   }
   const colonIdx = model.indexOf(':');
   if (colonIdx <= 0 || colonIdx === model.length - 1) {
-    throw new Error(`Invalid model "${model}". Expected "provider:model" (e.g. "openai:gpt-4o").`);
+    throw new Error(`Invalid model "${model}". Expected "provider:model" (e.g. "openai:gpt-6.2-sol").`);
   }
   return {
     providerId: model.slice(0, colonIdx),
@@ -569,12 +569,12 @@ export interface ModelOption {
   provider?: string;
   /**
    * Explicit model identifier.  Accepted in two formats:
-   * - `"provider:model"` (e.g. `"openai:gpt-4o"`), split only when the prefix
+   * - `"provider:model"` (e.g. `"openai:gpt-6.2-sol"`), split only when the prefix
    *   is a provider id agentos knows; the prefix then wins over `provider`.
    *   Under `provider: 'ollama'` an id is never split (Ollama tags carry
    *   colons: `"qwen2.5:7b"`), and an id whose prefix is not a provider
    *   (`"meta-llama/llama-3.3-70b-instruct:free"`) is kept whole.
-   * - `"model"` — plain name (e.g. `"gpt-4o-mini"`).  Requires `provider` or env-var auto-detect.
+   * - `"model"` — plain name (e.g. `"gpt-6-luna"`).  Requires `provider` or env-var auto-detect.
    */
   model?: string;
   /** API key override (takes precedence over environment variables). */

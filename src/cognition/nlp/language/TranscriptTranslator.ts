@@ -13,7 +13,7 @@
  * import { TranscriptTranslator } from '@framers/agentos';
  *
  * const translator = new TranscriptTranslator();
- * const options = { provider: 'openai', model: 'gpt-4o-mini', apiKey } as const;
+ * const options = { provider: 'openai', model: 'gpt-6-luna', apiKey } as const;
  * const line = { itemId: 'item_7', text: 'Buenos días.', source: { code: 'es', provenance: 'detected' }, context } as const;
  * const most = translator.boundMicro(line, 'en', options); // reserve this much before the call
  * const result = await translator.translateLine(line, 'en', options);
@@ -86,7 +86,7 @@ export type TranslatedLine =
        * 0 or `usage` is null, and the priced `usage` otherwise.
        */
       unansweredAttempts: number;
-      /** The model the call sent, as the provider received it (`openai:gpt-4o-mini` is `gpt-4o-mini`). */
+      /** The model the call sent, as the provider received it (`openai:gpt-6-luna` is `gpt-6-luna`). */
       model: string;
       providerId: string;
       version: typeof TRANSLATOR_VERSION;
@@ -246,7 +246,7 @@ export class TranscriptTranslator {
    * `generateText` sends it, bounded by `estimateMaxCallCostUSD`, which counts a prompt at up to a token a byte, where
    * `estimateCallCostUSD`'s four characters a token undercounts CJK text, emoji and base64, and the output cap the call
    * sends, a reasoning model's room for its reasoning included. The model is read as the call reads it:
-   * `openai:gpt-4o-mini` is priced as the `gpt-4o-mini` it sends.
+   * `openai:gpt-6-luna` is priced as the `gpt-6-luna` it sends.
    *
    * @throws {RangeError} For a `maxAttempts` that is not a whole number of 1 or more, a `maxContextLines` that is not a
    *   whole number of 0 or more, or a `timeoutMs` that is not a number from 1 to 2,147,483,647: a call with these
@@ -304,7 +304,7 @@ export class TranscriptTranslator {
     const attempts = attemptsOf(options);
     const maxContextLines = contextLinesOf(options);
     const timeoutMs = timeoutOf(options);
-    // The model the call sends, so a result names what made it: `openai:gpt-4o-mini` is `gpt-4o-mini`.
+    // The model the call sends, so a result names what made it: `openai:gpt-6-luna` is `gpt-6-luna`.
     const modelId = modelIdOf(options);
     const base = { itemId: line.itemId, target, model: modelId, providerId: options.provider, version: TRANSLATOR_VERSION } as const;
     if (line.source.code !== null && line.source.provenance !== 'unknown' && languageOf(line.source.code) === languageOf(target)) {

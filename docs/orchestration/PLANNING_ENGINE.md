@@ -7,7 +7,7 @@ keywords: [agent planning engine, llm task decomposition, plan generation, refle
 
 [`PlanningEngine`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planner/PlanningEngine.ts) asks a model for a step-by-step plan toward a goal, runs the steps, reflects on the results and changes the plan. A host calls it directly: no other part of AgentOS creates one.
 
-Every model call goes to one provider through an [`AIModelProviderManager`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/AIModelProviderManager.ts): `generateCompletion(defaultModelId, [userMessage], { temperature: 0.7, maxTokens: 4000 })`, with a JSON response format for the calls that parse JSON. The provider is `defaultProviderId` (`'openai'` when unset) and the model is `defaultModelId` (`'gpt-4o'` when unset).
+Every model call goes to one provider through an [`AIModelProviderManager`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/AIModelProviderManager.ts): `generateCompletion(defaultModelId, [userMessage], { temperature: 0.7, maxTokens: 4000 })`, with a JSON response format for the calls that parse JSON. The provider is `defaultProviderId` (`'openai'` when unset) and the model is `defaultModelId`. The default model, `'gpt-6.2-sol'`, is called at `effort: 'low'` with `maxTokens: 8000`, whether it is left unset or named: it always reasons, and its reasoning counts against the cap.
 
 ![PlanningEngine architecture diagram: plan generation, task decomposition and reflection feeding an execution engine, with the LLM provider manager, tools and the RAG system as external systems.](/img/diagrams/planning-engine.svg)
 
@@ -19,7 +19,7 @@ import { PlanningEngine } from '@framers/agentos';
 const engine = new PlanningEngine({
   llmProvider: providerManager,   // an initialised AIModelProviderManager
   defaultProviderId: 'openai',    // default 'openai'
-  defaultModelId: 'gpt-4o',       // default 'gpt-4o'
+  defaultModelId: 'gpt-6.2-sol',  // default 'gpt-6.2-sol'
   defaultOptions: { maxSteps: 10 },
 });
 ```

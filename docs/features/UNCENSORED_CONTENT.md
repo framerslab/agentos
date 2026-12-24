@@ -31,7 +31,7 @@ import { generateText } from '@framers/agentos';
 
 const result = await generateText({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   policyTier: 'mature',
   prompt: 'Continue the scene.',
 });

@@ -24,7 +24,7 @@ describe('ProviderAssignmentEngine', () => {
       expect(assignments).toHaveLength(2);
       expect(assignments[0]).toMatchObject({
         provider: 'openai',
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
       });
       expect(assignments[1]).toMatchObject({
         provider: 'anthropic',
@@ -61,7 +61,7 @@ describe('ProviderAssignmentEngine', () => {
       const hard = assignments.find((a) => a.nodeId === 'hard')!;
       const easy = assignments.find((a) => a.nodeId === 'easy')!;
       expect(hard.model).toBe('gpt-6.3-astra');
-      expect(easy.model).toBe('gpt-4o-mini');
+      expect(easy.model).toBe('gpt-6-luna');
     });
 
     it('uses 0.3 as the complexity threshold', () => {
@@ -70,7 +70,7 @@ describe('ProviderAssignmentEngine', () => {
       const borderHigh = makeGmiNode('border_high', 0.31);
       const assignments = engine.assign([borderLow, borderHigh], { strategy: 'balanced' });
 
-      expect(assignments.find((a) => a.nodeId === 'border_low')!.model).toBe('gpt-4o-mini');
+      expect(assignments.find((a) => a.nodeId === 'border_low')!.model).toBe('gpt-6-luna');
       expect(assignments.find((a) => a.nodeId === 'border_high')!.model).toBe('gpt-6.3-astra');
     });
   });
@@ -125,7 +125,7 @@ describe('ProviderAssignmentEngine', () => {
       const writer = assignments.find((a) => a.nodeId === 'writer')!;
       const helper = assignments.find((a) => a.nodeId === 'helper')!;
       expect(writer.provider).toBe('anthropic');
-      expect(helper.model).toBe('gpt-4o-mini'); // cheapest fallback
+      expect(helper.model).toBe('gpt-6-luna'); // cheapest fallback
     });
 
     it('applies _default before falling back to the named strategy', () => {

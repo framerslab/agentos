@@ -39,7 +39,7 @@ export function requireOneOf(variables, purpose) {
 }
 
 /**
- * The text model AgentOS picks for `provider` when a call names none (gpt-4o on OpenAI), so an
+ * The text model AgentOS picks for `provider` when a call names none (gpt-6.3-astra on OpenAI), so an
  * example that names its model still sends each provider a model it serves.
  *
  * @param {string} provider - A provider id.

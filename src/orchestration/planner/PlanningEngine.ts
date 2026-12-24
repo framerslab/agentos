@@ -13,7 +13,7 @@
  *
  * const engine = new PlanningEngine({
  *   llmProvider: aiModelProviderManager,
- *   defaultModelId: 'gpt-4o',
+ *   defaultModelId: 'gpt-6.2-sol',
  * });
  *
  * const plan = await engine.generatePlan('Build a web scraper', {
@@ -26,6 +26,7 @@
 import type { ILogger } from '../../core/logging/ILogger';
 import type { AIModelProviderManager } from '../../core/llm/providers/AIModelProviderManager';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
+import { OPENAI_GENERAL_TEXT_MODEL, openAIReasoningRoom } from '../../core/llm/providers/implementations/openaiModelFamilies';
 import { uuidv4 } from '../../core/utils/uuid';
 import type {
   IPlanningEngine,
@@ -53,13 +54,19 @@ import type {
 // Configuration
 // ============================================================================
 
+/** The most output tokens a plan, a reasoning step or a synthesis is given. */
+const PLANNING_OUTPUT_TOKENS = 4000;
+
 /**
  * Configuration for the PlanningEngine.
  */
 export interface PlanningEngineConfig {
   /** LLM provider manager for generating plans */
   llmProvider: AIModelProviderManager;
-  /** Default model ID for planning */
+  /**
+   * Default model ID for planning
+   * @default "gpt-6.2-sol", called at low effort. Another model runs at its own default effort.
+   */
   defaultModelId?: string;
   /** Default provider ID */
   defaultProviderId?: string;
@@ -194,6 +201,8 @@ Respond with your thought and action plan in JSON:
 export class PlanningEngine implements IPlanningEngine {
   private readonly llmProvider: AIModelProviderManager;
   private readonly defaultModelId: string;
+  /** The output cap of a planning call, and the effort on the default model. */
+  private readonly outputOptions: { maxTokens: number; effort?: 'low' };
   private readonly defaultProviderId?: string;
   private readonly logger?: ILogger;
   private readonly defaultOptions: PlanningOptions;
@@ -211,9 +220,15 @@ export class PlanningEngine implements IPlanningEngine {
    */
   constructor(config: PlanningEngineConfig) {
     this.llmProvider = config.llmProvider;
-    // gpt-4-turbo (the old default) is a deprecated 2024-era model;
-    // plan decomposition needs a current mid-tier reasoning model.
-    this.defaultModelId = config.defaultModelId ?? 'gpt-4o';
+    // Plan decomposition needs a current mid-tier reasoning model.
+    this.defaultModelId = config.defaultModelId ?? OPENAI_GENERAL_TEXT_MODEL;
+    // The default model always reasons, and its reasoning counts against the
+    // cap: it plans at low effort, with room for the reasoning beside the
+    // plan's 4,000 tokens, whether or not the host spells it out. Another
+    // model gets the cap alone.
+    this.outputOptions = this.defaultModelId.split(/[:/]/).includes(OPENAI_GENERAL_TEXT_MODEL)
+      ? openAIReasoningRoom(this.defaultModelId, PLANNING_OUTPUT_TOKENS)
+      : { maxTokens: PLANNING_OUTPUT_TOKENS };
     this.defaultProviderId = config.defaultProviderId;
     this.logger = config.logger;
     this.defaultOptions = {
@@ -946,7 +961,7 @@ export class PlanningEngine implements IPlanningEngine {
       messages,
       {
         temperature: 0.7,
-        maxTokens: 4000,
+        ...this.outputOptions,
         responseFormat: options?.jsonMode ? { type: 'json_object' } : undefined,
       },
     );

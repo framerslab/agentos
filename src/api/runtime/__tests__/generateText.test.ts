@@ -691,8 +691,8 @@ describe('generateText', () => {
       expect(result.text).toBe('frontier reply');
       expect(result.model).toBe('openai/gpt-5.5');
       const requestedModels = (hoisted.generateCompletion.mock.calls as unknown[][]).map((c) => c[0]);
-      expect(requestedModels).not.toContain('gpt-4o-mini');
-      expect(requestedModels).not.toContain('openai/gpt-4o-mini');
+      expect(requestedModels).not.toContain('gpt-6-luna');
+      expect(requestedModels).not.toContain('openai/gpt-6-luna');
       // The default chain's anthropic leg — present in any rebuilt chain
       // (the explicit chain has no anthropic entry), so its absence proves
       // the explicit chain was preserved verbatim.

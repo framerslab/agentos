@@ -29,6 +29,7 @@
  */
 import { agent as createAgent } from '../agent.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
+import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type {
   AgencyOptions,
   CompiledStrategy,
@@ -51,7 +52,7 @@ import {
   nestedRunUnanswered,
 } from './shared.js';
 import { isCallMask } from '../pool/redact.js';
-import { resolveSeatCredentials } from '../pool/resolve.js';
+import { agencyProviderOf, resolveSeatCredentials } from '../pool/resolve.js';
 
 type StrategyTotalUsage = {
   promptTokens: number;
@@ -96,7 +97,7 @@ function getAgentDescription(agentOrConfig: BaseAgentConfig | Agent): string {
 function defaultJudgeModelFor(provider: string | undefined): string | undefined {
   switch (provider) {
     case 'openai':
-      return 'gpt-4o-mini';
+      return OPENAI_SMALL_TEXT_MODEL;
     case 'anthropic':
       return 'claude-haiku-5-5';
     case 'gemini':
@@ -112,14 +113,23 @@ function defaultJudgeModelFor(provider: string | undefined): string | undefined 
  * Provider lookup from a judge model identifier. Handles the small-model
  * defaults above so the generateText call routes to the right provider
  * even when the agency provider does not match (e.g. a Claude-based agency
- * routing the judge call to OpenAI's gpt-4o-mini would need provider
+ * routing the judge call to OpenAI's gpt-6-luna would need provider
  * 'openai', not 'anthropic').
  *
  * Returns undefined when the model is not one of the small-model defaults,
- * so the caller falls back to the agency provider.
+ * so the caller falls back to the agency provider. `gpt-6-luna` on an agency
+ * that runs on Opper, LiteLLM or Requesty stays there too: before it became the OpenAI
+ * default it matched nothing here and ran on the agency's gateway, which
+ * serves it by its bare name.
  */
-function judgeProviderFor(judgeModel: string | undefined): string | undefined {
+/** The gateways that serve an OpenAI model by its bare name. */
+const BARE_NAME_GATEWAYS: ReadonlySet<string> = new Set(['opper', 'litellm', 'requesty']);
+
+function judgeProviderFor(judgeModel: string | undefined, agencyProvider: string | undefined): string | undefined {
   if (!judgeModel) return undefined;
+  if (judgeModel === OPENAI_SMALL_TEXT_MODEL) return BARE_NAME_GATEWAYS.has(agencyProvider ?? '') ? undefined : 'openai';
+  // gpt-4o-mini was the OpenAI default before gpt-6-luna: a caller that still
+  // names it reaches OpenAI.
   if (judgeModel === 'gpt-4o-mini') return 'openai';
   // claude-haiku-4-5-20251001 was the Anthropic default before
   // claude-haiku-5-5: a caller that still names it reaches Anthropic.
@@ -305,7 +315,7 @@ export function buildHierarchicalTools(
     const requireJustification = planner.requireJustification === true;
     const judgeEnabled = agencyConfig.emergent?.judge === true;
     const maxJudgeCalls = planner.maxJudgeCalls ?? maxSpecialists * 2;
-    const judgeModel = planner.judgeModel ?? defaultJudgeModelFor(agencyConfig.provider) ?? agencyConfig.model ?? 'gpt-4o-mini';
+    const judgeModel = planner.judgeModel ?? defaultJudgeModelFor(agencyConfig.provider) ?? agencyConfig.model ?? OPENAI_SMALL_TEXT_MODEL;
     let judgeCallsUsed = 0;
 
     tools.spawn_specialist = {
@@ -371,7 +381,7 @@ export function buildHierarchicalTools(
         // when emergent is disabled.
         const { EmergentAgentForge } = await import('../../../cognition/emergent/EmergentAgentForge.js');
         const forge = new EmergentAgentForge({
-          defaultModel: agencyConfig.model ?? 'gpt-4o',
+          defaultModel: agencyConfig.model ?? OPENAI_GENERAL_TEXT_MODEL,
           defaultProvider: agencyConfig.provider ?? 'openai',
         });
 
@@ -417,7 +427,8 @@ export function buildHierarchicalTools(
             // usual order reads a nameless default ahead of them, as the
             // manager's and the specialists' calls do.
             generateText: async (model, prompt) => {
-              const provider = judgeProviderFor(judgeModel) ?? agencyConfig.provider;
+              const agencyProvider = agencyProviderOf(agencyConfig);
+              const provider = judgeProviderFor(judgeModel, agencyProvider) ?? agencyProvider;
               const resolved = resolveSeatCredentials({ provider, model, inherits: true, variables: internals.__strictCredentials === true }, agencyConfig);
               const r = await generateText({
                 ...(resolved.ok
@@ -497,7 +508,7 @@ export function buildHierarchicalTools(
  *     researcher: { instructions: 'Find academic sources.' },
  *     writer: { instructions: 'Write clear prose.' },
  *   },
- *   { model: 'openai:gpt-4o', agents: { ... } },
+ *   { model: 'openai:gpt-6.2-sol', agents: { ... } },
  * );
  * const result = await strategy.execute('Write a literature review on LLMs.');
  * // The manager decided which agents to call and in what order.

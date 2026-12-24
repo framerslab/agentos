@@ -85,7 +85,7 @@ export function mapEffortToOpenAiReasoningEffort(effort: unknown): string | unde
 /**
  * Whether an OpenAI model accepts `reasoning.effort: 'xhigh'` on the
  * `/v1/responses` endpoint. `minimal|low|medium|high` are universal across the
- * GPT-5 family. The two GPT-6.3 Astra ids inherit the GPT-6.2 Astra mapping.
+ * GPT-5 family but for its `-pro` models, which start at `medium` ({@link PRO_MODEL}). The two GPT-6.3 Astra ids inherit the GPT-6.2 Astra mapping.
  *
  * Live-probed 2026-07-08: `POST /v1/responses {model:'gpt-5.5', tools:[…],
  * reasoning:{effort:'xhigh'}}` → HTTP 200 (status: completed). gpt-5.5 (and its
@@ -176,6 +176,14 @@ export function modelAcceptsMaxResponsesEffort(modelId: string): boolean {
 }
 
 /**
+ * OpenAI's `-pro` models, dated snapshots included. They are served on
+ * `/v1/responses` only and take no effort under `medium`: on 2026-12-24
+ * `gpt-5.2-pro`, `gpt-5.4-pro` and `gpt-5.5-pro` answered `low` with HTTP 400
+ * ("Supported values are: 'medium', 'high', and 'xhigh'.").
+ */
+const PRO_MODEL = /-pro(?:-\d{4}-\d{2}-\d{2})?$/i;
+
+/**
  * Map the agentos effort scale onto OpenAI's `/v1/responses` `reasoning.effort`
  * for `modelId`. Identical to {@link mapEffortToOpenAiReasoningEffort} EXCEPT:
  * `max` passes through as the real `'max'` tier on models selected by
@@ -183,7 +191,8 @@ export function modelAcceptsMaxResponsesEffort(modelId: string): boolean {
  * before), and `xhigh` caps to `high` for any model NOT on
  * {@link modelAcceptsXhighResponsesEffort} — model-aware guards so a request
  * for maximum depth degrades one step instead of 400ing the whole Responses
- * call on a model that rejects the tier.
+ * call on a model that rejects the tier. For the same reason `low` goes to a
+ * `-pro` model as `medium`, the lowest level it takes.
  */
 export function mapEffortToOpenAiResponsesEffort(
   modelId: string,
@@ -192,6 +201,7 @@ export function mapEffortToOpenAiResponsesEffort(
   if (effort === 'max' && modelAcceptsMaxResponsesEffort(modelId)) return 'max';
   const base = mapEffortToOpenAiReasoningEffort(effort);
   if (base === undefined) return undefined;
+  if (base === 'low' && PRO_MODEL.test(modelId)) return 'medium';
   return base === 'xhigh' && !modelAcceptsXhighResponsesEffort(modelId) ? 'high' : base;
 }
 

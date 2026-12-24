@@ -380,9 +380,9 @@ export async function nestedStreamUnanswered(
  * ```ts
  * const merged = mergeDefaults(
  *   { instructions: 'Write code.' },
- *   { model: 'openai:gpt-4o', tools: { search: searchTool } },
+ *   { model: 'openai:gpt-6.2-sol', tools: { search: searchTool } },
  * );
- * // merged.model === 'openai:gpt-4o' (agency default)
+ * // merged.model === 'openai:gpt-6.2-sol' (agency default)
  * // merged.instructions === 'Write code.' (agent override)
  * // merged.tools contains `search` from agency
  * ```

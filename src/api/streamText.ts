@@ -441,7 +441,7 @@ function formatPlanForPrompt(plan: Plan): string {
  *
  * @example
  * ```ts
- * const { textStream } = streamText({ provider: 'openai', model: 'gpt-4o', prompt: 'Tell me a joke.' });
+ * const { textStream } = streamText({ provider: 'openai', model: 'gpt-6.2-sol', prompt: 'Tell me a joke.' });
  * for await (const chunk of textStream) {
  *   process.stdout.write(chunk);
  * }

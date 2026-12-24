@@ -162,7 +162,7 @@ import { LLMJudge, CRITERIA_PRESETS } from '@framers/agentos';
 
 const judge = new LLMJudge({
   llmProvider: providerManager, // an initialized AIModelProviderManager
-  modelId: 'gpt-4o',            // default: the judge resolver's model (openai gpt-6.3-astra)
+  modelId: 'gpt-6.2-sol',            // default: the judge resolver's model (openai gpt-6.3-astra)
 });
 
 const result = await judge.judge(
@@ -234,8 +234,8 @@ console.log(`${m.passedTests}/${m.totalTests} passed, average ${m.avgScore.toFix
 ## Comparing Two Agents
 
 ```typescript
-const fast = agent({ provider: 'openai', model: 'gpt-4o-mini' });
-const strong = agent({ provider: 'openai', model: 'gpt-4o' });
+const fast = agent({ provider: 'openai', model: 'gpt-6-luna' });
+const strong = agent({ provider: 'openai', model: 'gpt-6.2-sol' });
 
 let n = 0;
 const runA = await evaluator.runEvaluation('baseline', testCases, (input) =>

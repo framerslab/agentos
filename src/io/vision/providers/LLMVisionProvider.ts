@@ -22,7 +22,7 @@
  *
  * const vision = new LLMVisionProvider({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  * });
  *
  * const description = await vision.describeImage(imageUrl);
@@ -42,7 +42,7 @@ import type { IVisionProvider } from '../../../cognition/rag/multimodal/types.js
  * ```typescript
  * const config: LLMVisionProviderConfig = {
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   prompt: 'Describe this image for a search index.',
  *   apiKey: process.env.OPENAI_API_KEY,
  * };
@@ -58,7 +58,7 @@ export interface LLMVisionProviderConfig {
   /**
    * Model identifier. When omitted, the provider's default vision model
    * is used.
-   * @example 'gpt-4o', 'claude-sonnet-5-5', 'gemini-3.8-flash'
+   * @example 'gpt-6.2-sol', 'claude-sonnet-5-5', 'gemini-3.8-flash'
    */
   model?: string;
 

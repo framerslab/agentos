@@ -2107,7 +2107,7 @@ describe('forge trace: the full runtime and the answering model', () => {
       modelSource: 'answered',
     });
     // The judge's author is the model the judge asked for, on the provider the runtime calls it through.
-    expect(trace.provenance.verdict).toMatchObject({ provider: 'openai', model: 'gpt-4o-mini', modelSource: 'requested' });
+    expect(trace.provenance.verdict).toMatchObject({ provider: 'openai', model: 'gpt-6-luna', modelSource: 'requested' });
 
     const json = serialized(chunks);
     for (const name of TRACE_NAMES) {
@@ -3663,7 +3663,7 @@ describe('forge trace: review follow-ups', () => {
     expect(traces[0].outcome).toBe('approved');
     expect(traces[0].provenance.verdict).toMatchObject({
       provider: 'later-provider',
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       modelSource: 'requested',
     });
   });

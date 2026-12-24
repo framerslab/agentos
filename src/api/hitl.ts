@@ -22,7 +22,7 @@
  *
  * // Interactive CLI approval for local development
  * const devAgency = agency({
- *   agents: { worker: { provider: 'openai', model: 'gpt-4o' } },
+ *   agents: { worker: { provider: 'openai', model: 'gpt-6.2-sol' } },
  *   hitl: {
  *     approvals: { beforeTool: ['delete-file'], beforeReturn: true },
  *     handler: hitl.cli(),

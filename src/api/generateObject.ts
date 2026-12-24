@@ -31,6 +31,7 @@ import {
   summarizeZodErrors,
 } from './runtime/structuredReply.js';
 import { asSpendBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
+import { openAIReasoningRoom } from '../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 
 /**
@@ -150,7 +151,7 @@ export interface GenerateObjectOptions<T extends ZodType> {
    * Model identifier. Prefer the plain model name with `provider` set;
    * the combined `"provider:model"` string is also accepted.
    *
-   * @example `"gpt-4o"` (with `provider: 'openai'`), `"gpt-4o-mini"`
+   * @example `"gpt-6.2-sol"` (with `provider: 'openai'`), `"gpt-6-luna"`
    */
   model?: string;
 
@@ -555,7 +556,7 @@ function escalateForTruncation(current: number): number {
  *
  * const { object } = await generateObject({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   schema: z.object({ name: z.string(), age: z.number() }),
  *   prompt: 'Extract: "John is 30 years old"',
  * });
@@ -680,7 +681,10 @@ export async function generateObject<T extends ZodType>(
   // `let`, not `const`: a truncated attempt (finishReason 'length') escalates
   // this for the next attempt so a cut-off structured-output call self-heals
   // instead of re-truncating with the same budget (see the retry loop below).
-  let currentMaxTokens = opts.maxTokens ?? estimateMaxTokensForZodSchema(opts.schema);
+  //
+  // A GPT-6 model reasons inside the same budget, so the estimate gets room
+  // for that on top.
+  let currentMaxTokens = opts.maxTokens ?? openAIReasoningRoom(modelId, estimateMaxTokensForZodSchema(opts.schema)).maxTokens;
 
   // Accumulate the provider-fallback signal across every attempt so a fallback
   // that fired on a failed attempt is still reported even when a later attempt
