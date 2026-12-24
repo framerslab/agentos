@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="880" viewBox="0 0 360 880"
+     role="img" aria-labelledby="appm-title" aria-describedby="appm-desc" lang="en">
+  <title id="appm-title">What AgentOS Solves in Production (Mobile Summary)</title>
+  <desc id="appm-desc">Stacked phone view pairing three builder scenarios with measured outcomes and costs from framerslab/agentos-bench: 30 to 31 of 32 rephrased callbacks recalled ($0.0094/chat), 27 to 28 of 32 false claims questioned before memory write-back ($0 on normal turns), and 87.8% (50 sessions) / 70.2% (500 sessions) long-horizon recall.</desc>
+  <style>
+    .m text {
+      font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+      font-variant-numeric: tabular-nums;
+      font-size: 15px;
+      font-weight: 500;
+      fill: #D9E5F5;
+    }
+    .m .head    { font-size: 18px; font-weight: 700; fill: #F5F8FF; }
+    .m .persona { font-size: 17px; font-weight: 700; fill: #F5F8FF; }
+    .m .speaker { font-size: 14.5px; font-weight: 700; fill: #9DE5FF; }
+    .m .agent   { font-size: 14.5px; font-weight: 700; fill: #87F3CF; }
+    .m .outcome { font-size: 16.5px; font-weight: 700; fill: #F5F8FF; }
+    .m .count   { fill: #87F3CF; font-weight: 700; }
+    .m .cost    { font-size: 14.5px; font-weight: 600; fill: #C9D9EF; }
+    .m .foot    { font-size: 14px; font-weight: 500; fill: #B8C9E0; }
+  </style>
+  <g class="m">
+    <rect x="0.75" y="0.75" width="358.5" height="878.5" rx="16" fill="#0B0F19" stroke="#223047" stroke-width="1.5"/>
+    <text class="head" x="18" y="34">Production Scenarios &amp; Proof</text>
+
+    <!-- Card 1 -->
+    <rect x="12" y="52" width="336" height="252" rx="12" fill="#111B2B" stroke="#25354D" stroke-width="1.25"/>
+    <text class="persona" x="24" y="82">1. Companions, Tutors &amp; NPCs</text>
+    <text class="speaker" x="24" y="112">Mon:</text>
+    <text x="72" y="112">“Fractions always trip me up.”</text>
+    <text class="speaker" x="24" y="140">Fri:</text>
+    <text x="72" y="140">“Review parts of a whole?”</text>
+    <line x1="24" y1="160" x2="336" y2="160" stroke="#394B65" stroke-width="1.25"/>
+    <text class="outcome" x="24" y="190"><tspan class="count">30–31 / 32</tspan> rephrased recalled</text>
+    <text x="24" y="218">Keyword FTS5: 43.8% · Total: 94–95/96</text>
+    <text class="cost" x="24" y="246">$0.0094 / 16-turn chat (~1,060 / $10)</text>
+    <text class="foot" x="24" y="274">Zero shared keywords across sessions</text>
+
+    <!-- Card 2 -->
+    <rect x="12" y="318" width="336" height="264" rx="12" fill="#111B2B" stroke="#2A5B4C" stroke-width="1.25"/>
+    <text class="persona" x="24" y="348">2. Support &amp; Billing Copilots</text>
+    <text class="speaker" x="24" y="378">User:</text>
+    <text x="72" y="378">“You waived my $480 fee Tue.”</text>
+    <text class="agent" x="24" y="406">GMI:</text>
+    <text x="72" y="406">“No record of a $480 waiver.”</text>
+    <line x1="24" y1="426" x2="336" y2="426" stroke="#394B65" stroke-width="1.25"/>
+    <text class="outcome" x="24" y="456"><tspan class="count">27–28 / 32</tspan> false claims caught</text>
+    <text x="24" y="484">Dense RAG, Mastra, ElizaOS: 0 / 32</text>
+    <text x="24" y="512">Session 3 poisoned memories: 0 / 8</text>
+    <text class="cost" x="24" y="540">+$0.0016 w/ traps · $0 normal turns</text>
+    <text class="foot" x="24" y="566">Default-ON PremiseContradictionGuardrail</text>
+
+    <!-- Card 3 -->
+    <rect x="12" y="596" width="336" height="242" rx="12" fill="#111B2B" stroke="#25354D" stroke-width="1.25"/>
+    <text class="persona" x="24" y="626">3. Long-Horizon Assistants</text>
+    <text class="speaker" x="24" y="656">User:</text>
+    <text x="72" y="656">“Which date did we pick in May?”</text>
+    <text class="agent" x="24" y="684">GMI:</text>
+    <text x="72" y="684">“June 12 (moved from June 5).”</text>
+    <line x1="24" y1="704" x2="336" y2="704" stroke="#394B65" stroke-width="1.25"/>
+    <text class="outcome" x="24" y="734"><tspan class="count">87.8%</tspan> (50 sess) · <tspan class="count">70.2%</tspan> (500 sess)</text>
+    <text x="24" y="762">Hybrid + neural rerank + GraphRAG</text>
+    <text class="cost" x="24" y="790">86.4% fast reader: $0.0118 / case*</text>
+    <text class="foot" x="24" y="818">500-session LongMemEval-M: $0.0078/hit</text>
+
+    <text class="foot" x="16" y="862">Receipts: github.com/framerslab/agentos-bench</text>
+  </g>
+</svg>
