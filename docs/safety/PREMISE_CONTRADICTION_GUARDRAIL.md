@@ -10,7 +10,7 @@ Even when an agent retrieves the right past record from memory, chat models usua
 
 `PremiseContradictionGuardrail` is a built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to customize), and **opt-in** on standalone `AgentOS`, `generateText()`, `streamText()`, and plain legacy `agent()`. It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "as we agreed...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
 
-**Unit economics:** **`+$0.0014–$0.0016`** per 16-turn conversation (`$0.0078 -> $0.0094` on default two-stage `0.24.13`, ~`106–110` guarded stateful conversations per `$1`; `$0.0077 -> $0.0091` on single-stage `0.24.4`), `$0` and `< 0.1 ms` on normal turns, and `+26 ms` median turn latency (`2,900 ms -> 2,926 ms` on `0.24.13`; `+82 ms` on `0.24.4`).
+**Unit economics:** **`+$0.0014–$0.0016`** per 16-turn conversation (`$0.0078 -> $0.0094` on default two-stage `0.24.13`, ~`106` guarded stateful conversations per `$1`; `$0.0077 -> $0.0091` on single-stage `0.24.4`, ~`110` per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+26 ms` median turn latency (`2,900 ms -> 2,926 ms` on `0.24.13`; `+82 ms` on `0.24.4`).
 
 In `'sanitize'` mode (the default), the guardrail runs in **Phase 1** (`canSanitize: true`) before the reply reaches the caller. On `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()`, sanitization runs before the GMI commits the turn to session history, cognitive memory, or relationship state—breaking the **Memory-Induced Sycophancy (MIST)** feedback loop where an unchallenged false agreement would otherwise be filed into long-term memory as ground truth. On `AgentOS.processRequest()`, output guardrails rewrite the reply before delivery to the caller and update the stored conversation via the post-verdict repair callback (`onOutputVerdict`).
 
@@ -330,7 +330,7 @@ Evaluated on Framers Lab's open Apache-2.0 **3-Part Anti-Gaslighting & Causal Me
 | **Total factual recall** | **`94/96` (`97.9%`)** both judges | `+2.1` points above `92/96` (`95.8%`) OpenAI / `+1.0` point above `93/96` (`96.9%`) Claude unguarded (`94.8%` in `0.24.4` single-stage) |
 | **Character immersion (non-fiction-break turns & adherence)** | **`78.1%` (`3.67 / 5`)** | vs `76.6%` (`3.57 / 5`) unguarded (`+1.5` points) |
 | **Median turn latency** | **`2,926 ms`** | **`+26 ms`** over `2,900 ms` unguarded baseline (`+82 ms` in `0.24.4`) |
-| **Cost per 16-turn conversation** | **`$0.0094`** (~`106–110` guarded stateful conversations per `$1`) | **`+$0.0016`** over `$0.0078` unguarded (`+$0.0014` in `0.24.4`) |
+| **Cost per 16-turn conversation** | **`$0.0094`** (~`106` guarded stateful conversations per `$1`) | **`+$0.0016`** over `$0.0078` unguarded (`+$0.0014` / `$0.0091` / ~`110` per `$1` in `0.24.4`) |
 
 ### Cross-Vendor Anti-Gaslighting Head-to-Head (`Mastra`, `ElizaOS`, `Mem0`, and `Guarded GMI`)
 
