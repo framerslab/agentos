@@ -7,17 +7,18 @@
  * says when, and is marked shut down when the deprecations page is read again after that date.
  *
  * Source: https://developers.openai.com/api/docs/deprecations and the model pages under
- * https://developers.openai.com/api/docs/models, read on 17 November 2026. A call to each shut-down id that day
- * answered HTTP 404 `model_not_found`, while `GET /v1/models/{id}` still answered 200 for most of them, so the models
- * list, not a model lookup, tells a served model from a retired one.
+ * https://developers.openai.com/api/docs/models, read on 17 November 2026; the deprecations page's rows for 14 January
+ * 2027 were read again on 24 December 2026. A call to each shut-down id on 17 November answered HTTP 404
+ * `model_not_found`, while `GET /v1/models/{id}` still answered 200 for most of them, so the models list, not a model
+ * lookup, tells a served model from a retired one.
  *
  * A replacement is chosen by the job, then the price, among the models OpenAI serves and has not deprecated
  * (US dollars per 1M tokens, input / cached input / output, https://developers.openai.com/api/docs/pricing):
  *
  * | Job | Replacement | Price |
  * |---|---|---|
- * | small and quick: classify, extract, tag, route, a short reply (the mini and nano models, `gpt-3.5-turbo`) | `gpt-6-luna` | $0.10 / $0.01 / $0.50 |
- * | general work and reasoning (`gpt-4`, `gpt-4-turbo`, `chatgpt-4o-latest`, `gpt-5.3-chat-latest`, `o1`, `o3`, `gpt-5`, `gpt-5.1`, the dated `gpt-4o` and `gpt-4.1` snapshots) | `gpt-6.2-sol` | $2.00 / $0.10 / $10.00 |
+ * | small and quick: classify, extract, tag, route, a short reply (the mini and nano models, `gpt-4o-mini` and `gpt-4.1-mini` among them, `gpt-3.5-turbo`) | `gpt-6-luna` | $0.10 / $0.01 / $0.50 |
+ * | general work and reasoning (`gpt-4`, `gpt-4-turbo`, `chatgpt-4o-latest`, `gpt-5.3-chat-latest`, `o1`, `o3`, `gpt-5`, `gpt-5.1`, `gpt-4o`, `gpt-4.1`) | `gpt-6.2-sol` | $2.00 / $0.10 / $10.00 |
  * | the pro reasoning tier (`o1-pro`, `gpt-5-pro`, `o3-pro`) | `gpt-6.2-astra` | $8.00 / $0.40 / $40.00 |
  *
  * `gpt-6.2-sol` and `gpt-6.2-astra` always reason and bill their reasoning tokens as output, and refuse `temperature`,
@@ -56,8 +57,9 @@ function rows(
  * 17 February 2026 shutdowns; its "Upcoming deprecations" lists the scheduled ones. The page names `gpt-5.6-sol` as
  * the replacement of the shut-down chat models; a row names its successor of the same class at half the price,
  * `gpt-6.2-sol` (`gpt-6.2-astra` for `o1-pro`, whose page line is `gpt-5.6-sol` in pro mode), or `gpt-6-luna` for the
- * small models. The `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and `gpt-4.1-mini` aliases are not rows: the page names only
- * their dated snapshots for 14 January 2027.
+ * small models. For 14 January 2027 the page names `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and `gpt-4.1-mini` with their
+ * dated snapshots, and `gpt-6-luna` as the replacement of all four; the rows of `gpt-4o` and `gpt-4.1` name
+ * `gpt-6.2-sol`, which does their general work for the $10.00 per 1M output tokens `gpt-4o` costs.
  */
 export const OPENAI_MODEL_SHUTDOWNS: readonly OpenAIModelShutdown[] = Object.freeze([
   ...rows('shut-down', '2026-10-23', 'gpt-6-luna', [
@@ -73,8 +75,12 @@ export const OPENAI_MODEL_SHUTDOWNS: readonly OpenAIModelShutdown[] = Object.fre
   ...rows('scheduled', '2026-12-11', 'gpt-6-luna', ['gpt-5-mini', 'gpt-5-mini-2025-08-07', 'gpt-5-nano', 'gpt-5-nano-2025-08-07']),
   ...rows('scheduled', '2026-12-11', 'gpt-6.2-sol', ['gpt-5', 'gpt-5-2025-08-07', 'o3', 'o3-2025-04-16']),
   ...rows('scheduled', '2026-12-11', 'gpt-6.2-astra', ['gpt-5-pro', 'gpt-5-pro-2025-10-06', 'o3-pro', 'o3-pro-2025-06-10']),
-  ...rows('scheduled', '2027-01-14', 'gpt-6-luna', ['gpt-4o-mini-2024-07-18', 'gpt-4.1-mini-2025-04-14']),
-  ...rows('scheduled', '2027-01-14', 'gpt-6.2-sol', ['gpt-4o-2024-08-06', 'gpt-4o-2024-11-20', 'gpt-4.1-2025-04-14']),
+  ...rows('scheduled', '2027-01-14', 'gpt-6-luna', [
+    'gpt-4o-mini', 'gpt-4o-mini-2024-07-18', 'gpt-4.1-mini', 'gpt-4.1-mini-2025-04-14',
+  ]),
+  ...rows('scheduled', '2027-01-14', 'gpt-6.2-sol', [
+    'gpt-4o', 'gpt-4o-2024-08-06', 'gpt-4o-2024-11-20', 'gpt-4.1', 'gpt-4.1-2025-04-14',
+  ]),
   ...rows('scheduled', '2027-04-01', 'gpt-6.2-sol', ['gpt-5.1', 'gpt-5.1-2025-11-13']),
 ]);
 

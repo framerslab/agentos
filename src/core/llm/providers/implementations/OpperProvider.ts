@@ -22,6 +22,7 @@ import {
   ProviderEmbeddingResponse,
 } from '../IProvider';
 import { OpenAIProvider, type OpenAIProviderConfig } from './OpenAIProvider';
+import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from './openaiModelFamilies';
 import { withoutOpenAiStore } from './openaiGatewayOptions';
 import { keyPoolStrategyFromEnv } from '../../../providers/ApiKeyPool.js';
 
@@ -39,7 +40,7 @@ export const OPPER_DEFAULT_BASE_URL = 'https://api.opper.ai/v3/compat';
 export const OPPER_COST_HEADER = 'X-Opper-Cost';
 
 /** The model an Opper call uses when it names none. */
-const OPPER_DEFAULT_MODEL = 'gpt-4o';
+const OPPER_DEFAULT_MODEL = OPENAI_GENERAL_TEXT_MODEL;
 
 /** The hosts an Opper base URL may name over plain http: the machine itself, as a local proxy or test server is. */
 const OPPER_PLAIN_HTTP_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
@@ -106,7 +107,7 @@ export interface OpperProviderConfig {
    * bare name (`claude-sonnet-4-6`), which Opper routes to any provider that
    * serves it, or as `provider/model` (`anthropic/claude-sonnet-4-6`) to pin
    * one route.
-   * @default "gpt-4o"
+   * @default "gpt-6.2-sol"
    */
   defaultModelId?: string;
   /** Request timeout in milliseconds. @default 60000 */
@@ -126,29 +127,30 @@ export interface OpperProviderConfig {
 /**
  * A few of the models Opper serves, each by its bare name (checked against
  * Opper's public catalog, `GET https://api.opper.ai/v3/models`, on
- * 2026-11-05). The full list is at https://opper.ai/models; any id there can
- * be passed as the model. No price is listed: Opper bills the rate of the
- * route that served the call, and a call's `costUSD` is the cost Opper
- * reported for it ({@link OPPER_COST_HEADER}).
+ * 2026-11-05, and on 2026-12-24 for the two OpenAI models). The full list is
+ * at https://opper.ai/models; any id there can be passed as the model. No
+ * price is listed: Opper bills the rate of the route that served the call,
+ * and a call's `costUSD` is the cost Opper reported for it
+ * ({@link OPPER_COST_HEADER}).
  */
 const OPPER_MODELS: ModelInfo[] = [
   {
-    modelId: 'gpt-4o',
+    modelId: OPENAI_GENERAL_TEXT_MODEL,
     providerId: 'opper',
-    displayName: 'GPT-4o',
-    description: 'OpenAI GPT-4o through Opper.',
-    capabilities: ['chat', 'tool_use', 'vision_input', 'json_mode'],
-    contextWindowSize: 128000,
+    displayName: 'GPT-6.2 Sol',
+    description: 'OpenAI GPT-6.2 Sol through Opper.',
+    capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'],
+    contextWindowSize: 1050000,
     supportsStreaming: true,
     status: 'active',
   },
   {
-    modelId: 'gpt-4o-mini',
+    modelId: OPENAI_SMALL_TEXT_MODEL,
     providerId: 'opper',
-    displayName: 'GPT-4o mini',
-    description: 'OpenAI GPT-4o mini through Opper.',
-    capabilities: ['chat', 'tool_use', 'vision_input', 'json_mode'],
-    contextWindowSize: 128000,
+    displayName: 'GPT-6 Luna',
+    description: 'OpenAI GPT-6 Luna through Opper.',
+    capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'],
+    contextWindowSize: 1050000,
     supportsStreaming: true,
     status: 'active',
   },

@@ -5,13 +5,29 @@
  * (`openAiHasLongContextPricing` in openaiPricing.ts) is decided by them, and the spend budget and a host's spend guard
  * price a call with that table before it is made. OpenAIProvider imports and re-exports both. The rule for which calls
  * OpenAIProvider sends to the Responses API, and the least output cap that API takes, live here for the same reason:
- * the spend budget counts the cap such a call sends (`maxCostRequestOf` in spendBudget.ts).
+ * the spend budget counts the cap such a call sends (`maxCostRequestOf` in spendBudget.ts). The OpenAI models the
+ * defaults of this package name, and the output cap an internal call gives a reasoning model, live here so that a
+ * module anywhere in the package can read them.
  */
 
 import type { ModelCompletionOptions } from '../IProvider.js';
 
 /** OpenAI text model used for provider-only calls, fallback routes and the default judge. */
 export const OPENAI_DEFAULT_TEXT_MODEL = 'gpt-6.3-astra';
+
+/**
+ * OpenAI's small, low-cost text model ($0.10 input / $0.50 output per 1M tokens): the default for a small, quick job,
+ * such as a classification, a judgment, a short summary, a route or a translation. It answers a simple prompt without
+ * any setting; on a harder one it reasons, and its reasoning counts against the output cap (see
+ * {@link openAIReasoningRoom}).
+ */
+export const OPENAI_SMALL_TEXT_MODEL = 'gpt-6-luna';
+
+/**
+ * OpenAI text model for general work at a middle price ($2.00 input / $10.00 output per 1M tokens): the default where
+ * {@link OPENAI_DEFAULT_TEXT_MODEL} would cost four times as much for work that does not need it.
+ */
+export const OPENAI_GENERAL_TEXT_MODEL = 'gpt-6.2-sol';
 
 /** Exact GPT-6.3 aliases that share Astra's effort and prompt-cache settings. */
 export const GPT_6_3_ASTRA_MODELS: readonly string[] = Object.freeze(['gpt-6.3-astra', 'gpt-6.3-astra-healthcare']);
@@ -43,6 +59,28 @@ export const GPT_6_3_ASTRA_MODELS: readonly string[] = Object.freeze(['gpt-6.3-a
 export function isOpenAIReasoningModel(modelId: string): boolean {
   // o1 / o3 / o4 reasoning models, plus the GPT-5 and GPT-6 families.
   return /^(o\d|gpt-5|gpt-6)/i.test(modelId);
+}
+
+/** The least room {@link openAIReasoningRoom} adds to a call's output cap. */
+const REASONING_ROOM_MIN_TOKENS = 1024;
+
+/**
+ * The output cap and effort of an internal call whose `maxTokens` is sized for its answer alone.
+ *
+ * An OpenAI reasoning model counts its reasoning against the output cap, so a cap sized for the answer can be used up
+ * before the answer starts. On such a model the call asks for `low` effort and gets as many tokens again as the answer,
+ * at least 1,024, for its reasoning (a structured classification by `gpt-6-luna` took about 110 output tokens in all at
+ * low effort, measured 2026-12-24). A cap is a limit and not a charge: a reply that does not reason costs the same. Any
+ * other model gets `maxTokens` as it is and no effort.
+ *
+ * @param modelId The model the call names, bare or behind a provider or vendor prefix (`'gpt-6-luna'`,
+ *   `'openai:gpt-6-luna'`, `'openrouter:openai/gpt-6-luna'`).
+ * @param maxTokens The most tokens the answer itself needs.
+ * @returns The options to spread into the call.
+ */
+export function openAIReasoningRoom(modelId: string, maxTokens: number): { maxTokens: number; effort?: 'low' } {
+  if (!modelId.split(/[:/]/).some(isOpenAIReasoningModel)) return { maxTokens };
+  return { maxTokens: maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens), effort: 'low' };
 }
 
 /**

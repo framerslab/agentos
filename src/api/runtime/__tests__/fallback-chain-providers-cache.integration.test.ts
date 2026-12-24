@@ -41,7 +41,7 @@ const TAIL = [
   ['mistral', 'MISTRAL_API_KEY', 'mistral-large-latest', 'api.mistral.ai'],
   ['xai', 'XAI_API_KEY', 'grok-4.20-0309-non-reasoning', 'api.x.ai'],
   ['venice', 'VENICE_API_KEY', 'z-ai-glm-5-3-flash', 'api.venice.ai'],
-  ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-4o', 'router.requesty.ai'],
+  ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-6.2-sol', 'router.requesty.ai'],
   ['minimax', 'MINIMAX_API_KEY', 'MiniMax-M3.1-Flash', 'api.minimax.io'],
 ] as const;
 

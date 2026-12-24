@@ -128,15 +128,15 @@ export const OPENAI_MODEL_PRICING: Readonly<Record<string, OpenAIModelPrice>> = 
   // gpt-5-pro: $15 input and $120 output per 1M, no cached-input rate
   // (pricing page, read 2026-11-17).
   'gpt-5-pro': { input: 0.015, output: 0.12 },
-  // GPT-4.1 family (legacy; OpenAI ends the gpt-4.1 and gpt-4.1-mini
-  // snapshots on 2027-01-14). gpt-4.1-nano was shut down on 2026-10-23; its
+  // GPT-4.1 family (legacy; OpenAI ends gpt-4.1 and gpt-4.1-mini, with their
+  // snapshots, on 2027-01-14). gpt-4.1-nano was shut down on 2026-10-23; its
   // row prices a usage record of an earlier call. UNVERIFIED cached input
   // for gpt-4.1-nano: the pricing page no longer lists it.
   'gpt-4.1': { input: 0.002, output: 0.008, cachedInput: 0.0005 },
   'gpt-4.1-mini': { input: 0.0004, output: 0.0016, cachedInput: 0.0001 },
   'gpt-4.1-nano': { input: 0.0001, output: 0.0004 },
   // GPT-4o family (legacy, repriced to current list at $2.50/$10 per 1M).
-  // OpenAI ends the gpt-4o and gpt-4o-mini snapshots on 2027-01-14.
+  // OpenAI ends gpt-4o and gpt-4o-mini, with their snapshots, on 2027-01-14.
   'gpt-4o': { input: 0.0025, output: 0.010, cachedInput: 0.00125 },
   // The first GPT-4o snapshot kept its $5 / $15 launch price. Without this
   // row the dated-snapshot fallback would price it at the gpt-4o alias rate.

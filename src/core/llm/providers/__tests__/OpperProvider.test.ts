@@ -16,7 +16,7 @@ vi.stubGlobal('fetch', fetchMock);
 
 import type { ChatMessage, ModelCompletionResponse } from '../IProvider';
 import { OpperProvider, type OpperProviderConfig } from '../implementations/OpperProvider';
-import { OpenAIProvider } from '../implementations/OpenAIProvider';
+import { OpenAIProvider, openAiReasoningCapabilities, openAiReasoningContextWindow } from '../implementations/OpenAIProvider';
 import { AIModelProviderManager } from '../AIModelProviderManager';
 import { PROVIDER_DEFAULTS } from '../../../../api/runtime/provider-defaults.js';
 import { setLogger, resetLoggerFactory } from '../../../logging/loggerFactory.js';
@@ -81,7 +81,7 @@ describe('OpperProvider initialization', () => {
     await provider.initialize({ apiKey: KEY });
 
     expect(provider.isInitialized).toBe(true);
-    expect(provider.defaultModelId).toBe('gpt-4o');
+    expect(provider.defaultModelId).toBe('gpt-6.2-sol');
     expect(sent()).toEqual([{ url: `${BASE}/models`, method: 'GET', authorization: `Bearer ${KEY}`, body: undefined }]);
   });
 
@@ -260,6 +260,13 @@ describe('OpperProvider health and catalog', () => {
     expect(PROVIDER_DEFAULTS.opper.text).toBe(provider.defaultModelId);
     expect(ids).toContain(PROVIDER_DEFAULTS.opper.text);
     expect(ids).toContain(PROVIDER_DEFAULTS.opper.cheap);
+    // The two OpenAI models have the tools, input and context window OpenAIProvider gives them.
+    for (const id of ['gpt-6.2-sol', 'gpt-6-luna']) {
+      expect(models.find((m) => m.modelId === id)).toMatchObject({
+        capabilities: expect.arrayContaining(openAiReasoningCapabilities(id)),
+        contextWindowSize: openAiReasoningContextWindow(id),
+      });
+    }
     for (const model of models) expect(model.providerId).toBe('opper');
     expect(sent()).toEqual([]);
   });
@@ -373,17 +380,17 @@ describe('OpperProvider reports the cost Opper billed', () => {
 });
 
 describe('AIModelProviderManager resolves a model id alone to Opper when Opper is the default', () => {
-  /** OpenAI's model list names gpt-4o, so OpenAI's catalog and Opper's both list it. */
-  function listingGpt4o(): void {
+  /** OpenAI's model list names gpt-6.2-sol, so OpenAI's catalog and Opper's both list it. */
+  function listingSol(): void {
     fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) =>
       (init?.method ?? 'GET') === 'GET'
-        ? json({ object: 'list', data: [{ id: 'gpt-4o', object: 'model', created: 1, owned_by: 'openai' }] })
-        : json(completion('gpt-4o')),
+        ? json({ object: 'list', data: [{ id: 'gpt-6.2-sol', object: 'model', created: 1, owned_by: 'openai' }] })
+        : json(completion('gpt-6.2-sol')),
     );
   }
 
   async function managerWith(defaultId: 'openai' | 'opper'): Promise<AIModelProviderManager> {
-    listingGpt4o();
+    listingSol();
     const manager = new AIModelProviderManager();
     await manager.initialize({
       providers: [
@@ -397,7 +404,7 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
   it('sends a model id both catalogs list to the default, Opper, though OpenAI registered first', async () => {
     const manager = await managerWith('opper');
     try {
-      expect(manager.getProviderForModel('gpt-4o')?.providerId).toBe('opper');
+      expect(manager.getProviderForModel('gpt-6.2-sol')?.providerId).toBe('opper');
     } finally {
       await manager.shutdown();
     }
@@ -406,7 +413,7 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
   it('keeps that id on OpenAI when OpenAI is the default', async () => {
     const manager = await managerWith('openai');
     try {
-      expect(manager.getProviderForModel('gpt-4o')?.providerId).toBe('openai');
+      expect(manager.getProviderForModel('gpt-6.2-sol')?.providerId).toBe('openai');
     } finally {
       await manager.shutdown();
     }
@@ -415,9 +422,9 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
   it("sends a vendor/model id to Opper, not to the vendor's own provider, when Opper is the default", async () => {
     const manager = await managerWith('opper');
     try {
-      expect(manager.getProviderForModel('openai/gpt-4o')?.providerId).toBe('opper');
-      expect(manager.getVendorPinningGateway('openai/gpt-4o')?.providerId).toBe('opper');
-      expect(manager.getVendorPinningGateway('gpt-4o')).toBeUndefined();
+      expect(manager.getProviderForModel('openai/gpt-6.2-sol')?.providerId).toBe('opper');
+      expect(manager.getVendorPinningGateway('openai/gpt-6.2-sol')?.providerId).toBe('opper');
+      expect(manager.getVendorPinningGateway('gpt-6.2-sol')).toBeUndefined();
     } finally {
       await manager.shutdown();
     }
@@ -426,8 +433,8 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
   it("sends a vendor/model id to the vendor's provider when Opper is not the default", async () => {
     const manager = await managerWith('openai');
     try {
-      expect(manager.getProviderForModel('openai/gpt-4o')?.providerId).toBe('openai');
-      expect(manager.getVendorPinningGateway('openai/gpt-4o')).toBeUndefined();
+      expect(manager.getProviderForModel('openai/gpt-6.2-sol')?.providerId).toBe('openai');
+      expect(manager.getVendorPinningGateway('openai/gpt-6.2-sol')).toBeUndefined();
     } finally {
       await manager.shutdown();
     }
@@ -735,9 +742,9 @@ describe('OpperProvider keeps the state it serves when a later config is refused
 describe('AIModelProviderManager serves a replaced provider by its own catalog', () => {
   it('drops the catalog memberships of the instance a later entry with the same id replaced', async () => {
     fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) => {
-      if ((init?.method ?? 'GET') !== 'GET') return json(completion('gpt-4o'));
-      // The first OpenAI entry's key lists gpt-4o, the second's only gpt-4o-mini; Opper serves its own catalog.
-      const id = new Headers(init?.headers).get('authorization') === 'Bearer openai-first-key' ? 'gpt-4o' : 'gpt-4o-mini';
+      if ((init?.method ?? 'GET') !== 'GET') return json(completion('gpt-6.2-sol'));
+      // The first OpenAI entry's key lists gpt-6.2-sol, the second's only gpt-6-luna; Opper serves its own catalog.
+      const id = new Headers(init?.headers).get('authorization') === 'Bearer openai-first-key' ? 'gpt-6.2-sol' : 'gpt-6-luna';
       return json({ object: 'list', data: [{ id, object: 'model', created: 1, owned_by: 'openai' }] });
     });
     const manager = new AIModelProviderManager();
@@ -749,10 +756,10 @@ describe('AIModelProviderManager serves a replaced provider by its own catalog',
       ],
     });
     try {
-      // The OpenAI instance served now does not list gpt-4o, so the default's preference no longer takes it there:
+      // The OpenAI instance served now does not list gpt-6.2-sol, so the default's preference no longer takes it there:
       // it goes to Opper, the first catalog that listed it.
-      expect(manager.getProviderForModel('gpt-4o')?.providerId).toBe('opper');
-      expect(manager.getProviderForModel('gpt-4o-mini')?.providerId).toBe('openai');
+      expect(manager.getProviderForModel('gpt-6.2-sol')?.providerId).toBe('opper');
+      expect(manager.getProviderForModel('gpt-6-luna')?.providerId).toBe('openai');
     } finally {
       await manager.shutdown();
     }

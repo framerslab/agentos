@@ -41,6 +41,14 @@ describe('PROVIDER_DEFAULTS', () => {
     });
   });
 
+  it('gives OpenAI, its gateways and OpenRouter the current small and general OpenAI models', () => {
+    expect(PROVIDER_DEFAULTS.openai).toMatchObject({ text: 'gpt-6.3-astra', cheap: 'gpt-6-luna' });
+    // OpenRouter's text default is the small model on purpose: a call that names no model must not land on a dear one.
+    expect(PROVIDER_DEFAULTS.openrouter).toEqual({ text: 'openai/gpt-6-luna', cheap: 'openai/gpt-6-luna' });
+    expect(PROVIDER_DEFAULTS.requesty).toEqual({ text: 'openai/gpt-6.2-sol', cheap: 'openai/gpt-6-luna' });
+    expect(PROVIDER_DEFAULTS.opper).toEqual({ text: 'gpt-6.2-sol', cheap: 'gpt-6-luna' });
+  });
+
   it('has image model for image providers', () => {
     for (const id of ['openai', 'stability', 'replicate', 'ollama']) {
       expect(PROVIDER_DEFAULTS[id]?.image).toBeDefined();
@@ -198,7 +206,7 @@ describe('autoDetectProvider', () => {
 
     expect(autoDetectProvider('text')).toBe('opper');
     expect(autoDetectProvider()).toBe('opper');
-    expect(resolveModelOption({}, 'text')).toEqual({ providerId: 'opper', modelId: 'gpt-4o' });
+    expect(resolveModelOption({}, 'text')).toEqual({ providerId: 'opper', modelId: 'gpt-6.2-sol' });
     // Opper has no embedding default, so embeddings stay where they were.
     expect(autoDetectProvider('embedding')).toBe('ollama');
 

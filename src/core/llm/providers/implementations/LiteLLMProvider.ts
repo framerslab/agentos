@@ -24,6 +24,7 @@ import {
   ProviderEmbeddingResponse,
 } from '../IProvider';
 import { OpenAIProvider, type OpenAIProviderConfig } from './OpenAIProvider';
+import { OPENAI_SMALL_TEXT_MODEL } from './openaiModelFamilies';
 import { withoutOpenAiStore } from './openaiGatewayOptions';
 import { keyPoolStrategyFromEnv } from '../../../providers/ApiKeyPool.js';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
@@ -56,7 +57,7 @@ export interface LiteLLMProviderConfig {
   /**
    * Default model to use when none is specified.
    * Uses LiteLLM's provider-prefixed format (e.g. "anthropic/claude-sonnet-5-5").
-   * @default "gpt-4o-mini"
+   * @default "gpt-6-luna"
    */
   defaultModelId?: string;
   /** Request timeout in milliseconds. @default 60000 */
@@ -124,7 +125,7 @@ export class LiteLLMProvider implements IProvider {
       );
     }
 
-    this.defaultModelId = config.defaultModelId ?? 'gpt-4o-mini';
+    this.defaultModelId = config.defaultModelId ?? OPENAI_SMALL_TEXT_MODEL;
     this.proxyBaseURL = config.baseURL ?? 'http://localhost:4000/v1';
     this.proxyApiKey = config.apiKey;
     this.listTimeoutMs = config.requestTimeout ?? 60000;

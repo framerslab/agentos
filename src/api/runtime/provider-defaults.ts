@@ -8,7 +8,11 @@
 
 import { spawnSync } from 'node:child_process';
 import { getProviderPriority } from './provider-priority.js';
-import { OPENAI_DEFAULT_TEXT_MODEL } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
+import {
+  OPENAI_DEFAULT_TEXT_MODEL,
+  OPENAI_GENERAL_TEXT_MODEL,
+  OPENAI_SMALL_TEXT_MODEL,
+} from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import { OPENAI_IMAGE_GENERATION_MODEL } from '../../io/media/images/providers/OpenAIImageProvider.js';
 
 /**
@@ -46,7 +50,15 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     text: OPENAI_DEFAULT_TEXT_MODEL,
     image: OPENAI_IMAGE_GENERATION_MODEL,
     embedding: 'text-embedding-3-small',
-    cheap: 'gpt-4o-mini',
+    // gpt-6-luna ($0.10 input / $0.50 output per 1M). OpenAI ends gpt-4o-mini
+    // on 2027-01-14 and names gpt-6-luna as its replacement
+    // (developers.openai.com/api/docs/deprecations, read 2026-12-24). It
+    // answers a simple prompt without any setting: 16 of 16 right with no cap
+    // and with `maxTokens: 200`, on OpenAI and on OpenRouter (measured
+    // 2026-12-24). On a harder prompt it reasons, and its reasoning counts
+    // against the output cap: a call with a small `maxTokens` passes a low
+    // `effort` and leaves room.
+    cheap: OPENAI_SMALL_TEXT_MODEL,
   },
   anthropic: {
     // claude-sonnet-5-5 ($2 input / $10 output per 1M) and claude-haiku-5-5
@@ -71,19 +83,22 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
   openrouter: {
     // The low-cost model, deliberately: a model-less OpenRouter call (a bare
     // fallback entry, `generateText({ provider: 'openrouter' })`, a factory-built
-    // GMI turn whose persona names no model) lands here, and 'openai/gpt-4o'
-    // made that silent path the top LLM spend twice (2026-06-07, 2026-07-02).
-    // A caller that wants a stronger model names it.
-    text: 'openai/gpt-4o-mini',
-    cheap: 'openai/gpt-4o-mini',
+    // GMI turn whose persona names no model) lands here, and a general model
+    // ('openai/gpt-4o') made that silent path the top LLM spend twice
+    // (2026-06-07, 2026-07-02). A caller that wants a stronger model names it.
+    text: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
+    cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
   },
+  // Requesty and Opper list both models in their public catalogs (read
+  // 2026-12-24). The text model costs what gpt-4o did for output and less for
+  // input ($2.00 / $10.00 per 1M).
   requesty: {
-    text: 'openai/gpt-4o',
-    cheap: 'openai/gpt-4o-mini',
+    text: `openai/${OPENAI_GENERAL_TEXT_MODEL}`,
+    cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
   },
   opper: {
-    text: 'gpt-4o',
-    cheap: 'gpt-4o-mini',
+    text: OPENAI_GENERAL_TEXT_MODEL,
+    cheap: OPENAI_SMALL_TEXT_MODEL,
   },
   gemini: {
     // Google's current Flash model ($0.75 input / $3.75 output per 1M through
