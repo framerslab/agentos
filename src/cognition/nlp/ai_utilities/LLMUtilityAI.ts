@@ -206,7 +206,7 @@ export class LLMUtilityAI implements IUtilityAI, IPromptEngineUtilityAI {
 
   /**
    * Sends one prompt to a task's model and answers the reply's text. `answerTokens` is the room the reply itself needs,
-   * 1,024 unless given: an OpenAI reasoning model counts its reasoning against the cap too, so it runs at low effort
+   * 1,024 unless given: a GPT-6 model counts its reasoning against the cap too, so it runs at low effort
    * with room for that on top (`openAIReasoningRoom`). A `maxTokens` or an `effort` in the options, as a caller's
    * `methodOptions` may name, comes first.
    */

@@ -6,7 +6,7 @@
  * price a call with that table before it is made. OpenAIProvider imports and re-exports both. The rule for which calls
  * OpenAIProvider sends to the Responses API, and the least output cap that API takes, live here for the same reason:
  * the spend budget counts the cap such a call sends (`maxCostRequestOf` in spendBudget.ts). The OpenAI models the
- * defaults of this package name, and the output cap an internal call gives a reasoning model, live here so that a
+ * defaults of this package name, and the effort and output cap an internal call gives them, live here so that a
  * module anywhere in the package can read them.
  */
 
@@ -64,23 +64,40 @@ export function isOpenAIReasoningModel(modelId: string): boolean {
 /** The least room {@link openAIReasoningRoom} adds to a call's output cap. */
 const REASONING_ROOM_MIN_TOKENS = 1024;
 
+/** The most output tokens a GPT-6 model takes in one call (its model pages, read 2026-12-24). */
+const GPT_6_MAX_OUTPUT_TOKENS = 128_000;
+
+/**
+ * Low effort for a GPT-6 model, the family of this package's OpenAI defaults, to spread into an internal call that asks
+ * for a short, plain answer. Every GPT-6 model reasons unless told otherwise, and takes `low`.
+ *
+ * Any other model gets nothing and runs as its provider sets it. That is on purpose for GPT-5: GPT-5.1, 5.2 and 5.4 do
+ * not reason until a call names an effort, and the `-pro` models refuse `low` (both called on 2026-12-24).
+ *
+ * @param modelId The model the call names, bare or behind a provider or vendor prefix (`'gpt-6-luna'`,
+ *   `'openai:gpt-6-luna'`, `'openrouter:openai/gpt-6-luna'`); undefined when the call names none.
+ */
+export function openAILowEffort(modelId: string | undefined): { effort?: 'low' } {
+  return modelId?.split(/[:/]/).some((part) => /^gpt-6/i.test(part)) ? { effort: 'low' } : {};
+}
+
 /**
  * The output cap and effort of an internal call whose `maxTokens` is sized for its answer alone.
  *
- * An OpenAI reasoning model counts its reasoning against the output cap, so a cap sized for the answer can be used up
- * before the answer starts. On such a model the call asks for `low` effort and gets as many tokens again as the answer,
- * at least 1,024, for its reasoning (a structured classification by `gpt-6-luna` took about 110 output tokens in all at
- * low effort, measured 2026-12-24). A cap is a limit and not a charge: a reply that does not reason costs the same. Any
- * other model gets `maxTokens` as it is and no effort.
+ * A GPT-6 model counts its reasoning against the output cap, so a cap sized for the answer can be used up before the
+ * answer starts. On such a model the call asks for `low` effort and gets as many tokens again as the answer, at least
+ * 1,024, for its reasoning (a structured classification by `gpt-6-luna` took about 110 output tokens in all at low
+ * effort, measured 2026-12-24), up to the most the family takes. A cap is a limit and not a charge. Any other model
+ * gets `maxTokens` as it is and no effort ({@link openAILowEffort}).
  *
- * @param modelId The model the call names, bare or behind a provider or vendor prefix (`'gpt-6-luna'`,
- *   `'openai:gpt-6-luna'`, `'openrouter:openai/gpt-6-luna'`).
+ * @param modelId The model the call names, as {@link openAILowEffort} takes it.
  * @param maxTokens The most tokens the answer itself needs.
  * @returns The options to spread into the call.
  */
-export function openAIReasoningRoom(modelId: string, maxTokens: number): { maxTokens: number; effort?: 'low' } {
-  if (!modelId.split(/[:/]/).some(isOpenAIReasoningModel)) return { maxTokens };
-  return { maxTokens: maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens), effort: 'low' };
+export function openAIReasoningRoom(modelId: string | undefined, maxTokens: number): { maxTokens: number; effort?: 'low' } {
+  const low = openAILowEffort(modelId);
+  if (!low.effort) return { maxTokens };
+  return { maxTokens: Math.min(GPT_6_MAX_OUTPUT_TOKENS, maxTokens + Math.max(REASONING_ROOM_MIN_TOKENS, maxTokens)), ...low };
 }
 
 /**

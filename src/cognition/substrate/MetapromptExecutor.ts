@@ -906,7 +906,7 @@ export class MetapromptExecutor {
 
     const completionOptions: ModelCompletionOptions = {
       temperature: metaPrompt.temperature ?? 0.3,
-      // `maxOutputTokens` is the room for the JSON reply. An OpenAI reasoning model, as the GMI's default model may be,
+      // `maxOutputTokens` is the room for the JSON reply. A GPT-6 model, as the GMI's default model may be,
       // counts its reasoning against the cap too, so it runs at low effort with room for that on top.
       ...openAIReasoningRoom(modelId, metaPrompt.maxOutputTokens ?? 512),
       responseFormat: { type: 'json_object' },

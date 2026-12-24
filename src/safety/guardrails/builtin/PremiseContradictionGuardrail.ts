@@ -256,7 +256,7 @@ export interface LlmPremiseCheckerOptions extends JudgeLlmConfig {
   maxTokens?: number;
   /**
    * Optional output token cap override for Stage-A claim verification. Default `320`. Every default cap has room for
-   * reasoning on top when the verifier is an OpenAI reasoning model with no `effort` named.
+   * reasoning on top when the host names a GPT-6 verifier and no `effort`.
    */
   claimMaxTokens?: number;
   /** Request timeout in milliseconds forwarded to `generateObject`. Default `7500`. */
@@ -1262,8 +1262,8 @@ export function computePremiseVerifierMaxTokens(draftReplyLength: number, overri
 
 /**
  * The output cap and effort of a verifier call. The guard's own caps are sized for the JSON verdict alone, and a
- * verdict cut short fails to parse: an OpenAI reasoning model, which counts its reasoning against the cap, runs at low
- * effort with room for that on top. An effort or a cap the host names is sent as given.
+ * verdict cut short fails to parse: a GPT-6 model, which counts its reasoning against the cap, runs at low effort with
+ * room for that on top. An effort or a cap the host names is sent as given.
  */
 function verifierOutputOptions(
   sel: { model: string; effort?: string },

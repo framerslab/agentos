@@ -344,7 +344,7 @@ export interface MetaPromptDefinition {
     promptTemplate: string | { template: string; variables?: string[] }; // The template itself
     modelId?: string; // Specific model to use for this meta-prompt
     providerId?: string; // Specific provider
-    maxOutputTokens?: number; // Room for the JSON reply (512 unless given); an OpenAI reasoning model gets more on top, for its reasoning
+    maxOutputTokens?: number; // Room for the JSON reply (512 unless given); a GPT-6 model gets more on top, for its reasoning
     temperature?: number;
     outputSchema?: Record<string, any>; // Expected JSON schema of the output, for validation/parsing
     /**

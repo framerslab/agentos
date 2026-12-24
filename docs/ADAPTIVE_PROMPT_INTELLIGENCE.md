@@ -128,7 +128,7 @@ export interface MetaPromptDefinition {
   modelId?: string;
   /** Provider override (falls back to persona.defaultProviderId, then the GMI's default provider). */
   providerId?: string;
-  /** Max tokens for the metaprompt response. Default 512; an OpenAI reasoning model gets as many again, at least 1,024, for its reasoning. */
+  /** Max tokens for the metaprompt response. Default 512; a GPT-6 model gets as many again, at least 1,024, for its reasoning. */
   maxOutputTokens?: number;
   /** Sampling temperature. Default 0.3 for consistent state edits. */
   temperature?: number;
