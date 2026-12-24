@@ -187,6 +187,17 @@ We test AgentOS in [`framerslab/agentos-bench`](https://github.com/framerslab/ag
 
 [Framework comparison vs LangGraph, CrewAI & Vercel AI SDK →](https://docs.agentos.sh/blog/2026/02/20/agentos-vs-langgraph-vs-crewai) · [System architecture →](https://docs.agentos.sh/architecture/system-architecture)
 
+## API Surfaces
+
+| Surface | Role |
+|---|---|
+| **`agent()` / `souledAgent()`** | A lightweight stateful agent with sessions, personality, tools, hooks, and `SOUL.md` workspaces; pass `runtime: 'gmi'` (or use `gmi()`) to run sessions on a GMI with cognitive memory. |
+| **`agency()`** | Multi-agent teams with `7` strategies, approval gates, structured output, provenance, and runtime specialist spawning. |
+| **`AgentOS.create()`** | Full GMI runtime coordinating personas, cognitive memory, guardrails, RAG, voice pipelines, channels, and runtime tool forging. |
+| **Helpers & Graphs** | `generateText()`, `streamText()`, `generateObject()`, `generateImage()`, `generateVideo()`, `generateMusic()`, `performOCR()`, `embedText()`, plus `workflow()`, `AgentGraph`, and `mission()`. |
+
+Automatic fallback across configured providers is enabled by default on `generateText()`, `streamText()`, `agent()`, and `agency()` (pass `fallbackProviders: []` to disable or a custom list to override). With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt.
+
 ---
 
 ## Runnable Examples
