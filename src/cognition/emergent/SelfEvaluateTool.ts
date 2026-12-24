@@ -24,6 +24,7 @@ import type {
 } from '../../core/tools/ITool.js';
 import { generateText } from '../../api/generateText.js';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from '../../api/runtime/provider-defaults.js';
+import { OPENAI_SMALL_TEXT_MODEL, openAIReasoningRoom } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import { VALID_TRAITS, type AdaptPersonalityTool, type HEXACOTrait } from './AdaptPersonalityTool.js';
 import { resolveSelfImprovementSessionKey } from './sessionScope.js';
 import { refusedSelfChange, selfChangeRefusal } from '../learning/toolContext.js';
@@ -341,16 +342,20 @@ export class SelfEvaluateTool implements ITool<SelfEvaluateInput> {
     // Call LLM to produce evaluation scores
     let scores: EvaluationScores;
     try {
+      const model = this.resolveEvaluationModel();
       const result = await (this.deps.generateTextImpl ?? generateText)({
-        model: this.resolveEvaluationModel(),
+        model,
         system: this.buildEvaluationPrompt(),
         prompt: `User query: ${query}\n\nResponse to evaluate: ${response}`,
         temperature: 0,
-        maxTokens: 200,
-        // The scores fit in 200 tokens only when none of them go to thinking:
-        // Claude Haiku 5.5, the cheap Anthropic default, thinks unless told
-        // not to, and its thinking counts against maxTokens. Models that do
-        // not think by default, and other providers, ignore the switch.
+        // The scores fit in 200 tokens only when none of them go to thinking,
+        // which counts against maxTokens. Claude Haiku 5.5, the cheap Anthropic
+        // default, thinks unless told not to, so the switch below turns it off;
+        // models that do not think by default, and other providers, ignore it.
+        // gpt-6-luna, the cheap default of OpenAI and its gateways, reasons on
+        // a harder prompt and has no such switch: an OpenAI reasoning model
+        // runs at low effort, with room for its reasoning beside the 200.
+        ...openAIReasoningRoom(model, 200),
         thinking: false,
       });
 
@@ -617,7 +622,7 @@ export class SelfEvaluateTool implements ITool<SelfEvaluateInput> {
       return `${providerId}:${modelId}`;
     }
 
-    return 'openai:gpt-4o-mini';
+    return `openai:${OPENAI_SMALL_TEXT_MODEL}`;
   }
 
   private buildEvaluationPrompt(): string {

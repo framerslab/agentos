@@ -348,12 +348,12 @@ describe('emergent/types', () => {
       expect(DEFAULT_EMERGENT_CONFIG.promotionThreshold.confidence).toBe(0.8);
     });
 
-    it('uses gpt-4o-mini as judge model', () => {
-      expect(DEFAULT_EMERGENT_CONFIG.judgeModel).toBe('gpt-4o-mini');
+    it('uses gpt-6-luna as judge model', () => {
+      expect(DEFAULT_EMERGENT_CONFIG.judgeModel).toBe('gpt-6-luna');
     });
 
-    it('uses gpt-4o as promotion judge model', () => {
-      expect(DEFAULT_EMERGENT_CONFIG.promotionJudgeModel).toBe('gpt-4o');
+    it('uses gpt-6.2-sol as promotion judge model', () => {
+      expect(DEFAULT_EMERGENT_CONFIG.promotionJudgeModel).toBe('gpt-6.2-sol');
     });
 
     it('sandbox execution request shape is valid with defaults', () => {
@@ -392,7 +392,7 @@ describe('emergent/types', () => {
       expect(custom.persistSandboxSource).toBe(true);
       expect(custom.maxSessionTools).toBe(25);
       // Unchanged values remain
-      expect(custom.judgeModel).toBe('gpt-4o-mini');
+      expect(custom.judgeModel).toBe('gpt-6-luna');
     });
   });
 });
