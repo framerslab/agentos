@@ -695,9 +695,8 @@ export class VideoAnalyzer implements IVideoAnalyzer {
         temperature: 0.3,
         // Room for a summary of 500 tokens beside the reasoning that shares
         // the cap: the call runs on the host's default text model, which may
-        // reason. A model that does not reason ignores the effort.
+        // reason.
         maxTokens: 500 + 1024,
-        effort: 'low',
       });
 
       return result.text || 'Unable to generate summary.';

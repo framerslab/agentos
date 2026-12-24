@@ -154,7 +154,15 @@ describe('PlanningEngine', () => {
       expect(options).toMatchObject({ maxTokens: 8000, effort: 'low', responseFormat: { type: 'json_object' } });
     });
 
-    it('sends a model the host names the 4,000-token cap and no effort', async () => {
+    it('plans the same way when the host names the default model itself', async () => {
+      const named = new PlanningEngine({ llmProvider: mockLLMProvider, defaultModelId: 'gpt-6.2-sol' });
+
+      await named.generatePlan('Research the topic');
+
+      expect(mockGenerateCompletion.mock.calls[0][2]).toMatchObject({ maxTokens: 8000, effort: 'low' });
+    });
+
+    it('sends another model the host names the 4,000-token cap and no effort', async () => {
       const named = new PlanningEngine({ llmProvider: mockLLMProvider, defaultModelId: 'gpt-6.3-astra' });
 
       await named.generatePlan('Research the topic');

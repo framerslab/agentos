@@ -282,7 +282,8 @@ leaves out the primary's own provider: OpenAI `gpt-6.3-astra`, Anthropic
 `claude-sonnet-5-5` (effort `low`, 1024 tokens of output headroom), OpenRouter
 `openai/gpt-6.3-astra` (effort `low`), Gemini `gemini-3.1-pro-preview` (effort
 `low`, 1024 tokens of output headroom), then Groq, Together, Mistral, xAI,
-Venice, Requesty and MiniMax, each on its provider's default text model
+Venice, Requesty (effort `low`, 1024 tokens of output headroom) and MiniMax,
+each on its provider's default text model
 ([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
 the order auto-detection reads their keys in. The walk passes over a leg that
 cannot serve the call, with an `llm.fallback_skipped` line: one naming a model

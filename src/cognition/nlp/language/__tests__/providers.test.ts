@@ -139,7 +139,17 @@ describe('OpenAITranslationProvider', () => {
     expect(usage?.costUSD).toBeCloseTo(0.00035, 9);
   });
 
-  it('runs a model the host names at its own default effort', async () => {
+  it('asks for low effort when the host names the default model itself', async () => {
+    serve({ '/chat/completions': () => jsonResponse(chatCompletion('Hola, mundo.')) });
+    const provider = new OpenAITranslationProvider('openai_chat', { apiKey: 'test-openai-key', model: 'gpt-6-luna' });
+    await provider.initialize();
+
+    await provider.translate('Hello, world.', 'en', 'es');
+
+    expect(posts()[0].body).toMatchObject({ model: 'gpt-6-luna', reasoning_effort: 'low' });
+  });
+
+  it('runs another model the host names at its own default effort', async () => {
     serve({ '/chat/completions': () => jsonResponse(chatCompletion('Hola, mundo.')) });
     const provider = new OpenAITranslationProvider('openai_chat', { apiKey: 'test-openai-key', model: 'gpt-6.2-sol' });
     await provider.initialize();

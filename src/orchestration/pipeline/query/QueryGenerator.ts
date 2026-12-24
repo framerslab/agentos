@@ -185,9 +185,9 @@ export class QueryGenerator {
       prompt: query,
       temperature,
       // The OpenAI models of both tiers count their reasoning against the cap
-      // too, and the thinking switch below does not reach them: an OpenAI
-      // reasoning model answers at low effort, with room for its reasoning
-      // beside the answer's tokens.
+      // too, and the thinking switch below does not reach them: a GPT-6
+      // model answers at low effort, with room for its reasoning beside the
+      // answer's tokens.
       ...openAIReasoningRoom(model, maxTokens),
       // The answer gets all of the 512 or 1024 tokens only when none of them go
       // to thinking: Claude Haiku 5.5 and Claude Sonnet 5.5, the Anthropic

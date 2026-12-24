@@ -2077,6 +2077,7 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
  * // => [{ provider: 'openai', model: 'gpt-6.3-astra' }, { provider: 'openrouter', model: 'openai/gpt-6.3-astra', effort: 'low' }, ...]
+ * // A leg on a GPT-6 default (Requesty's) carries `effort: 'low'` and `maxTokensHeadroom: 1024`.
  * ```
  */
 export function buildFallbackChain(
