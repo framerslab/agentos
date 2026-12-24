@@ -282,7 +282,7 @@ If an earlier Phase-1 redactor has already emitted a recognized bracketed `[...R
 |---|---|---|---|
 | `provider` | `string` | Resolved via `resolveJudgeLlm` | LLM provider ID for verification. |
 | `model` | `string` | Resolved via `resolveJudgeLlm` | Verifier model ID. |
-| `effort` | `string` | Resolved via `resolveJudgeLlm` | Optional reasoning effort hint for reasoning models. |
+| `effort` | `string` | Resolved via `resolveJudgeLlm` | Optional reasoning effort hint for reasoning models. An OpenAI reasoning model named without one runs at `low`, with as many tokens again as the guard's own cap, at least 1,024, for its reasoning; a cap you name is sent as given. |
 | `apiKey` | `string` | Env key | Optional explicit API key override. |
 | `baseUrl` | `string` | Provider default | Optional custom endpoint base URL. |
 | `temperature` | `number` | Omitted | Omitted by default so reasoning and provider-managed models use valid defaults. |

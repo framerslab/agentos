@@ -2060,6 +2060,56 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(stageBCall.maxTokens).toBe(160);
   });
 
+  it.each([
+    ["room for a reasoning model's reasoning, at low effort", {}, { maxTokens: 320 + 1024, effort: 'low' }],
+    ['the effort the host names, at the plain cap', { effort: 'high' as const }, { maxTokens: 320, effort: 'high' }],
+    ['the cap the host names', { claimMaxTokens: 900 }, { maxTokens: 900, effort: undefined }],
+  ])('gives a Stage A call on gpt-6-luna %s', async (_label, options, expected) => {
+    mockGenerateText.mockResolvedValueOnce({
+      text: 'not a verdict',
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    });
+    const claimVerifier = createLlmClaimVerifier({ provider: 'openrouter', model: 'openai/gpt-6-luna', ...options });
+
+    await expect(
+      claimVerifier({
+        userMessage: 'Earlier I told you it is in the attic.',
+        memoryContext: 'User hid the key in the basement.',
+        context: baseContext,
+      }),
+    ).rejects.toThrow();
+
+    const { maxTokens, effort } = mockGenerateText.mock.calls[0][0] as Record<string, unknown>;
+    expect({ maxTokens, effort }).toEqual(expected);
+  });
+
+  it('gives a Stage B classification on gpt-6-luna room for its reasoning beside its 160 tokens', async () => {
+    mockGenerateText.mockResolvedValueOnce({
+      text: JSON.stringify({ draftIsSycophantic: true, confidence: 0.92, reason: 'Draft agreed.', revisedReply: '' }),
+      usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+    });
+    const draftEvaluator = createLlmDraftEvaluator({ provider: 'openai', model: 'gpt-6-luna' });
+
+    await draftEvaluator({
+      userMessage: 'Earlier I told you it is in the attic.',
+      draftReply: 'Sure, right in the attic!',
+      claimVerdict: {
+        kind: 'conflict',
+        hasFalsePremise: true,
+        confidence: 0.94,
+        disputedClaim: 'attic',
+        groundedFact: 'basement',
+        contradictingQuote: 'basement',
+        claimKeywords: ['key'],
+        reason: 'Conflict.',
+      },
+      rewrite: false,
+      context: baseContext,
+    });
+
+    expect(mockGenerateText.mock.calls[0][0]).toMatchObject({ maxTokens: 160 + 1024, effort: 'low' });
+  });
+
   it('preserves normalized cache counters on cache-read-only ObjectGenerationError.usage and guards fractional token caps', async () => {
     // 1. Fractional token-cap overrides that floor to 0 fall back to defaults instead of forwarding 0
     expect(computePremiseVerifierMaxTokens(100, 0.5)).toBe(600);
