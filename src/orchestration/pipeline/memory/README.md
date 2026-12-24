@@ -61,8 +61,8 @@ const classifier = new LLMMemoryClassifier({
           { role: 'system', content: req.system },
           { role: 'user', content: req.user },
         ],
-        max_tokens: req.maxTokens,
-        temperature: req.temperature,
+        max_completion_tokens: req.maxTokens,
+        reasoning_effort: 'none',
       });
       return {
         text: res.choices[0]?.message.content ?? '',

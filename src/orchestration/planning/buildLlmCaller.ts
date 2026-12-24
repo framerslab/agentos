@@ -16,6 +16,7 @@
  * ```
  */
 
+import { openAIReasoningRoom } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { PlannerConfig } from './types.js';
 
 /**
@@ -35,7 +36,7 @@ export interface BuildLlmCallerOptions {
   baseUrl?: string;
   /** Temperature for planning calls. Default: 0.3. */
   temperature?: number;
-  /** Max tokens for planning calls. Default: 4096. */
+  /** Max tokens for planning calls. Default: 4096, and 8192 on a GPT-6 model, which reasons inside the cap. */
   maxTokens?: number;
 }
 
@@ -67,7 +68,6 @@ export async function buildLlmCaller(options: BuildLlmCallerOptions = {}): Promi
   );
 
   const temperature = options.temperature ?? 0.3;
-  const maxTokens = options.maxTokens ?? 4096;
 
   // Resolve provider + model via the standard 3-tier chain
   const { providerId, modelId } = resolveModelOption(
@@ -86,6 +86,9 @@ export async function buildLlmCaller(options: BuildLlmCallerOptions = {}): Promi
   if (!provider) {
     throw new Error(`Provider "${resolved.providerId}" could not be initialized.`);
   }
+
+  // A plan needs 4,096 tokens; a GPT-6 model gets more for the reasoning that shares the cap.
+  const maxTokens = options.maxTokens ?? openAIReasoningRoom(resolved.modelId, 4096).maxTokens;
 
   // Return a caller function that wraps generateCompletion
   return async (system: string, user: string): Promise<string> => {

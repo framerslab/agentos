@@ -34,7 +34,7 @@ import { listedErrorFields, providerName, safePath } from '../core/logging/event
 import { isCallMask } from './runtime/pool/redact.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 import type { ModelCompletionOptions } from '../core/llm/providers/IProvider.js';
-import { OPENAI_DEFAULT_TEXT_MODEL } from '../core/llm/providers/implementations/openaiModelFamilies.js';
+import { OPENAI_DEFAULT_TEXT_MODEL, openAILowEffort, openAIReasoningRoom } from '../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { AgentCallRecord, AgencyTraceEvent } from './types.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
@@ -1492,7 +1492,8 @@ export async function createPlan(
 ): Promise<Plan | undefined> {
   const systemPrompt = config?.systemPrompt ?? DEFAULT_PLANNING_SYSTEM_PROMPT;
   const temperature = config?.temperature ?? 0.2;
-  const maxTokens = config?.maxTokens ?? 2048;
+  // The plan's own room; a GPT-6 model gets more for the reasoning that shares it.
+  const maxTokens = config?.maxTokens ?? openAIReasoningRoom(modelId, 2048).maxTokens;
   const requestTimeout = config?.requestTimeout;
   const inheritedParams = planningModelParams(config?.customModelParams);
 
@@ -2122,10 +2123,13 @@ export function buildFallbackChain(
     });
   }
   // The other keyed text providers, in auto-detection order, each on its
-  // provider's default text model.
+  // provider's default text model. Requesty's is a GPT-6 model, whose reasoning
+  // shares the caller's budget, so its leg is bounded as the ones above are.
   for (const { provider, envKey } of KEYED_FALLBACK_TAIL) {
     const model = PROVIDER_DEFAULTS[provider]?.text;
-    if (process.env[envKey] && excludeProvider !== provider && model) chain.push({ provider, model });
+    if (!process.env[envKey] || excludeProvider === provider || !model) continue;
+    const low = openAILowEffort(model);
+    chain.push({ provider, model, ...(low.effort ? { ...low, maxTokensHeadroom: 1024 } : {}) });
   }
 
   return chain;

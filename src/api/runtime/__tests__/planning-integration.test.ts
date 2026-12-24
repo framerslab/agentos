@@ -306,6 +306,20 @@ describe('generateText planning and the transcript delta', () => {
     expect(hoisted.generateCompletion.mock.calls[1][2].customModelParams).toEqual(customModelParams);
   });
 
+  it('gives a GPT-6 planner room for its reasoning beside the plan', async () => {
+    const { resolveProvider } = await import('../../model.js');
+    vi.mocked(resolveProvider).mockReturnValueOnce({ providerId: 'openai', modelId: 'gpt-6.2-sol', apiKey: 'test-key' });
+    hoisted.generateCompletion.mockResolvedValueOnce(
+      makePlanResponse([{ description: 'Answer', tool: null, reasoning: 'Direct' }]),
+    );
+    hoisted.generateCompletion.mockResolvedValueOnce(makeTextResponse('Done.'));
+
+    await generateText({ model: 'openai:gpt-6.2-sol', prompt: 'Plan then answer.', planning: true });
+
+    expect(hoisted.generateCompletion.mock.calls[0][0]).toBe('gpt-6.2-sol');
+    expect(hoisted.generateCompletion.mock.calls[0][2].maxTokens).toBe(4096);
+  });
+
   it('sends the planning call no customModelParams when the caller sets no routing key', async () => {
     hoisted.generateCompletion.mockResolvedValueOnce(
       makePlanResponse([{ description: 'Answer', tool: null, reasoning: 'Direct' }]),

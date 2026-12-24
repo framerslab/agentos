@@ -273,11 +273,14 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
   });
 
   it.each([
-    ['an OpenAI agency that names no judge model, on gpt-6-luna', 'openai', undefined, 'gpt-6-luna'],
-    ['an Anthropic agency that names gpt-6-luna, on OpenAI', 'anthropic', 'gpt-6-luna', 'gpt-6-luna'],
+    ['an OpenAI agency that names no judge model, on gpt-6-luna', 'openai', undefined, 'gpt-6-luna', 'openai'],
+    ['an Anthropic agency that names gpt-6-luna, on OpenAI', 'anthropic', 'gpt-6-luna', 'gpt-6-luna', 'openai'],
+    // Both gateways serve OpenAI's models by their bare names.
+    ['an Opper agency that names gpt-6-luna, on Opper', 'opper', 'gpt-6-luna', 'gpt-6-luna', 'opper'],
+    ['a LiteLLM agency that names gpt-6-luna, on LiteLLM', 'litellm', 'gpt-6-luna', 'gpt-6-luna', 'litellm'],
     // The OpenAI default before gpt-6-luna: a caller that still names it reaches OpenAI.
-    ['an Anthropic agency that names gpt-4o-mini, on OpenAI', 'anthropic', 'gpt-4o-mini', 'gpt-4o-mini'],
-  ])('runs the judge of %s', async (_name, provider, judgeModel, expected) => {
+    ['an Anthropic agency that names gpt-4o-mini, on OpenAI', 'anthropic', 'gpt-4o-mini', 'gpt-4o-mini', 'openai'],
+  ])('runs the judge of %s', async (_name, provider, judgeModel, expected, on) => {
     vi.mocked(generateText).mockClear();
     const { tools } = buildHierarchicalTools(
       {},
@@ -295,7 +298,7 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     expect(result.success).toBe(true);
     expect(generateText).toHaveBeenCalledTimes(1);
     const [options] = vi.mocked(generateText).mock.calls[0];
-    expect(options).toMatchObject({ provider: 'openai', model: expected });
+    expect(options).toMatchObject({ provider: on, model: expected });
     // The judge call sets no cap, so the model's reasoning cannot cut its verdict short.
     expect(options).not.toHaveProperty('maxTokens');
   });

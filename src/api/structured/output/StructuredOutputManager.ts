@@ -13,7 +13,7 @@
 import type { ILogger } from '../../../core/logging/ILogger';
 import type { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager';
 import type { ChatMessage } from '../../../core/llm/providers/IProvider';
-import { OPENAI_GENERAL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies';
+import { OPENAI_GENERAL_TEXT_MODEL, openAIReasoningRoom } from '../../../core/llm/providers/implementations/openaiModelFamilies';
 import { findDuplicateJsonKey } from '../../../core/utils/jsonDuplicateKeys.js';
 import {
   IStructuredOutputManager,
@@ -326,7 +326,8 @@ export class StructuredOutputManager implements IStructuredOutputManager {
     // Build LLM request options based on strategy
     const llmOptions: Record<string, unknown> = {
       temperature: options.temperature ?? 0.1,
-      maxTokens: options.maxTokens,
+      // The cap is the caller's room for the JSON. The default model reasons, and its reasoning counts against the cap.
+      ...(options.maxTokens === undefined ? {} : openAIReasoningRoom(modelId, options.maxTokens)),
     };
 
     if (strategy === 'json_mode') {

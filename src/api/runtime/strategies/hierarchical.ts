@@ -117,10 +117,11 @@ function defaultJudgeModelFor(provider: string | undefined): string | undefined 
  * 'openai', not 'anthropic').
  *
  * Returns undefined when the model is not one of the small-model defaults,
- * so the caller falls back to the agency provider.
+ * and when the agency runs on a gateway that serves such a model by its bare
+ * name, so the caller falls back to the agency provider.
  */
-function judgeProviderFor(judgeModel: string | undefined): string | undefined {
-  if (!judgeModel) return undefined;
+function judgeProviderFor(judgeModel: string | undefined, agencyProvider: string | undefined): string | undefined {
+  if (!judgeModel || agencyProvider === 'opper' || agencyProvider === 'litellm') return undefined;
   // gpt-4o-mini was the OpenAI default before gpt-6-luna: a caller that still
   // names it reaches OpenAI.
   if (judgeModel === OPENAI_SMALL_TEXT_MODEL || judgeModel === 'gpt-4o-mini') return 'openai';
@@ -420,7 +421,7 @@ export function buildHierarchicalTools(
             // usual order reads a nameless default ahead of them, as the
             // manager's and the specialists' calls do.
             generateText: async (model, prompt) => {
-              const provider = judgeProviderFor(judgeModel) ?? agencyConfig.provider;
+              const provider = judgeProviderFor(judgeModel, agencyConfig.provider) ?? agencyConfig.provider;
               const resolved = resolveSeatCredentials({ provider, model, inherits: true, variables: internals.__strictCredentials === true }, agencyConfig);
               const r = await generateText({
                 ...(resolved.ok

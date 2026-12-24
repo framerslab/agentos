@@ -65,7 +65,7 @@ export interface PlanningEngineConfig {
   llmProvider: AIModelProviderManager;
   /**
    * Default model ID for planning
-   * @default "gpt-6.2-sol", called at low effort. A model named here runs at its own default effort.
+   * @default "gpt-6.2-sol", called at low effort. Another model runs at its own default effort.
    */
   defaultModelId?: string;
   /** Default provider ID */
@@ -201,7 +201,7 @@ Respond with your thought and action plan in JSON:
 export class PlanningEngine implements IPlanningEngine {
   private readonly llmProvider: AIModelProviderManager;
   private readonly defaultModelId: string;
-  /** The output cap of a planning call, and the effort when the host named no model. */
+  /** The output cap of a planning call, and the effort on the default model. */
   private readonly outputOptions: { maxTokens: number; effort?: 'low' };
   private readonly defaultProviderId?: string;
   private readonly logger?: ILogger;
@@ -224,10 +224,11 @@ export class PlanningEngine implements IPlanningEngine {
     this.defaultModelId = config.defaultModelId ?? OPENAI_GENERAL_TEXT_MODEL;
     // The default model always reasons, and its reasoning counts against the
     // cap: it plans at low effort, with room for the reasoning beside the
-    // plan's 4,000 tokens. A model the host names gets the cap alone.
-    this.outputOptions = config.defaultModelId !== undefined
-      ? { maxTokens: PLANNING_OUTPUT_TOKENS }
-      : openAIReasoningRoom(this.defaultModelId, PLANNING_OUTPUT_TOKENS);
+    // plan's 4,000 tokens, whether or not the host spells it out. Another
+    // model gets the cap alone.
+    this.outputOptions = this.defaultModelId.split(/[:/]/).includes(OPENAI_GENERAL_TEXT_MODEL)
+      ? openAIReasoningRoom(this.defaultModelId, PLANNING_OUTPUT_TOKENS)
+      : { maxTokens: PLANNING_OUTPUT_TOKENS };
     this.defaultProviderId = config.defaultProviderId;
     this.logger = config.logger;
     this.defaultOptions = {

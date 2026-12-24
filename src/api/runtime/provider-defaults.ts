@@ -83,15 +83,16 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
   openrouter: {
     // The low-cost model, deliberately: a model-less OpenRouter call (a bare
     // fallback entry, `generateText({ provider: 'openrouter' })`, a factory-built
-    // GMI turn whose persona names no model) lands here, and a general model
-    // ('openai/gpt-4o') made that silent path the top LLM spend twice
-    // (2026-06-07, 2026-07-02). A caller that wants a stronger model names it.
+    // GMI turn whose persona names no model) lands here without anybody having
+    // chosen it, and a general model costs twenty times as much. A caller that
+    // wants a stronger model names it.
     text: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
     cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
   },
-  // Requesty and Opper list both models in their public catalogs (read
-  // 2026-12-24). The text model costs what gpt-4o did for output and less for
-  // input ($2.00 / $10.00 per 1M).
+  // Requesty and Opper list both models, with tool calls, in their public
+  // catalogs (read 2026-12-24). The text model's rates are gpt-4o's for output
+  // and lower for input ($2.00 / $10.00 per 1M); it always reasons, and its
+  // reasoning bills as output.
   requesty: {
     text: `openai/${OPENAI_GENERAL_TEXT_MODEL}`,
     cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}`,

@@ -59,6 +59,7 @@ import type {
   ExtensionRecommendation,
 } from '../../../cognition/rag/unified/types.js';
 import type { CapabilityDiscoveryEngine } from '../../../cognition/discovery/CapabilityDiscoveryEngine.js';
+import { openAILowEffort } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -579,8 +580,10 @@ export class QueryClassifier {
         // Haiku 5.5, the Anthropic classifier model, thinks unless told not
         // to, and a reply cut short fails to parse and falls back to T1.
         // Models that do not think by default, and other providers, ignore
-        // the switch.
+        // the switch. It does not reach OpenAI's GPT-6 models, which reason
+        // at low effort instead.
         thinking: false,
+        ...openAILowEffort(this.config.model),
       });
 
       const parsed = this.parseResponse(response.text);
@@ -649,8 +652,10 @@ export class QueryClassifier {
         // Haiku 5.5, the Anthropic classifier model, thinks unless told not
         // to, and a reply cut short fails to parse and falls back to T1.
         // Models that do not think by default, and other providers, ignore
-        // the switch.
+        // the switch. It does not reach OpenAI's GPT-6 models, which reason
+        // at low effort instead.
         thinking: false,
+        ...openAILowEffort(this.config.model),
       });
 
       const { classification, plan } = this.parsePlanResponse(response.text);

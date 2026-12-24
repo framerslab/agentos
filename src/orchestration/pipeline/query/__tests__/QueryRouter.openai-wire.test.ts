@@ -149,6 +149,7 @@ describe("QueryRouter on OpenAI's key alone, on the wire", () => {
     expect([classifier.model, answer.model]).toEqual(['gpt-6-luna', 'gpt-6-luna']);
     // The classifier sets no cap, so its JSON is not cut short.
     expect(classifier).not.toHaveProperty('max_completion_tokens');
+    expect(classifier.reasoning_effort).toBe('low');
     expect(answer).toMatchObject({ reasoning_effort: 'low', max_completion_tokens: 512 + 1024 });
     for (const body of [classifier, answer]) {
       expect(body).not.toHaveProperty('max_tokens');

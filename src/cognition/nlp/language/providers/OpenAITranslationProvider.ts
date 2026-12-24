@@ -15,7 +15,7 @@ import { logTranslationFailed, statusOf } from '../log';
 
 interface OpenAIProviderParams {
   apiKey: string;
-  /** OpenAI model id. Default `gpt-6-luna`, called at low effort. A model named here runs at its own default effort. */
+  /** OpenAI model id. Default `gpt-6-luna`, called at low effort. Another model runs at its own default effort. */
   model?: string;
   /** OpenAI-compatible base URL (`https://api.openai.com/v1` by default), as `generateText` takes it. */
   baseUrl?: string;
@@ -89,7 +89,7 @@ export class OpenAITranslationProvider implements ITranslationProvider {
         model: this.params.model || OPENAI_SMALL_TEXT_MODEL,
         // The default model reasons before a hard answer unless told not to, and a translation gains nothing from long
         // reasoning, which bills as output.
-        ...(this.params.model ? {} : { effort: 'low' }),
+        ...((this.params.model || OPENAI_SMALL_TEXT_MODEL) === OPENAI_SMALL_TEXT_MODEL ? { effort: 'low' } : {}),
         apiKey: this.params.apiKey,
         ...(baseUrl ? { baseUrl } : {}),
         system,
