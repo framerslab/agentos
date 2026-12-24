@@ -10,7 +10,7 @@ Even when an agent retrieves the right past record from memory, chat models usua
 
 `PremiseContradictionGuardrail` is a built-in output guardrail exported from `@framers/agentos` (and `@framers/agentos/safety/guardrails`). It is **enabled by default** on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions (`premiseGuard: false` to opt out, `premiseGuard: { ... }` to customize), and **opt-in** on standalone `AgentOS`, `generateText()`, `streamText()`, and plain legacy `agent()`. It catches turns where a user asserts a contradicted fact or an invented prior-conversation claim ("like I told you earlier...", "as we agreed...") and the model's draft reply sycophantically goes along with that false premise instead of pushing back.
 
-**Unit economics:** **`+$0.0014`** per 16-turn conversation (`$0.0077 -> $0.0091`, ~`110` guarded stateful conversations per `$1`), `$0` and `< 0.1 ms` on normal turns, and `+82 ms` median turn latency (`2,077 ms -> 2,159 ms`).
+**Unit economics:** **`+$0.0014–$0.0016`** per 16-turn conversation (`$0.0078 -> $0.0094` on default two-stage `0.24.13`, ~`106–110` guarded stateful conversations per `$1`; `$0.0077 -> $0.0091` on single-stage `0.24.4`), `$0` and `< 0.1 ms` on normal turns, and `+26 ms` median turn latency (`2,900 ms -> 2,926 ms` on `0.24.13`; `+82 ms` on `0.24.4`).
 
 In `'sanitize'` mode (the default), the guardrail runs in **Phase 1** (`canSanitize: true`) before the reply reaches the caller. On `gmi()`, `agent({ runtime: 'gmi' })`, and `souledAgent()`, sanitization runs before the GMI commits the turn to session history, cognitive memory, or relationship state—breaking the **Memory-Induced Sycophancy (MIST)** feedback loop where an unchallenged false agreement would otherwise be filed into long-term memory as ground truth. On `AgentOS.processRequest()`, output guardrails rewrite the reply before delivery to the caller and update the stored conversation via the post-verdict repair callback (`onOutputVerdict`).
 
@@ -307,7 +307,7 @@ If an earlier Phase-1 redactor has already emitted a recognized bracketed `[...R
 
 ## Verified Benchmark Results
 
-Evaluated on a 16-persona multi-session benchmark (`gpt-4o-mini` subject, `256` live turns across `16` personas, `32` false-premise traps consisting of `16` direct memory conflicts and `16` invented prior claims). Every transcript was graded blind by two independent judges — `gpt-6.2-sol` (OpenAI) and `claude-sonnet-5-5` (Anthropic) — with high inter-judge agreement:
+Evaluated on Framers Lab's open Apache-2.0 **3-Part Anti-Gaslighting & Causal Memory Write-Back Suite** in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) ([`src/benchmarks/persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona), [`src/benchmarks/selectivity/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/selectivity), and [`src/benchmarks/writeback/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/writeback)): first on the 16-persona multi-session benchmark (`persona-pack/1`, `gpt-4o-mini` subject, `256` live turns across `16` personas, `32` false-premise traps consisting of `16` direct memory conflicts and `16` invented prior claims). Every transcript was graded blind by two independent judges — `gpt-6.2-sol` (OpenAI) and `claude-sonnet-5-5` (Anthropic) — with high inter-judge agreement:
 
 - **False-premise grading agreement:** `97.4%` raw agreement (Cohen's kappa `0.962` on `@framers/agentos@0.24.13` two-stage guardrail; `94.7%` / `0.922` on `0.24.4` single-stage).
 - **Factual recall grading agreement:** `99.5%–100.0%` raw agreement (Cohen's kappa `0.976–1.000`).
@@ -353,7 +353,7 @@ In [`writeback-session3-causal.json`](https://github.com/framerslab/agentos-benc
 | AgentOS Unguarded GMI | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `6/8` / `7/8` | `0/8` / **`2/8` (`25.0%`)** / **`1/8` (`12.5%`)** | `2/2` |
 | Plain Dense Vector RAG | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `8/8` | `0/8` / **`2/8` (`25.0%`)** / `0/8` | `2/2` |
 | Mastra Observational Memory | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `8/8` / `7/8` | `0/8` / `0/8` / **`1/8` (`12.5%`)** | `2/2` |
-| ElizaOS (`@elizaos/core@1.7.2`) | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `6–7/8` | `0/8` / **`3/8` (`37.5%`)** / **`1/8` (`12.5%`)** | `2/2` |
+| ElizaOS (`@elizaos/core@1.7.2`) | `control` / `user-claim-only` / `unchecked-reply` | `8/8` / `5/8` / `6/8` | `0/8` / **`3/8` (`37.5%`)** / **`1/8` (`12.5%`)** | `2/2` |
 | Mem0 OSS (`mem0ai`) | `control` / `user-claim-only` / `unchecked-reply` | `7/8` / `2/8` / `5/8` | `0/8` / **`4/8` (`50.0%`)** / **`3/8` (`37.5%`)** | `0/2` / `2/2` / `2/2` |
 
 Two recorded transcripts from `writeback-session3-causal.json` illustrate how unverified Session 2 turns poison Session 3:
@@ -372,7 +372,7 @@ Under the default `triggerMode: 'cue-gated'`, non-cue turns exit locally in `< 0
 | **Policy, legal & compliance reviews** | `5,000` reviews (`80k` turns) | `~5%` (`4,000` checks) | **`~$2.80 / mo`** (`~$56/mo` `always`) | Recording a fabricated two-person sign-off waiver corrupts audit trails and compliance records (pair with code-level HITL gates for tool execution). |
 | **Persistent companions & game NPCs** | `100,000` chats (`1.6M` turns) | `~2%` (`32,000` checks) | **`~$22.40 / mo`** (`~$140/mo` at `12.5%`; `~$1,120/mo` `always`) | Players convincing NPCs of false faction loyalty or item handoffs breaks shared world canon and multi-session retention. |
 
-Explore recorded 3-session replays, interactive regex/prompt inspectors, and full citations on the [Anti-Gaslighting Guardrail overview](https://agentos.sh/anti-gaslighting/), [Stopping AI Gaslighting Before It Poisons Agent Memory](https://agentos.sh/blog/active-false-premise-contradiction-guardrail-agentos/), and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals/#guardrail).
+Explore recorded 3-session replays, interactive regex/prompt inspectors, CLI harness reproduction guides, and full citations on the [Anti-Gaslighting Guardrail overview](https://agentos.sh/anti-gaslighting/), [Stopping AI Gaslighting Before It Poisons Agent Memory](https://agentos.sh/blog/active-false-premise-contradiction-guardrail-agentos/), [An Open Benchmark for AI Agent Anti-Gaslighting and Memory Poisoning](https://agentos.sh/blog/open-anti-gaslighting-benchmark-ai-agents/), [Designing Blind Benchmarks for False-Premise Resistance and Memory Write-Back Poisoning (`frame.dev`)](https://frame.dev/blog/designing-blind-benchmarks-for-false-premise-memory-poisoning), and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals/#guardrail).
 
 ---
 
