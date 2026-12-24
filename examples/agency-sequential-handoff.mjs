@@ -35,7 +35,7 @@ const provider = requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai');
 async function main() {
   const team = agency({
     provider,
-    model: defaultTextModel(provider), // the provider's default text model: gpt-4o on OpenAI
+    model: defaultTextModel(provider), // the provider's default text model: gpt-6.3-astra on OpenAI
     strategy: 'sequential',
     agents: {
       researcher: {

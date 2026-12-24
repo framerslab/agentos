@@ -164,7 +164,7 @@ describe('buildResponseFormatForProvider', () => {
     expect(rf.json_schema.schema.properties.f15).toEqual({ type: ['string', 'null'] });
   });
 
-  it('openrouter + a model of another vendor, or no model (the default is openai/gpt-4o) -> strict json_schema at any count', () => {
+  it('openrouter + a model of another vendor, or no model (the default is openai/gpt-6-luna) -> strict json_schema at any count', () => {
     for (const model of ['openai/gpt-4o-mini', '']) {
       const rf = buildResponseFormatForProvider(inputs('openrouter', model, optionalFields(17))) as any;
       expect(rf.type).toBe('json_schema');

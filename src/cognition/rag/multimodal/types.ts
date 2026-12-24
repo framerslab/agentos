@@ -299,7 +299,7 @@ export interface MultimodalSearchResult {
  * const visionProvider: IVisionProvider = {
  *   describeImage: async (image) => {
  *     const response = await openai.chat.completions.create({
- *       model: 'gpt-4o',
+ *       model: 'gpt-6.2-sol',
  *       messages: [{ role: 'user', content: [
  *         { type: 'text', text: 'Describe this image in detail.' },
  *         { type: 'image_url', image_url: { url: imageUrl } },

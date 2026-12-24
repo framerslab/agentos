@@ -914,6 +914,18 @@ describe('generateObject', () => {
       expect(secondBudget).toBeGreaterThan(firstBudget);
     });
 
+    it('sizes the first budget of a GPT-6 model with room for its reasoning on top', async () => {
+      const { resolveModelOption } = await import('../../model.js');
+      const firstBudgetOn = async (modelId: string): Promise<number> => {
+        vi.mocked(resolveModelOption).mockReturnValueOnce({ providerId: 'openai', modelId });
+        hoisted.generateCompletion.mockResolvedValueOnce(mockResponse('{"name": "Eve", "age": 31}'));
+        await generateObject({ schema: personSchema, prompt: 'Extract person info' });
+        return hoisted.generateCompletion.mock.calls.at(-1)![2].maxTokens as number;
+      };
+
+      expect(await firstBudgetOn('gpt-6.2-sol')).toBe((await firstBudgetOn('gpt-4.1')) + 1024);
+    });
+
     it('does NOT escalate on a non-truncated parse failure (finishReason stop)', async () => {
       // Malformed-but-complete JSON is a content error, not a budget problem —
       // more tokens won't help, so the budget must stay flat (only corrective

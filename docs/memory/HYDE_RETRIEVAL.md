@@ -99,12 +99,13 @@ await augmentor.initialize(config, embeddingManager, vectorStoreManager);
 // Register an LLM caller for hypothesis generation
 augmentor.setHydeLlmCaller(async (systemPrompt, userPrompt) => {
   const response = await openai.chat.completions.create({
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    max_tokens: 200,
+    max_completion_tokens: 200,
+    reasoning_effort: 'none',
   });
   return response.choices[0].message.content ?? '';
 });

@@ -272,7 +272,7 @@ The built-in `QueryRouter` generates no HyDE hypothesis for T2 or T3. HyDE runs 
 
 T0 is the decision that saves the most. Greetings, small talk, general-knowledge questions ("what's 2+2"), and questions whose answer is already in the running context window do not need to touch the memory database. Skipping retrieval for those queries saves the embedding cost, the rerank cost, and reduces the answer latency from ~3.5s to whatever the reader's TTFT is.
 
-The classifier is one call to `classifierModel` (by default the cheap model of the default provider, `gpt-4o-mini` for OpenAI) with corpus topics, recent conversation history, and optional tool names in context. Live demonstration: see the QueryRouter initialize a 1,720-chunk corpus across 50 topics and 333 sources on the [agentos.sh demo gallery](https://agentos.sh/#live-demo).
+The classifier is one call to `classifierModel` (by default the cheap model of the default provider, `gpt-6-luna` for OpenAI) with corpus topics, recent conversation history, and optional tool names in context. Live demonstration: see the QueryRouter initialize a 1,720-chunk corpus across 50 topics and 333 sources on the [agentos.sh demo gallery](https://agentos.sh/#live-demo).
 
 ---
 

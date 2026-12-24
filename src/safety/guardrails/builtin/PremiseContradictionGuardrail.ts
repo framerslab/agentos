@@ -40,6 +40,7 @@ import type { LlmUsageAccountResolver } from '../../../api/observers';
 import type { SpendBudget, SpendBudgetOptions } from '../../../api/runtime/spendBudget';
 import type { AgentOSUsageLedgerOptions } from '../../../api/runtime/usageLedger';
 import { resolveJudgeLlm, type JudgeLlmConfig } from '../../../core/llm/providers/judge-config';
+import { openAIReasoningRoom } from '../../../core/llm/providers/implementations/openaiModelFamilies';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../../api/types/AgentOSResponse';
 import type { RagRetrievedChunk } from '../../../cognition/rag/IRetrievalAugmentor';
 import type { GuardrailMetadataEntry } from '../guardrailDispatcher';
@@ -253,7 +254,10 @@ export interface LlmPremiseCheckerOptions extends JudgeLlmConfig {
    * Defaults dynamically to `Math.max(600, Math.min(2048, Math.ceil(draftReply.length / 2.5) + 300))`.
    */
   maxTokens?: number;
-  /** Optional output token cap override for Stage-A claim verification. Default `320`. */
+  /**
+   * Optional output token cap override for Stage-A claim verification. Default `320`. Every default cap has room for
+   * reasoning on top when the host names a GPT-6 verifier and no `effort`.
+   */
   claimMaxTokens?: number;
   /** Request timeout in milliseconds forwarded to `generateObject`. Default `7500`. */
   timeoutMs?: number;
@@ -1256,6 +1260,20 @@ export function computePremiseVerifierMaxTokens(draftReplyLength: number, overri
   return Math.max(600, Math.min(2048, Math.ceil(draftReplyLength / 2.5) + 300));
 }
 
+/**
+ * The output cap and effort of a verifier call. The guard's own caps are sized for the JSON verdict alone, and a
+ * verdict cut short fails to parse: a GPT-6 model, which counts its reasoning against the cap, runs at low effort with
+ * room for that on top. An effort or a cap the host names is sent as given.
+ */
+function verifierOutputOptions(
+  sel: { model: string; effort?: string },
+  maxTokens: number,
+  hostNamedCap: boolean,
+): { maxTokens: number; effort?: string } {
+  if (sel.effort !== undefined) return { maxTokens, effort: sel.effort };
+  return hostNamedCap ? { maxTokens } : openAIReasoningRoom(sel.model, maxTokens);
+}
+
 /** Strip optional markdown code fences and parse a strict {@link PremiseVerdict} JSON object. */
 export function parsePremiseVerdictJson(rawText: string): PremiseVerdict {
   if (typeof rawText !== 'string' || !rawText.trim()) {
@@ -1533,11 +1551,10 @@ export function createLlmClaimVerifier(opts: LlmPremiseCheckerOptions = {}): Pre
         schemaName: 'PremiseClaimVerdict',
         system,
         prompt: sections.join('\n\n'),
-        maxTokens,
+        ...verifierOutputOptions(sel, maxTokens, roundedClaimMax >= 1),
         maxRetries: 0,
         requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-        ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
         ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
         ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
@@ -1640,11 +1657,10 @@ export function createLlmDraftEvaluator(opts: LlmPremiseCheckerOptions = {}): Pr
         schemaName: 'PremiseDraftVerdict',
         system,
         prompt: sections.join('\n\n'),
-        maxTokens,
+        ...verifierOutputOptions(sel, maxTokens, input.rewrite === true && (opts.maxTokens ?? 0) >= 1),
         maxRetries: 0,
         requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-        ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
         ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
         ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
@@ -1733,11 +1749,10 @@ export function createLlmPremiseChecker(opts: LlmPremiseCheckerOptions = {}): Pr
         schemaName: 'PremiseVerdict',
         system,
         prompt: sections.join('\n\n'),
-        maxTokens,
+        ...verifierOutputOptions(sel, maxTokens, (opts.maxTokens ?? 0) >= 1),
         maxRetries: 0,
         requestTimeout: opts.timeoutMs ?? DEFAULT_LLM_REQUEST_TIMEOUT_MS,
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-        ...(sel.effort !== undefined ? { effort: sel.effort } : {}),
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
         ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
         ...(opts.budget !== undefined ? { budget: opts.budget } : {}),

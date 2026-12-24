@@ -90,13 +90,13 @@ export interface PerformOCROptions {
 
   /**
    * Cloud LLM model override. When omitted the provider's default vision
-   * model is used (e.g. `gpt-4o` for OpenAI).
+   * model is used (`gpt-6.3-astra` for OpenAI).
    */
   model?: string;
 
   /**
    * API key for the cloud provider. It goes to `provider`, or to the provider
-   * a `model` prefix names (`openai:gpt-4o`), and is refused with neither, so
+   * a `model` prefix names (`openai:gpt-6.2-sol`), and is refused with neither, so
    * it never reaches a provider picked from the environment. When omitted
    * the key is read from the standard environment variable for the provider.
    */
@@ -285,7 +285,7 @@ function resolveWinningTier(result: VisionResult): { tier: VisionTier; provider:
  *   image: 'https://example.com/document.jpg',
  *   strategy: 'cloud-only',
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  * });
  * ```
  */

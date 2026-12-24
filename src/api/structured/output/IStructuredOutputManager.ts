@@ -243,7 +243,10 @@ export interface StructuredGenerationOptions {
   /** Temperature for generation (0-2) */
   temperature?: number;
 
-  /** Maximum tokens to generate */
+  /**
+   * Maximum tokens to generate. On `gpt-6.2-sol`, the default model, this is the room for the JSON: the call adds as
+   * many again, at least 1,024, for the model's reasoning, and asks for low effort.
+   */
   maxTokens?: number;
 
   /** Number of retry attempts on validation failure */

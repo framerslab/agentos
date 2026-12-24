@@ -63,7 +63,7 @@
  * import { agent } from '@framers/agentos';
  *
  * // Create agent and voice adapter
- * const a = agent({ model: 'gpt-4o-mini', instructions: 'You are a voice companion.' });
+ * const a = agent({ model: 'gpt-6-luna', instructions: 'You are a voice companion.' });
  * const session = a.session('voice-1');
  * const voiceAdapter = new AgentSessionVoiceAdapter(session);
  *

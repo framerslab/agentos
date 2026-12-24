@@ -264,10 +264,10 @@ the key together on every seat of a multi-vendor roster:
   (its own `provider`, or one its `model` names, described next) does not, so
   an OpenAI key never reaches Anthropic through a seat. Nor does a seat whose
   calls go to auto-detection: under an agency that names its provider only
-  by its model's prefix (`model: 'openai:gpt-4.1'`), a seat with a plain
-  `model` (`gpt-4.1-mini`) has no provider to inherit, so it goes to
+  by its model's prefix (`model: 'openai:gpt-6.2-sol'`), a seat with a plain
+  `model` (`gpt-6-luna`) has no provider to inherit, so it goes to
   whichever provider the environment's keys select and uses that provider's
-  key. Write the prefix on the seat's model (`openai:gpt-4.1-mini`) or set its
+  key. Write the prefix on the seat's model (`openai:gpt-6-luna`) or set its
   `provider` to share the agency's key. When the agency's provider is left to
   auto-detection (no `provider` and no prefix on its `model`), it is unknown,
   and every seat that sets none inherits the agency's key and URL.
@@ -592,7 +592,7 @@ and the next agent's input and the run's text stay as they were.
 
 ```typescript
 const pipeline = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     researcher: { instructions: 'Gather facts on the topic.' },
     editor:     { instructions: 'Edit for clarity and concision.' },
@@ -805,7 +805,7 @@ rejected, or a nested agency that no seat of its own answered, is passed on as
 
 ```typescript
 const team = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     // Tier 0 — no dependencies, runs first
     researcher: {
@@ -874,7 +874,7 @@ in the run, and a `quorum` (read by `parallel` and `panel`) is skipped.
 
 ```typescript
 const smart = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     analyst:  { instructions: 'Analyse data and trends.' },
     reporter: { instructions: 'Write clear reports.' },
@@ -905,7 +905,7 @@ Emergent requires either `strategy: 'hierarchical'` or `adaptive: true`.
 
 ```typescript
 const research = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     researcher: { instructions: 'Find sources and pull verbatim quotes.' },
     writer: { instructions: 'Write clear, well-cited prose.' },
@@ -947,7 +947,7 @@ manager calls it.
 | `maxSpecialists` | `5` | Hard cap on **successful** synthesis count per run. Past the cap, `spawn_specialist` returns an error to the manager. |
 | `requireJustification` | `false` | Forces the manager to supply a `justification` string explaining why no static agent fits. Surfaces on the `emergentForge` callback's [`ForgeEvent`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts). |
 | `maxJudgeCalls` | `maxSpecialists * 2` | Bounds the judge LLM cost — counts rejected spawns too (the judge already ran). Has no effect when `judge: false`. |
-| `judgeModel` | small-model default per provider (`gpt-4o-mini`, `claude-haiku-5-5`, `gemini-3.8-flash`, `llama-3.3-70b-versatile`) → falls back to agency model | Override when you want a more capable judge or the small-model default does not exist for your provider. |
+| `judgeModel` | small-model default per provider (`gpt-6-luna`, `claude-haiku-5-5`, `gemini-3.8-flash`, `llama-3.3-70b-versatile`) → falls back to agency model | Override when you want a more capable judge or the small-model default does not exist for your provider. |
 
 Tested rejection paths (each surfaces a structured tool-result error the manager can recover from): empty instructions, reserved role name (e.g. `spawn_specialist`, `final_answer`), invalid identifier (spaces / leading digit), missing justification when required, `maxSpecialists` cap reached, `maxJudgeCalls` cap reached, role collision with existing roster entry, HITL `beforeEmergent` rejection, judge rejection, judge LLM error / malformed JSON.
 
@@ -968,7 +968,7 @@ hitl.cli()                              // interactive stdin/stdout prompt; prin
 hitl.webhook('https://my-service/ok')   // POST to an HTTP endpoint
 hitl.slack({ channel: '#approvals', token: process.env.SLACK_BOT_TOKEN })
 hitl.llmJudge({                         // delegate to an LLM judge
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   criteria: 'Is this action safe and non-destructive?',
   confidenceThreshold: 0.8,
   fallback: hitl.cli(),                 // escalate uncertain decisions to human
@@ -979,7 +979,7 @@ hitl.llmJudge({                         // delegate to an LLM judge
 
 ```typescript
 const guarded = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: { worker: { instructions: 'Execute tasks.' } },
   hitl: {
     approvals: {
@@ -1079,12 +1079,12 @@ import { agency, hitl } from '@framers/agentos';
 
 // Automated quality gate — LLM decides, uncertain cases go to a human.
 const qualityGated = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: { writer: { instructions: 'Write marketing copy.' } },
   hitl: {
     approvals: { beforeReturn: true },
     handler: hitl.llmJudge({
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       criteria: 'Is this response factually accurate, on-brand, and free of hallucinations?',
       confidenceThreshold: 0.8,
       fallback: hitl.cli(), // low-confidence decisions escalate to interactive CLI
@@ -1134,13 +1134,13 @@ const myMemory: AgentMemoryProvider = {
 };
 
 const researcher = agent({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   instructions: 'Research the topic.',
   memoryProvider: myMemory,
 });
 
 const team = agency({
-  provider: 'openai', model: 'gpt-4o',      // inherited by the inline writer
+  provider: 'openai', model: 'gpt-6.2-sol',      // inherited by the inline writer
   agents: { researcher, writer: { instructions: 'Write from the research.' } },
   strategy: 'sequential',
 });
@@ -1175,7 +1175,7 @@ text-to-speech in front of the socket (the
 
 ```typescript
 const voiceAgent = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: { assistant: { instructions: 'You are a helpful voice assistant.' } },
   voice: { enabled: true },
 });
@@ -1201,7 +1201,7 @@ shows the standalone form), or by the full AgentOS runtime with its
 
 ```typescript
 const social = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: { community: { instructions: 'Engage helpfully with community messages.' } },
   channels: {
     discord:  { token: process.env.DISCORD_BOT_TOKEN, guildId: '...' },
@@ -1230,7 +1230,7 @@ unchanged:
 
 ```typescript
 const team = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: { assistant: { instructions: 'Be helpful.' } },
   guardrails: { input: ['pii-redaction'], output: ['grounding-guard'] },
   on: {
@@ -1263,7 +1263,7 @@ Limits on token spend, cost, duration and agent calls.
 
 ```typescript
 const budgeted = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     a: { instructions: 'Step 1.' },
     b: { instructions: 'Step 2.' },
@@ -1303,7 +1303,7 @@ member's tool loop with its `maxSteps`, and spawned specialists with
 
 ```typescript
 const observed = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   name: 'research-team',
   agents: {
     researcher: { instructions: 'Research.' },
@@ -1347,7 +1347,7 @@ read only when its event fires, so one that throws is written as
 
 ```typescript
 const auditable = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: { worker: { instructions: 'Do auditable work.' } },
   provenance: {
     enabled:   true,
@@ -1387,7 +1387,7 @@ const schema = z.object({
 });
 
 const extractor = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     extractor: { instructions: 'Extract structured information from the text.' },
   },
@@ -1443,7 +1443,7 @@ import { agency } from '@framers/agentos';
 
 // Inner agency — dedicated research pipeline
 const researchTeam = agency({
-  provider: 'openai', model: 'gpt-4o-mini',
+  provider: 'openai', model: 'gpt-6-luna',
   agents: {
     searcher: { instructions: 'Search for sources.' },
     analyst:  { instructions: 'Analyse and rank sources.' },
@@ -1453,7 +1453,7 @@ const researchTeam = agency({
 
 // Outer agency — uses researchTeam as one of its agents
 const publishingTeam = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     researchTeam,                                         // nested agency
     writer:  { instructions: 'Write from research.' },
@@ -1484,7 +1484,7 @@ import { agency } from '@framers/agentos';
 
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   runtime: 'gmi',
   agents: {
     researcher: { instructions: 'Find relevant papers.' },
@@ -1501,7 +1501,7 @@ import { agency, gmi, sessionSeat } from '@framers/agentos';
 
 const tutor = gmi({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   name: 'Tutor',
   instructions: 'You are a patient maths tutor.',
   tools: {
@@ -1515,7 +1515,7 @@ const tutor = gmi({
 
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   strategy: 'hierarchical',
   agents: { tutor: sessionSeat(tutor, { tools: ['checkStep'], brief: 'Check each step.' }) },
 });
@@ -1596,7 +1596,7 @@ before it joins the roster.
 
 ```typescript
 const emergentTeam = agency({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   agents: {
     researcher: {
       instructions: 'Research topics using web and academic sources.',
@@ -1648,7 +1648,7 @@ import { agency, hitl } from '@framers/agentos';
 
 // Reusable inner team handling research
 const researchTeam = agency({
-  provider: 'openai', model: 'gpt-4o-mini',
+  provider: 'openai', model: 'gpt-6-luna',
   agents: {
     searcher: { instructions: 'Search for authoritative sources on the topic.' },
     fact:     { instructions: 'Verify claims and flag unsupported assertions.' },
@@ -1660,7 +1660,7 @@ const researchTeam = agency({
 // Outer agency orchestrating the full content pipeline
 const contentPipeline = agency({
   name: 'content-pipeline',
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
 
   agents: {
     research: researchTeam,    // nested agency

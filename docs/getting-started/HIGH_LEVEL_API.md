@@ -99,7 +99,7 @@ for the requested task automatically:
 | `openai`                 | Cloud | `gpt-6.3-astra`            | `gpt-image-2.5-flare`            | `text-embedding-3-small` | `OPENAI_API_KEY`                  |
 | `anthropic`              | Cloud | `claude-sonnet-5-5`        | —                                | —                        | `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` for another endpoint) |
 | `gemini`                 | Cloud | `gemini-3.8-flash`         | —                                | —                        | `GEMINI_API_KEY`                  |
-| `openrouter`             | Cloud | `openai/gpt-4o-mini`       | —                                | —                        | `OPENROUTER_API_KEY`              |
+| `openrouter`             | Cloud | `openai/gpt-6-luna`        | —                                | —                        | `OPENROUTER_API_KEY`              |
 | `claude-code-cli`        | Local | `claude-sonnet-5-5`        | —                                | —                        | `which claude`                    |
 | `gemini-cli`             | Local | `gemini-3.5-flash`         | —                                | —                        | `which gemini`                    |
 | `stability`              | Cloud | —                          | `stable-diffusion-xl-1024-v1-0`  | —                        | `STABILITY_API_KEY`               |
@@ -110,8 +110,8 @@ for the requested task automatically:
 | `xai`                    | Cloud | `grok-4.20-0309-non-reasoning` | —                            | —                        | `XAI_API_KEY`                     |
 | `venice`                 | Cloud | `z-ai-glm-5-3-flash`       | —                                | —                        | `VENICE_API_KEY`                  |
 | `bf16`                   | Cloud | `deepseek/deepseek-v4.1-flash-uncensored` | —                   | —                        | `BF16_API_KEY`                    |
-| `requesty`               | Cloud | `openai/gpt-4o`            | —                                | —                        | `REQUESTY_API_KEY`                |
-| `opper`                  | Cloud | `gpt-4o`                   | —                                | —                        | `OPPER_API_KEY`                   |
+| `requesty`               | Cloud | `openai/gpt-6.2-sol`       | —                                | —                        | `REQUESTY_API_KEY`                |
+| `opper`                  | Cloud | `gpt-6.2-sol`              | —                                | —                        | `OPPER_API_KEY`                   |
 | `bfl`                    | Cloud | —                          | `flux-pro-1.1`                   | —                        | `BFL_API_KEY`                     |
 | `fal`                    | Cloud | —                          | `fal-ai/flux/dev`                | —                        | `FAL_API_KEY`                     |
 | `minimax`                | Cloud | `MiniMax-M3.1-Flash`        | `image-01`                       | —                        | `MINIMAX_API_KEY`                 |
@@ -636,13 +636,13 @@ for (const apiKey of keys) {
 }
 ```
 
-It sends one key through the same billing probe the provider's key pool sends to recheck a key it took out as unpaid. The probe is the smallest billable request, and its answer is read with `classifyKeyFailure()`: `ok` (a 2xx), `exhausted` (no credit left or a spend limit reached), `invalid` (a bad, revoked or expired key), `throttled` (a rate limit, with `retryAfterMs` when the answer sent one) or `unknown` (a 5xx, a 403 or 404 for a model the key may not use, no answer within the timeout, a failed connection, the caller's abort, or no model to send to). It reads no key from the environment and builds no pool; it never throws for an answer. The one variable that changes what it sends is `AGENTOS_OPERATION_ID_HEADER`, which names the header an Anthropic, OpenAI, OpenRouter or OpenAI-compatible (Groq, Together, Mistral, xAI, Venice, MiniMax, LiteLLM) probe's requests carry an operation id in ([Operation id across retries](../features/LLM_PROVIDERS.md#operation-id-across-retries)); a name those providers refuse rejects with a `RangeError` before any request.
+It sends one key through the same billing probe the provider's key pool sends to recheck a key it took out as unpaid. The probe is the smallest billable request, and its answer is read with `classifyKeyFailure()`: `ok` (a 2xx), `exhausted` (no credit left or a spend limit reached), `invalid` (a bad, revoked or expired key), `throttled` (a rate limit, with `retryAfterMs` when the answer sent one) or `unknown` (a 5xx, a 403 or 404 for a model the key may not use, no answer within the timeout, a failed connection, the caller's abort, or no model to send to). It reads no key from the environment and builds no pool; it never throws for an answer. The one variable that changes what it sends is `AGENTOS_OPERATION_ID_HEADER`, which names the header an Anthropic, OpenAI, OpenRouter or OpenAI-compatible (Groq, Together, Mistral, xAI, Venice, bf16, MiniMax, LiteLLM) probe's requests carry an operation id in ([Operation id across retries](../features/LLM_PROVIDERS.md#operation-id-across-retries)); a name those providers refuse rejects with a `RangeError` before any request.
 
 | Option | Default | What it does |
 |--------|---------|--------------|
 | `provider` | (required) | `anthropic`, `openai`, `gemini`, `openrouter`, `requesty`, `groq`, `together`, `mistral`, `xai`, `venice`, `bf16`, `minimax` or `litellm` (`PROBEABLE_KEY_PROVIDERS`), every LLM provider that takes an API key; any other is refused with a `RangeError`. |
 | `apiKey` | (required) | One key, trimmed; an empty key or a comma-separated list is refused with a `TypeError`. |
-| `model` | the probe's model | Anthropic `claude-haiku-5-5`, Gemini `gemini-3.5-flash-lite`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price above zero, Groq, Together, Mistral, xAI, Venice and MiniMax their default text model, LiteLLM the first chat model the proxy lists, a GPT model (`openai/gpt-4o-mini` included) before any other, with the catalog read and the probe inside one `timeoutMs`. A named OpenAI model that is Responses-only goes to `POST /responses`. |
+| `model` | the probe's model | Anthropic `claude-haiku-5-5`, Gemini `gemini-3.5-flash-lite`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price above zero, Groq, Together, Mistral, xAI, Venice, bf16 and MiniMax their default text model, LiteLLM the first chat model the proxy lists, a GPT model (`openai/gpt-4o-mini` included) before any other, with the catalog read and the probe inside one `timeoutMs`. A named OpenAI model that is Responses-only goes to `POST /responses`. |
 | `baseUrl` | the provider's endpoint | The API base as the provider's `baseURL` takes it; a blank string is unset. LiteLLM's default is the proxy's own default address, `http://localhost:4000/v1`. |
 | `timeoutMs` | `10000` | How long the probe waits; a value that is not a positive finite number is refused with a `RangeError`, and one past 2147483647, the longest timer Node keeps, is cut to it. |
 | `signal` | | Ends the probe, which reports `unknown`. |
@@ -1725,7 +1725,7 @@ import { agent } from '@framers/agentos';
 const assistant = agent({
   runtime: 'gmi',
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   relationship: 'friendly', // or true ('professional'), 'companion', or a RelationshipConfig object
 });
 

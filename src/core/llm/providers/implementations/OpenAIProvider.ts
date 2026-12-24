@@ -344,7 +344,7 @@ export interface OpenAIProviderConfig {
   requestTimeout?: number;
   /** Optional custom headers to include with all requests to the OpenAI API. */
   customHeaders?: Record<string, string>;
-  /** Default model ID to use if not specified in a request. E.g., "gpt-4o-mini". */
+  /** Default model ID to use if not specified in a request. E.g., "gpt-6-luna". */
   defaultModelId?: string;
   /** Optional OAuth flow for subscription-based auth (e.g. ChatGPT Plus/Pro). When set, apiKey is derived dynamically from OAuth tokens. */
   oauthFlow?: { getAccessToken(): Promise<string> };

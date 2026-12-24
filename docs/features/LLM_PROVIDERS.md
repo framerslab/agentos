@@ -65,15 +65,15 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **Venice AI** | `VENICE_API_KEY` | `z-ai-glm-5-3-flash` | Yes | Model-dep. | No | No | See [Venice models](https://docs.venice.ai/overview/models) |
 | **bf16.ai** | `BF16_API_KEY` | `deepseek/deepseek-v4.1-flash-uncensored` | Yes | Yes | Model-dep. | No | $0.24 / $0.90 (see [bf16.ai models](https://bf16.ai/models)) |
 | **MiniMax** | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash` | Yes | Yes | Yes | No | Not read here |
-| **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | Yes | Yes | Yes* | Yes* | $0.15 / $0.60 |
-| **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
-| **Opper** | `OPPER_API_KEY` | `gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
+| **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-6-luna` | Yes | Yes | Yes* | Yes* | $0.10 / $0.50 |
+| **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-6.2-sol` | Yes | Yes | Yes* | Yes* | $2.00 / $10.00 |
+| **Opper** | `OPPER_API_KEY` | `gpt-6.2-sol` | Yes | Yes | Yes* | Yes* | $2.00 / $10.00 |
 | **LiteLLM** | _(none read; pass `apiKey`)_ | _(none; pass `model`)_ | Yes | Yes* | Yes* | Yes* | Your proxy's upstream prices |
 | **Ollama** | `OLLAMA_BASE_URL` | `llama3.2` | Yes | Partial | Model-dep. | Yes | Free |
 | **Claude Code CLI** | _(PATH detection)_ | `claude-sonnet-5-5` | Yes | Yes | Yes | No | Billed to the key bare mode uses* |
 | **Gemini CLI** | _(PATH detection)_ | `gemini-3.5-flash` | Yes | Partial** | Yes | No | Free* |
 
-Prices are the vendors' list prices, read on 2026-10-12 (OpenRouter's on 2026-11-11); [Prices and Cost Reporting](#prices-and-cost-reporting) links each source.
+Prices are the vendors' list prices, read on 2026-10-12 (OpenRouter's, Requesty's and Opper's on 2026-12-24); [Prices and Cost Reporting](#prices-and-cost-reporting) links each source.
 
 *The CLI providers report `costUSD: 0` because they do not compute cost. The Claude Code provider runs [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode), so its calls are billed to `ANTHROPIC_API_KEY`, the `apiKeyHelper`'s key or the cloud account. The Gemini CLI runs on your Google account.
 **Gemini CLI tool calling uses XML prompt-based parsing (less reliable than native API tool calling).
@@ -156,7 +156,7 @@ import { setDefaultProvider, generateText, agent } from '@framers/agentos';
 setDefaultProvider({
   provider: 'openai',
   apiKey: process.env.MY_OWN_KEY,
-  // optional: model: 'gpt-4o-mini', baseUrl: '...'
+  // optional: model: 'gpt-6-luna', baseUrl: '...'
 });
 
 // No env vars, no inline opts — just works:
@@ -273,7 +273,7 @@ xAI grok-4.20-0309-non-reasoning                  (if XAI_API_KEY is set)
   ↓ fails
 Venice z-ai-glm-5-3-flash                         (if VENICE_API_KEY is set)
   ↓ fails
-Requesty openai/gpt-4o                            (if REQUESTY_API_KEY is set)
+Requesty openai/gpt-6.2-sol                       (if REQUESTY_API_KEY is set)
   ↓ fails
 MiniMax MiniMax-M3.1-Flash                        (if MINIMAX_API_KEY is set)
   ↓ fails
@@ -286,7 +286,8 @@ leaves out the primary's own provider: OpenAI `gpt-6.3-astra`, Anthropic
 `claude-sonnet-5-5` (effort `low`, 1024 tokens of output headroom), OpenRouter
 `openai/gpt-6.3-astra` (effort `low`), Gemini `gemini-3.1-pro-preview` (effort
 `low`, 1024 tokens of output headroom), then Groq, Together, Mistral, xAI,
-Venice, Requesty and MiniMax, each on its provider's default text model
+Venice, Requesty (effort `low`, 1024 tokens of output headroom) and MiniMax,
+each on its provider's default text model
 ([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
 the order auto-detection reads their keys in. The walk passes over a leg that
 cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
@@ -359,25 +360,25 @@ Every provider reports each call's token usage. Whether the result also carries 
 | OpenRouter, Requesty | The cost the gateway returns with the response |
 | Opper | The cost Opper reports with the response (the `X-Opper-Cost` header, or `cost` on a streamed answer's usage chunk); none when the response reports none. A spend budget prices a call with no reported cost at the row a host registered for `opper` with `registerModelPricing()`, where it registered one |
 | Ollama, Claude Code CLI, Gemini CLI | `0` |
-| Groq, Together, Mistral, xAI, Venice, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI, Venice or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-4o-mini`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
+| Groq, Together, Mistral, xAI, Venice, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI, Venice or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-6-luna`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
 
 Prices for a host: `openAIModelPricing(modelId)` and `anthropicModelPricing(modelId)`, exported from `@framers/agentos/safety/runtime` and from the package root with the types `OpenAIModelPrice` and `AnthropicModelPrice`, give a spend guard a call's list price in USD per 1K tokens before the call is made, without loading a provider: `{ input, output, cachedInput? }` for OpenAI, `cachedInput` being the cached-input rate [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing) lists for the model (absent where it lists none, for the pro models, or no longer lists the model; such a model's cache reads are billed at `input`), and `{ input, output, cacheRead, cacheWrite, cacheWriteOneHour, longContext? }` for Claude, `cacheWrite` and `cacheWriteOneHour` being the 5-minute and 1-hour prompt-cache writes at 1.25x and 2x the input rate. `modelPricing(providerId, modelId)` reads both tables, and a table a host registers for any other provider with `registerModelPricing()`, in one shape in USD per million tokens with every tier a request can reach; `estimateMaxCallCostUSD()` bounds a call's cost with it ([Pricing a call before it is sent](../safety/SAFETY_PRIMITIVES.md#pricing-a-call-before-it-is-sent)). `anthropicModelPricing` resolves an exact catalog id, a dated snapshot of a bare id (`claude-sonnet-5-5-20261001`) and the bare alias of a dated row (`claude-opus-4-5`), and answers `undefined` for any other id (`claude-opus-4`, `claude-sonnet-4`, `claude`), never a prefix guess; a retired snapshot (`claude-opus-4-20250514`) prices by its exact id alone. `longContext` is present on a model priced by prompt length (Claude Haiku 5.5: `{ fromTokens: 100000, input, output, cacheRead, cacheWrite, cacheWriteOneHour }`) and names the prompt size above which its long `input`, `output` and `cacheRead` rates apply; `estimateAnthropicCostUSD` bills a response whose prompt, cached tokens included, is over that size at the same long rates.
 
-These rates are in USD per million tokens. GPT-6.3 Astra comes from OpenAI's model page read on 2026-12-17; the other rates come from vendor pages read on 2026-10-12, OpenRouter on 2026-11-11 and Anthropic on 2026-11-18.
+These rates are in USD per million tokens. GPT-6.3 Astra comes from OpenAI's model page read on 2026-12-17; the other rates come from vendor pages read on 2026-10-12, Anthropic on 2026-11-18, and OpenRouter, Requesty and Opper on 2026-12-24.
 
 | Provider | Default text model | Input | Output | Source |
 |----------|--------------------|-------|--------|--------|
 | Ollama | `llama3.2` | 0 | 0 | Runs on your machine |
 | Claude Code CLI | `claude-sonnet-5-5` | $2.00* | $10.00* | *Billed through bare mode to the API key or cloud account it uses, at the Anthropic row's rate; the provider reports `costUSD: 0` |
 | Gemini CLI | `gemini-3.5-flash` | 0 | 0 | Uses your existing subscription |
-| OpenRouter | `openai/gpt-4o-mini` | $0.15 | $0.60 | [OpenRouter: GPT-4o-mini](https://openrouter.ai/openai/gpt-4o-mini) |
+| OpenRouter | `openai/gpt-6-luna` | $0.10 | $0.50 | [OpenRouter: GPT-6 Luna](https://openrouter.ai/openai/gpt-6-luna) |
 | Gemini | `gemini-3.8-flash` | $0.75 through Dec 31, 2026, then $1.50 | $3.75 through Dec 31, 2026, then $7.50, thinking included | [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) |
 | Mistral | `mistral-large-latest` (Mistral Large 3) | $0.50 | $1.50 | [Mistral Large 3](https://docs.mistral.ai/models/mistral-large-3-25-12) |
 | Together | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | $1.04 | $1.04 | [Together AI pricing](https://www.together.ai/pricing) |
 | Anthropic | `claude-sonnet-5-5` | $2.00 | $10.00 | [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
 | OpenAI | `gpt-6.3-astra` | $8.00 | $40.00 | [OpenAI: GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
-| Requesty | `openai/gpt-4o` | $2.50 | $10.00 | [Requesty model list](https://router.requesty.ai/v1/models) |
-| Opper | `gpt-4o` | $2.50 | $10.00 | [Opper: GPT-4o](https://opper.ai/openai/gpt-4o) (read 2026-11-05) |
+| Requesty | `openai/gpt-6.2-sol` | $2.00 | $10.00 | [Requesty model list](https://router.requesty.ai/v1/models) |
+| Opper | `gpt-6.2-sol` | $2.00 | $10.00 | [Opper model list](https://api.opper.ai/v3/models?search=gpt-6.2-sol) |
 | Groq | `llama-3.3-70b-versatile` | On request | On request | [Groq models](https://console.groq.com/docs/models): enterprise contracts only ([Groq](#groq)) |
 | xAI | `grok-4.20-0309-non-reasoning` | See source | See source | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
 | Venice AI | `z-ai-glm-5-3-flash` | See source | See source | [Venice models](https://docs.venice.ai/overview/models) ([Venice AI](#venice-ai)) |
@@ -451,17 +452,17 @@ AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
 | `gpt-6.3-astra` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | Default OpenAI text model and judge. The fallback chain also uses it on OpenAI and OpenRouter. |
 | `gpt-6.3-astra-healthcare` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | Select explicitly with `model: 'gpt-6.3-astra-healthcare'`. |
 | `gpt-6.2-astra` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | Previous Astra generation |
-| `gpt-6.2-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | Previous Sol generation |
+| `gpt-6.2-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | The default for general work through Requesty and Opper, in the planning engine and in structured output. Always reasons. |
 | `gpt-6.1-terra` | 1.05M | Yes | Yes | $1.00 / $0.05 / $5.00 | |
-| `gpt-6-luna` | 1.05M | Yes | Yes | $0.10 / $0.01 / $0.50 | The cheapest current model, for small, high-volume jobs |
+| `gpt-6-luna` | 1.05M | Yes | Yes | $0.10 / $0.01 / $0.50 | The cheapest current model, for small, high-volume jobs, and AgentOS's cheap default. Answers a simple prompt without a setting; on a harder one it reasons, and its reasoning counts against `maxTokens`: a call with a small cap passes `effort: 'low'` and leaves room. |
 | `gpt-6-astra` | 1.05M | Yes | Yes | $10.00 / $1.00 / $50.00 | Original Astra generation |
 | `gpt-6-sol` | 1.05M | Yes | Yes | $2.00 / $0.20 / $10.00 | |
 | `gpt-6.1-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | |
 | `gpt-5.6-sol` | 1.05M | Yes | Yes | $4.00 / $0.40 / $20.00 | A promotional rate until 2026-11-30; `gpt-6.2-sol` costs half |
-| `gpt-4o` | 128K | Yes | Yes | $2.50 / $1.25 / $10.00 | Takes `temperature` and has no reasoning step. Its dated snapshots end 2027-01-14. |
-| `gpt-4o-mini` | 128K | Yes | Yes | $0.15 / $0.075 / $0.60 | The cheap default. Deprecated: its snapshot ends 2027-01-14 |
-| `gpt-4.1` | 1M | Yes | Yes | $2.00 / $0.50 / $8.00 | Deprecated: its snapshot ends 2027-01-14 |
-| `gpt-4.1-mini` | 1M | Yes | Yes | $0.40 / $0.10 / $1.60 | Deprecated: its snapshot ends 2027-01-14 |
+| `gpt-4o` | 128K | Yes | Yes | $2.50 / $1.25 / $10.00 | Takes `temperature` and has no reasoning step. Deprecated: ends 2027-01-14 |
+| `gpt-4o-mini` | 128K | Yes | Yes | $0.15 / $0.075 / $0.60 | Deprecated: ends 2027-01-14 |
+| `gpt-4.1` | 1M | Yes | Yes | $2.00 / $0.50 / $8.00 | Deprecated: ends 2027-01-14 |
+| `gpt-4.1-mini` | 1M | Yes | Yes | $0.40 / $0.10 / $1.60 | Deprecated: ends 2027-01-14 |
 | `gpt-image-2.5-flare` | n/a | n/a | n/a | n/a | Image generation only: the `generateImage()` default |
 | `gpt-image-2.5-sunburst` | n/a | n/a | n/a | n/a | Image editing: the `editImage()`, `variateImage()` and `transferStyle()` default |
 
@@ -474,16 +475,16 @@ AgentOS uses the GPT-6.2 Astra rates for both GPT-6.3 models. The other rows use
 | Shut down 2026-10-23 | `o1`, `gpt-4`, `gpt-4-turbo`, `gpt-4o-2024-05-13` | `gpt-6.2-sol` |
 | Shut down 2026-10-23 | `o1-pro` | `gpt-6.2-astra` |
 | Shut down 2026-10-23 | `o3-mini`, `o4-mini`, `gpt-4.1-nano`, `gpt-3.5-turbo` | `gpt-6-luna` |
-| 2026-12-11 | `gpt-5`, `o3` | `gpt-6.2-sol` |
-| 2026-12-11 | `gpt-5-mini`, `gpt-5-nano` | `gpt-6-luna` |
-| 2026-12-11 | `gpt-5-pro`, `o3-pro` | `gpt-6.2-astra` |
-| 2027-01-14 | the dated snapshots of `gpt-4o` and `gpt-4.1` | `gpt-6.2-sol` |
-| 2027-01-14 | the dated snapshots of `gpt-4o-mini` and `gpt-4.1-mini` | `gpt-6-luna` |
+| Shut down 2026-12-11 | `gpt-5`, `o3` | `gpt-6.2-sol` |
+| Shut down 2026-12-11 | `gpt-5-mini`, `gpt-5-nano` | `gpt-6-luna` |
+| Shut down 2026-12-11 | `gpt-5-pro`, `o3-pro` | `gpt-6.2-astra` |
+| 2027-01-14 | `gpt-4o`, `gpt-4.1` and their other dated snapshots | `gpt-6.2-sol` |
+| 2027-01-14 | `gpt-4o-mini`, `gpt-4.1-mini` and their dated snapshots | `gpt-6-luna` |
 | 2027-04-01 | `gpt-5.1` | `gpt-6.2-sol` |
 
-The days are from OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations), read 2026-11-17. The replacement column records the model named by `openAIModelShutdown()`. Selecting a retired model does not trigger an automatic switch. On OpenAI's own endpoint the provider refuses a call to a shut-down model before it sends anything, with an `OpenAIProviderError` whose code is `MODEL_RETIRED` (HTTP status 404 and OpenAI code `model_not_found`, as OpenAI's own answer carries) and whose message names that model, and leaves shut-down models out of `listAvailableModels()`. A model whose day is still to come is served until that day. `openAIModelShutdown(model)` returns a model's row (`state` `shut-down` or `scheduled`, `shutdownOn`, `replacement`, `source`), `OPENAI_MODEL_SHUTDOWNS` holds every row, and both are exported from `@framers/agentos`. The check reads the model the request names, so a `customModelParams.model` override is checked, routed and shaped as that model. A gateway set as `baseURL` keeps its own catalog, so a call through it is sent as written.
+The days are from OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations), read 2026-11-17, and on 2026-12-24 for 2026-12-11 and 2027-01-14. For 2027-01-14 the page names `gpt-6-luna` as the replacement of all four models. The replacement column records the model named by `openAIModelShutdown()`. Selecting a retired model does not trigger an automatic switch. On OpenAI's own endpoint the provider refuses a call to a shut-down model before it sends anything, with an `OpenAIProviderError` whose code is `MODEL_RETIRED` (HTTP status 404 and OpenAI code `model_not_found`, as OpenAI's own answer carries) and whose message names that model, and leaves shut-down models out of `listAvailableModels()`. A model whose day is still to come is served until that day. `openAIModelShutdown(model)` returns a model's row (`state` `shut-down` or `scheduled`, `shutdownOn`, `replacement`, `source`), `OPENAI_MODEL_SHUTDOWNS` holds every row, and both are exported from `@framers/agentos`. The check reads the model the request names, so a `customModelParams.model` override is checked, routed and shaped as that model. A gateway set as `baseURL` keeps its own catalog, so a call through it is sent as written.
 
-The GPT-5, GPT-6 and o-series models reject `temperature` and `top_p` and require `max_completion_tokens`; the provider handles both. `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna` also refuse `stop` and any `presencePenalty` or `frequencyPenalty` but 0 on Chat Completions (HTTP 400, probed 2026-11-17), so the provider sends no GPT-6 model either and a call answers in full; a dropped stop sequence writes a debug line (`llm.option_ignored`, reason `stop_sequences`). For both GPT-6.3 Astra variants, AgentOS maps a requested `max` effort to `max` on Responses and `xhigh` on Chat Completions. On Responses, it raises an output cap below 16 tokens to 16. Both models use the Astra cache settings. The provider forwards `30m` and `24h` and drops `in_memory`.
+The GPT-5, GPT-6 and o-series models reject `temperature` and `top_p` and require `max_completion_tokens`; the provider handles both. `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna` also refuse `stop` and any `presencePenalty` or `frequencyPenalty` but 0 on Chat Completions (HTTP 400, probed 2026-11-17), so the provider sends no GPT-6 model either and a call answers in full; a dropped stop sequence writes a debug line (`llm.option_ignored`, reason `stop_sequences`). For both GPT-6.3 Astra variants, AgentOS maps a requested `max` effort to `max` on Responses and `xhigh` on Chat Completions. On Responses, it raises an output cap below 16 tokens to 16. Both models use the Astra cache settings. The provider forwards `30m` and `24h` and drops `in_memory`. An `effort` of `low` goes to a `-pro` model as `medium`, the lowest level those models take.
 
 Streamed and non-streamed calls follow one routing rule. The provider sends a call to the Responses API when it goes to a Responses-only model (the `-pro` models, the codex models, `gpt-5.6-cyber` and the deep-research models) or when it is a GPT-5 or GPT-6 call carrying function tools, in `tools` or in a `customModelParams.tools` override, with or without an `effort`; everything else goes to Chat Completions. Chat Completions refuses function tools for these models unless `reasoning_effort` is `"none"`, and a call that names no effort runs at the model's default: `gpt-5.6-sol`, whose default is `medium` ([model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol)), answers a tool call there with no `reasoning_effort` key with HTTP 400 "Function tools with reasoning_effort are not supported for gpt-5.6-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'." `gpt-5.5` defaults to `medium` too ([model page](https://developers.openai.com/api/docs/models/gpt-5.5)). Every GPT-5 model page (one per id at `https://developers.openai.com/api/docs/models/{id}`, listed on [Models](https://developers.openai.com/api/docs/models)) lists `v1/responses` as supported (read 2026-11-21), and the provider never sends `"none"` in its place. A fallback leg to a GPT-5 model carries no effort unless it pins one, so its tool calls take this route too. The route follows the model id on OpenAI's endpoint and on a `baseURL` alike, since a proxy in front of OpenAI meets the same refusal on Chat Completions, so a gateway that serves these models by their OpenAI ids must also serve `/responses`. On the Responses path, `responseFormat` travels as `text.format`, images in user turns and tool results travel as `input_image`, PDF `file` parts in user turns travel as `input_file` with their `file_id`, `filename` and `file_data` ([file inputs](https://developers.openai.com/api/docs/guides/pdf-files)), a `customModelParams.messages` override is what `input` is built from (the body carries no `messages` key), and a streamed call reports its usage on the final chunk. Responses takes no `stop`, no presence or frequency penalty and no message `name` (an input message is `content`, `role`, `phase` and `type`: [create a response](https://developers.openai.com/api/reference/resources/responses/methods/create)), so a call routed there that sets them, as options or as the `customModelParams` keys `stop`, `presence_penalty` and `frequency_penalty`, is answered without them and writes a debug line (`llm.option_ignored`, reason `stop_sequences`, `penalties` or `message_name`). The body that reference lists has no `seed`, `n`, `logit_bias` or `logprobs` either: those `customModelParams` keys are left off a Responses body too (reason `chat_only_param`). A chat output limit in `customModelParams` (`max_completion_tokens`, `max_tokens`) goes as `max_output_tokens`, and one under 16 goes as 16, which a call's [spend bound](../safety/COST_OPTIMIZATION.md#a-spend-budget-for-a-run-of-calls) counts. A `customModelParams.messages` override with an entry that is not a message object is refused with `RESPONSES_UNMAPPABLE_CONTENT`. A call that leaves `store` out goes there with `store: false` ([OpenAI response storage](../getting-started/HIGH_LEVEL_API.md#openai-response-storage)). A result marked `failed` throws `RESPONSES_FAILED`, whatever text it holds, with the usage it reported in `details.usage`. A streamed one throws only while no text, refusal or tool call has gone out: a stream that fails after one went out ends with a final chunk that carries the error (`error.type` `response_failed`) and that usage instead, so the partial answer stays with the caller. A non-streamed one whose error code is retryable (`server_error`, `rate_limit_exceeded`, `vector_store_timeout`) comes with a 200 and is sent again while the call has attempts left, as a 5xx is, and the provider reports that attempt as the success its status was; the usage it reported, priced as its own request, is added to the result the call returns, or to the error it ends with in `details.usage` (an answer with no output items among them, whose `INVALID_RESPONSE` carries its body with `usage` in the provider's form), so two requests each below the long-context threshold are never priced as one above it. One marked `failed` with `rate_limit_exceeded` rests its pooled key as a 429 does, and the retry goes out with the key the pool draws next: a usable one, or, when every key rests, the one whose rest ends soonest ([Key rotation](../KEY_ROTATION.md)). A message part Responses cannot carry, such as audio, fails a call that has no Chat Completions route (a Responses-only model, a GPT-5 or GPT-6 tool call) with `RESPONSES_UNMAPPABLE_CONTENT`, before anything is sent. OpenAI shut down `o1`, `o1-pro`, `o3-mini` and `o4-mini` on 2026-10-23 and ends `o3` and `o3-pro` on 2026-12-11 (the table above).
 
@@ -673,15 +674,17 @@ const myAgent = agent({
 ```
 
 Popular OpenRouter models:
-- `openai/gpt-4o`
+- `openai/gpt-6.2-sol`
 - `anthropic/claude-sonnet-5.5`
 - `google/gemini-3.8-flash`
 - `meta-llama/llama-3.3-70b-instruct`
 
-`provider: 'openrouter'` without a model uses `openai/gpt-4o-mini`, and so does
+`provider: 'openrouter'` without a model uses `openai/gpt-6-luna`, and so does
 a persona that names no model on an `AgentOS` runtime whose default provider is
 OpenRouter, unless the runtime's `gmiManagerConfig.defaultGMIBaseConfigDefaults`
-names another model. Name the model for a stronger one.
+names another model. Name the model for a stronger one. No OpenRouter host of a
+GPT-6 model takes `temperature`, `topP`, `stopSequences` or the penalties, so
+the provider leaves them out for one.
 
 `effort` reaches the OpenAI reasoning models on OpenRouter (`openai/o*`,
 `openai/gpt-5*`, `openai/gpt-6*`, and their `~openai/` aliases) as
@@ -719,7 +722,11 @@ const myAgent = agent({
 });
 ```
 
-`provider: 'requesty'` without a model uses `openai/gpt-4o`.
+`provider: 'requesty'` without a model uses `openai/gpt-6.2-sol`. `effort`
+reaches the OpenAI reasoning models as `reasoning_effort`, except beside
+function tools. The GPT-6 models refuse `temperature`, `topP`, `stopSequences`
+and the penalties, and an earlier reasoning model refuses `temperature` and
+`topP` once `effort` is set, so the provider leaves those out.
 
 ### Opper
 
@@ -741,7 +748,9 @@ const myAgent = agent({
 });
 ```
 
-`provider: 'opper'` without a model uses `gpt-4o`. Keys are created at
+`provider: 'opper'` without a model uses `gpt-6.2-sol`, which takes no
+`temperature`, `topP`, `stopSequences` or penalties: the provider leaves them
+out. Keys are created at
 [platform.opper.ai](https://platform.opper.ai), and the models are listed at
 [opper.ai/models](https://opper.ai/models).
 
@@ -753,7 +762,7 @@ alone goes to Anthropic. In an AgentOS runtime whose provider manager has
 Opper as its default provider (`isDefault: true`), a `vendor/model` id with
 no provider goes to Opper instead, never to the vendor's own provider and its
 key, and a bare id that Opper's catalog and another provider's both list,
-such as `gpt-4o`, goes to Opper as the default.
+such as `gpt-6.2-sol`, goes to Opper as the default.
 
 `OPPER_API_KEY` and a `setDefaultProvider()` key for Opper go only to Opper's
 own root, to `OPPER_BASE_URL` or to the global default's `baseUrl`: a call
@@ -804,7 +813,7 @@ const { text } = await generateText({
 
 `provider: 'litellm'` without `model` throws `Unknown provider "litellm"`, and
 without `apiKey` it throws `No API key for litellm`. The provider class has a
-default model of its own, `gpt-4o-mini`, used only when the class is driven
+default model of its own, `gpt-6-luna`, used only when the class is driven
 directly without a model id; `generateText()`, `streamText()` and `agent()`
 never reach it. LiteLLM is not part of
 auto-detection or of the auto-built fallback chain; add it to
@@ -818,6 +827,7 @@ export OLLAMA_BASE_URL=http://localhost:11434
 ```
 
 Run any open model locally. No API key, no cost, full privacy.
+[Running Muse Glimmer 1.5 Locally](./MUSE_GLIMMER_LOCAL.md) takes one open-weights model from hardware to a working call, with context length, images, tools and a hosted fallback.
 
 ```bash
 # Pull models manually
@@ -867,7 +877,7 @@ const result = await myAgent.generate(
   'Run this complex analysis as a one-off.',
   {
     provider: 'openai',
-    model: 'gpt-4o',
+    model: 'gpt-6.2-sol',
   },
 );
 ```
@@ -1004,8 +1014,8 @@ by either spelling: `claude-sonnet-5.5` (OpenRouter's) skips
 `{ provider: 'anthropic', model: 'claude-sonnet-5-5' }` sent to Anthropic's own
 API, and `claude-sonnet-5-5` skips `{ provider: 'openrouter', model:
 'anthropic/claude-sonnet-5.5' }`. So `claude-sonnet-5-5` and `anthropic:claude-sonnet-5-5` skip
-`{ provider: 'openrouter', model: 'anthropic/claude-sonnet-5-5' }`, `gpt-4o-mini`
-skips `{ provider: 'openrouter' }` (sent as `openai/gpt-4o-mini`),
+`{ provider: 'openrouter', model: 'anthropic/claude-sonnet-5-5' }`, `gpt-6-luna`
+skips `{ provider: 'openrouter' }` (sent as `openai/gpt-6-luna`),
 `anthropic/claude-sonnet-5-5` skips an Anthropic entry whether it is sent to
 Anthropic or rerouted to OpenRouter, and `claude-haiku-5-5` skips
 `claude-haiku-5-5` either way, while
@@ -1154,6 +1164,7 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 - [Structured Output](../orchestration/STRUCTURED_OUTPUT.md) — JSON schema enforcement per provider
 - [API Key Rotation](../KEY_ROTATION.md): comma-separated key lists as a pool, the strategies, failover and probes, and which providers need a single key
 - [CLI Error Codes](./CLI_ERROR_CODES.md): the errors the Claude Code and Gemini CLI providers raise
+- [Running Muse Glimmer 1.5 Locally](./MUSE_GLIMMER_LOCAL.md): hardware, install routes and configuration for one local open-weights model
 
 ## Prompt caching
 

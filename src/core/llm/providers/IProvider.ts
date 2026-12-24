@@ -207,9 +207,11 @@ export interface ModelCompletionOptions {
    * (low|medium|high|xhigh|max). Independent of `thinking` and tool_choice;
    * dropped on unsupported models or invalid values. The OpenAI provider
    * sends it as `reasoning_effort` (Chat Completions) or `reasoning.effort`
-   * (Responses) on its reasoning models, and OpenRouter as
-   * `reasoning: { effort }` on the OpenAI
-   * reasoning slugs (`openai/o*`, `openai/gpt-5*`, `openai/gpt-6*`).
+   * (Responses) on its reasoning models, where `low` goes to a `-pro` model
+   * as `medium`, the lowest level it takes. OpenRouter sends it as
+   * `reasoning: { effort }` on the OpenAI reasoning slugs (`openai/o*`,
+   * `openai/gpt-5*`, `openai/gpt-6*`), and Requesty as `reasoning_effort` on
+   * OpenAI's reasoning models, except beside function tools.
    */
   effort?: string;
   /**

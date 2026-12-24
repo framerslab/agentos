@@ -97,7 +97,7 @@ type ResultUsageSnapshot = {
  * ```ts
  * const strategy = compileParallel(
  *   { factChecker: factAgent, writer: writeAgent },
- *   { model: 'openai:gpt-4o', agents: { factChecker: factAgent, writer: writeAgent } },
+ *   { model: 'openai:gpt-6.2-sol', agents: { factChecker: factAgent, writer: writeAgent } },
  * );
  * const result = await strategy.execute('Write a fact-checked article.');
  * ```

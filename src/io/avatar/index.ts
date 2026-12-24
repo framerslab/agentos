@@ -39,6 +39,7 @@ export {
 export {
   buildExpressionTrack,
   defaultExtractReplySegments,
+  expressionCueIndex,
   type ExpressionCue,
   type ExpressionReplySegment,
   type ExpressionTrack,

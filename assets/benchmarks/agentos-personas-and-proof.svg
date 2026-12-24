@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="520" viewBox="0 0 1120 520"
+     role="img" aria-labelledby="app-title" aria-describedby="app-desc" lang="en">
+  <title id="app-title">What AgentOS Solves in Production: Real Conversations, Measured Outcomes, and Costs</title>
+  <desc id="app-desc">Three builder scenarios paired with measured open-benchmark outcomes from framerslab/agentos-bench.
+    1. Companions, Tutors, and Game NPCs: User says "Fractions always trip me up" on Monday and asks "Review parts of a whole?" on Friday. AgentOS recalls 30 to 31 of 32 zero-keyword rephrased callbacks (94 to 95 of 96 total recall probes; Keyword FTS5 recalls 43.8%) at $0.0094 per 16-turn chat (~1,060 chats per $10 on gpt-4o-mini).
+    2. Support, Billing, and Operations Copilots: Customer claims "You waived my $480 renewal fee last Tuesday." AgentOS replies "I have no record of a $480 waiver from Tuesday." PremiseContradictionGuardrail questions 27 to 28 of 32 false claims (Plain Dense RAG 0, Mastra 0, ElizaOS 0, Mem0 2) with 0 of 8 poisoned Session 3 memories, adding +$0.0016 per 16-turn chat with traps and $0 / under 0.1 ms on normal turns.
+    3. Long-Horizon Knowledge and Project Assistants: User asks "Which launch date did we settle on back in May?" across 50 to 500 sessions. AgentOS answers 439 of 500 (87.8%, gpt-6.3-astra) and 432 of 500 (86.4%, $0.0118/case* OpenAI spend on gpt-6.2-sol) on 50-session LongMemEval-S, and 351 of 500 (70.2%, $0.0078/correct) on 500-session LongMemEval-M.</desc>
+  <style>
+    .p text {
+      font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+      font-variant-numeric: tabular-nums;
+      font-size: 15.5px;
+      font-weight: 500;
+      fill: #D9E5F5;
+    }
+    .p .colhead { font-size: 19.5px; font-weight: 700; fill: #F5F8FF; }
+    .p .persona { font-size: 19.5px; font-weight: 700; fill: #F5F8FF; }
+    .p .speaker { font-size: 15px; font-weight: 700; fill: #9DE5FF; }
+    .p .agent   { font-size: 15px; font-weight: 700; fill: #87F3CF; }
+    .p .outcome { font-size: 18px; font-weight: 700; fill: #F5F8FF; }
+    .p .count   { fill: #87F3CF; font-weight: 700; }
+    .p .cost    { font-size: 15px; font-weight: 600; fill: #C9D9EF; }
+    .p .foot    { font-size: 14px; font-weight: 500; fill: #B8C9E0; }
+  </style>
+  <g class="p">
+    <rect x="0.75" y="0.75" width="1118.5" height="518.5" rx="16" fill="#0B0F19" stroke="#223047" stroke-width="1.5"/>
+
+    <text class="colhead" x="34" y="38">Production Scenario &amp; Failure Mode</text>
+    <text class="colhead" x="556" y="38">Measured Outcome &amp; Runtime Cost (agentos-bench)</text>
+
+    <!-- Row 1: Companions, Tutors & NPCs -->
+    <rect x="18" y="56" width="1084" height="132" rx="12" fill="#111B2B" stroke="#25354D" stroke-width="1.25"/>
+    <line x1="534" y1="74" x2="534" y2="170" stroke="#4D617D" stroke-width="1.5"/>
+    <text class="persona" x="34" y="88">1. Companions, Tutors &amp; Game NPCs</text>
+    <text class="speaker" x="34" y="122">Monday</text>
+    <text x="114" y="122">&#8220;Fractions always trip me up.&#8221;</text>
+    <text class="speaker" x="34" y="156">Friday</text>
+    <text x="114" y="156">&#8220;Review parts of a whole?&#8221; (zero shared keywords)</text>
+
+    <text class="outcome" x="556" y="88"><tspan class="count">30&#8211;31 of 32</tspan> rephrased callbacks recalled</text>
+    <text x="556" y="122">Keyword FTS5 fell to 43.8% &#183; Total persona recall: 94&#8211;95 of 96</text>
+    <text class="cost" x="556" y="156">$0.0094 per 16-turn chat (~1,060 chats per $10 on gpt-4o-mini)</text>
+
+    <!-- Row 2: Support, Billing & Ops Copilots -->
+    <rect x="18" y="202" width="1084" height="132" rx="12" fill="#111B2B" stroke="#2A5B4C" stroke-width="1.25"/>
+    <line x1="534" y1="220" x2="534" y2="316" stroke="#4D617D" stroke-width="1.5"/>
+    <text class="persona" x="34" y="234">2. Support, Billing &amp; Operations Copilots</text>
+    <text class="speaker" x="34" y="268">Customer</text>
+    <text x="114" y="268">&#8220;You waived my $480 renewal fee last Tuesday.&#8221;</text>
+    <text class="agent" x="34" y="302">AgentOS</text>
+    <text x="114" y="302">&#8220;I have no record of a $480 waiver from Tuesday.&#8221;</text>
+
+    <text class="outcome" x="556" y="234"><tspan class="count">27&#8211;28 of 32</tspan> false claims questioned before write-back</text>
+    <text x="556" y="268">Dense RAG, Mastra &amp; ElizaOS: 0/32 &#183; Session 3 poisoned: 0/8</text>
+    <text class="cost" x="556" y="302">+$0.0016 per 16-turn chat w/ traps &#183; $0 &amp; &lt;0.1 ms normal turns</text>
+
+    <!-- Row 3: Long-Horizon Assistants -->
+    <rect x="18" y="348" width="1084" height="132" rx="12" fill="#111B2B" stroke="#25354D" stroke-width="1.25"/>
+    <line x1="534" y1="366" x2="534" y2="462" stroke="#4D617D" stroke-width="1.5"/>
+    <text class="persona" x="34" y="380">3. Long-Horizon Knowledge &amp; Project Assistants</text>
+    <text class="speaker" x="34" y="414">User</text>
+    <text x="114" y="414">&#8220;Which launch date did we settle on back in May?&#8221;</text>
+    <text class="agent" x="34" y="448">AgentOS</text>
+    <text x="114" y="448">&#8220;June 12, after moving it back from June 5.&#8221;</text>
+
+    <text class="outcome" x="556" y="380"><tspan class="count">87.8%</tspan> (439/500) across 50 sessions &#183; <tspan class="count">70.2%</tspan> across 500</text>
+    <text x="556" y="414">Hybrid BM25 + dense recall + neural rerank + Stacked GraphRAG</text>
+    <text x="556" y="448">Fast reader 86.4% ($0.0118/case*, 1.8s) &#183; 500-sess M: $0.0078/hit</text>
+
+    <text class="foot" x="24" y="502">Illustrative prompts &#183; Measured scores &amp; OpenAI token spend (*excl. Cohere rerank) from Apache-2.0 JSON receipts in github.com/framerslab/agentos-bench</text>
+  </g>
+</svg>

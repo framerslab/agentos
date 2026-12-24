@@ -16,6 +16,7 @@
  * - Event system: Discriminated union of lifecycle events for observability
  */
 
+import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type { IVectorStore } from '../../../core/vector-store/IVectorStore.js';
 import type {
   SkillRecommendation,
@@ -441,7 +442,7 @@ export interface QueryRouterConfig {
    */
   confidenceThreshold?: number;
 
-  /** LLM model for the classifier. @default 'gpt-4o-mini' */
+  /** LLM model for the classifier. @default 'gpt-6-luna' */
   classifierModel?: string;
 
   /** LLM provider for the classifier. @default 'openai' */
@@ -463,10 +464,10 @@ export interface QueryRouterConfig {
   /** Embedding model identifier. @default 'text-embedding-3-small' */
   embeddingModel?: string;
 
-  /** LLM model for T0/T1 generation. @default 'gpt-4o-mini' */
+  /** LLM model for T0/T1 generation. @default 'gpt-6-luna' */
   generationModel?: string;
 
-  /** LLM model for T2/T3 generation (deep). @default 'gpt-4o' */
+  /** LLM model for T2/T3 generation (deep). @default 'gpt-6.2-sol' */
   generationModelDeep?: string;
 
   /** LLM provider for generation. @default 'openai' */
@@ -859,9 +860,9 @@ function resolveDefaultEmbeddingProvider(): string {
 
 /** Provider → cheap model mapping for classifier/T0-T1 generation. */
 const CHEAP_MODELS: Record<string, string> = {
-  openai: 'gpt-4o-mini',
+  openai: OPENAI_SMALL_TEXT_MODEL,
   anthropic: 'claude-haiku-5-5',
-  openrouter: 'openai/gpt-4o-mini',
+  openrouter: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
   // gemini-2.0-flash and gemini-2.0-flash-lite are retired (probed 2026-09-29).
   gemini: 'gemini-3.5-flash-lite',
   groq: 'gemma2-9b-it',
@@ -878,9 +879,9 @@ const CHEAP_MODELS: Record<string, string> = {
 
 /** Provider → strong model mapping for T2/T3 deep generation. */
 const STRONG_MODELS: Record<string, string> = {
-  openai: 'gpt-4o',
+  openai: OPENAI_GENERAL_TEXT_MODEL,
   anthropic: 'claude-sonnet-5-5',
-  openrouter: 'openai/gpt-4o',
+  openrouter: `openai/${OPENAI_GENERAL_TEXT_MODEL}`,
   gemini: 'gemini-3.8-flash',
   groq: 'llama-3.3-70b-versatile',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
@@ -897,13 +898,13 @@ const STRONG_MODELS: Record<string, string> = {
 
 export const DEFAULT_QUERY_ROUTER_CONFIG = {
   confidenceThreshold: 0.7,
-  classifierModel: CHEAP_MODELS[resolveDefaultProvider()] ?? 'gpt-4o-mini',
+  classifierModel: CHEAP_MODELS[resolveDefaultProvider()] ?? OPENAI_SMALL_TEXT_MODEL,
   classifierProvider: resolveDefaultProvider(),
   maxTier: 3 as QueryTier,
   embeddingProvider: resolveDefaultEmbeddingProvider(),
   embeddingModel: 'text-embedding-3-small',
-  generationModel: CHEAP_MODELS[resolveDefaultProvider()] ?? 'gpt-4o-mini',
-  generationModelDeep: STRONG_MODELS[resolveDefaultProvider()] ?? 'gpt-4o',
+  generationModel: CHEAP_MODELS[resolveDefaultProvider()] ?? OPENAI_SMALL_TEXT_MODEL,
+  generationModelDeep: STRONG_MODELS[resolveDefaultProvider()] ?? OPENAI_GENERAL_TEXT_MODEL,
   generationProvider: resolveDefaultProvider(),
   graphEnabled: true,
   deepResearchEnabled: Boolean(process.env.SERPER_API_KEY),

@@ -148,7 +148,7 @@ interface VisionPipelineConfig {
   /**
    * Key for the cloud provider. Default: its environment variable
    * (OPENAI_API_KEY and so on). Refused, with cloudBaseUrl, when neither
-   * cloudProvider nor a cloudModel prefix ('openai:gpt-4o') names the
+   * cloudProvider nor a cloudModel prefix ('openai:gpt-6.2-sol') names the
    * provider, and when the two name different providers.
    */
   cloudApiKey?: string;

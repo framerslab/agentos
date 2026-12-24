@@ -9,12 +9,13 @@
  * @module agentos/cognition/nlp/language/providers/OpenAITranslationProvider
  */
 import { generateText } from '../../../../api/generateText';
+import { OPENAI_SMALL_TEXT_MODEL } from '../../../../core/llm/providers/implementations/openaiModelFamilies';
 import { ITranslationProvider, TranslationOptions, TranslationResult, TranslationProviderError } from '../interfaces';
 import { logTranslationFailed, statusOf } from '../log';
 
 interface OpenAIProviderParams {
   apiKey: string;
-  /** OpenAI model id. Default `gpt-4o-mini`. */
+  /** OpenAI model id. Default `gpt-6-luna`, called at low effort. Another model runs at its own default effort. */
   model?: string;
   /** OpenAI-compatible base URL (`https://api.openai.com/v1` by default), as `generateText` takes it. */
   baseUrl?: string;
@@ -85,7 +86,10 @@ export class OpenAITranslationProvider implements ITranslationProvider {
     try {
       result = await generateText({
         provider: 'openai',
-        model: this.params.model || 'gpt-4o-mini',
+        model: this.params.model || OPENAI_SMALL_TEXT_MODEL,
+        // The default model reasons before a hard answer unless told not to, and a translation gains nothing from long
+        // reasoning, which bills as output.
+        ...((this.params.model || OPENAI_SMALL_TEXT_MODEL).split(/[:/]/).includes(OPENAI_SMALL_TEXT_MODEL) ? { effort: 'low' } : {}),
         apiKey: this.params.apiKey,
         ...(baseUrl ? { baseUrl } : {}),
         system,

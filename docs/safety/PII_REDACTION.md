@@ -36,7 +36,7 @@ A four-tier detection pipeline, plus an optional fifth LLM-judge tier, feeding i
 | **Tier 1a — NLP prefilter** | `compromise.js`-based lightweight NLP that flags candidate spans for the heavier model. Catches obvious person names and locations without instantiating the NER model. | ~5-10ms per chunk on a laptop. |
 | **Tier 1b — NER model recognizer** | BERT-based local model for `PERSON`, `ORGANIZATION`, `LOCATION`, `MEDICAL_TERM`. Loaded lazily on first scan; subsequent scans share the same instance via the SharedServiceRegistry. | First load: ~110MB and ~1-2s startup. Inference: ~30-80ms per chunk. |
 | **Tier 2 — Entity merger** | Deduplicates overlapping spans across recognizers, resolves conflicts by confidence score, returns a non-overlapping sorted entity list. | In-process, microsecond-scale. |
-| **Tier 3 — LLM judge (optional)** | A second LLM call (typically `gpt-4o-mini` or `claude-haiku`) that re-examines candidate spans flagged by earlier tiers and catches context-dependent PII — like a name embedded in a free-form complaint that NER missed, or a medical condition referenced by colloquial phrasing. Disabled by default. | One small LLM call per chunk when enabled. Cached via LRU (default 256 entries). |
+| **Tier 3 — LLM judge (optional)** | A second LLM call (typically `gpt-6-luna` or `claude-haiku`) that re-examines candidate spans flagged by earlier tiers and catches context-dependent PII — like a name embedded in a free-form complaint that NER missed, or a medical condition referenced by colloquial phrasing. Disabled by default. | One small LLM call per chunk when enabled. Cached via LRU (default 256 entries). |
 | **Redaction engine** | Applies one of four masking strategies to the final entity list and returns the redacted text. | In-process, microsecond-scale. |
 
 In redaction mode (the default) the guardrail registers with `config.canSanitize = true`, so it runs in Phase 1 of the two-phase guardrail dispatcher: sanitize results chain sequentially through the other Phase 1 sanitizers, then the redacted text feeds the Phase 2 classifiers in parallel. `config.evaluateStreamingChunks` is `false` unless the pack options set it.
@@ -263,7 +263,7 @@ This guardrail is a building block. It does not, and cannot, make a deployment H
 
 ## Operational notes
 
-**Latency.** Regex tier: microseconds per chunk. NLP prefilter: ~5-10ms. NER model first-call: ~1-2s for model load, ~30-80ms per inference after that. LLM judge: full provider round-trip (~300-800ms typical for `gpt-4o-mini`). The judge runs inside this guardrail, a Phase 1 sanitizer, so its latency adds to the turn before the Phase 2 classifiers run.
+**Latency.** Regex tier: microseconds per chunk. NLP prefilter: ~5-10ms. NER model first-call: ~1-2s for model load, ~30-80ms per inference after that. LLM judge: full provider round-trip (~300-800ms typical for a small model). The judge runs inside this guardrail, a Phase 1 sanitizer, so its latency adds to the turn before the Phase 2 classifiers run.
 
 **Memory.** The NER model is ~110MB on disk and ~150MB resident. It loads lazily on first scan. Subsequent scans, the streaming guardrail, and the `pii_scan`/`pii_redact` tools all share the same instance through [`SharedServiceRegistry`](https://github.com/framerslab/agentos/blob/master/src/extensions/SharedServiceRegistry.ts).
 

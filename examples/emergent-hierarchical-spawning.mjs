@@ -33,7 +33,7 @@ const provider = requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai');
 async function main() {
   const research = agency({
     provider,
-    model: defaultTextModel(provider), // the provider's default text model: gpt-4o on OpenAI
+    model: defaultTextModel(provider), // the provider's default text model: gpt-6.3-astra on OpenAI
     instructions:
       'Coordinate the team to produce a thorough research report. Delegate ' +
       'subtasks to the researcher and writer. If you need a capability ' +
@@ -62,7 +62,7 @@ async function main() {
         maxSpecialists: 3,    // hard cap on successful spawns per run
         requireJustification: true,  // manager must explain each spawn
         maxJudgeCalls: 6,     // bound the judge LLM cost (counts rejected spawns too)
-        // judgeModel: 'gpt-4o-mini',  // omitted — defaults to a small model for the provider
+        // judgeModel: 'gpt-6-luna',  // omitted — defaults to a small model for the provider
       },
     },
     on: {

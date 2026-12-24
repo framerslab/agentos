@@ -141,7 +141,7 @@ describe('Mission Orchestrator Integration', () => {
 
     expect(assignments).toHaveLength(3);
     const merger = assignments.find((a) => a.nodeId === 'merger')!;
-    expect(merger.model).toBe('gpt-4o-mini');
+    expect(merger.model).toBe('gpt-6-luna');
 
     const researcher = assignments.find((a) => a.nodeId === 'researcher_1')!;
     expect(researcher.provider).toBe('anthropic');

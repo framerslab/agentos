@@ -693,7 +693,10 @@ export class VideoAnalyzer implements IVideoAnalyzer {
       const result = await generateText({
         prompt,
         temperature: 0.3,
-        maxTokens: 500,
+        // Room for a summary of 500 tokens beside the reasoning that shares
+        // the cap: the call runs on the host's default text model, which may
+        // reason.
+        maxTokens: 500 + 1024,
       });
 
       return result.text || 'Unable to generate summary.';

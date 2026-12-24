@@ -57,7 +57,7 @@ import { writeFileSync } from 'node:fs';
 
 const assistant = agent({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   apiKey: process.env.OPENAI_API_KEY,
   instructions: 'Answer with sources.',
 });
@@ -73,7 +73,7 @@ exportedAt: 2026-10-07T12:00:00.000Z
 type: agent
 config:
   provider: openai
-  model: gpt-4o
+  model: gpt-6.2-sol
   apiKey: <<REDACTED>>
   instructions: Answer with sources.
 ```
@@ -136,10 +136,10 @@ reference.
 ```typescript
 import { agent, exportAgentConfig } from '@framers/agentos';
 
-const assistant = agent({ provider: 'openai', model: 'gpt-4o', instructions: 'Answer with sources.' });
+const assistant = agent({ provider: 'openai', model: 'gpt-6.2-sol', instructions: 'Answer with sources.' });
 const doc = exportAgentConfig(assistant, { name: 'Research Assistant', tags: ['research'] });
 
-console.log(doc.type, doc.config.model); // agent gpt-4o
+console.log(doc.type, doc.config.model); // agent gpt-6.2-sol
 ```
 
 ### exportAgentConfigJSON() and exportAgentConfigYAML()
@@ -171,12 +171,12 @@ for a typed result.
 import { agency, agent, exportAgentConfig } from '@framers/agentos';
 import { writeFileSync } from 'node:fs';
 
-const assistant = agent({ provider: 'openai', model: 'gpt-4o', instructions: 'Answer with sources.' });
+const assistant = agent({ provider: 'openai', model: 'gpt-6.2-sol', instructions: 'Answer with sources.' });
 writeFileSync('./assistant.json', assistant.exportJSON({ name: 'Research Assistant' }));
 
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   agents: {
     researcher: { instructions: 'Find sources.' },
     writer: { instructions: 'Write the brief.' },
@@ -280,7 +280,7 @@ class NotesMemory implements AgentMemoryProvider {
 const assistant = agent({
   name: 'Research Assistant',
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   apiKey: process.env.OPENAI_API_KEY,
   instructions: 'Answer with sources.',
   personality: { conscientiousness: 0.9, openness: 0.8 },
@@ -311,7 +311,7 @@ type: agent
 config:
   name: Research Assistant
   provider: openai
-  model: gpt-4o
+  model: gpt-6.2-sol
   apiKey: <<REDACTED>>
   instructions: Answer with sources.
   personality:
@@ -358,11 +358,11 @@ object, and as `agents`. This one places a pre-built agent in the roster:
 import { agency, agent, exportAgentConfigJSON } from '@framers/agentos';
 import { writeFileSync } from 'node:fs';
 
-const reviewer = agent({ provider: 'openai', model: 'gpt-4o-mini', instructions: 'Check every claim against its source.' });
+const reviewer = agent({ provider: 'openai', model: 'gpt-6-luna', instructions: 'Check every claim against its source.' });
 
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   apiKey: process.env.OPENAI_API_KEY,
   strategy: 'review-loop',
   maxRounds: 3,
@@ -382,7 +382,7 @@ writeFileSync('./brief-team.json', exportAgentConfigJSON(team, { name: 'Brief Te
   "type": "agency",
   "config": {
     "provider": "openai",
-    "model": "gpt-4o",
+    "model": "gpt-6.2-sol",
     "apiKey": "<<REDACTED>>",
     "strategy": "review-loop",
     "maxRounds": 3,
@@ -600,7 +600,7 @@ protections use markers in both redaction modes.
 import { agent, exportAgentConfigJSON } from '@framers/agentos';
 import { writeFileSync } from 'node:fs';
 
-const assistant = agent({ provider: 'openai', model: 'gpt-4o', apiKey: process.env.OPENAI_API_KEY });
+const assistant = agent({ provider: 'openai', model: 'gpt-6.2-sol', apiKey: process.env.OPENAI_API_KEY });
 
 // The file holds the live key.
 writeFileSync('./assistant.secret.json', exportAgentConfigJSON(assistant, undefined, { redactSecrets: false }), {
@@ -823,7 +823,7 @@ resolves from `OPENAI_API_KEY`.
 import { agent, importAgentFromJSON } from '@framers/agentos';
 import { readFileSync } from 'node:fs';
 
-const reviewer = agent({ provider: 'openai', model: 'gpt-4o-mini', instructions: 'Check every claim against its source.' });
+const reviewer = agent({ provider: 'openai', model: 'gpt-6-luna', instructions: 'Check every claim against its source.' });
 
 const team = importAgentFromJSON(readFileSync('./brief-team.json', 'utf8'), {
   secrets: { '/agents/writer/apiKey': process.env.WRITER_API_KEY! },
@@ -873,7 +873,7 @@ const onFallback = (error: Error, provider: string) => {
   console.warn(`Falling back to ${provider}: ${error.message}`);
 };
 const memory = new NotesMemory();
-const primary = agent({ provider: 'openai', model: 'gpt-4o', onFallback, memoryProvider: memory });
+const primary = agent({ provider: 'openai', model: 'gpt-6.2-sol', onFallback, memoryProvider: memory });
 
 const doc = exportAgentConfig(primary, undefined, { redactSecrets: false });
 const copy = importAgent(doc, {
@@ -995,7 +995,7 @@ import { writeFileSync } from 'node:fs';
 
 const supportTeam = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   apiKey: process.env.OPENAI_API_KEY,
   strategy: 'sequential',
   agents: {
@@ -1058,8 +1058,8 @@ and arrays. An agent with functions or class instances needs them in
 import { agent, exportAgentConfigJSON } from '@framers/agentos';
 import { writeFileSync } from 'node:fs';
 
-const current = agent({ provider: 'openai', model: 'gpt-4o', instructions: 'Answer with sources.' });
-const candidate = agent({ provider: 'openai', model: 'gpt-4o-mini', instructions: 'Answer with sources. Be brief.' });
+const current = agent({ provider: 'openai', model: 'gpt-6.2-sol', instructions: 'Answer with sources.' });
+const candidate = agent({ provider: 'openai', model: 'gpt-6-luna', instructions: 'Answer with sources. Be brief.' });
 
 writeFileSync('./current.json', exportAgentConfigJSON(current));
 writeFileSync('./candidate.json', exportAgentConfigJSON(candidate));

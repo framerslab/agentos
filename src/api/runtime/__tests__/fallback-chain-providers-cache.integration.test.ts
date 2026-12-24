@@ -43,7 +43,7 @@ const TAIL = [
   ['xai', 'XAI_API_KEY', 'grok-4.20-0309-non-reasoning', 'api.x.ai'],
   ['venice', 'VENICE_API_KEY', 'z-ai-glm-5-3-flash', 'api.venice.ai'],
   ['bf16', 'BF16_API_KEY', 'deepseek/deepseek-v4.1-flash-uncensored', 'api.bf16.ai'],
-  ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-4o', 'router.requesty.ai'],
+  ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-6.2-sol', 'router.requesty.ai'],
   ['minimax', 'MINIMAX_API_KEY', 'MiniMax-M3.1-Flash', 'api.minimax.io'],
 ] as const;
 
@@ -170,6 +170,9 @@ describe('a failed call is retried on the other providers whose keys are in the 
       ...TAIL.map(([provider, , model]) => `${provider}:${model}`),
     ]);
     expect(buildFallbackChain('groq').map((entry) => entry.provider)).not.toContain('groq');
+    // The one tail leg on a GPT-6 model reasons inside the caller's budget, so it is bounded and gets room.
+    expect(buildFallbackChain().filter((entry) => entry.maxTokensHeadroom !== undefined).map((entry) => entry.provider)).toEqual(['anthropic', 'gemini', 'requesty']);
+    expect(buildFallbackChain().find((entry) => entry.provider === 'requesty')).toEqual({ provider: 'requesty', model: 'openai/gpt-6.2-sol', effort: 'low', maxTokensHeadroom: 1024 });
   });
 });
 

@@ -377,7 +377,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
     add('openrouter', {
       apiKey: env.OPENROUTER_API_KEY,
       baseURL: 'https://openrouter.ai/api/v1',
-      // openai/gpt-4o-mini: PROVIDER_DEFAULTS says why OpenRouter's default is the low-cost model.
+      // openai/gpt-6-luna: PROVIDER_DEFAULTS says why OpenRouter's default is the low-cost model.
       defaultModelId: defaultTextModel('openrouter'),
       requestTimeout: 60000,
     } satisfies Partial<OpenRouterProviderConfig>);

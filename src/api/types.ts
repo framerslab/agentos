@@ -487,7 +487,7 @@ export interface EmergentPlannerConfig {
    * Model identifier the judge calls when `EmergentConfig.judge` is `true`.
    * Defaults to a small, cheap model appropriate for the agency's
    * provider:
-   * - `openai`     → `gpt-4o-mini`
+   * - `openai`     → `gpt-6-luna`
    * - `anthropic`  → `claude-haiku-5-5`
    * - `gemini`     → `gemini-3.8-flash`
    * - `groq`       → `llama-3.3-70b-versatile`
@@ -1385,13 +1385,13 @@ export interface AgentStreamResult {
  * @example
  * ```ts
  * // Single agent:
- * const solo = agent({ provider: 'openai', model: 'gpt-4o', instructions: 'Be helpful.' });
+ * const solo = agent({ provider: 'openai', model: 'gpt-6.2-sol', instructions: 'Be helpful.' });
  * const result = await solo.generate('Hello!');
  *
  * // Multi-agent agency (same interface):
  * const team = agency({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   agents: { a: { instructions: 'Research.' }, b: { instructions: 'Write.' } },
  * });
  * const teamResult = await team.generate('Summarise AI research.');
@@ -1511,8 +1511,8 @@ export type Agency = Agent;
 export interface BaseAgentConfig {
   /**
    * Model identifier. Accepted in two formats:
-   * - Plain model name (e.g. `"gpt-4o"`) when `provider` is also set. Preferred.
-   * - `"provider:model"` combined string (e.g. `"openai:gpt-4o"`).
+   * - Plain model name (e.g. `"gpt-6.2-sol"`) when `provider` is also set. Preferred.
+   * - `"provider:model"` combined string (e.g. `"openai:gpt-6.2-sol"`).
    */
   model?: string;
   /**
@@ -1783,7 +1783,7 @@ export interface BaseAgentConfig {
    * ```ts
    * const docsAgent = agent({
    *   provider: 'openai',
-   *   model: 'gpt-4o',
+   *   model: 'gpt-6.2-sol',
    *   verifyCitations: {
    *     embedFn: async (texts) => (await embeddingManager.generateEmbeddings({ texts })).embeddings,
    *     retrieve: (query) => retriever.search(query),
@@ -1956,7 +1956,7 @@ export interface SeatMetadata {
  *
  * const myAgency = agency({
  *   provider: 'openai',
- *   model: 'gpt-4o',
+ *   model: 'gpt-6.2-sol',
  *   strategy: 'sequential',
  *   agents: {
  *     researcher: { instructions: 'Find relevant papers.' },

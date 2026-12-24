@@ -823,6 +823,45 @@ describe('metaprompt model resolution on OpenRouter', () => {
   });
 });
 
+describe('the output cap of a metaprompt on a model that reasons', () => {
+  it('asks a reasoning default model for low effort, with room for its reasoning beside the reply', async () => {
+    // OpenRouter's default model. Its reasoning counts against the cap, which the metaprompt sizes for its JSON.
+    const persona = { ...createPersona([]), defaultModelId: undefined, defaultProviderId: undefined };
+    const unpinned = { ...MANUAL_REFLECTION, modelId: undefined, providerId: undefined };
+    const h = await createHarness(
+      { ...persona, metaPrompts: [unpinned] } as unknown as IPersonaDefinition,
+      '{}',
+      { providerId: 'openrouter', defaultLlmModelId: 'openai/gpt-6-luna', defaultLlmProviderId: undefined },
+    );
+    await arm(h);
+    await runTurn(h.gmi, 'turn-1');
+
+    await vi.waitFor(() => expect(h.generateCompletion).toHaveBeenCalledTimes(1));
+    const [modelId, , options] = h.generateCompletion.mock.calls[0];
+    expect(modelId).toBe('openai/gpt-6-luna');
+    expect(options).toMatchObject({ maxTokens: 512 + 1024, effort: 'low', responseFormat: { type: 'json_object' } });
+  });
+
+  it('gives the self-reflection cycle the same room', async () => {
+    const persona = getBuiltInPersona('voice_assistant_persona');
+    if (!persona) throw new Error('voice_assistant_persona is not a built-in persona');
+    const h = await createHarness(persona, JSON.stringify({ adjustmentRationale: 'Nothing to change.' }), {
+      providerId: 'openrouter',
+      defaultLlmModelId: 'openai/gpt-6-luna',
+      defaultLlmProviderId: undefined,
+    });
+
+    for (let turn = 1; turn <= 7; turn += 1) {
+      await runTurn(h.gmi, `turn-${turn}`);
+    }
+
+    await vi.waitFor(() => expect(h.generateCompletion).toHaveBeenCalledTimes(1));
+    const [modelId, , options] = h.generateCompletion.mock.calls[0];
+    expect(modelId).toBe('openai/gpt-6-luna');
+    expect(options).toMatchObject({ maxTokens: 400 + 1024, effort: 'low' });
+  });
+});
+
 describe('turn_interval cadence', () => {
   it.each([
     { intervalTurns: 1, turns: 3, fired: ['turn-1', 'turn-2', 'turn-3'] },

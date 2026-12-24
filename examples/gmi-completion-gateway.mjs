@@ -40,10 +40,10 @@ import { InMemoryWorkingMemory } from '../dist/cognition/substrate/memory/InMemo
 import { PromptEngine } from '../dist/core/llm/PromptEngine.js';
 
 const fallbackProvider = process.env.AGENTOS_FALLBACK_PROVIDER || 'openai';
-const fallbackModel = process.env.AGENTOS_FALLBACK_MODEL || 'gpt-4o-mini';
+const fallbackModel = process.env.AGENTOS_FALLBACK_MODEL || 'gpt-6-luna';
 
 // The persona names the primary hop. Its completion options reach every
-// model call of the turn.
+// model call of the turn; both models count their reasoning against maxTokens.
 const persona = {
   id: 'weather_assistant',
   name: 'Weather Assistant',
@@ -51,7 +51,7 @@ const persona = {
   baseSystemPrompt: 'You answer weather questions. Call get_weather for current conditions.',
   defaultProviderId: 'anthropic',
   defaultModelId: 'claude-haiku-5-5',
-  defaultModelCompletionOptions: { effort: 'low', maxTokens: 512 },
+  defaultModelCompletionOptions: { effort: 'low', maxTokens: 1024 },
   metaPrompts: [],
 };
 

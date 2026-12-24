@@ -77,7 +77,7 @@ npm install @framers/agentos-extensions
 | Category | Examples |
 |----------|-----------|
 | **Research** | web-search, web-browser, web-scraper, news-search, deep-research, citation-verifier |
-| **Media** | giphy, image-search, voice-synthesis, omdb |
+| **Media** | giphy, image-search, stock-media, voice-synthesis, omdb |
 | **Voice** | streaming-stt-deepgram, streaming-stt-whisper, google-cloud-tts, piper |
 | **System** | cli-executor, browser-automation, credential-vault |
 | **Integrations** | telegram, github, clearbit |

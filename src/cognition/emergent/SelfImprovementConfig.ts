@@ -183,7 +183,7 @@ export interface SelfImprovementConfig {
      *
      * When omitted, the tool auto-detects the current text runtime and uses
      * its cheapest configured text model when available, falling back to
-     * `openai:gpt-4o-mini`.
+     * `openai:gpt-6-luna`.
      *
      * @default auto-detected cheap text model
      */

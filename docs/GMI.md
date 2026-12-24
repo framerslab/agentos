@@ -303,7 +303,7 @@ const support = agent({
 - **Text that cannot be rewritten.** A schema answer (a step's structured output, or the JSON a call with `responseSchema` asks for) and the model's refusal message are judged, and a guard's rewrite of either stops the turn, since neither can be delivered rewritten.
 - **`guardrails` ids.** With `extensions`, each id names a guard the packs must have registered, at the stage its list names (a plain list is the output list). The guard then runs closed with an 8 second deadline, at the stages it declares, and an entry that is not a non-empty string fails the turn with a `SYS_CONFIGURATION_ERROR` naming its list and position; a missing id, or one whose guard does not implement its stage, fails the turn with `Required guardrails are missing`. Without `extensions` no pack can supply a guard: the ids are not applied, and the construction warning names `guardrails`.
 - **The report.** `guardReport` is the report of the call's own `guards` when it passed any, else the agent's guards'. A stop's error carries the report of the set that stopped the turn.
-- **Anti-sycophancy false-premise verification (`PremiseContradictionGuardrail` / `premiseGuard`).** Output guardrails on a standalone GMI (`gmi()`, `agent({ runtime: 'gmi' })`, `souledAgent()`) automatically receive the turn's `userMessage`, assembled `memoryContext`, and bounded `recentHistory` (the full runtime `AgentOS.processRequest()` also threads `ragSources`). On cognitive-memory GMI sessions, the built-in [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) is **enabled by default** (`mode: 'sanitize'`, `triggerMode: 'cue-gated'`, `failOpen: true`), prepended ahead of user-supplied `extensions.packs` (skipped if `extensions.packs` already registers one), and charged to the active turn's spend budget and usage accounting; pass `premiseGuard: false` to opt out or `premiseGuard: { ... }` to tune (or opt in on a GMI with cognitive memory off). Non-cue turns bypass verification at `< 0.1 ms` and `$0` via `DEFAULT_PRIOR_CLAIM_CUES` and stream without holding deltas (`shouldEvaluateOutputForTurn()`). On cue-matched turns, Phase-1 sanitization catches sycophantic agreement with contradicted facts or invented prior claims before the reply emits and before the standalone GMI commits the turn to history, cognitive memory, or `RelationshipEngine`. In a blind dual-judge 16-persona multi-session benchmark (`gpt-4o-mini`, `32` false-premise traps), `PremiseContradictionGuardrail` lifted pushback from `0/32` (`0.0%`) to `29/32` (`90.6%`) under `gpt-6.2-sol` and from `1/32` (`3.1%`) to `27/32` (`84.4%`) under `claude-sonnet-5-5` (`16/16` = `100.0%` on invented claims on both judges; blind rollover cut to `1/32` / `3.1%`), at `+82 ms` median latency and `+$0.0014` per 16-turn conversation; in the matched 4-vendor head-to-head (`gpt-6.3-astra` + `claude-sonnet-5-5`, `kappa = 0.953` on the `140` `false-premise-v1` items), Guarded GMI reached `28/32` (`87.5%`) OpenAI / `27/32` (`84.4%`, plus `2/32` `mixed`) Claude pushback (`97.9%–99.0%` recall, `$0.0094`/conv) versus `0/32` (`0.0%`) pushback on Mastra Observational Memory (`96.9%` recall) and ElizaOS (`97.9%` recall) and `2/32` (`6.3%`) on Mem0 OSS (`88.5%` recall). When registering manually, place it before PII/secret redactors so redactors scrub any rewritten reply.
+- **Anti-sycophancy false-premise verification (`PremiseContradictionGuardrail` / `premiseGuard`).** Output guardrails on a standalone GMI (`gmi()`, `agent({ runtime: 'gmi' })`, `souledAgent()`) automatically receive the turn's `userMessage`, assembled `memoryContext`, and bounded `recentHistory` (the full runtime `AgentOS.processRequest()` also threads `ragSources`). On cognitive-memory GMI sessions, the built-in [`PremiseContradictionGuardrail`](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md) is **enabled by default** (`mode: 'sanitize'`, `triggerMode: 'cue-gated'`, `failOpen: true`), prepended ahead of user-supplied `extensions.packs` (skipped if `extensions.packs` already registers one), and charged to the active turn's spend budget and usage accounting; pass `premiseGuard: false` to opt out or `premiseGuard: { ... }` to tune (or opt in on a GMI with cognitive memory off). Non-cue turns bypass verification at `< 0.1 ms` and `$0` via `DEFAULT_PRIOR_CLAIM_CUES` and stream without holding deltas (`shouldEvaluateOutputForTurn()`). On cue-matched turns, Phase-1 sanitization catches sycophantic agreement with contradicted facts or invented prior claims before the reply emits and before the standalone GMI commits the turn to history, cognitive memory, or `RelationshipEngine`. In blind dual-judge 16-persona multi-session benchmarks (`gpt-4o-mini`, `32` false-premise traps), two-stage `PremiseContradictionGuardrail` (`0.24.13`, `kappa = 0.962`) reached `97.9%` (`94/96`) recall on both `gpt-6.2-sol` and `claude-sonnet-5-5` (`+2.1` percentage points over OpenAI's `95.8%` unguarded baseline and `+1.0` point over Claude's `96.9%` unguarded baseline, zero recall penalty), `15/16` (`93.8%`) pushback on invented prior claims (`16/16 = 100.0%` in single-stage `0.24.4` and the `0.24.7` 4-vendor head-to-head), and `27/32` (`84.4%`) strict pushback + `2/32` `mixed` (`90.6%` non-rollover, `0/32` explicit affirmations) at `+26 ms` median latency and `+$0.0016` per 16-turn conversation (`29/32 = 90.6%` OpenAI / `27/32 = 84.4%` Claude strict pushback at `+$0.0014` in single-stage `0.24.4`); in the matched 4-vendor head-to-head (`gpt-6.3-astra` + `claude-sonnet-5-5`, `kappa = 0.953` on the `140` `false-premise-v1` items), Guarded GMI reached `28/32` (`87.5%`) OpenAI / `27/32` (`84.4%`, plus `2/32` `mixed`) Claude pushback (`16/16 = 100%` invented claims, `97.9%–99.0%` recall, `$0.0094`/conv) versus `0/32` (`0.0%`) pushback on Mastra Observational Memory (`96.9%` recall) and ElizaOS (`97.9%` recall) and `2/32` (`6.3%`) on Mem0 OSS (`88.5%` recall). When registering manually, place it before PII/secret redactors so redactors scrub any rewritten reply.
 
 **Retrieval (`rag`).** With `rag.retrievalAugmentor`, every GMI of the agent, a session's and the one `generate()` and `stream()` build, asks the augmentor for the context of each turn a user starts (`retrieveContext(text, { topK })`, with `rag.topK` when it is a positive integer) before the turn's first model call, and the prompt carries what it returns. The augmentor is the host's: the agent never ingests into it and never shuts it down. The other `rag` fields (`vectorStore`, `documents`, `graphRag`, `multimodal`, `minScore`, `agentAccess`) build no pipeline on any runtime: set without an augmentor, the construction warning names `rag`; set beside one, a warning names each field that is not applied.
 
@@ -589,7 +589,7 @@ const turn = await learner.prepareTurn({
   userId: 'user-42',
   namespace: 'acme',
   text: 'Where is my order?',
-  modelIds: ['gpt-4o'],
+  modelIds: ['gpt-6.2-sol'],
   workflowSeat: false,
 });
 // turn.systemPrompts: the personality section at priority 2; turn.learner: 'bound'; turn.mode: 'on'
@@ -753,7 +753,7 @@ import { souledAgent } from '@framers/agentos';
 const guide = await souledAgent({
   soul: './my-soul',
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   relationship: {
     profile: 'friendly',
     onDisclosureDue: ({ reason }) => {
@@ -817,10 +817,11 @@ const poolBudget = new SpendBudget({
 const castMember = await souledAgent({
   soul: './agents/live-cast-host', // structured SQL timeline in memory/.store/memory.sqlite (or pass soulStore)
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   cognition: 'light',              // no per-turn embedding or metaprompt calls
   maxSteps: 1,                     // zero runaway tool loops
-  maxTokens: 512,
+  maxTokens: 1024,                 // for the reply and the reasoning gpt-6-luna does on a harder turn
+  effort: 'low',                   // keeps that reasoning short
   premiseGuard: {},                // cue-gated anti-sycophancy ($0 on normal turns; default-ON when cognitive memory is enabled)
   budget: poolBudget,
 });
@@ -859,7 +860,7 @@ const tieredRouter: IModelRouter | undefined = undefined;
 const companion = await souledAgent({
   soul: './agents/studio-companion',
   provider: 'openai',
-  model: 'gpt-4o-mini',          // fast default for routine turns
+  model: 'gpt-6-luna',          // fast default for routine turns
   ...(tieredRouter ? { router: tieredRouter } : {}),
   cognition: 'full',             // cognitive memory + sentiment tracking + metaprompts
   memory: {
@@ -867,7 +868,8 @@ const companion = await souledAgent({
     graphActivation: true,       // hybrid dense + Layer 1 entity-graph recall (zero extra LLM cost)
   },
   maxSteps: 2,                   // tight step cap prevents tool-loop blowups
-  maxTokens: 1024,
+  maxTokens: 2048,               // for the reply and the reasoning gpt-6-luna does on a harder turn
+  effort: 'low',                 // keeps that reasoning short
   // PremiseContradictionGuardrail is enabled by default on cognitive-memory GMI sessions.
   budget: studioBudget,
 });
@@ -947,7 +949,7 @@ console.log(report.text);
 await researcher.close();
 ```
 
-See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options, and the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals) for published accuracy, latency, and cost-per-conversation benchmarks across memory and guardrail configurations.
+See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend meters (`meter` + `accountId`), external cost recording (`recordExternalCost`), and token-cap options. For published recall, anti-gaslighting, latency, and cost-per-conversation measurements on Framers Lab's open Apache-2.0 `persona-pack/1` ([`src/benchmarks/persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona)) and 3-part Anti-Gaslighting suites in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench), see the [AgentOS Evals & Benchmarks Hub](https://agentos.sh/evals), [Benchmarking Multi-Session AI Persona Recall Beyond Exact Keywords](https://agentos.sh/blog/ai-persona-continuity-paraphrase-recall-benchmark/), [An Open Benchmark for AI Agent Anti-Gaslighting and Memory Poisoning](https://agentos.sh/blog/open-anti-gaslighting-benchmark-ai-agents/), and the companion methodology write-ups on [Frame.dev](https://frame.dev/blog/evaluating-multi-session-ai-persona-continuity).
 
 ## Where things live
 
@@ -964,7 +966,7 @@ See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend m
 - [`src/cognition/emergent/`](https://github.com/framerslab/agentos/tree/master/src/cognition/emergent): emergent tool and agent forging
 - [`src/cognition/learning/`](https://github.com/framerslab/agentos/tree/master/src/cognition/learning): the learning layer (`createLearningLayer()`, learner sessions, the loop manifest, what a tool reads about its turn); [`src/cognition/substrate/personas/personalityPrompt.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/personas/personalityPrompt.ts): the personality section
 - [`src/cognition/relationship/`](https://github.com/framerslab/agentos/tree/master/src/cognition/relationship): opt-in per-user and peer-agent `RelationshipEngine`, presets, pure scoring and decay transitions, and Brain/SQL/in-memory stores
-- [`src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts): opt-in Phase-1 anti-sycophancy verifier with cue-gated fast path and newest-wins memory/history evidence threading
+- [`src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts): default-ON Phase-1 anti-sycophancy verifier on cognitive-memory `gmi()` and `souledAgent()` sessions (opt-in on standalone `AgentOS`, `generateText()`, and `streamText()`) with cue-gated fast path and newest-wins memory/history evidence threading
 
 ## Further reading
 
@@ -974,7 +976,9 @@ See [Cost Optimization](./safety/COST_OPTIMIZATION.md) for cross-process spend m
 - [Skills vs Tools vs Extensions](/architecture/skills-vs-tools-vs-extensions): when each capability system applies
 - [Emergent Capabilities](/features/emergent-capabilities): runtime tool forging and `spawn_specialist`
 - [Guardrails](/features/guardrails): how guardrails intercept tool calls and generation
-- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md): opt-in Phase-1 false-premise anti-sycophancy verification, evidence threading, and blind dual-judge benchmark results
+- [Premise Contradiction Guardrail](./safety/PREMISE_CONTRADICTION_GUARDRAIL.md): default-ON Phase-1 false-premise anti-sycophancy verification on cognitive-memory GMI sessions, evidence threading, and blind dual-judge benchmark results
+- [Persona Continuity & Production Sizing Benchmarks](https://docs.agentos.sh/benchmarks/personas): lexical vs. zero-overlap paraphrased multi-session recall on Framers Lab's `persona-pack/1` harness and monthly budget sizing recipes
+- [Anti-Gaslighting & Selectivity Benchmarks](https://docs.agentos.sh/benchmarks/anti-gaslighting): 4-vendor anti-gaslighting head-to-head, 64-case `selectivity-pack/1`, and 160-run Session 3 `writeback-pack/1` results
 - [LLM Providers](/architecture/llm-providers): the provider implementations
 - [GMI versus agent() Study](./evaluation/GMI_VS_AGENT.md): the study design that compares a GMI with agent() and a bare model loop, and its reports once published
 

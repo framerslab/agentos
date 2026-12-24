@@ -290,7 +290,7 @@ function mergeCues(cues: ExpressionCue[], duration: number, rate: number, heard:
       cues.splice(i + 1, 1);
       collapseAdjacentMoods(cues, heard);
     } else {
-      if (next && canAdvance && (prev ? next.strength > prev.strength : next.strength >= cue.strength)) {
+      if (next && canAdvance && (!prev || next.strength > prev.strength)) {
         cues[i + 1] = { ...next, atSec: cue.atSec };
       }
       cues.splice(i, 1);
@@ -347,17 +347,27 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
       (cue) =>
         cue.atSec <= currentTimeSec &&
         permitted(cue.mood) &&
-        (allowRomanticCues || !DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase())),
+        (allowRomanticCues ||
+          (!DEFAULT_ROMANTIC_MOODS.has(cue.mood.toLowerCase()) &&
+            inferMood('', cue.mood, options) === cue.mood)),
     ) ?? [];
+  const rawActive = cues[cues.length - 1];
+  if (cues.length > 0 && cues[0]!.atSec > 0) {
+    if (cues[0]!.mood === fallback) {
+      cues[0] = { ...cues[0]!, atSec: 0 };
+    } else {
+      cues.unshift({ atSec: 0, mood: fallback, strength: 0.72 });
+    }
+  }
   const heard = cues.length;
   const active = cues[heard - 1];
   let hold: ExpressionTrack['hold'];
-  if (previous && active) {
+  if (previous && rawActive && active) {
     // Convert just the remaining hold to the new media speed, even across several changes.
     const until =
-      previous.hold?.atSec === active.atSec
+      previous.hold?.atSec === rawActive.atSec
         ? previous.hold.untilSec
-        : active.atSec + MIN_HOLD_SEC * previous.playbackRate;
+        : rawActive.atSec + MIN_HOLD_SEC * previous.playbackRate;
     const remaining = Math.max(0, (until - currentTimeSec) / previous.playbackRate);
     hold = { atSec: active.atSec, untilSec: currentTimeSec + remaining * playbackRate };
   }
@@ -392,4 +402,19 @@ export function buildExpressionTrack(clip: ExpressionTrackClip): ExpressionTrack
     playbackRate,
     hold,
   };
+}
+
+/**
+ * Returns the index of the latest cue reached at `sec` seconds, or `-1` when
+ * `cues` is empty or `sec` precedes the first cue.
+ */
+export function expressionCueIndex(cues: readonly ExpressionCue[], sec: number): number {
+  let lo = 0;
+  let hi = cues.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid]!.atSec <= sec) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
 }

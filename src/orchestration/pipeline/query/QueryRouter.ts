@@ -191,8 +191,8 @@ interface GitHubExtensionModule {
  * ```typescript
  * const router = new QueryRouter({
  *   knowledgeCorpus: ['./docs'],
- *   generationModel: 'gpt-4o-mini',
- *   generationModelDeep: 'gpt-4o',
+ *   generationModel: 'gpt-6-luna',
+ *   generationModelDeep: 'gpt-6.2-sol',
  *   generationProvider: 'openai',
  * });
  *

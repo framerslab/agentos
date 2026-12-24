@@ -100,7 +100,7 @@ export interface EmergentJudgeConfig {
    * Model ID used for the single-pass creation review.
    * Should be a fast, cost-efficient model since correctness is primarily
    * validated through test cases.
-   * @example "gpt-4o-mini"
+   * @example "gpt-6-luna"
    */
   judgeModel: string;
 
@@ -108,7 +108,7 @@ export interface EmergentJudgeConfig {
    * Model ID used by both reviewers in the promotion panel.
    * Should be a more capable model than `judgeModel` since promotion
    * decisions are higher-stakes.
-   * @example "gpt-4o"
+   * @example "gpt-6.2-sol"
    */
   promotionModel: string;
 
@@ -283,8 +283,8 @@ function promptOutputText(output: unknown): string {
  * @example
  * ```ts
  * const judge = new EmergentJudge({
- *   judgeModel: 'gpt-4o-mini',
- *   promotionModel: 'gpt-4o',
+ *   judgeModel: 'gpt-6-luna',
+ *   promotionModel: 'gpt-6.2-sol',
  *   generateText: async (model, prompt) => callLlm(model, prompt),
  * });
  *

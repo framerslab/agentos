@@ -37,7 +37,7 @@ import { agency, hitl } from '@framers/agentos';
 
 const supportTeam = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   strategy: 'sequential',
   agents: {
     triage: {
@@ -157,7 +157,7 @@ async function postToTwitterAndLinkedIn(text: string) {
 
 const contentPipeline = agency({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   strategy: 'sequential',
   agents: {
     researcher: {
@@ -211,7 +211,7 @@ import { agency } from '@framers/agentos';
 
 const callCenter = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   strategy: 'hierarchical',
   // On the hierarchical strategy the agency-level instructions go to the
   // manager, which gets one delegate_to_<name> tool per roster agent.
@@ -329,7 +329,7 @@ await memory.ingest('./docs/api-reference');
 //    contains the retrieved chunks, so the model can cite them.
 const kb = agent({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   instructions: `
     You are a documentation assistant. Use the provided context to answer.
     Cite passages by file path. If the context does not answer the question,
@@ -444,7 +444,7 @@ import { agency, generateImage } from '@framers/agentos';
 
 const writers = agency({
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   strategy: 'sequential',
   agents: {
     researcher: {
@@ -792,7 +792,7 @@ const webSearchTool = {
 };
 
 const researcher = agent({
-  provider: 'openai', model: 'gpt-4o',
+  provider: 'openai', model: 'gpt-6.2-sol',
   instructions: 'You are a research assistant. Search the web and summarize findings.',
   tools: [webSearchTool],
   maxSteps: 5,
@@ -819,7 +819,7 @@ import { agency } from '@framers/agentos';
 
 const team = agency({
   provider: 'openai',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   strategy: 'sequential',
   agents: {
     researcher: { instructions: 'List the factual claims that matter for the comparison, one per line.' },
@@ -880,16 +880,16 @@ const arxivTool = {
 const team = agency({
   agents: {
     researcher: {
-      provider: 'openai', model: 'gpt-4o',
+      provider: 'openai', model: 'gpt-6.2-sol',
       instructions: 'Find relevant research papers and data.',
       tools: [webSearchTool, arxivTool],
     },
     analyst: {
-      provider: 'openai', model: 'gpt-4o',
+      provider: 'openai', model: 'gpt-6.2-sol',
       instructions: 'Analyze the research and extract key insights.',
     },
     writer: {
-      provider: 'openai', model: 'gpt-4o',
+      provider: 'openai', model: 'gpt-6.2-sol',
       instructions: 'Write a clear, well-structured summary.',
       dependsOn: ['researcher', 'analyst'],
     },
