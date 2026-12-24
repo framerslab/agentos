@@ -104,7 +104,8 @@ augmentor.setHydeLlmCaller(async (systemPrompt, userPrompt) => {
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    max_tokens: 200,
+    max_completion_tokens: 200,
+    reasoning_effort: 'none',
   });
   return response.choices[0].message.content ?? '';
 });
