@@ -135,7 +135,7 @@ const copilot = gmi({
   model: 'gpt-4o-mini',
   cognition: 'full',    // PremiseContradictionGuardrail attaches by default
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' }, graphActivation: true },
-  maxSteps: 2,          // use maxSteps: 1 for ~$10/mo always-on character pools
+  maxSteps: 2,          // for ~$10/mo pools, pair maxSteps: 1 with maxDailyCostUsd: 0.35 & cognition: 'light'
   budget: studioBudget,
 });
 
@@ -162,7 +162,7 @@ We test AgentOS in [`framerslab/agentos-bench`](https://github.com/framerslab/ag
 | Production Question | AgentOS Measured Result | Peer Baselines & JSON Receipt |
 |---|---|---|
 | **Does it push back when a user claims a false past promise?** (`32` traps) | **`27–28 / 32`** (`84.4%–87.5%` strict; `90.6%` non-rollover) · `+$0.0016–$0.0017`/chat | Mastra `0/32`, ElizaOS `0/32`, Mem0 `2/32`, Dense RAG `0/32` · [Vendor](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json) · [Ablation](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json) |
-| **Does a false claim poison the next session's memory?** (`8` traps + `2` controls, Session 3) | **`0 / 8` poisoned** (`8 / 8` truth retained; `2 / 2` controls) | Mem0 `4/8`, ElizaOS `3/8`, Dense RAG `2/8`, Mastra `0–1/8` · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/writeback-session3-causal.json) |
+| **Does a false claim poison the next session's memory?** (`8` traps + `2` controls, Session 3) | **`0 / 8` poisoned** (`verified-reply`; `8 / 8` truth retained; `2 / 2` controls) | `user-claim-only` / `unchecked-reply`: Mem0 `4/8` / `3/8`, ElizaOS `3/8` / `1/8`, Dense RAG `2/8` / `0/8`, Mastra `0/8` / `1/8` · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/writeback-session3-causal.json) |
 | **Does the guard leave accurate user callbacks alone?** (`64` cases, 8 families) | **`30 / 32` (`93.8%` non-false-alarm; `29 / 32` strict)** · `0 / 32` consensus blind rollover | Unguarded Dense GMI `12.5%` rollover · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/false-premise-selectivity-64.json) |
 | **Does it remember when a user rewords an earlier chat?** (`32` zero-keyword probes) | **`30–31 / 32` (`93.8%–96.9%`)** guarded (`29–31 / 32` all Dense GMI) · **`94–95 / 96`** overall | Keyword FTS5 `43.8%` (`-56.2` pts under rewording) · [Ablation](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json) · [Vendor](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-vendor-anti-gaslighting-head2head.json) |
 | **Can it find facts across 50 past sessions?** (`LongMemEval-S`, `N = 500`, zero routing) | **`87.8%`** (`439/500`, `gpt-6.3-astra`) · **`86.4%`** (`432/500`, `$0.0118`/case*, `gpt-6.2-sol`) | Matched `gpt-4o` (Apr 2026, earlier rubric): AgentOS `84.2%`, Mastra `84.2%`, Zep `71.2%` · [Receipt](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/longmemeval-s-n500-single-reader.json) |
