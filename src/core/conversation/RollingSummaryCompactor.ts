@@ -1,4 +1,5 @@
 import type { ChatMessage, ModelCompletionOptions } from '../llm/providers/IProvider';
+import { OPENAI_SMALL_TEXT_MODEL, openAIReasoningRoom } from '../llm/providers/implementations/openaiModelFamilies';
 import type { ConversationMessage } from './ConversationMessage';
 // No runtime imports needed from ConversationMessage (type-only above).
 import { toolRoundBounds } from './toolRounds';
@@ -9,10 +10,14 @@ export interface RollingSummaryCompactionConfig {
    * Model id used for compaction.
    *
    * Note: model ids are provider-specific:
-   * - OpenAI provider: `gpt-4o-mini`
-   * - OpenRouter provider: `openai/gpt-4o-mini`
+   * - OpenAI provider: `gpt-6-luna`
+   * - OpenRouter provider: `openai/gpt-6-luna`
    *
    * Keep this cheap/fast by default; it runs occasionally.
+   *
+   * The default, `gpt-6-luna`, runs at low effort with room for its reasoning on top of `maxOutputTokens`. Any other id
+   * runs with the settings as given: a reasoning model counts its reasoning against `maxOutputTokens`, so size it for
+   * both.
    */
   modelId: string;
   /** Provider id override (optional). */
@@ -43,7 +48,10 @@ export interface RollingSummaryCompactionConfig {
    * kept tail. The limit counts messages, not tokens.
    */
   maxMessagesToSummarizePerPass: number;
-  /** Maximum output tokens for the compactor model. */
+  /**
+   * Maximum output tokens for the summary. The default model's call sends as many again, at least 1,024, for its
+   * reasoning; every other model's call sends this number.
+   */
   maxOutputTokens: number;
   /** Optional temperature for the compactor model. */
   temperature?: number;
@@ -75,7 +83,7 @@ export type RollingSummaryLlmCaller = (input: {
 
 export const DEFAULT_ROLLING_SUMMARY_COMPACTION_CONFIG: RollingSummaryCompactionConfig = {
   enabled: false,
-  modelId: 'gpt-4o-mini',
+  modelId: OPENAI_SMALL_TEXT_MODEL,
   cooldownMs: 60_000,
   headMessagesToKeep: 2,
   tailMessagesToKeep: 12,
@@ -438,6 +446,14 @@ export async function maybeCompactConversationMessages(params: {
   const systemPrompt = resolveSystemPrompt(params.systemPrompt);
   const userPrompt = `Update rolling memory.\n\nINPUT_JSON:\n${JSON.stringify(compactorInput, null, 2)}`;
 
+  // The default model reasons, and its reasoning counts against the cap: a summary cut short is no JSON object and would
+  // be stored as it stands. A model the host names gets the host's cap and no effort.
+  const maxOutputTokens = Math.max(64, config.maxOutputTokens);
+  const outputOptions =
+    config.modelId === DEFAULT_ROLLING_SUMMARY_COMPACTION_CONFIG.modelId
+      ? openAIReasoningRoom(config.modelId, maxOutputTokens)
+      : { maxTokens: maxOutputTokens };
+
   const raw = await params.llmCaller({
     providerId: config.providerId,
     modelId: config.modelId,
@@ -447,7 +463,7 @@ export async function maybeCompactConversationMessages(params: {
     ],
     options: {
       temperature: typeof config.temperature === 'number' ? config.temperature : 0.1,
-      maxTokens: Math.max(64, config.maxOutputTokens),
+      ...outputOptions,
       responseFormat: { type: 'json_object' },
     },
   });

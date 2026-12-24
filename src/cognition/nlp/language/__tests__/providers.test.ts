@@ -38,7 +38,7 @@ function chatCompletion(content: string | null, promptTokens = 1_000, completion
     id: 'chatcmpl-translate',
     object: 'chat.completion',
     created: 1,
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
     usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens },
   };
@@ -52,7 +52,7 @@ function serve(posts: Record<string, () => Response>): void {
   fetchMock.mockImplementation(async (url: unknown, init?: { method?: string }) => {
     const target = String(url);
     if ((init?.method ?? 'GET') === 'GET') {
-      return jsonResponse({ object: 'list', data: [{ id: 'gpt-4o-mini', object: 'model', created: 1, owned_by: 'openai' }] });
+      return jsonResponse({ object: 'list', data: [{ id: 'gpt-6-luna', object: 'model', created: 1, owned_by: 'openai' }] });
     }
     const handler = Object.entries(posts).find(([endpoint]) => target.endsWith(endpoint))?.[1];
     return handler ? handler() : jsonResponse({ error: { message: `unexpected POST ${target}`, type: 'invalid_request_error' } }, 404);
@@ -131,11 +131,24 @@ describe('OpenAITranslationProvider', () => {
     expect(res.providerId).toBe('openai_chat');
     const sent = posts();
     expect(sent).toHaveLength(1);
-    expect(sent[0].body.model).toBe('gpt-4o-mini');
+    expect(sent[0].body.model).toBe('gpt-6-luna');
+    expect(sent[0].body.reasoning_effort).toBe('low');
     expect(JSON.stringify(sent[0].body.messages)).toContain('from en to es');
-    // gpt-4o-mini: 1,000 x $0.15 + 500 x $0.60 per 1M tokens.
+    // gpt-6-luna: 1,000 x $0.10 + 500 x $0.50 per 1M tokens.
     const usage = (res.providerMetadata as { usage?: { costUSD?: number } }).usage;
-    expect(usage?.costUSD).toBeCloseTo(0.00045, 9);
+    expect(usage?.costUSD).toBeCloseTo(0.00035, 9);
+  });
+
+  it('runs a model the host names at its own default effort', async () => {
+    serve({ '/chat/completions': () => jsonResponse(chatCompletion('Hola, mundo.')) });
+    const provider = new OpenAITranslationProvider('openai_chat', { apiKey: 'test-openai-key', model: 'gpt-6.2-sol' });
+    await provider.initialize();
+
+    await provider.translate('Hello, world.', 'en', 'es');
+
+    const [sent] = posts();
+    expect(sent.body.model).toBe('gpt-6.2-sol');
+    expect(sent.body).not.toHaveProperty('reasoning_effort');
   });
 });
 
@@ -254,7 +267,7 @@ describe('LanguageService with the providers', () => {
     const res = await svc.maybeTranslateForDisplay('Hello, world.', 'en', 'es');
 
     expect(res?.output).toBe('Hola, mundo.');
-    expect((res?.providerMetadata as { usage?: { costUSD?: number } } | undefined)?.usage?.costUSD).toBeCloseTo(0.00045, 9);
+    expect((res?.providerMetadata as { usage?: { costUSD?: number } } | undefined)?.usage?.costUSD).toBeCloseTo(0.00035, 9);
   });
 
   it('sends a configured DeepL key in the Authorization header', async () => {
