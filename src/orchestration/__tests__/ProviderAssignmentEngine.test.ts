@@ -24,7 +24,7 @@ describe('ProviderAssignmentEngine', () => {
       expect(assignments).toHaveLength(2);
       expect(assignments[0]).toMatchObject({
         provider: 'openai',
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
       });
       expect(assignments[1]).toMatchObject({
         provider: 'anthropic',
