@@ -89,7 +89,7 @@ export class OpenAITranslationProvider implements ITranslationProvider {
         model: this.params.model || OPENAI_SMALL_TEXT_MODEL,
         // The default model reasons before a hard answer unless told not to, and a translation gains nothing from long
         // reasoning, which bills as output.
-        ...((this.params.model || OPENAI_SMALL_TEXT_MODEL) === OPENAI_SMALL_TEXT_MODEL ? { effort: 'low' } : {}),
+        ...((this.params.model || OPENAI_SMALL_TEXT_MODEL).split(/[:/]/).includes(OPENAI_SMALL_TEXT_MODEL) ? { effort: 'low' } : {}),
         apiKey: this.params.apiKey,
         ...(baseUrl ? { baseUrl } : {}),
         system,

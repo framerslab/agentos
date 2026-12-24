@@ -330,7 +330,7 @@ export class StructuredOutputManager implements IStructuredOutputManager {
       // against the cap, so on it the call asks for low effort and adds room. Any other model gets the cap as given.
       ...(options.maxTokens === undefined
         ? {}
-        : modelId === OPENAI_GENERAL_TEXT_MODEL
+        : modelId.split(/[:/]/).includes(OPENAI_GENERAL_TEXT_MODEL)
           ? openAIReasoningRoom(modelId, options.maxTokens)
           : { maxTokens: options.maxTokens }),
     };

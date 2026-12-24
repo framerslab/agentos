@@ -72,8 +72,11 @@ function requestyReasoningEffort(modelId: string, options: ModelCompletionOption
 /**
  * Leaves out what OpenAI's Chat Completions refuses with HTTP 400: on a GPT-6 model `temperature`, `top_p`, `stop` and
  * the sampling penalties, and on an earlier reasoning model `temperature` and `top_p` once the call names an effort.
- * Requesty sends an `openai/` id through that endpoint, and its reference does not say that it drops them. Runs after
- * custom parameters have selected the final model.
+ * Requesty's reference says an `openai/` id goes through that endpoint and does not say that it drops them, so they
+ * are left out here. Its model list gives these models tool calls and its reasoning page a `max` effort on this
+ * endpoint, neither of which OpenAI's own Chat Completions takes, so Requesty may serve them from the Responses API:
+ * `max_tokens` and function tools are sent on that reading. Neither reading is verified by a call (2026-12-24). Runs
+ * after custom parameters have selected the final model.
  */
 function omitUnsupportedOpenAIControls(payload: Record<string, unknown>): void {
   if (typeof payload.model !== 'string') return;
