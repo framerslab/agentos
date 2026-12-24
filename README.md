@@ -132,7 +132,7 @@ const copilot = gmi({
   name: 'Support Copilot',
   instructions: 'You are a concise, factual account specialist.',
   provider: 'openai',
-  model: 'gpt-4o-mini',
+  model: 'gpt-6-luna',
   cognition: 'full',    // PremiseContradictionGuardrail attaches by default
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' }, graphActivation: true },
   maxSteps: 2,          // for ~$10/mo pools, pair maxSteps: 1 with maxDailyCostUsd: 0.35 & cognition: 'light'
