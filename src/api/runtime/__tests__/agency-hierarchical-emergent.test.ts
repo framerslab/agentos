@@ -278,6 +278,8 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     // Both gateways serve OpenAI's models by their bare names.
     ['an Opper agency that names gpt-6-luna, on Opper', 'opper', 'gpt-6-luna', 'gpt-6-luna', 'opper'],
     ['a LiteLLM agency that names gpt-6-luna, on LiteLLM', 'litellm', 'gpt-6-luna', 'gpt-6-luna', 'litellm'],
+    // Any other small model an agency on a gateway names goes to its own vendor, as it did.
+    ['an Opper agency that names gpt-4o-mini, on OpenAI', 'opper', 'gpt-4o-mini', 'gpt-4o-mini', 'openai'],
     // The OpenAI default before gpt-6-luna: a caller that still names it reaches OpenAI.
     ['an Anthropic agency that names gpt-4o-mini, on OpenAI', 'anthropic', 'gpt-4o-mini', 'gpt-4o-mini', 'openai'],
   ])('runs the judge of %s', async (_name, provider, judgeModel, expected, on) => {

@@ -117,14 +117,17 @@ function defaultJudgeModelFor(provider: string | undefined): string | undefined 
  * 'openai', not 'anthropic').
  *
  * Returns undefined when the model is not one of the small-model defaults,
- * and when the agency runs on a gateway that serves such a model by its bare
- * name, so the caller falls back to the agency provider.
+ * so the caller falls back to the agency provider. `gpt-6-luna` on an agency
+ * that runs on Opper or LiteLLM stays there too: before it became the OpenAI
+ * default it matched nothing here and ran on the agency's gateway, which
+ * serves it by its bare name.
  */
 function judgeProviderFor(judgeModel: string | undefined, agencyProvider: string | undefined): string | undefined {
-  if (!judgeModel || agencyProvider === 'opper' || agencyProvider === 'litellm') return undefined;
+  if (!judgeModel) return undefined;
+  if (judgeModel === OPENAI_SMALL_TEXT_MODEL) return agencyProvider === 'opper' || agencyProvider === 'litellm' ? undefined : 'openai';
   // gpt-4o-mini was the OpenAI default before gpt-6-luna: a caller that still
   // names it reaches OpenAI.
-  if (judgeModel === OPENAI_SMALL_TEXT_MODEL || judgeModel === 'gpt-4o-mini') return 'openai';
+  if (judgeModel === 'gpt-4o-mini') return 'openai';
   // claude-haiku-4-5-20251001 was the Anthropic default before
   // claude-haiku-5-5: a caller that still names it reaches Anthropic.
   if (judgeModel === 'claude-haiku-5-5' || judgeModel === 'claude-haiku-4-5-20251001') return 'anthropic';
