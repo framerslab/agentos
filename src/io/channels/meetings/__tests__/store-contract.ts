@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { FakeClock } from '../stores/memory.js';
 import { DuplicateIdempotencyKeyError, FencedError, type IRunStore, type IJobStore, type ITranscriptStore, type IEventStore, type IOutbox, type OutboxDelivery } from '../stores/types.js';
-import type { MeetingRunRecord } from '../types.js';
+import { contentFreeRun, type MeetingRunRecord } from '../types.js';
 
 /** The stores one contract case runs against, made fresh for each case, and how to close them. */
 export interface ContractStores {
@@ -298,6 +298,18 @@ export function meetingStoreContract(name: string, make: () => Promise<ContractS
         expect(cleared?.leaveCommandedAt).toBe(5);
         expect(cleared?.captureSuspendedAt).toBeUndefined();
         expect(cleared?.aloneSince).toBeUndefined();
+      });
+      it("keeps a run's rule for a participant's stop through its updates and on its content-free row, and answers none for a run sent without one", async () => {
+        const r = stores.runs;
+        const run: MeetingRunRecord = { runId: 'r1', ownerRef: 'a', providerName: 'mock', platform: 'google_meet', state: 'in_call', keep: 'account', meetingUrl: 'u', botName: 'b', notice: { text: 'n', version: '1', lateArrivalText: 's' }, stopPhrase: 'stop', limits: { waitingRoomMs: 1, aloneMs: 1, totalMs: 1 }, requestedAt: 0, joinAt: 0, billedSeconds: 0 };
+        await r.insert({ ...run, onParticipantStop: 'leave' });
+        await r.insert({ ...run, runId: 'r2' });
+        expect((await r.update('r1', { state: 'leaving' }, 'in_call'))?.onParticipantStop).toBe('leave');
+        await r.update('r2', { state: 'leaving' }, 'in_call');
+        expect((await r.get('r1'))?.onParticipantStop).toBe('leave');
+        expect((await r.get('r2'))?.onParticipantStop).toBeUndefined();
+        await r.replace({ ...contentFreeRun((await r.get('r1'))!), state: 'done', doneAt: 9 });
+        expect(await r.get('r1')).toMatchObject({ state: 'done', botName: '', onParticipantStop: 'leave' });
       });
       it('decides an updateWith patch on the row as the store holds it, and writes nothing when the patch is none', async () => {
         const r = stores.runs;

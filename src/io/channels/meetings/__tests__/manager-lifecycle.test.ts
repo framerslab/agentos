@@ -4,8 +4,8 @@ import { COMPLETION_HOOK_LEASE_MS } from '../MeetingManager.js';
 import { FencedError } from '../stores/types.js';
 import { MockMeetingBotProvider, mockEventContext } from '../providers/mock.js';
 
-async function joined(h: ReturnType<typeof harness>, key = 'k1', keep: 'none' | 'account' = 'none') {
-  const r = await h.manager.sendBot({ ...h.request, idempotencyKey: key, keep });
+async function joined(h: ReturnType<typeof harness>, key = 'k1', keep: 'none' | 'account' = 'none', onParticipantStop?: 'purge' | 'leave') {
+  const r = await h.manager.sendBot({ ...h.request, idempotencyKey: key, keep, onParticipantStop });
   const runId = r.ok ? r.run.runId : '';
   await h.manager.tick();
   await h.report(runId, 'joining');
@@ -69,6 +69,67 @@ describe('the stop command and the purge sequence', () => {
     await restarted.tick();
     expect(await h.stores.runs.get(purged)).toMatchObject({ state: 'done', reason: 'stopped_by_owner', botName: '' });
     expect(await h.stores.runs.get(leaving)).toMatchObject({ state: 'done', reason: 'stopped_by_owner' });
+  });
+});
+
+describe("a participant's stop on a run sent to leave and keep", () => {
+  it('keeps what was said up to the stop, the words still on their way to the transcript included, and takes nothing once the bot has left', async () => {
+    const h = harness();
+    const runId = await joined(h, 'k1', 'account', 'leave');
+    const purged: string[] = [];
+    h.manager.addPurgeHook(async (id) => { purged.push(id); });
+    const sink = h.manager.transcriptSink(runId);
+    await sink.appendNext({ runId, at: 1, text: 'said before the stop' });
+    await h.report(runId, 'chat_message', { text: 'stop taking notes', sender: 'Sam' });
+    // capture is closed, so no later sound is heard; the transcriber still held the sentence being said when it closed
+    expect(h.provider.commands.get(runId)?.slice(1)).toEqual([{ name: 'suspendCapture' }, { name: 'leave', reason: 'stopped_by_participant' }]);
+    expect(await sink.appendNext({ runId, at: 2, text: 'being said when the stop came' })).toMatchObject({ seq: 2 });
+    await h.report(runId, 'left', { reason: 'stopped_by_participant', seconds: 90 });
+    await h.report(runId, 'done', { seconds: 90 });
+    expect(await sink.appendNext({ runId, at: 3, text: 'after the bot left' })).toBeUndefined();
+    expect((await h.stores.transcript.read(runId, 0)).map((turn) => turn.text)).toEqual(['said before the stop', 'being said when the stop came']);
+    const run = await h.stores.runs.get(runId);
+    expect(run).toMatchObject({ state: 'done', reason: 'stopped_by_participant', keep: 'account', onParticipantStop: 'leave', botName: "Dana's notes", billedSeconds: 90 });
+    expect(run?.purgedAt).toBeUndefined();
+    expect(purged).toEqual([]);
+    expect(h.seen.map((e) => e.type)).not.toContain('bot:purged');
+    // who asked stays with the kept chat
+    expect((await h.stores.events.read(runId, 0)).find((e) => e.type === 'bot:chat_message')?.data).toEqual({ text: 'stop taking notes', sender: 'Sam', stop: true });
+    expect(h.entitlement.settled).toEqual([['res-1', 90]]);
+    expect(h.rooms.deleted).toEqual([`bot-${runId}`]);
+  });
+  it('ends with nothing on a run that keeps nothing', async () => {
+    const h = harness();
+    const runId = await joined(h, 'k1', 'none', 'leave');
+    await h.manager.transcriptSink(runId).appendNext({ runId, at: 1, text: 'said before the stop' });
+    await h.report(runId, 'chat_message', { text: 'stop taking notes', sender: 'Sam' });
+    await h.report(runId, 'left', { reason: 'stopped_by_participant', seconds: 30 });
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', reason: 'stopped_by_participant', botName: '', stopPhrase: '' });
+    expect(await h.stores.transcript.read(runId, 0)).toEqual([]);
+    expect((await h.stores.events.read(runId, 0)).find((e) => e.type === 'bot:chat_message')).toMatchObject({ purged: true });
+  });
+  it('is still deleted whole when its owner deletes it, after the stop and while the bot is on its way out', async () => {
+    const h = harness();
+    const kept = await joined(h, 'k1', 'account', 'leave');
+    await h.manager.transcriptSink(kept).appendNext({ runId: kept, at: 1, text: 'said before the stop' });
+    await h.report(kept, 'chat_message', { text: 'stop taking notes', sender: 'Sam' });
+    await h.report(kept, 'left', { reason: 'stopped_by_participant', seconds: 30 });
+    expect(await h.manager.purgeRun(kept)).toBe(true);
+    expect(await h.stores.transcript.read(kept, 0)).toEqual([]);
+    expect(await h.stores.runs.get(kept)).toMatchObject({ state: 'done', onParticipantStop: 'leave', purgedAt: expect.any(Number) });
+    const leaving = await joined(h, 'k2', 'account', 'leave');
+    await h.report(leaving, 'chat_message', { text: 'stop taking notes', sender: 'Sam' });
+    expect(await h.manager.purgeRun(leaving, 'stopped_by_owner')).toBe(true);
+    expect((await h.stores.runs.get(leaving))?.state).toBe('purging');
+  });
+  it("closes capture before the leave when the host carries a participant's stop with leaveBot, and only then", async () => {
+    const h = harness();
+    const byLink = await joined(h, 'k1', 'account', 'leave');
+    await h.manager.leaveBot(byLink, 'stopped_by_participant');
+    expect(h.provider.commands.get(byLink)?.slice(1)).toEqual([{ name: 'suspendCapture' }, { name: 'leave', reason: 'stopped_by_participant' }]);
+    const byOwner = await joined(h, 'k2', 'account', 'leave');
+    await h.manager.leaveBot(byOwner, 'stopped_by_owner');
+    expect(h.provider.commands.get(byOwner)?.slice(1)).toEqual([{ name: 'leave', reason: 'stopped_by_owner' }]);
   });
 });
 
@@ -961,6 +1022,16 @@ describe('the completion hook', () => {
     await h.manager.tick();
     expect((await h.stores.runs.get(requestedId))?.state).toBe('failed');
     expect(calls).toEqual([]);
+  });
+
+  it('runs for a run the stop phrase left, with the turns the stop kept', async () => {
+    const calls: Array<[string, string[]]> = [];
+    const h = harness({ beforeComplete: async (run, turns) => void calls.push([run.runId, turns.map((turn) => turn.text)]) });
+    const runId = await joined(h, 'k1', 'account', 'leave');
+    await h.manager.transcriptSink(runId).appendNext({ runId, at: 1, text: 'said before the stop' });
+    await h.report(runId, 'chat_message', { text: 'stop taking notes', sender: 'Sam' });
+    await h.report(runId, 'left', { reason: 'stopped_by_participant', seconds: 30 });
+    expect(calls).toEqual([[runId, ['said before the stop']]]);
   });
 
   it('runs once when the cleanup after it fails and is tried again, and the run still ends done', async () => {
