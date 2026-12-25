@@ -934,12 +934,17 @@ export function resolveMoodMedia(
   if (pool.length > 0) {
     const rankedFallback = sortCandidates(pool, preferredKinds, query.intensity, projectedUrls);
     const fallbackAsset = rankedFallback[0]!;
+    const fallbackAnchor = padAnchorOf(fallbackAsset);
+    const fallbackPadDist =
+      queryPad && fallbackAnchor
+        ? Number(padDistance(queryPad, fallbackAnchor).toFixed(4))
+        : null;
     return {
       asset: fallbackAsset,
       matchReason: 'neutral_fallback',
       requestedMood: rawRequestedMood || null,
       resolvedMood: fallbackAsset.mood,
-      padDistance: neutralPadDist,
+      padDistance: fallbackPadDist,
       fallbackChain: buildFallbackChain(fallbackAsset, rankedFallback.slice(1), neutralResolved, excludeUrls),
       missingRequestedMood: Boolean(rawRequestedMood && rawRequestedMood !== fallbackAsset.mood),
     };

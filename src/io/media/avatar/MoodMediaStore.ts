@@ -31,12 +31,11 @@ export interface MoodMediaStoreOptions {
   allowDataUrls?: boolean;
 }
 
-interface StoredManifestRow {
-  character_id: string;
-  manifest_version: number;
-  identity_version: string | null;
-  mood_aliases_json: string | null;
-  updated_at: string;
+interface JoinedStoredRow extends StoredRow {
+  header_character_id: string | null;
+  header_manifest_version: number | null;
+  header_identity_version: string | null;
+  header_mood_aliases_json: string | null;
 }
 
 interface StoredRow {
@@ -338,16 +337,22 @@ export class MoodMediaStore {
   async getManifest(characterId: string): Promise<MoodMediaManifest | null> {
     await this.ensureSchema();
     const cid = characterId.trim();
-    const [header, rows] = await Promise.all([
-      this.adapter.get<StoredManifestRow>(
-        `SELECT * FROM ${AVATAR_MOOD_MANIFESTS_TABLE} WHERE character_id = ?`,
-        [cid],
-      ),
-      this.adapter.all<StoredRow>(
-        `SELECT * FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ? ORDER BY is_neutral DESC, mood ASC, asset_id ASC`,
-        [cid],
-      ),
-    ]);
+    // Read manifest header and asset rows in one single statement so SQLite and
+    // PostgreSQL MVCC evaluate both against the exact same committed snapshot.
+    const rows = await this.adapter.all<JoinedStoredRow>(
+      `SELECT
+        a.*,
+        m.character_id AS header_character_id,
+        m.manifest_version AS header_manifest_version,
+        m.identity_version AS header_identity_version,
+        m.mood_aliases_json AS header_mood_aliases_json
+      FROM ${AVATAR_MOOD_MEDIA_TABLE} a
+      LEFT JOIN ${AVATAR_MOOD_MANIFESTS_TABLE} m
+        ON m.character_id = a.character_id
+      WHERE a.character_id = ?
+      ORDER BY a.is_neutral DESC, a.mood ASC, a.asset_id ASC`,
+      [cid],
+    );
     if (!rows || rows.length === 0) return null;
 
     const neutralRow =
@@ -356,13 +361,14 @@ export class MoodMediaStore {
       rows[0]!;
     const neutralAsset = rowToAsset(neutralRow);
     const entries = rows.map(rowToAsset);
-    const moodAliases = parseJson<Record<string, string>>(header?.mood_aliases_json ?? null);
+    const hasHeader = neutralRow.header_character_id !== null && neutralRow.header_character_id !== undefined;
+    const moodAliases = parseJson<Record<string, string>>(neutralRow.header_mood_aliases_json ?? null);
 
     return {
       characterId: neutralRow.character_id,
-      version: header?.manifest_version ?? neutralRow.manifest_version ?? 1,
-      identityVersion: header
-        ? (header.identity_version ?? undefined)
+      version: neutralRow.header_manifest_version ?? neutralRow.manifest_version ?? 1,
+      identityVersion: hasHeader
+        ? (neutralRow.header_identity_version ?? undefined)
         : (neutralRow.identity_version ?? undefined),
       neutralAsset,
       entries,

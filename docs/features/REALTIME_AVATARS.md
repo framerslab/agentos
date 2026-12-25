@@ -123,11 +123,18 @@ const catalog = inspectMoodMediaCatalog(manifest!);
 - **Live agent bindings:** `getAvatarBindings()` derives live `emotion`, `intensity`, `stress`, and `anger` from PAD values supplied via `setAvatarBindingOverrides({ pad })` (not from static avatar configuration). Automatic `activeMedia` selection also requires usable configured media on the agent (such as `avatar.moodMedia` or `avatar.identityPackage`):
 
 ```typescript
-const a = agent({
-  avatar: { enabled: true, moodMedia: manifest },
-});
-a.setAvatarBindingOverrides({
-  pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
-});
-const bindings = a.getAvatarBindings();
+if (manifest) {
+  const a = agent({
+    avatar: {
+      enabled: true,
+      runtimeMode: 'video_loop',
+      anchors: { neutralPortrait: manifest.neutralAsset.url },
+      moodMedia: manifest,
+    },
+  });
+  a.setAvatarBindingOverrides({
+    pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
+  });
+  const bindings = a.getAvatarBindings();
+}
 ```
