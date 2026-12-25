@@ -349,6 +349,25 @@ describe('a stop by which the platform revoked what the run took, on a run that 
     expect(owner.seen.filter((e) => e.type === 'bot:stop_command').map((e) => e.data)).toEqual([{ sender: 'Sam' }]);
   });
 
+  it('tells them that also when an earlier deletion of the run sent its own event and failed before its end', async () => {
+    let down = false;
+    const h = harness({
+      destinationsFor: async () => {
+        if (down) throw new Error('the destinations are down');
+        return [];
+      },
+    });
+    const runId = await ended(h, 'account');
+    down = true;
+    await expect(h.manager.purgeRun(runId)).rejects.toThrow('the destinations are down');
+    down = false;
+    h.clock.advance(1_000);
+    const revoked = mockEventContext(runId, 'stop_command', { revoked: true }, h.clock.now(), h.provider.tokenOf(runId));
+    expect(await h.manager.processProviderEvent('mock', revoked)).toEqual({ accepted: true, applied: 1 });
+    expect(await h.manager.processProviderEvent('mock', revoked)).toEqual({ accepted: true, applied: 0 });
+    expect(h.seen.filter((e) => e.type === 'bot:purged').map((e) => e.data)).toEqual([{ reason: 'deleted' }, { reason: 'deleted', revoked: true }]);
+  });
+
   it('empties the content deliveries that a manager which does not scrub them left for a run kept nowhere', async () => {
     const h = harness({ scrubUnkeptOutbox: false, destinationsFor: async () => ['hook-1'] });
     const runId = await ended(h, 'none');
