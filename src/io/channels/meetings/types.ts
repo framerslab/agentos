@@ -2,8 +2,9 @@
  * @module channels/meetings/types
  *
  * The meeting-participant channel's types: a bot that joins a meeting as a
- * listener on a person's behalf, posts a notice, and leaves and purges on a
- * stop. The manager ({@link MeetingManager}) owns the run's life; a provider
+ * listener on a person's behalf, posts a notice, and leaves on a participant's
+ * stop, deleting what it took unless the run was sent to keep it. The manager
+ * ({@link MeetingManager}) owns the run's life; a provider
  * ({@link IMeetingBotProvider}) owns one way of joining.
  */
 
@@ -75,6 +76,17 @@ export type MeetingLeaveReason =
   | 'permission_denied'
   | 'stt_failed'
   | 'crashed';
+
+/**
+ * What a participant's stop does to a run. Under either the capture closes at once and the bot leaves.
+ *
+ * - `purge`: everything the run took is deleted behind the fence, whatever its `keep`.
+ * - `leave`: the run ends as any run its owner ends. It keeps what its `keep` says, up to the stop: a run kept nowhere
+ *   ends with nothing.
+ *
+ * The host's notice tells the participants which of the two it is, so the rule is fixed when the run is sent.
+ */
+export type ParticipantStop = 'purge' | 'leave';
 
 /** Reasons that are never billed, whatever else happened. */
 export const UNBILLED_REASONS: ReadonlySet<MeetingLeaveReason> = new Set<MeetingLeaveReason>([
@@ -237,6 +249,8 @@ export interface MeetingRunRecord {
   botName: string;
   notice: MeetingNotice;
   stopPhrase: string;
+  /** What a participant's stop does to the run, as it was sent; absent, `purge`. Never changed after the send. */
+  onParticipantStop?: ParticipantStop;
   limits: MeetingRunLimits;
   idempotencyKey?: string;
   /** The transcriber the run uses, named in the notice (a provider id). */
@@ -322,8 +336,9 @@ export interface MeetingRunRecord {
 
 /**
  * The terminal, content-free form of a run: ids, the provider's connection reference, platform, times, reason, seconds,
- * the notice version and the consent record. It keeps the usage evidence too (the last usage report's receipt and source
- * times, the reported total and the last report's time), so a run ended at its last usage can be checked after it is over.
+ * the notice version, the rule for a participant's stop and the consent record. It keeps the usage evidence too (the last
+ * usage report's receipt and source times, the reported total and the last report's time), so a run ended at its last
+ * usage can be checked after it is over.
  */
 export function contentFreeRun(run: MeetingRunRecord): MeetingRunRecord {
   return {
@@ -338,6 +353,7 @@ export function contentFreeRun(run: MeetingRunRecord): MeetingRunRecord {
     botName: '',
     notice: { text: '', version: run.notice.version, lateArrivalText: '' },
     stopPhrase: '',
+    onParticipantStop: run.onParticipantStop,
     limits: run.limits,
     idempotencyKey: run.idempotencyKey,
     requestedAt: run.requestedAt,
@@ -463,7 +479,11 @@ export interface NormalizedMeetingEvent {
     seconds?: number;
     /** A chat message's text. */
     text?: string;
-    /** Who sent a chat message or a stop command. */
+    /**
+     * Who sent a chat message or a stop command, as the platform shows the name. The host's handlers get it on
+     * `bot:chat_message` (with `stop: true` when the message is the run's stop phrase) and on `bot:stop_command`, before
+     * the run leaves or is purged.
+     */
     sender?: string;
     /** The provider's reference for a participant who joined or left. */
     participantRef?: string;
@@ -488,6 +508,8 @@ export interface SendBotRequest {
   joinAt?: number;
   notice: MeetingNotice;
   stopPhrase: string;
+  /** What a participant's stop does to the run, which the notice must state. Absent: `purge`. */
+  onParticipantStop?: ParticipantStop;
   limits?: Partial<MeetingRunLimits>;
   idempotencyKey?: string;
   transcriber?: string;
