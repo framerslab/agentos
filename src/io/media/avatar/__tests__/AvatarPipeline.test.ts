@@ -1074,7 +1074,8 @@ describe('AvatarPipeline caller-owned options', () => {
       expect(exprSmirk?.url).toBe('https://cdn.example.com/shared-smirk.gif');
       expect(emoteSmirk?.url).toBe('https://cdn.example.com/shared-smirk.gif');
       expect(exprSmirk?.driftScore).toBe(0.92);
-      expect(emoteSmirk?.driftScore).toBe(0.77);
+      // animated_emotes skips drift checking, so sharing a URL with expression:smirk must not copy its score
+      expect(emoteSmirk?.driftScore).toBeUndefined();
     });
   });
 });
