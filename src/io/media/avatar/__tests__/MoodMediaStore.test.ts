@@ -119,6 +119,12 @@ describe('MoodMediaStore', () => {
         },
         {
           kind: 'image',
+          mood: 'neutral',
+          url: 'https://cdn.example.com/lydia/neutral.webp',
+          intensityRange: [0.5, 1],
+        },
+        {
+          kind: 'image',
           mood: 'happy',
           url: 'https://cdn.example.com/lydia/happy-mild.webp',
           intensityRange: [0, 0.4],
@@ -138,7 +144,10 @@ describe('MoodMediaStore', () => {
     const happyEntries = loaded!.entries.filter((e) => e.mood === 'happy');
     expect(happyEntries).toHaveLength(2);
     expect(new Set(happyEntries.map((e) => e.id)).size).toBe(2);
-    expect(loaded!.entries.filter((e) => e.mood === 'neutral')).toHaveLength(1);
+    // Exact repeat of neutralAsset deduplicates, while neutral variant with a distinct intensityRange is kept
+    const neutralEntries = loaded!.entries.filter((e) => e.mood === 'neutral');
+    expect(neutralEntries).toHaveLength(2);
+    expect(neutralEntries.some((e) => e.intensityRange?.[0] === 0.5 && e.intensityRange?.[1] === 1)).toBe(true);
 
     // Consecutive upsertAsset calls without explicit IDs also keep distinct variants
     await store.upsertAsset('lydia-variants', {

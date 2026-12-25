@@ -211,6 +211,9 @@ export class MoodMediaStore {
     const seenIds = new Set<string>();
 
     const neutralUrl = manifest.neutralAsset.url.trim();
+    const neutralRangeKey = manifest.neutralAsset.intensityRange
+      ? `${manifest.neutralAsset.intensityRange[0]},${manifest.neutralAsset.intensityRange[1]}`
+      : '';
     const neutralId = stableAssetId(characterId, manifest.neutralAsset, true);
     assertStorableUrl(neutralUrl, this.allowDataUrls);
     if (manifest.neutralAsset.posterUrl) {
@@ -226,11 +229,15 @@ export class MoodMediaStore {
     for (const entry of manifest.entries) {
       const normalizedMood = entry.mood.trim().toLowerCase() || 'neutral';
       const trimmedUrl = entry.url.trim();
-      // Deduplicate when `entries` repeats the neutral asset (with or without explicit id).
+      const entryRangeKey = entry.intensityRange
+        ? `${entry.intensityRange[0]},${entry.intensityRange[1]}`
+        : '';
+      // Deduplicate only when `entries` repeats the exact same neutral asset (same kind, URL, and intensityRange).
       if (
         normalizedMood === 'neutral' &&
         entry.kind === manifest.neutralAsset.kind &&
         trimmedUrl === neutralUrl &&
+        entryRangeKey === neutralRangeKey &&
         (!entry.id || entry.id.trim() === neutralId)
       ) {
         continue;
