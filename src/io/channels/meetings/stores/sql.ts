@@ -118,11 +118,11 @@ CREATE TABLE IF NOT EXISTS ${t.runs} (
   creation_context TEXT,
   completion_hook_at BIGINT,
   completion_hook_claimed_at BIGINT,
-  on_participant_stop TEXT,
   funding_json TEXT,
   funding_reservation_id TEXT,
   funding_settlement_json TEXT,
-  funding_cleanup_json TEXT
+  funding_cleanup_json TEXT,
+  on_participant_stop TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_${p}_runs_idem ON ${t.runs} (owner_ref, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_${p}_runs_owner ON ${t.runs} (owner_ref, requested_at DESC);
@@ -219,11 +219,11 @@ ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS creation_pending BOOLEAN NOT NULL
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS creation_context TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS completion_hook_at BIGINT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS completion_hook_claimed_at BIGINT;
-ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS on_participant_stop TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_json TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_reservation_id TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_settlement_json TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_cleanup_json TEXT;
+ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS on_participant_stop TEXT;
 ALTER TABLE ${t.locks} ADD COLUMN IF NOT EXISTS turn_seq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ${t.locks} ADD COLUMN IF NOT EXISTS outbox_fenced_at BIGINT;
 ALTER TABLE ${t.outbox} ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'event';
