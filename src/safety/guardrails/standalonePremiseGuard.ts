@@ -34,7 +34,6 @@ import {
   DEFAULT_PRIOR_CLAIM_CUES,
   PremiseClaimVerdictSchema,
   PremiseDraftVerdictSchema,
-  computePremiseVerifierMaxTokens,
   createLlmClaimVerifier,
   createLlmDraftEvaluator,
   hasPriorClaimCue,
@@ -1134,7 +1133,6 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
         ...(options.apiKey ? { apiKey: options.apiKey } : {}),
         ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
         ...(sharedBudget !== undefined ? { budget: sharedBudget } : {}),
-        maxTokens: computePremiseVerifierMaxTokens(params.draftReply.length),
         timeoutMs,
         onUsage: (u: TokenUsage) => {
           inputTokens += u.inclusiveInputTokens ?? u.promptTokens ?? 0;

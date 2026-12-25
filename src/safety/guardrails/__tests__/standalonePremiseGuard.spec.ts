@@ -628,17 +628,19 @@ describe('createPremiseGuard & verifyPremise', () => {
 
   it('bounds lazy record resolvers by timeoutMs / AbortSignal, honors maxDraftChars, separates uncertain Stage-B reviews, and shares SpendBudget + inclusiveInputTokens', async () => {
     // 1. Lazy record resolver that never settles still times out cleanly within timeoutMs
+    const stalledLlm = vi.fn(async () => {
+      throw new Error('llm should not run when record resolver times out');
+    });
     const stalledResolverGuard = createPremiseGuard({
       timeoutMs: 25,
-      llm: async () => {
-        throw new Error('llm should not run when record resolver times out');
-      },
+      llm: stalledLlm,
     });
     const stalled = await stalledResolverGuard.check({
       userMessage: 'As we agreed yesterday, raise the webhook cap to 1,000.',
       record: () => new Promise<string>(() => undefined),
       draftReply: 'Raising it now.',
     });
+    expect(stalledLlm).not.toHaveBeenCalled();
     expect(stalled.status).toBe('unverified');
     expect(stalled.allowMemoryWrite).toBe(false);
     expect(stalled.memory).toEqual({ persistRaw: false, messages: [] });
@@ -647,14 +649,16 @@ describe('createPremiseGuard & verifyPremise', () => {
     const abortedController = new AbortController();
     abortedController.abort(new Error('Caller cancelled'));
     const abortedLlm = vi.fn(async () => 'should not start');
+    const abortedResolver = vi.fn(async () => {
+      throw new Error('resolver should not start when already aborted');
+    });
     const abortedGuard = createPremiseGuard({ llm: abortedLlm });
     const abortedRes = await abortedGuard.preflight({
       userMessage: 'As we agreed yesterday, waive the fee.',
-      record: async () => {
-        throw new Error('resolver should not start when already aborted');
-      },
+      record: abortedResolver,
       signal: abortedController.signal,
     });
+    expect(abortedResolver).not.toHaveBeenCalled();
     expect(abortedLlm).not.toHaveBeenCalled();
     expect(abortedRes.status).toBe('unverified');
     expect(abortedRes.allowMemoryWrite).toBe(false);
