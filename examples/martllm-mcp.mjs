@@ -36,10 +36,18 @@
 //     MARTLLM_MCP_ARGS='{"model":"black-forest-labs/flux-2-dev","prompt":"a red bicycle on a beach"}' \
 //     node examples/martllm-mcp.mjs
 
+import { randomUUID } from 'node:crypto';
 import { AgentOS } from '../dist/index.js';
 import { createTestAgentOSConfig } from '../dist/core/config/AgentOSConfig.js';
 
-const REQUEST_TIMEOUT_MS = Number(process.env.MARTLLM_MCP_TIMEOUT_MS ?? 30000);
+// Per-request deadline in milliseconds. A value that is not a positive whole
+// number is refused here, before any request, instead of failing every fetch.
+const timeoutText = process.env.MARTLLM_MCP_TIMEOUT_MS ?? '30000';
+const REQUEST_TIMEOUT_MS = Number(timeoutText);
+if (!Number.isSafeInteger(REQUEST_TIMEOUT_MS) || REQUEST_TIMEOUT_MS <= 0) {
+  console.error(`MARTLLM_MCP_TIMEOUT_MS must be a positive whole number of milliseconds; got ${timeoutText}`);
+  process.exit(1);
+}
 const apiKey = process.env.MARTLLM_API_KEY;
 const MCP_URL = apiKey ? 'https://api.martllm.com/mcp' : 'https://api.martllm.com/mcp/public';
 
@@ -112,7 +120,8 @@ async function mcpRequest(method, params) {
     throw new Error(`MartLLM MCP ${method} failed: HTTP ${response.status} ${await response.text()}`);
   }
   const body = await response.text();
-  const isStream = (response.headers.get('content-type') ?? '').includes('text/event-stream');
+  // Media types are case-insensitive (RFC 9110), so compare in lower case.
+  const isStream = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
   const messages = isStream ? parseSseMessages(body) : body.trim() ? [JSON.parse(body)].flat() : [];
   const message = messages.find((candidate) => candidate.id === id);
   if (!message) throw new Error(`MartLLM MCP ${method} returned no response message.`);
@@ -135,11 +144,19 @@ const initialized = await mcpRequest('initialize', {
 protocolVersion = initialized?.protocolVersion;
 await mcpNotify('notifications/initialized');
 
-// tools/list is paginated: follow nextCursor until a page has none.
+// tools/list is paginated: follow nextCursor until a page has none, a cursor
+// repeats, or MAX_TOOL_PAGES pages were read (a server that always answers a
+// new cursor would otherwise keep this loop going for ever).
+const MAX_TOOL_PAGES = 20;
 const listed = [];
 const seenCursors = new Set();
 let cursor;
+let pages = 0;
 do {
+  if (++pages > MAX_TOOL_PAGES) {
+    console.error(`MartLLM MCP tools/list still had more pages after ${MAX_TOOL_PAGES}; using the first ${listed.length} tools`);
+    break;
+  }
   const page = await mcpRequest('tools/list', typeof cursor === 'string' ? { cursor } : undefined);
   listed.push(...(page?.tools ?? []));
   cursor = typeof page?.nextCursor === 'string' && !seenCursors.has(page.nextCursor) ? page.nextCursor : undefined;
@@ -154,21 +171,27 @@ function contentText(content) {
     .join('\n');
 }
 
-// Which tools the runtime gets. Read-only tools always. A picture, video,
-// music or speech tool takes max_cost; it is registered only under a cap.
-// Every other tool that is not read-only is left out.
+// Which tools the runtime gets. A picture, video, music or speech tool takes
+// max_cost; it is registered only under a cap, and the cap is applied to every
+// tool whose schema takes max_cost, read-only or not, so a readOnlyHint never
+// lets a call through uncapped. Read-only tools without max_cost are
+// registered as the server labels them (this example talks to MartLLM's own
+// server, whose read-only tools are lookups); every other tool is left out.
 const isReadOnly = (tool) => tool.annotations?.readOnlyHint === true;
-const spends = (tool) => !isReadOnly(tool) && tool.inputSchema?.properties?.max_cost !== undefined;
+const takesMaxCost = (tool) => tool.inputSchema?.properties?.max_cost !== undefined;
+const spends = (tool) => !isReadOnly(tool) && takesMaxCost(tool);
 const chosen = listed.filter((tool) => isReadOnly(tool) || (spends(tool) && maxCost !== undefined));
 const leftOut = listed.filter((tool) => !chosen.includes(tool)).map((tool) => tool.name);
 
 // The cap is applied here, on every call: a max_cost the model sends is kept
 // only when it is lower than MARTLLM_MAX_COST.
 function capped(tool, args) {
-  if (!spends(tool)) return args;
+  if (!takesMaxCost(tool) || maxCost === undefined) return args;
   const asked = Number(args.max_cost);
   return { ...args, max_cost: Number.isFinite(asked) && asked > 0 ? Math.min(asked, maxCost) : maxCost };
 }
+
+const hasSideEffects = (tool) => !isReadOnly(tool);
 
 const tools = new Map();
 for (const tool of chosen) {
@@ -176,13 +199,29 @@ for (const tool of chosen) {
     name: tool.name,
     description: tool.description ?? `MartLLM MCP tool ${tool.name}.`,
     inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
-    hasSideEffects: !isReadOnly(tool),
+    hasSideEffects: hasSideEffects(tool),
     execute: async (args) => {
+      // Video and music jobs take an idempotency_key: the same key on a retry
+      // returns the job already started instead of starting (and paying for) a
+      // second one. One is filled in when the caller sent none, and a failed
+      // call hands it back so a retry can reuse it.
+      const sent = capped(tool, args ?? {});
+      if (tool.inputSchema?.properties?.idempotency_key !== undefined && !sent.idempotency_key) {
+        sent.idempotency_key = randomUUID();
+      }
       let result;
       try {
-        result = await mcpRequest('tools/call', { name: tool.name, arguments: capped(tool, args ?? {}) });
+        result = await mcpRequest('tools/call', { name: tool.name, arguments: sent });
       } catch (error) {
-        return { success: false, output: null, error: error.message };
+        // This example never retries by itself. After a timeout the call may
+        // still be running on MartLLM, so say how to retry without paying twice.
+        let message = error.message;
+        if (hasSideEffects(tool)) {
+          message += sent.idempotency_key
+            ? `. It may still be running: to retry without starting a second one, call ${tool.name} again with idempotency_key "${sent.idempotency_key}".`
+            : '. It may have finished and been charged: check balance before calling it again.';
+        }
+        return { success: false, output: null, error: message };
       }
       const output =
         result?.structuredContent !== undefined
