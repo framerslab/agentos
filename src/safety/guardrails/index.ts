@@ -216,6 +216,39 @@ export {
   type TurnPremiseGuardOutcome,
 } from './builtin/PremiseContradictionGuardrail';
 
+// Standalone drop-in false-premise guard & write-back memory gating for any LLM or memory stack
+export {
+  createPremiseGuard,
+  verifyPremise,
+  type PremiseCheckAction,
+  type PremiseCheckResult,
+  type PremiseCheckTurnInput,
+  type PremiseDraftSource,
+  type PremiseGuard,
+  type PremiseGuardCallTrace,
+  type PremiseGuardLlmCallback,
+  type PremiseGuardLlmRequest,
+  type PremiseGuardLlmResponse,
+  type PremiseGuardLlmStage,
+  type PremiseGuardLlmUsage,
+  type PremiseGuardOptions,
+  type PremiseGuardUsage,
+  type PremiseHistoryMessage,
+  type PremiseInput,
+  type PremiseMemoryMessage,
+  type PremiseMemoryPlan,
+  type PremiseMemoryReplacement,
+  type PremisePreflightMemoryPlan,
+  type PremisePreflightStatus,
+  type PremisePreflightVerdict,
+  type PremiseRecordItem,
+  type PremiseRecordObject,
+  type PremiseRecordResolver,
+  type PremiseRecordSource,
+  type PremiseRecordValue,
+  type PremiseUserMessageFields,
+} from './standalonePremiseGuard';
+
 // Cross-agent guardrail interface and types
 export {
   type CrossAgentOutputPayload,

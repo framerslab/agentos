@@ -91,6 +91,37 @@ export * from './cognition/substrate/persona_overlays/PersonaOverlayTypes';
 export { PersonaOverlayManager } from './cognition/substrate/persona_overlays/PersonaOverlayManager';
 // Guardrails
 export * from './safety/guardrails';
+export {
+  createPremiseGuard,
+  verifyPremise,
+  type PremiseCheckAction,
+  type PremiseCheckResult,
+  type PremiseCheckTurnInput,
+  type PremiseDraftSource,
+  type PremiseGuard,
+  type PremiseGuardCallTrace,
+  type PremiseGuardLlmCallback,
+  type PremiseGuardLlmRequest,
+  type PremiseGuardLlmResponse,
+  type PremiseGuardLlmStage,
+  type PremiseGuardLlmUsage,
+  type PremiseGuardOptions,
+  type PremiseGuardUsage,
+  type PremiseHistoryMessage,
+  type PremiseInput,
+  type PremiseMemoryMessage,
+  type PremiseMemoryPlan,
+  type PremiseMemoryReplacement,
+  type PremisePreflightMemoryPlan,
+  type PremisePreflightStatus,
+  type PremisePreflightVerdict,
+  type PremiseRecordItem,
+  type PremiseRecordObject,
+  type PremiseRecordResolver,
+  type PremiseRecordSource,
+  type PremiseRecordValue,
+  type PremiseUserMessageFields,
+} from './safety/guardrails/standalonePremiseGuard';
 export * from './extensions';
 // Messaging Channels (external platform adapters)
 export * from './io/channels';
