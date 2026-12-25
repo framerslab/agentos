@@ -24,6 +24,10 @@ import type {
 } from './types.js';
 import type { AvatarIdentityPackage } from '../../../api/types.js';
 import {
+  normalizeMoodMediaManifest,
+  type MoodMediaAsset,
+} from '../../avatar/moodMedia.js';
+import {
   AVATAR_ANGLES,
   AVATAR_EMOTIONS,
   buildAnglePrompt,
@@ -488,8 +492,9 @@ export class AvatarPipeline {
     // Assemble identity package
     // -----------------------------------------------------------------------
     const now = new Date().toISOString();
-    const identityPackage: AvatarIdentityPackage = {
-      id: randomUUID(),
+    const packageId = randomUUID();
+    const basePackage: AvatarIdentityPackage = {
+      id: packageId,
       characterId: request.characterId,
       identity: request.identity,
       anchors: {
@@ -504,6 +509,26 @@ export class AvatarPipeline {
       generationConfig: request.generationConfig,
       createdAt: now,
       updatedAt: now,
+    };
+
+    const normalizedMoodMedia = normalizeMoodMediaManifest(basePackage);
+    const moodMedia = normalizedMoodMedia
+      ? {
+          ...normalizedMoodMedia,
+          entries: normalizedMoodMedia.entries.map((entry): MoodMediaAsset => {
+            const label =
+              entry.kind === 'image'
+                ? `expression:${entry.mood}`
+                : `emote:${entry.mood}`;
+            const score = driftScores[label];
+            return score !== undefined ? { ...entry, driftScore: score } : entry;
+          }),
+        }
+      : undefined;
+
+    const identityPackage: AvatarIdentityPackage = {
+      ...basePackage,
+      moodMedia,
     };
 
     // -----------------------------------------------------------------------

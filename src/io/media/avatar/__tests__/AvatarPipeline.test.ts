@@ -996,5 +996,22 @@ describe('AvatarPipeline caller-owned options', () => {
         ].sort(),
       );
     });
+
+    it('populates structured identityPackage.moodMedia with drift scores from pipeline outputs', async () => {
+      const result = await pipeline.generate(
+        makeRequest({
+          stages: ['neutral_portrait', 'face_embedding', 'expression_sheet', 'animated_emotes'],
+          emotions: ['neutral', 'happy'],
+        }),
+      );
+
+      expect(result.identityPackage.moodMedia).toBeDefined();
+      expect(result.identityPackage.moodMedia?.characterId).toBe('char-001');
+      const happyImg = result.identityPackage.moodMedia?.entries.find(
+        (e) => e.mood === 'happy' && e.kind === 'image',
+      );
+      expect(happyImg?.url).toBe(result.identityPackage.anchors.expressionSheet?.happy);
+      expect(happyImg?.driftScore).toBe(0.95);
+    });
   });
 });

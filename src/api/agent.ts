@@ -63,6 +63,13 @@ import type { ForgetReport, ImportReport, LearnedStateDocument, LearningConfig, 
 import type { HexacoTraitValues } from '../cognition/substrate/personas/hexaco.js';
 import type { AgencyLaunchOptions } from './runtime/agencyLaunch/types.js';
 import { runCitationVerification } from './runtime/citationVerification.js';
+import {
+  normalizeMoodMediaManifest,
+  padToAvatarMoodMetrics,
+  resolveMoodMedia,
+  type MoodMediaAsset,
+  type MoodPadPoint,
+} from '../io/avatar/moodMedia.js';
 import type {
   AgentOSUsageAggregate,
   AgentOSUsageLedgerOptions,
@@ -1463,6 +1470,11 @@ export function agent(opts: AgentOptions): Agent {
   // costs a session records from outside AgentOS.
   const agentBudget = asSpendBudget(opts.budget);
   let avatarBindingOverrides: Record<string, unknown> = {};
+  const normalizedAvatarManifest = opts.avatar?.enabled
+    ? normalizeMoodMediaManifest(opts.avatar, opts.name ?? 'agent')
+    : null;
+  let lastResolvedMoodAsset: MoodMediaAsset | null = null;
+  let lastResolvedMoodSwitchMs = 0;
   const voiceConfig = opts.voice?.enabled ? { ...opts.voice } : undefined;
   warnOnDeferredLightweightAgentCapabilities({ ...opts, voice: undefined });
   if (voiceConfig && !voiceConfig.session) {
@@ -2375,17 +2387,52 @@ export function agent(opts: AgentOptions): Agent {
       if (!cfg?.enabled) {
         return { ...relBindings, ...avatarBindingOverrides } as any;
       }
+
+      const overridePad = avatarBindingOverrides.pad as MoodPadPoint | undefined;
+      const hasValidPad =
+        Boolean(overridePad) &&
+        typeof overridePad === 'object' &&
+        typeof overridePad.pleasure === 'number' &&
+        typeof overridePad.arousal === 'number' &&
+        typeof overridePad.dominance === 'number';
+      const derived = hasValidPad ? padToAvatarMoodMetrics(overridePad!) : null;
+
       const base: Record<string, unknown> = {
         speaking: false,
-        emotion: 'neutral',
-        intensity: 0,
-        stress: 0,
-        anger: 0,
+        emotion: derived ? derived.emotion : 'neutral',
+        intensity: derived ? derived.intensity : 0,
+        stress: derived ? derived.stress : 0,
+        anger: derived ? derived.anger : 0,
         affection: avatarRelOn ? relBindings.affection : 0,
         trust: avatarRelOn ? relBindings.trust : 0,
         relationshipWarmth: avatarRelOn ? relBindings.relationshipWarmth : 0,
+        ...(derived ? { pad: derived.pad } : {}),
       };
-      return { ...base, ...avatarBindingOverrides } as any;
+      const merged: Record<string, unknown> = { ...base, ...avatarBindingOverrides };
+
+      if (normalizedAvatarManifest && merged.activeMedia === undefined) {
+        const nowMs = Date.now();
+        const resolved = resolveMoodMedia(
+          normalizedAvatarManifest,
+          {
+            mood: typeof merged.emotion === 'string' ? merged.emotion : undefined,
+            pad: derived ? derived.pad : undefined,
+            intensity: typeof merged.intensity === 'number' ? merged.intensity : undefined,
+            speaking: Boolean(merged.speaking),
+          },
+          {
+            previousAsset: lastResolvedMoodAsset,
+            elapsedSinceSwitchMs: lastResolvedMoodAsset ? nowMs - lastResolvedMoodSwitchMs : undefined,
+          },
+        );
+        if (!lastResolvedMoodAsset || lastResolvedMoodAsset.url !== resolved.asset.url) {
+          lastResolvedMoodAsset = resolved.asset;
+          lastResolvedMoodSwitchMs = nowMs;
+        }
+        merged.activeMedia = resolved;
+      }
+
+      return merged as any;
     },
 
     setAvatarBindingOverrides(overrides: Record<string, unknown>) {
