@@ -120,4 +120,14 @@ const catalog = inspectMoodMediaCatalog(manifest!);
 - **Resolution order:** `exact_mood` (including aliases) → `nearest_pad` within `padThreshold` (guarded by `minDwellMs` and `hysteresisMargin` anti-flicker hold) → `neutral_fallback`. Every result returns an explicit `matchReason` and `fallbackChain`.
 - **Static & reduced-motion mode:** Pass `{ preferStatic: true }` to resolve still images or `posterUrl` fallbacks instead of looping videos.
 - **Persistence:** `MoodMediaStore` in `@framers/agentos/io/media/avatar` stores character manifests through `@framers/sql-storage-adapter` (`agentos_avatar_mood_media`), persisting immutable asset IDs, content hashes, and identity versions while refusing raw inline `data:` blobs by default.
-- **Live agent bindings:** When `pad` is supplied on `agent({ avatar: { enabled: true, ... } })`, `getAvatarBindings()` derives live `emotion`, `intensity`, `stress`, `anger`, and `activeMedia` automatically.
+- **Live agent bindings:** `getAvatarBindings()` derives live `emotion`, `intensity`, `stress`, and `anger` from PAD values supplied via `setAvatarBindingOverrides({ pad })` (not from static avatar configuration). Automatic `activeMedia` selection also requires usable configured media on the agent (such as `avatar.moodMedia` or `avatar.identityPackage`):
+
+```typescript
+const a = agent({
+  avatar: { enabled: true, moodMedia: manifest },
+});
+a.setAvatarBindingOverrides({
+  pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
+});
+const bindings = a.getAvatarBindings();
+```

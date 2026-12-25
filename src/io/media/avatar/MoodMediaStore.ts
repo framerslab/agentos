@@ -3,10 +3,12 @@
  *
  * Persistent `@framers/sql-storage-adapter` store for character
  * {@link MoodMediaManifest} records. Stores immutable asset identifiers,
- * content hashes, identity versions, and canonical URLs — refusing inline
- * `data:` binary blobs by default so media bytes stay in object storage.
+ * content hashes, manifest & asset identity versions, manifest-level mood
+ * aliases, and canonical URLs — refusing inline `data:` binary blobs by
+ * default so media bytes stay in object storage.
  */
 
+import { createHash } from 'node:crypto';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import {
   isSafeMoodMediaUrl,
@@ -18,14 +20,23 @@ import {
 } from '../../avatar/moodMedia.js';
 
 export const AVATAR_MOOD_MEDIA_TABLE = 'agentos_avatar_mood_media';
+export const AVATAR_MOOD_MANIFESTS_TABLE = 'agentos_avatar_mood_manifests';
 
 export interface MoodMediaStoreOptions {
   /** Host `@framers/sql-storage-adapter` instance (never closed by this store). */
   adapter: StorageAdapter;
-  /** Auto-create table and indexes before first read/write. Default: `true`. */
+  /** Auto-create tables and indexes before first read/write. Default: `true`. */
   ensureSchema?: boolean;
   /** Allow storing inline `data:image/...` URLs. Default: `false` (rejects binary blobs in SQL). */
   allowDataUrls?: boolean;
+}
+
+interface StoredManifestRow {
+  character_id: string;
+  manifest_version: number;
+  identity_version: string | null;
+  mood_aliases_json: string | null;
+  updated_at: string;
 }
 
 interface StoredRow {
@@ -53,6 +64,13 @@ interface StoredRow {
 }
 
 const DDL = `
+CREATE TABLE IF NOT EXISTS ${AVATAR_MOOD_MANIFESTS_TABLE} (
+  character_id TEXT NOT NULL PRIMARY KEY,
+  manifest_version INTEGER NOT NULL DEFAULT 1,
+  identity_version TEXT,
+  mood_aliases_json TEXT,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ${AVATAR_MOOD_MEDIA_TABLE} (
   character_id TEXT NOT NULL,
   asset_id TEXT NOT NULL,
@@ -86,14 +104,27 @@ function assertStorableUrl(url: string, allowDataUrls: boolean): void {
     throw new Error(`Refusing unsafe mood media URL: ${url.slice(0, 64)}`);
   }
   if (!allowDataUrls && /^data:/i.test(url.trim())) {
-    throw new Error('Refusing to store raw data: URI blob in SQL; upload media to object storage and store a canonical URL or asset ID.');
+    throw new Error(
+      'Refusing to store raw data: URI blob in SQL; upload media to object storage and store a canonical URL or asset ID.',
+    );
   }
 }
 
+/**
+ * Derive a deterministic asset ID when the caller omits `asset.id`.
+ * Includes mood, kind, canonical URL, and intensity range in the digest so
+ * distinct variants for the same mood and kind receive distinct IDs while
+ * exact duplicates (such as a repeated neutral asset) deduplicate cleanly.
+ */
 function stableAssetId(characterId: string, asset: MoodMediaAsset, isNeutral: boolean): string {
   if (asset.id && asset.id.trim()) return asset.id.trim();
   const mood = isNeutral ? 'neutral' : (asset.mood.trim().toLowerCase() || 'neutral');
-  return `${characterId}:${mood}:${asset.kind}`;
+  const rangePart = asset.intensityRange
+    ? `${asset.intensityRange[0]},${asset.intensityRange[1]}`
+    : '';
+  const sig = `${mood}|${asset.kind}|${asset.url.trim()}|${rangePart}`;
+  const digest = createHash('sha256').update(sig).digest('hex').slice(0, 12);
+  return `${characterId}:${mood}:${asset.kind}:${digest}`;
 }
 
 function parseJson<T>(raw: string | null): T | undefined {
@@ -135,6 +166,7 @@ export class MoodMediaStore {
   private readonly adapter: StorageAdapter;
   private readonly shouldEnsureSchema: boolean;
   private readonly allowDataUrls: boolean;
+  private readonly characterLocks = new Map<string, Promise<void>>();
   private schemaReady = false;
 
   constructor(options: MoodMediaStoreOptions) {
@@ -151,18 +183,37 @@ export class MoodMediaStore {
     this.schemaReady = true;
   }
 
+  private async withCharacterLock<T>(characterId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.characterLocks.get(characterId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    this.characterLocks.set(characterId, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.characterLocks.get(characterId) === chained) {
+        this.characterLocks.delete(characterId);
+      }
+    }
+  }
+
   /** Replace all stored mood media rows for a character with `manifest`. */
   async saveManifest(manifest: MoodMediaManifest): Promise<void> {
     await this.ensureSchema();
-    const now = new Date().toISOString();
     const characterId = manifest.characterId.trim();
     if (!characterId) throw new Error('MoodMediaManifest.characterId must be non-empty.');
 
     const rows: Array<{ asset: MoodMediaAsset; isNeutral: boolean; assetId: string }> = [];
-    const seen = new Set<string>();
+    const seenIds = new Set<string>();
 
+    const neutralUrl = manifest.neutralAsset.url.trim();
     const neutralId = stableAssetId(characterId, manifest.neutralAsset, true);
-    assertStorableUrl(manifest.neutralAsset.url, this.allowDataUrls);
+    assertStorableUrl(neutralUrl, this.allowDataUrls);
     if (manifest.neutralAsset.posterUrl) {
       assertStorableUrl(manifest.neutralAsset.posterUrl, this.allowDataUrls);
     }
@@ -171,29 +222,68 @@ export class MoodMediaStore {
       isNeutral: true,
       assetId: neutralId,
     });
-    seen.add(neutralId);
+    seenIds.add(neutralId);
 
     for (const entry of manifest.entries) {
+      const normalizedMood = entry.mood.trim().toLowerCase() || 'neutral';
+      const trimmedUrl = entry.url.trim();
+      // Deduplicate when `entries` repeats the neutral asset (with or without explicit id).
+      if (
+        normalizedMood === 'neutral' &&
+        entry.kind === manifest.neutralAsset.kind &&
+        trimmedUrl === neutralUrl &&
+        (!entry.id || entry.id.trim() === neutralId)
+      ) {
+        continue;
+      }
       const id = stableAssetId(characterId, entry, false);
-      if (seen.has(id)) continue;
-      assertStorableUrl(entry.url, this.allowDataUrls);
+      if (seenIds.has(id)) continue;
+      assertStorableUrl(trimmedUrl, this.allowDataUrls);
       if (entry.posterUrl) assertStorableUrl(entry.posterUrl, this.allowDataUrls);
-      seen.add(id);
+      seenIds.add(id);
       rows.push({ asset: { ...entry, id }, isNeutral: false, assetId: id });
     }
 
-    const writeAll = async (db: StorageAdapter): Promise<void> => {
-      await db.run(`DELETE FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ?`, [characterId]);
-      for (const item of rows) {
-        await this.insertRow(db, characterId, item.assetId, item.asset, item.isNeutral, manifest.version, manifest.identityVersion, now);
-      }
-    };
+    const manifestVersion = Math.max(1, Math.floor(manifest.version || 1));
+    const manifestIdentityVersion = manifest.identityVersion ?? null;
+    const moodAliasesJson =
+      manifest.moodAliases && Object.keys(manifest.moodAliases).length > 0
+        ? JSON.stringify(manifest.moodAliases)
+        : null;
 
-    if (typeof this.adapter.transaction === 'function') {
-      await this.adapter.transaction(writeAll);
-    } else {
-      await writeAll(this.adapter);
-    }
+    await this.withCharacterLock(characterId, async () => {
+      const now = new Date().toISOString();
+      const writeAll = async (db: StorageAdapter): Promise<void> => {
+        // Upsert the parent manifest row first so PostgreSQL acquires a per-character
+        // PK row lock before deleting/reinserting asset rows under concurrent first saves.
+        await this.upsertManifestHeader(
+          db,
+          characterId,
+          manifestVersion,
+          manifestIdentityVersion,
+          moodAliasesJson,
+          now,
+        );
+        await db.run(`DELETE FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ?`, [characterId]);
+        for (const item of rows) {
+          await this.insertRow(
+            db,
+            characterId,
+            item.assetId,
+            item.asset,
+            item.isNeutral,
+            manifestVersion,
+            now,
+          );
+        }
+      };
+
+      if (typeof this.adapter.transaction === 'function') {
+        await this.adapter.transaction(writeAll);
+      } else {
+        await writeAll(this.adapter);
+      }
+    });
   }
 
   /** Upsert one mood media asset for `characterId`. */
@@ -210,7 +300,6 @@ export class MoodMediaStore {
 
     const isNeutral = Boolean(opts?.isNeutral);
     const assetId = stableAssetId(cid, asset, isNeutral);
-    const now = new Date().toISOString();
     const normalized: MoodMediaAsset = {
       ...asset,
       id: assetId,
@@ -218,47 +307,66 @@ export class MoodMediaStore {
       identityVersion: asset.identityVersion ?? opts?.identityVersion,
     };
 
-    await this.insertRow(
-      this.adapter,
-      cid,
-      assetId,
-      normalized,
-      isNeutral,
-      opts?.manifestVersion ?? 1,
-      normalized.identityVersion,
-      now,
-    );
+    await this.withCharacterLock(cid, async () => {
+      const now = new Date().toISOString();
+      await this.insertRow(
+        this.adapter,
+        cid,
+        assetId,
+        normalized,
+        isNeutral,
+        opts?.manifestVersion ?? 1,
+        now,
+      );
+    });
     return normalized;
   }
 
   /** Remove a single asset row by `assetId`. */
   async removeAsset(characterId: string, assetId: string): Promise<void> {
     await this.ensureSchema();
-    await this.adapter.run(
-      `DELETE FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ? AND asset_id = ?`,
-      [characterId.trim(), assetId.trim()],
-    );
+    const cid = characterId.trim();
+    await this.withCharacterLock(cid, async () => {
+      await this.adapter.run(
+        `DELETE FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ? AND asset_id = ?`,
+        [cid, assetId.trim()],
+      );
+    });
   }
 
   /** Load a character's full {@link MoodMediaManifest}, or `null` if none exists. */
   async getManifest(characterId: string): Promise<MoodMediaManifest | null> {
     await this.ensureSchema();
-    const rows = await this.adapter.all<StoredRow>(
-      `SELECT * FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ? ORDER BY is_neutral DESC, mood ASC, asset_id ASC`,
-      [characterId.trim()],
-    );
+    const cid = characterId.trim();
+    const [header, rows] = await Promise.all([
+      this.adapter.get<StoredManifestRow>(
+        `SELECT * FROM ${AVATAR_MOOD_MANIFESTS_TABLE} WHERE character_id = ?`,
+        [cid],
+      ),
+      this.adapter.all<StoredRow>(
+        `SELECT * FROM ${AVATAR_MOOD_MEDIA_TABLE} WHERE character_id = ? ORDER BY is_neutral DESC, mood ASC, asset_id ASC`,
+        [cid],
+      ),
+    ]);
     if (!rows || rows.length === 0) return null;
 
-    const neutralRow = rows.find((r) => Boolean(r.is_neutral)) ?? rows.find((r) => r.mood === 'neutral') ?? rows[0]!;
+    const neutralRow =
+      rows.find((r) => Boolean(r.is_neutral)) ??
+      rows.find((r) => r.mood === 'neutral') ??
+      rows[0]!;
     const neutralAsset = rowToAsset(neutralRow);
     const entries = rows.map(rowToAsset);
+    const moodAliases = parseJson<Record<string, string>>(header?.mood_aliases_json ?? null);
 
     return {
       characterId: neutralRow.character_id,
-      version: neutralRow.manifest_version || 1,
-      identityVersion: neutralRow.identity_version ?? undefined,
+      version: header?.manifest_version ?? neutralRow.manifest_version ?? 1,
+      identityVersion: header
+        ? (header.identity_version ?? undefined)
+        : (neutralRow.identity_version ?? undefined),
       neutralAsset,
       entries,
+      ...(moodAliases ? { moodAliases } : {}),
     };
   }
 
@@ -271,6 +379,27 @@ export class MoodMediaStore {
     return (rows ?? []).map((r) => r.character_id);
   }
 
+  private async upsertManifestHeader(
+    db: StorageAdapter,
+    characterId: string,
+    manifestVersion: number,
+    identityVersion: string | null,
+    moodAliasesJson: string | null,
+    updatedAt: string,
+  ): Promise<void> {
+    await db.run(
+      `INSERT INTO ${AVATAR_MOOD_MANIFESTS_TABLE} (
+        character_id, manifest_version, identity_version, mood_aliases_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (character_id) DO UPDATE SET
+        manifest_version = excluded.manifest_version,
+        identity_version = excluded.identity_version,
+        mood_aliases_json = excluded.mood_aliases_json,
+        updated_at = excluded.updated_at`,
+      [characterId, manifestVersion, identityVersion, moodAliasesJson, updatedAt],
+    );
+  }
+
   private async insertRow(
     db: StorageAdapter,
     characterId: string,
@@ -278,7 +407,6 @@ export class MoodMediaStore {
     asset: MoodMediaAsset,
     isNeutral: boolean,
     manifestVersion: number,
-    identityVersion: string | undefined,
     updatedAt: string,
   ): Promise<void> {
     await db.run(
@@ -312,7 +440,7 @@ export class MoodMediaStore {
         characterId,
         assetId,
         asset.contentHash ?? null,
-        asset.identityVersion ?? identityVersion ?? null,
+        asset.identityVersion ?? null,
         Math.max(1, Math.floor(manifestVersion || 1)),
         isNeutral ? 1 : 0,
         asset.kind,

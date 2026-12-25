@@ -1001,7 +1001,7 @@ describe('AvatarPipeline caller-owned options', () => {
       const result = await pipeline.generate(
         makeRequest({
           stages: ['neutral_portrait', 'face_embedding', 'expression_sheet', 'animated_emotes'],
-          emotions: ['neutral', 'happy'],
+          emotions: ['neutral', 'Happy'],
         }),
       );
 
@@ -1010,7 +1010,7 @@ describe('AvatarPipeline caller-owned options', () => {
       const happyImg = result.identityPackage.moodMedia?.entries.find(
         (e) => e.mood === 'happy' && e.kind === 'image',
       );
-      expect(happyImg?.url).toBe(result.identityPackage.anchors.expressionSheet?.happy);
+      expect(happyImg?.url).toBe(result.identityPackage.anchors.expressionSheet?.Happy);
       expect(happyImg?.driftScore).toBe(0.95);
     });
   });

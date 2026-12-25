@@ -512,15 +512,33 @@ export class AvatarPipeline {
     };
 
     const normalizedMoodMedia = normalizeMoodMediaManifest(basePackage);
+    const exprDriftByMood = new Map<string, number>();
+    const emoteDriftByMood = new Map<string, number>();
+    for (const [label, score] of Object.entries(driftScores)) {
+      if (label.startsWith('expression:')) {
+        exprDriftByMood.set(label.slice('expression:'.length).trim().toLowerCase(), score);
+      } else if (label.startsWith('emote:')) {
+        emoteDriftByMood.set(label.slice('emote:'.length).trim().toLowerCase(), score);
+      }
+    }
+    const exprUrls = new Set(Object.values(expressionSheet));
+    const emoteUrls = new Set(Object.values(animatedEmotes));
     const moodMedia = normalizedMoodMedia
       ? {
           ...normalizedMoodMedia,
           entries: normalizedMoodMedia.entries.map((entry): MoodMediaAsset => {
-            const label =
-              entry.kind === 'image'
-                ? `expression:${entry.mood}`
-                : `emote:${entry.mood}`;
-            const score = driftScores[label];
+            const moodKey = entry.mood.trim().toLowerCase();
+            let score: number | undefined;
+            if (exprUrls.has(entry.url)) {
+              score = exprDriftByMood.get(moodKey);
+            } else if (emoteUrls.has(entry.url)) {
+              score = emoteDriftByMood.get(moodKey);
+            } else {
+              score =
+                entry.kind === 'image'
+                  ? exprDriftByMood.get(moodKey)
+                  : emoteDriftByMood.get(moodKey);
+            }
             return score !== undefined ? { ...entry, driftScore: score } : entry;
           }),
         }

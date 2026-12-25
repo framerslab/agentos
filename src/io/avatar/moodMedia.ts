@@ -111,14 +111,15 @@ export type MoodMediaMatchReason =
   | 'hysteresis_hold'
   | 'exact_mood'
   | 'nearest_pad'
-  | 'neutral_fallback';
+  | 'neutral_fallback'
+  | 'unavailable';
 
 /** Deterministic output of {@link resolveMoodMedia}. */
 export interface ResolvedMoodMedia {
-  readonly asset: MoodMediaAsset;
+  readonly asset: MoodMediaAsset | null;
   readonly matchReason: MoodMediaMatchReason;
   readonly requestedMood: string | null;
-  readonly resolvedMood: string;
+  readonly resolvedMood: string | null;
   readonly padDistance: number | null;
   readonly fallbackChain: readonly MoodMediaAsset[];
   readonly missingRequestedMood: boolean;
@@ -240,9 +241,21 @@ const DEFAULT_PREFERRED_KINDS: readonly MoodMediaKind[] = [
 
 const STATIC_PREFERRED_KINDS: readonly MoodMediaKind[] = ['image', 'sprite'];
 
-const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|ogv)(?:[?#].*)?$/i;
-const ANIMATED_EMOTE_EXT_RE = /\.gif(?:[?#].*)?$/i;
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 const SAFE_IMAGE_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i;
+
+function extractUrlExtension(url: string): string {
+  const qIdx = url.indexOf('?');
+  const hIdx = url.indexOf('#');
+  let end = url.length;
+  if (qIdx >= 0 && qIdx < end) end = qIdx;
+  if (hIdx >= 0 && hIdx < end) end = hIdx;
+  const path = url.slice(0, end);
+  const slashIdx = path.lastIndexOf('/');
+  const dotIdx = path.lastIndexOf('.');
+  if (dotIdx <= slashIdx || dotIdx === path.length - 1) return '';
+  return path.slice(dotIdx + 1).toLowerCase();
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -292,8 +305,9 @@ export function inferMoodMediaKind(
   const mime = (mimeType ?? '').trim().toLowerCase();
   if (mime.startsWith('video/')) return 'video';
   if (mime === 'image/gif') return 'animated_emote';
-  if (VIDEO_EXT_RE.test(url)) return 'video';
-  if (ANIMATED_EMOTE_EXT_RE.test(url)) return 'animated_emote';
+  const ext = extractUrlExtension(url);
+  if (VIDEO_EXTENSIONS.has(ext)) return 'video';
+  if (ext === 'gif') return 'animated_emote';
   if (hint) return hint;
   return 'image';
 }
@@ -662,11 +676,16 @@ function sortCandidates(
   candidates: readonly MoodMediaAsset[],
   preferredKinds: readonly MoodMediaKind[],
   intensity: number | undefined,
+  projectedUrls?: ReadonlySet<string>,
 ): MoodMediaAsset[] {
   return [...candidates].sort((a, b) => {
     const ka = kindPriorityIndex(a.kind, preferredKinds);
     const kb = kindPriorityIndex(b.kind, preferredKinds);
     if (ka !== kb) return ka - kb;
+
+    const pa = projectedUrls && projectedUrls.has(a.url) ? 1 : 0;
+    const pb = projectedUrls && projectedUrls.has(b.url) ? 1 : 0;
+    if (pa !== pb) return pa - pb;
 
     const ia = intensityFitScore(a, intensity);
     const ib = intensityFitScore(b, intensity);
@@ -683,7 +702,7 @@ function sortCandidates(
 }
 
 function buildFallbackChain(
-  primary: MoodMediaAsset,
+  primary: MoodMediaAsset | null,
   sameMoodAlts: readonly MoodMediaAsset[],
   neutralAsset: MoodMediaAsset,
   excludeUrls?: ReadonlySet<string>,
@@ -691,12 +710,12 @@ function buildFallbackChain(
   const seen = new Set<string>();
   const chain: MoodMediaAsset[] = [];
   const push = (a: MoodMediaAsset | null | undefined) => {
-    if (!a || seen.has(a.url) || (excludeUrls && excludeUrls.has(a.url))) return;
+    if (!a || seen.has(a.url) || !isUsableAsset(a, excludeUrls)) return;
     seen.add(a.url);
     chain.push(a);
   };
   push(primary);
-  if (primary.kind !== 'image' && primary.posterUrl) {
+  if (primary && primary.kind !== 'image' && primary.posterUrl) {
     push(asStaticFallback(primary));
   }
   for (const alt of sameMoodAlts) push(alt);
@@ -710,7 +729,7 @@ function buildFallbackChain(
  * Resolution order:
  * 1. Exact mood match (including aliases), respecting `preferredKinds` / `preferStatic`
  * 2. Nearest PAD match within `padThreshold` (with `minDwellMs` + `hysteresisMargin` anti-flicker hold)
- * 3. Neutral fallback (`manifest.neutralAsset`)
+ * 3. Neutral fallback (`manifest.neutralAsset`, or best usable fallback / `'unavailable'` if none usable)
  *
  * Never performs network I/O or triggers media generation.
  */
@@ -744,13 +763,24 @@ export function resolveMoodMedia(
     ? (asStaticFallback(manifest.neutralAsset) ?? manifest.neutralAsset)
     : manifest.neutralAsset;
 
-  // Build candidate pool, applying static projection when preferStatic is active
+  // Build candidate pool, applying static projection when preferStatic is active.
+  // Track projected video/emote posters separately so usable native still images
+  // always rank ahead of projected posters regardless of inherited driftScore.
   const pool: MoodMediaAsset[] = [];
   const seenKey = new Set<string>();
+  const nativeUrls = new Set<string>();
+  const projectedUrls = new Set<string>();
   const addCandidate = (raw: MoodMediaAsset) => {
+    const isProjected = preferStatic && raw.kind !== 'image' && raw.kind !== 'sprite';
     const candidate = preferStatic ? asStaticFallback(raw) : raw;
     if (!candidate || !isUsableAsset(candidate, excludeUrls)) return;
     if (!preferredKinds.includes(candidate.kind)) return;
+    if (!isProjected) {
+      nativeUrls.add(candidate.url);
+      projectedUrls.delete(candidate.url);
+    } else if (!nativeUrls.has(candidate.url)) {
+      projectedUrls.add(candidate.url);
+    }
     const dedup = `${candidate.mood}|${candidate.kind}|${candidate.url}`;
     if (seenKey.has(dedup)) return;
     seenKey.add(dedup);
@@ -778,7 +808,7 @@ export function resolveMoodMedia(
     });
 
     if (exactMatches.length > 0) {
-      const ranked = sortCandidates(exactMatches, preferredKinds, query.intensity);
+      const ranked = sortCandidates(exactMatches, preferredKinds, query.intensity, projectedUrls);
       const chosen = ranked[0]!;
       const chosenAnchor = padAnchorOf(chosen);
       const dist = queryPad && chosenAnchor ? Number(padDistance(queryPad, chosenAnchor).toFixed(4)) : 0;
@@ -832,6 +862,15 @@ export function resolveMoodMedia(
         const ka = kindPriorityIndex(a.asset.kind, preferredKinds);
         const kb = kindPriorityIndex(b.asset.kind, preferredKinds);
         if (ka !== kb) return ka - kb;
+        const pa = projectedUrls.has(a.asset.url) ? 1 : 0;
+        const pb = projectedUrls.has(b.asset.url) ? 1 : 0;
+        if (pa !== pb) return pa - pb;
+        const ia = intensityFitScore(a.asset, query.intensity);
+        const ib = intensityFitScore(b.asset, query.intensity);
+        if (ia !== ib) return ib - ia;
+        const da = a.asset.driftScore ?? -1;
+        const db = b.asset.driftScore ?? -1;
+        if (da !== db) return db - da;
         const idA = a.asset.id ?? a.asset.url;
         const idB = b.asset.id ?? b.asset.url;
         return idA < idB ? -1 : idA > idB ? 1 : 0;
@@ -861,6 +900,7 @@ export function resolveMoodMedia(
         pool.filter((a) => a.mood === best.asset.mood && a.url !== best.asset.url),
         preferredKinds,
         query.intensity,
+        projectedUrls,
       );
       return {
         asset: best.asset,
@@ -874,15 +914,45 @@ export function resolveMoodMedia(
     }
   }
 
-  // 3. Neutral fallback
+  // 3. Neutral fallback (apply full readiness and excludeUrls eligibility checks)
+  const neutralPadDist = queryPad
+    ? Number(padDistance(queryPad, CANONICAL_MOOD_PAD_ANCHORS.neutral).toFixed(4))
+    : null;
+
+  if (isUsableAsset(neutralResolved, excludeUrls)) {
+    return {
+      asset: neutralResolved,
+      matchReason: 'neutral_fallback',
+      requestedMood: rawRequestedMood || null,
+      resolvedMood: neutralResolved.mood,
+      padDistance: neutralPadDist,
+      fallbackChain: buildFallbackChain(neutralResolved, [], neutralResolved, excludeUrls),
+      missingRequestedMood: Boolean(rawRequestedMood && rawRequestedMood !== 'neutral'),
+    };
+  }
+
+  if (pool.length > 0) {
+    const rankedFallback = sortCandidates(pool, preferredKinds, query.intensity, projectedUrls);
+    const fallbackAsset = rankedFallback[0]!;
+    return {
+      asset: fallbackAsset,
+      matchReason: 'neutral_fallback',
+      requestedMood: rawRequestedMood || null,
+      resolvedMood: fallbackAsset.mood,
+      padDistance: neutralPadDist,
+      fallbackChain: buildFallbackChain(fallbackAsset, rankedFallback.slice(1), neutralResolved, excludeUrls),
+      missingRequestedMood: Boolean(rawRequestedMood && rawRequestedMood !== fallbackAsset.mood),
+    };
+  }
+
   return {
-    asset: neutralResolved,
-    matchReason: 'neutral_fallback',
+    asset: null,
+    matchReason: 'unavailable',
     requestedMood: rawRequestedMood || null,
-    resolvedMood: neutralResolved.mood,
-    padDistance: queryPad ? Number(padDistance(queryPad, CANONICAL_MOOD_PAD_ANCHORS.neutral).toFixed(4)) : null,
-    fallbackChain: buildFallbackChain(neutralResolved, [], neutralResolved, excludeUrls),
-    missingRequestedMood: Boolean(rawRequestedMood && rawRequestedMood !== 'neutral'),
+    resolvedMood: null,
+    padDistance: neutralPadDist,
+    fallbackChain: [],
+    missingRequestedMood: Boolean(rawRequestedMood),
   };
 }
 

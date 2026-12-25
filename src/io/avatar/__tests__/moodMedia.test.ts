@@ -155,21 +155,21 @@ describe('moodMedia (io/avatar/client)', () => {
 
     const videoHit = resolveMoodMedia(manifest, { mood: 'skeptical' });
     expect(videoHit.matchReason).toBe('exact_mood');
-    expect(videoHit.asset.kind).toBe('video');
-    expect(videoHit.asset.url).toBe('https://cdn.example.com/sabrina/skeptical.mp4');
+    expect(videoHit.asset?.kind).toBe('video');
+    expect(videoHit.asset?.url).toBe('https://cdn.example.com/sabrina/skeptical.mp4');
     expect(videoHit.fallbackChain.map((a) => a.url)).toContain('https://cdn.example.com/sabrina/skeptical.webp');
 
     const staticHit = resolveMoodMedia(manifest, { mood: 'skeptical' }, { preferStatic: true });
     expect(staticHit.matchReason).toBe('exact_mood');
-    expect(staticHit.asset.kind).toBe('image');
-    expect(staticHit.asset.url).toBe('https://cdn.example.com/sabrina/skeptical.webp');
+    expect(staticHit.asset?.kind).toBe('image');
+    expect(staticHit.asset?.url).toBe('https://cdn.example.com/sabrina/skeptical.webp');
 
     const excludedHit = resolveMoodMedia(
       manifest,
       { mood: 'skeptical' },
       { excludeUrls: new Set(['https://cdn.example.com/sabrina/skeptical.mp4']) },
     );
-    expect(excludedHit.asset.url).toBe('https://cdn.example.com/sabrina/skeptical.webp');
+    expect(excludedHit.asset?.url).toBe('https://cdn.example.com/sabrina/skeptical.webp');
 
     // Alias 'smug' -> 'amused'
     const aliasHit = resolveMoodMedia(manifest, { mood: 'smug' });
@@ -178,9 +178,69 @@ describe('moodMedia (io/avatar/client)', () => {
 
     // Failed 'shocked' asset is never returned
     const shockedHit = resolveMoodMedia(manifest, { mood: 'shocked' }, { padThreshold: 0.2 });
-    expect(shockedHit.asset.url).toBe(manifest.neutralAsset.url);
+    expect(shockedHit.asset?.url).toBe(manifest.neutralAsset.url);
     expect(shockedHit.matchReason).toBe('neutral_fallback');
     expect(shockedHit.missingRequestedMood).toBe(true);
+  });
+
+  it('uses intensity ranking for equal-distance PAD matches and respects neutral fallback eligibility', () => {
+    const manifest: MoodMediaManifest = {
+      characterId: 'pad-intensity',
+      version: 1,
+      neutralAsset: {
+        id: 'neutral',
+        kind: 'image',
+        mood: 'neutral',
+        url: 'https://cdn.example.com/p/neutral.webp',
+      },
+      entries: [
+        {
+          id: 'a-intense',
+          kind: 'image',
+          mood: 'angry',
+          url: 'https://cdn.example.com/p/angry-intense.webp',
+          intensityRange: [0.6, 1],
+        },
+        {
+          id: 'z-mild',
+          kind: 'image',
+          mood: 'angry',
+          url: 'https://cdn.example.com/p/angry-mild.webp',
+          intensityRange: [0, 0.4],
+        },
+      ],
+    };
+
+    const mild = resolveMoodMedia(manifest, {
+      pad: { pleasure: -0.74, arousal: 0.78, dominance: 0.62 },
+      intensity: 0.2,
+    });
+    expect(mild.matchReason).toBe('nearest_pad');
+    expect(mild.asset?.id).toBe('z-mild');
+
+    // Excluding neutral URL on an unknown mood never returns the excluded neutral URL
+    const excludedNeutral = resolveMoodMedia(
+      manifest,
+      { mood: 'custom-unmapped' },
+      { excludeUrls: new Set(['https://cdn.example.com/p/neutral.webp']) },
+    );
+    expect(excludedNeutral.asset?.url).not.toBe('https://cdn.example.com/p/neutral.webp');
+    expect(excludedNeutral.fallbackChain.map((a) => a.url)).not.toContain(
+      'https://cdn.example.com/p/neutral.webp',
+    );
+
+    // When every asset is excluded or failed, returns explicit unavailable state
+    const unavailable = resolveMoodMedia(
+      {
+        ...manifest,
+        neutralAsset: { ...manifest.neutralAsset, status: 'failed' },
+        entries: manifest.entries.map((e) => ({ ...e, status: 'failed' as const })),
+      },
+      { mood: 'custom-unmapped' },
+    );
+    expect(unavailable.matchReason).toBe('unavailable');
+    expect(unavailable.asset).toBeNull();
+    expect(unavailable.fallbackChain).toEqual([]);
   });
 
   it('resolves nearest PAD neighbor and applies minDwellMs + hysteresisMargin to prevent flicker', () => {
@@ -200,7 +260,7 @@ describe('moodMedia (io/avatar/client)', () => {
       { previousAsset: first.asset, elapsedSinceSwitchMs: 400, minDwellMs: 1200 },
     );
     expect(heldByDwell.matchReason).toBe('hysteresis_hold');
-    expect(heldByDwell.asset.url).toBe(first.asset.url);
+    expect(heldByDwell.asset?.url).toBe(first.asset?.url);
 
     // Past minDwellMs, small PAD nudge near midpoint held by hysteresisMargin
     const heldByMargin = resolveMoodMedia(
@@ -214,7 +274,7 @@ describe('moodMedia (io/avatar/client)', () => {
       },
     );
     expect(heldByMargin.matchReason).toBe('hysteresis_hold');
-    expect(heldByMargin.asset.url).toBe(first.asset.url);
+    expect(heldByMargin.asset?.url).toBe(first.asset?.url);
 
     // Strong move past dwell + hysteresis switches cleanly to skeptical
     const switched = resolveMoodMedia(

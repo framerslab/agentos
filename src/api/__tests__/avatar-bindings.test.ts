@@ -90,7 +90,7 @@ describe('Agent avatar bindings', () => {
 
     const initial = a.getAvatarBindings();
     expect(initial.emotion).toBe('neutral');
-    expect(initial.activeMedia?.asset.url).toBe('https://example.com/neutral.webp');
+    expect(initial.activeMedia?.asset?.url).toBe('https://example.com/neutral.webp');
 
     a.setAvatarBindingOverrides({
       pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
@@ -101,7 +101,7 @@ describe('Agent avatar bindings', () => {
     expect(angry.stress).toBeGreaterThan(0.5);
     expect(angry.anger).toBeGreaterThan(0.7);
     expect(angry.activeMedia?.matchReason).toBe('exact_mood');
-    expect(angry.activeMedia?.asset.url).toBe('https://example.com/angry.mp4');
+    expect(angry.activeMedia?.asset?.url).toBe('https://example.com/angry.mp4');
     a.close();
   });
 });

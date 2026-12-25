@@ -2425,7 +2425,10 @@ export function agent(opts: AgentOptions): Agent {
             elapsedSinceSwitchMs: lastResolvedMoodAsset ? nowMs - lastResolvedMoodSwitchMs : undefined,
           },
         );
-        if (!lastResolvedMoodAsset || lastResolvedMoodAsset.url !== resolved.asset.url) {
+        if (
+          resolved.asset &&
+          (!lastResolvedMoodAsset || lastResolvedMoodAsset.url !== resolved.asset.url)
+        ) {
           lastResolvedMoodAsset = resolved.asset;
           lastResolvedMoodSwitchMs = nowMs;
         }
