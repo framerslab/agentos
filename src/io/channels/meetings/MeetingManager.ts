@@ -93,7 +93,8 @@ export interface MeetingManagerConfig {
    * Optional. The host's step before a run's settle and scrub, awaited with the run as it stands in `left` and every
    * turn the run stored, once the transcript is fenced (no turn can arrive after it). A step that throws is logged by
    * its error's name, and the completion goes on: the run ends `done` and a run not kept loses its content all the
-   * same. It is not run for a run the stop phrase or a purge ended, nor for a failed run (neither has turns to give).
+   * same. It is not run for a run a purge ended, a participant's stop among them unless the run was sent with
+   * `onParticipantStop: 'leave'`, nor for a failed run (neither has turns to give).
    * It runs once per run: the cleanup claims the run before the step (`completionHookClaimedAt`), so a tick's cleanup
    * that overlaps a report's, or another instance's, waits for it rather than running it again, and the scrub of a run
    * not kept comes after the step whichever cleanup finishes; a claim a stopped process left is taken over once it is
@@ -511,6 +512,7 @@ export class MeetingManager {
       botName: request.botName,
       notice: request.notice,
       stopPhrase: request.stopPhrase,
+      onParticipantStop: request.onParticipantStop,
       limits,
       idempotencyKey: request.idempotencyKey,
       transcriber: request.transcriber,
@@ -593,7 +595,7 @@ export class MeetingManager {
         runId, ownerRef: request.ownerRef, providerName: provider.name,
         platform: request.platform, state: joinAt > at ? 'scheduled' : 'requested', keep: request.keep,
         meetingUrl: request.meetingUrl, botName: request.botName, notice: request.notice,
-        stopPhrase: request.stopPhrase, limits, requestedAt: at, joinAt, billedSeconds: 0,
+        stopPhrase: request.stopPhrase, onParticipantStop: request.onParticipantStop, limits, requestedAt: at, joinAt, billedSeconds: 0,
         idempotencyKey: key, transcriber: request.transcriber,
         consentRecordId: request.consentRecordId, pageSeenAt: limits.pageAwayMs === undefined ? undefined : at,
         creationPending: true, creationContext: context,
@@ -1187,14 +1189,15 @@ export class MeetingManager {
 
   /**
    * The event a report is, whatever the run's state, for a report that is one: stored before the report is applied, it
-   * is the report's record. A state report has none (the move it makes emits its event), and a heartbeat,
-   * capture_started, done and crashed emit nothing of their own.
+   * is the report's record. A chat message that is the run's stop phrase is marked `stop: true`, so a host's handler
+   * knows which message stopped the run, and who sent it, without comparing the phrase itself. A state report has none
+   * (the move it makes emits its event), and a heartbeat, capture_started, done and crashed emit nothing of their own.
    */
-  private ownEvent(event: NormalizedMeetingEvent): { type: MeetingEventType; data: Record<string, unknown> } | undefined {
+  private ownEvent(run: MeetingRunRecord, event: NormalizedMeetingEvent): { type: MeetingEventType; data: Record<string, unknown> } | undefined {
     switch (event.type) {
       case 'participant_joined': return { type: 'bot:participant_joined', data: { participantRef: event.data?.participantRef } };
       case 'participant_left': return { type: 'bot:participant_left', data: { participantRef: event.data?.participantRef } };
-      case 'chat_message': return { type: 'bot:chat_message', data: { text: event.data?.text, sender: event.data?.sender } };
+      case 'chat_message': return { type: 'bot:chat_message', data: { text: event.data?.text, sender: event.data?.sender, ...(this.isStop(run, event) ? { stop: true } : {}) } };
       case 'stop_command': return { type: 'bot:stop_command', data: { sender: event.data?.sender } };
       case 'capture_suspended': return { type: 'bot:capture_suspended', data: {} };
       case 'usage': return { type: 'bot:usage', data: { seconds: event.data?.seconds ?? 0 } };
@@ -1306,18 +1309,19 @@ export class MeetingManager {
     // of its application only its deliveries and a stop are tried again. A state report stores the event of the move it
     // makes, and a repeated one moves nothing; a heartbeat (360 rows an hour would be noise), capture_started, done and
     // crashed store nothing, and applying one twice changes nothing.
-    const own = this.ownEvent(event);
+    const own = this.ownEvent(run, event);
     const stored = own ? await this.storeEvent({ id: `${event.eventId}#${own.type}`, type: own.type, at: event.at, data: own.data }, run.runId) : undefined;
     if (own && (!stored || stored.repeated)) {
       // A repeated report was applied when its row was stored: applied again, an older count or total would overwrite a
       // newer one. Two parts of it are worth the worker's retry. Its deliveries go out again (the outbox keeps the first
       // of each, so one the first attempt never enqueued is enqueued now), and a stop the first attempt did not carry
-      // out (the run is not behind the fence) is carried out now, whether or not the deliveries go out this time.
+      // out (the run is not behind the fence, or not leaving) is carried out now, whether or not the deliveries go out
+      // this time.
       const stop = this.isStop(run, event);
       try {
         await this.deliver(stored, run);
       } finally {
-        if (stop) await this.purge(run, 'stopped_by_participant');
+        if (stop) await this.stopForParticipant(run);
       }
       return stop;
     }
@@ -1373,11 +1377,11 @@ export class MeetingManager {
       }
       case 'chat_message':
       case 'stop_command':
-        // a stop goes ahead even when the message's delivery fails; the delivery's error is raised once the purge has run
+        // a stop goes ahead even when the message's delivery fails; the delivery's error is raised once the stop is carried out
         try {
           await this.deliver(stored, run);
         } finally {
-          if (this.isStop(run, event)) await this.purge(run, 'stopped_by_participant');
+          if (this.isStop(run, event)) await this.stopForParticipant(run);
         }
         return true;
       case 'usage': {
@@ -1459,6 +1463,15 @@ export class MeetingManager {
   /** Whether a report asks the bot to stop: a stop command, or a chat message that is the stop phrase. */
   private isStop(run: MeetingRunRecord, event: NormalizedMeetingEvent): boolean {
     return event.type === 'stop_command' || (event.type === 'chat_message' && this.isStopPhrase(run, event.data?.text));
+  }
+
+  /**
+   * Carries out a participant's stop by the rule the run was sent with (`onParticipantStop`): `leave` ends the run as its
+   * owner's leave does, and it keeps what its `keep` says; any other run is purged, whatever its `keep`.
+   */
+  private async stopForParticipant(run: MeetingRunRecord): Promise<void> {
+    if (run.onParticipantStop === 'leave') await this.leave(run, 'stopped_by_participant');
+    else await this.purge(run, 'stopped_by_participant');
   }
 
   /**
@@ -1545,7 +1558,11 @@ export class MeetingManager {
 
   // ── Owner commands ──
 
-  /** The bot leaves; the run's data stays under its Keep. Before dispatch the run ends; during a dispatch the cancel becomes a leave. */
+  /**
+   * The bot leaves; the run's data stays under its Keep. Before dispatch the run ends; during a dispatch the cancel becomes
+   * a leave. With the reason `stopped_by_participant`, for a stop that reached the host another way than the chat (a
+   * notice's link), the capture closes before the bot is told to leave, as a stop typed in the chat closes it.
+   */
   async leaveBot(runId: string, reason: MeetingLeaveReason = 'stopped_by_owner'): Promise<boolean> {
     const run = await this.stores.runs.get(runId);
     if (!run) return false;
@@ -1649,7 +1666,9 @@ export class MeetingManager {
    * kill's deadline is armed on the run before the command goes, so a leave the bot never receives still ends in the
    * kill, and whichever manager runs the limits, after a restart too, sends it. A run already told to leave keeps the
    * reason it was told, which decides its billing, and its deadline; a report that moves the run between the read this
-   * was given and the write is overtaken by trying again from the state the run is in now.
+   * was given and the write is overtaken by trying again from the state the run is in now. A participant's stop closes the
+   * capture first: nothing said after it is heard, while the words already on their way to the transcript are written
+   * until the bot has left ({@link MeetingManager.takesTurns}).
    */
   private async leave(run: MeetingRunRecord, reason: MeetingLeaveReason): Promise<boolean> {
     let current: MeetingRunRecord | undefined = run;
@@ -1658,6 +1677,8 @@ export class MeetingManager {
       if (!canTransition(current.state, 'leaving') && current.state !== 'purging') return false;
       const armed: Partial<MeetingRunRecord> = current.state === 'purging' ? { leaveCommandedAt: current.leaveCommandedAt ?? this.now() } : { state: 'leaving', reason, leaveCommandedAt: this.now() };
       if (await this.stores.runs.update(current.runId, armed, current.state)) {
+        // the bot's own leave takes seconds (its farewell, the page's Leave key): a person who asked it to stop listening is not heard meanwhile
+        if (reason === 'stopped_by_participant') await this.sendCommand(current, { name: 'suspendCapture' });
         await this.sendCommand(current, { name: 'leave', reason });
         return true;
       }
