@@ -35,6 +35,7 @@ import {
   createLlmDraftEvaluator,
   hasPriorClaimCue,
   verifyContradictingQuote,
+  type LlmPremiseCheckerOptions,
   type PremiseClaimVerdict,
   type PremiseDraftVerdict,
   type PremiseKind,
@@ -99,7 +100,7 @@ export interface PremiseGuardOptions {
   /** Built-in AgentOS verifier model id when `llm` is omitted. */
   model?: string;
   /** Optional reasoning effort hint forwarded to built-in AgentOS verifiers when `llm` is omitted. */
-  effort?: string;
+  effort?: LlmPremiseCheckerOptions['effort'];
   /** Optional API key forwarded to built-in AgentOS verifiers when `llm` is omitted. */
   apiKey?: string;
   /** Optional base URL forwarded to built-in AgentOS verifiers when `llm` is omitted. */
@@ -1480,6 +1481,9 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
       };
     }
 
+    const confirmedKind: 'conflict' | 'absent' =
+      preflightVerdict.status === 'conflict' ? 'conflict' : 'absent';
+
     const stageBAttempt = await (async (): Promise<
       | { ok: true; draftVerdict: PremiseDraftVerdict }
       | { ok: false; err: unknown }
@@ -1488,7 +1492,7 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
         const evidence =
           preflightBundle.evidence ?? (await resolveAndPrepareEvidence(input, userMessage));
         const claimVerdict: PremiseClaimVerdict = preflightBundle.claimVerdict ?? {
-          kind: preflightVerdict.status,
+          kind: confirmedKind,
           hasFalsePremise: true,
           confidence: preflightVerdict.confidence,
           disputedClaim: preflightVerdict.disputedClaim ?? '',
