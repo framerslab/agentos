@@ -44,11 +44,14 @@ const apiKey = process.env.MARTLLM_API_KEY;
 const MCP_URL = apiKey ? 'https://api.martllm.com/mcp' : 'https://api.martllm.com/mcp/public';
 
 // The budget for one spending call, in US dollars. Unset (or not a positive
-// number) = no spending tool is registered.
+// finite number) = no spending tool is registered. `Infinity` is rejected
+// rather than accepted: `Math.min` keeps a model-supplied max_cost under it,
+// so a cap of Infinity would leave every call at whatever the model asked.
 const capText = process.env.MARTLLM_MAX_COST;
-const maxCost = capText !== undefined && Number(capText) > 0 ? Number(capText) : undefined;
+const cap = Number(capText);
+const maxCost = capText !== undefined && Number.isFinite(cap) && cap > 0 ? cap : undefined;
 if (capText !== undefined && maxCost === undefined) {
-  console.error(`MARTLLM_MAX_COST must be a positive number of US dollars; got ${capText}`);
+  console.error(`MARTLLM_MAX_COST must be a positive, finite number of US dollars; got ${capText}`);
   process.exit(1);
 }
 
