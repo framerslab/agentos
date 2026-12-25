@@ -105,8 +105,8 @@ export interface MeetingManagerConfig {
    * not kept comes after the step whichever cleanup finishes; a claim a stopped process left is taken over once it is
    * {@link COMPLETION_HOOK_LEASE_MS} old.
    * A purge that comes while the step is at work removes what the stores hold at once and runs the `purgeHooks` only
-   * once the step has returned, so they delete what the step saved. It waits no longer than a claim holds, so a step has
-   * to return within {@link COMPLETION_HOOK_LEASE_MS}: what a longer one saves after a purge stays.
+   * once the step has returned, so they delete what the step saved. It waits no longer than a claim holds; a step that
+   * returns after that has the hooks run once more.
    */
   beforeComplete?: (run: MeetingRunRecord, turns: readonly TranscriptTurn[]) => Promise<void>;
   /** How long a dispatch lease lasts; renewed every third of it while a dispatch is in flight. Default 60000. */
@@ -1674,7 +1674,10 @@ export class MeetingManager {
     const free = { ...contentFreeRun(run), purgedAt: this.now() };
     // the event goes out before the row is rewritten, the last step: a call whose event fails to go out leaves purgedAt
     // unset, so the caller's retry runs the steps again and sends it, where after the rewrite a retry returns at once
-    await this.emit('bot:purged', free, { reason: 'deleted', ...(revoked ? { revoked: true } : {}) });
+    // The event of a revoked stop's deletion has an id of its own: another deletion of the run, one that failed after its
+    // event went out or one at work beside this, would otherwise stand for it, and no handler would read `revoked`.
+    if (revoked) await this.emit('bot:purged', free, { reason: 'deleted', revoked: true }, `${run.runId}:bot:purged:revoked`);
+    else await this.emit('bot:purged', free, { reason: 'deleted' });
     // the row keeps the worker token's hash a run that is over keeps, so a report its worker sends late is still taken
     await this.stores.runs.replace({ ...free, dispatch: terminalDispatch(run) });
     return true;
@@ -1844,7 +1847,12 @@ export class MeetingManager {
           // on a run a purge took meanwhile, whose hooks wait for it (`continuePurge`): the rest of that run is the purge's
           const hooked = await this.stores.runs.update(run.runId, { completionHookAt: this.now() }, ['left', 'purging']);
           if (hooked?.state === 'purging') return;
-          if (hooked) run = hooked;
+          if (hooked === undefined) {
+            // the step outlived its claim, and the run was ended without it: by another cleanup, or by a purge
+            await this.purgeLateSave(run.runId);
+            return;
+          }
+          run = hooked;
         }
         // a total a done report gave while the step ran was stored on the row by that report's cleanup: it is the one
         // settled and kept, never the smaller one this cleanup began with
@@ -1913,6 +1921,20 @@ export class MeetingManager {
   /** Whether a cleanup is at work on the run's `beforeComplete` step: it claimed the step less than {@link COMPLETION_HOOK_LEASE_MS} ago, and the step has not returned. */
   private completionHookAtWork(run: MeetingRunRecord): boolean {
     return run.completionHookAt === undefined && run.completionHookClaimedAt !== undefined && this.now() - run.completionHookClaimedAt < COMPLETION_HOOK_LEASE_MS;
+  }
+
+  /**
+   * After a `beforeComplete` step that returned once its run was over: a run purged meanwhile has the purge hooks run once
+   * more, so that they delete what the step saved since. A hook that fails here is logged as an error, since nothing
+   * returns to a run that is over.
+   */
+  private async purgeLateSave(runId: string): Promise<void> {
+    if ((await this.stores.runs.get(runId))?.purgedAt === undefined) return;
+    try {
+      for (const hook of this.purgeHooks) await hook(runId);
+    } catch (err) {
+      this.config.logger?.error(`[MeetingManager] what the beforeComplete step of ${runId} saved after the run's purge is not deleted: ${String(err)}`);
+    }
   }
 
   /** Every turn of the run, in order, read in pages of 500. */
