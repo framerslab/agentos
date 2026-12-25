@@ -34,6 +34,7 @@
 
 import type { EventEmitterLike, VoiceEventListener } from './VoiceEventEmitter.js';
 import type { TransportDtmfEvent } from './dtmf.js';
+import type { SpokenMatch } from './spokenMatch.js';
 
 // ============================================================================
 // Section 1 -- Raw audio types
@@ -1519,6 +1520,26 @@ export interface BatchTTSResult {
     /** Audio output tokens, reported by the provider or estimated from duration. */
     audioTokens?: number;
   };
+  /**
+   * What the audio says, from a provider that does not promise to read the text word for word
+   * (`OpenAIRealtimeBatchTTS`). Unset from a provider that renders the text as given.
+   */
+  spoken?: BatchTTSSpoken;
+}
+
+/**
+ * What a clip says and how that compares with the text it was asked to read. A host reads it before it stores or
+ * replays a clip whose words must be the text's.
+ */
+export interface BatchTTSSpoken {
+  /** The provider's own transcript of the clip's audio. */
+  transcript: string;
+  /**
+   * `spokenMatch(text, transcript, language)`. `match` is true when every word of the text was read and no other.
+   * With `match` false the clip reads part of the text, and `ratio` is the share of words the two hold in common, in
+   * order, over the longer of them. `OpenAIRealtimeBatchTTS` returns no clip whose `ratio` is under 0.5.
+   */
+  verdict: SpokenMatch;
 }
 
 /**

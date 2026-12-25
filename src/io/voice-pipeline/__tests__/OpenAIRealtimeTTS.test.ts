@@ -927,6 +927,49 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
       expect(log.transcripts).toEqual([{ text: 'Hello there.', transcript: '', verdict: { match: false, ratio: 0 } }]);
     });
 
+    it('carries the token counts a reply reports at its end, and none when it reports none', async () => {
+      const session = await startWithTranscript();
+      const log = order(session);
+      const done = (index: number, usage?: Frame): void => {
+        const id = server.responseId(index);
+        const metadata = server.running.get(id)?.metadata ?? null;
+        server.running.delete(id);
+        server.send({
+          type: 'response.done',
+          response: { id, status: 'completed', status_details: null, metadata, ...(usage ? { usage } : {}) },
+        });
+      };
+
+      session.pushTokens('Hello there.');
+      const first = session.flush();
+      await until(() => server.running.size === 1, 'the first response');
+      await delay(SOCKET_TURN_MS);
+      server.audio(server.responseId(0));
+      server.transcript(server.responseId(0), 'Hello there.');
+      done(0, {
+        total_tokens: 151,
+        input_tokens: 42,
+        output_tokens: 109,
+        input_token_details: { text_tokens: 42, audio_tokens: 0, cached_tokens: 0 },
+        output_token_details: { text_tokens: 9, audio_tokens: 100 },
+      });
+      await first;
+
+      session.pushTokens('Hello again.');
+      const second = session.flush();
+      await until(() => server.running.size === 1, 'the second response');
+      await delay(SOCKET_TURN_MS);
+      server.audio(server.responseId(1));
+      server.transcript(server.responseId(1), 'Hello again.');
+      // Counts that are no whole numbers from zero up are no counts.
+      done(1, { input_token_details: { text_tokens: '42' }, output_token_details: { text_tokens: -1, audio_tokens: 1.5 } });
+      await second;
+
+      expect(log.transcripts).toHaveLength(2);
+      expect(log.transcripts[0]!.usage).toEqual({ inputTextTokens: 42, outputTextTokens: 9, outputAudioTokens: 100 });
+      expect('usage' in log.transcripts[1]!).toBe(false);
+    });
+
     it("keeps each reply's transcript to its own reply, and drops a cut reply's late transcript", async () => {
       const session = await startWithTranscript();
       const log = order(session);
