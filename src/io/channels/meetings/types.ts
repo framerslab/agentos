@@ -82,7 +82,7 @@ export type MeetingLeaveReason =
  *
  * - `purge`: everything the run took is deleted behind the fence, whatever its `keep`.
  * - `leave`: the run ends as any run its owner ends. It keeps what its `keep` says, up to the stop: a run kept nowhere
- *   ends with nothing.
+ *   ends with nothing. A stop by which the platform revoked what the run took purges it all the same.
  *
  * The host's notice tells the participants which of the two it is, so the rule is fixed when the run is sent.
  */
@@ -485,6 +485,11 @@ export interface NormalizedMeetingEvent {
      * the run leaves or is purged.
      */
     sender?: string;
+    /**
+     * On `stop_command`: the platform revoked what the run took and asks for it to be deleted, as Zoom does with its stop
+     * reason 8 (https://developers.zoom.us/docs/rtms/data-types/). The run is purged whatever its `onParticipantStop`.
+     */
+    revoked?: boolean;
     /** The provider's reference for a participant who joined or left. */
     participantRef?: string;
     /** How many participants besides the bot, on `in_call` and when one joins or leaves. */
