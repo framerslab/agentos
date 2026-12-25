@@ -22,6 +22,7 @@ describe('versioned speech retirement policy', () => {
       readFileSync(new URL('../providerCatalog.ts', import.meta.url), 'utf8'),
       readFileSync(new URL('../../voice-pipeline/env-constructor.ts', import.meta.url), 'utf8'),
       readFileSync(new URL('../../voice-pipeline/providers/OpenAIBatchTTS.ts', import.meta.url), 'utf8'),
+      readFileSync(new URL('../providers/OpenAIRealtimeTextToSpeechProvider.ts', import.meta.url), 'utf8'),
       readFileSync(new URL('../../voice-pipeline/providers/OpenAIRealtimeBatchTTS.ts', import.meta.url), 'utf8'),
     ];
     for (const row of SPEECH_RETIREMENTS) {

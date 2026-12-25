@@ -348,7 +348,11 @@ export const SPEECH_PROVIDER_CATALOG: readonly SpeechProviderCatalogEntry[] = [
     envVars: ['OPENAI_API_KEY'],
     local: false,
     streaming: true,
-    description: 'Streaming synthesis through the Realtime API.',
+    description: 'Synthesis through the Realtime API: streaming in the voice pipeline, one WAV clip a call in SpeechRuntime.',
+    // The replacement OpenAI names for the /v1/audio/speech models it shuts down on
+    // 2027-01-06. SpeechRuntime reads another model from OPENAI_REALTIME_TTS_MODEL.
+    defaultModel: 'gpt-realtime-2.1-mini',
+    defaultVoice: 'marin',
     features: ['streaming', 'websocket'],
   },
   {

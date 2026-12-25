@@ -9,7 +9,6 @@
  * No test here opens a network socket or calls the vendor.
  */
 
-import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { BatchTTSFallback } from '../providers/BatchTTSFallback.js';
 import {
@@ -20,122 +19,13 @@ import {
   wavFromPcm16Mono,
   type OpenAIRealtimeBatchTTSConfig,
 } from '../providers/OpenAIRealtimeBatchTTS.js';
-import type { StreamingSocketFactory } from '../providers/streamingSocket.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import type { BatchTTSResult, IBatchTTS } from '../types.js';
-
-/** A frame on the socket, either way. */
-type Frame = Record<string, any>;
-
-/** What the scripted server answers a `response.create` with. */
-interface Reply {
-  /** The reply's audio, one `response.output_audio.delta` a frame, in this order. */
-  frames?: Buffer[];
-  /** The model's transcript of its audio. Left out, the reply carries none. */
-  transcript?: string;
-  /** The status of the reply's `response.done`. @default 'completed' */
-  status?: string;
-  statusDetails?: Frame | null;
-  /** The `usage` of the reply's `response.done`. */
-  usage?: Frame;
-  /** Answer `response.created` and nothing after it. */
-  silent?: boolean;
-}
-
-const OPEN = 1;
-const CLOSED = 3;
-
-class ScriptedSocket extends EventEmitter {
-  /** `WebSocket.OPEN` until the session closes the socket. */
-  readyState = OPEN;
-  /** Every frame the session sent, in order. */
-  readonly sent: Frame[] = [];
-  /** How many times the session closed the socket. */
-  closes = 0;
-  private greeted = false;
-
-  constructor(
-    readonly url: string,
-    private readonly reply: Reply
-  ) {
-    super();
-    // The session attaches its listeners after the factory returns, so the greeting waits for the one that reads it.
-    this.on('newListener', (event: string | symbol) => {
-      if (event !== 'message' || this.greeted) return;
-      this.greeted = true;
-      queueMicrotask(() => this.deliver({ type: 'session.created', session: {} }));
-    });
-  }
-
-  send(data: string): void {
-    const frame = JSON.parse(data) as Frame;
-    this.sent.push(frame);
-    queueMicrotask(() => this.answer(frame));
-  }
-
-  close(): void {
-    this.closes += 1;
-    if (this.readyState !== OPEN) return;
-    this.readyState = CLOSED;
-    queueMicrotask(() => this.emit('close', 1000));
-  }
-
-  terminate(): void {
-    this.close();
-  }
-
-  /** The frames the session sent of one type. */
-  sentOf(type: string): Frame[] {
-    return this.sent.filter((frame) => frame.type === type);
-  }
-
-  private deliver(frame: Frame): void {
-    if (this.readyState === OPEN) this.emit('message', JSON.stringify(frame));
-  }
-
-  private answer(frame: Frame): void {
-    if (frame.type === 'session.update') {
-      this.deliver({ type: 'session.updated', session: frame.session });
-      return;
-    }
-    if (frame.type !== 'response.create') return;
-    const id = 'resp_1';
-    const metadata = frame.response?.metadata ?? null;
-    this.deliver({ type: 'response.created', response: { id, status: 'in_progress', metadata } });
-    if (this.reply.silent) return;
-    for (const pcm of this.reply.frames ?? []) {
-      this.deliver({ type: 'response.output_audio.delta', response_id: id, delta: pcm.toString('base64') });
-    }
-    if (this.reply.transcript !== undefined) {
-      this.deliver({
-        type: 'response.output_audio_transcript.done',
-        response_id: id,
-        item_id: 'item_1',
-        content_index: 0,
-        transcript: this.reply.transcript,
-      });
-    }
-    this.deliver({
-      type: 'response.done',
-      response: {
-        id,
-        status: this.reply.status ?? 'completed',
-        status_details: this.reply.statusDetails ?? null,
-        metadata,
-        ...(this.reply.usage ? { usage: this.reply.usage } : {}),
-      },
-    });
-  }
-}
+import { scriptedRealtimeSockets, type ScriptedReply } from './scripted-realtime-socket.js';
 
 /** A provider whose every session runs on a scripted socket, and the sockets it opened. */
-function scripted(reply: Reply, config: Partial<OpenAIRealtimeBatchTTSConfig> = {}) {
-  const sockets: ScriptedSocket[] = [];
-  const socketFactory: StreamingSocketFactory = (url) => {
-    const socket = new ScriptedSocket(url, reply);
-    sockets.push(socket);
-    return socket as unknown as ReturnType<StreamingSocketFactory>;
-  };
+function scripted(reply: ScriptedReply, config: Partial<OpenAIRealtimeBatchTTSConfig> = {}) {
+  const { socketFactory, sockets } = scriptedRealtimeSockets(reply);
   const tts = new OpenAIRealtimeBatchTTS({ apiKey: 'test-key', socketFactory, ...config });
   return { tts, sockets };
 }

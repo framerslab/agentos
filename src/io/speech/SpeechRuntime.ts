@@ -29,12 +29,19 @@ export class SpeechRuntime {
   private readonly registry: SpeechProviderRegistry;
   private readonly preferredSttProviderId: string | undefined;
   private readonly preferredTtsProviderId: string | undefined;
+  /**
+   * The OpenAI speech provider a host gets when it names none: `openai-tts` when `OPENAI_TTS_DEFAULT_MODEL` names a
+   * model for `/v1/audio/speech`, and `openai-realtime` when it names none, since `openai-tts` then refuses every call
+   * that names no model.
+   */
+  private readonly openAiSpeechProviderId: 'openai-tts' | 'openai-realtime';
 
   /** Prefer resolver-based provider resolution over direct registry lookups. */
   readonly resolver: SpeechProviderResolver;
 
   constructor(config: SpeechRuntimeConfig = {}) {
     const env = config.env ?? process.env;
+    this.openAiSpeechProviderId = defaultOpenAiSpeechProviderId(env);
 
     /* Build resolver config from legacy preferred-provider fields. */
     const resolverConfig: SpeechResolverConfig = {};
@@ -69,6 +76,8 @@ export class SpeechRuntime {
         load: () => Promise<Module>,
         create: (module: Module) => Provider,
       ) => async () => create(importer ? await importer(specifier) as Module : await load());
+      /** Set when `openai-realtime` registers after every other provider, which it does when `openai-tts` is first. */
+      let registerRealtimeLast: (() => void) | undefined;
 
       const openaiApiKey = env['OPENAI_API_KEY'];
       if (openaiApiKey) {
@@ -94,11 +103,40 @@ export class SpeechRuntime {
           voice: env['OPENAI_TTS_DEFAULT_VOICE'] ?? 'nova',
           fetchImpl,
         };
-        this.registerTtsProvider(lazyTextToSpeechProvider('openai-tts', implementation(
-          './providers/OpenAITextToSpeechProvider.js',
-          () => import('./providers/OpenAITextToSpeechProvider.js'),
-          ({ OpenAITextToSpeechProvider }) => new OpenAITextToSpeechProvider(ttsOptions),
-        ), true));
+        const registerSpeechEndpoint = (): void => {
+          this.registerTtsProvider(lazyTextToSpeechProvider('openai-tts', implementation(
+            './providers/OpenAITextToSpeechProvider.js',
+            () => import('./providers/OpenAITextToSpeechProvider.js'),
+            ({ OpenAITextToSpeechProvider }) => new OpenAITextToSpeechProvider(ttsOptions),
+          ), true));
+        };
+
+        // OpenAI speech through the Realtime API, where the replacement of the speech-endpoint models speaks. Its
+        // clips are WAV, and it maps the voice to a Realtime voice (nova reads as marin).
+        const realtimeOptions = {
+          apiKey: openaiApiKey,
+          model: env['OPENAI_REALTIME_TTS_MODEL'] || undefined,
+          voice: env['OPENAI_TTS_DEFAULT_VOICE'] || undefined,
+        };
+        const registerRealtime = (): void => {
+          this.registerTtsProvider(lazyTextToSpeechProvider('openai-realtime', implementation(
+            './providers/OpenAIRealtimeTextToSpeechProvider.js',
+            () => import('./providers/OpenAIRealtimeTextToSpeechProvider.js'),
+            ({ OpenAIRealtimeTextToSpeechProvider }) => new OpenAIRealtimeTextToSpeechProvider(realtimeOptions),
+          ), true));
+        };
+
+        // The resolver's default is the first provider registered. With no model named for the speech endpoint,
+        // openai-tts refuses every call that names none, so openai-realtime goes first and is the OpenAI speech
+        // provider a host gets. With a model named, openai-tts is first, as before, and openai-realtime registers
+        // after every other provider below, so none of them moves.
+        if (this.openAiSpeechProviderId === 'openai-realtime') {
+          registerRealtime();
+          registerSpeechEndpoint();
+        } else {
+          registerSpeechEndpoint();
+          registerRealtimeLast = registerRealtime;
+        }
       }
 
       const elevenLabsApiKey = env['ELEVENLABS_API_KEY'];
@@ -181,6 +219,8 @@ export class SpeechRuntime {
           ({ MiniMaxTextToSpeechProvider }) => new MiniMaxTextToSpeechProvider(options),
         ), false));
       }
+
+      registerRealtimeLast?.();
     }
   }
 
@@ -371,8 +411,13 @@ export class SpeechRuntime {
       const preferred = this.registry.getTtsProvider(this.preferredTtsProviderId);
       if (preferred) return preferred;
     }
+    // OpenAI first, through the provider that can speak with what the host named (see openAiSpeechProviderId).
+    const openai =
+      this.openAiSpeechProviderId === 'openai-realtime'
+        ? (this.registry.getTtsProvider('openai-realtime') ?? this.registry.getTtsProvider('openai-tts'))
+        : this.registry.getTtsProvider('openai-tts');
     return (
-      this.registry.getTtsProvider('openai-tts') ??
+      openai ??
       this.registry.getTtsProvider('elevenlabs') ??
       (this.registry.list('tts')[0] as TextToSpeechProvider | undefined)
     );
@@ -405,9 +450,29 @@ export function createSpeechRuntimeFromEnv(
   });
 }
 
-export function getDefaultSpeechProviderId(kind: 'stt' | 'tts'): string | undefined {
+/**
+ * The OpenAI speech provider a host gets when it names none. `openai-tts` calls `/v1/audio/speech`, whose every model
+ * OpenAI shuts down on 6 January 2027, and names no model by itself: it is the default only when
+ * `OPENAI_TTS_DEFAULT_MODEL` names one. With none named, `openai-realtime` is, which speaks through the Realtime API.
+ */
+function defaultOpenAiSpeechProviderId(env: Record<string, string | undefined>): 'openai-tts' | 'openai-realtime' {
+  return env['OPENAI_TTS_DEFAULT_MODEL'] ? 'openai-tts' : 'openai-realtime';
+}
+
+/**
+ * The id of the provider a runtime uses for a kind when a host names none.
+ *
+ * @param kind - `'stt'` or `'tts'`.
+ * @param env - The environment the runtime reads. For `'tts'`, `OPENAI_TTS_DEFAULT_MODEL` decides between `openai-tts`
+ *   (a model is named) and `openai-realtime` (none is).
+ * @returns The catalog id, or `undefined` when the catalog lists no such provider.
+ */
+export function getDefaultSpeechProviderId(
+  kind: 'stt' | 'tts',
+  env: Record<string, string | undefined> = process.env
+): string | undefined {
   if (kind === 'stt') {
     return findSpeechProviderCatalogEntry('openai-whisper')?.id;
   }
-  return findSpeechProviderCatalogEntry('openai-tts')?.id;
+  return findSpeechProviderCatalogEntry(defaultOpenAiSpeechProviderId(env))?.id;
 }
