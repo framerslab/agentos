@@ -311,31 +311,54 @@ describe('a stop by which the platform revoked what the run took, on a run that 
     expect(revoked).toEqual({ accepted: true, applied: 1 });
   });
 
-  it('leaves a run kept nowhere as it is', async () => {
-    const h = harness();
-    const hooked = purgeHook(h);
+  it('deletes what the host saved from a run kept nowhere, and a second one finds nothing to delete', async () => {
+    const saved = new Map<string, string[]>();
+    const h = harness({
+      beforeComplete: async (run, turns) => void saved.set(run.runId, turns.map((turn) => turn.text)),
+      purgeHooks: [async (runId) => void saved.delete(runId)],
+    });
     const runId = await ended(h, 'none');
-    // its completion removed what it took
+    // the run's end removed what the library held of it, and the host's step had saved what it was handed before that
     expect(await h.stores.transcript.read(runId, 0)).toEqual([]);
-    const before = await h.stores.runs.get(runId);
+    expect([...saved]).toEqual([[runId, ['said before the stop']]]);
+    h.clock.advance(1_000);
+    const first = await h.report(runId, 'stop_command', { revoked: true });
+    expect([...saved]).toEqual([]);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+    expect(first).toEqual({ accepted: true, applied: 1 });
     h.clock.advance(1_000);
     expect(await h.report(runId, 'stop_command', { revoked: true })).toEqual({ accepted: true, applied: 0 });
-    expect(await h.stores.runs.get(runId)).toEqual(before);
-    expect(hooked).toEqual([]);
-    expect(h.seen.map((e) => e.type)).not.toContain('bot:purged');
+    expect(h.seen.filter((e) => e.type === 'bot:purged')).toHaveLength(1);
+  });
+
+  it("tells the host's handlers that the platform asked for it: on the stop of a run that is going on, and on the purge of one that is over", async () => {
+    const going = harness();
+    const active = await joined(going, 'Dana', { keep: 'account' });
+    await going.report(active, 'stop_command', { revoked: true });
+    expect(going.seen.filter((e) => e.type === 'bot:stop_command').map((e) => e.data)).toEqual([{ revoked: true }]);
+    const over = harness();
+    const done = await ended(over, 'account');
+    over.clock.advance(1_000);
+    await over.report(done, 'stop_command', { revoked: true });
+    expect(over.seen.filter((e) => e.type === 'bot:purged').map((e) => e.data)).toEqual([{ reason: 'deleted', revoked: true }]);
+    // the owner's own deletion of such a run says nothing of it, nor does a participant's stop
+    const owner = harness();
+    const kept = await ended(owner, 'account');
+    await owner.manager.purgeRun(kept);
+    expect(owner.seen.filter((e) => e.type === 'bot:purged').map((e) => e.data)).toEqual([{ reason: 'deleted' }]);
+    expect(owner.seen.filter((e) => e.type === 'bot:stop_command').map((e) => e.data)).toEqual([{ sender: 'Sam' }]);
   });
 
   it('empties the content deliveries that a manager which does not scrub them left for a run kept nowhere', async () => {
     const h = harness({ scrubUnkeptOutbox: false, destinationsFor: async () => ['hook-1'] });
     const runId = await ended(h, 'none');
-    const before = await h.stores.runs.get(runId);
     expect((await h.stores.outbox.listByRun(runId)).some((d) => d.payload.includes('said before the stop'))).toBe(true);
     h.clock.advance(1_000);
     await h.report(runId, 'stop_command', { revoked: true });
     // the sentence and the stop that ended the run
     expect((await h.stores.outbox.listByRun(runId)).filter((d) => d.purged).map((d) => d.payload)).toEqual(['', '']);
     expect((await h.stores.outbox.listByRun(runId)).some((d) => d.payload.includes('said before the stop'))).toBe(false);
-    expect(await h.stores.runs.get(runId)).toEqual(before);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
   });
 
   it('is carried out by the report sent again after a step of the deletion failed', async () => {
