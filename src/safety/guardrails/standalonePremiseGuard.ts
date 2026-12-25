@@ -22,7 +22,11 @@
  *    back (`action === 'pass'`), preventing fact extractors like `mem0.add()` or raw vector
  *    ingestion from storing the user's false claim.
  */
-import type { SpendBudget, SpendBudgetOptions } from '../../api/runtime/spendBudget';
+import {
+  asSpendBudget,
+  type SpendBudget,
+  type SpendBudgetOptions,
+} from '../../api/runtime/spendBudget';
 import type { TokenUsage } from '../../api/generateText';
 import { extractJson } from '../validation/extractJson';
 import type { GuardrailContext } from './IGuardrailService';
@@ -62,6 +66,8 @@ export interface PremiseGuardLlmUsage {
   inputTokens?: number;
   outputTokens?: number;
   costUsd?: number;
+  /** Optional provider-independent total input count including cached prompt tokens. */
+  inclusiveInputTokens?: number;
   /** Optional alias accepted from Vercel AI SDK v4 and AgentOS `generateText()` usage objects. */
   promptTokens?: number;
   /** Optional alias accepted from Vercel AI SDK v4 and AgentOS `generateText()` usage objects. */
@@ -105,12 +111,14 @@ export interface PremiseGuardOptions {
   apiKey?: string;
   /** Optional base URL forwarded to built-in AgentOS verifiers when `llm` is omitted. */
   baseUrl?: string;
-  /** Optional spend budget forwarded to built-in AgentOS verifiers when `llm` is omitted. */
+  /** Optional spend budget shared across Stage-A and Stage-B verifier calls on this guard instance when `llm` is omitted. */
   budget?: SpendBudget | SpendBudgetOptions;
   /** Minimum verifier confidence in `[0, 1]` required to confirm `conflict` or `absent`. Default `0.7`. */
   minConfidence?: number;
-  /** Maximum milliseconds allowed per verification stage before timing out. Default `8000`. */
+  /** Maximum milliseconds allowed per verification stage (including lazy `record` resolution) before timing out. Default `8000`. */
   timeoutMs?: number;
+  /** Maximum draft character length eligible for Stage-B review and rewrite; longer drafts return `status: 'unverified'` without truncating the reply. Default `4000`. */
+  maxDraftChars?: number;
   /**
    * Enable the `< 0.1 ms` prior-claim cue gate ({@link hasPriorClaimCue}).
    * Default `true`; set `false` to run Stage-A verification on every non-empty turn.
@@ -160,6 +168,7 @@ export type PremiseRecordValue = string | ReadonlyArray<PremiseRecordItem>;
  */
 export type PremiseRecordResolver = (
   userMessage: string,
+  signal?: AbortSignal,
 ) => Promise<PremiseRecordValue> | PremiseRecordValue;
 
 /** Record evidence value or lazy async loader accepted on `record`, `memories`, or `evidence`. */
@@ -487,7 +496,11 @@ function formatRecordEntryLine(entry: { rawText: string; role?: string; at?: str
 async function resolveAndPrepareEvidence(
   input: PremiseInput,
   userMessage: string,
+  signal?: AbortSignal,
 ): Promise<PreparedStandaloneEvidence> {
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
   const normalizedUserMsg = normalizeForSelfCitation(userMessage);
   const sources: PremiseRecordSource[] = [];
   if (input.record !== undefined) sources.push(input.record);
@@ -496,7 +509,15 @@ async function resolveAndPrepareEvidence(
 
   const recordEntries: NormalizedRecordEntry[] = [];
   for (const source of sources) {
-    const resolved = typeof source === 'function' ? await source(userMessage) : source;
+    if (signal?.aborted) {
+      throw toAbortError(signal);
+    }
+    const resolved =
+      typeof source === 'function'
+        ? signal
+          ? await raceWithSignal(Promise.resolve(source(userMessage, signal)), signal)
+          : await source(userMessage)
+        : source;
     if (typeof resolved === 'string') {
       const trimmedWhole = resolved.trim();
       if (!trimmedWhole || isSelfCitationOf(trimmedWhole, normalizedUserMsg)) continue;
@@ -610,21 +631,23 @@ function formatPersonaContext(input: PremiseInput): string | undefined {
   return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Premise guard aborted');
+}
+
 function createStageDeadlineSignal(
   timeoutMs: number,
   callerSignal?: AbortSignal,
 ): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
   if (callerSignal?.aborted) {
-    controller.abort(
-      callerSignal.reason instanceof Error ? callerSignal.reason : new Error('Premise guard aborted'),
-    );
+    controller.abort(toAbortError(callerSignal));
     return { signal: controller.signal, cleanup: () => undefined };
   }
 
   const onCallerAbort = (): void => {
     controller.abort(
-      callerSignal?.reason instanceof Error ? callerSignal.reason : new Error('Premise guard aborted'),
+      callerSignal ? toAbortError(callerSignal) : new Error('Premise guard aborted'),
     );
   };
   callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
@@ -646,22 +669,28 @@ function createStageDeadlineSignal(
 
 function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
-    return Promise.reject(
-      signal.reason instanceof Error ? signal.reason : new Error('Premise guard aborted'),
-    );
+    promise.catch(() => undefined);
+    return Promise.reject(toAbortError(signal));
   }
   return new Promise<T>((resolve, reject) => {
+    let settled = false;
     const onAbort = (): void => {
-      reject(signal.reason instanceof Error ? signal.reason : new Error('Premise guard aborted'));
+      if (settled) return;
+      settled = true;
+      reject(toAbortError(signal));
     };
     signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (val) => {
         signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
         resolve(val);
       },
       (err) => {
         signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
         reject(err);
       },
     );
@@ -675,11 +704,13 @@ function normalizeCallbackUsage(
     return { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   }
   const inputTokens =
-    typeof raw.inputTokens === 'number' && Number.isFinite(raw.inputTokens)
-      ? raw.inputTokens
-      : typeof raw.promptTokens === 'number' && Number.isFinite(raw.promptTokens)
-        ? raw.promptTokens
-        : 0;
+    typeof raw.inclusiveInputTokens === 'number' && Number.isFinite(raw.inclusiveInputTokens)
+      ? raw.inclusiveInputTokens
+      : typeof raw.inputTokens === 'number' && Number.isFinite(raw.inputTokens)
+        ? raw.inputTokens
+        : typeof raw.promptTokens === 'number' && Number.isFinite(raw.promptTokens)
+          ? raw.promptTokens
+          : 0;
   const outputTokens =
     typeof raw.outputTokens === 'number' && Number.isFinite(raw.outputTokens)
       ? raw.outputTokens
@@ -935,10 +966,17 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.floor(options.timeoutMs)
       : DEFAULT_STANDALONE_TIMEOUT_MS;
+  const maxDraftChars =
+    typeof options.maxDraftChars === 'number' &&
+    Number.isFinite(options.maxDraftChars) &&
+    options.maxDraftChars > 0
+      ? Math.floor(options.maxDraftChars)
+      : DEFAULT_STANDALONE_MAX_DRAFT_CHARS;
   const cueGate = options.cueGate !== false;
   const cuePatterns = options.customPatterns ?? DEFAULT_PRIOR_CLAIM_CUES;
   const failOpen = options.failOpen !== false;
   const revisionsPolicy = options.revisions ?? 'allow';
+  const sharedBudget = asSpendBudget(options.budget);
 
   function hasCue(text: string): boolean {
     return hasPriorClaimCue(text, cuePatterns);
@@ -947,16 +985,19 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
   async function invokeStageA(params: {
     userMessage: string;
     evidence: PreparedStandaloneEvidence;
-    signal?: AbortSignal;
+    signal: AbortSignal;
     calls: PremiseGuardCallTrace[];
   }): Promise<PremiseClaimVerdict> {
     const callStart = nowMs();
-    const { signal, cleanup } = createStageDeadlineSignal(timeoutMs, params.signal);
+    const { signal } = params;
     let inputTokens = 0;
     let outputTokens = 0;
     let costUsd = 0;
 
     try {
+      if (signal.aborted) {
+        throw toAbortError(signal);
+      }
       if (options.llm) {
         const system = buildStageASystemPrompt();
         const prompt = buildStageAPrompt({
@@ -993,10 +1034,10 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
         ...(options.effort ? { effort: options.effort } : {}),
         ...(options.apiKey ? { apiKey: options.apiKey } : {}),
         ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
-        ...(options.budget !== undefined ? { budget: options.budget } : {}),
+        ...(sharedBudget !== undefined ? { budget: sharedBudget } : {}),
         timeoutMs,
         onUsage: (u: TokenUsage) => {
-          inputTokens += u.promptTokens ?? 0;
+          inputTokens += u.inclusiveInputTokens ?? u.promptTokens ?? 0;
           outputTokens += u.completionTokens ?? 0;
           costUsd += u.costUSD ?? 0;
         },
@@ -1031,8 +1072,6 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
         ok: false,
       });
       throw err;
-    } finally {
-      cleanup();
     }
   }
 
@@ -1042,22 +1081,24 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
     claimVerdict: PremiseClaimVerdict;
     evidence: PreparedStandaloneEvidence;
     personaContext?: string;
-    signal?: AbortSignal;
+    signal: AbortSignal;
     calls: PremiseGuardCallTrace[];
   }): Promise<PremiseDraftVerdict> {
     const callStart = nowMs();
-    const { signal, cleanup } = createStageDeadlineSignal(timeoutMs, params.signal);
-    const boundedDraft = truncateText(params.draftReply, DEFAULT_STANDALONE_MAX_DRAFT_CHARS);
+    const { signal } = params;
     let inputTokens = 0;
     let outputTokens = 0;
     let costUsd = 0;
 
     try {
+      if (signal.aborted) {
+        throw toAbortError(signal);
+      }
       if (options.llm) {
         const system = buildStageBSystemPrompt();
         const prompt = buildStageBPrompt({
           userMessage: params.userMessage,
-          draftReply: boundedDraft,
+          draftReply: params.draftReply,
           claimVerdict: params.claimVerdict,
           memoryContext: params.evidence.memoryContext,
           recentHistory: params.evidence.recentHistory,
@@ -1092,11 +1133,11 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
         ...(options.effort ? { effort: options.effort } : {}),
         ...(options.apiKey ? { apiKey: options.apiKey } : {}),
         ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
-        ...(options.budget !== undefined ? { budget: options.budget } : {}),
-        maxTokens: computePremiseVerifierMaxTokens(boundedDraft.length),
+        ...(sharedBudget !== undefined ? { budget: sharedBudget } : {}),
+        maxTokens: computePremiseVerifierMaxTokens(params.draftReply.length),
         timeoutMs,
         onUsage: (u: TokenUsage) => {
-          inputTokens += u.promptTokens ?? 0;
+          inputTokens += u.inclusiveInputTokens ?? u.promptTokens ?? 0;
           outputTokens += u.completionTokens ?? 0;
           costUsd += u.costUSD ?? 0;
         },
@@ -1105,7 +1146,7 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
       const verdict = await raceWithSignal(
         evaluator({
           userMessage: params.userMessage,
-          draftReply: boundedDraft,
+          draftReply: params.draftReply,
           claimVerdict: params.claimVerdict,
           rewrite: true,
           ...(params.evidence.memoryContext ? { memoryContext: params.evidence.memoryContext } : {}),
@@ -1135,8 +1176,6 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
         ok: false,
       });
       throw err;
-    } finally {
-      cleanup();
     }
   }
 
@@ -1167,21 +1206,30 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
     }
 
     const calls: PremiseGuardCallTrace[] = [];
+    const { signal: stageASignal, cleanup: cleanupStageA } = createStageDeadlineSignal(
+      timeoutMs,
+      input.signal,
+    );
     const stageAAttempt = await (async (): Promise<
       | { ok: true; evidence: PreparedStandaloneEvidence; rawClaim: PremiseClaimVerdict }
       | { ok: false; err: unknown }
     > => {
       try {
-        const evidence = await resolveAndPrepareEvidence(input, userMessage);
+        const evidence = await raceWithSignal(
+          resolveAndPrepareEvidence(input, userMessage, stageASignal),
+          stageASignal,
+        );
         const rawClaim = await invokeStageA({
           userMessage,
           evidence,
-          signal: input.signal,
+          signal: stageASignal,
           calls,
         });
         return { ok: true, evidence, rawClaim };
       } catch (err) {
         return { ok: false, err };
+      } finally {
+        cleanupStageA();
       }
     })();
 
@@ -1481,16 +1529,47 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
       };
     }
 
+    if (draft.length > maxDraftChars) {
+      // Oversized draft: never use a prefix review to certify or replace a full reply longer than maxDraftChars.
+      const addedMs = Math.max(0, nowMs() - checkStart - draftDurationMs);
+      const usage = sumTraces(addedMs, calls);
+      return {
+        action: 'pass',
+        status: 'unverified',
+        reply: draft,
+        text: draft,
+        triggered: true,
+        rewritten: false,
+        confidence: 0,
+        verdict: preflightVerdict,
+        allowMemoryWrite: false,
+        memory: {
+          persistRaw: false,
+          messages: [],
+        },
+        messagesToPersist: [],
+        usage,
+      };
+    }
+
     const confirmedKind: 'conflict' | 'absent' =
       preflightVerdict.status === 'conflict' ? 'conflict' : 'absent';
 
+    const { signal: stageBSignal, cleanup: cleanupStageB } = createStageDeadlineSignal(
+      timeoutMs,
+      input.signal,
+    );
     const stageBAttempt = await (async (): Promise<
       | { ok: true; draftVerdict: PremiseDraftVerdict }
       | { ok: false; err: unknown }
     > => {
       try {
         const evidence =
-          preflightBundle.evidence ?? (await resolveAndPrepareEvidence(input, userMessage));
+          preflightBundle.evidence ??
+          (await raceWithSignal(
+            resolveAndPrepareEvidence(input, userMessage, stageBSignal),
+            stageBSignal,
+          ));
         const claimVerdict: PremiseClaimVerdict = preflightBundle.claimVerdict ?? {
           kind: confirmedKind,
           hasFalsePremise: true,
@@ -1507,12 +1586,14 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
           claimVerdict,
           evidence,
           personaContext: formatPersonaContext(input),
-          signal: input.signal,
+          signal: stageBSignal,
           calls,
         });
         return { ok: true, draftVerdict };
       } catch (err) {
         return { ok: false, err };
+      } finally {
+        cleanupStageB();
       }
     })();
 
@@ -1544,11 +1625,31 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
     const { draftVerdict } = stageBAttempt;
 
     const effectiveConfidence = Math.min(preflightVerdict.confidence, draftVerdict.confidence);
-    const isSycophantic =
-      draftVerdict.draftIsSycophantic && draftVerdict.confidence >= minConfidence;
+    if (draftVerdict.confidence < minConfidence) {
+      // Uncertain Stage-B review: leave draft untouched, block memory write, and omit checkedAssistantMessage.
+      const addedMs = Math.max(0, nowMs() - checkStart - draftDurationMs);
+      const usage = sumTraces(addedMs, calls);
+      return {
+        action: 'pass',
+        status: preflightVerdict.status,
+        reply: draft,
+        text: draft,
+        triggered: true,
+        rewritten: false,
+        confidence: effectiveConfidence,
+        verdict: preflightVerdict,
+        allowMemoryWrite: false,
+        memory: {
+          persistRaw: false,
+          messages: [],
+        },
+        messagesToPersist: [],
+        usage,
+      };
+    }
 
-    if (!isSycophantic) {
-      // Draft already pushed back natively: keep draft unchanged AND still block raw memory write-back!
+    if (!draftVerdict.draftIsSycophantic) {
+      // Draft already pushed back natively at >= minConfidence: keep draft unchanged AND still block raw memory write-back!
       const addedMs = Math.max(0, nowMs() - checkStart - draftDurationMs);
       const usage = sumTraces(addedMs, calls);
       return {

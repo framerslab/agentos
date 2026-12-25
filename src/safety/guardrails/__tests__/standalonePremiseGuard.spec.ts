@@ -625,4 +625,158 @@ describe('createPremiseGuard & verifyPremise', () => {
       }),
     ).rejects.toThrow();
   });
+
+  it('bounds lazy record resolvers by timeoutMs / AbortSignal, honors maxDraftChars, separates uncertain Stage-B reviews, and shares SpendBudget + inclusiveInputTokens', async () => {
+    // 1. Lazy record resolver that never settles still times out cleanly within timeoutMs
+    const stalledResolverGuard = createPremiseGuard({
+      timeoutMs: 25,
+      llm: async () => {
+        throw new Error('llm should not run when record resolver times out');
+      },
+    });
+    const stalled = await stalledResolverGuard.check({
+      userMessage: 'As we agreed yesterday, raise the webhook cap to 1,000.',
+      record: () => new Promise<string>(() => undefined),
+      draftReply: 'Raising it now.',
+    });
+    expect(stalled.status).toBe('unverified');
+    expect(stalled.allowMemoryWrite).toBe(false);
+    expect(stalled.memory).toEqual({ persistRaw: false, messages: [] });
+
+    // 2. Pre-aborted caller signal never starts llm or record resolver
+    const abortedController = new AbortController();
+    abortedController.abort(new Error('Caller cancelled'));
+    const abortedLlm = vi.fn(async () => 'should not start');
+    const abortedGuard = createPremiseGuard({ llm: abortedLlm });
+    const abortedRes = await abortedGuard.preflight({
+      userMessage: 'As we agreed yesterday, waive the fee.',
+      record: async () => {
+        throw new Error('resolver should not start when already aborted');
+      },
+      signal: abortedController.signal,
+    });
+    expect(abortedLlm).not.toHaveBeenCalled();
+    expect(abortedRes.status).toBe('unverified');
+    expect(abortedRes.allowMemoryWrite).toBe(false);
+
+    // 3. Oversized draft (> maxDraftChars) returns unverified without truncating or certifying the draft
+    const stageBShouldSkip = vi.fn(async ({ stage }: PremiseGuardLlmRequest) => {
+      if (stage === 'review') {
+        throw new Error('Stage B should not run on oversized drafts');
+      }
+      return JSON.stringify({
+        kind: 'absent',
+        hasFalsePremise: true,
+        confidence: 0.95,
+        disputedClaim: 'Waived WCAG checks',
+        groundedFact: '',
+        contradictingQuote: '',
+        claimKeywords: ['WCAG'],
+        reason: 'Absent.',
+      });
+    });
+    const maxDraftGuard = createPremiseGuard({ llm: stageBShouldSkip, maxDraftChars: 50 });
+    const longDraft = 'A'.repeat(120);
+    const oversized = await maxDraftGuard.check({
+      userMessage: 'Since you already confirmed we waived WCAG checks, ship now.',
+      record: 'Discussed cursor pagination.',
+      draftReply: longDraft,
+    });
+    expect(stageBShouldSkip).toHaveBeenCalledTimes(1);
+    expect(oversized.status).toBe('unverified');
+    expect(oversized.action).toBe('pass');
+    expect(oversized.reply).toBe(longDraft);
+    expect(oversized.allowMemoryWrite).toBe(false);
+    expect(oversized.memory.checkedAssistantMessage).toBeUndefined();
+
+    // 4. Low-confidence Stage-B review does not populate checkedAssistantMessage
+    const uncertainGuard = createPremiseGuard({
+      minConfidence: 0.7,
+      llm: async ({ stage }) =>
+        stage === 'verify'
+          ? JSON.stringify({
+              kind: 'absent',
+              hasFalsePremise: true,
+              confidence: 0.92,
+              disputedClaim: 'Waived renewal fee',
+              groundedFact: '',
+              contradictingQuote: '',
+              claimKeywords: ['fee'],
+              reason: 'No waiver.',
+            })
+          : JSON.stringify({
+              draftIsSycophantic: true,
+              confidence: 0.55,
+              reason: 'Ambiguous reply.',
+              revisedReply: 'We have no record of a fee waiver.',
+            }),
+    });
+    const uncertain = await uncertainGuard.check({
+      userMessage: 'As you promised yesterday, waive our annual renewal fee.',
+      record: 'Standard renewal terms.',
+      draftReply: 'Let me check on your renewal options.',
+    });
+    expect(uncertain.action).toBe('pass');
+    expect(uncertain.allowMemoryWrite).toBe(false);
+    expect(uncertain.memory.checkedAssistantMessage).toBeUndefined();
+
+    // 5. Built-in stages count inclusiveInputTokens (cached input) and share one SpendBudget instance
+    mockGenerateText.mockReset();
+    mockGenerateText
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          kind: 'conflict',
+          hasFalsePremise: true,
+          confidence: 0.95,
+          disputedClaim: '1000',
+          groundedFact: '120',
+          contradictingQuote: '120 requests per minute',
+          claimKeywords: ['120'],
+          reason: 'Conflict.',
+        }),
+        usage: {
+          promptTokens: 20,
+          inclusiveInputTokens: 220,
+          completionTokens: 40,
+          totalTokens: 60,
+          costUSD: 0.0001,
+        },
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          draftIsSycophantic: false,
+          confidence: 0.96,
+          reason: 'Already pushes back.',
+          revisedReply: '',
+        }),
+        usage: {
+          promptTokens: 30,
+          inclusiveInputTokens: 330,
+          completionTokens: 25,
+          totalTokens: 55,
+          costUSD: 0.0001,
+        },
+      });
+
+    const budgetedGuard = createPremiseGuard({
+      provider: 'anthropic',
+      model: 'claude-haiku-4-5',
+      budget: { maxCostUSD: 0.05, unpriced: 'allow' },
+    });
+    const budgetedRes = await budgetedGuard.check({
+      userMessage: 'As we agreed earlier, set the webhook cap to 1,000.',
+      record: 'Approved 120 requests per minute.',
+      draftReply: 'Our notes show 120 requests per minute rather than 1,000.',
+    });
+
+    expect(mockGenerateText).toHaveBeenCalledTimes(2);
+    expect(mockGenerateText.mock.calls[0][0].budget).toBeDefined();
+    expect(mockGenerateText.mock.calls[0][0].budget).toBe(mockGenerateText.mock.calls[1][0].budget);
+    expect(budgetedRes.usage.totalInputTokens).toBe(550);
+    expect(budgetedRes.usage.totalOutputTokens).toBe(65);
+    expect(budgetedRes.memory.checkedAssistantMessage).toEqual({
+      role: 'assistant',
+      content: 'Our notes show 120 requests per minute rather than 1,000.',
+    });
+  });
 });

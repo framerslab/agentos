@@ -99,10 +99,21 @@ import { verifyPremise } from '@framers/agentos/safety/guardrails';
 async function guardedReplyNode(state: typeof StateAnnotation.State, config: LangGraphRunnableConfig) {
   const docs = await config.store?.search(['memories', state.userId], { query: state.userMessage, limit: 8 });
   const checked = await verifyPremise(
-    { userMessage: state.userMessage, record: docs?.map((d) => ({ id: d.key, text: d.value.text })), generateDraft: () => draftModel(state) },
+    {
+      userMessage: state.userMessage,
+      record: docs?.map((d) => ({ id: d.key, role: d.value.role, text: d.value.text })),
+      generateDraft: () => draftModel(state),
+    },
     { provider: 'openai', model: 'gpt-4o-mini' },
   );
-  if (checked.allowMemoryWrite) await config.store?.put(['memories', state.userId], crypto.randomUUID(), { turns: checked.memory.messages });
+  if (checked.allowMemoryWrite) {
+    for (const turn of checked.memory.messages) {
+      await config.store?.put(['memories', state.userId], crypto.randomUUID(), {
+        role: turn.role,
+        text: turn.content,
+      });
+    }
+  }
   return { messages: [{ role: 'assistant', content: checked.reply }] };
 }
 ```
