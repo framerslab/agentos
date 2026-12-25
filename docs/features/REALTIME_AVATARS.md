@@ -96,3 +96,45 @@ What Simli documents about face builds ([Generate Trinity Face](https://docs.sim
 - A 403 means the account is out of avatars for that `gsVersion`.
 - `faceStatus` reads the entry of `generations` that names the face. Without one, it reads the top-level fields only when they name the face, or when nothing at all is listed; otherwise the face reads `not_found`.
 - Simli's `completed` reads as `ready`. Completed and failed builds stay listed for 24 hours, so a face built longer ago reads `not_found`: record `ready` when you see it.
+
+## Mood-to-Media Manifest & Catalog
+
+`@framers/agentos/io/avatar/client` provides renderer-agnostic, zero-DOM mood-to-image/video asset mapping, PAD-aware resolution, and static catalog inspection:
+
+```typescript
+import {
+  inspectMoodMediaCatalog,
+  normalizeMoodMediaManifest,
+  resolveMoodMedia,
+} from '@framers/agentos/io/avatar/client';
+
+const manifest = normalizeMoodMediaManifest(identityPackage);
+const resolved = resolveMoodMedia(
+  manifest!,
+  { mood: 'skeptical', pad: { pleasure: -0.2, arousal: 0.25, dominance: 0.4 } },
+  { preferredKinds: ['video', 'animated_emote', 'image'], minDwellMs: 1200, hysteresisMargin: 0.12 },
+);
+const catalog = inspectMoodMediaCatalog(manifest!);
+```
+
+- **Resolution order:** `exact_mood` (including aliases) → `nearest_pad` within `padThreshold` (guarded by `minDwellMs` and `hysteresisMargin` anti-flicker hold) → `neutral_fallback`. Every result returns an explicit `matchReason` and `fallbackChain`.
+- **Static & reduced-motion mode:** Pass `{ preferStatic: true }` to resolve still images or `posterUrl` fallbacks instead of looping videos.
+- **Persistence:** `MoodMediaStore` in `@framers/agentos/io/media/avatar` stores character manifests through `@framers/sql-storage-adapter` (`agentos_avatar_mood_media`), persisting immutable asset IDs, content hashes, and identity versions while refusing raw inline `data:` blobs by default.
+- **Live agent bindings:** `getAvatarBindings()` derives live `emotion`, `intensity`, `stress`, and `anger` from PAD values supplied via `setAvatarBindingOverrides({ pad })` (not from static avatar configuration). Automatic `activeMedia` selection also requires usable configured media on the agent (such as `avatar.moodMedia` or `avatar.identityPackage`):
+
+```typescript
+if (manifest) {
+  const a = agent({
+    avatar: {
+      enabled: true,
+      runtimeMode: 'video_loop',
+      anchors: { neutralPortrait: manifest.neutralAsset.url },
+      moodMedia: manifest,
+    },
+  });
+  a.setAvatarBindingOverrides({
+    pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
+  });
+  const bindings = a.getAvatarBindings();
+}
+```

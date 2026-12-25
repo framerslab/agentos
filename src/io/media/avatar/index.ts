@@ -4,6 +4,12 @@
  */
 
 export { AvatarPipeline, type ImageGeneratorFn, type ImageGeneratorOptions } from './AvatarPipeline.js';
+export {
+  AVATAR_MOOD_MANIFESTS_TABLE,
+  AVATAR_MOOD_MEDIA_TABLE,
+  MoodMediaStore,
+  type MoodMediaStoreOptions,
+} from './MoodMediaStore.js';
 
 export type {
   AvatarAcceptanceCheck,

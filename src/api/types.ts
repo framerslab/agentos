@@ -589,6 +589,10 @@ export interface AvatarBindingInputs {
   trust?: number;
   /** Relationship warmth 0-1 (from RelationshipEngine). */
   relationshipWarmth?: number;
+  /** Continuous PAD coordinate driving mood metrics and media resolution. */
+  pad?: import('../io/avatar/moodMedia.js').MoodPadPoint;
+  /** Active visual asset resolved from the avatar's mood-to-media manifest. */
+  activeMedia?: import('../io/avatar/moodMedia.js').ResolvedMoodMedia;
 }
 
 /** Rive-specific artboard and state machine configuration. */
@@ -660,6 +664,8 @@ export interface AvatarIdentityPackage {
     /** Extra angle reference images. */
     additionalAngles?: string[];
   };
+  /** Structured mood-to-image/video media manifest normalized from anchors and pipeline outputs. */
+  moodMedia?: import('../io/avatar/moodMedia.js').MoodMediaManifest;
   /** 512-dim face embedding extracted from the neutral portrait. */
   faceEmbedding?: number[];
   /** Drift detection thresholds for regeneration gating. */
@@ -708,6 +714,8 @@ export interface AvatarConfig {
   spriteProfile?: AvatarSpriteProfile;
   /** Generated identity package with anchor images and face embedding. */
   identityPackage?: AvatarIdentityPackage;
+  /** Explicit mood-to-image/video media manifest (takes precedence over anchors if supplied). */
+  moodMedia?: import('../io/avatar/moodMedia.js').MoodMediaManifest;
 }
 
 /**

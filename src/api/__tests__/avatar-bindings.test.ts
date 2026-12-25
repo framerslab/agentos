@@ -57,4 +57,51 @@ describe('Agent avatar bindings', () => {
     expect((a.getAvatarBindings() as any).healthBand).toBe('low');
     a.close();
   });
+
+  it('derives live emotion, intensity, stress, anger, and activeMedia from PAD mood state', () => {
+    const a = agent({
+      instructions: 'test',
+      avatar: {
+        enabled: true,
+        runtimeMode: 'video_loop',
+        anchors: { neutralPortrait: 'https://example.com/neutral.webp' },
+        moodMedia: {
+          characterId: 'host-1',
+          version: 1,
+          neutralAsset: {
+            id: 'host-1:neutral',
+            kind: 'image',
+            mood: 'neutral',
+            url: 'https://example.com/neutral.webp',
+          },
+          entries: [
+            {
+              id: 'host-1:angry:vid',
+              kind: 'video',
+              mood: 'angry',
+              url: 'https://example.com/angry.mp4',
+              posterUrl: 'https://example.com/angry.webp',
+              loop: true,
+            },
+          ],
+        },
+      },
+    });
+
+    const initial = a.getAvatarBindings();
+    expect(initial.emotion).toBe('neutral');
+    expect(initial.activeMedia?.asset?.url).toBe('https://example.com/neutral.webp');
+
+    a.setAvatarBindingOverrides({
+      pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
+    });
+    const angry = a.getAvatarBindings();
+    expect(angry.emotion).toBe('angry');
+    expect(angry.intensity).toBeGreaterThan(0.7);
+    expect(angry.stress).toBeGreaterThan(0.5);
+    expect(angry.anger).toBeGreaterThan(0.7);
+    expect(angry.activeMedia?.matchReason).toBe('exact_mood');
+    expect(angry.activeMedia?.asset?.url).toBe('https://example.com/angry.mp4');
+    a.close();
+  });
 });
