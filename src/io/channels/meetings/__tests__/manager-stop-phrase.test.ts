@@ -1,10 +1,12 @@
 /**
  * Which chat messages stop a run, and what a stop does to it. A bot's notice tells people to type the stop phrase, so it
  * holds the phrase, and in a meeting with two bots each one reads the other's notices in the chat. Only a message that is
- * the phrase is a stop. The stop purges the run, or leaves and keeps, by the rule the run was sent with.
+ * the phrase is a stop. The stop purges the run, or leaves and keeps, by the rule the run was sent with. A stop by which
+ * the platform revoked what the run took deletes it under either rule, whatever the run's state when the stop comes.
  */
 import { describe, it, expect, vi } from 'vitest';
 import { harness } from './manager-harness.js';
+import { NoCapacityError } from '../MeetingManager.js';
 import { mockEventContext } from '../providers/mock.js';
 import type { SendBotRequest } from '../types.js';
 
@@ -212,5 +214,142 @@ describe('what a stop does, by the rule the run was sent with', () => {
     expect(await h.manager.processProviderEvent('mock', stop)).toEqual({ accepted: true, applied: 1 });
     expect(await stateOf(h, runId)).toBe('leaving');
     expect(h.provider.commands.get(runId)?.slice(1)).toEqual(STOP_COMMANDS);
+  });
+});
+
+describe('a stop by which the platform revoked what the run took, on a run that is over', () => {
+  /** A run sent to leave and keep on a stop, which heard one sentence, was stopped by a participant and is `done`. */
+  async function ended(h: Harness, keep: 'none' | 'account'): Promise<string> {
+    const runId = await joined(h, 'Dana', { onParticipantStop: 'leave', keep });
+    await h.manager.transcriptSink(runId).appendNext({ runId, at: 1, text: 'said before the stop' });
+    await h.report(runId, 'stop_command', { sender: 'Sam' });
+    await h.report(runId, 'left', { reason: 'stopped_by_participant', seconds: 30 });
+    return runId;
+  }
+
+  /** The run ids the host's purge hook was called with. */
+  function purgeHook(h: Harness): string[] {
+    const called: string[] = [];
+    h.manager.addPurgeHook(async (runId) => {
+      called.push(runId);
+    });
+    return called;
+  }
+
+  it('deletes what a completed run kept, where a stop that is not revoked leaves it, and a second one finds nothing to delete', async () => {
+    const h = harness();
+    const hooked = purgeHook(h);
+    const runId = await ended(h, 'account');
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: "Dana's notes" });
+    // a stop that is not revoked is a report about a run that is over: dropped, and what the run kept stays
+    h.clock.advance(1_000);
+    expect(await h.report(runId, 'stop_command', { sender: 'Sam' })).toEqual({ accepted: true, applied: 0 });
+    expect((await h.stores.transcript.read(runId, 0)).map((turn) => turn.text)).toEqual(['said before the stop']);
+    h.clock.advance(1_000);
+    const revoked = mockEventContext(runId, 'stop_command', { revoked: true }, h.clock.now(), h.provider.tokenOf(runId));
+    const first = await h.manager.processProviderEvent('mock', revoked);
+    expect(await h.stores.transcript.read(runId, 0)).toEqual([]);
+    expect((await h.stores.events.read(runId, 0)).filter((e) => e.type === 'bot:transcript' || e.type === 'bot:stop_command').map((e) => e.purged)).toEqual([true, true]);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+    expect(hooked).toEqual([runId]);
+    expect(h.provider.deleted).toEqual([runId]);
+    expect(h.seen.at(-1)).toMatchObject({ type: 'bot:purged', data: { reason: 'deleted' } });
+    expect(first).toEqual({ accepted: true, applied: 1 });
+    // the same report sent again, and a later one, find the run purged
+    expect(await h.manager.processProviderEvent('mock', revoked)).toEqual({ accepted: true, applied: 0 });
+    h.clock.advance(1_000);
+    expect(await h.report(runId, 'stop_command', { revoked: true })).toEqual({ accepted: true, applied: 0 });
+    expect(hooked).toEqual([runId]);
+    expect(h.seen.filter((e) => e.type === 'bot:purged')).toHaveLength(1);
+  });
+
+  it("deletes what the run kept when the run completes while the stop's event is on its way to the destinations", async () => {
+    // the bot's left report is taken while the revoked stop's event goes to the owner's destinations: the stop was read
+    // for a run that is leaving, and is carried out on one that is done
+    let meanwhile: (() => Promise<unknown>) | undefined;
+    const h = harness({
+      destinationsFor: async () => {
+        const work = meanwhile;
+        meanwhile = undefined;
+        await work?.();
+        return ['hook-1'];
+      },
+    });
+    const hooked = purgeHook(h);
+    const runId = await joined(h, 'Dana', { onParticipantStop: 'leave', keep: 'account' });
+    await h.manager.transcriptSink(runId).appendNext({ runId, at: 1, text: 'said before the stop' });
+    await h.report(runId, 'stop_command', { sender: 'Sam' });
+    expect(await stateOf(h, runId)).toBe('leaving');
+    h.clock.advance(1_000);
+    meanwhile = () => h.report(runId, 'left', { reason: 'stopped_by_participant', seconds: 30 });
+    await h.report(runId, 'stop_command', { revoked: true });
+    expect(await h.stores.transcript.read(runId, 0)).toEqual([]);
+    // the stop's event reached the handlers, the run completed, and then what it kept was deleted
+    expect(h.seen.map((e) => e.type).slice(-4)).toEqual(['bot:stop_command', 'bot:left', 'bot:done', 'bot:purged']);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+    expect(hooked).toEqual([runId]);
+    // the content the destinations were owed is emptied: the sentence, the first stop and the revoked one
+    expect((await h.stores.outbox.listByRun(runId)).filter((d) => d.purged).map((d) => d.payload)).toEqual(['', '', '']);
+  });
+
+  it("runs the host's purge hooks for a run that failed before it joined", async () => {
+    const h = harness();
+    const hooked = purgeHook(h);
+    let token = '';
+    h.provider.beforeDispatch = async (input) => {
+      token = input.workerToken;
+      throw new NoCapacityError();
+    };
+    const sent = await h.manager.sendBot({ ...h.request, keep: 'account' });
+    if (!sent.ok) throw new Error('the send was refused');
+    const runId = sent.run.runId;
+    await h.manager.tick();
+    expect(await stateOf(h, runId)).toBe('failed');
+    const revoked = await h.manager.processProviderEvent('mock', mockEventContext(runId, 'stop_command', { revoked: true }, h.clock.now(), token));
+    expect(hooked).toEqual([runId]);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'failed', purgedAt: expect.any(Number) });
+    expect(revoked).toEqual({ accepted: true, applied: 1 });
+  });
+
+  it('leaves a run kept nowhere as it is', async () => {
+    const h = harness();
+    const hooked = purgeHook(h);
+    const runId = await ended(h, 'none');
+    // its completion removed what it took
+    expect(await h.stores.transcript.read(runId, 0)).toEqual([]);
+    const before = await h.stores.runs.get(runId);
+    h.clock.advance(1_000);
+    expect(await h.report(runId, 'stop_command', { revoked: true })).toEqual({ accepted: true, applied: 0 });
+    expect(await h.stores.runs.get(runId)).toEqual(before);
+    expect(hooked).toEqual([]);
+    expect(h.seen.map((e) => e.type)).not.toContain('bot:purged');
+  });
+
+  it('empties the content deliveries that a manager which does not scrub them left for a run kept nowhere', async () => {
+    const h = harness({ scrubUnkeptOutbox: false, destinationsFor: async () => ['hook-1'] });
+    const runId = await ended(h, 'none');
+    const before = await h.stores.runs.get(runId);
+    expect((await h.stores.outbox.listByRun(runId)).some((d) => d.payload.includes('said before the stop'))).toBe(true);
+    h.clock.advance(1_000);
+    await h.report(runId, 'stop_command', { revoked: true });
+    // the sentence and the stop that ended the run
+    expect((await h.stores.outbox.listByRun(runId)).filter((d) => d.purged).map((d) => d.payload)).toEqual(['', '']);
+    expect((await h.stores.outbox.listByRun(runId)).some((d) => d.payload.includes('said before the stop'))).toBe(false);
+    expect(await h.stores.runs.get(runId)).toEqual(before);
+  });
+
+  it('is carried out by the report sent again after a step of the deletion failed', async () => {
+    const h = harness();
+    let down = true;
+    h.manager.addPurgeHook(async () => {
+      if (down) throw new Error('the session store is down');
+    });
+    const runId = await ended(h, 'account');
+    const revoked = mockEventContext(runId, 'stop_command', { revoked: true }, h.clock.now() + 1_000, h.provider.tokenOf(runId));
+    await expect(h.manager.processProviderEvent('mock', revoked)).rejects.toThrow('the session store is down');
+    expect((await h.stores.runs.get(runId))?.purgedAt).toBeUndefined();
+    down = false;
+    expect(await h.manager.processProviderEvent('mock', revoked)).toEqual({ accepted: true, applied: 1 });
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
   });
 });
