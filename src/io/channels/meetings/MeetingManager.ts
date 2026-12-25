@@ -78,7 +78,12 @@ export interface MeetingManagerConfig {
   reportUrlFor: (runId: string, providerName: string) => string;
   /** The product's destinations (webhook registrations) for an owner; absent, nothing is enqueued. */
   destinationsFor?: (ownerRef: string) => Promise<string[]>;
-  /** The product's steps of the purge sequence: the agent's history, the kept session, the page. Each is retried until it resolves. */
+  /**
+   * The product's steps of the purge sequence: the agent's history, the kept session, the page. Each is retried until it
+   * resolves. A step may be called again for a run it has dealt with, and beside a call of its own that has not returned
+   * (a report sent again, or another purge of the run, while the first is at work), so it deletes what there is and takes
+   * finding nothing as done.
+   */
   purgeHooks?: Array<(runId: string) => Promise<void>>;
   /**
    * Whether the completion of a run kept nowhere (`keep: 'none'`) empties the run's content deliveries in the outbox,
@@ -99,6 +104,9 @@ export interface MeetingManagerConfig {
    * that overlaps a report's, or another instance's, waits for it rather than running it again, and the scrub of a run
    * not kept comes after the step whichever cleanup finishes; a claim a stopped process left is taken over once it is
    * {@link COMPLETION_HOOK_LEASE_MS} old.
+   * A purge that comes while the step is at work removes what the stores hold at once and runs the `purgeHooks` only
+   * once the step has returned, so they delete what the step saved. It waits no longer than a claim holds, so a step has
+   * to return within {@link COMPLETION_HOOK_LEASE_MS}: what a longer one saves after a purge stays.
    */
   beforeComplete?: (run: MeetingRunRecord, turns: readonly TranscriptTurn[]) => Promise<void>;
   /** How long a dispatch lease lasts; renewed every third of it while a dispatch is in flight. Default 60000. */
@@ -1191,15 +1199,16 @@ export class MeetingManager {
   /**
    * The event a report is, whatever the run's state, for a report that is one: stored before the report is applied, it
    * is the report's record. A chat message that is the run's stop phrase is marked `stop: true`, so a host's handler
-   * knows which message stopped the run, and who sent it, without comparing the phrase itself. A state report has none
-   * (the move it makes emits its event), and a heartbeat, capture_started, done and crashed emit nothing of their own.
+   * knows which message stopped the run, and who sent it, without comparing the phrase itself. A stop by which the
+   * platform revoked what the run took is marked `revoked: true`. A state report has none (the move it makes emits its
+   * event), and a heartbeat, capture_started, done and crashed emit nothing of their own.
    */
   private ownEvent(run: MeetingRunRecord, event: NormalizedMeetingEvent): { type: MeetingEventType; data: Record<string, unknown> } | undefined {
     switch (event.type) {
       case 'participant_joined': return { type: 'bot:participant_joined', data: { participantRef: event.data?.participantRef } };
       case 'participant_left': return { type: 'bot:participant_left', data: { participantRef: event.data?.participantRef } };
       case 'chat_message': return { type: 'bot:chat_message', data: { text: event.data?.text, sender: event.data?.sender, ...(this.isStop(run, event) ? { stop: true } : {}) } };
-      case 'stop_command': return { type: 'bot:stop_command', data: { sender: event.data?.sender } };
+      case 'stop_command': return { type: 'bot:stop_command', data: { sender: event.data?.sender, ...(this.isRevoked(event) ? { revoked: true } : {}) } };
       case 'capture_suspended': return { type: 'bot:capture_suspended', data: {} };
       case 'usage': return { type: 'bot:usage', data: { seconds: event.data?.seconds ?? 0 } };
       case 'error': return { type: 'bot:error', data: { message: event.data?.message } };
@@ -1494,23 +1503,19 @@ export class MeetingManager {
   }
 
   /**
-   * What a stop by which the platform revoked what the run took does to a run that is over, `done` or `failed`: what the
-   * run kept is deleted as `purgeRun` deletes it, with the host's purge hooks, the provider's copies and `bot:purged`. A
-   * run kept nowhere stays as it is, since its end removed what it took; only the content deliveries a manager built
-   * with `scrubUnkeptOutbox: false` left for it are emptied. A run purged before stays as it is too, so a second revoked
-   * stop changes nothing. A step that throws leaves the run unpurged and rejects the report, and the report sent again
-   * carries the deletion out.
+   * What a stop by which the platform revoked what the run took does to a run that is over, `done` or `failed`: the run
+   * is deleted as `purgeRun` deletes it, with the host's purge hooks, the provider's copies and `bot:purged`. A run kept
+   * nowhere is too: its end removed what the stores held, but the host's `beforeComplete` step and its handlers were
+   * handed what was said, and the hooks alone delete what they saved. A run purged before stays as it is, so a second
+   * revoked stop changes nothing. A step that throws leaves the run unpurged and rejects the report, and the report sent
+   * again carries the deletion out.
    *
    * @param run - The run as just read from its store, in a terminal state: its row is rewritten from this record.
-   * @returns Whether it deleted what the run kept.
+   * @returns Whether it deleted the run: false for one purged before.
    */
   private async purgeRevoked(run: MeetingRunRecord): Promise<boolean> {
     if (run.purgedAt !== undefined) return false;
-    if (run.keep === 'none') {
-      if (!this.scrubUnkeptOutbox) await this.stores.outbox.purgeContent(run.runId);
-      return false;
-    }
-    return this.purgeKept(run);
+    return this.purgeKept(run, true);
   }
 
   /**
@@ -1649,8 +1654,14 @@ export class MeetingManager {
     return true;
   }
 
-  /** A run's kept content removed after it ended (`done`, or `failed`, which kept none): the fences, the stores, the hooks, the provider's copies, `bot:purged`, the content-free row. A step that throws is the caller's to retry (the product's one purge path retries). */
-  private async purgeKept(run: MeetingRunRecord): Promise<boolean> {
+  /**
+   * A run's kept content removed after it ended (`done`, or `failed`, which kept none): the fences, the stores, the hooks,
+   * the provider's copies, `bot:purged`, the content-free row. A step that throws is the caller's to retry (the product's
+   * one purge path retries).
+   *
+   * @param revoked - The platform asked for it, by a stop whose own event is not stored for a run that is over: `bot:purged` says so.
+   */
+  private async purgeKept(run: MeetingRunRecord, revoked = false): Promise<boolean> {
     if (run.purgedAt !== undefined) return true;
     await this.stores.transcript.fence(run.runId);
     await this.stores.events.fence(run.runId);
@@ -1663,7 +1674,7 @@ export class MeetingManager {
     const free = { ...contentFreeRun(run), purgedAt: this.now() };
     // the event goes out before the row is rewritten, the last step: a call whose event fails to go out leaves purgedAt
     // unset, so the caller's retry runs the steps again and sends it, where after the rewrite a retry returns at once
-    await this.emit('bot:purged', free, { reason: 'deleted' });
+    await this.emit('bot:purged', free, { reason: 'deleted', ...(revoked ? { revoked: true } : {}) });
     // the row keeps the worker token's hash a run that is over keeps, so a report its worker sends late is still taken
     await this.stores.runs.replace({ ...free, dispatch: terminalDispatch(run) });
     return true;
@@ -1829,8 +1840,10 @@ export class MeetingManager {
           } catch (err) {
             this.config.logger?.warn(`[MeetingManager] beforeComplete of ${run.runId}: ${err instanceof Error ? err.name : 'error'}`);
           }
-          // written before the settle, so a cleanup tried again after a later step failed does not run the step twice
-          const hooked = await this.stores.runs.update(run.runId, { completionHookAt: this.now() }, 'left');
+          // written before the settle, so a cleanup tried again after a later step failed does not run the step twice, and
+          // on a run a purge took meanwhile, whose hooks wait for it (`continuePurge`): the rest of that run is the purge's
+          const hooked = await this.stores.runs.update(run.runId, { completionHookAt: this.now() }, ['left', 'purging']);
+          if (hooked?.state === 'purging') return;
           if (hooked) run = hooked;
         }
         // a total a done report gave while the step ran was stored on the row by that report's cleanup: it is the one
@@ -1887,16 +1900,19 @@ export class MeetingManager {
    * read and a state-checked write otherwise.
    */
   private async claimCompletionHook(runId: string): Promise<MeetingRunRecord | undefined> {
-    const now = this.now();
     const decide = (current: MeetingRunRecord): Partial<MeetingRunRecord> | undefined => {
-      if (current.state !== 'left' || current.completionHookAt !== undefined) return undefined;
-      if (current.completionHookClaimedAt !== undefined && now - current.completionHookClaimedAt < COMPLETION_HOOK_LEASE_MS) return undefined;
-      return { completionHookClaimedAt: now };
+      if (current.state !== 'left' || current.completionHookAt !== undefined || this.completionHookAtWork(current)) return undefined;
+      return { completionHookClaimedAt: this.now() };
     };
     if (this.stores.runs.updateWith) return this.stores.runs.updateWith(runId, decide);
     const current = await this.stores.runs.get(runId);
     const patch = current === undefined ? undefined : decide(current);
     return patch === undefined ? undefined : this.stores.runs.update(runId, patch, 'left');
+  }
+
+  /** Whether a cleanup is at work on the run's `beforeComplete` step: it claimed the step less than {@link COMPLETION_HOOK_LEASE_MS} ago, and the step has not returned. */
+  private completionHookAtWork(run: MeetingRunRecord): boolean {
+    return run.completionHookAt === undefined && run.completionHookClaimedAt !== undefined && this.now() - run.completionHookClaimedAt < COMPLETION_HOOK_LEASE_MS;
   }
 
   /** Every turn of the run, in order, read in pages of 500. */
@@ -1980,6 +1996,9 @@ export class MeetingManager {
       await this.stores.outbox.purgeContent(runId);
       const stillInCall = run.dispatch !== undefined && run.leftAt === undefined;
       if (stillInCall) return; // the bot has not left yet; the kill timer and the left report bring us back
+      // the host's step before the completion was handed the run's turns and may save something of them yet: the hooks wait
+      // for its end, which a later pass finds on the row, so that they delete what it saved
+      if (this.completionHookAtWork(run)) return;
       for (const hook of this.purgeHooks) await hook(runId);
       if (provider) await provider.deleteRun({ runId });
       if (run.dispatch?.roomName) await this.config.room.delete(run.dispatch.roomName);
