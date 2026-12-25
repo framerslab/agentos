@@ -44,8 +44,9 @@ import { createTestAgentOSConfig } from '../dist/core/config/AgentOSConfig.js';
 // number is refused here, before any request, instead of failing every fetch.
 const timeoutText = process.env.MARTLLM_MCP_TIMEOUT_MS ?? '30000';
 const REQUEST_TIMEOUT_MS = Number(timeoutText);
-if (!Number.isSafeInteger(REQUEST_TIMEOUT_MS) || REQUEST_TIMEOUT_MS <= 0) {
-  console.error(`MARTLLM_MCP_TIMEOUT_MS must be a positive whole number of milliseconds; got ${timeoutText}`);
+const MAX_TIMER_MS = 2147483647;
+if (!Number.isSafeInteger(REQUEST_TIMEOUT_MS) || REQUEST_TIMEOUT_MS <= 0 || REQUEST_TIMEOUT_MS > MAX_TIMER_MS) {
+  console.error(`MARTLLM_MCP_TIMEOUT_MS must be a whole number of milliseconds from 1 to ${MAX_TIMER_MS}; got ${timeoutText}`);
   process.exit(1);
 }
 const apiKey = process.env.MARTLLM_API_KEY;
