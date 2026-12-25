@@ -63,7 +63,11 @@ export {
   type DeepgramAuraStreamingTTSConfig,
 } from './DeepgramAuraStreamingTTS.js';
 export { AgentSessionVoiceAdapter } from './AgentSessionVoiceAdapter.js';
-export { OpenAIBatchTTS, type OpenAIBatchTTSConfig } from './OpenAIBatchTTS.js';
+export {
+  OpenAIBatchTTS,
+  OPENAI_BATCH_TTS_NO_MODEL_MESSAGE,
+  type OpenAIBatchTTSConfig,
+} from './OpenAIBatchTTS.js';
 export { ElevenLabsBatchTTS, type ElevenLabsBatchTTSConfig } from './ElevenLabsBatchTTS.js';
 export {
   GeminiBatchTTS,

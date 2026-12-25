@@ -11,6 +11,10 @@ describe('ttsProviderFamily', () => {
   it('collapses granular openai ids to the openai family', () => {
     expect(ttsProviderFamily('openai-tts-1')).toBe('openai');
     expect(ttsProviderFamily('openai-tts-1-hd')).toBe('openai');
+    // OpenAIBatchTTS built with no model, and the one-shot provider on the Realtime API.
+    expect(ttsProviderFamily('openai-tts')).toBe('openai');
+    expect(ttsProviderFamily('openai-realtime-batch')).toBe('openai');
+    expect(ttsProviderFamily('openai-realtime')).toBe('openai');
     expect(ttsProviderFamily('openai-whisper')).toBe('openai');
     expect(ttsProviderFamily('openai')).toBe('openai');
   });
