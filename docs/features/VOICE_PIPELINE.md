@@ -164,7 +164,7 @@ After checking the entry's configuration, the loader uses a matching active stre
 | [`IBargeinHandler`](https://github.com/framerslab/agentos/blob/master/src/io/voice-pipeline/types.ts) | `HardCutBargeinHandler`, `SoftFadeBargeinHandler` |
 | [`IDiarizationEngine`](https://github.com/framerslab/agentos/blob/master/src/io/voice-pipeline/types.ts) | none in this package (see the diarization pack); the orchestrator does not call one |
 
-`createVoiceProvidersFromEnv()` builds STT and TTS providers from the API keys in the environment. Hume ends its TTS API on 13 November 2026 ([Hume's changelog](https://dev.hume.ai/voice/changelog)), so `HumeStreamingTTS` joins the TTS chain only with `ttsPreference: 'hume'`, as the first try, and never from `HUME_API_KEY` alone. Only a provider that opens a session enters the TTS chain. `OpenAIBatchTTS` and `ElevenLabsBatchTTS` are one-shot, have no `startSession()`, and the library has no adapter that gives them one, so they stay out: `OPENAI_API_KEY` alone builds a chain of `OpenAIRealtimeTTS` with no backup, and `ELEVENLABS_API_KEY` alone a chain of `ElevenLabsStreamingTTS`. A host that wants a one-shot route calls a batch provider or `BatchTTSFallback` itself; one that wants another streaming backup builds a `StreamingTTSChain` with its own `IStreamingTTS`.
+`createVoiceProvidersFromEnv()` builds STT and TTS providers from the API keys in the environment. Hume ends its TTS API on 13 November 2026 ([Hume's changelog](https://dev.hume.ai/voice/changelog)), so `HumeStreamingTTS` joins the TTS chain only with `ttsPreference: 'hume'`, as the first try, and never from `HUME_API_KEY` alone. Only a provider that opens a session enters the TTS chain. `OpenAIBatchTTS`, `OpenAIRealtimeBatchTTS` and `ElevenLabsBatchTTS` are one-shot, have no `startSession()`, and the library has no adapter that gives them one, so they stay out: `OPENAI_API_KEY` alone builds a chain of `OpenAIRealtimeTTS` with no backup, and `ELEVENLABS_API_KEY` alone a chain of `ElevenLabsStreamingTTS`. A host that wants a one-shot route calls a batch provider or `BatchTTSFallback` itself; one that wants another streaming backup builds a `StreamingTTSChain` with its own `IStreamingTTS`.
 
 `DeepgramStreamingSTT` sends Deepgram's `KeepAlive` ([Audio Keep Alive](https://developers.deepgram.com/docs/audio-keep-alive)) as a text frame after every 3 seconds that send it no audio, and only then: each frame a source pushes restarts the idle clock, and a session that has ended (closed, cut by the server, or draining after its `CloseStream`) sends nothing. Deepgram closes a socket whose audio pauses for 10 seconds without a `KeepAlive` (`NET-0001`), so a source whose capture pauses, such as a LiveKit track unpublished and published again, keeps its session instead of losing the socket and paying for the reconnect ([#585](https://github.com/framerslab/agentos/issues/585)). A `KeepAlive` alone does not keep a socket that has received no audio at all ([STT troubleshooting](https://developers.deepgram.com/docs/stt-troubleshooting-websocket-data-and-net-errors)), so when no audio has gone out 3 seconds after the socket opened, the session sends 20 ms of silence first, metered as audio, and `KeepAlive` frames after it.
 
@@ -217,7 +217,8 @@ Every audio reply of the Realtime API carries the model's own transcript of its 
 
 - `text`: the text the reply was asked to read;
 - `transcript`: the transcript, its parts joined by a space, or the empty string when none came;
-- `verdict`: `spokenMatch(text, transcript, language)`, in the session's `StreamingTTSConfig.language`, or `'und'` when it has none, which folds digits alone.
+- `verdict`: `spokenMatch(text, transcript, language)`, in the session's `StreamingTTSConfig.language`, or `'und'` when it has none, which folds digits alone;
+- `usage`: the reply's token counts, `inputTextTokens`, `outputTextTokens` and `outputAudioTokens`, each as the reply's `response.done` reported it in `response.usage`. OpenAI bills the reply by them. A reply that reported none has no `usage`.
 
 A reply that ends without its `response.done` (a `cancel()`, a timeout, a lost socket) emits none, and a cut reply's late transcript is dropped. A listener may `cancel()` or `close()` the session from the event: the reply ends there, its flush settles and no `flush_complete` follows, as for a cut from an `'error'` listener. A listener may also `flush()`: a flush with text starts its reply at once, and the flushes end when that reply ends; a flush with no text ends with the reply that emitted the event, by its status, so `flush_complete` comes once for a spoken reply and not at all for a failed one. A listener that throws is reported as a `'warning'`, and the reply ends as it would have. A `StreamingTTSChain`'s facade forwards the event from the provider session in use. The option sends the server nothing more, and without it the session emits no `'reply_transcript'`.
 
@@ -234,6 +235,64 @@ spokenWords('我们三点见面。', 'zh-Hans'); // the words, as the platform's
 `spokenWords(text, language)` reads the text in NFKC, so width and compatibility forms fold, drops default-ignorable characters such as the soft hyphen, lowers case in the language's own rule, and keeps the word-like segments of `Intl.Segmenter` in that language: punctuation and symbols drop, inside a word too ("don't" is "dont"), and a script written without spaces is cut into words. A runtime without `Intl.Segmenter` cuts the same words from a text written with spaces. A number written with a separator, a sign, a currency or a percent ("3:15", "1/2", "1,000", "-5", "$5", "5%") is one word as written. A tag the platform refuses reads as `'und'`. `spokenMatch(asked, said, language)` folds the numbers of both texts, then answers `match: true` only when the two word sequences are equal; `ratio` is the longest run of words the two hold in common, in order, over the longer sequence's length. A text with no words on either side answers `{ match: false, ratio: 0 }`. `match` is exact at any length; two texts that differ past their shared start and end, with more than a million pairs of words left between them, get the share of that start and end alone as their `ratio`, which keeps the work bounded. Both functions are pure.
 
 The number rule: a run of digits, and a run of the language's cardinal words that reads as one integer from 0 to 999,999, each become that integer in ASCII digits, so "3", "three", "tres" and "drei" are one word. The tables cover en, es, fr, de, pt, it, ko, zh and hi, built from CLDR's spell-out rules ([rbnf](https://github.com/unicode-org/cldr/tree/main/common/rbnf)); another language folds digit runs alone. Digits of any script count, and a digit run with a leading zero ("0100", "007") is a code, compared as written, so a voice that drops its zero does not match. A grouped digit string counts in the grouping of the tag's region, which the platform's CLDR data names: "1,000" in English and in `es-MX`, "1.000" in German and in `es`, "1 000" in French and in `pt-PT` (French writes a narrow no-break space, which NFKC makes a space), "१,०००" in Hindi; a runtime with no data for the language keeps the table's grouping. Where a region writes the other point as its decimal mark, the number compares as written ("1,000" in `es-ES`). A German or Italian compound is read when it splits wholly into number words ("dreihundertfünfundsechzig"), and Chinese and Sino-Korean numbers are read by place value (三百六十五, 삼백육십오). Two numbers said side by side stay two ("three four" is not seven). These are compared as written, so a line that writes one in digits while the transcript writes it in words does not match: a decimal, an ordinal, a date, a time of day, a fraction, a signed number, a percent, an amount of money, a number with an article ("a hundred"), a year said in pairs ("twenty twenty-six"), and a Chinese number whose last digit stands for a place it does not name ("一百一"). Both texts go through the same rule, so a limit refuses a match and never makes one. A word that is also a numeral (Korean 이, "this", is also 2) folds on both sides; the two are said alike, so a transcript that writes the other form still matches.
+
+### One-shot speech on OpenAI's Realtime API
+
+`OpenAIRealtimeBatchTTS` returns one finished clip for one text, through the Realtime API. OpenAI shuts down `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on 6 January 2027 ([deprecations](https://developers.openai.com/api/docs/deprecations)), and the replacement it names, `gpt-realtime-2.1-mini`, is not served on `/v1/audio/speech` ([text to speech guide](https://developers.openai.com/api/docs/guides/text-to-speech)). So this provider is the OpenAI one-shot path from that day. It implements `IBatchTTS` over `OpenAIRealtimeTTS`, and a host puts it where `OpenAIBatchTTS` stood, with the same key.
+
+```typescript
+import {
+  BatchTTSFallback,
+  ElevenLabsBatchTTS,
+  OpenAIRealtimeBatchTTS,
+} from '@framers/agentos/io/voice-pipeline/providers';
+
+const openai = new OpenAIRealtimeBatchTTS({ apiKey: process.env.OPENAI_API_KEY! });
+const clip = await openai.synthesize('Hello there.', { voice: 'cedar' });
+clip.format; // 'wav'
+clip.spoken?.verdict.match; // true when every word of the text was read
+
+// As a provider of a chain: a reply that reads other words throws, and the chain moves on.
+const chain = new BatchTTSFallback([new ElevenLabsBatchTTS({ apiKey: process.env.ELEVENLABS_API_KEY! }), openai]);
+```
+
+- **One session a call.** `synthesize()` opens one Realtime session, sends the text, gathers the reply's audio frames in order until the reply has ended, and closes the session, also when the call throws. Calls share no session. A comma-separated `apiKey` is a key pool: a key refused at the upgrade or at the session's setup gives way to the next, and the calls after start on the key that answered.
+- **Formats.** The Realtime API returns 16-bit little-endian mono PCM at 24 kHz. `format: 'pcm'` returns it as it is. A call that names no format gets a WAV file, a 44-byte RIFF header and the PCM. `'mp3'` and `'opus'` go through the `encode` function the host configures; the provider has no encoder of its own and adds no dependency. With no `encode`, a call that asks for `'mp3'` or `'opus'` gets WAV. The result's `format` names what its bytes are in every case, so read it before a `Content-Type` is written. `durationMs` comes from the PCM length, rounded to the millisecond.
+- **Voices.** The Realtime voices are `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin` and `cedar` ([voice options](https://developers.openai.com/api/docs/guides/realtime-conversations#voice-options), read 24 December 2026). `nova`, `onyx` and `fable` are voices of the speech endpoint that the Realtime API lacks: they read as `marin`, `cedar` and `ballad`. Any other id, such as another vendor's voice passed down a chain, and a call with no voice, read as `marin`. No id is sent as given unless it is a Realtime voice. `OPENAI_REALTIME_VOICES` holds the list and `openAIRealtimeVoiceFor(voice)` the mapping.
+- **What was spoken.** OpenAI does not promise an exact reading: "The generated speech may not match your text word for word. If you need an exact reading, compare the complete recording with the source text." ([deprecations](https://developers.openai.com/api/docs/deprecations)). Every result carries that comparison in `spoken`: the model's own transcript of the clip, and `verdict`, the `spokenMatch` of the text and the transcript.
+- **Not applied.** `speed`, `expressiveness`, `direction` and a call's `model` are not sent: the session has no control for them. The result reports no `appliedExpressiveness` and no `appliedDirection`.
+- **Cost.** OpenAI prices Realtime speech by audio token: 20 US dollars per million audio output tokens for `gpt-realtime-2.1-mini` ([pricing](https://developers.openai.com/api/docs/pricing), read 24 December 2026). `usage.audioTokens` and `usage.textTokens` carry the counts the reply's `response.done` reports; a reply that reports none leaves `usage` unset.
+
+What `synthesize()` does with a reply:
+
+| The reply | `synthesize()` |
+|---|---|
+| reads every word of the text, and no other | returns the clip; `spoken.verdict.match` is `true` |
+| shares at least half of the words with the text, in order, and not all | returns the clip; `spoken.verdict.match` is `false` and `spoken.verdict.ratio` is the share |
+| shares under half of the words, carries no transcript, fails, ends with no audio, or sends nothing for `responseTimeoutMs` (default 30 seconds) | throws a `VoicePipelineError` |
+
+A host that stores clips under their text reads `spoken.verdict.match` first: a clip that reads part of the text is for one playback, not for a cache. `spoken.verdict.ratio` is the share of words the text and the transcript hold in common, in order, over the longer of the two, so a host can set a stricter bar than a half.
+
+```typescript
+const tts = new OpenAIRealtimeBatchTTS({
+  apiKey: process.env.OPENAI_API_KEY!,
+  // Read for the transcript check: with it "3" in the text compares with "three" in the transcript.
+  language: 'en',
+  // The host's own encoder. With none, a call that asks for mp3 or opus gets WAV.
+  encode: async (pcm, sampleRateHz, format) => encodeWithMyEncoder(pcm, { sampleRateHz, channels: 1, format }),
+});
+
+const text = 'Chapter 3 begins at noon.';
+const clip = await tts.synthesize(text, { voice: 'nova', format: 'mp3' });
+// Store only a clip that reads every word of its text; a partial reading is for one playback.
+if (clip.spoken?.verdict.match) await clips.put(text, clip.audio, clip.format);
+```
+
+A call's `providerOptions.language` takes the place of the provider's `language` for that call. With neither, digits compare with digits alone. The errors are `VoicePipelineError`s of kind `tts` and provider `openai-realtime-batch`: a refused key or a failed session carries the class `VoicePipelineError.classifyError` reads from it (`auth`, `quota`, `network`, `service` or `unknown`), a reply that does not read its text or has no audio is `service` and retryable, and a call with no key configured is `auth`, thrown before any socket opens. `healthCheck()` probes the key as `OpenAIRealtimeTTS` does, with no session and no audio.
+
+`OpenAIBatchTTS` calls `/v1/audio/speech` and names no model by itself, since OpenAI shuts down both models it takes. Built with no `model`, it is built without a throw, so a host that builds its chain at start starts: its `providerId` is `openai-tts`, `healthCheck()` answers not ok, and `synthesize()` throws a message that names the shutdown, the three models and `OpenAIRealtimeBatchTTS`. Built with `model: 'tts-1'` or `'tts-1-hd'`, `synthesize()` posts until that model's shutdown date in [`retirements.ts`](https://github.com/framerslab/agentos/blob/master/src/io/speech/retirements.ts) and throws `speech retirement admission refused` from it, and `healthCheck()` answers not ok from that date.
+
+In `SpeechRuntime` the same path is the provider `openai-realtime`: [which OpenAI speech provider a host gets](./SPEECH_PROVIDERS.md#openai-speech-which-provider-a-host-gets).
 
 ## Endpointing
 
