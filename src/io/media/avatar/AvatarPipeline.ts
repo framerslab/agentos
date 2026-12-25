@@ -24,8 +24,12 @@ import type {
 } from './types.js';
 import type { AvatarIdentityPackage } from '../../../api/types.js';
 import {
+  CANONICAL_MOOD_PAD_ANCHORS,
+  inferMoodMediaKind,
+  isSafeMoodMediaUrl,
   normalizeMoodMediaManifest,
   type MoodMediaAsset,
+  type MoodMediaManifest,
 } from '../../avatar/moodMedia.js';
 import {
   AVATAR_ANGLES,
@@ -511,38 +515,68 @@ export class AvatarPipeline {
       updatedAt: now,
     };
 
-    const normalizedMoodMedia = normalizeMoodMediaManifest(basePackage);
-    const exprDriftByMood = new Map<string, number>();
-    const emoteDriftByMood = new Map<string, number>();
-    for (const [label, score] of Object.entries(driftScores)) {
-      if (label.startsWith('expression:')) {
-        exprDriftByMood.set(label.slice('expression:'.length).trim().toLowerCase(), score);
-      } else if (label.startsWith('emote:')) {
-        emoteDriftByMood.set(label.slice('emote:'.length).trim().toLowerCase(), score);
+    let moodMedia: MoodMediaManifest | undefined;
+    if (isSafeMoodMediaUrl(neutralPortraitUrl)) {
+      const neutralAsset: MoodMediaAsset = {
+        id: `${request.characterId}:neutral:image`,
+        identityVersion: packageId,
+        kind: inferMoodMediaKind(neutralPortraitUrl),
+        url: neutralPortraitUrl.trim(),
+        mood: 'neutral',
+        padAnchor: CANONICAL_MOOD_PAD_ANCHORS.neutral,
+        altText: `${request.identity.displayName} neutral expression`,
+        status: 'ready',
+      };
+      const rawEntries: MoodMediaAsset[] = [neutralAsset];
+
+      for (const [rawMood, url] of Object.entries(expressionSheet)) {
+        if (!isSafeMoodMediaUrl(url)) continue;
+        const moodKey = rawMood.trim().toLowerCase();
+        if (!moodKey) continue;
+        const score = driftScores[`expression:${rawMood}`];
+        rawEntries.push({
+          id: `${request.characterId}:expression:${rawMood}`,
+          identityVersion: packageId,
+          kind: inferMoodMediaKind(url),
+          url: url.trim(),
+          mood: moodKey,
+          altText: `${request.identity.displayName} ${moodKey} expression`,
+          status: 'ready',
+          ...(score !== undefined ? { driftScore: score } : {}),
+        });
       }
+
+      for (const [rawMood, url] of Object.entries(animatedEmotes)) {
+        if (!isSafeMoodMediaUrl(url)) continue;
+        const moodKey = rawMood.trim().toLowerCase();
+        if (!moodKey) continue;
+        const score = driftScores[`emote:${rawMood}`];
+        const expressionPoster = expressionSheet[rawMood];
+        rawEntries.push({
+          id: `${request.characterId}:emote:${rawMood}`,
+          identityVersion: packageId,
+          kind: inferMoodMediaKind(url, undefined, 'animated_emote'),
+          url: url.trim(),
+          posterUrl: isSafeMoodMediaUrl(expressionPoster)
+            ? expressionPoster.trim()
+            : neutralPortraitUrl.trim(),
+          loop: true,
+          mood: moodKey,
+          altText: `${request.identity.displayName} ${moodKey} animation`,
+          status: 'ready',
+          ...(score !== undefined ? { driftScore: score } : {}),
+        });
+      }
+
+      moodMedia =
+        normalizeMoodMediaManifest({
+          characterId: request.characterId,
+          version: 1,
+          identityVersion: packageId,
+          neutralAsset,
+          entries: rawEntries,
+        }) ?? undefined;
     }
-    const exprUrls = new Set(Object.values(expressionSheet));
-    const emoteUrls = new Set(Object.values(animatedEmotes));
-    const moodMedia = normalizedMoodMedia
-      ? {
-          ...normalizedMoodMedia,
-          entries: normalizedMoodMedia.entries.map((entry): MoodMediaAsset => {
-            const moodKey = entry.mood.trim().toLowerCase();
-            let score: number | undefined;
-            if (exprUrls.has(entry.url)) {
-              score = exprDriftByMood.get(moodKey);
-            } else if (emoteUrls.has(entry.url)) {
-              score = emoteDriftByMood.get(moodKey);
-            } else {
-              score =
-                entry.kind === 'image'
-                  ? exprDriftByMood.get(moodKey)
-                  : emoteDriftByMood.get(moodKey);
-            }
-            return score !== undefined ? { ...entry, driftScore: score } : entry;
-          }),
-        }
-      : undefined;
 
     const identityPackage: AvatarIdentityPackage = {
       ...basePackage,

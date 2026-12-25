@@ -1013,5 +1013,68 @@ describe('AvatarPipeline caller-owned options', () => {
       expect(happyImg?.url).toBe(result.identityPackage.anchors.expressionSheet?.Happy);
       expect(happyImg?.driftScore).toBe(0.95);
     });
+
+    it('preserves per-job drift scores for cased duplicate emotions and shared expression/emote URLs', async () => {
+      const urlByLabel: Record<string, string> = {
+        neutral_portrait: 'https://cdn.example.com/neutral.png',
+        'expression:Happy': 'https://cdn.example.com/expr-upper-happy.png',
+        'expression:happy': 'https://cdn.example.com/expr-lower-happy.png',
+        'expression:smirk': 'https://cdn.example.com/shared-smirk.gif',
+        'emote:smirk': 'https://cdn.example.com/shared-smirk.gif',
+      };
+      let sharedSmirkChecks = 0;
+
+      const customGen: ImageGeneratorFn = vi.fn<ImageGeneratorFn>().mockImplementation(
+        async (_prompt, opts) =>
+          (opts?.label && urlByLabel[opts.label]) || 'https://cdn.example.com/other.png',
+      );
+      const customFace: IFaceEmbeddingService = {
+        extractEmbedding: vi.fn<(imageUrl: string) => Promise<FaceEmbedding>>().mockImplementation(
+          async (url: string) => {
+            const tag =
+              url.includes('upper-happy')
+                ? 1
+                : url.includes('lower-happy')
+                  ? 2
+                  : url.includes('shared-smirk')
+                    ? 3
+                    : 0;
+            return { vector: [tag, 1, 0], confidence: 0.99 };
+          },
+        ),
+        compareFaces: vi.fn<(a: number[], b: number[], threshold?: number) => FaceComparisonResult>().mockImplementation(
+          (_anchor, cand) => {
+            if (cand[0] === 1) return { similarity: 0.91, match: true };
+            if (cand[0] === 2) return { similarity: 0.83, match: true };
+            if (cand[0] === 3) {
+              sharedSmirkChecks += 1;
+              return { similarity: sharedSmirkChecks === 1 ? 0.92 : 0.77, match: true };
+            }
+            return { similarity: 0.95, match: true };
+          },
+        ),
+      };
+
+      const customPipeline = new AvatarPipeline(customFace, customGen);
+      const result = await customPipeline.generate(
+        makeRequest({
+          stages: ['neutral_portrait', 'face_embedding', 'expression_sheet', 'animated_emotes'],
+          emotions: ['Happy', 'happy', 'smirk'],
+        }),
+      );
+
+      const entries = result.identityPackage.moodMedia?.entries ?? [];
+      const upperHappy = entries.find((e) => e.id === 'char-001:expression:Happy');
+      const lowerHappy = entries.find((e) => e.id === 'char-001:expression:happy');
+      expect(upperHappy?.driftScore).toBe(0.91);
+      expect(lowerHappy?.driftScore).toBe(0.83);
+
+      const exprSmirk = entries.find((e) => e.id === 'char-001:expression:smirk');
+      const emoteSmirk = entries.find((e) => e.id === 'char-001:emote:smirk');
+      expect(exprSmirk?.url).toBe('https://cdn.example.com/shared-smirk.gif');
+      expect(emoteSmirk?.url).toBe('https://cdn.example.com/shared-smirk.gif');
+      expect(exprSmirk?.driftScore).toBe(0.92);
+      expect(emoteSmirk?.driftScore).toBe(0.77);
+    });
   });
 });
