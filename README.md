@@ -112,7 +112,7 @@ for await (const chunk of runtime.processRequest({
 }
 ```
 
-**4. Drop `createPremiseGuard()` into an existing memory or vector stack** (works with `Mem0`, `Mastra`, `Vercel AI SDK`, `LangGraph`, `ElizaOS`, and `pgvector`; see [copy-pasteable recipes for all 7 stacks](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md)):
+**4. Drop `createPremiseGuard()` into an existing memory or vector stack** (available since `@framers/agentos@0.24.15` from `@framers/agentos` or `@framers/agentos/safety/guardrails`; export `OPENAI_API_KEY`, switch `provider` to `'anthropic'`, or pass any custom `llm` callback; see [copy-pasteable recipes for all 7 stacks](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md)):
 
 ```ts
 import { createPremiseGuard, generateText } from '@framers/agentos';
@@ -178,7 +178,7 @@ await copilot.close();
 
 ## How AgentOS Compares with Mastra, Mem0, ElizaOS, and Zep
 
-We run our evaluations in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) (Apache-2.0) against upstream academic memory datasets ([LongMemEval](https://arxiv.org/abs/2410.10813), Wu et al., ICLR 2025) and two Apache-2.0 suites we built after characters drifted and false claims entered memory in production on [Wilds.ai](https://wilds.ai): the [Multi-Session Persona Continuity Suite](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona) (`persona-pack/1`) and the 3-part Anti-Gaslighting & Memory Write-Back Suite ([`persona/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona), [`selectivity/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/selectivity), [`writeback/`](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/writeback)). All harnesses plus the `selectivity-pack/1` and `writeback-pack/1` datasets are public; the `16` character cards behind `persona-pack/1` are kept private off GitHub to prevent prompt tuning and training-set leakage, so outside teams run custom packs modeled on [`personaFixture.ts`](https://github.com/framerslab/agentos-bench/blob/master/tests/helpers/personaFixture.ts).
+We run our evaluations in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) (Apache-2.0) against upstream academic memory datasets ([LongMemEval](https://arxiv.org/abs/2410.10813), Wu et al., ICLR 2025) and two Apache-2.0 suites we built after characters drifted and false claims entered memory in production on [Wilds.ai](https://wilds.ai): The [Multi-Session Persona Continuity Suite](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona) and the 3-part Anti-Gaslighting & Memory Write-Back Suite ([persona traps](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/persona), [64-case callback selectivity](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/selectivity), and [three-session memory write-back](https://github.com/framerslab/agentos-bench/tree/master/src/benchmarks/writeback)). All evaluation harnesses plus the 64-case callback selectivity and 10-scenario three-session write-back datasets are public; the `16` held-out character cards in the persona suite stay private off GitHub to prevent prompt tuning and training-set leakage, so outside teams run custom character packs modeled on [`personaFixture.ts`](https://github.com/framerslab/agentos-bench/blob/master/tests/helpers/personaFixture.ts).
 
 <p align="center">
   <a href="https://agentos.sh/evals">
