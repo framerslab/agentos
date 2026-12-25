@@ -1321,7 +1321,7 @@ export class MeetingManager {
       try {
         await this.deliver(stored, run);
       } finally {
-        if (stop) await this.stopForParticipant(run);
+        if (stop) await this.stopForParticipant(run, event);
       }
       return stop;
     }
@@ -1381,7 +1381,7 @@ export class MeetingManager {
         try {
           await this.deliver(stored, run);
         } finally {
-          if (this.isStop(run, event)) await this.stopForParticipant(run);
+          if (this.isStop(run, event)) await this.stopForParticipant(run, event);
         }
         return true;
       case 'usage': {
@@ -1467,10 +1467,11 @@ export class MeetingManager {
 
   /**
    * Carries out a participant's stop by the rule the run was sent with (`onParticipantStop`): `leave` ends the run as its
-   * owner's leave does, and it keeps what its `keep` says; any other run is purged, whatever its `keep`.
+   * owner's leave does, and it keeps what its `keep` says; any other run is purged, whatever its `keep`. A stop by which
+   * the platform revoked what the run took (`revoked`) purges it under either rule.
    */
-  private async stopForParticipant(run: MeetingRunRecord): Promise<void> {
-    if (run.onParticipantStop === 'leave') await this.leave(run, 'stopped_by_participant');
+  private async stopForParticipant(run: MeetingRunRecord, event: NormalizedMeetingEvent): Promise<void> {
+    if (run.onParticipantStop === 'leave' && event.data?.revoked !== true) await this.leave(run, 'stopped_by_participant');
     else await this.purge(run, 'stopped_by_participant');
   }
 
