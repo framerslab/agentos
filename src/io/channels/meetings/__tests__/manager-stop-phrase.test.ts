@@ -129,6 +129,23 @@ describe('what a stop does, by the rule the run was sent with', () => {
     expect(h.provider.commands.get(runId)?.slice(1)).toEqual(STOP_COMMANDS);
   });
 
+  it("purges a run whose platform revoked what it took, whatever its rule, and one already leaving on an earlier stop", async () => {
+    for (const sending of [{ onParticipantStop: 'leave' as const }, { onParticipantStop: 'purge' as const }, {}]) {
+      const h = harness();
+      const runId = await joined(h, 'Dana', { keep: 'account', ...sending });
+      await h.report(runId, 'stop_command', { revoked: true });
+      expect({ sending, state: await stateOf(h, runId) }).toEqual({ sending, state: 'purging' });
+      expect(await h.stores.transcript.isFenced(runId)).toBe(true);
+    }
+    const h = harness();
+    const runId = await joined(h, 'Dana', { onParticipantStop: 'leave', keep: 'account' });
+    await h.report(runId, 'stop_command');
+    expect(await stateOf(h, runId)).toBe('leaving');
+    h.clock.advance(1_000);
+    await h.report(runId, 'stop_command', { revoked: true });
+    expect(await stateOf(h, runId)).toBe('purging');
+  });
+
   it("purges a run sent with 'purge', and one sent with no rule", async () => {
     for (const sending of [{ onParticipantStop: 'purge' as const }, {}]) {
       const h = harness();
