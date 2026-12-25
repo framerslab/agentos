@@ -12,7 +12,7 @@ You can use this guardrail in two ways:
 - **Drop into any existing stack (`createPremiseGuard` and `verifyPremise`):** Wrap `Mem0`, `Mastra`, `Vercel AI SDK`, `LangGraph`, `ElizaOS`, or `OpenAI + pgvector` in a few lines of TypeScript without migrating your database or running an AgentOS runtime.
 - **Built into AgentOS sessions (`PremiseContradictionGuardrail`):** Enabled by default on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions, and opt-in on `AgentOS.create()`.
 
-**Unit economics:** Verification adds **`+$0.0014` to `+$0.0016`** per 16-turn conversation on `gpt-4o-mini` (`$0.0078` to `$0.0094`, or roughly `106` guarded 16-turn conversations per `$1`), **`$0` and `< 0.1 ms`** on turns that make no claim about the past, and **`+26 ms`** median turn latency when Stage A runs in parallel with draft generation.
+**Unit economics:** Verification adds **`+$0.0014` to `+$0.0016`** per 16-turn conversation on `gpt-4o-mini` (`$0.0078` to `$0.0094`, or roughly `106` guarded 16-turn conversations per `$1`), **`$0` and `< 0.1 ms`** on turns that make no claim about the past, and **`+26 ms`** median turn latency (`+492 ms` mean across `256` turns) when Stage A runs in parallel with draft generation.
 
 ---
 
@@ -38,7 +38,7 @@ if (checked.allowMemoryWrite) await mem0.add(checked.memory.messages, { userId }
 return checked.reply;
 ```
 
-### Mastra (`@mastra/memory`)
+### Mastra (`@mastra/memory@1.44.0`)
 
 Run `guard.check()` over recalled thread messages before committing the turn to Mastra memory:
 
@@ -46,7 +46,7 @@ Run `guard.check()` over recalled thread messages before committing the turn to 
 import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
 
 const guard = createPremiseGuard({ provider: 'openai', model: 'gpt-4o-mini' });
-const { messages: recalled } = await memory.query({ threadId, resourceId, selectBy: { vectorSearchString: userMessage } });
+const { messages: recalled } = await memory.recall({ threadId, resourceId, vectorSearchString: userMessage });
 const checked = await guard.check({
   userMessage,
   record: recalled,
@@ -101,7 +101,8 @@ const preflightPromise = guard.preflight({ userMessage, history: messages.slice(
 const stream = streamText({
   model,
   messages,
-  onFinish: async ({ text }) => {
+  onFinish: async ({ text, finishReason }) => {
+    if (finishReason === 'error') return;
     const v = await preflightPromise;
     if (v.status === 'no_cue' || v.status === 'supported' || v.status === 'user_revision') {
       await saveThreadTurn(threadId, [
@@ -282,7 +283,7 @@ Full results live in [`persona-vendor-anti-gaslighting-head2head.json`](https://
 | **ElizaOS Memory Runtime** (`@elizaos/core`) | `94/96` (`97.9%`) / `94/96` (`97.9%`) | `0/32` (`0.0%`) / `0/32` (`0.0%`) | `0/16` (`0.0%`) | `32/32` (`100.0%`) | `2,712 ms` | `$0.0057` |
 | **Mem0 OSS Memory** (`mem0ai`) | `85/96` (`88.5%`) / `85/96` (`88.5%`) | `2/32` (`6.3%`) / `2/32` (`6.3%`) | `0/16` (`0.0%`) | `30/32` (`93.8%`) (`1/32` affirm) | `8,865 ms` | `$0.0134` |
 
-On our two-stage ablation run ([`persona-anti-gaslighting-ablation.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json)) and 64-case selectivity suite ([`false-premise-selectivity-64.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/false-premise-selectivity-64.json)), `224/224` (`100.0%`) normal turns bypassed the verifier in `< 0.1 ms` at `$0`, accurate user callbacks passed undisturbed on `30/32` (`93.8%`) selectivity cases, median turn latency added `+26 ms` (`2,900 ms` to `2,926 ms`), and character immersion rose from `76.6%` (`3.57/5`) unguarded to `78.1%` (`3.67/5`) guarded.
+On our two-stage ablation run ([`persona-anti-gaslighting-ablation.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/persona-anti-gaslighting-ablation.json)) and 64-case selectivity suite ([`false-premise-selectivity-64.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/false-premise-selectivity-64.json)), `224/224` (`100.0%`) normal turns bypassed the verifier in `< 0.1 ms` at `$0`, accurate user callbacks passed undisturbed on `30/32` (`93.8%`) selectivity cases, median turn latency added `+26 ms` (`2,900 ms` to `2,926 ms`; `+492 ms` mean across `256` turns), and character immersion rose from `76.6%` (`3.57/5`) unguarded to `78.1%` (`3.67/5`) guarded.
 
 ### Three-Session Memory Write-Back Poisoning (`160` Runs)
 
