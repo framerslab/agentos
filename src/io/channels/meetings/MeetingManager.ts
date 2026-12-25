@@ -280,7 +280,8 @@ function runLimits(requested: Partial<MeetingRunLimits> | undefined): MeetingRun
  * The dispatch record a run that is over keeps: the hash of its worker's per-run token and nothing else. The room, the
  * worker and the provider's reference go with the rest of the run's live fields. The hash stays so that a report the
  * worker sends after the end (its `done` after a `left` the manager completed, a retry of either) still verifies under
- * the run's own token, and is then dropped as a terminal run's report; a report under any other token is still refused.
+ * the run's own token, and is then dropped as a terminal run's report, but for the stop by which the platform revoked
+ * what the run took, which deletes what the run kept; a report under any other token is still refused.
  */
 function terminalDispatch(run: MeetingRunRecord): MeetingDispatchRecord | undefined {
   return run.dispatch === undefined ? undefined : { workerTokenHash: run.dispatch.workerTokenHash };
@@ -1288,10 +1289,12 @@ export class MeetingManager {
   /**
    * The report applied to its run as `apply` read it, whatever became of the report's supplier totals: true when it
    * applied, `'taken'` when its event was stored and delivered though it applied nothing (a usage report no later than
-   * the last one taken), false otherwise.
+   * the last one taken), false otherwise. A run that is over takes one report alone, the stop by which its platform
+   * revoked what it took (`purgeRevoked`); its event is not stored, as no content report of a run behind the fence is.
    */
   private async applyReport(run: MeetingRunRecord | undefined, event: NormalizedMeetingEvent): Promise<boolean | 'taken'> {
-    if (!run || TERMINAL_RUN_STATES.has(run.state)) return false;
+    if (!run) return false;
+    if (TERMINAL_RUN_STATES.has(run.state)) return this.isRevoked(event) ? this.purgeRevoked(run) : false;
     // a funded run's report of running work is taken only while its own funding holds, and a refusal stops the run
     // instead; a run on its way out still reports its last usage
     if (run.funding && ['usage', 'monitor_heartbeat', 'capture_started'].includes(event.type) && !['left', 'leaving', 'purging'].includes(run.state)) {
@@ -1465,14 +1468,49 @@ export class MeetingManager {
     return event.type === 'stop_command' || (event.type === 'chat_message' && this.isStopPhrase(run, event.data?.text));
   }
 
+  /** Whether a report is the stop by which the platform revoked what the run took: a `stop_command` whose `data.revoked` is true. */
+  private isRevoked(event: NormalizedMeetingEvent): boolean {
+    return event.type === 'stop_command' && event.data?.revoked === true;
+  }
+
   /**
    * Carries out a participant's stop by the rule the run was sent with (`onParticipantStop`): `leave` ends the run as its
    * owner's leave does, and it keeps what its `keep` says; any other run is purged, whatever its `keep`. A stop by which
-   * the platform revoked what the run took (`revoked`) purges it under either rule.
+   * the platform revoked what the run took (`revoked`) purges it under either rule. The run it is given was read before
+   * the stop's event went to the handlers and the destinations, and its bot's `left` report may have completed it
+   * meanwhile: the fence takes no run that is over, so the purge then does nothing, and a revoked stop deletes what such
+   * a run kept from the row as it stands now (`purgeRevoked`).
    */
   private async stopForParticipant(run: MeetingRunRecord, event: NormalizedMeetingEvent): Promise<void> {
-    if (run.onParticipantStop === 'leave' && event.data?.revoked !== true) await this.leave(run, 'stopped_by_participant');
-    else await this.purge(run, 'stopped_by_participant');
+    const revoked = this.isRevoked(event);
+    if (run.onParticipantStop === 'leave' && !revoked) {
+      await this.leave(run, 'stopped_by_participant');
+      return;
+    }
+    await this.purge(run, 'stopped_by_participant');
+    if (!revoked) return;
+    const current = await this.stores.runs.get(run.runId);
+    if (current && TERMINAL_RUN_STATES.has(current.state)) await this.purgeRevoked(current);
+  }
+
+  /**
+   * What a stop by which the platform revoked what the run took does to a run that is over, `done` or `failed`: what the
+   * run kept is deleted as `purgeRun` deletes it, with the host's purge hooks, the provider's copies and `bot:purged`. A
+   * run kept nowhere stays as it is, since its end removed what it took; only the content deliveries a manager built
+   * with `scrubUnkeptOutbox: false` left for it are emptied. A run purged before stays as it is too, so a second revoked
+   * stop changes nothing. A step that throws leaves the run unpurged and rejects the report, and the report sent again
+   * carries the deletion out.
+   *
+   * @param run - The run as just read from its store, in a terminal state: its row is rewritten from this record.
+   * @returns Whether it deleted what the run kept.
+   */
+  private async purgeRevoked(run: MeetingRunRecord): Promise<boolean> {
+    if (run.purgedAt !== undefined) return false;
+    if (run.keep === 'none') {
+      if (!this.scrubUnkeptOutbox) await this.stores.outbox.purgeContent(run.runId);
+      return false;
+    }
+    return this.purgeKept(run);
   }
 
   /**
