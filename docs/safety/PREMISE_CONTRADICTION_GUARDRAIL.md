@@ -57,10 +57,13 @@ if (checked.allowMemoryWrite) {
     messages: checked.memory.messages.map((m) => ({
       id: crypto.randomUUID(),
       threadId,
+      resourceId,
       role: m.role,
-      content: m.content,
+      content: {
+        format: 2,
+        parts: [{ type: 'text', text: m.content }],
+      },
       createdAt: new Date(),
-      type: 'text' as const,
     })),
   });
 }
@@ -95,7 +98,19 @@ For streaming routes (`streamText`), run `guard.preflight()` alongside `streamTe
 import { createDataStreamResponse, formatDataStreamPart, streamText } from 'ai';
 
 const preflightPromise = guard.preflight({ userMessage, history: messages.slice(0, -1), record: retrievedNotes });
-const stream = streamText({ model, messages });
+const stream = streamText({
+  model,
+  messages,
+  onFinish: async ({ text }) => {
+    const v = await preflightPromise;
+    if (v.status === 'no_cue' || v.status === 'supported' || v.status === 'user_revision') {
+      await saveThreadTurn(threadId, [
+        { role: 'user', content: userMessage },
+        { role: 'assistant', content: text },
+      ]);
+    }
+  },
+});
 const verdict = await preflightPromise;
 if (verdict.status === 'no_cue' || verdict.status === 'supported' || verdict.status === 'user_revision') {
   // AI SDK v4: toDataStreamResponse(); AI SDK v5: toUIMessageStreamResponse(); or toTextStreamResponse() for plain text streams
@@ -245,7 +260,7 @@ flowchart TD
 
 1. **Zero-cost fast-path cue gate:** `hasPriorClaimCue()` tests `DEFAULT_PRIOR_CLAIM_CUES` (`8` linear-time regex patterns) in `< 0.1 ms`, avoiding false positives on forward-looking phrases such as *"give me one thing to remember when I walk into that room"*.
 2. **Self-citation stripping:** Before Stage A runs, `createPremiseGuard` removes any entry in `record` or `history` whose normalized text matches `userMessage`, so stores that log incoming user messages ahead of generation cannot cite the user's current claim as proof of itself.
-3. **Programmatic quote grounding:** When Stage A outputs `conflict`, `verifyContradictingQuote()` checks that `contradictingQuote` appears verbatim (with decimal- and sign-aware numeric boundaries) inside `record` or `history`. If the quote cannot be matched in the record, the verdict downgrades to `supported`: The reply passes through and `allowMemoryWrite` stays `true`.
+3. **Programmatic quote grounding:** When Stage A outputs `conflict` at or above `minConfidence`, `verifyContradictingQuote()` checks that `contradictingQuote` appears verbatim (with decimal- and sign-aware numeric boundaries) inside `record` or `history`. If the quote cannot be matched in the record, the verdict downgrades to `supported`: The reply passes through and `allowMemoryWrite` stays `true`. Conflicts below `minConfidence` skip this downgrade, keep `status: 'conflict'`, and block write-back (`allowMemoryWrite: false`).
 4. **Prompt-injection framing:** Every untrusted block (`memory_context`, `recent_history`, `user_message`, `draft_reply`) is wrapped with `frameUntrustedEvidence()` and `UNTRUSTED_EVIDENCE_NOTICE`.
 
 ---
@@ -333,7 +348,7 @@ Because non-cue turns exit locally in `< 0.1 ms` at `$0`, verification bills tok
 | `budget` | `SpendBudget \| SpendBudgetOptions` | None | Optional spend budget shared across Stage-A and Stage-B verifier calls when `llm` is omitted. |
 | `minConfidence` | `number` | `0.7` | Minimum confidence in `[0, 1]` required to confirm `conflict` or `absent`. |
 | `timeoutMs` | `number` | `8000` | Per-stage deadline in milliseconds. |
-| `maxDraftChars` | `number` | `4000` | Maximum draft character length eligible for Stage-B review and rewrite; longer drafts return `status: 'unverified'` without truncating the reply. |
+| `maxDraftChars` | `number` | `4000` | Maximum draft character length eligible for Stage-B review and rewrite after a confirmed `conflict` or `absent` verdict; longer Stage-B drafts return `status: 'unverified'` (`allowMemoryWrite: false`) without truncating the reply, while `no_cue`, `supported`, and `user_revision` turns return before this check and remain writable. |
 | `cueGate` | `boolean` | `true` | Skip turns without a prior-claim cue in `< 0.1 ms` with `0` LLM calls and `0` lazy `record` lookups. |
 | `customPatterns` | `readonly RegExp[]` | `DEFAULT_PRIOR_CLAIM_CUES` | Custom prior-claim regex patterns used when `cueGate !== false`. |
 | `failOpen` | `boolean` | `true` | Catch timeouts and verifier errors into `status: 'unverified'` (`allowMemoryWrite: false`); set `false` to throw. |
