@@ -1197,4 +1197,138 @@ describe('the completion hook', () => {
     expect(purged).toEqual([runId]);
     expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
   });
+
+  /**
+   * A kept run whose bot has left, with the host's step at work on it. `release` lets the step save something and return,
+   * which each test does once the step's claim has run out; `ended` resolves when the cleanup that ran the step is over.
+   * `order` says when the step saved and when the host's purge hook deleted. The hook runs `deleting` first, so a test can
+   * let it fail.
+   */
+  async function outlived(deleting: () => void = () => undefined) {
+    const order: string[] = [];
+    let begun!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { begun = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const h = harness({
+      beforeComplete: async () => {
+        calls += 1;
+        if (calls > 1) return; // run again by a cleanup that took the claim over: this time it saves nothing
+        begun();
+        await gate; // the host's model takes longer than a claim holds
+        order.push('saved');
+      },
+      purgeHooks: [async () => {
+        deleting();
+        order.push('deleted');
+      }],
+    });
+    const runId = await heard(h, 'account');
+    const ended = h.report(runId, 'left', { reason: 'ended', seconds: 120 });
+    await started;
+    return { h, runId, order, release, ended };
+  }
+  /** The step returns while the provider deletes its copies, which a purge asks for between its hooks and its last write. */
+  function returnsInsideAPurge({ h, release, ended }: Awaited<ReturnType<typeof outlived>>): void {
+    vi.spyOn(h.provider, 'deleteRun').mockImplementationOnce(async () => {
+      release();
+      await ended;
+      return { deleted: false };
+    });
+  }
+
+  it("has what it saved deleted too when it returns between a purge's hooks and the purge's last write", async () => {
+    const late = await outlived();
+    const { h, runId, order } = late;
+    await h.report(runId, 'stop_command', { revoked: true });
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS); // the purge waits for the step no longer than its claim holds
+    returnsInsideAPurge(late);
+    await h.manager.tick();
+    await h.manager.tick();
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    // the run is over all the same: billed once, its end announced once
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+    expect(h.entitlement.settled).toEqual([['res-1', 120]]);
+    expect(h.seen.filter((e) => e.type === 'bot:purged' || e.type === 'bot:done').map((e) => e.type)).toEqual(['bot:purged', 'bot:done']);
+  });
+
+  it('has what it saved deleted too when it returns while a run that another cleanup completed is being deleted', async () => {
+    const late = await outlived();
+    const { h, runId, order } = late;
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick(); // takes the claim over and completes the run, which its owner then deletes
+    expect((await h.stores.runs.get(runId))?.state).toBe('done');
+    h.clock.advance(1_000);
+    returnsInsideAPurge(late);
+    expect(await h.manager.purgeRun(runId)).toBe(true);
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+    expect(h.seen.filter((e) => e.type === 'bot:purged')).toHaveLength(1);
+  });
+
+  it('has what it saved after the purge deleted by whichever manager runs next, when the hooks fail or its own process stops', async () => {
+    let down = false;
+    const { h, runId, order, release, ended } = await outlived(() => {
+      if (down) throw new Error('the session store is down');
+    });
+    await h.report(runId, 'stop_command', { revoked: true });
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+    down = true;
+    release();
+    await ended;
+    expect(order).toEqual(['deleted', 'saved']);
+    // the process that ran the step makes no pass from here: another one, on the same stores, asks the hooks until they pass
+    const other = h.peer('m2');
+    h.clock.advance(60_000);
+    await other.tick();
+    expect(order).toEqual(['deleted', 'saved']);
+    down = false;
+    h.clock.advance(60_000);
+    await other.tick();
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    h.clock.advance(60_000);
+    await other.tick();
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    expect(h.seen.filter((e) => e.type === 'bot:purged')).toHaveLength(1);
+  });
+
+  it('has what it saved after the purge deleted when the run store fails as it returns', async () => {
+    const { h, runId, order, release, ended } = await outlived();
+    await h.report(runId, 'stop_command', { revoked: true });
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+    const update = h.stores.runs.update.bind(h.stores.runs);
+    let failed = false;
+    vi.spyOn(h.stores.runs, 'update').mockImplementation(async (id, patch, expected) => {
+      if (!failed && patch.completionHookAt !== undefined) {
+        failed = true;
+        throw new Error('run store unavailable');
+      }
+      return update(id, patch, expected);
+    });
+    release();
+    await ended;
+    expect(failed).toBe(true);
+    await h.manager.tick();
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+  });
+
+  it('keeps what it saved when it returns to a run that another cleanup completed and nobody deleted', async () => {
+    const { h, runId, order, release, ended } = await outlived();
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    h.clock.advance(1_000);
+    release();
+    await ended;
+    h.clock.advance(60_000);
+    await h.manager.tick();
+    expect(order).toEqual(['saved']);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: h.request.botName });
+    expect((await h.stores.runs.get(runId))?.purgedAt).toBeUndefined();
+    expect(await h.stores.jobs.get(runId)).toBeUndefined();
+  });
 });
