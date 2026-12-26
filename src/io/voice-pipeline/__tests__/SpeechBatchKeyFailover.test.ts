@@ -165,15 +165,20 @@ describe('Batch speech ordered multi-key failover', () => {
   });
 
   it('interrupts pending pool readiness wait when caller signal aborts without cancelling shared load', async () => {
+    let loadStarted = false;
     let resolveLoad!: (data: null) => void;
     const loadPromise = new Promise<null>((resolve) => {
       resolveLoad = resolve;
     });
     const pool = new ApiKeyPool('sk_car_ready_1,sk_car_ready_2', {
+      id: 'cartesia-ready-test',
       strategy: 'ordered',
       logger: silentPoolLogger,
       store: {
-        load: () => loadPromise,
+        load: () => {
+          loadStarted = true;
+          return loadPromise;
+        },
         save: async () => {},
       },
     });
@@ -186,6 +191,7 @@ describe('Batch speech ordered multi-key failover', () => {
 
     const controller = new AbortController();
     const abortedCall = tts.synthesize('impatient caller', { signal: controller.signal });
+    expect(loadStarted).toBe(true);
     controller.abort(new DOMException('Deadline exceeded', 'TimeoutError'));
     await expect(abortedCall).rejects.toThrow(/Deadline exceeded/);
 
