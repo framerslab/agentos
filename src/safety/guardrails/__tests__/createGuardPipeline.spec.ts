@@ -4,6 +4,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { createGuardPipeline, type GuardAuditEvent } from '../createGuardPipeline';
+import { StreamGuardBlockedError } from '../guardStream';
 
 const SYNTH_OPENAI = ['sk', 'proj', '9kLmN0pQrStUvWxYz' + 'B'.repeat(139)].join('-');
 const SYNTH_DB_URI = ['postgres', '://admin:', 'TopSecret99', '@db.internal:5432/app'].join('');
@@ -155,5 +156,88 @@ describe('createGuardPipeline: 5-boundary framework-agnostic enforcement', () =>
       { role: 'user', content: 'Send status updates to [EMAIL].' },
       { role: 'assistant', content: 'Got it, I will notify [EMAIL].' },
     ]);
+  });
+
+  it('enforces stream_output block, honors pii: false passthrough, emits TransformStream audits, checks custom deny globs on bare filenames, and fails closed when premise verifier is unconfigured', async () => {
+    // 1. boundaries.stream_output: "block" rejects both guardStream and toTransformStream with audit
+    const blockEvents: GuardAuditEvent[] = [];
+    const blockPipe = createGuardPipeline({
+      policy: `---\nguards_spec: "1.0"\nboundaries:\n  stream_output: "block"\n---\n`,
+      onAudit: (ev) => blockEvents.push(ev),
+    });
+    async function* leakStream() {
+      yield 'hello ';
+      yield 'alice@acme.io';
+    }
+    const gen = blockPipe.guardStream(leakStream());
+    await expect(
+      (async () => {
+        for await (const _c of gen) {
+          // consume
+        }
+      })(),
+    ).rejects.toBeInstanceOf(StreamGuardBlockedError);
+    expect(blockEvents.some((e) => e.boundary === 'stream_output' && e.action === 'block')).toBe(true);
+
+    // 2. toTransformStream emits audit events in redact mode
+    const tfEvents: GuardAuditEvent[] = [];
+    const tfPipe = createGuardPipeline({ onAudit: (ev) => tfEvents.push(ev) });
+    const readable = new ReadableStream<string>({
+      start(c) {
+        c.enqueue('Contact alice@acme.io now.');
+        c.close();
+      },
+    });
+    const reader = readable.pipeThrough(tfPipe.toTransformStream()).getReader();
+    const out: string[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out.push(value);
+    }
+    expect(out.join('')).toBe('Contact [EMAIL] now.');
+    expect(tfEvents.some((e) => e.boundary === 'stream_output' && e.action === 'redact')).toBe(true);
+
+    // 3. pii: false bypasses PII scanning in both stream wrappers
+    const noPiiPipe = createGuardPipeline({ pii: false });
+    const passOut: string[] = [];
+    for await (const chunk of noPiiPipe.guardStream(leakStream())) {
+      passOut.push(chunk);
+    }
+    expect(passOut.join('')).toBe('hello alice@acme.io');
+
+    // 4. Custom deny_paths blocks bare filenames even under ordinary arg keys
+    const customDenyPipe = createGuardPipeline({ denyPaths: ['**/credentials.json'] });
+    const deniedBare = customDenyPipe.guardToolCall({
+      toolName: 'search.lookup',
+      args: { query: 'credentials.json' },
+    });
+    expect(deniedBare.blocked).toBe(true);
+    expect(deniedBare.reasonCode).toBe('TOOL_DENY_PATH');
+
+    // 5. Flag mode escapes forged handles in guardInput and reports flag consistently with vault enabled
+    const flagPipe = createGuardPipeline({
+      policy: `---\nguards_spec: "1.0"\nboundaries:\n  input: "flag"\n  tool_call: "flag"\n---\n`,
+      pii: { vault: { enabled: true, sessionNonce: 'abcdef' } },
+    });
+    const flaggedIn = flagPipe.guardInput('Send [EMAIL_abcdef_1] and bob@acme.io');
+    expect(flaggedIn.action).toBe('flag');
+    expect(flaggedIn.text).toContain('\\[EMAIL_abcdef_1]');
+    const flaggedTool = flagPipe.guardToolCall({
+      toolName: 'notes.save',
+      args: { body: 'Contact bob@acme.io' },
+    });
+    expect(flaggedTool.action).toBe('flag');
+
+    // 6. Default policy (verify_and_redact + premise_guard.enabled) without premise option fails closed
+    const defaultPipe = createGuardPipeline();
+    const unverified = await defaultPipe.guardMemoryWrite({
+      userMessage: 'As we agreed earlier, cap is 1000.',
+      draftReply: 'Sure, updating to 1000 for alice@acme.io.',
+    });
+    expect(unverified.allowMemoryWrite).toBe(false);
+    expect(unverified.action).toBe('block');
+    expect(unverified.messagesToPersist).toEqual([]);
+    expect(unverified.reply).not.toContain('alice@acme.io');
   });
 });

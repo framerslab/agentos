@@ -157,13 +157,29 @@ function isPremiseGuard(val: unknown): val is PremiseGuard {
 }
 
 function globToRegExp(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*\//g, '(?:.*/)?')
-    .replace(/\*\*/g, '.*')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]');
-  return new RegExp(`^${escaped}$`, 'i');
+  // Tokenize left-to-right in a single pass so generated regex syntax is never re-escaped or rewritten.
+  let out = '';
+  let i = 0;
+  while (i < glob.length) {
+    if (glob.startsWith('**/', i)) {
+      out += '(?:.*/)?';
+      i += 3;
+    } else if (glob.startsWith('**', i)) {
+      out += '.*';
+      i += 2;
+    } else if (glob[i] === '*') {
+      out += '[^/]*';
+      i += 1;
+    } else if (glob[i] === '?') {
+      out += '[^/]';
+      i += 1;
+    } else {
+      const ch = glob[i];
+      out += /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+      i += 1;
+    }
+  }
+  return new RegExp(`^${out}$`, 'i');
 }
 
 function normalizeCandidatePath(raw: string): string {
@@ -202,8 +218,6 @@ function hasDeniedPathToken(text: string, compiledGlobs: readonly RegExp[]): boo
   }
   return false;
 }
-
-const PATH_KEY_HINT_RE = /(?:^|\.|_)(?:path|file|filepath|filename|target|source|src|dest|uri|cwd|dir)$/i;
 
 function emptyReceipt(mode: 'enforce' | 'dry-run'): StandalonePiiAuditReceipt {
   return {
@@ -294,7 +308,7 @@ function scrubUnindexedForPersistence(text: string, pii: PiiGuard): string {
   // Strip any turn pseudonym handles (`[EMAIL#1]`) or session vault handles (`[EMAIL_a7f2_1]`)
   // back to unindexed `[EMAIL]` before long-term memory storage (P1-4).
   const normalizedHandles = text.replace(
-    /\[([A-Z][A-Z0-9_]{1,28})(?:(?:#|_[0-9a-f]{4}_)\d{1,5})\]/g,
+    /\[([A-Z][A-Z0-9_]{1,28})(?:(?:#|_[0-9a-fA-F]{4,12}_)\d{1,5})\]/g,
     '[$1]',
   );
   return pii.redact(normalizedHandles, { useVault: false, style: 'placeholder' }).text;
@@ -373,7 +387,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     }
     if (mode === 'dry-run' || boundaryAction === 'flag') {
       emitAudit({ boundary: 'input', action: 'flag', reasonCode: 'PII_OR_SECRET_FLAGGED', receipt: res.receipt });
-      return { text, action: 'flag', blocked: false, reasonCode: 'PII_OR_SECRET_FLAGGED', receipt: res.receipt };
+      return { text: escaped, action: 'flag', blocked: false, reasonCode: 'PII_OR_SECRET_FLAGGED', receipt: res.receipt };
     }
     if (boundaryAction === 'block') {
       emitAudit({ boundary: 'input', action: 'block', reasonCode: 'INPUT_SENSITIVE_BLOCKED', receipt: res.receipt });
@@ -413,17 +427,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
 
     const inspectNode = (node: unknown, currentPath: string): unknown => {
       if (typeof node === 'string') {
-        if (
-          compiledDenyGlobs.length > 0 &&
-          (PATH_KEY_HINT_RE.test(currentPath) ||
-            node.includes('/') ||
-            node.includes('\\') ||
-            node.includes('.env') ||
-            node.includes('.pem') ||
-            node.includes('.key') ||
-            node.includes('id_rsa')) &&
-          hasDeniedPathToken(node, compiledDenyGlobs)
-        ) {
+        if (compiledDenyGlobs.length > 0 && hasDeniedPathToken(node, compiledDenyGlobs)) {
           blockedPaths.push(currentPath || '$');
         }
         if (pii) {
@@ -535,13 +539,20 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
           receipt,
         };
       }
+      const resolvedAction: GuardToolCallResult<T>['action'] =
+        aggregateMatches.length === 0
+          ? 'allow'
+          : mode === 'dry-run' || boundaryAction === 'flag'
+            ? 'flag'
+            : boundaryAction === 'redact'
+              ? 'redact'
+              : 'allow';
       if (restored.restoredCount > 0 || aggregateMatches.length > 0) {
-        const action = aggregateMatches.length > 0 && boundaryAction === 'redact' ? 'redact' : 'allow';
-        emitAudit({ boundary: 'tool_call', toolName, action, receipt });
+        emitAudit({ boundary: 'tool_call', toolName, action: resolvedAction, receipt });
       }
       return {
         args: restored.args,
-        action: aggregateMatches.length > 0 && boundaryAction === 'redact' && mode === 'enforce' ? 'redact' : 'allow',
+        action: resolvedAction,
         blocked: false,
         blockedPaths: [],
         restoredCount: restored.restoredCount,
@@ -601,49 +612,184 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     };
   };
 
+  const buildStreamReceiptCallback = (
+    effectiveMode: 'enforce' | 'dry-run',
+    effectiveOnDetect: 'redact' | 'block',
+    userOnReceipt?: (receipt: StreamGuardReceipt) => void,
+  ): ((receipt: StreamGuardReceipt) => void) => {
+    return (receipt) => {
+      if (receipt.totalMatches > 0) {
+        const action =
+          effectiveMode === 'dry-run'
+            ? 'flag'
+            : effectiveOnDetect === 'block'
+              ? 'block'
+              : 'redact';
+        const reasonCode =
+          action === 'block'
+            ? 'STREAM_BLOCKED'
+            : action === 'flag'
+              ? 'STREAM_FLAGGED'
+              : 'STREAM_REDACTED';
+        emitAudit({
+          boundary: 'stream_output',
+          action,
+          reasonCode,
+          receipt,
+        });
+      }
+      if (userOnReceipt) userOnReceipt(receipt);
+    };
+  };
+
+  async function* passthroughStream(
+    source: AsyncIterable<string> | ReadableStream<string>,
+    streamOpts?: Omit<StreamGuardOptions, 'pii'>,
+  ): AsyncGenerator<string, StreamGuardReceipt, void> {
+    let chunksIn = 0;
+    let chunksOut = 0;
+    let charsIn = 0;
+    let charsOut = 0;
+    const signal = streamOpts?.signal;
+    const emitChunk = (chunk: string): void => {
+      chunksOut += 1;
+      charsOut += chunk.length;
+      if (streamOpts?.onChunk) streamOpts.onChunk(chunk);
+    };
+    if (source && typeof (source as ReadableStream<string>).getReader === 'function') {
+      const reader = (source as ReadableStream<string>).getReader();
+      try {
+        while (true) {
+          if (signal?.aborted) {
+            await reader.cancel(signal.reason).catch(() => undefined);
+            throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (typeof value === 'string') {
+            chunksIn += 1;
+            charsIn += value.length;
+            if (value.length > 0) {
+              emitChunk(value);
+              yield value;
+            }
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      for await (const chunk of source as AsyncIterable<string>) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
+        }
+        if (typeof chunk === 'string') {
+          chunksIn += 1;
+          charsIn += chunk.length;
+          if (chunk.length > 0) {
+            emitChunk(chunk);
+            yield chunk;
+          }
+        }
+      }
+    }
+    const receipt: StreamGuardReceipt = {
+      chunksIn,
+      chunksOut,
+      charsIn,
+      charsOut,
+      totalMatches: 0,
+      secretCount: 0,
+      piiCount: 0,
+      countsByCategory: {},
+      overflowDrains: 0,
+      processingMs: 0,
+      mode: streamOpts?.mode ?? mode,
+    };
+    if (streamOpts?.onReceipt) streamOpts.onReceipt(receipt);
+    return receipt;
+  }
+
   const runGuardStream = (
     source: AsyncIterable<string> | ReadableStream<string>,
     streamOpts?: Omit<StreamGuardOptions, 'pii'>,
   ): AsyncGenerator<string, StreamGuardReceipt, void> => {
+    if (!pii || policy.boundaries.streamOutput === 'off') {
+      return passthroughStream(source, streamOpts);
+    }
     const effectiveMode =
-      policy.boundaries.streamOutput === 'flag' || policy.boundaries.streamOutput === 'off'
+      policy.boundaries.streamOutput === 'flag'
         ? 'dry-run'
         : streamOpts?.mode ?? mode;
+    const effectiveOnDetect: 'redact' | 'block' =
+      policy.boundaries.streamOutput === 'block' ? 'block' : streamOpts?.onDetect ?? 'redact';
     return guardStream(source, {
       holdbackChars: policy.piiRedaction.holdbackChars,
       maxTokenChars: policy.piiRedaction.maxTokenChars,
       maxBlockChars: policy.piiRedaction.maxBlockChars,
-      mode: effectiveMode,
       ...streamOpts,
-      ...(pii ? { pii } : {}),
-      onReceipt: (receipt) => {
-        if (receipt.totalMatches > 0) {
-          emitAudit({
-            boundary: 'stream_output',
-            action: effectiveMode === 'dry-run' ? 'flag' : 'redact',
-            reasonCode: 'STREAM_REDACTED',
-            receipt,
-          });
-        }
-        if (streamOpts?.onReceipt) streamOpts.onReceipt(receipt);
-      },
+      mode: effectiveMode,
+      onDetect: effectiveOnDetect,
+      pii,
+      onReceipt: buildStreamReceiptCallback(effectiveMode, effectiveOnDetect, streamOpts?.onReceipt),
     });
   };
 
   const toTransformStream = (
     streamOpts?: Omit<StreamGuardOptions, 'pii'>,
   ): TransformStream<string, string> => {
+    if (!pii || policy.boundaries.streamOutput === 'off') {
+      let chunksIn = 0;
+      let chunksOut = 0;
+      let charsIn = 0;
+      let charsOut = 0;
+      return new TransformStream<string, string>({
+        transform(chunk, controller) {
+          if (typeof chunk === 'string') {
+            chunksIn += 1;
+            charsIn += chunk.length;
+            if (chunk.length > 0) {
+              chunksOut += 1;
+              charsOut += chunk.length;
+              if (streamOpts?.onChunk) streamOpts.onChunk(chunk);
+              controller.enqueue(chunk);
+            }
+          }
+        },
+        flush() {
+          if (streamOpts?.onReceipt) {
+            streamOpts.onReceipt({
+              chunksIn,
+              chunksOut,
+              charsIn,
+              charsOut,
+              totalMatches: 0,
+              secretCount: 0,
+              piiCount: 0,
+              countsByCategory: {},
+              overflowDrains: 0,
+              processingMs: 0,
+              mode: streamOpts?.mode ?? mode,
+            });
+          }
+        },
+      });
+    }
     const effectiveMode =
-      policy.boundaries.streamOutput === 'flag' || policy.boundaries.streamOutput === 'off'
+      policy.boundaries.streamOutput === 'flag'
         ? 'dry-run'
         : streamOpts?.mode ?? mode;
+    const effectiveOnDetect: 'redact' | 'block' =
+      policy.boundaries.streamOutput === 'block' ? 'block' : streamOpts?.onDetect ?? 'redact';
     return createGuardTransformStream({
       holdbackChars: policy.piiRedaction.holdbackChars,
       maxTokenChars: policy.piiRedaction.maxTokenChars,
       maxBlockChars: policy.piiRedaction.maxBlockChars,
-      mode: effectiveMode,
       ...streamOpts,
-      ...(pii ? { pii } : {}),
+      mode: effectiveMode,
+      onDetect: effectiveOnDetect,
+      pii,
+      onReceipt: buildStreamReceiptCallback(effectiveMode, effectiveOnDetect, streamOpts?.onReceipt),
     });
   };
 
@@ -784,7 +930,55 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
       };
     }
 
-    // Premise guard omitted or disabled: perform PII/secret scrubbing only
+    // Policy requires premise verification, but caller omitted `premise` verifier: fail closed in enforce mode!
+    if (
+      !premise &&
+      options.premise !== false &&
+      policy.premiseGuard.enabled &&
+      boundaryAction === 'verify_and_redact'
+    ) {
+      const rawDraft =
+        typeof input.draftReply === 'string'
+          ? input.draftReply
+          : await input.generateDraft(input.signal ?? new AbortController().signal);
+      const piiReceipt = pii ? pii.scan(`${rawUserMsg}\n${rawDraft}`).receipt : emptyReceipt(mode);
+      const safeReply = pii && mode === 'enforce' ? scrubUnindexedForPersistence(rawDraft, pii) : rawDraft;
+      if (mode === 'enforce') {
+        emitAudit({
+          boundary: 'memory_write',
+          action: 'block',
+          allowMemoryWrite: false,
+          reasonCode: 'PREMISE_VERIFIER_UNCONFIGURED',
+          receipt: piiReceipt,
+        });
+        return {
+          reply: safeReply,
+          allowMemoryWrite: false,
+          messagesToPersist: [],
+          piiReceipt,
+          action: 'block',
+        };
+      }
+      emitAudit({
+        boundary: 'memory_write',
+        action: 'flag',
+        allowMemoryWrite: true,
+        reasonCode: 'PREMISE_VERIFIER_UNCONFIGURED',
+        receipt: piiReceipt,
+      });
+      return {
+        reply: rawDraft,
+        allowMemoryWrite: true,
+        messagesToPersist: [
+          { role: 'user', content: rawUserMsg },
+          { role: 'assistant', content: rawDraft },
+        ],
+        piiReceipt,
+        action: 'flag',
+      };
+    }
+
+    // Premise guard explicitly disabled (`premise: false`, `premise_guard.enabled: false`, or `memory_write: redact`): PII-only scrubbing
     const rawDraft =
       typeof input.draftReply === 'string'
         ? input.draftReply

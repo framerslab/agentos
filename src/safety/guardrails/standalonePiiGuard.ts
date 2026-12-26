@@ -17,7 +17,7 @@ import {
   type IGuardrailService,
 } from './IGuardrailService';
 import { AgentOSResponseChunkType } from '../../api/types/AgentOSResponse';
-import { StreamingPiiRedactor, type StreamGuardOptions } from './guardStream';
+import { StreamGuardBlockedError, StreamingPiiRedactor, type StreamGuardOptions } from './guardStream';
 
 /** Built-in preset bundles for {@link createPiiGuard} and {@link redactPii}. */
 export type StandalonePiiPreset = 'pii' | 'financial' | 'clinical' | 'secrets';
@@ -545,7 +545,7 @@ function isSyntheticSecretValue(val: string): boolean {
 // Reversible Session Vault (non-secret PII only, nonced, tool-key allowlisted)
 // ---------------------------------------------------------------------------
 
-const UNTRUSTED_HANDLE_RE = /\[([A-Z][A-Z0-9_]{1,28})(?:_[0-9a-f]{4})?_\d{1,5}\]/g;
+const UNTRUSTED_HANDLE_RE = /\[([A-Z][A-Z0-9_]{1,28})(?:_[0-9a-fA-F]{4,12})?_\d{1,5}\]/g;
 
 /**
  * Per-session reversible PII vault.
@@ -738,7 +738,7 @@ const IMMUNE_PATTERNS: ReadonlyArray<{ kind: ImmuneSpan['kind']; re: RegExp }> =
   // 3-part semver ONLY, never 4-octet dotted quads (preserves IPv4 like "8.8.8.8")
   { kind: 'semver', re: /(?<![.\d])(?:v|\^|~|@)?\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[A-Za-z0-9.-]{1,32})?(?![.\d])/g },
   // Standalone 40-char (SHA-1) or 64-char (SHA-256) lowercase hex commit/content hashes
-  { kind: 'hex-digest', re: /(?<![0-9A-Za-z_=-])(?:[0-9a-f]{40}|[0-9a-f]{64})\b/g },
+  { kind: 'hex-digest', re: /(?<![0-9A-Za-z_=-])(?:[0-9a-f]{40}|[0-9a-f]{64})(?![0-9A-Za-z_=@.-])/g },
   // Loopback & RFC 5737 documentation IPv4/IPv6 ranges
   {
     kind: 'doc-ip',
@@ -1492,9 +1492,9 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
         id,
         stages: scope === 'both' ? ['input', 'output'] : [scope],
         config: {
-          canSanitize: onDetect === 'redact',
+          canSanitize: true,
           sequential: onDetect === 'block',
-          evaluateStreamingChunks: onDetect === 'redact',
+          evaluateStreamingChunks: true,
           // Explicitly undefined so long streams never stop scanning after a fixed chunk cap
           maxStreamingEvaluations: undefined,
           failClosed: adapterOpts?.failClosed ?? false,
@@ -1544,19 +1544,35 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
           }
 
           if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA && typeof chunk.textDelta === 'string') {
-            if (onDetect === 'block') return null;
             const now = Date.now();
             let entry = streamStates.get(sid);
             if (!entry) {
               evictIdleStreams(now);
               entry = {
-                redactor: guard.createStreamRedactor(adapterOpts?.streamOptions),
+                redactor: guard.createStreamRedactor({
+                  ...adapterOpts?.streamOptions,
+                  onDetect,
+                }),
                 seenAt: now,
               };
               streamStates.set(sid, entry);
             }
             entry.seenAt = now;
-            const safeDelta = entry.redactor.push(chunk.textDelta);
+            let safeDelta: string;
+            try {
+              safeDelta = entry.redactor.push(chunk.textDelta);
+            } catch (err) {
+              streamStates.delete(sid);
+              if (err instanceof StreamGuardBlockedError) {
+                return {
+                  action: GuardrailAction.BLOCK,
+                  reason: err.message,
+                  reasonCode: 'PII_BLOCKED',
+                  metadata: { receipt: err.receipt },
+                };
+              }
+              throw err;
+            }
             if (safeDelta === chunk.textDelta && chunk.textDelta.length === 0) {
               return null;
             }
@@ -1574,8 +1590,20 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
             const entry = streamStates.get(sid);
             if (entry) {
               // Flush residual lookahead state cleanly and delete stream entry
-              entry.redactor.flush();
               streamStates.delete(sid);
+              try {
+                entry.redactor.flush();
+              } catch (err) {
+                if (err instanceof StreamGuardBlockedError) {
+                  return {
+                    action: GuardrailAction.BLOCK,
+                    reason: err.message,
+                    reasonCode: 'PII_BLOCKED',
+                    metadata: { receipt: err.receipt },
+                  };
+                }
+                throw err;
+              }
             }
             const finalChunk = chunk as { finalResponseText?: string | null };
             if (typeof finalChunk.finalResponseText !== 'string' || !finalChunk.finalResponseText) {

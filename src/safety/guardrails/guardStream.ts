@@ -41,6 +41,21 @@ export interface StreamGuardReceipt {
   mode: 'enforce' | 'dry-run';
 }
 
+/** Error thrown by streaming wrappers when `onDetect: 'block'` rejects a stream before leaking sensitive text. */
+export class StreamGuardBlockedError extends Error {
+  public readonly reasonCode = 'STREAM_BLOCKED' as const;
+  public readonly receipt: StreamGuardReceipt;
+
+  constructor(receipt: StreamGuardReceipt, message?: string) {
+    super(
+      message ??
+        `Stream blocked after detecting ${receipt.totalMatches} restricted span(s)`,
+    );
+    this.name = 'StreamGuardBlockedError';
+    this.receipt = receipt;
+  }
+}
+
 /** Configuration options for {@link StreamingPiiRedactor}, {@link guardStream}, and {@link createGuardTransformStream}. */
 export interface StreamGuardOptions {
   /** Existing {@link PiiGuard} instance, or inline options to build one. */
@@ -55,6 +70,8 @@ export interface StreamGuardOptions {
   maxBlockChars?: number;
   /** Override enforcement mode (`'enforce'` or `'dry-run'`). Defaults to the underlying guard's mode. */
   mode?: 'enforce' | 'dry-run';
+  /** Action taken when sensitive text is detected in enforce mode (`'redact'` or `'block'`). Default `'redact'`. */
+  onDetect?: 'redact' | 'block';
   /** Optional style override for streamed replacements. */
   redactionStyle?: StandaloneRedactionStyle;
   /** Optional callback invoked on every flushed output chunk. */
@@ -216,14 +233,16 @@ export class StreamingPiiRedactor {
   private readonly maxTokenChars: number;
   private readonly maxBlockChars: number;
   private readonly mode: 'enforce' | 'dry-run';
+  private readonly onDetect: 'redact' | 'block';
   private readonly redactionStyle: StandaloneRedactionStyle;
   private readonly onChunk?: (chunk: string) => void;
   private readonly onReceipt?: (receipt: StreamGuardReceipt) => void;
 
   private leftContext = '';
   private buffer = '';
-  private drainMode: 'none' | 'pem' | 'token' = 'none';
+  private drainMode: 'none' | 'pem' | 'token' | 'jwt' | 'uri' = 'none';
   private drainTail = '';
+  private receiptEmitted = false;
   private chunksIn = 0;
   private chunksOut = 0;
   private charsIn = 0;
@@ -244,6 +263,7 @@ export class StreamingPiiRedactor {
     this.maxTokenChars = Math.max(this.holdbackChars, options.maxTokenChars ?? DEFAULT_MAX_TOKEN_CHARS);
     this.maxBlockChars = Math.max(this.maxTokenChars, options.maxBlockChars ?? DEFAULT_MAX_BLOCK_CHARS);
     this.mode = options.mode ?? this.pii.mode;
+    this.onDetect = options.onDetect ?? 'redact';
     this.redactionStyle = options.redactionStyle ?? this.pii.redactionStyle;
     this.onChunk = options.onChunk;
     this.onReceipt = options.onReceipt;
@@ -295,6 +315,14 @@ export class StreamingPiiRedactor {
       const baseOffset = this.leftContext.length;
       const scanned = this.pii.scan(scanWindow);
       const bufferMatches = scanned.matches.filter((m) => m.start >= baseOffset);
+      if (this.onDetect === 'block' && this.mode === 'enforce' && bufferMatches.length > 0) {
+        this.recordMatches(bufferMatches);
+        this.buffer = '';
+        this.processingMs += nowMs() - t0;
+        const receipt = this.getReceipt();
+        this.emitReceiptOnce(receipt);
+        throw new StreamGuardBlockedError(receipt);
+      }
       emitted = this.applyBufferRedactions(this.buffer, bufferMatches, baseOffset);
       this.recordMatches(bufferMatches);
       this.leftContext = (this.leftContext + this.buffer).slice(-this.leftContextChars);
@@ -307,10 +335,16 @@ export class StreamingPiiRedactor {
       this.charsOut += emitted.length;
       if (this.onChunk) this.onChunk(emitted);
     }
-    if (this.onReceipt) {
-      this.onReceipt(this.getReceipt());
-    }
+    this.emitReceiptOnce(this.getReceipt());
     return emitted;
+  }
+
+  private emitReceiptOnce(receipt: StreamGuardReceipt): void {
+    if (this.receiptEmitted) return;
+    this.receiptEmitted = true;
+    if (this.onReceipt) {
+      this.onReceipt(receipt);
+    }
   }
 
   /** Return the non-sensitive cumulative audit receipt for this stream. */
@@ -345,8 +379,14 @@ export class StreamingPiiRedactor {
       return '';
     }
 
-    // Token drain: discard secret bytes until whitespace/quote/delimiter (P0-3)
-    const delimIdx = incoming.search(/[\s"'`,;)\]}]/);
+    // Token/JWT/URI drain: stop at the first character outside the token alphabet so trailing punctuation/text survives
+    const stopRe =
+      this.drainMode === 'uri'
+        ? /[\s"'`<>()[\]{},;]/
+        : this.drainMode === 'jwt'
+          ? /[^A-Za-z0-9_.\-+/=]/
+          : /[^A-Za-z0-9_\-+/=]/;
+    const delimIdx = incoming.search(stopRe);
     if (delimIdx === -1) {
       return '';
     }
@@ -369,17 +409,29 @@ export class StreamingPiiRedactor {
       const relPemStart = openPemWinIdx - baseOffset;
       const pemLen = this.buffer.length - relPemStart;
       if (pemLen >= this.maxBlockChars) {
-        // Fail closed on oversized unclosed PEM block (P0-3 / P0-4 / P1-7)
         const prefixRaw = this.buffer.slice(0, relPemStart);
         const prefixMatches = bufferMatches.filter((m) => m.end <= openPemWinIdx);
-        const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
         this.recordMatches(prefixMatches);
         this.recordOverflowCategory('PEM_PRIVATE_KEY', true);
+        if (this.mode === 'dry-run') {
+          const rawAll = this.buffer;
+          this.leftContext = (this.leftContext + rawAll).slice(-this.leftContextChars);
+          this.buffer = '';
+          return rawAll;
+        }
+        if (this.onDetect === 'block') {
+          this.buffer = '';
+          const receipt = this.getReceipt();
+          this.emitReceiptOnce(receipt);
+          throw new StreamGuardBlockedError(receipt);
+        }
+        // Fail closed on oversized unclosed PEM block (P0-3 / P0-4 / P1-7)
+        const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
         this.drainTail = this.buffer.slice(-PEM_END_TAIL_CHARS);
         this.drainMode = 'pem';
         this.leftContext = (this.leftContext + prefixRaw).slice(-this.leftContextChars);
         this.buffer = '';
-        return this.mode === 'dry-run' ? prefixRaw : `${prefixOut}[PEM_PRIVATE_KEY_REDACTED]`;
+        return `${prefixOut}[PEM_PRIVATE_KEY_REDACTED]`;
       }
       safeCut = Math.min(safeCut, relPemStart);
     }
@@ -393,15 +445,34 @@ export class StreamingPiiRedactor {
         if (m.end - m.start >= cap) {
           const prefixRaw = this.buffer.slice(0, relStart);
           const prefixMatches = bufferMatches.filter((pm) => pm.end <= m.start);
-          const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
           this.recordMatches(prefixMatches);
           this.recordOverflowCategory(m.category, m.isSecret);
-          this.drainMode = m.category === 'PEM_PRIVATE_KEY' ? 'pem' : 'token';
+          if (this.mode === 'dry-run') {
+            const rawAll = this.buffer;
+            this.leftContext = (this.leftContext + rawAll).slice(-this.leftContextChars);
+            this.buffer = '';
+            return rawAll;
+          }
+          if (this.onDetect === 'block') {
+            this.buffer = '';
+            const receipt = this.getReceipt();
+            this.emitReceiptOnce(receipt);
+            throw new StreamGuardBlockedError(receipt);
+          }
+          const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
+          this.drainMode =
+            m.category === 'PEM_PRIVATE_KEY'
+              ? 'pem'
+              : m.category === 'DATABASE_URI'
+                ? 'uri'
+                : m.category === 'JWT_BEARER'
+                  ? 'jwt'
+                  : 'token';
           this.drainTail = m.category === 'PEM_PRIVATE_KEY' ? this.buffer.slice(-PEM_END_TAIL_CHARS) : '';
           this.leftContext = (this.leftContext + prefixRaw).slice(-this.leftContextChars);
           this.buffer = '';
           const placeholder = m.isSecret ? `[${m.category}_REDACTED]` : `[${m.category}]`;
-          return this.mode === 'dry-run' ? prefixRaw : `${prefixOut}${placeholder}`;
+          return `${prefixOut}${placeholder}`;
         }
         safeCut = Math.min(safeCut, relStart);
       }
@@ -416,13 +487,25 @@ export class StreamingPiiRedactor {
         if (jwtPending[1].length >= this.maxTokenChars) {
           const prefixRaw = this.buffer.slice(0, relStart);
           const prefixMatches = bufferMatches.filter((pm) => pm.end <= tokenStart);
-          const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
           this.recordMatches(prefixMatches);
           this.recordOverflowCategory('JWT_BEARER', true);
-          this.drainMode = 'token';
+          if (this.mode === 'dry-run') {
+            const rawAll = this.buffer;
+            this.leftContext = (this.leftContext + rawAll).slice(-this.leftContextChars);
+            this.buffer = '';
+            return rawAll;
+          }
+          if (this.onDetect === 'block') {
+            this.buffer = '';
+            const receipt = this.getReceipt();
+            this.emitReceiptOnce(receipt);
+            throw new StreamGuardBlockedError(receipt);
+          }
+          const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
+          this.drainMode = 'jwt';
           this.leftContext = (this.leftContext + prefixRaw).slice(-this.leftContextChars);
           this.buffer = '';
-          return this.mode === 'dry-run' ? prefixRaw : `${prefixOut}[JWT_BEARER_REDACTED]`;
+          return `${prefixOut}[JWT_BEARER_REDACTED]`;
         }
         safeCut = Math.min(safeCut, relStart);
       }
@@ -436,13 +519,25 @@ export class StreamingPiiRedactor {
         if (dbPending[1].length >= 1024) {
           const prefixRaw = this.buffer.slice(0, relStart);
           const prefixMatches = bufferMatches.filter((pm) => pm.end <= uriStart);
-          const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
           this.recordMatches(prefixMatches);
           this.recordOverflowCategory('DATABASE_URI', true);
-          this.drainMode = 'token';
+          if (this.mode === 'dry-run') {
+            const rawAll = this.buffer;
+            this.leftContext = (this.leftContext + rawAll).slice(-this.leftContextChars);
+            this.buffer = '';
+            return rawAll;
+          }
+          if (this.onDetect === 'block') {
+            this.buffer = '';
+            const receipt = this.getReceipt();
+            this.emitReceiptOnce(receipt);
+            throw new StreamGuardBlockedError(receipt);
+          }
+          const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
+          this.drainMode = 'uri';
           this.leftContext = (this.leftContext + prefixRaw).slice(-this.leftContextChars);
           this.buffer = '';
-          return this.mode === 'dry-run' ? prefixRaw : `${prefixOut}[DATABASE_URI_REDACTED]`;
+          return `${prefixOut}[DATABASE_URI_REDACTED]`;
         }
         safeCut = Math.min(safeCut, relStart);
       }
@@ -507,6 +602,18 @@ export class StreamingPiiRedactor {
     // 6. UTF-16 surrogate pair boundary guard
     safeCut = adjustSurrogateBoundary(this.buffer, safeCut);
 
+    // In enforce + block mode, reject as soon as any complete match enters the buffer
+    if (this.onDetect === 'block' && this.mode === 'enforce') {
+      const completedMatches = bufferMatches.filter((m) => m.end < scanWindow.length);
+      if (completedMatches.length > 0) {
+        this.recordMatches(completedMatches);
+        this.buffer = '';
+        const receipt = this.getReceipt();
+        this.emitReceiptOnce(receipt);
+        throw new StreamGuardBlockedError(receipt);
+      }
+    }
+
     if (safeCut <= 0) {
       return '';
     }
@@ -514,6 +621,13 @@ export class StreamingPiiRedactor {
     const prefixRaw = this.buffer.slice(0, safeCut);
     const cutInWindow = baseOffset + safeCut;
     const prefixMatches = bufferMatches.filter((m) => m.end <= cutInWindow);
+    if (this.onDetect === 'block' && this.mode === 'enforce' && prefixMatches.length > 0) {
+      this.recordMatches(prefixMatches);
+      this.buffer = '';
+      const receipt = this.getReceipt();
+      this.emitReceiptOnce(receipt);
+      throw new StreamGuardBlockedError(receipt);
+    }
     const emitted = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
     this.recordMatches(prefixMatches);
     this.leftContext = (this.leftContext + prefixRaw).slice(-this.leftContextChars);

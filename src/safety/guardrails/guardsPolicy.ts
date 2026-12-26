@@ -8,10 +8,15 @@
  * or `js-yaml`.
  */
 
-import type {
-  StandalonePiiCategory,
-  StandalonePiiPreset,
-  StandaloneRedactionStyle,
+import {
+  ALL_STANDALONE_PII_CATEGORIES,
+  CLINICAL_PII_CATEGORIES,
+  FINANCIAL_PII_CATEGORIES,
+  PERSONAL_PII_CATEGORIES,
+  SECRET_PII_CATEGORIES,
+  type StandalonePiiCategory,
+  type StandalonePiiPreset,
+  type StandaloneRedactionStyle,
 } from './standalonePiiGuard';
 
 /** Allowed enforcement modes in `GUARDS.md`. */
@@ -118,6 +123,11 @@ const MEMORY_WRITE_BOUNDARY_RANK: Readonly<Record<MemoryWriteBoundaryAction, num
 });
 
 const VALID_PRESETS: ReadonlySet<string> = new Set(['pii', 'financial', 'clinical', 'secrets']);
+const VALID_CATEGORIES: ReadonlySet<string> = new Set([
+  ...ALL_STANDALONE_PII_CATEGORIES,
+  'CUSTOM_DENYLIST',
+]);
+const FORBIDDEN_PROTO_KEYS: ReadonlySet<string> = new Set(['__proto__', 'prototype', 'constructor']);
 const VALID_STYLES: ReadonlySet<string> = new Set([
   'placeholder',
   'indexed-placeholder',
@@ -311,7 +321,7 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
     throw new GuardsPolicyParseError('Missing closing YAML frontmatter delimiter "---"');
   }
 
-  const root: Record<string, unknown> = {};
+  const root: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const seenAtPath = new Set<string>();
   let currentSection: string | null = null;
   let currentSubMap: string | null = null;
@@ -352,6 +362,9 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
       throw new GuardsPolicyParseError(`Malformed key-value line "${trimmed}"`, lineNum);
     }
     const key = trimmed.slice(0, colonIdx).trim();
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      throw new GuardsPolicyParseError(`Forbidden key "${key}"`, lineNum);
+    }
     const rest = stripInlineComment(trimmed.slice(colonIdx + 1));
 
     if (indent === 0) {
@@ -362,7 +375,7 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
       }
       seenAtPath.add(key);
       if (!rest) {
-        const obj: Record<string, unknown> = {};
+        const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
         root[key] = obj;
         currentSection = key;
       } else {
@@ -381,7 +394,7 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
       seenAtPath.add(pathKey);
       if (!rest) {
         if (key === 'vault_allow_tools') {
-          const mapObj: Record<string, unknown> = {};
+          const mapObj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
           parentObj[key] = mapObj;
           currentSubMap = key;
         } else {
@@ -390,7 +403,7 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
           currentListTarget = { parent: parentObj, key };
         }
       } else if (rest === '{}') {
-        parentObj[key] = {};
+        parentObj[key] = Object.create(null) as Record<string, unknown>;
       } else {
         parentObj[key] = parseScalar(rest, lineNum);
       }
@@ -401,6 +414,9 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
       const sectionObj = root[currentSection] as Record<string, unknown>;
       const subObj = sectionObj[currentSubMap] as Record<string, unknown>;
       const toolKey = unquoteString(key, lineNum);
+      if (FORBIDDEN_PROTO_KEYS.has(toolKey)) {
+        throw new GuardsPolicyParseError(`Forbidden tool key "${toolKey}"`, lineNum);
+      }
       const pathKey = `${currentSection}.${currentSubMap}.${toolKey}`;
       if (seenAtPath.has(pathKey)) {
         throw new GuardsPolicyParseError(`Duplicate key "${pathKey}"`, lineNum);
@@ -471,7 +487,13 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
       policy.piiRedaction.presets = list as StandalonePiiPreset[];
     }
     if (p.categories !== undefined) {
-      policy.piiRedaction.categories = expectStringArray(p.categories, 'pii_redaction.categories', 1) as StandalonePiiCategory[];
+      const list = expectStringArray(p.categories, 'pii_redaction.categories', 1);
+      for (const item of list) {
+        if (!VALID_CATEGORIES.has(item)) {
+          throw new GuardsPolicyParseError(`Unknown PII category "${item}"`);
+        }
+      }
+      policy.piiRedaction.categories = list as StandalonePiiCategory[];
     }
     if (p.style !== undefined) {
       if (typeof p.style !== 'string' || !VALID_STYLES.has(p.style)) {
@@ -580,6 +602,20 @@ function unionStrings<T extends string>(a: readonly T[], b: readonly T[]): T[] {
   return Array.from(new Set([...a, ...b]));
 }
 
+function expandEffectiveCategories(piiPolicy: GuardsPiiPolicy): StandalonePiiCategory[] {
+  if (piiPolicy.categories && piiPolicy.categories.length > 0) {
+    return Array.from(new Set(piiPolicy.categories));
+  }
+  const out = new Set<StandalonePiiCategory>();
+  for (const preset of piiPolicy.presets) {
+    if (preset === 'secrets') for (const c of SECRET_PII_CATEGORIES) out.add(c);
+    if (preset === 'financial') for (const c of FINANCIAL_PII_CATEGORIES) out.add(c);
+    if (preset === 'clinical') for (const c of CLINICAL_PII_CATEGORIES) out.add(c);
+    if (preset === 'pii') for (const c of PERSONAL_PII_CATEGORIES) out.add(c);
+  }
+  return Array.from(out);
+}
+
 function intersectVaultAllowTools(
   parentMap: Readonly<Record<string, readonly string[]>>,
   childMap: Readonly<Record<string, readonly string[]>>,
@@ -637,8 +673,8 @@ export function mergeGuardsPolicies(parent: GuardsPolicy, child: GuardsPolicy): 
       ...(parent.piiRedaction.categories || child.piiRedaction.categories
         ? {
             categories: unionStrings(
-              parent.piiRedaction.categories ?? [],
-              child.piiRedaction.categories ?? [],
+              expandEffectiveCategories(parent.piiRedaction),
+              expandEffectiveCategories(child.piiRedaction),
             ),
           }
         : {}),

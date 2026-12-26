@@ -150,4 +150,23 @@ premise_guard:
     expect(mergedGrand.mode).toBe('enforce');
     expect(mergedGrand.allowSubdirRelax).toBe(false);
   });
+
+  it('rejects prototype-polluting keys and unknown category typos, and unions effective preset categories during merge', () => {
+    expect(() =>
+      parseGuardsPolicy(`---\n__proto__:\n  polluted: true\n---\n`),
+    ).toThrow(GuardsPolicyParseError);
+
+    expect(() =>
+      parseGuardsPolicy(`---\npii_redaction:\n  categories: ["EMIAL_TYPO"]\n---\n`),
+    ).toThrow(GuardsPolicyParseError);
+
+    // Child specifying explicit categories: ["EMAIL"] must never drop parent's preset secret/PII coverage
+    const parent = createDefaultGuardsPolicy();
+    const child = parseGuardsPolicy(`---\nguards_spec: "1.0"\npii_redaction:\n  categories: ["EMAIL"]\n---\n`);
+    const merged = mergeGuardsPolicies(parent, child);
+    expect(merged.piiRedaction.categories).toContain('EMAIL');
+    expect(merged.piiRedaction.categories).toContain('OPENAI_KEY');
+    expect(merged.piiRedaction.categories).toContain('ENV_SECRET_ASSIGNMENT');
+    expect(merged.piiRedaction.categories).toContain('SSN');
+  });
 });

@@ -3,7 +3,12 @@
  * `guardStream`, `createGuardTransformStream`, and `StreamingPiiRedactor`.
  */
 import { describe, expect, it } from 'vitest';
-import { createGuardTransformStream, guardStream, StreamingPiiRedactor } from '../guardStream';
+import {
+  createGuardTransformStream,
+  guardStream,
+  StreamGuardBlockedError,
+  StreamingPiiRedactor,
+} from '../guardStream';
 import { createPiiGuard, redactPii } from '../standalonePiiGuard';
 
 const SYNTH_OPENAI_164 = ['sk', 'proj', '9kLmN0pQrStUvWxYz' + 'A'.repeat(139)].join('-');
@@ -201,5 +206,37 @@ describe('guardStream: Partition-Equivalence & adversarial streaming invariants'
     const elapsed = performance.now() - t0;
     expect(res.text).toBe(blob);
     expect(elapsed).toBeLessThan(100);
+  });
+
+  it('preserves all original bytes on oversized PEM blocks and tokens in dry-run mode', async () => {
+    const giantPem = [
+      'Before.',
+      '-----BEGIN ' + 'PRIVATE KEY-----',
+      'K'.repeat(5000),
+      '-----END ' + 'PRIVATE KEY-----',
+      'After.',
+    ].join('\n');
+    const { text, receipt } = await collectGuardStream(chunksOf(giantPem, 7), {
+      mode: 'dry-run',
+      maxBlockChars: 1024,
+    });
+    expect(text).toBe(giantPem);
+    expect(receipt.overflowDrains).toBeGreaterThanOrEqual(1);
+  });
+
+  it('preserves trailing punctuation and text immediately after a drained oversized token', async () => {
+    const giantKey = `Key: ${['sk', 'proj', 'A'.repeat(2100)].join('-')}.foo bar`;
+    const { text, receipt } = await collectGuardStream(chunksOf(giantKey, 13), {
+      maxTokenChars: 512,
+    });
+    expect(text).toBe('Key: [OPENAI_KEY_REDACTED].foo bar');
+    expect(receipt.overflowDrains).toBeGreaterThanOrEqual(1);
+  });
+
+  it('rejects before emitting sensitive text when onDetect is block', async () => {
+    const payload = `Safe intro then secret ${SYNTH_OPENAI_164} tail`;
+    await expect(
+      collectGuardStream(chunksOf(payload, 3), { onDetect: 'block' }),
+    ).rejects.toBeInstanceOf(StreamGuardBlockedError);
   });
 });

@@ -282,6 +282,7 @@ export {
 
 // Bounded sliding-window streaming PII & secret redaction for AsyncIterable & Web Streams
 export {
+  StreamGuardBlockedError,
   StreamingPiiRedactor,
   createGuardTransformStream,
   guardStream,

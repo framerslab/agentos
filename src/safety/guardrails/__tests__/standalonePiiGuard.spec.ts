@@ -308,4 +308,57 @@ describe('standalonePiiGuard: checksum validators & unified Tier-0 registry', ()
     expect(combinedDeltas).not.toContain('alice@acme.io');
     expect(finalText).toBe('Here is the rotated token [OPENAI_KEY_REDACTED] and contact [EMAIL] done.');
   });
+
+  it('redacts 64-char hex-only email local parts, escapes 6-char hex vault nonces, and blocks streaming TEXT_DELTA before leaking in block mode', async () => {
+    const hexEmail = `${'a'.repeat(64)}@example.io`;
+    expect(redactPii(hexEmail).text).toBe('[EMAIL]');
+
+    const guard = createPiiGuard({
+      vault: { enabled: true, sessionNonce: 'abcdef' },
+    });
+    expect(guard.escapeUntrustedPlaceholders('Echo [EMAIL_abcdef_1]')).toBe('Echo \\[EMAIL_abcdef_1]');
+
+    const blockSvc = guard.asGuardrailService({ scope: 'output', onDetect: 'block' });
+    const fullReply = `Intro text before ${SYNTH_OPENAI} trailing text`;
+    async function* rawBlockStream(): AsyncGenerator<AgentOSResponse, void, undefined> {
+      for (let i = 0; i < fullReply.length; i += 4) {
+        yield {
+          type: AgentOSResponseChunkType.TEXT_DELTA,
+          streamId: 'stream-block',
+          gmiInstanceId: 'gmi-1',
+          personaId: 'p-1',
+          isFinal: false,
+          timestamp: new Date().toISOString(),
+          textDelta: fullReply.slice(i, i + 4),
+        };
+      }
+      yield {
+        type: AgentOSResponseChunkType.FINAL_RESPONSE,
+        streamId: 'stream-block',
+        gmiInstanceId: 'gmi-1',
+        personaId: 'p-1',
+        isFinal: true,
+        timestamp: new Date().toISOString(),
+        finalResponseText: fullReply,
+      };
+    }
+
+    const emitted: string[] = [];
+    let sawErrorOrBlock = false;
+    for await (const chunk of ParallelGuardrailDispatcher.wrapOutput(
+      [blockSvc],
+      { userId: 'u-1', sessionId: 's-1' },
+      rawBlockStream(),
+      { streamId: 'stream-block', personaId: 'p-1' },
+    )) {
+      if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA && typeof chunk.textDelta === 'string') {
+        emitted.push(chunk.textDelta);
+      }
+      if (chunk.type === AgentOSResponseChunkType.ERROR) {
+        sawErrorOrBlock = true;
+      }
+    }
+    expect(sawErrorOrBlock).toBe(true);
+    expect(emitted.join('')).not.toContain('9kLmN0pQrStUvWxYz');
+  });
 });
