@@ -254,15 +254,14 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     if (optOut) params.set('opt_out', 'true');
     const url = `${this.baseUrl}/speak?${params.toString()}`;
     const fetchFn = this.fetchImpl ?? fetch;
-    const signal = callerSignal
-      ? AbortSignal.any([callerSignal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
-      : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS);
     const doFetch = (key: string) =>
       fetchFn(url, {
         method: 'POST',
         headers: { Authorization: `Token ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
-        signal,
+        signal: callerSignal
+          ? AbortSignal.any([callerSignal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
+          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       });
 
     const formatError = (status: number, body: string) =>
@@ -272,6 +271,7 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
           provider: 'deepgram',
           pool: this.keyPool,
           keys: this.parsedKeys,
+          signal: callerSignal,
           send: doFetch,
           formatError,
           onKeyFailover: this.onKeyFailover,

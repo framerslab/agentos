@@ -58,6 +58,53 @@ export interface ElevenLabsBatchTTSConfig {
 /** Approximate bytes per second for 128kbps MP3 audio. */
 const BYTES_PER_SEC_MP3 = 16_000;
 
+function resolveElevenLabsOutputMeta(outputFormat?: string): {
+  format: BatchTTSResult['format'];
+  accept: string;
+  bytesPerSec: number;
+} {
+  if (!outputFormat) {
+    return { format: 'mp3', accept: 'audio/mpeg', bytesPerSec: BYTES_PER_SEC_MP3 };
+  }
+  const mp3Match = /^mp3_(\d+)_(\d+)$/i.exec(outputFormat);
+  if (mp3Match) {
+    const kbps = Number(mp3Match[2]);
+    return {
+      format: 'mp3',
+      accept: 'audio/mpeg',
+      bytesPerSec: kbps > 0 ? (kbps * 1000) / 8 : BYTES_PER_SEC_MP3,
+    };
+  }
+  const pcmMatch = /^pcm_(\d+)$/i.exec(outputFormat);
+  if (pcmMatch) {
+    const rate = Number(pcmMatch[1]);
+    return {
+      format: 'pcm',
+      accept: 'application/octet-stream',
+      bytesPerSec: rate > 0 ? rate * 2 : 32_000,
+    };
+  }
+  const opusMatch = /^opus_(\d+)_(\d+)$/i.exec(outputFormat);
+  if (opusMatch) {
+    const kbps = Number(opusMatch[2]);
+    return {
+      format: 'opus',
+      accept: 'audio/ogg',
+      bytesPerSec: kbps > 0 ? (kbps * 1000) / 8 : 8_000,
+    };
+  }
+  const wavMatch = /^wav_(\d+)$/i.exec(outputFormat);
+  if (wavMatch) {
+    const rate = Number(wavMatch[1]);
+    return {
+      format: 'wav',
+      accept: 'audio/wav',
+      bytesPerSec: rate > 0 ? rate * 2 : 88_200,
+    };
+  }
+  throw new RangeError(`ElevenLabsBatchTTS: unsupported outputFormat '${outputFormat}'`);
+}
+
 /**
  * Per-request synthesize timeout. Caps how long a single ElevenLabs call
  * can hang before the fallback chain takes over. Without it a slow /
@@ -186,12 +233,10 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
       config?.outputFormat ??
       (typeof opts.outputFormat === 'string' ? opts.outputFormat : undefined) ??
       this.outputFormat;
+    const outputMeta = resolveElevenLabsOutputMeta(outputFormat);
     const endpoint = outputFormat
       ? `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`
       : `${this.baseUrl}/text-to-speech/${voiceId}`;
-    const signal = config?.signal
-      ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
-      : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS);
 
     const doFetch = (key: string) =>
       fetchFn(endpoint, {
@@ -199,7 +244,7 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
         headers: {
           'xi-api-key': key,
           'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
+          Accept: outputMeta.accept,
         },
         body: JSON.stringify({
           text,
@@ -212,24 +257,27 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
             ...(speed != null ? { speed } : {}),
           },
         }),
-        signal,
+        signal: config?.signal
+          ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
+          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       });
 
     const res = await fetchWithSpeechKeyFailover({
       provider: 'elevenlabs',
       pool: this.keyPool,
       keys: this.parsedKeys,
+      signal: config?.signal,
       send: doFetch,
       formatError: (status, detail) => `ElevenLabs TTS failed: ${status} ${detail.slice(0, 200)}`,
       onKeyFailover: this.onKeyFailover,
     });
 
     const audio = Buffer.from(await res.arrayBuffer());
-    const durationMs = Math.round((audio.byteLength / BYTES_PER_SEC_MP3) * 1000);
+    const durationMs = Math.round((audio.byteLength / outputMeta.bytesPerSec) * 1000);
 
     return {
       audio,
-      format: 'mp3',
+      format: outputMeta.format,
       durationMs,
       provider: this.providerId,
       ...(applied.length > 0 ? { appliedExpressiveness: applied } : {}),

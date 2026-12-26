@@ -216,9 +216,6 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
     };
 
     const fetchFn = this.fetchImpl ?? fetch;
-    const signal = config?.signal
-      ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
-      : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS);
 
     const doFetch = (key: string) =>
       fetchFn(`${this.baseUrl}/tts/bytes`, {
@@ -229,13 +226,16 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
-        signal,
+        signal: config?.signal
+          ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
+          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       });
 
     const res = await fetchWithSpeechKeyFailover({
       provider: 'cartesia',
       pool: this.keyPool,
       keys: this.parsedKeys,
+      signal: config?.signal,
       send: doFetch,
       formatError: (status, detail) => `Cartesia TTS failed: ${status} ${detail.slice(0, 200)}`,
       onKeyFailover: this.onKeyFailover,

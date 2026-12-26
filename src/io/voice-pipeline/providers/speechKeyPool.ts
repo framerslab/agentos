@@ -1,20 +1,21 @@
 import type { IncomingMessage } from 'node:http';
-import type { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { keyFingerprint, type ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../core/providers/quotaErrors.js';
 
 const MAX_UPGRADE_BODY_BYTES = 8_192;
 const UPGRADE_BODY_TIMEOUT_MS = 1_000;
 
+/** Speech vendors that participate in ordered multi-key account failover. */
 export type SpeechAccountProvider = 'cartesia' | 'elevenlabs' | 'deepgram';
 
 /** Account failover notice carrying 1-based list slots and never any credential text. */
 export interface SpeechKeyFailoverEvent {
   provider: SpeechAccountProvider;
-  /** 1-based position of the refused account in the deduplicated key list. */
+  /** 1-based position of the refused account in the active pool. */
   fromSlot: number;
   /** 1-based position of the next account tried, or null when every account is out. */
   toSlot: number | null;
-  /** Total deduplicated accounts configured for this service. */
+  /** Total deduplicated accounts configured in the active pool. */
   total: number;
   /** Why the account was set aside. */
   reason: 'quota' | 'auth';
@@ -44,6 +45,10 @@ export function parseSpeechKeys(keys: string | readonly string[]): string[] {
   return out;
 }
 
+/**
+ * Matches ElevenLabs quota/credit refusal messages after `_` and `-` are normalized to spaces
+ * (covering both machine codes like `quota_exceeded` and prose messages like `insufficient credits`).
+ */
 const ELEVENLABS_QUOTA_RE =
   /quota (?:(?:is|has been) )?(?:exceeded|exhausted|used up)|exceeded (?:your )?(?:monthly )?quota|insufficient (?:credits?|quota)/i;
 const GENERIC_QUOTA_BODY_RE =
@@ -61,6 +66,7 @@ export function classifySpeechAccountRefusal(
 ): 'quota' | 'auth' | null {
   if (status === 402 || status === 456) return 'quota';
   if (provider === 'elevenlabs') {
+    // Normalize `quota_exceeded` tokens and hyphenated phrases so one space-separated regex covers both.
     if ((status === 401 || status === 429) && ELEVENLABS_QUOTA_RE.test(body.replace(/[_-]/g, ' '))) {
       return 'quota';
     }
@@ -89,20 +95,23 @@ function attachSpeechFailure(
  * - Single-key pools send their key once and leave pool state untouched.
  * - Multi-key pools rotate immediately on `'quota'` or `'auth'` account refusals,
  *   resting the refused key so topped-up credit is retried automatically after
- *   cooldown without a restart.
+ *   cooldown without a restart, and waiting for due recovery probes when needed.
  * - Request-pace (`429 rate_limit`), bad-input (`400`/`404`/`422`), `5xx`, and
  *   network/timeout errors never rotate to a second account.
  */
 export async function fetchWithSpeechKeyFailover(options: {
   provider: SpeechAccountProvider;
   pool: ApiKeyPool;
-  keys: readonly string[];
+  keys?: readonly string[];
+  signal?: AbortSignal;
   send: (key: string) => Promise<Response>;
   formatError: (status: number, body: string) => string;
   onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
 }): Promise<Response> {
-  const { provider, pool, keys, send, formatError, onKeyFailover } = options;
+  const { provider, pool, signal, send, formatError, onKeyFailover } = options;
+  signal?.throwIfAborted();
   await pool.ready();
+  signal?.throwIfAborted();
 
   if (pool.size <= 1) {
     const singleKey = pool.next();
@@ -118,7 +127,8 @@ export async function fetchWithSpeechKeyFailover(options: {
     });
   }
 
-  let key = pool.nextUsable();
+  let key = pool.nextUsable() || (await pool.nextAfterProbes(signal, { usableOnly: true }));
+  signal?.throwIfAborted();
   if (!key) {
     const kinds = pool.snapshot().flatMap((state) => (state.kind ? [state.kind] : []));
     const status = kinds.length ? statusOfKinds(kinds) : 402;
@@ -137,9 +147,14 @@ export async function fetchWithSpeechKeyFailover(options: {
   for (;;) {
     tried.add(key);
     const at = Date.now();
+    const fp = keyFingerprint(key);
     const res = await send(key);
     if (res.ok) {
-      pool.markSuccess(key, at);
+      // Only restore the key when no concurrent request recorded a failure at or after `at`.
+      const current = pool.snapshot().find((s) => s.fingerprint === fp);
+      if (!current || current.lastFailAt === undefined || current.lastFailAt < at) {
+        pool.markSuccess(key, at);
+      }
       return res;
     }
     const body = await res.text().catch(() => '');
@@ -159,13 +174,15 @@ export async function fetchWithSpeechKeyFailover(options: {
       retryAfterMs: retryAfterMs(res.headers?.get('retry-after')) ?? undefined,
     });
     const nextKey = pool.nextUsable(tried);
-    const fromIdx = keys.indexOf(key);
-    const toIdx = nextKey ? keys.indexOf(nextKey) : -1;
+    const snapshot = pool.snapshot();
+    const fromIdx = snapshot.findIndex((s) => s.fingerprint === fp);
+    const nextFp = nextKey ? keyFingerprint(nextKey) : '';
+    const toIdx = nextKey ? snapshot.findIndex((s) => s.fingerprint === nextFp) : -1;
     onKeyFailover?.({
       provider,
       fromSlot: fromIdx >= 0 ? fromIdx + 1 : tried.size,
       toSlot: toIdx >= 0 ? toIdx + 1 : null,
-      total: keys.length || pool.size,
+      total: snapshot.length || pool.size,
       reason: refusal,
       status: res.status,
     });
@@ -173,7 +190,7 @@ export async function fetchWithSpeechKeyFailover(options: {
       key = nextKey;
       continue;
     }
-    const kinds = pool.snapshot().flatMap((state) => (state.kind ? [state.kind] : []));
+    const kinds = snapshot.flatMap((state) => (state.kind ? [state.kind] : []));
     throw attachSpeechFailure(formatError(res.status, body), {
       status: res.status,
       body,

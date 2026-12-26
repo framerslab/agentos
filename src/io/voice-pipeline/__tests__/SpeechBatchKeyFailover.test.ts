@@ -162,11 +162,111 @@ describe('Batch speech ordered multi-key failover', () => {
       providerOptions: { useSpeakerBoost: true },
     });
     expect(res.audio.byteLength).toBe(4);
+    expect(res.format).toBe('mp3');
+    expect(calls[0].aborted).toBe(false);
     expect(calls.map((c) => c.key)).toEqual([k1, k2]);
     expect(calls[0].url).toBe('https://api.elevenlabs.io/v1/text-to-speech/voice-el-1?output_format=mp3_44100_128');
     expect(events).toEqual([
       { provider: 'elevenlabs', fromSlot: 1, toSlot: 2, total: 2, reason: 'quota', status: 401 },
     ]);
+
+    // PCM outputFormat computes PCM duration and Accept header accurately, and unsupported formats throw RangeError.
+    const pcmRes = await tts.synthesize('PCM sample', { outputFormat: 'pcm_16000' });
+    expect(pcmRes.format).toBe('pcm');
+    await expect(tts.synthesize('Bad format', { outputFormat: 'ulaw_8000' })).rejects.toThrow(RangeError);
+  });
+
+  it('propagates caller AbortSignal cancellation on CartesiaBatchTTS without rotating keys', async () => {
+    const k1 = 'sk_car_abort_1';
+    const k2 = 'sk_car_abort_2';
+    const pool = new ApiKeyPool(`${k1},${k2}`, { strategy: 'ordered', logger: silentPoolLogger });
+    let sawSignalAborted = false;
+    const seen: string[] = [];
+
+    const tts = new CartesiaBatchTTS({
+      apiKey: `${k1},${k2}`,
+      keyPool: pool,
+      voiceId: 'v-abort',
+      fetchImpl: ((_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          seen.push((init?.headers as Record<string, string>).Authorization);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              sawSignalAborted = Boolean(init.signal?.aborted);
+              reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        })) as typeof fetch,
+    });
+
+    const controller = new AbortController();
+    const pending = tts.synthesize('Cancel me', { signal: controller.signal });
+    controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+    await expect(pending).rejects.toThrow(/Caller cancelled/);
+    expect(sawSignalAborted).toBe(true);
+    expect(seen).toEqual([`Bearer ${k1}`]);
+  });
+
+  it('derives slot positions from the shared pool, waits for due recovery probes, and preserves concurrent failure state', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-26T01:00:00Z'));
+
+    // Shared pool has 3 keys in its own order while config.apiKey passes a single placeholder.
+    const p1 = 'dg_shared_one_7001';
+    const p2 = 'dg_shared_two_7002';
+    const p3 = 'dg_shared_three_7003';
+    let probeAnswer: 'ok' | 'auth' = 'ok';
+    const sharedPool = new ApiKeyPool([p1, p2, p3], {
+      strategy: 'ordered',
+      recheckMs: 30_000,
+      logger: silentPoolLogger,
+      probe: async () => probeAnswer,
+    });
+    const events: SpeechKeyFailoverEvent[] = [];
+
+    let finishConcurrentOk!: (r: Response) => void;
+    let firstAttempt = true;
+    const tts = new DeepgramAuraBatchTTS({
+      apiKey: 'placeholder-ignored',
+      keyPool: sharedPool,
+      accountFailoverOnly: true,
+      onKeyFailover: (e) => events.push(e),
+      fetchImpl: ((_input, init) => {
+        const auth = (init?.headers as Record<string, string>).Authorization;
+        if (auth === `Token ${p1}` && firstAttempt) {
+          firstAttempt = false;
+          return new Promise<Response>((resolve) => {
+            finishConcurrentOk = resolve;
+          });
+        }
+        if (auth === `Token ${p1}`) return Promise.resolve(new Response('disabled', { status: 401 }));
+        return Promise.resolve(mp3());
+      }) as typeof fetch,
+    });
+
+    // Request A starts on p1 at t=01:00:00.000; Request B also starts in the same millisecond and gets 401 on p1 -> fails over to p2.
+    const reqA = tts.synthesize('Concurrent A');
+    const reqB = tts.synthesize('Concurrent B');
+    await reqB;
+    expect(events).toEqual([
+      { provider: 'deepgram', fromSlot: 1, toSlot: 2, total: 3, reason: 'auth', status: 401 },
+    ]);
+
+    // Completing Request A in the same millisecond must NOT restore p1 over the concurrent 401 failure.
+    finishConcurrentOk(mp3());
+    await reqA;
+    expect(sharedPool.snapshot()[0].status).toBe('failed');
+
+    // Mark p2 and p3 failed too, advance past recheckMs so nextAfterProbes runs the recovery probe and re-admits p1.
+    probeAnswer = 'ok';
+    sharedPool.markFailed(p2, 'auth');
+    sharedPool.markFailed(p3, 'auth');
+    vi.setSystemTime(new Date('2026-12-26T01:00:31Z'));
+    const recovered = await tts.synthesize('After probe');
+    expect(recovered.audio.byteLength).toBe(4);
+    expect(sharedPool.snapshot()[0].status).toBe('ok');
   });
 
   it('supports Deepgram optOut=true and accountFailoverOnly (rotating on 401/402 while keeping 429 on slot 1)', async () => {
