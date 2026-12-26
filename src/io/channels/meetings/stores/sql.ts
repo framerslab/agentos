@@ -121,7 +121,8 @@ CREATE TABLE IF NOT EXISTS ${t.runs} (
   funding_json TEXT,
   funding_reservation_id TEXT,
   funding_settlement_json TEXT,
-  funding_cleanup_json TEXT
+  funding_cleanup_json TEXT,
+  on_participant_stop TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_${p}_runs_idem ON ${t.runs} (owner_ref, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_${p}_runs_owner ON ${t.runs} (owner_ref, requested_at DESC);
@@ -196,7 +197,10 @@ export const MEETING_STORES_DDL = meetingStoresDdl();
  * `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for each column of the runs and run-lock tables that such tables may lack,
  * each made as the fresh schema makes it, then the partial index the funding scan reads. Applied twice, or to tables this
  * version made, it changes nothing. The stores read and write every column, so a host runs it in its migration, in one
- * transaction (`db.transaction((tx) => tx.exec(meetingStoresUpgradeDdl(prefix)))`), before it constructs them.
+ * transaction (`db.transaction((tx) => tx.exec(meetingStoresUpgradeDdl(prefix)))`), before it constructs them. One column
+ * is written only where it is used: `on_participant_stop` on a run sent with `onParticipantStop`, so a host that sends no
+ * such rule goes on with the tables it has, on either engine, and a SQLite host that sends one first runs
+ * `ALTER TABLE <prefix>_runs ADD COLUMN on_participant_stop TEXT`.
  *
  * @param tablePrefix - The prefix the tables were made under.
  * @throws Error, the one {@link meetingStoreTables} throws, when the prefix is not a lower-case letter followed by at
@@ -219,6 +223,7 @@ ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_json TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_reservation_id TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_settlement_json TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_cleanup_json TEXT;
+ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS on_participant_stop TEXT;
 ALTER TABLE ${t.locks} ADD COLUMN IF NOT EXISTS turn_seq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ${t.locks} ADD COLUMN IF NOT EXISTS outbox_fenced_at BIGINT;
 ALTER TABLE ${t.outbox} ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'event';
@@ -343,6 +348,20 @@ export class SqlRunStore implements IRunStore {
     return '[SqlRunStore redacted]';
   }
   private static readonly COLUMNS = 'run_id, owner_ref, provider_name, platform, state, keep, meeting_url, bot_name, notice_text, notice_version, notice_late_text, stop_phrase, limits_json, idempotency_key, transcriber, requested_at, join_at, dispatched_at, joined_at, notice_posted_at, capture_started_at, left_at, done_at, reason, billed_seconds, reservation_id, consent_record_id, dispatch_json, page_seen_at, last_usage_at, monitor_seen_at, participant_count, leave_commanded_at, capture_suspended_at, alone_since, reported_seconds, cleanup_pending, purged_at, provider_connection_ref, last_report_at, last_usage_source_at, creation_pending, creation_context, funding_json, funding_reservation_id, funding_settlement_json, funding_cleanup_json, completion_hook_at, completion_hook_claimed_at';
+  /**
+   * The columns a write names, with their values. `on_participant_stop` is among them only when the run carries the rule
+   * or the stored row shows that its table has the column (`stored`, the row as `SELECT *` answered it), so a host that
+   * sends no rule writes a table made before the column as it stands.
+   */
+  private write(run: MeetingRunRecord, stored?: Record<string, unknown>): { columns: string[]; values: unknown[] } {
+    const columns = SqlRunStore.COLUMNS.split(', ');
+    const values = this.row(run);
+    if (run.onParticipantStop !== undefined || (stored !== undefined && 'on_participant_stop' in stored)) {
+      columns.push('on_participant_stop');
+      values.push(run.onParticipantStop ?? null);
+    }
+    return { columns, values };
+  }
   private row(run: MeetingRunRecord): unknown[] {
     return [run.runId, run.ownerRef, run.providerName, run.platform, run.state, run.keep, run.meetingUrl === '' ? '' : this.opts.box.seal(run.meetingUrl, run.runId), run.botName, run.notice.text, run.notice.version, run.notice.lateArrivalText, run.stopPhrase, JSON.stringify(run.limits), run.idempotencyKey ?? null, run.transcriber ?? null, run.requestedAt, run.joinAt, run.dispatchedAt ?? null, run.joinedAt ?? null, run.noticePostedAt ?? null, run.captureStartedAt ?? null, run.leftAt ?? null, run.doneAt ?? null, run.reason ?? null, run.billedSeconds, run.reservationId ?? null, run.consentRecordId ?? null, run.dispatch ? JSON.stringify(run.dispatch) : null, run.pageSeenAt ?? null, run.lastUsageAt ?? null, run.monitorSeenAt ?? null, run.participantCount ?? null, run.leaveCommandedAt ?? null, run.captureSuspendedAt ?? null, run.aloneSince ?? null, run.reportedSeconds ?? null, run.cleanupPending ?? false, run.purgedAt ?? null, run.providerConnectionRef ?? null, run.lastReportAt ?? null, run.lastUsageSourceAt ?? null, run.creationPending ?? false, run.creationContext === undefined ? null : this.opts.box.seal(run.creationContext, creationContextAad(run.runId)), run.funding === undefined ? null : JSON.stringify(run.funding), run.fundingReservationId ?? null, run.fundingSettlement === undefined ? null : JSON.stringify(run.fundingSettlement), run.fundingCleanup === undefined ? null : JSON.stringify(run.fundingCleanup), run.completionHookAt ?? null, run.completionHookClaimedAt ?? null];
   }
@@ -357,6 +376,7 @@ export class SqlRunStore implements IRunStore {
     opt('idempotencyKey', r.idempotency_key as string | null); opt('transcriber', r.transcriber as string | null); opt('dispatchedAt', num(r.dispatched_at)); opt('joinedAt', num(r.joined_at)); opt('noticePostedAt', num(r.notice_posted_at)); opt('captureStartedAt', num(r.capture_started_at)); opt('leftAt', num(r.left_at)); opt('doneAt', num(r.done_at)); opt('reason', r.reason as MeetingRunRecord['reason'] | null); opt('reservationId', r.reservation_id as string | null); opt('consentRecordId', r.consent_record_id as string | null); opt('dispatch', r.dispatch_json ? JSON.parse(String(r.dispatch_json)) : undefined); opt('pageSeenAt', num(r.page_seen_at)); opt('lastUsageAt', num(r.last_usage_at)); opt('monitorSeenAt', num(r.monitor_seen_at)); opt('participantCount', num(r.participant_count)); opt('leaveCommandedAt', num(r.leave_commanded_at)); opt('captureSuspendedAt', num(r.capture_suspended_at)); opt('aloneSince', num(r.alone_since)); opt('reportedSeconds', num(r.reported_seconds)); opt('purgedAt', num(r.purged_at)); opt('lastReportAt', num(r.last_report_at)); opt('lastUsageSourceAt', num(r.last_usage_source_at)); opt('completionHookAt', num(r.completion_hook_at)); opt('completionHookClaimedAt', num(r.completion_hook_claimed_at));
     if (bool(r.cleanup_pending)) run.cleanupPending = true;
     opt('providerConnectionRef', r.provider_connection_ref as string | null);
+    opt('onParticipantStop', r.on_participant_stop as MeetingRunRecord['onParticipantStop'] | null);
     run.creationPending = bool(r.creation_pending);
     opt('creationContext', r.creation_context ? this.opts.box.open(String(r.creation_context), creationContextAad(run.runId)) : undefined);
     opt('funding', r.funding_json === null || r.funding_json === undefined ? undefined : JSON.parse(String(r.funding_json)));
@@ -370,11 +390,11 @@ export class SqlRunStore implements IRunStore {
   /** Inserts a run, its funding snapshot validated first when it has one, retaining the existing idempotency conflict contract. */
   async insert(run: MeetingRunRecord): Promise<void> {
     const next = structuredClone(run); assertMeetingFundingChange(undefined, next);
-    const marks = SqlRunStore.COLUMNS.split(', ').map(() => '?').join(', ');
+    const { columns, values } = this.write(next);
     try {
       await this.opts.db.transaction(async (trx) => {
         await lockRun(trx, this.t.locks, next.runId);
-        await trx.run(`INSERT INTO ${this.t.runs} (${SqlRunStore.COLUMNS}) VALUES (${marks})`, this.row(next));
+        await trx.run(`INSERT INTO ${this.t.runs} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, values);
       });
     } catch (err) {
       if (next.idempotencyKey !== undefined && this.isIdempotencyConflict(err)) throw new DuplicateIdempotencyKeyError(next.ownerRef, next.idempotencyKey);
@@ -425,22 +445,21 @@ export class SqlRunStore implements IRunStore {
       if (patch.state === 'purging') {
         await trx.run(`UPDATE ${this.t.locks} SET fenced_at = COALESCE(fenced_at, ?) WHERE run_id = ?`, [Date.now(), runId]);
       }
-      const row = this.row(next);
-      const sets = SqlRunStore.COLUMNS.split(', ').map((c) => `${c} = ?`).join(', ');
-      await trx.run(`UPDATE ${this.t.runs} SET ${sets} WHERE run_id = ?`, [...row, runId]);
+      const { columns, values } = this.write(next, r);
+      await trx.run(`UPDATE ${this.t.runs} SET ${columns.map((c) => `${c} = ?`).join(', ')} WHERE run_id = ?`, [...values, runId]);
       return next;
     });
   }
   /** Rereads before replacement, including content-free replacement after cleanup, so a stale replacement cannot overwrite a newer funding settlement intent. */
   async replace(run: MeetingRunRecord): Promise<void> {
     const next = structuredClone(run);
-    const sets = SqlRunStore.COLUMNS.split(', ').map((c) => `${c} = ?`).join(', ');
     await this.opts.db.transaction(async (trx) => {
       await lockRun(trx, this.t.locks, next.runId);
       const r = await trx.get<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE run_id = ?${forUpdate(this.dialect)}`, [next.runId]);
       if (!r) return;
       assertMeetingFundingChange(this.fromRow(r), next);
-      await trx.run(`UPDATE ${this.t.runs} SET ${sets} WHERE run_id = ?`, [...this.row(next), next.runId]);
+      const { columns, values } = this.write(next, r);
+      await trx.run(`UPDATE ${this.t.runs} SET ${columns.map((c) => `${c} = ?`).join(', ')} WHERE run_id = ?`, [...values, next.runId]);
     });
   }
   /** Lists matching runs by requested time descending, then run id ascending. */

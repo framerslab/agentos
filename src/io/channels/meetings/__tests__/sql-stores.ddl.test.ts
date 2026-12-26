@@ -2,7 +2,7 @@ import { inspect } from 'node:util';
 import { describe, it, expect, vi } from 'vitest';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { SecretBox } from '../signing.js';
-import { meetingStoresDdl, MEETING_STORES_DDL, SqlRunStore, SqlJobStore, SqlTranscriptStore, SqlEventStore, SqlOutbox } from '../stores/sql.js';
+import { meetingStoresDdl, meetingStoresUpgradeDdl, MEETING_STORES_DDL, SqlRunStore, SqlJobStore, SqlTranscriptStore, SqlEventStore, SqlOutbox } from '../stores/sql.js';
 
 describe('meetingStoresDdl', () => {
   it('names six tables under the prefix and refuses a prefix that does not fit', () => {
@@ -23,6 +23,8 @@ describe('meetingStoresDdl', () => {
     expect(ddl).toContain('last_usage_source_at BIGINT');
     expect(ddl).toContain('completion_hook_at BIGINT');
     expect(ddl).toContain('completion_hook_claimed_at BIGINT');
+    expect(ddl).toContain('on_participant_stop TEXT');
+    expect(meetingStoresUpgradeDdl('acme_bots')).toContain('ALTER TABLE acme_bots_runs ADD COLUMN IF NOT EXISTS on_participant_stop TEXT;');
     expect(ddl).toContain("  purged BOOLEAN NOT NULL DEFAULT FALSE,\n  kind TEXT NOT NULL DEFAULT 'event',\n  expires_at BIGINT\n);");
     expect(() => meetingStoresDdl('a'.repeat(39))).toThrow();
   });

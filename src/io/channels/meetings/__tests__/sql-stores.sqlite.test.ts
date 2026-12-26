@@ -120,6 +120,17 @@ describe('the SQLite meeting stores on one file shared by two connections', () =
     expect(index?.sql).toContain("json_type(funding_cleanup_json, '$.complete') = 'false'");
   });
 
+  it("takes a run that carries no rule for a participant's stop on a file made before the column", async () => {
+    await first.exec(`ALTER TABLE ${prefix}_runs DROP COLUMN on_participant_stop`);
+    const runs = new SqlRunStore({ db: first, tablePrefix: prefix, box });
+    await runs.insert(run('r1'));
+    expect((await runs.update('r1', { state: 'dispatching' }, 'requested'))?.state).toBe('dispatching');
+    await expect(runs.insert({ ...run('r2'), onParticipantStop: 'leave' })).rejects.toThrow(/on_participant_stop/);
+    await first.exec(`ALTER TABLE ${prefix}_runs ADD COLUMN on_participant_stop TEXT`);
+    await runs.insert({ ...run('r2'), onParticipantStop: 'leave' });
+    expect((await runs.get('r2'))?.onParticipantStop).toBe('leave');
+  });
+
   it('keeps a delivery fence across connections, apart from the content fence', async () => {
     await new SqlDeliveryFence({ db: first, tablePrefix: prefix }).fence('r1');
     expect(await new SqlDeliveryFence({ db: second, tablePrefix: prefix }).isFenced('r1')).toBe(true);

@@ -1477,6 +1477,10 @@ export interface BatchTTSConfig {
   model?: string;
   /** Output audio format. @defaultValue 'mp3' */
   format?: 'mp3' | 'opus' | 'pcm';
+  /** Provider-specific output format identifier (e.g. ElevenLabs `'mp3_44100_128'`). */
+  outputFormat?: string;
+  /** Caller abort signal bounding per-request latency without rotating keys on abort. */
+  signal?: AbortSignal;
   /** Playback speed multiplier (provider-dependent range, typically 0.25-4.0). */
   speed?: number;
   /**
