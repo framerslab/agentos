@@ -209,7 +209,7 @@ export interface VaultRestoreResult<T> {
   args: T;
   restoredCount: number;
   blocked: boolean;
-  reasonCode?: 'VAULT_TOOL_UNAUTHORIZED' | 'VAULT_EXPIRED';
+  reasonCode?: 'VAULT_TOOL_UNAUTHORIZED' | 'VAULT_EXPIRED' | 'VAULT_SUBSTRING_INTERPOLATION_BLOCKED';
   blockedPaths: string[];
 }
 

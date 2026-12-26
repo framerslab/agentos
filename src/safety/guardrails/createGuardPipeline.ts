@@ -71,7 +71,7 @@ export interface GuardPipelineOptions {
   pii?: PiiGuard | StandalonePiiGuardOptions | false;
   /** Existing {@link PremiseGuard}, inline options, or `false` to disable pre-save false-premise verification. */
   premise?: PremiseGuard | PremiseGuardOptions | false;
-  /** Additional file path globs blocked on tool calls (e.g. `['**/.env*', '**/*.pem']`). */
+  /** Additional file path globs blocked on tool calls (for example .env files and PEM keys). */
   denyPaths?: readonly string[];
   /** Override enforcement mode (`'enforce'` or `'dry-run'`). */
   mode?: 'enforce' | 'dry-run';
@@ -678,23 +678,29 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     const safeRecent = pseudo ? pseudonymizeHistory(input.recentMessages, pseudo.pseudonymize) : input.recentMessages;
 
     if (premise && boundaryAction === 'verify_and_redact') {
-      const premiseInput: PremiseCheckTurnInput = {
-        ...input,
+      const sharedOverrides = {
         userMessage: safeUserMessage,
         ...(safeRecord !== undefined ? { record: safeRecord } : {}),
         ...(safeMemories !== undefined ? { memories: safeMemories } : {}),
         ...(safeEvidence !== undefined ? { evidence: safeEvidence } : {}),
         ...(safeHistory !== undefined ? { history: safeHistory } : {}),
         ...(safeRecent !== undefined ? { recentMessages: safeRecent } : {}),
-        ...(typeof input.draftReply === 'string'
-          ? { draftReply: pseudo ? pseudo.pseudonymize(input.draftReply) : input.draftReply }
+      };
+      const premiseInput: PremiseCheckTurnInput =
+        typeof input.draftReply === 'string'
+          ? {
+              ...input,
+              ...sharedOverrides,
+              draftReply: pseudo ? pseudo.pseudonymize(input.draftReply) : input.draftReply,
+            }
           : {
+              ...input,
+              ...sharedOverrides,
               generateDraft: async (sig: AbortSignal) => {
                 const rawDraft = await input.generateDraft(sig);
                 return pseudo ? pseudo.pseudonymize(rawDraft) : rawDraft;
               },
-            }),
-      };
+            };
 
       const checked = await premise.check(premiseInput);
       const piiReceipt = pii ? pii.scan(`${rawUserMsg}\n${checked.reply}`).receipt : emptyReceipt(mode);
