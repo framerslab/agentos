@@ -95,6 +95,21 @@ const PENDING_JWT_RE = /(?:^|[\s"'`(=,:])(eyJ[A-Za-z0-9_-]{0,2048}(?:\.[A-Za-z0-
 // Bounded pending credentialed database URI
 const PENDING_DB_URI_RE =
   /(?:^|[\s"'`(=,])((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s'"]{0,1024})$/i;
+// Pending incomplete email anchor for callers using small holdbackChars (e.g. 32)
+const PENDING_EMAIL_RE = /(?:^|[\s"'`(<,:])([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{0,253})$/;
+// Pending oversized secret prefixes so tokens exceeding recognizer max lengths stay anchored until maxTokenChars
+const PENDING_SECRET_SPECS: ReadonlyArray<{ category: StandalonePiiCategory; re: RegExp }> = [
+  { category: 'ANTHROPIC_KEY', re: /(?:^|[\s"'`(=,:])(sk-ant-(?:api\d{2}|admin\d{2})-[A-Za-z0-9_-]{16,})$/ },
+  { category: 'OPENAI_KEY', re: /(?:^|[\s"'`(=,:])(sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,})$/ },
+  { category: 'GITHUB_PAT', re: /(?:^|[\s"'`(=,:])((?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,})$/ },
+  { category: 'STRIPE_KEY', re: /(?:^|[\s"'`(=,:])((?:sk_live|rk_live|sk_test|rk_test|whsec)_[A-Za-z0-9]{12,})$/ },
+  { category: 'SLACK_TOKEN', re: /(?:^|[\s"'`(=,:])(xox[abprs]-[0-9A-Za-z-]{12,})$/ },
+  { category: 'NPM_TOKEN', re: /(?:^|[\s"'`(=,:])(npm_[A-Za-z0-9]{16,})$/ },
+  { category: 'HUGGINGFACE_TOKEN', re: /(?:^|[\s"'`(=,:])(hf_[A-Za-z0-9]{16,})$/ },
+  { category: 'DOCKER_PAT', re: /(?:^|[\s"'`(=,:])(dckr_pat_[A-Za-z0-9_-]{16,})$/ },
+  { category: 'DIGITALOCEAN_TOKEN', re: /(?:^|[\s"'`(=,:])(dop_v1_[0-9a-f]{16,})$/ },
+  { category: 'SENDGRID_KEY', re: /(?:^|[\s"'`(=,:])(SG\.[A-Za-z0-9_.-]{16,})$/ },
+];
 // Partial prefix fragments in trailing 28 chars that could start a secret or PEM header
 const PARTIAL_PREFIX_FRAGMENTS: readonly string[] = [
   '-----BEGIN',
@@ -403,8 +418,10 @@ export class StreamingPiiRedactor {
 
     let safeCut = Math.max(0, this.buffer.length - this.holdbackChars);
 
-    // 1. Check unclosed PEM header first (may span up to maxBlockChars)
-    const openPemWinIdx = findLastPemHeaderWithoutEnd(scanWindow);
+    // 1. Check unclosed PEM header first (may span up to maxBlockChars), gated on active category
+    const openPemWinIdx = this.pii.categories.has('PEM_PRIVATE_KEY')
+      ? findLastPemHeaderWithoutEnd(scanWindow)
+      : -1;
     if (openPemWinIdx >= baseOffset) {
       const relPemStart = openPemWinIdx - baseOffset;
       const pemLen = this.buffer.length - relPemStart;
@@ -478,8 +495,8 @@ export class StreamingPiiRedactor {
       }
     }
 
-    // 3. Check pending multi-part JWT (bounded 2-dot, P0-2) & credentialed DB URI anchors
-    const jwtPending = PENDING_JWT_RE.exec(scanWindow);
+    // 3. Check pending multi-part JWT (bounded 2-dot, P0-2), credentialed DB URI, oversized secret prefixes, & incomplete emails
+    const jwtPending = this.pii.categories.has('JWT_BEARER') ? PENDING_JWT_RE.exec(scanWindow) : null;
     if (jwtPending && jwtPending[1]) {
       const tokenStart = scanWindow.length - jwtPending[1].length;
       if (tokenStart >= baseOffset) {
@@ -511,7 +528,7 @@ export class StreamingPiiRedactor {
       }
     }
 
-    const dbPending = PENDING_DB_URI_RE.exec(scanWindow);
+    const dbPending = this.pii.categories.has('DATABASE_URI') ? PENDING_DB_URI_RE.exec(scanWindow) : null;
     if (dbPending && dbPending[1]) {
       const uriStart = scanWindow.length - dbPending[1].length;
       if (uriStart >= baseOffset) {
@@ -540,6 +557,55 @@ export class StreamingPiiRedactor {
           return `${prefixOut}[DATABASE_URI_REDACTED]`;
         }
         safeCut = Math.min(safeCut, relStart);
+      }
+    }
+
+    // Pending oversized secret prefix anchors (independent of recognizer max body length)
+    for (let i = 0; i < PENDING_SECRET_SPECS.length; i += 1) {
+      const spec = PENDING_SECRET_SPECS[i];
+      if (!this.pii.categories.has(spec.category)) continue;
+      const secretPending = spec.re.exec(scanWindow);
+      if (secretPending && secretPending[1]) {
+        const tokenStart = scanWindow.length - secretPending[1].length;
+        if (tokenStart >= baseOffset) {
+          const relStart = tokenStart - baseOffset;
+          if (secretPending[1].length >= this.maxTokenChars) {
+            const prefixRaw = this.buffer.slice(0, relStart);
+            const prefixMatches = bufferMatches.filter((pm) => pm.end <= tokenStart);
+            this.recordMatches(prefixMatches);
+            this.recordOverflowCategory(spec.category, true);
+            if (this.mode === 'dry-run') {
+              const rawAll = this.buffer;
+              this.leftContext = (this.leftContext + rawAll).slice(-this.leftContextChars);
+              this.buffer = '';
+              return rawAll;
+            }
+            if (this.onDetect === 'block') {
+              this.buffer = '';
+              const receipt = this.getReceipt();
+              this.emitReceiptOnce(receipt);
+              throw new StreamGuardBlockedError(receipt);
+            }
+            const prefixOut = this.applyBufferRedactions(prefixRaw, prefixMatches, baseOffset);
+            this.drainMode = spec.category === 'SENDGRID_KEY' ? 'jwt' : 'token';
+            this.leftContext = (this.leftContext + prefixRaw).slice(-this.leftContextChars);
+            this.buffer = '';
+            return `${prefixOut}[${spec.category}_REDACTED]`;
+          }
+          safeCut = Math.min(safeCut, relStart);
+        }
+        break;
+      }
+    }
+
+    // Pending incomplete email anchor for small holdbackChars values
+    if (this.pii.categories.has('EMAIL')) {
+      const emailPending = PENDING_EMAIL_RE.exec(scanWindow);
+      if (emailPending && emailPending[1]) {
+        const tokenStart = scanWindow.length - emailPending[1].length;
+        if (tokenStart >= baseOffset && emailPending[1].length < Math.min(this.maxTokenChars, 320)) {
+          safeCut = Math.min(safeCut, tokenStart - baseOffset);
+        }
       }
     }
 
@@ -578,7 +644,8 @@ export class StreamingPiiRedactor {
           break;
         }
       }
-      // Avoid slicing mid-word inside long alphanumeric/numeric tokens (prevents synthetic \b false positives)
+      // Avoid slicing mid-word inside long alphanumeric/numeric tokens (prevents synthetic \b false positives),
+      // then re-check match boundaries so token rewind can never split an already-detected match (e.g. alice@acme.io-xxxx...).
       if (
         safeCut > 0 &&
         safeCut < this.buffer.length &&
@@ -595,6 +662,21 @@ export class StreamingPiiRedactor {
         }
         if (safeCut - probe < this.maxTokenChars) {
           safeCut = probe;
+        }
+      }
+      if (safeCut > 0) {
+        const postRewindCut = baseOffset + safeCut;
+        for (let i = 0; i < bufferMatches.length; i += 1) {
+          const m = bufferMatches[i];
+          if (m.start < postRewindCut && m.end > postRewindCut) {
+            const matchEndRel = m.end - baseOffset;
+            if (m.end < scanWindow.length && matchEndRel <= anchorCeiling) {
+              safeCut = matchEndRel;
+            } else {
+              safeCut = Math.min(safeCut, m.start - baseOffset);
+            }
+            break;
+          }
         }
       }
     }
@@ -685,6 +767,39 @@ function isReadableStream(source: unknown): source is ReadableStream<string> {
   );
 }
 
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort?: () => void,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const handleAbort = (): void => {
+      onAbort?.();
+      reject(abortError(signal));
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Wrap any `AsyncIterable<string>` or Web `ReadableStream<string>` with zero-leak
  * bounded-lookahead PII and secret redaction.
@@ -699,15 +814,26 @@ export async function* guardStream(
   const redactor = new StreamingPiiRedactor(options);
   const signal = options.signal;
 
+  if (signal?.aborted) {
+    if (isReadableStream(source)) {
+      const r = source.getReader();
+      await r.cancel(signal.reason).catch(() => undefined);
+      r.releaseLock();
+    }
+    throw abortError(signal);
+  }
+
   if (isReadableStream(source)) {
     const reader = source.getReader();
     try {
       while (true) {
         if (signal?.aborted) {
           await reader.cancel(signal.reason).catch(() => undefined);
-          throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
+          throw abortError(signal);
         }
-        const { done, value } = await reader.read();
+        const { done, value } = await raceWithAbort(reader.read(), signal, () => {
+          void reader.cancel(signal?.reason).catch(() => undefined);
+        });
         if (done) break;
         if (typeof value === 'string') {
           const out = redactor.push(value);
@@ -718,13 +844,25 @@ export async function* guardStream(
       reader.releaseLock();
     }
   } else {
-    for await (const chunk of source) {
-      if (signal?.aborted) {
-        throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
+    const iter = source[Symbol.asyncIterator]();
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await iter.return?.().catch(() => undefined);
+          throw abortError(signal);
+        }
+        const { done, value } = await raceWithAbort(iter.next(), signal, () => {
+          void iter.return?.().catch(() => undefined);
+        });
+        if (done) break;
+        if (typeof value === 'string') {
+          const out = redactor.push(value);
+          if (out.length > 0) yield out;
+        }
       }
-      if (typeof chunk === 'string') {
-        const out = redactor.push(chunk);
-        if (out.length > 0) yield out;
+    } finally {
+      if (signal?.aborted) {
+        await iter.return?.().catch(() => undefined);
       }
     }
   }

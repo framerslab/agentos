@@ -239,4 +239,40 @@ describe('guardStream: Partition-Equivalence & adversarial streaming invariants'
       collectGuardStream(chunksOf(payload, 3), { onDetect: 'block' }),
     ).rejects.toBeInstanceOf(StreamGuardBlockedError);
   });
+
+  it('retains incomplete emails under small holdback, prevents token-rewind email splits, gates overflow by category, and observes AbortSignal while waiting', async () => {
+    // 1. Small holdback (32) + long domain email split before .com
+    const redactor = new StreamingPiiRedactor({ holdbackChars: 32 });
+    const part1 = redactor.push(`alice@${'b'.repeat(40)}`);
+    const part2 = redactor.push('.com done');
+    const part3 = redactor.flush();
+    expect(part1 + part2 + part3).toBe('[EMAIL] done');
+
+    // 2. Token-boundary rewind must not slice inside alice@acme.io followed by -xxx...
+    const dashPayload = `alice@acme.io-${'x'.repeat(300)}`;
+    const dashOut = await collectGuardStream(chunksOf(dashPayload, 400));
+    expect(dashOut.text).toBe(`[EMAIL]-${'x'.repeat(300)}`);
+
+    // 3. Excluded JWT category must not trigger JWT overflow block
+    const emailOnlyPii = createPiiGuard({ categories: ['EMAIL'] });
+    const jwtLike = `eyJ${'A'.repeat(260)}`;
+    const jwtIgnored = await collectGuardStream(chunksOf(jwtLike, 16), {
+      pii: emailOnlyPii,
+      maxTokenChars: 256,
+      onDetect: 'block',
+    });
+    expect(jwtIgnored.text).toBe(jwtLike);
+
+    // 4. AbortSignal interrupts a hanging ReadableStream read immediately
+    const ac = new AbortController();
+    const hanging = new ReadableStream<string>({
+      start() {
+        // never enqueues or closes
+      },
+    });
+    const gen = guardStream(hanging, { signal: ac.signal });
+    const nextPromise = gen.next();
+    ac.abort(new Error('cancelled-mid-read'));
+    await expect(nextPromise).rejects.toThrow('cancelled-mid-read');
+  });
 });

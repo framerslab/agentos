@@ -182,6 +182,10 @@ function stripInlineComment(raw: string): string {
   let inDouble = false;
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
+    if (inDouble && ch === '\\' && i + 1 < raw.length) {
+      i += 1;
+      continue;
+    }
     if (ch === "'" && !inDouble) {
       inSingle = !inSingle;
     } else if (ch === '"' && !inSingle) {
@@ -204,6 +208,11 @@ function parseScalar(raw: string, lineNum: number): string | number | boolean | 
     let inDouble = false;
     for (let i = 0; i < inner.length; i += 1) {
       const ch = inner[i];
+      if (inDouble && ch === '\\' && i + 1 < inner.length) {
+        current += ch + inner[i + 1];
+        i += 1;
+        continue;
+      }
       if (ch === "'" && !inDouble) {
         inSingle = !inSingle;
         current += ch;
@@ -603,7 +612,7 @@ function unionStrings<T extends string>(a: readonly T[], b: readonly T[]): T[] {
 }
 
 function expandEffectiveCategories(piiPolicy: GuardsPiiPolicy): StandalonePiiCategory[] {
-  if (piiPolicy.categories && piiPolicy.categories.length > 0) {
+  if (piiPolicy.categories !== undefined) {
     return Array.from(new Set(piiPolicy.categories));
   }
   const out = new Set<StandalonePiiCategory>();

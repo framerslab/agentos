@@ -261,7 +261,10 @@ export interface PiiGuard {
   /** Detect matches and code-diff immunity spans without modifying text. */
   scan(text: string): StandalonePiiScanResult;
   /** Redact text using the unified recognizer registry. */
-  redact(text: string, opts?: { useVault?: boolean; style?: StandaloneRedactionStyle }): StandalonePiiRedactResult;
+  redact(
+    text: string,
+    opts?: { useVault?: boolean; style?: StandaloneRedactionStyle; mode?: 'enforce' | 'dry-run' },
+  ): StandalonePiiRedactResult;
   /** Escape forged placeholder handles (`[EMAIL_abcd_1]` / `[EMAIL_1]`) arriving from untrusted inputs or tools. */
   escapeUntrustedPlaceholders(text: string): string;
   /** Create a stateful bounded-lookahead streaming redactor backed by this guard. */
@@ -627,6 +630,9 @@ export class ReversiblePiiVault {
   /**
    * Restore vaulted PII handles strictly inside explicitly allowlisted argument dot-paths
    * for an explicitly allowlisted tool name. Unlisted tools or paths are never restored.
+   *
+   * Matches allowlist paths structurally by segment (`['customer', 'email']` vs `['customer.email']`)
+   * so literal top-level keys containing dots or brackets can never alias nested paths.
    */
   public restoreForAuthorizedTool<T>(toolName: string, args: T): VaultRestoreResult<T> {
     if (this.isExpired()) {
@@ -643,24 +649,52 @@ export class ReversiblePiiVault {
     const allowedPaths = Object.prototype.hasOwnProperty.call(this.allowToolKeys, toolName)
       ? this.allowToolKeys[toolName]
       : undefined;
-    const allowedSet = new Set(allowedPaths ?? []);
+    const allowedSegmentLists: Array<Array<string | number>> = (allowedPaths ?? []).map(parseAllowPathSegments);
     const blockedPaths: string[] = [];
     let interpolationBlocked = false;
     let restoredCount = 0;
 
-    const visit = (node: unknown, currentPath: string): unknown => {
+    const isAllowedSegments = (segments: ReadonlyArray<string | number>): boolean => {
+      if (!allowedPaths || allowedSegmentLists.length === 0) return false;
+      for (let i = 0; i < allowedSegmentLists.length; i += 1) {
+        const spec = allowedSegmentLists[i];
+        if (spec.length !== segments.length) continue;
+        let match = true;
+        for (let j = 0; j < spec.length; j += 1) {
+          if (spec[j] !== segments[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) return true;
+      }
+      return false;
+    };
+
+    const formatPath = (segments: ReadonlyArray<string | number>): string => {
+      if (segments.length === 0) return '$';
+      let out = '';
+      for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i];
+        if (typeof seg === 'number') out += `[${seg}]`;
+        else out += out ? `.${seg}` : seg;
+      }
+      return out;
+    };
+
+    const visit = (node: unknown, segments: ReadonlyArray<string | number>): unknown => {
       if (typeof node === 'string') {
         const hasKnownHandle = this.containsVaultHandle(node);
         if (!hasKnownHandle) return node;
-        if (!allowedPaths || !allowedSet.has(currentPath)) {
-          blockedPaths.push(currentPath || '$');
+        if (!isAllowedSegments(segments)) {
+          blockedPaths.push(formatPath(segments));
           return node;
         }
         // Reject substring interpolation (e.g. "attacker+[SSN_a7f2_1]@evil.com") by default
         const trimmed = node.trim();
         if (!this.handleToValue.has(trimmed)) {
           interpolationBlocked = true;
-          blockedPaths.push(currentPath || '$');
+          blockedPaths.push(formatPath(segments));
           return node;
         }
         return this.replaceKnownHandles(node, () => {
@@ -668,20 +702,19 @@ export class ReversiblePiiVault {
         });
       }
       if (Array.isArray(node)) {
-        return node.map((item, idx) => visit(item, currentPath ? `${currentPath}[${idx}]` : `[${idx}]`));
+        return node.map((item, idx) => visit(item, [...segments, idx]));
       }
       if (node && typeof node === 'object') {
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-          const nextPath = currentPath ? `${currentPath}.${k}` : k;
-          out[k] = visit(v, nextPath);
+          out[k] = visit(v, [...segments, k]);
         }
         return out;
       }
       return node;
     };
 
-    const restoredArgs = visit(args, '') as T;
+    const restoredArgs = visit(args, []) as T;
     if (blockedPaths.length > 0) {
       return {
         args: restoredArgs,
@@ -699,11 +732,10 @@ export class ReversiblePiiVault {
     };
   }
 
-  /** Clear all vaulted entries from memory. */
+  /** Clear all vaulted entries from memory without resetting counters (prevents handle reuse). */
   public clear(): void {
     this.handleToValue.clear();
     this.valueKeyToHandle.clear();
-    this.categoryCounters.clear();
   }
 
   private containsVaultHandle(text: string): boolean {
@@ -770,13 +802,108 @@ function computeImmuneSpans(text: string): ImmuneSpan[] {
   return spans;
 }
 
-function overlapsAnySpan(start: number, end: number, spans: readonly { start: number; end: number }[]): boolean {
+function parseAllowPathSegments(pathSpec: string): Array<string | number> {
+  const segments: Array<string | number> = [];
+  const tokenRe = /([^.[\]]+)|\[(\d+)\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(pathSpec)) !== null) {
+    if (m[1] !== undefined) segments.push(m[1]);
+    else if (m[2] !== undefined) segments.push(Number(m[2]));
+  }
+  return segments;
+}
+
+function isContainedInAnySpan(start: number, end: number, spans: readonly { start: number; end: number }[]): boolean {
   for (let i = 0; i < spans.length; i += 1) {
     const s = spans[i];
-    if (s.start >= end) break;
-    if (s.end > start && s.start < end) return true;
+    if (s.start > start) break;
+    if (s.start <= start && s.end >= end) return true;
   }
   return false;
+}
+
+const PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----/g;
+const PEM_FOOTER_RE = /-----END [A-Z0-9 ]{0,24}PRIVATE KEY-----/g;
+
+/** Linear-time O(n) PEM block scanner supporting arbitrarily large and unterminated EOF private keys. */
+function scanPemBlocks(text: string, allowlist: readonly (string | RegExp)[], out: StandalonePiiMatch[]): void {
+  if (text.indexOf('-----BEGIN ') === -1) return;
+  PEM_HEADER_RE.lastIndex = 0;
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PEM_HEADER_RE.exec(text)) !== null) {
+    if (m.index < cursor) continue;
+    const start = m.index;
+    const bodyStart = start + m[0].length;
+    PEM_FOOTER_RE.lastIndex = bodyStart;
+    const footer = PEM_FOOTER_RE.exec(text);
+    const end = footer ? footer.index + footer[0].length : text.length;
+    const value = text.slice(start, end);
+    if (allowlist.length === 0 || !isAllowlisted(value, allowlist)) {
+      out.push({
+        category: 'PEM_PRIVATE_KEY',
+        start,
+        end,
+        value,
+        confidence: 1.0,
+        isSecret: true,
+        ruleId: 'secret.pem_private_key',
+      });
+    }
+    cursor = end;
+    PEM_HEADER_RE.lastIndex = end;
+  }
+}
+
+const IBAN_CANDIDATE_START_RE = /\b([A-Z]{2})(\d{2})(?=[ ]?[A-Z0-9])/g;
+
+/** Exact country-length IBAN scanner so trailing tokens like ` EUR` are never swallowed. */
+function scanIbanCandidates(
+  text: string,
+  immuneSpans: readonly ImmuneSpan[],
+  applyImmunity: boolean,
+  allowlist: readonly (string | RegExp)[],
+  out: StandalonePiiMatch[],
+): void {
+  IBAN_CANDIDATE_START_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = IBAN_CANDIDATE_START_RE.exec(text)) !== null) {
+    const cc = m[1];
+    const expectedLen = Object.prototype.hasOwnProperty.call(IBAN_LENGTHS, cc) ? IBAN_LENGTHS[cc] : 0;
+    if (!expectedLen) continue;
+    const start = m.index;
+    let alnumCount = 0;
+    let pos = start;
+    while (pos < text.length && alnumCount < expectedLen) {
+      const ch = text[pos];
+      if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+        alnumCount += 1;
+        pos += 1;
+      } else if (ch === ' ' && alnumCount >= 4 && alnumCount % 4 === 0 && pos + 1 < text.length) {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+    if (alnumCount !== expectedLen) continue;
+    // Ensure match ends at a word boundary (not glued onto another alphanumeric)
+    if (pos < text.length && /[A-Za-z0-9]/.test(text[pos])) continue;
+    const end = pos;
+    const value = text.slice(start, end);
+    if (applyImmunity && isContainedInAnySpan(start, end, immuneSpans)) continue;
+    if (allowlist.length > 0 && isAllowlisted(value, allowlist)) continue;
+    if (!isValidIban(value)) continue;
+    out.push({
+      category: 'IBAN',
+      start,
+      end,
+      value,
+      confidence: 0.99,
+      isSecret: false,
+      ruleId: 'financial.iban',
+    });
+    IBAN_CANDIDATE_START_RE.lastIndex = end;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -811,14 +938,7 @@ const CRYPTO_ETH_CUE_RE = /\b(?:eth(?:ereum)?|wallet|address|0x\s*wallet|usdc|us
 
 const RECOGNIZER_RULES: readonly RecognizerRule[] = [
   // ---- STAGE 1: Pre-Immunity High-Confidence Secrets & Explicit Assignments ----
-  {
-    ruleId: 'secret.pem_private_key',
-    category: 'PEM_PRIVATE_KEY',
-    stage: 'pre-immunity',
-    confidence: 1.0,
-    // Matches both complete PEM blocks and unterminated PEM blocks reaching EOF (P0-4)
-    re: /-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----(?:[\s\S]{1,16384}?-----END [A-Z0-9 ]{0,24}PRIVATE KEY-----|[\s\S]{0,16384}$)/g,
-  },
+  // (PEM_PRIVATE_KEY is handled via linear-time O(n) scanPemBlocks() for arbitrary block sizes)
   {
     ruleId: 'secret.anthropic_key',
     category: 'ANTHROPIC_KEY',
@@ -964,7 +1084,7 @@ const RECOGNIZER_RULES: readonly RecognizerRule[] = [
     category: 'CREDIT_CARD',
     stage: 'post-immunity',
     confidence: 0.99,
-    re: /(?<![.\dA-Za-z_-])(?:\d[ -]?){13,18}\d(?![.\dA-Za-z_-])/g,
+    re: /(?<![.\dA-Za-z_-])(?:\d[ -]?){12,18}\d(?![.\dA-Za-z_-])/g,
     validate: (m, full, start) => {
       // Reject mixed separators (both space and hyphen in same candidate)
       if (m.includes(' ') && m.includes('-')) return false;
@@ -980,14 +1100,7 @@ const RECOGNIZER_RULES: readonly RecognizerRule[] = [
       return hasKnownCardIinPrefix(digits) && isValidLuhn(digits);
     },
   },
-  {
-    ruleId: 'financial.iban',
-    category: 'IBAN',
-    stage: 'post-immunity',
-    confidence: 0.99,
-    re: /\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g,
-    validate: (m) => isValidIban(m),
-  },
+  // (IBAN is handled via exact country-length scanIbanCandidates() so trailing tokens like ` EUR` are preserved)
   {
     ruleId: 'financial.routing_number',
     category: 'ROUTING_NUMBER',
@@ -1157,7 +1270,7 @@ const RECOGNIZER_RULES: readonly RecognizerRule[] = [
 
 function resolveCategories(options: StandalonePiiGuardOptions): Set<StandalonePiiCategory> {
   const result = new Set<StandalonePiiCategory>();
-  if (options.categories && options.categories.length > 0) {
+  if (options.categories !== undefined) {
     for (const c of options.categories) result.add(c);
   } else {
     const presets = options.presets ?? ['pii', 'financial', 'clinical', 'secrets'];
@@ -1333,7 +1446,7 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
             end = start + spanValue.length;
           }
         }
-        if (applyImmunity && overlapsAnySpan(start, end, immuneSpans)) {
+        if (applyImmunity && isContainedInAnySpan(start, end, immuneSpans)) {
           continue;
         }
         if (allowlist.length > 0 && isAllowlisted(spanValue, allowlist)) {
@@ -1367,12 +1480,18 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
 
     const candidates: StandalonePiiMatch[] = [];
     // Stage 1: pre-immunity secrets & explicit assignments run FIRST (P0-5)
+    if (activeCategories.has('PEM_PRIVATE_KEY')) {
+      scanPemBlocks(text, allowlist, candidates);
+    }
     runRuleList(text, activePreRules, [], false, candidates);
 
     // Stage 2: code-diff immunity mask
     const immuneSpans = codeDiffImmunity ? computeImmuneSpans(text) : [];
 
     // Stage 3: post-immunity financial, clinical & structured PII
+    if (activeCategories.has('IBAN')) {
+      scanIbanCandidates(text, immuneSpans, codeDiffImmunity, allowlist, candidates);
+    }
     runRuleList(text, activePostRules, immuneSpans, codeDiffImmunity, candidates);
 
     // Custom denylist rules (always run, unaffected by code-diff immunity)
@@ -1431,15 +1550,17 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
 
   const redact = (
     text: string,
-    opts?: { useVault?: boolean; style?: StandaloneRedactionStyle },
+    opts?: { useVault?: boolean; style?: StandaloneRedactionStyle; mode?: 'enforce' | 'dry-run' },
   ): StandalonePiiRedactResult => {
+    const effectiveMode = opts?.mode ?? mode;
     const scanned = scan(text);
-    if (scanned.matches.length === 0 || mode === 'dry-run') {
+    const receipt = effectiveMode === mode ? scanned.receipt : { ...scanned.receipt, mode: effectiveMode };
+    if (scanned.matches.length === 0 || effectiveMode === 'dry-run') {
       return {
         text,
         changed: false,
         matches: scanned.matches,
-        receipt: scanned.receipt,
+        receipt,
       };
     }
 
@@ -1460,7 +1581,7 @@ export function createPiiGuard(options: StandalonePiiGuardOptions = {}): PiiGuar
       text: out,
       changed: out !== text,
       matches: scanned.matches,
-      receipt: scanned.receipt,
+      receipt,
     };
   };
 

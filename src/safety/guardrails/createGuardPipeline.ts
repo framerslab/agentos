@@ -311,7 +311,37 @@ function scrubUnindexedForPersistence(text: string, pii: PiiGuard): string {
     /\[([A-Z][A-Z0-9_]{1,28})(?:(?:#|_[0-9a-fA-F]{4,12}_)\d{1,5})\]/g,
     '[$1]',
   );
-  return pii.redact(normalizedHandles, { useVault: false, style: 'placeholder' }).text;
+  return pii.redact(normalizedHandles, { useVault: false, style: 'placeholder', mode: 'enforce' }).text;
+}
+
+function collectDeniedPathsInTree(
+  node: unknown,
+  compiledDenyGlobs: readonly RegExp[],
+  currentPath: string,
+  out: string[],
+): void {
+  if (compiledDenyGlobs.length === 0) return;
+  if (typeof node === 'string') {
+    if (hasDeniedPathToken(node, compiledDenyGlobs)) {
+      out.push(currentPath || '$');
+    }
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      collectDeniedPathsInTree(node[i], compiledDenyGlobs, currentPath ? `${currentPath}[${i}]` : `[${i}]`, out);
+    }
+    return;
+  }
+  if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const nextPath = currentPath ? `${currentPath}.${k}` : k;
+      if (hasDeniedPathToken(k, compiledDenyGlobs)) {
+        out.push(nextPath);
+      }
+      collectDeniedPathsInTree(v, compiledDenyGlobs, nextPath, out);
+    }
+  }
 }
 
 /**
@@ -334,9 +364,8 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
         ? options.pii
         : createPiiGuard({
             presets: policy.piiRedaction.presets,
-            ...(policy.piiRedaction.categories ? { categories: policy.piiRedaction.categories } : {}),
+            ...(policy.piiRedaction.categories !== undefined ? { categories: policy.piiRedaction.categories } : {}),
             redactionStyle: policy.piiRedaction.style,
-            mode,
             codeDiffImmunity: policy.piiRedaction.codeDiffImmunity,
             allowlist: policy.piiRedaction.allowlist,
             denylist: policy.piiRedaction.denylist,
@@ -345,6 +374,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
               allowToolKeys: policy.piiRedaction.vaultAllowTools,
             },
             ...(options.pii ?? {}),
+            mode,
           });
 
   const premise: PremiseGuard | null =
@@ -381,7 +411,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     }
     // Escape any forged placeholder handles arriving in user text before vault tokenization (P1-4)
     const escaped = pii.vault.enabled ? pii.escapeUntrustedPlaceholders(text) : text;
-    const res = pii.redact(escaped);
+    const res = pii.redact(escaped, { mode });
     if (res.receipt.totalMatches === 0) {
       return { text: escaped, action: 'allow', blocked: false, receipt: res.receipt };
     }
@@ -458,7 +488,17 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
       if (node && typeof node === 'object') {
         const copy: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-          copy[k] = inspectNode(v, currentPath ? `${currentPath}.${k}` : k);
+          const nextPath = currentPath ? `${currentPath}.${k}` : k;
+          if (compiledDenyGlobs.length > 0 && hasDeniedPathToken(k, compiledDenyGlobs)) {
+            blockedPaths.push(nextPath);
+          }
+          if (pii) {
+            const keyScan = pii.scan(k);
+            for (let i = 0; i < keyScan.matches.length; i += 1) {
+              aggregateMatches.push(keyScan.matches[i]);
+            }
+          }
+          copy[k] = inspectNode(v, nextPath);
         }
         return copy;
       }
@@ -539,6 +579,24 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
           receipt,
         };
       }
+      // Re-check deny_paths AFTER vault restoration so restored values cannot smuggle denied filenames (CR #3)
+      if (restored.restoredCount > 0 && compiledDenyGlobs.length > 0) {
+        const postRestoreDenied: string[] = [];
+        collectDeniedPathsInTree(restored.args, compiledDenyGlobs, '', postRestoreDenied);
+        if (postRestoreDenied.length > 0) {
+          const action = mode === 'dry-run' ? 'flag' : 'block';
+          emitAudit({ boundary: 'tool_call', toolName, action, reasonCode: 'TOOL_DENY_PATH', receipt });
+          return {
+            args: inspectedArgs,
+            action,
+            blocked: mode === 'enforce',
+            reasonCode: 'TOOL_DENY_PATH',
+            blockedPaths: postRestoreDenied,
+            restoredCount: 0,
+            receipt,
+          };
+        }
+      }
       const resolvedAction: GuardToolCallResult<T>['action'] =
         aggregateMatches.length === 0
           ? 'allow'
@@ -590,7 +648,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     }
     // Neutralize forged placeholder handles in untrusted tool outputs BEFORE scanning/LLM ingestion (P1-4)
     const escaped = pii.escapeUntrustedPlaceholders(output);
-    const res = pii.redact(escaped, { useVault: false });
+    const res = pii.redact(escaped, { useVault: false, mode });
     if (res.receipt.totalMatches === 0) {
       return { output: escaped, action: 'allow', blocked: false, receipt: res.receipt };
     }
@@ -824,6 +882,27 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     const safeRecent = pseudo ? pseudonymizeHistory(input.recentMessages, pseudo.pseudonymize) : input.recentMessages;
 
     if (premise && boundaryAction === 'verify_and_redact') {
+      const safeVerdict =
+        pseudo && input.verdict
+          ? {
+              ...input.verdict,
+              ...(typeof input.verdict.disputedClaim === 'string'
+                ? { disputedClaim: pseudo.pseudonymize(input.verdict.disputedClaim) }
+                : {}),
+              ...(typeof input.verdict.groundedFact === 'string'
+                ? { groundedFact: pseudo.pseudonymize(input.verdict.groundedFact) }
+                : {}),
+              ...(typeof input.verdict.contradictingQuote === 'string'
+                ? { contradictingQuote: pseudo.pseudonymize(input.verdict.contradictingQuote) }
+                : {}),
+              ...(typeof input.verdict.reason === 'string'
+                ? { reason: pseudo.pseudonymize(input.verdict.reason) }
+                : {}),
+            }
+          : input.verdict;
+
+      let capturedRawDraft = typeof input.draftReply === 'string' ? input.draftReply : '';
+
       const sharedOverrides = {
         userMessage: safeUserMessage,
         ...(safeRecord !== undefined ? { record: safeRecord } : {}),
@@ -831,6 +910,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
         ...(safeEvidence !== undefined ? { evidence: safeEvidence } : {}),
         ...(safeHistory !== undefined ? { history: safeHistory } : {}),
         ...(safeRecent !== undefined ? { recentMessages: safeRecent } : {}),
+        ...(safeVerdict !== undefined ? { verdict: safeVerdict } : {}),
       };
       const premiseInput: PremiseCheckTurnInput =
         typeof input.draftReply === 'string'
@@ -844,24 +924,37 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
               ...sharedOverrides,
               generateDraft: async (sig: AbortSignal) => {
                 const rawDraft = await input.generateDraft(sig);
+                capturedRawDraft = rawDraft;
                 return pseudo ? pseudo.pseudonymize(rawDraft) : rawDraft;
               },
             };
 
       const checked = await premise.check(premiseInput);
-      const piiReceipt = pii ? pii.scan(`${rawUserMsg}\n${checked.reply}`).receipt : emptyReceipt(mode);
+      const piiReceipt = pii ? pii.scan(`${rawUserMsg}\n${capturedRawDraft || checked.reply}`).receipt : emptyReceipt(mode);
 
-      // Step 2: Normalize ALL text-bearing fields to unindexed placeholders for persistence (P0-4 & P1-4)
+      // Step 2: Enforce mode normalizes ALL text-bearing fields to unindexed placeholders;
+      // dry-run mode stays strictly observe-only and preserves original user/draft text (CR #5).
       const scrubOpt = (val: string | undefined): string | undefined =>
         typeof val === 'string' && pii && mode === 'enforce' ? scrubUnindexedForPersistence(val, pii) : val;
-      const finalReply = pii && mode === 'enforce' ? scrubUnindexedForPersistence(checked.reply, pii) : checked.reply;
+      const finalReply =
+        mode === 'dry-run'
+          ? capturedRawDraft
+          : pii
+            ? scrubUnindexedForPersistence(checked.reply, pii)
+            : checked.reply;
       const allowMemoryWrite = mode === 'dry-run' ? true : checked.allowMemoryWrite;
-      const messagesToPersist: PremiseMemoryMessage[] = allowMemoryWrite
-        ? checked.memory.messages.map((m) => ({
-            role: m.role,
-            content: pii && mode === 'enforce' ? scrubUnindexedForPersistence(m.content, pii) : m.content,
-          }))
-        : [];
+      const messagesToPersist: PremiseMemoryMessage[] =
+        mode === 'dry-run'
+          ? [
+              { role: 'user', content: rawUserMsg },
+              { role: 'assistant', content: capturedRawDraft },
+            ]
+          : allowMemoryWrite
+            ? checked.memory.messages.map((m) => ({
+                role: m.role,
+                content: pii ? scrubUnindexedForPersistence(m.content, pii) : m.content,
+              }))
+            : [];
       const sanitizedChecked: PremiseCheckResult =
         pii && mode === 'enforce'
           ? {

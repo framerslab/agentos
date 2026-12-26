@@ -239,5 +239,34 @@ describe('createGuardPipeline: 5-boundary framework-agnostic enforcement', () =>
     expect(unverified.action).toBe('block');
     expect(unverified.messagesToPersist).toEqual([]);
     expect(unverified.reply).not.toContain('alice@acme.io');
+
+    // 7. Conflicting inner pii dry-run mode cannot weaken pipeline enforce mode, and secret object keys are blocked
+    const strictPipe = createGuardPipeline({ mode: 'enforce', pii: { mode: 'dry-run' } });
+    expect(strictPipe.guardInput('alice@acme.io').text).toBe('[EMAIL]');
+    const keyLeak = strictPipe.guardToolCall({
+      toolName: 'http.post',
+      args: { body: { [SYNTH_OPENAI]: true } },
+    });
+    expect(keyLeak.blocked).toBe(true);
+    expect(keyLeak.reasonCode).toBe('TOOL_SECRET_BLOCKED');
+
+    // 8. Dry-run memory write preserves original raw user & draft text (never returns [EMAIL#1])
+    const dryPipe = createGuardPipeline({
+      mode: 'dry-run',
+      premise: {
+        llm: async () => {
+          throw new Error('should not call on non-cue turn');
+        },
+      },
+    });
+    const dryMem = await dryPipe.guardMemoryWrite({
+      userMessage: 'Notify ops@acme.io.',
+      draftReply: 'Will notify ops@acme.io.',
+    });
+    expect(dryMem.reply).toBe('Will notify ops@acme.io.');
+    expect(dryMem.messagesToPersist).toEqual([
+      { role: 'user', content: 'Notify ops@acme.io.' },
+      { role: 'assistant', content: 'Will notify ops@acme.io.' },
+    ]);
   });
 });

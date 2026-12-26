@@ -168,5 +168,9 @@ premise_guard:
     expect(merged.piiRedaction.categories).toContain('OPENAI_KEY');
     expect(merged.piiRedaction.categories).toContain('ENV_SECRET_ASSIGNMENT');
     expect(merged.piiRedaction.categories).toContain('SSN');
+
+    // Escaped quotes inside inline array items parse cleanly
+    const withEscaped = parseGuardsPolicy(`---\nguards_spec: "1.0"\npii_redaction:\n  denylist: ["token\\"suffix"]\n---\n`);
+    expect(withEscaped.piiRedaction.denylist).toEqual(['token"suffix']);
   });
 });

@@ -361,4 +361,37 @@ describe('standalonePiiGuard: checksum validators & unified Tier-0 registry', ()
     expect(sawErrorOrBlock).toBe(true);
     expect(emitted.join('')).not.toContain('9kLmN0pQrStUvWxYz');
   });
+
+  it('handles 20KB PEM blocks, 13-digit Visa, IBAN with trailing currency, semver-containing emails, empty categories, structural vault paths, and non-reused handles after clear()', () => {
+    const giantPem = `-----BEGIN RSA PRIVATE KEY-----\n${'A'.repeat(20_000)}\n-----END RSA PRIVATE KEY-----`;
+    expect(redactPii(giantPem).text).toBe('[PEM_PRIVATE_KEY_REDACTED]');
+
+    expect(redactPii('Card 4222222222222 approved').text).toBe('Card [CREDIT_CARD] approved');
+    expect(redactPii('Wire BE68539007547034 EUR today').text).toBe('Wire [IBAN] EUR today');
+    expect(redactPii('Notify release+1.2.3@acme.io now').text).toBe('Notify [EMAIL] now');
+    expect(redactPii('Contact alice@acme.io', { categories: [] }).text).toBe('Contact alice@acme.io');
+
+    const vaultGuard = createPiiGuard({
+      redactionStyle: 'indexed-placeholder',
+      vault: {
+        enabled: true,
+        sessionNonce: 'c0de',
+        allowToolKeys: { lookup: ['customer.email'] },
+      },
+    });
+    const first = vaultGuard.redact('alice@acme.io').text;
+    expect(first).toBe('[EMAIL_c0de_1]');
+    // Literal dotted top-level key must NOT match nested customer.email allowlist
+    const spoofed = vaultGuard.vault.restoreForAuthorizedTool('lookup', { 'customer.email': first });
+    expect(spoofed.blocked).toBe(true);
+    const nested = vaultGuard.vault.restoreForAuthorizedTool('lookup', { customer: { email: first } });
+    expect(nested.blocked).toBe(false);
+    expect(nested.args.customer.email).toBe('alice@acme.io');
+
+    // clear() must not reset counters so old handles never map to newly tokenized values
+    vaultGuard.vault.clear();
+    const second = vaultGuard.redact('bob@acme.io').text;
+    expect(second).toBe('[EMAIL_c0de_2]');
+    expect(second).not.toBe(first);
+  });
 });
