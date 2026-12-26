@@ -736,7 +736,7 @@ A quiet pause after the input was heard is not silence, since a capture with noi
 ```typescript
 import { phraseHeard } from '@framers/agentos/io/voice-pipeline/browser';
 
-const notice = 'This call is transcribed. Tell me if you would rather it was not.';
+const notice = 'This call is transcribed. Is that OK?';
 const { heard, ratio, itemIds } = phraseHeard(notice, ledger.finalsAfter(undefined)); // the ledger's final lines, in order
 ```
 
