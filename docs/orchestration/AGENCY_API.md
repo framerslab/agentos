@@ -339,7 +339,7 @@ plain `model` id (a `provider:` prefix is rejected) and may set `apiKey`,
 sits there and sets none of its own), `weight` (its share under `weighted` and
 `round-robin`) and `vendor` (who trained the model, when the ids do not say).
 A pool entry may name `openai`, `openrouter`, `requesty`, `ollama`, `anthropic`,
-`groq`, `together`, `mistral`, `xai`, `venice`, `gemini`, `claude-code-cli` or
+`groq`, `together`, `mistral`, `xai`, `venice`, `bf16`, `gemini`, `claude-code-cli` or
 `gemini-cli`. A config seat that names neither `provider` nor `model` is a
 pooled seat: on every call it is filled from the pool, from the entries its
 `from` list names (default: every entry, in pool order). A seat with its own

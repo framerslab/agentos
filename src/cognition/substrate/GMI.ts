@@ -4392,13 +4392,13 @@ export class GMI implements IGMI {
         throw new GMIError(`Cannot determine providerId for model '${modelId}'. No explicit providerId, unable to infer from modelId, and no default provider found for it.`, GMIErrorCode.CONFIGURATION_ERROR, {modelId});
       }
     }
-    // Drop the provider prefix from the model id. OpenRouter's own ids are
-    // namespaced slugs, and some name OpenRouter itself (`openrouter/auto`),
-    // so there the prefix goes only when it wraps another vendor's slug
-    // (`openrouter/openai/gpt-4o` sends `openai/gpt-4o`).
+    // Drop the provider prefix from the model id. OpenRouter's and BF16's own
+    // ids include namespaced slugs naming the provider itself (`openrouter/auto`,
+    // `bf16/auto`, `bf16/auto:fast`), so there the prefix goes only when it wraps
+    // another vendor's slug (`openrouter/openai/gpt-4o` sends `openai/gpt-4o`).
     if (modelId.startsWith(providerId + '/')) {
       const unprefixed = modelId.substring(providerId.length + 1);
-      if (providerId !== 'openrouter' || unprefixed.includes('/')) {
+      if ((providerId !== 'openrouter' && providerId !== 'bf16') || unprefixed.includes('/')) {
         modelId = unprefixed;
       }
     }

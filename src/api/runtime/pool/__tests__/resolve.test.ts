@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveSeatCredentials, availabilityOf, agencyProviderOf, seatHealthId } from '../resolve.js';
+import { resolveSeatCredentials, availabilityOf, agencyProviderOf, agencyModelOf, seatHealthId } from '../resolve.js';
 import { setDefaultProvider, clearDefaultProvider } from '../../global-default.js';
 import { globalLLMProviderHealth } from '../../../../core/safety/LLMProviderHealthRegistry.js';
 import type { AgencyOptions } from '../../../types.js';
@@ -15,6 +15,88 @@ describe('resolveSeatCredentials', () => {
     expect(resolveSeatCredentials({ inherits: true }, agency({ model: 'openai:gpt-4.1' }))).toMatchObject({ ok: true, value: { provider: 'openai', model: 'gpt-4.1' } });
     expect(resolveSeatCredentials({ inherits: true }, agency({}))).toMatchObject({ ok: false, reason: 'no provider' });
     expect(agencyProviderOf(agency({ model: 'gemini:gemini-2.5-flash' }))).toBe('gemini');
+    expect(agencyProviderOf(agency({ model: 'bf16/auto:fast' }))).toBe('bf16');
+    expect(resolveSeatCredentials({ model: 'bf16/auto', inherits: true }, agency({}))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto' },
+    });
+    expect(resolveSeatCredentials({ model: 'bf16/auto:fast', inherits: true }, agency({ provider: 'openai' }))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto:fast' },
+    });
+    expect(resolveSeatCredentials({ inherits: true }, agency({ model: 'bf16/auto:coding' }))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto:coding' },
+    });
+    expect(resolveSeatCredentials({ provider: 'bf16', model: 'bf16/auto:fast', inherits: false }, agency({}))).toMatchObject({
+      ok: true,
+      value: { provider: 'bf16', model: 'bf16/auto:fast' },
+    });
+    // Wrapped BF16 vendor slugs (`bf16/<vendor>/<model>`) select bf16 and strip the wrapper
+    // at both seat-level and agency-level without inheriting OpenAI credentials, while native
+    // aliases like `bf16/auto` stay verbatim.
+    vi.stubEnv('BF16_API_KEY', 'env-bf16');
+    const openaiAgency = agency({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      apiKey: 'agency-openai-key',
+      baseUrl: 'https://agency-openai.local/v1',
+    });
+    expect(
+      resolveSeatCredentials(
+        { model: 'bf16/deepseek/deepseek-v4.1-flash-uncensored', inherits: true },
+        openaiAgency,
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        provider: 'bf16',
+        model: 'deepseek/deepseek-v4.1-flash-uncensored',
+        apiKey: 'env-bf16',
+        baseUrl: undefined,
+      },
+    });
+    expect(
+      resolveSeatCredentials(
+        { provider: 'bf16', model: 'bf16/deepseek/deepseek-v4.1-flash-uncensored', inherits: true },
+        openaiAgency,
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        provider: 'bf16',
+        model: 'deepseek/deepseek-v4.1-flash-uncensored',
+        apiKey: 'env-bf16',
+        baseUrl: undefined,
+      },
+    });
+    const wrappedBf16Agency = agency({
+      model: 'bf16/deepseek/deepseek-v4.1-flash-uncensored',
+      apiKey: 'agency-bf16-key',
+    });
+    expect(agencyProviderOf(wrappedBf16Agency)).toBe('bf16');
+    expect(agencyModelOf(wrappedBf16Agency)).toBe('deepseek/deepseek-v4.1-flash-uncensored');
+    expect(resolveSeatCredentials({ inherits: true }, wrappedBf16Agency)).toMatchObject({
+      ok: true,
+      value: {
+        provider: 'bf16',
+        model: 'deepseek/deepseek-v4.1-flash-uncensored',
+        apiKey: 'agency-bf16-key',
+      },
+    });
+    expect(agencyModelOf(agency({ provider: 'bf16', model: 'bf16/deepseek/deepseek-v4.1-flash-uncensored' }))).toBe(
+      'deepseek/deepseek-v4.1-flash-uncensored',
+    );
+    expect(agencyModelOf(agency({ provider: 'bf16', model: 'bf16/auto' }))).toBe('bf16/auto');
+    expect(
+      resolveSeatCredentials(
+        { provider: 'ollama', model: 'bf16/auto', baseUrl: 'http://127.0.0.1:11434', inherits: true },
+        agency({}),
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { provider: 'ollama', model: 'bf16/auto' },
+    });
   });
   it('model: own, else the agency model on the agency provider, else the provider default text model', () => {
     vi.stubEnv('XAI_API_KEY', 'x'); vi.stubEnv('ANTHROPIC_API_KEY', 'a');
