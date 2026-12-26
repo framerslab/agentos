@@ -266,6 +266,25 @@ describe('a stop whose own report never reached the manager, its host away while
     expect(await wordsOf(h, runId)).toEqual([]);
   });
 
+  it('deletes what the run kept when it ended as crashed while the report of the leaving was on its way', async () => {
+    const h = harness();
+    const runId = await heard(h, { keep: 'account' });
+    // the manager reads the run, hands the supplier's totals of the left report to the host's hook, and only then applies
+    // it; the crash is told in between
+    let told = false;
+    Object.assign(h.entitlement, {
+      recordSupplierUsage: async () => {
+        if (told) return;
+        told = true;
+        await h.report(runId, 'crashed', { seconds: 30 });
+      },
+    });
+    await h.report(runId, 'left', { ...LEFT, supplierUsage: { streamSeconds: 30, captureSeconds: 30 } });
+    expect(told).toBe(true);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', reason: 'crashed', botName: '', purgedAt: expect.any(Number) });
+    expect(await wordsOf(h, runId)).toEqual([]);
+  });
+
   it("keeps a run sent with 'leave', and one its host told to leave with that reason", async () => {
     const leaves = harness();
     const kept = await heard(leaves, { keep: 'account', onParticipantStop: 'leave' });

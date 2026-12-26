@@ -1438,6 +1438,9 @@ export class MeetingManager {
           // the fence and the leaving are one write, so a manager that stops after it leaves a purge to be taken up, never
           // a run to be completed and kept
           await this.purge(run, 'stopped_by_participant', { leftAt: event.at, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds) });
+          // a run that ended for another reason since it was read above is past the fence: the word of the stop deletes what it kept
+          const current = await this.stores.runs.get(run.runId);
+          if (current && this.tellsLateStop(current, event)) await this.purgeKept(current);
           return true;
         }
         // a bot that left on its own (not admitted, alone, the cap, a crash before a command) reaches `left` from any state
