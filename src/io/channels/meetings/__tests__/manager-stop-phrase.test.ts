@@ -1,8 +1,9 @@
 /**
  * Which chat messages stop a run, and what a stop does to it. A bot's notice tells people to type the stop phrase, so it
  * holds the phrase, and in a meeting with two bots each one reads the other's notices in the chat. Only a message that is
- * the phrase is a stop. The stop purges the run, or leaves and keeps, by the rule the run was sent with. A stop by which
- * the platform revoked what the run took deletes it under either rule, whatever the run's state when the stop comes.
+ * the phrase is a stop. The stop purges the run, or leaves and keeps, by the rule the run was sent with, also when no
+ * report of the stop reached the manager and the bot's own leaving tells of it. A stop by which the platform revoked what
+ * the run took deletes it under either rule, whatever the run's state when the stop comes.
  */
 import { describe, it, expect, vi } from 'vitest';
 import { harness } from './manager-harness.js';
@@ -214,6 +215,80 @@ describe('what a stop does, by the rule the run was sent with', () => {
     expect(await h.manager.processProviderEvent('mock', stop)).toEqual({ accepted: true, applied: 1 });
     expect(await stateOf(h, runId)).toBe('leaving');
     expect(h.provider.commands.get(runId)?.slice(1)).toEqual(STOP_COMMANDS);
+  });
+});
+
+describe('a stop whose own report never reached the manager, its host away while the worker posted it', () => {
+  const LEFT = { reason: 'stopped_by_participant' as const, seconds: 30 };
+
+  /** A run in the call that has heard one sentence. */
+  async function heard(h: Harness, sending: Partial<SendBotRequest>): Promise<string> {
+    const runId = await joined(h, 'Dana', sending);
+    await h.manager.transcriptSink(runId).appendNext({ runId, at: 1, text: 'said before the stop' });
+    return runId;
+  }
+
+  /** The words the stores hold of a run. */
+  async function wordsOf(h: Harness, runId: string): Promise<string[]> {
+    return (await h.stores.transcript.read(runId, 0)).map((turn) => turn.text);
+  }
+
+  it("purges the run its bot left on it, under 'purge' and with no rule, whatever its Keep", async () => {
+    for (const rule of [{ onParticipantStop: 'purge' as const }, {}]) {
+      for (const keep of ['account', 'none'] as const) {
+        const hooked: string[] = [];
+        const h = harness({ purgeHooks: [async (runId) => void hooked.push(runId)] });
+        const runId = await heard(h, { keep, ...rule });
+        await h.report(runId, 'left', LEFT);
+        expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', reason: 'stopped_by_participant', botName: '', purgedAt: expect.any(Number) });
+        expect(await wordsOf(h, runId)).toEqual([]);
+        expect(hooked).toEqual([runId]);
+        expect(h.seen.map((e) => e.type).slice(-3)).toEqual(['bot:left', 'bot:purged', 'bot:done']);
+      }
+    }
+  });
+
+  it("keeps a run sent with 'leave', and one its host told to leave with that reason", async () => {
+    const leaves = harness();
+    const kept = await heard(leaves, { keep: 'account', onParticipantStop: 'leave' });
+    await leaves.report(kept, 'left', LEFT);
+    expect(await leaves.stores.runs.get(kept)).toMatchObject({ state: 'done', botName: "Dana's notes" });
+    expect(await wordsOf(leaves, kept)).toEqual(['said before the stop']);
+    const told = harness();
+    const runId = await heard(told, { keep: 'account' });
+    await told.manager.leaveBot(runId, 'stopped_by_participant');
+    const left = mockEventContext(runId, 'left', LEFT, told.clock.now(), told.provider.tokenOf(runId));
+    expect(await told.manager.processProviderEvent('mock', left)).toEqual({ accepted: true, applied: 1 });
+    // the worker posts the report again: the run is over as its host ended it
+    expect(await told.manager.processProviderEvent('mock', left)).toEqual({ accepted: true, applied: 0 });
+    expect(await wordsOf(told, runId)).toEqual(['said before the stop']);
+  });
+
+  it("deletes what a run kept that was over before the stop's report came, once, and leaves one sent with 'leave' and one its bot left another way", async () => {
+    const late = [['left', LEFT], ['stop_command', { sender: 'Sam' }]] as const;
+    for (const [type, data] of late) {
+      const h = harness();
+      const runId = await heard(h, { keep: 'account' });
+      // the worker was not heard from, and the run ended without its bot's word
+      await h.report(runId, 'crashed', { seconds: 30 });
+      expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', reason: 'crashed' });
+      h.clock.advance(1_000);
+      expect(await h.report(runId, 'left', { reason: 'ended', seconds: 30 }), 'left another way').toEqual({ accepted: true, applied: 0 });
+      expect(await wordsOf(h, runId)).toEqual(['said before the stop']);
+      h.clock.advance(1_000);
+      expect(await h.report(runId, type, data), type).toEqual({ accepted: true, applied: 1 });
+      expect(await wordsOf(h, runId), type).toEqual([]);
+      expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+      expect(h.provider.deleted).toEqual([runId]);
+      h.clock.advance(1_000);
+      expect(await h.report(runId, type, data), `${type} again`).toEqual({ accepted: true, applied: 0 });
+      const leaves = harness();
+      const kept = await heard(leaves, { keep: 'account', onParticipantStop: 'leave' });
+      await leaves.report(kept, 'crashed', { seconds: 30 });
+      leaves.clock.advance(1_000);
+      expect(await leaves.report(kept, type, data), `${type} under leave`).toEqual({ accepted: true, applied: 0 });
+      expect(await wordsOf(leaves, kept), type).toEqual(['said before the stop']);
+    }
   });
 });
 
