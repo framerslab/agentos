@@ -1298,12 +1298,16 @@ export class MeetingManager {
   /**
    * The report applied to its run as `apply` read it, whatever became of the report's supplier totals: true when it
    * applied, `'taken'` when its event was stored and delivered though it applied nothing (a usage report no later than
-   * the last one taken), false otherwise. A run that is over takes one report alone, the stop by which its platform
-   * revoked what it took (`purgeRevoked`); its event is not stored, as no content report of a run behind the fence is.
+   * the last one taken), false otherwise. A run that is over takes two reports, the stop by which its platform revoked
+   * what it took (`purgeRevoked`) and a participant's stop that comes late to a run whose rule purges (`tellsLateStop`);
+   * the event of neither is stored, as no content report of a run behind the fence is.
    */
   private async applyReport(run: MeetingRunRecord | undefined, event: NormalizedMeetingEvent): Promise<boolean | 'taken'> {
     if (!run) return false;
-    if (TERMINAL_RUN_STATES.has(run.state)) return this.isRevoked(event) ? this.purgeRevoked(run) : false;
+    if (TERMINAL_RUN_STATES.has(run.state)) {
+      if (this.isRevoked(event)) return this.purgeRevoked(run);
+      return this.tellsLateStop(run, event) ? this.purgeKept(run) : false;
+    }
     // a funded run's report of running work is taken only while its own funding holds, and a refusal stops the run
     // instead; a run on its way out still reports its last usage
     if (run.funding && ['usage', 'monitor_heartbeat', 'capture_started'].includes(event.type) && !['left', 'leaving', 'purging'].includes(run.state)) {
@@ -1430,6 +1434,15 @@ export class MeetingManager {
           await this.stores.runs.update(run.runId, { leftAt: run.leftAt ?? event.at, reason, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds) });
           return true;
         }
+        if (this.leftOnUnreportedStop(run, event)) {
+          // the fence and the leaving are one write, so a manager that stops after it leaves a purge to be taken up, never
+          // a run to be completed and kept
+          await this.purge(run, 'stopped_by_participant', { leftAt: event.at, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds) });
+          // a run that ended for another reason since it was read above is past the fence: the word of the stop deletes what it kept
+          const current = await this.stores.runs.get(run.runId);
+          if (current && this.tellsLateStop(current, event)) await this.purgeKept(current);
+          return true;
+        }
         // a bot that left on its own (not admitted, alone, the cap, a crash before a command) reaches `left` from any state
         // after dispatch, with its own reason; the total it gives never lowers one its usage reports gave
         const left = await this.move(run, 'left', { leftAt: event.at, reason, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds), cleanupPending: true }, 'bot:left', event.data?.message === undefined ? { reason } : { reason, message: event.data.message }, event);
@@ -1480,6 +1493,27 @@ export class MeetingManager {
   /** Whether a report is the stop by which the platform revoked what the run took: a `stop_command` whose `data.revoked` is true. */
   private isRevoked(event: NormalizedMeetingEvent): boolean {
     return event.type === 'stop_command' && event.data?.revoked === true;
+  }
+
+  /**
+   * Whether a `left` report is the first the manager hears of a participant's stop that purges its run: the bot left on the
+   * stop, and the run holds no reason of its own, so nobody had told the bot to leave. A worker posts the stop before the
+   * bot leaves, and lets go of a post that keeps failing while the host is away. A run sent with `leave` ends as its
+   * owner's leave ends it, and so does one the host itself had leave with that reason, a cancel during its dispatch among
+   * them.
+   */
+  private leftOnUnreportedStop(run: MeetingRunRecord, event: NormalizedMeetingEvent): boolean {
+    return run.reason === undefined && event.data?.reason === 'stopped_by_participant' && run.onParticipantStop !== 'leave';
+  }
+
+  /**
+   * Whether a report tells of a participant's stop of a run that ended for another reason before the report came, and
+   * whose rule purges: the stop command itself, or the bot's leaving on it. The run ended as `crashed`, say, while its
+   * worker could not reach the host. The stop phrase in the chat is not among them, since a run that is over holds none.
+   */
+  private tellsLateStop(run: MeetingRunRecord, event: NormalizedMeetingEvent): boolean {
+    if (run.state !== 'done' || run.reason === 'stopped_by_participant' || run.onParticipantStop === 'leave' || run.purgedAt !== undefined) return false;
+    return event.type === 'stop_command' || (event.type === 'left' && event.data?.reason === 'stopped_by_participant');
   }
 
   /**
@@ -1977,11 +2011,14 @@ export class MeetingManager {
 
   // ── The purge sequence ──
 
-  /** (a) the fence; (b) the purge, each step retried until it resolves; (c) the content-free record. */
-  private async purge(run: MeetingRunRecord, reason: MeetingLeaveReason): Promise<void> {
+  /**
+   * (a) the fence; (b) the purge, each step retried until it resolves; (c) the content-free record. With `left`, the end of
+   * a bot that has gone is written with the fence, and nothing is sent to it.
+   */
+  private async purge(run: MeetingRunRecord, reason: MeetingLeaveReason, left?: Pick<MeetingRunRecord, 'leftAt' | 'reportedSeconds'>): Promise<void> {
     if (run.state !== 'purging') {
       // a bot that may be out is told to leave below: the kill's deadline goes on the run with the fence, before the commands
-      const fenced = await this.stores.runs.update(run.runId, { state: 'purging', reason, ...(run.dispatch ? { leaveCommandedAt: this.now() } : {}) }, PURGEABLE_STATES);
+      const fenced = await this.stores.runs.update(run.runId, { state: 'purging', reason, ...(run.dispatch && !left ? { leaveCommandedAt: this.now() } : {}), ...left }, PURGEABLE_STATES);
       if (!fenced) return;
       await this.stores.transcript.fence(run.runId);
       await this.stores.events.fence(run.runId);
