@@ -1317,6 +1317,27 @@ describe('the completion hook', () => {
     expect(order).toEqual(['deleted', 'saved', 'deleted']);
   });
 
+  it('has what it saved after the purge deleted when its process stops before it returns', async () => {
+    const order: string[] = [];
+    const h = harness({ beforeComplete: async () => undefined, purgeHooks: [async () => void order.push('deleted')] });
+    const runId = await heard(h, 'account');
+    // the claim of another process, whose step is at work on the run and saves what it makes as it goes
+    await h.stores.runs.update(runId, { completionHookClaimedAt: h.clock.now() });
+    await h.report(runId, 'left', { reason: 'ended', seconds: 120 });
+    await h.report(runId, 'stop_command', { revoked: true });
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+    order.push('saved'); // and then that process stops: the step never returns, and nothing says that it saved something
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    expect(h.seen.filter((e) => e.type === 'bot:purged' || e.type === 'bot:done').map((e) => e.type)).toEqual(['bot:purged', 'bot:done']);
+  });
+
   it('keeps what it saved when it returns to a run that another cleanup completed and nobody deleted', async () => {
     const { h, runId, order, release, ended } = await outlived();
     h.clock.advance(COMPLETION_HOOK_LEASE_MS);
