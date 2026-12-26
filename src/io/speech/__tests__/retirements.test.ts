@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { SPEECH_RETIREMENTS, assertSpeechAvailable } from '../retirements.js';
 describe('versioned speech retirement policy', () => {
   it('records source-backed deadlines and forbids retiring providers in hosted selection', () => {
-    expect(SPEECH_RETIREMENTS).toHaveLength(5);
+    expect(SPEECH_RETIREMENTS).toHaveLength(6);
     expect(SPEECH_RETIREMENTS[0]!.shutdownAt).toBe('2026-11-13T05:01:00Z');
     for (const row of SPEECH_RETIREMENTS) {
       expect(row.source.startsWith('https://')).toBe(true);
@@ -21,11 +21,42 @@ describe('versioned speech retirement policy', () => {
       readFileSync(new URL('../providers/OpenAITextToSpeechProvider.ts', import.meta.url), 'utf8'),
       readFileSync(new URL('../providerCatalog.ts', import.meta.url), 'utf8'),
       readFileSync(new URL('../../voice-pipeline/env-constructor.ts', import.meta.url), 'utf8'),
+      readFileSync(new URL('../../voice-pipeline/providers/OpenAIBatchTTS.ts', import.meta.url), 'utf8'),
+      readFileSync(new URL('../providers/OpenAIRealtimeTextToSpeechProvider.ts', import.meta.url), 'utf8'),
+      readFileSync(new URL('../../voice-pipeline/providers/OpenAIRealtimeBatchTTS.ts', import.meta.url), 'utf8'),
     ];
     for (const row of SPEECH_RETIREMENTS) {
       if (now < Date.parse(row.shutdownAt) - 30 * 86400000) continue;
       if (row.providerId === 'hume') expect(sources[3]).not.toMatch(/if\s*\(humeKey\)\s*\{/);
       else for (const source of sources) expect(source).not.toMatch(new RegExp(`(?:\\?\\?|defaultModel:)\\s*['"]${row.modelId}['"]`));
     }
+  });
+  it('lists the alias gpt-4o-mini-tts beside its dated snapshots, for the same day', () => {
+    const shutdown = Date.parse('2027-01-06T00:00:00Z');
+    const openai = SPEECH_RETIREMENTS.filter((row) => row.providerId === 'openai');
+    expect(openai.map((row) => row.modelId)).toEqual([
+      'tts-1',
+      'tts-1-hd',
+      'gpt-4o-mini-tts',
+      'gpt-4o-mini-tts-2025-03-20',
+      'gpt-4o-mini-tts-2025-12-15',
+    ]);
+    const alias = openai.find((row) => row.modelId === 'gpt-4o-mini-tts');
+    expect(alias).toEqual({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini-tts',
+      shutdownAt: '2027-01-06T00:00:00Z',
+      source: 'https://developers.openai.com/api/docs/deprecations.md',
+      replacement: 'gpt-realtime-2.1-mini',
+      replacementProtocol: 'realtime',
+    });
+    // A model a host names itself is served until the day, and refused from it.
+    expect(() => assertSpeechAvailable('openai', 'gpt-4o-mini-tts', shutdown - 1, 'provider')).not.toThrow();
+    expect(() => assertSpeechAvailable('openai', 'gpt-4o-mini-tts', shutdown, 'provider')).toThrow('retirement');
+    expect(() => assertSpeechAvailable('openai', 'gpt-4o-mini-tts', shutdown + 86400000, 'provider')).toThrow('retirement');
+    // As a default it is refused at once.
+    expect(() => assertSpeechAvailable('openai', 'gpt-4o-mini-tts', shutdown - 1, 'provider', 'default')).toThrow('retirement');
+    // The replacement is no row.
+    expect(() => assertSpeechAvailable('openai', 'gpt-realtime-2.1-mini', shutdown + 86400000, 'provider', 'default')).not.toThrow();
   });
 });

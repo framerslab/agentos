@@ -6,6 +6,10 @@ import { OpenAITextToSpeechProvider } from '../providers/OpenAITextToSpeechProvi
  * Every model OpenAI's /v1/audio/speech takes (tts-1, tts-1-hd, gpt-4o-mini-tts)
  * shuts down on 2027-01-06, so neither the runtime nor the provider names one by
  * itself: the host names it, and a synthesis with none is refused before any request.
+ *
+ * With no OPENAI_TTS_DEFAULT_MODEL the runtime's default speech provider is
+ * openai-realtime (openai-speech-default.test.ts), so the tests of openai-tts with
+ * no model named open their session on it by id.
  */
 type FetchStub = Mock<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>;
 
@@ -20,8 +24,8 @@ describe('OpenAI TTS model choice', () => {
     vi.stubGlobal('fetch', fetchStub);
     return fetchStub;
   };
-  const sessionFor = (env: Record<string, string>) => {
-    const session = new SpeechRuntime({ env }).createSession();
+  const sessionFor = (env: Record<string, string>, ttsProviderId?: string) => {
+    const session = new SpeechRuntime({ env }).createSession(ttsProviderId ? { ttsProviderId } : {});
     const errors: unknown[] = [];
     session.on('error', (event) => errors.push(event));
     return { session, errors };
@@ -31,9 +35,9 @@ describe('OpenAI TTS model choice', () => {
     vi.unstubAllGlobals();
   });
 
-  it('a runtime with only OPENAI_API_KEY refuses to speak through OpenAI TTS before any request', async () => {
+  it('openai-tts in a runtime with only OPENAI_API_KEY refuses to speak before any request', async () => {
     const fetchStub = stubFetch();
-    const { session, errors } = sessionFor({ OPENAI_API_KEY: 'fixture' });
+    const { session, errors } = sessionFor({ OPENAI_API_KEY: 'fixture' }, 'openai-tts');
 
     await expect(session.speak('hello')).rejects.toThrow(/OPENAI_TTS_DEFAULT_MODEL/);
     expect(speechRequests(fetchStub)).toHaveLength(0);
@@ -50,9 +54,9 @@ describe('OpenAI TTS model choice', () => {
     expect(result.usage?.modelUsed).toBe('tts-1-hd');
   });
 
-  it('sends the model a call names when the runtime names none', async () => {
+  it('openai-tts sends the model a call names when the runtime names none', async () => {
     const fetchStub = stubFetch();
-    const { session } = sessionFor({ OPENAI_API_KEY: 'fixture' });
+    const { session } = sessionFor({ OPENAI_API_KEY: 'fixture' }, 'openai-tts');
 
     await session.speak('hello', { model: 'gpt-4o-mini-tts' });
     expect(sentModel(fetchStub)).toBe('gpt-4o-mini-tts');

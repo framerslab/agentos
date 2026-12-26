@@ -51,6 +51,7 @@ AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
 | `OpenAITextToSpeechProvider` and `OpenAIBatchTTS` | Speech synthesis |
 | `OpenAIWhisperSpeechToTextProvider` and `OpenAIWhisperBatchSTT` | File and batch transcription, including chunked Whisper adapters |
 | `OpenAIRealtimeTTS` and `OpenAIRealtimeTranscriptionSTT` | Realtime speech synthesis and transcription |
+| `OpenAIRealtimeBatchTTS` and `OpenAIRealtimeTextToSpeechProvider` | One-shot speech synthesis through the Realtime API, one session a call |
 
 Chat pools probe failed keys before returning them to rotation. The other OpenAI pools return failed keys after the pool's cooldown or recheck delay. The standalone `probeProviderKey()` diagnostic takes one key per call.
 

@@ -104,6 +104,51 @@ export interface OpenAIRealtimeReplyTranscript {
    * folded alone) when it has none. A reply with no transcript does not match.
    */
   verdict: SpokenMatch;
+  /** The reply's token counts, when its `response.done` reported any. */
+  usage?: OpenAIRealtimeReplyUsage;
+}
+
+/**
+ * The token counts of a reply, as its `response.done` reports them in `response.usage`
+ * (https://developers.openai.com/api/reference/resources/realtime/server-events). OpenAI bills a Realtime reply by
+ * them. A count the server left out is unset.
+ */
+export interface OpenAIRealtimeReplyUsage {
+  /** `input_token_details.text_tokens`: the text tokens read as input, which hold the reply's instructions and its text. */
+  inputTextTokens?: number;
+  /** `output_token_details.text_tokens`: the text tokens of the reply's output. */
+  outputTextTokens?: number;
+  /** `output_token_details.audio_tokens`: the audio tokens of the reply's output, its speech. */
+  outputAudioTokens?: number;
+}
+
+/** A reply's `response.usage`, as the server sends it. */
+interface RealtimeUsage {
+  input_token_details?: { text_tokens?: unknown } | null;
+  output_token_details?: { text_tokens?: unknown; audio_tokens?: unknown } | null;
+}
+
+/** A token count: a whole number from zero up; anything else is no count. */
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Reads a reply's token counts.
+ *
+ * @param usage - The `response.usage` of a `response.done`.
+ * @returns The counts the server reported, or `undefined` when it reported none.
+ */
+function replyUsage(usage: RealtimeUsage | null | undefined): OpenAIRealtimeReplyUsage | undefined {
+  if (!usage || typeof usage !== 'object') return undefined;
+  const read: OpenAIRealtimeReplyUsage = {};
+  const inputText = tokenCount(usage.input_token_details?.text_tokens);
+  const outputText = tokenCount(usage.output_token_details?.text_tokens);
+  const outputAudio = tokenCount(usage.output_token_details?.audio_tokens);
+  if (inputText !== undefined) read.inputTextTokens = inputText;
+  if (outputText !== undefined) read.outputTextTokens = outputText;
+  if (outputAudio !== undefined) read.outputAudioTokens = outputAudio;
+  return Object.keys(read).length > 0 ? read : undefined;
 }
 
 /** The fields of a Realtime server event the session reads. */
@@ -121,6 +166,7 @@ interface RealtimeServerEvent {
     status?: string;
     status_details?: { error?: { message?: string } } | null;
     metadata?: { tag?: string } | null;
+    usage?: RealtimeUsage | null;
   };
   error?: { code?: string; message?: string; event_id?: string | null };
 }
@@ -487,15 +533,17 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
   }
 
   /**
-   * Emits a reply's transcript and its verdict, for a session opened with `outputTranscript`. A listener that throws is
-   * reported as a `'warning'`, and the reply ends as it would have.
+   * Emits a reply's transcript, its verdict and the token counts its `response.done` reported, for a session opened with
+   * `outputTranscript`. A listener that throws is reported as a `'warning'`, and the reply ends as it would have.
    */
-  private emitTranscript(request: SpeechRequest): void {
+  private emitTranscript(request: SpeechRequest, done: RealtimeServerEvent): void {
     const transcript = [...(request.transcript?.values() ?? [])].join(' ');
+    const usage = replyUsage(done.response?.usage);
     const reply: OpenAIRealtimeReplyTranscript = {
       text: request.text,
       transcript,
       verdict: spokenMatch(request.text, transcript, this.sessionConfig.language ?? 'und'),
+      ...(usage ? { usage } : {}),
     };
     try {
       this.emit('reply_transcript', reply);
@@ -518,7 +566,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
     if (this.config.outputTranscript) {
       this.endingReply = true;
       try {
-        this.emitTranscript(request);
+        this.emitTranscript(request, msg);
       } finally {
         this.endingReply = false;
       }

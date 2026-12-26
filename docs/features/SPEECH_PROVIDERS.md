@@ -23,8 +23,8 @@ Set the environment variables for the providers you want, then build a `SpeechRu
 ```typescript
 import { SpeechRuntime } from '@framers/agentos/speech';
 
-// Builds, and registers in its resolver: OpenAI Whisper and OpenAI TTS when
-// OPENAI_API_KEY is set, ElevenLabs when ELEVENLABS_API_KEY is set, Deepgram batch
+// Builds, and registers in its resolver: OpenAI Whisper, OpenAI Realtime TTS and
+// OpenAI TTS when OPENAI_API_KEY is set, ElevenLabs when ELEVENLABS_API_KEY is set, Deepgram batch
 // STT and Deepgram Aura TTS when DEEPGRAM_API_KEY is set, AssemblyAI when
 // ASSEMBLYAI_API_KEY is set, Azure Speech STT and TTS when AZURE_SPEECH_KEY and
 // AZURE_SPEECH_REGION are set, and AgentOS Adaptive VAD.
@@ -45,7 +45,7 @@ const wakeWord = runtime.resolver.resolveWakeWord(); // null if none configured
 
 ## OpenAI key lists
 
-Every OpenAI client in AgentOS accepts a comma-separated `OPENAI_API_KEY`. The speech clients are OpenAI TTS, OpenAI batch TTS, OpenAI Realtime TTS, OpenAI Whisper and its chunked adapter, OpenAI Whisper batch STT, and OpenAI Realtime transcription.
+Every OpenAI client in AgentOS accepts a comma-separated `OPENAI_API_KEY`. The speech clients are OpenAI TTS, OpenAI batch TTS, OpenAI Realtime TTS and the two one-shot providers built on it (`OpenAIRealtimeBatchTTS` and `openai-realtime` in `SpeechRuntime`), OpenAI Whisper and its chunked adapter, OpenAI Whisper batch STT, and OpenAI Realtime transcription.
 
 ```dotenv
 OPENAI_API_KEY=<credited key>,<paid key>
@@ -119,7 +119,7 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 |---|---|---|---|---|---|---|
 | `openai-tts` | OpenAI TTS | `OPENAI_API_KEY` | No | Yes | cloud, tts | — |
 | `openai-streaming-tts` | OpenAI Streaming TTS | `OPENAI_API_KEY` | No | Yes | streaming, sentence-chunking | Pack |
-| `openai-realtime` | OpenAI Realtime TTS | `OPENAI_API_KEY` | No | Yes | streaming, WebSocket | Core |
+| `openai-realtime` | OpenAI Realtime TTS | `OPENAI_API_KEY` | No | Yes | streaming, WebSocket; one WAV clip a call in `SpeechRuntime` | Core |
 | `elevenlabs` | ElevenLabs | `ELEVENLABS_API_KEY` | No | Yes | cloud, tts, voice-cloning | Pack |
 | `elevenlabs-streaming-tts` | ElevenLabs Streaming TTS | `ELEVENLABS_API_KEY` | No | Yes | streaming, WebSocket, continuation hints | Core |
 | `deepgram-aura` | Deepgram Aura | `DEEPGRAM_API_KEY` | No | Yes | streaming synthesis | Core |
@@ -134,25 +134,81 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 | `bark` | Bark | — | Yes | No | local, tts _(unavailable)_ | — |
 | `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable)_ | — |
 
-#### OpenAI TTS model
+#### OpenAI speech: which provider a host gets
 
-`openai-tts` ([`OpenAITextToSpeechProvider`](https://github.com/framerslab/agentos/blob/master/src/io/speech/providers/OpenAITextToSpeechProvider.ts)) calls OpenAI's `/v1/audio/speech`. Every model that endpoint takes (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) shuts down on 6 January 2027, and OpenAI's named replacement, `gpt-realtime-2.1-mini`, runs only on the Realtime API, which `openai-realtime` (`OpenAIRealtimeTTS`) speaks through. AgentOS names no speech-endpoint model by itself; the host names one:
+OpenAI shuts down every model its `/v1/audio/speech` endpoint takes (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) on 6 January 2027 ([OpenAI's deprecations page](https://developers.openai.com/api/docs/deprecations)). The replacement it names, `gpt-realtime-2.1-mini`, is not served on that endpoint: it speaks only through the Realtime API. `SpeechRuntime` registers two OpenAI speech providers when `OPENAI_API_KEY` is set:
+
+| Provider | Class | Speaks through | Model | Returns |
+|---|---|---|---|---|
+| `openai-realtime` | [`OpenAIRealtimeTextToSpeechProvider`](https://github.com/framerslab/agentos/blob/master/src/io/speech/providers/OpenAIRealtimeTextToSpeechProvider.ts) | the Realtime API | `OPENAI_REALTIME_TTS_MODEL`, default `gpt-realtime-2.1-mini` | WAV |
+| `openai-tts` | [`OpenAITextToSpeechProvider`](https://github.com/framerslab/agentos/blob/master/src/io/speech/providers/OpenAITextToSpeechProvider.ts) | `/v1/audio/speech` | `OPENAI_TTS_DEFAULT_MODEL`, no default | the format a call asks for, mp3 when it asks for none |
+
+One variable decides which of the two a host gets when it names no provider:
+
+- `OPENAI_TTS_DEFAULT_MODEL` unset: `openai-realtime`. It registers ahead of `openai-tts`, which refuses every call that names no model.
+- `OPENAI_TTS_DEFAULT_MODEL` set: `openai-tts`, which sends that model. `openai-realtime` registers after every other provider, and a session reaches it by id.
+
+ElevenLabs, Deepgram and the other providers follow the OpenAI default in both cases, in the order they had. `getDefaultSpeechProviderId('tts', env)` returns the same id.
 
 ```dotenv
 OPENAI_API_KEY=<key>
-# The model SpeechRuntime's openai-tts sends when a call names none.
+# The Realtime model openai-realtime speaks with. Default: gpt-realtime-2.1-mini.
+OPENAI_REALTIME_TTS_MODEL=gpt-realtime-2.1-mini
+# The voice of a call that names none, for both providers. openai-realtime maps it to a Realtime voice.
+OPENAI_TTS_DEFAULT_VOICE=nova
+```
+
+```typescript
+const runtime = new SpeechRuntime({ env: process.env });
+
+// With OPENAI_TTS_DEFAULT_MODEL unset this speaks through openai-realtime.
+const clip = await runtime.createSession().speak('Hello there.');
+clip.mimeType; // 'audio/wav'
+
+// By id, whatever the default is.
+await runtime.createSession({ ttsProviderId: 'openai-realtime' }).speak('Hello there.');
+```
+
+What `openai-realtime` returns:
+
+- **A WAV file.** 16-bit mono PCM at 24 kHz behind a 44-byte RIFF header. `mimeType` is `audio/wav` whatever `outputFormat` a call names.
+- **A Realtime voice.** The Realtime voices are `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin` and `cedar` ([voice options](https://developers.openai.com/api/docs/guides/realtime-conversations#voice-options), read 24 December 2026). `nova`, `onyx` and `fable`, which the speech endpoint has and the Realtime API lacks, read as `marin`, `cedar` and `ballad`. Any other id, such as another vendor's voice passed down a fallback chain, reads as `marin`. `voiceUsed` names the voice sent.
+- **The provider's model.** A call's `model` is not sent, since another provider's model can reach this one down a fallback chain. `usage.modelUsed` names the model that spoke.
+- **No speed, pitch or volume.** The Realtime session has no control for them.
+- **What was spoken.** OpenAI does not promise an exact reading: "The generated speech may not match your text word for word. If you need an exact reading, compare the complete recording with the source text." ([deprecations page](https://developers.openai.com/api/docs/deprecations)). `providerResponse.spoken` holds the model's own transcript of the clip and a verdict. `verdict.match` is true when every word of the text was read and no other; otherwise `verdict.ratio` is the share of words the transcript and the text hold in common, in order. A reply that shares under half of the words throws, so a fallback chain moves to its next provider. A call's `languageCode` is read for this check, so "3" compares with "three".
+- **Token counts.** OpenAI prices Realtime speech by audio token: 20 US dollars per million audio output tokens for `gpt-realtime-2.1-mini` ([pricing](https://developers.openai.com/api/docs/pricing), read 24 December 2026). `usage.audioTokens` and `usage.textTokens` carry the counts OpenAI reports for the reply.
+
+```typescript
+import type { OpenAIRealtimeSpeechResponse } from '@framers/agentos/speech';
+
+const clip = await runtime.createSession().speak('The code is 4 7 1 9.', { languageCode: 'en' });
+const { spoken } = clip.providerResponse as OpenAIRealtimeSpeechResponse;
+if (!spoken?.verdict.match) {
+  // The clip reads part of the text: play it once, and store nothing under the text.
+}
+```
+
+Outside `SpeechRuntime`, [`OpenAIRealtimeBatchTTS`](./VOICE_PIPELINE.md#one-shot-speech-on-openais-realtime-api) is the same path as an `IBatchTTS`, with PCM output and an `encode` option for mp3 and opus.
+
+#### OpenAI TTS model
+
+`openai-tts` calls OpenAI's `/v1/audio/speech`. AgentOS names no speech-endpoint model by itself; the host names one, and can use it until 6 January 2027:
+
+```dotenv
+OPENAI_API_KEY=<key>
+# The model SpeechRuntime's openai-tts sends when a call names none. Setting it makes openai-tts the default.
 OPENAI_TTS_DEFAULT_MODEL=tts-1-hd
 ```
 
 ```typescript
-// A call's model wins over the provider's.
-await session.speak('Hello', { model: 'gpt-4o-mini-tts' });
+// A call's model wins over the provider's. With OPENAI_TTS_DEFAULT_MODEL unset, name the provider.
+await runtime.createSession({ ttsProviderId: 'openai-tts' }).speak('Hello', { model: 'gpt-4o-mini-tts' });
 
 // Built directly, the provider takes the model SpeechRuntime fills from OPENAI_TTS_DEFAULT_MODEL.
 const tts = new OpenAITextToSpeechProvider({ apiKey: process.env.OPENAI_API_KEY!, model: 'tts-1' });
 ```
 
-With no model in the call and none on the provider, `synthesize()` throws before sending any request, and its message names these three settings. `SpeechRuntime` still registers `openai-tts` whenever `OPENAI_API_KEY` is set, so listing its voices and resolving it by id work without a model. `OPENAI_TTS_DEFAULT_VOICE` sets its voice (default `nova`). The shutdown dates AgentOS checks speech choices against are in [`retirements.ts`](https://github.com/framerslab/agentos/blob/master/src/io/speech/retirements.ts).
+With no model in the call and none on the provider, `synthesize()` throws before sending any request, and its message names these three settings. `SpeechRuntime` registers `openai-tts` whenever `OPENAI_API_KEY` is set, so listing its voices and resolving it by id work without a model. `OPENAI_TTS_DEFAULT_VOICE` sets its voice (default `nova`). The shutdown dates AgentOS checks speech choices against are in [`retirements.ts`](https://github.com/framerslab/agentos/blob/master/src/io/speech/retirements.ts), which lists `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` and its two dated snapshots.
 
 #### Deepgram key rotation
 

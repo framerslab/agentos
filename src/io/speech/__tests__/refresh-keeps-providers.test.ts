@@ -17,7 +17,8 @@ describe('SpeechProviderResolver.refresh and provider instances', () => {
     const tts = runtime.getTTS();
     const vad = runtime.resolver.resolveVAD();
     expect(stt?.id).toBe('openai-whisper');
-    expect(tts?.id).toBe('openai-tts');
+    // With no OPENAI_TTS_DEFAULT_MODEL the OpenAI speech provider a host gets is openai-realtime.
+    expect(tts?.id).toBe('openai-realtime');
     expect(vad.id).toBe('agentos-adaptive-vad');
 
     await runtime.resolver.refresh();
