@@ -1,7 +1,7 @@
 # Guardrails Usage Guide
 
 :::tip See also
-For creating custom guardrails, see [Creating Custom Guardrails](./CREATING_GUARDRAILS.md). For the underlying safety primitives, see [Safety Primitives](./SAFETY_PRIMITIVES.md).
+For the official Framers Lab, Inc. framework-agnostic `GUARDS.md` policy specification and standalone streaming middleware (`createGuardPipeline`, `guardStream`, `createPiiGuard`, `createPremiseGuard`), see [`GUARDS.md`](../../GUARDS.md) and [https://agentos.sh/guards/](https://agentos.sh/guards/). For creating custom guardrails, see [Creating Custom Guardrails](./CREATING_GUARDRAILS.md). For the underlying safety primitives, see [Safety Primitives](./SAFETY_PRIMITIVES.md).
 :::
 
 Guardrails are safety mechanisms that intercept and evaluate content before it enters or exits the AgentOS pipeline. They enable content filtering, PII redaction, policy enforcement, and mid-stream decision overrides.

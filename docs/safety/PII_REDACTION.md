@@ -20,7 +20,9 @@ keywords:
 
 # PII Redaction (and PHI scrubbing)
 
-`@framers/agentos-ext-pii-redaction` is the guardrail that scans every message flowing through an agent for personally identifiable information and redacts matches before the message reaches downstream tools, the LLM, or storage. It ships as an optional npm package outside the core runtime so the BERT-based NER model never enters the dependency graph for agents that do not need it.
+> **Zero-dependency standalone Tier-0 PII, PHI, and coding-agent secret redaction:** For framework-agnostic sub-millisecond deterministic redaction (`35` built-in categories, coding-diff false-positive immunity, bounded-lookahead `guardStream()` across arbitrary SSE splits, and scoped reversible tool vaults) with zero NER weights, import `createPiiGuard()`, `redactPii()`, `guardStream()`, and `createGuardPipeline()` directly from `@framers/agentos/safety/guardrails`. See [`GUARDS.md`](../../GUARDS.md) and [https://agentos.sh/guards/](https://agentos.sh/guards/).
+
+`@framers/agentos-ext-pii-redaction` is the optional extension pack that adds local BERT NER and an optional LLM-judge tier (`PERSON`, `ORGANIZATION`, `LOCATION`, `MEDICAL_TERM`) on top of regex scanning so NER weights never enter the dependency graph for agents that do not need them.
 
 The package covers 18 entity categories including `SSN`, `CREDIT_CARD`, `EMAIL`, `PHONE`, `IBAN`, `PASSPORT`, `DRIVERS_LICENSE`, `GOV_ID`, `DATE_OF_BIRTH`, `API_KEY`, `AWS_KEY`, `CRYPTO_ADDRESS`, `PERSON`, `ORGANIZATION`, `LOCATION`, `MEDICAL_TERM`, and a catch-all `UNKNOWN_PII` bucket for spans the LLM judge or a custom denylist flag without a more specific label. Two more types, `STREET_ADDRESS` and `SOCIAL_HANDLE`, are detected only when `entityTypes` names them; `CONTACT_PII_ENTITY_TYPES` holds both.
 

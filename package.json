@@ -470,6 +470,12 @@
       "default": "./dist/safety/guardrails/index.js",
       "types": "./dist/safety/guardrails/index.d.ts"
     },
+    "./guards": {
+      "import": "./dist/safety/guardrails/browser.js",
+      "default": "./dist/safety/guardrails/browser.js",
+      "types": "./dist/safety/guardrails/browser.d.ts"
+    },
+    "./GUARDS.md": "./GUARDS.md",
     "./safety/guardrails/index": {
       "import": "./dist/safety/guardrails/index.js",
       "default": "./dist/safety/guardrails/index.js",
@@ -721,6 +727,7 @@
   "files": [
     "dist",
     "knowledge",
+    "GUARDS.md",
     "README.md",
     ".github/badges/tests.json"
   ],
