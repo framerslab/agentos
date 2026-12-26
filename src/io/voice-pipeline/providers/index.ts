@@ -127,3 +127,11 @@ export {
   type TTSProviderFailedEvent,
   type TTSProviderFailoverEvent,
 } from './StreamingTTSChain.js';
+export {
+  classifySpeechAccountRefusal,
+  fetchWithSpeechKeyFailover,
+  parseSpeechKeys,
+  type SpeechAccountProvider,
+  type SpeechBatchFailureDetails,
+  type SpeechKeyFailoverEvent,
+} from './speechKeyPool.js';

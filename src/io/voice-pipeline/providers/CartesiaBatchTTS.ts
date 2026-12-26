@@ -25,8 +25,7 @@
  */
 
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
-import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
-import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -34,6 +33,11 @@ import {
   type ProviderCapabilities,
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
+import {
+  fetchWithSpeechKeyFailover,
+  parseSpeechKeys,
+  type SpeechKeyFailoverEvent,
+} from './speechKeyPool.js';
 
 /** The only Cartesia-Version value the API accepts today. Pinned, not a knob. */
 export const CARTESIA_VERSION = '2026-03-01';
@@ -62,8 +66,10 @@ async function defaultCartesiaProbe(apiKey: string) {
 
 /** Configuration for the Cartesia batch TTS provider. */
 export interface CartesiaBatchTTSConfig {
-  /** Cartesia API key (`sk_car_…`). */
+  /** Cartesia API key (`sk_car_…`) or comma-separated key list. */
   apiKey: string;
+  /** Optional pool configuration or shared {@link ApiKeyPool} instance. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /** Default voice id. Cartesia voices are ids; there is no vendor default. */
   voiceId: string;
   /** Model identifier. @default 'sonic-3.6-2026-08-27' */
@@ -76,6 +82,10 @@ export interface CartesiaBatchTTSConfig {
   priority?: number;
   /** Optional capability overrides. */
   capabilities?: Partial<ProviderCapabilities>;
+  /** Injectable fetch transport for tests. */
+  fetchImpl?: typeof fetch;
+  /** Called with 1-based list slots (never any key) when an account is set aside. */
+  onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
   /** Injectable health probe for tests. */
   healthProbe?: (apiKey: string) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
 }
@@ -92,8 +102,9 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
   readonly priority: number;
   readonly capabilities: ProviderCapabilities;
 
-  /** API key pool for round-robin rotation and quota failover. */
+  /** API key pool for round-robin or ordered rotation and quota failover. */
   private readonly keyPool: ApiKeyPool;
+  private readonly parsedKeys: readonly string[];
 
   /** Default voice id when none is provided in the synthesis config. */
   private readonly voiceId: string;
@@ -106,17 +117,28 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
 
   /** Base URL for all API requests. */
   private readonly baseUrl: string;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
 
   /** Injectable health probe for tests. */
   private readonly healthProbe: NonNullable<CartesiaBatchTTSConfig['healthProbe']>;
 
   constructor(config: CartesiaBatchTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('cartesia'));
+    this.parsedKeys = parseSpeechKeys(config.apiKey);
+    this.keyPool =
+      config.keyPool instanceof ApiKeyPool
+        ? config.keyPool
+        : new ApiKeyPool(config.apiKey, {
+            ...keyPoolStrategyFromEnv('cartesia'),
+            ...(config.keyPool ?? {}),
+          });
     this.voiceId = config.voiceId;
     this.model = config.model ?? CARTESIA_DEFAULT_MODEL;
     this.pcmSampleRate = config.pcmSampleRate ?? 16000;
     this.baseUrl = config.baseUrl ?? 'https://api.cartesia.ai';
     this.priority = config.priority ?? 85;
+    this.fetchImpl = config.fetchImpl;
+    this.onKeyFailover = config.onKeyFailover;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
       streaming: false,
@@ -193,8 +215,10 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
       ...(config?.providerOptions ?? {}),
     };
 
+    const fetchFn = this.fetchImpl ?? fetch;
+
     const doFetch = (key: string) =>
-      fetch(`${this.baseUrl}/tts/bytes`, {
+      fetchFn(`${this.baseUrl}/tts/bytes`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${key}`,
@@ -202,26 +226,20 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
+        signal: config?.signal
+          ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
+          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       });
 
-    const key = this.keyPool.next();
-    let res = await doFetch(key);
-
-    if (!res.ok && this.keyPool.size > 1) {
-      const errBody = await res.text().catch(() => '');
-      if (isQuotaError(res.status, errBody)) {
-        this.keyPool.markExhausted(key);
-        res = await doFetch(this.keyPool.next());
-      } else {
-        throw new Error(`Cartesia TTS failed: ${res.status} ${errBody.slice(0, 200)}`);
-      }
-    }
-
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`Cartesia TTS failed: ${res.status} ${detail.slice(0, 200)}`);
-    }
+    const res = await fetchWithSpeechKeyFailover({
+      provider: 'cartesia',
+      pool: this.keyPool,
+      keys: this.parsedKeys,
+      signal: config?.signal,
+      send: doFetch,
+      formatError: (status, detail) => `Cartesia TTS failed: ${status} ${detail.slice(0, 200)}`,
+      onKeyFailover: this.onKeyFailover,
+    });
 
     const audio = Buffer.from(await res.arrayBuffer());
     const durationMs =
