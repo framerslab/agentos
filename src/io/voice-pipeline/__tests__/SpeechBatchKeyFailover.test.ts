@@ -246,6 +246,10 @@ describe('Batch speech ordered multi-key failover', () => {
     const pool = new ApiKeyPool(`${k1},${k2}`, { strategy: 'ordered', logger: silentPoolLogger });
     let sawSignalAborted = false;
     const seen: string[] = [];
+    let notifyStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
 
     const tts = new CartesiaBatchTTS({
       apiKey: `${k1},${k2}`,
@@ -262,11 +266,13 @@ describe('Batch speech ordered multi-key failover', () => {
             },
             { once: true },
           );
+          notifyStarted();
         })) as typeof fetch,
     });
 
     const controller = new AbortController();
     const pending = tts.synthesize('Cancel me', { signal: controller.signal });
+    await started;
     controller.abort(new DOMException('Caller cancelled', 'AbortError'));
     await expect(pending).rejects.toThrow(/Caller cancelled/);
     expect(sawSignalAborted).toBe(true);
@@ -292,6 +298,8 @@ describe('Batch speech ordered multi-key failover', () => {
 
     let finishConcurrentOk!: (r: Response) => void;
     let firstAttempt = true;
+    let refuseP1 = true;
+    const authUsed: string[] = [];
     const tts = new DeepgramAuraBatchTTS({
       apiKey: 'placeholder-ignored',
       keyPool: sharedPool,
@@ -299,13 +307,14 @@ describe('Batch speech ordered multi-key failover', () => {
       onKeyFailover: (e) => events.push(e),
       fetchImpl: ((_input, init) => {
         const auth = (init?.headers as Record<string, string>).Authorization;
+        authUsed.push(auth);
         if (auth === `Token ${p1}` && firstAttempt) {
           firstAttempt = false;
           return new Promise<Response>((resolve) => {
             finishConcurrentOk = resolve;
           });
         }
-        if (auth === `Token ${p1}`) return Promise.resolve(new Response('disabled', { status: 401 }));
+        if (refuseP1 && auth === `Token ${p1}`) return Promise.resolve(new Response('disabled', { status: 401 }));
         return Promise.resolve(mp3());
       }) as typeof fetch,
     });
@@ -325,11 +334,13 @@ describe('Batch speech ordered multi-key failover', () => {
 
     // Mark p2 and p3 failed too, advance past recheckMs so nextAfterProbes runs the recovery probe and re-admits p1.
     probeAnswer = 'ok';
+    refuseP1 = false;
     sharedPool.markFailed(p2, 'auth');
     sharedPool.markFailed(p3, 'auth');
     vi.setSystemTime(new Date('2026-12-26T01:00:31Z'));
     const recovered = await tts.synthesize('After probe');
     expect(recovered.audio.byteLength).toBe(4);
+    expect(authUsed.at(-1)).toBe(`Token ${p1}`);
     expect(sharedPool.snapshot()[0].status).toBe('ok');
   });
 
