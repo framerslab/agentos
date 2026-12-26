@@ -123,12 +123,52 @@ describe('Batch speech ordered multi-key failover', () => {
     });
     expect(seen).toEqual([`Bearer ${k1}`, `Bearer ${k1}`]);
 
+    responder = async () => new Response(JSON.stringify({ error: 'quota_exceeded' }), { status: 500 });
+    await expect(tts.synthesize('upstream 500 with quota_exceeded text')).rejects.toMatchObject({
+      status: 500,
+      quotaExhausted: false,
+      allKeysExhausted: false,
+    });
+    expect(seen).toEqual([`Bearer ${k1}`, `Bearer ${k1}`, `Bearer ${k1}`]);
+    expect(pool.snapshot()[0].status).toBe('ok');
+
     responder = async () => {
       throw new DOMException('Timed out', 'TimeoutError');
     };
     await expect(tts.synthesize('late line')).rejects.toThrow(/Timed out/);
-    expect(seen).toEqual([`Bearer ${k1}`, `Bearer ${k1}`, `Bearer ${k1}`]);
+    expect(seen).toEqual([`Bearer ${k1}`, `Bearer ${k1}`, `Bearer ${k1}`, `Bearer ${k1}`]);
     expect(events).toEqual([]);
+  });
+
+  it('interrupts pending pool readiness wait when caller signal aborts without cancelling shared load', async () => {
+    let resolveLoad!: (data: Record<string, never>) => void;
+    const loadPromise = new Promise<Record<string, never>>((resolve) => {
+      resolveLoad = resolve;
+    });
+    const pool = new ApiKeyPool('sk_car_ready_1,sk_car_ready_2', {
+      strategy: 'ordered',
+      logger: silentPoolLogger,
+      store: {
+        load: () => loadPromise,
+        save: async () => {},
+      },
+    });
+    const tts = new CartesiaBatchTTS({
+      apiKey: 'sk_car_ready_1,sk_car_ready_2',
+      keyPool: pool,
+      voiceId: 'v-ready',
+      fetchImpl: (async () => mp3()) as typeof fetch,
+    });
+
+    const controller = new AbortController();
+    const abortedCall = tts.synthesize('impatient caller', { signal: controller.signal });
+    controller.abort(new DOMException('Deadline exceeded', 'TimeoutError'));
+    await expect(abortedCall).rejects.toThrow(/Deadline exceeded/);
+
+    // Shared load finishes later and subsequent callers succeed normally.
+    resolveLoad({});
+    const ok = await tts.synthesize('patient caller');
+    expect(ok.audio.byteLength).toBe(4);
   });
 
   it('supports ElevenLabs outputFormat query, signal forwarding, and multi-key quota failover (401/429 quota_exceeded)', async () => {

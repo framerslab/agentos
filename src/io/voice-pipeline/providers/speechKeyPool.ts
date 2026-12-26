@@ -74,6 +74,9 @@ export function classifySpeechAccountRefusal(
     if (status === 403 && classifyKeyFailure(status, body) === 'auth') return 'auth';
     return null;
   }
+  if (status >= 500 || status === 400 || status === 404 || status === 422 || status === 429) {
+    return null;
+  }
   if (GENERIC_QUOTA_BODY_RE.test(body)) return 'quota';
   if (status === 401) return 'auth';
   if (status === 403 && classifyKeyFailure(status, body, provider === 'deepgram' ? 'deepgram' : undefined) === 'auth') {
@@ -87,6 +90,35 @@ function attachSpeechFailure(
   details: SpeechBatchFailureDetails,
 ): Error & SpeechBatchFailureDetails {
   return Object.assign(new Error(message), details);
+}
+
+async function waitForPoolReady(pool: ApiKeyPool, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!signal) {
+    await pool.ready();
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    pool.ready().then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+  signal.throwIfAborted();
 }
 
 /**
@@ -109,9 +141,7 @@ export async function fetchWithSpeechKeyFailover(options: {
   onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
 }): Promise<Response> {
   const { provider, pool, signal, send, formatError, onKeyFailover } = options;
-  signal?.throwIfAborted();
-  await pool.ready();
-  signal?.throwIfAborted();
+  await waitForPoolReady(pool, signal);
 
   if (pool.size <= 1) {
     const singleKey = pool.next();
