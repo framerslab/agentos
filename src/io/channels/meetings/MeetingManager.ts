@@ -1434,6 +1434,12 @@ export class MeetingManager {
           await this.stores.runs.update(run.runId, { leftAt: run.leftAt ?? event.at, reason, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds) });
           return true;
         }
+        if (this.leftOnUnreportedStop(run, event)) {
+          // the fence and the leaving are one write, so a manager that stops after it leaves a purge to be taken up, never
+          // a run to be completed and kept
+          await this.purge(run, 'stopped_by_participant', { leftAt: event.at, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds) });
+          return true;
+        }
         // a bot that left on its own (not admitted, alone, the cap, a crash before a command) reaches `left` from any state
         // after dispatch, with its own reason; the total it gives never lowers one its usage reports gave
         const left = await this.move(run, 'left', { leftAt: event.at, reason, reportedSeconds: this.countedSeconds(run.reportedSeconds, event.data?.seconds), cleanupPending: true }, 'bot:left', event.data?.message === undefined ? { reason } : { reason, message: event.data.message }, event);
@@ -1487,13 +1493,14 @@ export class MeetingManager {
   }
 
   /**
-   * Whether a run's bot left on a participant's stop that no report told the manager of: its `left` report gives the stop as
-   * its reason, and nobody had told the bot to leave. A worker posts the stop before the bot leaves, and lets go of a post
-   * that keeps failing while the host is away. A run sent with `leave` ends as its owner's leave ends it, and so does one
-   * the host itself told to leave with that reason.
+   * Whether a `left` report is the first the manager hears of a participant's stop that purges its run: the bot left on the
+   * stop, and the run holds no reason of its own, so nobody had told the bot to leave. A worker posts the stop before the
+   * bot leaves, and lets go of a post that keeps failing while the host is away. A run sent with `leave` ends as its
+   * owner's leave ends it, and so does one the host itself had leave with that reason, a cancel during its dispatch among
+   * them.
    */
-  private leftOnUnreportedStop(run: MeetingRunRecord): boolean {
-    return run.reason === 'stopped_by_participant' && run.onParticipantStop !== 'leave' && run.leaveCommandedAt === undefined;
+  private leftOnUnreportedStop(run: MeetingRunRecord, event: NormalizedMeetingEvent): boolean {
+    return run.reason === undefined && event.data?.reason === 'stopped_by_participant' && run.onParticipantStop !== 'leave';
   }
 
   /**
@@ -1818,8 +1825,7 @@ export class MeetingManager {
   /**
    * After `left` (no purge): settle or release, drop what is not kept (a run kept nowhere loses its transcript, its event
    * payloads and, unless `scrubUnkeptOutbox` is false, its content deliveries), delete the room, remove the job, and only
-   * then `done`. A run that ended with `permission_denied` is purged instead, whatever its Keep, and so is one whose rule
-   * purges and whose bot left on a participant's stop no report told of (`leftOnUnreportedStop`). A step that throws leaves
+   * then `done`. A run that ended with `permission_denied` is purged instead, whatever its Keep. A step that throws leaves
    * the run in `left` with `cleanupPending`, and the next tick calls this again; the entitlement hook's `settle` and
    * `release` are idempotent, so a retry after a half-done cleanup changes nothing twice. A funded run is finalized
    * through the hook's `finalize` instead, which throws while its fence or settlement is pending, and it is billed the
@@ -1838,10 +1844,6 @@ export class MeetingManager {
       // the platform refused the bot the meeting's permission: what the run took is deleted whatever its Keep, through
       // the purge sequence and the host's purge hooks, rather than kept as a completed run's content is
       await this.purge(run, 'permission_denied');
-      return;
-    }
-    if (this.leftOnUnreportedStop(run)) {
-      await this.purge(run, 'stopped_by_participant');
       return;
     }
     const now = this.now();
@@ -2006,11 +2008,14 @@ export class MeetingManager {
 
   // ── The purge sequence ──
 
-  /** (a) the fence; (b) the purge, each step retried until it resolves; (c) the content-free record. */
-  private async purge(run: MeetingRunRecord, reason: MeetingLeaveReason): Promise<void> {
+  /**
+   * (a) the fence; (b) the purge, each step retried until it resolves; (c) the content-free record. With `left`, the end of
+   * a bot that has gone is written with the fence, and nothing is sent to it.
+   */
+  private async purge(run: MeetingRunRecord, reason: MeetingLeaveReason, left?: Pick<MeetingRunRecord, 'leftAt' | 'reportedSeconds'>): Promise<void> {
     if (run.state !== 'purging') {
       // a bot that may be out is told to leave below: the kill's deadline goes on the run with the fence, before the commands
-      const fenced = await this.stores.runs.update(run.runId, { state: 'purging', reason, ...(run.dispatch ? { leaveCommandedAt: this.now() } : {}) }, PURGEABLE_STATES);
+      const fenced = await this.stores.runs.update(run.runId, { state: 'purging', reason, ...(run.dispatch && !left ? { leaveCommandedAt: this.now() } : {}), ...left }, PURGEABLE_STATES);
       if (!fenced) return;
       await this.stores.transcript.fence(run.runId);
       await this.stores.events.fence(run.runId);

@@ -243,9 +243,27 @@ describe('a stop whose own report never reached the manager, its host away while
         expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', reason: 'stopped_by_participant', botName: '', purgedAt: expect.any(Number) });
         expect(await wordsOf(h, runId)).toEqual([]);
         expect(hooked).toEqual([runId]);
-        expect(h.seen.map((e) => e.type).slice(-3)).toEqual(['bot:left', 'bot:purged', 'bot:done']);
+        // as after a stop the manager heard of: the purge and the end, billed the seconds the worker counted
+        expect(h.seen.map((e) => e.type).slice(-2)).toEqual(['bot:purged', 'bot:done']);
+        expect(h.entitlement.settled).toEqual([['res-1', 30]]);
+        // nothing is asked of a bot that has gone, and its token's later report changes nothing
+        expect(toldToLeave(h, runId)).toBe(false);
+        expect(await h.report(runId, 'done', { seconds: 30 })).toEqual({ accepted: true, applied: 0 });
       }
     }
+  });
+
+  it('is purged by the next pass when the manager stopped right after the leaving was written', async () => {
+    const h = harness();
+    const runId = await heard(h, { keep: 'account' });
+    const purge = h.stores.transcript.purge.bind(h.stores.transcript);
+    const spy = vi.spyOn(h.stores.transcript, 'purge').mockRejectedValueOnce(new Error('the store went away'));
+    await h.report(runId, 'left', LEFT);
+    expect(await stateOf(h, runId)).toBe('purging');
+    spy.mockImplementation(purge);
+    await h.peer('m2').tick();
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+    expect(await wordsOf(h, runId)).toEqual([]);
   });
 
   it("keeps a run sent with 'leave', and one its host told to leave with that reason", async () => {
