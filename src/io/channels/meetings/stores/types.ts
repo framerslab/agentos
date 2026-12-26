@@ -72,7 +72,11 @@ export interface IRunStore {
   listFundingPending?(limit: number, afterRunId?: string): Promise<MeetingRunRecord[]>;
 }
 
-/** A run's dispatch job: when it is due, who holds its lease, and whether it was dispatched or cancelled. */
+/**
+ * A run's dispatch job: when it is due, who holds its lease, and whether it was dispatched or cancelled. A run that was
+ * purged has one again while its purge hooks are owed once more (a `beforeComplete` step that outlived its claim): it
+ * dispatches nothing, and the manager that leases it runs the hooks.
+ */
 export interface MeetingJob {
   /** The run the job dispatches. */
   runId: string;
