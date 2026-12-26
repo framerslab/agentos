@@ -1298,12 +1298,16 @@ export class MeetingManager {
   /**
    * The report applied to its run as `apply` read it, whatever became of the report's supplier totals: true when it
    * applied, `'taken'` when its event was stored and delivered though it applied nothing (a usage report no later than
-   * the last one taken), false otherwise. A run that is over takes one report alone, the stop by which its platform
-   * revoked what it took (`purgeRevoked`); its event is not stored, as no content report of a run behind the fence is.
+   * the last one taken), false otherwise. A run that is over takes two reports, the stop by which its platform revoked
+   * what it took (`purgeRevoked`) and a participant's stop that comes late to a run whose rule purges (`tellsLateStop`);
+   * the event of neither is stored, as no content report of a run behind the fence is.
    */
   private async applyReport(run: MeetingRunRecord | undefined, event: NormalizedMeetingEvent): Promise<boolean | 'taken'> {
     if (!run) return false;
-    if (TERMINAL_RUN_STATES.has(run.state)) return this.isRevoked(event) ? this.purgeRevoked(run) : false;
+    if (TERMINAL_RUN_STATES.has(run.state)) {
+      if (this.isRevoked(event)) return this.purgeRevoked(run);
+      return this.tellsLateStop(run, event) ? this.purgeKept(run) : false;
+    }
     // a funded run's report of running work is taken only while its own funding holds, and a refusal stops the run
     // instead; a run on its way out still reports its last usage
     if (run.funding && ['usage', 'monitor_heartbeat', 'capture_started'].includes(event.type) && !['left', 'leaving', 'purging'].includes(run.state)) {
@@ -1480,6 +1484,26 @@ export class MeetingManager {
   /** Whether a report is the stop by which the platform revoked what the run took: a `stop_command` whose `data.revoked` is true. */
   private isRevoked(event: NormalizedMeetingEvent): boolean {
     return event.type === 'stop_command' && event.data?.revoked === true;
+  }
+
+  /**
+   * Whether a run's bot left on a participant's stop that no report told the manager of: its `left` report gives the stop as
+   * its reason, and nobody had told the bot to leave. A worker posts the stop before the bot leaves, and lets go of a post
+   * that keeps failing while the host is away. A run sent with `leave` ends as its owner's leave ends it, and so does one
+   * the host itself told to leave with that reason.
+   */
+  private leftOnUnreportedStop(run: MeetingRunRecord): boolean {
+    return run.reason === 'stopped_by_participant' && run.onParticipantStop !== 'leave' && run.leaveCommandedAt === undefined;
+  }
+
+  /**
+   * Whether a report tells of a participant's stop of a run that ended for another reason before the report came, and
+   * whose rule purges: the stop command itself, or the bot's leaving on it. The run ended as `crashed`, say, while its
+   * worker could not reach the host. The stop phrase in the chat is not among them, since a run that is over holds none.
+   */
+  private tellsLateStop(run: MeetingRunRecord, event: NormalizedMeetingEvent): boolean {
+    if (run.state !== 'done' || run.reason === 'stopped_by_participant' || run.onParticipantStop === 'leave' || run.purgedAt !== undefined) return false;
+    return event.type === 'stop_command' || (event.type === 'left' && event.data?.reason === 'stopped_by_participant');
   }
 
   /**
@@ -1794,7 +1818,8 @@ export class MeetingManager {
   /**
    * After `left` (no purge): settle or release, drop what is not kept (a run kept nowhere loses its transcript, its event
    * payloads and, unless `scrubUnkeptOutbox` is false, its content deliveries), delete the room, remove the job, and only
-   * then `done`. A run that ended with `permission_denied` is purged instead, whatever its Keep. A step that throws leaves
+   * then `done`. A run that ended with `permission_denied` is purged instead, whatever its Keep, and so is one whose rule
+   * purges and whose bot left on a participant's stop no report told of (`leftOnUnreportedStop`). A step that throws leaves
    * the run in `left` with `cleanupPending`, and the next tick calls this again; the entitlement hook's `settle` and
    * `release` are idempotent, so a retry after a half-done cleanup changes nothing twice. A funded run is finalized
    * through the hook's `finalize` instead, which throws while its fence or settlement is pending, and it is billed the
@@ -1813,6 +1838,10 @@ export class MeetingManager {
       // the platform refused the bot the meeting's permission: what the run took is deleted whatever its Keep, through
       // the purge sequence and the host's purge hooks, rather than kept as a completed run's content is
       await this.purge(run, 'permission_denied');
+      return;
+    }
+    if (this.leftOnUnreportedStop(run)) {
+      await this.purge(run, 'stopped_by_participant');
       return;
     }
     const now = this.now();
