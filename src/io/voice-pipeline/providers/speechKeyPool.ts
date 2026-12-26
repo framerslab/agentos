@@ -74,7 +74,8 @@ export function classifySpeechAccountRefusal(
     if (status === 403 && classifyKeyFailure(status, body) === 'auth') return 'auth';
     return null;
   }
-  if (status >= 500 || status === 400 || status === 404 || status === 422 || status === 429) {
+  // Server errors (5xx) and bad-input errors (400/404/422) never bench a key; 429 stays null unless the body reports quota exhaustion (e.g. Cartesia 429 quota_exceeded vs 429 rate_limit).
+  if (status >= 500 || status === 400 || status === 404 || status === 422) {
     return null;
   }
   if (GENERIC_QUOTA_BODY_RE.test(body)) return 'quota';

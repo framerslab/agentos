@@ -138,6 +138,30 @@ describe('Batch speech ordered multi-key failover', () => {
     await expect(tts.synthesize('late line')).rejects.toThrow(/Timed out/);
     expect(seen).toEqual([`Bearer ${k1}`, `Bearer ${k1}`, `Bearer ${k1}`, `Bearer ${k1}`]);
     expect(events).toEqual([]);
+
+    // By contrast, Cartesia 429 with an explicit quota_exceeded body rotates to account 2.
+    responder = async () => mp3();
+    let first429Quota = true;
+    const quota429Tts = new CartesiaBatchTTS({
+      apiKey: `${k1},${k2}`,
+      keyPool: pool,
+      voiceId: 'v1',
+      onKeyFailover: (e) => events.push(e),
+      fetchImpl: (async (_input, init) => {
+        const auth = (init?.headers as Record<string, string>).Authorization;
+        seen.push(auth);
+        if (auth === `Bearer ${k1}` && first429Quota) {
+          first429Quota = false;
+          return new Response(JSON.stringify({ detail: { status: 'quota_exceeded' } }), { status: 429 });
+        }
+        return responder();
+      }) as typeof fetch,
+    });
+    const rotatedOn429Quota = await quota429Tts.synthesize('cartesia 429 quota_exceeded');
+    expect(rotatedOn429Quota.audio.byteLength).toBe(4);
+    expect(events).toEqual([
+      { provider: 'cartesia', fromSlot: 1, toSlot: 2, total: 2, reason: 'quota', status: 429 },
+    ]);
   });
 
   it('interrupts pending pool readiness wait when caller signal aborts without cancelling shared load', async () => {
