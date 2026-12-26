@@ -882,24 +882,25 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     const safeRecent = pseudo ? pseudonymizeHistory(input.recentMessages, pseudo.pseudonymize) : input.recentMessages;
 
     if (premise && boundaryAction === 'verify_and_redact') {
+      const resolvedVerdict = input.verdict !== undefined ? await input.verdict : undefined;
       const safeVerdict =
-        pseudo && input.verdict
+        pseudo && resolvedVerdict
           ? {
-              ...input.verdict,
-              ...(typeof input.verdict.disputedClaim === 'string'
-                ? { disputedClaim: pseudo.pseudonymize(input.verdict.disputedClaim) }
+              ...resolvedVerdict,
+              ...(typeof resolvedVerdict.disputedClaim === 'string'
+                ? { disputedClaim: pseudo.pseudonymize(resolvedVerdict.disputedClaim) }
                 : {}),
-              ...(typeof input.verdict.groundedFact === 'string'
-                ? { groundedFact: pseudo.pseudonymize(input.verdict.groundedFact) }
+              ...(typeof resolvedVerdict.groundedFact === 'string'
+                ? { groundedFact: pseudo.pseudonymize(resolvedVerdict.groundedFact) }
                 : {}),
-              ...(typeof input.verdict.contradictingQuote === 'string'
-                ? { contradictingQuote: pseudo.pseudonymize(input.verdict.contradictingQuote) }
+              ...(typeof resolvedVerdict.contradictingQuote === 'string'
+                ? { contradictingQuote: pseudo.pseudonymize(resolvedVerdict.contradictingQuote) }
                 : {}),
-              ...(typeof input.verdict.reason === 'string'
-                ? { reason: pseudo.pseudonymize(input.verdict.reason) }
+              ...(typeof resolvedVerdict.reason === 'string'
+                ? { reason: pseudo.pseudonymize(resolvedVerdict.reason) }
                 : {}),
             }
-          : input.verdict;
+          : resolvedVerdict;
 
       let capturedRawDraft = typeof input.draftReply === 'string' ? input.draftReply : '';
 
