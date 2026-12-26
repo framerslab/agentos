@@ -321,7 +321,7 @@ export interface MeetingRunRecord {
   creationPending?: boolean;
   /** Opaque host preparation data, sealed at rest and removed before dispatch. */
   creationContext?: string;
-  /** When the host's `beforeComplete` step ran for the run, whether it resolved or threw: a cleanup tried again does not run it twice, and a purge that came while it ran goes on to its hooks. */
+  /** When the host's `beforeComplete` step last returned for the run, whether it resolved or threw: a cleanup tried again does not run it twice, and a purge that came while it ran goes on to its hooks, or runs them again when they ran before this. */
   completionHookAt?: number;
   /** When a cleanup claimed the `beforeComplete` step: one cleanup runs it, and a claim older than the manager's lease is taken over. */
   completionHookClaimedAt?: number;

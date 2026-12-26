@@ -5,10 +5,14 @@
  * report of the stop reached the manager and the bot's own leaving tells of it. A stop by which the platform revoked what
  * the run took deletes it under either rule, whatever the run's state when the stop comes.
  */
+import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
 import { describe, it, expect, vi } from 'vitest';
 import { harness } from './manager-harness.js';
-import { NoCapacityError } from '../MeetingManager.js';
+import { MeetingManager, NoCapacityError, type MeetingManagerEvent } from '../MeetingManager.js';
+import { MeetingRoom } from '../MeetingRoom.js';
 import { mockEventContext } from '../providers/mock.js';
+import { SecretBox } from '../signing.js';
+import { SqlEventStore, SqlJobStore, SqlOutbox, SqlRunStore, SqlTranscriptStore, meetingStoresDdl } from '../stores/sql.js';
 import type { SendBotRequest } from '../types.js';
 
 type Harness = ReturnType<typeof harness>;
@@ -459,6 +463,50 @@ describe('a stop by which the platform revoked what the run took, on a run that 
     await owner.manager.purgeRun(kept);
     expect(owner.seen.filter((e) => e.type === 'bot:purged').map((e) => e.data)).toEqual([{ reason: 'deleted' }]);
     expect(owner.seen.filter((e) => e.type === 'bot:stop_command').map((e) => e.data)).toEqual([{ sender: 'Sam' }]);
+  });
+
+  it("tells them that also on a run whose bot has left, over the SQL stores, which keep one fence for a run's turns and its events", async () => {
+    const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+    try {
+      const tablePrefix = 'mt_revoked';
+      await db.exec(meetingStoresDdl(tablePrefix, 'sqlite'));
+      const options = { db, tablePrefix };
+      let begun!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => { begun = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const h = harness();
+      const manager = new MeetingManager({
+        managerId: 'sql',
+        stores: {
+          ...h.stores, runs: new SqlRunStore({ ...options, box: new SecretBox(Buffer.alloc(32, 1)) }), jobs: new SqlJobStore(options),
+          transcript: new SqlTranscriptStore(options), events: new SqlEventStore(options), outbox: new SqlOutbox(options),
+        },
+        room: new MeetingRoom(h.rooms),
+        reportUrlFor: (runId, provider) => `https://product.test/events/${provider}/${runId}`,
+        beforeComplete: async () => {
+          begun();
+          await gate; // the run is in `left`, its turns fenced, while the host's step is at work
+        },
+      });
+      manager.registerProvider(h.provider);
+      const seen: MeetingManagerEvent[] = [];
+      manager.on((e) => void seen.push(e));
+      const report: Harness['report'] = (runId, type, data = {}, at = h.clock.now()) =>
+        manager.processProviderEvent('mock', mockEventContext(runId, type, data, at, h.provider.tokenOf(runId)));
+      const runId = await joined({ ...h, manager, report }, 'Dana', { keep: 'account' });
+      const ended = report(runId, 'left', { reason: 'ended', seconds: 30 });
+      await started;
+      expect(await report(runId, 'stop_command', { revoked: true, sender: 'Sam' })).toEqual({ accepted: true, applied: 1 });
+      // the platform's mark alone: who sent it is content, which the fence keeps from the store and from the handlers
+      expect(seen.filter((e) => e.type === 'bot:stop_command').map((e) => e.data)).toEqual([{ revoked: true }]);
+      release();
+      await ended;
+      await manager.tick();
+      expect(await manager.getRun(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+    } finally {
+      await db.close();
+    }
   });
 
   it('tells them that also when an earlier deletion of the run sent its own event and failed before its end', async () => {
