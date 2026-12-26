@@ -249,6 +249,78 @@ export {
   type PremiseUserMessageFields,
 } from './standalonePremiseGuard';
 
+// Standalone zero-dependency Tier-0 PII & secret guard with reversible vaulting
+export {
+  ALL_STANDALONE_PII_CATEGORIES,
+  CLINICAL_PII_CATEGORIES,
+  FINANCIAL_PII_CATEGORIES,
+  PERSONAL_PII_CATEGORIES,
+  ReversiblePiiVault,
+  SECRET_PII_CATEGORIES,
+  createPiiGuard,
+  formatStandalonePiiMatch,
+  isSecretPiiCategory,
+  isValidAbaRoutingNumber,
+  isValidIban,
+  isValidLuhn,
+  isValidNpi,
+  redactPii,
+  type ImmuneSpan,
+  type PiiGuard,
+  type PiiGuardServiceAdapterOptions,
+  type ReversibleVaultOptions,
+  type StandalonePiiAuditReceipt,
+  type StandalonePiiCategory,
+  type StandalonePiiGuardOptions,
+  type StandalonePiiMatch,
+  type StandalonePiiPreset,
+  type StandalonePiiRedactResult,
+  type StandalonePiiScanResult,
+  type StandaloneRedactionStyle,
+  type VaultRestoreResult,
+} from './standalonePiiGuard';
+
+// Bounded sliding-window streaming PII & secret redaction for AsyncIterable & Web Streams
+export {
+  StreamGuardBlockedError,
+  StreamingPiiRedactor,
+  createGuardTransformStream,
+  guardStream,
+  type StreamGuardOptions,
+  type StreamGuardReceipt,
+} from './guardStream';
+
+// Official GUARDS.md frontmatter parser & monotonic-tightening inheritance merger
+export {
+  GuardsPolicyParseError,
+  createDefaultGuardsPolicy,
+  mergeGuardsPolicies,
+  parseGuardsPolicy,
+  parseGuardsPolicySafe,
+  type GuardsBoundariesPolicy,
+  type GuardsPiiPolicy,
+  type GuardsPolicy,
+  type GuardsPolicyMode,
+  type GuardsPolicyPreset,
+  type GuardsPremisePolicy,
+  type MemoryWriteBoundaryAction,
+  type TextBoundaryAction,
+  type ToolCallBoundaryAction,
+} from './guardsPolicy';
+
+// Framework-agnostic 5-boundary guardrails pipeline
+export {
+  createGuardPipeline,
+  type GuardAuditEvent,
+  type GuardBoundaryName,
+  type GuardInputResult,
+  type GuardMemoryWriteResult,
+  type GuardPipeline,
+  type GuardPipelineOptions,
+  type GuardToolCallResult,
+  type GuardToolOutputResult,
+} from './createGuardPipeline';
+
 // Cross-agent guardrail interface and types
 export {
   type CrossAgentOutputPayload,

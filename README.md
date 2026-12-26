@@ -15,7 +15,7 @@ In our December 2026 benchmarks, AgentOS questioned `27-28 of 32` false prior-cl
 [![GitHub stars](https://img.shields.io/github/stars/framerslab/agentos?style=flat-square&logo=github)](https://github.com/framerslab/agentos)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://github.com/framerslab/agentos/blob/master/LICENSE)
 
-[**Use Cases**](#use-cases-and-measured-results) · [**Quick Start**](#quick-start) · [**Benchmarks**](#how-agentos-compares-with-mastra-mem0-elizaos-and-zep) · [**Monthly Budgets**](#monthly-budget-recipes) · [**Docs**](https://docs.agentos.sh) · [**Evals Hub**](https://agentos.sh/evals)
+[**Use Cases**](#use-cases-and-measured-results) · [**Quick Start**](#quick-start) · [**GUARDS.md Standard**](./GUARDS.md) · [**Benchmarks**](#how-agentos-compares-with-mastra-mem0-elizaos-and-zep) · [**Monthly Budgets**](#monthly-budget-recipes) · [**Docs**](https://docs.agentos.sh) · [**Evals Hub**](https://agentos.sh/evals)
 
 </div>
 

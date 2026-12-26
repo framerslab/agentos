@@ -224,6 +224,7 @@ const publicationManifest = [
   agentosDoc('text/CHUNKING_AND_SNIPPETS.md', 'text/chunking-and-snippets.md', 'Chunking and Snippets', 'Text Processing & Search', 5),
   agentosDoc('text/RERANKING.md', 'text/reranking.md', 'Reranking', 'Text Processing & Search', 6),
 
+  agentosDoc('safety/GUARDS_MD.md', 'guards.md', 'GUARDS.md Standard', 'Guardrails & Safety', 0.2),
   agentosDoc('safety/PREMISE_CONTRADICTION_GUARDRAIL.md', 'features/premise-contradiction-guardrail.md', 'Premise Contradiction Guardrail (Anti-Gaslighting)', 'Guardrails & Safety', 0.5),
   agentosDoc('GUARDRAILS_USAGE.md', 'features/guardrails.md', 'Guardrails', 'Guardrails & Safety', 1),
   staticDoc('features/guardrails-architecture.md', 'features/guardrails-architecture.md', 'Guardrails Architecture', 'Guardrails & Safety', 1.5),
