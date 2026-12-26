@@ -165,8 +165,8 @@ describe('Batch speech ordered multi-key failover', () => {
   });
 
   it('interrupts pending pool readiness wait when caller signal aborts without cancelling shared load', async () => {
-    let resolveLoad!: (data: Record<string, never>) => void;
-    const loadPromise = new Promise<Record<string, never>>((resolve) => {
+    let resolveLoad!: (data: null) => void;
+    const loadPromise = new Promise<null>((resolve) => {
       resolveLoad = resolve;
     });
     const pool = new ApiKeyPool('sk_car_ready_1,sk_car_ready_2', {
@@ -190,7 +190,7 @@ describe('Batch speech ordered multi-key failover', () => {
     await expect(abortedCall).rejects.toThrow(/Deadline exceeded/);
 
     // Shared load finishes later and subsequent callers succeed normally.
-    resolveLoad({});
+    resolveLoad(null);
     const ok = await tts.synthesize('patient caller');
     expect(ok.audio.byteLength).toBe(4);
   });
