@@ -22,6 +22,11 @@ import {
   fetchWithDeepgramKey,
 } from './deepgramKeyPool.js';
 import {
+  fetchWithSpeechKeyFailover,
+  parseSpeechKeys,
+  type SpeechKeyFailoverEvent,
+} from './speechKeyPool.js';
+import {
   defaultCapabilities,
   type HealthyProvider,
   type HealthCheckResult,
@@ -71,6 +76,18 @@ export interface DeepgramAuraBatchTTSConfig {
    * @default false
    */
   mipOptOut?: boolean;
+  /** Append `opt_out=true` on `/speak` requests when required by caller policy. @default false */
+  optOut?: boolean;
+  /**
+   * When true, rotate keys only on account credit/auth refusals (leaving `429`
+   * request-pace answers on the active account) and report 1-based slot moves
+   * via {@link onKeyFailover}.
+   */
+  accountFailoverOnly?: boolean;
+  /** Injectable fetch transport for tests. */
+  fetchImpl?: typeof fetch;
+  /** Called with 1-based list slots (never any key) when an account is set aside. */
+  onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
   /** Chain priority. Lower values are tried first. @default 70 */
   priority?: number;
   /** Optional capability overrides. */
@@ -116,17 +133,27 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
   readonly priority: number;
   readonly capabilities: ProviderCapabilities;
   private readonly keyPool: ApiKeyPool;
+  private readonly parsedKeys: readonly string[];
   private readonly voice: string;
   private readonly baseUrl: string;
   private readonly mipOptOut: boolean;
+  private readonly optOut: boolean;
+  private readonly accountFailoverOnly: boolean;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
   private readonly healthProbe: NonNullable<DeepgramAuraBatchTTSConfig['healthProbe']>;
 
   constructor(config: DeepgramAuraBatchTTSConfig) {
-    const target = { baseUrl: config.baseUrl };
+    const target = { baseUrl: config.baseUrl, fetchImpl: config.fetchImpl };
+    this.parsedKeys = parseSpeechKeys(config.apiKey);
     this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.voice = config.voice ?? DEFAULT_VOICE;
     this.baseUrl = config.baseUrl ?? BASE_URL;
     this.mipOptOut = config.mipOptOut === true;
+    this.optOut = config.optOut === true;
+    this.accountFailoverOnly = config.accountFailoverOnly === true;
+    this.fetchImpl = config.fetchImpl;
+    this.onKeyFailover = config.onKeyFailover;
     this.priority = config.priority ?? 70;
     this.healthProbe = config.healthProbe ?? ((key) => deepgramHealthProbe(key, target));
     this.capabilities = defaultCapabilities({
@@ -184,6 +211,7 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     // Aura encodings: mp3, opus, linear16 (raw PCM). Map our format union.
     const encoding = format === 'mp3' ? 'mp3' : format === 'opus' ? 'opus' : 'linear16';
     const mipOptOut = this.mipOptOut || config?.providerOptions?.mip_opt_out === true;
+    const optOut = this.optOut || config?.providerOptions?.opt_out === true;
 
     const chunks = chunkForAura(text);
     // Chunks synthesize concurrently: Aura latency is per-request, so a
@@ -199,7 +227,7 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
       { length: Math.min(MAX_SYNTHESIZE_CONCURRENCY, chunks.length) },
       async () => {
         for (let i = cursor++; i < chunks.length; i = cursor++) {
-          buffers[i] = await this.synthesizeOne(chunks[i], voice, encoding, mipOptOut);
+          buffers[i] = await this.synthesizeOne(chunks[i], voice, encoding, mipOptOut, optOut, config?.signal);
         }
       },
     );
@@ -218,21 +246,37 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     voice: string,
     encoding: string,
     mipOptOut: boolean,
+    optOut: boolean,
+    callerSignal?: AbortSignal,
   ): Promise<Buffer> {
     const params = new URLSearchParams({ model: voice, encoding });
     if (mipOptOut) params.set('mip_opt_out', 'true');
+    if (optOut) params.set('opt_out', 'true');
     const url = `${this.baseUrl}/speak?${params.toString()}`;
+    const fetchFn = this.fetchImpl ?? fetch;
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
+      : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS);
     const doFetch = (key: string) =>
-      fetch(url, {
+      fetchFn(url, {
         method: 'POST',
         headers: { Authorization: `Token ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
-        signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
+        signal,
       });
 
-    const res = await fetchWithDeepgramKey(this.keyPool, doFetch, (status, body) =>
-      `Deepgram Aura TTS failed: ${status} ${body.slice(0, 200)}`
-    );
+    const formatError = (status: number, body: string) =>
+      `Deepgram Aura TTS failed: ${status} ${body.slice(0, 200)}`;
+    const res = this.accountFailoverOnly
+      ? await fetchWithSpeechKeyFailover({
+          provider: 'deepgram',
+          pool: this.keyPool,
+          keys: this.parsedKeys,
+          send: doFetch,
+          formatError,
+          onKeyFailover: this.onKeyFailover,
+        })
+      : await fetchWithDeepgramKey(this.keyPool, doFetch, formatError);
 
     return Buffer.from(await res.arrayBuffer());
   }

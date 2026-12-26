@@ -5,6 +5,184 @@ import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } 
 const MAX_UPGRADE_BODY_BYTES = 8_192;
 const UPGRADE_BODY_TIMEOUT_MS = 1_000;
 
+export type SpeechAccountProvider = 'cartesia' | 'elevenlabs' | 'deepgram';
+
+/** Account failover notice carrying 1-based list slots and never any credential text. */
+export interface SpeechKeyFailoverEvent {
+  provider: SpeechAccountProvider;
+  /** 1-based position of the refused account in the deduplicated key list. */
+  fromSlot: number;
+  /** 1-based position of the next account tried, or null when every account is out. */
+  toSlot: number | null;
+  /** Total deduplicated accounts configured for this service. */
+  total: number;
+  /** Why the account was set aside. */
+  reason: 'quota' | 'auth';
+  /** HTTP status returned by the refused account. */
+  status: number;
+}
+
+/** Attributes attached to an Error thrown by {@link fetchWithSpeechKeyFailover}. */
+export interface SpeechBatchFailureDetails {
+  status: number;
+  body: string;
+  quotaExhausted: boolean;
+  allKeysExhausted: boolean;
+}
+
+/** Parse a single key, comma-separated key list, or string array into trimmed unique keys in order. */
+export function parseSpeechKeys(keys: string | readonly string[]): string[] {
+  const raw = typeof keys === 'string' ? keys.split(',') : keys;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const trimmed = entry.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+const ELEVENLABS_QUOTA_RE =
+  /quota (?:(?:is|has been) )?(?:exceeded|exhausted|used up)|exceeded (?:your )?(?:monthly )?quota|insufficient (?:credits?|quota)/i;
+const GENERIC_QUOTA_BODY_RE =
+  /quota_exceeded|insufficient[_\s-]*(?:quota|credits?|funds?|balance)|credit[_\s-]*balance/i;
+
+/**
+ * Classify whether a batch speech HTTP error means THIS account is out of credit (`'quota'`)
+ * or disabled/invalid (`'auth'`), leaving request-shape and request-pace (`429 rate_limit`,
+ * `400`, `404`, `422`, `5xx`) errors as `null` so a healthy first account stays first.
+ */
+export function classifySpeechAccountRefusal(
+  provider: SpeechAccountProvider,
+  status: number,
+  body: string,
+): 'quota' | 'auth' | null {
+  if (status === 402 || status === 456) return 'quota';
+  if (provider === 'elevenlabs') {
+    if ((status === 401 || status === 429) && ELEVENLABS_QUOTA_RE.test(body.replace(/[_-]/g, ' '))) {
+      return 'quota';
+    }
+    if (status === 401) return 'auth';
+    if (status === 403 && classifyKeyFailure(status, body) === 'auth') return 'auth';
+    return null;
+  }
+  if (GENERIC_QUOTA_BODY_RE.test(body)) return 'quota';
+  if (status === 401) return 'auth';
+  if (status === 403 && classifyKeyFailure(status, body, provider === 'deepgram' ? 'deepgram' : undefined) === 'auth') {
+    return 'auth';
+  }
+  return null;
+}
+
+function attachSpeechFailure(
+  message: string,
+  details: SpeechBatchFailureDetails,
+): Error & SpeechBatchFailureDetails {
+  return Object.assign(new Error(message), details);
+}
+
+/**
+ * Execute a one-shot HTTP speech synthesis call against an {@link ApiKeyPool}.
+ *
+ * - Single-key pools send their key once and leave pool state untouched.
+ * - Multi-key pools rotate immediately on `'quota'` or `'auth'` account refusals,
+ *   resting the refused key so topped-up credit is retried automatically after
+ *   cooldown without a restart.
+ * - Request-pace (`429 rate_limit`), bad-input (`400`/`404`/`422`), `5xx`, and
+ *   network/timeout errors never rotate to a second account.
+ */
+export async function fetchWithSpeechKeyFailover(options: {
+  provider: SpeechAccountProvider;
+  pool: ApiKeyPool;
+  keys: readonly string[];
+  send: (key: string) => Promise<Response>;
+  formatError: (status: number, body: string) => string;
+  onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
+}): Promise<Response> {
+  const { provider, pool, keys, send, formatError, onKeyFailover } = options;
+  await pool.ready();
+
+  if (pool.size <= 1) {
+    const singleKey = pool.next();
+    const res = await send(singleKey);
+    if (res.ok) return res;
+    const body = await res.text().catch(() => '');
+    const refusal = classifySpeechAccountRefusal(provider, res.status, body);
+    throw attachSpeechFailure(formatError(res.status, body), {
+      status: res.status,
+      body,
+      quotaExhausted: refusal === 'quota',
+      allKeysExhausted: refusal !== null,
+    });
+  }
+
+  let key = pool.nextUsable();
+  if (!key) {
+    const kinds = pool.snapshot().flatMap((state) => (state.kind ? [state.kind] : []));
+    const status = kinds.length ? statusOfKinds(kinds) : 402;
+    const quotaExhausted = kinds.includes('quota') || kinds.includes('billing');
+    const body = quotaExhausted ? 'quota_exceeded' : 'all speech API keys out of rotation';
+    throw attachSpeechFailure(formatError(status, body), {
+      status,
+      body,
+      quotaExhausted,
+      allKeysExhausted: true,
+    });
+  }
+
+  const tried = new Set<string>();
+  let sawQuota = false;
+  for (;;) {
+    tried.add(key);
+    const at = Date.now();
+    const res = await send(key);
+    if (res.ok) {
+      pool.markSuccess(key, at);
+      return res;
+    }
+    const body = await res.text().catch(() => '');
+    const refusal = classifySpeechAccountRefusal(provider, res.status, body);
+    if (!refusal) {
+      throw attachSpeechFailure(formatError(res.status, body), {
+        status: res.status,
+        body,
+        quotaExhausted: false,
+        allKeysExhausted: false,
+      });
+    }
+    if (refusal === 'quota') sawQuota = true;
+    pool.markFailed(key, refusal, {
+      at,
+      status: res.status,
+      retryAfterMs: retryAfterMs(res.headers?.get('retry-after')) ?? undefined,
+    });
+    const nextKey = pool.nextUsable(tried);
+    const fromIdx = keys.indexOf(key);
+    const toIdx = nextKey ? keys.indexOf(nextKey) : -1;
+    onKeyFailover?.({
+      provider,
+      fromSlot: fromIdx >= 0 ? fromIdx + 1 : tried.size,
+      toSlot: toIdx >= 0 ? toIdx + 1 : null,
+      total: keys.length || pool.size,
+      reason: refusal,
+      status: res.status,
+    });
+    if (nextKey) {
+      key = nextKey;
+      continue;
+    }
+    const kinds = pool.snapshot().flatMap((state) => (state.kind ? [state.kind] : []));
+    throw attachSpeechFailure(formatError(res.status, body), {
+      status: res.status,
+      body,
+      quotaExhausted: sawQuota || kinds.includes('quota') || kinds.includes('billing'),
+      allKeysExhausted: true,
+    });
+  }
+}
+
 /** Draw a usable streaming credential, preserving the single-key pool's behavior. */
 export function drawSpeechKey(pool: ApiKeyPool): string {
   const key = pool.size > 1 ? pool.nextUsable() : pool.next();
