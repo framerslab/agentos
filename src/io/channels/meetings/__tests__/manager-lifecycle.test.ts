@@ -1113,4 +1113,88 @@ describe('the completion hook', () => {
     expect((await h.stores.runs.get(runId))?.state).toBe('done');
     expect(calls).toEqual([runId]);
   });
+
+  it("is waited for by a purge that comes while it runs, so the host's purge hooks delete what it saved", async () => {
+    type Harness = ReturnType<typeof harness>;
+    const purges: Array<[string, (h: Harness, runId: string) => Promise<unknown>]> = [
+      ["the owner's deletion", (h, runId) => h.manager.purgeRun(runId)],
+      ['a stop the platform revoked', (h, runId) => h.report(runId, 'stop_command', { revoked: true })],
+    ];
+    for (const [by, purge] of purges) {
+      const order: string[] = [];
+      let begun!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => { begun = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const h = harness({
+        beforeComplete: async () => {
+          begun();
+          await gate; // the host's model takes its time
+          order.push('saved');
+        },
+        purgeHooks: [async () => void order.push('deleted')],
+      });
+      const runId = await heard(h, 'account');
+      const ended = h.report(runId, 'left', { reason: 'ended', seconds: 120 });
+      await started;
+      await purge(h, runId);
+      await h.manager.tick(); // a pass that finds the step at work leaves the hooks to a later one
+      // what the library holds goes at once, whatever the step does
+      expect({ by, turns: await h.stores.transcript.read(runId, 0) }).toEqual({ by, turns: [] });
+      release();
+      await ended;
+      await h.manager.tick();
+      expect({ by, order }).toEqual({ by, order: ['saved', 'deleted'] });
+      expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', botName: '', purgedAt: expect.any(Number) });
+      expect(h.entitlement.settled).toEqual([['res-1', 120]]);
+      expect(h.seen.map((e) => e.type).slice(-2)).toEqual(['bot:purged', 'bot:done']);
+    }
+  });
+
+  it('has what it saved deleted too when it returns after a purge stopped waiting for it', async () => {
+    const order: string[] = [];
+    let begun!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { begun = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const h = harness({
+      beforeComplete: async () => {
+        begun();
+        await gate; // the host's model takes longer than a claim holds
+        order.push('saved');
+      },
+      purgeHooks: [async () => void order.push('deleted')],
+    });
+    const runId = await heard(h, 'account');
+    const ended = h.report(runId, 'left', { reason: 'ended', seconds: 120 });
+    await started;
+    await h.report(runId, 'stop_command', { revoked: true });
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+    expect(order).toEqual(['deleted']);
+    release();
+    await ended;
+    expect(order).toEqual(['deleted', 'saved', 'deleted']);
+    // the run is over all the same: billed once, its end announced once
+    expect(h.entitlement.settled).toEqual([['res-1', 120]]);
+    expect(h.seen.filter((e) => e.type === 'bot:purged' || e.type === 'bot:done').map((e) => e.type)).toEqual(['bot:purged', 'bot:done']);
+  });
+
+  it('holds a purge no longer than the claim of a process that stopped in the middle of it', async () => {
+    const purged: string[] = [];
+    const h = harness({ beforeComplete: async () => undefined, purgeHooks: [async (id) => void purged.push(id)] });
+    const runId = await heard(h, 'account');
+    // the process that claimed the step a moment ago is gone: the report's cleanup leaves the run to the claim
+    await h.stores.runs.update(runId, { completionHookClaimedAt: h.clock.now() - 1_000 });
+    await h.report(runId, 'left', { reason: 'ended', seconds: 120 });
+    expect(await h.manager.purgeRun(runId)).toBe(true);
+    await h.manager.tick();
+    expect(purged).toEqual([]);
+    expect((await h.stores.runs.get(runId))?.state).toBe('purging');
+    h.clock.advance(COMPLETION_HOOK_LEASE_MS);
+    await h.manager.tick();
+    expect(purged).toEqual([runId]);
+    expect(await h.stores.runs.get(runId)).toMatchObject({ state: 'done', purgedAt: expect.any(Number) });
+  });
 });

@@ -82,7 +82,8 @@ export type MeetingLeaveReason =
  *
  * - `purge`: everything the run took is deleted behind the fence, whatever its `keep`.
  * - `leave`: the run ends as any run its owner ends. It keeps what its `keep` says, up to the stop: a run kept nowhere
- *   ends with nothing.
+ *   ends with nothing. A stop by which the platform revoked what the run took deletes it all the same, also when it
+ *   comes once the run is over.
  *
  * The host's notice tells the participants which of the two it is, so the rule is fixed when the run is sent.
  */
@@ -320,7 +321,7 @@ export interface MeetingRunRecord {
   creationPending?: boolean;
   /** Opaque host preparation data, sealed at rest and removed before dispatch. */
   creationContext?: string;
-  /** When the host's `beforeComplete` step ran for the run, whether it resolved or threw: a cleanup tried again does not run it twice. */
+  /** When the host's `beforeComplete` step ran for the run, whether it resolved or threw: a cleanup tried again does not run it twice, and a purge that came while it ran goes on to its hooks. */
   completionHookAt?: number;
   /** When a cleanup claimed the `beforeComplete` step: one cleanup runs it, and a claim older than the manager's lease is taken over. */
   completionHookClaimedAt?: number;
@@ -485,6 +486,14 @@ export interface NormalizedMeetingEvent {
      * the run leaves or is purged.
      */
     sender?: string;
+    /**
+     * On `stop_command`: the platform revoked what the run took and asks for it to be deleted, as Zoom does with its stop
+     * reason 8 (https://developers.zoom.us/docs/rtms/data-types/). The run is purged whatever its `onParticipantStop`, and
+     * a run that is over (`done` or `failed`) is deleted as `purgeRun` deletes it, whatever its `keep`; one purged before
+     * stays as it is. The host's handlers read `revoked: true` on the run's `bot:stop_command`, or, for a run that was
+     * over, on its `bot:purged`.
+     */
+    revoked?: boolean;
     /** The provider's reference for a participant who joined or left. */
     participantRef?: string;
     /** How many participants besides the bot, on `in_call` and when one joins or leaves. */
