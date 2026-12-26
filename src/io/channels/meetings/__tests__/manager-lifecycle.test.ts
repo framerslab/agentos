@@ -1282,6 +1282,7 @@ describe('the completion hook', () => {
     expect(order).toEqual(['deleted', 'saved']);
     // the process that ran the step makes no pass from here: another one, on the same stores, asks the hooks until they pass
     const other = h.peer('m2');
+    other.on((e) => void h.seen.push(e)); // counted with the first one's events below
     h.clock.advance(60_000);
     await other.tick();
     expect(order).toEqual(['deleted', 'saved']);
