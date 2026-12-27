@@ -376,16 +376,43 @@ const sseRes = await fetch(`${BASE_URL}/events`, {
 
 if (sseRes.body) {
   const decoder = new TextDecoder();
-  for await (const chunk of sseRes.body) {
-    for (const line of decoder.decode(chunk, { stream: true }).split('\n')) {
-      if (!line.startsWith('data: ')) continue;
-      const parsed = StreamEventSchema.safeParse(JSON.parse(line.slice(6)));
-      if (parsed.success) {
-        console.log(`[${parsed.data.type}]`, parsed.data.data.summary);
-      }
+  let sseBuffer = '';
+
+  const handleSseLine = (line: string) => {
+    if (!line.startsWith('data: ')) return;
+    const parsed = StreamEventSchema.safeParse(JSON.parse(line.slice(6)));
+    if (parsed.success) {
+      console.log(`[${parsed.data.type}]`, parsed.data.data.summary);
     }
+  };
+
+  for await (const chunk of sseRes.body) {
+    sseBuffer += decoder.decode(chunk, { stream: true });
+    const lines = sseBuffer.split(/\r?\n/);
+    sseBuffer = lines.pop() ?? '';
+    for (const line of lines) handleSseLine(line);
   }
+  sseBuffer += decoder.decode();
+  if (sseBuffer) handleSseLine(sseBuffer);
 }
+
+// Submit an intervention run over HTTP and import its RunArtifact into /api/v1/library/import.
+const runRes = await fetch(`${BASE_URL}/api/quickstart/simulate-intervention`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    apiKey: process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY',
+    scenarioId: 'product-first-week',
+    subject: { id: 'persona-dana', name: 'Dana Okafor', profile: { age: 31, job: 'shift nurse' } },
+    intervention: {
+      id: 'three-step-setup',
+      name: 'Three-step setup',
+      description: 'First use asks three questions in place of twelve and offers a worked example.',
+    },
+    options: { maxTurns: 2, seed: 11, costPreset: 'economy' },
+  }),
+});
+const { artifact: twinArtifact } = (await runRes.json()) as { artifact: unknown };
 
 // Query stored run history, swarm snapshots, and replay verification via /api/v1/*.
 // Note: in platform_api mode, include 'X-Admin-Token': 'YOUR_API_KEY' (your ADMIN_TOKEN).
@@ -398,7 +425,7 @@ const platformHeaders = {
 const importRes = await fetch(`${BASE_URL}/api/v1/library/import`, {
   method: 'POST',
   headers: platformHeaders,
-  body: JSON.stringify({ artifact: treatedArtifact, addToBundle: 'onboarding-ab-2026' }),
+  body: JSON.stringify({ artifact: twinArtifact, addToBundle: 'onboarding-ab-2026' }),
 });
 const { runId } = (await importRes.json()) as { runId: string };
 
@@ -443,10 +470,10 @@ Gating notes:
 
 Digital twin artifacts pair directly with `@framers/agentos` [Generalized Mind Instances (GMIs)](/architecture/gmi) and [`PremiseContradictionGuardrail`](/features/premise-contradiction-guardrail) when you want to interview simulated participants across multi-turn sessions or stress-test policy assistants against false premises without corrupting long-term memory.
 
-In the pattern below, we hydrate a stateful `gmi()` persona from the digital twin's recorded `RunArtifact` and gate every follow-up turn through `createGuardPipeline({ premise: ... })` so contradictory claims made during red-team playtesting never overwrite the twin's recorded facts:
+In the pattern below, cognitive-memory `gmi()` sessions attach `PremiseContradictionGuardrail` natively at the pre-commit boundary for recalled session memories, and we also show how to gate stateless `participant.generate()` drafts against the twin's recorded `RunArtifact` facts (`cueGate: false`) so contradictory red-team assertions are caught before any turn is committed to transcript history:
 
 ```typescript
-import { gmi, createGuardPipeline } from '@framers/agentos';
+import { gmi, createGuardPipeline, type Message } from '@framers/agentos';
 import { getSwarm } from 'paracosm/swarm';
 import type { RunArtifact } from 'paracosm/digital-twin';
 
@@ -465,7 +492,7 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
     ...(leadAgent?.shortTermMemory ?? []).map((m) => `Agent memory (${leadAgent.name}): ${m}`),
   ];
 
-  // Spin up a persistent AgentOS GMI with cognitive memory and HEXACO traits.
+  // Build an AgentOS GMI persona grounded in the twin's recorded facts.
   const participant = gmi({
     provider: 'openai',
     model: 'gpt-4o-mini',
@@ -475,40 +502,51 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
       'Answer playtester questions strictly from the recorded run facts below.',
       ...twinFacts,
     ].join('\n'),
-    memory: {
-      embedding: {
-        provider: 'openai',
-        model: 'text-embedding-3-small',
-        apiKey: process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY',
-      },
-    },
   });
 
-  // Gate turns and memory write-back with PremiseContradictionGuardrail + Tier-0 PII scrubbing.
+  // Gate every turn against twinFacts (cueGate: false checks bare assertions too)
+  // before committing approved turns to history.
   const guard = createGuardPipeline({
     premise: {
       provider: 'openai',
       model: 'gpt-4o-mini',
       apiKey: process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY',
+      cueGate: false,
     },
   });
 
-  const session = participant.session(`twin-playtest-${artifact.metadata.runId}`);
+  const history: Message[] = [];
 
   return {
     async ask(playtesterPrompt: string) {
       const safeInput = guard.guardInput(playtesterPrompt);
+      const priorMessages = history.map((m) => ({
+        role: m.role as 'user' | 'assistant',
+        content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+      }));
+
       const checked = await guard.guardMemoryWrite({
         userMessage: safeInput.text,
         record: twinFacts,
+        history: priorMessages,
         generateDraft: async () => {
-          const reply = await session.send(safeInput.text);
-          return reply.text;
+          const draft = await participant.generate({
+            messages: [...history, { role: 'user', content: safeInput.text }],
+          });
+          return draft.text;
         },
       });
+
+      if (checked.allowMemoryWrite && checked.messagesToPersist.length > 0) {
+        for (const msg of checked.messagesToPersist) {
+          history.push({ role: msg.role, content: msg.content });
+        }
+      }
+
       return {
         reply: checked.reply,
-        action: checked.premiseResult?.action ?? 'allow',
+        action: checked.action,
+        premiseAction: checked.premise?.action ?? 'pass',
         allowMemoryWrite: checked.allowMemoryWrite,
       };
     },
