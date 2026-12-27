@@ -227,7 +227,7 @@ flowchart LR
     Agent --> Output([response])
 
     classDef accent fill:#0041ff,stroke:#0041ff,color:#fff,rx:6
-    classDef store fill:#1e293b,stroke:#475569,color:#e2e8f0,rx:6
+    classDef store fill:#eef2ff,stroke:#6366f1,color:#3730a3,rx:6
     classDef io fill:none,stroke:#94a3b8,color:#475569,rx:6
     class Agent accent
     class Memory store
