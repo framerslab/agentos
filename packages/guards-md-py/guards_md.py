@@ -833,6 +833,7 @@ def guard_stream(
             combined = drain_tail + chunk
             end_m = _PEM_END_RE.search(combined)
             if end_m:
+                left_context = (left_context + end_m.group(0))[-eff_left:]
                 chunk = combined[end_m.end() :]
                 drain_mode = None
                 drain_tail = ""
@@ -840,6 +841,14 @@ def guard_stream(
                     continue
             else:
                 drain_tail = combined[-64:]
+                continue
+        elif drain_mode == "uri":
+            stop_m = re.search(r"[\s\"'`<>]", chunk)
+            if stop_m:
+                chunk = chunk[stop_m.start() :]
+                drain_mode = None
+                drain_tail = ""
+            else:
                 continue
         elif drain_mode == "token":
             stop_m = re.search(r"[\s\"'`<>()\[\]{},;]", chunk)
@@ -905,7 +914,7 @@ def guard_stream(
                     if prefix:
                         yield redact_one_pass(prefix)
                     yield "[DATABASE_URI_REDACTED]"
-                    drain_mode = "token"
+                    drain_mode = "uri"
                     left_context = (left_context + prefix)[-eff_left:]
                     buf = ""
                     continue

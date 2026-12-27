@@ -773,14 +773,42 @@ function collectDenyPathsForTarget(repoRoot, targetRel) {
   return Array.from(combined);
 }
 
-function resolveRealPathBestEffort(absPath) {
+function resolveRealPathBestEffort(absPath, depth = 0) {
+  if (depth > 16) {
+    process.stderr.write('GUARDS.md hook: symlink resolution exceeded 16 hops (failing closed)\\n');
+    process.exit(2);
+  }
   try {
     return fs.realpathSync(absPath);
   } catch {
-    // Target may not exist yet (e.g. Write); resolve the nearest existing ancestor directory
+    // Target may not exist yet (e.g. Write/Edit); inspect dangling symlinks before walking ancestors
     const parts = [];
     let cur = absPath;
     while (true) {
+      let stat = null;
+      try {
+        stat = fs.lstatSync(cur);
+      } catch {
+        stat = null;
+      }
+      if (stat && stat.isSymbolicLink()) {
+        let rawLink;
+        try {
+          rawLink = fs.readlinkSync(cur);
+        } catch {
+          process.stderr.write('GUARDS.md hook: unreadable symlink target (failing closed)\\n');
+          process.exit(2);
+        }
+        let parentDir = path.dirname(cur);
+        try {
+          parentDir = fs.realpathSync(parentDir);
+        } catch {
+          // keep lexical parentDir if realpath fails
+        }
+        const nextTarget = path.resolve(parentDir, rawLink);
+        const combined = parts.length > 0 ? path.join(nextTarget, ...parts) : nextTarget;
+        return resolveRealPathBestEffort(combined, depth + 1);
+      }
       const parent = path.dirname(cur);
       parts.unshift(path.basename(cur));
       if (parent === cur) return absPath;
@@ -796,7 +824,8 @@ function resolveRealPathBestEffort(absPath) {
 
 function toCheckablePath(repoRoot, absPath) {
   const rel = path.relative(repoRoot, absPath).replace(/\\\\/g, '/').replace(/^(?:\\.\\/)+/, '');
-  return rel.startsWith('..') ? absPath.replace(/\\\\/g, '/').replace(/^\\/+/, '') : rel;
+  const outside = rel === '..' || rel.startsWith('../') || path.isAbsolute(rel);
+  return outside ? absPath.replace(/\\\\/g, '/').replace(/^\\/+/, '') : rel;
 }
 
 function main() {

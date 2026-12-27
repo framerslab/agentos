@@ -161,20 +161,42 @@ describe('GUARDS.md 1.0 cross-language conformance, CLI, hooks, and Python port'
       expect(fs.existsSync(path.join(tmpDir, '.codex', 'hooks.json'))).toBe(true);
       expect(fs.existsSync(path.join(tmpDir, '.opencode', 'plugins', 'guards-md-deny-paths.mjs'))).toBe(true);
 
-      // Verify generated fail-closed hook blocks denied paths (exit 2), symlinks to .env, OpenCode lowercase read/filePath, and subdir invocation
-      const envFile = path.join(tmpDir, '.env');
-      const symlinkAlias = path.join(tmpDir, 'public.txt');
-      fs.writeFileSync(envFile, 'SECRET=1\n', 'utf8');
-      fs.symlinkSync(envFile, symlinkAlias);
-      const subDir = path.join(tmpDir, 'src');
-      fs.mkdirSync(subDir, { recursive: true });
-
+      // Verify generated fail-closed hook blocks denied paths (exit 2), dangling + resolved symlinks, dot-prefix in-repo paths, OpenCode lowercase read/filePath, and subdir invocation
       const runHook = (toolName: string, toolInput: Record<string, unknown>, cwd = tmpDir) =>
         spawnSync(process.execPath, [hookPath], {
           cwd,
           input: JSON.stringify({ tool_name: toolName, tool_input: toolInput }),
           encoding: 'utf8',
         });
+
+      const envFile = path.join(tmpDir, '.env');
+      const symlinkAlias = path.join(tmpDir, 'public.txt');
+      // Dangling symlink public.txt -> .env before .env exists on disk
+      fs.symlinkSync('.env', symlinkAlias);
+      expect(runHook('Write', { file_path: 'public.txt' }).status).toBe(2);
+
+      // Symlink cycle fails closed at max hop depth
+      fs.symlinkSync('loop-b.txt', path.join(tmpDir, 'loop-a.txt'));
+      fs.symlinkSync('loop-a.txt', path.join(tmpDir, 'loop-b.txt'));
+      expect(runHook('Write', { file_path: 'loop-a.txt' }).status).toBe(2);
+
+      // Now create .env so public.txt resolves to an existing denied target
+      fs.writeFileSync(envFile, 'SECRET=1\n', 'utf8');
+      const subDir = path.join(tmpDir, 'src');
+      fs.mkdirSync(subDir, { recursive: true });
+
+      // Configure an in-repository "..private/**" deny pattern and verify it is not misclassified as outside repoRoot
+      const rootGuardsPath = path.join(tmpDir, 'GUARDS.md');
+      const updatedGuards = fs
+        .readFileSync(rootGuardsPath, 'utf8')
+        .replace('    - "**/*id_rsa*"', '    - "**/*id_rsa*"\n    - "..private/**"');
+      expect(updatedGuards).toContain('    - "..private/**"');
+      fs.writeFileSync(rootGuardsPath, updatedGuards, 'utf8');
+      expect(runHook('Write', { file_path: '..private/customer.txt' }).status).toBe(2);
+      const dotDotPrivateDir = path.join(tmpDir, '..private');
+      fs.mkdirSync(dotDotPrivateDir, { recursive: true });
+      fs.writeFileSync(path.join(dotDotPrivateDir, 'customer.txt'), 'record\n', 'utf8');
+      expect(runHook('Read', { file_path: '..private/customer.txt' }).status).toBe(2);
 
       expect(runHook('Read', { file_path: '.env' }).status).toBe(2);
       expect(runHook('Read', { file_path: 'public.txt' }).status).toBe(2);

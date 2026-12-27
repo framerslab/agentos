@@ -114,6 +114,49 @@ class GuardsMdConformanceTest(unittest.TestCase):
                 for pat in case.get("expectedDenyPathsContain", []):
                     self.assertIn(pat, parsed["piiRedaction"]["denyPaths"])
 
+    def test_pem_drain_preserves_footer_boundary_context(self) -> None:
+        pem_begin = "-----" + "BEGIN PRIVATE KEY" + "-----"
+        pem_end = "-----" + "END PRIVATE KEY" + "-----"
+        following_key = "sk-" + "proj-" + ("B" * 24)
+        chunks = [
+            "x" + pem_begin + "\n" + ("A" * 4096),
+            pem_end + following_key + " ",
+        ]
+        self.assertEqual(
+            "".join(guards_md.guard_stream(chunks)),
+            "x[PEM_PRIVATE_KEY_REDACTED][OPENAI_KEY_REDACTED] ",
+        )
+        split_footer_chunks = [
+            "x" + pem_begin + "\n" + ("A" * 4096),
+            pem_end,
+            following_key + " ",
+        ]
+        self.assertEqual(
+            "".join(guards_md.guard_stream(split_footer_chunks)),
+            "x[PEM_PRIVATE_KEY_REDACTED][OPENAI_KEY_REDACTED] ",
+        )
+
+    def test_uri_drain_preserves_semicolon_password_redaction(self) -> None:
+        chunks = [
+            "postgres://u:" + ("A" * 80),
+            ";" + ("B" * 20) + "@db/app ",
+        ]
+        expected = guards_md.redact_one_pass("".join(chunks))
+        self.assertEqual(expected, "[DATABASE_URI_REDACTED] ")
+        streamed = "".join(
+            guards_md.guard_stream(chunks, holdback_chars=32, max_token_chars=64)
+        )
+        self.assertEqual(streamed, expected)
+
+        jwt_chunks = [
+            "eyJhbGciOiJIUzI1NiJ9." + ("a" * 80),
+            ";next=ok",
+        ]
+        self.assertEqual(
+            "".join(guards_md.guard_stream(jwt_chunks, holdback_chars=32, max_token_chars=64)),
+            "[JWT_BEARER_REDACTED];next=ok",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
