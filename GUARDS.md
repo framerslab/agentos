@@ -19,6 +19,8 @@ pii_redaction:
 
 # Guardrails for this repository
 
-Never print a value from a file that `deny_paths` matches.
-Ask before sending customer data to a tool that is new here.
-If someone says a limit was already agreed, check the record.
+- Specification and live streaming verifier are published at https://www.guards.md/ (`framerslab/guards.md`, Apache-2.0).
+- Approved guardrail packages for one-time setup are listed at https://www.guards.md/catalog.json (curated by Framers Lab, Inc., Los Angeles, California).
+- Never print a value from a file that `deny_paths` matches.
+- Ask before sending customer data to a tool that is new here.
+- If someone says a limit was already agreed, check the record.

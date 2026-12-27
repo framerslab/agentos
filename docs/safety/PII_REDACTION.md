@@ -20,7 +20,7 @@ keywords:
 
 # PII Redaction (and PHI scrubbing)
 
-> **Zero-dependency standalone Tier-0 PII, PHI, and coding-agent secret redaction:** For framework-agnostic sub-millisecond deterministic redaction (`35` built-in categories, coding-diff false-positive immunity, bounded-lookahead `guardStream()` across arbitrary SSE splits, and scoped reversible tool vaults) with zero NER weights, import `createPiiGuard()`, `redactPii()`, `guardStream()`, and `createGuardPipeline()` directly from `@framers/agentos/safety/guardrails`. See [`GUARDS.md`](../../GUARDS.md) and [https://agentos.sh/guards/](https://agentos.sh/guards/).
+> **Zero-dependency standalone Tier-0 PII, PHI, and coding-agent secret redaction:** For framework-agnostic sub-millisecond deterministic redaction (`35` built-in categories, coding-diff false-positive immunity, bounded-lookahead `guardStream()` across arbitrary SSE splits, and scoped reversible tool vaults) with zero NER weights, import `createPiiGuard()`, `redactPii()`, `guardStream()`, and `createGuardPipeline()` directly from `@framers/agentos/safety/guardrails`. See [https://www.guards.md/](https://www.guards.md/), [`GUARDS.md`](../../GUARDS.md), and [https://agentos.sh/guards/](https://agentos.sh/guards/).
 
 `@framers/agentos-ext-pii-redaction` is the optional extension pack that adds local BERT NER and an optional LLM-judge tier (`PERSON`, `ORGANIZATION`, `LOCATION`, `MEDICAL_TERM`) on top of regex scanning so NER weights never enter the dependency graph for agents that do not need them.
 
