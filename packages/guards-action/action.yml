@@ -1,0 +1,59 @@
+name: 'GUARDS.md Check'
+description: 'Validate GUARDS.md 1.0 frontmatter, monotonic directory inheritance, and deny_paths policy in CI.'
+inputs:
+  working-directory:
+    description: 'Repository directory to scan for GUARDS.md files.'
+    required: false
+    default: '.'
+  fail-on-missing:
+    description: 'Fail the job if no GUARDS.md file exists.'
+    required: false
+    default: 'true'
+outputs:
+  valid:
+    description: 'Whether every discovered GUARDS.md passed validation ("true" or "false").'
+    value: ${{ steps.check.outputs.valid }}
+  files-checked:
+    description: 'Total GUARDS.md files validated.'
+    value: ${{ steps.check.outputs.files_checked }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate GUARDS.md policy tree
+      id: check
+      shell: bash
+      env:
+        TARGET_DIR: ${{ inputs.working-directory }}
+        FAIL_ON_MISSING: ${{ inputs.fail-on-missing }}
+        CLI_PATH: ${{ github.action_path }}/../guards-cli/guards-md.mjs
+      run: |
+        set +e
+        OUT="$(node "$CLI_PATH" check "$TARGET_DIR" --json)"
+        RC=$?
+        set -e
+
+        FILES_CHECKED="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.filesChecked ?? 0);" "$OUT")"
+        OK="$(node -e "const d = JSON.parse(process.argv[1]); console.log(String(Boolean(d.ok)));" "$OUT")"
+
+        echo "files_checked=$FILES_CHECKED" >> "$GITHUB_OUTPUT"
+        echo "valid=$OK" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "### GUARDS.md Policy Check"
+          echo ""
+          if [ "$OK" = "true" ]; then
+            echo "Status: **PASS** ($FILES_CHECKED file(s) checked)"
+          else
+            echo "Status: **FAIL** ($FILES_CHECKED file(s) checked)"
+          fi
+          echo ""
+          echo '```json'
+          echo "$OUT"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$FILES_CHECKED" -eq 0 ] && [ "$FAIL_ON_MISSING" != "true" ]; then
+          echo "No GUARDS.md found (fail-on-missing=false); continuing."
+          exit 0
+        fi
+        exit "$RC"
