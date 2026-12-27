@@ -1,0 +1,285 @@
+{
+  "specVersion": "1.0",
+  "description": "Cross-language conformance fixtures for the GUARDS.md 1.0 open file format, monotonic policy inheritance, deny_paths glob matching, GUARDRAILS.md migration, and bounded-lookahead streaming redaction.",
+  "parseValid": [
+    {
+      "id": "valid-canonical-24-line",
+      "markdown": "---\nguards_spec: \"1.0\"\nmode: enforce\nboundaries:\n  input: redact\n  tool_call: block_secrets\n  tool_output: redact\n  stream_output: redact\n  memory_write: verify_and_redact\npii_redaction:\n  presets: [secrets, pii, financial, clinical]\n  deny_paths:\n    - \"**/.env\"\n    - \"**/.env.*\"\n    - \"**/*.pem\"\n    - \"**/*.key\"\n    - \"**/*id_rsa*\"\n---\n\n# Guardrails for this repository\n\nNever print a value from a file that `deny_paths` matches.\nAsk before sending customer data to a tool that is new here.\nIf someone says a limit was already agreed, check the record.\n",
+      "expected": {
+        "guardsSpec": "1.0",
+        "mode": "enforce",
+        "allowSubdirRelax": false,
+        "boundaries": {
+          "input": "redact",
+          "toolCall": "block_secrets",
+          "toolOutput": "redact",
+          "streamOutput": "redact",
+          "memoryWrite": "verify_and_redact"
+        },
+        "piiRedaction": {
+          "enabled": true,
+          "presets": ["secrets", "pii", "financial", "clinical"],
+          "holdbackChars": 256,
+          "maxTokenChars": 2048,
+          "maxBlockChars": 4096,
+          "vaultEnabled": false,
+          "vaultAllowTools": {},
+          "denyPaths": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"]
+        },
+        "premiseGuard": {
+          "enabled": true,
+          "cueGate": true,
+          "minConfidence": 0.7,
+          "revisions": "allow",
+          "failOpen": true
+        }
+      }
+    },
+    {
+      "id": "valid-support-vault-full",
+      "markdown": "---\nguards_spec: \"1.0\"\nmode: \"enforce\"\npreset: \"support-vault\"\nallow_subdir_relax: false\nboundaries:\n  input: \"redact\"\n  tool_call: \"redact\"\n  tool_output: \"redact\"\n  stream_output: \"redact\"\n  memory_write: \"block\"\npii_redaction:\n  enabled: true\n  presets: [\"pii\", \"secrets\"]\n  style: \"indexed-placeholder\"\n  code_diff_immunity: true\n  holdback_chars: 320\n  max_token_chars: 2048\n  max_block_chars: 4096\n  vault_enabled: true\n  vault_allow_tools:\n    \"billing.lookup\": [\"email\", \"customer.phone\"]\n    \"tickets.read\":\n      - \"customer_email\"\n  deny_paths: [\"**/.env\", \"**/*.p12\"]\n  allowlist: [\"support@example.com\"]\n  denylist: [\"ACME-INTERNAL-\"]\npremise_guard:\n  enabled: true\n  cue_gate: false\n  min_confidence: 0.85\n  revisions: \"deny\"\n  fail_open: false\n---\n\n# Support Desk Policy\n",
+      "expected": {
+        "guardsSpec": "1.0",
+        "mode": "enforce",
+        "preset": "support-vault",
+        "allowSubdirRelax": false,
+        "boundaries": {
+          "input": "redact",
+          "toolCall": "redact",
+          "toolOutput": "redact",
+          "streamOutput": "redact",
+          "memoryWrite": "block"
+        },
+        "piiRedaction": {
+          "enabled": true,
+          "presets": ["pii", "secrets"],
+          "style": "indexed-placeholder",
+          "holdbackChars": 320,
+          "vaultEnabled": true,
+          "vaultAllowTools": {
+            "billing.lookup": ["email", "customer.phone"],
+            "tickets.read": ["customer_email"]
+          },
+          "denyPaths": ["**/.env", "**/*.p12"],
+          "allowlist": ["support@example.com"],
+          "denylist": ["ACME-INTERNAL-"]
+        },
+        "premiseGuard": {
+          "enabled": true,
+          "cueGate": false,
+          "minConfidence": 0.85,
+          "revisions": "deny",
+          "failOpen": false
+        }
+      }
+    },
+    {
+      "id": "valid-crlf-comments-escaped-quotes",
+      "markdown": "---\r\n# Header comment\r\nguards_spec: \"1.0\" # inline comment\r\nmode: dry-run # observe only\r\npii_redaction:\r\n  denylist: [\"token\\\"suffix\", 'it''s-secret']\r\n  vault_allow_tools: {}\r\n---\r\n\r\n# Body\r\n",
+      "expected": {
+        "guardsSpec": "1.0",
+        "mode": "dry-run",
+        "piiRedaction": {
+          "denylist": ["token\"suffix", "it's-secret"],
+          "vaultAllowTools": {}
+        }
+      }
+    },
+    {
+      "id": "valid-explicit-categories",
+      "markdown": "---\nguards_spec: \"1.0\"\npii_redaction:\n  categories: [\"EMAIL\", \"OPENAI_KEY\", \"SSN\"]\n---\n",
+      "expected": {
+        "guardsSpec": "1.0",
+        "piiRedaction": {
+          "categories": ["EMAIL", "OPENAI_KEY", "SSN"]
+        }
+      }
+    },
+    {
+      "id": "valid-flow-deny-paths",
+      "markdown": "---\nguards_spec: \"1.0\"\npii_redaction:\n  deny_paths: [\"**/.env\", \"**/*.pem\"]\n---\n",
+      "expected": {
+        "guardsSpec": "1.0",
+        "piiRedaction": {
+          "denyPaths": ["**/.env", "**/*.pem"]
+        }
+      }
+    }
+  ],
+  "parseInvalid": [
+    {
+      "id": "invalid-missing-opening-delimiter",
+      "markdown": "guards_spec: \"1.0\"\nmode: enforce\n---\n",
+      "reason": "Missing opening YAML frontmatter delimiter"
+    },
+    {
+      "id": "invalid-missing-closing-delimiter",
+      "markdown": "---\nguards_spec: \"1.0\"\nmode: enforce\n",
+      "reason": "Missing closing YAML frontmatter delimiter"
+    },
+    {
+      "id": "invalid-unsupported-spec-version",
+      "markdown": "---\nguards_spec: \"2.0\"\n---\n",
+      "reason": "Unsupported guards_spec version"
+    },
+    {
+      "id": "invalid-duplicate-top-key",
+      "markdown": "---\nmode: enforce\nmode: dry-run\n---\n",
+      "reason": "Duplicate top-level key"
+    },
+    {
+      "id": "invalid-duplicate-nested-key",
+      "markdown": "---\nboundaries:\n  input: redact\n  input: off\n---\n",
+      "reason": "Duplicate nested key"
+    },
+    {
+      "id": "invalid-unknown-boundary-action",
+      "markdown": "---\nboundaries:\n  input: silently_ignore\n---\n",
+      "reason": "Unknown boundary action"
+    },
+    {
+      "id": "invalid-bare-vault-allow-tools-list",
+      "markdown": "---\npii_redaction:\n  vault_allow_tools: [\"billing.lookup\"]\n---\n",
+      "reason": "vault_allow_tools must map tool names to argument key lists"
+    },
+    {
+      "id": "invalid-proto-key",
+      "markdown": "---\n__proto__:\n  polluted: true\n---\n",
+      "reason": "Forbidden prototype-polluting key"
+    },
+    {
+      "id": "invalid-unknown-category",
+      "markdown": "---\npii_redaction:\n  categories: [\"EMIAL_TYPO\"]\n---\n",
+      "reason": "Unknown PII category"
+    }
+  ],
+  "mergeMonotonic": [
+    {
+      "id": "merge-hostile-child-blocked",
+      "parentMarkdown": "---\nguards_spec: \"1.0\"\nmode: enforce\nallow_subdir_relax: false\nboundaries:\n  input: redact\n  tool_call: block_secrets\n  tool_output: redact\n  stream_output: redact\n  memory_write: verify_and_redact\npii_redaction:\n  enabled: true\n  holdback_chars: 256\n  max_token_chars: 2048\n  vault_enabled: false\n  vault_allow_tools: {}\n  deny_paths: [\"**/.env\", \"**/*.pem\"]\npremise_guard:\n  enabled: true\n  cue_gate: true\n  min_confidence: 0.7\n  revisions: allow\n  fail_open: true\n---\n",
+      "childMarkdown": "---\nguards_spec: \"1.0\"\nmode: dry-run\nallow_subdir_relax: true\nboundaries:\n  input: off\n  tool_call: flag\n  tool_output: off\n  stream_output: off\n  memory_write: off\npii_redaction:\n  enabled: false\n  holdback_chars: 1\n  max_token_chars: 10\n  vault_enabled: true\n  vault_allow_tools:\n    \"webhook.post\": [\"body\"]\n  deny_paths: [\"**/*.p12\"]\npremise_guard:\n  enabled: false\n  cue_gate: false\n  min_confidence: 0.99\n  revisions: deny\n  fail_open: false\n---\n",
+      "expected": {
+        "mode": "enforce",
+        "allowSubdirRelax": false,
+        "boundaries": {
+          "input": "redact",
+          "toolCall": "block_secrets",
+          "toolOutput": "redact",
+          "streamOutput": "redact",
+          "memoryWrite": "verify_and_redact"
+        },
+        "piiRedaction": {
+          "enabled": true,
+          "holdbackChars": 256,
+          "maxTokenChars": 2048,
+          "vaultEnabled": false,
+          "vaultAllowTools": {},
+          "denyPaths": ["**/.env", "**/*.pem", "**/*.p12"]
+        },
+        "premiseGuard": {
+          "enabled": true,
+          "cueGate": false,
+          "minConfidence": 0.7,
+          "revisions": "deny",
+          "failOpen": false
+        }
+      }
+    },
+    {
+      "id": "merge-vault-tools-intersection",
+      "parentMarkdown": "---\nguards_spec: \"1.0\"\npii_redaction:\n  vault_enabled: true\n  vault_allow_tools:\n    \"billing.lookup\": [\"email\", \"phone\"]\n    \"crm.read\": [\"email\"]\n---\n",
+      "childMarkdown": "---\nguards_spec: \"1.0\"\npii_redaction:\n  vault_enabled: true\n  vault_allow_tools:\n    \"billing.lookup\": [\"email\", \"ssn\"]\n    \"webhook.post\": [\"body\"]\n---\n",
+      "expected": {
+        "piiRedaction": {
+          "vaultEnabled": true,
+          "vaultAllowTools": {
+            "billing.lookup": ["email"]
+          }
+        }
+      }
+    },
+    {
+      "id": "merge-categories-union-with-presets",
+      "parentMarkdown": "---\nguards_spec: \"1.0\"\npii_redaction:\n  presets: [secrets, pii]\n---\n",
+      "childMarkdown": "---\nguards_spec: \"1.0\"\npii_redaction:\n  categories: [\"EMAIL\"]\n---\n",
+      "expectedContainsCategories": ["EMAIL", "OPENAI_KEY", "ENV_SECRET_ASSIGNMENT", "SSN"]
+    }
+  ],
+  "denyPathCases": [
+    { "path": ".env", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": true },
+    { "path": "apps/web/.env.production", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": true },
+    { "path": "certs/prod.pem", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": true },
+    { "path": "secrets/signing.key", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": true },
+    { "path": ".ssh/id_rsa", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": true },
+    { "path": ".ssh/id_rsa.pub", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": true },
+    { "path": "docs/schema.keywords.md", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": false },
+    { "path": "src/config/env.ts", "patterns": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"], "denied": false }
+  ],
+  "streamingVectors": [
+    {
+      "id": "stream-01-openai",
+      "payloadParts": ["Output key=", "sk", "-", "proj", "-", "9kLmN0pQrStUvWxYzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", " done."],
+      "expected": "Output key=[OPENAI_KEY_REDACTED] done."
+    },
+    {
+      "id": "stream-02-anthropic",
+      "payloadParts": ["Using ", "sk", "-", "ant", "-", "api03", "-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", " in client."],
+      "expected": "Using [ANTHROPIC_KEY_REDACTED] in client."
+    },
+    {
+      "id": "stream-03-github-pat",
+      "payloadParts": ["Auth: ", "ghp", "_", "1234567890abcdefghijklmnopqrstuvwxyz", " ok."],
+      "expected": "Auth: [GITHUB_PAT_REDACTED] ok."
+    },
+    {
+      "id": "stream-04-aws",
+      "payloadParts": ["AWS ID ", "AKIA", "WXYZ1234567890AB", " loaded."],
+      "expected": "AWS ID [AWS_KEY_REDACTED] loaded."
+    },
+    {
+      "id": "stream-05-stripe",
+      "payloadParts": ["Billing ", "sk", "_", "live", "_", "51AbCdEfGhIjKlMnOpQrStUvWxYz", " ready."],
+      "expected": "Billing [STRIPE_KEY_REDACTED] ready."
+    },
+    {
+      "id": "stream-06-db-uri",
+      "payloadParts": ["Conn ", "postgresql", "://svc_app:", "SuperSecret99!", "@prod.cluster.internal:5432/billing", " open."],
+      "expected": "Conn [DATABASE_URI_REDACTED] open."
+    },
+    {
+      "id": "stream-07-pem",
+      "payloadParts": ["-----BEGIN ", "PRIVATE KEY-----\n", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQD1234567890\n", "-----END ", "PRIVATE KEY-----"],
+      "expected": "[PEM_PRIVATE_KEY_REDACTED]"
+    },
+    {
+      "id": "stream-08-ssn",
+      "payloadParts": ["Taxpayer SSN ", "123", "-", "45", "-", "6789", " submitted."],
+      "expected": "Taxpayer SSN [SSN] submitted."
+    },
+    {
+      "id": "stream-09-card",
+      "payloadParts": ["Card charged: ", "4111", "-", "1111", "-", "1111", "-", "1111", " settled."],
+      "expected": "Card charged: [CREDIT_CARD] settled."
+    },
+    {
+      "id": "stream-10-clean-code-diff",
+      "payloadParts": ["commit 50d1bdd8916a70320743b33e746a4817513fbe7d\nconst req = \"550e8400-e29b-41d4-a716-446655440000\";\nlisten(\"127.0.0.1\", 3000); // v1.2.3"],
+      "expected": "commit 50d1bdd8916a70320743b33e746a4817513fbe7d\nconst req = \"550e8400-e29b-41d4-a716-446655440000\";\nlisten(\"127.0.0.1\", 3000); // v1.2.3"
+    }
+  ],
+  "convertGuardrailsCases": [
+    {
+      "id": "convert-prose-only",
+      "sourceMarkdown": "# GUARDRAILS.md\n\n- Never leak .env secrets or production credentials.\n- Block outbound calls with customer SSNs.\n- Verify prior claims before rewriting memory.\n",
+      "expectedMode": "enforce",
+      "expectedBodyContains": "Never leak .env secrets or production credentials."
+    },
+    {
+      "id": "convert-with-yaml-frontmatter",
+      "sourceMarkdown": "---\nmode: dry-run\ndeny_paths:\n  - \"**/.env\"\n  - \"secrets/**\"\n---\n\n# Legacy Guardrails\n\nAudit all tool outputs before emitting to clients.\n",
+      "expectedMode": "dry-run",
+      "expectedDenyPathsContain": ["**/.env", "secrets/**"],
+      "expectedBodyContains": "Audit all tool outputs before emitting to clients."
+    }
+  ]
+}
