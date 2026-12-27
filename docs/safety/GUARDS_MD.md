@@ -9,9 +9,9 @@ slug: /guards
 
 `GUARDS.md` is an open, Apache-2.0 file format (Specification `1.0`, maintained by Framers Lab, Inc.) for rules that code enforces across AI agent inputs, tool calls, tool outputs, streamed replies, and memory writes. `@framers/agentos` ships a complete TypeScript reference implementation for Node, Edge, and browsers.
 
-- **Raw drop-in template:** [https://agentos.sh/GUARDS.md](https://agentos.sh/GUARDS.md)
-- **Interactive guide and live streaming diff:** [https://agentos.sh/guards/](https://agentos.sh/guards/)
-- **Independent format homepage:** [https://guards-md.pages.dev/](https://guards-md.pages.dev/) (`guards.md`)
+- **Raw drop-in template:** [https://www.guards.md/GUARDS.md](https://www.guards.md/GUARDS.md) ([mirror on agentos.sh](https://agentos.sh/GUARDS.md))
+- **Official GUARDS.md specification & browser verifier:** [https://www.guards.md/](https://www.guards.md/) ([Spec 1.0](https://www.guards.md/spec/) · [Approved Catalog](https://www.guards.md/catalog.json) · [framerslab/guards.md](https://github.com/framerslab/guards.md))
+- **Interactive AgentOS guide and live streaming diff:** [https://agentos.sh/guards/](https://agentos.sh/guards/)
 - **Streaming benchmark receipt:** [`streaming-pii-secret-redaction.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/streaming-pii-secret-redaction.json)
 - **Cross-library PremiseGuard receipt:** [`cross-library-premise-guard.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/cross-library-premise-guard.json)
 
