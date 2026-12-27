@@ -4,7 +4,7 @@ description: "Every public evaluation of AgentOS: what each measures, where it l
 
 # Evaluation State
 
-> **Note:** This page records benchmark milestones through 29 April 2026. For December 2026 results across `LongMemEval-S` (`87.8%`), unseen 4-library recall, and cross-library `createPremiseGuard()` testing, see the [Benchmarks Overview](https://docs.agentos.sh/benchmarks) and the [December 2026 JSON receipts](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md).
+> **Note:** This page records historical memory-benchmark results through 29 April 2026 (alongside October and early-December 2026 persona milestones). For December 2026 results across `LongMemEval-S` (`87.8%`), unseen 4-library recall, and cross-library `createPremiseGuard()` testing, see the [Benchmarks Overview](https://docs.agentos.sh/benchmarks) and the [December 2026 JSON receipts](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md).
 
 The same page is kept in agentos-bench as [`docs/EVALUATIONS.md`](https://github.com/framerslab/agentos-bench/blob/39819352c8f0865ebef895e5e0d84eb3b8ac764d/docs/EVALUATIONS.md); the two copies change together.
 
