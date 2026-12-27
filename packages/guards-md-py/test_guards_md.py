@@ -41,6 +41,9 @@ class GuardsMdConformanceTest(unittest.TestCase):
     def _assert_subset(self, actual: Any, expected: Any, context: str) -> None:
         if isinstance(expected, dict):
             self.assertIsInstance(actual, dict, context)
+            if context.endswith(".vaultAllowTools"):
+                self.assertEqual(actual, expected, context)
+                return
             for k, v in expected.items():
                 self.assertIn(k, actual, f"{context}: missing key {k}")
                 self._assert_subset(actual[k], v, f"{context}.{k}")

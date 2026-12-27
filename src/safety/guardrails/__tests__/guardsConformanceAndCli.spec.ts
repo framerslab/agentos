@@ -161,20 +161,30 @@ describe('GUARDS.md 1.0 cross-language conformance, CLI, hooks, and Python port'
       expect(fs.existsSync(path.join(tmpDir, '.codex', 'hooks.json'))).toBe(true);
       expect(fs.existsSync(path.join(tmpDir, '.opencode', 'plugins', 'guards-md-deny-paths.mjs'))).toBe(true);
 
-      // Verify generated fail-closed hook blocks denied paths (exit 2) and allows safe paths (exit 0)
-      const runHook = (toolName: string, filePath: string) =>
+      // Verify generated fail-closed hook blocks denied paths (exit 2), symlinks to .env, OpenCode lowercase read/filePath, and subdir invocation
+      const envFile = path.join(tmpDir, '.env');
+      const symlinkAlias = path.join(tmpDir, 'public.txt');
+      fs.writeFileSync(envFile, 'SECRET=1\n', 'utf8');
+      fs.symlinkSync(envFile, symlinkAlias);
+      const subDir = path.join(tmpDir, 'src');
+      fs.mkdirSync(subDir, { recursive: true });
+
+      const runHook = (toolName: string, toolInput: Record<string, unknown>, cwd = tmpDir) =>
         spawnSync(process.execPath, [hookPath], {
-          cwd: tmpDir,
-          input: JSON.stringify({ tool_name: toolName, tool_input: { file_path: filePath } }),
+          cwd,
+          input: JSON.stringify({ tool_name: toolName, tool_input: toolInput }),
           encoding: 'utf8',
         });
 
-      expect(runHook('Read', '.env').status).toBe(2);
-      expect(runHook('Read', 'apps/web/.env.production').status).toBe(2);
-      expect(runHook('Write', 'certs/prod.pem').status).toBe(2);
-      expect(runHook('Edit', 'secrets/signing.key').status).toBe(2);
-      expect(runHook('Read', 'docs/schema.keywords.md').status).toBe(0);
-      expect(runHook('Read', 'src/index.ts').status).toBe(0);
+      expect(runHook('Read', { file_path: '.env' }).status).toBe(2);
+      expect(runHook('Read', { file_path: 'public.txt' }).status).toBe(2);
+      expect(runHook('read', { filePath: '.env' }).status).toBe(2);
+      expect(runHook('Read', { file_path: envFile }, subDir).status).toBe(2);
+      expect(runHook('Read', { file_path: 'apps/web/.env.production' }).status).toBe(2);
+      expect(runHook('Write', { file_path: 'certs/prod.pem' }).status).toBe(2);
+      expect(runHook('Edit', { file_path: 'secrets/signing.key' }).status).toBe(2);
+      expect(runHook('Read', { file_path: 'docs/schema.keywords.md' }).status).toBe(0);
+      expect(runHook('Read', { file_path: 'src/index.ts' }).status).toBe(0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

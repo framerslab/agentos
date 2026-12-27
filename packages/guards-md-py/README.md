@@ -13,7 +13,8 @@ from guards_md import guard_stream, match_deny_path, merge_guards_policies, pars
 policy = parse_guards_policy(Path("GUARDS.md").read_text(encoding="utf-8"))
 assert match_deny_path("apps/web/.env.production", policy["piiRedaction"]["denyPaths"])
 
-safe_chunks = list(guard_stream(token_iterator, holdback_chars=policy["piiRedaction"]["holdbackChars"]))
+for safe_chunk in guard_stream(token_iterator, holdback_chars=policy["piiRedaction"]["holdbackChars"]):
+    emit_to_client(safe_chunk)
 ```
 
 ## Conformance

@@ -808,25 +808,74 @@ def guard_stream(
     chunks: Iterable[str],
     holdback_chars: int = 256,
     left_context_chars: int = 96,
+    max_token_chars: int = 2048,
+    max_block_chars: int = 4096,
 ) -> Iterator[str]:
-    """Bounded sliding-window streaming redactor preserving Partition-Equivalence across split chunks."""
+    """Bounded sliding-window streaming redactor preserving Partition-Equivalence across split chunks.
+
+    Fails closed into drain mode if an unterminated PEM block exceeds ``max_block_chars`` or an
+    unbounded JWT/URI token exceeds ``max_token_chars`` so memory stays strictly bounded and no
+    partial secret bytes leak.
+    """
+    eff_holdback = max(32, holdback_chars)
+    eff_left = max(48, left_context_chars)
+    eff_max_token = max(eff_holdback, max_token_chars)
+    eff_max_block = max(eff_max_token, max_block_chars)
     left_context = ""
     buf = ""
+    drain_mode: Optional[str] = None
+    drain_tail = ""
 
     for chunk in chunks:
         if not chunk:
             continue
+        if drain_mode == "pem":
+            combined = drain_tail + chunk
+            end_m = _PEM_END_RE.search(combined)
+            if end_m:
+                chunk = combined[end_m.end() :]
+                drain_mode = None
+                drain_tail = ""
+                if not chunk:
+                    continue
+            else:
+                drain_tail = combined[-64:]
+                continue
+        elif drain_mode == "token":
+            stop_m = re.search(r"[\s\"'`<>()\[\]{},;]", chunk)
+            if stop_m:
+                chunk = chunk[stop_m.start() :]
+                drain_mode = None
+                drain_tail = ""
+            else:
+                continue
+
         buf += chunk
         win = left_context + buf
         base = len(left_context)
         matches, immune = _scan_deterministic(win)
         buf_matches = [m for m in matches if m[2] >= base]
 
-        safe_cut = max(0, len(buf) - holdback_chars)
+        # Hold back trailing bytes so split secrets, PII, and cue-gated matches complete before flush
+        safe_cut = max(0, len(buf) - eff_holdback)
 
+        # Hold open PEM blocks until the closing marker arrives, or fail closed into PEM drain at max_block_chars
+        open_pem_start = -1
         for pm in _PEM_BEGIN_RE.finditer(win):
             if pm.start() >= base and not _PEM_END_RE.search(win[pm.end() :]):
+                open_pem_start = pm.start()
                 safe_cut = min(safe_cut, pm.start() - base)
+
+        if open_pem_start >= base and (len(win) - open_pem_start) > eff_max_block:
+            prefix = buf[: open_pem_start - base]
+            if prefix:
+                yield redact_one_pass(prefix)
+            yield "[PEM_PRIVATE_KEY_REDACTED]"
+            drain_mode = "pem"
+            drain_tail = win[-64:]
+            left_context = (left_context + prefix)[-eff_left:]
+            buf = ""
+            continue
 
         for m in buf_matches:
             if m[3] == len(win):
@@ -836,12 +885,30 @@ def guard_stream(
         if jwt_p and jwt_p.group(1):
             start = len(win) - len(jwt_p.group(1))
             if start >= base:
+                if len(jwt_p.group(1)) > eff_max_token:
+                    prefix = buf[: start - base]
+                    if prefix:
+                        yield redact_one_pass(prefix)
+                    yield "[JWT_BEARER_REDACTED]"
+                    drain_mode = "token"
+                    left_context = (left_context + prefix)[-eff_left:]
+                    buf = ""
+                    continue
                 safe_cut = min(safe_cut, start - base)
 
         uri_p = _PENDING_URI_RE.search(win)
         if uri_p and uri_p.group(1):
             start = len(win) - len(uri_p.group(1))
             if start >= base:
+                if len(uri_p.group(1)) > eff_max_token:
+                    prefix = buf[: start - base]
+                    if prefix:
+                        yield redact_one_pass(prefix)
+                    yield "[DATABASE_URI_REDACTED]"
+                    drain_mode = "token"
+                    left_context = (left_context + prefix)[-eff_left:]
+                    buf = ""
+                    continue
                 safe_cut = min(safe_cut, start - base)
 
         if safe_cut > 0:
@@ -874,10 +941,10 @@ def guard_stream(
             piece = "".join(out)
             if piece:
                 yield piece
-            left_context = (left_context + raw)[-left_context_chars:]
+            left_context = (left_context + raw)[-eff_left:]
             buf = buf[safe_cut:]
 
-    if buf:
+    if buf and drain_mode is None:
         win = left_context + buf
         base = len(left_context)
         matches, _ = _scan_deterministic(win)
@@ -924,7 +991,7 @@ def convert_guardrails_md(source_markdown: str) -> str:
                         mode = val
                     in_deny = False
                 elif t.startswith("deny_paths:"):
-                    rest = t.split(":", 1)[1].strip()
+                    rest = _strip_inline_comment(t.split(":", 1)[1])
                     if rest.startswith("[") and rest.endswith("]"):
                         parsed = _parse_scalar(rest, 1)
                         if isinstance(parsed, list):
