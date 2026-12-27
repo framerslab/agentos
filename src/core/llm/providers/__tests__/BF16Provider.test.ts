@@ -163,14 +163,15 @@ describe('BF16Provider', () => {
       const byId = new Map(models.map((m) => [m.modelId, m]));
       expect(byId.get('deepseek/deepseek-v4.1-flash-uncensored')).toMatchObject({
         isDefaultModel: true,
-        pricePer1MTokensInput: 0.14,
-        pricePer1MTokensOutput: 0.55,
-        pricePer1MTokensCacheRead: 0.045,
+        pricePer1MTokensInput: 0.0765,
+        pricePer1MTokensOutput: 0.342,
+        pricePer1MTokensCacheRead: 0.03,
         capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'],
       });
       expect(byId.get('deepseek/deepseek-v4.1-flash-uncensored-fast')).toMatchObject({
-        pricePer1MTokensInput: 0.28,
-        pricePer1MTokensOutput: 1.12,
+        pricePer1MTokensInput: 0.108,
+        pricePer1MTokensOutput: 0.405,
+        pricePer1MTokensCacheRead: 0.05,
       });
       expect(byId.get('qwen/qwen4-35b-a3b-uncensored')).toMatchObject({
         pricePer1MTokensInput: 0.058,
