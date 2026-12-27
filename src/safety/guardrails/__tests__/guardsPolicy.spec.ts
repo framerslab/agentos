@@ -65,11 +65,23 @@ describe('guardsPolicy: parseGuardsPolicy & mergeGuardsPolicies', () => {
   it('parses the repository root GUARDS.md file itself with zero errors', () => {
     const rootPath = path.resolve(__dirname, '../../../../GUARDS.md');
     const raw = readFileSync(rootPath, 'utf8');
+    expect(raw).not.toContain('issuer:');
+    expect(raw).not.toContain('standard:');
     const parsed = parseGuardsPolicy(raw);
     expect(parsed.guardsSpec).toBe('1.0');
-    expect(parsed.issuer).toBe('Framers Lab, Inc.');
+    expect(parsed.mode).toBe('enforce');
+    expect(parsed.boundaries.input).toBe('redact');
+    expect(parsed.boundaries.toolCall).toBe('block_secrets');
+    expect(parsed.boundaries.toolOutput).toBe('redact');
     expect(parsed.boundaries.streamOutput).toBe('redact');
     expect(parsed.boundaries.memoryWrite).toBe('verify_and_redact');
+    expect(parsed.piiRedaction.denyPaths).toEqual([
+      '**/.env',
+      '**/.env.*',
+      '**/*.pem',
+      '**/*.key',
+      '**/*id_rsa*',
+    ]);
   });
 
   it('rejects duplicate keys, unknown boundary actions, bare vault_allow_tools arrays, and unsupported spec versions', () => {

@@ -5,16 +5,17 @@ sidebar_position: 0
 slug: /guards
 ---
 
-# GUARDS.md: AgentOS Guardrails Standard
+# GUARDS.md in AgentOS
 
-**Official standard approved by AgentOS (Framers Lab, Inc.) · Specification `1.0` · Apache-2.0**
+`GUARDS.md` is an open, Apache-2.0 file format (Specification `1.0`, maintained by Framers Lab, Inc.) for rules that code enforces across AI agent inputs, tool calls, tool outputs, streamed replies, and memory writes. `@framers/agentos` ships a complete TypeScript reference implementation for Node, Edge, and browsers.
 
-- **Raw policy specification:** [https://agentos.sh/GUARDS.md](https://agentos.sh/GUARDS.md)
-- **Interactive playground & 9-stack switcher:** [https://agentos.sh/guards/](https://agentos.sh/guards/)
+- **Raw drop-in template:** [https://agentos.sh/GUARDS.md](https://agentos.sh/GUARDS.md)
+- **Interactive guide and live streaming diff:** [https://agentos.sh/guards/](https://agentos.sh/guards/)
+- **Independent format homepage:** [https://guards-md.pages.dev/](https://guards-md.pages.dev/) (`guards.md`)
 - **Streaming benchmark receipt:** [`streaming-pii-secret-redaction.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/streaming-pii-secret-redaction.json)
 - **Cross-library PremiseGuard receipt:** [`cross-library-premise-guard.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/cross-library-premise-guard.json)
 
-`GUARDS.md` is a single policy file you commit beside `AGENTS.md` and `llms.txt` so coding agents, MCP servers, and API routes share deterministic rules for PII redaction, credential scrubbing, and memory write verification.
+Drop `GUARDS.md` into any repository beside `AGENTS.md` and `llms.txt`. Code enforces the YAML frontmatter between the `---` lines, while the Markdown body gives plain instructions to agents and reviewers. Any language, proxy, or hook script can read the same file.
 
 ## Install
 
@@ -27,39 +28,31 @@ pnpm add @framers/agentos
 
 ## Minimal `GUARDS.md` Policy File
 
-```yaml
+```markdown
 ---
 guards_spec: "1.0"
-issuer: "Framers Lab, Inc."
-standard: "AgentOS Guardrails"
-license: "Apache-2.0"
-mode: "enforce"
-preset: "coding-agent"
-allow_subdir_relax: false
+mode: enforce
 boundaries:
-  input: "redact"
-  tool_call: "block_secrets"
-  tool_output: "redact"
-  stream_output: "redact"
-  memory_write: "verify_and_redact"
+  input: redact
+  tool_call: block_secrets
+  tool_output: redact
+  stream_output: redact
+  memory_write: verify_and_redact
 pii_redaction:
-  enabled: true
-  presets: ["pii", "secrets", "financial", "clinical"]
-  style: "placeholder"
-  code_diff_immunity: true
-  holdback_chars: 256
-  max_token_chars: 2048
-  max_block_chars: 4096
-  vault_enabled: false
-  vault_allow_tools: {}
-  deny_paths: ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*id_rsa*"]
-premise_guard:
-  enabled: true
-  cue_gate: true
-  min_confidence: 0.7
-  revisions: "allow"
-  fail_open: true
+  presets: [secrets, pii, financial, clinical]
+  deny_paths:
+    - "**/.env"
+    - "**/.env.*"
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/*id_rsa*"
 ---
+
+# Guardrails for this repository
+
+Never print a value from a file that `deny_paths` matches.
+Ask before sending customer data to a tool that is new here.
+If someone says a limit was already agreed, check the record.
 ```
 
 Subfolder `GUARDS.md` files tighten rules by default (`allow_subdir_relax: false`): `mergeGuardsPolicies()` combines `deny_paths`, intersects `vault_allow_tools`, and never shrinks `holdback_chars`, `max_token_chars`, or `max_block_chars`.
