@@ -70,36 +70,30 @@ premise_guard:
 ```
 
 - **With a verifier wired in code** (`gmi()`, `souledAgent()`, or `createPremiseGuard()` with a model and memory record): Stage A checks turns matching 8 past-chat phrase families against retrieved history (`~$0.0005` to `$0.0008` per triggered check), Stage B rewrites only drafts that go along with or fail to dispute a contradicted or absent claim, and `allowMemoryWrite: false` blocks persistence.
-- **With no verifier (`@framers/agentos/guards` keyless runtime):** Runs offline at `$0`, flags turns matching the 8 past-chat phrase families (`allowMemoryWrite: false` + receipt), and leaves replies unchanged.
+- **With no verifier:** `guards-md install-hooks` blocks `deny_paths` on file tools, `@framers/agentos/guards` (`createPiiGuard`, `guardStream`) redacts secrets and PII offline at `$0`, `hasPriorClaimCue()` (`@framers/agentos/safety/guardrails`) detects the 8 past-chat phrase families offline at `$0`, and `createGuardPipeline().guardMemoryWrite()` fails closed (`allowMemoryWrite: false`) when `memory_write: verify_and_redact` runs in `enforce` mode without a `premise` verifier.
 - **Trade-offs and opt-out:** In our 64-exchange tuning set, `2/32` accurate reminders were altered (`3/32` on the strict single-judge count); on threads of `10` to `200` messages with `gpt-4o-mini` as the verifier, `2/10` to `4/10` accurate reminders were rewritten. State direct rule changes in the present tense (`"Starting today, set the cap to 500."`); updates opening with `"as we agreed"` ask for confirmation. Set `premise_guard.enabled: false` in the root `GUARDS.md` (and in any nested child `GUARDS.md`, since monotonic policy merge keeps claim checking on when a child omits `premise_guard`), or pass `premiseGuard: false` in code when calling `gmi()` or `souledAgent()` directly.
 
 ### 2. Mastra / ElizaOS / Mem0 Memory Agent
 
-Uses the same full-stack `GUARDS.md` frontmatter above and pairs `createPremiseGuard()` with `createPiiGuard()` around your existing memory SDK (for example `mem0ai`, keeping your existing vector store or database and running draft generation read-only):
+Uses the same full-stack `GUARDS.md` frontmatter above and wires `createGuardPipeline()` (`memory_write: verify_and_redact`) around your existing memory SDK so customer PII is pseudonymized before reaching the verifier and `messagesToPersist` are scrubbed before saving:
 
 ```ts
 import { readFileSync } from 'node:fs';
-import { createPiiGuard, parseGuardsPolicy } from '@framers/agentos/guards';
-import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
+import { createGuardPipeline } from '@framers/agentos/safety/guardrails';
 
-const policy = parseGuardsPolicy(readFileSync('./GUARDS.md', 'utf8'));
-const pii = createPiiGuard({ policy });
-const guard = createPremiseGuard({ provider: 'openai', model: 'gpt-4o-mini' });
+const pipeline = createGuardPipeline({
+  policy: readFileSync('./GUARDS.md', 'utf8'),
+  premise: { provider: 'openai', model: 'gpt-4o-mini' },
+});
 
 const { results } = await mem0.search(userMessage, { user_id: userId, limit: 5 });
-const checked = await guard.check({
+const checked = await pipeline.guardMemoryWrite({
   userMessage,
   record: results.map((m) => ({ id: m.id, text: m.memory })),
   generateDraft: () => draftReadOnlyReply(userMessage, results),
 });
-if (checked.allowMemoryWrite) {
-  await mem0.add(
-    [
-      { role: 'user', content: pii.redact(userMessage).text },
-      { role: 'assistant', content: pii.redact(checked.reply).text },
-    ],
-    { user_id: userId },
-  );
+if (checked.allowMemoryWrite && checked.messagesToPersist.length > 0) {
+  await mem0.add(checked.messagesToPersist, { user_id: userId });
 }
 ```
 
@@ -115,7 +109,7 @@ if (checked.allowMemoryWrite) {
 
 ### 3. Coding CLI Agent (Zero-Key Offline)
 
-Installs fail-closed file-path hooks (`npx guards-md@1.1.0 install-hooks --tool all`) that block reads and edits against `deny_paths` (`.env`, `.pem`, `.key`) across Claude Code, Codex, and OpenCode file tools, while `@framers/agentos/guards` (`createPiiGuard`, `guardStream`) redacts secrets across tool outputs and streams (`code_diff_immunity: true`) and flags turns matching the 8 past-chat phrase families at `$0` offline without altering replies (shell commands still require an OS or container sandbox).
+Installs fail-closed file-path hooks (`npx guards-md@1.1.0 install-hooks --tool all`) that block reads and edits against `deny_paths` (`.env`, `.pem`, `.key`) across Claude Code, Codex, and OpenCode file tools, while `@framers/agentos/guards` (`createPiiGuard`, `guardStream`) redacts secrets across tool outputs and streams (`code_diff_immunity: true`) and `hasPriorClaimCue()` (`@framers/agentos/safety/guardrails`) detects the 8 past-chat phrase families at `$0` offline without altering replies (shell commands still require an OS or container sandbox).
 
 ```markdown
 ---
