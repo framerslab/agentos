@@ -15,6 +15,12 @@ pii_redaction:
     - "**/*.pem"
     - "**/*.key"
     - "**/*id_rsa*"
+premise_guard:
+  enabled: true
+  cue_gate: true
+  min_confidence: 0.7
+  revisions: allow
+  fail_open: true
 ---
 
 # Guardrails for this repository
