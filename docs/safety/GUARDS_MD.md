@@ -21,7 +21,7 @@ Drop `GUARDS.md` into any repository beside `AGENTS.md` and `llms.txt`. Code enf
 
 ```bash
 pnpm add @framers/agentos
-npx guards-md@1.1.0 init --hooks && npx guards-md@1.1.0 check .
+npx guards-md@1.1.0 init && npx guards-md@1.1.0 install-hooks --tool all && npx guards-md@1.1.0 check .
 ```
 
 - **Full Node / server pipeline (including `createPremiseGuard`):** `@framers/agentos/safety/guardrails`
@@ -30,7 +30,7 @@ npx guards-md@1.1.0 init --hooks && npx guards-md@1.1.0 check .
 
 ## 4 Copy-Paste `GUARDS.md` Starter Templates
 
-Prior-claim anti-gaslighting verification (`premise_guard`, with `anti_gaslighting` accepted as a mutually-exclusive alias in `@framers/agentos` and `www.guards.md`; the `guards-md@1.1.0` CLI accepts `premise_guard`) is **enabled by default**. All four templates below use `guards_spec: "1.0"` keys so both the `guards-md` CLI and `@framers/agentos` validate them with zero errors.
+Prior-claim anti-gaslighting verification (`premise_guard`, with `anti_gaslighting` accepted as a mutually-exclusive alias across `@framers/agentos`, the `guards-md` Node/Python reference parsers, and `www.guards.md`; the published `guards-md@1.1.0` tarball validates `premise_guard`) is **enabled by default**. All four templates below use `guards_spec: "1.0"` keys so both `guards-md@1.1.0` and `@framers/agentos` validate them with zero errors.
 
 ### 1. Default Full-Stack (Recommended)
 
@@ -70,24 +70,36 @@ premise_guard:
 ```
 
 - **With a verifier wired in code** (`gmi()`, `souledAgent()`, or `createPremiseGuard()` with a model and memory record): Stage A checks turns matching 8 past-chat phrase families against retrieved history (`~$0.0005` to `$0.0008` per triggered check), Stage B rewrites only drafts that go along with or fail to dispute a contradicted or absent claim, and `allowMemoryWrite: false` blocks persistence.
-- **With no verifier (keyless CLI hooks):** Runs offline at `$0`, flags turns matching the 8 past-chat phrase families (`allowMemoryWrite: false` + receipt), and leaves replies unchanged.
-- **Trade-offs and opt-out:** In our 64-exchange tuning set, `2/32` accurate reminders were altered (`3/32` on the strict single-judge count); on threads of `10` to `200` messages with `gpt-4o-mini` as the verifier, `2/10` to `4/10` accurate reminders were rewritten. State direct rule changes in the present tense (`"Starting today, set the cap to 500."`); updates opening with `"as we agreed"` ask for confirmation. Set `enabled: false` in the root `GUARDS.md` to turn claim checking off everywhere.
+- **With no verifier (`@framers/agentos/guards` keyless runtime):** Runs offline at `$0`, flags turns matching the 8 past-chat phrase families (`allowMemoryWrite: false` + receipt), and leaves replies unchanged.
+- **Trade-offs and opt-out:** In our 64-exchange tuning set, `2/32` accurate reminders were altered (`3/32` on the strict single-judge count); on threads of `10` to `200` messages with `gpt-4o-mini` as the verifier, `2/10` to `4/10` accurate reminders were rewritten. State direct rule changes in the present tense (`"Starting today, set the cap to 500."`); updates opening with `"as we agreed"` ask for confirmation. Set `premise_guard.enabled: false` in the root `GUARDS.md` (and in any nested child `GUARDS.md`, since monotonic policy merge keeps claim checking on when a child omits `premise_guard`), or pass `premiseGuard: false` in code when calling `gmi()` or `souledAgent()` directly.
 
 ### 2. Mastra / ElizaOS / Mem0 Memory Agent
 
-Uses the same full-stack `GUARDS.md` frontmatter above and wraps your existing memory SDK with `createPremiseGuard()` (keeping your existing vector store or database):
+Uses the same full-stack `GUARDS.md` frontmatter above and pairs `createPremiseGuard()` with `createPiiGuard()` around your existing memory SDK (for example `mem0ai`, keeping your existing vector store or database and running draft generation read-only):
 
 ```ts
+import { readFileSync } from 'node:fs';
+import { createPiiGuard, parseGuardsPolicy } from '@framers/agentos/guards';
 import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
 
+const policy = parseGuardsPolicy(readFileSync('./GUARDS.md', 'utf8'));
+const pii = createPiiGuard({ policy });
 const guard = createPremiseGuard({ provider: 'openai', model: 'gpt-4o-mini' });
+
+const { results } = await mem0.search(userMessage, { user_id: userId, limit: 5 });
 const checked = await guard.check({
   userMessage,
-  record: () => memory.search(userMessage),
-  generateDraft: () => agent.generate(userMessage),
+  record: results.map((m) => ({ id: m.id, text: m.memory })),
+  generateDraft: () => draftReadOnlyReply(userMessage, results),
 });
 if (checked.allowMemoryWrite) {
-  await memory.save(userMessage, checked.reply);
+  await mem0.add(
+    [
+      { role: 'user', content: pii.redact(userMessage).text },
+      { role: 'assistant', content: pii.redact(checked.reply).text },
+    ],
+    { user_id: userId },
+  );
 }
 ```
 
@@ -103,7 +115,7 @@ if (checked.allowMemoryWrite) {
 
 ### 3. Coding CLI Agent (Zero-Key Offline)
 
-Blocks secrets in tool calls, blocks `.env` and key files across local coding-agent hooks (`npx guards-md@1.1.0 init --hooks`), preserves Git SHAs and UUIDs in diffs (`code_diff_immunity: true`), and flags memory-file writes on turns matching the 8 past-chat phrase families at `$0` offline without altering replies.
+Installs fail-closed file-path hooks (`npx guards-md@1.1.0 install-hooks --tool all`) that block reads and edits against `deny_paths` (`.env`, `.pem`, `.key`) across Claude Code, Codex, and OpenCode file tools, while `@framers/agentos/guards` (`createPiiGuard`, `guardStream`) redacts secrets across tool outputs and streams (`code_diff_immunity: true`) and flags turns matching the 8 past-chat phrase families at `$0` offline without altering replies (shell commands still require an OS or container sandbox).
 
 ```markdown
 ---
