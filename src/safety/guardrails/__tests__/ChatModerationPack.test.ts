@@ -87,6 +87,12 @@ describe('Chat Moderation Guardrails Pack (ProfanityMask, FinancialIntegrity, Br
     expect((await check('guaranteed 100% return send eth get 2x now'))?.reasonCode).toBe('FIN_GUARANTEED_RETURNS');
     expect((await check('DM me for VIP signals and picks'))?.reasonCode).toBe('FIN_PAID_GROUP_PITCH');
     expect((await check('cashapp: $fastlocks for today plays'))?.reasonCode).toBe('FIN_PAYMENT_HANDLE_DROP');
+    expect((await check('send to 0x52908400098527886E0F7030069857D2E4169EE7 for picks'))?.reasonCode).toBe('FIN_PAYMENT_HANDLE_DROP');
+    // Nano (XNO) addresses carry an underscore after the nano_/xrb_ prefix, outside the base58 class
+    expect((await check('send to nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3 for picks'))?.reasonCode).toBe('FIN_PAYMENT_HANDLE_DROP');
+    expect((await check('send to xrb_1111111111111111111111111111111111111111111111111111hifc8npp now'))?.reasonCode).toBe('FIN_PAYMENT_HANDLE_DROP');
+    expect((await check('send xno and get 2x back'))?.reasonCode).toBe('FIN_GUARANTEED_RETURNS');
+    expect(await check('XNO confirms in under a second, nano_ addresses start with nano_1 or nano_3')).toBeNull();
     expect((await check('official kalshi support dm me for payout'))?.reasonCode).toBe('FIN_IMPERSONATION');
 
     const customGlobal = new FinancialIntegrityGuardrail({
