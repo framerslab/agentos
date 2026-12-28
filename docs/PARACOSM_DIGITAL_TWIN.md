@@ -342,7 +342,7 @@ curl -sS -X POST "http://localhost:3456/api/quickstart/simulate-intervention" \
       "name": "Dana Okafor",
       "profile": { "age": 31, "job": "shift nurse", "device": "phone" },
       "signals": [{ "label": "sessions a week", "value": 4 }],
-      "markers": [{ "id": "new-to-tool", "value": true }]
+      "markers": [{ "id": "new-to-tool", "value": "true" }]
     },
     "intervention": {
       "id": "three-step-setup",
@@ -366,44 +366,62 @@ const BASE_URL = process.env.PARACOSM_URL ?? 'http://localhost:3456';
 const runKey = 'twin_dana_01';
 const runToken = 'dHdpbl9kYW5hXzAxX3Rva2VuXzMyYnl0ZXNfYmFzZTY0dXJsX3NhZmU';
 
-// Follow real-time SSE tick events while the digital twin runs.
+// Start reading real-time SSE tick events before submitting the run so live
+// frames stream as the simulation executes.
+const sseAbort = new AbortController();
 const sseRes = await fetch(`${BASE_URL}/events`, {
   headers: {
     Accept: 'text/event-stream',
     'X-Paracosm-Run-Token': `${runKey}.${runToken}`,
   },
+  signal: sseAbort.signal,
 });
 
-if (sseRes.body) {
-  const decoder = new TextDecoder();
-  let sseBuffer = '';
-
-  const handleSseLine = (line: string) => {
-    if (!line.startsWith('data: ')) return;
+const handleSseLine = (line: string) => {
+  if (!line.startsWith('data: ')) return;
+  try {
     const parsed = StreamEventSchema.safeParse(JSON.parse(line.slice(6)));
     if (parsed.success) {
       console.log(`[${parsed.data.type}]`, parsed.data.data.summary);
     }
-  };
-
-  for await (const chunk of sseRes.body) {
-    sseBuffer += decoder.decode(chunk, { stream: true });
-    const lines = sseBuffer.split(/\r?\n/);
-    sseBuffer = lines.pop() ?? '';
-    for (const line of lines) handleSseLine(line);
+  } catch {
+    // Ignore non-JSON keepalive frames.
   }
-  sseBuffer += decoder.decode();
-  if (sseBuffer) handleSseLine(sseBuffer);
-}
+};
 
-// Submit an intervention run over HTTP and import its RunArtifact into /api/v1/library/import.
+const streamTask = (async () => {
+  if (!sseRes.body) return;
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  try {
+    for await (const chunk of sseRes.body) {
+      sseBuffer += decoder.decode(chunk, { stream: true });
+      const lines = sseBuffer.split(/\r?\n/);
+      sseBuffer = lines.pop() ?? '';
+      for (const line of lines) handleSseLine(line);
+    }
+    sseBuffer += decoder.decode();
+    if (sseBuffer) handleSseLine(sseBuffer);
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError') throw err;
+  }
+})();
+
+// Submit the intervention run with the matching runKey and runToken.
 const runRes = await fetch(`${BASE_URL}/api/quickstart/simulate-intervention`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
     apiKey: process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY',
+    runKey,
+    runToken,
     scenarioId: 'product-first-week',
-    subject: { id: 'persona-dana', name: 'Dana Okafor', profile: { age: 31, job: 'shift nurse' } },
+    subject: {
+      id: 'persona-dana',
+      name: 'Dana Okafor',
+      profile: { age: 31, job: 'shift nurse' },
+      markers: [{ id: 'new-to-tool', value: 'true' }],
+    },
     intervention: {
       id: 'three-step-setup',
       name: 'Three-step setup',
@@ -414,11 +432,15 @@ const runRes = await fetch(`${BASE_URL}/api/quickstart/simulate-intervention`, {
 });
 const { artifact: twinArtifact } = (await runRes.json()) as { artifact: unknown };
 
+// Close the persistent /events stream once the run response completes.
+sseAbort.abort();
+await streamTask;
+
 // Query stored run history, swarm snapshots, and replay verification via /api/v1/*.
-// Note: in platform_api mode, include 'X-Admin-Token': 'YOUR_API_KEY' (your ADMIN_TOKEN).
+// Note: in platform_api mode, send your server's ADMIN_TOKEN in X-Admin-Token (separate from your LLM provider key).
 const platformHeaders = {
   'Content-Type': 'application/json',
-  'X-Admin-Token': process.env.PARACOSM_ADMIN_TOKEN ?? 'YOUR_API_KEY',
+  'X-Admin-Token': process.env.PARACOSM_ADMIN_TOKEN ?? 'YOUR_ADMIN_TOKEN',
 };
 
 // Import a twin RunArtifact into the server's library for longitudinal comparison.
@@ -470,16 +492,17 @@ Gating notes:
 
 Digital twin artifacts pair directly with `@framers/agentos` [Generalized Mind Instances (GMIs)](/architecture/gmi) and [`PremiseContradictionGuardrail`](/features/premise-contradiction-guardrail) when you want to interview simulated participants across multi-turn sessions or stress-test policy assistants against false premises without corrupting long-term memory.
 
-In the pattern below, cognitive-memory `gmi()` sessions attach `PremiseContradictionGuardrail` natively at the pre-commit boundary for recalled session memories, and we also show how to gate stateless `participant.generate()` drafts against the twin's recorded `RunArtifact` facts (`cueGate: false`) so contradictory red-team assertions are caught before any turn is committed to transcript history:
+In the pattern below, cognitive-memory `gmi()` sessions attach `PremiseContradictionGuardrail` natively at the pre-commit boundary for recalled session memories, and we also show how to gate stateless `generateText()` multi-turn drafts against the twin's recorded `RunArtifact` facts (`cueGate: false`) so contradictory red-team assertions are caught before any turn is committed to transcript history:
 
 ```typescript
-import { gmi, createGuardPipeline, type Message } from '@framers/agentos';
+import { generateText, gmi, createGuardPipeline, type Message } from '@framers/agentos';
 import { getSwarm } from 'paracosm/swarm';
 import type { RunArtifact } from 'paracosm/digital-twin';
 
 export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
   const swarm = getSwarm(artifact);
   const leadAgent = swarm?.agents.find((a) => a.featured && a.alive) ?? swarm?.agents[0];
+  const apiKey = process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY';
 
   // Grounding facts extracted from the completed Digital Twin RunArtifact.
   const twinFacts = [
@@ -492,16 +515,18 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
     ...(leadAgent?.shortTermMemory ?? []).map((m) => `Agent memory (${leadAgent.name}): ${m}`),
   ];
 
-  // Build an AgentOS GMI persona grounded in the twin's recorded facts.
+  const instructions = [
+    `You are ${leadAgent?.name ?? artifact.subject?.name ?? 'the twin subject'} after a simulated policy run.`,
+    'Answer playtester questions strictly from the recorded run facts below.',
+    ...twinFacts,
+  ].join('\n');
+
+  // Optional persistent GMI handle for interactive sessions (`participant.session(id)`).
   const participant = gmi({
     provider: 'openai',
     model: 'gpt-4o-mini',
-    apiKey: process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY',
-    instructions: [
-      `You are ${leadAgent?.name ?? artifact.subject?.name ?? 'the twin subject'} after a simulated policy run.`,
-      'Answer playtester questions strictly from the recorded run facts below.',
-      ...twinFacts,
-    ].join('\n'),
+    apiKey,
+    instructions,
   });
 
   // Gate every turn against twinFacts (cueGate: false checks bare assertions too)
@@ -510,7 +535,7 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
     premise: {
       provider: 'openai',
       model: 'gpt-4o-mini',
-      apiKey: process.env.OPENAI_API_KEY ?? 'YOUR_API_KEY',
+      apiKey,
       cueGate: false,
     },
   });
@@ -518,6 +543,7 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
   const history: Message[] = [];
 
   return {
+    participant,
     async ask(playtesterPrompt: string) {
       const safeInput = guard.guardInput(playtesterPrompt);
       const priorMessages = history.map((m) => ({
@@ -530,7 +556,11 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
         record: twinFacts,
         history: priorMessages,
         generateDraft: async () => {
-          const draft = await participant.generate({
+          const draft = await generateText({
+            provider: 'openai',
+            model: 'gpt-4o-mini',
+            apiKey,
+            system: instructions,
             messages: [...history, { role: 'user', content: safeInput.text }],
           });
           return draft.text;
@@ -556,7 +586,7 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
 
 Why this pairing works well in evaluation pipelines:
 - **Deterministic world state + stateful GMI dialogue:** Paracosm computes how resources, capacities, and department metrics move across quarters or days, while `gmi()` gives each simulated stakeholder persistent cognitive memory and mood during post-run interviews.
-- **Zero false-premise drift during stress tests:** When an automated red-team script insists on an invented outcome (for example, claiming runway rose to 24 months when `finalState.metrics.runwayMonths` ended at `14`), `PremiseContradictionGuardrail` intercepts the false premise and blocks poisoned write-back.
+- **Pre-commit false-premise gating during stress tests:** When an automated red-team script insists on an invented outcome (for example, claiming runway rose to 24 months when `finalState.metrics.runwayMonths` ended at `14`), `PremiseContradictionGuardrail` evaluates the turn against `twinFacts` before memory write-back (set `failOpen: false` if your harness must block even when a verifier call times out).
 
 ---
 
