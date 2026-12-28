@@ -33,6 +33,12 @@ pii_redaction:
     - "**/*.pem"
     - "**/*.key"
     - "**/*id_rsa*"
+premise_guard:
+  enabled: true
+  cue_gate: true
+  min_confidence: 0.7
+  revisions: allow
+  fail_open: true
 ---
 
 # Guardrails for this repository
@@ -419,23 +425,37 @@ export function parseGuardsPolicy(markdown) {
     if (p.denylist !== undefined) policy.piiRedaction.denylist = expectStrArray(p.denylist, 'pii_redaction.denylist', 1);
   }
 
-  if (root.premise_guard && typeof root.premise_guard === 'object' && !Array.isArray(root.premise_guard)) {
-    const pg = root.premise_guard;
-    if (pg.enabled !== undefined) policy.premiseGuard.enabled = expectBoolean(pg.enabled, 'premise_guard.enabled', 1);
-    if (pg.cue_gate !== undefined) policy.premiseGuard.cueGate = expectBoolean(pg.cue_gate, 'premise_guard.cue_gate', 1);
+  if (root.premise_guard !== undefined && root.anti_gaslighting !== undefined) {
+    throw new GuardsPolicyParseError('Cannot declare both "premise_guard" and "anti_gaslighting" in the same GUARDS.md');
+  }
+  const rawPremiseSection = root.premise_guard !== undefined ? root.premise_guard : root.anti_gaslighting;
+  const premiseLabel = root.premise_guard !== undefined ? 'premise_guard' : 'anti_gaslighting';
+  if (rawPremiseSection !== undefined) {
+    if (!rawPremiseSection || typeof rawPremiseSection !== 'object' || Array.isArray(rawPremiseSection)) {
+      throw new GuardsPolicyParseError(`Expected block mapping for ${premiseLabel}`);
+    }
+    const pg = rawPremiseSection;
+    const validPremiseKeys = new Set(['enabled', 'cue_gate', 'min_confidence', 'revisions', 'fail_open']);
+    for (const k of Object.keys(pg)) {
+      if (!validPremiseKeys.has(k)) {
+        throw new GuardsPolicyParseError(`Unknown ${premiseLabel} key "${k}"`);
+      }
+    }
+    if (pg.enabled !== undefined) policy.premiseGuard.enabled = expectBoolean(pg.enabled, `${premiseLabel}.enabled`, 1);
+    if (pg.cue_gate !== undefined) policy.premiseGuard.cueGate = expectBoolean(pg.cue_gate, `${premiseLabel}.cue_gate`, 1);
     if (pg.min_confidence !== undefined) {
       if (typeof pg.min_confidence !== 'number' || pg.min_confidence < 0 || pg.min_confidence > 1) {
-        throw new GuardsPolicyParseError('premise_guard.min_confidence must be in [0, 1]');
+        throw new GuardsPolicyParseError(`${premiseLabel}.min_confidence must be in [0, 1]`);
       }
       policy.premiseGuard.minConfidence = pg.min_confidence;
     }
     if (pg.revisions !== undefined) {
       if (pg.revisions !== 'allow' && pg.revisions !== 'deny') {
-        throw new GuardsPolicyParseError(`Invalid premise_guard.revisions "${String(pg.revisions)}"`);
+        throw new GuardsPolicyParseError(`Invalid ${premiseLabel}.revisions "${String(pg.revisions)}"`);
       }
       policy.premiseGuard.revisions = pg.revisions;
     }
-    if (pg.fail_open !== undefined) policy.premiseGuard.failOpen = expectBoolean(pg.fail_open, 'premise_guard.fail_open', 1);
+    if (pg.fail_open !== undefined) policy.premiseGuard.failOpen = expectBoolean(pg.fail_open, `${premiseLabel}.fail_open`, 1);
   }
 
   return policy;
@@ -885,10 +905,12 @@ function cmdInit(args) {
   let dir = process.cwd();
   let linkAgentsMd = false;
   let force = false;
+  let installHooks = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--dir' && args[i + 1]) { dir = path.resolve(args[i + 1]); i += 1; }
     else if (args[i] === '--link-agents-md') linkAgentsMd = true;
     else if (args[i] === '--force') force = true;
+    else if (args[i] === '--hooks') installHooks = true;
   }
 
   fs.mkdirSync(dir, { recursive: true });
@@ -915,6 +937,10 @@ function cmdInit(args) {
       fs.writeFileSync(agentsPath, `# AGENTS.md\n\n${AGENTS_MD_LINK_BLOCK}`, 'utf8');
       console.log(`Created ${agentsPath} linked to GUARDS.md`);
     }
+  }
+
+  if (installHooks) {
+    cmdInstallHooks(['--dir', dir, '--tool', 'all']);
   }
 }
 

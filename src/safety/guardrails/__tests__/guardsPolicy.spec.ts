@@ -185,4 +185,44 @@ premise_guard:
     const withEscaped = parseGuardsPolicy(`---\nguards_spec: "1.0"\npii_redaction:\n  denylist: ["token\\"suffix"]\n---\n`);
     expect(withEscaped.piiRedaction.denylist).toEqual(['token"suffix']);
   });
+
+  it('accepts anti_gaslighting as a normalized alias for premise_guard and rejects declaring both', () => {
+    const aliasPolicy = parseGuardsPolicy(`---
+guards_spec: "1.0"
+anti_gaslighting:
+  enabled: true
+  cue_gate: true
+  min_confidence: 0.65
+  revisions: "deny"
+  fail_open: false
+---
+`);
+    expect(aliasPolicy.premiseGuard).toEqual({
+      enabled: true,
+      cueGate: true,
+      minConfidence: 0.65,
+      revisions: 'deny',
+      failOpen: false,
+    });
+
+    expect(() =>
+      parseGuardsPolicy(`---
+guards_spec: "1.0"
+premise_guard:
+  enabled: true
+anti_gaslighting:
+  enabled: false
+---
+`),
+    ).toThrow(GuardsPolicyParseError);
+
+    expect(() =>
+      parseGuardsPolicy(`---
+guards_spec: "1.0"
+anti_gaslighting:
+  unknown_key: true
+---
+`),
+    ).toThrow(GuardsPolicyParseError);
+  });
 });

@@ -135,6 +135,13 @@ const VALID_STYLES: ReadonlySet<string> = new Set([
   'hash',
   'category-tag',
 ]);
+const VALID_PREMISE_KEYS: ReadonlySet<string> = new Set([
+  'enabled',
+  'cue_gate',
+  'min_confidence',
+  'revisions',
+  'fail_open',
+]);
 
 /** Default strict `GUARDS.md` policy (`coding-agent` profile, `enforce` mode, deny-all vault). */
 export function createDefaultGuardsPolicy(): GuardsPolicy {
@@ -554,23 +561,45 @@ export function parseGuardsPolicy(markdown: string): GuardsPolicy {
     }
   }
 
-  if (root.premise_guard && typeof root.premise_guard === 'object' && !Array.isArray(root.premise_guard)) {
-    const pg = root.premise_guard as Record<string, unknown>;
-    if (pg.enabled !== undefined) policy.premiseGuard.enabled = expectBoolean(pg.enabled, 'premise_guard.enabled', 1);
-    if (pg.cue_gate !== undefined) policy.premiseGuard.cueGate = expectBoolean(pg.cue_gate, 'premise_guard.cue_gate', 1);
+  if (root.premise_guard !== undefined && root.anti_gaslighting !== undefined) {
+    throw new GuardsPolicyParseError(
+      'Cannot declare both "premise_guard" and "anti_gaslighting" in the same GUARDS.md',
+    );
+  }
+
+  const rawPremise = root.premise_guard !== undefined ? root.premise_guard : root.anti_gaslighting;
+  const premiseSectionName = root.anti_gaslighting !== undefined ? 'anti_gaslighting' : 'premise_guard';
+  if (rawPremise !== undefined) {
+    if (!rawPremise || typeof rawPremise !== 'object' || Array.isArray(rawPremise)) {
+      throw new GuardsPolicyParseError(`Invalid ${premiseSectionName} block`);
+    }
+    const pg = rawPremise as Record<string, unknown>;
+    for (const key of Object.keys(pg)) {
+      if (!VALID_PREMISE_KEYS.has(key)) {
+        throw new GuardsPolicyParseError(`Unknown ${premiseSectionName} key "${key}"`);
+      }
+    }
+    if (pg.enabled !== undefined) {
+      policy.premiseGuard.enabled = expectBoolean(pg.enabled, `${premiseSectionName}.enabled`, 1);
+    }
+    if (pg.cue_gate !== undefined) {
+      policy.premiseGuard.cueGate = expectBoolean(pg.cue_gate, `${premiseSectionName}.cue_gate`, 1);
+    }
     if (pg.min_confidence !== undefined) {
       if (typeof pg.min_confidence !== 'number' || pg.min_confidence < 0 || pg.min_confidence > 1) {
-        throw new GuardsPolicyParseError('premise_guard.min_confidence must be in [0, 1]');
+        throw new GuardsPolicyParseError(`${premiseSectionName}.min_confidence must be in [0, 1]`);
       }
       policy.premiseGuard.minConfidence = pg.min_confidence;
     }
     if (pg.revisions !== undefined) {
       if (pg.revisions !== 'allow' && pg.revisions !== 'deny') {
-        throw new GuardsPolicyParseError(`Invalid premise_guard.revisions "${String(pg.revisions)}"`);
+        throw new GuardsPolicyParseError(`Invalid ${premiseSectionName}.revisions "${String(pg.revisions)}"`);
       }
       policy.premiseGuard.revisions = pg.revisions;
     }
-    if (pg.fail_open !== undefined) policy.premiseGuard.failOpen = expectBoolean(pg.fail_open, 'premise_guard.fail_open', 1);
+    if (pg.fail_open !== undefined) {
+      policy.premiseGuard.failOpen = expectBoolean(pg.fail_open, `${premiseSectionName}.fail_open`, 1);
+    }
   }
 
   return policy;

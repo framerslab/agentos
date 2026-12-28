@@ -438,24 +438,35 @@ def parse_guards_policy(markdown: str) -> Dict[str, Any]:
         if "denylist" in pii:
             pr["denylist"] = _expect_str_list(pii["denylist"], "pii_redaction.denylist", 1)
 
-    pg = root.get("premise_guard")
-    if isinstance(pg, dict):
+    if "premise_guard" in root and "anti_gaslighting" in root:
+        raise GuardsPolicyParseError(
+            'Cannot declare both "premise_guard" and "anti_gaslighting" in the same GUARDS.md'
+        )
+    premise_label = "premise_guard" if "premise_guard" in root else "anti_gaslighting"
+    pg = root.get("premise_guard") if "premise_guard" in root else root.get("anti_gaslighting")
+    if pg is not None:
+        if not isinstance(pg, dict):
+            raise GuardsPolicyParseError(f"Expected block mapping for {premise_label}")
+        valid_premise_keys = frozenset(("enabled", "cue_gate", "min_confidence", "revisions", "fail_open"))
+        for k in pg:
+            if k not in valid_premise_keys:
+                raise GuardsPolicyParseError(f'Unknown {premise_label} key "{k}"')
         pout = policy["premiseGuard"]
         if "enabled" in pg:
-            pout["enabled"] = _expect_bool(pg["enabled"], "premise_guard.enabled", 1)
+            pout["enabled"] = _expect_bool(pg["enabled"], f"{premise_label}.enabled", 1)
         if "cue_gate" in pg:
-            pout["cueGate"] = _expect_bool(pg["cue_gate"], "premise_guard.cue_gate", 1)
+            pout["cueGate"] = _expect_bool(pg["cue_gate"], f"{premise_label}.cue_gate", 1)
         if "min_confidence" in pg:
             mc = pg["min_confidence"]
             if isinstance(mc, bool) or not isinstance(mc, (int, float)) or mc < 0 or mc > 1:
-                raise GuardsPolicyParseError("premise_guard.min_confidence must be in [0, 1]")
+                raise GuardsPolicyParseError(f"{premise_label}.min_confidence must be in [0, 1]")
             pout["minConfidence"] = float(mc)
         if "revisions" in pg:
             if pg["revisions"] not in ("allow", "deny"):
-                raise GuardsPolicyParseError(f'Invalid premise_guard.revisions "{pg["revisions"]}"')
+                raise GuardsPolicyParseError(f'Invalid {premise_label}.revisions "{pg["revisions"]}"')
             pout["revisions"] = pg["revisions"]
         if "fail_open" in pg:
-            pout["failOpen"] = _expect_bool(pg["fail_open"], "premise_guard.fail_open", 1)
+            pout["failOpen"] = _expect_bool(pg["fail_open"], f"{premise_label}.fail_open", 1)
 
     return policy
 
