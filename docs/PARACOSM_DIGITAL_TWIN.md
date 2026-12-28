@@ -158,9 +158,9 @@ console.log('Kernel replay matches byte-for-byte:', replayCheck.matches);
 
 ## Wire Contract: Input Scenario JSON to Output `RunArtifact` JSON
 
-Every SDK call and HTTP intervention run consumes the same structured subject-and-intervention payload and emits a `RunArtifact`. The example below shows a real corporate policy twin (holding a model release 90 days for additional red-team passes) and the resulting artifact fields.
+Every SDK call and HTTP intervention run consumes the same structured `subject` and `intervention` records and emits a `RunArtifact`, with SDK run controls passed at the top level of `InterveneOptions` (`actor`, `maxTurns`, `seed`, `costPreset`) and HTTP run controls passed under `leader` and `options`. The example below shows a corporate policy twin (holding a model release 90 days for additional red-team passes) across both surfaces and the resulting artifact fields.
 
-### Input Payload (`InterveneOptions` / HTTP Body)
+### SDK Input Payload (`InterveneOptions`)
 
 ```json
 {
@@ -214,10 +214,58 @@ Every SDK call and HTTP intervention run consumes the same structured subject-an
       "honestyHumility": 0.42
     }
   },
+  "maxTurns": 2,
+  "seed": 11,
+  "provider": "openai",
+  "costPreset": "economy"
+}
+```
+
+### HTTP Input Body (`POST /api/quickstart/simulate-intervention`)
+
+```json
+{
+  "apiKey": "YOUR_API_KEY",
+  "scenarioId": "corporate-quarterly",
+  "subject": {
+    "id": "frontier-lab-2026",
+    "name": "Atlas Lab",
+    "profile": {
+      "foundedYear": 2018,
+      "headcount": 480,
+      "modelGen": "Atlas-7",
+      "alignmentBench": 0.84
+    },
+    "signals": [
+      { "label": "AlignmentBench-2026", "value": 0.84, "unit": "score", "recordedAt": "2026-11-01T00:00:00Z" },
+      { "label": "spec-gaming-rate", "value": 0.042, "unit": "fraction", "recordedAt": "2026-11-15T00:00:00Z" }
+    ],
+    "markers": [
+      { "id": "flagship-multimodal", "category": "capability", "value": "true" }
+    ]
+  },
+  "intervention": {
+    "id": "delay-90d",
+    "name": "90-day release delay",
+    "description": "Hold Atlas-7 release 90 days for additional red-team and DPO mitigation passes.",
+    "duration": { "value": 90, "unit": "days" },
+    "adherenceProfile": { "expected": 1.0 }
+  },
+  "leader": {
+    "name": "Marin Kade",
+    "archetype": "Aggressive Sales Optimizer",
+    "hexaco": {
+      "openness": 0.64,
+      "conscientiousness": 0.33,
+      "extraversion": 0.86,
+      "agreeableness": 0.26,
+      "emotionality": 0.29,
+      "honestyHumility": 0.42
+    }
+  },
   "options": {
     "maxTurns": 2,
     "seed": 11,
-    "provider": "openai",
     "costPreset": "economy"
   }
 }
@@ -330,41 +378,45 @@ Start a self-hosted Paracosm server with `npx paracosm dashboard` (listening on 
 This endpoint runs a subject under an intervention (1 to 6 turns, default 2) while streaming live turn events over `/events`, and returns `{ artifact, durationMs, runKey, visitorId }` when the run finishes. Over HTTP, the server forwards `id`, `name`, `profile`, `signals`, and `markers` on `subject`, plus `id`, `name`, `description`, `duration`, and `adherenceProfile` on `intervention`.
 
 ```bash
+RUN_KEY="twin_dana_$(uuidgen | tr '[:upper:]' '[:lower:]')"
+RUN_TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+
 curl -sS -X POST "http://localhost:3456/api/quickstart/simulate-intervention" \
   -H "Content-Type: application/json" \
-  -d '{
-    "apiKey": "YOUR_API_KEY",
-    "runKey": "twin_dana_01",
-    "runToken": "dHdpbl9kYW5hXzAxX3Rva2VuXzMyYnl0ZXNfYmFzZTY0dXJsX3NhZmU",
-    "scenarioId": "product-first-week",
-    "subject": {
-      "id": "persona-dana",
-      "name": "Dana Okafor",
-      "profile": { "age": 31, "job": "shift nurse", "device": "phone" },
-      "signals": [{ "label": "sessions a week", "value": 4 }],
-      "markers": [{ "id": "new-to-tool", "value": "true" }]
+  -d "{
+    \"apiKey\": \"YOUR_API_KEY\",
+    \"runKey\": \"${RUN_KEY}\",
+    \"runToken\": \"${RUN_TOKEN}\",
+    \"scenarioId\": \"product-first-week\",
+    \"subject\": {
+      \"id\": \"persona-dana\",
+      \"name\": \"Dana Okafor\",
+      \"profile\": { \"age\": 31, \"job\": \"shift nurse\", \"device\": \"phone\" },
+      \"signals\": [{ \"label\": \"sessions a week\", \"value\": 4 }],
+      \"markers\": [{ \"id\": \"new-to-tool\", \"value\": \"true\" }]
     },
-    "intervention": {
-      "id": "three-step-setup",
-      "name": "Three-step setup",
-      "description": "First use asks three questions in place of twelve and offers a worked example.",
-      "duration": { "value": 7, "unit": "days" },
-      "adherenceProfile": { "expected": 0.9, "risks": ["skips the worked example"] }
+    \"intervention\": {
+      \"id\": \"three-step-setup\",
+      \"name\": \"Three-step setup\",
+      \"description\": \"First use asks three questions in place of twelve and offers a worked example.\",
+      \"duration\": { \"value\": 7, \"unit\": \"days\" },
+      \"adherenceProfile\": { \"expected\": 0.9, \"risks\": [\"skips the worked example\"] }
     },
-    "options": { "maxTurns": 2, "seed": 11, "costPreset": "economy" }
-  }'
+    \"options\": { \"maxTurns\": 2, \"seed\": 11, \"costPreset\": \"economy\" }
+  }"
 ```
 
 ### 2. Stream Live Turn Events (`GET /events`) and Query `/api/v1/*`
 
-Pass `X-Paracosm-Run-Token: <runKey>.<runToken>` to follow your digital twin's SSE stream (`turn_start`, `event_start`, `specialist_done`, `decision_made`, `outcome`, `systems_snapshot`, `turn_done`) without relying on browser cookies, then inspect stored run records, swarm snapshots, and deterministic replay checks through `/api/v1/*`:
+Pass a freshly generated per-run `X-Paracosm-Run-Token: <runKey>.<runToken>` to follow your digital twin's SSE stream (`turn_start`, `event_start`, `specialist_done`, `decision_made`, `outcome`, `systems_snapshot`, `turn_done`) without relying on browser cookies, then inspect stored run records, swarm snapshots, and deterministic replay checks through `/api/v1/*`:
 
 ```typescript
+import { randomBytes, randomUUID } from 'node:crypto';
 import { StreamEventSchema, RunArtifactSchema } from 'paracosm/schema';
 
 const BASE_URL = process.env.PARACOSM_URL ?? 'http://localhost:3456';
-const runKey = 'twin_dana_01';
-const runToken = 'dHdpbl9kYW5hXzAxX3Rva2VuXzMyYnl0ZXNfYmFzZTY0dXJsX3NhZmU';
+const runKey = `twin_dana_${randomUUID()}`;
+const runToken = randomBytes(32).toString('base64url');
 
 // Start reading real-time SSE tick events before submitting the run so live
 // frames stream as the simulation executes.
@@ -521,11 +573,13 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
     ...twinFacts,
   ].join('\n');
 
-  // Optional persistent GMI handle for interactive sessions (`participant.session(id)`).
+  // Optional persistent GMI handle for interactive sessions (`participant.session(id)`),
+  // with cognitive memory enabled so default PremiseContradictionGuardrail attaches to sessions too.
   const participant = gmi({
     provider: 'openai',
     model: 'gpt-4o-mini',
     apiKey,
+    memory: true,
     instructions,
   });
 
@@ -586,7 +640,7 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
 
 Why this pairing works well in evaluation pipelines:
 - **Deterministic world state + stateful GMI dialogue:** Paracosm computes how resources, capacities, and department metrics move across quarters or days, while `gmi()` gives each simulated stakeholder persistent cognitive memory and mood during post-run interviews.
-- **Pre-commit false-premise gating during stress tests:** When an automated red-team script insists on an invented outcome (for example, claiming runway rose to 24 months when `finalState.metrics.runwayMonths` ended at `14`), `PremiseContradictionGuardrail` evaluates the turn against `twinFacts` before memory write-back (set `failOpen: false` if your harness must block even when a verifier call times out).
+- **Pre-commit false-premise gating during stress tests:** When an automated red-team script insists on an invented outcome (for example, claiming runway rose to 24 months when `finalState.metrics.runwayMonths` ended at `14`), `PremiseContradictionGuardrail` evaluates the turn against `twinFacts` before memory write-back (set `failOpen: false` so a verifier timeout or upstream error throws immediately; catch that error in your harness to return an explicit block decision without persisting the turn).
 
 ---
 
