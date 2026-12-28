@@ -286,6 +286,7 @@ const publicationManifest = [
   agentosDoc('CAPABILITY_DISCOVERY.md', 'features/capability-discovery.md', 'Capability Discovery', 'Tools & Capabilities', 1),
   agentosDoc('EMERGENT_CAPABILITIES.md', 'features/emergent-capabilities.md', 'Emergent Capabilities', 'Tools & Capabilities', 2),
   agentosDoc('PARACOSM.md', 'features/paracosm.md', 'Paracosm — Agent Swarm Simulation for Structured World Modeling with LLMs', 'Paracosm', 1),
+  agentosDoc('PARACOSM_DIGITAL_TWIN.md', 'features/paracosm-digital-twin.md', 'Paracosm Digital Twin API Guide', 'Paracosm', 2),
   extensionDoc('AGENCY_COLLABORATION_EXAMPLE.md', 'features/agency-collaboration.md', 'Agency Collaboration', 3, {
     section: 'Orchestration',
   }),

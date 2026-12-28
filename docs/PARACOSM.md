@@ -1,45 +1,45 @@
 ---
 title: "Paracosm: Agent Swarm Simulation for Structured World Modeling with LLMs"
 sidebar_position: 1
-description: "Paracosm — open-source TypeScript agent-swarm simulation engine on AgentOS. JSON-defined worlds, HEXACO-typed leaders, deterministic kernel, divergent futures from one seed. Reproducible, forkable, replayable. Mars Genesis reference scenario ships in the box."
+description: "Paracosm: Open-source TypeScript agent-swarm simulation engine on AgentOS. JSON-defined worlds, HEXACO-typed leaders, deterministic kernel, divergent futures from one seed. Reproducible, forkable, replayable. Mars Genesis reference scenario ships in the box."
 keywords: [paracosm, agent swarm simulation, structured world model, llm world model, hexaco simulation, deterministic kernel, digital twin, counterfactual simulation, mars genesis, multi-agent simulation, agentos]
 ---
 
-:::tip Full API reference lives at [paracosm.agentos.sh/docs](https://paracosm.agentos.sh/docs)
-This page is the AgentOS-side overview. For the complete paracosm API reference, scenario authoring guide, and dashboard docs, go to **[paracosm.agentos.sh/docs](https://paracosm.agentos.sh/docs)**.
+:::tip Digital Twin API Guide, SDK Reference & Hosted Docs
+This page is the AgentOS-side overview of Paracosm. For programmatic digital twins, counterfactual interventions, `/api/v1/*` payloads, and guarded GMI playtesting, read the **[Paracosm Digital Twin API Guide](/features/paracosm-digital-twin)**. Browse generated symbols in the **[TypeScript SDK Reference](/paracosm/paracosm)** and **[Digital Twin Module Reference](/paracosm/paracosm/digital-twin)**, or open **[paracosm.agentos.sh/docs](https://paracosm.agentos.sh/docs)**.
 :::
 
 Paracosm is an **open-source structured world-model engine for LLM agent swarms**, built on AgentOS. Type a scenario in natural language; Paracosm compiles it into a typed world; runs multiple AI decision-makers through the same deterministic kernel; lets you replay, fork, and compare how the futures diverge.
 
 **Same world. Same crises. Different agents. Different future.**
 
-Start from a prompt, brief, URL, or scenario JSON draft; compile or ground it into a typed [`ScenarioPackage`](https://github.com/framerslab/paracosm/blob/master/src/engine/types.ts); pick leaders with different [HEXACO](/features/cognitive-memory) personality profiles; and watch their swarms — leader plus five specialist departments plus ~100 personality-typed cells — diverge into measurably different trajectories from an identical seed. The reference scenario ships as Mars Genesis: a 100-colonist Mars settlement running from 2035 to 2083 across six turns.
+Start from a prompt, brief, URL, or scenario JSON draft; compile or ground it into a typed [`ScenarioPackage`](https://github.com/framerslab/paracosm/blob/master/src/engine/types.ts); pick leaders with different [HEXACO](/features/cognitive-memory) personality profiles; and watch their swarms (leader plus five specialist departments plus ~100 personality-typed cells) diverge into measurably different trajectories from an identical seed. The reference scenario ships as Mars Genesis: A 100-colonist Mars settlement running from 2035 to 2083 across six turns.
 
-![Two world-model paths: native/visual outputs pixels; structured/LLM-based outputs typed JSON state](/img/diagrams/paracosm-world-model-split.svg)
+![Two world-model paths: Native/visual outputs pixels; structured/LLM-based outputs typed JSON state](/img/diagrams/paracosm-world-model-split.svg)
 
 ![Per-turn 9-stage flow with LLM and deterministic lanes](/img/diagrams/paracosm-turn-flow.svg)
 
 ![Same Mars Genesis seed, Visionary vs Engineer leader, divergent trajectories and metrics](/img/diagrams/paracosm-divergence.svg)
 
-## Two world-model paths: the visual one and the structured one
+## Two world-model paths: The visual one and the structured one
 
 The world-model literature ([Xing 2025](https://arxiv.org/abs/2507.05169), [ACM CSUR 2025 survey](https://dl.acm.org/doi/full/10.1145/3746449), [Yang et al 2026](https://openreview.net/forum?id=XmYCERErcD)) has converged on a clean split between two ways AI systems represent how a slice of reality changes over time:
 
 **1. Native / visual world models.** Output is pixels or spatial latents the system generates from scratch. The model learns a compressed predictive representation of the physical world directly from video, sensor data, or simulator output, and rolls it forward by predicting the next frame or scene. Sora, Genie 3, and World Labs Marble are the visual cohort; LeCun's JEPA / AMI Labs work is the predictive-representation cohort. Output you can watch on a screen. Cost is in compute, training data, and the model never having a typed handle on "what just happened."
 
-**2. Structured / LLM-based world models.** Output is typed JSON state plus structured deltas. The model — usually an LLM — reasons about a scenario contract (departments, agents, events, metrics) and emits the next state symbolically. Yang et al 2026 evaluates this class on policy verification, action proposal, and policy planning. Output you can query, fork, replay, and feed into another agent's tool. Cost is in prompt cycles, schema validation, and the model never having a way to "see" the world.
+**2. Structured / LLM-based world models.** Output is typed JSON state plus structured deltas. The model (usually an LLM) reasons about a scenario contract (departments, agents, events, metrics) and emits the next state symbolically. Yang et al 2026 evaluates this class on policy verification, action proposal, and policy planning. Output you can query, fork, replay, and feed into another agent's tool. Cost is in prompt cycles, schema validation, and the model never having a way to "see" the world.
 
 Pixels are what humans watch. State is what agents reason inside.
 
 **Paracosm is in the second class.** It is a prompt/document/URL-grounded, JSON-contract-backed state space + deterministic seeded kernel + LLM-driven events and specialist analyses + HEXACO-personality leaders directing a swarm of ~100 personality-typed cells + universal Zod-validated run artifact spanning turn-loop civilization simulations, batch-trajectory digital twins, and batch-point forecasts.
 
-It is **not** a visual / native world model (Sora, Genie 3, World Labs Marble), **not** a JEPA-style predictive-representation model, **not** a multi-agent task orchestration framework (LangGraph, AutoGen, CrewAI, OpenAI Agents SDK), **not** a bottom-up emergent-crowd simulator (OASIS, MiroFish), and **not** a generative-agents library (Stanford Generative Agents, Google DeepMind Concordia). It is a structured world model: typed contract first, LLM second, deterministic kernel underneath.
+It is **not** a visual / native world model (Sora, Genie 3, World Labs Marble), **not** a JEPA-style predictive-representation model, **not** a multi-agent task orchestration framework (LangGraph, AutoGen, CrewAI, OpenAI Agents SDK), **not** a bottom-up emergent-crowd simulator (OASIS, MiroFish), and **not** a generative-agents library (Stanford Generative Agents, Google DeepMind Concordia). It is a structured world model: Typed contract first, LLM second, deterministic kernel underneath.
 
-JSON is the canonical contract, not the product boundary. `compileScenario()` takes a scenario JSON draft plus optional `seedText` or `seedUrl` grounding. The Quickstart wrapper takes one prompt or document, asks an LLM to propose the same scenario contract, validates it, then compiles and runs it.
+JSON is the canonical internal contract while prompts, documents, and URLs serve as entry surfaces. `compileScenario()` takes a scenario JSON draft plus optional `seedText` or `seedUrl` grounding. The Quickstart wrapper takes one prompt or document, asks an LLM to propose the same scenario contract, validates it, then compiles and runs it.
 
 The full structured-world-model framing is in the [Structured World Models for AI Agents](https://agentos.sh/blog/paracosm-2026-overview) blog post. Full taxonomy mapping lives at [docs/positioning/world-model-mapping.md](https://github.com/framerslab/paracosm/blob/master/docs/positioning/world-model-mapping.md).
 
-**[Live demo](https://paracosm.agentos.sh/sim)** · **[paracosm docs](https://paracosm.agentos.sh/docs)** · **[GitHub](https://github.com/framerslab/paracosm)** · **[npm](https://www.npmjs.com/package/paracosm)** · **[Positioning map](https://github.com/framerslab/paracosm/blob/master/docs/positioning/world-model-mapping.md)** · **[Case study blog post](https://agentos.sh/blog/inside-mars-genesis-ai-colony-simulation)**
+**[Digital Twin API Guide](/features/paracosm-digital-twin)** · **[TypeScript SDK Reference](/paracosm/paracosm)** · **[Live demo](https://paracosm.agentos.sh/sim)** · **[paracosm docs](https://paracosm.agentos.sh/docs)** · **[GitHub](https://github.com/framerslab/paracosm)** · **[npm](https://www.npmjs.com/package/paracosm)** · **[Positioning map](https://github.com/framerslab/paracosm/blob/master/docs/positioning/world-model-mapping.md)** · **[Case study blog post](https://agentos.sh/blog/inside-mars-genesis-ai-colony-simulation)**
 
 ## Quick Start
 
@@ -73,15 +73,15 @@ console.log(result.finalState?.metrics.population);
 console.log(result.forgedTools?.length ?? 0);
 ```
 
-Or run the hosted demo at [paracosm.agentos.sh/sim](https://paracosm.agentos.sh/sim) with zero setup. The demo caps turns, population, and model tier so public access stays affordable; paste your own OpenAI or Anthropic key into Settings to unlock full scope.
+Or run the hosted demo at [paracosm.agentos.sh/sim](https://paracosm.agentos.sh/sim) with zero setup. The demo caps turns, population, and model tier so public access stays affordable; paste your own OpenAI or Anthropic key into Settings to lift the demo limits.
 
 ## The universal result contract
 
 Every `WorldModel.simulate()` call returns a Zod-validated [`RunArtifact`](https://github.com/framerslab/paracosm/blob/master/src/engine/schema/types.ts) exported from the `paracosm/schema` subpath. One shape covers three simulation modes, discriminated on `metadata.mode`:
 
-- `turn-loop`: civilization sims (paracosm's built-in mode). Populates `trajectory.timepoints[]` and `decisions[]` with per-turn specialist notes.
-- `batch-trajectory`: digital-twin simulations. Labeled timepoints over a horizon, populated by external LangGraph-style executors.
-- `batch-point`: one-shot forecasts. Overview and risk flags only, no trajectory.
+- `turn-loop`: Civilization sims (paracosm's built-in mode). Populates `trajectory.timepoints[]` and `decisions[]` with per-turn specialist notes.
+- `batch-trajectory`: Digital-twin simulations. Labeled timepoints over a horizon, populated by external LangGraph-style executors.
+- `batch-point`: One-shot forecasts. Overview and risk flags only, no trajectory.
 
 ```typescript
 import { RunArtifactSchema, type RunArtifact } from 'paracosm/schema';
@@ -139,7 +139,7 @@ const artifact = await WorldModel.fromScenario(scenario).intervene({
 });
 ```
 
-Turn-loop mode stashes both verbatim without semantic consumption; external batch-trajectory executors populate them from their own flow.
+Department agents, the Event Director, and the decision-maker receive both in their turn prompts, while `twin.simulate({ subject, actor, seed })` runs the matched control arm from the same seed. For full TypeScript, HTTP, SSE, and guarded GMI playtesting recipes, see the **[Paracosm Digital Twin API Guide](/features/paracosm-digital-twin)** and the **[`paracosm/digital-twin` SDK Reference](/paracosm/paracosm/digital-twin)**.
 
 ### Inspecting the agent swarm
 
@@ -171,7 +171,7 @@ if (swarm) {
 }
 ```
 
-Or hit the lightweight HTTP endpoint of a paracosm server when you only need the roster, not the full artifact. The `/api/v1/runs` routes answer 403 on a server in hosted-demo mode unless `PARACOSM_ENABLE_RUN_HISTORY_ROUTES` turns them on:
+Or hit the lightweight HTTP endpoint of a paracosm server when you only need the roster snapshot. The `/api/v1/runs` routes answer 403 on a server in hosted-demo mode unless `PARACOSM_ENABLE_RUN_HISTORY_ROUTES` turns them on:
 
 ```bash
 curl "$PARACOSM_URL/api/v1/runs/$RUN_ID/swarm"
@@ -195,18 +195,18 @@ Paracosm runs two leaders through the same scenario in parallel and makes their 
 | Memory | det. | Short-term consolidates, stances drift |
 | Personality drift | det. | HEXACO traits shift under three forces |
 
-Two runs on the same seed produce identical deterministic stages. The LLM stages diverge because every prompt carries the leader's HEXACO profile and the accumulated state it shaped. The asymmetry is the entire point, and the divergence diagram at the top of this page shows it on Mars Genesis: the same seed under a Visionary vs Engineer leader produces different final-state metrics.
+Two runs on the same seed produce identical deterministic stages. The LLM stages diverge because every prompt carries the leader's HEXACO profile and the accumulated state it shaped. The asymmetry is the entire point, and the divergence diagram at the top of this page shows it on Mars Genesis: The same seed under a Visionary vs Engineer leader produces different final-state metrics.
 
 ## How HEXACO drives decisions
 
 Paracosm uses the [HEXACO model](/features/cognitive-memory) (Ashton & Lee, 2007) across all six axes, with both poles producing concrete behavioral cues in the commander's decision-style block and the department analysis prompts:
 
-- **Openness.** High: favor novel, untested approaches. Low: trust proven protocols.
-- **Conscientiousness.** High: demand evidence and contingency plans. Low: move fast, accept ambiguity.
-- **Extraversion.** High: lead from the front with public comms. Low: work through technical channels.
-- **Agreeableness.** High: seek consensus with departments and Earth. Low: override consensus when you see a better path.
-- **Emotionality.** High: weigh human cost heavily. Low: accept casualties for strategic gain.
-- **Honesty-Humility.** High: report failures transparently. Low: leverage information asymmetries.
+- **Openness.** High: Favor novel, untested approaches. Low: Trust proven protocols.
+- **Conscientiousness.** High: Demand evidence and contingency plans. Low: Move fast, accept ambiguity.
+- **Extraversion.** High: Lead from the front with public comms. Low: Work through technical channels.
+- **Agreeableness.** High: Seek consensus with departments and Earth. Low: Override consensus when you see a better path.
+- **Emotionality.** High: Weigh human cost heavily. Low: Accept casualties for strategic gain.
+- **Honesty-Humility.** High: Report failures transparently. Low: Exploit information asymmetries.
 
 Trait thresholds are 0.7 (high) and 0.3 (low); cues only fire when a trait is meaningfully expressed. Visible in action in [`departments.ts`](https://github.com/framerslab/paracosm/blob/master/src/runtime/orchestrator/departments.ts) and [`commander-setup.ts`](https://github.com/framerslab/paracosm/blob/master/src/runtime/orchestrator/commander-setup.ts).
 
@@ -278,13 +278,13 @@ import {
 
 Full type reference is auto-generated from source at [/paracosm](/paracosm). The core types:
 
-- [`ScenarioPackage`](/paracosm/paracosm/interfaces/ScenarioPackage): domain-agnostic scenario bundle
-- [`ActorConfig`](https://github.com/framerslab/paracosm/blob/master/src/cli/types.ts): commander identity plus HEXACO profile (or pluggable `traitProfile`); imported from `paracosm`
-- [`HexacoProfile`](/paracosm/paracosm/core/interfaces/HexacoProfile): six-axis personality vector
-- [`SimulationKernel`](/paracosm/paracosm/core/classes/SimulationKernel): deterministic state machine
-- `WorldModel.simulate`: single-actor turn loop, returns `Promise<RunArtifact>`
-- `run` / `runMany`: prompt, URL, or precompiled scenario quickstarts from the root export
-- [`compileScenario`](/paracosm/paracosm/compiler/functions/compileScenario): turns a scenario draft plus optional source grounding into a runnable [`ScenarioPackage`](https://github.com/framerslab/paracosm/blob/master/src/engine/types.ts)
+- [`ScenarioPackage`](/paracosm/paracosm/interfaces/ScenarioPackage): Domain-agnostic scenario bundle
+- [`ActorConfig`](https://github.com/framerslab/paracosm/blob/master/src/cli/types.ts): Commander identity plus HEXACO profile (or pluggable `traitProfile`); imported from `paracosm`
+- [`HexacoProfile`](/paracosm/paracosm/core/interfaces/HexacoProfile): Six-axis personality vector
+- [`SimulationKernel`](/paracosm/paracosm/core/classes/SimulationKernel): Deterministic state machine
+- `WorldModel.simulate`: Single-actor turn loop, returns `Promise<RunArtifact>`
+- `run` / `runMany`: Prompt, URL, or precompiled scenario quickstarts from the root export
+- [`compileScenario`](/paracosm/paracosm/compiler/functions/compileScenario): Turns a scenario draft plus optional source grounding into a runnable [`ScenarioPackage`](https://github.com/framerslab/paracosm/blob/master/src/engine/types.ts)
 
 ## HTTP + SSE server
 
@@ -316,8 +316,10 @@ Narrow via `e.type` for per-event intellisense on `e.data`. Validate the envelop
 
 ## Related
 
-- [Emergent Capabilities](/features/emergent-capabilities): the forge + judge machinery underlying `forge_tool`
-- [HEXACO Personality](/features/cognitive-memory): trait model, mutation system, persona overlays
-- [Cognitive Memory](/features/cognitive-memory): the memory pipeline colonists use as chat agents
-- [Inside Mars Genesis (blog)](https://agentos.sh/blog/inside-mars-genesis-ai-colony-simulation): full case study with the two-leader-one-seed comparison
-- [Paracosm 2026 Overview (blog)](https://agentos.sh/blog/paracosm-2026-overview): structured-world-model framing
+- [Paracosm Digital Twin API Guide](/features/paracosm-digital-twin): Counterfactual subject-and-intervention twins, input/output `RunArtifact` payloads, HTTP `/api/v1/*` routes, and guarded GMI playtesting
+- [Paracosm TypeScript SDK Reference](/paracosm/paracosm): Auto-generated symbol reference including [`paracosm/digital-twin`](/paracosm/paracosm/digital-twin)
+- [Emergent Capabilities](/features/emergent-capabilities): The forge + judge machinery underlying `forge_tool`
+- [HEXACO Personality](/features/cognitive-memory): Trait model, mutation system, persona overlays
+- [Cognitive Memory](/features/cognitive-memory): The memory pipeline colonists use as chat agents
+- [Inside Mars Genesis (blog)](https://agentos.sh/blog/inside-mars-genesis-ai-colony-simulation): Full case study with the two-leader-one-seed comparison
+- [Paracosm 2026 Overview (blog)](https://agentos.sh/blog/paracosm-2026-overview): Structured-world-model framing
