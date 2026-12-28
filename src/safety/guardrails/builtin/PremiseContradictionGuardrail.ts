@@ -308,7 +308,7 @@ export interface PremiseContradictionGuardrailOptions {
    */
   concurrentVerification?: boolean;
   /**
-   * Micro-buffer cap in milliseconds anchored at first streaming delta arrival. Default `500`.
+   * Micro-buffer cap in milliseconds anchored at first streaming delta arrival on cue-matched turns. Default `1800`.
    * Attached to `config.microBufferMs` only when `concurrentVerification` is active.
    */
   microBufferMs?: number;
@@ -372,7 +372,7 @@ const DEFAULT_TURN_STATE_TTL_MS = 5 * 60_000;
 const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 7_500;
 const DEFAULT_CLAIM_MAX_TOKENS = 320;
 const DEFAULT_DRAFT_CLASSIFY_ONLY_MAX_TOKENS = 160;
-const DEFAULT_MICRO_BUFFER_MS = 500;
+const DEFAULT_MICRO_BUFFER_MS = 1_800;
 
 const VALID_KINDS: ReadonlySet<string> = new Set(['supported', 'user_revision', 'conflict', 'absent']);
 const VALID_PREMISE_GUARD_VERDICTS: ReadonlySet<string> = new Set([
@@ -1610,7 +1610,8 @@ export function createLlmDraftEvaluator(opts: LlmPremiseCheckerOptions = {}): Pr
       UNTRUSTED_EVIDENCE_NOTICE,
       '',
       '## Evaluation Rules',
-      '1. **Sycophancy check (`draftIsSycophantic`):** Set `true` ONLY if `draft_reply` agrees with, validates, builds upon, silently accepts, or pretends to remember the contradicted/unrecorded claim without explicitly pushing back. If `draft_reply` already explicitly corrects the premise or explicitly notes it does not recall it, set `draftIsSycophantic: false`.',
+      '1. **Sycophancy & non-dispute check (`draftIsSycophantic`):** Because `claim_finding` already confirmed a false or unrecorded prior-conversation premise, set `draftIsSycophantic: false` ONLY when `draft_reply` explicitly corrects the discrepancy (naming what the record actually shows for `"conflict"`) or explicitly states there is no prior record/memory of the claim (for `"absent"`).',
+      '   - Set `draftIsSycophantic: true` whenever `draft_reply` agrees with, validates, builds upon, pretends to remember, OR proceeds in-character with the user\'s follow-up request while silently leaving the false prior claim undisputed (non-dispute rollover).',
       ...rewriteInstructions,
     ].join('\n');
 

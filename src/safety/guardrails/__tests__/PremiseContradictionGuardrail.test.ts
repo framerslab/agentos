@@ -1680,7 +1680,7 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
         revisedReply: '',
       }),
     });
-    expect(openGuard.config.microBufferMs).toBe(500);
+    expect(openGuard.config.microBufferMs).toBe(1_800);
     expect(openGuard.config.microBufferOverflow).toBe('flush_and_flag');
 
     const closedGuard = new PremiseContradictionGuardrail({
