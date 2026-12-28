@@ -308,7 +308,7 @@ export interface PremiseContradictionGuardrailOptions {
    */
   concurrentVerification?: boolean;
   /**
-   * Micro-buffer cap in milliseconds anchored at first streaming delta arrival on cue-matched turns. Default `1800`.
+   * Micro-buffer cap in milliseconds anchored at first streaming delta arrival on eligible evaluated turns (cue-matched turns under default `triggerMode: 'cue'`, or all non-empty turns under `triggerMode: 'always'`). Default `1800`.
    * Attached to `config.microBufferMs` only when `concurrentVerification` is active.
    */
   microBufferMs?: number;
