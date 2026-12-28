@@ -574,8 +574,8 @@ export async function createGuardedTwinPlaytester(artifact: RunArtifact) {
   ].join('\n');
 
   // Optional persistent GMI handle for interactive sessions (`participant.session(id)`).
-  // Cognitive memory resolves embedding credentials from OPENAI_API_KEY (or GEMINI_API_KEY / OLLAMA_BASE_URL),
-  // and attaches default PremiseContradictionGuardrail to sessions automatically.
+  // Requires OPENAI_API_KEY in the environment for OpenAI `text-embedding-3-small` cognitive memory embeddings
+  // (or change `embedding.provider` and `embedding.model` for Gemini / Ollama), and attaches PremiseContradictionGuardrail natively.
   const participant = gmi({
     provider: 'openai',
     model: 'gpt-4o-mini',
