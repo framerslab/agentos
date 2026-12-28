@@ -34,8 +34,8 @@ importers:
   .:
     dependencies:
       '@framers/sql-storage-adapter':
-        specifier: ^0.9.9
-        version: 0.9.9(better-sqlite3@13.0.3)
+        specifier: ^0.9.10
+        version: 0.9.10(better-sqlite3@13.0.3)
       '@livekit/rtc-node':
         specifier: ^1.1.0
         version: 1.1.0
@@ -131,11 +131,11 @@ importers:
         specifier: link:.
         version: 'link:'
       '@framers/agentos-ext-account-sources':
-        specifier: ^0.11.6
-        version: 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
+        specifier: ^0.11.7
+        version: 0.11.7(@framers/agentos@)(better-sqlite3@13.0.3)
       '@framers/agentos-extensions-registry':
-        specifier: ^0.18.25
-        version: 0.18.25(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)(yauzl@2.10.0)
+        specifier: ^0.18.26
+        version: 0.18.26(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)(yauzl@2.10.0)
       '@jitl/quickjs-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
@@ -511,6 +511,10 @@ packages:
     engines: {node: '>=6.0.0'}
     hasBin: true
 
+  '@babel/runtime@7.29.20':
+    resolution: {integrity: sha512-Q7uQeXR2XfuvErVZpkPQR71QDIuQ7jNCDgERD8JWLWyREcNj3MGHnt8DMstJPlCnwx5SwNcDsg7ZB/5GqcW+LQ==}
+    engines: {node: '>=6.9.0'}
+
   '@babel/types@7.29.8':
     resolution: {integrity: sha512-Vj1jF3cPfxg7OAfoI7QnVKLoILlm2JF9pnVHrX8qx7AHMiYWT+NDAA7jChlNgRS4WTLc/fD1lXLmPixluj+3Gg==}
     engines: {node: '>=6.9.0'}
@@ -781,11 +785,11 @@ packages:
   '@fast-csv/parse@4.3.6':
     resolution: {integrity: sha512-uRsLYksqpbDmWaSmzvJcuApSEe38+6NQZBUsuAyMZKqHxH0g1wcJgsKUvN3WC8tewaqFjBMMGrkHmC+T7k8LvA==}
 
-  '@framers/agentos-ext-account-sources@0.11.6':
-    resolution: {integrity: sha512-9jH1VSIw/2laBx/0cqt6q3SwmlXUUtJmWiqJDcjuNo/M0Un+kcgedDX1ak2Zu37uZ7wHdNkJjtKSOJuI7EnPYw==}
+  '@framers/agentos-ext-account-sources@0.11.7':
+    resolution: {integrity: sha512-xZMktiE2UWP7WvuRlI1zR24NRKcZlw9Wo20sKxSEfaCidudjtY78qvMeCLxmUl2lDtUuDYNdGwexoIGsDVnU0w==}
     engines: {node: '>=22'}
     peerDependencies:
-      '@framers/agentos': '>=0.21.7'
+      '@framers/agentos': '>=0.24.17'
 
   '@framers/agentos-ext-agent-delegation@0.1.5':
     resolution: {integrity: sha512-E/sg3H4ZfY6HUBHzvmUSGDYqTfJtGEwNZ40bOy1VA//tCgjms12LCo005xvYTZDstLhHkU8/z2hz1AcIwwxr8g==}
@@ -825,14 +829,14 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-channel-bluesky@0.1.6':
-    resolution: {integrity: sha512-vl5ER2riOdFKNFfjRUESNEhzgv33CUCqX3kOO8JMwRG7XsODq9tr1F43fgAG2C2cRdEN+9vFCDsS5QIIUjAEKg==}
+  '@framers/agentos-ext-channel-bluesky@0.2.0':
+    resolution: {integrity: sha512-+uy/sSlw072BsdHBzmUmWfCDzWKwQBIej6AvKGw64DYNhuUXMCHV42yhaEmqnU9bfxj8ZiZ4VyzERp3ltRbYJg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-channel-discord@0.2.1':
-    resolution: {integrity: sha512-FxwquiP3InvnSO86DBv9UrJDHuVRJx5pK9XIDkyREOv0MQXw8tXUvx6cnW0+xkwShI+edu5/JhWcaQUJCmjtMQ==}
+  '@framers/agentos-ext-channel-discord@0.2.2':
+    resolution: {integrity: sha512-SzKQtO14zGo+2+x15dX43neanA1MKwmNgNH0zxg5WCajfhQEnoM/D4ZqedeUclHUpb3EqF70KFduNW2uruMEdg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -911,8 +915,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-channel-mastodon@0.2.3':
-    resolution: {integrity: sha512-hw+eljGllcdHXsBTTfB+gFflvjCfdK3glXP8le0WmugxmnBD9CL7wXT0QJVkhSXUEd8JHDUdeHP6NYSmYIWElQ==}
+  '@framers/agentos-ext-channel-mastodon@0.3.0':
+    resolution: {integrity: sha512-Swq8W1GHuOyBtQVSiXHUZU4ynusugkY9TYGIWkmcK/Vny+mK/3KjgCyZyL2leuQfQBwbv0dEDBx9THeT33S/pg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -977,8 +981,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-channel-telegram@0.1.11':
-    resolution: {integrity: sha512-mr1Speonn0tFZSq92DoAS/Jtb0DtDFl7EgZFlYKrCD+PDo9fFtpfaYWExgdyIilTnYHCKb3VR1paPtDESczmeg==}
+  '@framers/agentos-ext-channel-telegram@0.1.12':
+    resolution: {integrity: sha512-Zp3uzXB/J8lKuFBom2cEJSfd6hlCrvrrAkih086l0q7QW5YYIASThtiLT/t2e0E695Gm/kbwvF32U9N2OLWQLQ==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -1007,8 +1011,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-channel-twitter@0.1.7':
-    resolution: {integrity: sha512-qm7DCCi+SfSDZ0A7Y1I2bn8vv0ZqpqKWaGort7CgoZrVBCG43ALp48FOfuBcygYrNnEZ0RTUaD+Bju5YLYlpHg==}
+  '@framers/agentos-ext-channel-twitter@0.2.0':
+    resolution: {integrity: sha512-/L224VYRyq3kc+soE2syvvbJ9nKMJS43NAeMRLYX9dktv4OP04Mv/ahM9ESx+NZ2durg9+J1LuP7Ey4uuq4lIQ==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -1127,8 +1131,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-credential-vault@0.2.0':
-    resolution: {integrity: sha512-nIMpxkyVZKyp1USrMihhR1bNs4vc5ARW2+XQLcJ7+NJDOEH2AufvFrJK1luj8P9TYwJA21pNWsKK9pbwO7XewQ==}
+  '@framers/agentos-ext-credential-vault@0.2.1':
+    resolution: {integrity: sha512-4NQGUZmzDLYq73xLzSBKOlyPC5f5KstbHwTutXEsCC+uqDUceSuElSq5A2yQrIyikeYQe9HztYwVW9a7j650Qg==}
     engines: {node: '>=22.12.0'}
     peerDependencies:
       '@framers/agentos': '>=0.13.40'
@@ -1242,8 +1246,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-image-search@1.1.3':
-    resolution: {integrity: sha512-MLRS4IoiILYZMMdtqSkpJ1hpScfK253GCRLTX2GmVQCIwYuWQ5KbHlEGwwKPmknF+Qv0BVeBxESf9HmHcHwhJQ==}
+  '@framers/agentos-ext-image-search@1.1.5':
+    resolution: {integrity: sha512-zRA9+4/zSh1L9hT70Vjh3twiTi7SF/WrHwCkpXtkj86eTWgYptNUk8Rz5rD/p0YZWXuxDnvyEKpmdoD65Fsk2A==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -1320,6 +1324,12 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
+  '@framers/agentos-ext-stock-media@0.1.0':
+    resolution: {integrity: sha512-++/1afzT6dNgmtpILsDVwqN9CJo/sthvne33VYDp5mshlNfZiIe73WnMckgyQDhn+gsfPrwAE0JwkTeAi8r41w==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      '@framers/agentos': '>=0.10.40'
+
   '@framers/agentos-ext-streaming-stt-deepgram@0.2.6':
     resolution: {integrity: sha512-AaQElsSxO1fuDSM4myJEjLY/Z+ckTWrpnYHE2swbfEcEEWyGS46H1Vbw6sMuqFIj9vHug9N4OLEMDKrHekhVRA==}
     engines: {node: '>=22'}
@@ -1350,8 +1360,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-tool-multi-channel-post@0.1.5':
-    resolution: {integrity: sha512-6ciXUnSfVYz5/6wB5tbdgNEc8VZkRaY5f8VQiQ3qgXf2KmzqFPIxXNLsbT+GfB5Uio0Mvbv03oear+tUNpVWDw==}
+  '@framers/agentos-ext-tool-multi-channel-post@0.2.0':
+    resolution: {integrity: sha512-cX0zgSNumZY39WxMqQ+vwhYPZxJxfHOzQezAw94HIWLZcPdl1uaHQfBH4Ti/ctL8j6mQ0gGHyZFqW2Hy8uwzcg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -1428,8 +1438,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-extensions-registry@0.18.25':
-    resolution: {integrity: sha512-47K/xYG3wSWQuxyKhdDtAsbT0XdxY6IPwJ4mgcRPYpELxCJmoZXCtq7WoVuIlwMQhlBFVZvLRCB9hptTT9BNww==}
+  '@framers/agentos-extensions-registry@0.18.26':
+    resolution: {integrity: sha512-tn0yVHvZgjio2Yywac4rKhUS/CiubRbBUzdY50uAC8+aFw7gUfJRZrLMFkdQ0RM+Y98wKYizOsvUcKdxinHRLg==}
     peerDependencies:
       '@framers/agentos': '>=0.10.34'
     peerDependenciesMeta:
@@ -1439,8 +1449,8 @@ packages:
   '@framers/agentos-skills@0.10.4':
     resolution: {integrity: sha512-ZFlO+ijBVZBmTQwPDZUUeFlpAGlYlfJBnQhJ3OIH85IkzqC20AO4YQmf1AhZb+LjcH2lDf6wIlzexzx2dUkelw==}
 
-  '@framers/sql-storage-adapter@0.9.9':
-    resolution: {integrity: sha512-FbW9wnK74Sqr1Lcf8lX0CCxXD3sndL70LrxLCneRJ9hgXh2/Y38Rl8LcZCTvH3QqEAR7S0Nr4LZl/KXCI59jUQ==}
+  '@framers/sql-storage-adapter@0.9.10':
+    resolution: {integrity: sha512-WY9TKgj/NyVDdcqvLoRHPxCK5/cqA3OfeWmoE+PQYIFb9+45XQqxoZg7yf2L2OcdKWD1pkod9XRh92NMyl1byw==}
     peerDependencies:
       '@aws-sdk/client-s3': ^3.0.0
       '@capacitor-community/sqlite': ^6.0.0 || ^7.0.0 || ^8.0.0
@@ -3483,6 +3493,10 @@ packages:
     resolution: {integrity: sha512-yki5XnKuf750l50uGTllt6kKILY4nQ1eNIQatoXEByZ5dWgnKqbnqmTrBE5B4N7lrMJKQ2ytWMiTO2o0v6Ew/w==}
     engines: {node: '>= 0.6'}
 
+  core-js@2.6.12:
+    resolution: {integrity: sha512-Kb2wC0fvsWfQrgk8HU5lW6U/Lcs8+9aaYcy4ZFc6DDlo4nZ7n70dEgE5rtR0oG6ufKDUnrwfWL1mXR5ljDatrQ==}
+    deprecated: core-js@<3.23.3 is no longer maintained and not recommended for usage due to the number of issues. Because of the V8 engine whims, feature detection in old core-js versions could cause a slowdown up to 100x even if nothing is polyfilled. Some versions have web compatibility issues. Please, upgrade your dependencies to the actual version of core-js.
+
   core-util-is@1.0.2:
     resolution: {integrity: sha512-3lqz5YjWTYnW6dlDa5TLaTCcShfar1e40rmcJVwCBJC6mWlFuj0eCHIElmG1g5kyuJ/GD+8Wn4FFCcz4gJPfaQ==}
 
@@ -4583,6 +4597,11 @@ packages:
   image-size@1.2.1:
     resolution: {integrity: sha512-rH+46sQJ2dlwfjfhCyNx5thzrv+dtmBIhPHk0zgRUukHzZ/kRueTJXoYYsclBaKcSMBWuGbOFXtioLpzTb5euw==}
     engines: {node: '>=16.x'}
+    hasBin: true
+
+  image-size@2.4.0:
+    resolution: {integrity: sha512-eGePLgMFrKqI7uDdbn961p+yrb1UbpU2pB/918H+FEhUc9Vtsh59x7hfBN+oa0rpxeTo3tiNOmR5O47AWbWwTw==}
+    engines: {node: '>=22'}
     hasBin: true
 
   imapflow@2.12.2:
@@ -6189,6 +6208,9 @@ packages:
   pumpify@2.0.1:
     resolution: {integrity: sha512-m7KOje7jZxrmutanlkS1daj1dS6z6BgslzOXmcSEpIlCxM3VJH7lG5QLeck/6hgF6F4crFf01UtQmNsJfweTAw==}
 
+  punycode@1.4.1:
+    resolution: {integrity: sha512-jmYNElW7yvO7TV33CjSmvSiE2yco3bV2czu/OzDKdMNVZQWfxCblURLhf+47syQRBntjfLdd/H0egrzIG+oaFQ==}
+
   punycode@2.3.1:
     resolution: {integrity: sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==}
     engines: {node: '>=6'}
@@ -7032,12 +7054,18 @@ packages:
   tweetnacl@1.0.3:
     resolution: {integrity: sha512-6rt+RN7aOi1nGMyC4Xa5DdYiukl2UWCbcJft7YhxReBGQD7OAM8Pbxw6YMo4r2diNEA8FEmu32YOn9rhaiE5yw==}
 
+  twemoji-parser@11.0.2:
+    resolution: {integrity: sha512-5kO2XCcpAql6zjdLwRwJjYvAZyDy3+Uj7v1ipBzLthQmDL7Ce19bEqHr3ImSNeoSW2OA8u02XmARbXHaNO8GhA==}
+
   twilio@5.13.1:
     resolution: {integrity: sha512-sT+PkhptF4Mf7t8eXFFvPQx4w5VHnBIPXbltGPMFRe+R2GxfRdMuFbuNA/cEm0aQR6LFQOn33+fhClg+TjRVqQ==}
     engines: {node: '>=14.0'}
 
   twitter-api-v2@1.29.1:
     resolution: {integrity: sha512-l5U8aP6woe+gv0RViz/YA0YEG/NRtqkO1iXWqxNfrn3MSc2V85u6w44oNDBWhy8zVV9r36SJv/uXNmnfni8Uxw==}
+
+  twitter-text@3.1.0:
+    resolution: {integrity: sha512-nulfUi3FN6z0LUjYipJid+eiwXvOLb8Ass7Jy/6zsXmZK3URte043m8fL3FyDzrK+WLpyqhHuR/TcARTN/iuGQ==}
 
   type-check@0.4.0:
     resolution: {integrity: sha512-XleUoc9uwGXqjWwXaUTZAmzMcFZ5858QA2vvx1Ur5xIcixXIP+8LnFDgRplU30us6teqdlskFfu+ae4K79Ooew==}
@@ -8106,6 +8134,9 @@ snapshots:
     dependencies:
       '@babel/types': 7.29.8
 
+  '@babel/runtime@7.29.20':
+    optional: true
+
   '@babel/types@7.29.8':
     dependencies:
       '@babel/helper-string-parser': 7.29.7
@@ -8340,11 +8371,11 @@ snapshots:
       lodash.uniq: 4.5.0
     optional: true
 
-  '@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)':
+  '@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3)':
     dependencies:
       '@framers/agentos': 'link:'
       '@framers/agentos-ext-public-sources': 0.3.0(@framers/agentos@)
-      '@framers/sql-storage-adapter': 0.9.9(better-sqlite3@13.0.3)
+      '@framers/sql-storage-adapter': 0.9.10(better-sqlite3@13.0.3)
     transitivePeerDependencies:
       - '@aws-sdk/client-s3'
       - '@capacitor-community/sqlite'
@@ -8380,11 +8411,11 @@ snapshots:
       - encoding
     optional: true
 
-  '@framers/agentos-ext-calendar-google@1.0.6(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
+  '@framers/agentos-ext-calendar-google@1.0.6(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-account-sources': 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
-      '@framers/agentos-ext-google-drive': 1.4.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
+      '@framers/agentos-ext-account-sources': 0.11.7(@framers/agentos@)(better-sqlite3@13.0.3)
+      '@framers/agentos-ext-google-drive': 1.4.0(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
       googleapis: 183.0.0
     transitivePeerDependencies:
       - supports-color
@@ -8399,13 +8430,13 @@ snapshots:
       - supports-color
     optional: true
 
-  '@framers/agentos-ext-channel-bluesky@0.1.6(@framers/agentos@)':
+  '@framers/agentos-ext-channel-bluesky@0.2.0(@framers/agentos@)':
     dependencies:
       '@atproto/api': 0.13.35
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-ext-channel-discord@0.2.1(@framers/agentos@)':
+  '@framers/agentos-ext-channel-discord@0.2.2(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
       discord.js: 14.27.0
@@ -8511,9 +8542,10 @@ snapshots:
       - supports-color
     optional: true
 
-  '@framers/agentos-ext-channel-mastodon@0.2.3(@framers/agentos@)':
+  '@framers/agentos-ext-channel-mastodon@0.3.0(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
+      image-size: 2.4.0
       masto: 8.0.0
     optional: true
 
@@ -8605,7 +8637,7 @@ snapshots:
       - utf-8-validate
     optional: true
 
-  '@framers/agentos-ext-channel-telegram@0.1.11(@framers/agentos@)':
+  '@framers/agentos-ext-channel-telegram@0.1.12(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
       grammy: 1.46.0
@@ -8649,10 +8681,11 @@ snapshots:
       - utf-8-validate
     optional: true
 
-  '@framers/agentos-ext-channel-twitter@0.1.7(@framers/agentos@)':
+  '@framers/agentos-ext-channel-twitter@0.2.0(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
       twitter-api-v2: 1.29.1
+      twitter-text: 3.1.0
     optional: true
 
   '@framers/agentos-ext-channel-webchat@0.1.6(@framers/agentos@)':
@@ -8761,7 +8794,7 @@ snapshots:
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-ext-credential-vault@0.2.0(@framers/agentos@)':
+  '@framers/agentos-ext-credential-vault@0.2.1(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
     optional: true
@@ -8831,10 +8864,10 @@ snapshots:
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-ext-github@0.11.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
+  '@framers/agentos-ext-github@0.11.0(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-account-sources': 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
+      '@framers/agentos-ext-account-sources': 0.11.7(@framers/agentos@)(better-sqlite3@13.0.3)
       '@octokit/rest': 22.0.1
     optional: true
 
@@ -8850,10 +8883,10 @@ snapshots:
       '@google-cloud/text-to-speech': 5.8.1
     optional: true
 
-  '@framers/agentos-ext-google-drive@1.4.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
+  '@framers/agentos-ext-google-drive@1.4.0(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-account-sources': 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
+      '@framers/agentos-ext-account-sources': 0.11.7(@framers/agentos@)(better-sqlite3@13.0.3)
       micromark: 4.0.3
     transitivePeerDependencies:
       - supports-color
@@ -8879,9 +8912,10 @@ snapshots:
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-ext-image-search@1.1.3(@framers/agentos@)':
+  '@framers/agentos-ext-image-search@1.1.5(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
+      '@framers/agentos-ext-stock-media': 0.1.0(@framers/agentos@)
     optional: true
 
   '@framers/agentos-ext-letterboxd@1.1.4(@framers/agentos@)':
@@ -8974,6 +9008,11 @@ snapshots:
       - yauzl
     optional: true
 
+  '@framers/agentos-ext-stock-media@0.1.0(@framers/agentos@)':
+    dependencies:
+      '@framers/agentos': 'link:'
+    optional: true
+
   '@framers/agentos-ext-streaming-stt-deepgram@0.2.6(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
@@ -9013,7 +9052,7 @@ snapshots:
       - supports-color
     optional: true
 
-  '@framers/agentos-ext-tool-multi-channel-post@0.1.5(@framers/agentos@)':
+  '@framers/agentos-ext-tool-multi-channel-post@0.2.0(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
     optional: true
@@ -9105,17 +9144,17 @@ snapshots:
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-extensions-registry@0.18.25(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)(yauzl@2.10.0)':
+  '@framers/agentos-extensions-registry@0.18.26(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)(yauzl@2.10.0)':
     optionalDependencies:
       '@framers/agentos': 'link:'
       '@framers/agentos-ext-agent-delegation': 0.1.5(@framers/agentos@)
       '@framers/agentos-ext-amazon-polly': 0.2.4(@aws-sdk/client-polly@3.1045.0)(@framers/agentos@)
       '@framers/agentos-ext-auth': 1.2.3(@framers/agentos@)
       '@framers/agentos-ext-browser-automation': 0.3.4(@framers/agentos@)
-      '@framers/agentos-ext-calendar-google': 1.0.6(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
+      '@framers/agentos-ext-calendar-google': 1.0.6(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
       '@framers/agentos-ext-channel-blog-publisher': 0.1.7(@framers/agentos@)
-      '@framers/agentos-ext-channel-bluesky': 0.1.6(@framers/agentos@)
-      '@framers/agentos-ext-channel-discord': 0.2.1(@framers/agentos@)
+      '@framers/agentos-ext-channel-bluesky': 0.2.0(@framers/agentos@)
+      '@framers/agentos-ext-channel-discord': 0.2.2(@framers/agentos@)
       '@framers/agentos-ext-channel-email': 0.6.7(@framers/agentos@)
       '@framers/agentos-ext-channel-facebook': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-farcaster': 0.1.6(@framers/agentos@)
@@ -9128,7 +9167,7 @@ snapshots:
       '@framers/agentos-ext-channel-lemmy': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-line': 0.1.8(@framers/agentos@)
       '@framers/agentos-ext-channel-linkedin': 0.1.6(@framers/agentos@)
-      '@framers/agentos-ext-channel-mastodon': 0.2.3(@framers/agentos@)
+      '@framers/agentos-ext-channel-mastodon': 0.3.0(@framers/agentos@)
       '@framers/agentos-ext-channel-matrix': 0.1.8(@framers/agentos@)
       '@framers/agentos-ext-channel-mattermost': 0.1.9(@framers/agentos@)
       '@framers/agentos-ext-channel-nextcloud': 0.1.8(@framers/agentos@)
@@ -9139,12 +9178,12 @@ snapshots:
       '@framers/agentos-ext-channel-slack': 0.2.4(@framers/agentos@)(@types/express@4.17.25)(undici@7.30.1)
       '@framers/agentos-ext-channel-sms': 0.1.8(@framers/agentos@)
       '@framers/agentos-ext-channel-teams': 0.1.8(@framers/agentos@)
-      '@framers/agentos-ext-channel-telegram': 0.1.11(@framers/agentos@)
+      '@framers/agentos-ext-channel-telegram': 0.1.12(@framers/agentos@)
       '@framers/agentos-ext-channel-threads': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-tiktok': 0.1.7(@framers/agentos@)
       '@framers/agentos-ext-channel-tlon': 0.1.8(@framers/agentos@)
       '@framers/agentos-ext-channel-twitch': 0.1.8(@framers/agentos@)
-      '@framers/agentos-ext-channel-twitter': 0.1.7(@framers/agentos@)
+      '@framers/agentos-ext-channel-twitter': 0.2.0(@framers/agentos@)
       '@framers/agentos-ext-channel-webchat': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-whatsapp': 0.1.8(@framers/agentos@)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))
       '@framers/agentos-ext-channel-youtube': 0.1.9(@framers/agentos@)
@@ -9164,7 +9203,7 @@ snapshots:
       '@framers/agentos-ext-code-safety': 0.2.3(@framers/agentos@)
       '@framers/agentos-ext-content-extraction': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-content-policy-rewriter': 0.1.5(@framers/agentos@)
-      '@framers/agentos-ext-credential-vault': 0.2.0(@framers/agentos@)
+      '@framers/agentos-ext-credential-vault': 0.2.1(@framers/agentos@)
       '@framers/agentos-ext-deep-research': 0.2.6(@framers/agentos@)
       '@framers/agentos-ext-diarization': 0.2.5(@framers/agentos@)(onnxruntime-node@1.30.0)
       '@framers/agentos-ext-document-export': 0.3.12(@framers/agentos@)
@@ -9175,13 +9214,13 @@ snapshots:
       '@framers/agentos-ext-email-gmail': 0.1.9(@framers/agentos@)
       '@framers/agentos-ext-endpoint-semantic': 0.2.4(@framers/agentos@)
       '@framers/agentos-ext-giphy': 1.1.3(@framers/agentos@)
-      '@framers/agentos-ext-github': 0.11.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
+      '@framers/agentos-ext-github': 0.11.0(@framers/agentos-ext-account-sources@0.11.7(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
       '@framers/agentos-ext-google-cloud-stt': 0.3.8(@framers/agentos@)(@google-cloud/speech@6.7.1)
       '@framers/agentos-ext-google-cloud-tts': 0.3.7(@framers/agentos@)(@google-cloud/text-to-speech@5.8.1)
       '@framers/agentos-ext-grounding-guard': 0.12.0(@framers/agentos@)(@types/node@22.20.5)
       '@framers/agentos-ext-hacker-news': 1.1.4(@framers/agentos@)
       '@framers/agentos-ext-image-generation': 2.1.3(@framers/agentos@)
-      '@framers/agentos-ext-image-search': 1.1.3(@framers/agentos@)
+      '@framers/agentos-ext-image-search': 1.1.5(@framers/agentos@)
       '@framers/agentos-ext-letterboxd': 1.1.4(@framers/agentos@)
       '@framers/agentos-ext-ml-classifiers': 0.3.7(@framers/agentos@)(@types/node@22.20.5)
       '@framers/agentos-ext-news-search': 1.1.3(@framers/agentos@)
@@ -9198,7 +9237,7 @@ snapshots:
       '@framers/agentos-ext-streaming-tts-elevenlabs': 0.2.7(@framers/agentos@)
       '@framers/agentos-ext-streaming-tts-openai': 0.2.5(@framers/agentos@)
       '@framers/agentos-ext-telegram': 1.2.5(@framers/agentos@)
-      '@framers/agentos-ext-tool-multi-channel-post': 0.1.5(@framers/agentos@)
+      '@framers/agentos-ext-tool-multi-channel-post': 0.2.0(@framers/agentos@)
       '@framers/agentos-ext-tool-site-deploy': 0.2.0(@framers/agentos@)
       '@framers/agentos-ext-topicality': 0.2.5(@framers/agentos@)(@types/node@22.20.5)
       '@framers/agentos-ext-voice-plivo': 0.2.3(@framers/agentos@)
@@ -9245,7 +9284,7 @@ snapshots:
   '@framers/agentos-skills@0.10.4':
     optional: true
 
-  '@framers/sql-storage-adapter@0.9.9(better-sqlite3@13.0.3)':
+  '@framers/sql-storage-adapter@0.9.10(better-sqlite3@13.0.3)':
     dependencies:
       '@types/sql.js': 1.4.11
       pg: 8.23.1
@@ -11647,6 +11686,9 @@ snapshots:
 
   cookie@0.7.2: {}
 
+  core-js@2.6.12:
+    optional: true
+
   core-util-is@1.0.2:
     optional: true
 
@@ -13180,6 +13222,9 @@ snapshots:
   image-size@1.2.1:
     dependencies:
       queue: 6.0.2
+    optional: true
+
+  image-size@2.4.0:
     optional: true
 
   imapflow@2.12.2:
@@ -14906,6 +14951,9 @@ snapshots:
       pump: 3.0.4
     optional: true
 
+  punycode@1.4.1:
+    optional: true
+
   punycode@2.3.1: {}
 
   puppeteer-core@26.1.0(yauzl@2.10.0):
@@ -16059,6 +16107,9 @@ snapshots:
   tweetnacl@1.0.3:
     optional: true
 
+  twemoji-parser@11.0.2:
+    optional: true
+
   twilio@5.13.1:
     dependencies:
       axios: 1.20.0
@@ -16074,6 +16125,14 @@ snapshots:
     optional: true
 
   twitter-api-v2@1.29.1:
+    optional: true
+
+  twitter-text@3.1.0:
+    dependencies:
+      '@babel/runtime': 7.29.20
+      core-js: 2.6.12
+      punycode: 1.4.1
+      twemoji-parser: 11.0.2
     optional: true
 
   type-check@0.4.0:
