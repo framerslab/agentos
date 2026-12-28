@@ -14,6 +14,8 @@ Three functions exported from `@framers/agentos` turn a model call into data:
 
 ## generateObject()
 
+Build the schema and its nested fields with Zod 4. If a shared package still exports a Zod 3 schema, rebuild it with Zod 4 in that package. `generateObject()` raises a `TypeError` before contacting the provider when it encounters a Zod 3 schema.
+
 ```typescript
 import { generateObject } from '@framers/agentos';
 import { z } from 'zod';
@@ -57,7 +59,7 @@ When the reply does not parse or does not validate, the reply (shortened) and a 
 
 | Option | Description |
 |---|---|
-| `schema` | The Zod schema (required) |
+| `schema` | The Zod 4 schema (required) |
 | `prompt`, `messages` | The user prompt, and earlier turns to send before it |
 | `provider`, `model` | As on `generateText()`; with neither, the global default or the environment picks them |
 | `system` | A string, or `SystemContentBlock[]` whose `cacheBreakpoint` flags are kept; the schema instructions come after it |

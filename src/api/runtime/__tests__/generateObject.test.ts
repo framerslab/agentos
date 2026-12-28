@@ -8,6 +8,7 @@
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { z } from 'zod';
+import { z as z3 } from 'zod/v3';
 
 // ---------------------------------------------------------------------------
 // Mock setup — hoist provider mocks so they're available before imports
@@ -69,6 +70,28 @@ describe('generateObject', () => {
 
   beforeEach(() => {
     hoisted.generateCompletion.mockReset();
+  });
+
+  it.each([
+    ['object', z3.object({ items: z3.array(z3.object({ key: z3.string() })) })],
+    ['top-level array', z3.array(z3.string())],
+  ] as const)('rejects a Zod 3 %s before calling the provider', async (_, schema) => {
+    hoisted.generateCompletion.mockResolvedValue(mockResponse('{"items":[]}'));
+    await expect(generateObject({
+      schema: schema as unknown as z.ZodType,
+      prompt: 'List the items',
+      maxRetries: 0,
+    })).rejects.toThrow(/Zod 3.*Zod 4/);
+    expect(hoisted.generateCompletion).not.toHaveBeenCalled();
+  });
+
+  it('rejects a plain object before calling the provider', async () => {
+    await expect(generateObject({
+      schema: {} as z.ZodType,
+      prompt: 'List the items',
+      maxRetries: 0,
+    })).rejects.toThrow(/Zod 4 schema/);
+    expect(hoisted.generateCompletion).not.toHaveBeenCalled();
   });
 
   it('parses valid JSON and validates against the Zod schema', async () => {
