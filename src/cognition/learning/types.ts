@@ -28,7 +28,7 @@ export const LEARNING_FREEZE_ENV = 'AGENTOS_LEARNING_FREEZE';
 export const LEARNING_OFF_ENV = 'AGENTOS_LEARNING_OFF';
 
 /** The user ids that never name a learner, whatever a host adds to them. */
-export const DEFAULT_ANONYMOUS_USER_IDS: readonly string[] = PLACEHOLDER_USER_IDS;
+export const DEFAULT_ANONYMOUS_USER_IDS: readonly string[] = [...PLACEHOLDER_USER_IDS, 'system'];
 
 /** What a ledger row records a change to. */
 export type LearningKind =

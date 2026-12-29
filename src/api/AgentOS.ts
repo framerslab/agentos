@@ -1878,22 +1878,23 @@ export class AgentOS implements IAgentOS {
   }
 
   /**
-   * The error chunk a request on another user's session or conversation is refused with, or null when the user may run
-   * it. Any other failure of the check is left to the turn: the GMI manager makes the same check before the turn runs.
+   * The error chunk a request is refused with when its user may not use its session or conversation, or when that could
+   * not be checked; null when the user may.
    */
   private async refusedAccessChunk(
-    userId: string,
+    userId: string | undefined,
     sessionId: string,
     conversationId: string | undefined,
     streamId: string,
     personaId: string,
   ): Promise<AgentOSErrorChunk | null> {
     try {
-      await this.gmiManager.assertSessionAccess(userId, sessionId, conversationId);
+      await this.gmiManager.assertSessionAccess(userId ?? '', sessionId, conversationId);
       return null;
     } catch (error) {
-      if (!(error instanceof GMIError) || error.code !== GMIErrorCode.PERMISSION_DENIED) return null;
-      this.logger.warn('A request on a session or conversation of another user was refused');
+      const denied = error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED;
+      if (denied) this.logger.warn('A request on a session or conversation of another user was refused');
+      else this.logger.error("The owner of a request's conversation could not be read; the request was not run", { error: error instanceof Error ? error.message : String(error) });
       return {
         type: AgentOSResponseChunkType.ERROR,
         streamId,
@@ -1901,8 +1902,8 @@ export class AgentOS implements IAgentOS {
         personaId,
         isFinal: true,
         timestamp: new Date().toISOString(),
-        code: GMIErrorCode.PERMISSION_DENIED,
-        message: error.message,
+        code: error instanceof GMIError ? error.code : GMIErrorCode.INTERNAL_SERVER_ERROR,
+        message: denied ? error.message : 'The conversation could not be opened, so the request was not run.',
       };
     }
   }
@@ -2288,8 +2289,6 @@ export class AgentOS implements IAgentOS {
     input: AgentOSInput
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
-    // Match the GMI manager's conversation ID when the caller omits one.
-    this.assertContinuationIdle(input.conversationId || input.sessionId);
     // Authentication and detailed authorization would typically happen here or be delegated.
     // For example:
     // if (!await this.authService.isUserAuthenticated(input.sessionId, input.userId)) {
@@ -2297,6 +2296,15 @@ export class AgentOS implements IAgentOS {
     // }
 
     const effectivePersonaId = input.selectedPersonaId || this.config.defaultPersonaId;
+
+    // First, so another user learns nothing of the conversation, its running continuation included.
+    const refusedAccess = await this.refusedAccessChunk(input.userId, input.sessionId, input.conversationId, input.sessionId || `agentos-access-${Date.now()}`, effectivePersonaId);
+    if (refusedAccess) {
+      yield refusedAccess;
+      return;
+    }
+    // Match the GMI manager's conversation ID when the caller omits one.
+    this.assertContinuationIdle(input.conversationId || input.sessionId);
 
     const guardrailContext: GuardrailContext = {
       userId: input.userId,
@@ -2310,13 +2318,6 @@ export class AgentOS implements IAgentOS {
     if (requiredReport && !requiredReport.ok) {
       this.logger.error('A required guardrail is missing; the request was not run', { missing: requiredReport.missing, missingStage: requiredReport.missingStage });
       yield this.requiredGuardrailMissingChunk(requiredReport, input.sessionId || `agentos-guardrail-${Date.now()}`, effectivePersonaId);
-      return;
-    }
-
-    // Before a guard or the turn reads anything of the conversation.
-    const refusedAccess = await this.refusedAccessChunk(input.userId, input.sessionId, input.conversationId, input.sessionId || `agentos-access-${Date.now()}`, effectivePersonaId);
-    if (refusedAccess) {
-      yield refusedAccess;
       return;
     }
 
@@ -3033,20 +3034,11 @@ export class AgentOS implements IAgentOS {
       `AgentOS.getConversationHistory: Request for ConversationID '${conversationId}', UserID '${userId}'.`
     );
 
-    // Authorization to access conversation history should be handled here or by the ConversationManager.
-    // For example, using this.authService:
-    // const canAccess = await this.authService.canUserAccessConversation(userId, conversationId);
-    // if (!canAccess) {
-    //   console.warn(`AgentOS.getConversationHistory: User '${userId}' denied access to conversation '${conversationId}'.`);
-    //   throw new AgentOSServiceError("Access denied to conversation history.", GMIErrorCode.PERMISSION_DENIED, { userId, conversationId });
-    //   // Or return null, depending on desired API behavior for permission failures.
-    // }
-
     try {
       const context = await this.conversationManager.getConversation(conversationId);
       if (context) {
         // Verify ownership or access rights
-        if (context.getMetadata('userId') === userId /* || check other access rules */) {
+        if (this.conversationManager.sharedConversationsAllowed || context.getMetadata('userId') === userId) {
           return context;
         } else {
           console.warn(

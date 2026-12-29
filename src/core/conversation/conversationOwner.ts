@@ -4,8 +4,11 @@
  */
 import { GMIError, GMIErrorCode } from '../utils/errors.js';
 
-/** User ids that name nobody. A conversation held under one has no owner yet. */
-export const PLACEHOLDER_USER_IDS: readonly string[] = ['', 'anonymous_user', 'anonymous', 'system', 'guest'];
+/**
+ * Ids a host gives a visitor it does not know yet. A conversation held under one has no owner, so whoever holds its id
+ * can continue it. `system` is not one: what a host runs as itself belongs to it.
+ */
+export const PLACEHOLDER_USER_IDS: readonly string[] = ['', 'anonymous_user', 'anonymous', 'guest'];
 
 /** The user an id names, or undefined for a missing, blank or placeholder id. */
 export function namedUser(userId: string | null | undefined): string | undefined {
@@ -13,13 +16,15 @@ export function namedUser(userId: string | null | undefined): string | undefined
 }
 
 /**
- * Refuses a caller who is not the owner. Something with no owner is open to any caller, so a visitor who signs in
- * keeps the conversation; something with an owner is refused to every other id, a placeholder included.
- *
- * @throws {GMIError} `PERMISSION_DENIED`. The error names neither user.
+ * Whether a caller may use what an owner holds. With no named owner anybody may, so a visitor who signs in keeps the
+ * conversation; with one, only that id may, and a placeholder is not it.
  */
-export function assertOwner(kind: 'conversation' | 'session', owner: string | null | undefined, caller: string | null | undefined): void {
+export function isOwner(owner: string | null | undefined, caller: string | null | undefined): boolean {
   const named = namedUser(owner);
-  if (named === undefined || named === caller) return;
-  throw new GMIError(`This ${kind} belongs to another user.`, GMIErrorCode.PERMISSION_DENIED, { kind });
+  return named === undefined || named === caller;
+}
+
+/** The refusal another user gets. It names neither user. */
+export function notTheOwner(kind: 'conversation' | 'session'): GMIError {
+  return new GMIError(`This ${kind} belongs to another user.`, GMIErrorCode.PERMISSION_DENIED, { kind });
 }

@@ -21,7 +21,7 @@ import { PersonaLoader } from './personas/PersonaLoader';
 import type { IAuthService, ISubscriptionService, ISubscriptionTier } from '../../core/types/auth';
 import { InMemoryWorkingMemory } from './memory/InMemoryWorkingMemory';
 import { ConversationManager } from '../../core/conversation/ConversationManager';
-import { assertOwner } from '../../core/conversation/conversationOwner.js';
+import { isOwner, notTheOwner } from '../../core/conversation/conversationOwner.js';
 import { ConversationContext } from '../../core/conversation/ConversationContext';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
 import type { IPromptEngine, PromptEngineConfig } from '../../core/llm/IPromptEngine';
@@ -786,6 +786,8 @@ export class GMIManager {
     onPersonaRefresh?: () => void,
   ): Promise<{ gmi: IGMI; conversationContext: ConversationContext }> {
     this.ensureInitialized();
+    // A request that names no user is nobody's, never the host acting for itself.
+    userId ??= '';
     // shutdown() waits for this call to settle; a GMI the call builds once
     // shutdown has begun is shut down instead of registered.
     let settle!: () => void;
@@ -836,9 +838,14 @@ export class GMIManager {
     return gmiInstanceId ? this.activeGMIs.get(gmiInstanceId) : undefined;
   }
 
+  /** Whether a session's GMI is the user's to use: it serves them, or a visitor nobody has named, or there is none. */
+  private servesUser(gmi: IGMI | undefined, userId: string): boolean {
+    if (!gmi || this.conversationManager.sharedConversationsAllowed) return true;
+    return isOwner(this.gmiUsers.get(gmi), userId);
+  }
+
   private assertGMIServes(gmi: IGMI | undefined, userId: string): void {
-    if (!gmi || this.conversationManager.sharedConversationsAllowed) return;
-    assertOwner('session', this.gmiUsers.get(gmi), userId);
+    if (!this.servesUser(gmi, userId)) throw notTheOwner('session');
   }
 
   /**
@@ -998,18 +1005,35 @@ export class GMIManager {
         await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
         throw error;
       }
+      try {
+        // Another user's turn can have opened the session while this GMI was built. Theirs stays.
+        this.assertGMIServes(this.liveGMIOf(sessionId), userId);
+      } catch (error) {
+        await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
+        throw error;
+      }
       gmi = newGMI;
 
       this.activeGMIs.set(newGmiInstanceId, gmi);
       this.gmiSessionMap.set(sessionId, newGmiInstanceId);
       this.gmiUsers.set(gmi, userId);
 
-      currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
-        conversationIdInput || sessionId,
-        userId,
-        newGmiInstanceId,
-        personaDefinition.id
-      );
+      try {
+        currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
+          conversationIdInput || sessionId,
+          userId,
+          newGmiInstanceId,
+          personaDefinition.id
+        );
+      } catch (error) {
+        // Another user's turn opened the conversation first: this GMI must not hold the session it was built for.
+        if (error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED) {
+          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.gmiSessionMap.delete(sessionId);
+          this.activeGMIs.delete(newGmiInstanceId);
+          await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
+        }
+        throw error;
+      }
       // A shutdown that began meanwhile shuts this GMI down with the others.
       this.ensureInitialized();
     }
@@ -1442,8 +1466,8 @@ export class GMIManager {
     // A seat's GMI serves its team alone: feedback that names its session reaches neither the GMI nor its trace, which
     // the GMI's self-reflection reads.
     if (this.agencySeatSessions.has(sessionId)) return;
-    // Feedback changes the GMI's mood and trace, so it is taken from the user the GMI serves.
-    this.assertGMIServes(this.liveGMIOf(sessionId), userId);
+    // Nor does feedback of a user the session's GMI does not serve.
+    if (!this.servesUser(this.liveGMIOf(sessionId), userId)) return;
 
     const gmiInstanceId = this.gmiSessionMap.get(sessionId);
     const gmi = gmiInstanceId ? this.activeGMIs.get(gmiInstanceId) : undefined;

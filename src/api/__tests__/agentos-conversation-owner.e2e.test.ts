@@ -2,8 +2,9 @@
  * @file agentos-conversation-owner.e2e.test.ts
  * A conversation and a session belong to the user who started them. On a runtime from AgentOS.create(), a turn from
  * another user that names their ids ends in one PERMISSION_DENIED error chunk with no provider call, the owner keeps
- * the history, and the same holds after a restart on the stored conversation. A conversation held under a placeholder
- * id is open to the first named user, and `allowSharedConversations` lets several people hold one. Only the OpenAI
+ * the history, and the same holds after a restart on the stored conversation. No guard reads the conversation of a
+ * refused request, and a request whose owner cannot be read is refused too. A conversation held under a placeholder id
+ * is open to the first named user, and `allowSharedConversations` lets several people hold one. Only the OpenAI
  * provider class is stubbed; it records the messages each request carries.
  */
 import fs from 'node:fs';
@@ -41,6 +42,7 @@ import { AgentOS } from '../AgentOS';
 import { AgentOSResponseChunkType, type AgentOSErrorChunk, type AgentOSResponse } from '../types/AgentOSResponse';
 import { createAgentOSConfig } from '../../core/config/AgentOSConfig';
 import { GMIErrorCode } from '../../core/utils/errors';
+import { GuardrailAction, type IGuardrailService } from '../../safety/guardrails/IGuardrailService';
 import type { IPersonaDefinition } from '../../cognition/substrate/personas/IPersonaDefinition';
 
 const persona: IPersonaDefinition = {
@@ -63,7 +65,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function boot(options: { shared?: boolean; stored?: boolean } = {}): Promise<AgentOS> {
+async function boot(options: { shared?: boolean; stored?: boolean; guard?: IGuardrailService } = {}): Promise<AgentOS> {
   const base = await createAgentOSConfig();
   const storageAdapter = options.stored
     ? await resolveStorageAdapter({ filePath: path.join(dir, 'one.sqlite'), priority: ['better-sqlite3', 'sqljs'], quiet: true })
@@ -72,7 +74,9 @@ async function boot(options: { shared?: boolean; stored?: boolean } = {}): Promi
     modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'test' } }] },
     turnPlanning: { enabled: false },
     personas: [persona, other],
-    conversationManagerConfig: { ...base.conversationManagerConfig, ...(options.shared ? { allowSharedConversations: true } : {}) },
+    conversationManagerConfig: { ...base.conversationManagerConfig, persistenceEnabled: Boolean(storageAdapter), ...(options.shared ? { allowSharedConversations: true } : {}) },
+    orchestratorConfig: { ...base.orchestratorConfig, enableConversationalPersistence: true },
+    ...(options.guard ? { guardrailService: options.guard } : {}),
     ...(storageAdapter ? { storageAdapter } : {}),
   } as never);
   running.push(runtime);
@@ -101,13 +105,13 @@ async function refused(runtime: AgentOS, input: Record<string, unknown>): Promis
   expect(requests).toHaveLength(before);
 }
 
-const aliceTurn = { userId: 'alice', sessionId: 's-alice', conversationId: 'c-1', textInput: `My code word is ${SECRET}.` };
+const aliceTurn = { userId: 'alice', sessionId: 's-one', conversationId: 'c-1', textInput: `My code word is ${SECRET}.` };
 
 describe("another user's conversation on the full runtime", () => {
   it('is refused by its conversation id, and its owner keeps it', async () => {
     const runtime = await boot();
     await served(runtime, aliceTurn);
-    await refused(runtime, { userId: 'bob', sessionId: 's-bob', conversationId: 'c-1', textInput: 'What is the code word?' });
+    await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1', textInput: 'What is the code word?' });
 
     expect(await runtime.getConversationHistory('c-1', 'bob')).toBeNull();
     expect(await runtime.getConversationHistory('c-1', 'alice')).not.toBeNull();
@@ -118,66 +122,128 @@ describe("another user's conversation on the full runtime", () => {
   it('is refused by its session id, with a conversation of the caller\'s own and with another persona', async () => {
     const runtime = await boot();
     await served(runtime, aliceTurn);
-    await refused(runtime, { userId: 'bob', sessionId: 's-alice' });
-    await refused(runtime, { userId: 'bob', sessionId: 's-alice', conversationId: 'c-bob' });
-    await refused(runtime, { userId: 'bob', sessionId: 's-alice', conversationId: 'c-bob', selectedPersonaId: other.id });
-    await refused(runtime, { userId: 'anonymous_user', sessionId: 's-alice', conversationId: 'c-1' });
-    await served(runtime, { userId: 'bob', sessionId: 's-bob', conversationId: 'c-bob' });
+    await refused(runtime, { userId: 'bob', sessionId: 's-one' });
+    await refused(runtime, { userId: 'bob', sessionId: 's-one', conversationId: 'c-2' });
+    await refused(runtime, { userId: 'bob', sessionId: 's-one', conversationId: 'c-2', selectedPersonaId: other.id });
+    await refused(runtime, { userId: 'anonymous_user', sessionId: 's-one', conversationId: 'c-1' });
+    await served(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-2' });
     expect(requests.at(-1)).not.toContain(SECRET);
   });
 
   it('is refused after a restart, from the stored owner', async () => {
     const first = await boot({ stored: true });
-    await served(first, { ...aliceTurn, sessionId: 's-1', conversationId: undefined });
+    await served(first, aliceTurn);
+    await served(first, { ...aliceTurn, sessionId: 's-3', conversationId: undefined });
     await running.pop()!.shutdown();
 
     const second = await boot({ stored: true });
-    await refused(second, { userId: 'bob', sessionId: 's-1' });
-    await refused(second, { userId: 'bob', sessionId: 's-1', conversationId: 'c-bob' });
-    await served(second, { userId: 'alice', sessionId: 's-1', textInput: 'What is it?' });
+    await refused(second, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+    await refused(second, { userId: 'bob', sessionId: 's-3' });
+    await refused(second, { userId: 'bob', sessionId: 's-3', conversationId: 'c-2' });
+    await served(second, { ...aliceTurn, textInput: 'What is it?' });
     expect(requests.at(-1)).toContain(SECRET);
   });
 
-  it('is refused to a resumed tool request and to feedback', async () => {
+  it('is read by no guard, and a request whose owner cannot be read is refused as well', async () => {
+    const evaluateInput = vi.fn(async () => ({ action: GuardrailAction.ALLOW }));
+    const runtime = await boot({ guard: { evaluateInput } as unknown as IGuardrailService });
+    await served(runtime, aliceTurn);
+    const judged = evaluateInput.mock.calls.length;
+    expect(judged).toBeGreaterThan(0);
+    await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+
+    vi.spyOn(runtime.getConversationManager(), 'assertConversationAccess').mockRejectedValueOnce(new Error(`database at ${SECRET} is down`));
+    const chunks = await send(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+    expect(errorsOf(chunks).map((e) => e.code)).toEqual([GMIErrorCode.INTERNAL_SERVER_ERROR]);
+    expect(JSON.stringify(chunks)).not.toContain(SECRET);
+    expect(evaluateInput).toHaveBeenCalledTimes(judged);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('stays with whoever opened it when two users open one session at once', async () => {
+    const runtime = await boot();
+    const turns = [
+      { userId: 'alice', sessionId: 's-new', conversationId: 'c-a' },
+      { userId: 'bob', sessionId: 's-new', conversationId: 'c-b' },
+    ];
+    const outcomes = await Promise.all(turns.map(async (turn) => errorsOf(await send(runtime, turn)).length === 0));
+    expect(outcomes.filter(Boolean)).toHaveLength(1);
+    await served(runtime, turns[outcomes.indexOf(true)]);
+    expect(errorsOf(await send(runtime, turns[outcomes.indexOf(false)])).map((e) => e.code)).toEqual([GMIErrorCode.PERMISSION_DENIED]);
+  });
+
+  it("is refused when the host runs it as 'system'", async () => {
+    const runtime = await boot();
+    await served(runtime, { ...aliceTurn, userId: 'system' });
+    await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+    await served(runtime, { ...aliceTurn, userId: 'system', textInput: 'What is it?' });
+  });
+
+  it('is refused to a resumed tool request, and feedback on it is dropped', async () => {
     const runtime = await boot();
     await served(runtime, aliceTurn);
     const chunks: AgentOSResponse[] = [];
     for await (const chunk of runtime.resumeExternalToolRequest(
-      { streamId: 'st-1', sessionId: 's-bob', conversationId: 'c-1', userId: 'bob', personaId: persona.id, gmiInstanceId: 'g', toolCalls: [{ id: 't', name: 'x', arguments: {} }], requestedAt: new Date().toISOString() },
+      { streamId: 'st-1', sessionId: 's-two', conversationId: 'c-1', userId: 'bob', personaId: persona.id, gmiInstanceId: 'g', toolCalls: [{ id: 't', name: 'x', arguments: {} }], requestedAt: new Date().toISOString() },
       [{ toolCallId: 't', toolName: 'x', toolOutput: 'y', isSuccess: true }],
     )) chunks.push(chunk);
     expect(errorsOf(chunks).map((e) => e.code)).toEqual([GMIErrorCode.PERMISSION_DENIED]);
     expect(requests).toHaveLength(1);
-    await expect(runtime.receiveFeedback('bob', 's-alice', persona.id, { rating: 'negative' } as never)).rejects.toThrow(/belongs to another user/);
+    const { gmi } = await runtime.getGMIManager().getOrCreateGMIForSession('alice', 's-one', persona.id, 'c-1');
+    const recorded = vi.spyOn(gmi as unknown as { recordUserFeedback: () => Promise<void> }, 'recordUserFeedback');
+    await runtime.receiveFeedback('bob', 's-one', persona.id, { rating: 'negative' } as never);
+    expect(recorded).not.toHaveBeenCalled();
+    await runtime.receiveFeedback('alice', 's-one', persona.id, { rating: 'negative' } as never);
+    expect(recorded).toHaveBeenCalledTimes(1);
   });
 
   it('is refused by the GMI manager itself, which leaves the session\'s GMI running', async () => {
     const runtime = await boot();
     await served(runtime, aliceTurn);
     const manager = runtime.getGMIManager();
-    const { gmi } = await manager.getOrCreateGMIForSession('alice', 's-alice', persona.id, 'c-1');
-    await expect(manager.getOrCreateGMIForSession('bob', 's-alice', other.id, 'c-bob')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
-    await expect(manager.getOrCreateGMIForSession('bob', 's-bob', persona.id, 'c-1')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
-    expect((await manager.getOrCreateGMIForSession('alice', 's-alice', persona.id, 'c-1')).gmi).toBe(gmi);
+    const { gmi } = await manager.getOrCreateGMIForSession('alice', 's-one', persona.id, 'c-1');
+    await expect(manager.getOrCreateGMIForSession('bob', 's-one', other.id, 'c-2')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
+    await expect(manager.getOrCreateGMIForSession('bob', 's-two', persona.id, 'c-1')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
+    expect((await manager.getOrCreateGMIForSession('alice', 's-one', persona.id, 'c-1')).gmi).toBe(gmi);
     await expect(runtime.getConversationManager().getOrCreateConversationContext('c-1', 'bob')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
   });
 });
 
 describe('a conversation with no single owner', () => {
   it('held under a placeholder id is taken by the first named user, and is theirs from then on', async () => {
-    const runtime = await boot();
-    await served(runtime, { ...aliceTurn, userId: 'anonymous_user' });
-    await served(runtime, { ...aliceTurn, textInput: 'I signed in. What is it?' });
+    const first = await boot({ stored: true });
+    await served(first, { ...aliceTurn, userId: 'anonymous_user' });
+    await running.pop()!.shutdown();
+
+    const second = await boot({ stored: true });
+    await served(second, { ...aliceTurn, textInput: 'I signed in. What is it?' });
     expect(requests.at(-1)).toContain(SECRET);
-    await refused(runtime, { userId: 'anonymous_user', sessionId: 's-alice', conversationId: 'c-1' });
-    await refused(runtime, { userId: 'bob', sessionId: 's-alice', conversationId: 'c-1' });
+    await refused(second, { userId: 'anonymous_user', sessionId: 's-one', conversationId: 'c-1' });
+    await refused(second, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+    await running.pop()!.shutdown();
+
+    const third = await boot({ stored: true });
+    await refused(third, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+    await served(third, { ...aliceTurn, textInput: 'Still here.' });
+  });
+
+  it('loaded by the manager for a named user is theirs at once', async () => {
+    const first = await boot({ stored: true });
+    await served(first, { ...aliceTurn, userId: 'guest' });
+    await running.pop()!.shutdown();
+
+    const manager = (await boot({ stored: true })).getConversationManager();
+    expect((await manager.getOrCreateConversationContext('c-1', 'alice')).userId).toBe('alice');
+    await expect(manager.getOrCreateConversationContext('c-1', 'bob')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
   });
 
   it('is open to everyone the host lets in with allowSharedConversations', async () => {
     const runtime = await boot({ shared: true });
     await served(runtime, aliceTurn);
-    await served(runtime, { userId: 'bob', sessionId: 's-alice', conversationId: 'c-1', textInput: 'What is it?' });
+    await served(runtime, { userId: 'bob', sessionId: 's-one', conversationId: 'c-1', textInput: 'What is it?' });
     expect(requests.at(-1)).toContain(SECRET);
     await served(runtime, { ...aliceTurn, textInput: 'Thanks.' });
+    expect(await runtime.getConversationHistory('c-1', 'alice')).not.toBeNull();
+    expect(await runtime.getConversationHistory('c-1', 'bob')).not.toBeNull();
   });
 });
