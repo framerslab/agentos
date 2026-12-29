@@ -13,18 +13,11 @@ import type { AgentKeySource } from '../types.js';
 // =============================================================================
 
 /**
- * Lazily-resolved reference to Node.js `crypto` module.
- * Uses synchronous `require()` to avoid top-level `await`, which breaks CJS
- * output (esbuild / tsx emit `"cjs"` format that does not support TLA).
- * Falls back to `undefined` in browser / non-Node runtimes.
+ * Node's `crypto` module, or undefined in a browser. `process.getBuiltinModule`
+ * answers at once in an ES module and in CommonJS alike: `require()` does not exist
+ * in the first, and a top-level `await import()` cannot be written in the second.
  */
-let nodeCrypto: typeof import('node:crypto') | undefined;
-try {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  nodeCrypto = require('node:crypto');
-} catch {
-  // Not in Node.js environment (browser, Deno without compat, etc.)
-}
+const nodeCrypto = globalThis.process?.getBuiltinModule?.('node:crypto');
 
 // =============================================================================
 // AgentKeyManager

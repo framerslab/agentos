@@ -58,6 +58,14 @@ describe('createValidatedInvoker', () => {
     expect(retrySystem).toContain('value');
   });
 
+  it('describes a schema that is no object by its JSON Schema, limits included', async () => {
+    const invoker = vi.fn().mockResolvedValueOnce('[]').mockResolvedValueOnce('[{"type":"a","value":1}]');
+    const validated = createValidatedInvoker(invoker, z.array(TestSchema).min(1), { maxRetries: 1, injectSchemaOnRetry: true });
+
+    expect(await validated('system', 'user')).toEqual([{ type: 'a', value: 1 }]);
+    expect(invoker.mock.calls[1][0]).toContain('"minItems": 1');
+  });
+
   it('throws LlmOutputValidationError when all retries fail', async () => {
     const invoker = vi.fn().mockResolvedValue('garbage');
     const validated = createValidatedInvoker(invoker, TestSchema, { maxRetries: 2 });

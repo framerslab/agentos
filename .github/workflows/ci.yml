@@ -136,6 +136,11 @@ jobs:
       - name: Package exports point at built files
         run: pnpm run verify:exports
 
+      # What the test suite cannot show: Vitest runs the source and gives every module a `require`. This loads the
+      # built files on plain Node, as an application does.
+      - name: The built package runs on plain Node
+        run: node --test scripts/plain-node-build.test.mjs
+
       # Each example README.md links runs from a clone with `pnpm example <name>`, or is an
       # integration sample the examples guide lists; with no provider key a script stops and
       # names the variable. No model call and no network.

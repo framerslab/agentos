@@ -1739,6 +1739,10 @@ export class GeminiProvider implements IProvider {
    */
   private convertToolDefs(tools?: Array<Record<string, unknown>>): GeminiFunctionDeclaration[] {
     if (!tools || tools.length === 0) return [];
+    // `parameters` takes the same OpenAPI subset as responseSchema, and one field outside it (`additionalProperties`,
+    // `exclusiveMinimum`, ...) refuses the whole request.
+    const accepted = (schema: unknown) =>
+      schema && typeof schema === 'object' ? sanitizeGeminiResponseSchema(schema as Record<string, unknown>) : schema;
     return tools.map(tool => {
       // OpenAI format: { type: 'function', function: { name, description, parameters } }
       const fn = (tool as any)?.function;
@@ -1747,14 +1751,14 @@ export class GeminiProvider implements IProvider {
           name: fn.name as string,
           description: (fn.description ?? '') as string,
           // Gemini uses the same "parameters" field name as OpenAI, unlike Anthropic's input_schema
-          parameters: fn.parameters,
+          parameters: accepted(fn.parameters),
         };
       }
       // AgentOS ITool format: { name, description, inputSchema }
       return {
         name: (tool as any).name ?? 'unknown',
         description: (tool as any).description ?? '',
-        parameters: (tool as any).inputSchema ?? (tool as any).parameters,
+        parameters: accepted((tool as any).inputSchema ?? (tool as any).parameters),
       };
     });
   }

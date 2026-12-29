@@ -1,5 +1,7 @@
 // packages/agentos/tests/api/tool-adapter.spec.ts
 import { describe, it, expect } from 'vitest';
+import { z } from 'zod';
+import { z as z3 } from 'zod/v3';
 import { adaptTools, adaptToolsToMap, mergeAdaptableTools } from '../../src/api/toolAdapter.js';
 
 describe('adaptTools', () => {
@@ -19,6 +21,43 @@ describe('adaptTools', () => {
     expect(tools[0].name).toBe('search');
     expect(tools[0].description).toBe('Search the web');
     expect(tools[0].inputSchema.type).toBe('object');
+  });
+
+  it('gives the model a Zod schema as JSON Schema, with its descriptions and limits', () => {
+    const [tool] = adaptTools({
+      forecast: {
+        parameters: z.object({
+          city: z.string().describe('City name'),
+          days: z.number().int().min(1).max(14).default(3),
+          unit: z.enum(['c', 'f']).optional(),
+          from: z.date().optional(),
+        }),
+        execute: async () => 'sunny',
+      },
+    });
+    expect(tool.inputSchema).toEqual({
+      type: 'object',
+      properties: {
+        city: { type: 'string', description: 'City name' },
+        days: { type: 'integer', minimum: 1, maximum: 14, default: 3 },
+        unit: { type: 'string', enum: ['c', 'f'] },
+        from: {},
+      },
+      required: ['city'],
+    });
+  });
+
+  it('refuses a Zod 3 schema, naming the tool', () => {
+    expect(() => adaptTools({ forecast: { parameters: z3.object({ city: z3.string() }) } })).toThrow(/"forecast".*Zod 3/);
+  });
+
+  it('keeps what the host says of side effects, and says nothing for a host that did not', () => {
+    const execute = async () => 'done';
+    const flags = (entry: object) =>
+      adaptTools({ named: { ...entry, parameters: {} }, external: { ...entry, execute } } as never).map((tool) => tool.hasSideEffects);
+    expect(flags({ hasSideEffects: true })).toEqual([true, true]);
+    expect(flags({ hasSideEffects: false })).toEqual([false, false]);
+    expect(flags({})).toEqual([undefined, undefined]);
   });
 
   it('passes through ITool instances', () => {
