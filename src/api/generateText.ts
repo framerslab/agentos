@@ -12,10 +12,10 @@
  * the system prompt so the tool loop executes with awareness of the strategy.
  */
 import { randomUUID } from 'node:crypto';
-import { resolveModelOption, resolveProvider, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
+import { resolveModelOption, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { providerRow } from '../core/llm/providers/provider-rows.js';
-import { providerHealthKey } from './runtime/providerHealthKey.js';
+import { assertCircuitClosed, LLMProviderCircuitOpenError, routeCall } from './runtime/callRoute.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
 import { toolCallOutcome, toolTextMask } from './runtime/runToolCall.js';
@@ -108,26 +108,6 @@ function safeBuildLegResponseFormat(
   }
 }
 
-/**
- * Internal error type thrown when the provider-health registry reports
- * the resolved primary provider as currently open. Carries
- * `httpStatus: 503` so the existing `isRetryableError` check at
- * line ~756 routes the failure into the fallback chain without any
- * special-case handling. The synthetic message contains the
- * remaining cooldown so the log line tells operators when the
- * breaker will close on its own.
- *
- * @internal
- */
-class LLMProviderCircuitOpenError extends Error {
-  /** Mirrors the HTTP status field on typed provider errors so
-   *  {@link isRetryableError} recognizes this as retryable. */
-  readonly httpStatus = 503;
-  constructor(providerId: string, cooldownRemainingMs: number) {
-    super(`[503] Provider '${providerId}' circuit open; cooldown ${cooldownRemainingMs}ms`);
-    this.name = 'LLMProviderCircuitOpenError';
-  }
-}
 import type { IModelRouter, ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import { toProviderReplayMessage, type SessionTranscriptMessage } from './sessionTranscript.js';
 import type {
@@ -2835,92 +2815,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
   try {
     const successResult: GenerateTextResult = await withAgentOSSpan('agentos.api.generate_text', async (span) => {
-      let { providerId, modelId } = resolveModelOption(opts, 'text');
-      // The provider the call's own key and base URL are for. A router that
-      // moves the call to another provider sends it there on that provider's
-      // own credentials, as a fallback leg runs.
-      const credentialProviderId = providerId;
-      // The call's own model: with that provider, the pair a caller's
-      // structured-output payload (`_responseFormat`) is built for.
-      const ownModelId = modelId;
-
-      // --- Model routing (optional) ---
-      let routeOmitTools = false;
-      let routeRequestParams: Record<string, unknown> | undefined;
-      if (opts.router) {
-        try {
-          const toolNames = toolInputNames(opts.tools);
-          const hostPolicyRouteParams = hostPolicyToRouteParams(opts.hostPolicy);
-          const requiredCapabilities = mergeRequiredCapabilities(
-            hostPolicyRouteParams.requiredCapabilities,
-            opts.routerParams?.requiredCapabilities,
-            toolNames.length > 0 ? ['function_calling']: undefined,
-          );
-          const routeParams: ModelRouteParams = {
-            taskHint:
-              opts.routerParams?.taskHint ?? (typeof opts.system === 'string' ? opts.system: undefined) ?? opts.prompt ?? '',
-            ...hostPolicyRouteParams,
-            ...opts.routerParams,
-            optimizationPreference:
-              opts.routerParams?.optimizationPreference
-              ?? hostPolicyRouteParams.optimizationPreference
-              ?? 'balanced',
-            requiredCapabilities,
-            preferredProviderIds:
-              opts.routerParams?.preferredProviderIds
-              ?? hostPolicyRouteParams.preferredProviderIds,
-            policyTier:
-              opts.routerParams?.policyTier
-              ?? opts.policyTier
-              ?? hostPolicyRouteParams.policyTier,
-          };
-          const routeResult = await opts.router.selectModel(
-            routeParams,
-            undefined,
-          );
-          const applied = applyRoutedSelection(
-            { providerId, modelId },
-            routeResult,
-            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-          );
-          providerId = applied.providerId;
-          modelId = applied.modelId;
-          routeOmitTools = applied.omitTools;
-          routeRequestParams = applied.requestParams;
-        } catch (routerErr) {
-          console.warn(
-            '[agentos] Model router error, falling back to standard resolution:',
-            routerErr,
-          );
-        }
-      }
-      if (modelId === 'router-default') {
-        const applied = applyRoutedSelection(
-          { providerId, modelId },
-          undefined,
-          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-        );
-        providerId = applied.providerId;
-        modelId = applied.modelId;
-      }
-      const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
-
-      // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
-      const ownCredentials =
-        providerId === credentialProviderId && (opts.apiKey !== undefined || opts.baseUrl !== undefined);
-      // An agency seat resolves strictly: no provider-less default, no reroute.
-      // A call a router moved to another provider takes none of its own key
-      // and URL there, and only a seat's call carries the strict flag.
-      const strict = opts.__strictCredentials === true;
-      const resolved = resolveProvider(
-        providerId,
-        modelId,
-        providerId === credentialProviderId
-          ? { apiKey: opts.apiKey, baseUrl: opts.baseUrl, strict }
-          : strict
-            ? { strict }
-            : undefined,
-      );
+      const route = await routeCall(opts);
+      const { resolved, healthId } = route;
+      const effectiveCustomModelParams = mergeRequestParams(route.requestParams, opts.customModelParams);
       metricProviderId = resolved.providerId;
       metricModelId = resolved.modelId;
 
@@ -2936,43 +2833,16 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // the schema and keep the schema instructions out of the prompt. A call
       // sent to its own provider and model, and a call with no builder, sends
       // the caller's payload as it is.
-      const movedByRouter = providerId !== credentialProviderId || modelId !== ownModelId;
-      const sentToAnotherProvider = resolved.providerId !== providerId;
       const responseFormat: GenerateTextOptions['_responseFormat'] =
-        (movedByRouter || sentToAnotherProvider) && typeof opts._responseFormatBuilder === 'function'
+        route.moved && typeof opts._responseFormatBuilder === 'function'
           ? safeBuildLegResponseFormat(opts._responseFormatBuilder, resolved.providerId, resolved.modelId, routingLogger)
           : opts._responseFormat;
 
-      // A key or base URL of the call's own, when it differs from the
-      // provider's, has a health record of its own. So do the credentials a
-      // seat's strict resolution reaches when they differ from the provider's:
-      // a default that names no provider serves the provider's other callers
-      // and never a seat. The provider's are read quietly: that lookup sends
-      // nothing, to OpenRouter or anywhere else.
-      const healthId = providerHealthKey(
-        resolved,
-        ownCredentials || strict ? () => resolveProvider(providerId, modelId, { quiet: true }) : undefined,
-      );
       healthProviderId = healthId;
 
-      // ── Provider health circuit-breaker ──────────────────────────────
-      // If the resolved primary has tripped its breaker (e.g. a recent
-      // 402 / 401), skip the network call entirely and let the catch
-      // block route us into the fallback chain. The synthetic 503-coded
-      // error matches `isRetryableError`'s retryable-status list and
-      // flows through `fallback_fired` like any other transient
-      // failure: but with zero network latency. See
-      // {@link LLMProviderHealthRegistry} for the policy that decides
-      // when a provider is considered open. This check runs BEFORE
-      // `createProviderManager` so we don't spend the SDK init cost
-      // on a known-bad provider either.
-      if (globalLLMProviderHealth.isOpen(healthId)) {
-        const stats = globalLLMProviderHealth.getStats(healthId);
-        throw new LLMProviderCircuitOpenError(
-          resolved.providerId,
-          stats?.cooldownRemainingMs ?? 0,
-        );
-      }
+      // Before the provider is set up: a call to one known to be down goes to
+      // the fallback chain at once.
+      assertCircuitClosed(resolved.providerId, healthId);
 
       const manager = await createProviderManager(resolved);
       const provider = manager.getProvider(resolved.providerId);
@@ -2981,9 +2851,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       span?.setAttribute('llm.provider', resolved.providerId);
       span?.setAttribute('llm.model', resolved.modelId);
 
-      let tools = routeOmitTools ? [] : adaptTools(opts.tools);
+      let tools = route.omitTools ? [] : adaptTools(opts.tools);
       // The names the table held when it was last adapted.
-      let adaptedNames = routeOmitTools ? [] : toolInputNames(opts.tools);
+      let adaptedNames = route.omitTools ? [] : toolInputNames(opts.tools);
       let toolMap = new Map<string, ITool>();
       for (const t of tools) toolMap.set(t.name, t);
 
@@ -3091,7 +2961,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // unchanged keeps the tools of the first read and is not adapted again,
       // and a table given as a single-use iterable (a generator), which the
       // first read exhausted, is not read again.
-      const reusableTools = !routeOmitTools && !isSingleUseToolInput(opts.tools);
+      const reusableTools = !route.omitTools && !isSingleUseToolInput(opts.tools);
       const refreshTools = (): void => {
         if (!reusableTools) return;
         const names = toolInputNames(opts.tools);
@@ -3398,7 +3268,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 held: stepHold.providerOptions,
                 customModelParams: effectiveCustomModelParams,
                 autoCacheFloorSystemBlockIndices,
-                native: { tools: toolSchemas, toolsTakenOff: routeOmitTools, previousMessageId: lastProviderMessageId, responseFormat },
+                native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId, responseFormat },
               })
             );
             attachUsageAttributes(stepSpan, {

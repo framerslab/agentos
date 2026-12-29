@@ -8,15 +8,14 @@
  * yielded inline before the next LLM step begins.
  */
 import { randomUUID } from 'node:crypto';
-import { resolveModelOption, resolveProvider, createProviderManager } from './model.js';
-import { providerHealthKey } from './runtime/providerHealthKey.js';
+import { createProviderManager } from './model.js';
+import { assertCircuitClosed, routeCall } from './runtime/callRoute.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
 import { runToolCall, toolTextMask } from './runtime/runToolCall.js';
 import { afterGeneration, beforeGeneration } from './runtime/stepHooks.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountSource } from './observers.js';
-import { hostPolicyToRouteParams, mergeRequiredCapabilities } from './runtime/hostPolicy.js';
 import { adaptTools, isSingleUseToolInput, toolInputNames } from './runtime/toolAdapter.js';
 import { runEmulatedToolLoop, toShimMessages, type ToolMode } from './runtime/tool-emulation/index.js';
 import {
@@ -27,7 +26,6 @@ import {
   explicitRequiredCapabilities,
   extractStartUserText,
   fallbackEntrySentAs,
-  applyRoutedSelection,
   fallbackHopOverrides,
   gateFallbackEntry,
   INITIAL_FALLBACK_WALK,
@@ -61,7 +59,6 @@ import { isCallerStop } from './runtime/callerStop.js';
 import { guardedStreamText, refusalGuardEnd, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import type { CacheDiagnostics } from '../core/llm/providers/IProvider.js';
 import { toProviderReplayMessage } from './sessionTranscript.js';
-import type { ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import { resolveDynamicToolCalls } from './runtime/dynamicToolCalling.js';
 import type { ITool } from '../core/tools/ITool.js';
 import { StreamingReconstructor } from '../core/llm/streaming/StreamingReconstructor.js';
@@ -633,120 +630,20 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         opts.abortSignal?.throwIfAborted();
         opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
       }
-      let { providerId, modelId } = resolveModelOption(opts, 'text');
-      // The provider the call's own key and base URL are for. A router that
-      // moves the call to another provider sends it there on that provider's
-      // own credentials, as a fallback leg runs.
-      const credentialProviderId = providerId;
-
-      // --- Model routing (optional) ---
-      let routeOmitTools = false;
-      let routeRequestParams: Record<string, unknown> | undefined;
-      if (opts.router) {
-        try {
-          const toolNames = toolInputNames(opts.tools);
-          const hostPolicyRouteParams = hostPolicyToRouteParams(opts.hostPolicy);
-          const requiredCapabilities = mergeRequiredCapabilities(
-            hostPolicyRouteParams.requiredCapabilities,
-            opts.routerParams?.requiredCapabilities,
-            toolNames.length > 0 ? ['function_calling']: undefined,
-          );
-          const routeParams: ModelRouteParams = {
-            taskHint:
-              opts.routerParams?.taskHint ?? (typeof opts.system === 'string' ? opts.system: undefined) ?? opts.prompt ?? '',
-            ...hostPolicyRouteParams,
-            ...opts.routerParams,
-            optimizationPreference:
-              opts.routerParams?.optimizationPreference
-              ?? hostPolicyRouteParams.optimizationPreference
-              ?? 'balanced',
-            requiredCapabilities,
-            preferredProviderIds:
-              opts.routerParams?.preferredProviderIds
-              ?? hostPolicyRouteParams.preferredProviderIds,
-            policyTier:
-              opts.routerParams?.policyTier
-              ?? opts.policyTier
-              ?? hostPolicyRouteParams.policyTier,
-          };
-          const routeResult = await opts.router.selectModel(
-            routeParams,
-            undefined,
-          );
-          const applied = applyRoutedSelection(
-            { providerId, modelId },
-            routeResult,
-            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-          );
-          providerId = applied.providerId;
-          modelId = applied.modelId;
-          routeOmitTools = applied.omitTools;
-          routeRequestParams = applied.requestParams;
-        } catch (routerErr) {
-          console.warn(
-            '[agentos] Model router error, falling back to standard resolution:',
-            routerErr,
-          );
-        }
-      }
-      if (modelId === 'router-default') {
-        const applied = applyRoutedSelection(
-          { providerId, modelId },
-          undefined,
-          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-        );
-        providerId = applied.providerId;
-        modelId = applied.modelId;
-      }
-      const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
-
-      // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
-      const ownCredentials =
-        providerId === credentialProviderId && (opts.apiKey !== undefined || opts.baseUrl !== undefined);
-      // An agency seat resolves strictly: no provider-less default, no reroute.
-      // A call a router moved to another provider takes none of its own key
-      // and URL there, and only a seat's call carries the strict flag.
-      const strict = opts.__strictCredentials === true;
-      const resolved = resolveProvider(
-        providerId,
-        modelId,
-        providerId === credentialProviderId
-          ? { apiKey: opts.apiKey, baseUrl: opts.baseUrl, strict }
-          : strict
-            ? { strict }
-            : undefined,
-      );
+      const route = await routeCall(opts);
+      const { resolved, healthId } = route;
+      const effectiveCustomModelParams = mergeRequestParams(route.requestParams, opts.customModelParams);
       recordedProviderId = resolved.providerId;
       recordedModelId = resolved.modelId;
-      // A key or base URL of the call's own, when it differs from the
-      // provider's, has a health record of its own. So do the credentials a
-      // seat's strict resolution reaches when they differ from the provider's:
-      // a default that names no provider serves the provider's other callers
-      // and never a seat. The provider's are read quietly: that lookup sends
-      // nothing, to OpenRouter or anywhere else.
-      const healthId = providerHealthKey(
-        resolved,
-        ownCredentials || strict ? () => resolveProvider(providerId, modelId, { quiet: true }) : undefined,
-      );
       healthProviderId = healthId;
       // Note: `provider` and `model` Promises settle once the serving attempt
       // delivers output or completes (or in `finally` on failure) so a fallback
       // leg reports its actual serving provider and model rather than the failed
       // primary.
 
-      // Provider-health circuit-breaker check. See
-      // {@link LLMProviderHealthRegistry} for the policy. Mirrors the
-      // generateText path so a 402 on the OpenRouter REST endpoint
-      // short-circuits streaming consumers in the same process too.
-      if (globalLLMProviderHealth.isOpen(healthId)) {
-        const stats = globalLLMProviderHealth.getStats(healthId);
-        const err: Error & { httpStatus?: number } = new Error(
-          `[503] Provider '${resolved.providerId}' circuit open; cooldown ${stats?.cooldownRemainingMs ?? 0}ms`,
-        );
-        err.name = 'LLMProviderCircuitOpenError';
-        err.httpStatus = 503;
-        throw err;
-      }
+      // Before the provider is set up: a call to one known to be down goes to
+      // the fallback chain at once.
+      assertCircuitClosed(resolved.providerId, healthId);
 
       const manager = await createProviderManager(resolved);
       const provider = manager.getProvider(resolved.providerId);
@@ -755,9 +652,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       rootSpan?.setAttribute('llm.provider', resolved.providerId);
       rootSpan?.setAttribute('llm.model', resolved.modelId);
 
-      let tools = routeOmitTools ? [] : adaptTools(opts.tools);
+      let tools = route.omitTools ? [] : adaptTools(opts.tools);
       // The names the table held when it was last adapted.
-      let adaptedNames = routeOmitTools ? [] : toolInputNames(opts.tools);
+      let adaptedNames = route.omitTools ? [] : toolInputNames(opts.tools);
       let toolMap = new Map<string, ITool>();
       for (const tool of tools) toolMap.set(tool.name, tool);
       const helperToolRunId = randomUUID();
@@ -830,7 +727,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // unchanged keeps the tools of the first read and is not adapted again,
       // and a table given as a single-use iterable (a generator), which the
       // first read exhausted, is not read again.
-      const reusableTools = !routeOmitTools && !isSingleUseToolInput(opts.tools);
+      const reusableTools = !route.omitTools && !isSingleUseToolInput(opts.tools);
       const refreshTools = (): void => {
         if (!reusableTools) return;
         const names = toolInputNames(opts.tools);
@@ -1091,7 +988,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             held: streamHold.providerOptions,
             customModelParams: effectiveCustomModelParams,
             autoCacheFloorSystemBlockIndices,
-            native: { tools: toolSchemas, toolsTakenOff: routeOmitTools, previousMessageId: lastProviderMessageId },
+            native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId },
           })
         ));
 

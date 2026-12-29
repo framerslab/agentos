@@ -18,11 +18,11 @@ import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegi
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
 import { resolveModelOption, resolveProvider, createProviderManager, type ModelOption } from '../model.js';
+import { assertCircuitClosed, pickModel } from './callRoute.js';
 import { providerHealthKey } from './providerHealthKey.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './credentialOwner.js';
 import {
   advanceFallbackWalk,
-  applyRoutedSelection,
   buildPolicyAwareFallbackChain,
   explicitRequiredCapabilities,
   fallbackEntrySentAs,
@@ -41,7 +41,7 @@ import {
   type GenerateTextOptions,
   type ResolvedFallbackEntry,
 } from '../generateText.js';
-import { hostPolicyToRouteParams, mergeRequiredCapabilities, type HostLLMPolicy } from './hostPolicy.js';
+import type { HostLLMPolicy } from './hostPolicy.js';
 import { buildResponseFormatForProvider, responseFormatCarriesSchema } from './responseFormatForProvider.js';
 import { buildSchemaInstructionText } from './structuredReply.js';
 
@@ -357,72 +357,22 @@ function toolNamesOf(tools: CompletionRoute['tools']): string[] {
     .filter((n): n is string => typeof n === 'string' && n.length > 0);
 }
 
-/** The error a hop with an open circuit fails with, worded as streamText words it. */
-function circuitOpenError(providerId: string, healthId: string = providerId): Error {
-  const stats = globalLLMProviderHealth.getStats(healthId);
-  return Object.assign(
-    new Error(`[503] Provider '${providerId}' circuit open; cooldown ${stats?.cooldownRemainingMs ?? 0}ms`),
-    { name: 'LLMProviderCircuitOpenError', httpStatus: 503 },
-  );
-}
-
 /** Primary selection, the same as streamText's: explicit model and provider, then the router when one is set. */
 async function selectPrimary(route: CompletionRoute): Promise<{ provider: string; model: string; ownCredentials: boolean; omitTools?: boolean; requestParams?: Record<string, unknown> }> {
   // With the route's own key or base URL, so a model prefix that names
   // another provider than the route's is refused rather than handed the key.
-  let { providerId, modelId } = resolveModelOption(
+  const named = resolveModelOption(
     { provider: route.providerId, model: route.modelId, apiKey: route.apiKey, baseUrl: route.baseUrl } as ModelOption,
     'text',
   );
-  // The provider the route's own credentials are for: a router that picks
-  // another serves the primary on that provider's own credentials.
-  const credentialProviderId = providerId;
-  let omitTools = false;
-  let requestParams: Record<string, unknown> | undefined;
-  if (route.router) {
-    try {
-      const toolNames = toolNamesOf(route.tools);
-      const hostParams = hostPolicyToRouteParams(route.hostPolicy);
-      const params = {
-        taskHint: route.routerParams?.taskHint ?? lastUserText(route.messages),
-        ...hostParams,
-        ...route.routerParams,
-        optimizationPreference: route.routerParams?.optimizationPreference ?? hostParams.optimizationPreference ?? 'balanced',
-        requiredCapabilities: mergeRequiredCapabilities(
-          hostParams.requiredCapabilities,
-          route.routerParams?.requiredCapabilities,
-          toolNames.length > 0 ? ['function_calling'] : undefined,
-        ),
-        preferredProviderIds: route.routerParams?.preferredProviderIds ?? hostParams.preferredProviderIds,
-        policyTier: route.routerParams?.policyTier ?? route.policyTier ?? hostParams.policyTier,
-      } as ModelRouteParams;
-      const routed = await route.router.selectModel(params, undefined);
-      const applied = applyRoutedSelection(
-        { providerId, modelId },
-        routed,
-        { apiKey: route.apiKey, baseUrl: route.baseUrl },
-      );
-      providerId = applied.providerId;
-      modelId = applied.modelId;
-      omitTools = applied.omitTools;
-      requestParams = applied.requestParams;
-    } catch (routerErr) {
-      console.warn('[agentos] Model router error, falling back to standard resolution:', routerErr);
-    }
-  }
-  if (modelId === 'router-default') {
-    const applied = applyRoutedSelection(
-      { providerId, modelId },
-      undefined,
-      { apiKey: route.apiKey, baseUrl: route.baseUrl },
-    );
-    providerId = applied.providerId;
-    modelId = applied.modelId;
-  }
+  const { providerId, modelId, ownProvider, omitTools, requestParams } = await pickModel(named, route, () => ({
+    taskHint: lastUserText(route.messages),
+    toolNames: toolNamesOf(route.tools),
+  }));
   return {
     provider: providerId,
     model: modelId,
-    ownCredentials: providerId === credentialProviderId,
+    ownCredentials: ownProvider,
     ...(omitTools ? { omitTools: true } : {}),
     ...(requestParams ? { requestParams } : {}),
   };
@@ -928,7 +878,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
           ownCredentials ? () => resolveProvider(parsed.providerId, parsed.modelId, { quiet: true }) : undefined,
         );
         healthId = hopHealthId;
-        if (globalLLMProviderHealth.isOpen(hopHealthId)) throw circuitOpenError(resolved.providerId, hopHealthId);
+        assertCircuitClosed(resolved.providerId, hopHealthId);
         const providerManager = await createProviderManager(resolved);
         const info = await providerManager.getModelInfo(resolved.modelId, resolved.providerId);
         const overrides = h.entry ? fallbackHopOverrides(route.callOptions ?? {}, h.entry) : undefined;

@@ -1,9 +1,9 @@
 /**
  * @file call-loop-contract.test.ts
  * One call made through `generateText()` and through `streamText()` is the same call: the provider gets the same request
- * options from each, natively and in prompt tool mode, the model reads the same back about each tool call, and the
- * generation hooks are told the same about each step. A difference between the paths fails here; one that is meant is
- * written down in the test that covers it.
+ * options from each, natively and in prompt tool mode, a router is asked the same and obeyed the same way, the model
+ * reads the same back about each tool call, and the generation hooks are told the same about each step. A difference
+ * between the paths fails here; one that is meant is written down in the test that covers it.
  *
  * Runs the real loops and model resolution. Only the provider manager is faked: it records each request, asks for the
  * scripted tool calls first when there are any, and then answers.
@@ -14,7 +14,7 @@ type Options = Record<string, unknown>;
 
 const hoisted = vi.hoisted(() => {
   type Turn = { role: string; content: unknown };
-  const sent: Array<{ stream: boolean; options: Record<string, unknown>; messages: Turn[] }> = [];
+  const sent: Array<{ stream: boolean; modelId: string; options: Record<string, unknown>; messages: Turn[] }> = [];
   /** The tool calls the first answer of a call asks for: the name and the arguments, as the model writes them. */
   const script: { toolCalls: Array<[name: string, args: string]> } = { toolCalls: [] };
   const usage = { promptTokens: 5, completionTokens: 2, totalTokens: 7 };
@@ -32,11 +32,11 @@ const hoisted = vi.hoisted(() => {
   const createProviderManager = vi.fn(async () => ({
     getProvider: () => ({
       generateCompletion: async (modelId: string, messages: Turn[], options: Record<string, unknown>) => {
-        sent.push({ stream: false, options, messages: [...messages] });
+        sent.push({ stream: false, modelId, options, messages: [...messages] });
         return reply(modelId, 'chat.completion', messages);
       },
       async *generateCompletionStream(modelId: string, messages: Turn[], options: Record<string, unknown>) {
-        sent.push({ stream: true, options, messages: [...messages] });
+        sent.push({ stream: true, modelId, options, messages: [...messages] });
         const answer = reply(modelId, 'chat.completion.chunk', messages);
         const text = answer.choices[0].message.content;
         yield { ...answer, ...(text ? { responseTextDelta: text } : {}), isFinal: true };
@@ -180,6 +180,35 @@ const TOOLS = {
   throws: tool(async () => { throw new Error('Connection lost.'); }),
   not_wanted: tool(async () => ({ success: true, output: 'never' })),
 };
+
+describe('the router of one call, asked by generateText() and by streamText()', () => {
+  it('is told the same about it, and its pick is taken the same way', async () => {
+    const asked: unknown[] = [];
+    const router = {
+      selectModel: async (hints: unknown) => {
+        asked.push(hints);
+        return { provider: { providerId: 'openai' }, modelId: 'gpt-4o', metadata: { omitTools: true, requestParams: { seed: 7, user: 'nobody' } } };
+      },
+    };
+    const call = {
+      provider: 'openai', model: 'gpt-4.1', system: 'Be brief.', prompt: 'Hello?', fallbackProviders: [], tools: TOOLS,
+      router, routerParams: { contentIntent: 'chat' }, hostPolicy: { optimizationPreference: 'speed_optimized' }, policyTier: 'mature', customModelParams: { user: 'person-1' },
+    } as unknown as GenerateTextOptions;
+
+    await generateText(call);
+    for await (const part of streamText(call).fullStream) void part;
+
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toEqual(asked[0]);
+    expect(asked[0]).toMatchObject({ taskHint: 'Be brief.', contentIntent: 'chat', optimizationPreference: 'speed_optimized', requiredCapabilities: ['function_calling'], policyTier: 'mature' });
+    expect(hoisted.sent.map(({ stream, modelId }) => [stream, modelId])).toEqual([[false, 'gpt-4o'], [true, 'gpt-4o']]);
+    for (const { options } of hoisted.sent) {
+      // The router's fields go under the caller's own, and the tools it took off the call are not sent.
+      expect(options.customModelParams).toEqual({ seed: 7, user: 'person-1' });
+      expect(options.tools).toBeUndefined();
+    }
+  });
+});
 
 describe('what the model reads back about each tool call, from generateText() and from streamText()', () => {
   /** Each call the model makes, and the tool message its next step reads. */
