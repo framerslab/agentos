@@ -63,6 +63,8 @@ const PROVIDER_VARIABLES = [
   'MINIMAX_API_KEY',
   'MINIMAX_BASE_URL',
   'OLLAMA_BASE_URL',
+  'OPENAI_BASE_URL',
+  'OPENROUTER_BASE_URL',
 ];
 
 /** The classifier's answer, with its retrieval plan: tier 0, so the generator answers with no retrieval. */
@@ -149,6 +151,14 @@ const MINIMAX_ROUTE = {
   generationProvider: 'minimax',
   generationModel: FLASH,
   generationModelDeep: FLASH,
+};
+
+const OPENAI_ROUTE = {
+  classifierProvider: 'openai',
+  classifierModel: 'gpt-4o-mini',
+  generationProvider: 'openai',
+  generationModel: 'gpt-4o-mini',
+  generationModelDeep: 'gpt-4o',
 };
 
 describe('QueryRouter credentials per route', () => {
@@ -344,6 +354,60 @@ describe('QueryRouter credentials per route', () => {
 
     expect(embeddingProviders).toEqual([{ providerId: 'gemini', apiKey: 'test-gemini-key' }]);
     expect(embeddingBaseUrls).toEqual([undefined]);
+  });
+
+  it.each([
+    ['OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+    ['OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL'],
+  ])('sends the %s of an OpenAI route, and of OpenAI embeddings, to the gateway %s names', async (keyVar, urlVar) => {
+    vi.stubEnv(keyVar, 'test-gateway-key');
+    vi.stubEnv(urlVar, ' https://gateway.example/v1\n');
+    const { QueryRouter, mockGenerateText } = await loadRouter();
+
+    await routeOnce(QueryRouter, { ...OPENAI_ROUTE, embeddingProvider: 'openai' });
+
+    const calls = callsOf(mockGenerateText);
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call).toMatchObject({ provider: 'openai', apiKey: 'test-gateway-key', baseUrl: 'https://gateway.example/v1' });
+    }
+    expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey: 'test-gateway-key' }]);
+    expect(embeddingBaseUrls).toEqual(['https://gateway.example/v1']);
+  });
+
+  it("keeps the OpenRouter key off the gateway OpenAI's variable names", async () => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'test-openrouter-key');
+    vi.stubEnv('OPENAI_BASE_URL', 'https://openai-gateway.example/v1');
+    const { QueryRouter, mockGenerateText } = await loadRouter();
+
+    await routeOnce(QueryRouter, { ...OPENAI_ROUTE, embeddingProvider: 'openai' });
+
+    for (const call of callsOf(mockGenerateText)) expect(call.baseUrl).toBe('https://openrouter.ai/api/v1');
+    expect(embeddingBaseUrls).toEqual(['https://openrouter.ai/api/v1']);
+  });
+
+  it.each([
+    ['embeddings', { embeddingProvider: 'openai', embeddingApiKey: 'test-inline-key' }],
+    ['the router, which embeddings share', { ...OPENAI_ROUTE, embeddingProvider: 'openai', apiKey: 'test-inline-key' }],
+  ])('sends a key given for %s where a call with that key goes', async (_for, overrides) => {
+    vi.stubEnv('OPENAI_BASE_URL', 'https://gateway.example/v1');
+    const { QueryRouter } = await loadRouter();
+
+    await routeOnce(QueryRouter, overrides);
+
+    expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey: 'test-inline-key' }]);
+    expect(embeddingBaseUrls).toEqual(['https://gateway.example/v1']);
+  });
+
+  it('embeds on the Ollama OLLAMA_BASE_URL names, with no key', async () => {
+    vi.stubEnv('OLLAMA_BASE_URL', 'http://ollama.internal:11434');
+    vi.stubEnv('OPENAI_API_KEY', 'test-openai-key');
+    const { QueryRouter } = await loadRouter();
+
+    await routeOnce(QueryRouter, { ...OPENAI_ROUTE, embeddingProvider: 'ollama', embeddingModel: 'nomic-embed-text' });
+
+    expect(embeddingProviders).toEqual([{ providerId: 'ollama', apiKey: undefined }]);
+    expect(embeddingBaseUrls).toEqual(['http://ollama.internal:11434']);
   });
 
   it("keeps OpenRouter's URL for an OpenAI embedding provider on the OpenRouter key", async () => {

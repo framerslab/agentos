@@ -58,7 +58,7 @@ import { createAgentOSConfig, FACTORY_PROVIDER_ORDER } from '../../core/config/A
 /** Every provider variable the factory reads, cleared so only what a test sets is configured. */
 const PROVIDER_VARIABLES = [
   'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
-  'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'OLLAMA_BASE_URL',
+  'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'OPPER_API_KEY', 'OLLAMA_BASE_URL',
 ];
 
 function onlyEnv(values: Record<string, string>): void {
@@ -114,7 +114,7 @@ describe('the order the factory ranks providers in', () => {
   it('lists every configured provider in the documented order, the first one the only default', async () => {
     const all = await defaultsFor({
       OPENAI_API_KEY: 'k', ANTHROPIC_API_KEY: 'k', OPENROUTER_API_KEY: 'k', REQUESTY_API_KEY: 'k', MINIMAX_API_KEY: 'k',
-      GEMINI_API_KEY: 'k', GROQ_API_KEY: 'k', TOGETHER_API_KEY: 'k', MISTRAL_API_KEY: 'k', XAI_API_KEY: 'k', VENICE_API_KEY: 'k', BF16_API_KEY: 'k',
+      GEMINI_API_KEY: 'k', GROQ_API_KEY: 'k', TOGETHER_API_KEY: 'k', MISTRAL_API_KEY: 'k', XAI_API_KEY: 'k', VENICE_API_KEY: 'k', BF16_API_KEY: 'k', OPPER_API_KEY: 'k',
       OLLAMA_BASE_URL: 'http://ollama.internal:11434',
     });
     expect(all.order).toEqual([...FACTORY_PROVIDER_ORDER]);
@@ -129,6 +129,7 @@ describe('the order the factory ranks providers in', () => {
     ['XAI_API_KEY', 'xai', 'grok-4.20-0309-non-reasoning'],
     ['VENICE_API_KEY', 'venice', 'z-ai-glm-5-3-flash'],
     ['BF16_API_KEY', 'bf16', 'deepseek/deepseek-v4.1-flash-uncensored'],
+    ['OPPER_API_KEY', 'opper', 'gpt-6.2-sol'],
   ] as const)('makes the provider of a lone %s the default, on its default model', async (variable, providerId, modelId) => {
     const { defaultEntry, gmi } = await defaultsFor({ [variable]: 'k' });
     expect(defaultEntry).toEqual([providerId]);
@@ -138,6 +139,12 @@ describe('the order the factory ranks providers in', () => {
   it('ranks Anthropic ahead of Gemini when both keys are set', async () => {
     const { defaultEntry } = await defaultsFor({ ANTHROPIC_API_KEY: 'k', GEMINI_API_KEY: 'k' });
     expect(defaultEntry).toEqual(['anthropic']);
+  });
+
+  it("keeps the default an environment had before Opper's key was read", async () => {
+    const { defaultEntry, order } = await defaultsFor({ BF16_API_KEY: 'k', OPPER_API_KEY: 'k' });
+    expect(defaultEntry).toEqual(['bf16']);
+    expect(order).toEqual(['bf16', 'opper', 'ollama']);
   });
 
   it('keeps OpenAI the default when its key is set beside Anthropic', async () => {
