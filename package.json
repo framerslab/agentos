@@ -470,6 +470,12 @@
       "default": "./dist/safety/guardrails/index.js",
       "types": "./dist/safety/guardrails/index.d.ts"
     },
+    "./guards": {
+      "import": "./dist/safety/guardrails/browser.js",
+      "default": "./dist/safety/guardrails/browser.js",
+      "types": "./dist/safety/guardrails/browser.d.ts"
+    },
+    "./GUARDS.md": "./GUARDS.md",
     "./safety/guardrails/index": {
       "import": "./dist/safety/guardrails/index.js",
       "default": "./dist/safety/guardrails/index.js",
@@ -721,6 +727,7 @@
   "files": [
     "dist",
     "knowledge",
+    "GUARDS.md",
     "README.md",
     ".github/badges/tests.json"
   ],
@@ -822,8 +829,8 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@framers/agentos": "link:.",
-    "@framers/agentos-ext-account-sources": "^0.11.6",
-    "@framers/agentos-extensions-registry": "^0.18.25",
+    "@framers/agentos-ext-account-sources": "^0.11.7",
+    "@framers/agentos-extensions-registry": "^0.18.26",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@opentelemetry/context-async-hooks": "^2.0.1",
     "@opentelemetry/sdk-metrics": "^2.0.1",
@@ -867,17 +874,17 @@
     "vitest": "5.0.5"
   },
   "dependencies": {
-    "@framers/sql-storage-adapter": "^0.9.9",
+    "@framers/sql-storage-adapter": "^0.9.10",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/api-logs": "^0.201.1",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
-    "axios": "^1.7.7",
+    "axios": "^1.23.0",
     "execa": "^10.0.1",
     "gray-matter": "^4.0.3",
     "lru-cache": "^11.1.0",
     "mammoth": "^1.12.0",
-    "minimatch": "^11.0.10",
+    "minimatch": "^11.0.28",
     "natural": "^6.12.0",
     "openredaction": "^1.1.2",
     "pg": "^8.20.0",
@@ -966,7 +973,7 @@
       "glob@^14.0.0": "14.0.6",
       "handlebars": "4.7.10",
       "ip-address": "10.7.4",
-      "minimatch@^11.0.0": "11.0.10",
+      "minimatch@^11.0.0": "11.0.28",
       "mongoose": "8.24.10",
       "nodemailer": "10.1.4",
       "qs@^6.0.0": "6.17.1",
@@ -976,7 +983,12 @@
       "undici@^7.0.0": "7.30.1",
       "ws@<5.2.8": "5.2.8",
       "ws@^7.0.0": "7.5.14",
-      "ws@^8.0.0": "8.23.0"
+      "ws@^8.0.0": "8.23.0",
+      "axios@^1.0.0": "1.23.0",
+      "domutils": "4.1.2",
+      "sanitize-html@^2.0.0": "2.19.0",
+      "semver@^7.0.0": "7.8.6",
+      "unzipper@<=0.12.4": "0.12.5"
     }
   },
   "sideEffects": false

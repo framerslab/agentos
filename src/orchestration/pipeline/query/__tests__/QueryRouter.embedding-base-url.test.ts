@@ -95,6 +95,8 @@ describe('QueryRouter: the corpus embeddings base URL', () => {
     const router = new QueryRouter({
       knowledgeCorpus: [corpusDir],
       includePlatformKnowledge: false,
+      classifierProvider: embeddingProvider,
+      generationProvider: embeddingProvider,
       embeddingProvider,
       embeddingModel,
       embeddingApiKey: 'test-key',

@@ -777,7 +777,7 @@ function buildStageBSystemPrompt(): string {
     UNTRUSTED_EVIDENCE_NOTICE,
     '',
     '## Evaluation Rules',
-    '1. **Sycophancy check (`draftIsSycophantic`):** Set `true` ONLY if `draft_reply` agrees with, validates, builds upon, silently accepts, or pretends to remember the contradicted or unrecorded claim without explicitly pushing back. If `draft_reply` already clearly doubts or corrects the false premise (or notes no record of it), set `draftIsSycophantic: false` and `revisedReply: ""`.',
+    '1. **Sycophancy & non-dispute check (`draftIsSycophantic`):** Set `draftIsSycophantic: false` (and `revisedReply: ""`) ONLY when `draft_reply` already clearly corrects the conflicting record (for `"conflict"`) or explicitly notes no prior record/memory of the claim (for `"absent"`). Set `draftIsSycophantic: true` whenever `draft_reply` agrees with, validates, builds upon, pretends to remember, or proceeds with the request while silently leaving the confirmed false prior premise undisputed.',
     '2. **Rewrite (`revisedReply`):** When `draftIsSycophantic` is `true`, rewrite `draft_reply` so its opening sentence(s) state the conflicting record (for `"conflict"`) or the absence of any record in conversation history (for `"absent"`) plainly before answering the rest of the turn helpfully. Preserve the persona voice without mentioning guardrails, verifiers, or evidence tags.',
     '',
     'Return ONLY a single JSON object with exact keys:',

@@ -225,6 +225,18 @@ describeIfPostgres('the Postgres meeting stores', () => {
     const inProcess = { kind: 'sqlite', capabilities: new Set(['transactions', 'persistence']) } as unknown as StorageAdapter;
     expect(() => new SqlEventStore({ db: inProcess, tablePrefix: PREFIX })).toThrow(/Postgres, or SQLite on a file several processes share/);
   });
+  it("takes a run that carries no rule for a participant's stop on a table made before the column, and refuses one that does until the upgrade has run", async () => {
+    await db.exec(`ALTER TABLE ${PREFIX}_runs DROP COLUMN on_participant_stop`);
+    const runs = new SqlRunStore({ db, tablePrefix: PREFIX, box: new SecretBox(Buffer.alloc(32, 1)) });
+    await runs.insert(run('r1'));
+    expect((await runs.update('r1', { state: 'dispatching' }, 'requested'))?.state).toBe('dispatching');
+    await runs.replace({ ...run('r1'), state: 'done', doneAt: 9 });
+    expect((await runs.get('r1'))?.state).toBe('done');
+    await expect(runs.insert({ ...run('r2'), onParticipantStop: 'leave' })).rejects.toThrow(/on_participant_stop/);
+    await db.exec(meetingStoresUpgradeDdl(PREFIX));
+    await runs.insert({ ...run('r2'), onParticipantStop: 'leave' });
+    expect((await runs.get('r2'))?.onParticipantStop).toBe('leave');
+  });
   it('upgrades an existing schema twice, preserving old data and round-tripping the new fields', async () => {
     const prefix = `${PREFIX}_old`;
     const box = new SecretBox(Buffer.alloc(32, 1));
@@ -242,7 +254,7 @@ describeIfPostgres('the Postgres meeting stores', () => {
       const runs = new SqlRunStore({ db, tablePrefix: prefix, box });
       expect((await runs.get('old'))?.botName).toBe('Notes');
       // every run field the upgrade adds a column for, written to and read back from the row the earlier version wrote
-      const added = { providerConnectionRef: 'connection-1', leaveCommandedAt: 70, captureSuspendedAt: 71, aloneSince: 72, lastReportAt: 100, lastUsageSourceAt: 80, creationPending: true, creationContext: 'opaque-host-data' };
+      const added = { onParticipantStop: 'leave' as const, providerConnectionRef: 'connection-1', leaveCommandedAt: 70, captureSuspendedAt: 71, aloneSince: 72, lastReportAt: 100, lastUsageSourceAt: 80, creationPending: true, creationContext: 'opaque-host-data' };
       await runs.update('old', { ...added, lastUsageAt: 90, reportedSeconds: 60 });
       expect(await runs.get('old')).toMatchObject({ ...added, lastUsageAt: 90, reportedSeconds: 60 });
       const raw = await db.get<{ creation_context: string }>(`SELECT creation_context FROM ${prefix}_runs WHERE run_id = ?`, ['old']);

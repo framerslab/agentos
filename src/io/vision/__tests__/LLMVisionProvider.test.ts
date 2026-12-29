@@ -73,6 +73,15 @@ describe('LLMVisionProvider', () => {
   // describeImage
   // =========================================================================
 
+  it('sends the image to its provider alone unless fallbackProviders lists others', async () => {
+    const image = 'https://example.com/scan.png';
+    await new LLMVisionProvider({ provider: 'openai' }).describeImage(image);
+    await new LLMVisionProvider({ provider: 'openai', fallbackProviders: [{ provider: 'anthropic' }] }).describeImage(image);
+
+    // An empty chain: generateText's default would send the image to every vendor with a key in the environment.
+    expect(mockGenerateText.mock.calls.map(([options]: [{ fallbackProviders?: unknown }]) => options.fallbackProviders)).toEqual([[], [{ provider: 'anthropic' }]]);
+  });
+
   describe('describeImage()', () => {
     it('should wrap generateText correctly with image message', async () => {
       const provider = new LLMVisionProvider({ provider: 'openai' });

@@ -589,6 +589,10 @@ export interface AvatarBindingInputs {
   trust?: number;
   /** Relationship warmth 0-1 (from RelationshipEngine). */
   relationshipWarmth?: number;
+  /** Continuous PAD coordinate driving mood metrics and media resolution. */
+  pad?: import('../io/avatar/moodMedia.js').MoodPadPoint;
+  /** Active visual asset resolved from the avatar's mood-to-media manifest. */
+  activeMedia?: import('../io/avatar/moodMedia.js').ResolvedMoodMedia;
 }
 
 /** Rive-specific artboard and state machine configuration. */
@@ -660,6 +664,8 @@ export interface AvatarIdentityPackage {
     /** Extra angle reference images. */
     additionalAngles?: string[];
   };
+  /** Structured mood-to-image/video media manifest normalized from anchors and pipeline outputs. */
+  moodMedia?: import('../io/avatar/moodMedia.js').MoodMediaManifest;
   /** 512-dim face embedding extracted from the neutral portrait. */
   faceEmbedding?: number[];
   /** Drift detection thresholds for regeneration gating. */
@@ -708,6 +714,8 @@ export interface AvatarConfig {
   spriteProfile?: AvatarSpriteProfile;
   /** Generated identity package with anchor images and face embedding. */
   identityPackage?: AvatarIdentityPackage;
+  /** Explicit mood-to-image/video media manifest (takes precedence over anchors if supplied). */
+  moodMedia?: import('../io/avatar/moodMedia.js').MoodMediaManifest;
 }
 
 /**
@@ -1524,7 +1532,11 @@ export interface BaseAgentConfig {
   instructions?: string;
   /** Display name for the agent, injected into the system prompt. */
   name?: string;
-  /** Override the provider API key instead of reading from environment variables. */
+  /**
+   * The API key to send instead of the environment's, for the provider the options name. With no `provider`, no
+   * `provider:` prefix on `model` and no global default that names one, a call is refused: the key is never sent to
+   * a provider detected from the environment.
+   */
   apiKey?: string;
   /**
    * Override the provider base URL (useful for local proxies or Ollama). An empty or whitespace-only value is

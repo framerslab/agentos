@@ -60,6 +60,26 @@ describe('prepared creation', () => {
     expect(replay.run.creationContext).toBeUndefined();
   });
 
+  it("keeps the send's rule for a participant's stop on the run, and gives it to the provider and to the host's preparation", async () => {
+    const h = harness();
+    const entitlement = Object.assign(h.entitlement, {
+      reserveOnce: async (input: { runId: string }): Promise<ReserveResult> => ({ ok: true, reservationId: `hold-${input.runId}`, maxSeconds: 14_400 }),
+    });
+    const prepared: unknown[] = [];
+    const manager = new MeetingManager({
+      managerId: 'stop-rule', stores: { ...h.stores, entitlement }, room: new MeetingRoom(h.rooms),
+      reportUrlFor: (id, p) => `https://example.test/${p}/${id}`,
+      creation: { withOwnerLock: (_owner, work) => work(), prepare: async (run) => { prepared.push(run.onParticipantStop); } },
+    });
+    manager.registerProvider(h.provider);
+    const sent = await manager.sendBotPrepared({ ...h.request, onParticipantStop: 'leave' }, 'host-consent');
+    if (!sent.ok) throw new Error('send failed');
+    await manager.tick();
+    expect(prepared).toEqual(['leave']);
+    expect((await h.stores.runs.get(sent.run.runId))?.onParticipantStop).toBe('leave');
+    expect(h.provider.dispatched.get(sent.run.runId)?.run.onParticipantStop).toBe('leave');
+  });
+
   it('persists the reduced allowance before the provider sees the run', async () => {
     const h = harness();
     const entitlement = Object.assign(h.entitlement, { revalidateAllowance: () => Promise.resolve({ ok: true as const, maxSeconds: 600 }) });

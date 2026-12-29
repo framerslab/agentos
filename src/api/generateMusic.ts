@@ -70,25 +70,6 @@ function emitAudioProgress(
   }
 }
 
-/**
- * Detects the first available music provider from environment variables.
- *
- * Scans the {@link MUSIC_PROVIDER_ENV_MAP} in priority order and returns
- * the first provider whose API key env var is set (or whose factory is
- * registered with no key requirement, e.g. `musicgen-local`).
- *
- * @returns The provider ID and API key, or `undefined` when no music
- *   provider is available.
- */
-function autoDetectMusicProvider(): { providerId: string; apiKey: string } | undefined {
-  const providerId = detectAvailableMusicProviders()[0];
-  if (!providerId) return undefined;
-  const entry = MUSIC_PROVIDER_ENV_MAP.find((candidate) => candidate.providerId === providerId);
-  return {
-    providerId,
-    apiKey: entry?.envKey ? (process.env[entry.envKey] ?? '') : '',
-  };
-}
 
 /**
  * Detects all music providers available in the current environment.
@@ -344,16 +325,9 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
         }
         providerChain = [providerId, ...fallbackIds];
       } else if (opts.apiKey) {
-        // Caller supplied a key but no provider — try auto-detect anyway
-        const detected = autoDetectMusicProvider();
-        providerId = detected?.providerId ?? 'suno';
-        apiKey = opts.apiKey;
-        let fallbackIds = detectFallbackMusicProviders(providerId);
-        if (opts.providerPreferences) {
-          const ordered = resolveProviderOrder([providerId, ...fallbackIds], opts.providerPreferences);
-          fallbackIds = ordered.filter((id) => id !== providerId);
-        }
-        providerChain = [providerId, ...fallbackIds];
+        throw new Error(
+          'generateMusic: an apiKey needs provider: without one, the vendor is detected from the environment and the key would go to it.',
+        );
       } else {
         providerChain = resolveProviderChain(
           detectAvailableMusicProviders(),

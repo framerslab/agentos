@@ -127,7 +127,11 @@ export interface EmbedTextOptions {
    */
   maxInputsPerRequest?: number;
 
-  /** Override the API key instead of reading from environment variables. */
+  /**
+   * The API key to send instead of the environment's, for the provider the call names. With no `provider`, no
+   * `provider:` prefix on `model` and no global default that names one, the call is refused: the key is never sent to
+   * a provider detected from the environment.
+   */
   apiKey?: string;
 
   /**
@@ -542,6 +546,7 @@ const NO_EMBEDDINGS_REASONS: ReadonlyMap<string, string> = new Map([
   ['together', 'Together AI serves no embedding model'],
   ['xai', 'xAI publishes no embeddings endpoint'],
   ['venice', 'Venice AI publishes no embeddings endpoint'],
+  ['bf16', 'bf16.ai publishes no embeddings endpoint'],
   ['minimax', 'MiniMax publishes no embedding model'],
 ]);
 

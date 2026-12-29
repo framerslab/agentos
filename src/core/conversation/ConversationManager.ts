@@ -19,6 +19,7 @@ import { GMIError, GMIErrorCode } from '../utils/errors.js';
 import { createLogger } from '../logging/index.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../storage/tableInitialization.js';
+import { isOwner, notTheOwner } from './conversationOwner.js';
 import {
   ConversationTableConflictError,
   conversationTableNames,
@@ -78,6 +79,14 @@ export interface ConversationManagerConfig {
    * that kind under the prefix.
    */
   tablePrefix?: string;
+  /**
+   * Lets any user continue any conversation or session whose id they send. Off by default: a conversation belongs to
+   * the user who started it, and a turn from another user is refused with `PERMISSION_DENIED`.
+   *
+   * Turn it on for a conversation several people hold, such as a group chat, and only where the host has checked that
+   * the sender may use the ids: anyone who sends one can then read the conversation too.
+   */
+  allowSharedConversations?: boolean;
 }
 
 /**
@@ -181,6 +190,7 @@ export class ConversationManager {
       persistenceEnabled: config.persistenceEnabled ?? true, // Default to true
       appendOnlyPersistence: config.appendOnlyPersistence ?? false,
       tablePrefix: config.tablePrefix ?? '',
+      allowSharedConversations: config.allowSharedConversations ?? false,
     };
     try {
       this.tables = conversationTableNames(this.config.tablePrefix);
@@ -254,13 +264,15 @@ export class ConversationManager {
    * @public
    * @async
    * @param {string} [conversationId] - Optional ID of an existing conversation. This ID will also be used as the `ConversationContext.sessionId`.
-   * @param {string} [userId] - ID of the user associated with the conversation.
+   * @param {string} [userId] - ID of the user the caller acts for. Omit it only in host code that acts for no user: such
+   * a call is not checked against the conversation's owner.
    * @param {string} [gmiInstanceId] - ID of the GMI instance this conversation is for.
    * @param {string} [activePersonaId] - ID of the active persona for the conversation.
    * @param {Record<string, any>} [initialMetadata={}] - Initial metadata for a new conversation.
    * @param {Partial<ConversationContextConfig>} [overrideConfig] - Config overrides for a new context.
    * @returns {Promise<ConversationContext>} The created or retrieved ConversationContext.
-   * @throws {GMIError} If essential parameters for creating a new context are missing or if an error occurs.
+   * @throws {GMIError} If essential parameters for creating a new context are missing or if an error occurs;
+   * `PERMISSION_DENIED` for a conversation of another user, unless `allowSharedConversations` is on.
    */
   public async getOrCreateConversationContext(
     conversationId?: string,
@@ -275,6 +287,7 @@ export class ConversationManager {
 
     const context = this.activeConversations.get(effectiveConversationId);
     if (context) {
+      this.assertCallerOwns(context.userId, userId);
       // Update context identifiers if provided and different. These setters should exist on ConversationContext or be handled via setMetadata.
       if (userId && context.getMetadata('userId') !== userId) context.setMetadata('userId', userId);
       if (gmiInstanceId && context.getMetadata('gmiInstanceId') !== gmiInstanceId) context.setMetadata('gmiInstanceId', gmiInstanceId);
@@ -285,7 +298,13 @@ export class ConversationManager {
 
     if (this.config.persistenceEnabled && this.storageAdapter) {
       const loadedContext = await this.loadConversationFromDB(effectiveConversationId);
+      // Another turn can have opened the conversation while the database answered.
+      const openedMeanwhile = this.activeConversations.get(effectiveConversationId);
+      if (openedMeanwhile) this.assertCallerOwns(openedMeanwhile.userId, userId);
       if (loadedContext) {
+        this.assertCallerOwns(loadedContext.userId, userId);
+        // The first named user to open a visitor's conversation owns it from here, as on the path above.
+        if (userId && loadedContext.userId !== userId) loadedContext.setMetadata('userId', userId);
         if (this.activeConversations.size >= this.config.maxActiveConversationsInMemory) {
           await this.evictOldestConversation();
         }
@@ -327,6 +346,37 @@ export class ConversationManager {
     }
     const loaded = await this.loadConversationFromDB(conversationId);
     return loaded ?? null;
+  }
+
+  /** Whether any user may continue a conversation whose id they send (`allowSharedConversations`). */
+  public get sharedConversationsAllowed(): boolean {
+    return this.config?.allowSharedConversations ?? false;
+  }
+
+  /**
+   * Refuses a user who may not continue a conversation, without loading its messages. A conversation that does not
+   * exist, or that names no owner, refuses nobody.
+   *
+   * @throws {GMIError} `PERMISSION_DENIED` when the conversation belongs to another user.
+   */
+  public async assertConversationAccess(conversationId: string, userId: string): Promise<void> {
+    if (this.sharedConversationsAllowed) return;
+    const active = this.activeConversations.get(conversationId);
+    if (active) {
+      this.assertCallerOwns(active.userId, userId);
+      return;
+    }
+    if (!this.config?.persistenceEnabled || !this.storageAdapter) return;
+    const row = await this.storageAdapter.get<{ user_id: string | null }>(
+      `SELECT user_id FROM ${this.tables.conversations} WHERE id = ?`,
+      [conversationId],
+    );
+    if (row) this.assertCallerOwns(row.user_id, userId);
+  }
+
+  private assertCallerOwns(owner: string | null | undefined, userId: string | undefined): void {
+    if (userId === undefined || this.sharedConversationsAllowed) return;
+    if (!isOwner(owner, userId)) throw notTheOwner('conversation');
   }
 
   /**

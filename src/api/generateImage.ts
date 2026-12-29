@@ -347,6 +347,8 @@ export interface GenerateImageResult {
  * ```
  */
 export async function generateImage(opts: GenerateImageOptions): Promise<GenerateImageResult> {
+  // A copy: what this call decides for itself is not left on the caller's object for the next one.
+  opts = { ...opts };
   const startedAt = Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: ImageGenerationResult['usage'];

@@ -575,7 +575,9 @@ export interface QueryRouterConfig {
   onRetrieval?: (result: RetrievalResult) => void;
 
   /**
-   * Optional API key override for classifier and generator LLM calls.
+   * Optional API key override for classifier and generator LLM calls, given
+   * with `classifierProvider` and `generationProvider`: the defaults follow the
+   * environment, so the router refuses a key whose providers are not named.
    *
    * When omitted, a classifier or generator whose provider is not OpenAI
    * takes that provider's own key variable (`MINIMAX_API_KEY` for
@@ -590,7 +592,8 @@ export interface QueryRouterConfig {
   apiKey?: string;
 
   /**
-   * Optional base URL override for classifier and generator LLM providers.
+   * Optional base URL override for classifier and generator LLM providers,
+   * given with both providers named, as `apiKey` is.
    *
    * When omitted, QueryRouter auto-selects the OpenRouter compatibility URL
    * only when `OPENROUTER_API_KEY` is being used implicitly for an OpenAI
@@ -601,7 +604,8 @@ export interface QueryRouterConfig {
   baseUrl?: string;
 
   /**
-   * Optional API key override for embeddings only.
+   * Optional API key override for embeddings only, given with
+   * `embeddingProvider`.
    *
    * An embedding call carries only a key of the vendor it goes to. When
    * omitted, embeddings fall back to `apiKey` only when the embedding
@@ -832,6 +836,7 @@ function resolveDefaultProvider(): string {
       ['MISTRAL_API_KEY', 'mistral'],
       ['XAI_API_KEY', 'xai'],
       ['VENICE_API_KEY', 'venice'],
+      ['BF16_API_KEY', 'bf16'],
       ['OPENROUTER_API_KEY', 'openrouter'],
       ['MINIMAX_API_KEY', 'minimax'],
     ];
@@ -848,13 +853,12 @@ function resolveDefaultProvider(): string {
  * Resolve the default embedding provider: {@link resolveDefaultProvider}'s
  * choice, except MiniMax. MiniMax publishes no embedding model and its
  * provider refuses an embedding request, so a MiniMax key alone leaves
- * embeddings on `openai`: an `embeddingApiKey` given for the default
- * `text-embedding-3-small` reaches OpenAI, and without one the router finds
- * no embedding key and stays on keyword retrieval.
+ * embeddings on `openai`, where the router finds no embedding key and stays
+ * on keyword retrieval.
  */
 function resolveDefaultEmbeddingProvider(): string {
   const provider = resolveDefaultProvider();
-  return provider === 'minimax' || provider === 'venice' ? 'openai' : provider;
+  return provider === 'minimax' || provider === 'venice' || provider === 'bf16' ? 'openai' : provider;
 }
 
 /** Provider → cheap model mapping for classifier/T0-T1 generation. */
@@ -869,6 +873,7 @@ const CHEAP_MODELS: Record<string, string> = {
   mistral: 'mistral-small-latest',
   xai: 'grok-4.3',
   venice: 'z-ai-glm-5-3-flash',
+  bf16: 'qwen/qwen4-35b-a3b-uncensored',
   ollama: 'llama3.2',
   minimax: 'MiniMax-M3.1-Flash',
   'claude-code-cli': 'claude-haiku-5-5',
@@ -886,6 +891,7 @@ const STRONG_MODELS: Record<string, string> = {
   mistral: 'mistral-large-latest',
   xai: 'grok-4.20-0309-non-reasoning',
   venice: 'z-ai-glm-5-3',
+  bf16: 'deepseek/deepseek-v4.1-flash-uncensored',
   ollama: 'llama3.2',
   // MiniMax's default text model, as in PROVIDER_DEFAULTS and the mission planner.
   minimax: 'MiniMax-M3.1-Flash',

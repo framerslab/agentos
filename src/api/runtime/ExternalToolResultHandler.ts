@@ -24,6 +24,7 @@ import {
   AgentOSResponseChunkType,
 } from '../types/AgentOSResponse';
 import type { ConversationContext } from '../../core/conversation/ConversationContext';
+import { conversationFor } from '../../core/conversation/conversationOwner.js';
 import { MessageRole, createConversationMessage } from '../../core/conversation/ConversationMessage';
 import type { ConversationMessage } from '../../core/conversation/ConversationMessage';
 import type {
@@ -921,7 +922,11 @@ export class ExternalToolResultHandler {
               {
                 ...finalResponseFieldsOf(gmiOutputAfterTool),
                 ...memoryRecallFieldOf(gmiOutputAfterTool, streamContext),
-                updatedConversationContext: conversationContext.toJSON(),
+                updatedConversationContext: conversationFor(
+                  conversationContext,
+                  streamContext.userId,
+                  this.dependencies.conversationManager?.sharedConversationsAllowed,
+                ),
                 activePersonaDetails: snapshotPersonaDetails(gmi.getPersona?.()),
               },
             );

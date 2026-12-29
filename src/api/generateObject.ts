@@ -25,6 +25,7 @@ import {
   buildSchemaInstructionText,
   dropNullsForOptionalFields,
   extractJson,
+  isZodSchema,
   repairEnumCasing,
   repairStringEncodedContainers,
   summarizeBadResponse,
@@ -35,20 +36,16 @@ import { openAIReasoningRoom } from '../core/llm/providers/implementations/opena
 import type { AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 
 /**
- * Detect whether a Zod schema's outer type is `ZodArray`. We support
- * both the v4 `_def.type === 'array'` shape and the legacy v3
- * `_def.typeName === 'ZodArray'` shape so callers on either Zod
- * version get transparent array-envelope handling. Walks through any
- * `ZodEffects` / `ZodPipeline` wrappers so refined arrays still
- * trigger the wrap path.
+ * Detect a Zod 4 array through its wrappers. Leave Zod 3 schemas
+ * unwrapped so the shared schema converter reports the version mismatch.
  */
 function isTopLevelArraySchema(schema: ZodType): boolean {
   let current: unknown = schema;
   for (let depth = 0; depth < 8; depth++) {
     if (!current || typeof current !== 'object') return false;
-    const def = (current as { _def?: { type?: string; typeName?: string; schema?: unknown; innerType?: unknown } })._def;
+    const def = (current as { _def?: { type?: string; schema?: unknown; innerType?: unknown } })._def;
     if (!def) return false;
-    if (def.type === 'array' || def.typeName === 'ZodArray') return true;
+    if (def.type === 'array') return true;
     // Unwrap one level of ZodEffects (refinements / transforms) or
     // ZodPipeline so a `z.array(...).refine(...)` still matches.
     if (def.schema) {
@@ -155,7 +152,7 @@ export interface GenerateObjectOptions<T extends ZodType> {
    */
   model?: string;
 
-  /** Zod schema defining the expected output shape. */
+  /** Zod 4 schema defining the expected output shape, including all nested fields. */
   schema: T;
 
   /**
@@ -208,7 +205,11 @@ export interface GenerateObjectOptions<T extends ZodType> {
    */
   maxRetries?: number;
 
-  /** Override the API key instead of reading from environment variables. */
+  /**
+   * The API key to send instead of the environment's, for the provider the call names. With no `provider`, no
+   * `provider:` prefix on `model` and no global default that names one, the call is refused: the key is never sent to
+   * a provider detected from the environment.
+   */
   apiKey?: string;
 
   /** Override the provider base URL (useful for local proxies or Ollama). */
@@ -545,6 +546,8 @@ function escalateForTruncation(current: number): number {
  *   and optional provider/model overrides.
  * @returns A promise resolving to the validated object, raw text, usage, and metadata.
  *
+ * @throws {TypeError} Before a provider request if the schema is missing, is not a
+ *   Zod schema, or uses Zod 3.
  * @throws {ObjectGenerationError} When the model refuses or all attempts fail
  *   to produce valid JSON that passes Zod validation.
  * @throws {Error} When provider resolution fails (missing API key, unknown provider, etc.).
@@ -571,6 +574,9 @@ function escalateForTruncation(current: number): number {
 export async function generateObject<T extends ZodType>(
   opts: GenerateObjectOptions<T>,
 ): Promise<GenerateObjectResult<z.infer<T>>> {
+  if (!isZodSchema(opts.schema)) {
+    throw new TypeError('generateObject requires a Zod 4 schema.');
+  }
   const maxRetries = opts.maxRetries ?? 2;
 
   // OpenAI's structured-output mode (both `json_schema` strict and

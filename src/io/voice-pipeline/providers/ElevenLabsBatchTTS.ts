@@ -6,8 +6,7 @@
  */
 
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
-import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
-import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -15,6 +14,11 @@ import {
   type ProviderCapabilities,
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
+import {
+  fetchWithSpeechKeyFailover,
+  parseSpeechKeys,
+  type SpeechKeyFailoverEvent,
+} from './speechKeyPool.js';
 
 async function defaultElevenLabsBatchProbe(apiKey: string) {
   const start = Date.now();
@@ -27,24 +31,79 @@ async function defaultElevenLabsBatchProbe(apiKey: string) {
 
 /** Configuration for the ElevenLabs batch TTS provider. */
 export interface ElevenLabsBatchTTSConfig {
-  /** ElevenLabs API key. */
+  /** ElevenLabs API key or comma-separated key list. */
   apiKey: string;
+  /** Optional pool configuration or shared {@link ApiKeyPool} instance. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /** Default voice ID. Falls back to 'EXAVITQu4vr4xnSDxMaL' (Rachel). */
   voiceId?: string;
   /** Model identifier. Defaults to 'eleven_multilingual_v2'. */
   model?: string;
+  /** Optional ElevenLabs `output_format` query value (e.g. `'mp3_44100_128'`). */
+  outputFormat?: string;
   /** Base URL for the ElevenLabs API. Defaults to 'https://api.elevenlabs.io/v1'. */
   baseUrl?: string;
   /** Chain priority. Lower values are tried first. @default 80 */
   priority?: number;
   /** Optional capability overrides. */
   capabilities?: Partial<ProviderCapabilities>;
+  /** Injectable fetch transport for tests. */
+  fetchImpl?: typeof fetch;
+  /** Called with 1-based list slots (never any key) when an account is set aside. */
+  onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
   /** Injectable health probe for tests. */
   healthProbe?: (apiKey: string) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
 }
 
 /** Approximate bytes per second for 128kbps MP3 audio. */
 const BYTES_PER_SEC_MP3 = 16_000;
+
+function resolveElevenLabsOutputMeta(outputFormat?: string): {
+  format: BatchTTSResult['format'];
+  accept: string;
+  bytesPerSec: number;
+} {
+  if (!outputFormat) {
+    return { format: 'mp3', accept: 'audio/mpeg', bytesPerSec: BYTES_PER_SEC_MP3 };
+  }
+  const mp3Match = /^mp3_(\d+)_(\d+)$/i.exec(outputFormat);
+  if (mp3Match) {
+    const kbps = Number(mp3Match[2]);
+    return {
+      format: 'mp3',
+      accept: 'audio/mpeg',
+      bytesPerSec: kbps > 0 ? (kbps * 1000) / 8 : BYTES_PER_SEC_MP3,
+    };
+  }
+  const pcmMatch = /^pcm_(\d+)$/i.exec(outputFormat);
+  if (pcmMatch) {
+    const rate = Number(pcmMatch[1]);
+    return {
+      format: 'pcm',
+      accept: 'application/octet-stream',
+      bytesPerSec: rate > 0 ? rate * 2 : 32_000,
+    };
+  }
+  const opusMatch = /^opus_(\d+)_(\d+)$/i.exec(outputFormat);
+  if (opusMatch) {
+    const kbps = Number(opusMatch[2]);
+    return {
+      format: 'opus',
+      accept: 'audio/ogg',
+      bytesPerSec: kbps > 0 ? (kbps * 1000) / 8 : 8_000,
+    };
+  }
+  const wavMatch = /^wav_(\d+)$/i.exec(outputFormat);
+  if (wavMatch) {
+    const rate = Number(wavMatch[1]);
+    return {
+      format: 'wav',
+      accept: 'audio/wav',
+      bytesPerSec: rate > 0 ? rate * 2 : 88_200,
+    };
+  }
+  throw new RangeError(`ElevenLabsBatchTTS: unsupported outputFormat '${outputFormat}'`);
+}
 
 /**
  * Per-request synthesize timeout. Caps how long a single ElevenLabs call
@@ -66,27 +125,41 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
   readonly priority: number;
   readonly capabilities: ProviderCapabilities;
 
-  /** API key pool for round-robin rotation and quota failover. */
+  /** API key pool for round-robin or ordered rotation and quota failover. */
   private readonly keyPool: ApiKeyPool;
+  private readonly parsedKeys: readonly string[];
 
   /** Default voice ID when none is provided in the synthesis config. */
   private readonly defaultVoiceId: string;
 
   /** Model identifier sent with each request. */
   private readonly model: string;
+  private readonly outputFormat?: string;
 
   /** Base URL for all API requests. */
   private readonly baseUrl: string;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
 
   /** Injectable health probe for tests. */
   private readonly healthProbe: NonNullable<ElevenLabsBatchTTSConfig['healthProbe']>;
 
   constructor(config: ElevenLabsBatchTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('elevenlabs'));
+    this.parsedKeys = parseSpeechKeys(config.apiKey);
+    this.keyPool =
+      config.keyPool instanceof ApiKeyPool
+        ? config.keyPool
+        : new ApiKeyPool(config.apiKey, {
+            ...keyPoolStrategyFromEnv('elevenlabs'),
+            ...(config.keyPool ?? {}),
+          });
     this.defaultVoiceId = config.voiceId ?? 'EXAVITQu4vr4xnSDxMaL';
     this.model = config.model ?? 'eleven_multilingual_v2';
+    this.outputFormat = config.outputFormat;
     this.baseUrl = config.baseUrl ?? 'https://api.elevenlabs.io/v1';
     this.priority = config.priority ?? 80;
+    this.fetchImpl = config.fetchImpl;
+    this.onKeyFailover = config.onKeyFailover;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
       streaming: false,
@@ -155,13 +228,23 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
     }
     if (speed != null) applied.push('speed');
 
+    const fetchFn = this.fetchImpl ?? fetch;
+    const outputFormat =
+      config?.outputFormat ??
+      (typeof opts.outputFormat === 'string' ? opts.outputFormat : undefined) ??
+      this.outputFormat;
+    const outputMeta = resolveElevenLabsOutputMeta(outputFormat);
+    const endpoint = outputFormat
+      ? `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`
+      : `${this.baseUrl}/text-to-speech/${voiceId}`;
+
     const doFetch = (key: string) =>
-      fetch(`${this.baseUrl}/text-to-speech/${voiceId}`, {
+      fetchFn(endpoint, {
         method: 'POST',
         headers: {
           'xi-api-key': key,
           'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
+          Accept: outputMeta.accept,
         },
         body: JSON.stringify({
           text,
@@ -174,33 +257,27 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
             ...(speed != null ? { speed } : {}),
           },
         }),
-        signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
+        signal: config?.signal
+          ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
+          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       });
 
-    const key = this.keyPool.next();
-    let res = await doFetch(key);
-
-    if (!res.ok && this.keyPool.size > 1) {
-      const body = await res.text().catch(() => '');
-      if (isQuotaError(res.status, body)) {
-        this.keyPool.markExhausted(key);
-        res = await doFetch(this.keyPool.next());
-      } else {
-        throw new Error(`ElevenLabs TTS failed: ${res.status} ${body.slice(0, 200)}`);
-      }
-    }
-
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`ElevenLabs TTS failed: ${res.status} ${detail.slice(0, 200)}`);
-    }
+    const res = await fetchWithSpeechKeyFailover({
+      provider: 'elevenlabs',
+      pool: this.keyPool,
+      keys: this.parsedKeys,
+      signal: config?.signal,
+      send: doFetch,
+      formatError: (status, detail) => `ElevenLabs TTS failed: ${status} ${detail.slice(0, 200)}`,
+      onKeyFailover: this.onKeyFailover,
+    });
 
     const audio = Buffer.from(await res.arrayBuffer());
-    const durationMs = Math.round((audio.byteLength / BYTES_PER_SEC_MP3) * 1000);
+    const durationMs = Math.round((audio.byteLength / outputMeta.bytesPerSec) * 1000);
 
     return {
       audio,
-      format: 'mp3',
+      format: outputMeta.format,
       durationMs,
       provider: this.providerId,
       ...(applied.length > 0 ? { appliedExpressiveness: applied } : {}),

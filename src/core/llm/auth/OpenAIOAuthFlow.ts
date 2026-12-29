@@ -81,9 +81,11 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
     const state = randomBytes(16).toString('hex');
 
     // Step 2: Start local callback server
-    const { promise: callbackPromise, server } = startCallbackServer(state);
+    const { promise: callbackPromise, server, listening } = startCallbackServer(state);
 
     try {
+      await listening;
+
       // Step 3: Build authorization URL and open browser
       const authUrl = buildAuthUrl(this.clientId, codeChallenge, state);
       this.onBrowserOpen(authUrl);
@@ -299,13 +301,17 @@ h1{color:#a855f7;margin:0 0 1rem}p{color:#6b7280;line-height:1.6}
 <body><div class="card"><div class="check">✓</div><h1>Authenticated</h1>
 <p>You can close this tab and return to your terminal.</p></div></body></html>`;
 
+/** The message comes from the callback's address, which any page can write. */
+const escapeHtml = (text: string): string =>
+  text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 const ERROR_HTML = (msg: string) => `<!DOCTYPE html><html><head><title>Wunderland — Error</title>
 <style>body{font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#0a0a0f;color:#c9d1d9}
 .card{text-align:center;padding:3rem;border:1px solid #ef4444;border-radius:16px;max-width:420px}
 h1{color:#ef4444;margin:0 0 1rem}p{color:#6b7280;line-height:1.6}</style></head>
-<body><div class="card"><h1>Authentication Failed</h1><p>${msg}</p></div></body></html>`;
+<body><div class="card"><h1>Authentication Failed</h1><p>${escapeHtml(msg)}</p></div></body></html>`;
 
-function startCallbackServer(expectedState: string): { promise: Promise<string>; server: Server } {
+function startCallbackServer(expectedState: string): { promise: Promise<string>; server: Server; listening: Promise<void> } {
   let resolveCode: (code: string) => void;
   let rejectCode: (err: Error) => void;
 
@@ -313,6 +319,8 @@ function startCallbackServer(expectedState: string): { promise: Promise<string>;
     resolveCode = resolve;
     rejectCode = reject;
   });
+  // The callback can come back refused while the browser is still being opened, before the login waits for it.
+  promise.catch(() => undefined);
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', `http://localhost:${CALLBACK_PORT}`);
@@ -355,9 +363,13 @@ function startCallbackServer(expectedState: string): { promise: Promise<string>;
     resolveCode(code);
   });
 
-  server.listen(CALLBACK_PORT, '127.0.0.1');
+  // A port another login or program holds fails this login. Unheard, the error would end the whole process.
+  const listening = new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(CALLBACK_PORT, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+  });
 
-  return { promise, server };
+  return { promise, server, listening };
 }
 
 // ── Browser opener ──────────────────────────────────────────────────────────

@@ -117,6 +117,7 @@ import {
 } from '../core/streaming/StreamingManager';
 // IStreamClient and StreamClientId reserved for streaming integration
 import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
+import { isOwner } from '../core/conversation/conversationOwner.js';
 import { uuidv4 } from '../core/utils/uuid.js';
 import { ILogger } from '../core/logging/ILogger';
 import { createLogger, moduleLogger } from '../core/logging/loggerFactory';
@@ -1822,11 +1823,14 @@ export class AgentOS implements IAgentOS {
    */
   private async snapshotGuardrailConversation(
     conversationKey: string,
+    userId: string | undefined,
   ): Promise<{ recentHistory: ReadonlyArray<{ role: string; content: string }>; lastUserMessage?: string }> {
     if (!this.conversationManager || !conversationKey) return { recentHistory: [] };
     try {
       const ctx = await this.conversationManager.getConversation(conversationKey);
       if (!ctx || typeof ctx.getAllMessages !== 'function') return { recentHistory: [] };
+      // Asked again here: another user can have opened the conversation since the request was let in.
+      if (!this.conversationManager.sharedConversationsAllowed && !isOwner(ctx.userId, userId)) return { recentHistory: [] };
       const out: Array<{ role: string; content: string }> = [];
       for (const msg of ctx.getAllMessages()) {
         if (msg.role !== MessageRole.USER && msg.role !== MessageRole.ASSISTANT) continue;
@@ -1875,6 +1879,37 @@ export class AgentOS implements IAgentOS {
       message: 'A guardrail this deployment requires is not active, so the request was not run.',
       details: { missing: report.missing, missingStage: report.missingStage },
     };
+  }
+
+  /**
+   * The error chunk a request is refused with when its user may not use its session or conversation, or when that could
+   * not be checked; null when the user may.
+   */
+  private async refusedAccessChunk(
+    userId: string | undefined,
+    sessionId: string,
+    conversationId: string | undefined,
+    streamId: string,
+    personaId: string,
+  ): Promise<AgentOSErrorChunk | null> {
+    try {
+      await this.gmiManager.assertSessionAccess(userId ?? '', sessionId, conversationId);
+      return null;
+    } catch (error) {
+      const denied = error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED;
+      if (denied) this.logger.warn('A request on a session or conversation of another user was refused');
+      else this.logger.error("The owner of a request's conversation could not be read; the request was not run", { error: error instanceof Error ? error.message : String(error) });
+      return {
+        type: AgentOSResponseChunkType.ERROR,
+        streamId,
+        gmiInstanceId: 'conversation_access',
+        personaId,
+        isFinal: true,
+        timestamp: new Date().toISOString(),
+        code: error instanceof GMIError ? error.code : GMIErrorCode.INTERNAL_SERVER_ERROR,
+        message: denied ? error.message : 'The conversation could not be opened, so the request was not run.',
+      };
+    }
   }
 
   private async ensureUtilityAIService(): Promise<void> {
@@ -2258,8 +2293,6 @@ export class AgentOS implements IAgentOS {
     input: AgentOSInput
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
-    // Match the GMI manager's conversation ID when the caller omits one.
-    this.assertContinuationIdle(input.conversationId || input.sessionId);
     // Authentication and detailed authorization would typically happen here or be delegated.
     // For example:
     // if (!await this.authService.isUserAuthenticated(input.sessionId, input.userId)) {
@@ -2267,6 +2300,18 @@ export class AgentOS implements IAgentOS {
     // }
 
     const effectivePersonaId = input.selectedPersonaId || this.config.defaultPersonaId;
+
+    // First, so another user learns nothing of the conversation, its running continuation included.
+    // A workflow the request starts runs in the conversation it names, so that one is checked as well.
+    for (const conversationId of new Set([input.conversationId, input.workflowRequest?.conversationId ?? input.conversationId])) {
+      const refusedAccess = await this.refusedAccessChunk(input.userId, input.sessionId, conversationId, input.sessionId || `agentos-access-${Date.now()}`, effectivePersonaId);
+      if (refusedAccess) {
+        yield refusedAccess;
+        return;
+      }
+    }
+    // Match the GMI manager's conversation ID when the caller omits one.
+    this.assertContinuationIdle(input.conversationId || input.sessionId);
 
     const guardrailContext: GuardrailContext = {
       userId: input.userId,
@@ -2450,7 +2495,7 @@ export class AgentOS implements IAgentOS {
       const userMessage = typeof orchestratorInput.textInput === 'string' ? orchestratorInput.textInput : '';
       // Snapshot prior history BEFORE orchestration starts so it excludes the current turn and draft reply.
       const priorSnapshot = emitGuardrailMemory
-        ? await this.snapshotGuardrailConversation(conversationKey)
+        ? await this.snapshotGuardrailConversation(conversationKey, orchestratorInput.userId)
         : { recentHistory: [] };
       const requestStructured =
         Boolean(structuredSpec) ||
@@ -2783,7 +2828,7 @@ export class AgentOS implements IAgentOS {
       const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
       // Snapshot prior history BEFORE orchestrateToolResults runs so it excludes the reply being judged.
       const continuationSnapshot = continuationServices.length > 0
-        ? await this.snapshotGuardrailConversation(continuationKey)
+        ? await this.snapshotGuardrailConversation(continuationKey, identity?.userId)
         : { recentHistory: [] };
 
       // This call is `async Promise<void>`; it triggers the orchestrator to process the tool result(s)
@@ -2996,20 +3041,11 @@ export class AgentOS implements IAgentOS {
       `AgentOS.getConversationHistory: Request for ConversationID '${conversationId}', UserID '${userId}'.`
     );
 
-    // Authorization to access conversation history should be handled here or by the ConversationManager.
-    // For example, using this.authService:
-    // const canAccess = await this.authService.canUserAccessConversation(userId, conversationId);
-    // if (!canAccess) {
-    //   console.warn(`AgentOS.getConversationHistory: User '${userId}' denied access to conversation '${conversationId}'.`);
-    //   throw new AgentOSServiceError("Access denied to conversation history.", GMIErrorCode.PERMISSION_DENIED, { userId, conversationId });
-    //   // Or return null, depending on desired API behavior for permission failures.
-    // }
-
     try {
       const context = await this.conversationManager.getConversation(conversationId);
       if (context) {
         // Verify ownership or access rights
-        if (context.getMetadata('userId') === userId /* || check other access rules */) {
+        if (this.conversationManager.sharedConversationsAllowed || context.getMetadata('userId') === userId) {
           return context;
         } else {
           console.warn(
@@ -3073,6 +3109,11 @@ export class AgentOS implements IAgentOS {
         yield this.requiredGuardrailMissingChunk(resumeReport, pendingRequest.streamId, pendingRequest.personaId);
         return;
       }
+      const refusedAccess = await this.refusedAccessChunk(pendingRequest.userId, pendingRequest.sessionId, pendingRequest.conversationId, pendingRequest.streamId, pendingRequest.personaId);
+      if (refusedAccess) {
+        yield refusedAccess;
+        return;
+      }
       const resumeContext: GuardrailContext = {
         userId: pendingRequest.userId,
         sessionId: pendingRequest.sessionId,
@@ -3082,7 +3123,7 @@ export class AgentOS implements IAgentOS {
       const resumeServices = this.getActiveGuardrailServices();
       // Snapshot prior history BEFORE orchestrateResumedToolResults starts so it excludes the reply being judged.
       const resumeSnapshot = resumeServices.length > 0
-        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId)
+        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId, pendingRequest.userId)
         : { recentHistory: [] };
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeHold = this.holdsOutputUntilFinal();

@@ -40,6 +40,7 @@ import {
 } from '../../cognition/substrate/IGMI';
 import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
 import { ConversationContext } from '../../core/conversation/ConversationContext';
+import { conversationFor } from '../../core/conversation/conversationOwner.js';
 // IToolOrchestrator — referenced via AgentOSOrchestratorDependencies
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
@@ -1295,9 +1296,11 @@ export class AgentOSOrchestrator {
           // built from the output as a continuation's final response is
           ...finalResponseFieldsOf(finalGMIStateForResponse),
           ...memoryRecallFieldOf(finalGMIStateForResponse, streamContext),
-          updatedConversationContext: conversationContext
-            ? conversationContext.toJSON()
-            : undefined,
+          updatedConversationContext: conversationFor(
+            conversationContext,
+            input.userId,
+            this.dependencies.conversationManager?.sharedConversationsAllowed,
+          ),
           activePersonaDetails: snapshotPersonaDetails(gmi?.getPersona?.()),
         }
       );

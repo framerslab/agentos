@@ -68,8 +68,9 @@ describe('billing and the content-free record', () => {
       expect(isBilledEnd({ ...run(), reason }), reason).toBe(false);
     }
   });
-  it('keeps only the id, the platform, the times, the reason, the seconds, the notice version and the consent id', () => {
-    const free = contentFreeRun({ ...run(), dispatch: { roomName: 'bot-r1', workerTokenHash: 'not-a-real-hash' } });
+  it("keeps only the id, the platform, the times, the reason, the seconds, the notice version, the rule for a participant's stop and the consent id", () => {
+    const free = contentFreeRun({ ...run(), onParticipantStop: 'leave', dispatch: { roomName: 'bot-r1', workerTokenHash: 'not-a-real-hash' } });
+    expect(free.onParticipantStop).toBe('leave');
     expect(free.meetingUrl).toBe('');
     expect(free.botName).toBe('');
     expect(free.notice).toEqual({ text: '', version: '1', lateArrivalText: '' });

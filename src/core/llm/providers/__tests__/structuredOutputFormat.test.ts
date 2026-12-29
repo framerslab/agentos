@@ -13,12 +13,48 @@ const schema = z.object({
 });
 
 describe('buildResponseFormat', () => {
-  it('openai returns json_schema with strict=true and a sanitized name', () => {
+  it('openai returns strict json_schema with additionalProperties: false and a sanitized name', () => {
     const r = buildResponseFormat({ provider: 'openai', schema, schemaName: 'My.Schema' });
     expect((r as any).type).toBe('json_schema');
     expect((r as any).json_schema.name).toBe('My_Schema');
     expect((r as any).json_schema.strict).toBe(true);
-    expect(typeof (r as any).json_schema.schema).toBe('object');
+    expect((r as any).json_schema.schema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['verdict', 'confidence'],
+    });
+  });
+
+  it('bf16 normalizes strict object schemas (additionalProperties: false, optional widened to nullable) and degrades non-strict schemas to json_object', () => {
+    const withOptional = z.object({
+      name: z.string(),
+      note: z.string().optional(),
+    });
+    const strict = buildResponseFormat({ provider: 'bf16', schema: withOptional, schemaName: 'Item.Info' });
+    expect(strict).toEqual({
+      type: 'json_schema',
+      json_schema: {
+        name: 'Item_Info',
+        strict: true,
+        schema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            note: { type: ['string', 'null'] },
+          },
+          required: ['name', 'note'],
+          additionalProperties: false,
+        },
+      },
+    });
+
+    const recordSchema = z.object({ scores: z.record(z.string(), z.number()) });
+    expect(buildResponseFormat({ provider: 'bf16', schema: recordSchema, schemaName: 'Scores' })).toEqual({
+      type: 'json_object',
+    });
+    expect(buildResponseFormat({ provider: 'openai', schema: recordSchema, schemaName: 'Scores' })).toEqual({
+      type: 'json_object',
+    });
   });
 
   it('anthropic returns the _agentosUseToolForStructuredOutput marker plus tool shape', () => {

@@ -224,6 +224,7 @@ const publicationManifest = [
   agentosDoc('text/CHUNKING_AND_SNIPPETS.md', 'text/chunking-and-snippets.md', 'Chunking and Snippets', 'Text Processing & Search', 5),
   agentosDoc('text/RERANKING.md', 'text/reranking.md', 'Reranking', 'Text Processing & Search', 6),
 
+  agentosDoc('safety/GUARDS_MD.md', 'guards.md', 'GUARDS.md Standard', 'Guardrails & Safety', 0.2),
   agentosDoc('safety/PREMISE_CONTRADICTION_GUARDRAIL.md', 'features/premise-contradiction-guardrail.md', 'Premise Contradiction Guardrail (Anti-Gaslighting)', 'Guardrails & Safety', 0.5),
   agentosDoc('GUARDRAILS_USAGE.md', 'features/guardrails.md', 'Guardrails', 'Guardrails & Safety', 1),
   staticDoc('features/guardrails-architecture.md', 'features/guardrails-architecture.md', 'Guardrails Architecture', 'Guardrails & Safety', 1.5),
@@ -285,6 +286,7 @@ const publicationManifest = [
   agentosDoc('CAPABILITY_DISCOVERY.md', 'features/capability-discovery.md', 'Capability Discovery', 'Tools & Capabilities', 1),
   agentosDoc('EMERGENT_CAPABILITIES.md', 'features/emergent-capabilities.md', 'Emergent Capabilities', 'Tools & Capabilities', 2),
   agentosDoc('PARACOSM.md', 'features/paracosm.md', 'Paracosm — Agent Swarm Simulation for Structured World Modeling with LLMs', 'Paracosm', 1),
+  agentosDoc('PARACOSM_DIGITAL_TWIN.md', 'features/paracosm-digital-twin.md', 'Paracosm Digital Twin API Guide', 'Paracosm', 2),
   extensionDoc('AGENCY_COLLABORATION_EXAMPLE.md', 'features/agency-collaboration.md', 'Agency Collaboration', 3, {
     section: 'Orchestration',
   }),

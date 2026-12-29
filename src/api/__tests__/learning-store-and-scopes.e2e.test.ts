@@ -641,6 +641,11 @@ function originalOf(trace: MemoryTrace): Parameters<NonNullable<CognitiveMemoryC
   };
 }
 
+/** The option of a host whose conversations several people hold. */
+const sharedConversations = async () => ({
+  conversationManagerConfig: { ...(await createTestAgentOSConfig()).conversationManagerConfig, allowSharedConversations: true },
+});
+
 describe('a trace keeps its reinforcement across a restart, with a Brain file', () => {
   it('a recalled trace loads after a restart with the stability, access count and reinforcement schedule the recall left, and everything it was stored with', async () => {
     const file = brainFile();
@@ -7405,9 +7410,10 @@ describe("a turn's memory, filed and read by its scopes, on gmi(), the full runt
   }
 
   /** The full runtime over persona `tutor`, each GMI's cognitive memory the host's manager, as a host's factory hands it. */
-  async function runtimeOn(memory: CognitiveMemoryManager, apiKey: string, learning: unknown): Promise<AgentOS> {
+  async function runtimeOn(memory: CognitiveMemoryManager, apiKey: string, learning: unknown, shared = false): Promise<AgentOS> {
     const base = await createTestAgentOSConfig();
     return AgentOS.create({
+      ...(shared ? await sharedConversations() : {}),
       modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey } }] },
       turnPlanning: { enabled: false },
       personas: [{ id: 'tutor', name: 'Tutor', description: 'A tutor.', version: '1.0.0', baseSystemPrompt: 'You teach networking.', personalityTraits: TUTOR_PERSONA }],
@@ -7560,7 +7566,7 @@ describe("a turn's memory, filed and read by its scopes, on gmi(), the full runt
     const { brain, memory } = await memoryOnFile();
     const k = key();
     const played = script('openai', k, { replies: noted(6), whole: true });
-    const os = await runtimeOn(memory, k, { store: new InMemoryLearningStore() });
+    const os = await runtimeOn(memory, k, { store: new InMemoryLearningStore() }, true);
     try {
       await said(os, played, { text: 'I am user one.', userId: 'user-1', sessionId: 's-1', organizationId: 'acme' });
       await said(os, played, { text: 'I am the visitor.', userId: 'user-2', sessionId: 's-1', organizationId: 'acme' });
@@ -8806,8 +8812,9 @@ describe("the standalone retriever and the rolling-summary sink, by a turn's sco
    * The full runtime from the package root, with a standalone Memory whose long-term retriever and rolling-summary sink
    * it builds, compacting every turn: one message is enough and none is kept back.
    */
-  function compactingRuntime(apiKey: string, memory: Memory, learning?: Record<string, unknown>): Promise<AgentOS> {
+  async function compactingRuntime(apiKey: string, memory: Memory, learning?: Record<string, unknown>, shared = false): Promise<AgentOS> {
     return AgentOS.create({
+      ...(shared ? await sharedConversations() : {}),
       modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey } }] },
       turnPlanning: { enabled: false },
       personas: [TUTOR_DEF],
@@ -9012,7 +9019,7 @@ describe("the standalone retriever and the rolling-summary sink, by a turn's sco
     const store = new InMemoryLearningStore();
     const apiKey = key();
     const { compactions } = compactingProvider(apiKey);
-    const os = await compactingRuntime(apiKey, memory, { store, memoryTools: memory });
+    const os = await compactingRuntime(apiKey, memory, { store, memoryTools: memory }, true);
     const shared = { sessionId: 's-shared', conversationId: 'c-shared', organizationId: 'A' };
     const secondUser = (userId: string) => chainKeyOf({ namespace: 'A', agentKey: 'tutor', userId: null }, userId);
     try {
@@ -9085,7 +9092,7 @@ describe("the standalone retriever and the rolling-summary sink, by a turn's sco
     const store = new InMemoryLearningStore();
     const apiKey = key();
     const { compactions } = compactingProvider(apiKey);
-    const os = await compactingRuntime(apiKey, memory, { store, memoryTools: memory });
+    const os = await compactingRuntime(apiKey, memory, { store, memoryTools: memory }, true);
     const shared = { sessionId: 's-q', conversationId: 'c-q', organizationId: 'A' };
     try {
       compactions.push(compaction('- Canary WOOL-1: ana knits.'));

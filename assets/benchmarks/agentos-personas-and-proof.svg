@@ -2,9 +2,9 @@
      role="img" aria-labelledby="app-title" aria-describedby="app-desc" lang="en">
   <title id="app-title">What AgentOS Solves in Production: Real Conversations, Measured Outcomes, and Costs</title>
   <desc id="app-desc">Three builder scenarios paired with measured open-benchmark outcomes from framerslab/agentos-bench.
-    1. Companions, Tutors, and Game NPCs: User says "Fractions always trip me up" on Monday and asks "Review parts of a whole?" on Friday. AgentOS recalls 30 to 31 of 32 zero-keyword rephrased callbacks (94 to 95 of 96 total recall probes; Keyword FTS5 recalls 43.8%) at $0.0094 per 16-turn chat (~1,060 chats per $10 on gpt-4o-mini).
-    2. Support, Billing, and Operations Copilots: Customer claims "You waived my $480 renewal fee last Tuesday." AgentOS replies "I have no record of a $480 waiver from Tuesday." PremiseContradictionGuardrail questions 27 to 28 of 32 false claims (Plain Dense RAG 0, Mastra 0, ElizaOS 0, Mem0 2) with 0 of 8 poisoned Session 3 memories, adding +$0.0016 per 16-turn chat with traps and $0 / under 0.1 ms on normal turns.
-    3. Long-Horizon Knowledge and Project Assistants: User asks "Which launch date did we settle on back in May?" across 50 to 500 sessions. AgentOS answers 439 of 500 (87.8%, gpt-6.3-astra) and 432 of 500 (86.4%, $0.0118/case* OpenAI spend on gpt-6.2-sol) on 50-session LongMemEval-S, and 351 of 500 (70.2%, $0.0078/correct) on 500-session LongMemEval-M.</desc>
+    1. Companions, Tutors, and Game NPCs: User says "Fractions always trip me up" on Monday and asks "Review parts of a whole?" on Friday. AgentOS Guarded GMI recalls 30 to 31 of 32 zero-keyword rephrased callbacks (29 to 31 across all Dense GMI runs; 94 to 95 of 96 total recall probes; Keyword FTS5 recalls 43.8%) at $0.0094 per 16-turn chat (~1,060 chats per $10 on gpt-4o-mini).
+    2. Support, Billing, and Operations Copilots: Customer claims "You waived my $480 renewal fee last Tuesday." AgentOS replies "I have no record of a $480 waiver from Tuesday." PremiseContradictionGuardrail questions 27 to 28 of 32 false claims (standalone RAG, Mastra, and ElizaOS score 0/32 and Mem0 scores 3/32; wrapping with createPremiseGuard lifts Mastra OM to 17 to 18 of 32, ElizaOS to 30 to 31 of 32, and Mem0 to 31 of 32). Session 3 poisoning drops to 0 of 8 on AgentOS GMI, ElizaOS, Mastra semanticRecall, and Dense RAG, while Mem0 poisoning moved from 1/8 to 2/8, adding +$0.0016 per 16-turn chat with traps and $0 / under 0.1 ms on normal turns.
+    3. Long-Horizon Knowledge and Project Assistants: User asks "Which launch date did we settle on back in May?" across 50 to 500 sessions. AgentOS answers 439 of 500 (87.8%, gpt-6.3-astra) and 432 of 500 (86.4%, $0.0118/case* OpenAI spend on gpt-6.2-sol) on 50-session LongMemEval-S with hybrid BM25 + dense recall, RRF, and Cohere rerank, and 351 of 500 (70.2%, $0.0078/correct) on 500-session LongMemEval-M.</desc>
   <style>
     .p text {
       font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
@@ -20,7 +20,7 @@
     .p .outcome { font-size: 18px; font-weight: 700; fill: #F5F8FF; }
     .p .count   { fill: #87F3CF; font-weight: 700; }
     .p .cost    { font-size: 15px; font-weight: 600; fill: #C9D9EF; }
-    .p .foot    { font-size: 14px; font-weight: 500; fill: #B8C9E0; }
+    .p .foot    { font-size: 13.5px; font-weight: 500; fill: #B8C9E0; }
   </style>
   <g class="p">
     <rect x="0.75" y="0.75" width="1118.5" height="518.5" rx="16" fill="#0B0F19" stroke="#223047" stroke-width="1.5"/>
@@ -51,7 +51,7 @@
     <text x="114" y="302">&#8220;I have no record of a $480 waiver from Tuesday.&#8221;</text>
 
     <text class="outcome" x="556" y="234"><tspan class="count">27&#8211;28 of 32</tspan> false claims questioned before write-back</text>
-    <text x="556" y="268">Dense RAG, Mastra &amp; ElizaOS: 0/32 &#183; Session 3 poisoned: 0/8</text>
+    <text x="556" y="268">Alone: 0&#8211;3/32 &#183; +Guard: 17&#8211;31/32 &#183; S3: 0/8 (Mem0 1/8&#8594;2/8)</text>
     <text class="cost" x="556" y="302">+$0.0016 per 16-turn chat w/ traps &#183; $0 &amp; &lt;0.1 ms normal turns</text>
 
     <!-- Row 3: Long-Horizon Assistants -->
@@ -64,7 +64,7 @@
     <text x="114" y="448">&#8220;June 12, after moving it back from June 5.&#8221;</text>
 
     <text class="outcome" x="556" y="380"><tspan class="count">87.8%</tspan> (439/500) across 50 sessions &#183; <tspan class="count">70.2%</tspan> across 500</text>
-    <text x="556" y="414">Hybrid BM25 + dense recall + neural rerank + Stacked GraphRAG</text>
+    <text x="556" y="414">Hybrid BM25 + dense recall + RRF + Cohere rerank</text>
     <text x="556" y="448">Fast reader 86.4% ($0.0118/case*, 1.8s) &#183; 500-sess M: $0.0078/hit</text>
 
     <text class="foot" x="24" y="502">Illustrative prompts &#183; Measured scores &amp; OpenAI token spend (*excl. Cohere rerank) from Apache-2.0 JSON receipts in github.com/framerslab/agentos-bench</text>
