@@ -5,25 +5,27 @@
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { namedUser, type OwnedKind } from './conversationOwner.js';
 
-/** How many owners a process remembers. Without storage nothing else holds them, and the oldest are let go. */
+/** How many owners a process remembers when there is no database to hold them. The oldest are let go. */
 const MAX_REMEMBERED = 10_000;
 
 export class OwnerRecords {
-  /** Owners read or recorded here. A recorded owner does not change, so one is read from storage once. */
+  /** The owners recorded here while there is no database. */
   private readonly remembered = new Map<string, string>();
 
   /** @param stored - The database and table the records are kept in; left out, they last as long as this object. */
   constructor(private readonly stored?: { adapter: StorageAdapter; table: string }) {}
 
-  /** The owner, or undefined while no named user has opened it. */
+  /**
+   * The owner, or undefined while no named user has opened it. A database is asked every time: another process can
+   * have deleted what was owned, and somebody else opened its id since.
+   */
   async ownerOf(kind: OwnedKind, id: string): Promise<string | undefined> {
-    const remembered = this.remembered.get(`${kind}:${id}`);
-    if (remembered !== undefined || !this.stored) return remembered;
+    if (!this.stored) return this.remembered.get(`${kind}:${id}`);
     const row = await this.stored.adapter.get<{ user_id: string }>(
       `SELECT user_id FROM ${this.stored.table} WHERE kind = ? AND id = ?`,
       [kind, id],
     );
-    return row ? this.remember(kind, id, row.user_id) : undefined;
+    return row?.user_id;
   }
 
   /**
@@ -34,7 +36,7 @@ export class OwnerRecords {
     const owner = await this.ownerOf(kind, id);
     const caller = namedUser(userId);
     if (owner !== undefined || caller === undefined) return owner;
-    if (!this.stored) return this.remember(kind, id, caller);
+    if (!this.stored) return this.remember(`${kind}:${id}`, caller);
     await this.stored.adapter.run(
       `INSERT INTO ${this.stored.table} (kind, id, user_id, claimed_at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, id) DO NOTHING`,
       [kind, id, caller, Date.now()],
@@ -48,9 +50,8 @@ export class OwnerRecords {
     await this.stored?.adapter.run(`DELETE FROM ${this.stored.table} WHERE kind = ? AND id = ?`, [kind, id]);
   }
 
-  /** Keeps the first owner remembered: another turn can have recorded one while this one waited. */
-  private remember(kind: OwnedKind, id: string, owner: string): string {
-    const key = `${kind}:${id}`;
+  /** Keeps the first owner: another turn can have recorded one while this one waited. */
+  private remember(key: string, owner: string): string {
     const first = this.remembered.get(key);
     if (first !== undefined) return first;
     if (this.remembered.size >= MAX_REMEMBERED) this.remembered.delete(this.remembered.keys().next().value!);

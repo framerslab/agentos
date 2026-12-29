@@ -19,7 +19,7 @@ import { GMIError, GMIErrorCode } from '../utils/errors.js';
 import { createLogger } from '../logging/index.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../storage/tableInitialization.js';
-import { isOwner, notTheOwner, type OwnedKind } from './conversationOwner.js';
+import { isOwner, namedUser, notTheOwner, type OwnedKind } from './conversationOwner.js';
 import { OwnerRecords } from './OwnerRecords.js';
 import {
   ConversationTableConflictError,
@@ -204,6 +204,7 @@ export class ConversationManager {
 
     this.utilityAIService = utilityAIService;
     this.storageAdapter = this.config.persistenceEnabled ? storageAdapter : undefined;
+    this.owners = new OwnerRecords();
 
     if (this.config.persistenceEnabled && !this.storageAdapter) {
       console.warn(`ConversationManager (ID: ${this.managerId}): Persistence is enabled in config, but no StorageAdapter was provided. Persistence will be effectively disabled.`);
@@ -370,10 +371,14 @@ export class ConversationManager {
    */
   public async assertConversationAccess(conversationId: string, userId: string): Promise<void> {
     if (this.sharedConversationsAllowed) return;
+    const recorded = await this.owners.ownerOf('conversation', conversationId);
+    this.assertCallerOwns(recorded, userId);
     const active = this.activeConversations.get(conversationId);
-    if (active) this.assertCallerOwns(active.userId, userId);
-    this.assertCallerOwns(await this.owners.ownerOf('conversation', conversationId), userId);
-    if (active || !this.config?.persistenceEnabled || !this.storageAdapter) return;
+    // A copy in memory that names somebody other than the record is of a conversation another process deleted: its id
+    // is the recorded owner's now, and the copy is not saved over theirs.
+    if (active && namedUser(recorded) && !isOwner(active.userId, recorded)) this.activeConversations.delete(conversationId);
+    else if (active) return this.assertCallerOwns(active.userId, userId);
+    if (!this.config?.persistenceEnabled || !this.storageAdapter) return;
     // A conversation an earlier version stored has its owner on its own row alone.
     const row = await this.storageAdapter.get<{ user_id: string | null }>(
       `SELECT user_id FROM ${this.tables.conversations} WHERE id = ?`,

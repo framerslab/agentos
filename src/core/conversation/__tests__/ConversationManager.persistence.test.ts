@@ -240,6 +240,35 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
       expect(await (await managerOn(db)).getConversation('conv-gone')).toBeNull();
     });
 
+    it("gives a deleted conversation's id to whoever opens it next, for every manager on the database", async () => {
+      const { db } = await open();
+      const [first, second] = [await managerOn(db), await managerOn(db)];
+      const hers = await first.getOrCreateConversationContext('conv-reused', 'alice');
+      hers.addMessage({ role: MessageRole.USER, content: 'her words' });
+      await first.saveConversation(hers);
+      // The second manager has read the owner and holds the conversation in memory.
+      expect((await second.getOrCreateConversationContext('conv-reused', 'alice')).getAllMessages()).toHaveLength(1);
+
+      await first.deleteConversation('conv-reused');
+      const his = await first.getOrCreateConversationContext('conv-reused', 'bob');
+      his.addMessage({ role: MessageRole.USER, content: 'his words' });
+      await first.saveConversation(his);
+
+      expect(await second.recordedOwner('conv-reused')).toBe('bob');
+      await expect(second.assertConversationAccess('conv-reused', 'alice')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
+      const seen = await second.getOrCreateConversationContext('conv-reused', 'bob');
+      expect(seen.getAllMessages().map((message) => message.content)).toEqual(['his words']);
+    });
+
+    it('keeps no owner of the database it was on before, once started again without one', async () => {
+      const { db } = await open();
+      const manager = await managerOn(db);
+      await manager.claimSession('sess-before', 'alice');
+      await manager.initialize({ persistenceEnabled: false });
+      await manager.claimSession('sess-before', 'bob');
+      expect(await db.get<{ user_id: string }>("SELECT user_id FROM conversation_owners WHERE kind = 'session' AND id = 'sess-before'")).toMatchObject({ user_id: 'alice' });
+    });
+
     it('gives a conversation and a session to the first named user, for every manager on the database', async () => {
       const { db } = await open();
       const denied = { code: GMIErrorCode.PERMISSION_DENIED };
@@ -248,7 +277,10 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
       // Both come first, at once, each to a manager of their own.
       const opened = await Promise.allSettled(managers.map((manager, i) => manager.getOrCreateConversationContext('conv-own', users[i])));
       const sessions = await Promise.allSettled(managers.map((manager, i) => manager.claimSession('sess-own', users[i])));
-      for (const outcomes of [opened, sessions]) expect(outcomes.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+      for (const outcomes of [opened, sessions]) {
+        expect(outcomes.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+        expect(outcomes.find(({ status }) => status === 'rejected')).toMatchObject({ reason: denied });
+      }
       const owner = users[opened.findIndex(({ status }) => status === 'fulfilled')];
       const sessionOwner = users[sessions.findIndex(({ status }) => status === 'fulfilled')];
 

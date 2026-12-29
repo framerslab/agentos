@@ -189,6 +189,24 @@ describe("another user's conversation on the full runtime", () => {
     await refused(second, { userId: 'bob', sessionId: 's-one', conversationId: 'c-2' });
   });
 
+  it('is not handed to the next owner of its id by a runtime that still holds it', async () => {
+    const adapter = await openStore();
+    const [first, second] = [await boot({ adapter }), await boot({ adapter })];
+    await served(first, aliceTurn);
+    await served(second, { ...aliceTurn, textInput: 'What is it?' });
+    expect(requests.at(-1)).toContain(SECRET);
+
+    await first.getConversationManager().deleteConversation('c-1');
+    const bobTurn = { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' };
+    await served(first, bobTurn);
+
+    expect(JSON.stringify((await second.getConversationHistory('c-1', 'bob'))?.getAllMessages() ?? [])).not.toContain(SECRET);
+    expect(await second.getConversationHistory('c-1', 'alice')).toBeNull();
+    await refused(second, aliceTurn);
+    await served(second, bobTurn);
+    expect(requests.at(-1)).not.toContain(SECRET);
+  });
+
   it('is read by no guard, and a request whose owner cannot be read is refused as well', async () => {
     const evaluateInput = vi.fn(async () => ({ action: GuardrailAction.ALLOW }));
     const runtime = await boot({ guard: { evaluateInput } as unknown as IGuardrailService });
