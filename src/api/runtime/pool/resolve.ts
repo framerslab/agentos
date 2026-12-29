@@ -7,7 +7,7 @@
  */
 import { PROVIDER_DEFAULTS, isBinaryOnPathCached } from '../provider-defaults.js';
 import { getDefaultProvider } from '../global-default.js';
-import { baseUrlIfSet, knownProviderPrefixOf, providerEnvVars, resolveProvider } from '../../model.js';
+import { baseUrlIfSet, knownProviderPrefixOf, providerEnvVars, resolveBF16SlashModel, resolveProvider } from '../../model.js';
 import { providerHealthKey, type ProviderCredentials } from '../providerHealthKey.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import type { AgencyOptions } from '../../types.js';
@@ -19,7 +19,7 @@ import type { AgencyOptions } from '../../types.js';
  * builds, has neither a default model nor a key variable, and is left out.
  */
 export const TEXT_PROVIDER_IDS: ReadonlySet<string> = new Set([
-  'openai', 'openrouter', 'requesty', 'opper', 'ollama', 'anthropic', 'groq', 'together', 'mistral', 'xai', 'venice', 'gemini', 'claude-code-cli', 'gemini-cli',
+  'openai', 'openrouter', 'requesty', 'opper', 'ollama', 'anthropic', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'gemini', 'claude-code-cli', 'gemini-cli',
 ]);
 const CLI_BINARY: Record<string, string> = { 'claude-code-cli': 'claude', 'gemini-cli': 'gemini' };
 const nonEmpty = (v: string | undefined): string | undefined => (v && v.length > 0 ? v : undefined);
@@ -33,14 +33,19 @@ const nonEmpty = (v: string | undefined): string | undefined => (v && v.length >
  */
 export function agencyProviderOf(agency: AgencyOptions): string | undefined {
   const prefix = agency.provider === 'ollama' ? undefined : knownProviderPrefixOf(agency.model);
-  return prefix ?? agency.provider;
+  if (prefix) return prefix;
+  const bf16Slash = resolveBF16SlashModel(agency.model, agency.provider);
+  if (bf16Slash) return bf16Slash.providerId;
+  return agency.provider;
 }
 
 /** The agency-level model with a known provider prefix stripped; never split under `provider: 'ollama'`. */
 export function agencyModelOf(agency: AgencyOptions): string | undefined {
   if (!agency.model) return undefined;
   const prefix = agency.provider === 'ollama' ? undefined : knownProviderPrefixOf(agency.model);
-  return prefix ? agency.model.slice(prefix.length + 1) : agency.model;
+  if (prefix) return agency.model.slice(prefix.length + 1);
+  const bf16Slash = resolveBF16SlashModel(agency.model, agency.provider);
+  return bf16Slash ? bf16Slash.modelId : agency.model;
 }
 
 /** What the resolver reads from one seat, pool entry, hop or chair. */
@@ -88,9 +93,12 @@ export function resolveSeatCredentials(input: ResolveInput, agency: AgencyOption
     return { ok: false, reason: `model "${input.model}" names provider "${prefix}" while provider is "${input.provider}"` };
   }
   const agencyProvider = agencyProviderOf(agency);
-  const provider = input.provider ?? prefix ?? agencyProvider;
+  const bf16Slash = !prefix ? resolveBF16SlashModel(input.model, input.provider) : undefined;
+  const provider = input.provider ?? prefix ?? bf16Slash?.providerId ?? agencyProvider;
   if (!provider) return { ok: false, reason: 'no provider' };
-  const ownModel = input.model ? (prefix ? input.model.slice(prefix.length + 1) : input.model) : undefined;
+  const ownModel = input.model
+    ? (prefix ? input.model.slice(prefix.length + 1) : bf16Slash ? bf16Slash.modelId : input.model)
+    : undefined;
   const model = ownModel ?? (provider === agencyProvider ? agencyModelOf(agency) : undefined) ?? PROVIDER_DEFAULTS[provider]?.text;
   if (!model) return { ok: false, reason: 'no model' };
   const onAgencyProvider = input.inherits && provider === agencyProvider;

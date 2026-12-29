@@ -2023,6 +2023,7 @@ const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; envKey: string; cap
   { provider: 'mistral', envKey: 'MISTRAL_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
   { provider: 'xai', envKey: 'XAI_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
   { provider: 'venice', envKey: 'VENICE_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
+  { provider: 'bf16', envKey: 'BF16_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'] },
   { provider: 'requesty', envKey: 'REQUESTY_API_KEY', capabilities: [] },
   { provider: 'minimax', envKey: 'MINIMAX_API_KEY', capabilities: ['chat', 'tool_use', 'vision_input'] },
 ];
@@ -2053,7 +2054,7 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  *    1024 tokens of output headroom)
  * 5. Groq (`GROQ_API_KEY`), 6. Together (`TOGETHER_API_KEY`), 7. Mistral
  *    (`MISTRAL_API_KEY`), 8. xAI (`XAI_API_KEY`), 9. Venice (`VENICE_API_KEY`),
- *    10. Requesty (`REQUESTY_API_KEY`) and 11. MiniMax (`MINIMAX_API_KEY`), each
+ *    10. bf16 (`BF16_API_KEY`), 11. Requesty (`REQUESTY_API_KEY`) and 12. MiniMax (`MINIMAX_API_KEY`), each
  *    on its provider's default text model in {@link PROVIDER_DEFAULTS}
  *
  * The providers configured by a base URL or a binary on `PATH` (Ollama,
@@ -2429,7 +2430,7 @@ function fallbackEntryRoute(
 }
 
 /** Gateways that name a vendor's model `vendor/model`, as OpenRouter names Claude `anthropic/claude-sonnet-4-6`. */
-const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty']);
+const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty', 'bf16']);
 
 /** A snapshot's release-date suffix (Anthropic's `-20251001`), which OpenRouter's slugs drop. */
 const RELEASE_DATE_SUFFIX = /-\d{8}$/;
@@ -2463,7 +2464,14 @@ function exclusionSpellings(id: string): string[] {
   } else {
     const slash = id.includes(':') ? -1 : id.indexOf('/');
     if (slash > 0 && Object.prototype.hasOwnProperty.call(PROVIDER_DEFAULTS, id.slice(0, slash))) {
-      spellings.push(id.slice(slash + 1));
+      const prefix = id.slice(0, slash);
+      const rest = id.slice(slash + 1);
+      // Native bf16 smart-router slugs (`bf16/auto`) are not a vendor prefix
+      // wrapping another model id; leave them intact so excluding `bf16/auto`
+      // never excludes another provider's `auto` slug.
+      if (prefix !== 'bf16' || rest.includes('/')) {
+        spellings.push(rest);
+      }
     }
   }
   return [...spellings, ...spellings.map(claudeVersionInDashes)];
@@ -2498,7 +2506,10 @@ function legMatchIds(
   add(resolvedModel);
   add(sentAs.model);
   const slash = sentAs.model?.indexOf('/') ?? -1;
-  if (VENDOR_SLUG_GATEWAYS.has(sentAs.provider) && slash > 0) add(sentAs.model!.slice(slash + 1));
+  if (VENDOR_SLUG_GATEWAYS.has(sentAs.provider) && slash > 0) {
+    const vendorPrefix = sentAs.model!.slice(0, slash);
+    if (vendorPrefix !== sentAs.provider) add(sentAs.model!.slice(slash + 1));
+  }
   return ids;
 }
 

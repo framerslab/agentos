@@ -126,12 +126,13 @@ When no provider is explicitly configured, AgentOS probes in this order:
 7. mistral         → MISTRAL_API_KEY
 8. xai             → XAI_API_KEY
 9. venice          → VENICE_API_KEY
-10. requesty       → REQUESTY_API_KEY
-11. minimax        → MINIMAX_API_KEY (text)
-12. opper          → OPPER_API_KEY
-13. claude-code-cli → `which claude` (PATH detection)
-14. gemini-cli     → `which gemini` (PATH detection)
-15. ollama         → OLLAMA_BASE_URL
+10. bf16           → BF16_API_KEY
+11. requesty       → REQUESTY_API_KEY
+12. minimax        → MINIMAX_API_KEY (text)
+13. opper          → OPPER_API_KEY
+14. claude-code-cli → `which claude` (PATH detection)
+15. gemini-cli     → `which gemini` (PATH detection)
+16. ollama         → OLLAMA_BASE_URL
 ```
 
 API-key providers take priority (explicitly configured). CLI providers come next. Ollama is last (local/free). For an image, MiniMax comes after the other image providers.
