@@ -33,6 +33,7 @@ import type {
   ScoredMemoryTrace,
 } from '../../core/types.js';
 import type { PADState } from '../../core/config.js';
+import type { ScoringWeights } from '../../core/decay/RetrievalPriorityScorer.js';
 import type { FactStore } from '../fact-graph/FactStore.js';
 import type { Fact } from '../fact-graph/types.js';
 import { PREDICATE_SCHEMA, hashPredicate, hashSubject } from '../fact-graph/canonicalization.js';
@@ -205,6 +206,13 @@ export interface HybridRetrieveOptions {
    * resolves to `isHistoricalPriorQuery(query)`.
    */
   includeSuperseded?: boolean;
+  /** Optional 6-signal retrieval weight overrides forwarded to dense `query` and sparse `scoreForRecall`. */
+  scoringWeights?: Partial<ScoringWeights>;
+  /**
+   * Disable emotional congruence bias during cognitive scoring. When omitted,
+   * defaults to `true` when `mood.valence === 0 && mood.arousal === 0 && mood.dominance === 0`.
+   */
+  neutralMood?: boolean;
 }
 
 /** Diagnostics reported for sparse-only BM25 hydration and reserve placement. */
@@ -275,7 +283,11 @@ interface StoreLookupAccess {
   scoreForRecall?: (
     traces: readonly MemoryTrace[],
     currentMood: PADState,
-    opts?: { now?: number },
+    opts?: {
+      now?: number;
+      neutralMood?: boolean;
+      scoringWeights?: Partial<ScoringWeights>;
+    },
   ) => ScoredMemoryTrace[];
 }
 
@@ -691,9 +703,17 @@ export class HybridRetriever {
     // Step 1: Raw fast retrieval (0 LLM calls). BM25 always runs on the raw query.
     const factGraphTraces = this.factStore ? this.buildFactGraphTraces(query, scope) : [];
 
+    const resolvedNeutralMood =
+      options.neutralMood ??
+      (mood.valence === 0 && mood.arousal === 0 && mood.dominance === 0);
+
     const denseQueryOpts: CognitiveRetrievalOptions & { includeSuperseded?: boolean } = {
       topK: overFetchTopK,
       scopes: [scope],
+      neutralMood: resolvedNeutralMood,
+      ...(options.scoringWeights !== undefined
+        ? { scoringWeights: options.scoringWeights }
+        : {}),
       ...(options.at !== undefined ? { at: options.at } : {}),
       ...(options.includeSuperseded !== undefined || includeSuperseded
         ? { includeSuperseded }
@@ -910,7 +930,13 @@ export class HybridRetriever {
             this.memoryStore,
             eligibleRaw,
             mood,
-            options.at !== undefined ? { now: options.at } : {},
+            {
+              neutralMood: resolvedNeutralMood,
+              ...(options.scoringWeights !== undefined
+                ? { scoringWeights: options.scoringWeights }
+                : {}),
+              ...(options.at !== undefined ? { now: options.at } : {}),
+            },
           );
           const scoredById = new Map(scored.map((s) => [s.id, cloneScoredTrace(s)]));
           for (const raw of eligibleRaw) {
@@ -1348,18 +1374,31 @@ export class HybridRetriever {
   ): ScoredMemoryTrace[] {
     const seen = new Set<string>();
     const out: ScoredMemoryTrace[] = [];
+    let prevScore = 1;
     for (const fg of factGraphTraces) {
       if (!seen.has(fg.id)) {
         seen.add(fg.id);
-        out.push(cloneScoredTrace(fg));
+        const cloned = cloneScoredTrace(fg);
+        cloned.retrievalScore = Math.max(0, Math.min(1, cloned.retrievalScore ?? 1));
+        prevScore = Math.min(prevScore, cloned.retrievalScore);
+        out.push(cloned);
       }
     }
+    const bestRrf = merged[0]?.score ?? 0;
     for (const m of merged) {
       if (seen.has(m.id)) continue;
       const trace = candidateById.get(m.id);
       if (trace) {
         seen.add(trace.id);
-        out.push(trace);
+        const cloned = cloneScoredTrace(trace);
+        const normRrf = bestRrf > 0 ? Math.max(0, Math.min(1, m.score / bestRrf)) : 0;
+        const rawScore =
+          this.rerankBlendBase === 'rrf-normalized'
+            ? normRrf
+            : Math.max(cloned.retrievalScore ?? 0, normRrf);
+        cloned.retrievalScore = Math.min(prevScore, Math.max(0, Math.min(1, rawScore)));
+        prevScore = cloned.retrievalScore;
+        out.push(cloned);
       }
     }
     return out;

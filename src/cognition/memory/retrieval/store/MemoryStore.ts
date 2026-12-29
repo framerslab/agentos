@@ -10,7 +10,9 @@
  * @module agentos/memory/store/MemoryStore
  */
 
-import { onBarrierEnd } from './barrierSpan.js';
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { activeTransactionOf, runWithSavepoint } from './adapterTransactionLock.js';
+import { heldBarrier, onBarrierEnd, runInBarrierSavepoint } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IVectorStore,
@@ -235,6 +237,22 @@ export interface ApplySupersessionResult {
     | 'winner_superseded'
     | 'content_changed';
 }
+
+/** Options for {@link MemoryStore.storeBatch}. */
+export interface StoreBatchOptions {
+  /** Maximum texts sent per `embeddingManager.generateEmbeddings` request. @default 64 */
+  batchSize?: number;
+  /**
+   * Skip recording episodic memory copies in `knowledgeGraph` (`knowledge_nodes`).
+   * Avoids redundant Float32 embedding BLOB duplication during bulk history ingestion
+   * when `enableGraphActivation` is false.
+   * @default false
+   */
+  skipGraphCopy?: boolean;
+}
+
+/** Maximum rows per multi-row `INSERT ... ON CONFLICT` statement (`40 * 14 = 560 < 999` SQLite bind limit). */
+const STORE_BATCH_SQL_ROW_CHUNK = 40;
 
 /** The reinforcement interval a trace loads with when none was persisted: one hour. */
 const DEFAULT_REINFORCEMENT_INTERVAL_MS = 3_600_000;
@@ -1454,6 +1472,68 @@ async function withTraceOperation<T>(
       coordinator.operations.get(traceId) === operationState
     ) {
       coordinator.operations.delete(traceId);
+    }
+    compactNamespaceCoordinator(namespace, coordinator);
+  }
+}
+
+/**
+ * Acquire normal trace-operation slots for a sorted list of unique `traceIds` without recursive stack frames,
+ * preventing deadlocks across concurrent multi-trace operations while respecting pending delete fences.
+ */
+async function withBatchTraceOperations<T>(
+  namespace: object,
+  sortedUniqueTraceIds: readonly string[],
+  operation: (isDeletePendingFor: (traceId: string) => boolean) => Promise<T>,
+): Promise<T> {
+  const coordinator = getNamespaceCoordinator(namespace);
+  const acquired: Array<{
+    traceId: string;
+    state: TraceOperationState;
+    release: (() => void) | undefined;
+  }> = [];
+
+  try {
+    for (const traceId of sortedUniqueTraceIds) {
+      let state = coordinator.operations.get(traceId);
+      if (!state) {
+        state = { tail: Promise.resolve(), pending: 0, pendingDeletes: 0 };
+        coordinator.operations.set(traceId, state);
+      }
+      const operationState = state;
+      const blockedByDelete = operationState.pendingDeletes > 0;
+      const previous = operationState.tail;
+      let release: (() => void) | undefined;
+      const completion = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      operationState.tail = previous.then(
+        () => completion,
+        () => completion,
+      );
+      operationState.pending += 1;
+      coordinator.pendingOperations += 1;
+      acquired.push({ traceId, state: operationState, release });
+
+      await previous.catch(() => undefined);
+      if (blockedByDelete || operationState.pendingDeletes > 0) {
+        throw new Error('MemoryStore.storeBatch: trace deletion is already in progress');
+      }
+    }
+
+    const stateById = new Map<string, TraceOperationState>(
+      acquired.map((entry) => [entry.traceId, entry.state]),
+    );
+    return await operation((traceId: string) => (stateById.get(traceId)?.pendingDeletes ?? 0) > 0);
+  } finally {
+    for (let i = acquired.length - 1; i >= 0; i--) {
+      const { traceId, state, release } = acquired[i];
+      state.pending -= 1;
+      coordinator.pendingOperations -= 1;
+      release?.();
+      if (state.pending === 0 && coordinator.operations.get(traceId) === state) {
+        coordinator.operations.delete(traceId);
+      }
     }
     compactNamespaceCoordinator(namespace, coordinator);
   }
@@ -3098,6 +3178,333 @@ export class MemoryStore {
         }
       },
     );
+  }
+
+  /**
+   * Store a batch of memory traces with chunked pre-transaction embedding generation,
+   * per-collection batched vector upserts, and a single atomic Brain transaction +
+   * single full-text index rebuild (`1` FTS sync instead of `2N` per-row queries).
+   */
+  async storeBatch(traces: readonly MemoryTrace[], options?: StoreBatchOptions): Promise<void> {
+    this.beginOperation();
+    if (traces.length === 0) return;
+
+    if (this.mindRowsOnly) {
+      for (const trace of traces) {
+        const refused = mindFilingRefusal(trace.scope, trace.scopeId, trace.filing);
+        if (refused) throw new Error(`MemoryStore.storeBatch: ${refused}`);
+      }
+    }
+
+    const rawBatchSize = options?.batchSize;
+    const batchSize =
+      typeof rawBatchSize === 'number' && Number.isFinite(rawBatchSize) && rawBatchSize >= 1
+        ? Math.floor(rawBatchSize)
+        : 64;
+    const skipGraphCopy = options?.skipGraphCopy === true;
+
+    // Deduplicate identical trace IDs within the batch (last-write-wins, matching sequential
+    // store() semantics and preventing Postgres multi-row ON CONFLICT duplicate-target errors).
+    const dedupedById = new Map<string, MemoryTrace>();
+    for (const trace of traces) {
+      dedupedById.set(trace.id, trace);
+    }
+    const uniqueTraces = [...dedupedById.values()];
+
+    // Pre-compute embeddings in chunks of `batchSize` OUTSIDE any SQLite/Postgres transaction,
+    // reusing prepared embeddings and deduplicating identical texts across the batch.
+    const embeddingByText = new Map<string, number[]>();
+    const textsToEmbed: string[] = [];
+    const seenMissingTexts = new Set<string>();
+
+    for (const trace of uniqueTraces) {
+      if (embeddingByText.has(trace.content)) continue;
+      const prepared = this.preparedEmbeddings.get(trace.content)?.embedding;
+      if (isUsableEmbedding(prepared)) {
+        embeddingByText.set(trace.content, prepared);
+      } else if (!seenMissingTexts.has(trace.content)) {
+        seenMissingTexts.add(trace.content);
+        textsToEmbed.push(trace.content);
+      }
+    }
+
+    for (let offset = 0; offset < textsToEmbed.length; offset += batchSize) {
+      const chunkTexts = textsToEmbed.slice(offset, offset + batchSize);
+      const response = await this.config.embeddingManager.generateEmbeddings({
+        texts: chunkTexts,
+      });
+      const returned = response?.embeddings ?? [];
+      for (let i = 0; i < chunkTexts.length; i++) {
+        const emb = returned[i];
+        if (!isUsableEmbedding(emb)) {
+          const failingTrace = uniqueTraces.find((t) => t.content === chunkTexts[i]);
+          throw new Error(
+            `MemoryStore.storeBatch: refusing to persist an empty embedding vector for trace ${failingTrace?.id ?? 'unknown'} ` +
+              `(the embedding manager returned no vector for its content); a zero-vector would corrupt recall.`,
+          );
+        }
+        embeddingByText.set(chunkTexts[i], emb);
+      }
+    }
+
+    const namespace = this.coordinationNamespace;
+    const brain = this.brain;
+    const sortedTraceIds = uniqueTraces
+      .map((t) => t.id)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    await withBatchTraceOperations(namespace, sortedTraceIds, async (isDeletePendingFor) => {
+      const activeUpdatedAt = Date.now();
+
+      // Group vector documents by collection so each collection is checked and upserted once.
+      const docsByCollection = new Map<string, VectorDocument[]>();
+      for (const trace of uniqueTraces) {
+        const embedding = embeddingByText.get(trace.content)!;
+        const activeTrace: MemoryTrace = {
+          ...trace,
+          isActive: true,
+          updatedAt: activeUpdatedAt,
+        };
+        const collection = collectionName(
+          this.config.collectionPrefix,
+          trace.scope,
+          trace.scopeId,
+        );
+        let bucket = docsByCollection.get(collection);
+        if (!bucket) {
+          bucket = [];
+          docsByCollection.set(collection, bucket);
+        }
+        bucket.push({
+          id: trace.id,
+          textContent: trace.content,
+          embedding,
+          metadata: traceToMetadata(activeTrace, this.persistsAccessState),
+        });
+      }
+
+      for (const [collection, docs] of docsByCollection) {
+        try {
+          const exists = this.config.vectorStore.collectionExists
+            ? await this.config.vectorStore.collectionExists(collection)
+            : true;
+          if (!exists) {
+            await this.config.vectorStore.createCollection?.(
+              collection,
+              this.config.embeddingDimension ?? docs[0].embedding.length,
+              { overwriteIfExists: false },
+            );
+          }
+        } catch {
+          // Some providers auto-create collections or do not expose existence checks reliably.
+        }
+
+        const upsertResult = await this.config.vectorStore.upsert(collection, docs);
+        if ((upsertResult?.failedCount ?? 0) > 0) {
+          throw new Error(
+            `MemoryStore.storeBatch: vector provider rejected batch for collection ${collection}; ` +
+              `${upsertResult.failedCount} document write failed`,
+          );
+        }
+      }
+
+      if (brain) {
+        const orderedTraces = [...uniqueTraces].sort((a, b) =>
+          a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+        );
+        const isPg = brain.features.dialect.name === 'postgres';
+
+        const writeAll = async (trx: StorageAdapter): Promise<void> => {
+          // Probe previously-held IDs on SQLite so revived rows move to fresh rowids
+          // before the single FTS5 rebuild at the end of the batch.
+          const revivedIds = new Set<string>();
+          if (!isPg) {
+            for (let offset = 0; offset < orderedTraces.length; offset += 400) {
+              const idChunk = orderedTraces.slice(offset, offset + 400).map((t) => t.id);
+              const placeholders = idChunk.map(() => '?').join(', ');
+              const heldRows = await trx.all<{ id: string }>(
+                `SELECT id FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`,
+                [brain.brainId, ...idChunk],
+              );
+              for (const row of heldRows) {
+                revivedIds.add(row.id);
+              }
+            }
+          }
+
+          const rowPlaceholder = isPg
+            ? '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)'
+            : '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)';
+          const columnsSql = isPg
+            ? 'brain_id, id, type, scope, content, embedding, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id, _tsv'
+            : 'brain_id, id, type, scope, content, embedding, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id';
+
+          for (let offset = 0; offset < orderedTraces.length; offset += STORE_BATCH_SQL_ROW_CHUNK) {
+            const chunk = orderedTraces.slice(offset, offset + STORE_BATCH_SQL_ROW_CHUNK);
+            const valuesSql = chunk.map(() => rowPlaceholder).join(', ');
+            const params: unknown[] = [];
+
+            for (const trace of chunk) {
+              const embedding = embeddingByText.get(trace.content)!;
+              const storedMetadata: Record<string, unknown> = {
+                scopeId: trace.scopeId,
+                provenance: trace.provenance,
+                entities: trace.entities,
+                stability: trace.stability,
+                importance: trace.importance,
+                associatedTraceIds: trace.associatedTraceIds,
+                structuredData: trace.structuredData,
+                turnUserId: trace.turnUserId,
+                policy: trace.policy,
+                ...filingMetadataOf(trace),
+              };
+              writeSupersessionFieldsToMetadata(storedMetadata, {
+                supersededBy: trace.supersededBy,
+                supersededAt: trace.supersededAt,
+                supersededSlots: trace.supersededSlots,
+                supersedes: trace.supersedes,
+                supersededSlotLinks: trace.supersededSlotLinks,
+                factSlots: trace.factSlots,
+              });
+              params.push(
+                brain.brainId,
+                trace.id,
+                trace.type,
+                trace.scope,
+                trace.content,
+                embeddingToBlob(embedding),
+                trace.encodingStrength,
+                trace.createdAt,
+                trace.lastAccessedAt,
+                trace.retrievalCount,
+                JSON.stringify(trace.tags),
+                JSON.stringify(trace.emotionalContext),
+                JSON.stringify(
+                  this.persistsAccessState
+                    ? withPersistedDecayState(storedMetadata, decayStateOf(trace))
+                    : storedMetadata,
+                ),
+                trace.scopeId ?? '',
+              );
+            }
+
+            const result = await trx.run(
+              `INSERT INTO ${brain.tables.memory_traces}
+                 (${columnsSql})
+               VALUES ${valuesSql}
+               ON CONFLICT (brain_id, id) DO UPDATE SET
+                 type = excluded.type,
+                 scope = excluded.scope,
+                 content = excluded.content,
+                 embedding = excluded.embedding,
+                 strength = excluded.strength,
+                 created_at = excluded.created_at,
+                 last_accessed = excluded.last_accessed,
+                 retrieval_count = excluded.retrieval_count,
+                 tags = excluded.tags,
+                 emotions = excluded.emotions,
+                 metadata = excluded.metadata,
+                 deleted = 0,
+                 scope_id = excluded.scope_id${isPg ? ', _tsv = NULL' : ''}`,
+              params,
+            );
+            if (result.changes === 0) {
+              throw new Error('durable write affected no rows');
+            }
+          }
+
+          if (!isPg && revivedIds.size > 0) {
+            for (const revivedId of revivedIds) {
+              await trx.run(
+                `UPDATE ${brain.tables.memory_traces}
+                    SET rowid = (SELECT max(rowid) + 1 FROM ${brain.tables.memory_traces})
+                  WHERE brain_id = ? AND id = ?`,
+                [brain.brainId, revivedId],
+              );
+            }
+          }
+
+          // Run ONE full-text index rebuild/fill at the end of the batch instead of 2N per-row FTS syncs.
+          if (isPg) {
+            const rebuild = brain.fullTextRebuild();
+            await trx.run(rebuild.sql, rebuild.params);
+          } else {
+            try {
+              const rebuild = brain.fullTextRebuild();
+              await trx.run(rebuild.sql, rebuild.params);
+            } catch (ftsError) {
+              const message = ftsError instanceof Error ? ftsError.message : String(ftsError);
+              if (!fullTextIndexMissing(message, brain.tables.memory_traces_fts)) {
+                console.warn(`[MemoryStore] full-text index batch rebuild failed: ${message}`);
+              }
+            }
+          }
+        };
+
+        try {
+          const adapter = brain.adapter;
+          if (!adapter) {
+            await brain.transaction(writeAll);
+          } else if (heldBarrier(adapter)) {
+            await runInBarrierSavepoint(adapter, writeAll);
+          } else {
+            const activeTrx = activeTransactionOf(adapter);
+            if (activeTrx) {
+              await runWithSavepoint(activeTrx, writeAll);
+            } else {
+              await brain.transaction(writeAll);
+            }
+          }
+        } catch {
+          for (const trace of traces) {
+            trace.isActive = false;
+            markTraceDeleted(namespace, trace.id, false);
+          }
+          throw new Error('MemoryStore.storeBatch: durable trace write failed');
+        }
+
+        for (const trace of uniqueTraces) {
+          syncedDecayStates.set(trace, decayStateOf(trace));
+          this.rowSeen.set(
+            trace,
+            seenRowOf(
+              trace,
+              {
+                policy: isTrustPolicy(trace.policy) ? trace.policy : undefined,
+                provenance: isStoredProvenance(trace.provenance) ? trace.provenance : undefined,
+              },
+              supersessionDigestOfTrace(trace),
+            ),
+          );
+        }
+      }
+
+      for (const trace of traces) {
+        trace.isActive = true;
+        trace.updatedAt = activeUpdatedAt;
+      }
+
+      for (const trace of uniqueTraces) {
+        const embedding = embeddingByText.get(trace.content)!;
+        if (!skipGraphCopy) {
+          await this.recordGraphCopy(trace, embedding);
+        }
+        if (this.config.enableGraphActivation) {
+          await this.ingestEntityGraph(trace);
+        }
+        this.cacheTrace(trace);
+        this.embeddingCache.set(trace.id, embedding);
+        this.registerScope(trace.scope, trace.scopeId);
+        if (!isDeletePendingFor(trace.id)) {
+          await reviveTrace(
+            namespace,
+            trace,
+            embedding,
+            this.coordinationTarget,
+          );
+        }
+      }
+    });
   }
 
   private async storeWithTraceLock(
