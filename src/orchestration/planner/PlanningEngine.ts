@@ -196,10 +196,10 @@ Respond with your thought and action plan in JSON:
  * - Checkpoint and rollback support
  * - Human-in-the-loop integration points
  *
- * @deprecated Nothing in the library uses it, and a step whose `dependsOn` names another step never runs: each step
- *   gets a new id, and `dependsOn` keeps the ids the model wrote. {@link MissionPlanner} plans from a goal and returns a
- *   compiled graph, which {@link GraphRuntime} runs; `workflow()` runs steps you write. Removed once `mission()` plans
- *   from its goal: https://github.com/framerslab/agentos/issues/1200
+ * @deprecated Nothing in the library uses it, and its autonomous loop never runs a step whose `dependsOn` names another
+ *   step: each step gets a new id, and `dependsOn` keeps the ids the model wrote. {@link MissionPlanner} plans from a
+ *   goal, and {@link GraphRuntime} runs the `compiledGraph` of its result; `workflow()` runs steps you write. Removed
+ *   once `mission()` plans from its goal: https://github.com/framerslab/agentos/issues/1200
  * @implements {IPlanningEngine}
  */
 export class PlanningEngine implements IPlanningEngine {
