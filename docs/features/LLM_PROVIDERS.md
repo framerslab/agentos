@@ -232,6 +232,12 @@ and `onFallback`, so its sessions fall back as a gateway does: before a step's
 first output, and not after it
 ([GMIs from agent()](../GMI.md#gmis-from-agent)).
 
+A provider can also answer 200 and then fail: it sends an error inside the
+stream, or the stream stops before the answer has finished, or the body holds an
+error and no answer. Before any text that is a failed request like any other, and
+the call moves on when the error is a retryable one. After some text the stream
+ends with an `error` part and `finishReason: 'error'`, and `text` keeps what came.
+
 A failover never repeats work the caller already received or that had side
 effects. A stream that has delivered text or tool activity is not restarted
 on a fallback provider; it ends with an `error` part, so the consumer never
