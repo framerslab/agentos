@@ -179,6 +179,28 @@ interface GitHubExtensionModule {
   };
 }
 
+/**
+ * Refuses a key or base URL given without the providers it is for. The router's default providers follow the first
+ * provider key in the environment, so one given alone would go to a vendor the caller never named.
+ *
+ * @throws {Error} Naming the options to set.
+ */
+function refuseUnnamedCredentials(config: QueryRouterConfig): void {
+  const given = (key: string | undefined, url: string | undefined): boolean => Boolean(key) || baseUrlIfSet(url) !== undefined;
+  const unnamed: string[] = [];
+  if (given(config.apiKey, config.baseUrl)) {
+    if (!config.classifierProvider) unnamed.push('classifierProvider');
+    if (!config.generationProvider) unnamed.push('generationProvider');
+  }
+  if (given(config.embeddingApiKey, config.embeddingBaseUrl) && !config.embeddingProvider) unnamed.push('embeddingProvider');
+  if (unnamed.length > 0) {
+    throw new Error(
+      `QueryRouter: set ${unnamed.join(' and ')} with the key or base URL. Without it the provider is detected from ` +
+        'the environment and the key would go to it.',
+    );
+  }
+}
+
 // ============================================================================
 // QueryRouter
 // ============================================================================
@@ -290,6 +312,7 @@ export class QueryRouter {
    * @param config - Partial configuration; `knowledgeCorpus` is required.
    */
   constructor(config: QueryRouterConfig) {
+    refuseUnnamedCredentials(config);
     this.config = {
       ...DEFAULT_QUERY_ROUTER_CONFIG,
       ...config,

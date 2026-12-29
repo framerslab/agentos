@@ -29,6 +29,7 @@
  * ```
  */
 
+import type { FallbackProviderEntry } from '../../../api/generateText.js';
 import type { IVisionProvider } from '../../../cognition/rag/multimodal/types.js';
 
 // ---------------------------------------------------------------------------
@@ -78,6 +79,13 @@ export interface LLMVisionProviderConfig {
    * Override the provider base URL (e.g. for Ollama or local proxies).
    */
   baseUrl?: string;
+
+  /**
+   * The providers to try, in order, after `provider` fails: `generateText`'s
+   * `fallbackProviders`. Default `[]`, so the image goes to `provider` alone
+   * and never to another vendor whose key is in the environment.
+   */
+  fallbackProviders?: FallbackProviderEntry[];
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +192,7 @@ export class LLMVisionProvider implements IVisionProvider {
       model: this._config.model,
       apiKey: this._config.apiKey,
       baseUrl: this._config.baseUrl,
+      fallbackProviders: this._config.fallbackProviders ?? [],
       messages: [{
         role: 'user',
         content: [

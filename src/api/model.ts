@@ -296,6 +296,13 @@ export function parseModelString(model: string): ParsedModel {
   };
 }
 
+/** A model id that names its provider, for each task: the example in the refusal below. */
+const KEYED_CALL_MODEL: Record<TaskType, string> = {
+  text: 'openai:gpt-6.2-sol',
+  image: 'openai:gpt-image-2.5-flare',
+  embedding: 'openai:text-embedding-3-small',
+};
+
 /**
  * Refuses a call whose own `apiKey` or `baseUrl` would reach a provider the
  * call did not name for it:
@@ -303,8 +310,8 @@ export function parseModelString(model: string): ParsedModel {
  * - a `provider:` model prefix that names another provider than `provider`,
  *   since the prefix wins (`provider: 'openai', model: 'replicate:...'`
  *   would send the OpenAI key to Replicate);
- * - for an image task, a provider left to auto-detection, which picks the
- *   first image vendor with a key in the environment.
+ * - a provider left to auto-detection, which picks the first vendor with a
+ *   key in the environment.
  *
  * A call with neither field, and a provider the global default names, pass.
  * An empty or whitespace-only `baseUrl` is not a base URL the call gives: it
@@ -324,10 +331,10 @@ function refuseMisdirectedCredentials(opts: ModelOption, task: TaskType): void {
         `given for one would go to the other. Name one provider.`,
     );
   }
-  if (task === 'image' && !routedProviderOf(opts)) {
+  if (!routedProviderOf(opts)) {
     throw new Error(
-      "An apiKey or baseUrl for an image call needs provider (or a model such as 'openai:gpt-image-2.5-flare'): " +
-        'without one, the provider is detected from the environment and the key would go to it.',
+      `An apiKey or baseUrl for ${task === 'text' ? 'a text' : `an ${task}`} call needs provider (or a model such as ` +
+        `'${KEYED_CALL_MODEL[task]}'): without one, the provider is detected from the environment and the key would go to it.`,
     );
   }
 }
