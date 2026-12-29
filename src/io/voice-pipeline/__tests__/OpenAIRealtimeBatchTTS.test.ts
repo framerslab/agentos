@@ -395,6 +395,20 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
       expect(sockets[0]!.closes).toBe(1);
     });
 
+    it.each([undefined, 'Hello there.'])(
+      'throws for a connection lost in the middle of a reply, after audio had come and with the transcript %j',
+      async (transcript) => {
+        const { tts, sockets } = scripted({ frames: FRAMES, transcript, lost: true });
+
+        const failure = await failureOf(tts.synthesize('Hello there.'));
+
+        expect(failure).toBeInstanceOf(VoicePipelineError);
+        expect(failure).toMatchObject({ errorClass: 'network', retryable: true });
+        expect((failure as VoicePipelineError).message).toBe('OpenAI Realtime connection was lost before the reply ended');
+        expect(sockets).toHaveLength(1);
+      }
+    );
+
     it('throws when a reply sends nothing for the timeout, and cuts the reply', async () => {
       const { tts, sockets } = scripted({ silent: true }, { responseTimeoutMs: 30 });
 
@@ -406,13 +420,14 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
       expect(sockets[0]!.closes).toBe(1);
     });
 
-    it('throws for an empty text before any session opens', async () => {
+    it.each(['', '  \n', '...', '\u{1F389}'])('throws for %j, a text with no words, before any session opens', async (text) => {
       const { tts, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' });
 
-      const failure = await failureOf(tts.synthesize('  \n'));
+      const failure = await failureOf(tts.synthesize(text));
 
       expect(failure).toBeInstanceOf(VoicePipelineError);
-      expect((failure as VoicePipelineError).message).toBe('OpenAI Realtime TTS has no text to read');
+      expect(failure).toMatchObject({ retryable: false });
+      expect((failure as VoicePipelineError).message).toBe('OpenAI Realtime TTS has no words to read');
       expect(sockets).toEqual([]);
     });
 

@@ -40,6 +40,7 @@ import {
   type ProviderCapabilities,
 } from '../HealthyProvider.js';
 import { VoicePipelineError, type HealthErrorClass } from '../VoicePipelineError.js';
+import { spokenWords } from '../spokenMatch.js';
 
 /**
  * The voices OpenAI's Realtime API speaks with
@@ -236,19 +237,23 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
    * @returns The clip, with `spoken` holding the model's transcript and its verdict. `spoken.verdict.match` is false,
    *   with `ratio` from 0.5 up, for a clip that reads part of the text, and false with `ratioIsFloor` for a text of
    *   more than a thousand words that was read with a difference near its start and another near its end.
-   * @throws {VoicePipelineError} When the text is empty, no key is configured, no session opens (every key refused, a
-   *   timeout), the reply fails or ends with no audio, no transcript comes, the transcript shares under half of the
-   *   text's words, or the encoder fails. What OpenAI refused, at the setup or in the reply, keeps its class: `quota`
-   *   for a throttle or a spent quota, `auth` for a bad key, `service` for a server error.
+   * @throws {VoicePipelineError} When the text has no words, no key is configured, no session opens (every key refused,
+   *   a timeout), the connection is lost before the reply ends, the reply fails or ends with no audio, no transcript
+   *   comes, the transcript shares under half of the text's words, or the encoder fails. What OpenAI refused, at the
+   *   setup or in the reply, keeps its class: `quota` for a throttle or a spent quota, `auth` for a bad key, `service`
+   *   for a server error.
    */
   async synthesize(text: string, config?: BatchTTSConfig): Promise<BatchTTSResult> {
-    if (!text.trim()) throw this.failure('OpenAI Realtime TTS has no text to read', 'unknown', false);
+    const asked = config?.providerOptions?.language;
+    const language = typeof asked === 'string' && asked ? asked : this.language;
+    // The transcript of a text with no words ("...", an emoji) matches nothing: refused here, not after a paid reply.
+    if (spokenWords(text, language ?? 'und').length === 0) {
+      throw this.failure('OpenAI Realtime TTS has no words to read', 'unknown', false);
+    }
     // With no key the upgrade would go out unauthenticated and come back 401: refused here, before any socket opens.
     if (!this.canAuthenticate) throw this.failure('OpenAI Realtime TTS has no api key available', 'auth', false);
 
     const voice = openAIRealtimeVoiceFor(config?.voice);
-    const asked = config?.providerOptions?.language;
-    const language = typeof asked === 'string' && asked ? asked : this.language;
     const speed = openAIRealtimeSpeed(config?.speed ?? config?.expressiveness?.speed);
 
     let heard: Heard;
@@ -262,12 +267,12 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
       throw this.classified(err);
     }
 
+    // With no error and no end the connection is gone: whatever audio had come may be a cut clip.
+    if (!heard.ended) throw this.failure('OpenAI Realtime connection was lost before the reply ended', 'network', true);
     const gathered = Buffer.concat(heard.frames);
     // A sample is two bytes: a stray last byte is no audio.
     const pcm = gathered.subarray(0, gathered.byteLength - (gathered.byteLength % BYTES_PER_SAMPLE));
-    if (!heard.ended || pcm.byteLength === 0) {
-      throw this.failure('OpenAI Realtime reply ended without audio', 'service', true);
-    }
+    if (pcm.byteLength === 0) throw this.failure('OpenAI Realtime reply ended without audio', 'service', true);
     const reply = heard.reply;
     if (!reply || !reply.transcript.trim()) {
       throw this.failure('OpenAI Realtime reply carried no transcript to check its reading with', 'service', true);

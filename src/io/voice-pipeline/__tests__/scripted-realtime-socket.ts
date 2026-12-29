@@ -26,6 +26,8 @@ export interface ScriptedReply {
   usage?: RealtimeFrame;
   /** Answer `response.created` and nothing after it. */
   silent?: boolean;
+  /** Close the socket in the middle of the reply: after its audio and its transcript, with no `response.done`. */
+  lost?: boolean;
 }
 
 /** `WebSocket.OPEN`. */
@@ -102,6 +104,11 @@ export class ScriptedRealtimeSocket extends EventEmitter {
         content_index: 0,
         transcript: this.reply.transcript,
       });
+    }
+    if (this.reply.lost) {
+      this.readyState = CLOSED;
+      this.emit('close', 1006);
+      return;
     }
     this.deliver({
       type: 'response.done',
