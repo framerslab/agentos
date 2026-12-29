@@ -10,6 +10,7 @@
  * @module agentos/memory/store/MemoryStore
  */
 
+import { onBarrierEnd } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IVectorStore,
@@ -1225,6 +1226,20 @@ function releaseDeleteAuthority(namespace: object, traceId: string): void {
   }
 }
 
+/**
+ * Ends the authority of a delete whose row is marked deleted: from here on, a row that reads as live is a revival. A
+ * delete made in a holder of a PostgreSQL store's write barrier is marked in the holder's transaction, and every other
+ * connection reads its row as live until that transaction ends. So does its authority, and a load that read its rows
+ * before then reads them again.
+ */
+function confirmDelete(namespace: object, traceId: string, brain: import('./Brain.js').Brain): void {
+  const deferred = onBarrierEnd(brain.adapter, () => {
+    getNamespaceCoordinator(namespace).deleteEpoch += 1;
+    releaseDeleteAuthority(namespace, traceId);
+  });
+  if (!deferred) releaseDeleteAuthority(namespace, traceId);
+}
+
 /** Drops the words of a trace deleted for good from every live store on the backing resource, `source` included. */
 function forgetDeletedTrace(namespace: object, traceId: string, source: StoreCoordinationTarget): void {
   const coordinator = getNamespaceCoordinator(namespace);
@@ -2403,6 +2418,8 @@ export class MemoryStore {
           'normal',
           async ({ blockedByDelete }) => {
             if (blockedByDelete) return;
+            // Asked before the read: a delete still open here may commit while the row it left live is on its way.
+            const deleteOpen = hasAuthoritativeDelete(namespace, traceId);
             const confirmed = await this.getDurableTraceRows([traceId], brain);
             if (!confirmed.ok) {
               validationAvailable = false;
@@ -2421,7 +2438,7 @@ export class MemoryStore {
             const trace = this.rowToTrace(row);
             if (row.deleted === 1) {
               markTraceDeleted(namespace, row.id, false);
-              releaseDeleteAuthority(namespace, row.id);
+              confirmDelete(namespace, row.id, brain);
               // Cross-process validation is deliberately non-destructive.
               // A concurrent revival can write its new vector before its
               // active SQL row; deleting here based on the older tombstone
@@ -2431,6 +2448,7 @@ export class MemoryStore {
             }
 
             if (
+              deleteOpen ||
               !hasDeletedTrace(namespace, row.id) ||
               hasAuthoritativeDelete(namespace, row.id)
             ) {
@@ -2854,7 +2872,9 @@ export class MemoryStore {
           if (
             blockedByDelete ||
             this.tombstonedTraceIds.has(traceId) ||
-            this.traceCache.has(traceId)
+            this.traceCache.has(traceId) ||
+            // A store opened during a delete holds no tombstone of it, and reads the row as live until it commits.
+            hasAuthoritativeDelete(namespace, traceId)
           ) {
             return;
           }
@@ -5652,7 +5672,7 @@ export class MemoryStore {
           [brain.brainId, traceId],
         );
         if (result.changes > 0) {
-          releaseDeleteAuthority(namespace, traceId);
+          confirmDelete(namespace, traceId, brain);
         } else {
           durableDeleteError = true;
         }

@@ -297,7 +297,7 @@ describe('GMI Core Functionality', () => {
     ];
     (gmi as any).reasoningTrace.turnId = 'test-turn-id-for-ingestion'; // Set turnId for document ID
 
-    await (gmi as any).performPostTurnIngestion('User input for summary', 'Assistant response for summary');
+    await (gmi as any).performPostTurnIngestion('User input for summary', 'Assistant response for summary', 'user-test');
 
     expect(mockUtilityAI.summarize).toHaveBeenCalled();
     expect(mockRetrievalAugmentor.ingestDocuments).toHaveBeenCalled();
