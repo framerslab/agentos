@@ -10,8 +10,8 @@ vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-netwo
  *
  * `openai-tts` calls /v1/audio/speech, whose every model OpenAI shuts down on 6 January 2027, and names no model by
  * itself. With no OPENAI_TTS_DEFAULT_MODEL it refuses every call that names no model, so `openai-realtime`, which
- * speaks through the Realtime API, is registered first and is the default. With a model named, `openai-tts` is the
- * default as before, and `openai-realtime` registers after every other provider.
+ * speaks through the Realtime API, is the default. With a model named, `openai-tts` is the default as before. The one
+ * of the two that is not the default comes after every other provider.
  *
  * No test here opens a network socket or calls the vendor: the Realtime provider is replaced through the runtime's
  * importer, and the speech endpoint by a stubbed fetch. A call that takes another way fails on a socket and a fetch that
@@ -111,8 +111,9 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
     const unnamed = new SpeechRuntime({ env: keys });
     const named = new SpeechRuntime({ env: { ...keys, OPENAI_TTS_DEFAULT_MODEL: 'tts-1' } });
 
-    expect(speechOrder(unnamed)).toEqual(['openai-realtime', 'openai-tts', 'elevenlabs', 'deepgram-aura']);
-    // With a model named nothing ahead of openai-realtime moves: it registers last.
+    // With no model named openai-tts cannot speak by itself, so it is tried after the providers that can.
+    expect(speechOrder(unnamed)).toEqual(['openai-realtime', 'elevenlabs', 'deepgram-aura', 'openai-tts']);
+    // With a model named nothing ahead of openai-realtime moves: it is last.
     expect(speechOrder(named)).toEqual(['openai-tts', 'elevenlabs', 'deepgram-aura', 'openai-realtime']);
     expect(unnamed.getTTS()?.id).toBe('openai-realtime');
     expect(named.getTTS()?.id).toBe('openai-tts');
@@ -136,10 +137,45 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
       synthesize: async () => ({ audioBuffer: Buffer.from('custom'), mimeType: 'audio/mpeg', cost: 0 }),
     });
 
+    expect(runtime.getTTS()?.id).toBe('custom');
     const result = await runtime.createSession().speak('hello');
 
     expect(result.audioBuffer.toString()).toBe('custom');
     expect(spoken).toEqual([]);
+  });
+
+  it.each(['openai-tts', 'openai-realtime', 'elevenlabs'])(
+    'gives %s to a host that prefers it, before a refresh and after it',
+    async (preferredTtsProviderId) => {
+      for (const named of [{}, { OPENAI_TTS_DEFAULT_MODEL: 'tts-1' }]) {
+        const runtime = new SpeechRuntime({
+          env: { OPENAI_API_KEY: 'fixture', ELEVENLABS_API_KEY: 'fixture', ...named },
+          preferredTtsProviderId,
+        });
+
+        expect(runtime.getTTS()?.id).toBe(preferredTtsProviderId);
+        expect(runtime.resolver.resolveTTS().id).toBe(preferredTtsProviderId);
+
+        await runtime.resolver.refresh();
+
+        expect(runtime.getTTS()?.id).toBe(preferredTtsProviderId);
+      }
+    }
+  );
+
+  it('speaks with the model of a call through openai-tts for a host that prefers it, whichever way it asks', async () => {
+    const fetchStub = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('fixture audio'));
+    vi.stubGlobal('fetch', fetchStub);
+    const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture' }, preferredTtsProviderId: 'openai-tts' });
+
+    const resolved = await runtime.getTTS()!.synthesize('hi', { model: 'tts-1' });
+    const session = await runtime.createSession().speak('hi', { model: 'tts-1' });
+
+    for (const clip of [resolved, session]) {
+      expect(clip.mimeType).toBe('audio/mpeg');
+      expect(clip.usage?.modelUsed).toBe('tts-1');
+    }
+    expect(fetchStub).toHaveBeenCalledTimes(2);
   });
 
   it('speaks through a provider a session names, whatever the default', async () => {

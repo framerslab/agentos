@@ -173,6 +173,68 @@ describe('SpeechProviderResolver.refresh and provider instances', () => {
     expect(resolver.listProviders('tts').find((r) => r.id === 'openai-tts')?.priority).toBe(100);
   });
 
+  describe('a provider the host puts under openai-tts itself', () => {
+    /** The host's own speech provider, built with a model of its own, under the id of a core one. */
+    const hostSpeech = () => ({
+      id: 'openai-tts',
+      getProviderName: () => 'Host speech',
+      synthesize: vi.fn(async () => ({ audioBuffer: Buffer.from('host clip'), mimeType: 'audio/mpeg', cost: 0 })),
+    });
+    const keys = { OPENAI_API_KEY: 'test-key', ELEVENLABS_API_KEY: 'test-key' };
+
+    it('stays the default of getTTS() and of a session, with no refresh and after one', async () => {
+      const runtime = new SpeechRuntime({ env: keys });
+      const provider = hostSpeech();
+      runtime.registerTtsProvider(provider);
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect(runtime.resolver.resolveTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+
+      await runtime.resolver.refresh();
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+      expect(provider.synthesize).toHaveBeenCalledTimes(2);
+    });
+
+    it('stays the default when it replaces the registration in the resolver of a runtime', async () => {
+      const { resolver } = new SpeechRuntime({ env: keys });
+      const provider = hostSpeech();
+      const entry = resolver.listProviders('tts').find((r) => r.id === 'openai-tts')!;
+      resolver.register({ ...entry, provider });
+
+      expect(resolver.resolveTTS()).toBe(provider);
+      await resolver.refresh();
+      expect(resolver.resolveTTS()).toBe(provider);
+    });
+
+    it('speaks for a host whose extension pack brings it', async () => {
+      const manager = new ExtensionManager();
+      const provider = hostSpeech();
+      await manager
+        .getRegistry(EXTENSION_KIND_TTS_PROVIDER)
+        .register({ id: 'openai-tts', kind: EXTENSION_KIND_TTS_PROVIDER, payload: provider });
+      const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'test-key' } });
+      runtime.hydrateFromExtensionManager(manager);
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+    });
+
+    it('is the default beside an openai-realtime the host registers too, in a runtime that builds neither', async () => {
+      const runtime = new SpeechRuntime({ autoRegisterFromEnv: false });
+      const realtime = { ...hostSpeech(), id: 'openai-realtime' };
+      const provider = hostSpeech();
+      runtime.registerTtsProvider(provider);
+      runtime.registerTtsProvider(realtime);
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+      expect(realtime.synthesize).not.toHaveBeenCalled();
+    });
+  });
+
   it("matches a streaming requirement against a pack provider's own supportsStreaming", async () => {
     const manager = new ExtensionManager();
     // The catalog lists AssemblyAI as streaming; this pack's provider does not stream.
