@@ -625,6 +625,8 @@ export interface MemoryBlockPerson {
 export interface ScoredMemoryTrace extends MemoryTrace {
   /** Composite retrieval score (0-1). */
   retrievalScore: number;
+  /** Optional normalized [0, 1] Reciprocal Rank Fusion score populated by hybrid retrieval paths. */
+  rrfScore?: number;
   /** Individual score components for debugging. */
   scoreBreakdown: {
     strengthScore: number;

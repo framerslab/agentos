@@ -9,51 +9,204 @@
  * and avoids double-prepending `user: ` when turns already carry an inline
  * speaker prefix (such as `Caroline: ...` or `Melanie: ...`).
  *
+ * Uses bounded linear-time `O(n)` string scanning with zero regular expressions.
+ *
  * @module agentos/memory/ingest/chunkConversationExchanges
  */
 
-/** Non-speaker label words that commonly precede a colon inside normal prose. */
+const CANONICAL_ROLES = new Set(['user', 'assistant', 'system']);
+
+const HONORIFIC_PREFIXES = new Set(['dr.', 'mr.', 'ms.', 'mrs.', 'prof.']);
+
+/** Non-speaker prose, header, and field labels that commonly precede a colon. */
 const NON_SPEAKER_COLON_LABELS = new Set([
+  'action',
+  'agenda',
   'answer',
+  'assistant',
+  'background',
+  'bcc',
+  'body',
+  'budget',
+  'bug',
+  'category',
   'caution',
+  'cc',
+  'chapter',
+  'city',
+  'code',
+  'command',
+  'comment',
+  'company',
+  'conclusion',
+  'config',
   'context',
+  'cost',
+  'country',
+  'data',
   'date',
+  'deadline',
+  'decision',
+  'default',
+  'description',
   'detail',
   'details',
+  'dinner',
+  'draft',
+  'email',
+  'end',
+  'env',
   'error',
+  'event',
   'example',
   'fact',
+  'feature',
+  'field',
+  'file',
+  'fix',
+  'flight',
+  'folder',
+  'format',
+  'friday',
+  'from',
+  'fwd',
+  'goal',
+  'heading',
   'hint',
+  'home',
+  'host',
+  'hotel',
   'http',
   'https',
+  'id',
   'important',
   'info',
+  'input',
   'issue',
+  'item',
+  'job',
+  'key',
+  'label',
+  'level',
+  'line',
+  'link',
+  'list',
   'location',
+  'log',
+  'lunch',
   'mailto',
+  'meeting',
+  'memo',
+  'message',
+  'method',
+  'metric',
+  'mode',
+  'model',
+  'monday',
+  'name',
+  'next',
   'note',
   'notes',
+  'number',
+  'objective',
+  'office',
+  'option',
+  'order',
+  'output',
+  'owner',
+  'page',
+  'part',
+  'path',
+  'payload',
+  'phase',
+  'phone',
+  'place',
+  'plan',
+  'plans',
+  'point',
+  'port',
+  'post',
+  'price',
+  'priority',
+  'problem',
+  'project',
+  'prompt',
   'ps',
+  'query',
   'question',
+  'quote',
+  're',
   'reason',
+  'ref',
+  'reference',
   'reminder',
+  'reply',
+  'report',
+  'request',
+  'response',
   'result',
+  'review',
+  'role',
+  'room',
+  'route',
+  'rule',
+  'saturday',
+  'schedule',
+  'score',
+  'section',
+  'server',
+  'session',
+  'setting',
+  'solution',
+  'source',
+  'stage',
+  'start',
+  'state',
   'status',
   'step',
   'subject',
   'summary',
+  'sunday',
+  'system',
+  'table',
+  'tag',
+  'target',
+  'task',
+  'team',
+  'test',
+  'text',
+  'theme',
+  'thursday',
   'time',
   'tip',
+  'title',
   'tl;dr',
   'tldr',
+  'to',
+  'today',
   'todo',
+  'tomorrow',
+  'tool',
+  'topic',
+  'total',
+  'travel',
+  'trip',
+  'tuesday',
+  'type',
+  'unit',
   'update',
+  'url',
+  'user',
+  'value',
+  'venue',
+  'version',
   'warning',
+  'wednesday',
+  'week',
+  'why',
+  'work',
+  'yesterday',
 ]);
-
-const INLINE_ROLE_PREFIX_RE = /^(user|assistant|system):\s+([\s\S]+)$/i;
-const INLINE_SPEAKER_PREFIX_RE =
-  /^([A-Z][A-Za-z0-9_.'-]*(?:\s+[A-Z0-9][A-Za-z0-9_.'-]*){0,2}):\s+([\s\S]+)$/;
 
 /** Input turn passed to {@link chunkConversationExchanges}. */
 export interface ConversationExchangeTurn {
@@ -78,9 +231,8 @@ export interface ChunkConversationExchangesOptions {
   windowSize?: number;
   /**
    * Number of trailing turns carried into the next exchange chunk as overlap,
-   * clamped to `[0, windowSize - 1]`. With defaults (`windowSize: 3, overlapTurns: 1`),
-   * stride is `2` turns — preserving cross-turn coreference across every boundary at
-   * `~N / 2` chunks total.
+   * clamped to `[0, windowSize - 1]`. Negative finite values clamp to `0`.
+   * With defaults (`windowSize: 3, overlapTurns: 1`), stride is `2` turns.
    * @default 1
    */
   overlapTurns?: number;
@@ -88,6 +240,18 @@ export interface ChunkConversationExchangesOptions {
    * Optional session or contextual header prepended above each formatted exchange.
    */
   header?: string;
+  /**
+   * Optional allowlist of participant names (matched case-insensitively) recognized
+   * as inline `"Speaker: ..."` prefixes on turns without an explicit `turn.speaker`.
+   */
+  knownSpeakers?: readonly string[];
+  /**
+   * Infer inline human speaker prefixes (such as `"Caroline: ..."` or repeated
+   * two-word speaker names like `"Dr. Patel: ..."`) when `turn.speaker` is omitted.
+   * Set to `false` to disable heuristic speaker-prefix inference beyond `knownSpeakers`.
+   * @default true
+   */
+  inferInlineSpeakers?: boolean;
 }
 
 /** One formatted conversational exchange chunk ready for `encodeBatch` / `storeBatch`. */
@@ -116,11 +280,158 @@ interface NormalizedTurn {
   id?: string;
 }
 
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+interface SpeakerResolutionContext {
+  readonly knownSpeakers: ReadonlyMap<string, string>;
+  readonly inferInlineSpeakers: boolean;
+  readonly repeatedTwoWordLabels: ReadonlyMap<string, number>;
 }
 
-function formatTurnLine(turn: ConversationExchangeTurn): { speaker: string; line: string } | null {
+function isAsciiWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isAsciiUpper(code: number): boolean {
+  return code >= 65 && code <= 90;
+}
+
+function isAsciiLower(code: number): boolean {
+  return code >= 97 && code <= 122;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+/**
+ * Bounded `O(1)` scan for a leading `"Label: rest"` prefix without regular expressions.
+ * Inspects at most `maxLabelChars + 2` characters before the first colon.
+ */
+function splitLeadingLabel(
+  trimmed: string,
+  maxLabelChars = 36,
+): { label: string; rest: string } | null {
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx <= 0 || colonIdx > maxLabelChars || colonIdx + 1 >= trimmed.length) {
+    return null;
+  }
+  if (!isAsciiWhitespaceCode(trimmed.charCodeAt(colonIdx + 1))) {
+    return null;
+  }
+  const label = trimmed.slice(0, colonIdx).trim();
+  const rest = trimmed.slice(colonIdx + 1).trim();
+  if (label.length === 0 || rest.length === 0) {
+    return null;
+  }
+  return { label, rest };
+}
+
+/** Split a short label on ASCII whitespace into non-empty tokens without regexes. */
+function splitAsciiWords(text: string): string[] {
+  const words: string[] = [];
+  let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    if (isAsciiWhitespaceCode(text.charCodeAt(i))) {
+      if (start !== -1) {
+        words.push(text.slice(start, i));
+        start = -1;
+      }
+    } else if (start === -1) {
+      start = i;
+    }
+  }
+  if (start !== -1) {
+    words.push(text.slice(start));
+  }
+  return words;
+}
+
+/**
+ * True when `token` is a single TitleCase person-name token (e.g. `"Caroline"`, `"O'Brien"`, `"Mary-Jane"`)
+ * and not in {@link NON_SPEAKER_COLON_LABELS}. Rejects all-caps acronyms (`"HTTP"`, `"TODO"`).
+ */
+function isSingleWordPersonName(token: string): boolean {
+  if (token.length < 2 || token.length > 25) return false;
+  if (!isAsciiUpper(token.charCodeAt(0))) return false;
+  if (NON_SPEAKER_COLON_LABELS.has(token.toLowerCase())) return false;
+
+  let hasLower = false;
+  let prevWasPunct = false;
+  for (let i = 1; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (isAsciiLower(code)) {
+      hasLower = true;
+      prevWasPunct = false;
+      continue;
+    }
+    if (prevWasPunct && isAsciiUpper(code)) {
+      prevWasPunct = false;
+      continue;
+    }
+    if ((code === 39 || code === 45) && !prevWasPunct && i + 1 < token.length) {
+      // Apostrophe (') or hyphen (-) inside compound names
+      prevWasPunct = true;
+      continue;
+    }
+    return false;
+  }
+  return hasLower && !prevWasPunct;
+}
+
+function isPositiveDigits(token: string): boolean {
+  if (token.length === 0 || token.length > 3) return false;
+  for (let i = 0; i < token.length; i++) {
+    if (!isAsciiDigit(token.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+/**
+ * True when `label` is a plausible two-word speaker label (e.g. `"Dr. Patel"`, `"Sarah Chen"`, `"Speaker 1"`),
+ * requiring neither word to be a prose heading label in {@link NON_SPEAKER_COLON_LABELS}.
+ */
+function isTwoWordSpeakerCandidate(label: string): boolean {
+  const lowerFull = label.toLowerCase();
+  if (NON_SPEAKER_COLON_LABELS.has(lowerFull)) return false;
+  const words = splitAsciiWords(label);
+  if (words.length !== 2) return false;
+  const [first, second] = words;
+  const firstLower = first.toLowerCase();
+  const secondLower = second.toLowerCase();
+  if (firstLower === 'speaker' && isPositiveDigits(second)) {
+    return true;
+  }
+  if (NON_SPEAKER_COLON_LABELS.has(firstLower) || NON_SPEAKER_COLON_LABELS.has(secondLower)) {
+    return false;
+  }
+  const validFirst = HONORIFIC_PREFIXES.has(firstLower) || isSingleWordPersonName(first);
+  return validFirst && isSingleWordPersonName(second);
+}
+
+function canInferInlineSpeaker(
+  candidate: string,
+  ctx: SpeakerResolutionContext,
+): string | null {
+  const lower = candidate.toLowerCase();
+  const known = ctx.knownSpeakers.get(lower);
+  if (known !== undefined) {
+    return known;
+  }
+  if (!ctx.inferInlineSpeakers) {
+    return null;
+  }
+  if (isSingleWordPersonName(candidate)) {
+    return candidate;
+  }
+  if (isTwoWordSpeakerCandidate(candidate) && (ctx.repeatedTwoWordLabels.get(lower) ?? 0) >= 2) {
+    return candidate;
+  }
+  return null;
+}
+
+function formatTurnLine(
+  turn: ConversationExchangeTurn,
+  ctx: SpeakerResolutionContext,
+): { speaker: string; line: string } | null {
   if (typeof turn.content !== 'string') return null;
   const trimmed = turn.content.trim();
   if (trimmed.length === 0) return null;
@@ -129,39 +440,54 @@ function formatTurnLine(turn: ConversationExchangeTurn): { speaker: string; line
   const roleLabel = typeof turn.role === 'string' ? turn.role.trim() : '';
 
   if (explicitSpeaker.length > 0) {
-    const sameSpeakerRe = new RegExp(`^${escapeRegExp(explicitSpeaker)}:\\s+([\\s\\S]+)$`, 'i');
-    const match = sameSpeakerRe.exec(trimmed);
-    if (match) {
-      return { speaker: explicitSpeaker, line: `${explicitSpeaker}: ${match[1].trim()}` };
+    const split = splitLeadingLabel(trimmed, Math.max(36, explicitSpeaker.length + 4));
+    if (split && split.label.toLowerCase() === explicitSpeaker.toLowerCase()) {
+      return { speaker: explicitSpeaker, line: `${explicitSpeaker}: ${split.rest}` };
     }
     return { speaker: explicitSpeaker, line: `${explicitSpeaker}: ${trimmed}` };
   }
 
-  const roleMatch = INLINE_ROLE_PREFIX_RE.exec(trimmed);
-  if (roleMatch) {
-    const canonicalRole = roleMatch[1].toLowerCase();
-    return { speaker: canonicalRole, line: `${canonicalRole}: ${roleMatch[2].trim()}` };
-  }
-
-  // Detect multi-human-speaker prefixes (e.g. "Caroline: ...", "Melanie: ...") when role is 'user' or unset
-  // so callers that pass dialogue lines under `role: 'user'` never produce "user: Caroline: ...".
-  if (roleLabel.length === 0 || roleLabel.toLowerCase() === 'user') {
-    const speakerMatch = INLINE_SPEAKER_PREFIX_RE.exec(trimmed);
-    if (speakerMatch) {
-      const candidate = speakerMatch[1].trim();
-      if (!NON_SPEAKER_COLON_LABELS.has(candidate.toLowerCase())) {
-        return { speaker: candidate, line: `${candidate}: ${speakerMatch[2].trim()}` };
-      }
-    }
-  }
+  const maxRoleScan = roleLabel.length > 0 ? Math.max(36, roleLabel.length + 4) : 36;
+  const split = splitLeadingLabel(trimmed, maxRoleScan);
 
   if (roleLabel.length > 0) {
-    const sameRoleRe = new RegExp(`^${escapeRegExp(roleLabel)}:\\s+([\\s\\S]+)$`, 'i');
-    const match = sameRoleRe.exec(trimmed);
-    if (match) {
-      return { speaker: roleLabel, line: `${roleLabel}: ${match[1].trim()}` };
+    const lowerRole = roleLabel.toLowerCase();
+    if (split) {
+      const lowerPrefix = split.label.toLowerCase();
+      // Deduplicate only when the inline prefix matches `turn.role` itself.
+      if (lowerPrefix === lowerRole) {
+        return { speaker: roleLabel, line: `${roleLabel}: ${split.rest}` };
+      }
+      // Never let a conflicting inline canonical role (e.g. "user: ..." inside an assistant turn)
+      // override an explicit `turn.role`.
+      if (CANONICAL_ROLES.has(lowerPrefix)) {
+        return { speaker: roleLabel, line: `${roleLabel}: ${trimmed}` };
+      }
+      // Multi-human-speaker transcripts frequently pass dialogue lines under `role: 'user'`.
+      if (lowerRole === 'user') {
+        const inferred = canInferInlineSpeaker(split.label, ctx);
+        if (inferred !== null) {
+          return { speaker: inferred, line: `${inferred}: ${split.rest}` };
+        }
+      }
     }
     return { speaker: roleLabel, line: `${roleLabel}: ${trimmed}` };
+  }
+
+  // Both `turn.speaker` and `turn.role` are omitted.
+  if (split) {
+    const lowerPrefix = split.label.toLowerCase();
+    const known = ctx.knownSpeakers.get(lowerPrefix);
+    if (known !== undefined) {
+      return { speaker: known, line: `${known}: ${split.rest}` };
+    }
+    if (CANONICAL_ROLES.has(lowerPrefix)) {
+      return { speaker: lowerPrefix, line: `${lowerPrefix}: ${split.rest}` };
+    }
+    const inferred = canInferInlineSpeaker(split.label, ctx);
+    if (inferred !== null) {
+      return { speaker: inferred, line: `${inferred}: ${split.rest}` };
+    }
   }
 
   return { speaker: 'speaker', line: trimmed };
@@ -184,28 +510,67 @@ export function chunkConversationExchanges(
 
   const rawOverlap = options.overlapTurns;
   const requestedOverlap =
-    typeof rawOverlap === 'number' && Number.isFinite(rawOverlap) && rawOverlap >= 0
-      ? Math.floor(rawOverlap)
+    typeof rawOverlap === 'number' && Number.isFinite(rawOverlap)
+      ? Math.max(0, Math.floor(rawOverlap))
       : windowSize > 1
         ? 1
         : 0;
-  const overlapTurns = Math.min(Math.max(0, requestedOverlap), Math.max(0, windowSize - 1));
+  const overlapTurns = Math.min(requestedOverlap, Math.max(0, windowSize - 1));
   const step = Math.max(1, windowSize - overlapTurns);
-  const header = typeof options.header === 'string' && options.header.trim().length > 0
-    ? options.header.trim()
-    : undefined;
+  const header =
+    typeof options.header === 'string' && options.header.trim().length > 0
+      ? options.header.trim()
+      : undefined;
+
+  const knownSpeakers = new Map<string, string>();
+  if (Array.isArray(options.knownSpeakers)) {
+    for (const rawName of options.knownSpeakers) {
+      if (typeof rawName !== 'string') continue;
+      const cleaned = rawName.trim();
+      if (cleaned.length > 0) {
+        knownSpeakers.set(cleaned.toLowerCase(), cleaned);
+      }
+    }
+  }
+  const inferInlineSpeakers = options.inferInlineSpeakers !== false;
+
+  // Count two-word candidate speaker prefixes across turns so one-off prose headings
+  // (e.g. "Dinner Plans: 7pm", "Budget Breakdown: $500") never hijack `role: 'user'`,
+  // while multi-turn two-word speaker names ("Dr. Patel: ...", "Speaker 1: ...") infer cleanly.
+  const repeatedTwoWordLabels = new Map<string, number>();
+  if (inferInlineSpeakers) {
+    for (const turn of turns) {
+      if (!turn || typeof turn.content !== 'string') continue;
+      const explicitSpeaker = typeof turn.speaker === 'string' ? turn.speaker.trim() : '';
+      if (explicitSpeaker.length > 0) continue;
+      const roleLabel = typeof turn.role === 'string' ? turn.role.trim().toLowerCase() : '';
+      if (roleLabel.length > 0 && roleLabel !== 'user') continue;
+      const split = splitLeadingLabel(turn.content.trim());
+      if (split && isTwoWordSpeakerCandidate(split.label)) {
+        const key = split.label.toLowerCase();
+        repeatedTwoWordLabels.set(key, (repeatedTwoWordLabels.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  const speakerCtx: SpeakerResolutionContext = {
+    knownSpeakers,
+    inferInlineSpeakers,
+    repeatedTwoWordLabels,
+  };
 
   const normalized: NormalizedTurn[] = [];
   for (let i = 0; i < turns.length; i++) {
     const turn = turns[i];
     if (!turn) continue;
-    const formatted = formatTurnLine(turn);
+    const formatted = formatTurnLine(turn, speakerCtx);
     if (!formatted) continue;
     const ts =
       typeof turn.timestamp === 'number' && Number.isFinite(turn.timestamp)
         ? turn.timestamp
         : undefined;
-    const id = typeof turn.id === 'string' && turn.id.trim().length > 0 ? turn.id.trim() : undefined;
+    const id =
+      typeof turn.id === 'string' && turn.id.trim().length > 0 ? turn.id.trim() : undefined;
     normalized.push({
       origIndex: i,
       speaker: formatted.speaker,
@@ -236,9 +601,13 @@ export function chunkConversationExchanges(
       }
       if (entry.timestamp !== undefined) {
         startTimestamp =
-          startTimestamp === undefined ? entry.timestamp : Math.min(startTimestamp, entry.timestamp);
+          startTimestamp === undefined
+            ? entry.timestamp
+            : Math.min(startTimestamp, entry.timestamp);
         endTimestamp =
-          endTimestamp === undefined ? entry.timestamp : Math.max(endTimestamp, entry.timestamp);
+          endTimestamp === undefined
+            ? entry.timestamp
+            : Math.max(endTimestamp, entry.timestamp);
       }
     }
 

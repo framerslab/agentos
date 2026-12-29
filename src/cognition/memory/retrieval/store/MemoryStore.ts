@@ -3181,9 +3181,9 @@ export class MemoryStore {
   }
 
   /**
-   * Store a batch of memory traces with chunked pre-transaction embedding generation,
-   * per-collection batched vector upserts, and a single atomic Brain transaction +
-   * single full-text index rebuild (`1` FTS sync instead of `2N` per-row queries).
+   * Store a batch of memory traces under sorted per-trace operation locks with chunked
+   * embedding generation, rolled-back per-collection vector upserts on error, atomic
+   * Brain row persistence, and targeted batch full-text indexing.
    */
   async storeBatch(traces: readonly MemoryTrace[], options?: StoreBatchOptions): Promise<void> {
     this.beginOperation();
@@ -3211,49 +3211,149 @@ export class MemoryStore {
     }
     const uniqueTraces = [...dedupedById.values()];
 
-    // Pre-compute embeddings in chunks of `batchSize` OUTSIDE any SQLite/Postgres transaction,
-    // reusing prepared embeddings and deduplicating identical texts across the batch.
-    const embeddingByText = new Map<string, number[]>();
-    const textsToEmbed: string[] = [];
-    const seenMissingTexts = new Set<string>();
-
-    for (const trace of uniqueTraces) {
-      if (embeddingByText.has(trace.content)) continue;
-      const prepared = this.preparedEmbeddings.get(trace.content)?.embedding;
-      if (isUsableEmbedding(prepared)) {
-        embeddingByText.set(trace.content, prepared);
-      } else if (!seenMissingTexts.has(trace.content)) {
-        seenMissingTexts.add(trace.content);
-        textsToEmbed.push(trace.content);
-      }
-    }
-
-    for (let offset = 0; offset < textsToEmbed.length; offset += batchSize) {
-      const chunkTexts = textsToEmbed.slice(offset, offset + batchSize);
-      const response = await this.config.embeddingManager.generateEmbeddings({
-        texts: chunkTexts,
-      });
-      const returned = response?.embeddings ?? [];
-      for (let i = 0; i < chunkTexts.length; i++) {
-        const emb = returned[i];
-        if (!isUsableEmbedding(emb)) {
-          const failingTrace = uniqueTraces.find((t) => t.content === chunkTexts[i]);
-          throw new Error(
-            `MemoryStore.storeBatch: refusing to persist an empty embedding vector for trace ${failingTrace?.id ?? 'unknown'} ` +
-              `(the embedding manager returned no vector for its content); a zero-vector would corrupt recall.`,
-          );
-        }
-        embeddingByText.set(chunkTexts[i], emb);
-      }
-    }
-
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
     const sortedTraceIds = uniqueTraces
       .map((t) => t.id)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
+    // Acquire sorted per-trace operation slots BEFORE embedding (matching `store()`), so any
+    // concurrent `softDelete(id)` arriving while embeddings generate queues behind this batch,
+    // keeps `isDeletePendingFor(id) === true` (blocking revival), and runs immediately after.
     await withBatchTraceOperations(namespace, sortedTraceIds, async (isDeletePendingFor) => {
+      // Pre-compute embeddings in chunks of `batchSize` OUTSIDE any SQLite/Postgres transaction,
+      // reusing prepared embeddings and deduplicating identical texts across the batch.
+      const embeddingByText = new Map<string, number[]>();
+      const textsToEmbed: string[] = [];
+      const seenMissingTexts = new Set<string>();
+
+      for (const trace of uniqueTraces) {
+        if (embeddingByText.has(trace.content)) continue;
+        const prepared = this.preparedEmbeddings.get(trace.content)?.embedding;
+        if (isUsableEmbedding(prepared)) {
+          embeddingByText.set(trace.content, prepared);
+        } else if (!seenMissingTexts.has(trace.content)) {
+          seenMissingTexts.add(trace.content);
+          textsToEmbed.push(trace.content);
+        }
+      }
+
+      for (let offset = 0; offset < textsToEmbed.length; offset += batchSize) {
+        const chunkTexts = textsToEmbed.slice(offset, offset + batchSize);
+        const response = await this.config.embeddingManager.generateEmbeddings({
+          texts: chunkTexts,
+        });
+        const returned = response?.embeddings ?? [];
+        for (let i = 0; i < chunkTexts.length; i++) {
+          const emb = returned[i];
+          if (!isUsableEmbedding(emb)) {
+            const failingTrace = uniqueTraces.find((t) => t.content === chunkTexts[i]);
+            throw new Error(
+              `MemoryStore.storeBatch: refusing to persist an empty embedding vector for trace ${failingTrace?.id ?? 'unknown'} ` +
+                `(the embedding manager returned no vector for its content); a zero-vector would corrupt recall.`,
+            );
+          }
+          embeddingByText.set(chunkTexts[i], emb);
+        }
+      }
+
+      // Snapshot pre-existing live vector documents so a later collection or durable-write
+      // failure can delete newly inserted vectors and restore overwritten prior documents.
+      const priorLiveSnapshots = new Map<string, { collection: string; doc: VectorDocument }>();
+      const coldLookupIds: string[] = [];
+      for (const trace of uniqueTraces) {
+        const prev = this.traceCache.get(trace.id);
+        const prevEmb = this.embeddingCache.get(trace.id);
+        if (
+          prev &&
+          prev.isActive &&
+          !this.tombstonedTraceIds.has(trace.id) &&
+          isUsableEmbedding(prevEmb)
+        ) {
+          priorLiveSnapshots.set(trace.id, {
+            collection: collectionName(this.config.collectionPrefix, prev.scope, prev.scopeId),
+            doc: {
+              id: prev.id,
+              textContent: prev.content,
+              embedding: [...prevEmb],
+              metadata: traceToMetadata(prev, this.persistsAccessState),
+            },
+          });
+        } else if (
+          brain &&
+          !this.traceCache.has(trace.id) &&
+          !this.tombstonedTraceIds.has(trace.id)
+        ) {
+          coldLookupIds.push(trace.id);
+        }
+      }
+      if (brain && coldLookupIds.length > 0) {
+        try {
+          const durablePrior = await this.getDurableTraceRows(coldLookupIds, brain);
+          if (durablePrior.ok) {
+            for (const [id, row] of durablePrior.rows) {
+              if (Number(row.deleted ?? 0) !== 0) continue;
+              const decoded = blobToEmbedding(row.embedding);
+              if (!decoded || !isUsableEmbedding(decoded)) continue;
+              const priorTrace = this.rowToTrace(row);
+              priorLiveSnapshots.set(id, {
+                collection: collectionName(
+                  this.config.collectionPrefix,
+                  priorTrace.scope,
+                  priorTrace.scopeId,
+                ),
+                doc: {
+                  id: priorTrace.id,
+                  textContent: priorTrace.content,
+                  embedding: decoded,
+                  metadata: traceToMetadata(priorTrace, this.persistsAccessState),
+                },
+              });
+            }
+          }
+        } catch {
+          // Best-effort snapshot for provider rollback.
+        }
+      }
+
+      const attemptedVectorCollections: Array<{ collection: string; ids: string[] }> = [];
+      const rollbackVectorUpserts = async (): Promise<void> => {
+        if (attemptedVectorCollections.length === 0) return;
+        const touchedIds = new Set<string>();
+        for (const { collection, ids } of attemptedVectorCollections) {
+          for (const id of ids) touchedIds.add(id);
+          const idsToDelete = ids.filter((id) => {
+            const prior = priorLiveSnapshots.get(id);
+            return !prior || prior.collection !== collection;
+          });
+          if (idsToDelete.length > 0) {
+            try {
+              await this.config.vectorStore.delete(collection, idsToDelete);
+            } catch {
+              // Best-effort provider rollback.
+            }
+          }
+        }
+        const restoreByCollection = new Map<string, VectorDocument[]>();
+        for (const id of touchedIds) {
+          const prior = priorLiveSnapshots.get(id);
+          if (!prior) continue;
+          let bucket = restoreByCollection.get(prior.collection);
+          if (!bucket) {
+            bucket = [];
+            restoreByCollection.set(prior.collection, bucket);
+          }
+          bucket.push(prior.doc);
+        }
+        for (const [collection, restoreDocs] of restoreByCollection) {
+          try {
+            await this.config.vectorStore.upsert(collection, restoreDocs);
+          } catch {
+            // Best-effort provider restoration.
+          }
+        }
+      };
+
       const activeUpdatedAt = Date.now();
 
       // Group vector documents by collection so each collection is checked and upserted once.
@@ -3283,29 +3383,38 @@ export class MemoryStore {
         });
       }
 
-      for (const [collection, docs] of docsByCollection) {
-        try {
-          const exists = this.config.vectorStore.collectionExists
-            ? await this.config.vectorStore.collectionExists(collection)
-            : true;
-          if (!exists) {
-            await this.config.vectorStore.createCollection?.(
-              collection,
-              this.config.embeddingDimension ?? docs[0].embedding.length,
-              { overwriteIfExists: false },
+      try {
+        for (const [collection, docs] of docsByCollection) {
+          try {
+            const exists = this.config.vectorStore.collectionExists
+              ? await this.config.vectorStore.collectionExists(collection)
+              : true;
+            if (!exists) {
+              await this.config.vectorStore.createCollection?.(
+                collection,
+                this.config.embeddingDimension ?? docs[0].embedding.length,
+                { overwriteIfExists: false },
+              );
+            }
+          } catch {
+            // Some providers auto-create collections or do not expose existence checks reliably.
+          }
+
+          attemptedVectorCollections.push({
+            collection,
+            ids: docs.map((d) => d.id),
+          });
+          const upsertResult = await this.config.vectorStore.upsert(collection, docs);
+          if ((upsertResult?.failedCount ?? 0) > 0) {
+            throw new Error(
+              `MemoryStore.storeBatch: vector provider rejected batch for collection ${collection}; ` +
+                `${upsertResult.failedCount} document write failed`,
             );
           }
-        } catch {
-          // Some providers auto-create collections or do not expose existence checks reliably.
         }
-
-        const upsertResult = await this.config.vectorStore.upsert(collection, docs);
-        if ((upsertResult?.failedCount ?? 0) > 0) {
-          throw new Error(
-            `MemoryStore.storeBatch: vector provider rejected batch for collection ${collection}; ` +
-              `${upsertResult.failedCount} document write failed`,
-          );
-        }
+      } catch (vectorError) {
+        await rollbackVectorUpserts();
+        throw vectorError;
       }
 
       if (brain) {
@@ -3316,7 +3425,7 @@ export class MemoryStore {
 
         const writeAll = async (trx: StorageAdapter): Promise<void> => {
           // Probe previously-held IDs on SQLite so revived rows move to fresh rowids
-          // before the single FTS5 rebuild at the end of the batch.
+          // before targeted FTS insertion for only this batch's rows.
           const revivedIds = new Set<string>();
           if (!isPg) {
             for (let offset = 0; offset < orderedTraces.length; offset += 400) {
@@ -3413,29 +3522,65 @@ export class MemoryStore {
             }
           }
 
-          if (!isPg && revivedIds.size > 0) {
-            for (const revivedId of revivedIds) {
-              await trx.run(
-                `UPDATE ${brain.tables.memory_traces}
-                    SET rowid = (SELECT max(rowid) + 1 FROM ${brain.tables.memory_traces})
-                  WHERE brain_id = ? AND id = ?`,
-                [brain.brainId, revivedId],
-              );
+          if (!isPg) {
+            let moveFailed = false;
+            if (revivedIds.size > 0) {
+              try {
+                for (const revivedId of revivedIds) {
+                  await trx.run(
+                    `UPDATE ${brain.tables.memory_traces}
+                        SET rowid = (SELECT max(rowid) + 1 FROM ${brain.tables.memory_traces})
+                      WHERE brain_id = ? AND id = ?`,
+                    [brain.brainId, revivedId],
+                  );
+                }
+              } catch (moveError) {
+                moveFailed = true;
+                const reason = moveError instanceof Error ? moveError.message : String(moveError);
+                console.warn(
+                  `[MemoryStore] revived rowid relocation failed during storeBatch (${reason}); rebuilding full-text index`,
+                );
+              }
             }
-          }
 
-          // Run ONE full-text index rebuild/fill at the end of the batch instead of 2N per-row FTS syncs.
-          if (isPg) {
-            const rebuild = brain.fullTextRebuild();
-            await trx.run(rebuild.sql, rebuild.params);
-          } else {
+            // Targeted O(batch) SQLite FTS sync for only the rows written in this batch,
+            // falling back to a full-table rebuild only if rowid relocation or targeted insert fails.
             try {
-              const rebuild = brain.fullTextRebuild();
-              await trx.run(rebuild.sql, rebuild.params);
+              if (moveFailed) {
+                const rebuild = brain.fullTextRebuild();
+                await trx.run(rebuild.sql, rebuild.params);
+              } else {
+                for (let offset = 0; offset < orderedTraces.length; offset += 400) {
+                  const idChunk = orderedTraces.slice(offset, offset + 400).map((t) => t.id);
+                  const placeholders = idChunk.map(() => '?').join(', ');
+                  await trx.run(
+                    `INSERT INTO ${brain.tables.memory_traces_fts} (rowid, content, tags)
+                     SELECT rowid, content, tags
+                       FROM ${brain.tables.memory_traces}
+                      WHERE brain_id = ? AND id IN (${placeholders})`,
+                    [brain.brainId, ...idChunk],
+                  );
+                }
+              }
             } catch (ftsError) {
-              const message = ftsError instanceof Error ? ftsError.message : String(ftsError);
-              if (!fullTextIndexMissing(message, brain.tables.memory_traces_fts)) {
-                console.warn(`[MemoryStore] full-text index batch rebuild failed: ${message}`);
+              const firstMsg = ftsError instanceof Error ? ftsError.message : String(ftsError);
+              if (!fullTextIndexMissing(firstMsg, brain.tables.memory_traces_fts)) {
+                if (!moveFailed) {
+                  try {
+                    const rebuild = brain.fullTextRebuild();
+                    await trx.run(rebuild.sql, rebuild.params);
+                  } catch (rebuildError) {
+                    const rebuildMsg =
+                      rebuildError instanceof Error ? rebuildError.message : String(rebuildError);
+                    if (!fullTextIndexMissing(rebuildMsg, brain.tables.memory_traces_fts)) {
+                      console.warn(
+                        `[MemoryStore] full-text index batch sync and fallback rebuild failed: ${rebuildMsg}`,
+                      );
+                    }
+                  }
+                } else {
+                  console.warn(`[MemoryStore] full-text index batch rebuild failed: ${firstMsg}`);
+                }
               }
             }
           }
@@ -3456,11 +3601,33 @@ export class MemoryStore {
             }
           }
         } catch {
+          await rollbackVectorUpserts();
           for (const trace of traces) {
-            trace.isActive = false;
-            markTraceDeleted(namespace, trace.id, false);
+            if (!priorLiveSnapshots.has(trace.id)) {
+              trace.isActive = false;
+              markTraceDeleted(namespace, trace.id, false);
+            }
           }
           throw new Error('MemoryStore.storeBatch: durable trace write failed');
+        }
+
+        // On Postgres, fill `_tsv` for this batch's rows AFTER the durable transaction commits
+        // so a secondary full-text index failure never aborts or rolls back committed rows.
+        if (isPg) {
+          try {
+            const rebuild = brain.fullTextRebuild();
+            for (let offset = 0; offset < orderedTraces.length; offset += 400) {
+              const idChunk = orderedTraces.slice(offset, offset + 400).map((t) => t.id);
+              const placeholders = idChunk.map(() => '?').join(', ');
+              await brain.run(
+                `${rebuild.sql} AND id IN (${placeholders})`,
+                [...rebuild.params, ...idChunk],
+              );
+            }
+          } catch (ftsError) {
+            const message = ftsError instanceof Error ? ftsError.message : String(ftsError);
+            console.warn(`[MemoryStore] full-text index batch sync failed: ${message}`);
+          }
         }
 
         for (const trace of uniqueTraces) {
@@ -3480,22 +3647,23 @@ export class MemoryStore {
       }
 
       for (const trace of traces) {
-        trace.isActive = true;
+        trace.isActive = !isDeletePendingFor(trace.id);
         trace.updatedAt = activeUpdatedAt;
       }
 
       for (const trace of uniqueTraces) {
         const embedding = embeddingByText.get(trace.content)!;
-        if (!skipGraphCopy) {
+        const deletePending = isDeletePendingFor(trace.id);
+        if (!skipGraphCopy && !deletePending) {
           await this.recordGraphCopy(trace, embedding);
         }
-        if (this.config.enableGraphActivation) {
+        if (this.config.enableGraphActivation && !deletePending) {
           await this.ingestEntityGraph(trace);
         }
         this.cacheTrace(trace);
         this.embeddingCache.set(trace.id, embedding);
         this.registerScope(trace.scope, trace.scopeId);
-        if (!isDeletePendingFor(trace.id)) {
+        if (!deletePending) {
           await reviveTrace(
             namespace,
             trace,

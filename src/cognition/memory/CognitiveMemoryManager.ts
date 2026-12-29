@@ -1416,7 +1416,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           if (!isUsableEmbedding(emb)) {
             const failingTrace = traces.find((t) => t.content === chunkTexts[i]);
             throw new Error(
-              `MemoryStore.storeBatch: refusing to persist an empty embedding vector for trace ${failingTrace?.id ?? 'unknown'} ` +
+              `CognitiveMemoryManager.encodeBatch: refusing to persist an empty embedding vector for trace ${failingTrace?.id ?? 'unknown'} ` +
                 `(the embedding manager returned no vector for its content); a zero-vector would corrupt recall.`,
             );
           }

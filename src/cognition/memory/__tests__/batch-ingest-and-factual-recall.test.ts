@@ -320,6 +320,168 @@ describe('MemoryStore.storeBatch', () => {
     ).rejects.toThrow(/souled agent's mind/);
     expect(mindEmbedder.calls).toHaveLength(0);
   });
+
+  it('uses targeted SQLite FTS inserts across repeated batches without invoking fullTextRebuild()', async (ctx) => {
+    const dbPath = createTempSqlitePath();
+    const brain = await Brain.openSqlite(dbPath, { brainId: 'targeted-fts-brain' });
+    const sqlKg = new SqlKnowledgeGraph(brain);
+    await sqlKg.initialize();
+    const store = new MemoryStore({
+      vectorStore: await createVectorStore(),
+      embeddingManager: new CountingEmbedder() as unknown as IEmbeddingManager,
+      knowledgeGraph: sqlKg,
+      collectionPrefix: 'cogmem',
+    });
+    store.setBrain(brain);
+    cleanups.push(async () => {
+      store.dispose();
+      await brain.close();
+    });
+
+    if (!(await ftsAvailable(brain))) ctx.skip();
+
+    const rebuildSpy = vi.spyOn(brain, 'fullTextRebuild');
+
+    await store.storeBatch([
+      buildTrace('b1-1', 'First batch needle Alderwood.'),
+      buildTrace('b1-2', 'First batch needle Birchcliff.'),
+    ]);
+    await store.storeBatch([
+      buildTrace('b2-1', 'Second batch needle Cedarhurst.'),
+      buildTrace('b1-2', 'Revived second batch needle Driftwood.'),
+    ]);
+
+    expect(rebuildSpy).not.toHaveBeenCalled();
+    expect(await ftsMatchIds(brain, 'Alderwood')).toEqual(['b1-1']);
+    expect(await ftsMatchIds(brain, 'Cedarhurst')).toEqual(['b2-1']);
+    expect(await ftsMatchIds(brain, 'Driftwood')).toEqual(['b1-2']);
+    expect(await ftsMatchIds(brain, 'Birchcliff')).toEqual([]);
+  });
+
+  it('keeps softDelete() winning when called while storeBatch() is awaiting slow embeddings', async () => {
+    const dbPath = createTempSqlitePath();
+    const brain = await Brain.openSqlite(dbPath, { brainId: 'race-delete-brain' });
+    const sqlKg = new SqlKnowledgeGraph(brain);
+    await sqlKg.initialize();
+
+    let notifyEmbedStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      notifyEmbedStarted = resolve;
+    });
+    let releaseEmbed!: () => void;
+    const gatePromise = new Promise<void>((resolve) => {
+      releaseEmbed = resolve;
+    });
+
+    const slowEmbedder = {
+      async generateEmbeddings(input: { texts: string | string[] }) {
+        notifyEmbedStarted();
+        await gatePromise;
+        const list = Array.isArray(input.texts) ? input.texts : [input.texts];
+        return {
+          embeddings: list.map((t) => deterministicEmbedding(t)),
+          model: 'slow',
+          usage: { promptTokens: 0, totalTokens: 0 },
+        };
+      },
+      getEmbeddingDimension() {
+        return 16;
+      },
+    };
+
+    const store = new MemoryStore({
+      vectorStore: await createVectorStore(),
+      embeddingManager: slowEmbedder as unknown as IEmbeddingManager,
+      knowledgeGraph: sqlKg,
+      collectionPrefix: 'cogmem',
+    });
+    store.setBrain(brain);
+    cleanups.push(async () => {
+      store.dispose();
+      await brain.close();
+    });
+
+    const batchPromise = store.storeBatch([
+      buildTrace('t-deleted-mid-embed', 'Secret token ORION-DELETE-ME', { scopeId: 'u-race' }),
+      buildTrace('t-surviving', 'Keep token LYRA-SURVIVES', { scopeId: 'u-race' }),
+    ]);
+
+    await startedPromise;
+    // Issue softDelete while storeBatch is paused inside generateEmbeddings.
+    const deletePromise = store.softDelete('t-deleted-mid-embed');
+    releaseEmbed();
+
+    await Promise.all([batchPromise, deletePromise]);
+
+    expect(store.isDeleted('t-deleted-mid-embed')).toBe(true);
+    expect(store.getTrace('t-deleted-mid-embed')?.isActive).toBe(false);
+
+    const recalled = await store.query('ORION-DELETE-ME LYRA-SURVIVES', NEUTRAL_MOOD, {
+      scopes: [{ scope: 'user', scopeId: 'u-race' }],
+      topK: 10,
+    });
+    expect(recalled.scored.map((t) => t.id)).toEqual(['t-surviving']);
+
+    const row = await brain.get<{ deleted: number }>(
+      `SELECT deleted FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
+      [brain.brainId, 't-deleted-mid-embed'],
+    );
+    expect(Number(row?.deleted ?? 0)).toBe(1);
+  });
+
+  it('rolls back first-collection vector writes and restores pre-existing docs when a second collection upsert fails (with and without Brain)', async () => {
+    for (const withBrain of [false, true]) {
+      let brain: Brain | null = null;
+      const vectorStore = await createVectorStore();
+      const kg = new KnowledgeGraph();
+      await kg.initialize();
+
+      const store = new MemoryStore({
+        vectorStore,
+        embeddingManager: new CountingEmbedder() as unknown as IEmbeddingManager,
+        knowledgeGraph: kg as unknown as IKnowledgeGraph,
+        collectionPrefix: 'cogmem',
+      });
+      if (withBrain) {
+        brain = await Brain.openSqlite(createTempSqlitePath(), { brainId: 'rollback-brain' });
+        store.setBrain(brain);
+      }
+      cleanups.push(async () => {
+        store.dispose();
+        if (brain) await brain.close();
+      });
+
+      // Seed a pre-existing trace in scope 'col-a' that the failing batch will attempt to overwrite.
+      await store.store(
+        buildTrace('pre-a', 'Original preserved content in col-a.', { scopeId: 'col-a' }),
+      );
+
+      const realUpsert = vectorStore.upsert.bind(vectorStore);
+      vi.spyOn(vectorStore, 'upsert').mockImplementation(async (collection, docs) => {
+        if (collection.endsWith('_col-b')) {
+          return { upsertedCount: 0, upsertedIds: [], failedCount: docs.length };
+        }
+        return realUpsert(collection, docs);
+      });
+
+      await expect(
+        store.storeBatch([
+          buildTrace('pre-a', 'Overwritten content from rejected batch.', { scopeId: 'col-a' }),
+          buildTrace('new-a', 'Brand new trace in col-a from rejected batch.', { scopeId: 'col-a' }),
+          buildTrace('new-b', 'Failing second collection trace in col-b.', { scopeId: 'col-b' }),
+        ]),
+      ).rejects.toThrow(/vector provider rejected batch/);
+
+      vi.restoreAllMocks();
+
+      const queryColA = await store.query('content trace col-a', NEUTRAL_MOOD, {
+        scopes: [{ scope: 'user', scopeId: 'col-a' }],
+        topK: 10,
+      });
+      expect(queryColA.scored.map((t) => t.id)).toEqual(['pre-a']);
+      expect(queryColA.scored[0].content).toBe('Original preserved content in col-a.');
+    }
+  });
 });
 
 describe('CognitiveMemoryManager.encodeBatch', () => {
@@ -426,6 +588,12 @@ describe('CognitiveMemoryManager.encodeBatch', () => {
       ]),
     ).rejects.toThrow(/at/);
     expect(embedder.calls).toHaveLength(0);
+
+    // Empty embedding failure in encodeBatch names CognitiveMemoryManager.encodeBatch.
+    embedder.failEmptyOnSubstring = 'EMPTY_VEC_IN_MANAGER';
+    await expect(
+      manager.encodeBatch([{ input: 'Trigger EMPTY_VEC_IN_MANAGER here' }]),
+    ).rejects.toThrow(/^CognitiveMemoryManager\.encodeBatch: refusing to persist an empty embedding vector/);
   });
 });
 
@@ -499,7 +667,7 @@ describe('FACTUAL_SCORING_WEIGHTS and HybridRetriever factual scoring + monotoni
     expect(factualRanked[0].retrievalScore).toBeGreaterThan(factualRanked[1].retrievalScore);
   });
 
-  it('forwards scoringWeights & resolved neutralMood to dense, HyDE, and sparse scoreForRecall, and stamps monotonic [0, 1] retrievalScore on unreranked sparse-only BM25 hits', async () => {
+  it('forwards scoringWeights & resolved neutralMood, preserves cognitive retrievalScore by default with rrfScore metadata, and normalizes monotonic [0, 1] scores when normalizeUnrerankedScores is true (even if merged[0] fails hydration)', async () => {
     const scope: { scope: MemoryScope; scopeId: string } = { scope: 'user', scopeId: 'u-hybrid' };
     const denseTrace = {
       ...buildTrace('d-1', 'general conversation topic', { scopeId: 'u-hybrid' }),
@@ -534,6 +702,7 @@ describe('FACTUAL_SCORING_WEIGHTS and HybridRetriever factual scoring + monotoni
       async loadTracesForRecall(ids: readonly string[]) {
         const map = new Map<string, MemoryTrace>();
         for (const id of ids) {
+          // Simulate 's-unhydrated-head' missing in durable storage so merged[0] is absent from candidateById.
           if (id === sparseTrace.id) map.set(id, sparseTrace);
         }
         return { traces: map, unread: 0 };
@@ -572,12 +741,20 @@ describe('FACTUAL_SCORING_WEIGHTS and HybridRetriever factual scoring + monotoni
       escalation: { mode: 'always' },
       rerankBlendBase: 'rrf-normalized',
     });
+    // Add an unhydrated higher-TF doc at BM25 rank #1 so merged[0] is absent from candidateById,
+    // plus the valid hydrated sparse hit at BM25 rank #2.
+    retriever.bm25.addDocument(
+      's-unhydrated-head',
+      'VANGUARD-8821-KILO VANGUARD-8821-KILO VANGUARD-8821-KILO',
+    );
     retriever.bm25.addDocument(sparseTrace.id, sparseTrace.content);
 
-    const res = await retriever.retrieve('VANGUARD-8821-KILO', NEUTRAL_MOOD, scope, {
+    // 1. Default (`normalizeUnrerankedScores` omitted / false): preserves cognitive retrievalScore (0.14)
+    // while keeping RRF rank order (`s-bm25-1` ranked #1) and stamping `rrfScore = 1.0`.
+    const defaultRes = await retriever.retrieve('VANGUARD-8821-KILO', NEUTRAL_MOOD, scope, {
       recallTopK: 5,
-      denseWeight: 0.4,
-      sparseWeight: 0.6,
+      denseWeight: 0.35,
+      sparseWeight: 0.65,
       scoringWeights: FACTUAL_SCORING_WEIGHTS,
     });
 
@@ -593,12 +770,27 @@ describe('FACTUAL_SCORING_WEIGHTS and HybridRetriever factual scoring + monotoni
     expect(scoreForRecallOptsSeen[0]?.neutralMood).toBe(true);
     expect(scoreForRecallOptsSeen[0]?.scoringWeights).toEqual(FACTUAL_SCORING_WEIGHTS);
 
-    // Sparse-only BM25 hit ranked #1 (sparseWeight 0.6 > denseWeight 0.4) and got retrievalScore = 1.0 (not 0.14!),
-    // with monotonic non-increasing scores in [0, 1].
-    expect(res.retrieved.map((t) => t.id)).toEqual(['s-bm25-1', 'd-1']);
-    expect(res.retrieved[0].retrievalScore).toBeCloseTo(1.0, 6);
-    expect(res.retrieved[1].retrievalScore).toBeGreaterThan(0);
-    expect(res.retrieved[0].retrievalScore).toBeGreaterThanOrEqual(res.retrieved[1].retrievalScore);
+    expect(defaultRes.retrieved.map((t) => t.id)).toEqual(['s-bm25-1', 'd-1']);
+    expect(defaultRes.retrieved[0].retrievalScore).toBeCloseTo(0.14, 6);
+    expect(defaultRes.retrieved[0].rrfScore).toBeCloseTo(1.0, 6);
+    expect(defaultRes.retrieved[1].retrievalScore).toBeCloseTo(0.72, 6);
+    expect(defaultRes.retrieved[1].rrfScore).toBeLessThan(1.0);
+
+    // 2. Opt-in `normalizeUnrerankedScores: true`: normalizes against first returned candidate (1.0 even though merged[0] missed hydration)
+    // and enforces monotonic non-increasing scores in [0, 1].
+    const normalizedRes = await retriever.retrieve('VANGUARD-8821-KILO', NEUTRAL_MOOD, scope, {
+      recallTopK: 5,
+      denseWeight: 0.35,
+      sparseWeight: 0.65,
+      scoringWeights: FACTUAL_SCORING_WEIGHTS,
+      normalizeUnrerankedScores: true,
+    });
+    expect(normalizedRes.retrieved.map((t) => t.id)).toEqual(['s-bm25-1', 'd-1']);
+    expect(normalizedRes.retrieved[0].retrievalScore).toBeCloseTo(1.0, 6);
+    expect(normalizedRes.retrieved[1].retrievalScore).toBeGreaterThan(0);
+    expect(normalizedRes.retrieved[0].retrievalScore).toBeGreaterThanOrEqual(
+      normalizedRes.retrieved[1].retrievalScore,
+    );
   });
 });
 
@@ -642,5 +834,58 @@ describe('chunkConversationExchanges', () => {
     expect(dyadicChunks[0].text).toBe(
       'user: Note: my flight leaves at 06:15 tomorrow.\nassistant: I will set a reminder for 04:00.',
     );
+  });
+
+  it('keeps user/assistant attribution on prose headings ("Dinner Plans:", "From:"), conflicting inline roles, negative overlapTurns, and pathological whitespace in O(n)', () => {
+    // 1. Prose headings like "Dinner Plans: 7pm", "From: the airport", and one-off two-word headings stay `user`
+    //    while conflicting inline role (`user: ...` inside `role: 'assistant'`) never overrides `assistant`.
+    const headingChunks = chunkConversationExchanges([
+      { role: 'user', content: 'Dinner Plans: 7pm at Trattoria.' },
+      { role: 'user', content: 'From: the airport terminal.' },
+      { role: 'assistant', content: 'user: asked me to confirm your 7pm reservation.' },
+    ]);
+    expect(headingChunks).toHaveLength(1);
+    expect(headingChunks[0].speakers).toEqual(['user', 'assistant']);
+    expect(headingChunks[0].text).toBe(
+      [
+        'user: Dinner Plans: 7pm at Trattoria.',
+        'user: From: the airport terminal.',
+        'assistant: user: asked me to confirm your 7pm reservation.',
+      ].join('\n'),
+    );
+
+    // 2. Finite negative `overlapTurns: -1` clamps to 0 (non-overlapping windows) instead of falling back to 1.
+    const nonOverlapping = chunkConversationExchanges(
+      [
+        { role: 'user', content: 'Turn zero' },
+        { role: 'assistant', content: 'Turn one' },
+        { role: 'user', content: 'Turn two' },
+        { role: 'assistant', content: 'Turn three' },
+      ],
+      { windowSize: 2, overlapTurns: -1 },
+    );
+    expect(nonOverlapping).toHaveLength(2);
+    expect(nonOverlapping[0].turnRange).toEqual([0, 1]);
+    expect(nonOverlapping[1].turnRange).toEqual([2, 3]);
+
+    // 3. Repeated two-word speaker names ("Dr. Patel") and explicit `knownSpeakers` infer cleanly.
+    const multiWordSpeakerChunks = chunkConversationExchanges(
+      [
+        { role: 'user', content: 'Dr. Patel: How is your shoulder mobility this week?' },
+        { role: 'user', content: 'Agent Smith: Range of motion improved by twenty degrees.' },
+        { role: 'user', content: 'Dr. Patel: Great, continue the band exercises.' },
+      ],
+      { knownSpeakers: ['Agent Smith'] },
+    );
+    expect(multiWordSpeakerChunks[0].speakers).toEqual(['Dr. Patel', 'Agent Smith']);
+    expect(multiWordSpeakerChunks[0].text).not.toContain('user: Dr. Patel:');
+    expect(multiWordSpeakerChunks[0].text).not.toContain('user: Agent Smith:');
+
+    // 4. Linear-time O(n) safety on pathological whitespace without regex backtracking.
+    const startMs = Date.now();
+    const pathological = `user: ${'  '.repeat(30_000)}tail token`;
+    const fastChunks = chunkConversationExchanges([{ role: 'user', content: pathological }]);
+    expect(Date.now() - startMs).toBeLessThan(150);
+    expect(fastChunks[0].speakers).toEqual(['user']);
   });
 });
