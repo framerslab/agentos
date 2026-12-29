@@ -176,3 +176,54 @@ describe('the per-credential records', () => {
     expect(registry.getStats('openai@000000000001')).toBeNull();
   });
 });
+
+describe("a provider's run of failures", () => {
+  const CALL = { provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?', fallbackProviders: [] };
+  const noop = { description: 'Does nothing.', parameters: { type: 'object', properties: {} }, execute: async () => 'ok' };
+
+  // Failures far apart would otherwise add up, over any number of good streams, until the breaker opened.
+  it.each([
+    ['a stream', () => streamText(CALL)],
+    ['a stream in prompt tool mode', () => streamText({ ...CALL, toolMode: 'prompt', tools: { noop } })],
+  ])('ends with %s that ends well', async (_kind, start) => {
+    for (let n = 0; n < 2; n += 1) globalLLMProviderHealth.recordFailure('openai', Object.assign(new Error('Bad gateway'), { httpStatus: 502 }));
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ state: 'closed', failureCount: 2 });
+
+    const result = start();
+    let text = '';
+    for await (const piece of result.textStream) text += piece;
+
+    expect(text).toBe('Served.');
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 0 });
+  });
+
+  it('ends with an answer of generateText()', async () => {
+    globalLLMProviderHealth.recordFailure('openai', Object.assign(new Error('Bad gateway'), { httpStatus: 502 }));
+
+    expect((await generateText(CALL)).text).toBe('Served.');
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 0 });
+  });
+});
+
+describe('an answer with no choices', () => {
+  it('is an error of generateText(), never the reply before it', async () => {
+    fetchMock.mockImplementation(async (url: unknown) =>
+      String(url).endsWith('/models')
+        ? jsonResponse({ object: 'list', data: [] })
+        : jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } }),
+    );
+
+    await expect(
+      generateText({
+        provider: 'openai',
+        model: 'gpt-4.1',
+        messages: [
+          { role: 'user', content: 'First question?' },
+          { role: 'assistant', content: 'The first reply.' },
+          { role: 'user', content: 'Second question?' },
+        ],
+        fallbackProviders: [],
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_RESPONSE', message: 'openai answered with no choices' });
+  });
+});
