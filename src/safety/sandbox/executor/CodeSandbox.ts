@@ -7,9 +7,14 @@
  *   codeGeneration restrictions (eval/Function/WASM blocked), and
  *   frozen safe globals.
  * - Python: spawns a `python3` subprocess via execa with optional
- *   security preambles that monkey-patch filesystem and network access.
- * - Shell: spawns bash (or cmd on Windows) via execa with configurable
- *   network/filesystem restrictions.
+ *   preambles that patch out the usual ways to files and the network.
+ * - Shell: spawns bash (or cmd on Windows) via execa.
+ *
+ * Python and shell code run as the host's own user, and code that means to can
+ * step around the preambles, the proxy variables and the pattern checks. None of
+ * them is a security boundary: run code you do not trust in a container or a
+ * virtual machine. A child gets none of the host's environment beyond
+ * {@link CHILD_ENV_KEYS}, so the host's API keys are not handed to it.
  *
  * @module AgentOS/Sandbox
  * @version 2.0.0
@@ -76,6 +81,26 @@ function cutOutput(text: string, maxBytes: number): { text: string; cut: boolean
     text: Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8') + '\n[OUTPUT TRUNCATED]',
     cut: true,
   };
+}
+
+/** The host variables a Python or shell child is started with; `config.envVars` adds the rest. */
+const CHILD_ENV_KEYS = [
+  'PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
+  // Windows starts no program without these.
+  'SystemRoot', 'windir', 'ComSpec', 'PATHEXT', 'USERPROFILE',
+] as const;
+
+function childEnv(config: SandboxConfig): Record<string, string> {
+  const given = config.envVars ?? {};
+  // Windows takes `Path` and `PATH` for one name, so the caller's spelling replaces the host's.
+  const nameOf = (key: string): string => (process.platform === 'win32' ? key.toUpperCase() : key);
+  const replaced = new Set(Object.keys(given).map(nameOf));
+  const env: Record<string, string> = {};
+  for (const key of CHILD_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined && !replaced.has(nameOf(key))) env[key] = value;
+  }
+  return { ...env, ...given };
 }
 
 const DEFAULT_CONFIG: SandboxConfig = {
@@ -461,7 +486,7 @@ export class CodeSandbox implements ICodeSandbox {
   /**
    * Executes Python code by spawning a `python3` subprocess via execa.
    *
-   * Security:
+   * Guards against accidents, not against hostile code (see the file header):
    * - When `config.allowNetwork` is false, a preamble is prepended that
    *   poisons network-related modules (socket, urllib, requests, aiohttp, etc.)
    *   so imports raise an error.
@@ -477,7 +502,8 @@ export class CodeSandbox implements ICodeSandbox {
     startedAt: string,
     startTime: number,
   ): Promise<ExecutionResult> {
-    const tmpFile = path.join(os.tmpdir(), `agentos-sandbox-${executionId}.py`);
+    // Never named by the caller's executionId, which could point outside the folder.
+    const tmpFile = path.join(os.tmpdir(), `agentos-sandbox-${uuidv4()}.py`);
 
     // Build security preamble that restricts dangerous Python capabilities
     let preamble = '';
@@ -496,14 +522,16 @@ export class CodeSandbox implements ICodeSandbox {
     }
 
     const fullCode = preamble + request.code;
-    fs.writeFileSync(tmpFile, fullCode, 'utf-8');
+    fs.writeFileSync(tmpFile, fullCode, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
 
     try {
       const { execa } = await loadExeca();
       const proc = await execa('python3', [tmpFile], {
         timeout: config.timeoutMs || DEFAULT_CONFIG.timeoutMs!,
         cwd: config.workingDir,
-        env: { ...process.env, ...(config.envVars || {}) } as Record<string, string>,
+        env: childEnv(config),
+        // execa adds the host's environment to `env` unless told not to.
+        extendEnv: false,
         input: request.stdin,
         reject: false, // Don't throw on non-zero exit
       });
@@ -554,7 +582,8 @@ export class CodeSandbox implements ICodeSandbox {
   /**
    * Executes shell commands by spawning bash (or cmd on Windows) via execa.
    *
-   * Security:
+   * Guards against accidents, not against hostile code (see the file header).
+   * `config.allowFilesystem` changes nothing for shell code.
    * - When `config.allowNetwork` is false, http_proxy and https_proxy
    *   environment variables are set to invalid addresses to block most
    *   HTTP-based network access.
@@ -575,10 +604,7 @@ export class CodeSandbox implements ICodeSandbox {
       : ['-c', request.code];
 
     // Build subprocess environment
-    const env: Record<string, string> = {
-      ...(process.env as Record<string, string>),
-      ...(config.envVars || {}),
-    };
+    const env = childEnv(config);
     if (!config.allowNetwork) {
       env.http_proxy = 'http://0.0.0.0:0';
       env.https_proxy = 'http://0.0.0.0:0';
@@ -591,6 +617,7 @@ export class CodeSandbox implements ICodeSandbox {
         timeout: config.timeoutMs || DEFAULT_CONFIG.timeoutMs!,
         cwd: config.workingDir,
         env,
+        extendEnv: false,
         input: request.stdin,
         reject: false, // Don't throw on non-zero exit
       });
