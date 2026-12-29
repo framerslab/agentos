@@ -301,8 +301,9 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
     });
 
     it('returns a long text read with two words written another way, flagged, though its ratio is near 0', async () => {
-      const words = Array.from({ length: 1100 }, (_, at) => `w${at}`);
-      const heard = words.map((word, at) => (at === 9 || at === 1089 ? `other${at}` : word)).join(' ');
+      // Words of letters alone: a word that mixes letters and digits is cut where they meet and would count as two.
+      const words = Array.from({ length: 1100 }, (_, at) => `w${String(at).replace(/\d/g, (digit) => 'abcdefghij'[Number(digit)]!)}`);
+      const heard = words.map((word, at) => (at === 9 || at === 1089 ? `other${word}` : word)).join(' ');
       const { tts } = scripted({ frames: FRAMES, transcript: heard });
 
       const clip = await tts.synthesize(words.join(' '));

@@ -127,9 +127,10 @@ describe('spokenMatch', () => {
     expect(spokenMatch(long.join(' '), long.join(' '), 'en')).toEqual({ match: true, ratio: 1 });
   });
   it('flags the ratio of a long text as a floor only when it did not compare the words between two differences', () => {
-    const text = Array.from({ length: 1100 }, (_, at) => `w${at}`);
+    // Words of letters alone: a word that mixes letters and digits is cut where they meet and would count as two.
+    const text = Array.from({ length: 1100 }, (_, at) => `w${String(at).replace(/\d/g, (digit) => 'abcdefghij'[Number(digit)]!)}`);
     /** The text with its 10th word and the word at `last` written another way. */
-    const heard = (last: number): string => text.map((word, at) => (at === 9 || at === last ? `other${at}` : word)).join(' ');
+    const heard = (last: number): string => text.map((word, at) => (at === 9 || at === last ? `other${word}` : word)).join(' ');
     // 1,081 words lie between the 10th and the 1,090th on each side: over a million pairs, so 9 + 10 of 1,100 are counted.
     const far = spokenMatch(text.join(' '), heard(1089), 'en');
     expect(far.match).toBe(false);
