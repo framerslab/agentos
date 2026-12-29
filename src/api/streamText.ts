@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolveModelOption, resolveProvider, createProviderManager } from './model.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
+import { stepProviderOptions } from './runtime/stepRequest.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountSource } from './observers.js';
 import { hostPolicyToRouteParams, mergeRequiredCapabilities } from './runtime/hostPolicy.js';
@@ -1043,52 +1044,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             const shimCall: HelperCall = { what: 'stream_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
             // provider is guaranteed non-undefined by the `if (!provider) throw`
             // guard above; the closure just loses TS's flow-narrowing.
-            const r = await withReservation(budget, shimCall, (held) => provider!.generateCompletion(resolved.modelId, msgs as any, {
-              temperature: opts.temperature,
-              maxTokens: opts.maxTokens,
-              // Forward per-call requestTimeout on the shim path too so the
-              // prompt-tool-calling emulation honors the caller's bound,
-              // matching generateText's own shim path.
-              ...(opts.requestTimeout !== undefined ? { requestTimeout: opts.requestTimeout } : {}),
-              ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-              // The call's attempt count and its report, as on the stream path below.
-              ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-              ...held,
-              ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
-              ...(opts.frequencyPenalty !== undefined ? { frequencyPenalty: opts.frequencyPenalty } : {}),
-              ...(opts.presencePenalty !== undefined ? { presencePenalty: opts.presencePenalty } : {}),
-              // Forward the extended-thinking budget + reasoning effort on the
-              // shim path too, matching the native stream path above and
-              // generateText's own shim path. Without this, a thinking-capable
-              // streaming caller that falls into prompt-tool emulation (or the
-              // auto tool-unsupported fallback) silently loses its reasoning
-              // depth. Omitted = thinking off; the provider drops effort on
-              // unsupported models/values.
-              ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
-              ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
-              // Per-call cache control rides the shim path too (opt-out /
-              // 1h TTL on the auto markers), matching the native stream path.
-              ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-              ...(autoCacheFloorSystemBlockIndices.length > 0
-                ? { autoCacheFloorSystemBlockIndices }
-                : {}),
-              // Per-conversation affinity key (OpenRouter session_id sticky
-              // routing; other providers ignore it).
-              ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-            ...(opts.promptCacheKey !== undefined ? { promptCacheKey: opts.promptCacheKey } : {}),
-            ...(opts.promptCacheKey === 'auto' && (opts.sessionId ?? opts.usageLedger?.sessionId) !== undefined
-              ? { promptCacheSessionId: (opts.sessionId ?? opts.usageLedger?.sessionId) as string }
-              : {}),
-            ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
-            ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
-            // OpenAI's `store`; other providers ignore it.
-            ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
-              // Forward provider-specific top-level payload params (e.g.
-              // OpenRouter provider-routing preferences) on the shim path too.
-              ...(effectiveCustomModelParams !== undefined
-                ? { customModelParams: effectiveCustomModelParams }
-                : {}),
-            } as any));
+            const r = await withReservation(budget, shimCall, (held) => provider!.generateCompletion(resolved.modelId, msgs as any, stepProviderOptions(opts, {
+              held,
+              customModelParams: effectiveCustomModelParams,
+              autoCacheFloorSystemBlockIndices,
+            })));
             budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'stream_text.shim');
             // Aggregate the COMPLETE normalized usage from every shim
             // roundtrip (spec batch-1 review fold) as each call returns, so
@@ -1236,68 +1196,12 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         const stream = streamHold.stream(provider.generateCompletionStream(
           resolved.modelId,
           effectiveMessages as any,
-          {
-            tools: toolSchemas,
-            temperature: opts.temperature,
-            maxTokens: opts.maxTokens,
-            // Per-call request timeout, mirroring generateText: a streamed
-            // call with opts.requestTimeout set (e.g. an agent-level
-            // controls.maxDurationMs budget) bounds the provider request on
-            // the stream path too, not only on the generate path.
-            ...(opts.requestTimeout !== undefined ? { requestTimeout: opts.requestTimeout } : {}),
-            // The caller's signal stops the provider's stream, which ends with
-            // its abort chunk.
-            ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-            // The most requests the stream's call sends and the report of each, so a caller can settle the attempts it paid for.
-            ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-            ...streamHold.providerOptions,
-            // Mirror generateText: forward the sampling controls so a
-            // streaming caller's topP / frequency / presence penalties
-            // actually reach the provider instead of being silently
-            // dropped. Anthropic ignores the penalties at the provider
-            // layer (no-op); OpenAI / OpenRouter honor them.
-            ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
-            ...(opts.frequencyPenalty !== undefined ? { frequencyPenalty: opts.frequencyPenalty } : {}),
-            ...(opts.presencePenalty !== undefined ? { presencePenalty: opts.presencePenalty } : {}),
-            // Forward the extended-thinking switch and reasoning effort like
-            // generateText does — without these, every streamed request
-            // reaches the provider non-thinking, which silently pins it to
-            // the non-thinking auto-cache branch and drops the caller's
-            // intended reasoning depth. Omitted callers keep the defaults.
-            ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
-            ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
-            // Per-call cache control: `false` = zero cache_control on the
-            // wire; `{ ttl: '1h' }` = 1h TTL on the auto markers incl. the
-            // moving message-tail (human-paced streamed turns routinely gap
-            // past the 5m default TTL).
-            ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-            ...(autoCacheFloorSystemBlockIndices.length > 0
-              ? { autoCacheFloorSystemBlockIndices }
-              : {}),
-            // Per-conversation affinity key (OpenRouter session_id sticky
-            // routing; other providers ignore it).
-            ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-            ...(opts.promptCacheKey !== undefined ? { promptCacheKey: opts.promptCacheKey } : {}),
-            ...(opts.promptCacheKey === 'auto' && (opts.sessionId ?? opts.usageLedger?.sessionId) !== undefined
-              ? { promptCacheSessionId: (opts.sessionId ?? opts.usageLedger?.sessionId) as string }
-              : {}),
-            ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
-            ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
-            // OpenAI's `store`; other providers ignore it.
-            ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
-            // Cache-diagnostics opt-in (Anthropic beta): thread the previous
-            // request's message id — the caller's seed on step 1, the prior
-            // step's id after — so the verdict names any prefix divergence.
-            ...(opts.cacheDiagnostics
-              ? { cacheDiagnostics: { previousMessageId: lastProviderMessageId } }
-              : {}),
-            // Forward provider-specific top-level payload params (e.g.
-            // OpenRouter provider-routing preferences); providers spread
-            // them onto the streaming request body.
-            ...(effectiveCustomModelParams !== undefined
-              ? { customModelParams: effectiveCustomModelParams }
-              : {}),
-          } as any
+          stepProviderOptions(opts, {
+            held: streamHold.providerOptions,
+            customModelParams: effectiveCustomModelParams,
+            autoCacheFloorSystemBlockIndices,
+            native: { tools: toolSchemas, toolsTakenOff: routeOmitTools, previousMessageId: lastProviderMessageId },
+          })
         ));
 
         const reconstructor = new StreamingReconstructor();
@@ -1902,6 +1806,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       const walkTier = resolvePolicyTier(opts);
       const chainEntries = opts.fallbackProviders === undefined
         ? buildPolicyAwareFallbackChain(walkTier, recordedProviderId, {
+            toolChoice: opts.toolChoice,
             contentIntent: opts.routerParams?.contentIntent,
           })
         : opts.fallbackProviders;
