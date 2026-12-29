@@ -265,7 +265,7 @@ export interface StreamTextResult {
   toolCalls: Promise<ToolCallRecord[]>;
   /**
    * Resolves to the actual serving provider id (e.g. `openrouter`, `anthropic`,
-   * `xai`, `venice`) once the serving attempt delivers its first stream part
+   * `xai`, `venice`, `bf16`) once the serving attempt delivers its first stream part
    * (text, tool-call, tool-result, prompt-shim output, or terminal error), or
    * when a zero-part stream finishes. Settling at first delivery guarantees
    * pre-output failovers report the leg that answered while never blocking a

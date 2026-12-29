@@ -30,6 +30,7 @@ const PROVIDER_VARIABLES = [
   'MISTRAL_API_KEY',
   'XAI_API_KEY',
   'VENICE_API_KEY',
+  'BF16_API_KEY',
   'OPENROUTER_API_KEY',
   'REQUESTY_API_KEY',
   'MINIMAX_API_KEY',
@@ -175,6 +176,7 @@ describe("QueryRouter: an embedding call carries only its own vendor's key", () 
     ['MISTRAL_API_KEY'],
     ['XAI_API_KEY'],
     ['VENICE_API_KEY'],
+    ['BF16_API_KEY'],
   ])('with only %s set, an OpenAI embedding provider sends nothing and that key goes nowhere', async (variable) => {
     const QueryRouter = await loadRouter();
     vi.stubEnv(variable, 'test-other-vendor-key');

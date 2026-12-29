@@ -8,6 +8,10 @@
  * payload to its native structured-output API surface:
  *
  *   - openai     → response_format: { type: 'json_schema', json_schema: {...} }
+ *                  (strict schema normalized with `additionalProperties: false`,
+ *                  or degrades to `json_object` when the schema is not strict-compatible)
+ *   - bf16       → response_format: { type: 'json_schema', json_schema: {...} }
+ *                  (same strict schema normalization and `json_object` fallback as openai)
  *   - anthropic  → a marker carrying one object schema and its route
  *                  ({@link AnthropicStructuredOutputMarker}): the native JSON
  *                  output format (`output_config.format`) on every model that
@@ -24,6 +28,10 @@
  */
 import type { ZodType } from 'zod';
 import { lowerZodToJsonSchema } from '../../../orchestration/compiler/SchemaLowering.js';
+import {
+  canUseStrictJsonSchema,
+  makeStrictJsonSchema,
+} from '../../../api/runtime/openaiResponseFormat.js';
 import { anthropicSchemaRoute, type AnthropicSchemaRoute } from './model-strict-tool-use.js';
 
 /**
@@ -265,14 +273,17 @@ export function buildResponseFormat(
 
   switch (input.provider) {
     case 'openai':
-      return {
-        type: 'json_schema',
-        json_schema: {
-          name: schemaName,
-          strict: true,
-          schema: jsonSchema,
-        },
-      };
+    case 'bf16':
+      return canUseStrictJsonSchema(jsonSchema)
+        ? {
+            type: 'json_schema',
+            json_schema: {
+              name: schemaName,
+              strict: true,
+              schema: makeStrictJsonSchema(jsonSchema),
+            },
+          }
+        : { type: 'json_object' };
     case 'anthropic': {
       // One object schema decides the route, and the provider decides again on
       // the very same object for the model it sends to.

@@ -67,6 +67,7 @@ const ENV_KEY_MAP: Record<string, string> = {
   mistral: 'MISTRAL_API_KEY',
   xai: 'XAI_API_KEY',
   venice: 'VENICE_API_KEY',
+  bf16: 'BF16_API_KEY',
   stability: 'STABILITY_API_KEY',
   replicate: 'REPLICATE_API_TOKEN',
   fal: 'FAL_API_KEY',
@@ -197,10 +198,55 @@ export function knownProviderPrefixOf(model: string | undefined): string | undef
 }
 
 /**
+ * Whether `model` is a native bf16.ai smart-router slug (`bf16/auto`,
+ * `bf16/auto:fast`, `bf16/auto:coding`, `bf16/auto:reasoning`). These ids live
+ * under the `bf16/` prefix without a nested vendor slash and may carry a
+ * `:profile` suffix, so they route to `bf16` verbatim instead of being
+ * rejected as an unknown `provider:model` prefix or having `bf16/` stripped.
+ *
+ * @param model - A model id.
+ * @returns True for a native bf16 smart-router slug.
+ */
+export function isBF16SmartRouterAlias(model: string | undefined): boolean {
+  if (!model) return false;
+  return model === 'bf16/auto' || /^bf16\/auto:[a-z0-9_-]+$/i.test(model);
+}
+
+/**
+ * Resolves a `bf16/...` slash-form model id using {@link resolveModelOption}'s
+ * rules:
+ * - Native smart-router aliases (`bf16/auto`, `bf16/auto:fast`, ...) and
+ *   single-segment `bf16/<alias>` ids resolve to `{ providerId: 'bf16', modelId: model }`
+ *   verbatim.
+ * - Wrapped vendor slugs (`bf16/<vendor>/<model>`) resolve to
+ *   `{ providerId: 'bf16', modelId: '<vendor>/<model>' }` with the redundant
+ *   `bf16/` wrapper stripped.
+ *
+ * Explicit non-`bf16` providers (including `ollama`) are respected, and
+ * provider-free colon-bearing ids that are not native smart-router aliases
+ * return `undefined`.
+ *
+ * @param model - A model id, possibly `bf16/...`.
+ * @param provider - Optional explicit provider id.
+ * @returns The resolved `{ providerId: 'bf16', modelId }`, or undefined.
+ */
+export function resolveBF16SlashModel(model: string | undefined, provider?: string): ParsedModel | undefined {
+  if (!model || provider === 'ollama') return undefined;
+  if (provider && provider !== 'bf16') return undefined;
+  if (isBF16SmartRouterAlias(model)) return { providerId: 'bf16', modelId: model };
+  if (!model.startsWith('bf16/')) return undefined;
+  if (model.includes(':') && !provider) return undefined;
+  const rest = model.slice('bf16/'.length);
+  if (!rest) return undefined;
+  return { providerId: 'bf16', modelId: rest.includes('/') ? rest : model };
+}
+
+/**
  * The provider {@link resolveModelOption} sends these options to, without
  * auto-detection: a known `provider:` prefix (never under `ollama`), else a
- * known `provider/` prefix when `provider` is unset or repeats it, else
- * `provider`. Undefined when the provider would come from auto-detection.
+ * `bf16/...` slash model when `provider` is unset or `'bf16'`, else a known
+ * `provider/` prefix when `provider` is unset or repeats it, else `provider`.
+ * Undefined when the provider would come from auto-detection.
  *
  * @param opts - A `provider` and a `model`, either of which may be unset.
  * @returns The provider id, or undefined.
@@ -210,6 +256,8 @@ export function routedProviderOf(opts: { provider?: string; model?: string }): s
   if (model && provider !== 'ollama') {
     const prefixed = knownProviderPrefixOf(model);
     if (prefixed) return prefixed;
+    const bf16Slash = resolveBF16SlashModel(model, provider);
+    if (bf16Slash) return bf16Slash.providerId;
     // A colon id no known prefix split takes the slash form only when
     // `provider` repeats its prefix, as in resolveModelOption.
     const slash = model.includes(':') && !provider ? -1 : model.indexOf('/');
@@ -626,6 +674,11 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
       const prefixed = knownProviderPrefixOf(opts.model);
       if (prefixed) return { providerId: prefixed, modelId: opts.model.slice(prefixed.length + 1) };
     }
+    // Native bf16 smart-router slugs (`bf16/auto`, `bf16/auto:fast`, ...) and
+    // wrapped vendor slugs (`bf16/<vendor>/<model>`) resolve via one helper
+    // before the generic colon exclusion rejects provider-free colon ids.
+    const bf16Slash = resolveBF16SlashModel(opts.model, opts.provider);
+    if (bf16Slash) return bf16Slash;
     // Alternative "provider/model" format — check if the prefix before the
     // first "/" is a known provider ID. This avoids misinterpreting OpenRouter
     // model paths like "meta-llama/llama-3.1-8b" as provider "meta-llama".
@@ -641,7 +694,14 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
     if (slashIdx > 0) {
       const maybeProvider = opts.model.slice(0, slashIdx);
       if (PROVIDER_DEFAULTS[maybeProvider] && (!opts.provider || opts.provider === maybeProvider)) {
-        return { providerId: maybeProvider, modelId: opts.model.slice(slashIdx + 1) };
+        const rest = opts.model.slice(slashIdx + 1);
+        // BF16 smart-router aliases (`bf16/auto`, `bf16/auto:fast`, ...) are
+        // native model ids on the bf16 endpoint, not a redundant provider
+        // prefix, unless wrapping another vendor slug (`bf16/deepseek/...`).
+        if (maybeProvider === 'bf16' && !rest.includes('/')) {
+          return { providerId: 'bf16', modelId: opts.model };
+        }
+        return { providerId: maybeProvider, modelId: rest };
       }
     }
     // Plain model name with explicit provider

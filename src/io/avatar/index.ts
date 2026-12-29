@@ -145,3 +145,23 @@ export {
   type ResolvedMoodMedia,
   type ResolveMoodMediaOptions,
 } from './moodMedia.js';
+export {
+  AUDIO_SILENCE_GATE,
+  CONTINUOUS_VISEME_CROSSFADE_SEC,
+  fuseVisemeWithAudio,
+  sampleContinuousVisemeTargets,
+  VISEME_ARTICULATION_TARGETS,
+  type FusedLipSyncFrame,
+  type FusionAudioEnvelopeInput,
+  type FusionVisemeCode,
+  type MutableVisemeArticulationTarget,
+  type TimedVisemeCue,
+  type VisemeArticulationTarget,
+} from './visemeAudioFusion.js';
+export {
+  createVoiceTimedMoodController,
+  EXPRESSION_HOLD_MS,
+  IDLE_SETTLE_MS,
+  type VoiceTimedMoodController,
+  type VoiceTimedMoodStepInput,
+} from './voiceTimedMood.js';
