@@ -37,6 +37,8 @@ import type { MistralProviderConfig } from '../llm/providers/implementations/Mis
 import type { XAIProviderConfig } from '../llm/providers/implementations/XAIProvider.js';
 import type { VeniceProviderConfig } from '../llm/providers/implementations/VeniceProvider.js';
 import type { BF16ProviderConfig } from '../llm/providers/implementations/BF16Provider.js';
+import type { OpperProviderConfig } from '../llm/providers/implementations/OpperProvider.js';
+import { baseUrlIfSet } from '../../api/model.js';
 import { PROVIDER_DEFAULTS } from '../../api/runtime/provider-defaults.js';
 import type { PersonaLoaderConfig } from '../../cognition/substrate/personas/IPersonaLoader.js';
 
@@ -59,11 +61,17 @@ export interface EnvironmentConfig {
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_CALLBACK_URL?: string;
 
-  // LLM Provider Configuration
+  // LLM Provider Configuration. A provider's `_BASE_URL` is where its key and requests go instead of its own endpoint:
+  // the variable a `generateText()` call reads, read the same way ({@link baseUrlIfSet}: trimmed, a blank one unset).
   OPENAI_API_KEY?: string;
+  OPENAI_BASE_URL?: string;
   ANTHROPIC_API_KEY?: string;
+  /** Without `/v1`, as Anthropic's own SDKs read it. */
+  ANTHROPIC_BASE_URL?: string;
   OPENROUTER_API_KEY?: string;
+  OPENROUTER_BASE_URL?: string;
   REQUESTY_API_KEY?: string;
+  REQUESTY_BASE_URL?: string;
   MINIMAX_API_KEY?: string;
   MINIMAX_BASE_URL?: string;
   GEMINI_API_KEY?: string;
@@ -73,6 +81,8 @@ export interface EnvironmentConfig {
   XAI_API_KEY?: string;
   VENICE_API_KEY?: string;
   BF16_API_KEY?: string;
+  OPPER_API_KEY?: string;
+  OPPER_BASE_URL?: string;
   SERPER_API_KEY?: string;
   /**
    * Ollama's base URL. {@link getEnvironmentConfig} fills it with `http://localhost:11434` when the variable is
@@ -130,6 +140,7 @@ export function validateEnvironmentConfig(env: Partial<EnvironmentConfig>): Conf
     !env.XAI_API_KEY &&
     !env.VENICE_API_KEY &&
     !env.BF16_API_KEY &&
+    !env.OPPER_API_KEY &&
     !env.OLLAMA_BASE_URL
   ) {
     warnings.push('No LLM provider API keys configured. AgentOS will have limited functionality.');
@@ -155,21 +166,26 @@ const ollamaUrlSetByHost = new WeakMap<object, boolean>();
 /**
  * Reads and validates environment configuration.
  *
- * @returns Validated environment configuration
+ * @returns Validated environment configuration, each base URL trimmed and a blank one left out
  * @throws GMIError if required environment variables are missing
  */
 export function getEnvironmentConfig(): EnvironmentConfig {
+  const ollamaUrl = baseUrlIfSet(process.env.OLLAMA_BASE_URL);
   const env: Partial<EnvironmentConfig> = {
     DATABASE_URL: process.env.DATABASE_URL,
     GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
     GOOGLE_CALLBACK_URL: process.env.GOOGLE_CALLBACK_URL,
     OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    OPENAI_BASE_URL: baseUrlIfSet(process.env.OPENAI_BASE_URL),
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    ANTHROPIC_BASE_URL: baseUrlIfSet(process.env.ANTHROPIC_BASE_URL),
     OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    OPENROUTER_BASE_URL: baseUrlIfSet(process.env.OPENROUTER_BASE_URL),
     REQUESTY_API_KEY: process.env.REQUESTY_API_KEY,
+    REQUESTY_BASE_URL: baseUrlIfSet(process.env.REQUESTY_BASE_URL),
     MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
-    MINIMAX_BASE_URL: process.env.MINIMAX_BASE_URL,
+    MINIMAX_BASE_URL: baseUrlIfSet(process.env.MINIMAX_BASE_URL),
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
     GROQ_API_KEY: process.env.GROQ_API_KEY,
     TOGETHER_API_KEY: process.env.TOGETHER_API_KEY,
@@ -177,7 +193,9 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     XAI_API_KEY: process.env.XAI_API_KEY,
     VENICE_API_KEY: process.env.VENICE_API_KEY,
     BF16_API_KEY: process.env.BF16_API_KEY,
-    OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL || 'http://localhost:11434',
+    OPPER_API_KEY: process.env.OPPER_API_KEY,
+    OPPER_BASE_URL: baseUrlIfSet(process.env.OPPER_BASE_URL),
+    OLLAMA_BASE_URL: ollamaUrl ?? 'http://localhost:11434',
     LEMONSQUEEZY_API_KEY: process.env.LEMONSQUEEZY_API_KEY,
     LEMONSQUEEZY_WEBHOOK_SECRET: process.env.LEMONSQUEEZY_WEBHOOK_SECRET,
     LEMONSQUEEZY_STORE_ID: process.env.LEMONSQUEEZY_STORE_ID,
@@ -191,7 +209,7 @@ export function getEnvironmentConfig(): EnvironmentConfig {
   };
 
   // Whether the host set Ollama's URL is read with the rest of the snapshot, before the default fills it in.
-  ollamaUrlSetByHost.set(env, Boolean(process.env.OLLAMA_BASE_URL?.trim()));
+  ollamaUrlSetByHost.set(env, ollamaUrl !== undefined);
 
   const validation = validateEnvironmentConfig(env);
 
@@ -315,11 +333,12 @@ export function isFactoryGmiModelDefaults(defaults: unknown): boolean {
  * 11. xAI (`XAI_API_KEY`)
  * 12. Venice (`VENICE_API_KEY`)
  * 13. bf16.ai (`BF16_API_KEY`)
- * 14. Ollama on `http://localhost:11434`, the URL the factory fills in when `OLLAMA_BASE_URL` is unset
+ * 14. Opper (`OPPER_API_KEY`)
+ * 15. Ollama on `http://localhost:11434`, the URL the factory fills in when `OLLAMA_BASE_URL` is unset
  *
- * The first five keep the precedence they had before the others were configured, so an environment that served a
- * turn on one of them still does. A key for one of the six after them makes that provider the default only when none
- * of the first five is configured, which is the case where the default was the filled-in Ollama URL.
+ * A provider the factory learns to configure goes after the ones it already did, so an environment that served a turn
+ * on one of those still does. Its key makes it the default only when nothing ahead of it is configured, which is the
+ * case where the default was the filled-in Ollama URL.
  */
 export const FACTORY_PROVIDER_ORDER: readonly string[] = Object.freeze([
   'openai',
@@ -335,6 +354,7 @@ export const FACTORY_PROVIDER_ORDER: readonly string[] = Object.freeze([
   'xai',
   'venice',
   'bf16',
+  'opper',
 ]);
 
 /**
@@ -342,6 +362,9 @@ export const FACTORY_PROVIDER_ORDER: readonly string[] = Object.freeze([
  * listed in {@link FACTORY_PROVIDER_ORDER}, the first marked as the default. Each entry's `config` is checked against
  * its provider's config type (`satisfies`), so a misspelled or unknown key is a compile error instead of a value the
  * provider never reads.
+ *
+ * An entry carries a base URL only when the environment names one, and then sends its key and requests there, as a
+ * `generateText()` call on that provider does. Without one the provider uses its own endpoint, which it knows itself.
  *
  * @param env - Environment configuration
  * @returns AIModelProviderManagerConfig
@@ -351,10 +374,13 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
   const add = (providerId: string, config: ProviderConfigEntry['config']): void => {
     providers.push({ providerId, enabled: true, isDefault: false, config });
   };
+  // Left out, not undefined, when unset: OpenAIProvider spreads its config over its defaults, and an undefined
+  // `baseURL` would replace its own endpoint.
+  const sentTo = (baseURL: string | undefined): { baseURL?: string } => (baseURL ? { baseURL } : {});
   // getEnvironmentConfig fills OLLAMA_BASE_URL in when it is unset; a URL the host set ranks ahead of the keyed
   // providers added after the first four, the filled-in one after them. What the host set is read from the snapshot,
   // so a change to the environment after it was read changes nothing.
-  const ollamaFromHost = ollamaUrlSetByHost.get(env) ?? Boolean(env.OLLAMA_BASE_URL?.trim());
+  const ollamaFromHost = ollamaUrlSetByHost.get(env) ?? baseUrlIfSet(env.OLLAMA_BASE_URL) !== undefined;
   const addOllama = (): void => {
     if (!env.OLLAMA_BASE_URL) return;
     add('ollama', {
@@ -367,7 +393,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
   if (env.OPENAI_API_KEY) {
     add('openai', {
       apiKey: env.OPENAI_API_KEY,
-      baseURL: 'https://api.openai.com/v1',
+      ...sentTo(env.OPENAI_BASE_URL),
       defaultModelId: defaultTextModel('openai'),
       maxRetries: 3,
       requestTimeout: 60000,
@@ -376,7 +402,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
   if (env.OPENROUTER_API_KEY) {
     add('openrouter', {
       apiKey: env.OPENROUTER_API_KEY,
-      baseURL: 'https://openrouter.ai/api/v1',
+      ...sentTo(env.OPENROUTER_BASE_URL),
       // openai/gpt-6-luna: PROVIDER_DEFAULTS says why OpenRouter's default is the low-cost model.
       defaultModelId: defaultTextModel('openrouter'),
       requestTimeout: 60000,
@@ -386,7 +412,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
     // Requesty: an OpenAI-compatible LLM gateway.
     add('requesty', {
       apiKey: env.REQUESTY_API_KEY,
-      baseURL: 'https://router.requesty.ai/v1',
+      ...sentTo(env.REQUESTY_BASE_URL),
       defaultModelId: defaultTextModel('requesty'),
       requestTimeout: 60000,
       streamRequestTimeout: 180000,
@@ -395,7 +421,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
   if (env.MINIMAX_API_KEY) {
     add('minimax', {
       apiKey: env.MINIMAX_API_KEY,
-      baseURL: env.MINIMAX_BASE_URL || 'https://api.minimax.io/v1',
+      ...sentTo(env.MINIMAX_BASE_URL),
       defaultModelId: defaultTextModel('minimax'),
       requestTimeout: 60000,
     } satisfies Partial<MiniMaxProviderConfig>);
@@ -404,6 +430,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
   if (env.ANTHROPIC_API_KEY) {
     add('anthropic', {
       apiKey: env.ANTHROPIC_API_KEY,
+      ...sentTo(env.ANTHROPIC_BASE_URL),
       defaultModelId: defaultTextModel('anthropic'),
       requestTimeout: 60000,
     } satisfies Partial<AnthropicProviderConfig>);
@@ -456,6 +483,15 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
       defaultModelId: defaultTextModel('bf16'),
       requestTimeout: 60000,
     } satisfies Partial<BF16ProviderConfig>);
+  }
+  if (env.OPPER_API_KEY) {
+    // Opper: an OpenAI-compatible LLM gateway.
+    add('opper', {
+      apiKey: env.OPPER_API_KEY,
+      ...sentTo(env.OPPER_BASE_URL),
+      defaultModelId: defaultTextModel('opper'),
+      requestTimeout: 60000,
+    } satisfies Partial<OpperProviderConfig>);
   }
   if (!ollamaFromHost) addOllama();
 

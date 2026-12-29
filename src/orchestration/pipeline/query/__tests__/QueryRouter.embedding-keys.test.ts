@@ -261,6 +261,20 @@ describe("QueryRouter: an embedding call carries only its own vendor's key", () 
     expect(sent.filter((r) => r.carried.includes('test-anthropic-key') || r.carried.includes('test-openrouter-key'))).toEqual([]);
   });
 
+  it('with OPENAI_BASE_URL set, embeds at that gateway and sends its key nowhere else', async () => {
+    const QueryRouter = await loadRouter();
+    vi.stubEnv('OPENAI_API_KEY', 'test-gateway-key');
+    vi.stubEnv('OPENAI_BASE_URL', 'https://gateway.example/v1');
+
+    await initRouter(QueryRouter, { embeddingProvider: 'openai' });
+
+    expect(sent.map((r) => r.url)).toContain('https://gateway.example/v1/embeddings');
+    for (const r of sent) {
+      expect(new URL(r.url).hostname).toBe('gateway.example');
+      expect(r.authorization).toBe('Bearer test-gateway-key');
+    }
+  });
+
   it("keeps a router apiKey given for an Anthropic classifier and generator off the default embedding provider", async () => {
     const QueryRouter = await loadRouter();
 

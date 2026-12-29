@@ -977,8 +977,10 @@ export class AgentOS implements IAgentOS {
    * From the environment, the default entry is the first text provider
    * configured in `FACTORY_PROVIDER_ORDER` (OpenAI, OpenRouter, Requesty,
    * MiniMax, an Ollama URL the host set, Anthropic, Gemini, Groq, Together,
-   * Mistral, xAI, then Ollama on its localhost URL), so one key of any of them
-   * is enough.
+   * Mistral, xAI, Venice, bf16.ai, Opper, then Ollama on its localhost URL), so
+   * one key of any of them is enough. A provider whose base-URL variable is set
+   * (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and the like) sends there, as a
+   * `generateText()` call on it does.
    * When `overrides.modelProviderManagerConfig` replaces the providers the
    * environment configures, that default is taken from the providers given,
    * unless the host writes a `defaultGMIBaseConfigDefaults` of its own, which

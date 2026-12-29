@@ -43,7 +43,7 @@ import { toolRoundBounds } from '../conversation/toolRounds';
 import { ChatMessage, MessageContent, MessageContentPart } from './providers/IProvider'; // Added MessageContentPart
 import { ITool, JSONSchemaObject } from '../tools/ITool'; // Corrected import path
 import { sha256Hex } from '../utils/sha256';
-import { providersWhere } from './providers/provider-rows.js';
+import { providersWhere } from './providers/provider-rows';
 
 /**
  * Text of `value` for a prompt cache key, built by JSON.stringify so each
