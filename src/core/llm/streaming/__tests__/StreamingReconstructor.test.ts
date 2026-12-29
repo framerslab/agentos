@@ -33,6 +33,26 @@ describe('StreamingReconstructor', () => {
     expect(result.finalChunk?.isFinal).toBe(true);
   });
 
+  it('keeps the finish reason when the usage comes on a chunk of its own after it', () => {
+    const ending = makeChunk({ isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: null } as ChatMessage, finishReason: 'length' }] });
+    const usage = makeChunk({ isFinal: true, choices: [], usage: { totalTokens: 7 } });
+
+    for (const order of [[ending, usage], [usage, ending]]) {
+      const r = new StreamingReconstructor();
+      order.forEach((chunk) => r.push(chunk));
+      expect(r.getFinalChunk()?.choices[0]?.finishReason).toBe('length');
+      expect(r.getUsage()).toEqual({ totalTokens: 7 });
+    }
+  });
+
+  it('ends on the error of a stream that failed after its usage', () => {
+    const r = new StreamingReconstructor();
+    r.push(makeChunk({ isFinal: true, choices: [], usage: { totalTokens: 7 } }));
+    r.push(makeChunk({ isFinal: true, choices: [], error: { message: 'cut' } }));
+    expect(r.getError()).toEqual({ message: 'cut' });
+    expect(r.getUsage()).toEqual({ totalTokens: 7 });
+  });
+
   it('captures parse errors gracefully', () => {
     const r = new StreamingReconstructor();
     r.push(makeChunk({ responseTextDelta: 'Bad ', toolCallsDeltas: [{ index: 1, function: { name: 'broken', arguments_delta: '{invalid' } }] }));
