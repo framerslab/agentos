@@ -118,6 +118,31 @@ describe('an error event in a chat stream', () => {
     expect(chunks.at(-1)?.choices[0]?.finishReason).toBe('stop');
   });
 
+  it('still counts the usage a failure after the answer reports', async () => {
+    const usage = { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 };
+    answer = () => streamOf(text('Whole.'), FINISH, { ...SERVER_ERROR, usage }, DONE);
+    const { chunks, thrown } = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
+
+    expect(thrown).toBeUndefined();
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, modelId: 'm-1', usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7 } });
+  });
+
+  it('prices the usage of a failed stream as the model that answered', async () => {
+    const usage = { prompt_tokens: 1_000_000, completion_tokens: 0, total_tokens: 1_000_000 };
+    const answered = { ...text('Half'), model: 'gpt-4.1' };
+    const costOf = async (events: unknown[], model: string) => {
+      answer = () => streamOf(...events);
+      return (await read((await openAi()).generateCompletionStream(model, messages, {}))).chunks.at(-1)?.usage?.costUSD;
+    };
+
+    const failed = await costOf([answered, { ...SERVER_ERROR, usage }], 'gpt-4o');
+    const whole = await costOf([answered, { ...FINISH, model: 'gpt-4.1', usage }, DONE], 'gpt-4.1');
+
+    expect(whole).toBeGreaterThan(0);
+    expect(failed).toBe(whole);
+  });
+
   it.each([
     ['Groq', () => new GroqProvider()],
     ['LiteLLM', () => new LiteLLMProvider()],

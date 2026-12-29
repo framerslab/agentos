@@ -1855,12 +1855,14 @@ export class OpenAIProvider implements IProvider {
         continue;
       }
       const failure = inBodyErrorOf(apiChunk);
-      if (failure) {
-        // The answer is whole once its finish reason has come: a failure after it (of the usage chunk, say) ends the
-        // read and takes nothing from the answer.
-        if (finished) break;
+      if (failure && finished) {
+        // The answer is whole once its finish reason has come: a failure after it takes nothing from the answer, and
+        // the usage it reports is read as a usage-only chunk is.
+        if (!apiChunk.usage) break;
+        apiChunk = { ...apiChunk, model: apiChunk.model ?? answeredModel ?? modelId, choices: [] };
+      } else if (failure) {
         const usage = apiChunk.usage
-          ? this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model ?? modelId), apiChunk, streamReportedCost)
+          ? this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model ?? answeredModel ?? modelId), apiChunk, streamReportedCost)
           : streamReportedCost !== undefined
             ? { totalTokens: 0, costUSD: streamReportedCost }
             : undefined;

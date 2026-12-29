@@ -100,7 +100,9 @@ describe('no content on any output channel', () => {
     const completed = `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'reply-1', status: 'completed', output: [] } })}\n\n`;
     fetcher.mockResolvedValueOnce(sse(path === 'trailing' ? marker : `data: ${marker}\n\n${path === 'responses' ? completed : ''}`));
     const options = path === 'responses' ? { effort: 'high', tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }] } : {};
-    for await (const _ of provider.generateCompletionStream(path === 'responses' ? 'gpt-5.5' : 'gpt-4o', [{ role: 'user', content: 'hello' }], options as any)) { /* Drain parser. */ }
+    const read = async () => { for await (const _ of provider.generateCompletionStream(path === 'responses' ? 'gpt-5.5' : 'gpt-4o', [{ role: 'user', content: 'hello' }], options as any)) { /* Drain parser. */ } };
+    // The two chat bodies hold nothing else, so their streams end before an answer.
+    if (path === 'responses') await read(); else await expect(read()).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
   }));
   it.each(['stream', 'completion'] as const)('Anthropic %s parser', async path => markerCapture(marker, async () => {
     const fetcher = vi.fn(); vi.stubGlobal('fetch', fetcher); const provider = new AnthropicProvider(); await provider.initialize({ apiKey: 'test-key' });
