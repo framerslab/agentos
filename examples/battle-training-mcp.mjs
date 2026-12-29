@@ -156,6 +156,62 @@ async function readBoundedBody(response, method) {
   }
 }
 
+async function readMatchingSseReply(response, method, expectedId) {
+  if (!response.body) return undefined;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let buffer = '';
+  const extractFromEvent = (rawEvent) => {
+    const data = rawEvent
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).replace(/^ /, ''))
+      .join('\n');
+    if (!data.trim()) return undefined;
+    const parsed = JSON.parse(data);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    return list.find((candidate) => candidate?.id === expectedId);
+  };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error(
+          `battle.training MCP ${method} response exceeded ${MAX_RESPONSE_BYTES} bytes`,
+        );
+      }
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n');
+      let sep;
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const rawEvent = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const matched = extractFromEvent(rawEvent);
+        if (matched) {
+          await reader.cancel();
+          return matched;
+        }
+      }
+    }
+    buffer += decoder.decode().replace(/\r\n?/g, '\n');
+    if (buffer.trim()) {
+      const matched = extractFromEvent(buffer);
+      if (matched) return matched;
+    }
+    return undefined;
+  } catch (error) {
+    if (error?.name === 'TimeoutError') {
+      throw new Error(`battle.training MCP ${method} timed out after ${REQUEST_TIMEOUT_MS} ms`);
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function mcpPost(method, payload, callerSignal) {
   try {
     return await fetch(MCP_URL, {
@@ -197,14 +253,20 @@ async function mcpRequest(method, params, callerSignal) {
   if (response.status >= 300 && response.status < 400) {
     throw new Error(`battle.training MCP ${method} refused unexpected redirect: HTTP ${response.status}`);
   }
-  const body = await readBoundedBody(response, method);
   if (!response.ok) {
+    const body = await readBoundedBody(response, method);
     const boundedErr = truncateText(body, MAX_OUTPUT_CHARS).text;
     throw new Error(`battle.training MCP ${method} failed: HTTP ${response.status} ${boundedErr}`);
   }
   const isStream = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
-  const messages = isStream ? parseSseMessages(body) : body.trim() ? [JSON.parse(body)].flat() : [];
-  const message = messages.find((candidate) => candidate.id === id);
+  let message;
+  if (isStream) {
+    message = await readMatchingSseReply(response, method, id);
+  } else {
+    const body = await readBoundedBody(response, method);
+    const messages = body.trim() ? [JSON.parse(body)].flat() : [];
+    message = messages.find((candidate) => candidate?.id === id);
+  }
   if (!message) throw new Error(`battle.training MCP ${method} returned no response message.`);
   if (message.error) {
     const boundedErr = truncateText(JSON.stringify(message.error), MAX_OUTPUT_CHARS).text;
@@ -283,12 +345,17 @@ for (const tool of chosen) {
           context?.signal,
         );
       } catch (error) {
-        let message = truncateText(error.message, MAX_OUTPUT_CHARS).text;
+        let message;
         if (hasSideEffects) {
-          message = truncateText(
-            `${message}. This mutating call is not retried automatically; check remote arena state via whoami/get_bot/list_matches before retrying.`,
-            MAX_OUTPUT_CHARS,
-          ).text;
+          const warning =
+            'Mutating call not retried automatically; check remote arena state via whoami/get_bot/list_matches before retrying. ';
+          const remaining = Math.max(1, MAX_OUTPUT_CHARS - warning.length);
+          message =
+            warning.length >= MAX_OUTPUT_CHARS
+              ? truncateText(warning, MAX_OUTPUT_CHARS).text
+              : warning + truncateText(error.message, remaining).text;
+        } else {
+          message = truncateText(error.message, MAX_OUTPUT_CHARS).text;
         }
         return { success: false, output: null, error: message };
       }
