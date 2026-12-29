@@ -59,7 +59,7 @@ async function managerWith(learningLayer?: ILearningLayer, extra: Partial<GMIMan
     loadAllPersonaDefinitions: async () => [persona, traitless],
   };
   const conversationManager = {
-    getOrCreateConversationContext: async () => new ConversationContext('conv-1'),
+    getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined,
   } as unknown as ConversationManager;
   const manager = new GMIManager(
     { personaLoaderConfig: { personaSource: 'in-memory' }, ...(learningLayer ? { learningLayer } : {}), ...extra },

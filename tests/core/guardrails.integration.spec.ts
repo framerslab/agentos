@@ -193,6 +193,7 @@ function createAgentUnderTest(
     guardrailService?: IGuardrailService;
     agentOSOrchestrator: StubOrchestrator;
     streamingManager: FakeStreamingManager;
+    gmiManager: { assertSessionAccess: () => Promise<void> };
     selfImprovementManager: {
       applySessionOverrides: (input: AgentOSInput) => AgentOSInput;
       buildSkillPromptContext: (sessionId: string) => string | undefined;
@@ -209,6 +210,7 @@ function createAgentUnderTest(
   agent.guardrailService = guardrailService;
   agent.agentOSOrchestrator = orchestrator;
   agent.streamingManager = streamingManager;
+  agent.gmiManager = { assertSessionAccess: async () => undefined };
   agent.selfImprovementManager = {
     applySessionOverrides: (input: AgentOSInput) => input,
     buildSkillPromptContext: () => undefined,

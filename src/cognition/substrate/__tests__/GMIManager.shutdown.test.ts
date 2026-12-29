@@ -130,7 +130,7 @@ async function createHarness(options: HarnessOptions = {}) {
     loadAllPersonaDefinitions: async () => [persona],
   };
   const conversationManager = {
-    getOrCreateConversationContext: async () => new ConversationContext('conv-1'),
+    getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined,
     // No stored contexts, so the idle cleanup reads each GMI's creation time.
     listContextsForSession: async () => [],
   } as unknown as ConversationManager;
