@@ -91,12 +91,16 @@ const CHILD_ENV_KEYS = [
 ] as const;
 
 function childEnv(config: SandboxConfig): Record<string, string> {
+  const given = config.envVars ?? {};
+  // Windows takes `Path` and `PATH` for one name, so the caller's spelling replaces the host's.
+  const nameOf = (key: string): string => (process.platform === 'win32' ? key.toUpperCase() : key);
+  const replaced = new Set(Object.keys(given).map(nameOf));
   const env: Record<string, string> = {};
   for (const key of CHILD_ENV_KEYS) {
     const value = process.env[key];
-    if (value !== undefined) env[key] = value;
+    if (value !== undefined && !replaced.has(nameOf(key))) env[key] = value;
   }
-  return { ...env, ...(config.envVars || {}) };
+  return { ...env, ...given };
 }
 
 const DEFAULT_CONFIG: SandboxConfig = {
