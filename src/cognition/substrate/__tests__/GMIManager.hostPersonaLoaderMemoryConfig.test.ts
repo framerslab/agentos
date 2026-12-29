@@ -31,7 +31,7 @@ function createManager(loader: IPersonaLoader, factory: (input: GMICognitiveMemo
     { personaLoaderConfig: { personaSource: 'host' }, cognitiveMemoryFactory: factory },
     undefined,
     undefined,
-    { getOrCreateConversationContext: async () => new ConversationContext('conv-1') } as unknown as ConversationManager,
+    { getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined } as unknown as ConversationManager,
     { estimateTokenCount: async () => 10 } as unknown as IPromptEngine,
     {} as unknown as AIModelProviderManager,
     {} as unknown as IUtilityAI,

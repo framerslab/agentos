@@ -88,6 +88,10 @@ export interface AgencyInvocationRequest {
 }
 
 export interface AgentOSInput {
+  /**
+   * The user the turn runs for, as the host authenticated them. A conversation or session another user started is
+   * refused with `PERMISSION_DENIED`; `conversationManagerConfig.allowSharedConversations` allows it.
+   */
   userId: string;
   /** Optional organization context used for org-scoped memory + multi-tenant routing. */
   organizationId?: string;

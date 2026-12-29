@@ -46,7 +46,7 @@ function createManager(loader: IPersonaLoader, personaSource: string) {
     { personaLoaderConfig: { personaSource }, personaValidationStrict: STRICT },
     undefined,
     undefined,
-    { getOrCreateConversationContext: async () => new ConversationContext('conv-1') } as unknown as ConversationManager,
+    { getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined } as unknown as ConversationManager,
     { estimateTokenCount: async () => 10 } as unknown as IPromptEngine,
     {} as unknown as AIModelProviderManager,
     {} as unknown as IUtilityAI,

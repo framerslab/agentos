@@ -21,6 +21,7 @@ import { PersonaLoader } from './personas/PersonaLoader';
 import type { IAuthService, ISubscriptionService, ISubscriptionTier } from '../../core/types/auth';
 import { InMemoryWorkingMemory } from './memory/InMemoryWorkingMemory';
 import { ConversationManager } from '../../core/conversation/ConversationManager';
+import { assertOwner } from '../../core/conversation/conversationOwner.js';
 import { ConversationContext } from '../../core/conversation/ConversationContext';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
 import type { IPromptEngine, PromptEngineConfig } from '../../core/llm/IPromptEngine';
@@ -238,6 +239,8 @@ export class GMIManager {
    * releases it.
    */
   private readonly agencySeatSessions = new Map<string, string>();
+  /** The user each session's GMI was built for. Its working history holds that user's turns. */
+  private readonly gmiUsers = new WeakMap<IGMI, string>();
 
   constructor(
     config: GMIManagerConfig,
@@ -760,7 +763,8 @@ export class GMIManager {
 
   /**
    * The GMI of a session: the one the session has, or a new one built for it. A session that a seat of a team a GMI
-   * launched holds (createAgencySeat()) is refused with `PERMISSION_DENIED` until the seat is released.
+   * launched holds (createAgencySeat()) is refused with `PERMISSION_DENIED` until the seat is released, and so is a
+   * session or conversation of another user ({@link assertSessionAccess}).
    *
    * @param turnOrganizationId - The resolved organization of the turn the GMI is acquired for (`''` for none).
    *   With a learning layer a new GMI's learner session is bound under it; a caller that cannot resolve it before
@@ -807,6 +811,34 @@ export class GMIManager {
       this.creationsInFlight.delete(inFlight);
       settle();
     }
+  }
+
+  /**
+   * Refuses a user who may not run a turn in a session and its conversation: one whose GMI serves another user, or
+   * whose conversation belongs to one. `conversationManagerConfig.allowSharedConversations` turns the check off.
+   *
+   * @param conversationId - The conversation the turn names; the session's own when it names none.
+   * @throws {GMIError} `PERMISSION_DENIED`, naming neither user.
+   */
+  public async assertSessionAccess(userId: string, sessionId: string, conversationId?: string): Promise<void> {
+    this.ensureInitialized();
+    this.assertGMIServes(this.liveGMIOf(sessionId), userId);
+    await this.conversationManager.assertConversationAccess(conversationId || sessionId, userId);
+    // A session with no GMI is known by the conversation kept under its own id, so a turn that names a conversation of
+    // its own cannot take the session over while its GMI is away.
+    if (conversationId && conversationId !== sessionId && !this.liveGMIOf(sessionId)) {
+      await this.conversationManager.assertConversationAccess(sessionId, userId);
+    }
+  }
+
+  private liveGMIOf(sessionId: string): IGMI | undefined {
+    const gmiInstanceId = this.gmiSessionMap.get(sessionId);
+    return gmiInstanceId ? this.activeGMIs.get(gmiInstanceId) : undefined;
+  }
+
+  private assertGMIServes(gmi: IGMI | undefined, userId: string): void {
+    if (!gmi || this.conversationManager.sharedConversationsAllowed) return;
+    assertOwner('session', this.gmiUsers.get(gmi), userId);
   }
 
   /**
@@ -865,6 +897,10 @@ export class GMIManager {
       );
     }
 
+    // Before anything of the session changes: a refused turn neither shuts its GMI down nor builds one in it.
+    await this.assertSessionAccess(userId, sessionId, conversationIdInput);
+    this.ensureInitialized();
+
     // Persona access can wait while a continuation takes the conversation.
     assertAcquisitionAllowed?.();
     const { persona: effectivePersona, overlay, overlayChanged } = this.resolvePersonaWithAgencyOverlay(
@@ -886,6 +922,9 @@ export class GMIManager {
 
     let gmiInstanceId = this.gmiSessionMap.get(sessionId);
     let gmi: IGMI | undefined = gmiInstanceId ? this.activeGMIs.get(gmiInstanceId) : undefined;
+    // Again, with no wait before the GMI is used: another user's turn can have opened the session since.
+    this.assertGMIServes(gmi, userId);
+    if (gmi) this.gmiUsers.set(gmi, userId);
 
     if (gmi && (gmi.getPersona().id !== requestedPersonaId || overlayChanged)) {
       onPersonaRefresh?.();
@@ -963,6 +1002,7 @@ export class GMIManager {
 
       this.activeGMIs.set(newGmiInstanceId, gmi);
       this.gmiSessionMap.set(sessionId, newGmiInstanceId);
+      this.gmiUsers.set(gmi, userId);
 
       currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
         conversationIdInput || sessionId,
@@ -1402,6 +1442,8 @@ export class GMIManager {
     // A seat's GMI serves its team alone: feedback that names its session reaches neither the GMI nor its trace, which
     // the GMI's self-reflection reads.
     if (this.agencySeatSessions.has(sessionId)) return;
+    // Feedback changes the GMI's mood and trace, so it is taken from the user the GMI serves.
+    this.assertGMIServes(this.liveGMIOf(sessionId), userId);
 
     const gmiInstanceId = this.gmiSessionMap.get(sessionId);
     const gmi = gmiInstanceId ? this.activeGMIs.get(gmiInstanceId) : undefined;

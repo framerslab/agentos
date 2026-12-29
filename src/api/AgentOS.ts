@@ -1877,6 +1877,36 @@ export class AgentOS implements IAgentOS {
     };
   }
 
+  /**
+   * The error chunk a request on another user's session or conversation is refused with, or null when the user may run
+   * it. Any other failure of the check is left to the turn: the GMI manager makes the same check before the turn runs.
+   */
+  private async refusedAccessChunk(
+    userId: string,
+    sessionId: string,
+    conversationId: string | undefined,
+    streamId: string,
+    personaId: string,
+  ): Promise<AgentOSErrorChunk | null> {
+    try {
+      await this.gmiManager.assertSessionAccess(userId, sessionId, conversationId);
+      return null;
+    } catch (error) {
+      if (!(error instanceof GMIError) || error.code !== GMIErrorCode.PERMISSION_DENIED) return null;
+      this.logger.warn('A request on a session or conversation of another user was refused');
+      return {
+        type: AgentOSResponseChunkType.ERROR,
+        streamId,
+        gmiInstanceId: 'conversation_access',
+        personaId,
+        isFinal: true,
+        timestamp: new Date().toISOString(),
+        code: GMIErrorCode.PERMISSION_DENIED,
+        message: error.message,
+      };
+    }
+  }
+
   private async ensureUtilityAIService(): Promise<void> {
     if (this.utilityAIService) {
       return;
@@ -2280,6 +2310,13 @@ export class AgentOS implements IAgentOS {
     if (requiredReport && !requiredReport.ok) {
       this.logger.error('A required guardrail is missing; the request was not run', { missing: requiredReport.missing, missingStage: requiredReport.missingStage });
       yield this.requiredGuardrailMissingChunk(requiredReport, input.sessionId || `agentos-guardrail-${Date.now()}`, effectivePersonaId);
+      return;
+    }
+
+    // Before a guard or the turn reads anything of the conversation.
+    const refusedAccess = await this.refusedAccessChunk(input.userId, input.sessionId, input.conversationId, input.sessionId || `agentos-access-${Date.now()}`, effectivePersonaId);
+    if (refusedAccess) {
+      yield refusedAccess;
       return;
     }
 
@@ -3071,6 +3108,11 @@ export class AgentOS implements IAgentOS {
       const resumeReport = this.requiredGuardrailReport();
       if (resumeReport && !resumeReport.ok) {
         yield this.requiredGuardrailMissingChunk(resumeReport, pendingRequest.streamId, pendingRequest.personaId);
+        return;
+      }
+      const refusedAccess = await this.refusedAccessChunk(pendingRequest.userId, pendingRequest.sessionId, pendingRequest.conversationId, pendingRequest.streamId, pendingRequest.personaId);
+      if (refusedAccess) {
+        yield refusedAccess;
         return;
       }
       const resumeContext: GuardrailContext = {

@@ -7,6 +7,7 @@
  * calls and what they return, what a tool call is told about its turn, and the manifest that says which loops a
  * deployment runs (docs/GMI.md, "Learning").
  */
+import { PLACEHOLDER_USER_IDS } from '../../core/conversation/conversationOwner.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { TraceSnapshot } from '../memory/retrieval/store/tracePersistence.js';
 import type { HexacoTraitValues } from '../substrate/personas/hexaco.js';
@@ -27,7 +28,7 @@ export const LEARNING_FREEZE_ENV = 'AGENTOS_LEARNING_FREEZE';
 export const LEARNING_OFF_ENV = 'AGENTOS_LEARNING_OFF';
 
 /** The user ids that never name a learner, whatever a host adds to them. */
-export const DEFAULT_ANONYMOUS_USER_IDS: readonly string[] = ['', 'anonymous_user', 'anonymous', 'system', 'guest'];
+export const DEFAULT_ANONYMOUS_USER_IDS: readonly string[] = PLACEHOLDER_USER_IDS;
 
 /** What a ledger row records a change to. */
 export type LearningKind =
