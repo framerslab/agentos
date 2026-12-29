@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelEvent, ChannelMessage } from '../../types.js';
-import { GoogleChatChannelAdapter, type GoogleChatAuthParams } from '../GoogleChatChannelAdapter.js';
+import { GoogleChatChannelAdapter } from '../GoogleChatChannelAdapter.js';
 
 const ENDPOINT = 'https://host.example/google-chat';
 const PROJECT = '1234567890';
@@ -59,13 +59,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function connected(params: GoogleChatAuthParams): Promise<{ adapter: GoogleChatChannelAdapter; texts: string[] }> {
+async function connected(params: Record<string, string>): Promise<{ adapter: GoogleChatChannelAdapter; texts: string[] }> {
   const adapter = new GoogleChatChannelAdapter();
   const texts: string[] = [];
   adapter.on(async (one: ChannelEvent) => void texts.push((one.data as ChannelMessage).text), ['message']);
   await adapter.initialize({ platform: 'google-chat', credential: 'key.json', params });
   return { adapter, texts };
 }
+const NO_PARAMS: Record<string, string> = {};
 const bearer = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } });
 
 describe('an event posted to the endpoint', () => {
@@ -97,7 +98,7 @@ describe('an event posted to the endpoint', () => {
     ['a token for another endpoint', { audience: ENDPOINT }, bearer('elsewhere'), /does not verify/],
     ["another account's token", { audience: ENDPOINT }, bearer('stranger'), /another account/],
     ['an address Google has not verified', { audience: ENDPOINT }, bearer('unverified'), /another account/],
-    ['a good token but no audience set', {}, bearer('chat'), /audience is not set/],
+    ['a good token but no audience set', NO_PARAMS, bearer('chat'), /audience is not set/],
   ])('is dropped with %s, and no token is written to the log', async (_what, params, request, reason) => {
     const { adapter, texts } = await connected(params);
     await adapter.processWebhookEvent(event, request);

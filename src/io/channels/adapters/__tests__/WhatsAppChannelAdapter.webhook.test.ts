@@ -7,7 +7,7 @@
 import { createHmac } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelEvent, ChannelMessage } from '../../types.js';
-import { WhatsAppChannelAdapter, type WhatsAppAuthParams } from '../WhatsAppChannelAdapter.js';
+import { WhatsAppChannelAdapter } from '../WhatsAppChannelAdapter.js';
 
 vi.mock('twilio', () => ({
   default: class {
@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 /** A connected adapter, and the texts of the messages it gave the host. */
-async function connected(params: WhatsAppAuthParams): Promise<{ adapter: WhatsAppChannelAdapter; texts: string[]; senders: string[] }> {
+async function connected(params: Record<string, string>): Promise<{ adapter: WhatsAppChannelAdapter; texts: string[]; senders: string[] }> {
   const adapter = new WhatsAppChannelAdapter();
   const texts: string[] = [];
   const senders: string[] = [];
@@ -129,7 +129,8 @@ describe('a message Meta posts', () => {
     const adapter = new WhatsAppChannelAdapter();
     const taken = vi.fn();
     adapter.on(taken, ['message']);
-    await adapter.initialize({ platform: 'whatsapp', credential: TOKEN, params: { ...params, appSecret: undefined } });
+    const { appSecret: _withheld, ...rest } = params;
+    await adapter.initialize({ platform: 'whatsapp', credential: TOKEN, params: rest });
     adapter.handleIncomingWebhook(event('Hello'), undefined, { rawBody: raw, headers: { 'x-hub-signature-256': sign(raw, '') } });
     expect(taken).not.toHaveBeenCalled();
     expect(warnings).toEqual([expect.stringMatching(/appSecret is not set/), expect.stringMatching(/appSecret is not set/)]);
