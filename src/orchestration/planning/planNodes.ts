@@ -33,7 +33,7 @@ function toolNameOf(fields: Record<string, unknown>): string | undefined {
  */
 export function buildExecutorConfig(raw: Record<string, unknown>, fallbackId: string): GraphNode['executorConfig'] {
   const given = isRecord(raw.executorConfig) ? raw.executorConfig : undefined;
-  const fields = { ...raw, ...given, type: raw.type ?? given?.type ?? 'gmi' };
+  const fields: Record<string, unknown> = { ...raw, ...given, type: raw.type ?? given?.type ?? 'gmi' };
   // The prompts show a `gmi` config as their example, and a model copies it onto a tool step. The step is still a tool
   // step when it names its tool. A config with no kind of its own is read as fields of the node.
   const copiedExample = raw.type === 'tool' && given?.type === 'gmi' && toolNameOf(fields) !== undefined;
