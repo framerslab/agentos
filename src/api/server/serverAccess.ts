@@ -32,13 +32,19 @@ export function listenHostOf(config: AgentOSServerConfig, key: string | undefine
 
 /** Whether a request carries the key. The time taken tells how long the key is and nothing else of it. */
 export function carriesKey(req: IncomingMessage, key: string): boolean {
-  const bearer = /^Bearer +(\S.*)$/i.exec(req.headers.authorization ?? '')?.[1];
-  const header = req.headers['x-api-key'];
-  const sent = bearer ?? (Array.isArray(header) ? header[0] : header);
-  if (sent === undefined) return false;
-  const given = Buffer.from(sent.trim());
   const expected = Buffer.from(key.trim());
-  return given.length === expected.length && timingSafeEqual(given, expected);
+  const matches = (sent: string | undefined): boolean => {
+    const given = Buffer.from(sent?.trim() ?? '');
+    return given.length === expected.length && timingSafeEqual(given, expected);
+  };
+  const header = req.headers['x-api-key'];
+  // Either will do: a proxy may put a bearer token of its own on the request.
+  return matches(/^Bearer +(\S.*)$/i.exec(req.headers.authorization ?? '')?.[1]) || matches(Array.isArray(header) ? header[0] : header);
+}
+
+/** Whether a request was addressed to this machine by name: a site can point a name of its own at it. */
+export function addressedToLoopback(req: IncomingMessage): boolean {
+  try { return isLoopback(new URL(`http://${req.headers.host ?? ''}`).hostname); } catch { return false; }
 }
 
 /** Whether a page of this origin may call the server. */

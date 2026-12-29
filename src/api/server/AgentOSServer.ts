@@ -6,7 +6,7 @@ import type { AgentOSConfig } from '../AgentOS.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import type { AgentOSResponse } from '../types/AgentOSResponse.js';
 import { AgentOSServerConfig } from './config/ServerConfig';
-import { carriesKey, listenHostOf, originAllowed, serverKeyOf } from './serverAccess.js';
+import { addressedToLoopback, carriesKey, listenHostOf, originAllowed, serverKeyOf } from './serverAccess.js';
 import { moduleLogger } from '../../core/logging/loggerFactory.js';
 import { getLoggingState } from '../../core/logging/state.js';
 import { listedErrorFields } from '../../core/logging/events.js';
@@ -182,8 +182,9 @@ export class AgentOSServer {
   }
 
   /**
-   * Answers a caller that may not use the agent, and says whether it did: 401 without the server's key, and on a server
-   * with none 403 to a page of an origin it does not allow, which could otherwise run the agent from a visitor's browser.
+   * Answers a caller that may not use the agent, and says whether it did: 401 without the server's key. A server with
+   * none answers 403 to a page of an origin it does not allow and to a request sent to a name that is not this
+   * machine's: either way a site somebody visits could run the agent on their machine.
    */
   private refused(req: IncomingMessage, res: ServerResponse): boolean {
     if (this.key !== undefined) {
@@ -193,8 +194,9 @@ export class AgentOSServer {
       return true;
     }
     const origin = req.headers.origin;
-    if (origin === undefined || originAllowed(origin, this.config.corsOrigin)) return false;
-    this.sendJson(res, 403, { error: 'Origin not allowed' });
+    const reached = this.config.allowUnauthenticated === true || addressedToLoopback(req);
+    if (reached && (origin === undefined || originAllowed(origin, this.config.corsOrigin))) return false;
+    this.sendJson(res, 403, { error: reached ? 'Origin not allowed' : 'Host not allowed' });
     return true;
   }
 

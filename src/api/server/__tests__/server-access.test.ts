@@ -2,6 +2,7 @@
  * Who may call AgentOSServer: a configured key is required on both agent routes, a server with no key serves this
  * machine alone and no other site's pages, and an extension's webhook keeps its own verification.
  */
+import { request } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgentOSServer } from '../AgentOSServer.js';
 import { createAgentOSConfig, type AgentOSServerConfig } from '../config/ServerConfig.js';
@@ -48,7 +49,7 @@ describe('AgentOSServer with an apiKey', () => {
     expect(inputs).toEqual([]);
 
     expect((await chat(base, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
-    expect((await chat(base, { 'X-API-Key': KEY })).status).toBe(200);
+    expect((await chat(base, { 'X-API-Key': KEY, Authorization: 'Bearer of-the-proxy' })).status).toBe(200);
     expect((await fetch(`${base}/api/agentos/personas`, { headers: { 'X-API-Key': KEY } })).status).toBe(200);
     expect(inputs).toHaveLength(2);
     expect(inputs[0].sessionId).not.toBe(inputs[1].sessionId);
@@ -89,6 +90,20 @@ describe('AgentOSServer without an apiKey', () => {
     expect(local.status).toBe(200);
     expect(local.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
     expect((await chat(base)).status).toBe(200);
+  });
+});
+
+describe('AgentOSServer without an apiKey, reached by another name', () => {
+  const personas = (base: string, host: string) => new Promise<number | undefined>((resolve, reject) => {
+    request(`${base}/api/agentos/personas`, { headers: { Host: host } }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject).end();
+  });
+
+  it('answers a request sent to this machine, and none sent to a name a site points at it', async () => {
+    const base = await listen({});
+    expect(await personas(base, 'localhost:3001')).toBe(200);
+    expect(await personas(base, '[::1]:3001')).toBe(200);
+    expect(await personas(base, 'evil.example:3001')).toBe(403);
+    expect(await personas(await listen({ allowUnauthenticated: true }), 'agent.internal')).toBe(200);
   });
 });
 

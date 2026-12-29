@@ -319,6 +319,8 @@ function startCallbackServer(expectedState: string): { promise: Promise<string>;
     resolveCode = resolve;
     rejectCode = reject;
   });
+  // The callback can come back refused while the browser is still being opened, before the login waits for it.
+  promise.catch(() => undefined);
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', `http://localhost:${CALLBACK_PORT}`);
