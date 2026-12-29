@@ -15,6 +15,9 @@ interface Sdk {
   started: Array<{ how: string; options: unknown; end: () => void; fail: (error: Error) => void }>;
   sent: unknown[][];
   handlers: Map<string, (ctx: unknown) => void>;
+  /** How many more times `stop()` throws, as Telegraf's does before its polling has begun. */
+  stopRefusals: number;
+  stops: number;
 }
 let sdk: Sdk;
 
@@ -39,7 +42,15 @@ function bot() {
     sdk.started.push({ how: 'webhook', options, end: () => undefined, fail: () => undefined });
     return Promise.resolve();
   };
-  return { api, poll, launch, on: (kind: string, handler: (ctx: unknown) => void) => void sdk.handlers.set(kind, handler), stop: () => sdk.started.at(-1)?.end() };
+  const stop = (): void => {
+    if (sdk.stopRefusals > 0) {
+      sdk.stopRefusals -= 1;
+      throw new Error('Bot is not running!');
+    }
+    sdk.stops += 1;
+    sdk.started.at(-1)?.end();
+  };
+  return { api, poll, launch, on: (kind: string, handler: (ctx: unknown) => void) => void sdk.handlers.set(kind, handler), stop };
 }
 
 /** Puts one of the two packages in place of an installed one; the other cannot be imported. */
@@ -76,7 +87,7 @@ async function connect(retryConfig = { maxRetries: 0, baseDelayMs: 1 }, params?:
 let logged: string[];
 beforeEach(() => {
   vi.resetModules();
-  sdk = { tokenIsGood: true, started: [], sent: [], handlers: new Map() };
+  sdk = { tokenIsGood: true, started: [], sent: [], handlers: new Map(), stopRefusals: 0, stops: 0 };
   install('telegraf');
   logged = [];
   for (const level of ['log', 'warn', 'error', 'debug'] as const) vi.spyOn(console, level).mockImplementation((...text: unknown[]) => void logged.push(text.join(' ')));
@@ -142,6 +153,14 @@ describe('a Telegram bot that polls', () => {
     expect(status().status).toBe('disconnected');
     expect(statuses).toEqual(['connecting', 'connected', 'disconnected']);
     expect(sdk.started).toHaveLength(1);
+  });
+
+  it('stops a bot that was shut down before its polling had begun', async () => {
+    const { adapter } = await connect();
+    sdk.stopRefusals = 1;
+    await adapter.shutdown();
+    expect(sdk.stops).toBe(0);
+    await vi.waitFor(() => expect(sdk.stops).toBe(1), { timeout: 3000 });
   });
 
   it('is not connected with a token Telegram refuses', async () => {

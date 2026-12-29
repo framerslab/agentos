@@ -248,7 +248,13 @@ export class TelegramChannelAdapter extends BaseChannelAdapter<TelegramAuthParam
   private async poll(bot: any): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
-        await (this.useGrammy ? bot.start({ drop_pending_updates: true }) : bot.launch({ dropPendingUpdates: true }));
+        // grammY says when its polling begins: a bot that was shut down while it started is stopped there.
+        const stopIfShutDown = (): void => {
+          if (this.bot !== bot) void Promise.resolve(bot.stop()).catch(() => undefined);
+        };
+        await (this.useGrammy
+          ? bot.start({ drop_pending_updates: true, onStart: stopIfShutDown })
+          : bot.launch({ dropPendingUpdates: true }));
         return;
       } catch (err: unknown) {
         // Shut down, or connected again with a new bot.
@@ -269,18 +275,42 @@ export class TelegramChannelAdapter extends BaseChannelAdapter<TelegramAuthParam
 
   protected async doShutdown(): Promise<void> {
     if (this.bot && this.launched) {
+      const bot = this.bot;
       try {
-        if (typeof this.bot.stop === 'function') {
-          this.bot.stop('AgentOS shutting down');
+        if (typeof bot.stop === 'function') {
+          bot.stop('AgentOS shutting down');
         }
       } catch {
-        // Best effort — bot may already be stopped
+        // Already stopped, or Telegraf has not begun to poll yet and cannot stop: see stopOnceStarted.
+        void this.stopOnceStarted(bot);
       }
     }
     this.bot = undefined;
     this.sdk = undefined;
     this.launched = false;
     console.log('[Telegram] Adapter shut down.');
+  }
+
+  /**
+   * Stops a Telegraf bot that was shut down while its start was still under way. Telegraf can stop only polling that
+   * has begun, and left alone the bot would begin to poll after the shutdown: it would take messages nobody reads and
+   * be in the way of the next bot for the same token. So the stop is tried again for five seconds.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async stopOnceStarted(bot: any): Promise<void> {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 250) as unknown as { unref?: () => void };
+        // The wait holds no process open.
+        timer.unref?.();
+      });
+      try {
+        bot.stop('AgentOS shutting down');
+        return;
+      } catch {
+        // Not polling yet, or stopped before the shutdown: tried again until the time is up.
+      }
+    }
   }
 
   // ── IChannelAdapter optional methods ──
