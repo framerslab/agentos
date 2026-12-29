@@ -955,8 +955,8 @@ does not cover:
    `generateCompletionStream()`, `generateEmbeddings()`,
    `listAvailableModels()`, `getModelInfo()`, `checkHealth()`, `shutdown()`)
    next to the classes under [`src/core/llm/providers/implementations/`](https://github.com/framerslab/agentos/tree/master/src/core/llm/providers/implementations), add
-   its id to the manager and to
-   [`provider-defaults.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts), and open a pull request.
+   its id to the manager and its row to
+   [`provider-rows.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/provider-rows.ts), and open a pull request.
    [Adding an LLM Provider](../contributing/new-provider.md) lists what a
    provider pull request must include.
 

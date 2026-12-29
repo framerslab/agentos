@@ -21,21 +21,12 @@ import {
   styleTransferPrompt,
 } from '../styleTransfer.js';
 import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../../core/providers/OpenAIKeyPool.js';
+import { OPENAI_IMAGE_GENERATION_MODEL } from '../../../../core/llm/providers/implementations/openaiModelFamilies.js';
 
 /** OpenAI's API, the provider's base URL unless one is configured. */
 const OPENAI_BASE_URL = 'https://api.openai.com/v1';
 
-/**
- * OpenAI's model for making an image from a prompt: "our fastest model for
- * high-quality, everyday image generation"
- * (https://developers.openai.com/api/docs/models/gpt-image-2.5-flare).
- *
- * OpenAI retired `dall-e-2` and `dall-e-3` on 2026-05-12, retires
- * `gpt-image-1` on 2026-10-23, and `gpt-image-1.5`, `gpt-image-1-mini` and
- * `chatgpt-image-latest` on 2026-12-01; its replacement for each is one of the
- * two GPT Image 2.6 models (https://developers.openai.com/api/docs/deprecations).
- */
-export const OPENAI_IMAGE_GENERATION_MODEL = 'gpt-image-2.5-flare';
+export { OPENAI_IMAGE_GENERATION_MODEL };
 
 /**
  * OpenAI's model for changing an image: "Use it for workflows where editing

@@ -12,56 +12,41 @@
 
 import type { GraphNode } from '../ir/types.js';
 import {
-  OPENAI_DEFAULT_TEXT_MODEL,
   OPENAI_GENERAL_TEXT_MODEL,
   OPENAI_SMALL_TEXT_MODEL,
 } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
+import { fromProviderRows } from '../../core/llm/providers/provider-rows.js';
 import type { ProviderStrategyConfig, NodeProviderAssignment, ExplicitAssignment } from './types.js';
 
 /**
- * Each provider's strong (`text`) and cheap model: the models of PROVIDER_DEFAULTS
- * in api/runtime/provider-defaults.ts, inlined to avoid a circular dependency
- * across package boundaries, except OpenRouter's and Venice's strong models.
- * PROVIDER_DEFAULTS gives a model-less OpenRouter call `openai/gpt-6-luna`
- * and a model-less Venice call `z-ai-glm-5-3-flash`; the `best` strategy and
- * strong tier use `openai/gpt-6.2-sol` and `z-ai-glm-5-3`.
+ * Each text provider's strong (`text`) and cheap model, from its row. The strong one is the provider's default text
+ * model, except where that default is a low-cost model on purpose (OpenRouter, Venice): there it is the row's
+ * `strongText`.
  */
-const DEFAULTS: Record<string, { text: string; cheap: string }> = {
-  openai: { text: OPENAI_DEFAULT_TEXT_MODEL, cheap: OPENAI_SMALL_TEXT_MODEL },
-  anthropic: { text: 'claude-sonnet-5-5', cheap: 'claude-haiku-5-5' },
-  // gemini-2.0-flash is retired (HTTP 404, probed 2026-09-29).
-  gemini: { text: 'gemini-3.8-flash', cheap: 'gemini-3.5-flash-lite' },
-  ollama: { text: 'llama3.2', cheap: 'llama3.2' },
-  openrouter: { text: `openai/${OPENAI_GENERAL_TEXT_MODEL}`, cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}` },
-  groq: { text: 'llama-3.3-70b-versatile', cheap: 'gemma2-9b-it' },
-  together: {
-    text: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
-    cheap: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
-  },
-  mistral: { text: 'mistral-large-latest', cheap: 'mistral-small-latest' },
-  xai: { text: 'grok-4.20-0309-non-reasoning', cheap: 'grok-4.3' },
-  venice: { text: 'z-ai-glm-5-3', cheap: 'z-ai-glm-5-3-flash' },
-  bf16: { text: 'deepseek/deepseek-v4.1-flash-uncensored', cheap: 'qwen/qwen4-35b-a3b-uncensored' },
-  minimax: { text: 'MiniMax-M3.1-Flash', cheap: 'MiniMax-M3.1-Flash' },
-};
+const DEFAULTS: Record<string, { text: string; cheap: string }> = fromProviderRows(({ models, strongText }) =>
+  models?.text ? { text: strongText ?? models.text, cheap: models.cheap ?? models.text } : undefined,
+);
 
 /*
  * Provider preference per tier, first choice first; pickProvider() rotates
  * over the ones that are available. Every provider in DEFAULTS is listed in
- * each order, or a strategy never assigns it beside another provider. MiniMax
- * comes after the hosted providers listed before it and ahead of local Ollama,
- * as auto-detection ranks a MiniMax key after the other API keys; its place
- * ranks neither price nor quality.
+ * each order, or a strategy never assigns it beside another provider. Requesty,
+ * MiniMax, Opper and the two CLI providers come after the hosted providers
+ * listed before them and ahead of local Ollama, as auto-detection ranks them;
+ * their place ranks neither price nor quality.
  */
 
+/** The end of every order. */
+const LAST = ['requesty', 'minimax', 'opper', 'claude-code-cli', 'gemini-cli', 'ollama'];
+
 /** The `best` strategy and the balanced strategy's strong tier. */
-const STRONG_ORDER = ['anthropic', 'openai', 'openrouter', 'gemini', 'groq', 'xai', 'venice', 'bf16', 'mistral', 'together', 'minimax', 'ollama'];
+const STRONG_ORDER = ['anthropic', 'openai', 'openrouter', 'gemini', 'groq', 'xai', 'venice', 'bf16', 'mistral', 'together', ...LAST];
 
 /** The `cheapest` strategy and the balanced strategy's cheap tier. */
-const CHEAP_ORDER = ['groq', 'gemini', 'openai', 'openrouter', 'together', 'mistral', 'xai', 'venice', 'bf16', 'anthropic', 'minimax', 'ollama'];
+const CHEAP_ORDER = ['groq', 'gemini', 'openai', 'openrouter', 'together', 'mistral', 'xai', 'venice', 'bf16', 'anthropic', ...LAST];
 
 /** The balanced strategy's standard tier. */
-const STANDARD_ORDER = ['openai', 'openrouter', 'anthropic', 'gemini', 'groq', 'mistral', 'xai', 'venice', 'bf16', 'together', 'minimax', 'ollama'];
+const STANDARD_ORDER = ['openai', 'openrouter', 'anthropic', 'gemini', 'groq', 'mistral', 'xai', 'venice', 'bf16', 'together', ...LAST];
 
 /** Node with an optional complexity annotation from the planner. */
 type AnnotatedNode = GraphNode & { complexity?: number };
