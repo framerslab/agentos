@@ -49,6 +49,9 @@ export interface TelegramAuthParams extends Record<string, string | undefined> {
   webhookSecret?: string;
 }
 
+/** How often polling is started while another process still polls for the same bot. The waits add up to 50 seconds. */
+const POLLING_ATTEMPTS = 8;
+
 // ============================================================================
 // TelegramChannelAdapter
 // ============================================================================
@@ -150,10 +153,13 @@ export class TelegramChannelAdapter extends BaseChannelAdapter<TelegramAuthParam
       this.handleCallbackQuery(ctx);
     });
 
-    // Launch the bot
+    // Telegram's answer proves the token, so a wrong one fails the connection here.
+    const me = await (this.bot.telegram ?? this.bot.api).getMe();
     const webhookUrl = auth.params?.webhookUrl;
     if (webhookUrl) {
-      // Webhook mode
+      if (this.useGrammy) {
+        throw new Error('The Telegram adapter takes webhooks through "telegraf". Install it with: npm install telegraf');
+      }
       const webhookConfig: Record<string, unknown> = {
         domain: new URL(webhookUrl).origin,
         hookPath: new URL(webhookUrl).pathname,
@@ -162,12 +168,13 @@ export class TelegramChannelAdapter extends BaseChannelAdapter<TelegramAuthParam
         webhookConfig.secretToken = auth.params.webhookSecret;
       }
       await this.bot.launch({ webhook: webhookConfig });
+      this.launched = true;
     } else {
-      // Long polling mode — clear any stale webhook first, then launch
-      // with dropPendingUpdates to avoid 409 conflicts from prior sessions
-      await this.launchPollingWithRetry();
+      // Polling and a webhook cannot coexist: clear one an earlier setup left.
+      await (this.bot.telegram ?? this.bot.api).deleteWebhook({ drop_pending_updates: true }).catch(() => undefined);
+      this.launched = true;
+      void this.poll(this.bot);
     }
-    this.launched = true;
 
     // Ensure clean shutdown on process exit to prevent 409 on next start
     const gracefulStop = () => {
@@ -178,26 +185,15 @@ export class TelegramChannelAdapter extends BaseChannelAdapter<TelegramAuthParam
     process.once('SIGINT', gracefulStop);
     process.once('SIGTERM', gracefulStop);
 
-    // Fetch bot info for platformInfo
-    try {
-      const me = this.useGrammy
-        ? this.bot.botInfo
-        : await this.bot.telegram?.getMe?.();
-
-      this.platformInfo = {
-        botId: me?.id,
-        botUsername: me?.username,
-        botName: me?.first_name,
-        mode: webhookUrl ? 'webhook' : 'polling',
-      };
-
-      console.log(
-        `[Telegram] Connected as @${me?.username ?? 'unknown'} (${webhookUrl ? 'webhook' : 'polling'} mode)`,
-      );
-    } catch {
-      this.platformInfo = { mode: webhookUrl ? 'webhook' : 'polling' };
-      console.log(`[Telegram] Connected (${webhookUrl ? 'webhook' : 'polling'} mode)`);
-    }
+    this.platformInfo = {
+      botId: me?.id,
+      botUsername: me?.username,
+      botName: me?.first_name,
+      mode: webhookUrl ? 'webhook' : 'polling',
+    };
+    console.log(
+      `[Telegram] Connected as @${me?.username ?? 'unknown'} (${webhookUrl ? 'webhook' : 'polling'} mode)`,
+    );
   }
 
   protected async doSendMessage(
@@ -241,46 +237,32 @@ export class TelegramChannelAdapter extends BaseChannelAdapter<TelegramAuthParam
   }
 
   /**
-   * Launch polling with retry logic to handle 409 Conflict errors.
+   * Polls until the bot is stopped. Telegraf's `launch()` and grammY's `start()` settle only then, so connecting does
+   * not wait for this.
    *
-   * The 409 occurs when Telegram sees two getUpdates long-polls for the same token.
-   * This happens during restarts — the old session lingers ~30s on Telegram's side.
-   *
-   * Strategy:
-   * 1. Delete any stale webhook (webhook + polling = instant 409)
-   * 2. Launch with dropPendingUpdates to skip queued messages
-   * 3. On 409, wait and retry up to 3 times with increasing backoff
+   * Telegram answers 409 while another process polls for the same bot, as it does for about 30 seconds after a restart,
+   * so polling is started again then. Anything else that ends it puts the adapter in its error status, which the host
+   * hears as a `connection_change`.
    */
-  private async launchPollingWithRetry(maxRetries = 3): Promise<void> {
-    // Step 1: Clear stale webhook (polling and webhook can't coexist)
-    try {
-      const telegram = this.bot.telegram ?? this.bot.api;
-      if (telegram?.deleteWebhook) {
-        await telegram.deleteWebhook({ drop_pending_updates: true });
-      }
-    } catch {
-      // Non-fatal — webhook may not be set
-    }
-
-    // Step 2: Launch with retries
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async poll(bot: any): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
       try {
-        await this.bot.launch({ dropPendingUpdates: true });
-        return; // Success
+        await (this.useGrammy ? bot.start({ drop_pending_updates: true }) : bot.launch({ dropPendingUpdates: true }));
+        return;
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const is409 = msg.includes('409') || msg.includes('Conflict');
-
-        if (is409 && attempt < maxRetries) {
-          const backoffMs = attempt * 2000; // 2s, 4s, 6s
-          console.debug(
-            `[Telegram] 409 Conflict on attempt ${attempt}/${maxRetries}. ` +
-            `Old polling session still active. Retrying in ${backoffMs}ms...`
-          );
-          await new Promise(resolve => setTimeout(resolve, backoffMs));
-        } else {
-          throw err; // Non-409 error or exhausted retries
+        // Shut down, or connected again with a new bot.
+        if (this.bot !== bot) return;
+        const reason = (err instanceof Error ? err.message : String(err)).replace(/bot\d+:[\w-]+/g, 'bot<token>');
+        if (attempt === POLLING_ATTEMPTS || !/409|Conflict/.test(reason)) {
+          console.error(`[Telegram] Polling stopped: ${reason}`);
+          this.setStatus('error', `Polling stopped: ${reason}`);
+          return;
         }
+        const waitMs = Math.min(attempt * 2 * this.retryConfig.baseDelayMs, 10_000);
+        console.debug(`[Telegram] Another process still polls for this bot. Trying again in ${waitMs}ms (${attempt}/${POLLING_ATTEMPTS}).`);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        if (this.bot !== bot) return;
       }
     }
   }

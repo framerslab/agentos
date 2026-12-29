@@ -1,0 +1,145 @@
+/**
+ * @file TelegramChannelAdapter.polling.test.ts
+ * A Telegram bot that polls is connected once Telegram has confirmed its token, and answers messages while it polls:
+ * Telegraf's `launch()` and grammY's `start()` settle only when polling ends, as the stubs here do. Another process that
+ * still polls for the bot is waited out, and polling that ends any other way becomes the adapter's error status.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChannelEvent } from '../../types.js';
+
+const TOKEN = '123456:AAE-secret_token';
+/** What the stubbed packages saw and hold. */
+interface Sdk {
+  tokenIsGood: boolean;
+  started: Array<{ how: string; options: unknown; end: () => void; fail: (error: Error) => void }>;
+  sent: unknown[][];
+  handlers: Map<string, (ctx: unknown) => void>;
+}
+let sdk: Sdk;
+
+/** What both packages' bots share. Polling settles when it ends. */
+function bot() {
+  const api = {
+    getMe: async () => {
+      if (!sdk.tokenIsGood) throw new Error('401: Unauthorized');
+      return { id: 1, username: 'clerk_bot', first_name: 'Clerk' };
+    },
+    deleteWebhook: async () => true,
+    sendMessage: async (...args: unknown[]) => {
+      sdk.sent.push(args);
+      return { message_id: 7, date: 1_760_000_000 };
+    },
+  };
+  const poll = (how: string) => (options: unknown) =>
+    new Promise<void>((resolve, reject) => sdk.started.push({ how, options, end: resolve, fail: reject }));
+  return { api, poll, on: (kind: string, handler: (ctx: unknown) => void) => void sdk.handlers.set(kind, handler), stop: () => sdk.started.at(-1)?.end() };
+}
+
+/** Puts one of the two packages in place of an installed one; the other cannot be imported. */
+function install(name: 'telegraf' | 'grammy'): void {
+  const missing = (other: string) => () => {
+    throw new Error(`Cannot find package '${other}'`);
+  };
+  class Telegraf {
+    constructor() {
+      const { api, poll, on, stop } = bot();
+      Object.assign(this, { telegram: api, launch: poll('launch'), on, stop });
+    }
+  }
+  class Bot {
+    constructor() {
+      const { api, poll, on, stop } = bot();
+      Object.assign(this, { api, start: poll('start'), on, stop });
+    }
+  }
+  vi.doMock('telegraf', name === 'telegraf' ? () => ({ Telegraf }) : missing('telegraf'));
+  vi.doMock('grammy', name === 'grammy' ? () => ({ Bot }) : missing('grammy'));
+}
+
+async function connect(retryConfig = { maxRetries: 0, baseDelayMs: 1 }) {
+  const { TelegramChannelAdapter } = await import('../TelegramChannelAdapter.js');
+  const adapter = new TelegramChannelAdapter(retryConfig);
+  const statuses: unknown[] = [];
+  adapter.on(async (event: ChannelEvent) => void statuses.push((event.data as { status: string }).status), ['connection_change']);
+  await adapter.initialize({ platform: 'telegram', credential: TOKEN });
+  return { adapter, statuses, status: () => adapter.getConnectionInfo() };
+}
+
+let logged: string[];
+beforeEach(() => {
+  vi.resetModules();
+  sdk = { tokenIsGood: true, started: [], sent: [], handlers: new Map() };
+  install('telegraf');
+  logged = [];
+  for (const level of ['log', 'warn', 'error', 'debug'] as const) vi.spyOn(console, level).mockImplementation((...text: unknown[]) => void logged.push(text.join(' ')));
+});
+afterEach(() => {
+  vi.doUnmock('telegraf');
+  vi.doUnmock('grammy');
+  vi.restoreAllMocks();
+});
+
+describe('a Telegram bot that polls', () => {
+  it.each([
+    ['telegraf', 'launch', { dropPendingUpdates: true }],
+    ['grammy', 'start', { drop_pending_updates: true }],
+  ] as const)('is connected with %s while its polling goes on, and can answer', async (installed, how, options) => {
+    install(installed);
+    const { adapter, statuses, status } = await connect();
+    expect(statuses).toEqual(['connecting', 'connected']);
+    expect(status()).toMatchObject({ status: 'connected', platformInfo: { botUsername: 'clerk_bot', mode: 'polling' } });
+    expect(sdk.started).toMatchObject([{ how, options }]);
+
+    await adapter.sendMessage('42', { blocks: [{ type: 'text', text: 'Hello' }] });
+    expect(sdk.sent).toHaveLength(1);
+    expect(sdk.handlers.has('message')).toBe(true);
+    await adapter.shutdown();
+  });
+
+  it('polls again while another process still polls for the same bot, and stays connected', async () => {
+    const { adapter, status } = await connect();
+    for (let round = 1; round <= 3; round += 1) {
+      sdk.started.at(-1)!.fail(new Error('409: Conflict: terminated by other getUpdates request'));
+      await vi.waitFor(() => expect(sdk.started).toHaveLength(round + 1));
+      expect(status().status).toBe('connected');
+    }
+    await adapter.shutdown();
+  });
+
+  it('reports polling that ends any other way, without the token', async () => {
+    const { statuses, status } = await connect();
+    sdk.started[0]!.fail(new Error(`request to https://api.telegram.org/bot${TOKEN}/getUpdates was refused`));
+    await vi.waitFor(() => expect(status().status).toBe('error'));
+    expect(statuses).toEqual(['connecting', 'connected', 'error']);
+    expect(status().errorMessage).toContain('bot<token>/getUpdates was refused');
+    expect(logged.join('\n')).not.toContain('AAE-secret_token');
+  });
+
+  it('gives up on a bot another process keeps polling for', async () => {
+    const { status } = await connect();
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      await vi.waitFor(() => expect(sdk.started).toHaveLength(attempt));
+      sdk.started.at(-1)!.fail(new Error('409: Conflict'));
+    }
+    await vi.waitFor(() => expect(status().status).toBe('error'));
+    expect(sdk.started).toHaveLength(8);
+  });
+
+  it('says nothing more once it is shut down', async () => {
+    const { adapter, statuses, status } = await connect();
+    const polling = sdk.started[0]!;
+    await adapter.shutdown();
+    polling.fail(new Error('409: Conflict'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(status().status).toBe('disconnected');
+    expect(statuses).toEqual(['connecting', 'connected', 'disconnected']);
+    expect(sdk.started).toHaveLength(1);
+  });
+
+  it('is not connected with a token Telegram refuses', async () => {
+    sdk.tokenIsGood = false;
+    const { status } = await connect();
+    expect(status()).toMatchObject({ status: 'error', errorMessage: expect.stringContaining('401') });
+    expect(sdk.started).toEqual([]);
+  });
+});
