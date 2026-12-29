@@ -238,7 +238,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:guardrails',
       heading: 'How do I add guardrails to my agent?',
       content:
-        "Import from '@framers/agentos/safety/guardrails'. Use ContentGuardrail for input/output filtering, PII redaction via openredaction, and SecurityTiers (dangerous/permissive/balanced/strict/paranoid) for tool access control. Guardrails can be chained in a pipeline.",
+        "Import from '@framers/agentos/safety/guardrails'. Use ContentGuardrail for input/output filtering, the @framers/agentos-ext-pii-redaction pack for PII redaction, and SecurityTiers (dangerous/permissive/balanced/strict/paranoid) for tool access control. Guardrails can be chained in a pipeline.",
       category: 'faq',
     },
     {
@@ -392,7 +392,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:pii-redaction',
       heading: 'How do I redact PII from agent conversations?',
       content:
-        "Use the openredaction integration in the safety module, or the pii-redaction skill. Automatically detects and redacts names, emails, phone numbers, SSNs, credit cards, and addresses. Can be applied as a guardrail pre-filter or post-filter.",
+        "Install the @framers/agentos-ext-pii-redaction guardrail pack, or use the pii-redaction skill. Automatically detects and redacts names, emails, phone numbers, SSNs, credit cards, and addresses. Can be applied as a guardrail pre-filter or post-filter.",
       category: 'faq',
     },
     // ── HITL (human-in-the-loop) knowledge ───────────────────────────────

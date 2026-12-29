@@ -95,12 +95,6 @@ importers:
       neo4j-driver:
         specifier: '>=5.0.0'
         version: 6.2.0
-      openredaction:
-        specifier: ^1.1.2
-        version: 1.1.5(express@5.3.0)(mammoth@1.13.0)(pdf-parse@1.1.4)(react@19.3.0)(tesseract.js@7.0.0)
-      pg:
-        specifier: ^8.20.0
-        version: 8.23.1
       pino:
         specifier: ^10.4.0
         version: 10.4.0
@@ -216,6 +210,9 @@ importers:
       officeparser:
         specifier: 8.1.1
         version: 8.1.1
+      pg:
+        specifier: ^8.20.0
+        version: 8.23.1
       playwright:
         specifier: 1.63.0
         version: 1.63.0
