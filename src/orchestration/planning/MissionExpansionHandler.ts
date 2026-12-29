@@ -8,16 +8,15 @@
 
 import type {
   CompiledExecutionGraph,
-  GraphCondition,
   GraphEdge,
   GraphNode,
   NodeLlmConfig,
-  VoiceNodeConfig,
 } from '../ir/types.js';
 import { END, START } from '../ir/types.js';
 import type { GraphEvent, MissionGraphPatch } from '../events/GraphEvent.js';
 import type { GraphExpansionHandler, GraphExpansionRequest } from '../runtime/GraphRuntime.js';
 import { GraphExpander } from './GraphExpander.js';
+import { buildExecutorConfig, clampComplexity, isRecord, normalizeEdge, normalizeNode } from './planNodes.js';
 import type {
   AutonomyMode,
   GuardrailThresholds,
@@ -40,21 +39,12 @@ function extractJson<T>(text: string): T {
   return JSON.parse(match[0]) as T;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function slugify(value: string): string {
   return value
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 48) || 'agent';
-}
-
-function clampComplexity(value: number | undefined): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
-  return Math.max(0, Math.min(1, value));
 }
 
 function estimateComplexity(node: GraphNode): number {
@@ -82,150 +72,13 @@ function estimateComplexity(node: GraphNode): number {
   return 0.35;
 }
 
-function buildExecutorConfig(
-  raw: Record<string, unknown>,
-  fallbackId: string,
-): GraphNode['executorConfig'] {
-  if (isRecord(raw.executorConfig)) {
-    return raw.executorConfig as GraphNode['executorConfig'];
-  }
-
-  const type = String(raw.type ?? 'gmi') as GraphNode['type'];
-
-  switch (type) {
-    case 'tool':
-      return {
-        type: 'tool',
-        toolName: String(raw.toolName ?? raw.name ?? fallbackId),
-        ...(isRecord(raw.args) ? { args: raw.args } : {}),
-      };
-    case 'extension':
-      return {
-        type: 'extension',
-        extensionId: String(raw.extensionId ?? 'extension'),
-        method: String(raw.method ?? 'run'),
-      };
-    case 'human':
-      return {
-        type: 'human',
-        prompt: String(raw.prompt ?? raw.instructions ?? raw.role ?? `Review ${fallbackId}`),
-      };
-    case 'guardrail':
-      return {
-        type: 'guardrail',
-        guardrailIds: Array.isArray(raw.guardrailIds)
-          ? raw.guardrailIds.filter((value): value is string => typeof value === 'string')
-          : [],
-        onViolation:
-          raw.onViolation === 'reroute'
-          || raw.onViolation === 'warn'
-          || raw.onViolation === 'sanitize'
-            ? raw.onViolation
-            : 'block',
-        ...(typeof raw.rerouteTarget === 'string' ? { rerouteTarget: raw.rerouteTarget } : {}),
-      };
-    case 'router':
-      return {
-        type: 'router',
-        condition: ((raw.condition as unknown as Record<string, unknown>)?.type
-          ? raw.condition as unknown as GraphCondition
-          : { type: 'expression' as const, expr: `'${END}'` }),
-      };
-    case 'subgraph':
-      return {
-        type: 'subgraph',
-        graphId: String(raw.graphId ?? fallbackId),
-        ...(isRecord(raw.inputMapping) ? { inputMapping: raw.inputMapping as Record<string, string> } : {}),
-        ...(isRecord(raw.outputMapping) ? { outputMapping: raw.outputMapping as Record<string, string> } : {}),
-      };
-    case 'voice':
-      return {
-        type: 'voice',
-        voiceConfig: isRecord(raw.voiceConfig)
-          ? raw.voiceConfig as unknown as VoiceNodeConfig
-          : { mode: 'conversation' as const },
-      };
-    case 'gmi':
-    default:
-      return {
-        type: 'gmi',
-        instructions: String(raw.instructions ?? raw.role ?? `Execute ${fallbackId}`),
-        ...(typeof raw.maxInternalIterations === 'number'
-          ? { maxInternalIterations: raw.maxInternalIterations }
-          : {}),
-        ...(typeof raw.parallelTools === 'boolean' ? { parallelTools: raw.parallelTools } : {}),
-        ...(typeof raw.temperature === 'number' ? { temperature: raw.temperature } : {}),
-        ...(typeof raw.maxTokens === 'number' ? { maxTokens: raw.maxTokens } : {}),
-      };
-  }
-}
-
-function normalizeNode(raw: Record<string, unknown>): GraphNode {
-  const checkpoint =
-    raw.checkpoint === true
-      ? 'after'
-      : raw.checkpoint === false
-        ? 'none'
-        : (raw.checkpoint as GraphNode['checkpoint'] | undefined) ?? 'after';
-  const id =
-    typeof raw.id === 'string' && raw.id.trim()
-      ? raw.id.trim()
-      : `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
-  return {
-    id,
-    type: String(raw.type ?? 'gmi') as GraphNode['type'],
-    executorConfig: buildExecutorConfig(raw, id),
-    executionMode: (raw.executionMode as GraphNode['executionMode']) ?? 'single_turn',
-    effectClass: (raw.effectClass as GraphNode['effectClass']) ?? 'read',
-    checkpoint,
-    complexity: clampComplexity(raw.complexity as number | undefined),
-    ...(isRecord(raw.llm) ? { llm: raw.llm as unknown as NodeLlmConfig } : {}),
-    ...(typeof raw.timeout === 'number' ? { timeout: raw.timeout } : {}),
-    ...(isRecord(raw.retryPolicy) ? { retryPolicy: raw.retryPolicy as unknown as GraphNode['retryPolicy'] } : {}),
-    ...(isRecord(raw.inputSchema) ? { inputSchema: raw.inputSchema } : {}),
-    ...(isRecord(raw.outputSchema) ? { outputSchema: raw.outputSchema } : {}),
-    ...(isRecord(raw.memoryPolicy)
-      ? { memoryPolicy: raw.memoryPolicy as unknown as GraphNode['memoryPolicy'] }
-      : {}),
-    ...(isRecord(raw.discoveryPolicy)
-      ? { discoveryPolicy: raw.discoveryPolicy as unknown as GraphNode['discoveryPolicy'] }
-      : {}),
-    ...(isRecord(raw.personaPolicy)
-      ? { personaPolicy: raw.personaPolicy as unknown as GraphNode['personaPolicy'] }
-      : {}),
-    ...(isRecord(raw.guardrailPolicy)
-      ? { guardrailPolicy: raw.guardrailPolicy as unknown as GraphNode['guardrailPolicy'] }
-      : {}),
-  };
-}
-
-function normalizeEdge(raw: Record<string, unknown>, index: number): GraphEdge {
-  return {
-    id: String(raw.id ?? `edge_${Date.now()}_${index}`),
-    source: String(raw.source ?? START),
-    target: String(raw.target ?? END),
-    type: String(raw.type ?? 'static') as GraphEdge['type'],
-    ...(raw.condition ? { condition: raw.condition as GraphEdge['condition'] } : {}),
-    ...(typeof raw.discoveryQuery === 'string' ? { discoveryQuery: raw.discoveryQuery } : {}),
-    ...(typeof raw.discoveryKind === 'string' ? { discoveryKind: raw.discoveryKind as GraphEdge['discoveryKind'] } : {}),
-    ...(typeof raw.discoveryFallback === 'string' ? { discoveryFallback: raw.discoveryFallback } : {}),
-    ...(isRecord(raw.personalityCondition)
-      ? { personalityCondition: raw.personalityCondition as GraphEdge['personalityCondition'] }
-      : {}),
-    ...(isRecord(raw.guardrailPolicy)
-      ? { guardrailPolicy: raw.guardrailPolicy as unknown as GraphEdge['guardrailPolicy'] }
-      : {}),
-  };
-}
-
 function normalizeGraphPatch(raw: MissionGraphPatch | Record<string, unknown>): MissionGraphPatch {
   const patch = raw as Record<string, unknown>;
   const addNodes = Array.isArray(patch.addNodes)
     ? patch.addNodes.filter(isRecord).map((node) => normalizeNode(node))
     : [];
   const addEdges = Array.isArray(patch.addEdges)
-    ? patch.addEdges.filter(isRecord).map((edge, index) => normalizeEdge(edge, index))
+    ? patch.addEdges.filter(isRecord).map((edge, index) => normalizeEdge(edge, `edge_${Date.now()}_${index}`))
     : [];
 
   return {
@@ -637,13 +490,7 @@ function buildForkBranchPatch(
         ...spec,
         id: branchNodeId,
         type: spec.type ?? 'gmi',
-        executorConfig: isRecord(spec.executorConfig)
-          ? spec.executorConfig
-          : buildExecutorConfig({
-              ...spec,
-              type: spec.type ?? 'gmi',
-              instructions: spec.instructions ?? `Handle ${role}`,
-            }, branchNodeId),
+        instructions: spec.instructions ?? `Handle ${role}`,
         executionMode: spec.executionMode ?? 'single_turn',
         effectClass: spec.effectClass ?? 'read',
         checkpoint: spec.checkpoint ?? 'after',

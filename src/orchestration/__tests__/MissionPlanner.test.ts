@@ -119,6 +119,64 @@ describe('MissionPlanner', () => {
     });
   });
 
+  describe('the nodes and edges a model writes', () => {
+    /** The compiled graph of a plan whose one branch holds these nodes and edges. */
+    async function graphOf(nodes: Array<Record<string, unknown>>, edges: Array<Record<string, unknown>> = []) {
+      const llmCaller = createMockLlmCaller([
+        JSON.stringify({ strategy: 'linear', summary: 'One branch', nodes, edges, estimatedCost: 1, estimatedLatencyMs: 1000 }),
+        makeEvalResponse('branch_0', [{ branchId: 'branch_0', overall: 0.8 }]),
+        makeRefineResponse(),
+      ]);
+      const planner = new MissionPlanner({ ...basePlannerConfig(llmCaller), branchCount: 1 });
+      const { compiledGraph } = await planner.plan('Goal', { tools: [{ name: 'web_search', description: 'Searches' }], providers: ['openai'] });
+      return compiledGraph;
+    }
+
+    it.each([
+      ['on the node', { type: 'tool', toolName: 'web_search', args: { query: 'solar' } }],
+      ['in its config', { type: 'tool', executorConfig: { type: 'tool', toolName: 'web_search', args: { query: 'solar' } } }],
+      ["beside the prompt's example config", { type: 'tool', toolName: 'web_search', args: { query: 'solar' }, executorConfig: { type: 'gmi', instructions: 'Search' } }],
+    ])('keep the tool and the arguments a tool step names %s', async (_where, fields) => {
+      const { nodes } = await graphOf([{ id: 'search', ...fields }]);
+
+      expect(nodes[0]).toMatchObject({ type: 'tool', executorConfig: { type: 'tool', toolName: 'web_search', args: { query: 'solar' } } });
+    });
+
+    // Called with nothing, the tool would refuse. A model step is told which tool to use and writes the arguments.
+    it.each([
+      ['on the node', { type: 'tool', toolName: 'web_search', instructions: 'Find recent papers.' }],
+      ['in its config', { type: 'tool', instructions: 'Find recent papers.', executorConfig: { type: 'tool', toolName: 'web_search' } }],
+      ["beside the prompt's example config", { type: 'tool', toolName: 'web_search', executorConfig: { type: 'gmi', instructions: 'Find recent papers.' } }],
+    ])('make a tool step that names its tool %s and no arguments a model step told to use it', async (_where, fields) => {
+      const { nodes } = await graphOf([{ id: 'search', ...fields }]);
+
+      expect(nodes[0]).toMatchObject({
+        type: 'gmi',
+        executorConfig: { type: 'gmi', instructions: 'Use the tool "web_search" for this step. Find recent papers.' },
+      });
+      // It runs on a model, so it is given one.
+      expect(nodes[0].llm?.providerId).toBe('openai');
+    });
+
+    it('read a config that names no kind as the fields of the node', async () => {
+      const { nodes } = await graphOf([{ id: 'writer', type: 'gmi', executorConfig: { instructions: 'Write the report.' } }]);
+
+      expect(nodes[0].executorConfig).toMatchObject({ type: 'gmi', instructions: 'Write the report.' });
+    });
+
+    it('keep the condition of an edge, written as an object or as plain text', async () => {
+      const { edges } = await graphOf([{ id: 'a', type: 'gmi', instructions: 'A' }], [
+        { source: 'a', target: 'b', type: 'conditional', condition: { type: 'expression', expr: 'scratch.score > 0.5' } },
+        { source: 'a', target: 'c', type: 'conditional', condition: 'scratch.score <= 0.5' },
+      ]);
+
+      expect(edges.map((edge) => edge.condition)).toEqual([
+        { type: 'expression', expr: 'scratch.score > 0.5' },
+        { type: 'expression', expr: 'scratch.score <= 0.5' },
+      ]);
+    });
+  });
+
   describe('Phase 2: Evaluation', () => {
     it('scores branches and selects the best one', async () => {
       const llmCaller = createMockLlmCaller([
