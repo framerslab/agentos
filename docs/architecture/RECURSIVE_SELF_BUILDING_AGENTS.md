@@ -185,7 +185,7 @@ A host that writes its own pack declares each tool as a descriptor whose `payloa
 
 ### Autonomous loop
 
-[`PlanningEngine.runAutonomousLoop()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planner/PlanningEngine.ts) pursues a goal step by step and yields its progress. It runs a plan's `reasoning`, `synthesis` and `validation` steps through the planner's model. It passes no tools and no retriever to `executeStep()`, so a `tool_call` step that names a tool fails with `Tool <id> not found` and an `information_gathering` step returns nothing: the loop plans and reasons, and it runs no CLI command or web request.
+[`PlanningEngine.runAutonomousLoop()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planner/PlanningEngine.ts) pursues a goal step by step and yields its progress. It runs a plan's `reasoning`, `synthesis` and `validation` steps through the planner's model. It passes no tools and no retriever to `executeStep()`, so a `tool_call` step that names a tool fails with `Tool <id> not found` and an `information_gathering` step returns nothing: the loop plans and reasons, and it runs no CLI command or web request. The engine is [deprecated](../orchestration/PLANNING_ENGINE.md).
 
 ```typescript
 const loop = planningEngine.runAutonomousLoop(

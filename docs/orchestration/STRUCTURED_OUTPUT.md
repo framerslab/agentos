@@ -1,5 +1,7 @@
 # Structured Output Manager
 
+> **Deprecated.** Use [`generateObject()` or `streamObject()`](./STRUCTURED_OUTPUT_API.md) for an object that fits a schema, and `generateText({ tools })` for function calls on any provider whose model takes tools; this class makes them on OpenAI, Anthropic and OpenRouter only. It will be removed once `generateObject()` takes a JSON Schema as well as a Zod one ([#1200](https://github.com/framerslab/agentos/issues/1200)).
+
 ## Overview
 
 [`StructuredOutputManager`](https://github.com/framerslab/agentos/blob/master/src/api/structured/output/StructuredOutputManager.ts) asks a model for JSON, parses it, checks it against a JSON Schema and asks again when the check fails. It also turns a prompt into validated function calls and extracts entities from text. A host creates and calls it; nothing else in AgentOS does. For schema-typed results from the high-level API, use [`generateObject()` / `streamObject()`](./STRUCTURED_OUTPUT_API.md) or a [structured reply](../features/STRUCTURED_REPLY.md).

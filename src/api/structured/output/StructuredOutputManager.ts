@@ -160,6 +160,10 @@ const PROVIDER_CAPABILITIES: Record<string, ProviderCapabilities> = {
  * - Entity extraction from unstructured text
  * - Robust JSON parsing with error recovery
  *
+ * @deprecated Nothing in the library uses it, and it makes function calls on OpenAI, Anthropic and OpenRouter only. Use
+ *   `generateObject()` or `streamObject()` for an object that fits a schema, and `generateText({ tools })` for function
+ *   calls on any provider whose model takes tools. Removed once `generateObject()` takes a JSON Schema:
+ *   https://github.com/framerslab/agentos/issues/1200
  * @implements {IStructuredOutputManager}
  */
 export class StructuredOutputManager implements IStructuredOutputManager {

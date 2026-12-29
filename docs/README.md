@@ -38,9 +38,9 @@
 - [**Unified Orchestration Layer**](./orchestration/UNIFIED_ORCHESTRATION.md) — One runtime, three authoring APIs ([`AgentGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/AgentGraph.ts), `workflow()`, `mission()`)
 - [**AgentGraph**](./architecture/AGENT_GRAPH.md) — Full graph builder with typed nodes, conditional edges, and subgraphs
 - [**workflow() DSL**](./orchestration/WORKFLOW_DSL.md) — Deterministic DAG pipelines with branching and parallel joins
-- [**mission() API**](./orchestration/MISSION_API.md) — Goal-first orchestration driven by the PlanningEngine
+- [**mission() API**](./orchestration/MISSION_API.md) — Goal-first orchestration, compiled from a plan template or from a plan you pass
 - [**Checkpointing**](./orchestration/CHECKPOINTING.md) — Resume, fork, replay, and memory consistency semantics
-- [**Planning Engine**](./orchestration/PLANNING_ENGINE.md) — Multi-step task planning and execution
+- [**Planning Engine**](./orchestration/PLANNING_ENGINE.md) — Multi-step task planning and execution (deprecated)
 - [**Human-in-the-Loop**](./safety/HUMAN_IN_THE_LOOP.md) — Approval workflows and human oversight
 - [**Agent Communication**](./architecture/AGENT_COMMUNICATION.md) — Inter-agent messaging and coordination
 
@@ -77,7 +77,8 @@
 
 #### AI & LLM
 
-- [**Structured Output**](./orchestration/STRUCTURED_OUTPUT.md) — JSON schema validation and structured generation
+- [**Structured Output API**](./orchestration/STRUCTURED_OUTPUT_API.md) — `generateObject()`, `streamObject()` and `embedText()`
+- [**Structured Output Manager**](./orchestration/STRUCTURED_OUTPUT.md) — JSON schema validation and structured generation (deprecated)
 - [**Streaming Semantics**](./architecture/STREAMING_SEMANTICS.md) — Raw live chunks vs finalized approved output across `textStream`, `fullStream`, `text`, and `finalTextStream`
 - [**Evaluation Guide**](./observability/EVALUATION.md) — Test cases, graders, LLM-as-judge, A/B testing, experiment tracking
 - [**Evaluation Framework**](./observability/EVALUATION_FRAMEWORK.md) — Testing, scoring, and quality assurance

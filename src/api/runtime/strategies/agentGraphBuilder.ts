@@ -125,6 +125,8 @@ interface AgentRegistration {
  *   .agent('d', { instructions: 'Do D', dependsOn: ['b', 'c'] })
  *   .compile();
  * ```
+ *
+ * @deprecated With {@link agentGraph}, which says what to use instead.
  */
 export class AgentGraphBuilder {
   /** Map of agent name -> registration record. Preserves insertion order. */
@@ -388,6 +390,9 @@ export class AgentGraphBuilder {
  *
  * @see {@link AgentGraphBuilder} -- the builder class.
  * @see {@link compileAgencyToGraph} -- the strategy-based compiler for agency() configs.
+ * @deprecated The compiled graph drops an agent's `model` and `tools`. Use `agency({ strategy: 'graph' })`, whose agents
+ *   take the same `dependsOn` and run on their own model, provider and tools, or {@link AgentGraph} for a graph of
+ *   typed nodes. Removed with {@link compileAgencyToGraph}: https://github.com/framerslab/agentos/issues/1200
  */
 export function agentGraph(): AgentGraphBuilder {
   return new AgentGraphBuilder();
