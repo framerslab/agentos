@@ -85,7 +85,7 @@ export function stepProviderOptions(opts: GenerateTextOptions, request: StepRequ
     // The caller's signal ends the request in flight.
     ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
     ...(native && opts.cacheDiagnostics ? { cacheDiagnostics: { previousMessageId: native.previousMessageId } } : {}),
-    // Forced on every step, as the option says: a caller that forces a tool ends the loop with `maxSteps`.
+    // Sent on every step: a provider that honors a forced tool keeps calling it until `maxSteps`.
     ...(native && !native.toolsTakenOff && opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
     ...request.held,
     ...(native?.responseFormat ? { responseFormat: native.responseFormat } : {}),

@@ -216,6 +216,10 @@ Prompt-only `ToolDefinitionForLLM[]` are exposed to the model too, but if the
 model calls one without an executor attached, AgentOS returns an explicit tool
 error instead of silently no-oping.
 
+Both calls take `toolChoice` (`'auto'`, `'none'`, `'required'`, or one tool by
+name) and send it on every step; [what each provider does with
+it](../features/LLM_PROVIDERS.md#tool-calling-support) differs.
+
 In the native tool loop of either call, the model's next step receives a tool's
 output as JSON. A tool that succeeds with no output, or with one JSON leaves out
 (a function, a symbol, a `toJSON` that returns nothing), is sent as the empty
