@@ -6,6 +6,7 @@ import type { AgentOSConfig } from '../AgentOS.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import type { AgentOSResponse } from '../types/AgentOSResponse.js';
 import { AgentOSServerConfig } from './config/ServerConfig';
+import { addressedToLoopback, carriesKey, listenHostOf, originAllowed, serverKeyOf } from './serverAccess.js';
 import { moduleLogger } from '../../core/logging/loggerFactory.js';
 import { getLoggingState } from '../../core/logging/state.js';
 import { listedErrorFields } from '../../core/logging/events.js';
@@ -53,14 +54,20 @@ interface ChatRequestPayload {
   options?: AgentOSInput['options'];
 }
 
+/**
+ * A small HTTP server over one AgentOS: `GET /health`, `GET /api/agentos/personas` and `POST /api/agentos/chat`. Set
+ * `apiKey` for anything but local work; without one it serves this machine alone ({@link AgentOSServerConfig}).
+ */
 export class AgentOSServer {
   private agentOS: AgentOS;
   private readonly server: HTTPServer;
   private readonly config: AgentOSServerConfig;
+  private readonly key: string | undefined;
   private agentReady: Promise<void>;
 
   constructor(agentOSConfig: AgentOSConfig, serverConfig: AgentOSServerConfig) {
     this.config = serverConfig;
+    this.key = serverKeyOf(serverConfig);
     this.agentOS = new AgentOS();
     this.agentReady = this.agentOS.initialize(agentOSConfig);
     this.server = createServer((req, res) => this.receive(req, res));
@@ -109,11 +116,17 @@ export class AgentOSServer {
       return;
     }
 
-    // Basic CORS handling for development/testing.
+    const origin = req.headers.origin;
     if (this.config.enableCors) {
-      res.setHeader('Access-Control-Allow-Origin', this.config.corsOrigin ?? '*');
+      if (this.config.corsOrigin === '*') {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      } else {
+        // The answer differs by origin, so a cache keeps them apart.
+        res.setHeader('Vary', 'Origin');
+        if (origin && originAllowed(origin, this.config.corsOrigin)) res.setHeader('Access-Control-Allow-Origin', origin);
+      }
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-API-Key');
       res.setHeader('Access-Control-Expose-Headers', 'x-request-id');
     }
 
@@ -133,12 +146,14 @@ export class AgentOSServer {
 
     if (req.method === 'GET' && url.pathname === '/api/agentos/personas') {
       record.route = '/api/agentos/personas';
+      if (this.refused(req, res)) return;
       await this.handleListPersonasRequest(url, res);
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/agentos/chat') {
       record.route = '/api/agentos/chat';
+      if (this.refused(req, res)) return;
       await this.handleChatRequest(req, res);
       return;
     }
@@ -164,6 +179,25 @@ export class AgentOSServer {
     }
 
     this.sendJson(res, 404, { error: 'Not Found' });
+  }
+
+  /**
+   * Answers a caller that may not use the agent, and says whether it did: 401 without the server's key. A server with
+   * none answers 403 to a page of an origin it does not allow and to a request sent to a name that is not this
+   * machine's: either way a site somebody visits could run the agent on their machine.
+   */
+  private refused(req: IncomingMessage, res: ServerResponse): boolean {
+    if (this.key !== undefined) {
+      if (carriesKey(req, this.key)) return false;
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      this.sendJson(res, 401, { error: 'Unauthorized' });
+      return true;
+    }
+    const origin = req.headers.origin;
+    const reached = this.config.allowUnauthenticated === true || addressedToLoopback(req);
+    if (reached && (origin === undefined || originAllowed(origin, this.config.corsOrigin))) return false;
+    this.sendJson(res, 403, { error: reached ? 'Origin not allowed' : 'Host not allowed' });
+    return true;
   }
 
   /**
@@ -204,7 +238,7 @@ export class AgentOSServer {
 
     const agentInput: AgentOSInput = {
       userId: payload.userId ?? 'anonymous_user',
-      sessionId: payload.sessionId ?? `session_${Date.now()}`,
+      sessionId: payload.sessionId ?? `session_${randomUUID()}`,
       conversationId: payload.conversationId,
       selectedPersonaId: payload.personaId,
       textInput: payload.text,
@@ -268,12 +302,18 @@ export class AgentOSServer {
     res.end(JSON.stringify(body));
   }
 
+  /**
+   * Starts listening.
+   *
+   * @throws when a server with no `apiKey` would be reachable from another machine and `allowUnauthenticated` is unset.
+   */
   public async start(): Promise<void> {
+    const host = listenHostOf(this.config, this.key);
     await this.agentReady;
     const port = this.config.port ?? 3001;
-    const host = this.config.host ?? '0.0.0.0';
-    await new Promise<void>((resolve) => {
-      this.server.listen(port, host, () => resolve());
+    await new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(port, host, () => { this.server.off('error', reject); resolve(); });
     });
   }
 
