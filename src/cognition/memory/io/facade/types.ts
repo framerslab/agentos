@@ -155,6 +155,13 @@ export interface IngestionConfig {
   chunkSize?: number;
 
   /**
+   * Reads an `http(s)` address given to `ingest()` and answers the last address after redirects, the media type and
+   * the body. By default `guardedFetch` reads it: public addresses on ports 80 and 443, at most 25 MB in 30 seconds. A
+   * host that ingests from its own network passes a function here, and checks who chose the address.
+   */
+  fetchDocument?: (url: string) => Promise<{ url: string; contentType: string; body: Buffer }>;
+
+  /**
    * Overlap between consecutive chunks in tokens/characters.
    * Prevents context loss at chunk boundaries.
    * @default 64

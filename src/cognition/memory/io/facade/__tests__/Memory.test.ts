@@ -20,6 +20,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Memory } from '../Memory.js';
@@ -336,27 +337,35 @@ describe('Memory facade', () => {
   });
 
   it('should ingest a URL using UrlLoader', async () => {
-    const mem = await createMemory();
-    const mockFetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      headers: new Map([['content-type', 'text/html; charset=utf-8']]),
-      text: async () => '<html><head><title>Remote Notes</title></head><body><p>Memory ingestion over HTTP.</p></body></html>',
-      arrayBuffer: async () => new ArrayBuffer(0),
+    const fetchDocument = vi.fn(async (url: string) => ({
+      url,
+      contentType: 'text/html',
+      body: Buffer.from('<html><head><title>Remote Notes</title></head><body><p>Memory ingestion over HTTP.</p></body></html>'),
     }));
+    const mem = await createMemory({ ingestion: { fetchDocument } });
+    const result = await mem.ingest('https://example.com/notes');
 
-    const originalFetch = global.fetch;
-    global.fetch = mockFetch as unknown as typeof fetch;
+    expect(result.succeeded).toContain('https://example.com/notes');
+    expect(result.failed).toHaveLength(0);
+    expect(result.tracesCreated).toBeGreaterThanOrEqual(1);
+    expect(fetchDocument).toHaveBeenCalledWith('https://example.com/notes');
+  });
 
+  it('reads no private address unless the host passes its own fetchDocument', async () => {
+    const reached = vi.fn();
+    const server = createServer((_req, res) => { reached(); res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('internal'); });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    const { port } = server.address() as { port: number };
     try {
-      const result = await mem.ingest('https://example.com/notes');
-
-      expect(result.succeeded).toContain('https://example.com/notes');
-      expect(result.failed).toHaveLength(0);
-      expect(result.tracesCreated).toBeGreaterThanOrEqual(1);
+      const mem = await createMemory();
+      for (const url of [`http://127.0.0.1:${port}/`, 'http://169.254.169.254/latest/meta-data/', 'http://localhost/']) {
+        const result = await mem.ingest(url);
+        expect(result.succeeded).toEqual([]);
+        expect(result.failed.map((one) => one.path)).toEqual([url]);
+      }
+      expect(reached).not.toHaveBeenCalled();
     } finally {
-      global.fetch = originalFetch;
+      await new Promise((done) => server.close(done));
     }
   });
 
