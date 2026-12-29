@@ -1140,6 +1140,9 @@ from the schema's only by case once before it spends a retry.
 
 The Tool Choice column is what the provider does with the `toolChoice` option
 (`'auto'`, `'none'`, `'required'`, or `{ type: 'function', function: { name } }`).
+`generateText()` and `streamText()` both send it, on every step of the call, so a
+call that forces a tool ends with `maxSteps`. Prompt tool mode has no field to
+force a tool with and ignores it.
 
 | Provider | Structured Output | Tool Choice |
 |----------|-------------------|-------------|
