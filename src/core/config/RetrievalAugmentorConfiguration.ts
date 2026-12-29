@@ -36,8 +36,8 @@ import type { RerankerServiceConfig } from '../../cognition/rag/reranking/IReran
  * the EmbeddingManager's default or the RetrievalAugmentor's default query model.
  * @property {number} [retentionDays] - Optional: How long to retain items in this category in days.
  * A value of 0 or undefined might imply indefinite retention or reliance on underlying store policies.
- * @property {boolean} [isUserSpecific] - True if data in this category is typically tied to a `userId` and
- * should be filtered accordingly during retrieval by default.
+ * @property {boolean} [isUserSpecific] - True when a document of this category that names a `userId` in its metadata is
+ * for that user alone: a retrieval returns it only to the person it is for (`RagRetrievalOptions.forUserId`).
  * @property {boolean} [isPersonaSpecific] - True if data in this category is typically tied to a specific
  * `personaId` and might require persona-based access or filtering.
  * @property {number} [queryPriority=0] - Priority for querying this category when multiple categories are searched.
