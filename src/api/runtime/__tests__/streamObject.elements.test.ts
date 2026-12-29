@@ -304,7 +304,7 @@ describe('streamObject with elements', () => {
   });
 
   it('passes requestTimeout to the provider', async () => {
-    hoisted.generateCompletionStream.mockReturnValue(gatedStream([]).stream);
+    hoisted.generateCompletionStream.mockReturnValue((async function* () { yield chunk('{"sentences":[]}', true); })());
     const result = streamObject({ model: 'openai:gpt-4o', schema: Answer, elements: 'sentences', prompt: 'p', requestTimeout: 4321 });
     for await (const element of result.elementStream) void element;
     expect(hoisted.generateCompletionStream).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ requestTimeout: 4321 }));
