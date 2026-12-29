@@ -3703,9 +3703,13 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
         const choice = response.choices?.[0];
         // No choice is no answer. Leaving the loop here returned the last assistant message of the conversation, which
-        // in a call with a history is the reply before this one. The request's usage is counted above.
+        // in a call with a history is the reply before this one. The request's usage is counted above. The status is the
+        // HTTP one for an unusable answer from upstream, so the call moves on to the next provider as it does for that.
         if (!choice) {
-          throw new ProviderError(`${resolved.providerId} answered with no choices`, 'INVALID_RESPONSE', resolved.providerId);
+          throw Object.assign(
+            new ProviderError(`${resolved.providerId} answered with no choices`, 'INVALID_RESPONSE', resolved.providerId),
+            { httpStatus: 502 },
+          );
         }
 
         const content = choice.message?.content;

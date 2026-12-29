@@ -206,24 +206,37 @@ describe("a provider's run of failures", () => {
 });
 
 describe('an answer with no choices', () => {
-  it('is an error of generateText(), never the reply before it', async () => {
-    fetchMock.mockImplementation(async (url: unknown) =>
-      String(url).endsWith('/models')
-        ? jsonResponse({ object: 'list', data: [] })
-        : jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } }),
-    );
+  const CALL = {
+    provider: 'openai',
+    model: 'gpt-4.1',
+    messages: [
+      { role: 'user' as const, content: 'First question?' },
+      { role: 'assistant' as const, content: 'The first reply.' },
+      { role: 'user' as const, content: 'Second question?' },
+    ],
+  };
 
-    await expect(
-      generateText({
-        provider: 'openai',
-        model: 'gpt-4.1',
-        messages: [
-          { role: 'user', content: 'First question?' },
-          { role: 'assistant', content: 'The first reply.' },
-          { role: 'user', content: 'Second question?' },
-        ],
-        fallbackProviders: [],
-      }),
-    ).rejects.toMatchObject({ code: 'INVALID_RESPONSE', message: 'openai answered with no choices' });
+  beforeEach(() => {
+    // gpt-4.1 answers with nothing; any other model answers.
+    const served = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) =>
+      (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model === 'gpt-4.1'
+        ? jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } })
+        : served(url, init),
+    );
+  });
+
+  it('is an error of generateText(), never the reply before it', async () => {
+    await expect(generateText({ ...CALL, fallbackProviders: [] })).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE', message: 'openai answered with no choices',
+    });
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 1 });
+  });
+
+  it('moves the call on to a fallback', async () => {
+    const result = await generateText({ ...CALL, fallbackProviders: [{ provider: 'openai', model: 'gpt-4o' }] });
+
+    expect(result.text).toBe('Served.');
+    expect(result.model).toBe('gpt-4o');
   });
 });
