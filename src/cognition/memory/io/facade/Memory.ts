@@ -29,9 +29,15 @@ async function fetchPublicDocument(url: string): Promise<{ url: string; contentT
   return guardedFetch(url, {
     maxBytes: 25 * 1024 * 1024,
     deadlineMs: 30_000,
+    maxRedirects: 10,
+    // What a loader or a reader of plain text can use. An answer with no type counts as the last one.
     accept: [
-      'text/html', 'application/xhtml+xml', 'application/pdf', 'text/plain', 'text/markdown', 'text/csv',
-      'application/json', 'application/xml', 'text/xml',
+      'text/html', 'application/xhtml+xml', 'application/pdf',
+      'text/plain', 'text/markdown', 'text/x-markdown', 'text/csv', 'text/tab-separated-values',
+      'application/json', 'application/ld+json', 'application/x-ndjson',
+      'application/xml', 'text/xml', 'application/rss+xml', 'application/atom+xml',
+      'application/yaml', 'application/x-yaml', 'text/yaml', 'text/x-yaml',
+      'application/octet-stream',
     ],
   });
 }

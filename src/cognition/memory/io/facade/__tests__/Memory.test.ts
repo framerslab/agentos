@@ -362,6 +362,8 @@ describe('Memory facade', () => {
         const result = await mem.ingest(url);
         expect(result.succeeded).toEqual([]);
         expect(result.failed.map((one) => one.path)).toEqual([url]);
+        // The two on port 80 are refused for their address, the server's own for its port.
+        expect(result.failed[0].error).toMatch(url.includes(`:${port}`) ? /port \d+ is not read/ : /not public/);
       }
       expect(reached).not.toHaveBeenCalled();
     } finally {
