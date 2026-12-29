@@ -20,6 +20,11 @@ vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-netwo
 
 const REALTIME_MODULE = './providers/OpenAIRealtimeTextToSpeechProvider.js';
 
+/** The first millisecond of the day OpenAI shuts down the speech endpoint's models, as the retirement table holds it. */
+const SHUTDOWN = Date.parse('2027-01-06T00:00:00Z');
+/** A fixed clock before that day, so the tests of a model a host names read no real date. */
+const served = (): number => Date.parse('2026-12-24T00:00:00Z');
+
 /** A stand-in for the Realtime speech provider's module, which records how it was built and what it was asked to say. */
 function fixtureRealtime() {
   const built: unknown[] = [];
@@ -92,7 +97,10 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
   it('is openai-tts with OPENAI_TTS_DEFAULT_MODEL=tts-1, as before, with openai-realtime registered after it', async () => {
     const fetchStub = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('fixture audio'));
     vi.stubGlobal('fetch', fetchStub);
-    const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture', OPENAI_TTS_DEFAULT_MODEL: 'tts-1' } });
+    const runtime = new SpeechRuntime({
+      env: { OPENAI_API_KEY: 'fixture', OPENAI_TTS_DEFAULT_MODEL: 'tts-1' },
+      now: served,
+    });
 
     expect(runtime.getTTS()?.id).toBe('openai-tts');
     expect(speechOrder(runtime)).toEqual(['openai-tts', 'openai-realtime']);
@@ -109,7 +117,8 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
     const keys = { OPENAI_API_KEY: 'fixture', ELEVENLABS_API_KEY: 'fixture', DEEPGRAM_API_KEY: 'fixture' };
 
     const unnamed = new SpeechRuntime({ env: keys });
-    const named = new SpeechRuntime({ env: { ...keys, OPENAI_TTS_DEFAULT_MODEL: 'tts-1' } });
+    let at = SHUTDOWN - 1;
+    const named = new SpeechRuntime({ env: { ...keys, OPENAI_TTS_DEFAULT_MODEL: 'tts-1' }, now: () => at });
 
     // With no model named openai-tts cannot speak by itself, so it is tried after the providers that can.
     expect(speechOrder(unnamed)).toEqual(['openai-realtime', 'elevenlabs', 'deepgram-aura', 'openai-tts']);
@@ -117,6 +126,20 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
     expect(speechOrder(named)).toEqual(['openai-tts', 'elevenlabs', 'deepgram-aura', 'openai-realtime']);
     expect(unnamed.getTTS()?.id).toBe('openai-realtime');
     expect(named.getTTS()?.id).toBe('openai-tts');
+
+    // From the day OpenAI shuts the named model down the runtime orders them as with none named.
+    at = SHUTDOWN;
+    expect(speechOrder(named)).toEqual(speechOrder(unnamed));
+    expect(named.getTTS()?.id).toBe('openai-realtime');
+  });
+
+  it('stays openai-tts after that day for a model the retirement table does not list', () => {
+    const runtime = new SpeechRuntime({
+      env: { OPENAI_API_KEY: 'fixture', OPENAI_TTS_DEFAULT_MODEL: 'a-later-speech-model' },
+      now: () => SHUTDOWN,
+    });
+
+    expect(runtime.getTTS()?.id).toBe('openai-tts');
   });
 
   it('registers no OpenAI speech provider without OPENAI_API_KEY', () => {
@@ -166,7 +189,11 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
   it('speaks with the model of a call through openai-tts for a host that prefers it, whichever way it asks', async () => {
     const fetchStub = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('fixture audio'));
     vi.stubGlobal('fetch', fetchStub);
-    const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture' }, preferredTtsProviderId: 'openai-tts' });
+    const runtime = new SpeechRuntime({
+      env: { OPENAI_API_KEY: 'fixture' },
+      preferredTtsProviderId: 'openai-tts',
+      now: served,
+    });
 
     const resolved = await runtime.getTTS()!.synthesize('hi', { model: 'tts-1' });
     const session = await runtime.createSession().speak('hi', { model: 'tts-1' });
@@ -201,10 +228,14 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
     expect(findSpeechProviderCatalogEntry('openai-realtime')?.defaultModel).toBe('gpt-realtime-2.1-mini');
   });
 
-  it('names the default provider id for an environment', () => {
+  it('names the default provider id for an environment and a time', () => {
     expect(getDefaultSpeechProviderId('tts', {})).toBe('openai-realtime');
     expect(getDefaultSpeechProviderId('tts', { OPENAI_TTS_DEFAULT_MODEL: '' })).toBe('openai-realtime');
-    expect(getDefaultSpeechProviderId('tts', { OPENAI_TTS_DEFAULT_MODEL: 'tts-1' })).toBe('openai-tts');
+    const named = { OPENAI_TTS_DEFAULT_MODEL: 'tts-1' };
+    expect(getDefaultSpeechProviderId('tts', named, SHUTDOWN - 1)).toBe('openai-tts');
+    expect(getDefaultSpeechProviderId('tts', named, SHUTDOWN)).toBe('openai-realtime');
+    const unlisted = { OPENAI_TTS_DEFAULT_MODEL: 'a-later-speech-model' };
+    expect(getDefaultSpeechProviderId('tts', unlisted, SHUTDOWN)).toBe('openai-tts');
     expect(getDefaultSpeechProviderId('stt', {})).toBe('openai-whisper');
   });
 });

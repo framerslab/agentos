@@ -1,4 +1,6 @@
+import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { resetLoggerFactory, setLogger } from '../../../core/logging/loggerFactory.js';
 import { refuseFetch } from '../../voice-pipeline/__tests__/no-network.js';
 import type {
   ScriptedRealtimeSocket,
@@ -121,5 +123,96 @@ describe('SpeechRuntime speaking through openai-realtime over a scripted socket'
     }
     expect(fetchStub).toHaveBeenCalledTimes(2);
     expect(wire.sockets).toHaveLength(2);
+  });
+
+  describe('with a model in OPENAI_TTS_DEFAULT_MODEL', () => {
+    /** The lines the runtime logged. */
+    const lines: Array<Record<string, unknown>> = [];
+    beforeEach(() => {
+      lines.length = 0;
+      setLogger(pino({ level: 'debug', base: undefined }, { write: (line: string) => void lines.push(JSON.parse(line)) }));
+    });
+    afterEach(() => resetLoggerFactory());
+
+    it('speaks a call that names no model after the model ends, also for a host that asked before, and warns once', async () => {
+      const fetchStub = stubSpeechEndpoint();
+      let at = SHUTDOWN - 1;
+      const runtime = new SpeechRuntime({
+        env: { OPENAI_API_KEY: 'fixture-key', OPENAI_TTS_DEFAULT_MODEL: 'tts-1' },
+        now: () => at,
+      });
+      const session = runtime.createSession();
+      const provider = runtime.getTTS()!;
+
+      expect(provider.id).toBe('openai-tts');
+      expect((await session.speak('Hello there.')).usage?.modelUsed).toBe('tts-1');
+      expect(lines).toEqual([]);
+
+      at = SHUTDOWN;
+
+      expect(runtime.getTTS()?.id).toBe('openai-realtime');
+      expect(runtime.resolver.resolveTTS().id).toBe('openai-realtime');
+      const clips = [
+        await runtime.createSession().speak('Hello there.'),
+        await runtime.getTTS()!.synthesize('Hello there.'),
+        // Taken while openai-tts was the default.
+        await session.speak('Hello there.'),
+        await provider.synthesize('Hello there.'),
+      ];
+      for (const clip of clips) {
+        expect(clip.mimeType).toBe('audio/wav');
+        expect(clip.usage?.modelUsed).toBe('gpt-realtime-2.1-mini');
+      }
+      expect(fetchStub).toHaveBeenCalledOnce();
+      expect(wire.sockets).toHaveLength(4);
+      expect(lines).toEqual([
+        expect.objectContaining({
+          level: 40,
+          component: 'speech',
+          event: 'speech.default_model_shut_down',
+          variable: 'OPENAI_TTS_DEFAULT_MODEL',
+          model: 'tts-1',
+        }),
+      ]);
+    });
+
+    it('speaks a call that names an ended model through a session opened on openai-tts, and says which model spoke', async () => {
+      const fetchStub = stubSpeechEndpoint();
+      let at = SHUTDOWN - 1;
+      const runtime = new SpeechRuntime({
+        env: { OPENAI_API_KEY: 'fixture-key', OPENAI_TTS_DEFAULT_MODEL: 'tts-1' },
+        now: () => at,
+      });
+      const session = runtime.createSession({ ttsProviderId: 'openai-tts' });
+
+      const before = await session.speak('Hello there.', { model: 'tts-1-hd' });
+      at = SHUTDOWN;
+      const after = await session.speak('Hello there.', { model: 'tts-1-hd' });
+
+      expect(before.usage?.modelUsed).toBe('tts-1-hd');
+      expect(after.usage?.modelUsed).toBe('gpt-realtime-2.1-mini');
+      expect(after.providerResponse).toMatchObject({ model: 'gpt-realtime-2.1-mini', requestedModel: 'tts-1-hd' });
+      expect(fetchStub).toHaveBeenCalledOnce();
+    });
+
+    it('speaks and warns the same in a runtime built after that day, and each runtime warns for itself', async () => {
+      const env = { OPENAI_API_KEY: 'fixture-key', OPENAI_TTS_DEFAULT_MODEL: 'gpt-4o-mini-tts' };
+      for (let runtimes = 1; runtimes <= 2; runtimes += 1) {
+        const runtime = new SpeechRuntime({ env, now: () => SHUTDOWN });
+
+        const clip = await runtime.createSession().speak('Hello there.');
+
+        expect(clip.usage?.modelUsed).toBe('gpt-realtime-2.1-mini');
+        expect(lines).toHaveLength(runtimes);
+      }
+    });
+
+    it('says nothing when the variable is unset', async () => {
+      const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture-key' }, now: () => SHUTDOWN });
+
+      await runtime.createSession().speak('Hello there.');
+
+      expect(lines).toEqual([]);
+    });
   });
 });

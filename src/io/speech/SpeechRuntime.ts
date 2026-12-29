@@ -11,8 +11,10 @@ import { SpeechProviderResolver } from './SpeechProviderResolver.js';
 import { SpeechSession } from './SpeechSession.js';
 import { lazySpeechToTextProvider, lazyTextToSpeechProvider } from './lazyProviders.js';
 import { BuiltInAdaptiveVadProvider } from '../hearing/providers/BuiltInAdaptiveVadProvider.js';
+import { moduleLogger } from '../../core/logging/loggerFactory.js';
 import { keyPoolStrategyFromEnv } from '../../core/providers/ApiKeyPool.js';
 import { deepgramKeyPoolFromEnv } from '../voice-pipeline/providers/deepgramKeyPool.js';
+import { speechEndpointShutdown } from './retirements.js';
 import type {
   ProviderRegistration,
   ProviderRequirements,
@@ -26,6 +28,9 @@ import type {
   TextToSpeechProvider,
   WakeWordProvider,
 } from './types.js';
+
+/** Writes the `speech.*` events to the logger current when each is written. */
+const speechLog = moduleLogger('speech', 'library');
 
 /**
  * The resolver of a {@link SpeechRuntime}. It asks the runtime for the order of the speech providers each time it lists
@@ -51,7 +56,11 @@ export class SpeechRuntime {
   private readonly preferredSttProviderId: string | undefined;
   private readonly preferredTtsProviderId: string | undefined;
   /** `OPENAI_TTS_DEFAULT_MODEL`: the model the runtime's own `openai-tts` sends when a call names none. */
-  private readonly speechEndpointModel: string | undefined;
+  private readonly namedSpeechModel: string | undefined;
+  /** The clock OpenAI's shutdown dates are read against. */
+  private readonly now: () => number;
+  /** Whether the runtime has said that `OPENAI_TTS_DEFAULT_MODEL` names a model OpenAI has shut down. */
+  private shutdownReported = false;
   /** The `openai-tts` this runtime registered, when `OPENAI_API_KEY` is set. Any other provider under that id is the host's own. */
   private readonly ownSpeechEndpoint: TextToSpeechProvider | undefined;
 
@@ -60,7 +69,8 @@ export class SpeechRuntime {
 
   constructor(config: SpeechRuntimeConfig = {}) {
     const env = config.env ?? process.env;
-    this.speechEndpointModel = env['OPENAI_TTS_DEFAULT_MODEL'] || undefined;
+    this.namedSpeechModel = env['OPENAI_TTS_DEFAULT_MODEL'] || undefined;
+    this.now = config.now ?? (() => Date.now());
 
     /* Build resolver config from legacy preferred-provider fields. */
     const resolverConfig: SpeechResolverConfig = {};
@@ -116,15 +126,25 @@ export class SpeechRuntime {
           // This provider uses the speech endpoint. Realtime synthesis is a separate provider.
           // Every model the speech endpoint takes shuts down on 2027-01-06, so the runtime
           // passes only the model the host names; the provider refuses a call with none.
-          model: this.speechEndpointModel,
+          model: this.namedSpeechModel,
           voice: env['OPENAI_TTS_DEFAULT_VOICE'] ?? 'nova',
           fetchImpl,
         };
-        const speechEndpoint = lazyTextToSpeechProvider('openai-tts', implementation(
+        const endpoint = lazyTextToSpeechProvider('openai-tts', implementation(
           './providers/OpenAITextToSpeechProvider.js',
           () => import('./providers/OpenAITextToSpeechProvider.js'),
           ({ OpenAITextToSpeechProvider }) => new OpenAITextToSpeechProvider(ttsOptions),
         ), true);
+        // A call is sent with the model it names, or with the variable's. Once OpenAI has shut that model down
+        // openai-realtime speaks the call, so a session or a provider the host took before that day goes on speaking.
+        const speechEndpoint: TextToSpeechProvider = {
+          ...endpoint,
+          synthesize: (text, options) => {
+            const ended = options?.model ? this.hasEnded(options.model) : this.namedSpeechModelEnded();
+            const realtime = ended ? this.registry.getTtsProvider('openai-realtime') : undefined;
+            return (realtime ?? endpoint).synthesize(text, options);
+          },
+        };
         this.ownSpeechEndpoint = speechEndpoint;
 
         // OpenAI speech through the Realtime API, where the replacement of the speech-endpoint models speaks. Its
@@ -134,8 +154,8 @@ export class SpeechRuntime {
           apiKey: openaiApiKey,
           model: env['OPENAI_REALTIME_TTS_MODEL'] || undefined,
           voice: env['OPENAI_TTS_DEFAULT_VOICE'] || undefined,
-          speechEndpoint,
-          now: config.now ?? (() => Date.now()),
+          speechEndpoint: endpoint,
+          now: this.now,
         };
         // Both register ahead of the other vendors below. arrangeSpeech() then puts the one of the two that is not the
         // default behind every other provider, so no other vendor moves.
@@ -431,15 +451,40 @@ export class SpeechRuntime {
   }
 
   /**
+   * Whether OpenAI has shut down a model of its `/v1/audio/speech`. The clock is read at each use, so a runtime built
+   * before that day follows it.
+   */
+  private hasEnded(model: string | undefined): boolean {
+    const shutdown = speechEndpointShutdown(model);
+    return shutdown !== undefined && this.now() >= shutdown;
+  }
+
+  /**
+   * Whether OpenAI has shut down the model `OPENAI_TTS_DEFAULT_MODEL` names. From that day the runtime reads the variable
+   * as unset, and one warning says so.
+   */
+  private namedSpeechModelEnded(): boolean {
+    const model = this.namedSpeechModel;
+    if (!this.hasEnded(model)) return false;
+    if (!this.shutdownReported) {
+      this.shutdownReported = true;
+      speechLog.warn('speech.default_model_shut_down', { variable: 'OPENAI_TTS_DEFAULT_MODEL', model });
+    }
+    return true;
+  }
+
+  /**
    * Whether `openai-realtime` is the OpenAI speech provider a host gets when it names none. It is while `openai-tts` is
-   * the runtime's own and has no model to send: `/v1/audio/speech` needs one, and AgentOS names none by itself. A
-   * provider the host registered under `openai-tts` speaks with what the host built it with, and stays the default.
+   * the runtime's own and has no model to send: `/v1/audio/speech` needs one, AgentOS names none by itself, and OpenAI
+   * shuts down the one a host names. A provider the host registered under `openai-tts` speaks with what the host built
+   * it with, and stays the default.
    *
    * @param speechEndpoint - The provider registered under `openai-tts`, if any.
    */
   private realtimeIsDefault(speechEndpoint: unknown): boolean {
     const own = this.ownSpeechEndpoint;
-    return own !== undefined && (speechEndpoint ?? own) === own && !this.speechEndpointModel;
+    if (!own || (speechEndpoint ?? own) !== own) return false;
+    return !this.namedSpeechModel || this.namedSpeechModelEnded();
   }
 
   /**
@@ -488,28 +533,27 @@ export function createSpeechRuntimeFromEnv(
 }
 
 /**
- * The OpenAI speech provider a host gets when it names none. `openai-tts` calls `/v1/audio/speech`, whose every model
- * OpenAI shuts down on 6 January 2027, and names no model by itself: it is the default only when
- * `OPENAI_TTS_DEFAULT_MODEL` names one. With none named, `openai-realtime` is, which speaks through the Realtime API.
- */
-function defaultOpenAiSpeechProviderId(env: Record<string, string | undefined>): 'openai-tts' | 'openai-realtime' {
-  return env['OPENAI_TTS_DEFAULT_MODEL'] ? 'openai-tts' : 'openai-realtime';
-}
-
-/**
  * The id of the provider a runtime uses for a kind when a host names none.
  *
+ * For `'tts'` it is `openai-tts`, which calls `/v1/audio/speech`, while `OPENAI_TTS_DEFAULT_MODEL` names a model OpenAI
+ * serves there. With none named, and from the day OpenAI shuts the named one down (6 January 2027 for all of them), it
+ * is `openai-realtime`, which speaks through the Realtime API.
+ *
  * @param kind - `'stt'` or `'tts'`.
- * @param env - The environment the runtime reads. For `'tts'`, `OPENAI_TTS_DEFAULT_MODEL` decides between `openai-tts`
- *   (a model is named) and `openai-realtime` (none is).
+ * @param env - The environment the runtime reads.
+ * @param now - The time OpenAI's shutdown dates are read against, in milliseconds since the epoch.
  * @returns The catalog id, or `undefined` when the catalog lists no such provider.
  */
 export function getDefaultSpeechProviderId(
   kind: 'stt' | 'tts',
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  now: number = Date.now()
 ): string | undefined {
   if (kind === 'stt') {
     return findSpeechProviderCatalogEntry('openai-whisper')?.id;
   }
-  return findSpeechProviderCatalogEntry(defaultOpenAiSpeechProviderId(env))?.id;
+  const model = env['OPENAI_TTS_DEFAULT_MODEL'];
+  const shutdown = speechEndpointShutdown(model);
+  const served = Boolean(model) && (shutdown === undefined || now < shutdown);
+  return findSpeechProviderCatalogEntry(served ? 'openai-tts' : 'openai-realtime')?.id;
 }
