@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolveModelOption, resolveProvider, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
+import { providerRow } from '../core/llm/providers/provider-rows.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
@@ -2017,22 +2018,22 @@ export function isRetryableError(error: unknown): boolean {
 
 /**
  * The keyed text providers {@link buildFallbackChain} adds after its first
- * four legs, in auto-detection order: the variable each key is read from, and
- * the capabilities its provider publishes for its default text model (each
- * provider's `listAvailableModels()`; Requesty routes to many vendors and
- * publishes none). {@link resolveFallbackChain} passes over such a leg when the
- * call requires a capability the leg's model does not list.
+ * four legs, in auto-detection order, each with the capabilities its provider
+ * publishes for its default text model (its `listAvailableModels()`; Requesty
+ * routes to many vendors and publishes none). {@link resolveFallbackChain}
+ * passes over such a leg when the call requires a capability the leg's model
+ * does not list. The variable a key is read from is its provider's row's.
  */
-const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; envKey: string; capabilities: readonly string[] }> = [
-  { provider: 'groq', envKey: 'GROQ_API_KEY', capabilities: ['chat', 'tool_use'] },
-  { provider: 'together', envKey: 'TOGETHER_API_KEY', capabilities: ['chat', 'tool_use'] },
-  { provider: 'mistral', envKey: 'MISTRAL_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
-  { provider: 'xai', envKey: 'XAI_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
-  { provider: 'venice', envKey: 'VENICE_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
-  { provider: 'bf16', envKey: 'BF16_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'] },
-  { provider: 'requesty', envKey: 'REQUESTY_API_KEY', capabilities: [] },
-  { provider: 'minimax', envKey: 'MINIMAX_API_KEY', capabilities: ['chat', 'tool_use', 'vision_input'] },
-  { provider: 'opper', envKey: 'OPPER_API_KEY', capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'] },
+const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; capabilities: readonly string[] }> = [
+  { provider: 'groq', capabilities: ['chat', 'tool_use'] },
+  { provider: 'together', capabilities: ['chat', 'tool_use'] },
+  { provider: 'mistral', capabilities: ['chat', 'tool_use', 'json_mode'] },
+  { provider: 'xai', capabilities: ['chat', 'tool_use', 'json_mode'] },
+  { provider: 'venice', capabilities: ['chat', 'tool_use', 'json_mode'] },
+  { provider: 'bf16', capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'] },
+  { provider: 'requesty', capabilities: [] },
+  { provider: 'minimax', capabilities: ['chat', 'tool_use', 'vision_input'] },
+  { provider: 'opper', capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'] },
 ];
 
 /**
@@ -2135,9 +2136,10 @@ export function buildFallbackChain(
   // provider's default text model. Requesty's and Opper's are GPT-6 models, whose
   // reasoning shares the caller's budget, so their legs are bounded as the ones
   // above are.
-  for (const { provider, envKey } of KEYED_FALLBACK_TAIL) {
-    const model = PROVIDER_DEFAULTS[provider]?.text;
-    if (!process.env[envKey] || excludeProvider === provider || !model) continue;
+  for (const { provider } of KEYED_FALLBACK_TAIL) {
+    const row = providerRow(provider);
+    const model = row?.models?.text;
+    if (!row?.keyVar || !process.env[row.keyVar] || excludeProvider === provider || !model) continue;
     const low = openAILowEffort(model);
     chain.push({ provider, model, ...(low.effort ? { ...low, maxTokensHeadroom: 1024 } : {}) });
   }
