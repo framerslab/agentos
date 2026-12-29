@@ -1,0 +1,47 @@
+/** Who may call `AgentOSServer`: the key, the address it listens on and the pages that may reach it. */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { IncomingMessage } from 'http';
+import type { AgentOSServerConfig } from './config/ServerConfig';
+
+/** Whether a host name or address reaches this machine alone. */
+export function isLoopback(host: string): boolean {
+  const name = host.toLowerCase().replace(/^\[|\]$/g, '');
+  return name === 'localhost' || name === '::1' || /^127(\.\d{1,3}){3}$/.test(name);
+}
+
+/** The server's key, undefined when it has none. @throws when one is configured and blank. */
+export function serverKeyOf(config: AgentOSServerConfig): string | undefined {
+  if (config.apiKey === undefined || config.apiKey === null) return undefined;
+  if (typeof config.apiKey !== 'string' || config.apiKey.trim() === '') {
+    throw new Error('AgentOSServer: apiKey is set but blank. Give it a value, or leave it out to serve this machine alone.');
+  }
+  return config.apiKey;
+}
+
+/** The address to listen on. @throws when a server with no key would be reachable from another machine. */
+export function listenHostOf(config: AgentOSServerConfig, key: string | undefined): string {
+  const host = config.host?.trim() || (key === undefined ? '127.0.0.1' : '0.0.0.0');
+  if (key === undefined && !isLoopback(host) && config.allowUnauthenticated !== true) {
+    throw new Error(
+      `AgentOSServer: refusing to listen on '${host}' without an apiKey, since anyone who reaches it could run the agent as any user. ` +
+      'Set apiKey, or allowUnauthenticated: true when something in front of the server authenticates its callers.',
+    );
+  }
+  return host;
+}
+
+const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
+
+/** Whether a request carries the key. Digests are compared, so the time taken tells neither the key nor its length. */
+export function carriesKey(req: IncomingMessage, key: string): boolean {
+  const bearer = /^Bearer +(\S.*)$/i.exec(req.headers.authorization ?? '')?.[1];
+  const header = req.headers['x-api-key'];
+  const sent = bearer ?? (Array.isArray(header) ? header[0] : header);
+  return sent !== undefined && timingSafeEqual(digest(sent.trim()), digest(key.trim()));
+}
+
+/** Whether a page of this origin may call the server. */
+export function originAllowed(origin: string, corsOrigin: AgentOSServerConfig['corsOrigin']): boolean {
+  if (corsOrigin !== undefined) return corsOrigin === '*' || (Array.isArray(corsOrigin) ? corsOrigin : [corsOrigin]).some((one) => one === '*' || one === origin);
+  try { return isLoopback(new URL(origin).hostname); } catch { return false; }
+}
