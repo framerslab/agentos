@@ -53,6 +53,7 @@ import { explicitTurnUserOf, isTurnScopes, toolLearningContextFor } from '../lea
 import { IWorkingMemory } from './memory/IWorkingMemory';
 import { IPromptEngine, PromptExecutionContext, PromptComponents, PromptEngineResult, ModelTargetInfo, PROMPT_MESSAGE_OVERHEAD_TOKENS, type PromptHistoryOmission } from '../../core/llm/IPromptEngine';
 import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestionOptions, RagMemoryCategory } from '../rag/IRetrievalAugmentor';
+import { FILED_TURN_TYPE } from '../rag/filedTurns.js';
 
 import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
 import { resolveCacheCapabilities } from '../../core/llm/providers/model-cache-capabilities';
@@ -72,6 +73,7 @@ import { IToolOrchestrator } from '../../core/tools/IToolOrchestrator';
 
 import { ToolExecutionRequestDetails } from '../../core/tools/ToolExecutor';
 import { ConversationMessage, MessageRole } from '../../core/conversation/ConversationMessage';
+import { namedUser } from '../../core/conversation/conversationOwner.js';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { AssembledMemoryContext } from '../memory/core/types.js';
@@ -2670,6 +2672,7 @@ export class GMI implements IGMI {
               similarity: 'similarity', mmr: 'mmr', hybrid_search: 'hybrid',
             };
             const retrievalOptions: RagRetrievalOptions = {
+                forUserId: turnInput.userId,
                 topK: ragCfg?.defaultRetrievalTopK || 5,
                 targetDataSourceIds: ragCfg?.dataSources?.filter(ds => ds.isEnabled).map(ds => ds.dataSourceNameOrId),
                 ...(ragCfg?.defaultRetrievalStrategy && {
@@ -3890,7 +3893,8 @@ export class GMI implements IGMI {
       if (!skipPostTurnIngestion) {
         await this.performPostTurnIngestion(
           this.stringifyTurnContent(turnInput.content) ?? '',
-          aggregatedResponseText
+          aggregatedResponseText,
+          turnInput.userId,
         );
       }
 
@@ -4210,16 +4214,22 @@ export class GMI implements IGMI {
   }
 
   /**
-   * Performs post-turn RAG ingestion if configured.
+   * Files a finished turn in the persona's data source, if it is set to. The turn belongs to the user who said it, and
+   * a retrieval gives it back to them alone (filedTurns.ts); a turn of nobody named is not filed.
    * @private
    */
-  private async performPostTurnIngestion(userInput: string, gmiResponse: string): Promise<void> {
+  private async performPostTurnIngestion(userInput: string, gmiResponse: string, userId: string | undefined): Promise<void> {
     const ragConfig = this.activePersona.memoryConfig?.ragConfig;
 
     const ingestionTriggers = ragConfig?.ingestionTriggers as PersonaRagConfigIngestionTrigger | undefined;
     const ingestionProcessingConfig = ragConfig?.ingestionProcessing;
 
     if (!this.retrievalAugmentor || !ragConfig?.enabled || !ingestionTriggers?.onTurnSummary) {
+      return;
+    }
+    const speaker = namedUser(userId);
+    if (speaker === undefined) {
+      this.addTraceEntry(ReasoningEntryType.RAG_INGESTION_DETAIL, 'The turn names no user, so it is not filed.');
       return;
     }
     
@@ -4258,14 +4268,14 @@ export class GMI implements IGMI {
         id: `turnsummary-${this.gmiId}-${turnIdForMetadata}-${uuidv4()}`, // Ensure unique ID
         content: documentContent,
         metadata: {
-          gmiId: this.gmiId, personaId: this.activePersona.id, userId: this.currentUserContext.userId,
-          timestamp: new Date().toISOString(), type: "conversation_turn_summary",
+          gmiId: this.gmiId, personaId: this.activePersona.id, userId: speaker,
+          timestamp: new Date().toISOString(), type: FILED_TURN_TYPE,
           turnId: turnIdForMetadata, // Now guaranteed to be a string
         },
         dataSourceId: ragConfig.defaultIngestionDataSourceId,
       };
       const ingestionOptions: RagIngestionOptions = {
-        userId: this.currentUserContext.userId, personaId: this.activePersona.id,
+        userId: speaker, personaId: this.activePersona.id,
       };
 
       this.addTraceEntry(ReasoningEntryType.RAG_INGESTION_START, "Ingesting turn summary to RAG.", { documentId: docToIngest.id });

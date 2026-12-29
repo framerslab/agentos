@@ -316,8 +316,14 @@ export interface RagRetrievalOptions {
   };
   /** Advisory token/character budget for final context construction. */
   tokenBudgetForContext?: number;
-  /** Caller identity for logging/billing. */
+  /** Caller identity for logging/billing, sent to the embedding provider with the query. */
   userId?: string;
+  /**
+   * The person the retrieval is for, by default `userId`, else the `userId` a `metadataFilter` names. It stays in the
+   * process. A conversation turn the runtime filed (metadata `type` of `conversation_turn_summary`) is returned to the
+   * person who said it alone, so a retrieval that names nobody gets none.
+   */
+  forUserId?: string;
   /** When true, generates a RAGAuditTrail with per-operation transparency. */
   includeAudit?: boolean;
   /** Optional shared retrieval policy overlay. */

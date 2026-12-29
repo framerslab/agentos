@@ -417,6 +417,8 @@ A GMI retrieves and ingests through the runtime's augmentor (`retrievalAugmentor
 - Retrieval runs before the first model call of a user turn when `retrievalTriggers.onUserQuery` is `true` (`onToolFailure` and `onIntentDetected` are the other triggers). It asks for `defaultRetrievalTopK` chunks (default 5) from the enabled `dataSources` (by `dataSourceNameOrId`), with `defaultRetrievalStrategy` (`similarity`, `mmr` or `hybrid_search`) when set.
 - After the turn, `ingestionTriggers.onTurnSummary: true` stores the turn as a document in `defaultIngestionDataSourceId`.
 
+One data source can hold the turns of many people beside documents meant for everybody. A stored turn carries the `userId` of the person who said it (metadata `type` is `conversation_turn_summary`), and a retrieval returns it to that person alone. A turn under a placeholder id (`anonymous_user`, `anonymous`, `guest` or none) is not stored. A host that calls `retrieveContext()` itself says who it asks for with `forUserId`; a retrieval that names nobody returns no stored turn. To erase a person, delete their turns from the source's collection: `store.delete(collectionName, undefined, { filter: { type: 'conversation_turn_summary', userId } })`.
+
 Minimal example (persona JSON):
 
 ```json
