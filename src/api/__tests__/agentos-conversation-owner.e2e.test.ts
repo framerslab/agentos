@@ -2,7 +2,7 @@
  * @file agentos-conversation-owner.e2e.test.ts
  * A conversation and a session belong to the user who started them. On a runtime from AgentOS.create(), a turn from
  * another user that names their ids ends in one PERMISSION_DENIED error chunk with no provider call, the owner keeps
- * the history, and the same holds after a restart on the stored conversation. No guard reads the conversation of a
+ * the history, and the same holds after a restart and for a second runtime on the database. No guard reads the conversation of a
  * refused request, and a request whose owner cannot be read is refused too. A conversation held under a placeholder id
  * is open to the first named user, and `allowSharedConversations` lets several people hold one. Only the OpenAI
  * provider class is stubbed; it records the messages each request carries.
@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
+import { resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 
 const { requests, model } = vi.hoisted(() => ({
   requests: [] as string[],
@@ -72,16 +72,16 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function boot(options: { shared?: boolean; stored?: boolean; guard?: IGuardrailService; defaultUser?: string } = {}): Promise<AgentOS> {
+const openStore = () => resolveStorageAdapter({ filePath: path.join(dir, 'one.sqlite'), priority: ['better-sqlite3', 'sqljs'], quiet: true });
+
+async function boot(options: { shared?: boolean; stored?: boolean; adapter?: StorageAdapter; appendOnly?: boolean; guard?: IGuardrailService; defaultUser?: string } = {}): Promise<AgentOS> {
   const base = await createAgentOSConfig();
-  const storageAdapter = options.stored
-    ? await resolveStorageAdapter({ filePath: path.join(dir, 'one.sqlite'), priority: ['better-sqlite3', 'sqljs'], quiet: true })
-    : undefined;
+  const storageAdapter = options.adapter ?? (options.stored ? await openStore() : undefined);
   const runtime = await AgentOS.create({
     modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'test' } }] },
     turnPlanning: { enabled: false },
     personas: [persona, other],
-    conversationManagerConfig: { ...base.conversationManagerConfig, persistenceEnabled: Boolean(storageAdapter), ...(options.shared ? { allowSharedConversations: true } : {}), ...(options.defaultUser ? { defaultConversationContextConfig: { userId: options.defaultUser } } : {}) },
+    conversationManagerConfig: { ...base.conversationManagerConfig, persistenceEnabled: Boolean(storageAdapter), ...(options.shared ? { allowSharedConversations: true } : {}), ...(options.appendOnly ? { appendOnlyPersistence: true } : {}), ...(options.defaultUser ? { defaultConversationContextConfig: { userId: options.defaultUser } } : {}) },
     orchestratorConfig: { ...base.orchestratorConfig, enableConversationalPersistence: true },
     ...(options.guard ? { guardrailService: options.guard } : {}),
     ...(storageAdapter ? { storageAdapter } : {}),
@@ -171,6 +171,24 @@ describe("another user's conversation on the full runtime", () => {
     expect(requests.at(-1)).toContain(SECRET);
   });
 
+  it('is refused by its session id after a restart, though the session was opened with a conversation of another id', async () => {
+    await served(await boot({ stored: true }), aliceTurn);
+    await running.pop()!.shutdown();
+
+    const second = await boot({ stored: true });
+    await refused(second, { userId: 'bob', sessionId: 's-one', conversationId: 'c-2' });
+    await refused(second, { userId: 'guest', sessionId: 's-one', conversationId: 'c-2' });
+    await served(second, { ...aliceTurn, conversationId: 'c-3' });
+  });
+
+  it('is refused by a second runtime on the database while the first still runs', async () => {
+    const adapter = await openStore();
+    const [first, second] = [await boot({ adapter }), await boot({ adapter })];
+    await served(first, aliceTurn);
+    await refused(second, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
+    await refused(second, { userId: 'bob', sessionId: 's-one', conversationId: 'c-2' });
+  });
+
   it('is read by no guard, and a request whose owner cannot be read is refused as well', async () => {
     const evaluateInput = vi.fn(async () => ({ action: GuardrailAction.ALLOW }));
     const runtime = await boot({ guard: { evaluateInput } as unknown as IGuardrailService });
@@ -252,6 +270,23 @@ describe('a conversation with no single owner', () => {
     const third = await boot({ stored: true });
     await refused(third, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
     await served(third, { ...aliceTurn, textInput: 'Still here.' });
+  });
+
+  it('is theirs in an append-only store as well, whose row still names the visitor', async () => {
+    const store = { stored: true, appendOnly: true };
+    await served(await boot(store), { ...aliceTurn, userId: 'guest' });
+    await running.pop()!.shutdown();
+    await served(await boot(store), { ...aliceTurn, textInput: 'I signed in.' });
+    await running.pop()!.shutdown();
+
+    const third = await boot(store);
+    for (const userId of ['guest', 'bob']) {
+      await refused(third, { userId, sessionId: 's-two', conversationId: 'c-1' });
+      expect(await third.getConversationHistory('c-1', userId)).toBeNull();
+    }
+    expect(await third.getConversationHistory('c-1', 'alice')).not.toBeNull();
+    await served(third, { ...aliceTurn, textInput: 'What is it?' });
+    expect(requests.at(-1)).toContain(SECRET);
   });
 
   it('comes back to no turn a visitor left running once somebody has signed in to it', async () => {

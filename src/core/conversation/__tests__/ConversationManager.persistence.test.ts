@@ -240,6 +240,54 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
       expect(await (await managerOn(db)).getConversation('conv-gone')).toBeNull();
     });
 
+    it('gives a conversation and a session to the first named user, for every manager on the database', async () => {
+      const { db } = await open();
+      const denied = { code: GMIErrorCode.PERMISSION_DENIED };
+      const managers = [await managerOn(db), await managerOn(db)];
+      const users = ['alice', 'bob'];
+      // Both come first, at once, each to a manager of their own.
+      const opened = await Promise.allSettled(managers.map((manager, i) => manager.getOrCreateConversationContext('conv-own', users[i])));
+      const sessions = await Promise.allSettled(managers.map((manager, i) => manager.claimSession('sess-own', users[i])));
+      for (const outcomes of [opened, sessions]) expect(outcomes.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+      const owner = users[opened.findIndex(({ status }) => status === 'fulfilled')];
+      const sessionOwner = users[sessions.findIndex(({ status }) => status === 'fulfilled')];
+
+      const later = await managerOn(db);
+      expect(await later.recordedOwner('conv-own')).toBe(owner);
+      for (const other of [...users.filter((user) => user !== owner), 'guest', '']) {
+        await expect(later.assertConversationAccess('conv-own', other)).rejects.toMatchObject(denied);
+        await expect(later.getOrCreateConversationContext('conv-own', other)).rejects.toMatchObject(denied);
+      }
+      await later.assertSessionOwner('sess-own', sessionOwner);
+      await expect(later.assertSessionOwner('sess-own', 'guest')).rejects.toMatchObject(denied);
+
+      // A deleted conversation's id is free again. A session of the same id would not be: it is another record.
+      await later.claimSession('conv-own', 'dana');
+      await later.deleteConversation('conv-own');
+      const afterwards = await managerOn(db);
+      expect((await afterwards.getOrCreateConversationContext('conv-own', 'carol')).userId).toBe('carol');
+      await expect(afterwards.claimSession('conv-own', 'carol')).rejects.toMatchObject(denied);
+    });
+
+    it("keeps a visitor's conversation with the user who signed in to it, though an append-only row still names the visitor", async () => {
+      const { db } = await open();
+      const config = { appendOnlyPersistence: true };
+      const visited = await managerOn(db, config);
+      const context = await visited.getOrCreateConversationContext('conv-visit', 'guest');
+      context.addMessage({ role: MessageRole.USER, content: 'before the sign-in' });
+      await visited.saveConversation(context);
+      expect(await visited.recordedOwner('conv-visit')).toBeUndefined();
+      await visited.getOrCreateConversationContext('conv-visit', 'alice');
+      await visited.shutdown();
+
+      const reader = await managerOn(db, config);
+      for (const other of ['bob', 'guest']) {
+        await expect(reader.getOrCreateConversationContext('conv-visit', other)).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
+      }
+      const mine = await reader.getOrCreateConversationContext('conv-visit', 'alice');
+      expect(mine.getAllMessages().map((message) => message.content)).toEqual(['before the sign-in']);
+    });
+
     it('saves a conversation it evicts from memory, and every conversation at shutdown', async () => {
       const { db } = await open();
       const writer = await managerOn(db, { maxActiveConversationsInMemory: 1 });
@@ -404,6 +452,11 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
       expect(await ensureConversationTables(db)).toEqual({ addedColumns: [], widenedColumns: 0 });
 
       const manager = await managerOn(db);
+      // That version recorded no owner beside the row, which names one.
+      await expect(manager.getOrCreateConversationContext('conv-old', 'u-new')).rejects.toMatchObject({ code: GMIErrorCode.PERMISSION_DENIED });
+      expect(await manager.recordedOwner('conv-old')).toBeUndefined();
+      await manager.getOrCreateConversationContext('conv-old', 'u-old');
+      expect(await manager.recordedOwner('conv-old')).toBe('u-old');
       const loaded = await manager.getConversation('conv-old');
       expect(loaded!.getAllMessages().map((message) => message.content)).toEqual([{ a: 1 }, 'null', '{not json}']);
       expect(loaded!.createdAt).toBe(1_000_000);

@@ -3045,11 +3045,12 @@ export class AgentOS implements IAgentOS {
       const context = await this.conversationManager.getConversation(conversationId);
       if (context) {
         // Verify ownership or access rights
-        if (this.conversationManager.sharedConversationsAllowed || context.getMetadata('userId') === userId) {
+        const owner = (await this.conversationManager.recordedOwner(conversationId)) ?? context.getMetadata('userId');
+        if (this.conversationManager.sharedConversationsAllowed || owner === userId) {
           return context;
         } else {
           console.warn(
-            `AgentOS.getConversationHistory: User '${userId}' attempted to access conversation '${conversationId}' belonging to another user ('${context.getMetadata('userId')}').`
+            `AgentOS.getConversationHistory: User '${userId}' attempted to access conversation '${conversationId}' belonging to another user ('${owner}').`
           );
           // Consider throwing PERMISSION_DENIED for explicit denial.
           return null;

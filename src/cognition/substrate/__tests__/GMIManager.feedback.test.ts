@@ -43,7 +43,7 @@ async function createHarness() {
     loadAllPersonaDefinitions: async () => [persona],
   };
   const conversationManager = {
-    getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined,
+    getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined, assertSessionOwner: async () => undefined, claimSession: async () => undefined,
   } as unknown as ConversationManager;
   const promptEngine = { estimateTokenCount: async () => 10 } as unknown as IPromptEngine;
   const toolOrchestrator = { listAvailableTools: async () => [] } as unknown as IToolOrchestrator;

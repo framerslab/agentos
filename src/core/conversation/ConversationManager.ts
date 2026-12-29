@@ -19,7 +19,8 @@ import { GMIError, GMIErrorCode } from '../utils/errors.js';
 import { createLogger } from '../logging/index.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../storage/tableInitialization.js';
-import { isOwner, notTheOwner } from './conversationOwner.js';
+import { isOwner, notTheOwner, type OwnedKind } from './conversationOwner.js';
+import { OwnerRecords } from './OwnerRecords.js';
 import {
   ConversationTableConflictError,
   conversationTableNames,
@@ -51,7 +52,7 @@ import {
  * might be implemented to evict conversations inactive for this duration. (Currently conceptual)
  * @property {boolean} [persistenceEnabled=true] - Controls whether storage adapter is used for database persistence of conversations.
  * If true, a StorageAdapter instance must be provided during initialization.
- * @property {string} [tablePrefix=''] - A prefix for the names of the two tables conversations are persisted in.
+ * @property {string} [tablePrefix=''] - A prefix for the names of the tables conversations are persisted in.
  */
 export interface ConversationManagerConfig {
   defaultConversationContextConfig?: Partial<ConversationContextConfig>;
@@ -127,8 +128,11 @@ export class ConversationManager {
    */
   private storageAdapter?: StorageAdapter;
 
-  /** The names of the two tables, under the configured prefix. */
+  /** The tables' names, under the configured prefix. */
   private tables: ConversationTableNames = conversationTableNames();
+
+  /** The first named user of each conversation and session: in the database when conversations are kept there. */
+  private owners = new OwnerRecords();
 
   /**
    * Flag indicating if the manager has been successfully initialized.
@@ -224,6 +228,7 @@ export class ConversationManager {
             widenedColumns,
           });
         }
+        this.owners = new OwnerRecords({ adapter, table: this.tables.owners });
         console.log(`ConversationManager (ID: ${this.managerId}): Schema initialized.`);
       } catch (error: any) {
         if (error instanceof GMIError && error.code === GMIErrorCode.CONFIGURATION_ERROR) throw error;
@@ -284,6 +289,10 @@ export class ConversationManager {
   ): Promise<ConversationContext> {
     this.ensureInitialized();
     const effectiveConversationId = conversationId || `conv_${uuidv4()}`;
+    if (userId !== undefined && !this.sharedConversationsAllowed) {
+      await this.assertConversationAccess(effectiveConversationId, userId);
+      this.assertCallerOwns(await this.owners.claim('conversation', effectiveConversationId, userId), userId);
+    }
 
     const context = this.activeConversations.get(effectiveConversationId);
     if (context) {
@@ -362,11 +371,10 @@ export class ConversationManager {
   public async assertConversationAccess(conversationId: string, userId: string): Promise<void> {
     if (this.sharedConversationsAllowed) return;
     const active = this.activeConversations.get(conversationId);
-    if (active) {
-      this.assertCallerOwns(active.userId, userId);
-      return;
-    }
-    if (!this.config?.persistenceEnabled || !this.storageAdapter) return;
+    if (active) this.assertCallerOwns(active.userId, userId);
+    this.assertCallerOwns(await this.owners.ownerOf('conversation', conversationId), userId);
+    if (active || !this.config?.persistenceEnabled || !this.storageAdapter) return;
+    // A conversation an earlier version stored has its owner on its own row alone.
     const row = await this.storageAdapter.get<{ user_id: string | null }>(
       `SELECT user_id FROM ${this.tables.conversations} WHERE id = ?`,
       [conversationId],
@@ -374,9 +382,36 @@ export class ConversationManager {
     if (row) this.assertCallerOwns(row.user_id, userId);
   }
 
-  private assertCallerOwns(owner: string | null | undefined, userId: string | undefined): void {
+  /** The user recorded as a conversation's owner, who may have come after the one on its stored row; or undefined. */
+  public recordedOwner(conversationId: string): Promise<string | undefined> {
+    return this.owners.ownerOf('conversation', conversationId);
+  }
+
+  /**
+   * Refuses a user who may not run a turn in a session. Only the record is read: the session's conversation is another
+   * matter, since a host may open several with one session.
+   *
+   * @throws {GMIError} `PERMISSION_DENIED` when the session belongs to another user.
+   */
+  public async assertSessionOwner(sessionId: string, userId: string): Promise<void> {
+    if (this.sharedConversationsAllowed) return;
+    this.assertCallerOwns(await this.owners.ownerOf('session', sessionId), userId, 'session');
+  }
+
+  /**
+   * Gives a session to the first named user to open it, and refuses anybody else. It stays theirs once its GMI is gone
+   * and after a restart.
+   *
+   * @throws {GMIError} `PERMISSION_DENIED` when the session belongs to another user.
+   */
+  public async claimSession(sessionId: string, userId: string): Promise<void> {
+    if (this.sharedConversationsAllowed) return;
+    this.assertCallerOwns(await this.owners.claim('session', sessionId, userId), userId, 'session');
+  }
+
+  private assertCallerOwns(owner: string | null | undefined, userId: string | undefined, kind: OwnedKind = 'conversation'): void {
     if (userId === undefined || this.sharedConversationsAllowed) return;
-    if (!isOwner(owner, userId)) throw notTheOwner('conversation');
+    if (!isOwner(owner, userId)) throw notTheOwner(kind);
   }
 
   /**
@@ -427,15 +462,16 @@ export class ConversationManager {
     }
     this.activeConversations.delete(conversationId);
 
-    if (this.config.persistenceEnabled && this.storageAdapter) {
-      try {
+    try {
+      if (this.config.persistenceEnabled && this.storageAdapter) {
         await this.storageAdapter.run(`DELETE FROM ${this.tables.conversations} WHERE id = ?`, [conversationId]);
         // Messages are deleted via CASCADE, but explicit delete for safety
         await this.storageAdapter.run(`DELETE FROM ${this.tables.messages} WHERE conversation_id = ?`, [conversationId]);
-      } catch (error: any) {
-        console.error(`ConversationManager (ID: ${this.managerId}): Error deleting conversation ${conversationId} from DB:`, error);
-        throw new GMIError(`Failed to delete conversation ${conversationId} from database.`, GMIErrorCode.DATABASE_ERROR, { underlyingError: error.message });
       }
+      await this.owners.forget('conversation', conversationId);
+    } catch (error: any) {
+      console.error(`ConversationManager (ID: ${this.managerId}): Error deleting conversation ${conversationId} from DB:`, error);
+      throw new GMIError(`Failed to delete conversation ${conversationId} from database.`, GMIErrorCode.DATABASE_ERROR, { underlyingError: error.message });
     }
   }
 
