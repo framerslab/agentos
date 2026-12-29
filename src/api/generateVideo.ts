@@ -33,6 +33,7 @@ import {
   resolveProviderOrder,
   type MediaProviderPreference,
 } from '../io/media/ProviderPreferences.js';
+import { baseUrlIfSet } from './model.js';
 import { attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { recordAgentOSTurnMetrics, withAgentOSSpan } from '../safety/evaluation/observability/otel.js';
@@ -77,24 +78,6 @@ function emitVideoProgress(
   }
 }
 
-/**
- * Detects the first available video provider from environment variables.
- *
- * Scans the {@link VIDEO_PROVIDER_ENV_MAP} in priority order and returns
- * the first provider whose API key env var is set and whose factory is
- * registered.
- *
- * @returns The provider ID and API key, or `undefined` when no video
- *   provider credentials are found.
- */
-function autoDetectVideoProvider(): { providerId: string; apiKey: string } | undefined {
-  const providerId = detectAvailableVideoProviders()[0];
-  if (!providerId) return undefined;
-  return {
-    providerId,
-    apiKey: process.env[envKeyForProvider(providerId)] ?? '',
-  };
-}
 
 /**
  * Detects all video providers with valid credentials in the environment.
@@ -473,17 +456,10 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
           fallbackIds = ordered.filter((id) => id !== providerId);
         }
         providerChain = [providerId, ...fallbackIds];
-      } else if (opts.apiKey) {
-        // Caller supplied a key but no provider — try auto-detect anyway
-        const detected = autoDetectVideoProvider();
-        providerId = detected?.providerId ?? 'runway';
-        apiKey = opts.apiKey;
-        let fallbackIds = detectFallbackVideoProviders(providerId);
-        if (opts.providerPreferences) {
-          const ordered = resolveProviderOrder([providerId, ...fallbackIds], opts.providerPreferences);
-          fallbackIds = ordered.filter((id) => id !== providerId);
-        }
-        providerChain = [providerId, ...fallbackIds];
+      } else if (opts.apiKey || baseUrlIfSet(opts.baseUrl) !== undefined) {
+        throw new Error(
+          'generateVideo: an apiKey or baseUrl needs provider: without one, the vendor is detected from the environment and the key would go to it.',
+        );
       } else {
         providerChain = resolveProviderChain(
           detectAvailableVideoProviders(),

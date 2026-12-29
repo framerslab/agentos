@@ -69,25 +69,6 @@ function emitAudioProgress(
   }
 }
 
-/**
- * Detects the first available SFX provider from environment variables.
- *
- * Scans the {@link SFX_PROVIDER_ENV_MAP} in priority order and returns
- * the first provider whose API key env var is set (or whose factory is
- * registered with no key requirement, e.g. `audiogen-local`).
- *
- * @returns The provider ID and API key, or `undefined` when no SFX
- *   provider is available.
- */
-function autoDetectSFXProvider(): { providerId: string; apiKey: string } | undefined {
-  const providerId = detectAvailableSFXProviders()[0];
-  if (!providerId) return undefined;
-  const entry = SFX_PROVIDER_ENV_MAP.find((candidate) => candidate.providerId === providerId);
-  return {
-    providerId,
-    apiKey: entry?.envKey ? (process.env[entry.envKey] ?? '') : '',
-  };
-}
 
 /**
  * Detects all SFX providers available in the current environment.
@@ -340,16 +321,9 @@ export async function generateSFX(opts: GenerateSFXOptions): Promise<GenerateSFX
         }
         providerChain = [providerId, ...fallbackIds];
       } else if (opts.apiKey) {
-        // Caller supplied a key but no provider — try auto-detect anyway
-        const detected = autoDetectSFXProvider();
-        providerId = detected?.providerId ?? 'elevenlabs-sfx';
-        apiKey = opts.apiKey;
-        let fallbackIds = detectFallbackSFXProviders(providerId);
-        if (opts.providerPreferences) {
-          const ordered = resolveProviderOrder([providerId, ...fallbackIds], opts.providerPreferences);
-          fallbackIds = ordered.filter((id) => id !== providerId);
-        }
-        providerChain = [providerId, ...fallbackIds];
+        throw new Error(
+          'generateSFX: an apiKey needs provider: without one, the vendor is detected from the environment and the key would go to it.',
+        );
       } else {
         providerChain = resolveProviderChain(
           detectAvailableSFXProviders(),
