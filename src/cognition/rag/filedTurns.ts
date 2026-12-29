@@ -41,14 +41,19 @@ export async function searchForPerson(
 
   // Other people's documents took places in the answer. Look further, and for the person's own by name, since a busy
   // source can hold more of the others' than any wider search passes.
-  const searches = [search(Math.max(topK, WIDER_SEARCH), filter)];
-  if (person !== undefined && filter?.type === undefined && filter?.userId === undefined) {
-    searches.push(search(topK, { ...filter, ...(userSpecific ? {} : { type: FILED_TURN_TYPE }), userId: person }));
+  const byName = person !== undefined && filter?.type === undefined && filter?.userId === undefined;
+  const [wider, own] = await Promise.all([
+    search(Math.max(topK, WIDER_SEARCH), filter),
+    byName ? search(topK, { ...filter, ...(userSpecific ? {} : { type: FILED_TURN_TYPE }), userId: person }) : undefined,
+  ]);
+  const nearest = wider.documents.filter(readable);
+  // What the wider search left out lies further than all it returned. Its own score may not say so: a hybrid search
+  // scores a document by its rank among those its filter leaves.
+  const returned = new Set(wider.documents.map(({ id }) => id));
+  const furthest = Math.min(...wider.documents.map(({ similarityScore }) => similarityScore ?? 0));
+  for (const document of own?.documents ?? []) {
+    if (!readable(document) || returned.has(document.id)) continue;
+    nearest.push({ ...document, similarityScore: Math.min(document.similarityScore ?? 0, furthest) });
   }
-  const documents = new Map<string, RetrievedVectorDocument>();
-  for (const result of await Promise.all(searches)) {
-    for (const document of result.documents) if (readable(document)) documents.set(document.id, document);
-  }
-  const nearest = [...documents.values()].sort((a, b) => (b.similarityScore ?? 0) - (a.similarityScore ?? 0));
   return { ...found, documents: nearest.slice(0, topK) };
 }

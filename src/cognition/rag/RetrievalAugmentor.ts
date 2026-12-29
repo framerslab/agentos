@@ -1058,9 +1058,10 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
               })
             : store.query(collectionName, vector, { ...finalQueryOptions, topK, filter });
         // A filter that names a user is the host asking for that person.
-        const filteredUser = typeof mergedFilter?.userId === 'string' ? mergedFilter.userId : undefined;
+        const named = mergedFilter?.userId;
+        const filteredUser = named !== null && typeof named === 'object' && '$eq' in named ? named.$eq : named;
         const queryResult = await searchForPerson(
-          options?.forUserId ?? options?.userId ?? filteredUser,
+          options?.forUserId ?? options?.userId ?? (typeof filteredUser === 'string' ? filteredUser : undefined),
           search,
           finalQueryOptions.topK ?? topKRequested,
           mergedFilter,

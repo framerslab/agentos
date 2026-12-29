@@ -5,7 +5,8 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RetrievalAugmentor } from '../RetrievalAugmentor.js';
-import { FILED_TURN_TYPE } from '../filedTurns.js';
+import { FILED_TURN_TYPE, searchForPerson } from '../filedTurns.js';
+import type { MetadataFilter } from '../../../core/vector-store/IVectorStore.js';
 import { InMemoryVectorStore } from '../vector_stores/InMemoryVectorStore.js';
 import type { IEmbeddingManager } from '../IEmbeddingManager.js';
 import type { IVectorStoreManager } from '../IVectorStoreManager.js';
@@ -75,7 +76,28 @@ describe('filed turns in a data source many people share', () => {
     await store.upsert('notes', [turn('a', 'alice', 'near'), turn('b', 'bob', 'near')]);
     const made = await augmentor();
     expect(await contents(made, { metadataFilter: { userId: 'bob' } })).toEqual(['b']);
+    expect(await contents(made, { metadataFilter: { userId: { $eq: 'bob' } } })).toEqual(['b']);
     expect(await contents(made, { metadataFilter: { userId: 'bob' }, forUserId: 'alice' })).toEqual([]);
+  });
+});
+
+describe('a search that scores a document by its rank among those its filter leaves', () => {
+  it("keeps the wider search's order, and puts what it left out behind it", async () => {
+    const found = (id: string, similarityScore: number, metadata: Record<string, string> = {}) => ({ id, embedding: [], textContent: id, metadata, similarityScore });
+    const alices = { type: FILED_TURN_TYPE, userId: 'alice' };
+    const everything = [
+      ...Array.from({ length: 3 }, (_, i) => found(`bob-${i}`, 1 / (61 + i), { type: FILED_TURN_TYPE, userId: 'bob' })),
+      found('handbook', 1 / 64),
+      found('alice-near', 1 / 65, alices),
+    ];
+    // Searched alone, her two turns come first and second, whatever else is nearer.
+    const search = async (topK: number, filter?: MetadataFilter) => ({
+      documents: (filter?.userId === 'alice' ? [found('alice-near', 1 / 61, alices), found('alice-far', 1 / 62, alices)] : everything).slice(0, topK),
+    });
+
+    const { documents } = await searchForPerson('alice', search, 3);
+    expect(documents.map(({ id }) => id)).toEqual(['handbook', 'alice-near', 'alice-far']);
+    expect(documents.map(({ similarityScore }) => similarityScore)).toEqual([1 / 64, 1 / 65, 1 / 65]);
   });
 });
 
