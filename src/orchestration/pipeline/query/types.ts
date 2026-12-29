@@ -575,7 +575,9 @@ export interface QueryRouterConfig {
   onRetrieval?: (result: RetrievalResult) => void;
 
   /**
-   * Optional API key override for classifier and generator LLM calls.
+   * Optional API key override for classifier and generator LLM calls, given
+   * with `classifierProvider` and `generationProvider`: the defaults follow the
+   * environment, so the router refuses a key whose providers are not named.
    *
    * When omitted, a classifier or generator whose provider is not OpenAI
    * takes that provider's own key variable (`MINIMAX_API_KEY` for
@@ -590,7 +592,8 @@ export interface QueryRouterConfig {
   apiKey?: string;
 
   /**
-   * Optional base URL override for classifier and generator LLM providers.
+   * Optional base URL override for classifier and generator LLM providers,
+   * given with both providers named, as `apiKey` is.
    *
    * When omitted, QueryRouter auto-selects the OpenRouter compatibility URL
    * only when `OPENROUTER_API_KEY` is being used implicitly for an OpenAI
@@ -601,7 +604,8 @@ export interface QueryRouterConfig {
   baseUrl?: string;
 
   /**
-   * Optional API key override for embeddings only.
+   * Optional API key override for embeddings only, given with
+   * `embeddingProvider`.
    *
    * An embedding call carries only a key of the vendor it goes to. When
    * omitted, embeddings fall back to `apiKey` only when the embedding
@@ -849,9 +853,8 @@ function resolveDefaultProvider(): string {
  * Resolve the default embedding provider: {@link resolveDefaultProvider}'s
  * choice, except MiniMax. MiniMax publishes no embedding model and its
  * provider refuses an embedding request, so a MiniMax key alone leaves
- * embeddings on `openai`: an `embeddingApiKey` given for the default
- * `text-embedding-3-small` reaches OpenAI, and without one the router finds
- * no embedding key and stays on keyword retrieval.
+ * embeddings on `openai`, where the router finds no embedding key and stays
+ * on keyword retrieval.
  */
 function resolveDefaultEmbeddingProvider(): string {
   const provider = resolveDefaultProvider();

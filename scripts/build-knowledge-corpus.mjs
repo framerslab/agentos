@@ -315,7 +315,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:provider-preferences',
       heading: 'How do I set provider preferences?',
       content:
-        "Use LLMProviderConfig: { apiKey, model, baseUrl?, extraHeaders? }. Set per-call via generateText({ apiKey, model }) or globally via env vars (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.). OpenRouter fallback is automatic when OPENROUTER_API_KEY is set.",
+        "Use LLMProviderConfig: { apiKey, model, baseUrl?, extraHeaders? }. Set per-call via generateText({ provider, apiKey, model }) or globally via env vars (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.). OpenRouter fallback is automatic when OPENROUTER_API_KEY is set.",
       category: 'faq',
     },
     {

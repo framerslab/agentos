@@ -163,7 +163,7 @@ export function personaFromAgentOptions(
 ): IPersonaDefinition {
   const loaded = soul === undefined ? (opts.soul ? loadSoulFromOption(opts.soul) : null) : soul;
   const fields = loaded ? personaFieldsOf(loaded.frontmatter) : undefined;
-  const { providerId, modelId } = resolveModelOption({ provider: opts.provider, model: opts.model, baseUrl: opts.baseUrl }, 'text');
+  const { providerId, modelId } = resolveModelOption({ provider: opts.provider, model: opts.model, apiKey: opts.apiKey, baseUrl: opts.baseUrl }, 'text');
   // An option set in code wins over the soul's file; the id is the soul's.
   const name = opts.name?.trim() || loaded?.frontmatter.name?.trim() || 'Agent';
   const firstLine = opts.instructions?.split('\n').map((line) => line.trim()).find(Boolean);
