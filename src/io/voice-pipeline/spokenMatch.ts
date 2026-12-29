@@ -16,6 +16,11 @@ export interface SpokenMatch {
   match: boolean;
   /** The longest run of words the two hold in common, in order, over the longer sequence's length: 0 to 1. */
   ratio: number;
+  /**
+   * Set when the two texts were too long to compare between their shared start and end (`spokenMatch` says when).
+   * `ratio` then counts that start and end alone: the least the two share, not their share. Unset, `ratio` is the share.
+   */
+  ratioIsFloor?: boolean;
 }
 
 /** The part of `Intl.Segmenter` the word rule uses. It is ES2022; the package compiles against ES2021's library. */
@@ -126,17 +131,18 @@ export function spokenWords(text: string, language: string): string[] {
 
 /**
  * The words two sequences hold in common, in order: their shared start and end, and the longest common subsequence
- * between them while the words left between them make at most `MAX_PAIRS` pairs.
+ * between them while the words left between them make at most `MAX_PAIRS` pairs. Past that `floor` is set: the count is
+ * the start and end alone, the least the two hold in common.
  */
-function common(a: readonly string[], b: readonly string[]): number {
+function common(a: readonly string[], b: readonly string[]): { words: number; floor: boolean } {
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
   let end = 0;
   while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end += 1;
   const restA = a.slice(start, a.length - end);
   const restB = b.slice(start, b.length - end);
-  if (restA.length * restB.length > MAX_PAIRS) return start + end;
-  return start + end + inOrder(restA, restB);
+  if (restA.length * restB.length > MAX_PAIRS) return { words: start + end, floor: true };
+  return { words: start + end + inOrder(restA, restB), floor: false };
 }
 
 /** The longest run of words two sequences hold in common, in order. */
@@ -153,17 +159,19 @@ function inOrder(a: readonly string[], b: readonly string[]): number {
 /**
  * Compares what was asked with what was said, in one language. A reply with no transcript does not match. Two long
  * texts that differ past their shared start and end, with more than a million pairs of words left between them, get the
- * share of that start and end alone as their ratio, so the work stays bounded; `match` is exact at any length.
+ * share of that start and end alone as their ratio, with `ratioIsFloor` set, so the work stays bounded; `match` is exact
+ * at any length.
  *
  * @param asked - The text the voice was asked to say.
  * @param said - What the voice said, such as its own transcript of the audio.
  * @param language - The language of both, a BCP-47 tag.
- * @returns Whether the two word sequences are equal, and the share they hold in common.
+ * @returns Whether the two word sequences are equal, and the share they hold in common, or the least of it.
  */
 export function spokenMatch(asked: string, said: string, language: string): SpokenMatch {
   const a = foldNumbers(spokenWords(asked, language), language);
   const b = foldNumbers(spokenWords(said, language), language);
   if (a.length === 0 || b.length === 0) return { match: false, ratio: 0 };
-  const match = a.length === b.length && a.every((word, at) => word === b[at]);
-  return { match, ratio: match ? 1 : common(a, b) / Math.max(a.length, b.length) };
+  if (a.length === b.length && a.every((word, at) => word === b[at])) return { match: true, ratio: 1 };
+  const { words, floor } = common(a, b);
+  return { match: false, ratio: words / Math.max(a.length, b.length), ...(floor ? { ratioIsFloor: true } : {}) };
 }

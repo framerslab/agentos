@@ -284,6 +284,18 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
       );
     });
 
+    it('returns a long text read with two words written another way, flagged, though its ratio is near 0', async () => {
+      const words = Array.from({ length: 1100 }, (_, at) => `w${at}`);
+      const heard = words.map((word, at) => (at === 9 || at === 1089 ? `other${at}` : word)).join(' ');
+      const { tts } = scripted({ frames: FRAMES, transcript: heard });
+
+      const clip = await tts.synthesize(words.join(' '));
+
+      expect(clip.audio.subarray(44).equals(PCM)).toBe(true);
+      expect(clip.spoken?.transcript).toBe(heard);
+      expect(clip.spoken?.verdict).toEqual({ match: false, ratio: 19 / 1100, ratioIsFloor: true });
+    });
+
     it('throws for a reply that carries no transcript', async () => {
       const { tts, sockets } = scripted({ frames: FRAMES });
 

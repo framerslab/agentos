@@ -68,7 +68,8 @@ export interface OpenAIRealtimeSpeechResponse {
   requestedModel?: string;
   /**
    * The model's own transcript of the clip and how it compares with the text. OpenAI does not promise a reading word
-   * for word: `spoken.verdict.match` is false, with `ratio` from 0.5 up, for a clip that reads part of the text.
+   * for word: `spoken.verdict.match` is false, with `ratio` from 0.5 up, for a clip that reads part of the text. For a
+   * text too long to compare whole, `ratioIsFloor` says that `ratio` is the least of the share.
    */
   spoken?: BatchTTSSpoken;
   /** The clip's sample rate. */

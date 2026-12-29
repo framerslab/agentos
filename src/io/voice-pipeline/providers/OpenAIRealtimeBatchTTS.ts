@@ -19,7 +19,8 @@
  *
  * OpenAI does not promise that the model reads a text word for word. Every result carries what the model said, as its
  * own transcript of the audio, and how that compares with the text (`spoken`). A reply that shares under half of the
- * text's words is refused with an error, so a chain moves to its next provider.
+ * text's words is refused with an error, so a chain moves to its next provider. Two texts too long to compare whole
+ * have no such share, only the least of it (`ratioIsFloor`); that clip is returned, flagged.
  */
 
 import { OpenAIRealtimeTTS, type OpenAIRealtimeReplyTranscript } from './OpenAIRealtimeTTS.js';
@@ -232,7 +233,8 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
    * @param config - `voice` (mapped by {@link openAIRealtimeVoiceFor}) and `format`. `speed`, `expressiveness`,
    *   `direction` and `model` are not sent: the session has no control for them, so the result reports none applied.
    * @returns The clip, with `spoken` holding the model's transcript and its verdict. `spoken.verdict.match` is false,
-   *   with `ratio` from 0.5 up, for a clip that reads part of the text.
+   *   with `ratio` from 0.5 up, for a clip that reads part of the text, and false with `ratioIsFloor` for a text of
+   *   more than a thousand words that was read with a difference near its start and another near its end.
    * @throws {VoicePipelineError} When the text is empty, no key is configured, no session opens (every key refused, a
    *   timeout), the reply fails or ends with no audio, no transcript comes, the transcript shares under half of the
    *   text's words, or the encoder fails. What OpenAI refused, at the setup or in the reply, keeps its class: `quota`
@@ -264,9 +266,12 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
     if (!reply || !reply.transcript.trim()) {
       throw this.failure('OpenAI Realtime reply carried no transcript to check its reading with', 'service', true);
     }
-    if (!reply.verdict.match && reply.verdict.ratio < MIN_SPOKEN_RATIO) {
+    // A floor says the least the two share, near 0 for a long text read with two words written another way: no reason to
+    // refuse the clip, which carries the flag.
+    const { match, ratio, ratioIsFloor } = reply.verdict;
+    if (!match && !ratioIsFloor && ratio < MIN_SPOKEN_RATIO) {
       // The share only: never the text or the transcript.
-      const share = Math.round(reply.verdict.ratio * 100);
+      const share = Math.round(ratio * 100);
       throw this.failure(
         `OpenAI Realtime reply did not read its text: its transcript shares ${share}% of the words`,
         'service',

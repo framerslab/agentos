@@ -1540,8 +1540,10 @@ export interface BatchTTSSpoken {
   transcript: string;
   /**
    * `spokenMatch(text, transcript, language)`. `match` is true when every word of the text was read and no other.
-   * With `match` false the clip reads part of the text, and `ratio` is the share of words the two hold in common, in
-   * order, over the longer of them. `OpenAIRealtimeBatchTTS` returns no clip whose `ratio` is under 0.5.
+   * With `match` false the clip does not read the text word for word, and `ratio` is the share of words the two hold
+   * in common, in order, over the longer of them. `OpenAIRealtimeBatchTTS` returns no clip whose share is under 0.5.
+   * With `ratioIsFloor` the two were too long to compare whole: `ratio` is the least they share, which can be near 0 for
+   * a clip that reads nearly every word, and such a clip is returned.
    */
   verdict: SpokenMatch;
 }
