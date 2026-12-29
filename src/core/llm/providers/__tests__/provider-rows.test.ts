@@ -86,7 +86,6 @@ describe('the provider rows', () => {
     const reasons: Record<string, string> = {
       'core/llm/providers/provider-rows.ts': 'the rows',
       'core/config/AgentOSConfig.ts': 'the environment snapshot of AgentOS.create()',
-      'api/generateText.ts': 'the fallback chain, which picks a model and an effort for each leg',
     };
 
     const tables = modulesUnder(SRC)

@@ -1716,7 +1716,9 @@ export class QueryRouter {
    * `OPENAI_API_KEY`, else `OPENROUTER_API_KEY` (sent to OpenRouter's URL, see
    * {@link getLlmBaseUrl}), else no key ({@link openAiCredentials}); a call
    * to another provider takes that provider's own key variable, or no key
-   * when it is unset or the provider has none (Ollama, the CLIs). A call that
+   * when it is unset or the provider has none (Ollama, the CLIs). A global
+   * default that names the provider lends its key in place of the variable, as
+   * it does to a generateText() call. A call that
    * names no provider gets no key from the router: `generateText` detects the
    * provider from the environment and reads that provider's own key, so the
    * two always match (the detection puts OpenRouter before OpenAI, so a key
