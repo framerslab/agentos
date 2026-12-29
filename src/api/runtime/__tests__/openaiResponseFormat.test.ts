@@ -13,7 +13,7 @@ describe('canUseStrictJsonSchema', () => {
     expect(canUseStrictJsonSchema(undefined)).toBe(false);
   });
 
-  it('rejects an empty object (Zod v3 lowering case)', () => {
+  it('rejects an empty object', () => {
     expect(canUseStrictJsonSchema({})).toBe(false);
   });
 

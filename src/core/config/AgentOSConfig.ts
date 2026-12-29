@@ -36,6 +36,7 @@ import type { TogetherProviderConfig } from '../llm/providers/implementations/To
 import type { MistralProviderConfig } from '../llm/providers/implementations/MistralProvider.js';
 import type { XAIProviderConfig } from '../llm/providers/implementations/XAIProvider.js';
 import type { VeniceProviderConfig } from '../llm/providers/implementations/VeniceProvider.js';
+import type { BF16ProviderConfig } from '../llm/providers/implementations/BF16Provider.js';
 import { PROVIDER_DEFAULTS } from '../../api/runtime/provider-defaults.js';
 import type { PersonaLoaderConfig } from '../../cognition/substrate/personas/IPersonaLoader.js';
 
@@ -71,6 +72,7 @@ export interface EnvironmentConfig {
   MISTRAL_API_KEY?: string;
   XAI_API_KEY?: string;
   VENICE_API_KEY?: string;
+  BF16_API_KEY?: string;
   SERPER_API_KEY?: string;
   /**
    * Ollama's base URL. {@link getEnvironmentConfig} fills it with `http://localhost:11434` when the variable is
@@ -127,6 +129,7 @@ export function validateEnvironmentConfig(env: Partial<EnvironmentConfig>): Conf
     !env.MISTRAL_API_KEY &&
     !env.XAI_API_KEY &&
     !env.VENICE_API_KEY &&
+    !env.BF16_API_KEY &&
     !env.OLLAMA_BASE_URL
   ) {
     warnings.push('No LLM provider API keys configured. AgentOS will have limited functionality.');
@@ -173,6 +176,7 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     MISTRAL_API_KEY: process.env.MISTRAL_API_KEY,
     XAI_API_KEY: process.env.XAI_API_KEY,
     VENICE_API_KEY: process.env.VENICE_API_KEY,
+    BF16_API_KEY: process.env.BF16_API_KEY,
     OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL || 'http://localhost:11434',
     LEMONSQUEEZY_API_KEY: process.env.LEMONSQUEEZY_API_KEY,
     LEMONSQUEEZY_WEBHOOK_SECRET: process.env.LEMONSQUEEZY_WEBHOOK_SECRET,
@@ -310,7 +314,8 @@ export function isFactoryGmiModelDefaults(defaults: unknown): boolean {
  * 10. Mistral (`MISTRAL_API_KEY`)
  * 11. xAI (`XAI_API_KEY`)
  * 12. Venice (`VENICE_API_KEY`)
- * 13. Ollama on `http://localhost:11434`, the URL the factory fills in when `OLLAMA_BASE_URL` is unset
+ * 13. bf16.ai (`BF16_API_KEY`)
+ * 14. Ollama on `http://localhost:11434`, the URL the factory fills in when `OLLAMA_BASE_URL` is unset
  *
  * The first five keep the precedence they had before the others were configured, so an environment that served a
  * turn on one of them still does. A key for one of the six after them makes that provider the default only when none
@@ -329,6 +334,7 @@ export const FACTORY_PROVIDER_ORDER: readonly string[] = Object.freeze([
   'mistral',
   'xai',
   'venice',
+  'bf16',
 ]);
 
 /**
@@ -443,6 +449,13 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
       defaultModelId: defaultTextModel('venice'),
       requestTimeout: 60000,
     } satisfies Partial<VeniceProviderConfig>);
+  }
+  if (env.BF16_API_KEY) {
+    add('bf16', {
+      apiKey: env.BF16_API_KEY,
+      defaultModelId: defaultTextModel('bf16'),
+      requestTimeout: 60000,
+    } satisfies Partial<BF16ProviderConfig>);
   }
   if (!ollamaFromHost) addOllama();
 

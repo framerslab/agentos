@@ -1,6 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
+import { z as z3 } from 'zod/v3';
 import { lowerZodToJsonSchema } from '../SchemaLowering.js';
+
+describe('lowerZodToJsonSchema — Zod versions', () => {
+  const legacy = z3.object({ items: z3.array(z3.object({ key: z3.string() })) });
+
+  it('rejects a Zod 3 schema instead of returning an empty schema', () => {
+    expect(() => lowerZodToJsonSchema(legacy as unknown as z.ZodType)).toThrow(/Zod 3.*Zod 4/);
+  });
+
+  it('detects Zod 3 fields inside a Zod 4 schema in prompt mode too', () => {
+    const mixed = z.object({ result: legacy as unknown as z.ZodType });
+    expect(() => lowerZodToJsonSchema(mixed, { sizeConstraints: true })).toThrow(/Zod 3.*Zod 4/);
+  });
+});
 
 describe('lowerZodToJsonSchema — union / literal / record (structured-output gap)', () => {
   it('lowers z.literal to an enum of its constant', () => {

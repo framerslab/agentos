@@ -15,9 +15,8 @@
  *  - Unsupported keywords (`format`, `pattern`, `minLength`, etc.) are stripped.
  *
  * This module wraps a lowered JSON Schema (from {@link lowerZodToJsonSchema})
- * into a strict-compatible payload. When the lowered schema is empty (the
- * Zod v3 case where the lowering helper returns `{}` because it only knows
- * v4 internals), the caller should fall back to `json_object` mode.
+ * into a strict-compatible payload. When the lowered schema is empty
+ * (for example, `z.unknown()`), the caller should fall back to `json_object` mode.
  *
  * @see https://platform.openai.com/docs/guides/structured-outputs
  */

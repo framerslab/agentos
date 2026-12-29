@@ -44,6 +44,7 @@ import { TogetherProvider } from '../implementations/TogetherProvider';
 import { MistralProvider } from '../implementations/MistralProvider';
 import { XAIProvider } from '../implementations/XAIProvider';
 import { VeniceProvider } from '../implementations/VeniceProvider';
+import { BF16Provider } from '../implementations/BF16Provider';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from '../../../../api/runtime/provider-defaults';
 
 // ---------------------------------------------------------------------------
@@ -451,6 +452,58 @@ describe('OpenAI-compatible provider wrappers', () => {
   });
 
   // =========================================================================
+  // BF16Provider
+  // =========================================================================
+
+  describe('BF16Provider', () => {
+    it('has providerId "bf16"', () => {
+      const provider = new BF16Provider();
+      expect(provider.providerId).toBe('bf16');
+    });
+
+    it('initializes with bf16.ai base URL and servedAs transport identity', async () => {
+      const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-test' });
+
+      expect(initializeMock).toHaveBeenCalledTimes(1);
+      const config = initializeMock.mock.calls[0][0];
+      expect(config.apiKey).toBe('sk-bf16-v1-test');
+      expect(config.baseURL).toBe('https://api.bf16.ai/v1');
+      expect(config.defaultModelId).toBe('deepseek/deepseek-v4.1-flash-uncensored');
+      expect(config.servedAs).toEqual({
+        providerId: 'bf16',
+        reportedCostHeader: 'X-BF16-Cost-USD',
+        healthCheckListsModels: true,
+      });
+    });
+
+    it('throws when API key is missing', async () => {
+      const provider = new BF16Provider();
+      await expect(provider.initialize({ apiKey: '' })).rejects.toThrow('API key is required');
+    });
+
+    it('defaults to deepseek/deepseek-v4.1-flash-uncensored model', async () => {
+      const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-test' });
+      expect(provider.defaultModelId).toBe('deepseek/deepseek-v4.1-flash-uncensored');
+    });
+
+    it('strips OpenAI store parameter via withoutOpenAiStore', async () => {
+      generateCompletionMock.mockResolvedValue({ choices: [], modelId: 'deepseek/deepseek-v4.1-flash-uncensored' });
+      const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-test' });
+      await provider.generateCompletion('deepseek/deepseek-v4.1-flash-uncensored', [], { store: true });
+      expect(generateCompletionMock.mock.calls[0][2].store).toBeUndefined();
+    });
+
+    it('rejects embeddings (not supported)', async () => {
+      const provider = new BF16Provider();
+      await provider.initialize({ apiKey: 'sk-bf16-v1-test' });
+      await expect(provider.generateEmbeddings('model', ['text'])).rejects.toThrow('embeddings');
+    });
+  });
+
+  // =========================================================================
   // PROVIDER_DEFAULTS registration
   // =========================================================================
 
@@ -485,6 +538,12 @@ describe('OpenAI-compatible provider wrappers', () => {
       expect(PROVIDER_DEFAULTS.venice.cheap).toBe('z-ai-glm-5-3-flash');
     });
 
+    it('includes bf16 with correct defaults', () => {
+      expect(PROVIDER_DEFAULTS.bf16).toBeDefined();
+      expect(PROVIDER_DEFAULTS.bf16.text).toBe('deepseek/deepseek-v4.1-flash-uncensored');
+      expect(PROVIDER_DEFAULTS.bf16.cheap).toBe('qwen/qwen4-35b-a3b-uncensored');
+    });
+
     it('still has anthropic defaults', () => {
       expect(PROVIDER_DEFAULTS.anthropic).toBeDefined();
       expect(PROVIDER_DEFAULTS.anthropic.text).toBe('claude-sonnet-5-5');
@@ -511,6 +570,7 @@ describe('OpenAI-compatible provider wrappers', () => {
       delete process.env.MISTRAL_API_KEY;
       delete process.env.XAI_API_KEY;
       delete process.env.VENICE_API_KEY;
+      delete process.env.BF16_API_KEY;
       delete process.env.OLLAMA_BASE_URL;
       delete process.env.STABILITY_API_KEY;
       delete process.env.REPLICATE_API_TOKEN;
@@ -543,6 +603,17 @@ describe('OpenAI-compatible provider wrappers', () => {
 
     it('detects venice when VENICE_API_KEY is set', () => {
       process.env.VENICE_API_KEY = 'venice-test';
+      expect(autoDetectProvider()).toBe('venice');
+    });
+
+    it('detects bf16 when BF16_API_KEY is set', () => {
+      process.env.BF16_API_KEY = 'sk-bf16-v1-test';
+      expect(autoDetectProvider()).toBe('bf16');
+    });
+
+    it('prefers venice over bf16 when both are set', () => {
+      process.env.VENICE_API_KEY = 'venice-test';
+      process.env.BF16_API_KEY = 'sk-bf16-v1-test';
       expect(autoDetectProvider()).toBe('venice');
     });
 

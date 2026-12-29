@@ -74,6 +74,7 @@ describe('autoDetectProvider', () => {
       'MISTRAL_API_KEY',
       'XAI_API_KEY',
       'VENICE_API_KEY',
+      'BF16_API_KEY',
       'REQUESTY_API_KEY',
       'OLLAMA_BASE_URL',
       'STABILITY_API_KEY',
@@ -112,6 +113,7 @@ describe('autoDetectProvider', () => {
     delete process.env.MISTRAL_API_KEY;
     delete process.env.XAI_API_KEY;
     delete process.env.VENICE_API_KEY;
+    delete process.env.BF16_API_KEY;
     process.env.REQUESTY_API_KEY = 'requesty-test';
     expect(autoDetectProvider()).toBe('requesty');
   });
@@ -142,6 +144,7 @@ describe('autoDetectProvider', () => {
     delete process.env.MISTRAL_API_KEY;
     delete process.env.XAI_API_KEY;
     delete process.env.VENICE_API_KEY;
+    delete process.env.BF16_API_KEY;
     delete process.env.OLLAMA_BASE_URL;
     delete process.env.STABILITY_API_KEY;
     delete process.env.REPLICATE_API_TOKEN;
@@ -158,6 +161,7 @@ describe('autoDetectProvider', () => {
     delete process.env.MISTRAL_API_KEY;
     delete process.env.XAI_API_KEY;
     delete process.env.VENICE_API_KEY;
+    delete process.env.BF16_API_KEY;
     delete process.env.OLLAMA_BASE_URL;
 
     hoisted.spawnSync.mockImplementation((_cmd: string, args?: string[]) => ({
@@ -177,6 +181,7 @@ describe('autoDetectProvider', () => {
     'MISTRAL_API_KEY',
     'XAI_API_KEY',
     'VENICE_API_KEY',
+    'BF16_API_KEY',
     'REQUESTY_API_KEY',
   ];
 
@@ -302,7 +307,14 @@ describe('resolveModelOption', () => {
 
   it('throws when neither provider nor model given and no env', () => {
     const saved: Record<string, string | undefined> = {};
-    const keys = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'OLLAMA_BASE_URL'];
+    const keys = [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'OPENROUTER_API_KEY',
+      'GEMINI_API_KEY',
+      'BF16_API_KEY',
+      'OLLAMA_BASE_URL',
+    ];
     for (const k of keys) {
       saved[k] = process.env[k];
       delete process.env[k];

@@ -14,6 +14,8 @@ Three functions exported from `@framers/agentos` turn a model call into data:
 
 ## generateObject()
 
+Build the schema and its nested fields with Zod 4. If a shared package still exports a Zod 3 schema, rebuild it with Zod 4 in that package. `generateObject()` raises a `TypeError` before contacting the provider when it encounters a Zod 3 schema.
+
 ```typescript
 import { generateObject } from '@framers/agentos';
 import { z } from 'zod';
@@ -57,7 +59,7 @@ When the reply does not parse or does not validate, the reply (shortened) and a 
 
 | Option | Description |
 |---|---|
-| `schema` | The Zod schema (required) |
+| `schema` | The Zod 4 schema (required) |
 | `prompt`, `messages` | The user prompt, and earlier turns to send before it |
 | `provider`, `model` | As on `generateText()`; with neither, the global default or the environment picks them |
 | `system` | A string, or `SystemContentBlock[]` whose `cacheBreakpoint` flags are kept; the schema instructions come after it |
@@ -181,7 +183,7 @@ OpenAI-compatible calls send inputs in order in requests of at most 2,048 inputs
 | `mistral` | None: pass `model`, such as `mistral-embed` | `/embeddings` at `https://api.mistral.ai/v1` |
 | `requesty` | None: pass `model` | `/embeddings` at `https://router.requesty.ai/v1` or `REQUESTY_BASE_URL` |
 | `opper` | None: pass `model`, such as `text-embedding-3-small` | `/embeddings` at `https://api.opper.ai/v3/compat` or `OPPER_BASE_URL` |
-| `anthropic`, `groq`, `together`, `xai`, `venice`, `minimax`, the image providers and the CLIs | None | None: the call is refused before its key is read, whatever the base URL |
+| `anthropic`, `groq`, `together`, `xai`, `venice`, `bf16`, `minimax`, the image providers and the CLIs | None | None: the call is refused before its key is read, whatever the base URL |
 | A provider id agentos does not know | None: pass `model` | `/embeddings` at the call's or the global default's `baseUrl`; the call is refused without one |
 
 - With neither `provider` nor `model`, the global default provider (`setDefaultProvider()`) is used when one is set, with the default's model when that is not a chat model and the provider's default embedding model otherwise; a provider without one throws. Without a global default, the first of OpenAI (`OPENAI_API_KEY`) and Ollama (`OLLAMA_BASE_URL`) found in the environment is used.

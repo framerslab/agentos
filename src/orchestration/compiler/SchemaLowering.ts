@@ -15,7 +15,7 @@
  * - Enum values: `_def.entries` (Record<string, string> — keys and values are the same)
  * - Optional/Default inner schema: `_def.innerType`
  *
- * Unsupported types fall through to an empty object `{}` — callers should treat that as
+ * Unsupported Zod 4 types fall through to an empty object `{}` — callers should treat that as
  * an "unknown / untyped" schema rather than an error.
  *
  * Size checks (`.min()` / `.max()` / `.length()` on strings and arrays, `.min()` /
@@ -162,9 +162,10 @@ function numericKeywords(schema: ZodType): Record<string, number> {
  * ZodDefault wrappers, transparently unwrapping them so the produced JSON Schema
  * is clean and does not contain Zod-specific metadata.
  *
- * @param schema - Any Zod schema instance.
+ * @param schema - A Zod 4 schema instance.
  * @param options - {@link LowerZodOptions}; omit for the default keyword set.
  * @returns A JSON Schema-compatible plain object.
+ * @throws {TypeError} If lowering encounters a Zod 3 schema, including a nested field.
  *
  * @example
  * ```ts
@@ -185,6 +186,13 @@ export function lowerZodToJsonSchema(
   // Access Zod v4 internals via `_def`; the top-level `_def.type` is the discriminant.
   const def = (schema as any)._def as Record<string, unknown> | undefined;
   if (!def) return {};
+
+  // Zod 3 arrays also have a `type`, but it holds the element schema.
+  if (typeof def.typeName === 'string' && def.typeName.startsWith('Zod')) {
+    throw new TypeError(
+      'AgentOS received a Zod 3 schema. Build the schema and its nested fields with Zod 4.',
+    );
+  }
 
   // In Zod v4 the discriminant is `_def.type` (a plain string literal).
   const typeName = def.type as string | undefined;
