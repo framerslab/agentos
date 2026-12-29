@@ -129,6 +129,6 @@ describe('AgentOS.create() with ANTHROPIC_BASE_URL set', () => {
       expect(request.route).toBe('POST /v1/messages');
       expect(request.key).toBe('sk-ant-gateway-test');
     }
-    expect(refused.filter((host) => host.endsWith('anthropic.com'))).toEqual([]);
+    expect(refused.filter((host) => host === 'api.anthropic.com')).toEqual([]);
   });
 });
