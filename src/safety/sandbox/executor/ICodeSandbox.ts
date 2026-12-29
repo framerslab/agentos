@@ -36,13 +36,13 @@ export interface SandboxConfig {
   maxMemoryBytes?: number;
   /** Maximum output size in bytes */
   maxOutputBytes?: number;
-  /** Environment variables to inject */
+  /** Environment variables for a Python or shell child, which inherits only the host's PATH, home, locale and temp folder */
   envVars?: Record<string, string>;
   /** Working directory for execution */
   workingDir?: string;
-  /** Whether to allow network access */
+  /** Whether to allow network access. For Python and shell a guard against accidents, not a security boundary */
   allowNetwork?: boolean;
-  /** Whether to allow filesystem access */
+  /** Whether to allow filesystem access. For Python a guard against accidents, not a security boundary; shell ignores it */
   allowFilesystem?: boolean;
   /** Allowed filesystem paths (if allowFilesystem is true) */
   allowedPaths?: string[];

@@ -540,6 +540,28 @@ describe('CodeSandbox — Python execution', () => {
     expect(result.status).toBe('timeout');
   });
 
+  it.each(['python', 'shell'] as const)('starts a %s child without the host\'s other variables', async (language) => {
+    execaMock.mockResolvedValueOnce(fakeProc({ stdout: '' }));
+    vi.stubEnv('OPENAI_API_KEY', 'host-secret');
+    try {
+      await sandbox.execute({ language, code: 'true', config: { envVars: { FOO: 'bar' } } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const options = execaMock.mock.calls[0][2];
+    expect(options.extendEnv).toBe(false);
+    expect(options.env).toMatchObject({ PATH: process.env.PATH, FOO: 'bar' });
+    expect(JSON.stringify(options.env)).not.toContain('host-secret');
+  });
+
+  it('never takes the temp file\'s path from the caller\'s executionId', async () => {
+    execaMock.mockResolvedValueOnce(fakeProc({ stdout: '' }));
+    const result = await sandbox.execute({ language: 'python', code: 'pass', executionId: '../../outside' });
+    expect(result.executionId).toBe('../../outside');
+    expect(String(execaMock.mock.calls[0][1][0])).toMatch(/agentos-sandbox-[0-9a-f-]{36}\.py$/);
+    expect(String(execaMock.mock.calls[0][1][0])).not.toContain('outside');
+  });
+
   it('cleans up temp file after execution', async () => {
     execaMock.mockResolvedValueOnce(fakeProc({ stdout: 'ok' }));
 
