@@ -219,11 +219,38 @@ describe('an answer with no choices', () => {
   beforeEach(() => {
     // gpt-4.1 answers with nothing; any other model answers.
     const served = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) =>
-      (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model === 'gpt-4.1'
-        ? jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } })
-        : served(url, init),
-    );
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string; stream?: boolean };
+      if (body.model !== 'gpt-4.1') return served(url, init);
+      if (body.stream) return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+      return jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } });
+    });
+  });
+
+  type Call = Parameters<typeof generateText>[0];
+  const PROMPT_TOOLS = {
+    toolMode: 'prompt' as const,
+    tools: { noop: { description: 'Does nothing.', parameters: { type: 'object', properties: {} }, execute: async () => 'ok' } },
+  };
+  /** The text of a stream read to its end; the error it ends with is thrown. */
+  const streamed = async (call: Call): Promise<string> => {
+    let text = '';
+    for await (const part of streamText(call).fullStream) {
+      if (part.type === 'text') text += part.text;
+      if (part.type === 'error') throw part.error;
+    }
+    return text;
+  };
+
+  it.each([
+    ['generateText() in prompt tool mode', async (call: Call) => (await generateText({ ...call, ...PROMPT_TOOLS })).text],
+    ['streamText()', streamed],
+    ['streamText() in prompt tool mode', (call: Call) => streamed({ ...call, ...PROMPT_TOOLS })],
+  ])('is an error of %s, counted against the provider and passed on to a fallback', async (_path, textOf) => {
+    await expect(textOf({ ...CALL, fallbackProviders: [] })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 1 });
+
+    expect(await textOf({ ...CALL, fallbackProviders: [{ provider: 'openai', model: 'gpt-4o' }] })).toBe('Served.');
   });
 
   it('is an error of generateText(), never the reply before it', async () => {

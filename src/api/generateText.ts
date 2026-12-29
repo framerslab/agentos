@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveModelOption, resolveProvider, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
+import { noAnswerError } from './runtime/noAnswer.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountResolver, type LlmUsageAccountSource } from './observers.js';
 import {
@@ -39,7 +40,6 @@ import type { AgentCallRecord, AgencyTraceEvent } from './types.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
-import { ProviderError } from '../core/llm/providers/errors/ProviderError.js';
 import { OPENROUTER_ONLY_PARAM_KEYS } from '../core/llm/providers/openrouter-only-params.js';
 import type { ModelRouteResult } from '../core/llm/routing/IModelRouter.js';
 import {
@@ -3410,8 +3410,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // A request whose provider did not read the signal ran to its end:
             // its usage is counted above, and the call stops here.
             opts.abortSignal?.throwIfAborted();
-            const cc = r.choices?.[0]?.message?.content;
             const answer = r.choices?.[0];
+            if (!answer) throw noAnswerError(resolved.providerId);
+            const cc = answer.message?.content;
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
@@ -3702,15 +3703,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         opts.abortSignal?.throwIfAborted();
 
         const choice = response.choices?.[0];
-        // No choice is no answer. Leaving the loop here returned the last assistant message of the conversation, which
-        // in a call with a history is the reply before this one. The request's usage is counted above. The status is the
-        // HTTP one for an unusable answer from upstream, so the call moves on to the next provider as it does for that.
-        if (!choice) {
-          throw Object.assign(
-            new ProviderError(`${resolved.providerId} answered with no choices`, 'INVALID_RESPONSE', resolved.providerId),
-            { httpStatus: 502 },
-          );
-        }
+        // Leaving the loop here would return the last assistant message of the conversation, which in a call with a
+        // history is the reply before this one. The request's usage is counted above.
+        if (!choice) throw noAnswerError(resolved.providerId);
 
         const content = choice.message?.content;
         let textContent = typeof content === 'string' ? content: ((content as any)?.text ?? '');

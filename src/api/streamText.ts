@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolveModelOption, resolveProvider, createProviderManager } from './model.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
+import { noAnswerError } from './runtime/noAnswer.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountSource } from './observers.js';
 import { hostPolicyToRouteParams, mergeRequiredCapabilities } from './runtime/hostPolicy.js';
@@ -1119,8 +1120,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // A request whose provider did not read the signal ran to its end:
             // its usage is counted above, and the stream stops here.
             opts.abortSignal?.throwIfAborted();
-            const cc = r.choices?.[0]?.message?.content;
             const answer = r.choices?.[0];
+            if (!answer) throw noAnswerError(resolved.providerId);
+            const cc = answer.message?.content;
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
@@ -1313,9 +1315,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // message the output cap cut off ends the step on that reason instead.
         let stepRefusalReason: string | null = null;
         stepTextSoFar = '';
+        let sawChunk = false;
 
         try {
           for await (const chunk of stream) {
+            sawChunk = true;
             if (resolved.providerId === 'minimax' && chunk.reasoningTextDelta) {
               stepReasoningText += chunk.reasoningTextDelta;
             }
@@ -1477,6 +1481,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // A provider stream that did not read the signal ran to its end: its
         // usage is charged above, and the stream ends here on the signal's reason.
         opts.abortSignal?.throwIfAborted();
+        if (!sawChunk) throw noAnswerError(resolved.providerId, 'an empty stream');
 
         const stepText = reconstructor.getFullText();
         const finalChunk = reconstructor.getFinalChunk();
