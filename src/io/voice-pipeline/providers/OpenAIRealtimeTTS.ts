@@ -60,6 +60,18 @@ async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean) {
   };
 }
 
+/**
+ * A speaking rate as a Realtime session takes it: clamped to 0.25 to 1.5, the range OpenAI documents for
+ * `session.audio.output.speed` (https://developers.openai.com/api/reference/resources/realtime/client-events, read
+ * 28 December 2026).
+ *
+ * @param speed - The rate a caller asked for, 1 being the voice's own.
+ * @returns The rate to send, or `undefined` for a caller that named no number.
+ */
+export function openAIRealtimeSpeed(speed: number | undefined): number | undefined {
+  return typeof speed === 'number' && Number.isFinite(speed) ? Math.min(1.5, Math.max(0.25, speed)) : undefined;
+}
+
 /** Configuration for {@link OpenAIRealtimeTTS}. */
 export interface OpenAIRealtimeTTSConfig {
   /** Optional connecting socket factory. It supplies its own upgrade authentication. */
@@ -255,6 +267,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
     const model = this.config.model ?? 'gpt-realtime-2.1-mini';
     const baseUrl = this.config.baseUrl ?? 'wss://api.openai.com/v1/realtime';
     const url = `${baseUrl}?model=${encodeURIComponent(model)}`;
+    const speed = openAIRealtimeSpeed(this.sessionConfig.expressiveness?.speed);
 
     return new Promise<void>((resolve, reject) => {
       let ready = false;
@@ -300,6 +313,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
                   output: {
                     voice: this.sessionConfig.voice ?? 'alloy',
                     format: { type: 'audio/pcm', rate: 24000 },
+                    ...(speed !== undefined ? { speed } : {}),
                   },
                 },
               },

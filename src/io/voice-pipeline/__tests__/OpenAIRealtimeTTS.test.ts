@@ -472,6 +472,14 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
       });
     });
 
+    it('asks for the speed of the session, within the range the interface takes', async () => {
+      open.push(await tts.startSession({ voice: 'shimmer', expressiveness: { speed: 1.2 } }));
+      open.push(await tts.startSession({ voice: 'shimmer', expressiveness: { speed: 2 } }));
+
+      const speeds = server.sent('session.update').map((frame) => frame.session.audio.output.speed);
+      expect(speeds).toEqual([1.2, 1.5]);
+    });
+
     it('opens only once the server has taken the session', async () => {
       server.holdSessionUpdate = true;
       const opening = tts.startSession();

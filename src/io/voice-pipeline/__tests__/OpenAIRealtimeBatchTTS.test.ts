@@ -209,18 +209,34 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
       expect('usage' in clip).toBe(false);
     });
 
-    it('reports no speed, expressiveness or direction as applied: the session sends none', async () => {
+    it.each([
+      [{ speed: 1.25 }, 1.25],
+      // The range OpenAI takes is 0.25 to 1.5.
+      [{ speed: 4 }, 1.5],
+      [{ speed: 0.1 }, 0.25],
+      [{ expressiveness: { speed: 0.8 } }, 0.8],
+      [{ speed: 0.9, expressiveness: { speed: 1.2 } }, 0.9],
+    ])('speaks a call of %j at speed %s, and reports the speed as applied', async (config, speed) => {
+      const { tts, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' });
+
+      const clip = await tts.synthesize('Hello there.', config);
+
+      expect(sockets[0]!.sentOf('session.update')[0]!.session.audio.output.speed).toBe(speed);
+      expect(clip.appliedExpressiveness).toEqual(['speed']);
+    });
+
+    it('sends no other expressiveness and no direction, and reports none of them applied', async () => {
       const { tts, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' });
 
       const clip = await tts.synthesize('Hello there.', {
-        speed: 1.5,
-        expressiveness: { speed: 1.2, stability: 0.4, instructions: 'whisper' },
+        speed: Number.NaN,
+        expressiveness: { stability: 0.4, instructions: 'whisper' },
         direction: { emotion: 'calm', pace: 'slow' },
       });
 
       expect(clip.appliedExpressiveness).toBeUndefined();
       expect(clip.appliedDirection).toBeUndefined();
-      expect(JSON.stringify(sockets[0]!.sent)).not.toMatch(/speed|whisper|calm/);
+      expect(JSON.stringify(sockets[0]!.sent)).not.toMatch(/speed|stability|whisper|calm/);
     });
 
     it('opens a session of its own for each call', async () => {

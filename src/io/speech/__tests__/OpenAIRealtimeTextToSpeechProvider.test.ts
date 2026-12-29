@@ -117,6 +117,20 @@ describe('OpenAIRealtimeTextToSpeechProvider', () => {
     expect(sockets.map(sessionVoice)).toEqual(['cedar', 'sage']);
   });
 
+  it.each([
+    [1.25, 1.25],
+    [3, 1.5],
+    [0.1, 0.25],
+    [undefined, undefined],
+  ])('speaks a call of speed %s at %s, and says so', async (speed, sent) => {
+    const { provider, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' });
+
+    const result = await provider.synthesize('Hello there.', { speed });
+
+    expect(sockets[0]!.sentOf('session.update')[0]!.session.audio.output.speed).toBe(sent);
+    expect((result.providerResponse as OpenAIRealtimeSpeechResponse).speed).toBe(sent);
+  });
+
   it('speaks with the model it was built with', async () => {
     const { provider, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' }, { model: 'gpt-realtime-2.1' });
 

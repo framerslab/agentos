@@ -11,6 +11,7 @@ import {
   OpenAIRealtimeBatchTTS,
   openAIRealtimeVoiceFor,
 } from '../../voice-pipeline/providers/OpenAIRealtimeBatchTTS.js';
+import { openAIRealtimeSpeed } from '../../voice-pipeline/providers/OpenAIRealtimeTTS.js';
 import type { StreamingSocketFactory } from '../../voice-pipeline/providers/streamingSocket.js';
 import type { BatchTTSSpoken } from '../../voice-pipeline/types.js';
 
@@ -72,6 +73,8 @@ export interface OpenAIRealtimeSpeechResponse {
    * text too long to compare whole, `ratioIsFloor` says that `ratio` is the least of the share.
    */
   spoken?: BatchTTSSpoken;
+  /** The speaking rate the clip was spoken at, when the call named one: its `speed`, clamped to 0.25 to 1.5. */
+  speed?: number;
   /** The clip's sample rate. */
   sampleRateHz: number;
 }
@@ -91,7 +94,8 @@ export interface OpenAIRealtimeSpeechResponse {
  *   any other unknown id as `marin`. `voiceUsed` names the voice sent.
  * - The model is the provider's. A call's `model` is not applied, since another provider's model may reach this one
  *   down a fallback chain; `usage.modelUsed` names the model that spoke, and `providerResponse` names both.
- * - `speed`, `pitch` and `volume` are not applied: the Realtime session has no control for them.
+ * - `speed` is applied, clamped to 0.25 to 1.5, the range the Realtime session takes, and `providerResponse.speed` says
+ *   what was sent. `pitch` and `volume` are not applied: the session has no control for them.
  * - `providerResponse.spoken` holds the model's transcript of the clip and its verdict. A reply that shares under
  *   half of the text's words is refused with an error.
  *
@@ -145,8 +149,9 @@ export class OpenAIRealtimeTextToSpeechProvider implements TextToSpeechProvider 
    * goes to the `speechEndpoint` instead, when there is one, until OpenAI shuts that model down.
    *
    * @param text - The text to read.
-   * @param options - `voice` (mapped to a Realtime voice) and `languageCode` (read for the transcript check, so a
-   *   number written in digits compares with the same number in words). The other options are not applied.
+   * @param options - `voice` (mapped to a Realtime voice), `speed` (clamped to 0.25 to 1.5) and `languageCode` (read for
+   *   the transcript check, so a number written in digits compares with the same number in words). The other options
+   *   are not applied.
    * @returns The WAV clip, with the voice sent, the model that spoke and, in `providerResponse`, what was spoken. From
    *   the `speechEndpoint`, its own result.
    * @throws {VoicePipelineError} When no session opens, the reply fails or ends with no audio, or its transcript
@@ -158,14 +163,17 @@ export class OpenAIRealtimeTextToSpeechProvider implements TextToSpeechProvider 
     if (speechEndpoint && shutdown !== undefined && this.now() < shutdown) return speechEndpoint.synthesize(text, options);
 
     const voice = openAIRealtimeVoiceFor(options.voice || this.config.voice);
+    const speed = openAIRealtimeSpeed(options.speed);
     const clip = await this.batch.synthesize(text, {
       voice,
+      ...(speed !== undefined ? { speed } : {}),
       ...(options.languageCode ? { providerOptions: { language: options.languageCode } } : {}),
     });
     const providerResponse: OpenAIRealtimeSpeechResponse = {
       model: this.model,
       ...(options.model && options.model !== this.model ? { requestedModel: options.model } : {}),
       ...(clip.spoken ? { spoken: clip.spoken } : {}),
+      ...(speed !== undefined ? { speed } : {}),
       sampleRateHz: 24_000,
     };
     return {

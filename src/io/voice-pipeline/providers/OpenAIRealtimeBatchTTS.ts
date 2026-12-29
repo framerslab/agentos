@@ -23,7 +23,7 @@
  * have no such share, only the least of it (`ratioIsFloor`); that clip is returned, flagged.
  */
 
-import { OpenAIRealtimeTTS, type OpenAIRealtimeReplyTranscript } from './OpenAIRealtimeTTS.js';
+import { OpenAIRealtimeTTS, openAIRealtimeSpeed, type OpenAIRealtimeReplyTranscript } from './OpenAIRealtimeTTS.js';
 import type { StreamingSocketFactory } from './streamingSocket.js';
 import type {
   BatchTTSConfig,
@@ -230,8 +230,9 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
    * Speaks a text in one Realtime session and returns the finished clip.
    *
    * @param text - The text to read.
-   * @param config - `voice` (mapped by {@link openAIRealtimeVoiceFor}) and `format`. `speed`, `expressiveness`,
-   *   `direction` and `model` are not sent: the session has no control for them, so the result reports none applied.
+   * @param config - `voice` (mapped by {@link openAIRealtimeVoiceFor}), `format` and `speed`, else
+   *   `expressiveness.speed`, clamped to 0.25 to 1.5 and reported in `appliedExpressiveness`. The rest of
+   *   `expressiveness`, `direction` and `model` are not sent, and the result reports none of them applied.
    * @returns The clip, with `spoken` holding the model's transcript and its verdict. `spoken.verdict.match` is false,
    *   with `ratio` from 0.5 up, for a clip that reads part of the text, and false with `ratioIsFloor` for a text of
    *   more than a thousand words that was read with a difference near its start and another near its end.
@@ -248,10 +249,15 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
     const voice = openAIRealtimeVoiceFor(config?.voice);
     const asked = config?.providerOptions?.language;
     const language = typeof asked === 'string' && asked ? asked : this.language;
+    const speed = openAIRealtimeSpeed(config?.speed ?? config?.expressiveness?.speed);
 
     let heard: Heard;
     try {
-      heard = await this.read(text, { voice, ...(language ? { language } : {}) });
+      heard = await this.read(text, {
+        voice,
+        ...(language ? { language } : {}),
+        ...(speed !== undefined ? { expressiveness: { speed } } : {}),
+      });
     } catch (err) {
       throw this.classified(err);
     }
@@ -286,6 +292,7 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
       format,
       durationMs: Math.round((pcm.byteLength / (OPENAI_REALTIME_SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)) * 1000),
       provider: this.providerId,
+      ...(speed !== undefined ? { appliedExpressiveness: ['speed'] } : {}),
       spoken: { transcript: reply.transcript, verdict: reply.verdict },
       ...(textTokens !== undefined || audioTokens !== undefined
         ? {
@@ -325,7 +332,7 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
    * began is not read again: the key is marked and the call fails.
    *
    * @param text - The text to read.
-   * @param options - The session's voice and language.
+   * @param options - The session's voice, language and speed.
    * @returns What the session reported of a reply that did not fail.
    */
   private read(text: string, options: StreamingTTSConfig): Promise<Heard> {

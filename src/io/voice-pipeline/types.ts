@@ -1434,7 +1434,10 @@ export interface TTSExpressiveness {
   similarityBoost?: number;
   /** Style exaggeration, 0-1. */
   style?: number;
-  /** Speaking-rate multiplier (provider-dependent range; ~0.7-1.2 on ElevenLabs, 0.25-4 on OpenAI). */
+  /**
+   * Speaking-rate multiplier (provider-dependent range; ~0.7-1.2 on ElevenLabs, 0.25-4 on OpenAI's speech endpoint,
+   * 0.25-1.5 on its Realtime API).
+   */
   speed?: number;
   /** ElevenLabs speaker-boost toggle. */
   useSpeakerBoost?: boolean;
