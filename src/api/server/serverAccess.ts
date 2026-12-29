@@ -1,5 +1,5 @@
 /** Who may call `AgentOSServer`: the key, the address it listens on and the pages that may reach it. */
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'http';
 import type { AgentOSServerConfig } from './config/ServerConfig';
 
@@ -30,14 +30,15 @@ export function listenHostOf(config: AgentOSServerConfig, key: string | undefine
   return host;
 }
 
-const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
-
-/** Whether a request carries the key. Digests are compared, so the time taken tells neither the key nor its length. */
+/** Whether a request carries the key. The time taken tells how long the key is and nothing else of it. */
 export function carriesKey(req: IncomingMessage, key: string): boolean {
   const bearer = /^Bearer +(\S.*)$/i.exec(req.headers.authorization ?? '')?.[1];
   const header = req.headers['x-api-key'];
   const sent = bearer ?? (Array.isArray(header) ? header[0] : header);
-  return sent !== undefined && timingSafeEqual(digest(sent.trim()), digest(key.trim()));
+  if (sent === undefined) return false;
+  const given = Buffer.from(sent.trim());
+  const expected = Buffer.from(key.trim());
+  return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
 /** Whether a page of this origin may call the server. */
