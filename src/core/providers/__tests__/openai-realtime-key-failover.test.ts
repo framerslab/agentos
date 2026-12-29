@@ -131,6 +131,14 @@ describe.each([
     expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`]);
   });
 
+  it.each([[401, 'auth'], [429, 'quota']] as const)('classes a session refused with %s as %s', async (status, errorClass) => {
+    FakeSocket.mode = 'session';
+    FakeSocket.status = status;
+
+    const error = await start(FIRST).then(() => undefined, (err: unknown) => err);
+    expect(VoicePipelineError.classifyError(error, { kind: 'stt', provider: 'openai' }).errorClass).toBe(errorClass);
+  });
+
   it('keeps the status of a refused upgrade whose body is interrupted', async () => {
     FakeSocket.mode = 'upgrade body error';
     FakeSocket.status = 401;

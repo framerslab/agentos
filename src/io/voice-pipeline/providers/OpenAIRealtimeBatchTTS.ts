@@ -29,9 +29,9 @@ import type {
   BatchTTSResult,
   EncodedAudioChunk,
   IBatchTTS,
-  StreamingTTSSession,
+  StreamingTTSConfig,
 } from '../types.js';
-import type { OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { OpenAIConnectionRefusal, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -94,7 +94,10 @@ const MIN_SPOKEN_RATIO = 0.5;
 
 /** Configuration for {@link OpenAIRealtimeBatchTTS}. */
 export interface OpenAIRealtimeBatchTTSConfig {
-  /** OpenAI API key or comma-separated list. A key refused at the upgrade or the session's setup gives way to the next. */
+  /**
+   * OpenAI API key or comma-separated list. A key refused at the upgrade, at the session's setup or in the reply before
+   * its audio, as one with no credit left is, gives way to the next.
+   */
   apiKey: string;
   /** Selection strategy for a comma-separated key list. */
   keyPool?: OpenAIKeyPoolOptions;
@@ -152,8 +155,10 @@ export function wavFromPcm16Mono(pcm: Buffer, sampleRateHz: number): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
-/** What one call's session reported. */
+/** What the session of one attempt reported. */
 interface Heard {
+  /** The reply's audio frames, in order. */
+  frames: Buffer[];
   /** Set by `'flush_complete'`: the reply ended and was spoken. */
   ended: boolean;
   /** The first `'error'`. */
@@ -230,7 +235,8 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
    *   with `ratio` from 0.5 up, for a clip that reads part of the text.
    * @throws {VoicePipelineError} When the text is empty, no key is configured, no session opens (every key refused, a
    *   timeout), the reply fails or ends with no audio, no transcript comes, the transcript shares under half of the
-   *   text's words, or the encoder fails.
+   *   text's words, or the encoder fails. What OpenAI refused, at the setup or in the reply, keeps its class: `quota`
+   *   for a throttle or a spent quota, `auth` for a bad key, `service` for a server error.
    */
   async synthesize(text: string, config?: BatchTTSConfig): Promise<BatchTTSResult> {
     if (!text.trim()) throw this.failure('OpenAI Realtime TTS has no text to read', 'unknown', false);
@@ -241,38 +247,14 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
     const asked = config?.providerOptions?.language;
     const language = typeof asked === 'string' && asked ? asked : this.language;
 
-    let session: StreamingTTSSession;
+    let heard: Heard;
     try {
-      session = await this.realtime.startSession({ voice, ...(language ? { language } : {}) });
+      heard = await this.read(text, { voice, ...(language ? { language } : {}) });
     } catch (err) {
       throw this.classified(err);
     }
 
-    const frames: Buffer[] = [];
-    const heard: Heard = { ended: false };
-    session.on('audio', (chunk: EncodedAudioChunk) => {
-      frames.push(chunk.audio);
-    });
-    session.on('error', (err: Error) => {
-      heard.error ??= err;
-    });
-    // A reply that ends `incomplete` warns and keeps what it said; its transcript decides below.
-    session.on('warning', () => {});
-    session.on('reply_transcript', (reply: OpenAIRealtimeReplyTranscript) => {
-      heard.reply = reply;
-    });
-    session.on('flush_complete', () => {
-      heard.ended = true;
-    });
-    try {
-      session.pushTokens(text);
-      await session.flush();
-    } finally {
-      session.close();
-    }
-
-    if (heard.error) throw this.classified(heard.error);
-    const gathered = Buffer.concat(frames);
+    const gathered = Buffer.concat(heard.frames);
     // A sample is two bytes: a stray last byte is no audio.
     const pcm = gathered.subarray(0, gathered.byteLength - (gathered.byteLength % BYTES_PER_SAMPLE));
     if (!heard.ended || pcm.byteLength === 0) {
@@ -330,6 +312,47 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
       return result(Buffer.from(encoded), format);
     }
     return result(wavFromPcm16Mono(pcm, OPENAI_REALTIME_SAMPLE_RATE_HZ), 'wav');
+  }
+
+  /**
+   * Has the text read in one session. The whole reply is one attempt of the key pool, so a key that OpenAI refuses only
+   * in the reply is marked and the next key reads the text in a session of its own. A reply refused after its audio
+   * began is not read again: the key is marked and the call fails.
+   *
+   * @param text - The text to read.
+   * @param options - The session's voice and language.
+   * @returns What the session reported of a reply that did not fail.
+   */
+  private read(text: string, options: StreamingTTSConfig): Promise<Heard> {
+    return this.realtime.withSession(options, async (session) => {
+      const heard: Heard = { frames: [], ended: false };
+      session.on('audio', (chunk: EncodedAudioChunk) => {
+        heard.frames.push(chunk.audio);
+      });
+      session.on('error', (err: Error) => {
+        heard.error ??= err;
+      });
+      // A reply that ends `incomplete` warns and keeps what it said; its transcript decides what becomes of it.
+      session.on('warning', () => {});
+      session.on('reply_transcript', (reply: OpenAIRealtimeReplyTranscript) => {
+        heard.reply = reply;
+      });
+      session.on('flush_complete', () => {
+        heard.ended = true;
+      });
+      try {
+        session.pushTokens(text);
+        await session.flush();
+      } finally {
+        session.close();
+      }
+      const { error } = heard;
+      if (error instanceof OpenAIConnectionRefusal && heard.frames.length > 0) {
+        throw new OpenAIConnectionRefusal(error.message, error.refusal, true);
+      }
+      if (error) throw error;
+      return heard;
+    });
   }
 
   /** A failure this provider found itself: a reply with no audio, a reading that is not the text, an encoder that failed. */

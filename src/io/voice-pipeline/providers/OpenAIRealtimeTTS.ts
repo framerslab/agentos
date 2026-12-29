@@ -151,6 +151,15 @@ function replyUsage(usage: RealtimeUsage | null | undefined): OpenAIRealtimeRepl
   return Object.keys(read).length > 0 ? read : undefined;
 }
 
+/** The error of an `error` frame or of a failed reply, as the server sends it. */
+interface RealtimeServerError {
+  type?: string;
+  code?: string | null;
+  message?: string;
+  /** The client event an `error` frame answers. */
+  event_id?: string | null;
+}
+
 /** The fields of a Realtime server event the session reads. */
 interface RealtimeServerEvent {
   type?: string;
@@ -164,11 +173,11 @@ interface RealtimeServerEvent {
   response?: {
     id?: string;
     status?: string;
-    status_details?: { error?: { message?: string } } | null;
+    status_details?: { error?: RealtimeServerError | null } | null;
     metadata?: { tag?: string } | null;
     usage?: RealtimeUsage | null;
   };
-  error?: { code?: string; message?: string; event_id?: string | null };
+  error?: RealtimeServerError;
 }
 
 /** One reply: the text of one `flush()`, and the response that speaks it. */
@@ -518,7 +527,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
       }
       if (refused) this.lastReplySpoken = false;
       const cuts = this.cuts;
-      this.reportError(new Error(String(msg.error?.message ?? 'Unknown error')));
+      this.reportError(sessionRefusal(String(msg.error?.message ?? 'Unknown error'), msg.error));
       if (refused && this.cuts === cuts) this.startNext();
     }
   }
@@ -555,9 +564,11 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
 
   /**
    * Ends the reply at its `response.done`: `completed` is spoken, `incomplete` warns and counts what was said, and any
-   * other status fails it. With `outputTranscript` the reply's transcript is emitted first. A listener that cuts the
-   * session (`cancel()` or `close()`) ends the reply there. A listener's flush with text starts its reply at once; the
-   * drain a flush with no text would start waits for this reply's status, so the flushes end once.
+   * other status fails it. The `'error'` of a failed reply carries what OpenAI refused it for (`sessionRefusal`), since
+   * OpenAI can take a key at the session's setup and refuse it only here, as it does one with no credit left. With
+   * `outputTranscript` the reply's transcript is emitted first. A listener that cuts the session (`cancel()` or
+   * `close()`) ends the reply there. A listener's flush with text starts its reply at once; the drain a flush with no
+   * text would start waits for this reply's status, so the flushes end once.
    */
   private endReply(request: SpeechRequest, msg: RealtimeServerEvent): void {
     const cuts = this.cuts;
@@ -583,7 +594,10 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
     if (status === 'incomplete') {
       this.reportWarning(new Error('OpenAI Realtime response ended before all of its text was spoken'));
     } else if (!this.lastReplySpoken) {
-      this.reportError(new Error(String(msg.response?.status_details?.error?.message ?? `OpenAI Realtime response ended with status ${status}`)));
+      const error = msg.response?.status_details?.error;
+      const named = error?.code ?? error?.type;
+      const ended = `OpenAI Realtime response ended with status ${status}${named ? ` (${named})` : ''}`;
+      this.reportError(sessionRefusal(String(error?.message || ended), error));
     }
     if (this.cuts === cuts) this.startNext();
   }
@@ -645,11 +659,28 @@ export class OpenAIRealtimeTTS implements IStreamingTTS, HealthyProvider {
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
+    return this.withSession(config, async (session) => session);
+  }
+
+  /**
+   * Opens a session and runs `use` on it inside the key pool's attempt, for a caller that needs the whole reply before
+   * it returns. With a list of keys, a key refused while `use` runs is then handled as one refused at the upgrade: `use`
+   * rejects with the session's `'error'`, the key is marked, and `use` runs again on a session of the next usable key.
+   * An `OpenAIConnectionRefusal` with `afterOutput` marks the key and is thrown.
+   *
+   * @param config - The options of each session.
+   * @param use - Reads the session to the end of its work and closes it. Runs once for each key tried.
+   * @returns What `use` resolved to.
+   */
+  async withSession<Result>(
+    config: StreamingTTSConfig | undefined,
+    use: (session: StreamingTTSSession) => Promise<Result>
+  ): Promise<Result> {
     const providerConfig = { ...this.config };
     return this.keyPool.run(async (apiKey) => {
       const session = new OpenAIRealtimeTTSSession(providerConfig, config ?? {});
       await session.connect(apiKey);
-      return session;
+      return use(session);
     });
   }
 }

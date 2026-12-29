@@ -13,10 +13,21 @@ interface KeyRefusal {
   retryAfter?: string | null;
 }
 
-/** A refused WebSocket upgrade or a key error before session setup completed. */
+/** A refused WebSocket upgrade, or an error of a session's setup or of one of its replies, as the HTTP answer it stands for. */
 export class OpenAIConnectionRefusal extends Error {
-  constructor(message: string, readonly refusal: KeyRefusal) {
+  /**
+   * @param message - The refusal's message.
+   * @param refusal - Its status (for a session's error, the one its code stands for), body and Retry-After.
+   * @param afterOutput - Whether the attempt had already produced output. The key is marked as for any refusal, and the
+   *   attempt is not made again with another key.
+   */
+  constructor(message: string, readonly refusal: KeyRefusal, readonly afterOutput = false) {
     super(message);
+  }
+
+  /** The refusal's status, which `VoicePipelineError.classifyError` reads the failure's class from. */
+  get status(): number {
+    return this.refusal.status;
   }
 }
 
@@ -54,11 +65,8 @@ export class OpenAIKeyPool extends ApiKeyPool {
         (value) => ({ ok: true as const, value }),
         (error: unknown) => ({ ok: false as const, error })
       );
-      const refusal = result.ok
-        ? await refusalOf?.(result.value)
-        : result.error instanceof OpenAIConnectionRefusal
-          ? result.error.refusal
-          : undefined;
+      const refused = !result.ok && result.error instanceof OpenAIConnectionRefusal ? result.error : undefined;
+      const refusal = result.ok ? await refusalOf?.(result.value) : refused?.refusal;
 
       if (refusal) {
         const kind = classifyKeyFailure(refusal.status, refusal.body ?? '');
@@ -68,7 +76,8 @@ export class OpenAIKeyPool extends ApiKeyPool {
             status: refusal.status,
             retryAfterMs: retryAfterMs(refusal.retryAfter) ?? undefined,
           });
-          const nextKey = this.nextUsable(tried);
+          // What an attempt has already produced is not produced again with another key.
+          const nextKey = refused?.afterOutput ? '' : this.nextUsable(tried);
           if (nextKey) {
             key = nextKey;
             continue;

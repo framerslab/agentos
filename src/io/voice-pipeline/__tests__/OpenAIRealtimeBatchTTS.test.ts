@@ -335,7 +335,7 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
   });
 
   describe('a reply that fails', () => {
-    it('throws the error of a failed reply, with the session closed', async () => {
+    it('throws the error of a failed reply with its class, with the session closed', async () => {
       const { tts, sockets } = scripted({
         frames: FRAMES,
         transcript: 'Hello there.',
@@ -346,7 +346,12 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
       const failure = await failureOf(tts.synthesize('Hello there.'));
 
       expect(failure).toBeInstanceOf(VoicePipelineError);
-      expect(failure).toMatchObject({ kind: 'tts', provider: 'openai-realtime-batch' });
+      expect(failure).toMatchObject({
+        kind: 'tts',
+        provider: 'openai-realtime-batch',
+        errorClass: 'service',
+        retryable: true,
+      });
       expect((failure as VoicePipelineError).message).toBe('The model could not finish the reply');
       expect(sockets[0]!.closes).toBe(1);
     });

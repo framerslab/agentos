@@ -29,7 +29,7 @@ import {
 import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
 import { VoicePipelineOrchestrator } from '../VoicePipelineOrchestrator.js';
 import { createVoiceProvidersFromEnv } from '../env-constructor.js';
-import { AggregateVoiceError } from '../VoicePipelineError.js';
+import { AggregateVoiceError, VoicePipelineError } from '../VoicePipelineError.js';
 import { defaultCapabilities, type HealthyProvider } from '../HealthyProvider.js';
 import type { ProviderPolicy } from '../ProviderPolicy.js';
 import type {
@@ -701,6 +701,27 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
 
       expect(log.errors.map((error) => error.message)).toEqual(['The model failed']);
       expect(log.flushes).toBe(0);
+    });
+
+    it.each([
+      [{ type: 'insufficient_quota', code: 'insufficient_quota', message: 'You exceeded your current quota' }, 'quota', 'You exceeded your current quota'],
+      [{ type: 'server_error', code: null, message: 'The model failed' }, 'service', 'The model failed'],
+      [{ type: 'insufficient_quota' }, 'quota', 'OpenAI Realtime response ended with status failed (insufficient_quota)'],
+      [{ type: 'invalid_request_error', code: 'invalid_value', message: 'Refused' }, 'unknown', 'Refused'],
+    ])('reports a response failed with %j as class %s', async (error, errorClass, message) => {
+      const session = await start();
+      const log = record(session);
+      session.pushTokens('A reply.');
+      const flush = session.flush();
+      await until(() => server.running.size === 1, 'the response');
+      await delay(SOCKET_TURN_MS);
+
+      server.finish(server.responseId(0), 'failed', { type: 'failed', error });
+      await flush;
+
+      expect(log.errors.map((failure) => failure.message)).toEqual([message]);
+      const classified = VoicePipelineError.classifyError(log.errors[0], { kind: 'tts', provider: 'openai-realtime' });
+      expect(classified.errorClass).toBe(errorClass);
     });
 
     it('warns of a response cut short, and the reply ends', async () => {
