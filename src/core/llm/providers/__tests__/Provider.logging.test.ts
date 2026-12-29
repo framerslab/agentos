@@ -54,7 +54,10 @@ describe('provider stream diagnostics', () => {
       : '';
     fetch.mockResolvedValueOnce(streamResponse(path === 'trailing' ? sentinel : `data: ${sentinel}\n\n${completed}`));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    await drain(provider.generateCompletionStream(path === 'responses' ? 'gpt-5.5' : 'gpt-4o', messages, options));
+    const read = drain(provider.generateCompletionStream(path === 'responses' ? 'gpt-5.5' : 'gpt-4o', messages, options));
+    // The two chat bodies hold nothing else, so their streams end before an answer.
+    if (path === 'responses') await read;
+    else await expect(read).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
     expect(logged.filter((line) => line.event === 'llm.stream_invalid')).toEqual([
       expect.objectContaining({ provider: 'openai', bytes: new TextEncoder().encode(sentinel).byteLength, reason: path === 'trailing' ? 'framing' : 'json' }),
     ]);

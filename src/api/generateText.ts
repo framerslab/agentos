@@ -16,6 +16,7 @@ import { resolveModelOption, resolveProvider, resolveProviderRoute, createProvid
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
 import { noAnswerError } from './runtime/noAnswer.js';
+import { stepProviderOptions } from './runtime/stepRequest.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountResolver, type LlmUsageAccountSource } from './observers.js';
 import {
@@ -3335,52 +3336,11 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               assertFitsContextWindow({ messages: msgs });
             }
             const shimCall: HelperCall = { what: 'generate_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: effectiveCustomModelParams !== undefined ? { ...opts, customModelParams: effectiveCustomModelParams } : opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
-            const r = await withReservation(budget, shimCall, (held) => provider.generateCompletion(resolved.modelId, msgs as any, {
-              temperature: opts.temperature,
-              ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
-              ...(opts.frequencyPenalty !== undefined ? { frequencyPenalty: opts.frequencyPenalty } : {}),
-              ...(opts.presencePenalty !== undefined ? { presencePenalty: opts.presencePenalty } : {}),
-              maxTokens: opts.maxTokens,
-              // Forward the extended-thinking budget on the shim path too so
-              // thinking-capable models stay consistent across tool modes;
-              // the provider decides applicability. Omitted = thinking off.
-              ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
-              // Forward reasoning effort the same way; provider drops it on
-              // unsupported models/values.
-              ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
-              // Forward per-call cache control (opt-out / 1h TTL) so the
-              // shim path honors it like the native step loop below.
-              ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-              ...(autoCacheFloorSystemBlockIndices.length > 0
-                ? { autoCacheFloorSystemBlockIndices }
-                : {}),
-              // Per-conversation affinity key (OpenRouter session_id sticky
-              // routing; other providers ignore it).
-              ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-              ...(opts.promptCacheKey !== undefined ? { promptCacheKey: opts.promptCacheKey } : {}),
-              ...(opts.promptCacheKey === 'auto' && (opts.sessionId ?? opts.usageLedger?.sessionId) !== undefined
-                ? { promptCacheSessionId: (opts.sessionId ?? opts.usageLedger?.sessionId) as string }
-                : {}),
-              ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
-              ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
-              // OpenAI's `store`; other providers ignore it.
-              ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
-              // Forward provider-specific top-level payload params (e.g.
-              // OpenRouter provider-routing preferences) on the shim path too.
-              ...(effectiveCustomModelParams !== undefined
-                ? { customModelParams: effectiveCustomModelParams }
-                : {}),
-              // Forward per-call requestTimeout so the prompt-tool-calling shim
-              // (toolMode:'prompt') honors the caller's timeout like the native
-              // step loop already does. Without it, a stalled provider call on
-              // this path hangs until the provider's own default, silently
-              // ignoring the caller's requestTimeout bound.
-              ...(opts.requestTimeout !== undefined ? { requestTimeout: opts.requestTimeout } : {}),
-              ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-              // The call's attempt count and its report, as on the native step loop below.
-              ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-              ...held,
-            } as any));
+            const r = await withReservation(budget, shimCall, (held) => provider.generateCompletion(resolved.modelId, msgs as any, stepProviderOptions(opts, {
+              held,
+              customModelParams: effectiveCustomModelParams,
+              autoCacheFloorSystemBlockIndices,
+            })));
             budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'generate_text.shim');
             // Aggregate the COMPLETE normalized usage from every shim
             // roundtrip (spec batch-1 review fold) as each call returns, so
@@ -3558,64 +3518,12 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             const stepResponse = await provider.generateCompletion(
               resolved.modelId,
               effectiveMessages as any,
-              {
-                tools: toolSchemas,
-                temperature: opts.temperature,
-                ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
-                ...(opts.frequencyPenalty !== undefined ? { frequencyPenalty: opts.frequencyPenalty } : {}),
-                ...(opts.presencePenalty !== undefined ? { presencePenalty: opts.presencePenalty } : {}),
-                maxTokens: opts.maxTokens,
-                // Forward the extended-thinking switch so thinking-capable
-                // models (Opus 4.7/4.8) emit reasoning blocks; the provider's
-                // resolveThinkingPayload decides applicability and emits the
-                // adaptive form. Omitted callers keep the default (thinking off).
-                ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
-                // Forward reasoning effort (output_config.effort) the same way;
-                // the provider drops it on unsupported models/values.
-                ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
-                // Forward per-call cache control: `false` = zero cache_control
-                // on the wire (true one-shots); `{ ttl: '1h' }` = 1h TTL on
-                // the auto markers incl. the moving message-tail (slow loops).
-                ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-                ...(autoCacheFloorSystemBlockIndices.length > 0
-                  ? { autoCacheFloorSystemBlockIndices }
-                  : {}),
-                // Per-conversation affinity key (OpenRouter session_id sticky
-                // routing; other providers ignore it).
-                ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-              ...(opts.promptCacheKey !== undefined ? { promptCacheKey: opts.promptCacheKey } : {}),
-              ...(opts.promptCacheKey === 'auto' && (opts.sessionId ?? opts.usageLedger?.sessionId) !== undefined
-                ? { promptCacheSessionId: (opts.sessionId ?? opts.usageLedger?.sessionId) as string }
-                : {}),
-              ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
-              ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
-              // OpenAI's `store`; other providers ignore it.
-              ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
-                // Cache diagnostics: thread the previous step's message id so
-                // the API explains any prefix divergence between loop steps.
-                ...(opts.cacheDiagnostics
-                  ? { cacheDiagnostics: { previousMessageId: lastProviderMessageId } }
-                  : {}),
-                // Forward provider-specific top-level payload params (e.g.
-                // OpenRouter provider-routing preferences); providers spread
-                // them onto the request body.
-                ...(effectiveCustomModelParams !== undefined
-                  ? { customModelParams: effectiveCustomModelParams }
-                  : {}),
-                // Forward caller toolChoice so orchestrators can force tool_use
-                // (e.g. ai-codegen); models narrate under tool_choice: 'auto'.
-                ...(!routeOmitTools && opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
-                // Forward per-call requestTimeout so large-output callers
-                // (e.g. codegen structured output) get a longer abort window
-                // than the provider default; omitted callers keep the default.
-                ...(opts.requestTimeout !== undefined ? { requestTimeout: opts.requestTimeout } : {}),
-                // The caller's signal cancels the request in flight.
-                ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-                // The most requests this step sends and the report of each, so a caller can settle the attempts it paid for.
-                ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-                ...stepHold.providerOptions,
-                ...(responseFormat ? { responseFormat }: {}),
-              } as any
+              stepProviderOptions(opts, {
+                held: stepHold.providerOptions,
+                customModelParams: effectiveCustomModelParams,
+                autoCacheFloorSystemBlockIndices,
+                native: { tools: toolSchemas, toolsTakenOff: routeOmitTools, previousMessageId: lastProviderMessageId, responseFormat },
+              })
             );
             attachUsageAttributes(stepSpan, {
               promptTokens: stepResponse.usage?.promptTokens,
