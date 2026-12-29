@@ -1,0 +1,113 @@
+/**
+ * @file stream-error-fallback.e2e.test.ts
+ * A provider that answers 200 and then fails inside the stream, or inside the body, has failed: before any text the call
+ * moves to the next provider, and after some text the stream ends as an error, never as a finished answer. The health
+ * registry is told either way.
+ *
+ * Drives generateText and streamText through the real provider manager and the real OpenAIProvider and
+ * AnthropicProvider classes; only fetch is stubbed.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const fetchMock = vi.fn();
+vi.stubGlobal('fetch', fetchMock);
+
+import { generateText } from '../generateText.js';
+import { streamText, type StreamPart } from '../streamText.js';
+import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
+
+const sse = (events: unknown[]): Response =>
+  new Response(events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+
+const delta = (content: string) => ({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'gpt-4.1', choices: [{ index: 0, delta: { content }, finish_reason: null }] });
+const FAILED = { error: { message: 'The server had an error while processing your request.', type: 'server_error', code: null } };
+
+const anthropicAnswer = (text: string): Response =>
+  sse([
+    { type: 'message_start', message: { id: 'msg_fb', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } },
+    { type: 'message_stop' },
+  ]);
+
+/** Answers OpenAI's model listing, its chat call with `openAi()`, and Anthropic with the fallback's text. */
+function serve(openAi: () => Response): void {
+  fetchMock.mockImplementation(async (input: unknown) => {
+    const url = String(input);
+    if (url === 'https://api.openai.com/v1/models') return Response.json({ data: [] });
+    if (url === 'https://api.openai.com/v1/chat/completions') return openAi();
+    if (url === 'https://api.anthropic.com/v1/messages') return anthropicAnswer('Served by the fallback.');
+    throw new Error(`unexpected request ${url}`);
+  });
+}
+
+const askedAnthropic = (): number => fetchMock.mock.calls.filter(([url]) => String(url).startsWith('https://api.anthropic.com/')).length;
+
+const CALL = {
+  provider: 'openai',
+  model: 'gpt-4.1',
+  prompt: 'Hello?',
+  fallbackProviders: [{ provider: 'anthropic', model: 'claude-opus-5-5' }],
+};
+
+let cases = 0;
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  globalLLMProviderHealth.reset();
+  // A key of its own for each case, so none runs on a provider an earlier case set up.
+  vi.stubEnv('OPENAI_API_KEY', `sk-stream-error-${(cases += 1)}`);
+  vi.stubEnv('ANTHROPIC_API_KEY', 'sk-ant-stream-error-fallback');
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+describe('a provider that fails after its 200', () => {
+  it.each([
+    ['an error event', [FAILED, '[DONE]']],
+    ['a body that stops', [{ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'gpt-4.1', choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }]],
+  ])('streamText moves on before any text: %s', async (_failure, events) => {
+    serve(() => sse(events));
+
+    const result = streamText(CALL);
+    let text = '';
+    for await (const piece of result.textStream) text += piece;
+
+    expect(text).toBe('Served by the fallback.');
+    expect(await result.finishReason).toBe('stop');
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 1 });
+  });
+
+  it('streamText ends as an error after some text, and asks nobody else', async () => {
+    serve(() => sse([delta('Half an answer'), FAILED, '[DONE]']));
+
+    const result = streamText(CALL);
+    const parts: StreamPart[] = [];
+    for await (const part of result.fullStream) parts.push(part);
+
+    expect(parts.filter((part) => part.type === 'text').map((part) => (part as { text: string }).text).join('')).toBe('Half an answer');
+    expect(parts.at(-1)).toMatchObject({ type: 'error', error: expect.objectContaining({ message: FAILED.error.message }) });
+    expect(await result.finishReason).toBe('error');
+    expect(await result.text).toBe('Half an answer');
+    expect(askedAnthropic()).toBe(0);
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 1 });
+  });
+
+  it('generateText moves on from a 200 that holds only an error', async () => {
+    serve(() => Response.json(FAILED));
+
+    const result = await generateText(CALL);
+
+    expect(result.text).toBe('Served by the fallback.');
+    expect(result.provider).toBe('anthropic');
+  });
+});
