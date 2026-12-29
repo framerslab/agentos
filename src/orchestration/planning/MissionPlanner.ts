@@ -17,9 +17,9 @@ import type {
   EvalScores,
   NodeProviderAssignment,
 } from './types.js';
-import type { GraphNode, GraphEdge, CompiledExecutionGraph } from '../ir/types.js';
-import { START, END } from '../ir/types.js';
+import type { GraphNode, CompiledExecutionGraph } from '../ir/types.js';
 import { ProviderAssignmentEngine } from './ProviderAssignmentEngine.js';
+import { normalizeEdge, plannedNode } from './planNodes.js';
 import { DECOMPOSITION_PROMPT, EVALUATION_PROMPT, REFINEMENT_PROMPT } from './prompts.js';
 
 /** Replace {{PLACEHOLDER}} tokens in a template string. */
@@ -158,8 +158,8 @@ export class MissionPlanner {
           branchId,
           strategy: parsed.strategy || strategy,
           summary: parsed.summary || `${strategy} approach`,
-          nodes: this.normalizeNodes(parsed.nodes),
-          edges: this.normalizeEdges(parsed.edges),
+          nodes: parsed.nodes.map((node) => plannedNode(node)),
+          edges: parsed.edges.map((edge, index) => normalizeEdge(edge, `edge_${index}`)),
           providerAssignments: [],
           estimatedCost: parsed.estimatedCost || 0,
           estimatedLatencyMs: parsed.estimatedLatencyMs || 0,
@@ -308,7 +308,7 @@ export class MissionPlanner {
     for (const refinement of parsed.refinements) {
       if (refinement.type === 'add_node' && refinement.patch) {
         const node = refinement.patch as Record<string, unknown>;
-        if (node.id) refinedBranch.nodes.push(this.normalizeNode(node));
+        if (node.id) refinedBranch.nodes.push(plannedNode(node));
       }
       if (refinement.type === 'remove_node' && refinement.nodeId) {
         refinedBranch.nodes = refinedBranch.nodes.filter(
@@ -322,7 +322,7 @@ export class MissionPlanner {
         const edge = refinement.patch as Record<string, unknown>;
         if (edge.source && edge.target) {
           refinedBranch.edges.push(
-            this.normalizeEdge(edge, refinedBranch.edges.length),
+            normalizeEdge(edge, `edge_${refinedBranch.edges.length}`),
           );
         }
       }
@@ -386,48 +386,6 @@ export class MissionPlanner {
   // ---------------------------------------------------------------------------
   // Normalization helpers
   // ---------------------------------------------------------------------------
-
-  private normalizeNodes(nodes: Array<Record<string, unknown>>): GraphNode[] {
-    return nodes.map((n) => this.normalizeNode(n));
-  }
-
-  private normalizeNode(raw: Record<string, unknown>): GraphNode {
-    const checkpoint =
-      raw.checkpoint === true
-        ? 'after'
-        : raw.checkpoint === false
-          ? 'none'
-          : (raw.checkpoint as GraphNode['checkpoint'] | undefined) ?? 'after';
-
-    return {
-      id: String(raw.id ?? `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
-      type: String(raw.type ?? 'gmi') as GraphNode['type'],
-      executorConfig: (raw.executorConfig as GraphNode['executorConfig']) ?? {
-        type: 'gmi' as const,
-        instructions: String(raw.instructions ?? raw.role ?? 'Execute task'),
-      },
-      executionMode: (raw.executionMode as GraphNode['executionMode']) ?? 'single_turn',
-      effectClass: (raw.effectClass as GraphNode['effectClass']) ?? 'read',
-      checkpoint,
-      complexity:
-        typeof raw.complexity === 'number' && Number.isFinite(raw.complexity)
-          ? Math.max(0, Math.min(1, raw.complexity))
-          : undefined,
-    };
-  }
-
-  private normalizeEdges(edges: Array<Record<string, unknown>>): GraphEdge[] {
-    return edges.map((e, i) => this.normalizeEdge(e, i));
-  }
-
-  private normalizeEdge(raw: Record<string, unknown>, index: number): GraphEdge {
-    return {
-      id: String(raw.id ?? `edge_${index}`),
-      source: String(raw.source ?? START),
-      target: String(raw.target ?? END),
-      type: String(raw.type ?? 'static') as GraphEdge['type'],
-    };
-  }
 
   private applyProviderAssignment(
     node: GraphNode,
