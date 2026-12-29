@@ -208,7 +208,11 @@ export interface GenerateObjectOptions<T extends ZodType> {
    */
   maxRetries?: number;
 
-  /** Override the API key instead of reading from environment variables. */
+  /**
+   * The API key to send instead of the environment's, for the provider the call names. With no `provider`, no
+   * `provider:` prefix on `model` and no global default that names one, the call is refused: the key is never sent to
+   * a provider detected from the environment.
+   */
   apiKey?: string;
 
   /** Override the provider base URL (useful for local proxies or Ollama). */

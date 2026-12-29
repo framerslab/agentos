@@ -165,7 +165,11 @@ export interface StreamObjectOptions<T extends ZodType, K extends string = strin
    */
   maxRetries?: number;
 
-  /** Override the API key. */
+  /**
+   * The API key to send instead of the environment's, for the provider the call names. With no `provider`, no
+   * `provider:` prefix on `model` and no global default that names one, the call is refused: the key is never sent to
+   * a provider detected from the environment.
+   */
   apiKey?: string;
 
   /** Override the provider base URL. */

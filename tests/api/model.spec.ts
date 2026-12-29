@@ -101,7 +101,7 @@ describe('resolveModelOption with a key or base URL of its own', () => {
     );
   });
 
-  it('lets it through with its own provider, a prefix that agrees, under ollama, or for a text call left to detection', () => {
+  it('lets it through with its own provider, a prefix that agrees or under ollama', () => {
     for (const name of ['ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY']) delete process.env[name];
     process.env.OPENAI_API_KEY = 'sk-env';
 
@@ -114,13 +114,19 @@ describe('resolveModelOption with a key or base URL of its own', () => {
       providerId: 'ollama',
       modelId: 'openai:thing',
     });
-    expect(resolveModelOption(keyed({ apiKey: 'k' }), 'text').providerId).toBe('openai');
   });
 
-  it('refuses one on an image call whose provider detection would pick', () => {
+  it('refuses one on a call whose provider detection would pick', () => {
     process.env.REPLICATE_API_TOKEN = 'r8-env';
+    process.env.OPENAI_API_KEY = 'sk-env';
 
-    expect(() => resolveModelOption(keyed({ apiKey: 'sk-tenant' }), 'image')).toThrow('needs provider');
+    for (const task of ['text', 'embedding', 'image'] as const) {
+      expect(() => resolveModelOption(keyed({ apiKey: 'sk-tenant' }), task)).toThrow('needs provider');
+    }
+    expect(() => resolveModelOption(keyed({ model: 'claude-opus-5-5', apiKey: 'sk-tenant' }), 'text')).toThrow('needs provider');
+    expect(() => resolveModelOption(keyed({ model: 'llama3.2', baseUrl: 'http://localhost:11434' }), 'text')).toThrow('needs provider');
+    // With neither, detection picks as before.
+    expect(resolveModelOption({ model: 'gpt-4o' }, 'text')).toEqual({ providerId: 'openai', modelId: 'gpt-4o' });
     expect(() => resolveModelOption(keyed({ model: 'gpt-image-2.5-flare', apiKey: 'sk-tenant' }), 'image')).toThrow('needs provider');
     expect(resolveModelOption(keyed({ model: 'openai:gpt-image-2.5-flare', apiKey: 'sk-tenant' }), 'image')).toEqual({
       providerId: 'openai',

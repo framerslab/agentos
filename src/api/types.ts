@@ -1532,7 +1532,11 @@ export interface BaseAgentConfig {
   instructions?: string;
   /** Display name for the agent, injected into the system prompt. */
   name?: string;
-  /** Override the provider API key instead of reading from environment variables. */
+  /**
+   * The API key to send instead of the environment's, for the provider the options name. With no `provider`, no
+   * `provider:` prefix on `model` and no global default that names one, a call is refused: the key is never sent to
+   * a provider detected from the environment.
+   */
   apiKey?: string;
   /**
    * Override the provider base URL (useful for local proxies or Ollama). An empty or whitespace-only value is
