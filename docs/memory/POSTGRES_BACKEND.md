@@ -143,6 +143,8 @@ A table per tenant suits a few large tenants. For many small ones, keep one coll
 
 ### A pool you own
 
+Install the driver in your own project first (`npm install pg`): AgentOS loads it through its storage adapter and does not hand it on.
+
 ```typescript
 import pg from 'pg';
 

@@ -74,7 +74,7 @@ Three things are happening on every turn:
 2. **Regex runs first**, then the NER model, then the entity merger collapses overlaps.
 3. **Detected spans are replaced** with `[EMAIL]`, `[SSN]`, `[MEDICAL_TERM]`, etc., before the redacted text reaches the LLM, storage, or any tool.
 
-Without `enableNerModel: true`, only regex runs. The model file enters the module graph only on the first scan that needs it — so an agent that only redacts emails and credit cards never pays the 110MB cost.
+The model is on unless `enableNerModel` is `false`. Its file loads on the first scan in which the NLP prefilter proposes a name, an organization or a place, so a pack whose `entityTypes` holds only `EMAIL` and `CREDIT_CARD` never pays the 110MB cost.
 
 ## The eighteen entity types
 

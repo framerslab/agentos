@@ -4,7 +4,6 @@
     "outDir": "dist",
     "noEmit": false,
     "declaration": true,
-    "declarationMap": true,
     "sourceMap": true,
     "module": "ESNext",
     "target": "ES2020",
