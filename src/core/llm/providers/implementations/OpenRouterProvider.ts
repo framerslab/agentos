@@ -1253,12 +1253,12 @@ export class OpenRouterProvider implements IProvider {
     let yieldedText = '';
     let held: { decline: OpenRouterDecline; refusal: string | null; usage?: ModelUsage } | null = null;
     let readError: unknown;
-    // Whether the stream said it was done, whether a chunk held a choice, whether any text or tool call has gone
-    // out to the caller, and whether a final chunk has.
+    // Whether the stream said it was done, whether a chunk gave the finish reason, whether one held a choice, and
+    // whether any text or tool call has gone out to the caller.
     let done = false;
+    let finished = false;
     let answering = false;
     let delivered = false;
-    let ended = false;
     // An error on a choice (not the documented event, which ends the
     // stream) is held while the usage-only line that may follow is read,
     // so the failed attempt's tokens are not lost. Initialised through the
@@ -1346,7 +1346,7 @@ export class OpenRouterProvider implements IProvider {
           // and ends the stream.
           const streamError = streamChunkError(apiChunk);
           // An answer that had finished keeps its ending.
-          if (streamError && ended) break;
+          if (streamError && finished) break;
           if (streamError) {
             // The stream is an HTTP 200, so the in-body 403 row applies here too.
             const decline = classifyOpenRouterDecline(streamError, { inBody: true });
@@ -1421,9 +1421,8 @@ export class OpenRouterProvider implements IProvider {
               pendingWaitTimer = setTimeout(endPendingWait, STREAM_ERROR_BODY_TIMEOUT_MS);
               continue;
             }
-            ended = true;
             yield errorChunk;
-            break;
+            return;
           }
 
           if (held) {
@@ -1453,12 +1452,14 @@ export class OpenRouterProvider implements IProvider {
             log.warn('llm.stream_invalid', { provider: 'openrouter', bytes: new TextEncoder().encode(jsonData).byteLength, reason: 'mapping' });
             continue;
           }
+          // An event with no choice and no usage (Azure's verdict on the prompt) holds nothing of the answer.
+          if (!mapped.isFinal && mapped.choices.length === 0) continue;
           if (mapped.responseTextDelta && yieldedText.length < yieldedTextCap) {
             yieldedText = (yieldedText + mapped.responseTextDelta).slice(0, yieldedTextCap);
           }
           if (mapped.choices.length > 0) answering = true;
           if (mapped.responseTextDelta || mapped.toolCallsDeltas?.length) delivered = true;
-          if (mapped.isFinal) ended = true;
+          if (mapped.choices[0]?.finishReason) finished = true;
           // The finish chunk goes out at once, with the usage its line reports, so a caller that stops the call
           // before the usage-only line still meters what the finish billed; an abort after it ends the stream with
           // the abort chunk, which carries the usage line when that line is what shows the abort.
@@ -1507,13 +1508,14 @@ export class OpenRouterProvider implements IProvider {
           readError,
         });
       }
-      if (readCutByAbort || (abortSignal?.aborted && !ended)) {
+      if (readCutByAbort || (abortSignal?.aborted && !finished)) {
         yield abortChunk('Stream aborted by caller');
         return;
       }
-      if (!ended) {
-        // No finish reason and no usage came. At [DONE] the answer is whole and
-        // its final chunk is missing; without it the body was cut.
+      if (!finished) {
+        // No finish reason came. At [DONE] the answer is whole and this is the
+        // final chunk it lacks; without it the body was cut. A usage report
+        // ends no answer: it can come while one is written.
         yield {
           id: `openrouter-final-${Date.now()}`,
           object: 'chat.completion.chunk',
@@ -1735,7 +1737,6 @@ export class OpenRouterProvider implements IProvider {
         };
       }
 
-      // An event with no choice and no usage holds nothing of the answer.
       if (!choice) {
         return {
           id: apiChunk.id, object: apiChunk.object, created: apiChunk.created,

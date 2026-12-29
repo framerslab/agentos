@@ -82,6 +82,12 @@ const PROVIDERS: Array<[name: string, create: () => IProvider, wire: Wire]> = [
   ['Ollama', () => new OllamaProvider(), OLLAMA],
 ];
 
+/** The usage a Chat Completions stream reports on an event of its own. */
+const CHAT_USAGE = sse({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } });
+/** Azure's verdict on the prompt, on an event that holds nothing of the answer. */
+const PROMPT_VERDICT = sse({ id: '', object: '', created: 0, model: '', choices: [], prompt_filter_results: [{ prompt_index: 0 }] });
+const CHAT_PROVIDERS = PROVIDERS.filter(([, , wire]) => wire === CHAT);
+
 /** The two ways a body stops. */
 const STOPS = ['the body ends', 'the connection drops'] as const;
 
@@ -172,7 +178,7 @@ describe('a stream whose body stops before the answer does', () => {
 
   it.each(PROVIDERS)('%s: an answer that had ended keeps its ending when an error comes after it', async (_name, create, wire) => {
     // A Chat Completions stream reports its usage between the two.
-    const usage = wire === CHAT ? sse({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } }) : '';
+    const usage = wire === CHAT ? CHAT_USAGE : '';
     const { chunks, thrown } = await stream(create, wire.opening + wire.half + wire.ending + usage + wire.failure, 'the body ends');
 
     expect(thrown).toBeUndefined();
@@ -180,6 +186,14 @@ describe('a stream whose body stops before the answer does', () => {
     expect(chunks.some((chunk) => chunk.error)).toBe(false);
     expect(chunks.some((chunk) => chunk.choices[0]?.finishReason === 'stop')).toBe(true);
     if (wire === CHAT) expect(chunks.filter((chunk) => chunk.usage)).toHaveLength(1);
+  });
+
+  it.each(CHAT_PROVIDERS)('%s: a usage report does not end an answer', async (_name, create, wire) => {
+    const { chunks, thrown } = await stream(create, wire.opening + wire.half + CHAT_USAGE, 'the connection drops');
+
+    expect(thrown).toBeUndefined();
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, error: { type: 'stream_truncated' } });
+    expect(chunks.filter((chunk) => chunk.usage)).toEqual([expect.objectContaining({ usage: expect.objectContaining({ totalTokens: 7 }) })]);
   });
 
   it('reports what the call used so far, where the provider has said it', async () => {
@@ -193,7 +207,6 @@ describe('a stream whose body stops before the answer does', () => {
 });
 
 describe('a Chat Completions stream that says it is done and gives no finish reason', () => {
-  const CHAT_PROVIDERS = PROVIDERS.filter(([, , wire]) => wire === CHAT);
   const CALL = { index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":1}' } };
 
   it.each(CHAT_PROVIDERS)('%s: the answer is whole', async (_name, create, wire) => {
@@ -205,8 +218,8 @@ describe('a Chat Completions stream that says it is done and gives no finish rea
     expect(chunks.at(-1)?.error).toBeUndefined();
   });
 
-  it.each(CHAT_PROVIDERS)('%s: it called the tools that came', async (_name, create) => {
-    const { chunks } = await stream(create, sse(chatChunk({ role: 'assistant', tool_calls: [CALL] }), '[DONE]'), 'the body ends');
+  it.each(CHAT_PROVIDERS)('%s: it called the tools that came, a usage report between them or not', async (_name, create) => {
+    const { chunks } = await stream(create, sse(chatChunk({ role: 'assistant', tool_calls: [CALL] })) + CHAT_USAGE + sse('[DONE]'), 'the body ends');
 
     expect(chunks.at(-1)).toMatchObject({
       isFinal: true,
@@ -222,12 +235,11 @@ describe('a Chat Completions stream that says it is done and gives no finish rea
   });
 
   it.each(CHAT_PROVIDERS)('%s: an event that holds nothing of the answer is passed over', async (_name, create, wire) => {
-    // Azure opens a stream with one: the verdict of its content filter on the prompt, and no choice.
-    const filterResults = { id: '', object: '', created: 0, model: '', choices: [], prompt_filter_results: [{ prompt_index: 0 }] };
-    const { chunks, thrown } = await stream(create, sse(filterResults) + wire.half + wire.ending + sse('[DONE]'), 'the body ends');
+    const { chunks, thrown } = await stream(create, PROMPT_VERDICT + wire.half + wire.ending + PROMPT_VERDICT + sse('[DONE]'), 'the body ends');
 
     expect(thrown).toBeUndefined();
     expect(textOf(chunks)).toBe('Half an answer');
     expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
   });
 });

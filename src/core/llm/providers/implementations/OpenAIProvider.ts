@@ -1763,9 +1763,8 @@ export class OpenAIProvider implements IProvider {
     let done = false;
     // Whether any text, refusal or tool call has gone out to the caller.
     let delivered = false;
-    // Whether a chunk held a choice, and whether a final chunk has gone out.
+    // Whether a chunk held a choice.
     let answering = false;
-    let ended = false;
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
     const reading: { failure?: Error } = {};
     // The model a chunk named, kept once one names it, for the abort and cut-off chunks this stream ends with.
@@ -1840,6 +1839,8 @@ export class OpenAIProvider implements IProvider {
         log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(data).byteLength, reason: 'json' });
         continue;
       }
+      // An event with no choice and no usage (Azure's verdict on the prompt) holds nothing of the answer.
+      if (!mapped.isFinal && mapped.choices.length === 0) continue;
       if (mapped.choices[0]) answering = true;
       if (mapped.choices[0]?.finishReason) {
         finished = true;
@@ -1866,7 +1867,6 @@ export class OpenAIProvider implements IProvider {
             isFinal: true,
           };
           pendingFinishChunk = undefined;
-          ended = true;
           yield merged;
           continue;
         }
@@ -1874,7 +1874,6 @@ export class OpenAIProvider implements IProvider {
         pendingFinishChunk = undefined;
       }
       if (mapped.isFinal && mapped.usage) usageEmitted = true;
-      if (mapped.isFinal) ended = true;
       yield mapped;
     }
 
@@ -1885,33 +1884,36 @@ export class OpenAIProvider implements IProvider {
       yield this.abortedStreamChunk(modelId, 'Stream aborted by caller', answeredModel);
       return;
     }
+    // The cost the headers reported, when no usage chunk has carried it.
+    const unreportedCost = usageEmitted ? undefined : headerUsage;
     // A refusal message whose answer never finished was cut off, an empty one
     // included: it is not a refusal the caller can rely on, so the stream ends
     // on an error.
     if (!finished && chatRefused(accumulatedRefusal.text, accumulatedRefusal.seen, accumulatedRefusal.answered)) {
-      yield failedChunk('truncated', { message: 'OpenAI chat stream ended before the refused answer finished', type: 'stream_truncated' }, headerUsage);
+      yield failedChunk('truncated', { message: 'OpenAI chat stream ended before the refused answer finished', type: 'stream_truncated' }, unreportedCost);
       return;
     }
-    // Neither a finish reason, nor usage, nor [DONE]: the body was cut (a dropped connection, a gateway that went
-    // away, a proxy's time limit), and what came is not the whole answer. A server that sends one of them and not the
-    // others still ends its answer.
-    if (!finished && !done && !ended) {
+    // Neither a finish reason nor [DONE]: the body was cut (a dropped connection, a gateway that went away, a proxy's
+    // time limit), and what came is not the whole answer. A server that sends one of the two and not the other still
+    // ends its answer. A usage report ends none: it can come while the answer is written.
+    if (!finished && !done) {
       const error = cutStreamError(`${this.servedAs?.providerId ?? 'OpenAI'} chat`, delivered, reading.failure?.message);
       // As a dropped connection does, before anything arrived: another try, or another provider, can serve it.
       if (!delivered) {
-        throw new OpenAIProviderError(error.message, 'NETWORK_ERROR', undefined, error.type, undefined, headerUsage ? { usage: headerUsage } : reading.failure);
+        throw new OpenAIProviderError(error.message, 'NETWORK_ERROR', undefined, error.type, undefined, unreportedCost ? { usage: unreportedCost } : reading.failure);
       }
-      yield failedChunk('truncated', error, headerUsage);
+      yield failedChunk('truncated', error, unreportedCost);
       return;
     }
-    if (!finished && !ended) {
+    // [DONE] with no finish reason before it: the answer is whole, and this is the final chunk it lacks.
+    if (!finished) {
       yield {
         id: `openai-final-${Date.now()}`,
         object: 'chat.completion.chunk',
         created: Math.floor(Date.now() / 1000),
         ...responseModel(answeredModel, modelId),
         choices: answering ? [doneChoice(accumulatedToolCalls.values())] : [],
-        ...(headerUsage ? { usage: headerUsage } : {}),
+        ...(unreportedCost ? { usage: unreportedCost } : {}),
         isFinal: true,
       };
       return;
@@ -1919,8 +1921,8 @@ export class OpenAIProvider implements IProvider {
     // If the stream reported its billed cost solely via the response header and emitted no SSE usage chunk,
     // attach that charge onto the retained finish-bearing chunk and emit a single terminal chunk so callers
     // see exactly one `isFinal: true` emission with finishReason, deltas, and costUSD intact.
-    if (pendingFinishChunk && !usageEmitted && headerUsage) {
-      yield { ...pendingFinishChunk, usage: headerUsage, isFinal: true };
+    if (pendingFinishChunk && unreportedCost) {
+      yield { ...pendingFinishChunk, usage: unreportedCost, isFinal: true };
     }
   }
 

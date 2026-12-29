@@ -546,6 +546,12 @@ describe('CompletionGateway.stream', () => {
     expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 2 });
   });
 
+  it('a stream that ends with nothing in it is a hop failure, which the next hop can serve', async () => {
+    const attempt = createCompletionGateway().stream(resolutionWith(async function* () { yield { isFinal: true, choices: [], usage: { promptTokens: 3, completionTokens: 0, totalTokens: 3 } }; }), [], {});
+    expect(await drain(attempt)).toEqual([]);
+    expect(await attempt.outcome).toMatchObject({ kind: 'hopFailed', retryable: true, usage: { promptTokens: 3 }, error: expect.objectContaining({ code: 'INVALID_RESPONSE' }) });
+  });
+
   it('an in-band error after content ends the attempt there and counts against the provider', async () => {
     for (let i = 0; i < 2; i++) globalLLMProviderHealth.recordFailure('openai', Object.assign(new Error('429'), { httpStatus: 429 }));
     const attempt = createCompletionGateway().stream(resolutionWith(async function* () {

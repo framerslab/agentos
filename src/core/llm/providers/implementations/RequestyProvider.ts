@@ -537,6 +537,8 @@ export class RequestyProvider implements IProvider {
     let done = false;
     let answering = false;
     let delivered = false;
+    // Usage reported before any finish reason, for the final chunk.
+    let earlyUsage: ModelUsage | undefined;
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
     const reading: { failure?: Error } = {};
 
@@ -588,6 +590,8 @@ export class RequestyProvider implements IProvider {
           }
           if (failure) throw this.inBodyError(failure, requestyUsage(apiChunk.usage));
           const mapped = this.mapApiToStreamChunkResponse(apiChunk, modelId, accumulatedToolCalls);
+          // An event with no choice and no usage (Azure's verdict on the prompt) holds nothing of the answer.
+          if (!mapped.isFinal && mapped.choices.length === 0) continue;
           if (mapped.choices.length > 0) answering = true;
           if (mapped.responseTextDelta || mapped.toolCallsDeltas?.length) delivered = true;
           // Don't break on finish_reason: with stream_options.include_usage,
@@ -604,8 +608,7 @@ export class RequestyProvider implements IProvider {
             yield { ...pendingFinal, usage: mapped.usage ?? pendingFinal.usage };
             pendingFinal = undefined;
           } else {
-            finalEmitted = true;
-            yield mapped;
+            earlyUsage = mapped.usage;
           }
         }
       }
@@ -615,13 +618,12 @@ export class RequestyProvider implements IProvider {
         return;
       }
       if (pendingFinal) {
-        // [DONE] (or end of stream) arrived without a usage-only chunk.
-        finalEmitted = true;
-        yield pendingFinal;
+        // [DONE] (or end of stream) arrived without a usage-only chunk after it.
+        yield { ...pendingFinal, usage: pendingFinal.usage ?? earlyUsage };
       } else if (!finalEmitted) {
-        // Stream ended without any finish_reason or usage chunk. At [DONE] the
-        // answer is whole and gets the terminal chunk the provider contract
-        // requires; a body that ends without it was cut.
+        // Stream ended without any finish_reason. At [DONE] the answer is whole
+        // and gets the terminal chunk the provider contract requires; a body
+        // that ends without it was cut.
         yield {
           id: `requesty-final-${Date.now()}`,
           object: 'chat.completion.chunk',
@@ -629,6 +631,7 @@ export class RequestyProvider implements IProvider {
           modelId,
           choices: done && answering ? [doneChoice(accumulatedToolCalls.values())] : [],
           ...(done ? {} : { error: cutStreamError('Requesty', delivered, reading.failure?.message) }),
+          ...(earlyUsage ? { usage: earlyUsage } : {}),
           isFinal: true,
         };
       }
@@ -873,7 +876,6 @@ export class RequestyProvider implements IProvider {
         };
       }
 
-      // An event with no choice and no usage holds nothing of the answer.
       if (!choice) {
         return {
           id: apiChunk.id, object: apiChunk.object, created: apiChunk.created,

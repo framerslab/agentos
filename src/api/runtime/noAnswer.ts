@@ -6,6 +6,12 @@
  * caller cannot tell from the model's own.
  */
 import { ProviderError } from '../../core/llm/providers/errors/ProviderError.js';
+import type { ModelCompletionResponse } from '../../core/llm/providers/IProvider.js';
+
+/** Whether a stream's chunk holds any of an answer: a choice, or a piece of one. A chunk of usage alone is a report. */
+export function holdsAnswer(chunk: ModelCompletionResponse): boolean {
+  return Boolean(chunk.choices?.length || chunk.responseTextDelta || chunk.refusalDelta || chunk.reasoningTextDelta || chunk.toolCallsDeltas?.length);
+}
 
 /**
  * The error to throw for it. Its status is the HTTP one for an unusable answer from upstream, so the call moves on to

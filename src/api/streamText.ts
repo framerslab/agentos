@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolveModelOption, resolveProvider, createProviderManager } from './model.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
-import { noAnswerError } from './runtime/noAnswer.js';
+import { holdsAnswer, noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountSource } from './observers.js';
@@ -1219,16 +1219,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // message the output cap cut off ends the step on that reason instead.
         let stepRefusalReason: string | null = null;
         stepTextSoFar = '';
-        // Whether a chunk held any of an answer: a choice, or a piece of one. A chunk of usage alone is a report.
+        // Whether any of an answer came, and whether the final chunk did, which every provider stream ends on (IProvider).
         let answered = false;
-        // Whether the final chunk came, which every provider stream ends on (IProvider).
         let ended = false;
 
         try {
           for await (const chunk of stream) {
-            answered ||= Boolean(
-              chunk.choices?.length || chunk.responseTextDelta || chunk.refusalDelta || chunk.reasoningTextDelta || chunk.toolCallsDeltas?.length,
-            );
+            answered ||= holdsAnswer(chunk);
             ended ||= chunk.isFinal === true;
             if (resolved.providerId === 'minimax' && chunk.reasoningTextDelta) {
               stepReasoningText += chunk.reasoningTextDelta;
