@@ -2032,6 +2032,7 @@ const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; envKey: string; cap
   { provider: 'bf16', envKey: 'BF16_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'] },
   { provider: 'requesty', envKey: 'REQUESTY_API_KEY', capabilities: [] },
   { provider: 'minimax', envKey: 'MINIMAX_API_KEY', capabilities: ['chat', 'tool_use', 'vision_input'] },
+  { provider: 'opper', envKey: 'OPPER_API_KEY', capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'] },
 ];
 
 /**
@@ -2060,8 +2061,8 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  *    1024 tokens of output headroom)
  * 5. Groq (`GROQ_API_KEY`), 6. Together (`TOGETHER_API_KEY`), 7. Mistral
  *    (`MISTRAL_API_KEY`), 8. xAI (`XAI_API_KEY`), 9. Venice (`VENICE_API_KEY`),
- *    10. bf16 (`BF16_API_KEY`), 11. Requesty (`REQUESTY_API_KEY`) and 12. MiniMax (`MINIMAX_API_KEY`), each
- *    on its provider's default text model in {@link PROVIDER_DEFAULTS}
+ *    10. bf16 (`BF16_API_KEY`), 11. Requesty (`REQUESTY_API_KEY`), 12. MiniMax (`MINIMAX_API_KEY`) and
+ *    13. Opper (`OPPER_API_KEY`), each on its provider's default text model in {@link PROVIDER_DEFAULTS}
  *
  * The providers configured by a base URL or a binary on `PATH` (Ollama,
  * LiteLLM, the Claude Code and Gemini CLI bridges) are not keyed and are left
@@ -2084,7 +2085,7 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
  * // => [{ provider: 'openai', model: 'gpt-6.3-astra' }, { provider: 'openrouter', model: 'openai/gpt-6.3-astra', effort: 'low' }, ...]
- * // A leg on a GPT-6 default (Requesty's) carries `effort: 'low'` and `maxTokensHeadroom: 1024`.
+ * // A leg on a GPT-6 default (Requesty's, Opper's) carries `effort: 'low'` and `maxTokensHeadroom: 1024`.
  * ```
  */
 export function buildFallbackChain(
@@ -2131,8 +2132,9 @@ export function buildFallbackChain(
     });
   }
   // The other keyed text providers, in auto-detection order, each on its
-  // provider's default text model. Requesty's is a GPT-6 model, whose reasoning
-  // shares the caller's budget, so its leg is bounded as the ones above are.
+  // provider's default text model. Requesty's and Opper's are GPT-6 models, whose
+  // reasoning shares the caller's budget, so their legs are bounded as the ones
+  // above are.
   for (const { provider, envKey } of KEYED_FALLBACK_TAIL) {
     const model = PROVIDER_DEFAULTS[provider]?.text;
     if (!process.env[envKey] || excludeProvider === provider || !model) continue;

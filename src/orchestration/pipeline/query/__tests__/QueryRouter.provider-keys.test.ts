@@ -204,6 +204,20 @@ describe('QueryRouter credentials per route', () => {
     expect(embeddingProviders).toEqual(embedding ? [embedding] : []);
   });
 
+  it.each([
+    ['REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'minimax'],
+    ['OPPER_API_KEY', 'MINIMAX_API_KEY', 'minimax'],
+    ['REQUESTY_API_KEY', 'OPENROUTER_API_KEY', 'openrouter'],
+  ])('keeps the provider an environment ran on when %s is set beside %s', async (added, before, provider) => {
+    vi.stubEnv(added, 'test-added-key');
+    vi.stubEnv(before, 'test-key-before');
+    const { QueryRouter, mockGenerateText } = await loadRouter();
+
+    await routeOnce(QueryRouter);
+
+    for (const call of callsOf(mockGenerateText)) expect(call).toMatchObject({ provider, apiKey: 'test-key-before' });
+  });
+
   it("defaults the classifier and the plain tiers to Claude Haiku 5.5 and the deep tiers to Claude Sonnet 5.5 when Anthropic's key is the only one set", async () => {
     vi.stubEnv('ANTHROPIC_API_KEY', 'test-anthropic-key');
     // The defaults are read from the environment when the module loads.
@@ -397,6 +411,38 @@ describe('QueryRouter credentials per route', () => {
 
     expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey: 'test-inline-key' }]);
     expect(embeddingBaseUrls).toEqual(['https://gateway.example/v1']);
+  });
+
+  it.each([
+    ['its URL alone', { provider: 'openai', baseUrl: 'https://gateway.example/v1' }, 'test-openai-key'],
+    ['its own key with it', { provider: 'openai', apiKey: 'test-default-key', baseUrl: 'https://gateway.example/v1' }, 'test-default-key'],
+  ])("sends embeddings and calls to the gateway of a global default that names OpenAI, by %s", async (_what, def, apiKey) => {
+    vi.stubEnv('OPENAI_API_KEY', 'test-openai-key');
+    const { QueryRouter, mockGenerateText } = await loadRouter();
+    const { setDefaultProvider } = await import('../../../../api/runtime/global-default.js');
+    setDefaultProvider(def);
+
+    await routeOnce(QueryRouter, { ...OPENAI_ROUTE, embeddingProvider: 'openai' });
+
+    for (const call of callsOf(mockGenerateText)) expect(call).toMatchObject({ apiKey, baseUrl: 'https://gateway.example/v1' });
+    expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey }]);
+    expect(embeddingBaseUrls).toEqual(['https://gateway.example/v1']);
+  });
+
+  it('takes nothing for embeddings from a global default that names another provider, or none', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'test-openai-key');
+    const { QueryRouter } = await loadRouter();
+    const { setDefaultProvider } = await import('../../../../api/runtime/global-default.js');
+    for (const def of [{ provider: 'anthropic', apiKey: 'k', baseUrl: 'https://gateway.example' }, { apiKey: 'k', baseUrl: 'https://gateway.example' }]) {
+      embeddingProviders.length = 0;
+      embeddingBaseUrls.length = 0;
+      setDefaultProvider(def);
+
+      await new QueryRouter({ knowledgeCorpus: ['/fake/docs'], embeddingProvider: 'openai', graphEnabled: false, deepResearchEnabled: false }).init();
+
+      expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey: 'test-openai-key' }]);
+      expect(embeddingBaseUrls).toEqual([undefined]);
+    }
   });
 
   it('embeds on the Ollama OLLAMA_BASE_URL names, with no key', async () => {

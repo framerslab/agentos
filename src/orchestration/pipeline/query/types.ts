@@ -810,12 +810,11 @@ export const DEFAULT_STRATEGY_CONFIG: Required<Omit<QueryRouterStrategyConfig, '
  * source of 401s — the provider would be `openrouter` while the resolved api
  * key was the OpenAI one).
  *
- * Requesty, MiniMax and Opper come last, in the order `generateText`'s
- * auto-detection has them, so a setup with any other key keeps the provider it
- * detects.
+ * A provider this list learns goes to its end (Requesty and Opper were the
+ * last), so a setup with any key read before keeps the provider it detected.
  */
 const DETECTION_ORDER: readonly ProviderId[] = [
-  'openai', 'anthropic', 'gemini', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'openrouter', 'requesty', 'minimax', 'opper',
+  'openai', 'anthropic', 'gemini', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'openrouter', 'minimax', 'requesty', 'opper',
 ];
 
 /**

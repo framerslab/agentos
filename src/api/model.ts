@@ -129,6 +129,24 @@ export function resolveBaseUrl(providerId: string, inline: string | undefined, d
 }
 
 /**
+ * The key and the base URL the host configured for a provider, as the pair they
+ * are: the global default's when it names the provider, each else the
+ * provider's own variable. A default that names no provider lends neither here,
+ * as on a media call: its key may be another vendor's.
+ *
+ * @param providerId - A provider id such as `'openai'`.
+ * @returns The key and the URL; either is left out when nothing sets it.
+ */
+export function hostCredentials(providerId: string): { apiKey?: string; baseUrl?: string } {
+  const def = getDefaultProvider();
+  const own = def?.provider === providerId ? def : undefined;
+  const keyVar = ENV_KEY_MAP[providerId];
+  const apiKey = own?.apiKey ?? (keyVar ? process.env[keyVar] : undefined);
+  const baseUrl = resolveBaseUrl(providerId, undefined, own?.baseUrl);
+  return { ...(apiKey ? { apiKey } : {}), ...(baseUrl !== undefined ? { baseUrl } : {}) };
+}
+
+/**
  * The value of every provider key variable that is set and the credentials in
  * every provider URL variable that is set, for a call's redaction list: a
  * failover hop resolved at call time reads its key and URL from them.

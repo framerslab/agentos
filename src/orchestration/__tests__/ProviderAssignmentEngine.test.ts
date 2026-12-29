@@ -182,6 +182,23 @@ describe('ProviderAssignmentEngine', () => {
     });
   });
 
+  describe('the first choice of a step', () => {
+    // Each pair: a provider the orders learned later, and one a step ran on before.
+    it.each([
+      ['requesty', 'minimax'],
+      ['opper', 'ollama'],
+      ['claude-code-cli', 'ollama'],
+      ['gemini-cli', 'minimax'],
+    ])('is not moved by %s: a step beside %s stays there', (learned, before) => {
+      for (const strategy of ['best', 'cheapest', 'balanced'] as const) {
+        for (const complexity of [0.1, 0.5, 0.9]) {
+          const [assignment] = new ProviderAssignmentEngine([learned, before]).assign([makeGmiNode('only', complexity)], { strategy });
+          expect(assignment!.provider, `${strategy} at ${complexity}`).toBe(before);
+        }
+      }
+    });
+  });
+
   describe('availability check', () => {
     it('reports missing providers', () => {
       const engine = new ProviderAssignmentEngine(['openai']);

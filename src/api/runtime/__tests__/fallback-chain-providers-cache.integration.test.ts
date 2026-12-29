@@ -24,14 +24,15 @@ import { XAIProvider } from '../../../core/llm/providers/implementations/XAIProv
 import { VeniceProvider } from '../../../core/llm/providers/implementations/VeniceProvider.js';
 import { BF16Provider } from '../../../core/llm/providers/implementations/BF16Provider.js';
 import { MiniMaxProvider } from '../../../core/llm/providers/implementations/MiniMaxProvider.js';
+import { OpperProvider } from '../../../core/llm/providers/implementations/OpperProvider.js';
 
 type Json = Record<string, any>;
 
 /** Every variable that configures a leg of the automatic chain, cleared so only what a test sets is configured. */
 const CHAIN_VARIABLES = [
   'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
-  'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY',
-  'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'OPENROUTER_BASE_URL', 'REQUESTY_BASE_URL', 'MINIMAX_BASE_URL',
+  'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY',
+  'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'OPENROUTER_BASE_URL', 'REQUESTY_BASE_URL', 'MINIMAX_BASE_URL', 'OPPER_BASE_URL',
   'AGENTOS_ANTHROPIC_AUTO_CACHE',
 ];
 
@@ -45,6 +46,7 @@ const TAIL = [
   ['bf16', 'BF16_API_KEY', 'deepseek/deepseek-v4.1-flash-uncensored', 'api.bf16.ai'],
   ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-6.2-sol', 'router.requesty.ai'],
   ['minimax', 'MINIMAX_API_KEY', 'MiniMax-M3.1-Flash', 'api.minimax.io'],
+  ['opper', 'OPPER_API_KEY', 'gpt-6.2-sol', 'api.opper.ai'],
 ] as const;
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -170,9 +172,10 @@ describe('a failed call is retried on the other providers whose keys are in the 
       ...TAIL.map(([provider, , model]) => `${provider}:${model}`),
     ]);
     expect(buildFallbackChain('groq').map((entry) => entry.provider)).not.toContain('groq');
-    // The one tail leg on a GPT-6 model reasons inside the caller's budget, so it is bounded and gets room.
-    expect(buildFallbackChain().filter((entry) => entry.maxTokensHeadroom !== undefined).map((entry) => entry.provider)).toEqual(['anthropic', 'gemini', 'requesty']);
+    // The two tail legs on a GPT-6 model reason inside the caller's budget, so they are bounded and get room.
+    expect(buildFallbackChain().filter((entry) => entry.maxTokensHeadroom !== undefined).map((entry) => entry.provider)).toEqual(['anthropic', 'gemini', 'requesty', 'opper']);
     expect(buildFallbackChain().find((entry) => entry.provider === 'requesty')).toEqual({ provider: 'requesty', model: 'openai/gpt-6.2-sol', effort: 'low', maxTokensHeadroom: 1024 });
+    expect(buildFallbackChain().find((entry) => entry.provider === 'opper')).toEqual({ provider: 'opper', model: 'gpt-6.2-sol', effort: 'low', maxTokensHeadroom: 1024 });
   });
 });
 
@@ -205,6 +208,7 @@ describe('a keyed leg that cannot serve the call', () => {
     ['venice', VeniceProvider],
     ['bf16', BF16Provider],
     ['minimax', MiniMaxProvider],
+    ['opper', OpperProvider],
   ] as const)("holds each tail leg's capabilities to what %s publishes for its default text model", async (providerId, Provider) => {
     route();
     const provider = new Provider();

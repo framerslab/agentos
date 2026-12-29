@@ -7,7 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { PROVIDER_ROWS, fromProviderRows, providerRow, providersWhere } from '../provider-rows.js';
+import { PROVIDER_ROWS, fromProviderRows, providerRow, providersWhere, type ProviderRow } from '../provider-rows.js';
 import { providerEnvVars } from '../../../../api/model.js';
 import { PROVIDER_DEFAULTS } from '../../../../api/runtime/provider-defaults.js';
 
@@ -40,6 +40,35 @@ describe('the provider rows', () => {
       expect(PROVIDER_DEFAULTS[id], id).toEqual('models' in row ? row.models : undefined);
     }
     expect(Object.keys(fromProviderRows((row) => row.models)).sort()).toEqual(Object.keys(PROVIDER_DEFAULTS).sort());
+  });
+
+  // Written out, not read back from a list built from the rows: a changed key, address or default model is a change a
+  // host sees, and fails here until it is written here too.
+  it('hold what a host relies on for each text provider', () => {
+    const text = Object.fromEntries(
+      Object.entries(PROVIDER_ROWS as Record<string, ProviderRow>).flatMap(([id, row]) =>
+        row.models?.text ? [[id, [row.keyVar, row.urlVar, row.models.text, row.models.cheap, row.models.embedding]]] : [],
+      ),
+    );
+
+    expect(text).toEqual({
+      minimax: ['MINIMAX_API_KEY', 'MINIMAX_BASE_URL', 'MiniMax-M3.1-Flash', 'MiniMax-M3.1-Flash', undefined],
+      openai: ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'gpt-6.3-astra', 'gpt-6-luna', 'text-embedding-3-small'],
+      anthropic: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'claude-sonnet-5-5', 'claude-haiku-5-5', undefined],
+      ollama: [undefined, 'OLLAMA_BASE_URL', 'llama3.2', 'llama3.2', 'nomic-embed-text'],
+      openrouter: ['OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL', 'openai/gpt-6-luna', 'openai/gpt-6-luna', undefined],
+      requesty: ['REQUESTY_API_KEY', 'REQUESTY_BASE_URL', 'openai/gpt-6.2-sol', 'openai/gpt-6-luna', undefined],
+      opper: ['OPPER_API_KEY', 'OPPER_BASE_URL', 'gpt-6.2-sol', 'gpt-6-luna', undefined],
+      gemini: ['GEMINI_API_KEY', undefined, 'gemini-3.8-flash', 'gemini-3.5-flash-lite', undefined],
+      'claude-code-cli': [undefined, undefined, 'claude-sonnet-5-5', 'claude-haiku-5-5', undefined],
+      'gemini-cli': [undefined, undefined, 'gemini-3.5-flash', 'gemini-3.5-flash-lite', undefined],
+      groq: ['GROQ_API_KEY', undefined, 'llama-3.3-70b-versatile', 'gemma2-9b-it', undefined],
+      together: ['TOGETHER_API_KEY', undefined, 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', undefined],
+      mistral: ['MISTRAL_API_KEY', undefined, 'mistral-large-latest', 'mistral-small-latest', undefined],
+      xai: ['XAI_API_KEY', undefined, 'grok-4.20-0309-non-reasoning', 'grok-4.3', undefined],
+      venice: ['VENICE_API_KEY', undefined, 'z-ai-glm-5-3-flash', 'z-ai-glm-5-3-flash', undefined],
+      bf16: ['BF16_API_KEY', undefined, 'deepseek/deepseek-v4.1-flash-uncensored', 'qwen/qwen4-35b-a3b-uncensored', undefined],
+    });
   });
 
   it('give a text provider a cheap model beside its default one', () => {
