@@ -46,6 +46,8 @@ export class MiniMaxProvider extends OpenAIProvider {
       defaultModelId: config.defaultModelId ?? CURRENT_MODELS[0],
       // The strategy is always given, so the inherited initialize never reads the OpenAI variable.
       keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('minimax').strategy ?? 'round-robin' },
+      // The transport's log events and its error for a pool with no key left name this provider, not `openai`.
+      servedAs: { providerId: 'minimax' },
     });
   }
 
