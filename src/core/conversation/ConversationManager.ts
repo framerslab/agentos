@@ -360,14 +360,13 @@ export class ConversationManager {
    * @throws {GMIError} `PERMISSION_DENIED` when the conversation belongs to another user.
    */
   public async assertConversationAccess(conversationId: string, userId: string): Promise<void> {
-    this.ensureInitialized();
     if (this.sharedConversationsAllowed) return;
     const active = this.activeConversations.get(conversationId);
     if (active) {
       this.assertCallerOwns(active.userId, userId);
       return;
     }
-    if (!this.config.persistenceEnabled || !this.storageAdapter) return;
+    if (!this.config?.persistenceEnabled || !this.storageAdapter) return;
     const row = await this.storageAdapter.get<{ user_id: string | null }>(
       `SELECT user_id FROM ${this.tables.conversations} WHERE id = ?`,
       [conversationId],
@@ -377,8 +376,7 @@ export class ConversationManager {
 
   private assertCallerOwns(owner: string | null | undefined, userId: string | undefined): void {
     if (userId === undefined || this.sharedConversationsAllowed) return;
-    // A blank id is the configured default user, as it is on a conversation it starts.
-    if (!isOwner(owner, userId || this.config.defaultConversationContextConfig?.userId)) throw notTheOwner('conversation');
+    if (!isOwner(owner, userId)) throw notTheOwner('conversation');
   }
 
   /**

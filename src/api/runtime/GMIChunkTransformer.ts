@@ -20,6 +20,7 @@ import {
 } from '../types/AgentOSResponse';
 import type { AgentOSInput } from '../types/AgentOSInput';
 import type { ConversationContext } from '../../core/conversation/ConversationContext';
+import { conversationFor } from '../../core/conversation/conversationOwner.js';
 import type {
   IGMI,
   GMITurnInput,
@@ -274,7 +275,11 @@ export class GMIChunkTransformer {
         {
           ...finalResponseFieldsOf(gmiOutput),
           ...memoryRecallFieldOf(gmiOutput, streamContext),
-          updatedConversationContext: conversationContext.toJSON(),
+          updatedConversationContext: conversationFor(
+            conversationContext,
+            streamContext.userId,
+            this.dependencies.conversationManager?.sharedConversationsAllowed,
+          ),
           activePersonaDetails: snapshotPersonaDetails(gmi.getPersona?.()),
         },
       );

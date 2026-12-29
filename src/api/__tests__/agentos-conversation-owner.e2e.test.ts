@@ -13,7 +13,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
 
-const requests = vi.hoisted(() => [] as string[]);
+const { requests, model } = vi.hoisted(() => ({
+  requests: [] as string[],
+  /** Set, the next streamed call waits for it. */
+  model: { hold: undefined as Promise<void> | undefined },
+}));
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', () => {
   const base = { id: 'stub', object: 'chat.completion.chunk', created: 0 };
   class OpenAIProvider {
@@ -26,6 +30,9 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', () => {
     }
     async *generateCompletionStream(modelId: string, messages: unknown) {
       requests.push(JSON.stringify(messages));
+      const hold = model.hold;
+      model.hold = undefined;
+      await hold;
       yield { ...base, modelId, choices: [], responseTextDelta: 'Noted.' };
       yield { ...base, modelId, isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: 'Noted.' }, finishReason: 'stop' }] };
     }
@@ -65,7 +72,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function boot(options: { shared?: boolean; stored?: boolean; guard?: IGuardrailService } = {}): Promise<AgentOS> {
+async function boot(options: { shared?: boolean; stored?: boolean; guard?: IGuardrailService; defaultUser?: string } = {}): Promise<AgentOS> {
   const base = await createAgentOSConfig();
   const storageAdapter = options.stored
     ? await resolveStorageAdapter({ filePath: path.join(dir, 'one.sqlite'), priority: ['better-sqlite3', 'sqljs'], quiet: true })
@@ -74,7 +81,7 @@ async function boot(options: { shared?: boolean; stored?: boolean; guard?: IGuar
     modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'test' } }] },
     turnPlanning: { enabled: false },
     personas: [persona, other],
-    conversationManagerConfig: { ...base.conversationManagerConfig, persistenceEnabled: Boolean(storageAdapter), ...(options.shared ? { allowSharedConversations: true } : {}) },
+    conversationManagerConfig: { ...base.conversationManagerConfig, persistenceEnabled: Boolean(storageAdapter), ...(options.shared ? { allowSharedConversations: true } : {}), ...(options.defaultUser ? { defaultConversationContextConfig: { userId: options.defaultUser } } : {}) },
     orchestratorConfig: { ...base.orchestratorConfig, enableConversationalPersistence: true },
     ...(options.guard ? { guardrailService: options.guard } : {}),
     ...(storageAdapter ? { storageAdapter } : {}),
@@ -92,7 +99,9 @@ const errorsOf = (chunks: AgentOSResponse[]) => chunks.filter((c): c is AgentOSE
 
 /** One served turn. */
 async function served(runtime: AgentOS, input: Record<string, unknown>): Promise<void> {
-  expect(errorsOf(await send(runtime, input)).map((e) => e.message)).toEqual([]);
+  const chunks = await send(runtime, input);
+  expect(errorsOf(chunks).map((e) => e.message)).toEqual([]);
+  expect(chunks.at(-1)).toMatchObject({ type: AgentOSResponseChunkType.FINAL_RESPONSE, finalResponseText: 'Noted.' });
 }
 
 /** One refused turn: a single final error chunk that names nobody, and no provider call. */
@@ -130,11 +139,23 @@ describe("another user's conversation on the full runtime", () => {
     expect(requests.at(-1)).not.toContain(SECRET);
   });
 
-  it('is refused as the target of a workflow, and nobody else starts a conversation under a live session\'s id', async () => {
+  it('is refused as the target of a workflow', async () => {
     const runtime = await boot();
     await served(runtime, aliceTurn);
     await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-2', workflowRequest: { definitionId: 'any', conversationId: 'c-1' } });
-    await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 's-one' });
+  });
+
+  it('is refused to a caller with no user id, whatever default user the host set', async () => {
+    const runtime = await boot({ defaultUser: 'alice' });
+    await served(runtime, aliceTurn);
+    await refused(runtime, { userId: '', sessionId: 's-two', conversationId: 'c-1' });
+  });
+
+  it('does not take a session and a conversation of the same id for one', async () => {
+    const runtime = await boot();
+    await served(runtime, { userId: 'alice', sessionId: '7', conversationId: '70' });
+    await served(runtime, { userId: 'bob', sessionId: '8', conversationId: '7' });
+    await served(runtime, { userId: 'alice', sessionId: '7', conversationId: '70' });
   });
 
   it('is refused after a restart, from the stored owner', async () => {
@@ -146,7 +167,6 @@ describe("another user's conversation on the full runtime", () => {
     const second = await boot({ stored: true });
     await refused(second, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
     await refused(second, { userId: 'bob', sessionId: 's-3' });
-    await refused(second, { userId: 'bob', sessionId: 's-3', conversationId: 'c-2' });
     await served(second, { ...aliceTurn, textInput: 'What is it?' });
     expect(requests.at(-1)).toContain(SECRET);
   });
@@ -232,6 +252,20 @@ describe('a conversation with no single owner', () => {
     const third = await boot({ stored: true });
     await refused(third, { userId: 'bob', sessionId: 's-two', conversationId: 'c-1' });
     await served(third, { ...aliceTurn, textInput: 'Still here.' });
+  });
+
+  it('comes back to no turn a visitor left running once somebody has signed in to it', async () => {
+    const runtime = await boot();
+    await served(runtime, { ...aliceTurn, userId: 'guest', textInput: 'Hello.' });
+    let release!: () => void;
+    model.hold = new Promise<void>((resolve) => { release = resolve; });
+    const visitor = send(runtime, { ...aliceTurn, userId: 'guest', textInput: 'Still a visitor.' });
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    await served(runtime, { ...aliceTurn, sessionId: 's-signed-in' });
+    release();
+    const chunks = await visitor;
+    expect(errorsOf(chunks)).toEqual([]);
+    expect(JSON.stringify(chunks)).not.toContain(SECRET);
   });
 
   it('loaded by the manager for a named user is theirs at once', async () => {

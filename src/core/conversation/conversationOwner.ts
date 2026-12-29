@@ -28,3 +28,15 @@ export function isOwner(owner: string | null | undefined, caller: string | null 
 export function notTheOwner(kind: 'conversation' | 'session'): GMIError {
   return new GMIError(`This ${kind} belongs to another user.`, GMIErrorCode.PERMISSION_DENIED, { kind });
 }
+
+/**
+ * What a turn hands back of its conversation: nothing once somebody else owns it, as when a visitor's turn still runs
+ * while the person who signed in goes on in the same conversation.
+ */
+export function conversationFor<T>(
+  context: { userId?: string; toJSON(): T } | undefined,
+  userId: string | undefined,
+  shared = false,
+): T | undefined {
+  return context && (shared || isOwner(context.userId, userId)) ? context.toJSON() : undefined;
+}

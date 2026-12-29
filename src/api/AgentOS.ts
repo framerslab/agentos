@@ -117,6 +117,7 @@ import {
 } from '../core/streaming/StreamingManager';
 // IStreamClient and StreamClientId reserved for streaming integration
 import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
+import { isOwner } from '../core/conversation/conversationOwner.js';
 import { uuidv4 } from '../core/utils/uuid.js';
 import { ILogger } from '../core/logging/ILogger';
 import { createLogger, moduleLogger } from '../core/logging/loggerFactory';
@@ -1822,11 +1823,14 @@ export class AgentOS implements IAgentOS {
    */
   private async snapshotGuardrailConversation(
     conversationKey: string,
+    userId: string | undefined,
   ): Promise<{ recentHistory: ReadonlyArray<{ role: string; content: string }>; lastUserMessage?: string }> {
     if (!this.conversationManager || !conversationKey) return { recentHistory: [] };
     try {
       const ctx = await this.conversationManager.getConversation(conversationKey);
       if (!ctx || typeof ctx.getAllMessages !== 'function') return { recentHistory: [] };
+      // Asked again here: another user can have opened the conversation since the request was let in.
+      if (!this.conversationManager.sharedConversationsAllowed && !isOwner(ctx.userId, userId)) return { recentHistory: [] };
       const out: Array<{ role: string; content: string }> = [];
       for (const msg of ctx.getAllMessages()) {
         if (msg.role !== MessageRole.USER && msg.role !== MessageRole.ASSISTANT) continue;
@@ -2491,7 +2495,7 @@ export class AgentOS implements IAgentOS {
       const userMessage = typeof orchestratorInput.textInput === 'string' ? orchestratorInput.textInput : '';
       // Snapshot prior history BEFORE orchestration starts so it excludes the current turn and draft reply.
       const priorSnapshot = emitGuardrailMemory
-        ? await this.snapshotGuardrailConversation(conversationKey)
+        ? await this.snapshotGuardrailConversation(conversationKey, orchestratorInput.userId)
         : { recentHistory: [] };
       const requestStructured =
         Boolean(structuredSpec) ||
@@ -2824,7 +2828,7 @@ export class AgentOS implements IAgentOS {
       const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
       // Snapshot prior history BEFORE orchestrateToolResults runs so it excludes the reply being judged.
       const continuationSnapshot = continuationServices.length > 0
-        ? await this.snapshotGuardrailConversation(continuationKey)
+        ? await this.snapshotGuardrailConversation(continuationKey, identity?.userId)
         : { recentHistory: [] };
 
       // This call is `async Promise<void>`; it triggers the orchestrator to process the tool result(s)
@@ -3119,7 +3123,7 @@ export class AgentOS implements IAgentOS {
       const resumeServices = this.getActiveGuardrailServices();
       // Snapshot prior history BEFORE orchestrateResumedToolResults starts so it excludes the reply being judged.
       const resumeSnapshot = resumeServices.length > 0
-        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId)
+        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId, pendingRequest.userId)
         : { recentHistory: [] };
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeHold = this.holdsOutputUntilFinal();

@@ -823,16 +823,9 @@ export class GMIManager {
    * @throws {GMIError} `PERMISSION_DENIED`, naming neither user.
    */
   public async assertSessionAccess(userId: string, sessionId: string, conversationId?: string): Promise<void> {
-    this.ensureInitialized();
     this.assertGMIServes(this.liveGMIOf(sessionId), userId);
-    // A session's own conversation has the session's id, so nobody else starts one under the id of a live session.
-    if (conversationId) this.assertGMIServes(this.liveGMIOf(conversationId), userId);
+    // Session ids and conversation ids are not compared with each other: a host may number each on its own.
     await this.conversationManager.assertConversationAccess(conversationId || sessionId, userId);
-    // A session with no GMI is known by the conversation kept under its own id, so a turn that names a conversation of
-    // its own cannot take the session over while its GMI is away.
-    if (conversationId && conversationId !== sessionId && !this.liveGMIOf(sessionId)) {
-      await this.conversationManager.assertConversationAccess(sessionId, userId);
-    }
   }
 
   private liveGMIOf(sessionId: string): IGMI | undefined {
