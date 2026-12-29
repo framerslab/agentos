@@ -392,7 +392,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:pii-redaction',
       heading: 'How do I redact PII from agent conversations?',
       content:
-        "Install the @framers/agentos-ext-pii-redaction guardrail pack, or use the pii-redaction skill. Automatically detects and redacts names, emails, phone numbers, SSNs, credit cards, and addresses. Can be applied as a guardrail pre-filter or post-filter.",
+        "Install @framers/agentos-ext-pii-redaction and register it when the runtime is created; installed but not registered, it redacts nothing. import { createPiiRedactionGuardrail } from '@framers/agentos-ext-pii-redaction'; AgentOS.create({ extensionManifest: { packs: [{ factory: () => createPiiRedactionGuardrail(), enabled: true }] } }). With no options it covers names, emails, phone numbers, SSNs and credit cards, in the user's messages and in the replies; guardrailScope: 'input' or 'output' keeps it to one of the two. Street addresses are found only when entityTypes names STREET_ADDRESS, and an entityTypes list replaces the default one, so list every type you want.",
       category: 'faq',
     },
     // ── HITL (human-in-the-loop) knowledge ───────────────────────────────
