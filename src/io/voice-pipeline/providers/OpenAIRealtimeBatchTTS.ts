@@ -237,7 +237,8 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
    * @returns The clip, with `spoken` holding the model's transcript and its verdict. `spoken.verdict.match` is false,
    *   with `ratio` from 0.5 up, for a clip that reads part of the text, and false with `ratioIsFloor` for a text of
    *   more than a thousand words that was read with a difference near its start and another near its end.
-   * @throws {VoicePipelineError} When the text has no words, no key is configured, no session opens (every key refused,
+   * @throws {VoicePipelineError} When the text has no words, no key is configured, `signal` was aborted before the
+   *   call, no session opens (every key refused,
    *   a timeout), the connection is lost before the reply ends, the reply fails or ends with no audio, no transcript
    *   comes, the transcript shares under half of the text's words, or the encoder fails. What OpenAI refused, at the
    *   setup or in the reply, keeps its class: `quota` for a throttle or a spent quota, `auth` for a bad key, `service`
@@ -252,6 +253,9 @@ export class OpenAIRealtimeBatchTTS implements IBatchTTS, HealthyProvider {
     }
     // With no key the upgrade would go out unauthenticated and come back 401: refused here, before any socket opens.
     if (!this.canAuthenticate) throw this.failure('OpenAI Realtime TTS has no api key available', 'auth', false);
+    // A call its caller has already given up opens no session and pays for no speech. A session that is open reads
+    // its reply to the end, within `responseTimeoutMs`: `signal` is not watched after this point.
+    if (config?.signal?.aborted) throw this.failure('OpenAI Realtime TTS call was cancelled before it began', 'unknown', false);
 
     const voice = openAIRealtimeVoiceFor(config?.voice);
     const speed = openAIRealtimeSpeed(config?.speed ?? config?.expressiveness?.speed);

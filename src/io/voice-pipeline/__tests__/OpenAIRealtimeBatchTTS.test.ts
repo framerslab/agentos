@@ -443,6 +443,16 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
       expect((failure as VoicePipelineError).message).toBe('OpenAI Realtime TTS has no api key available');
     });
 
+    it('opens no session for a call that was cancelled before it began', async () => {
+      const { tts, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' });
+
+      const failure = await failureOf(tts.synthesize('Hello there.', { signal: AbortSignal.abort() }));
+
+      expect(failure).toBeInstanceOf(VoicePipelineError);
+      expect(failure).toMatchObject({ errorClass: 'unknown', retryable: false });
+      expect(sockets).toHaveLength(0);
+    });
+
     it('lets a batch chain move on to its next provider', async () => {
       const { tts } = scripted({ frames: FRAMES, transcript: 'I cannot help with that request.' });
       const next: IBatchTTS = {
