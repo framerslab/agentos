@@ -50,6 +50,7 @@ import type {
   MessageContent,
   MessageContentBlock,
 } from '../types.js';
+import { headerValue } from '../webhookSignatures.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
 import type { RetryConfig } from './BaseChannelAdapter.js';
 
@@ -545,20 +546,6 @@ function sortedParamsString(params: Record<string, unknown>): string {
     }
   }
   return out;
-}
-
-/** Case-insensitive single-header lookup; for array-valued headers, takes the first. */
-function headerValue(
-  headers: Record<string, string | string[] | undefined>,
-  name: string,
-): string | undefined {
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() !== name) continue;
-    if (typeof v === 'string') return v;
-    // Node/Express surface duplicated headers as arrays — use the first value.
-    if (Array.isArray(v) && typeof v[0] === 'string') return v[0];
-  }
-  return undefined;
 }
 
 /** Comma-join the present values of several signature headers into one candidate list. */

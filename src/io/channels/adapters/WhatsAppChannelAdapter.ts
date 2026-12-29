@@ -10,7 +10,8 @@
  *
  * In both modes, the adapter requires a webhook endpoint to be configured
  * externally (e.g., an Express/Fastify route) that forwards incoming HTTP
- * requests to {@link handleIncomingWebhook}.
+ * requests to {@link handleIncomingWebhook}, with their headers. A request that
+ * Twilio or Meta did not sign is dropped.
  *
  * **Dependencies**: For Twilio mode, requires the `twilio` package. For
  * Cloud API mode, no external dependencies are needed (uses native fetch).
@@ -27,6 +28,7 @@
  *     accountSid: 'ACXXXXXXX',
  *     authToken: 'TWILIO_AUTH_TOKEN',
  *     phoneNumber: '+14155238886',
+ *     webhookUrl: 'https://your-host.example/whatsapp',
  *   },
  * });
  *
@@ -39,6 +41,7 @@
  *     businessApiToken: 'WHATSAPP_BUSINESS_TOKEN',
  *     phoneNumberId: '1234567890',
  *     verifyToken: 'MY_VERIFY_TOKEN',
+ *     appSecret: 'META_APP_SECRET',
  *   },
  * });
  * ```
@@ -55,6 +58,7 @@ import type {
   MessageContent,
   MessageContentBlock,
 } from '../types.js';
+import { headerValue, signedByMeta, signedByTwilio, type WebhookRequest } from '../webhookSignatures.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
 
 // ============================================================================
@@ -73,6 +77,8 @@ export interface WhatsAppAuthParams extends Record<string, string | undefined> {
   authToken?: string;
   /** Twilio WhatsApp-enabled phone number (e.g., 'whatsapp:+14155238886'). */
   phoneNumber?: string;
+  /** The public address Twilio posts inbound messages to, as the Twilio console has it. Twilio signs it. */
+  webhookUrl?: string;
 
   // Cloud API (Meta) specific
   /** WhatsApp Business API access token. If provided, overrides credential. */
@@ -83,6 +89,14 @@ export interface WhatsAppAuthParams extends Record<string, string | undefined> {
   apiVersion?: string;
   /** Verify token for webhook validation. */
   verifyToken?: string;
+  /** The Meta app's secret, which signs every webhook. Without it, inbound messages are dropped. */
+  appSecret?: string;
+
+  /**
+   * Set to the string `'false'` to take webhooks without checking who sent them, for a host behind something that has
+   * checked them already.
+   */
+  verifySignature?: string;
 }
 
 // ============================================================================
@@ -94,7 +108,7 @@ export interface WhatsAppAuthParams extends Record<string, string | undefined> {
  *
  * This adapter does NOT start its own HTTP server. Instead, the host
  * application must configure a webhook route and call
- * {@link handleIncomingWebhook} with the raw request body.
+ * {@link handleIncomingWebhook} with the request's body and headers.
  *
  * Capabilities: text, images, video, audio, voice_notes, documents,
  * reactions, buttons, group_chat.
@@ -128,6 +142,12 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
   private graphApiVersion = 'v21.0';
   private verifyToken: string | undefined;
 
+  /** What an inbound webhook is checked against. */
+  private twilioAuthToken: string | undefined;
+  private webhookUrl: string | undefined;
+  private appSecret: string | undefined;
+  private verifySignatureEnabled = true;
+
   // ── Abstract hook implementations ──
 
   protected async doConnect(
@@ -135,6 +155,12 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
   ): Promise<void> {
     const params = auth.params ?? ({} as WhatsAppAuthParams);
     this.provider = (params.provider as 'twilio' | 'cloud-api') ?? 'twilio';
+    this.webhookUrl = params.webhookUrl;
+    this.appSecret = params.appSecret;
+    this.verifySignatureEnabled = params.verifySignature !== 'false';
+    if (this.verifySignatureEnabled && this.provider !== 'twilio' && !this.appSecret) {
+      console.warn('[WhatsApp] params.appSecret is not set, so inbound messages will be dropped: nothing tells them from forged ones.');
+    }
 
     if (this.provider === 'twilio') {
       await this.connectTwilio(auth, params);
@@ -155,6 +181,8 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
 
   protected async doShutdown(): Promise<void> {
     this.twilioClient = undefined;
+    this.twilioAuthToken = undefined;
+    this.appSecret = undefined;
     this.businessApiToken = undefined;
     this.phoneNumber = undefined;
     this.phoneNumberId = undefined;
@@ -199,17 +227,26 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
   /**
    * Handle an incoming webhook request from WhatsApp (Twilio or Cloud API).
    *
-   * The host application should forward the raw request body to this method.
    * For Cloud API, this also handles webhook verification (GET requests
    * with `hub.mode=subscribe`).
    *
-   * @param body - Parsed JSON body of the webhook request.
+   * Anybody who knows the address can post to it, so a message is taken only
+   * when the platform signed it: Twilio signs the address and the form fields
+   * (`X-Twilio-Signature`), and Meta the body as it arrived
+   * (`X-Hub-Signature-256`). Anything else is dropped with a warning that says
+   * what was missing. What was signed is what is read.
+   *
+   * @param body - The parsed body: Twilio's form fields, or Meta's JSON.
    * @param queryParams - Query parameters (for Cloud API verification).
+   * @param request - What the signature is checked against: the headers, and
+   *   for Meta the raw body. For Twilio, `url` when it is not
+   *   `params.webhookUrl`.
    * @returns Verification challenge string for GET requests, or void.
    */
   handleIncomingWebhook(
     body: Record<string, unknown>,
     queryParams?: Record<string, string>,
+    request: WebhookRequest = {},
   ): string | void {
     // Cloud API webhook verification (GET request)
     if (
@@ -223,10 +260,51 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
       return;
     }
 
-    if (this.provider === 'twilio') {
-      this.handleTwilioWebhook(body);
+    if (this.status !== 'connected') {
+      console.warn('[WhatsApp] Dropping inbound webhook: the adapter is not connected.');
+      return;
+    }
+    const twilio = this.provider === 'twilio';
+    let event: Record<string, unknown> | string = body;
+    if (this.verifySignatureEnabled) event = twilio ? this.signedForm(body, request) : this.signedJson(request);
+    if (typeof event === 'string') {
+      console.warn(`[WhatsApp] Dropping inbound webhook: ${event}.`);
+      return;
+    }
+
+    if (twilio) {
+      this.handleTwilioWebhook(event);
     } else {
-      this.handleCloudApiWebhook(body);
+      this.handleCloudApiWebhook(event);
+    }
+  }
+
+  /** The form fields Twilio signed, or why the webhook is not taken as Twilio's. */
+  private signedForm(
+    body: Record<string, unknown>,
+    { url = this.webhookUrl, headers = {} }: WebhookRequest,
+  ): Record<string, unknown> | string {
+    const signature = headerValue(headers, 'x-twilio-signature');
+    if (!signature) return 'no X-Twilio-Signature header was passed on';
+    if (!url || !this.twilioAuthToken) return 'the address Twilio called is not known (params.webhookUrl)';
+    const fields = new Map(Object.entries(body).map(([name, value]) => [name, new Set([value].flat().map(String))]));
+    if (!signedByTwilio(this.twilioAuthToken, url, fields, signature)) return 'its Twilio signature does not match';
+    // The signature does not hold the order of a repeated field's values, so there is no one value to read.
+    if ([...fields.values()].some((values) => values.size !== 1)) return 'a field repeats with different values';
+    return Object.fromEntries([...fields].map(([name, [value]]) => [name, value]));
+  }
+
+  /** The event in the body Meta signed, or why the webhook is not taken as Meta's. */
+  private signedJson({ headers = {}, rawBody }: WebhookRequest): Record<string, unknown> | string {
+    const signature = headerValue(headers, 'x-hub-signature-256');
+    if (!this.appSecret) return 'params.appSecret is not set, so nothing tells it from a forged one';
+    if (!signature) return 'no X-Hub-Signature-256 header was passed on';
+    if (rawBody === undefined) return 'the raw body, which is what Meta signs, was not passed on';
+    if (!signedByMeta(this.appSecret, rawBody, signature)) return 'its Meta signature does not match';
+    try {
+      return JSON.parse(typeof rawBody === 'string' ? rawBody : new TextDecoder().decode(rawBody)) as Record<string, unknown>;
+    } catch {
+      return 'its body is not JSON';
     }
   }
 
@@ -239,6 +317,7 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
     const accountSid = params.accountSid;
     const authToken = params.authToken ?? auth.credential;
     this.phoneNumber = params.phoneNumber;
+    this.twilioAuthToken = authToken;
 
     if (!accountSid) {
       throw new Error('Twilio accountSid is required for WhatsApp (Twilio mode).');
