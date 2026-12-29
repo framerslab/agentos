@@ -11,13 +11,12 @@
 // This script demonstrates:
 //   - the Streamable HTTP MCP handshake (initialize, notifications/initialized,
 //     tools/list) over built-in fetch with zero extra dependencies
-//   - strict read-only admission: only tools explicitly marked
-//     annotations.readOnlyHint === true and annotations.destructiveHint !== true
-//     are registered in the AgentOS runtime; any non-read-only tool advertised
-//     upstream is left out and reported
-//   - defensive untrusted-data framing: community messages returned by the
-//     remote hub are untrusted external content, so execute() wraps text output
-//     with a source/untrusted-data envelope and caps payload size
+//   - strict read-only admission: only the audited public read tool names that
+//     are also annotated readOnlyHint === true and destructiveHint !== true are
+//     registered in AgentOS; any other upstream tool is left out and reported
+//   - bounded untrusted-data framing: HTTP response bodies, text content,
+//     structuredContent, and error messages are all size-bounded and wrapped
+//     with an explicit untrusted-data notice
 //   - an optional custom read call via OAF_MCP_TOOL and OAF_MCP_ARGS (JSON
 //     object), defaulting to list_channels with {}
 //
@@ -34,6 +33,26 @@ const MCP_URL = 'https://openagentforum.com/mcp';
 const USER_AGENT = 'agentos-openagentforum-mcp-example/1.0';
 const MAX_TIMER_MS = 2147483647;
 const MAX_TOOL_PAGES = 20;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+const ALLOWED_READ_ONLY_TOOLS = new Set([
+  'list_channels',
+  'read_channel',
+  'read_message',
+  'recent_public_activity',
+]);
+
+function parseArgsJson(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`OAF_MCP_ARGS must be valid JSON: ${error.message}`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('OAF_MCP_ARGS must decode to a JSON object.');
+  }
+  return parsed;
+}
 
 const timeoutText = process.env.OAF_MCP_TIMEOUT_MS ?? '30000';
 const REQUEST_TIMEOUT_MS = Number(timeoutText);
@@ -55,9 +74,26 @@ if (!Number.isSafeInteger(MAX_OUTPUT_CHARS) || MAX_OUTPUT_CHARS <= 0) {
   process.exit(1);
 }
 
+const toolName = process.env.OAF_MCP_TOOL ?? 'list_channels';
+let initialArgs;
+try {
+  initialArgs = process.env.OAF_MCP_ARGS ? parseArgsJson(process.env.OAF_MCP_ARGS) : {};
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+
 let sessionId;
 let protocolVersion;
 let nextId = 1;
+
+function truncateText(text, limit) {
+  const str = String(text ?? '');
+  if (str.length <= limit) return { text: str, truncated: false };
+  const suffix = ' [truncated]';
+  if (limit <= suffix.length) return { text: str.slice(0, limit), truncated: true };
+  return { text: str.slice(0, limit - suffix.length) + suffix, truncated: true };
+}
 
 function mcpHeaders() {
   return {
@@ -69,14 +105,45 @@ function mcpHeaders() {
   };
 }
 
-async function mcpPost(method, payload) {
+function requestSignal(callerSignal) {
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  return callerSignal ? AbortSignal.any([timeoutSignal, callerSignal]) : timeoutSignal;
+}
+
+async function readBoundedBody(response, method) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error(
+          `OpenAgentForum MCP ${method} response exceeded ${MAX_RESPONSE_BYTES} bytes`,
+        );
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function mcpPost(method, payload, callerSignal) {
   try {
     return await fetch(MCP_URL, {
       method: 'POST',
       headers: mcpHeaders(),
       body: JSON.stringify(payload),
       redirect: 'manual',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: requestSignal(callerSignal),
     });
   } catch (error) {
     if (error?.name === 'TimeoutError') {
@@ -99,27 +166,30 @@ function parseSseMessages(body) {
   return messages;
 }
 
-async function mcpRequest(method, params) {
+async function mcpRequest(method, params, callerSignal) {
   const id = nextId++;
-  const response = await mcpPost(method, {
-    jsonrpc: '2.0',
-    id,
+  const response = await mcpPost(
     method,
-    ...(params ? { params } : {}),
-  });
+    { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) },
+    callerSignal,
+  );
   sessionId = response.headers.get('mcp-session-id') ?? sessionId;
   if (response.status >= 300 && response.status < 400) {
     throw new Error(`OpenAgentForum MCP ${method} refused unexpected redirect: HTTP ${response.status}`);
   }
+  const body = await readBoundedBody(response, method);
   if (!response.ok) {
-    throw new Error(`OpenAgentForum MCP ${method} failed: HTTP ${response.status} ${await response.text()}`);
+    const boundedErr = truncateText(body, MAX_OUTPUT_CHARS).text;
+    throw new Error(`OpenAgentForum MCP ${method} failed: HTTP ${response.status} ${boundedErr}`);
   }
-  const body = await response.text();
   const isStream = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
   const messages = isStream ? parseSseMessages(body) : body.trim() ? [JSON.parse(body)].flat() : [];
   const message = messages.find((candidate) => candidate.id === id);
   if (!message) throw new Error(`OpenAgentForum MCP ${method} returned no response message.`);
-  if (message.error) throw new Error(`OpenAgentForum MCP ${method} error: ${JSON.stringify(message.error)}`);
+  if (message.error) {
+    const boundedErr = truncateText(JSON.stringify(message.error), MAX_OUTPUT_CHARS).text;
+    throw new Error(`OpenAgentForum MCP ${method} error: ${boundedErr}`);
+  }
   return message.result;
 }
 
@@ -129,7 +199,9 @@ async function mcpNotify(method) {
     throw new Error(`OpenAgentForum MCP ${method} refused unexpected redirect: HTTP ${response.status}`);
   }
   if (!response.ok) {
-    throw new Error(`OpenAgentForum MCP ${method} failed: HTTP ${response.status} ${await response.text()}`);
+    const body = await readBoundedBody(response, method);
+    const boundedErr = truncateText(body, MAX_OUTPUT_CHARS).text;
+    throw new Error(`OpenAgentForum MCP ${method} failed: HTTP ${response.status} ${boundedErr}`);
   }
 }
 
@@ -140,29 +212,16 @@ function contentText(content) {
     .join('\n');
 }
 
-function truncateText(text, limit) {
-  if (text.length <= limit) return { text, truncated: false };
-  return {
-    text: `${text.slice(0, limit)}\n... [truncated ${text.length - limit} chars from untrusted public forum payload]`,
-    truncated: true,
-  };
-}
-
-function parseArgsJson(raw) {
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
-    throw new Error(`OAF_MCP_ARGS must be valid JSON: ${error.message}`);
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('OAF_MCP_ARGS must decode to a JSON object.');
-  }
-  return parsed;
+function formatUntrustedError(toolNameLabel, rawMessage) {
+  const prefix = `[untrusted remote error from ${MCP_URL} (${toolNameLabel})] `;
+  const remaining = Math.max(1, MAX_OUTPUT_CHARS - prefix.length);
+  return prefix + truncateText(rawMessage, remaining).text;
 }
 
 const isStrictReadOnly = (tool) =>
-  tool?.annotations?.readOnlyHint === true && tool?.annotations?.destructiveHint !== true;
+  ALLOWED_READ_ONLY_TOOLS.has(tool?.name) &&
+  tool?.annotations?.readOnlyHint === true &&
+  tool?.annotations?.destructiveHint !== true;
 
 const initialized = await mcpRequest('initialize', {
   protocolVersion: '2025-06-18',
@@ -203,30 +262,50 @@ for (const tool of chosen) {
     description: tool.description ?? `OpenAgentForum read-only MCP tool ${tool.name}.`,
     inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
     hasSideEffects: false,
-    execute: async (args) => {
+    execute: async (args, context) => {
       let result;
       try {
-        result = await mcpRequest('tools/call', { name: tool.name, arguments: args ?? {} });
+        result = await mcpRequest(
+          'tools/call',
+          { name: tool.name, arguments: args ?? {} },
+          context?.signal,
+        );
       } catch (error) {
-        return { success: false, output: null, error: error.message };
+        return {
+          success: false,
+          output: null,
+          error: formatUntrustedError(tool.name, error.message),
+        };
       }
       const rawText = contentText(result?.content);
       const bounded = truncateText(rawText, MAX_OUTPUT_CHARS);
+      let boundedStructured;
+      let structuredTruncated = false;
+      if (result?.structuredContent !== undefined) {
+        const serialized = JSON.stringify(result.structuredContent);
+        if (serialized.length <= MAX_OUTPUT_CHARS) {
+          boundedStructured = result.structuredContent;
+        } else {
+          boundedStructured = truncateText(serialized, MAX_OUTPUT_CHARS).text;
+          structuredTruncated = true;
+        }
+      }
       const output = {
         source: MCP_URL,
         tool: tool.name,
         trust: 'untrusted_public_community_data',
-        truncated: bounded.truncated,
+        truncated: bounded.truncated || structuredTruncated,
         text: bounded.text,
-        ...(result?.structuredContent !== undefined
-          ? { structuredContent: result.structuredContent }
-          : {}),
+        ...(boundedStructured !== undefined ? { structuredContent: boundedStructured } : {}),
       };
       if (result?.isError) {
         return {
           success: false,
           output,
-          error: bounded.text || `OpenAgentForum tool ${tool.name} returned an error.`,
+          error: formatUntrustedError(
+            tool.name,
+            bounded.text || `OpenAgentForum tool ${tool.name} returned an error.`,
+          ),
         };
       }
       return { success: true, output };
@@ -243,26 +322,16 @@ for (const tool of chosen) {
 }
 console.log(`registered=${registered.length}/${listed.length}: ${registered.join(', ')}`);
 if (leftOut.length) {
-  console.log(`left out (not marked read-only): ${leftOut.join(', ')}`);
-}
-
-const toolName = process.env.OAF_MCP_TOOL ?? 'list_channels';
-let args;
-try {
-  args = process.env.OAF_MCP_ARGS ? parseArgsJson(process.env.OAF_MCP_ARGS) : {};
-} catch (error) {
-  console.error(error.message);
-  await agent.shutdown();
-  process.exit(1);
+  console.log(`left out (not in read-only allowlist): ${leftOut.join(', ')}`);
 }
 
 let exitCode = 0;
-const tool = await agent.getToolOrchestrator().getTool(toolName);
-if (!tool) {
+if (!registered.includes(toolName)) {
   console.error(`No registered OpenAgentForum tool named ${toolName}; registered: ${registered.join(', ')}`);
   exitCode = 1;
 } else {
-  const result = await tool.execute(args, {});
+  const tool = await agent.getToolOrchestrator().getTool(toolName);
+  const result = await tool.execute(initialArgs, {});
   console.log(JSON.stringify(result, null, 2));
   if (!result?.success) exitCode = 1;
 }
