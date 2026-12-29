@@ -122,6 +122,12 @@ describe('layered resolution (env valves never leak into the caller rule)', () =
     expect(() => resolveJudgeLlm({ provider: 'anthropic' })).toThrow(/explicit model/);
   });
 
+  it.each(['mistral', 'xai', 'requesty', 'opper', 'google'])('takes %s, a text provider the library has, from the env pair', (provider) => {
+    process.env.AGENTOS_JUDGE_PROVIDER = provider;
+    process.env.AGENTOS_JUDGE_MODEL = 'a-model-of-it';
+    expect(resolveDefaultJudgeModel()).toEqual({ provider, model: 'a-model-of-it', effort: 'max' });
+  });
+
   it('an unrecognized env provider disables both valves', () => {
     process.env.AGENTOS_JUDGE_PROVIDER = 'my-custom-llm';
     process.env.AGENTOS_JUDGE_MODEL = 'whatever-1';

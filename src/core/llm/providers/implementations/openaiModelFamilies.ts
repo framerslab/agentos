@@ -29,6 +29,18 @@ export const OPENAI_SMALL_TEXT_MODEL = 'gpt-6-luna';
  */
 export const OPENAI_GENERAL_TEXT_MODEL = 'gpt-6.2-sol';
 
+/**
+ * OpenAI's model for making an image from a prompt: "our fastest model for
+ * high-quality, everyday image generation"
+ * (https://developers.openai.com/api/docs/models/gpt-image-2.5-flare).
+ *
+ * OpenAI retired `dall-e-2` and `dall-e-3` on 2026-05-12, retires
+ * `gpt-image-1` on 2026-10-23, and `gpt-image-1.5`, `gpt-image-1-mini` and
+ * `chatgpt-image-latest` on 2026-12-01; its replacement for each is one of the
+ * two GPT Image 2.6 models (https://developers.openai.com/api/docs/deprecations).
+ */
+export const OPENAI_IMAGE_GENERATION_MODEL = 'gpt-image-2.5-flare';
+
 /** Exact GPT-6.3 aliases that share Astra's effort and prompt-cache settings. */
 export const GPT_6_3_ASTRA_MODELS: readonly string[] = Object.freeze(['gpt-6.3-astra', 'gpt-6.3-astra-healthcare']);
 

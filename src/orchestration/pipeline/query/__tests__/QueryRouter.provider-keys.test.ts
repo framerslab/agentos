@@ -59,6 +59,7 @@ const PROVIDER_VARIABLES = [
   'BF16_API_KEY',
   'OPENROUTER_API_KEY',
   'REQUESTY_API_KEY',
+  'OPPER_API_KEY',
   'MINIMAX_API_KEY',
   'MINIMAX_BASE_URL',
   'OLLAMA_BASE_URL',
@@ -175,6 +176,22 @@ describe('QueryRouter credentials per route', () => {
       // Ollama's URL is not MiniMax's endpoint.
       expect(call.baseUrl).toBeUndefined();
     }
+  });
+
+  it.each([
+    ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-6-luna', undefined],
+    ['opper', 'OPPER_API_KEY', 'gpt-6-luna', { providerId: 'opper', apiKey: 'test-only-key' }],
+  ])('defaults the classifier and the generator to %s when its key is the only one set', async (provider, variable, model, embedding) => {
+    vi.stubEnv(variable, 'test-only-key');
+    const { QueryRouter, mockGenerateText } = await loadRouter();
+
+    await routeOnce(QueryRouter);
+
+    const calls = callsOf(mockGenerateText);
+    expect(calls).toHaveLength(2);
+    for (const call of calls) expect(call).toMatchObject({ provider, model, apiKey: 'test-only-key' });
+    // Requesty names its models by maker, so it is asked for no embedding by the router's plain model id.
+    expect(embeddingProviders).toEqual(embedding ? [embedding] : []);
   });
 
   it("defaults the classifier and the plain tiers to Claude Haiku 5.5 and the deep tiers to Claude Sonnet 5.5 when Anthropic's key is the only one set", async () => {

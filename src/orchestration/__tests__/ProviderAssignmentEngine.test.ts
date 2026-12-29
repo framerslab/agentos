@@ -164,6 +164,24 @@ describe('ProviderAssignmentEngine', () => {
     });
   });
 
+  describe('a provider that comes last in the orders', () => {
+    it.each([
+      ['requesty', 'openai/gpt-6.2-sol', 'openai/gpt-6-luna'],
+      ['opper', 'gpt-6.2-sol', 'gpt-6-luna'],
+      ['claude-code-cli', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+      ['gemini-cli', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'],
+    ])('%s runs on its own models, alone and beside another provider', (provider, strong, cheap) => {
+      const nodes = [makeGmiNode('first', 0.5), makeGmiNode('second', 0.5)];
+      for (const [strategy, model] of [['best', strong], ['cheapest', cheap]] as const) {
+        expect(new ProviderAssignmentEngine([provider]).assign([nodes[0]!], { strategy })[0]).toMatchObject({ provider, model });
+
+        const beside = new ProviderAssignmentEngine([provider, 'openai']).assign(nodes, { strategy });
+        expect(beside.map((assignment) => assignment.provider)).toEqual(['openai', provider]);
+        expect(beside[1]!.model).toBe(model);
+      }
+    });
+  });
+
   describe('availability check', () => {
     it('reports missing providers', () => {
       const engine = new ProviderAssignmentEngine(['openai']);

@@ -43,6 +43,7 @@ import { toolRoundBounds } from '../conversation/toolRounds';
 import { ChatMessage, MessageContent, MessageContentPart } from './providers/IProvider'; // Added MessageContentPart
 import { ITool, JSONSchemaObject } from '../tools/ITool'; // Corrected import path
 import { sha256Hex } from '../utils/sha256';
+import { providersWhere } from './providers/provider-rows.js';
 
 /**
  * Text of `value` for a prompt cache key, built by JSON.stringify so each
@@ -157,25 +158,18 @@ export const APPLICATION_NOTE_FRAME =
   '[Note from the application, not from the person. It is for this reply only: never quote it or mention it.]';
 
 /**
- * The providers whose adapter sends each text part of a user message on as a part of its own: `anthropic` (a text
- * block a part), `gemini` (a part a part), `openai` and `openrouter` (the parts array as given). Every other provider
- * gets the note and the person's words as one string: `ollama` trims each text part and joins them with a newline,
- * the `claude-code-cli` and `gemini-cli` bridges join them with nothing between, and the remaining adapters hand the
- * array to an endpoint whose handling of two text parts this engine does not assume.
+ * The providers whose adapter sends each text part of a user message on as a part of its own (`userTextParts` in the
+ * provider's row). Every other provider gets the note and the person's words as one string.
  */
-const USER_TEXT_PART_PROVIDERS: ReadonlySet<string> = new Set(['anthropic', 'gemini', 'openai', 'openrouter']);
+const USER_TEXT_PART_PROVIDERS: ReadonlySet<string> = new Set(providersWhere((row) => row.userTextParts === true));
 
 /**
- * The providers whose request sends an assistant message's tool calls as each call's id, type and function alone:
- * OpenAI and the providers that send through its request builder (MiniMax, Groq, Mistral, Together, xAI, LiteLLM),
- * OpenRouter, and Ollama, which writes the id, type and function of each. They leave out what else a call carries,
- * Gemini's `thoughtSignature` among it. Gemini sends the signature back; Requesty sends the calls as given; Opper sends
- * through OpenAI's request builder but gets the signature back, as `extra_content.google.thought_signature`
- * (`OpenAITransportIdentity.toolCallSignatures`), so it is not listed.
+ * The providers whose request sends an assistant message's tool calls as each call's id, type and function alone
+ * (`standardToolCalls` in the provider's row).
  */
-const STANDARD_TOOL_CALL_FIELDS_PROVIDERS: ReadonlySet<string> = new Set([
-  'openai', 'minimax', 'groq', 'mistral', 'together', 'xai', 'venice', 'bf16', 'litellm', 'openrouter', 'ollama',
-]);
+const STANDARD_TOOL_CALL_FIELDS_PROVIDERS: ReadonlySet<string> = new Set(
+  providersWhere((row) => row.standardToolCalls === true),
+);
 
 /**
  * How a prompt's assistant messages send their tool calls, for the history's count: `none` where the template sends

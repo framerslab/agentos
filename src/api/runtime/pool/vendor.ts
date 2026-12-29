@@ -6,6 +6,7 @@
  * undefined never counts as a vendor.
  */
 import { baseUrlIfSet, providerEnvVars } from '../../model.js';
+import { providersWhere } from '../../../core/llm/providers/provider-rows.js';
 
 const NATIVE_VENDORS: Record<string, string> = {
   anthropic: 'anthropic',
@@ -17,7 +18,7 @@ const NATIVE_VENDORS: Record<string, string> = {
   mistral: 'mistral',
 };
 
-const HOST_PROVIDERS = new Set(['openrouter', 'together', 'groq', 'bf16']);
+const HOST_PROVIDERS: ReadonlySet<string> = new Set(providersWhere((row) => row.hostsOtherMakers === true));
 
 /** Spellings of one maker, lower-cased, mapped to one name. */
 const VENDOR_ALIASES: Record<string, string> = {

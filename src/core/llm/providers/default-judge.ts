@@ -8,6 +8,7 @@
  */
 import { isEffortLevel, type EffortLevel } from './model-effort.js';
 import { OPENAI_DEFAULT_TEXT_MODEL } from './implementations/openaiModelFamilies.js';
+import { providersWhere } from './provider-rows.js';
 
 export interface JudgeSelection {
   /**
@@ -35,9 +36,7 @@ const DEFAULT: JudgeSelection = { provider: 'openai', model: OPENAI_DEFAULT_TEXT
  * must pass {@link isEffortLevel}; invalid values warn and keep the default.
  */
 /** Provider ids the env valve accepts; anything else warns and disables BOTH valves. */
-const KNOWN_JUDGE_PROVIDERS: readonly string[] = [
-  'openai', 'anthropic', 'openrouter', 'google', 'gemini', 'groq', 'together', 'ollama',
-];
+const KNOWN_JUDGE_PROVIDERS: readonly string[] = ['google', ...providersWhere((row) => Boolean(row.models?.text))];
 
 export function resolveDefaultJudgeModel(): JudgeSelection {
   let envProvider = process.env.AGENTOS_JUDGE_PROVIDER?.trim().toLowerCase() || undefined;

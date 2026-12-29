@@ -10,6 +10,7 @@ import { getDefaultProvider } from '../global-default.js';
 import { baseUrlIfSet, knownProviderPrefixOf, providerEnvVars, resolveBF16SlashModel, resolveProvider } from '../../model.js';
 import { providerHealthKey, type ProviderCredentials } from '../providerHealthKey.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
+import { fromProviderRows, providersWhere } from '../../../core/llm/providers/provider-rows.js';
 import type { AgencyOptions } from '../../types.js';
 
 /**
@@ -18,10 +19,10 @@ import type { AgencyOptions } from '../../types.js';
  * a key or URL variable, or a CLI binary. `litellm`, which the manager also
  * builds, has neither a default model nor a key variable, and is left out.
  */
-export const TEXT_PROVIDER_IDS: ReadonlySet<string> = new Set([
-  'openai', 'openrouter', 'requesty', 'opper', 'ollama', 'anthropic', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'gemini', 'claude-code-cli', 'gemini-cli',
-]);
-const CLI_BINARY: Record<string, string> = { 'claude-code-cli': 'claude', 'gemini-cli': 'gemini' };
+export const TEXT_PROVIDER_IDS: ReadonlySet<string> = new Set(
+  providersWhere((row) => Boolean(row.models?.text && (row.keyVar || row.urlVar || row.binary))),
+);
+const CLI_BINARY: Record<string, string> = fromProviderRows((row) => row.binary);
 const nonEmpty = (v: string | undefined): string | undefined => (v && v.length > 0 ? v : undefined);
 
 /**

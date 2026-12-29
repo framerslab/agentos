@@ -23,6 +23,7 @@ import type {
   ToolRecommendation,
   ExtensionRecommendation,
 } from '../../../cognition/rag/unified/types.js';
+import { fromProviderRows, providerRow, type ProviderId } from '../../../core/llm/providers/provider-rows.js';
 
 // ============================================================================
 // QUERY TIER
@@ -800,48 +801,36 @@ export const DEFAULT_STRATEGY_CONFIG: Required<Omit<QueryRouterStrategyConfig, '
  * @see QueryRouterConfig
  */
 /**
- * Resolve the default provider dynamically from environment.
+ * The order the router looks for a provider key in. Direct provider keys
+ * (OpenAI, Anthropic, Gemini, etc.) take precedence over the OpenRouter
+ * aggregator key, so a host that has both `OPENAI_API_KEY` and
+ * `OPENROUTER_API_KEY` set still gets the native endpoint by default. This
+ * matches the priority order used by {@link QueryRouter.getLlmApiKey}, keeping
+ * provider selection and key selection consistent (mixing them was a real
+ * source of 401s — the provider would be `openrouter` while the resolved api
+ * key was the OpenAI one).
  *
- * Priority: autoDetectProvider() → 'openai' fallback.
- * Supports all 16 AgentOS providers including CLI (claude-code-cli, gemini-cli).
+ * Requesty, MiniMax and Opper come last, in the order `generateText`'s
+ * auto-detection has them, so a setup with any other key keeps the provider it
+ * detects.
  */
+const DETECTION_ORDER: readonly ProviderId[] = [
+  'openai', 'anthropic', 'gemini', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'openrouter', 'requesty', 'minimax', 'opper',
+];
+
 /**
- * Resolve the default provider id from environment variables.
- *
- * Direct provider keys (OpenAI, Anthropic, Gemini, etc.) take precedence
- * over the OpenRouter aggregator key, so a host that has both `OPENAI_API_KEY`
- * and `OPENROUTER_API_KEY` set still gets the native endpoint by default.
- * This matches the priority order used by {@link QueryRouter.getLlmApiKey},
- * keeping provider selection and key selection consistent (mixing them was
- * a real source of 401s — the provider would be `openrouter` while the
- * resolved api key was the OpenAI one).
- *
- * A MiniMax key comes last, after OpenRouter's: `generateText`'s
- * auto-detection ranks it after every key listed here, and the provider
- * manager makes MiniMax its default only when no OpenAI, OpenRouter or
- * Requesty key is set. A MiniMax route then takes `MINIMAX_API_KEY`
- * through {@link QueryRouter.getLlmApiKey}'s lookup by provider.
+ * Resolve the default provider id from environment variables: the first of
+ * {@link DETECTION_ORDER} whose key variable is set, and its key is then read
+ * from the same variable by {@link QueryRouter.getLlmApiKey}.
  *
  * Falls back to `openai` when no provider key is present (CLI providers
  * still work because they don't require a key).
  */
 function resolveDefaultProvider(): string {
   try {
-    const envMap: ReadonlyArray<readonly [string, string]> = [
-      ['OPENAI_API_KEY', 'openai'],
-      ['ANTHROPIC_API_KEY', 'anthropic'],
-      ['GEMINI_API_KEY', 'gemini'],
-      ['GROQ_API_KEY', 'groq'],
-      ['TOGETHER_API_KEY', 'together'],
-      ['MISTRAL_API_KEY', 'mistral'],
-      ['XAI_API_KEY', 'xai'],
-      ['VENICE_API_KEY', 'venice'],
-      ['BF16_API_KEY', 'bf16'],
-      ['OPENROUTER_API_KEY', 'openrouter'],
-      ['MINIMAX_API_KEY', 'minimax'],
-    ];
-    for (const [envKey, id] of envMap) {
-      if (process.env[envKey]) return id;
+    for (const id of DETECTION_ORDER) {
+      const keyVar = providerRow(id)?.keyVar;
+      if (keyVar && process.env[keyVar]) return id;
     }
   } catch {
     // Browser or restricted env — fall back
@@ -851,52 +840,27 @@ function resolveDefaultProvider(): string {
 
 /**
  * Resolve the default embedding provider: {@link resolveDefaultProvider}'s
- * choice, except MiniMax. MiniMax publishes no embedding model and its
- * provider refuses an embedding request, so a MiniMax key alone leaves
- * embeddings on `openai`, where the router finds no embedding key and stays
- * on keyword retrieval.
+ * choice, except a provider that publishes no embedding model and refuses the
+ * request (MiniMax, Venice, bf16.ai), and Requesty, which lists models by
+ * maker (`openai/...`), so the router's `text-embedding-3-small` is not one of
+ * its ids. Such a key alone leaves embeddings on `openai`, where the router
+ * finds no embedding key and stays on keyword retrieval.
  */
 function resolveDefaultEmbeddingProvider(): string {
   const provider = resolveDefaultProvider();
-  return provider === 'minimax' || provider === 'venice' || provider === 'bf16' ? 'openai' : provider;
+  return providerRow(provider)?.noEmbeddings || provider === 'requesty' ? 'openai' : provider;
 }
 
 /** Provider → cheap model mapping for classifier/T0-T1 generation. */
-const CHEAP_MODELS: Record<string, string> = {
-  openai: OPENAI_SMALL_TEXT_MODEL,
-  anthropic: 'claude-haiku-5-5',
-  openrouter: `openai/${OPENAI_SMALL_TEXT_MODEL}`,
-  // gemini-2.0-flash and gemini-2.0-flash-lite are retired (probed 2026-09-29).
-  gemini: 'gemini-3.5-flash-lite',
-  groq: 'gemma2-9b-it',
-  together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
-  mistral: 'mistral-small-latest',
-  xai: 'grok-4.3',
-  venice: 'z-ai-glm-5-3-flash',
-  bf16: 'qwen/qwen4-35b-a3b-uncensored',
-  ollama: 'llama3.2',
-  minimax: 'MiniMax-M3.1-Flash',
-  'claude-code-cli': 'claude-haiku-5-5',
-  'gemini-cli': 'gemini-3.5-flash-lite',
-};
+const CHEAP_MODELS: Record<string, string> = fromProviderRows((row) => row.models?.cheap);
 
-/** Provider → strong model mapping for T2/T3 deep generation. */
+/**
+ * Provider → strong model mapping for T2/T3 deep generation. OpenAI's is its
+ * general model: its default text model costs four times as much.
+ */
 const STRONG_MODELS: Record<string, string> = {
+  ...fromProviderRows((row) => row.strongText ?? row.models?.text),
   openai: OPENAI_GENERAL_TEXT_MODEL,
-  anthropic: 'claude-sonnet-5-5',
-  openrouter: `openai/${OPENAI_GENERAL_TEXT_MODEL}`,
-  gemini: 'gemini-3.8-flash',
-  groq: 'llama-3.3-70b-versatile',
-  together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
-  mistral: 'mistral-large-latest',
-  xai: 'grok-4.20-0309-non-reasoning',
-  venice: 'z-ai-glm-5-3',
-  bf16: 'deepseek/deepseek-v4.1-flash-uncensored',
-  ollama: 'llama3.2',
-  // MiniMax's default text model, as in PROVIDER_DEFAULTS and the mission planner.
-  minimax: 'MiniMax-M3.1-Flash',
-  'claude-code-cli': 'claude-sonnet-5-5',
-  'gemini-cli': 'gemini-3.5-flash',
 };
 
 export const DEFAULT_QUERY_ROUTER_CONFIG = {
