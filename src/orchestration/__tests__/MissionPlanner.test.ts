@@ -158,6 +158,26 @@ describe('MissionPlanner', () => {
       expect(nodes[0].llm?.providerId).toBe('openai');
     });
 
+    it('keep the limits the model set on a step that becomes a model step', async () => {
+      const { nodes } = await graphOf([
+        { id: 'search', type: 'tool', toolName: 'web_search', executorConfig: { type: 'gmi', instructions: 'Search.', maxInternalIterations: 1, maxTokens: 128 } },
+      ]);
+
+      expect(nodes[0].executorConfig).toMatchObject({ type: 'gmi', maxInternalIterations: 1, maxTokens: 128 });
+    });
+
+    it("run the tool the node's id names when a tool step gives arguments and no name", async () => {
+      const { nodes } = await graphOf([{ id: 'web_search', type: 'tool', args: { query: 'solar' } }]);
+
+      expect(nodes[0].executorConfig).toEqual({ type: 'tool', toolName: 'web_search', args: { query: 'solar' } });
+    });
+
+    it('keep an id as written, so the edges still meet their node', async () => {
+      const { nodes, edges } = await graphOf([{ id: 'a ', type: 'gmi', instructions: 'A' }], [{ source: 'a ', target: '__END__' }]);
+
+      expect(edges[0].source).toBe(nodes[0].id);
+    });
+
     it('read a config that names no kind as the fields of the node', async () => {
       const { nodes } = await graphOf([{ id: 'writer', type: 'gmi', executorConfig: { instructions: 'Write the report.' } }]);
 

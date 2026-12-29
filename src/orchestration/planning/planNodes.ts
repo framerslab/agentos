@@ -21,12 +21,24 @@ function toolNameOf(fields: Record<string, unknown>): string | undefined {
   return [fields.toolName, fields.name].find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
 }
 
+/** A model step with these instructions and the limits the fields set. */
+function modelStep(instructions: string, fields: Record<string, unknown>): GraphNode['executorConfig'] {
+  return {
+    type: 'gmi',
+    instructions,
+    ...(typeof fields.maxInternalIterations === 'number' ? { maxInternalIterations: fields.maxInternalIterations } : {}),
+    ...(typeof fields.parallelTools === 'boolean' ? { parallelTools: fields.parallelTools } : {}),
+    ...(typeof fields.temperature === 'number' ? { temperature: fields.temperature } : {}),
+    ...(typeof fields.maxTokens === 'number' ? { maxTokens: fields.maxTokens } : {}),
+  };
+}
+
 /**
  * The executor config of a node a model wrote: its own `executorConfig`, or one built from the fields of the node.
  *
- * A tool step runs its tool with the `args` it gives. A step that names a tool and gives no `args` would call it with
- * nothing, so it is a model step instead, told which tool to use: the model writes the arguments from what the run has
- * found so far.
+ * A tool step runs its tool with the `args` it gives; with no name for the tool, the node's id names it. A step that
+ * names a tool and gives no `args` would call it with nothing, so it is a model step instead, told which tool to use:
+ * the model writes the arguments from what the run has found so far.
  *
  * @param raw - The node as the model wrote it.
  * @param fallbackId - Names the step where the model described none.
@@ -45,8 +57,8 @@ export function buildExecutorConfig(raw: Record<string, unknown>, fallbackId: st
   switch (fields.type) {
     case 'tool': {
       const toolName = toolNameOf(fields);
-      if (toolName && isRecord(fields.args)) return { type: 'tool', toolName, args: fields.args };
-      return { type: 'gmi', instructions: toolName ? `Use the tool "${toolName}" for this step. ${task}` : task };
+      if (isRecord(fields.args)) return { type: 'tool', toolName: toolName ?? fallbackId, args: fields.args };
+      return modelStep(toolName ? `Use the tool "${toolName}" for this step. ${task}` : task, fields);
     }
     case 'extension':
       return {
@@ -91,14 +103,7 @@ export function buildExecutorConfig(raw: Record<string, unknown>, fallbackId: st
       };
     case 'gmi':
     default:
-      return {
-        type: 'gmi',
-        instructions: task,
-        ...(typeof fields.maxInternalIterations === 'number' ? { maxInternalIterations: fields.maxInternalIterations } : {}),
-        ...(typeof fields.parallelTools === 'boolean' ? { parallelTools: fields.parallelTools } : {}),
-        ...(typeof fields.temperature === 'number' ? { temperature: fields.temperature } : {}),
-        ...(typeof fields.maxTokens === 'number' ? { maxTokens: fields.maxTokens } : {}),
-      };
+      return modelStep(task, fields);
   }
 }
 
@@ -116,12 +121,11 @@ export function normalizeNode(raw: Record<string, unknown>): GraphNode {
       : raw.checkpoint === false
         ? 'none'
         : (raw.checkpoint as GraphNode['checkpoint'] | undefined) ?? 'after';
+  // Kept as written: the edges name the node by it.
   const id =
-    typeof raw.id === 'string' && raw.id.trim()
-      ? raw.id.trim()
-      : typeof raw.id === 'number'
-        ? String(raw.id)
-        : `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    (typeof raw.id === 'string' && raw.id.trim()) || typeof raw.id === 'number'
+      ? String(raw.id)
+      : `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const executorConfig = buildExecutorConfig(raw, id);
 
   return {
