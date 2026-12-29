@@ -163,7 +163,7 @@ export class SpeechRuntime {
           './providers/OpenAIRealtimeTextToSpeechProvider.js',
           () => import('./providers/OpenAIRealtimeTextToSpeechProvider.js'),
           ({ OpenAIRealtimeTextToSpeechProvider }) => new OpenAIRealtimeTextToSpeechProvider(realtimeOptions),
-        ), true));
+        ), true, { supportsStreaming: false }));
         this.registerTtsProvider(speechEndpoint);
       }
 
@@ -223,7 +223,7 @@ export class SpeechRuntime {
           './providers/AzureSpeechTTSProvider.js',
           () => import('./providers/AzureSpeechTTSProvider.js'),
           ({ AzureSpeechTTSProvider }) => new AzureSpeechTTSProvider(options),
-        ), true, 'Azure Speech (TTS)'));
+        ), true, { displayName: 'Azure Speech (TTS)' }));
       }
 
       const miniMaxApiKey = env['MINIMAX_API_KEY'];

@@ -30,16 +30,24 @@ export function lazySpeechToTextProvider(
   };
 }
 
-/** Registers stable batch TTS metadata while deferring construction until synthesis or voice lookup. */
+/**
+ * Registers stable batch TTS metadata while deferring construction until synthesis or voice lookup.
+ *
+ * @param id - The provider's id, a catalog id whose label is the default display name.
+ * @param build - Loads and builds the provider on first use.
+ * @param listsVoices - Whether the provider has `listAvailableVoices()`.
+ * @param stated - What else the provider says of itself, needed before it is built: its display name, and whether it
+ *   streams, which the resolver matches a host's requirement against. The built-in voices stream unless one says not.
+ */
 export function lazyTextToSpeechProvider(
   id: string,
   build: () => Promise<TextToSpeechProvider>,
   listsVoices: boolean,
-  displayName?: string,
+  stated: { displayName?: string; supportsStreaming?: boolean } = {},
 ): TextToSpeechProvider {
   const load = lazyProvider(build);
   const proxy: TextToSpeechProvider = {
-    ...metadata(id, true, displayName),
+    ...metadata(id, stated.supportsStreaming ?? true, stated.displayName),
     async synthesize(text, options) {
       return (await load()).synthesize(text, options);
     },

@@ -353,7 +353,7 @@ export const SPEECH_PROVIDER_CATALOG: readonly SpeechProviderCatalogEntry[] = [
     // 2027-01-06. SpeechRuntime reads another model from OPENAI_REALTIME_TTS_MODEL.
     defaultModel: 'gpt-realtime-2.1-mini',
     defaultVoice: 'marin',
-    features: ['streaming', 'websocket'],
+    features: ['cloud', 'tts', 'streaming', 'websocket'],
   },
   {
     id: 'cartesia-sonic-stream',

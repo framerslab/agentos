@@ -142,6 +142,20 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
     expect(runtime.getTTS()?.id).toBe('openai-tts');
   });
 
+  it('is no streaming provider, since it returns one finished clip: a host that asks for streaming gets ElevenLabs', () => {
+    const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture', ELEVENLABS_API_KEY: 'fixture' } });
+
+    expect(runtime.getTTS({ streaming: true })?.id).toBe('elevenlabs');
+    expect(runtime.getTTS({ features: ['streaming'] })?.id).toBe('elevenlabs');
+    expect(runtime.getTTS({ streaming: false })?.id).toBe('openai-realtime');
+  });
+
+  it('is found by the features of a cloud voice', () => {
+    const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture' } });
+
+    expect(runtime.getTTS({ features: ['cloud', 'tts'] })?.id).toBe('openai-realtime');
+  });
+
   it('registers no OpenAI speech provider without OPENAI_API_KEY', () => {
     const runtime = new SpeechRuntime({ env: { ELEVENLABS_API_KEY: 'fixture', DEEPGRAM_API_KEY: 'fixture' } });
 
