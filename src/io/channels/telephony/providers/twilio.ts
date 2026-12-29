@@ -51,9 +51,7 @@
  * @module @framers/agentos/voice/providers/twilio
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
-import { parse as parseQueryString, stringify as stringifyQueryString } from 'node:querystring';
 
 import type {
   IVoiceCallProvider,
@@ -71,6 +69,7 @@ import type {
   NormalizedCallEvent,
 } from '../types.js';
 
+import { signedByTwilio } from '../../webhookSignatures.js';
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { escapeXml } from '../telephony-audio.js';
@@ -105,20 +104,6 @@ export interface TwilioVoiceProviderConfig {
 // ============================================================================
 // TwilioVoiceProvider
 // ============================================================================
-
-/**
- * Compares a computed signature with the received one in constant time. A
- * length mismatch is a plain mismatch.
- *
- * @param expected - The signature computed from the request.
- * @param received - The signature header value.
- * @returns Whether they are equal.
- */
-function signaturesMatch(expected: string, received: string): boolean {
-  const a = Buffer.from(expected);
-  const b = Buffer.from(received);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
 
 /** The call statuses after which Twilio has stopped the call's recordings. */
 const TWILIO_ENDED_STATUSES = ['completed', 'failed', 'busy', 'no-answer', 'canceled'];
@@ -165,53 +150,6 @@ const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 
 function singleTwilioField(params: URLSearchParams, name: string): string | undefined {
   const values = params.getAll(name);
   return values.length > 0 && values.every((value) => value === values[0]) ? values[0] : undefined;
-}
-
-/**
- * The forms of a webhook URL that twilio-node's `validateRequest` checks,
- * because Twilio signs some requests with the port and some without: the URL
- * without its port, the URL with its port (the scheme's standard port when it
- * has none), and both of those with the query re-encoded by
- * `node:querystring`. The URL exactly as given comes first.
- *
- * @param url - The full URL Twilio requested.
- * @returns The distinct URL forms to try.
- */
-function twilioUrlVariants(url: string): string[] {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return [url];
-  }
-  const withoutPort = new URL(parsed);
-  withoutPort.port = '';
-  const portForms = [withoutPort.toString(), parsed.port ? parsed.toString() : withStandardPort(parsed)];
-  return [...new Set([url, ...portForms, ...portForms.map(withLegacyQueryString)])];
-}
-
-/** The URL with `:443` (https) or `:80` after the host, which `URL` itself would drop. */
-function withStandardPort(parsed: URL): string {
-  const port = parsed.protocol === 'https:' ? ':443' : ':80';
-  const credentials = parsed.username || parsed.password
-    ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
-    : '';
-  return `${parsed.protocol}//${credentials}${parsed.host}${port}${parsed.pathname}${parsed.search}${parsed.hash}`;
-}
-
-/**
- * The URL with its query re-encoded by `node:querystring`, as twilio-node's
- * legacy check does. `maxKeys: 0` lifts the parser's default 1,000-entry
- * cap: with the cap, entries past the first 1,000 are dropped, so padding a
- * signed URL with empty `&` entries and an extra parameter would normalize
- * back to the signed URL and the extra parameter would pass unsigned.
- */
-function withLegacyQueryString(url: string): string {
-  const parsed = new URL(url);
-  if (!parsed.search) return url;
-  const query = parseQueryString(parsed.search.slice(1), '&', '=', { maxKeys: 0 });
-  parsed.search = '';
-  return `${parsed.toString()}?${stringifyQueryString(query)}`;
 }
 
 /**
@@ -300,7 +238,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
    * 5. Compute `HMAC-SHA1` of the signed string using the auth token as the key.
    * 6. Base64-encode the digest and compare it to the header value.
    * 7. Repeat with the URL with and without its port, as twilio-node does
-   *    (see {@link twilioUrlVariants}); any match is valid.
+   *    (see {@link signedByTwilio}); any match is valid.
    *
    * @param ctx - Raw webhook request context.
    * @returns Verification result with `valid: true` if the signature matches.
@@ -326,20 +264,9 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
     if (TWILIO_EVENT_FIELDS.some((name) => (valuesByKey.get(name)?.size ?? 0) > 1)) {
       return { valid: false, error: 'Conflicting repeated event fields' };
     }
-    let signedParams = '';
-    for (const key of [...valuesByKey.keys()].sort()) {
-      for (const value of [...valuesByKey.get(key)!].sort()) {
-        signedParams += key + value;
-      }
-    }
 
-    // Step 4-7: HMAC-SHA1 over each URL form + params, compare base64 digests.
-    const valid = twilioUrlVariants(ctx.url).some((url) =>
-      signaturesMatch(
-        createHmac('sha1', this.config.authToken).update(url + signedParams).digest('base64'),
-        signature,
-      ),
-    );
+    // Step 3-7: the sorted params and the digests, shared with the WhatsApp adapter.
+    const valid = signedByTwilio(this.config.authToken, ctx.url, valuesByKey, signature);
     return {
       valid,
       ...(valid ? {} : { error: 'Signature mismatch' }),

@@ -270,10 +270,13 @@ Two adapters serve WhatsApp:
 1. Create a Meta Business account at [business.facebook.com](https://business.facebook.com)
 2. Add a WhatsApp Business App in Meta for Developers
 3. Configure a phone number and copy the Access Token and Phone Number ID
+4. Copy the App Secret from the app's basic settings: Meta signs every webhook with it
 
 ```bash
 export WHATSAPP_ACCESS_TOKEN=your-access-token
 export WHATSAPP_PHONE_NUMBER_ID=your-phone-number-id
+export WHATSAPP_VERIFY_TOKEN=a-word-you-choose
+export META_APP_SECRET=your-app-secret
 ```
 
 ```typescript
@@ -286,13 +289,55 @@ await whatsapp.initialize({
   params: {
     provider: 'cloud-api',
     phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID!,
+    verifyToken: process.env.WHATSAPP_VERIFY_TOKEN!,
+    appSecret: process.env.META_APP_SECRET!,
   },
 });
 
 router.registerAdapter(whatsapp);
 ```
 
-Inbound messages arrive at your webhook route; pass each request body to `whatsapp.handleIncomingWebhook()`.
+**Inbound messages.** Anybody who learns your webhook's address can post to it, so the adapter takes a message only when Meta signed it. Pass the headers and the body as it arrived, before a JSON parser has touched it:
+
+```typescript
+app.post('/whatsapp', express.raw({ type: 'application/json' }), (req, res) => {
+  whatsapp.handleIncomingWebhook({}, undefined, { headers: req.headers, rawBody: req.body });
+  res.sendStatus(200);
+});
+
+// Meta asks once, when you save the address, whether it is yours.
+app.get('/whatsapp', (req, res) => {
+  res.send(whatsapp.handleIncomingWebhook({}, req.query as Record<string, string>) ?? '');
+});
+```
+
+With `provider: 'twilio'`, set `webhookUrl` to the address you gave Twilio, and pass the parsed form with the headers: `whatsapp.handleIncomingWebhook(req.body, undefined, { headers: req.headers })`. The auth token is the key there.
+
+A message that is dropped leaves one warning that says what was missing. If something in front of your host checks the sender already, `verifySignature: 'false'` turns the check off.
+
+---
+
+### Google Chat
+
+The pack `@framers/agentos-ext-channel-google-chat` and the **in-tree** `GoogleChatChannelAdapter` both sign in with a service account. When Google Chat posts events to your own endpoint, pass each one to the in-tree adapter with its headers:
+
+```typescript
+import { GoogleChatChannelAdapter } from '@framers/agentos/channels';
+
+const chat = new GoogleChatChannelAdapter();
+await chat.initialize({
+  platform: 'google-chat',
+  credential: '/path/to/service-account-key.json',
+  params: { audience: 'https://your-host.example/google-chat' },
+});
+
+app.post('/google-chat', express.json(), async (req, res) => {
+  await chat.processWebhookEvent(req.body, { headers: req.headers });
+  res.json({});
+});
+```
+
+Chat sends a token with every event, and the adapter takes the event only when [the token is Google's and addressed to you](https://developers.google.com/workspace/chat/verify-requests-from-chat). `audience` is your endpoint's URL or your project's number, whichever the app's connection settings name. For an app that is a Workspace add-on, set `serviceAccountEmail` to the account those settings show. For events you pull from your own Pub/Sub subscription, set `verifySignature: 'false'`.
 
 ---
 

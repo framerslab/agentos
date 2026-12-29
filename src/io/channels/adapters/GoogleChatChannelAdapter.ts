@@ -23,6 +23,8 @@
  *   params: {
  *     // OR pass inline credentials:
  *     // credentials: '{"type":"service_account",...}',
+ *     // For events Chat posts to you: the endpoint's URL, or the project number.
+ *     audience: 'https://your-host.example/google-chat',
  *   },
  * });
  * ```
@@ -39,7 +41,14 @@ import type {
   MessageContent,
   MessageContentBlock,
 } from '../types.js';
+import { headerValue, type WebhookRequest } from '../webhookSignatures.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
+
+/** The account that signs for a Chat app that is not a Workspace add-on, and where its certificates are. */
+const CHAT_ACCOUNT = 'chat@system.gserviceaccount.com';
+const CHAT_CERTIFICATES_URL = `https://www.googleapis.com/service_accounts/v1/metadata/x509/${CHAT_ACCOUNT}`;
+/** How long the certificates are kept before they are read again. */
+const CERTIFICATES_KEPT_MS = 60 * 60 * 1000;
 
 // ============================================================================
 // Google Chat Auth Params
@@ -57,6 +66,22 @@ export interface GoogleChatAuthParams extends Record<string, string | undefined>
    * Optional — the adapter can send to any space when given a conversation ID.
    */
   defaultSpace?: string;
+  /**
+   * Whom Chat addresses the token it sends with each event to: your endpoint's URL or your Cloud project's number,
+   * whichever the app's connection settings name as its authentication audience. Without it, events are dropped.
+   */
+  audience?: string;
+  /**
+   * The service account that signs for the app, for a Chat app that is a Workspace add-on:
+   * `service-<project number>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com`, from its connection settings.
+   * Left out, `chat@system.gserviceaccount.com`, which signs for the others.
+   */
+  serviceAccountEmail?: string;
+  /**
+   * Set to the string `'false'` to take events without checking who sent them, for events your host pulls from its own
+   * Pub/Sub subscription.
+   */
+  verifySignature?: string;
 }
 
 // ============================================================================
@@ -113,6 +138,14 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private authClient: any | undefined;
 
+  /** Checks the token Chat sends with an event, against Google's certificates. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private tokenVerifier: any | undefined;
+  private audience: string | undefined;
+  private signerEmail = CHAT_ACCOUNT;
+  private verifySignatureEnabled = true;
+  private certificates: { byKey: Record<string, string>; until: number } | undefined;
+
   /** Default space to operate in. */
   private defaultSpace: string | undefined;
 
@@ -131,6 +164,9 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
   ): Promise<void> {
     const params = auth.params ?? ({} as GoogleChatAuthParams);
     this.defaultSpace = params.defaultSpace;
+    this.audience = params.audience;
+    this.signerEmail = params.serviceAccountEmail ?? CHAT_ACCOUNT;
+    this.verifySignatureEnabled = params.verifySignature !== 'false';
 
     // Dynamic import of googleapis
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -166,6 +202,8 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
             'key file path (credential) or inline credentials (params.credentials).',
         );
       }
+
+      this.tokenVerifier = new google.auth.OAuth2();
 
       // Create the Chat API client
       this.chatClient = google.chat({
@@ -259,6 +297,7 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
     this.stopPolling();
     this.chatClient = undefined;
     this.authClient = undefined;
+    this.tokenVerifier = undefined;
     this.defaultSpace = undefined;
     this.botInfo = undefined;
     this.lastPollTimestamp = undefined;
@@ -371,10 +410,24 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
    *
    * Google Chat sends events via HTTP push to configured webhook URLs
    * or Cloud Pub/Sub subscriptions.
+   *
+   * Anybody who knows the address can post to it, so an event is taken only
+   * with the bearer token Chat sends: signed by Google for the app's account
+   * and addressed to `params.audience`. Anything else is dropped with a warning
+   * that says what was missing.
+   *
+   * @param event - The parsed event.
+   * @param request - The request's headers, for the token.
+   * @see https://developers.google.com/workspace/chat/verify-requests-from-chat
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async processWebhookEvent(event: any): Promise<void> {
+  async processWebhookEvent(event: any, request: WebhookRequest = {}): Promise<void> {
     if (!event?.type) return;
+    const refusal = this.verifySignatureEnabled ? await this.refusalOf(request) : undefined;
+    if (refusal) {
+      console.warn(`[Google Chat] Dropping event: ${refusal}.`);
+      return;
+    }
 
     switch (event.type) {
       case 'MESSAGE':
@@ -396,6 +449,37 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
       default:
         break;
     }
+  }
+
+  /** Why a request is not taken as Google Chat's, or undefined when it is. */
+  private async refusalOf({ headers = {} }: WebhookRequest): Promise<string | undefined> {
+    const token = /^Bearer +(\S+)$/i.exec(headerValue(headers, 'authorization') ?? '')?.[1];
+    if (!token) return 'no bearer token was passed on (the Authorization header)';
+    if (!this.audience) return 'params.audience is not set, so its token cannot be checked';
+    if (!this.tokenVerifier) return 'the adapter is not connected';
+    try {
+      if (/^\d+$/.test(this.audience)) {
+        // Addressed to a project number, the token is signed by Chat's own account.
+        await this.tokenVerifier.verifySignedJwtWithCertsAsync(token, await this.chatCertificates(), this.audience, [CHAT_ACCOUNT]);
+        return undefined;
+      }
+      const ticket = await this.tokenVerifier.verifyIdToken({ idToken: token, audience: this.audience });
+      const signer = ticket.getPayload();
+      return signer?.email_verified && signer.email === this.signerEmail ? undefined : 'its token is of another account';
+    } catch {
+      // The library's messages hold the token, so none of them is written.
+      return 'its token does not verify';
+    }
+  }
+
+  /** The certificates Chat's own account signs with. */
+  private async chatCertificates(): Promise<Record<string, string>> {
+    if (this.certificates && Date.now() < this.certificates.until) return this.certificates.byKey;
+    const response = await fetch(CHAT_CERTIFICATES_URL);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const byKey = (await response.json()) as Record<string, string>;
+    this.certificates = { byKey, until: Date.now() + CERTIFICATES_KEPT_MS };
+    return byKey;
   }
 
   /**
