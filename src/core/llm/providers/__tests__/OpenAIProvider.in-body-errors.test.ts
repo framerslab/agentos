@@ -163,8 +163,8 @@ describe('a chat stream whose body stops', () => {
   });
 });
 
-describe('a whole chat answer with no choices', () => {
-  it('throws the error its 200 holds', async () => {
+describe('a whole chat answer that holds an error', () => {
+  it('throws it, with the status it names', async () => {
     answer = () => Response.json({ error: { message: 'Overloaded', type: 'server_error', code: 503 } });
     const provider = await openAi();
 
@@ -173,15 +173,15 @@ describe('a whole chat answer with no choices', () => {
     });
   });
 
-  it.each([[{}], [{ id: 'c1', object: 'chat.completion', created: 1, model: 'm-1', choices: [] }], [{ choices: null }]])(
-    'is not an empty reply: %j',
-    async (body) => {
-      answer = () => Response.json(body);
-      const provider = await openAi();
+  it('is the answer when it has one, whatever else the body holds', async () => {
+    answer = () => Response.json({
+      id: 'c1', object: 'chat.completion', created: 1, model: 'm-1', error: { message: 'Usage not recorded' },
+      choices: [{ index: 0, message: { role: 'assistant', content: 'Whole.' }, finish_reason: 'stop' }],
+    });
+    const provider = await openAi();
 
-      await expect(provider.generateCompletion('gpt-4o', messages, {})).rejects.toMatchObject({
-        code: 'INVALID_RESPONSE', message: 'OpenAI /chat/completions answered with no choices',
-      });
-    },
-  );
+    const result = await provider.generateCompletion('gpt-4o', messages, {});
+
+    expect(result.choices[0]?.message?.content).toBe('Whole.');
+  });
 });

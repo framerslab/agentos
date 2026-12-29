@@ -1673,22 +1673,12 @@ export class OpenAIProvider implements IProvider {
       this.keySourceOf(options.apiKeyOverride),
     );
 
-    // A 200 can hold an error in place of an answer, and a body with no choice holds no answer either: mapped, both
-    // would read as an empty reply that finished.
-    if (!apiResponse?.choices?.length) {
-      const usage = apiResponse?.usage
+    // A 200 can hold an error in place of an answer; mapped, it would read as an empty reply that finished.
+    const failure = apiResponse?.choices?.length ? undefined : inBodyErrorOf(apiResponse);
+    if (failure) {
+      throw inBodyProviderError(failure, apiResponse.usage
         ? this.withReportedCost(this.calculateUsage(apiResponse.usage, apiResponse.model ?? modelId), apiResponse)
-        : undefined;
-      const failure = inBodyErrorOf(apiResponse);
-      if (failure) throw inBodyProviderError(failure, usage);
-      throw new OpenAIProviderError(
-        `${this.servedAs?.providerId ?? 'OpenAI'} /chat/completions answered with no choices`,
-        'INVALID_RESPONSE',
-        undefined,
-        undefined,
-        undefined,
-        { ...(apiResponse as unknown as Record<string, unknown>), ...(usage ? { usage } : {}) },
-      );
+        : undefined);
     }
     return this.mapApiToCompletionResponse(apiResponse);
   }
