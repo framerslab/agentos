@@ -179,7 +179,7 @@ import {
   createLearningLayer,
   createStandaloneMemoryLongTermRetriever,
   createStandaloneMemoryRollingSummarySink,
-  createAgentOSConfig, createTestAgentOSConfig,
+  createTestAgentOSConfig,
   DEFAULT_LONG_TERM_MEMORY_POLICY,
   gmi,
   type CognitiveMemoryConfig,
@@ -641,9 +641,9 @@ function originalOf(trace: MemoryTrace): Parameters<NonNullable<CognitiveMemoryC
   };
 }
 
-/** The option of a host whose conversations several people hold: the factory's settings with sharing on. */
+/** The option of a host whose conversations several people hold. */
 const sharedConversations = async () => ({
-  conversationManagerConfig: { ...(await createAgentOSConfig()).conversationManagerConfig, allowSharedConversations: true },
+  conversationManagerConfig: { ...(await createTestAgentOSConfig()).conversationManagerConfig, allowSharedConversations: true },
 });
 
 describe('a trace keeps its reinforcement across a restart, with a Brain file', () => {

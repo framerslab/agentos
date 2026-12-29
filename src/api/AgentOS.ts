@@ -2298,10 +2298,13 @@ export class AgentOS implements IAgentOS {
     const effectivePersonaId = input.selectedPersonaId || this.config.defaultPersonaId;
 
     // First, so another user learns nothing of the conversation, its running continuation included.
-    const refusedAccess = await this.refusedAccessChunk(input.userId, input.sessionId, input.conversationId, input.sessionId || `agentos-access-${Date.now()}`, effectivePersonaId);
-    if (refusedAccess) {
-      yield refusedAccess;
-      return;
+    // A workflow the request starts runs in the conversation it names, so that one is checked as well.
+    for (const conversationId of new Set([input.conversationId, input.workflowRequest?.conversationId ?? input.conversationId])) {
+      const refusedAccess = await this.refusedAccessChunk(input.userId, input.sessionId, conversationId, input.sessionId || `agentos-access-${Date.now()}`, effectivePersonaId);
+      if (refusedAccess) {
+        yield refusedAccess;
+        return;
+      }
     }
     // Match the GMI manager's conversation ID when the caller omits one.
     this.assertContinuationIdle(input.conversationId || input.sessionId);

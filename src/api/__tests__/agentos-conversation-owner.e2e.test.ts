@@ -130,6 +130,13 @@ describe("another user's conversation on the full runtime", () => {
     expect(requests.at(-1)).not.toContain(SECRET);
   });
 
+  it('is refused as the target of a workflow, and nobody else starts a conversation under a live session\'s id', async () => {
+    const runtime = await boot();
+    await served(runtime, aliceTurn);
+    await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 'c-2', workflowRequest: { definitionId: 'any', conversationId: 'c-1' } });
+    await refused(runtime, { userId: 'bob', sessionId: 's-two', conversationId: 's-one' });
+  });
+
   it('is refused after a restart, from the stored owner', async () => {
     const first = await boot({ stored: true });
     await served(first, aliceTurn);

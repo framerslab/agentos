@@ -825,6 +825,8 @@ export class GMIManager {
   public async assertSessionAccess(userId: string, sessionId: string, conversationId?: string): Promise<void> {
     this.ensureInitialized();
     this.assertGMIServes(this.liveGMIOf(sessionId), userId);
+    // A session's own conversation has the session's id, so nobody else starts one under the id of a live session.
+    if (conversationId) this.assertGMIServes(this.liveGMIOf(conversationId), userId);
     await this.conversationManager.assertConversationAccess(conversationId || sessionId, userId);
     // A session with no GMI is known by the conversation kept under its own id, so a turn that names a conversation of
     // its own cannot take the session over while its GMI is away.
