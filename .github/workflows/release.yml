@@ -94,7 +94,9 @@ jobs:
       # (`refs/heads/master`), so semantic-release must run on master without overriding GITHUB_REF
       # (runs 48249129211 and 48251360808 failed with E422 when GITHUB_REF was overridden to
       # refs/heads/release). When master has moved on since, semantic-release finds the local branch
-      # behind the remote and publishes nothing; the next run releases the newer commit.
+      # behind the remote, publishes nothing and ends without an error. The Semantic Release step fails
+      # the job then, so a run that released nothing is not read as a release (runs 52433707149 and
+      # 52436015177, 29 December 2026); the next run releases the newer commit.
       - name: Checkout
         uses: actions/checkout@v5
         with:
@@ -162,6 +164,10 @@ jobs:
           for attempt in 1 2; do
             output="$RUNNER_TEMP/semantic-release-$attempt.log"
             if pnpm exec semantic-release 2>&1 | tee "$output"; then
+              if grep -q "is behind the remote one, therefore a new version won.t be published" "$output"; then
+                echo "::error title=Nothing was published::master moved on while this run tested ${GITHUB_SHA:0:9}, so nothing was tagged, published or released. Start the release again: it takes master as it is then."
+                exit 1
+              fi
               exit 0
             fi
             node .github/scripts/drop-unpublished-release-tag.mjs "$output" || exit 1
