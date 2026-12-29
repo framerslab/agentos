@@ -18,6 +18,8 @@ interface Sdk {
   /** How many more times `stop()` throws, as Telegraf's does before its polling has begun. */
   stopRefusals: number;
   stops: number;
+  /** Whether `stop()` ends the polling, as the packages do. Off, the polling stays open for a test to end. */
+  stopEndsPolling: boolean;
 }
 let sdk: Sdk;
 
@@ -48,7 +50,7 @@ function bot() {
       throw new Error('Bot is not running!');
     }
     sdk.stops += 1;
-    sdk.started.at(-1)?.end();
+    if (sdk.stopEndsPolling) sdk.started.at(-1)?.end();
   };
   return { api, poll, launch, on: (kind: string, handler: (ctx: unknown) => void) => void sdk.handlers.set(kind, handler), stop };
 }
@@ -87,7 +89,7 @@ async function connect(retryConfig = { maxRetries: 0, baseDelayMs: 1 }, params?:
 let logged: string[];
 beforeEach(() => {
   vi.resetModules();
-  sdk = { tokenIsGood: true, started: [], sent: [], handlers: new Map(), stopRefusals: 0, stops: 0 };
+  sdk = { tokenIsGood: true, started: [], sent: [], handlers: new Map(), stopRefusals: 0, stops: 0, stopEndsPolling: true };
   install('telegraf');
   logged = [];
   for (const level of ['log', 'warn', 'error', 'debug'] as const) vi.spyOn(console, level).mockImplementation((...text: unknown[]) => void logged.push(text.join(' ')));
@@ -147,6 +149,8 @@ describe('a Telegram bot that polls', () => {
   it('says nothing more once it is shut down', async () => {
     const { adapter, statuses, status } = await connect();
     const polling = sdk.started[0]!;
+    // The polling is still open when the shutdown returns, so its end afterwards reaches the adapter.
+    sdk.stopEndsPolling = false;
     await adapter.shutdown();
     polling.fail(new Error('409: Conflict'));
     await new Promise((resolve) => setTimeout(resolve, 20));
