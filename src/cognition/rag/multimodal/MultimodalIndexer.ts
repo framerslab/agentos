@@ -55,6 +55,8 @@ import type {
 } from './types.js';
 import type { VisionPipeline } from '../../../io/vision/VisionPipeline.js';
 import type { HydeRetriever } from '../HydeRetriever.js';
+import { PipelineVisionProvider } from '../../../io/vision/providers/PipelineVisionProvider.js';
+import { MultimodalMemoryBridge } from './MultimodalMemoryBridge.js';
 import { imagePartType } from '../../../io/media/images/blobPart.js';
 
 // ---------------------------------------------------------------------------
@@ -228,12 +230,6 @@ export class MultimodalIndexer {
     // for image description, while maintaining backward compatibility with
     // the simpler IVisionProvider interface.
     if (deps.visionPipeline) {
-      // Lazy import to avoid circular dependency at module load time.
-      // PipelineVisionProvider is a thin adapter — safe to require synchronously.
-      const {
-        PipelineVisionProvider,
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-      } = require('../../vision/providers/PipelineVisionProvider.js');
       this._visionProvider = new PipelineVisionProvider(deps.visionPipeline);
     } else {
       this._visionProvider = deps.visionProvider;
@@ -665,11 +661,6 @@ export class MultimodalIndexer {
     memoryManager?: import('../../memory/CognitiveMemoryManager.js').ICognitiveMemoryManager,
     options?: import('./MultimodalMemoryBridge.js').MultimodalBridgeOptions
   ): import('./MultimodalMemoryBridge.js').MultimodalMemoryBridge {
-    // Lazy import to avoid circular dependency at module load time.
-    // The bridge depends on the indexer, and this factory lives on the indexer,
-    // so we use a dynamic require pattern with the already-resolved class.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { MultimodalMemoryBridge } = require('./MultimodalMemoryBridge.js');
     return new MultimodalMemoryBridge(this, memoryManager, options);
   }
 }

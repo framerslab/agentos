@@ -111,7 +111,7 @@ export class VectorStoreManager implements IVectorStoreManager {
         continue;
       }
       try {
-        const storeInstance = this.createProviderInstance(providerConfig);
+        const storeInstance = await this.createProviderInstance(providerConfig);
         await storeInstance.initialize(providerConfig);
         this.initializedProviders.set(providerConfig.id, storeInstance);
         console.log(`VectorStoreManager (ID: ${this.managerInstanceId}): Successfully initialized provider '${providerConfig.id}' of type '${providerConfig.type}'.`);
@@ -173,7 +173,7 @@ export class VectorStoreManager implements IVectorStoreManager {
    * @returns {IVectorStore} An instance of the IVectorStore implementation.
    * @throws {GMIError} If the provider type is unknown or unsupported.
    */
-  private createProviderInstance(providerConfig: AnyVectorStoreProviderConfig): IVectorStore {
+  private async createProviderInstance(providerConfig: AnyVectorStoreProviderConfig): Promise<IVectorStore> {
     switch (providerConfig.type) {
       case 'in_memory':
         // Type assertion is safe here due to the 'type' discriminant.
@@ -197,9 +197,7 @@ export class VectorStoreManager implements IVectorStoreManager {
         return new QdrantVectorStore();
       case 'neo4j': {
         // Neo4j vector store via native vector indexes (requires neo4j-driver)
-        // Dynamic import to keep neo4j-driver optional
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { Neo4jVectorStore } = require('./vector_stores/Neo4jVectorStore');
+        const { Neo4jVectorStore } = await import('./vector_stores/Neo4jVectorStore.js');
         return new Neo4jVectorStore();
       }
       default:

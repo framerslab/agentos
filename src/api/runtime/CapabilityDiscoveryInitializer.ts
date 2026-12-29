@@ -105,6 +105,8 @@ async function loadCuratedManifestDescriptors(
     curatedManifestDescriptorCache = (async () => {
       try {
         const registry = await import('@framers/agentos-extensions-registry');
+        const { createRequire } = await import('node:module');
+        const require = createRequire(import.meta.url);
         const catalog = Array.isArray((registry as any).TOOL_CATALOG)
           ? ((registry as any).TOOL_CATALOG as CuratedRegistryEntry[] ?? [])
           : [];

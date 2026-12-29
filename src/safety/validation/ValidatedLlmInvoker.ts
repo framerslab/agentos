@@ -19,6 +19,7 @@
 import { type z, ZodError } from 'zod';
 import { extractJson } from './extractJson.js';
 import { LlmOutputValidationError, type ValidationRetryRecord } from './errors.js';
+import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -193,9 +194,9 @@ export function createValidatedInvoker<T extends z.ZodType>(
  * Generate a human-readable description of a Zod schema for injection
  * into retry prompts. The LLM sees this and knows what JSON shape to produce.
  *
- * Uses `zod-to-json-schema` when available for accurate conversion.
- * Falls back to a simple string representation when the library is
- * not installed (non-critical — retry still works with error feedback alone).
+ * An object is described by its field names, and any other schema by its JSON
+ * Schema. A schema neither can read gets a plain sentence: the retry still works
+ * with the error feedback alone.
  *
  * @param schema - Zod schema to describe
  * @returns Multi-line string describing the expected JSON structure
@@ -215,16 +216,11 @@ function describeSchema(schema: z.ZodType): string {
     // Ignore shape extraction failure
   }
 
-  // Try zod-to-json-schema for complex schemas (optional dependency)
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const zodToJsonSchema = require('zod-to-json-schema').zodToJsonSchema; // Dynamic optional dep
-    const jsonSchema = zodToJsonSchema(schema);
-    const str = JSON.stringify(jsonSchema, null, 2);
-    // zod-to-json-schema may return {} for Zod v4 — check for useful content
-    if (str.length > 10) return str;
+    const jsonSchema = lowerZodToJsonSchema(schema, { sizeConstraints: true });
+    if (Object.keys(jsonSchema).length > 0) return JSON.stringify(jsonSchema, null, 2);
   } catch {
-    // Not available — use field-name fallback above
+    // A Zod 3 schema, which the lowering refuses.
   }
 
   return 'A valid JSON object matching the required schema';

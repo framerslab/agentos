@@ -7,12 +7,9 @@
  *   Phase 2 — Evaluation and Selection: score and pick the best (Xie et al. 2023)
  *   Phase 3 — Refinement / Reflexion: fix gaps before execution (Shinn et al. 2023)
  *
- * Each phase uses a separate prompt template loaded from `prompts/`.
+ * Each phase uses a separate prompt template from `prompts.ts`.
  */
 
-import { readFileSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type {
   PlannerConfig,
   PlanResult,
@@ -23,13 +20,7 @@ import type {
 import type { GraphNode, GraphEdge, CompiledExecutionGraph } from '../ir/types.js';
 import { START, END } from '../ir/types.js';
 import { ProviderAssignmentEngine } from './ProviderAssignmentEngine.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-/** Load a prompt template from the prompts/ directory. */
-function loadPrompt(name: string): string {
-  return readFileSync(resolve(__dirname, 'prompts', `${name}.md`), 'utf-8');
-}
+import { DECOMPOSITION_PROMPT, EVALUATION_PROMPT, REFINEMENT_PROMPT } from './prompts.js';
 
 /** Replace {{PLACEHOLDER}} tokens in a template string. */
 function fillPrompt(template: string, vars: Record<string, string>): string {
@@ -64,18 +55,12 @@ export interface PlanContext {
  */
 export class MissionPlanner {
   private readonly config: PlannerConfig;
-  private readonly decompositionPrompt: string;
-  private readonly evaluationPrompt: string;
-  private readonly refinementPrompt: string;
   /** LLM caller used for planning phases. Falls back to config.llmCaller. */
   private readonly planLlm: (system: string, user: string) => Promise<string>;
 
   constructor(config: PlannerConfig) {
     this.config = config;
     this.planLlm = config.plannerLlmCaller ?? config.llmCaller;
-    this.decompositionPrompt = loadPrompt('decomposition');
-    this.evaluationPrompt = loadPrompt('evaluation');
-    this.refinementPrompt = loadPrompt('refinement');
   }
 
   /**
@@ -146,7 +131,7 @@ export class MissionPlanner {
     const count = Math.min(this.config.branchCount, STRATEGIES.length);
 
     const branchPromises = STRATEGIES.slice(0, count).map(async (strategy, i) => {
-      const prompt = fillPrompt(this.decompositionPrompt, {
+      const prompt = fillPrompt(DECOMPOSITION_PROMPT, {
         STRATEGY: strategy,
         TOOL_LIST: toolList,
         PROVIDER_LIST: providerList,
@@ -236,7 +221,7 @@ export class MissionPlanner {
       2,
     );
 
-    const prompt = fillPrompt(this.evaluationPrompt, {
+    const prompt = fillPrompt(EVALUATION_PROMPT, {
       CANDIDATES_JSON: candidatesJson,
       TOOL_LIST: toolList,
       AVAILABLE_PROVIDERS: context.providers.join(', '),
@@ -288,7 +273,7 @@ export class MissionPlanner {
       2,
     );
 
-    const prompt = fillPrompt(this.refinementPrompt, {
+    const prompt = fillPrompt(REFINEMENT_PROMPT, {
       SELECTED_GRAPH_JSON: graphJson,
       TOOL_LIST: toolList,
     });

@@ -699,6 +699,27 @@ describe('GeminiProvider', () => {
       });
     });
 
+    it("sends a tool's parameters in the fields Gemini takes, since one other refuses the request", async () => {
+      fetchMock.mockResolvedValueOnce(mockJsonResponse(makeGeminiResponse()));
+      const parameters = {
+        type: 'object',
+        properties: { days: { type: 'integer', exclusiveMinimum: 0, description: 'How many' }, note: { type: ['string', 'null'] } },
+        required: ['days'],
+        additionalProperties: false,
+      };
+
+      await provider.generateCompletion('gemini-2.5-flash', [{ role: 'user', content: 'Weather?' }], {
+        tools: [{ type: 'function', function: { name: 'forecast', description: '', parameters } }],
+      });
+
+      const [declaration] = JSON.parse(fetchMock.mock.calls[0][1].body).tools[0].functionDeclarations;
+      expect(declaration.parameters).toEqual({
+        type: 'object',
+        properties: { days: { type: 'integer', description: 'How many' }, note: { type: 'string', nullable: true } },
+        required: ['days'],
+      });
+    });
+
     it('maps functionCall response to OpenAI-style tool_calls', async () => {
       fetchMock.mockResolvedValueOnce(mockJsonResponse(makeGeminiResponse({
         candidates: [{

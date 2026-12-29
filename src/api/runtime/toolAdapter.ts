@@ -6,6 +6,7 @@
  * This module is used internally by {@link generateText} and {@link streamText} to
  * normalise the `tools` option before handing them to a provider.
  */
+import { toJSONSchema, type $ZodType } from 'zod/v4/core';
 import type {
   ITool,
   ToolExecutionResult,
@@ -24,12 +25,18 @@ export interface ToolDefinition {
   /** Human-readable description forwarded to the model in the tool schema. */
   description?: string;
   /**
-   * Parameter schema for the tool. Accepts a JSON Schema object or a Zod schema.
-   * When a Zod schema is detected (`_def` property present) the adapter attempts
-   * to convert it via `zod-to-json-schema`, falling back to an empty object schema
-   * if that package is not installed.
+   * Parameter schema for the tool: a JSON Schema object, or a Zod 4 schema, which
+   * the model is given as JSON Schema with its descriptions and limits. A Zod 3
+   * schema is refused.
    */
   parameters?: Record<string, unknown> | object;
+  /**
+   * Whether running the tool changes something outside the agent (sends a message,
+   * writes a record, buys something). The full runtime asks a person before it runs
+   * such a tool when its approvals are on (`toolOrchestratorConfig.hitl`), and an
+   * agent-made composition may only chain a tool that says which it is.
+   */
+  hasSideEffects?: boolean;
   /**
    * Async function that receives the parsed tool arguments and returns any value.
    * Omit to create a no-op tool (returns `{ success: true }`).
@@ -66,6 +73,19 @@ type NamedExternalToolEntry = {
 
 function defaultObjectSchema(): JSONSchemaObject {
   return { type: 'object', properties: {} };
+}
+
+/** A tool's parameters as JSON Schema: a Zod schema converted, a JSON Schema as it is. */
+function parameterSchemaOf(name: string, parameters: ToolDefinition['parameters']): JSONSchemaObject {
+  if (!parameters) return defaultObjectSchema();
+  if (!('_def' in parameters)) return parameters as JSONSchemaObject;
+  // Zod 3 names a schema's kind in `typeName`, and Zod 4 does not.
+  if (typeof (parameters as { _def?: { typeName?: unknown } })._def?.typeName === 'string') {
+    throw new TypeError(`Tool "${name}" has a Zod 3 schema in \`parameters\`. Build it with Zod 4, or pass JSON Schema.`);
+  }
+  // `input`: what the model writes, so a field with a default is optional. A type JSON cannot hold (a date) is left open.
+  const { $schema: _dialect, ...schema } = toJSONSchema(parameters as unknown as $ZodType, { io: 'input', unrepresentable: 'any', target: 'draft-07' });
+  return schema as JSONSchemaObject;
 }
 
 function humanizeToolName(name: string): string {
@@ -165,20 +185,6 @@ function createPromptOnlyTool(definition: ToolDefinitionForLLM): ITool {
 }
 
 function createToolFromDefinition(name: string, def: ToolDefinition): ITool {
-  let schema: JSONSchemaObject;
-
-  if (def.parameters && '_def' in (def.parameters as any)) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { zodToJsonSchema } = require('zod-to-json-schema') as any;
-      schema = zodToJsonSchema(def.parameters) as JSONSchemaObject;
-    } catch {
-      schema = defaultObjectSchema();
-    }
-  } else {
-    schema = (def.parameters ?? defaultObjectSchema()) as JSONSchemaObject;
-  }
-
   const executeFn = def.execute ?? (async () => ({ success: true }));
 
   return {
@@ -186,8 +192,9 @@ function createToolFromDefinition(name: string, def: ToolDefinition): ITool {
     name,
     displayName: humanizeToolName(name),
     description: def.description ?? '',
-    inputSchema: schema,
-    hasSideEffects: false,
+    inputSchema: parameterSchemaOf(name, def.parameters),
+    // Left unset when the host says nothing: `false` would vouch for the tool in the host's name.
+    hasSideEffects: def.hasSideEffects,
     async execute(args: any, _ctx: ToolExecutionContext): Promise<ToolExecutionResult> {
       try {
         return normalizeExecutionResult(await executeFn(args));
@@ -222,7 +229,7 @@ function createToolFromExternalEntry(name: string, entry: NamedExternalToolEntry
     requiredCapabilities: entry.requiredCapabilities,
     category: entry.category,
     version: entry.version,
-    hasSideEffects: entry.hasSideEffects ?? false,
+    hasSideEffects: entry.hasSideEffects,
     async execute(args: any, context: ToolExecutionContext): Promise<ToolExecutionResult> {
       try {
         return normalizeExecutionResult(await executeFn(args, context));
@@ -305,8 +312,7 @@ export function toolInputNames(tools: AdaptableToolInput | undefined): string[] 
  * - Existing `ITool` instances (identified by `inputSchema` + `id` properties)
  *   are passed through unchanged.
  * - Plain `ToolDefinition` objects are wrapped in a minimal `ITool`
- *   implementation.  Zod schemas are converted to JSON Schema when `zod-to-json-schema`
- *   is available.
+ *   implementation.  Zod 4 schemas are converted to JSON Schema.
  * - {@link ExternalToolRegistry} inputs are adapted into executable `ITool`
  *   instances, preserving any prompt metadata they expose.
  * - `ToolDefinitionForLLM[]` arrays are treated as prompt-only schemas and

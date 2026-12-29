@@ -6,10 +6,6 @@
  * autonomy/guardrail gating, and emits mission events when a patch is approved.
  */
 
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
 import type {
   CompiledExecutionGraph,
   GraphCondition,
@@ -28,12 +24,7 @@ import type {
   ProviderStrategyConfig,
 } from './types.js';
 import { ProviderAssignmentEngine } from './ProviderAssignmentEngine.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-function loadPrompt(name: string): string {
-  return readFileSync(resolve(__dirname, 'prompts', `${name}.md`), 'utf-8');
-}
+import { EXPANSION_PROMPT } from './prompts.js';
 
 function fillPrompt(template: string, vars: Record<string, string>): string {
   let result = template;
@@ -784,7 +775,6 @@ export function createMissionExpansionHandler(
   options: CreateMissionExpansionHandlerOptions,
 ): GraphExpansionHandler {
   const expander = new GraphExpander(options.thresholds);
-  const expansionPrompt = loadPrompt('expansion');
   const availableTools = options.availableTools ?? [];
   const availableProviders = options.availableProviders ?? [];
   const providerStrategy = options.providerStrategy ?? { strategy: 'balanced' };
@@ -891,7 +881,7 @@ export function createMissionExpansionHandler(
       2,
     );
 
-    const prompt = fillPrompt(expansionPrompt, {
+    const prompt = fillPrompt(EXPANSION_PROMPT, {
       GRAPH_STATE_JSON: graphStateJson,
       COMPLETED_NODES_JSON: completedNodesJson,
       EXPANSION_REQUEST: JSON.stringify(request.request, null, 2),
