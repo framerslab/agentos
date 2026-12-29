@@ -5,6 +5,7 @@ import type {
   TextToSpeechProvider,
 } from '../types.js';
 import type { OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { speechEndpointShutdown } from '../retirements.js';
 import {
   OPENAI_REALTIME_VOICES,
   OpenAIRealtimeBatchTTS,
@@ -40,12 +41,31 @@ export interface OpenAIRealtimeTextToSpeechProviderConfig {
   connectTimeoutMs?: number;
   /** How long a reply may go without a frame before a call fails. @default 30000 */
   responseTimeoutMs?: number;
+  /**
+   * What speaks a call that names a model of `/v1/audio/speech` (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` and its dated
+   * snapshots) until OpenAI shuts that model down. `SpeechRuntime` hands in its `openai-tts`, so such a call gets what
+   * it got while `openai-tts` was the default: that model, in the format and at the speed the call asks for. With none,
+   * and from the shutdown date, the provider speaks the call itself.
+   */
+  speechEndpoint?: Pick<TextToSpeechProvider, 'synthesize'>;
+  /**
+   * The clock the shutdown dates are read against, in milliseconds since the epoch. Injectable for tests.
+   * @default Date.now
+   */
+  now?: () => number;
 }
 
 /**
  * What `SpeechSynthesisResult.providerResponse` holds for a clip of the {@link OpenAIRealtimeTextToSpeechProvider}.
  */
 export interface OpenAIRealtimeSpeechResponse {
+  /** The Realtime model that spoke the clip. */
+  model: string;
+  /**
+   * The model the call named, when another one spoke: a model of `/v1/audio/speech` that OpenAI has shut down, or
+   * another provider's model that reached this one down a fallback chain.
+   */
+  requestedModel?: string;
   /**
    * The model's own transcript of the clip and how it compares with the text. OpenAI does not promise a reading word
    * for word: `spoken.verdict.match` is false, with `ratio` from 0.5 up, for a clip that reads part of the text.
@@ -63,16 +83,20 @@ export interface OpenAIRealtimeSpeechResponse {
  * served on `/v1/audio/speech`. This provider speaks with that model through the Realtime API, over
  * `OpenAIRealtimeBatchTTS`: one call opens one Realtime session and returns one finished clip.
  *
- * What a call gets:
+ * What a call this provider speaks gets:
  * - The clip is always a WAV file (16-bit mono PCM at 24 kHz behind a 44-byte RIFF header), and `mimeType` says
  *   `audio/wav`. `outputFormat` is not applied.
  * - The voice is mapped to a Realtime voice: `nova`, `onyx` and `fable` read as `marin`, `cedar` and `ballad`, and
  *   any other unknown id as `marin`. `voiceUsed` names the voice sent.
  * - The model is the provider's. A call's `model` is not applied, since another provider's model may reach this one
- *   down a fallback chain; `usage.modelUsed` names the model that spoke.
+ *   down a fallback chain; `usage.modelUsed` names the model that spoke, and `providerResponse` names both.
  * - `speed`, `pitch` and `volume` are not applied: the Realtime session has no control for them.
  * - `providerResponse.spoken` holds the model's transcript of the clip and its verdict. A reply that shares under
  *   half of the text's words is refused with an error.
+ *
+ * A provider given a `speechEndpoint`, as `SpeechRuntime`'s is, does not speak a call that names a model of
+ * `/v1/audio/speech` before OpenAI shuts that model down: it hands the call to the endpoint's provider, with that
+ * provider's formats, voices and speed.
  *
  * @example
  * ```ts
@@ -95,6 +119,7 @@ export class OpenAIRealtimeTextToSpeechProvider implements TextToSpeechProvider 
   public readonly model: string;
 
   private readonly batch: OpenAIRealtimeBatchTTS;
+  private readonly now: () => number;
 
   constructor(private readonly config: OpenAIRealtimeTextToSpeechProviderConfig) {
     this.batch = new OpenAIRealtimeBatchTTS({
@@ -107,6 +132,7 @@ export class OpenAIRealtimeTextToSpeechProvider implements TextToSpeechProvider 
       ...(config.responseTimeoutMs != null ? { responseTimeoutMs: config.responseTimeoutMs } : {}),
     });
     this.model = this.batch.model;
+    this.now = config.now ?? (() => Date.now());
   }
 
   getProviderName(): string {
@@ -114,22 +140,30 @@ export class OpenAIRealtimeTextToSpeechProvider implements TextToSpeechProvider 
   }
 
   /**
-   * Speaks a text in one Realtime session and returns the clip as WAV.
+   * Speaks a text in one Realtime session and returns the clip as WAV. A call that names a model of `/v1/audio/speech`
+   * goes to the `speechEndpoint` instead, when there is one, until OpenAI shuts that model down.
    *
    * @param text - The text to read.
    * @param options - `voice` (mapped to a Realtime voice) and `languageCode` (read for the transcript check, so a
    *   number written in digits compares with the same number in words). The other options are not applied.
-   * @returns The WAV clip, with the voice sent, the model that spoke and, in `providerResponse`, what was spoken.
+   * @returns The WAV clip, with the voice sent, the model that spoke and, in `providerResponse`, what was spoken. From
+   *   the `speechEndpoint`, its own result.
    * @throws {VoicePipelineError} When no session opens, the reply fails or ends with no audio, or its transcript
    *   shares under half of the text's words.
    */
   async synthesize(text: string, options: SpeechSynthesisOptions = {}): Promise<SpeechSynthesisResult> {
+    const { speechEndpoint } = this.config;
+    const shutdown = speechEndpointShutdown(options.model);
+    if (speechEndpoint && shutdown !== undefined && this.now() < shutdown) return speechEndpoint.synthesize(text, options);
+
     const voice = openAIRealtimeVoiceFor(options.voice || this.config.voice);
     const clip = await this.batch.synthesize(text, {
       voice,
       ...(options.languageCode ? { providerOptions: { language: options.languageCode } } : {}),
     });
     const providerResponse: OpenAIRealtimeSpeechResponse = {
+      model: this.model,
+      ...(options.model && options.model !== this.model ? { requestedModel: options.model } : {}),
       ...(clip.spoken ? { spoken: clip.spoken } : {}),
       sampleRateHz: 24_000,
     };

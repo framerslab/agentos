@@ -74,7 +74,7 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
     expect(spoken).toEqual(['hello']);
     expect(importer).toHaveBeenCalledExactlyOnceWith(REALTIME_MODULE);
     // No model and no voice named: the provider speaks with gpt-realtime-2.1-mini and marin.
-    expect(built).toEqual([{ apiKey: 'fixture', model: undefined, voice: undefined }]);
+    expect(built).toEqual([expect.objectContaining({ apiKey: 'fixture', model: undefined, voice: undefined })]);
   });
 
   it('builds openai-realtime with OPENAI_REALTIME_TTS_MODEL and OPENAI_TTS_DEFAULT_VOICE', async () => {
@@ -86,7 +86,7 @@ describe('the OpenAI speech provider SpeechRuntime gives a host that names none'
 
     await runtime.createSession().speak('hello');
 
-    expect(built).toEqual([{ apiKey: 'fixture', model: 'gpt-realtime-2.1', voice: 'onyx' }]);
+    expect(built).toEqual([expect.objectContaining({ apiKey: 'fixture', model: 'gpt-realtime-2.1', voice: 'onyx' })]);
   });
 
   it('is openai-tts with OPENAI_TTS_DEFAULT_MODEL=tts-1, as before, with openai-realtime registered after it', async () => {

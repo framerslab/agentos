@@ -68,6 +68,7 @@ describe('OpenAIRealtimeTextToSpeechProvider', () => {
     expect(result.providerName).toBe('OpenAI Realtime TTS');
     expect(result.usage).toEqual({ characters: 12, modelUsed: 'gpt-realtime-2.1-mini' });
     expect(result.providerResponse).toEqual({
+      model: 'gpt-realtime-2.1-mini',
       spoken: { transcript: 'Hello there.', verdict: { match: true, ratio: 1 } },
       sampleRateHz: 24_000,
     });
@@ -133,7 +134,61 @@ describe('OpenAIRealtimeTextToSpeechProvider', () => {
 
     expect(socketModel(sockets[0]!)).toBe('gpt-realtime-2.1-mini');
     expect(result.usage?.modelUsed).toBe('gpt-realtime-2.1-mini');
+    expect(result.providerResponse).toMatchObject({ model: 'gpt-realtime-2.1-mini', requestedModel: 'tts-1' });
     expect(JSON.stringify(sockets[0]!.sent)).not.toContain('tts-1');
+  });
+
+  describe('given the provider of the speech endpoint', () => {
+    /** The first millisecond of the day OpenAI shuts down the speech endpoint's models, as the retirement table holds it. */
+    const SHUTDOWN = Date.parse('2027-01-06T00:00:00Z');
+    const endpointClip = { audioBuffer: Buffer.from('mp3 bytes'), mimeType: 'audio/mpeg', cost: 0 };
+
+    it('hands it a call that names one of its models until the shutdown, and speaks the call itself from then on', async () => {
+      const speechEndpoint = { synthesize: vi.fn(async () => endpointClip) };
+      let at = SHUTDOWN - 1;
+      const { provider, sockets } = scripted(
+        { frames: FRAMES, transcript: 'Hello there.' },
+        { speechEndpoint, now: () => at }
+      );
+      const options = { model: 'gpt-4o-mini-tts', voice: 'coral', outputFormat: 'opus', speed: 1.25 };
+
+      const before = await provider.synthesize('Hello there.', options);
+
+      expect(before).toBe(endpointClip);
+      expect(speechEndpoint.synthesize).toHaveBeenCalledExactlyOnceWith('Hello there.', options);
+      expect(sockets).toEqual([]);
+
+      at = SHUTDOWN;
+      const after = await provider.synthesize('Hello there.', options);
+
+      expect(speechEndpoint.synthesize).toHaveBeenCalledOnce();
+      expect(after.mimeType).toBe('audio/wav');
+      expect(after.usage?.modelUsed).toBe('gpt-realtime-2.1-mini');
+      expect(after.providerResponse).toMatchObject({
+        model: 'gpt-realtime-2.1-mini',
+        requestedModel: 'gpt-4o-mini-tts',
+        spoken: { verdict: { match: true } },
+      });
+    });
+
+    it.each([undefined, '', 'gpt-realtime-2.1-mini', 'eleven_multilingual_v2'])(
+      'speaks a call that names %j itself',
+      async (model) => {
+        const speechEndpoint = { synthesize: vi.fn(async () => endpointClip) };
+        const { provider, sockets } = scripted(
+          { frames: FRAMES, transcript: 'Hello there.' },
+          { speechEndpoint, now: () => SHUTDOWN - 1 }
+        );
+
+        const result = await provider.synthesize('Hello there.', { model });
+
+        expect(result.mimeType).toBe('audio/wav');
+        expect(sockets).toHaveLength(1);
+        expect(speechEndpoint.synthesize).not.toHaveBeenCalled();
+        const { requestedModel } = result.providerResponse as OpenAIRealtimeSpeechResponse;
+        expect(requestedModel).toBe(model === 'eleven_multilingual_v2' ? model : undefined);
+      }
+    );
   });
 
   it('reports the tokens of the reply in usage when OpenAI reports them', async () => {

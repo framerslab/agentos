@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { SPEECH_RETIREMENTS, assertSpeechAvailable } from '../retirements.js';
+import { SPEECH_RETIREMENTS, assertSpeechAvailable, speechEndpointShutdown } from '../retirements.js';
 describe('versioned speech retirement policy', () => {
   it('records source-backed deadlines and forbids retiring providers in hosted selection', () => {
     expect(SPEECH_RETIREMENTS).toHaveLength(6);
@@ -58,5 +58,13 @@ describe('versioned speech retirement policy', () => {
     expect(() => assertSpeechAvailable('openai', 'gpt-4o-mini-tts', shutdown - 1, 'provider', 'default')).toThrow('retirement');
     // The replacement is no row.
     expect(() => assertSpeechAvailable('openai', 'gpt-realtime-2.1-mini', shutdown + 86400000, 'provider', 'default')).not.toThrow();
+  });
+  it("dates the shutdown of each model of OpenAI's speech endpoint, and of no other model", () => {
+    const endpoint = SPEECH_RETIREMENTS.filter((row) => row.providerId === 'openai').map((row) => row.modelId);
+    expect(endpoint).toHaveLength(5);
+    for (const model of endpoint) expect(speechEndpointShutdown(model)).toBe(Date.parse('2027-01-06T00:00:00Z'));
+    for (const other of [undefined, '', '*', 'gpt-realtime-2.1-mini', 'eleven_v4', 'gpt-4o-mini-transcribe']) {
+      expect(speechEndpointShutdown(other)).toBeUndefined();
+    }
   });
 });

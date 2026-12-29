@@ -128,11 +128,14 @@ export class SpeechRuntime {
         this.ownSpeechEndpoint = speechEndpoint;
 
         // OpenAI speech through the Realtime API, where the replacement of the speech-endpoint models speaks. Its
-        // clips are WAV, and it maps the voice to a Realtime voice (nova reads as marin).
+        // clips are WAV, and it maps the voice to a Realtime voice (nova reads as marin). A call that names a
+        // speech-endpoint model goes to openai-tts until OpenAI shuts that model down.
         const realtimeOptions = {
           apiKey: openaiApiKey,
           model: env['OPENAI_REALTIME_TTS_MODEL'] || undefined,
           voice: env['OPENAI_TTS_DEFAULT_VOICE'] || undefined,
+          speechEndpoint,
+          now: config.now ?? (() => Date.now()),
         };
         // Both register ahead of the other vendors below. arrangeSpeech() then puts the one of the two that is not the
         // default behind every other provider, so no other vendor moves.

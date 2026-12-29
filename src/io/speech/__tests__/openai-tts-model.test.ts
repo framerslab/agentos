@@ -11,9 +11,14 @@ vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-netwo
  * itself: the host names it, and a synthesis with none is refused before any request.
  *
  * With no OPENAI_TTS_DEFAULT_MODEL the runtime's default speech provider is
- * openai-realtime (openai-speech-default.test.ts), so the tests of openai-tts with
- * no model named open their session on it by id.
+ * openai-realtime (openai-speech-default.test.ts), so the test of openai-tts with
+ * no model at all opens its session on it by id. A call that names a model of the
+ * speech endpoint needs no id: it goes to openai-tts until the model's shutdown.
  */
+
+/** A fixed clock while OpenAI serves the speech endpoint's models, so no test here reads the real date. */
+const served = (): number => Date.parse('2026-12-24T00:00:00Z');
+
 type FetchStub = Mock<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>;
 
 describe('OpenAI TTS model choice', () => {
@@ -28,7 +33,7 @@ describe('OpenAI TTS model choice', () => {
     return fetchStub;
   };
   const sessionFor = (env: Record<string, string>, ttsProviderId?: string) => {
-    const session = new SpeechRuntime({ env }).createSession(ttsProviderId ? { ttsProviderId } : {});
+    const session = new SpeechRuntime({ env, now: served }).createSession(ttsProviderId ? { ttsProviderId } : {});
     const errors: unknown[] = [];
     session.on('error', (event) => errors.push(event));
     return { session, errors };
@@ -60,13 +65,42 @@ describe('OpenAI TTS model choice', () => {
     expect(result.usage?.modelUsed).toBe('tts-1-hd');
   });
 
-  it('openai-tts sends the model a call names when the runtime names none', async () => {
+  it('sends the model a call names when the runtime names none', async () => {
     const fetchStub = stubFetch();
-    const { session } = sessionFor({ OPENAI_API_KEY: 'fixture' }, 'openai-tts');
+    const { session } = sessionFor({ OPENAI_API_KEY: 'fixture' });
 
     await session.speak('hello', { model: 'gpt-4o-mini-tts' });
     expect(sentModel(fetchStub)).toBe('gpt-4o-mini-tts');
   });
+
+  it.each(['tts-1', 'tts-1-hd', 'gpt-4o-mini-tts', 'gpt-4o-mini-tts-2025-03-20', 'gpt-4o-mini-tts-2025-12-15'])(
+    'speaks a call that names %s with that model, in mp3 and at its speed, with only OPENAI_API_KEY set',
+    async (model) => {
+      const fetchStub = stubFetch();
+      const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'fixture' }, now: served });
+
+      const clips = [
+        await runtime.createSession().speak('Hello', { model, speed: 1.25 }),
+        await runtime.createSession({ ttsOptions: { model, speed: 1.25 } }).speak('Hello'),
+        await runtime.getTTS()!.synthesize('Hello', { model, speed: 1.25 }),
+      ];
+
+      for (const clip of clips) {
+        expect(clip.audioBuffer.toString()).toBe('fixture audio');
+        expect(clip.mimeType).toBe('audio/mpeg');
+        expect(clip.voiceUsed).toBe('nova');
+        expect(clip.providerName).toBe('OpenAI TTS');
+        expect(clip.usage).toEqual({ characters: 5, modelUsed: model });
+      }
+      expect(speechRequests(fetchStub)).toHaveLength(3);
+      for (const [url, init] of speechRequests(fetchStub)) {
+        expect(String(url)).toBe('https://api.openai.com/v1/audio/speech');
+        expect(JSON.parse(String(init?.body))).toEqual({
+          model, voice: 'nova', input: 'Hello', response_format: 'mp3', speed: 1.25,
+        });
+      }
+    }
+  );
 
   it('a provider built without a model lists its voices and refuses to synthesize until one is named', async () => {
     const fetchImpl = audioFetch();
