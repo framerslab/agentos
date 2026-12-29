@@ -893,8 +893,7 @@
     "uuid": "^14.0.2",
     "ws": "^8.23.0",
     "yaml": "^2.8.1",
-    "zod": "^4.6.6",
-    "zod-to-json-schema": "^3.25.2"
+    "zod": "^4.6.6"
   },
   "peerDependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",

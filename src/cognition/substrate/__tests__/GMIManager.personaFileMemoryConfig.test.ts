@@ -68,7 +68,7 @@ describe('a persona file with null memory settings', () => {
       { personaLoaderConfig: { personaSource: dir }, cognitiveMemoryFactory: factory },
       undefined,
       undefined,
-      { getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined } as unknown as ConversationManager,
+      { getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined, assertSessionOwner: async () => undefined, claimSession: async () => undefined } as unknown as ConversationManager,
       { estimateTokenCount: async () => 10 } as unknown as IPromptEngine,
       {} as unknown as AIModelProviderManager,
       {} as unknown as IUtilityAI,

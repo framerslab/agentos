@@ -4,6 +4,9 @@
  */
 import { GMIError, GMIErrorCode } from '../utils/errors.js';
 
+/** What a user can own. A host may number each on its own, so the two never share a record. */
+export type OwnedKind = 'conversation' | 'session';
+
 /**
  * Ids a host gives a visitor it does not know yet. A conversation held under one has no owner, so whoever holds its id
  * can continue it. `system` is not one: what a host runs as itself belongs to it.
@@ -25,7 +28,7 @@ export function isOwner(owner: string | null | undefined, caller: string | null 
 }
 
 /** The refusal another user gets. It names neither user. */
-export function notTheOwner(kind: 'conversation' | 'session'): GMIError {
+export function notTheOwner(kind: OwnedKind): GMIError {
   return new GMIError(`This ${kind} belongs to another user.`, GMIErrorCode.PERMISSION_DENIED, { kind });
 }
 

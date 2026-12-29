@@ -42,6 +42,24 @@ describe('AgentKeyManager', () => {
     });
   });
 
+  describe('a key saved as its 32 bytes alone, as @noble/ed25519 makes one', () => {
+    it('goes on signing and verifying on Node', async () => {
+      const made = await AgentKeyManager.generate('test-agent');
+      const bare = (keyBase64: string) => Buffer.from(keyBase64, 'base64').subarray(-32).toString('base64');
+      const privateKeyBase64 = bare(made.getPrivateKeyBase64());
+      const publicKeyBase64 = bare(made.getPublicKeyBase64());
+      const restored = await AgentKeyManager.fromKeySource('test-agent', { type: 'import', privateKeyBase64, publicKeyBase64 });
+
+      const signature = await restored.sign('a text');
+      expect(await restored.verify('a text', signature)).toBe(true);
+      expect(await restored.verify('another text', signature)).toBe(false);
+      expect(await AgentKeyManager.verifySignature('a text', signature, publicKeyBase64)).toBe(true);
+      // The same key in its longer form agrees.
+      expect(await made.verify('a text', signature)).toBe(true);
+      expect(restored.toKeySource()).toEqual({ type: 'import', privateKeyBase64, publicKeyBase64 });
+    });
+  });
+
   describe('sign and verify', () => {
     it('should sign data and verify the signature', async () => {
       const km = await AgentKeyManager.generate('test-agent');
