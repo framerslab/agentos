@@ -337,7 +337,7 @@ app.post('/google-chat', express.json(), async (req, res) => {
 });
 ```
 
-Chat sends a token with every event, and the adapter takes the event only when [the token is Google's and addressed to you](https://developers.google.com/workspace/chat/verify-requests-from-chat). `audience` is your endpoint's URL or your project's number, whichever the app's connection settings name. For an app that is a Workspace add-on, set `serviceAccountEmail` to the account those settings show. For events you pull from your own Pub/Sub subscription, set `verifySignature: 'false'`.
+Chat sends a token with every event, and the adapter takes the event only when [the token is Google's and addressed to you](https://developers.google.com/workspace/chat/verify-requests-from-chat). `audience` is your endpoint's URL or your project's number, whichever the app's connection settings name. The adapter reads the events of a Chat app that is not a Google Workspace add-on, the ones with a `type` such as `MESSAGE`. An add-on's events [have another shape](https://developers.google.com/workspace/chat/receive-respond-interactions#event-objects) and are dropped with a warning, and Google builds a new Chat app as an add-on unless you clear "Build this Chat app as a Google Workspace add-on" on its configuration page. For events you pull from your own Pub/Sub subscription, set `verifySignature: 'false'`.
 
 ---
 

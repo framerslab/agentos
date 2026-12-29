@@ -72,9 +72,10 @@ export interface GoogleChatAuthParams extends Record<string, string | undefined>
    */
   audience?: string;
   /**
-   * The service account that signs for the app, for a Chat app that is a Workspace add-on:
-   * `service-<project number>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com`, from its connection settings.
-   * Left out, `chat@system.gserviceaccount.com`, which signs for the others.
+   * The account whose token is taken, when the audience is the endpoint's URL. Left out,
+   * `chat@system.gserviceaccount.com`, which signs for every Chat app that is not a Workspace add-on. An add-on's
+   * events are signed by `service-<project number>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com` and have another
+   * shape, which this adapter does not read: `processWebhookEvent` drops them with a warning.
    */
   serviceAccountEmail?: string;
   /**
@@ -145,6 +146,8 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
   private signerEmail = CHAT_ACCOUNT;
   private verifySignatureEnabled = true;
   private certificates: { byKey: Record<string, string>; until: number } | undefined;
+  /** Whether the warning about a Workspace add-on's events was written, so a stream of them writes it once. */
+  private warnedOfAddOnEvents = false;
 
   /** Default space to operate in. */
   private defaultSpace: string | undefined;
@@ -422,7 +425,17 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async processWebhookEvent(event: any, request: WebhookRequest = {}): Promise<void> {
-    if (!event?.type) return;
+    if (!event?.type) {
+      // A Chat app built as a Workspace add-on sends `chat.messagePayload` and the like, with no `type`.
+      if (event?.chat && !this.warnedOfAddOnEvents) {
+        this.warnedOfAddOnEvents = true;
+        console.warn(
+          '[Google Chat] Dropping event: it has the shape of a Google Workspace add-on\'s, which this adapter does not read. ' +
+            'Clear "Build this Chat app as a Google Workspace add-on" on the app\'s configuration page.',
+        );
+      }
+      return;
+    }
     const refusal = this.verifySignatureEnabled ? await this.refusalOf(request) : undefined;
     if (refusal) {
       console.warn(`[Google Chat] Dropping event: ${refusal}.`);
@@ -457,10 +470,20 @@ export class GoogleChatChannelAdapter extends BaseChannelAdapter<GoogleChatAuthP
     if (!token) return 'no bearer token was passed on (the Authorization header)';
     if (!this.audience) return 'params.audience is not set, so its token cannot be checked';
     if (!this.tokenVerifier) return 'the adapter is not connected';
+    // Addressed to a project number, the token is signed by Chat's own account.
+    const ownAccount = /^\d+$/.test(this.audience);
+    let certificates: Record<string, string> | undefined;
+    if (ownAccount) {
+      try {
+        certificates = await this.chatCertificates();
+      } catch (error) {
+        // Google's or the network's failure, not the sender's: said apart, so a host's logs tell the two.
+        return `Google's certificates could not be read (${error instanceof Error ? error.message : String(error)}), so its token cannot be checked`;
+      }
+    }
     try {
-      if (/^\d+$/.test(this.audience)) {
-        // Addressed to a project number, the token is signed by Chat's own account.
-        await this.tokenVerifier.verifySignedJwtWithCertsAsync(token, await this.chatCertificates(), this.audience, [CHAT_ACCOUNT]);
+      if (ownAccount) {
+        await this.tokenVerifier.verifySignedJwtWithCertsAsync(token, certificates, this.audience, [CHAT_ACCOUNT]);
         return undefined;
       }
       const ticket = await this.tokenVerifier.verifyIdToken({ idToken: token, audience: this.audience });

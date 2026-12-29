@@ -26,7 +26,7 @@ A session and a conversation belong to the first named user who opens them, and 
 - **The key says which application is calling, not which person.** The `userId` in a request is taken as sent, so anyone with the key can act as any user. Keep it in a backend with its own user login. Never put it in a browser or a mobile app.
 - **`allowUnauthenticated: true`** lets a server with no key listen beyond this machine. Use it only when something in front of the server checks who is calling.
 - **`corsOrigin`** names the sites whose pages may call the server. Left out, only pages served from this machine may.
-- **Extension routes are outside the key.** A webhook's sender can't hold it, so each handler has to check its own caller, by the sender's signature for one. [The channel adapters that take webhooks](../features/CHANNELS.md) do that once you give them the platform's key and pass on the request's headers. If you use no HTTP extensions, set `dispatchExtensionHandlers: false`.
+- **Extension routes are outside the key.** A webhook's sender can't hold it, so each handler has to check its own caller, by the sender's signature for one. [The channel adapters that take webhooks](../features/CHANNELS.md) do that once they have what each platform's check needs: its key or its audience, the request's headers, and for some the raw body or the address the platform called. The guide lists it for each. If you use no HTTP extensions, set `dispatchExtensionHandlers: false`.
 - `/health` is always open. It says the server is up and nothing more.
 
 ## Where code you don't trust runs
