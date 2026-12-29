@@ -23,6 +23,25 @@ import { sha256 as crossSha256, uuid } from '../../core/util/crossPlatformCrypto
 
 const _isNode = typeof process !== 'undefined' && !!process.versions?.node;
 
+/** What {@link Memory.ingest} reads an address with: public addresses alone, 25 MB at most, in 30 seconds. */
+async function fetchPublicDocument(url: string): Promise<{ url: string; contentType: string; body: Buffer }> {
+  const { guardedFetch } = await import('../ingestion/guardedFetch.js');
+  return guardedFetch(url, {
+    maxBytes: 25 * 1024 * 1024,
+    deadlineMs: 30_000,
+    maxRedirects: 10,
+    // What a loader or a reader of plain text can use. An answer with no type counts as the last one.
+    accept: [
+      'text/html', 'application/xhtml+xml', 'application/pdf',
+      'text/plain', 'text/markdown', 'text/x-markdown', 'text/csv', 'text/tab-separated-values',
+      'application/json', 'application/ld+json', 'application/x-ndjson',
+      'application/xml', 'text/xml', 'application/rss+xml', 'application/atom+xml',
+      'application/yaml', 'application/x-yaml', 'text/yaml', 'text/x-yaml',
+      'application/octet-stream',
+    ],
+  });
+}
+
 async function _getFs(): Promise<typeof import('node:fs/promises')> {
   if (!_isNode) throw new Error('Filesystem operations are not available in browser environments.');
   return import('node:fs/promises');
@@ -3815,7 +3834,7 @@ export class Memory {
       chunkOverlap: this._config.ingestion?.chunkOverlap ?? 64,
     };
     const { loaderRegistry, folderScanner } = await this._ensureIngestionTools();
-    const urlLoader = new UrlLoader(loaderRegistry);
+    const urlLoader = new UrlLoader(loaderRegistry, { fetchDocument: this._config.ingestion?.fetchDocument ?? fetchPublicDocument });
 
     try {
       // Detect source type.

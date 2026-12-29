@@ -53,6 +53,8 @@ await mem.close();
 
 `ingest()` decides what the source is in this order: an existing folder, an existing file, an `http://` or `https://` URL. Anything else lands in `result.failed`.
 
+`ingest()` reads a URL through `guardedFetch`: public addresses on ports 80 and 443, every redirect checked the same way, at most 25 MB in 30 seconds. A private, loopback or link-local address lands in `result.failed`. To ingest from your own network, pass `ingestion.fetchDocument` in the memory's config and check there who chose the address.
+
 ---
 
 ## Supported File Types
