@@ -84,7 +84,7 @@ function parameterSchemaOf(name: string, parameters: ToolDefinition['parameters'
     throw new TypeError(`Tool "${name}" has a Zod 3 schema in \`parameters\`. Build it with Zod 4, or pass JSON Schema.`);
   }
   // `input`: what the model writes, so a field with a default is optional. A type JSON cannot hold (a date) is left open.
-  const { $schema: _dialect, ...schema } = toJSONSchema(parameters as $ZodType, { io: 'input', unrepresentable: 'any', target: 'draft-07' });
+  const { $schema: _dialect, ...schema } = toJSONSchema(parameters as unknown as $ZodType, { io: 'input', unrepresentable: 'any', target: 'draft-07' });
   return schema as JSONSchemaObject;
 }
 

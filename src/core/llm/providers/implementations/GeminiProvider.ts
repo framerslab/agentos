@@ -1741,8 +1741,8 @@ export class GeminiProvider implements IProvider {
     if (!tools || tools.length === 0) return [];
     // `parameters` takes the same OpenAPI subset as responseSchema, and one field outside it (`additionalProperties`,
     // `exclusiveMinimum`, ...) refuses the whole request.
-    const accepted = (schema: unknown) =>
-      schema && typeof schema === 'object' ? sanitizeGeminiResponseSchema(schema as Record<string, unknown>) : schema;
+    const accepted = (schema: unknown): GeminiFunctionDeclaration['parameters'] =>
+      schema && typeof schema === 'object' ? sanitizeGeminiResponseSchema(schema as Record<string, unknown>) : undefined;
     return tools.map(tool => {
       // OpenAI format: { type: 'function', function: { name, description, parameters } }
       const fn = (tool as any)?.function;
