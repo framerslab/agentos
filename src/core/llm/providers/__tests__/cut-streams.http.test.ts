@@ -26,11 +26,12 @@ const messages: ChatMessage[] = [{ role: 'user', content: 'Hi' }];
 const sse = (...events: unknown[]): string =>
   events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join('');
 
-/** The pieces of one vendor's stream: what comes before any text, half an answer, and what ends an answer. */
+/** The pieces of one vendor's stream: what comes before any text, half an answer, what ends an answer, and an error of its own. */
 interface Wire {
   opening: string;
   half: string;
   ending: string;
+  failure: string;
 }
 
 const chatChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
@@ -40,6 +41,7 @@ const CHAT: Wire = {
   opening: sse(chatChunk({ role: 'assistant', content: '' })),
   half: sse(chatChunk({ content: 'Half an answer' })),
   ending: sse(chatChunk({}, 'stop')),
+  failure: sse({ error: { message: 'Overloaded', type: 'server_error', code: 503 } }),
 };
 
 const ANTHROPIC: Wire = {
@@ -52,6 +54,7 @@ const ANTHROPIC: Wire = {
     { type: 'content_block_stop', index: 0 },
     { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } },
   ),
+  failure: sse({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
 };
 
 const geminiEvent = (candidate: Record<string, unknown> | undefined, promptTokenCount = 3) => ({
@@ -62,11 +65,12 @@ const GEMINI: Wire = {
   opening: sse(geminiEvent(undefined)),
   half: sse(geminiEvent({ content: { role: 'model', parts: [{ text: 'Half an answer' }] } })),
   ending: sse(geminiEvent({ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP' })),
+  failure: sse({ error: { code: 503, message: 'Overloaded', status: 'UNAVAILABLE' } }),
 };
 
 const ollamaLine = (content: string, done = false): string =>
   `${JSON.stringify({ model: 'llama3', created_at: '2026-12-29T00:00:00Z', message: { role: 'assistant', content }, done, ...(done ? { prompt_eval_count: 3, eval_count: 4 } : {}) })}\n`;
-const OLLAMA: Wire = { opening: ollamaLine(''), half: ollamaLine('Half an answer'), ending: ollamaLine('', true) };
+const OLLAMA: Wire = { opening: ollamaLine(''), half: ollamaLine('Half an answer'), ending: ollamaLine('', true), failure: `${JSON.stringify({ error: 'model runner has stopped' })}\n` };
 
 const PROVIDERS: Array<[name: string, create: () => IProvider, wire: Wire]> = [
   ['OpenAI', () => new OpenAIProvider(), CHAT],
@@ -164,6 +168,18 @@ describe('a stream whose body stops before the answer does', () => {
     expect(textOf(chunks)).toBe('Half an answer');
     expect(chunks.some((chunk) => chunk.error)).toBe(false);
     expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
+  });
+
+  it.each(PROVIDERS)('%s: an answer that had ended keeps its ending when an error comes after it', async (_name, create, wire) => {
+    // A Chat Completions stream reports its usage between the two.
+    const usage = wire === CHAT ? sse({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } }) : '';
+    const { chunks, thrown } = await stream(create, wire.opening + wire.half + wire.ending + usage + wire.failure, 'the body ends');
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Half an answer');
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    expect(chunks.some((chunk) => chunk.choices[0]?.finishReason === 'stop')).toBe(true);
+    if (wire === CHAT) expect(chunks.filter((chunk) => chunk.usage)).toHaveLength(1);
   });
 
   it('reports what the call used so far, where the provider has said it', async () => {

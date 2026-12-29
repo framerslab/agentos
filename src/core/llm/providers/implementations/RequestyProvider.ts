@@ -581,6 +581,7 @@ export class RequestyProvider implements IProvider {
           // catch below ends the stream on it; an answer that had finished keeps
           // its ending, and the usage the event reports.
           const failure = inBodyErrorOf(apiChunk);
+          if (failure && finalEmitted) break;
           if (failure && pendingFinal) {
             pendingFinal = { ...pendingFinal, usage: requestyUsage(apiChunk.usage) ?? pendingFinal.usage };
             break;

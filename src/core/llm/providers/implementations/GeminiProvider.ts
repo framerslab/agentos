@@ -1090,7 +1090,9 @@ export class GeminiProvider implements IProvider {
           continue;
         }
 
-        // Handle API-level errors in the stream
+        // Handle API-level errors in the stream; an answer that had finished
+        // keeps its ending
+        if (chunk.error && lastFinishReason) break;
         if (chunk.error) {
           yield {
             id: responseId,

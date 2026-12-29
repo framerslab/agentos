@@ -1864,6 +1864,8 @@ export class AnthropicProvider implements IProvider {
             if (keyKind && streamAttempt.apiKey && this.keyPool) {
               this.keyPool.markFailed(streamAttempt.apiKey, keyKind, { at: streamAttempt.startedAt });
             }
+            // An answer that had finished keeps its ending.
+            if (finalUsageReported) return;
             yield {
               id: responseId,
               object: 'chat.completion.chunk',

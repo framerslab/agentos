@@ -1345,6 +1345,8 @@ export class OpenRouterProvider implements IProvider {
           // part). Any other error still surfaces as an upstream_error chunk
           // and ends the stream.
           const streamError = streamChunkError(apiChunk);
+          // An answer that had finished keeps its ending.
+          if (streamError && ended) break;
           if (streamError) {
             // The stream is an HTTP 200, so the in-body 403 row applies here too.
             const decline = classifyOpenRouterDecline(streamError, { inBody: true });

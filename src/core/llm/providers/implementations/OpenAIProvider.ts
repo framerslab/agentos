@@ -1813,7 +1813,7 @@ export class OpenAIProvider implements IProvider {
       if (failure && finished) {
         // The answer is whole once its finish reason has come: a failure after it takes nothing from the answer, and
         // the usage it reports is read as a usage-only chunk is.
-        if (!apiChunk.usage) break;
+        if (!apiChunk.usage || usageEmitted) break;
         apiChunk = { ...apiChunk, model: apiChunk.model ?? answeredModel ?? modelId, choices: [] };
       } else if (failure) {
         const usage = apiChunk.usage
