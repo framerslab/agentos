@@ -16,7 +16,7 @@ import { END, START } from '../ir/types.js';
 import type { GraphEvent, MissionGraphPatch } from '../events/GraphEvent.js';
 import type { GraphExpansionHandler, GraphExpansionRequest } from '../runtime/GraphRuntime.js';
 import { GraphExpander } from './GraphExpander.js';
-import { buildExecutorConfig, clampComplexity, isRecord, normalizeEdge, normalizeNode } from './planNodes.js';
+import { buildExecutorConfig, clampComplexity, isRecord, normalizeEdge, normalizeNode, plannedNode } from './planNodes.js';
 import type {
   AutonomyMode,
   GuardrailThresholds,
@@ -476,7 +476,7 @@ function buildForkBranchPatch(
 ): MissionGraphPatch | null {
   const sourceNodeId = resolveSourceNodeId(spec, requesterNodeId);
   const branchNodes = Array.isArray(spec.nodes)
-    ? spec.nodes.filter(isRecord).map((node) => normalizeNode(node))
+    ? spec.nodes.filter(isRecord).map((node) => plannedNode(node))
     : [];
 
   if (branchNodes.length === 0) {
@@ -486,7 +486,7 @@ function buildForkBranchPatch(
         ? spec.nodeId.trim()
         : slugify(role);
     branchNodes.push(
-      normalizeNode({
+      plannedNode({
         ...spec,
         id: branchNodeId,
         type: spec.type ?? 'gmi',

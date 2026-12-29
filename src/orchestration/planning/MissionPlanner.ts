@@ -19,7 +19,7 @@ import type {
 } from './types.js';
 import type { GraphNode, CompiledExecutionGraph } from '../ir/types.js';
 import { ProviderAssignmentEngine } from './ProviderAssignmentEngine.js';
-import { isRecord, normalizeEdge, normalizeNode } from './planNodes.js';
+import { normalizeEdge, plannedNode } from './planNodes.js';
 import { DECOMPOSITION_PROMPT, EVALUATION_PROMPT, REFINEMENT_PROMPT } from './prompts.js';
 
 /** Replace {{PLACEHOLDER}} tokens in a template string. */
@@ -158,7 +158,7 @@ export class MissionPlanner {
           branchId,
           strategy: parsed.strategy || strategy,
           summary: parsed.summary || `${strategy} approach`,
-          nodes: parsed.nodes.map((node) => this.planNode(node)),
+          nodes: parsed.nodes.map((node) => plannedNode(node)),
           edges: parsed.edges.map((edge, index) => normalizeEdge(edge, `edge_${index}`)),
           providerAssignments: [],
           estimatedCost: parsed.estimatedCost || 0,
@@ -308,7 +308,7 @@ export class MissionPlanner {
     for (const refinement of parsed.refinements) {
       if (refinement.type === 'add_node' && refinement.patch) {
         const node = refinement.patch as Record<string, unknown>;
-        if (node.id) refinedBranch.nodes.push(this.planNode(node));
+        if (node.id) refinedBranch.nodes.push(plannedNode(node));
       }
       if (refinement.type === 'remove_node' && refinement.nodeId) {
         refinedBranch.nodes = refinedBranch.nodes.filter(
@@ -386,19 +386,6 @@ export class MissionPlanner {
   // ---------------------------------------------------------------------------
   // Normalization helpers
   // ---------------------------------------------------------------------------
-
-  /**
-   * A node of the model's plan. A tool config with no arguments says which tool to use and not what to ask it, so the
-   * node is read as if the model had named the tool alone: see {@link buildExecutorConfig}.
-   */
-  private planNode(raw: Record<string, unknown>): GraphNode {
-    const config = raw.executorConfig;
-    return normalizeNode(
-      isRecord(config) && config.type === 'tool' && !isRecord(config.args)
-        ? { ...raw, ...config, args: raw.args, executorConfig: undefined }
-        : raw,
-    );
-  }
 
   private applyProviderAssignment(
     node: GraphNode,

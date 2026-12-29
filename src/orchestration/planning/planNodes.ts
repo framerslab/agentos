@@ -171,6 +171,20 @@ export function normalizeNode(raw: Record<string, unknown>): GraphNode {
 }
 
 /**
+ * A step of a plan or of a forked branch, from the fields a model wrote. A tool config with no arguments says which tool
+ * to use and not what to ask it, so the node is read as if the model had named the tool alone: see
+ * {@link buildExecutorConfig}. A request to add one tool is read by {@link normalizeNode}, and runs it either way.
+ */
+export function plannedNode(raw: Record<string, unknown>): GraphNode {
+  const config = raw.executorConfig;
+  return normalizeNode(
+    isRecord(config) && config.type === 'tool' && !isRecord(config.args)
+      ? { ...raw, ...config, args: raw.args, executorConfig: undefined }
+      : raw,
+  );
+}
+
+/**
  * A graph edge from the fields a model wrote.
  *
  * @param raw - The edge as the model wrote it.

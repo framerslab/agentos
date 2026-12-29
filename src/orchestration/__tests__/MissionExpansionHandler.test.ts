@@ -258,6 +258,44 @@ describe('MissionExpansionHandler', () => {
     );
   });
 
+  it("reads a forked branch's tool steps as a plan's are read: run with their arguments, and handed to a model without", async () => {
+    const handler = createMissionExpansionHandler({
+      autonomy: 'autonomous',
+      thresholds: DEFAULT_THRESHOLDS,
+      llmCaller: async () => '{"shouldExpand":false,"patch":null}',
+      costCap: 10,
+      maxAgents: 10,
+    });
+
+    const result = await handler.handle({
+      graph: makeGraph([makeNode('worker'), makeNode('deliver')]),
+      runId: 'run-fork-tools',
+      nodeId: 'worker',
+      state: { input: {}, scratch: {}, artifacts: {}, diagnostics: {}, visitedNodes: ['worker'], iteration: 1 } as any,
+      request: {
+        trigger: 'supervisor_manage',
+        reason: 'Look two things up',
+        request: {
+          action: 'fork_branch',
+          spec: {
+            nodes: [
+              { id: 'asked', type: 'tool', executorConfig: { type: 'tool', toolName: 'web_search', args: { query: 'solar' } } },
+              { id: 'unasked', type: 'tool', instructions: 'Find prices.', executorConfig: { type: 'tool', toolName: 'web_search' } },
+            ],
+          },
+          reason: 'Look two things up',
+        },
+      },
+      completedNodes: ['worker'],
+      skippedNodes: [],
+      nodeResults: {},
+    });
+
+    const configOf = (id: string) => result?.graph?.nodes.find((node) => node.id === id)?.executorConfig;
+    expect(configOf('asked')).toEqual({ type: 'tool', toolName: 'web_search', args: { query: 'solar' } });
+    expect(configOf('unasked')).toMatchObject({ type: 'gmi', instructions: 'Use the tool "web_search" for this step. Find prices.' });
+  });
+
   it('blocks tool-node expansions when the tool forge cap is exceeded', async () => {
     const handler = createMissionExpansionHandler({
       autonomy: 'guardrailed',
