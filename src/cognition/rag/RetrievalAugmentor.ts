@@ -29,11 +29,12 @@ import {
   RagRetrievalResult,
   RagRetrievedChunk,
 } from './IRetrievalAugmentor';
+import { searchForPerson } from './filedTurns.js';
 import { scopeToMetadataFilter, mergeMetadataFilters } from './scopeFilter.js';
 import { RetrievalAugmentorServiceConfig } from '../../core/config/RetrievalAugmentorConfiguration';
 import { IEmbeddingManager } from './IEmbeddingManager';
 import { IVectorStoreManager } from './IVectorStoreManager';
-import { VectorDocument, QueryOptions as VectorStoreQueryOptions, MetadataValue } from './IVectorStore';
+import { VectorDocument, QueryOptions as VectorStoreQueryOptions, MetadataValue, type MetadataFilter } from './IVectorStore';
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import { RerankerService } from './reranking/RerankerService';
 import type { RerankerRequestConfig } from './reranking/IRerankerService';
@@ -1043,16 +1044,29 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
         vectorAuditOp?.setCollectionIds([collectionName]);
 
         const dsQueryStartTime = Date.now();
-        const queryResult =
+        const vector = queryEmbedding;
+        const search = (topK: number, filter?: MetadataFilter) =>
           effectiveStrategy === 'hybrid' && typeof store.hybridSearch === 'function'
-            ? await store.hybridSearch(collectionName, queryEmbedding, queryText, {
+            ? store.hybridSearch(collectionName, vector, queryText, {
                 ...finalQueryOptions,
+                topK,
+                filter,
                 alpha: effectiveStrategyParams.hybridAlpha ?? 0.7,
                 fusion: effectiveStrategyParams.custom?.fusion,
                 rrfK: effectiveStrategyParams.custom?.rrfK,
                 lexicalTopK: effectiveStrategyParams.custom?.lexicalTopK,
               })
-            : await store.query(collectionName, queryEmbedding, finalQueryOptions);
+            : store.query(collectionName, vector, { ...finalQueryOptions, topK, filter });
+        // A filter that names a user is the host asking for that person.
+        const named = mergedFilter?.userId;
+        const filteredUser = named !== null && typeof named === 'object' && '$eq' in named ? named.$eq : named;
+        const queryResult = await searchForPerson(
+          options?.forUserId ?? options?.userId ?? (typeof filteredUser === 'string' ? filteredUser : undefined),
+          search,
+          finalQueryOptions.topK ?? topKRequested,
+          mergedFilter,
+          categoryBehavior?.isUserSpecific,
+        );
         diagnostics.retrievalTimeMs += (Date.now() - dsQueryStartTime);
 
         if(diagnostics.dataSourceHits) diagnostics.dataSourceHits[dsId] = queryResult.documents.length;
