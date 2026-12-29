@@ -53,7 +53,8 @@ function install(name: 'telegraf' | 'grammy'): void {
     }
   }
   vi.doMock('telegraf', name === 'telegraf' ? () => ({ Telegraf }) : missing('telegraf'));
-  vi.doMock('grammy', name === 'grammy' ? () => ({ Bot }) : missing('grammy'));
+  // The adapter reads `Telegraf` from whichever package loaded. grammY has no such export, and a stub must name it to say so.
+  vi.doMock('grammy', name === 'grammy' ? () => ({ Bot, Telegraf: undefined }) : missing('grammy'));
 }
 
 async function connect(retryConfig = { maxRetries: 0, baseDelayMs: 1 }) {
