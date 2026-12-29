@@ -816,14 +816,15 @@ export class GMIManager {
   }
 
   /**
-   * Refuses a user who may not run a turn in a session and its conversation: one whose GMI serves another user, or
-   * whose conversation belongs to one. `conversationManagerConfig.allowSharedConversations` turns the check off.
+   * Refuses a user who may not run a turn in a session and its conversation: one that belongs to another user, or
+   * whose GMI serves one. `conversationManagerConfig.allowSharedConversations` turns the check off.
    *
    * @param conversationId - The conversation the turn names; the session's own when it names none.
    * @throws {GMIError} `PERMISSION_DENIED`, naming neither user.
    */
   public async assertSessionAccess(userId: string, sessionId: string, conversationId?: string): Promise<void> {
     this.assertGMIServes(this.liveGMIOf(sessionId), userId);
+    await this.conversationManager.assertSessionOwner(sessionId, userId);
     // Session ids and conversation ids are not compared with each other: a host may number each on its own.
     await this.conversationManager.assertConversationAccess(conversationId || sessionId, userId);
   }
@@ -901,6 +902,7 @@ export class GMIManager {
 
     // Before anything of the session changes: a refused turn neither shuts its GMI down nor builds one in it.
     await this.assertSessionAccess(userId, sessionId, conversationIdInput);
+    await this.conversationManager.claimSession(sessionId, userId);
     this.ensureInitialized();
 
     // Persona access can wait while a continuation takes the conversation.

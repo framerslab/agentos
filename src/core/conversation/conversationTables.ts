@@ -1,8 +1,8 @@
 /**
  * @file conversationTables.ts
- * @description The tables `ConversationManager` keeps conversations and their
- * messages in, under a prefix a host may set, and the changes that bring a
- * database an earlier version made up to them.
+ * @description The tables `ConversationManager` keeps conversations, their
+ * messages and their owners in, under a prefix a host may set, and the changes
+ * that bring a database an earlier version made up to them.
  *
  * @license Apache-2.0
  */
@@ -11,25 +11,27 @@ import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { createLogger } from '../logging/index.js';
 import { GMIError, GMIErrorCode } from '../utils/errors.js';
 
-/** The names of the two tables `ConversationManager` keeps conversations and their messages in. */
+/** The names of the tables `ConversationManager` keeps conversations, their messages and their owners in. */
 export interface ConversationTableNames {
   /** `<prefix>conversations`. */
   conversations: string;
   /** `<prefix>conversation_messages`. */
   messages: string;
+  /** `<prefix>conversation_owners`. */
+  owners: string;
 }
 
 /**
- * The longest table prefix: the two table names built from it stay within PostgreSQL's 63-byte identifiers. An index
+ * The longest table prefix: the table names built from it stay within PostgreSQL's 63-byte identifiers. An index
  * name past 63 bytes (`idx_<prefix>conversation_messages_conversation_id` from a prefix over 22 characters) is
  * shortened to 63 bytes by PostgreSQL, the same way at every start, and the four index names stay distinct.
  */
 const MAX_TABLE_PREFIX_LENGTH = 32;
 
 /**
- * The tables' names under `tablePrefix`: `<prefix>conversations` and
- * `<prefix>conversation_messages`. No prefix, or an empty one, gives
- * `conversations` and `conversation_messages`.
+ * The tables' names under `tablePrefix`: `<prefix>conversations`,
+ * `<prefix>conversation_messages` and `<prefix>conversation_owners`. No
+ * prefix, or an empty one, gives the names without it.
  *
  * @param tablePrefix - Letters, digits and underscores, starting with a letter
  *   or an underscore, at most 32 characters; or empty.
@@ -46,7 +48,11 @@ export function conversationTableNames(tablePrefix: string = ''): ConversationTa
       `conversationManagerConfig.tablePrefix must be empty, or up to ${MAX_TABLE_PREFIX_LENGTH} letters, digits and underscores starting with a letter or an underscore; got ${JSON.stringify(tablePrefix)}.`,
     );
   }
-  return { conversations: `${tablePrefix}conversations`, messages: `${tablePrefix}conversation_messages` };
+  return {
+    conversations: `${tablePrefix}conversations`,
+    messages: `${tablePrefix}conversation_messages`,
+    owners: `${tablePrefix}conversation_owners`,
+  };
 }
 
 /** Selects an existing ConversationManager table prefix in the active database scope. */
@@ -85,9 +91,9 @@ async function hasConversationMarker(adapter: StorageAdapter, table: string): Pr
 }
 
 /**
- * The two tables and their indexes, under the names given: with no prefix,
- * `conversations` and `conversation_messages`, and indexes named after them
- * (`idx_conversations_user_id`, ...).
+ * The tables and their indexes, under the names given: with no prefix,
+ * `conversations`, `conversation_messages` and `conversation_owners`, and
+ * indexes named after them (`idx_conversations_user_id`, ...).
  *
  * Timestamps are milliseconds, so their columns are BIGINT. SQLite gives a
  * column whose declared type contains INT integer affinity
@@ -100,9 +106,12 @@ async function hasConversationMarker(adapter: StorageAdapter, table: string): Pr
  * `name`, `thinkingBlocks` and `originalMessagesSummarizedCount`. `seq` is the
  * message's position in its conversation when it was saved; it orders messages
  * that share a timestamp.
+ *
+ * The owners table holds the first named user of a conversation and of a
+ * session, each under its own `kind` (OwnerRecords.ts). A row is written once.
  */
 export function conversationTablesSql(names: ConversationTableNames = conversationTableNames()): string {
-  const { conversations, messages } = names;
+  const { conversations, messages, owners } = names;
   return `
 CREATE TABLE IF NOT EXISTS ${conversations} (
   id TEXT PRIMARY KEY,
@@ -138,6 +147,14 @@ CREATE TABLE IF NOT EXISTS ${messages} (
   FOREIGN KEY (conversation_id) REFERENCES ${conversations}(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS ${owners} (
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  claimed_at BIGINT NOT NULL,
+  PRIMARY KEY (kind, id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_${conversations}_user_id ON ${conversations}(user_id);
 CREATE INDEX IF NOT EXISTS idx_${conversations}_gmi_instance_id ON ${conversations}(gmi_instance_id);
 CREATE INDEX IF NOT EXISTS idx_${messages}_conversation_id ON ${messages}(conversation_id);
@@ -145,7 +162,7 @@ CREATE INDEX IF NOT EXISTS idx_${messages}_timestamp ON ${messages}(timestamp);
 `;
 }
 
-/** The `conversations` and `conversation_messages` tables and their indexes ({@link conversationTablesSql}). */
+/** The `conversations`, `conversation_messages` and `conversation_owners` tables and their indexes ({@link conversationTablesSql}). */
 export const CONVERSATION_TABLES_SQL = conversationTablesSql();
 
 /**
@@ -179,6 +196,7 @@ const OWN_COLUMNS = {
     'voice_settings',
     'metadata',
   ],
+  owners: ['kind', 'id', 'user_id', 'claimed_at'],
 } as const;
 
 /** Whether a statement that reads the table runs: false when the table, or one of the columns, is missing. */
@@ -212,14 +230,14 @@ async function isOtherComponentsTable(adapter: StorageAdapter, table: string, ow
 }
 
 /**
- * Refuses a table of either name that exists without the columns every version
+ * Refuses a table of any of the names that exists without the columns every version
  * of the manager's table has: the CREATE TABLE IF NOT EXISTS would keep it, and
  * every read and write after it would fail.
  *
  * @throws {ConversationTableConflictError} Naming the table.
  */
 async function assertOwnTables(adapter: StorageAdapter, names: ConversationTableNames): Promise<void> {
-  for (const kind of ['conversations', 'messages'] as const) {
+  for (const kind of ['conversations', 'messages', 'owners'] as const) {
     if (await isOtherComponentsTable(adapter, names[kind], OWN_COLUMNS[kind])) {
       throw new ConversationTableConflictError(names[kind]);
     }
@@ -263,10 +281,10 @@ export function isPostgresAdapter(adapter: Pick<StorageAdapter, 'kind'>): boolea
  *
  * @param adapter - The open database.
  * @param names - The tables' names ({@link conversationTableNames}); by
- *   default `conversations` and `conversation_messages`.
+ *   default the names with no prefix.
  * @returns What changed in tables that already existed.
- * @throws {ConversationTableConflictError} When a table of either name exists
- *   with other columns, before anything is changed.
+ * @throws {ConversationTableConflictError} When a table of one of the names
+ *   exists with other columns, before anything is changed.
  */
 export async function ensureConversationTables(
   adapter: StorageAdapter,
