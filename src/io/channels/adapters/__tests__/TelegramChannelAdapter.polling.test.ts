@@ -3,6 +3,7 @@
  * A Telegram bot that polls is connected once Telegram has confirmed its token, and answers messages while it polls:
  * Telegraf's `launch()` and grammY's `start()` settle only when polling ends, as the stubs here do. Another process that
  * still polls for the bot is waited out, and polling that ends any other way becomes the adapter's error status.
+ * With a webhook address the bot polls nothing: Telegraf sets the webhook, and grammY is refused.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelEvent } from '../../types.js';
@@ -32,7 +33,13 @@ function bot() {
   };
   const poll = (how: string) => (options: unknown) =>
     new Promise<void>((resolve, reject) => sdk.started.push({ how, options, end: resolve, fail: reject }));
-  return { api, poll, on: (kind: string, handler: (ctx: unknown) => void) => void sdk.handlers.set(kind, handler), stop: () => sdk.started.at(-1)?.end() };
+  /** Telegraf's `launch()`: it settles at once when it sets a webhook, and when polling ends otherwise. */
+  const launch = (options: { webhook?: unknown }): Promise<void> => {
+    if (!options.webhook) return poll('launch')(options);
+    sdk.started.push({ how: 'webhook', options, end: () => undefined, fail: () => undefined });
+    return Promise.resolve();
+  };
+  return { api, poll, launch, on: (kind: string, handler: (ctx: unknown) => void) => void sdk.handlers.set(kind, handler), stop: () => sdk.started.at(-1)?.end() };
 }
 
 /** Puts one of the two packages in place of an installed one; the other cannot be imported. */
@@ -42,8 +49,8 @@ function install(name: 'telegraf' | 'grammy'): void {
   };
   class Telegraf {
     constructor() {
-      const { api, poll, on, stop } = bot();
-      Object.assign(this, { telegram: api, launch: poll('launch'), on, stop });
+      const { api, launch, on, stop } = bot();
+      Object.assign(this, { telegram: api, launch, on, stop });
     }
   }
   class Bot {
@@ -57,12 +64,12 @@ function install(name: 'telegraf' | 'grammy'): void {
   vi.doMock('grammy', name === 'grammy' ? () => ({ Bot, Telegraf: undefined }) : missing('grammy'));
 }
 
-async function connect(retryConfig = { maxRetries: 0, baseDelayMs: 1 }) {
+async function connect(retryConfig = { maxRetries: 0, baseDelayMs: 1 }, params?: Record<string, string>) {
   const { TelegramChannelAdapter } = await import('../TelegramChannelAdapter.js');
   const adapter = new TelegramChannelAdapter(retryConfig);
   const statuses: unknown[] = [];
   adapter.on(async (event: ChannelEvent) => void statuses.push((event.data as { status: string }).status), ['connection_change']);
-  await adapter.initialize({ platform: 'telegram', credential: TOKEN });
+  await adapter.initialize({ platform: 'telegram', credential: TOKEN, ...(params ? { params } : {}) });
   return { adapter, statuses, status: () => adapter.getConnectionInfo() };
 }
 
@@ -141,6 +148,27 @@ describe('a Telegram bot that polls', () => {
     sdk.tokenIsGood = false;
     const { status } = await connect();
     expect(status()).toMatchObject({ status: 'error', errorMessage: expect.stringContaining('401') });
+    expect(sdk.started).toEqual([]);
+  });
+});
+
+describe('a Telegram bot that takes webhooks', () => {
+  const WEBHOOK = { webhookUrl: 'https://host.example/telegram', webhookSecret: 'a-secret' };
+
+  it('is connected with telegraf once the webhook is set, and polls nothing', async () => {
+    const { adapter, statuses, status } = await connect(undefined, WEBHOOK);
+    expect(statuses).toEqual(['connecting', 'connected']);
+    expect(status()).toMatchObject({ status: 'connected', platformInfo: { botUsername: 'clerk_bot', mode: 'webhook' } });
+    expect(sdk.started).toMatchObject([
+      { how: 'webhook', options: { webhook: { domain: 'https://host.example', hookPath: '/telegram', secretToken: 'a-secret' } } },
+    ]);
+    await adapter.shutdown();
+  });
+
+  it('says that webhooks need telegraf when grammy is the package installed', async () => {
+    install('grammy');
+    const { status } = await connect(undefined, WEBHOOK);
+    expect(status()).toMatchObject({ status: 'error', errorMessage: expect.stringContaining('npm install telegraf') });
     expect(sdk.started).toEqual([]);
   });
 });
