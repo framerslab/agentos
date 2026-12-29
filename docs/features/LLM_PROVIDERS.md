@@ -283,9 +283,13 @@ xAI grok-4.20-0309-non-reasoning                  (if XAI_API_KEY is set)
   ↓ fails
 Venice z-ai-glm-5-3-flash                         (if VENICE_API_KEY is set)
   ↓ fails
+bf16.ai deepseek/deepseek-v4.1-flash-uncensored   (if BF16_API_KEY is set)
+  ↓ fails
 Requesty openai/gpt-6.2-sol                       (if REQUESTY_API_KEY is set)
   ↓ fails
 MiniMax MiniMax-M3.1-Flash                        (if MINIMAX_API_KEY is set)
+  ↓ fails
+Opper gpt-6.2-sol                                 (if OPPER_API_KEY is set)
   ↓ fails
 Error returned to caller
 ```
@@ -296,14 +300,15 @@ leaves out the primary's own provider: OpenAI `gpt-6.3-astra`, Anthropic
 `claude-sonnet-5-5` (effort `low`, 1024 tokens of output headroom), OpenRouter
 `openai/gpt-6.3-astra` (effort `low`), Gemini `gemini-3.1-pro-preview` (effort
 `low`, 1024 tokens of output headroom), then Groq, Together, Mistral, xAI,
-Venice, Requesty (effort `low`, 1024 tokens of output headroom) and MiniMax,
-each on its provider's default text model
+Venice, bf16.ai, Requesty, MiniMax and Opper (Requesty and Opper at effort
+`low`, with 1024 tokens of output headroom), each on its provider's default text
+model
 ([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
 the order auto-detection reads their keys in. The walk passes over a leg that
 cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
 the call excludes, or one without a capability the call requires
 (`routerParams.requiredCapabilities` or the host policy's; passing `tools` alone
-does not add `function_calling` to this filter). Those seven legs are checked
+does not add `function_calling` to this filter). Those nine legs are checked
 against the capabilities their provider publishes for the model, so a call that
 explicitly requires `vision_input` skips Groq's `llama-3.3-70b-versatile` and
 Venice's default `z-ai-glm-5-3-flash` (which lists `chat`, `tool_use`, and

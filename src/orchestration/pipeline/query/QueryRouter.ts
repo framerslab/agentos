@@ -58,7 +58,7 @@ import { QueryGenerator } from './QueryGenerator.js';
 import { TopicExtractor } from './TopicExtractor.js';
 import { KeywordFallback } from './KeywordFallback.js';
 import { CitationVerifier } from '../../../cognition/rag/citation/CitationVerifier.js';
-import { baseUrlIfSet, providerEnvVars, resolveBaseUrl } from '../../../api/model.js';
+import { baseUrlIfSet, hostCredentials, providerEnvVars } from '../../../api/model.js';
 import {
   DEFAULT_QUERY_ROUTER_CONFIG,
   DEFAULT_STRATEGY_CONFIG,
@@ -1633,18 +1633,18 @@ export class QueryRouter {
     if (this.config.embeddingApiKey) return this.config.embeddingApiKey;
     if (this.config.apiKey && this.embeddingSharesLlmCredentials()) return this.config.apiKey;
     const provider = this.config.embeddingProvider;
-    if (!provider || provider === 'openai') return this.openAiEnvCredentials().apiKey;
-    const ownKey = providerEnvVars(provider).key;
-    return (ownKey && process.env[ownKey]) || '';
+    if (!provider || provider === 'openai') return this.openAiCredentials().apiKey;
+    return hostCredentials(provider).apiKey ?? '';
   }
 
   /**
    * Resolve base URL for embedding calls: the one given for embeddings, else
-   * the router's when embeddings share its credentials, else the embedding
-   * provider's base-URL variable (`OPENAI_BASE_URL`, `OLLAMA_BASE_URL`), as a
-   * generateText() call on that provider reads it, so the classifier and the
-   * embeddings send one key to one place. Undefined with none of them, which
-   * is the provider's own endpoint.
+   * the router's when embeddings share its credentials, else the one the host
+   * configured for the embedding provider: the global default's when it names
+   * the provider, or the provider's variable (`OPENAI_BASE_URL`,
+   * `OLLAMA_BASE_URL`). A generateText() call on that provider goes there too,
+   * so the classifier and the embeddings send one key to one place. Undefined
+   * with none of them, which is the provider's own endpoint.
    */
   private getEmbeddingBaseUrl(): string | undefined {
     // An empty or whitespace-only URL is unset, as generateText reads one
@@ -1655,7 +1655,7 @@ export class QueryRouter {
     }
 
     const provider = this.config.embeddingProvider;
-    const providerUrl = resolveBaseUrl(provider || 'openai', undefined, undefined);
+    const providerUrl = hostCredentials(provider || 'openai').baseUrl;
 
     // A key given for embeddings goes where the provider's calls go. An empty
     // one is unset, as getEmbeddingApiKey reads it: the environment's key and
@@ -1685,29 +1685,26 @@ export class QueryRouter {
       return providerUrl;
     }
 
-    return this.openAiEnvCredentials().baseUrl;
+    return this.openAiCredentials().baseUrl;
   }
 
   /**
    * The key an OpenAI call (the classifier, the generator or embeddings)
-   * takes from the environment, with the base URL that goes with it:
+   * takes from the host, with the base URL that goes with it:
    * `OPENAI_API_KEY` at `OPENAI_BASE_URL`, or with none there OpenAI's own
    * endpoint (no URL here); else `OPENROUTER_API_KEY` at `OPENROUTER_BASE_URL`,
-   * or OpenRouter's compatibility URL; else no key (an empty string). No other
+   * or OpenRouter's compatibility URL; else no key (an empty string). A global
+   * default that names OpenAI or OpenRouter lends its key and URL in place of
+   * the variables, as it does to a generateText() call. No other
    * vendor's key is read: with only `ANTHROPIC_API_KEY` set, an OpenAI call
    * carries no key. Each URL goes with its own provider's key alone, so
    * neither key reaches the other's endpoint.
    */
-  private openAiEnvCredentials(): { apiKey: string; baseUrl?: string } {
-    if (process.env.OPENAI_API_KEY) {
-      return { apiKey: process.env.OPENAI_API_KEY, baseUrl: resolveBaseUrl('openai', undefined, undefined) };
-    }
-    if (process.env.OPENROUTER_API_KEY) {
-      return {
-        apiKey: process.env.OPENROUTER_API_KEY,
-        baseUrl: resolveBaseUrl('openrouter', undefined, undefined) ?? 'https://openrouter.ai/api/v1',
-      };
-    }
+  private openAiCredentials(): { apiKey: string; baseUrl?: string } {
+    const openai = hostCredentials('openai');
+    if (openai.apiKey) return { apiKey: openai.apiKey, baseUrl: openai.baseUrl };
+    const openrouter = hostCredentials('openrouter');
+    if (openrouter.apiKey) return { apiKey: openrouter.apiKey, baseUrl: openrouter.baseUrl ?? 'https://openrouter.ai/api/v1' };
     return { apiKey: '' };
   }
 
@@ -1717,7 +1714,7 @@ export class QueryRouter {
    *
    * The router's `apiKey` comes first. Otherwise an OpenAI call takes
    * `OPENAI_API_KEY`, else `OPENROUTER_API_KEY` (sent to OpenRouter's URL, see
-   * {@link getLlmBaseUrl}), else no key ({@link openAiEnvCredentials}); a call
+   * {@link getLlmBaseUrl}), else no key ({@link openAiCredentials}); a call
    * to another provider takes that provider's own key variable, or no key
    * when it is unset or the provider has none (Ollama, the CLIs). A call that
    * names no provider gets no key from the router: `generateText` detects the
@@ -1732,9 +1729,8 @@ export class QueryRouter {
   private getLlmApiKey(provider?: string): string | undefined {
     if (this.config.apiKey) return this.config.apiKey;
     if (provider === undefined) return undefined;
-    if (provider === 'openai') return this.openAiEnvCredentials().apiKey || undefined;
-    const ownKey = providerEnvVars(provider).key;
-    return (ownKey && process.env[ownKey]) || undefined;
+    if (provider === 'openai') return this.openAiCredentials().apiKey || undefined;
+    return hostCredentials(provider).apiKey;
   }
 
   /**
@@ -1769,7 +1765,7 @@ export class QueryRouter {
       return undefined;
     }
 
-    return this.openAiEnvCredentials().baseUrl;
+    return this.openAiCredentials().baseUrl;
   }
 
   /**

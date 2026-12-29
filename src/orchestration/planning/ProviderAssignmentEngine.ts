@@ -30,14 +30,14 @@ const DEFAULTS: Record<string, { text: string; cheap: string }> = fromProviderRo
 /*
  * Provider preference per tier, first choice first; pickProvider() rotates
  * over the ones that are available. Every provider in DEFAULTS is listed in
- * each order, or a strategy never assigns it beside another provider. Requesty,
- * MiniMax, Opper and the two CLI providers come after the hosted providers
- * listed before them and ahead of local Ollama, as auto-detection ranks them;
- * their place ranks neither price nor quality.
+ * each order, or a strategy never assigns it beside another provider. A
+ * provider the orders learn goes to their end (Requesty, Opper and the two CLI
+ * providers were the last), so a step with any provider listed before keeps its
+ * first choice; the place ranks neither price nor quality.
  */
 
 /** The end of every order. */
-const LAST = ['requesty', 'minimax', 'opper', 'claude-code-cli', 'gemini-cli', 'ollama'];
+const LAST = ['minimax', 'ollama', 'requesty', 'opper', 'claude-code-cli', 'gemini-cli'];
 
 /** The `best` strategy and the balanced strategy's strong tier. */
 const STRONG_ORDER = ['anthropic', 'openai', 'openrouter', 'gemini', 'groq', 'xai', 'venice', 'bf16', 'mistral', 'together', ...LAST];
