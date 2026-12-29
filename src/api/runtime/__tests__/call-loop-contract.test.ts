@@ -50,7 +50,7 @@ vi.mock('../../model.js', async (importOriginal) => ({
   createProviderManager: hoisted.createProviderManager,
 }));
 
-import { generateText, type GenerateTextOptions } from '../../generateText.js';
+import { generateText, type GenerateTextOptions, type ToolCallHookInfo } from '../../generateText.js';
 import { streamText } from '../../streamText.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { stepProviderOptions } from '../stepRequest.js';
@@ -202,7 +202,7 @@ describe('what the model reads back about each tool call, from generateText() an
       fallbackProviders: [],
       maxSteps: 3,
       tools: TOOLS,
-      onBeforeToolExecution: async (info) => {
+      onBeforeToolExecution: async (info: ToolCallHookInfo) => {
         asked.push(info.name);
         return info.name === 'not_wanted' ? null : info;
       },
