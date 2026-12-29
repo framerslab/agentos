@@ -609,6 +609,12 @@ function compileHierarchicalGraph(
  * const runtime = new GraphRuntime({ checkpointStore, nodeExecutor });
  * const result = await runtime.invoke(graph, { prompt: 'Summarise AI research.' });
  * ```
+ *
+ * @deprecated `agency()` does not use it, and the graph loses what a seat runs on: its model, provider and tools, and
+ *   the instructions too of a seat that is a ready-made agent. Run the agency with `agency()`. For a run that is saved
+ *   and resumed, write its steps with `workflow()` and give the workflow a checkpoint store. Removed once `agency()`
+ *   saves and resumes a run:
+ *   https://github.com/framerslab/agentos/issues/1200
  */
 export function compileAgencyToGraph(
   config: AgencyOptions,
@@ -674,6 +680,7 @@ export function compileAgencyToGraph(
  * @param finalOutput - The artifacts payload returned by GraphRuntime.invoke().
  * @param config - The original agency configuration (used for metadata).
  * @returns An object compatible with the agency execute() return shape.
+ * @deprecated With {@link compileAgencyToGraph}, whose graphs it reads.
  */
 export function mapGraphResultToAgencyResult(
   finalOutput: unknown,
@@ -704,6 +711,7 @@ export function mapGraphResultToAgencyResult(
  * @param event - A GraphEvent from GraphRuntime.stream().
  * @param config - The original agency configuration (used for metadata).
  * @returns An AgencyStreamPart, or null if the event has no agency-level equivalent.
+ * @deprecated With {@link compileAgencyToGraph}, whose graphs it reads.
  */
 export function mapGraphEventToAgencyEvent(
   event: { type: string; [key: string]: unknown },

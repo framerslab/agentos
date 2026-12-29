@@ -5,6 +5,8 @@ keywords: [agent planning engine, llm task decomposition, plan generation, refle
 
 # AgentOS Planning Engine
 
+> **Deprecated.** No part of AgentOS uses this engine, and its autonomous loop never runs a step that depends on another ([why](#running-the-plan)). To plan from a goal, use [`MissionPlanner`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planning/MissionPlanner.ts): [`GraphRuntime`](https://github.com/framerslab/agentos/blob/master/src/orchestration/runtime/GraphRuntime.ts) runs the `compiledGraph` of its result. To run steps you write yourself, use [`workflow()`](./WORKFLOW_DSL.md). The engine will be removed once [`mission()`](./MISSION_API.md) plans from its goal ([#1200](https://github.com/framerslab/agentos/issues/1200)).
+
 [`PlanningEngine`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planner/PlanningEngine.ts) asks a model for a step-by-step plan toward a goal, runs the steps, reflects on the results and changes the plan. A host calls it directly: no other part of AgentOS creates one.
 
 Every model call goes to one provider through an [`AIModelProviderManager`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/AIModelProviderManager.ts): `generateCompletion(defaultModelId, [userMessage], { temperature: 0.7, maxTokens: 4000 })`, with a JSON response format for the calls that parse JSON. The provider is `defaultProviderId` (`'openai'` when unset) and the model is `defaultModelId`. The default model, `'gpt-6.2-sol'`, is called at `effort: 'low'` with `maxTokens: 8000`, whether it is left unset or named: it always reasons, and its reasoning counts against the cap.
