@@ -49,5 +49,9 @@ describe('voiceTimedMood', () => {
     expect(ctrl.step({ nowMs: Number.NaN, postureMood: 'excited', voiceActive: false })).toBe('neutral');
     expect(ctrl.step({ nowMs: 100, postureMood: 'curious', voiceActive: false })).toBe('neutral');
     expect(ctrl.step({ nowMs: 950, postureMood: 'curious', voiceActive: false })).toBe('curious');
+
+    type NarrowMood = 'neutral' | 'angry';
+    const typed = createVoiceTimedMoodController<NarrowMood>('neutral');
+    expect(typed.step({ nowMs: 100, postureMood: 'angry', voiceActive: false, immediate: true })).toBe('angry');
   });
 });

@@ -57,9 +57,16 @@ export interface VoiceTimedMoodController<TMood extends string = string> {
 
 /**
  * Create a stateful {@link VoiceTimedMoodController} initialized to `initialMood`.
+ *
+ * Uses a non-inferring parameter type so unparameterized calls such as
+ * `createVoiceTimedMoodController('neutral')` widen `TMood` to `string` while
+ * explicit unions (`createVoiceTimedMoodController<MyMood>('neutral')`) check
+ * `initialMood` strictly against `MyMood`.
  */
+type NoInferMood<T> = [T][T extends unknown ? 0 : never];
+
 export function createVoiceTimedMoodController<TMood extends string = string>(
-  initialMood: TMood,
+  initialMood: NoInferMood<TMood>,
 ): VoiceTimedMoodController<TMood> {
   let shown: TMood = initialMood;
   let sinceMs = -Infinity;
@@ -124,7 +131,7 @@ export function createVoiceTimedMoodController<TMood extends string = string>(
         return shown;
       }
 
-      // Anchor initial mount timestamp before anyacute return so subsequent clock jumps stay bounded.
+      // Anchor initial mount timestamp before any acute return so subsequent clock jumps stay bounded.
       if (!Number.isFinite(sinceMs)) {
         const initialCandidate =
           (input.voiceActive || input.unvoicedSpeech) && input.trackMood
