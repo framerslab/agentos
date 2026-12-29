@@ -166,14 +166,14 @@ describe('OpenAIBatchTTS', () => {
     });
 
     it('reads an empty model as none', async () => {
-      const bare = new OpenAIBatchTTS({ apiKey: 'test-key', model: '' as unknown as 'tts-1' });
+      const bare = new OpenAIBatchTTS({ apiKey: 'test-key', model: '' });
 
       expect(bare.providerId).toBe('openai-tts');
       await expect(bare.synthesize('Hello')).rejects.toThrow(OPENAI_BATCH_TTS_NO_MODEL_MESSAGE);
     });
   });
 
-  describe.each(['tts-1', 'tts-1-hd'] as const)('with the model %s a host names', (model) => {
+  describe.each(['tts-1', 'tts-1-hd', 'gpt-4o-mini-tts'])('with the model %s a host names', (model) => {
     const audio = (): void => {
       mockFetch.mockResolvedValue({ ok: true, arrayBuffer: () => Promise.resolve(Buffer.from('audio').buffer) });
     };
@@ -225,5 +225,56 @@ describe('OpenAIBatchTTS', () => {
       });
       expect(healthProbe).toHaveBeenCalledOnce();
     });
+  });
+
+  describe('with a baseUrl', () => {
+    beforeEach(() => {
+      mockFetch.mockImplementation(async () => new Response('audio'));
+    });
+
+    it.each([
+      ['tts-1', 'tts-1'],
+      ['kokoro', 'kokoro'],
+      // As a compatible server was called before OpenAI's own endpoint lost its default.
+      [undefined, 'tts-1'],
+    ])("of the host's own server, asked for %s, sends %s before and after the day OpenAI's models end", async (model, sent) => {
+      for (const at of [SHUTDOWN - 1, SHUTDOWN, SHUTDOWN + 365 * 86_400_000]) {
+        mockFetch.mockClear();
+        const local = new OpenAIBatchTTS({ apiKey: 'local', baseUrl: 'http://localhost:8880/v1', model, now: () => at });
+
+        const clip = await local.synthesize('Hello');
+
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect(mockFetch.mock.calls[0][0]).toBe('http://localhost:8880/v1/audio/speech');
+        expect(JSON.parse(mockFetch.mock.calls[0][1].body).model).toBe(sent);
+        expect(local.providerId).toBe(`openai-${sent}`);
+        expect(clip.provider).toBe(`openai-${sent}`);
+      }
+    });
+
+    it("of the host's own server answers its health check from the probe after that day", async () => {
+      const healthProbe = vi.fn(async () => ({ ok: true, status: 200, latencyMs: 3 }));
+      const local = new OpenAIBatchTTS({
+        apiKey: 'local',
+        baseUrl: 'http://localhost:8880/v1',
+        now: () => SHUTDOWN,
+        healthProbe,
+      });
+
+      expect(await local.healthCheck()).toEqual({ ok: true, latencyMs: 3 });
+      expect(healthProbe).toHaveBeenCalledOnce();
+    });
+
+    it.each(['https://api.openai.com/v1', 'https://API.openai.com/v1/', 'https://eu.api.openai.com/v1', '', ' '])(
+      'of %j is OpenAI: no default model, and no speech from the day its models end',
+      async (baseUrl) => {
+        const bare = new OpenAIBatchTTS({ apiKey: 'test-key', baseUrl, now: beforeShutdown });
+        const named = new OpenAIBatchTTS({ apiKey: 'test-key', baseUrl, model: 'tts-1', now: () => SHUTDOWN });
+
+        await expect(bare.synthesize('Hello')).rejects.toThrow(OPENAI_BATCH_TTS_NO_MODEL_MESSAGE);
+        await expect(named.synthesize('Hello')).rejects.toThrow('speech retirement admission refused');
+        expect(mockFetch).not.toHaveBeenCalled();
+      }
+    );
   });
 });
