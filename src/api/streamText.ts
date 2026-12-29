@@ -635,6 +635,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     let attemptUsage: TokenUsage | undefined;
     /** The id this attempt's health is recorded under: see providerHealthKey. */
     let healthProviderId: string | undefined;
+    // Every way a stream ends well goes through here. It ends the provider's run of failures, as an answer of
+    // generateText() does: without it failures that have nothing to do with each other add up, over any number of good
+    // streams between them, until the breaker takes a healthy provider out. See {@link LLMProviderHealthRegistry}.
+    const settleServed = (): void => {
+      settleFallback(true);
+      if (healthProviderId) globalLLMProviderHealth.recordSuccess(healthProviderId);
+    };
     // The failover trail `fallback` reports once the walk runs: this
     // attempt first, then each leg's own trail, in the order the walk ran.
     const hopsTried: FallbackSignal['hops'] = [];
@@ -1165,7 +1172,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           resolveFinishReason!(refusalFinish);
           rootSpan?.setAttribute('agentos.api.finish_reason', refusalFinish);
         }
-        settleFallback(true);
+        settleServed();
       }
       if (tools.length > 0 && toolMode === 'prompt') {
         yield* runShimStream();
@@ -1586,7 +1593,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
           resolveToolCalls!(allToolCalls);
           resolveFinishReason!(stepFinish);
-          settleFallback(true);
+          settleServed();
           return;
         }
 
@@ -1837,13 +1844,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           ? 'tool-calls'
           : normalizeStreamFinishReason(lastStepFinishReason),
       );
-      settleFallback(true);
-      // Primary streaming attempt succeeded: reset the failure streak
-      // so a future transient error starts fresh. See
-      // {@link LLMProviderHealthRegistry}.
-      if (healthProviderId) {
-        globalLLMProviderHealth.recordSuccess(healthProviderId);
-      }
+      settleServed();
     } catch (err: any) {
       // The caller's signal ended the stream, whatever error the provider made
       // of the abort: the stream ends on the signal's reason and walks no

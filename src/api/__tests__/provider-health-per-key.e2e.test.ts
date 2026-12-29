@@ -176,3 +176,67 @@ describe('the per-credential records', () => {
     expect(registry.getStats('openai@000000000001')).toBeNull();
   });
 });
+
+describe("a provider's run of failures", () => {
+  const CALL = { provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?', fallbackProviders: [] };
+  const noop = { description: 'Does nothing.', parameters: { type: 'object', properties: {} }, execute: async () => 'ok' };
+
+  // Failures far apart would otherwise add up, over any number of good streams, until the breaker opened.
+  it.each([
+    ['a stream', () => streamText(CALL)],
+    ['a stream in prompt tool mode', () => streamText({ ...CALL, toolMode: 'prompt', tools: { noop } })],
+  ])('ends with %s that ends well', async (_kind, start) => {
+    for (let n = 0; n < 2; n += 1) globalLLMProviderHealth.recordFailure('openai', Object.assign(new Error('Bad gateway'), { httpStatus: 502 }));
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ state: 'closed', failureCount: 2 });
+
+    const result = start();
+    let text = '';
+    for await (const piece of result.textStream) text += piece;
+
+    expect(text).toBe('Served.');
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 0 });
+  });
+
+  it('ends with an answer of generateText()', async () => {
+    globalLLMProviderHealth.recordFailure('openai', Object.assign(new Error('Bad gateway'), { httpStatus: 502 }));
+
+    expect((await generateText(CALL)).text).toBe('Served.');
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 0 });
+  });
+});
+
+describe('an answer with no choices', () => {
+  const CALL = {
+    provider: 'openai',
+    model: 'gpt-4.1',
+    messages: [
+      { role: 'user' as const, content: 'First question?' },
+      { role: 'assistant' as const, content: 'The first reply.' },
+      { role: 'user' as const, content: 'Second question?' },
+    ],
+  };
+
+  beforeEach(() => {
+    // gpt-4.1 answers with nothing; any other model answers.
+    const served = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) =>
+      (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model === 'gpt-4.1'
+        ? jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } })
+        : served(url, init),
+    );
+  });
+
+  it('is an error of generateText(), never the reply before it', async () => {
+    await expect(generateText({ ...CALL, fallbackProviders: [] })).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE', message: 'openai answered with no choices',
+    });
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 1 });
+  });
+
+  it('moves the call on to a fallback', async () => {
+    const result = await generateText({ ...CALL, fallbackProviders: [{ provider: 'openai', model: 'gpt-4o' }] });
+
+    expect(result.text).toBe('Served.');
+    expect(result.model).toBe('gpt-4o');
+  });
+});
