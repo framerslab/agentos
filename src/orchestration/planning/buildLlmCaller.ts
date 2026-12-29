@@ -23,7 +23,8 @@ import type { PlannerConfig } from './types.js';
  * Options for building an LLM caller function.
  *
  * At minimum, provide `provider` OR `model` (or both).
- * If neither is provided, auto-detection from env vars kicks in.
+ * If neither is provided, auto-detection from env vars kicks in; an `apiKey`
+ * or `baseUrl` is then refused, since it would go to the provider detected.
  */
 export interface BuildLlmCallerOptions {
   /** Provider ID: 'openai', 'anthropic', 'claude-code-cli', 'gemini-cli', etc. */
@@ -39,6 +40,9 @@ export interface BuildLlmCallerOptions {
   /** Max tokens for planning calls. Default: 4096, and 8192 on a GPT-6 model, which reasons inside the cap. */
   maxTokens?: number;
 }
+
+/** What a caller's options resolve by: with their key and base URL, so neither goes to a provider they do not name. */
+const targetOf = ({ provider, model, apiKey, baseUrl }: BuildLlmCallerOptions) => ({ provider, model, apiKey, baseUrl });
 
 /** The shape of the llmCaller function used by MissionPlanner. */
 export type LlmCallerFn = PlannerConfig['llmCaller'];
@@ -70,10 +74,7 @@ export async function buildLlmCaller(options: BuildLlmCallerOptions = {}): Promi
   const temperature = options.temperature ?? 0.3;
 
   // Resolve provider + model via the standard 3-tier chain
-  const { providerId, modelId } = resolveModelOption(
-    { provider: options.provider, model: options.model },
-    'text',
-  );
+  const { providerId, modelId } = resolveModelOption(targetOf(options), 'text');
 
   const resolved = resolveProvider(providerId, modelId, {
     apiKey: options.apiKey,
@@ -155,16 +156,10 @@ export async function buildSplitCallers(
     '../../api/model.js'
   );
 
-  const plannerResolved = resolveModelOption(
-    { provider: plannerOptions.provider, model: plannerOptions.model },
-    'text',
-  );
+  const plannerResolved = resolveModelOption(targetOf(plannerOptions), 'text');
 
   const execOpts = executionOptions ?? plannerOptions;
-  const execResolved = resolveModelOption(
-    { provider: execOpts.provider, model: execOpts.model },
-    'text',
-  );
+  const execResolved = resolveModelOption(targetOf(execOpts), 'text');
 
   const plannerCaller = await buildLlmCaller(plannerOptions);
   const executionCaller =

@@ -163,9 +163,13 @@ setDefaultProvider({
 const { text } = await generateText({ prompt: 'hello' });
 const bot = agent({ instructions: '...' });
 
-// Inline still wins:
+// Inline still wins; the key goes to the provider the default names:
 generateText({ apiKey: 'sk-tenant-scoped', prompt: 'isolated call' });
 ```
+
+With no default that names one, a call that passes an `apiKey` or a `baseUrl` names its provider, by `provider` or by a
+model such as `openai:gpt-6.2-sol`. It is refused otherwise: detection picks a provider from the environment, and the
+key would go to that vendor.
 
 ---
 

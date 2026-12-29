@@ -263,9 +263,21 @@ describe('QueryRouter credentials per route', () => {
     const { QueryRouter } = await loadRouter();
 
     // The default embedding model is OpenAI's text-embedding-3-small; MiniMax publishes no embedding model.
-    await routeOnce(QueryRouter, { embeddingApiKey: 'test-openai-embedding-key' });
+    await routeOnce(QueryRouter, { embeddingProvider: 'openai', embeddingApiKey: 'test-openai-embedding-key' });
 
     expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey: 'test-openai-embedding-key' }]);
+  });
+
+  it('refuses a key whose providers it would take from the environment', async () => {
+    vi.stubEnv('ANTHROPIC_API_KEY', 'test-anthropic-key');
+    const { QueryRouter } = await loadRouter();
+    const router = (overrides: Record<string, unknown>) => () => new QueryRouter({ knowledgeCorpus: ['/fake/docs'], ...overrides });
+
+    expect(router({ apiKey: 'test-openai-inline-key' })).toThrow('set classifierProvider and generationProvider');
+    expect(router({ baseUrl: 'https://gateway.example/v1', classifierProvider: 'openai' })).toThrow('set generationProvider with');
+    expect(router({ embeddingApiKey: 'test-openai-embedding-key' })).toThrow('set embeddingProvider with');
+    // Nothing given, or blank: the environment's provider and its own key.
+    expect(router({ apiKey: '', baseUrl: ' ', embeddingApiKey: '' })).not.toThrow();
   });
 
   it("gives an embedding provider its own key, never another vendor's", async () => {
@@ -292,8 +304,8 @@ describe('QueryRouter credentials per route', () => {
     vi.stubEnv('MINIMAX_API_KEY', 'test-minimax-key');
     const { QueryRouter } = await loadRouter();
 
-    // The classifier and the generator default to MiniMax and take this key; embeddings default to OpenAI.
-    await routeOnce(QueryRouter, { apiKey: 'test-minimax-inline-key' });
+    // The classifier and the generator take this key; embeddings default to OpenAI.
+    await routeOnce(QueryRouter, { ...MINIMAX_ROUTE, apiKey: 'test-minimax-inline-key' });
 
     expect(embeddingProviders).toEqual([]);
   });
@@ -301,7 +313,7 @@ describe('QueryRouter credentials per route', () => {
   it("gives embeddings the router's apiKey when they use the classifier's provider", async () => {
     const { QueryRouter } = await loadRouter();
 
-    await routeOnce(QueryRouter, { apiKey: 'test-openai-inline-key' });
+    await routeOnce(QueryRouter, { classifierProvider: 'openai', generationProvider: 'openai', apiKey: 'test-openai-inline-key' });
 
     expect(embeddingProviders).toEqual([{ providerId: 'openai', apiKey: 'test-openai-inline-key' }]);
   });
