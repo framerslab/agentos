@@ -60,6 +60,18 @@ async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean) {
   };
 }
 
+/**
+ * A speaking rate as a Realtime session takes it: clamped to 0.25 to 1.5, the range OpenAI documents for
+ * `session.audio.output.speed` (https://developers.openai.com/api/reference/resources/realtime/client-events, read
+ * 28 December 2026).
+ *
+ * @param speed - The rate a caller asked for, 1 being the voice's own.
+ * @returns The rate to send, or `undefined` for a caller that named no number.
+ */
+export function openAIRealtimeSpeed(speed: number | undefined): number | undefined {
+  return typeof speed === 'number' && Number.isFinite(speed) ? Math.min(1.5, Math.max(0.25, speed)) : undefined;
+}
+
 /** Configuration for {@link OpenAIRealtimeTTS}. */
 export interface OpenAIRealtimeTTSConfig {
   /** Optional connecting socket factory. It supplies its own upgrade authentication. */
@@ -104,6 +116,60 @@ export interface OpenAIRealtimeReplyTranscript {
    * folded alone) when it has none. A reply with no transcript does not match.
    */
   verdict: SpokenMatch;
+  /** The reply's token counts, when its `response.done` reported any. */
+  usage?: OpenAIRealtimeReplyUsage;
+}
+
+/**
+ * The token counts of a reply, as its `response.done` reports them in `response.usage`
+ * (https://developers.openai.com/api/reference/resources/realtime/server-events). OpenAI bills a Realtime reply by
+ * them. A count the server left out is unset.
+ */
+export interface OpenAIRealtimeReplyUsage {
+  /** `input_token_details.text_tokens`: the text tokens read as input, which hold the reply's instructions and its text. */
+  inputTextTokens?: number;
+  /** `output_token_details.text_tokens`: the text tokens of the reply's output. */
+  outputTextTokens?: number;
+  /** `output_token_details.audio_tokens`: the audio tokens of the reply's output, its speech. */
+  outputAudioTokens?: number;
+}
+
+/** A reply's `response.usage`, as the server sends it. */
+interface RealtimeUsage {
+  input_token_details?: { text_tokens?: unknown } | null;
+  output_token_details?: { text_tokens?: unknown; audio_tokens?: unknown } | null;
+}
+
+/** A token count: a whole number from zero up; anything else is no count. */
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Reads a reply's token counts.
+ *
+ * @param usage - The `response.usage` of a `response.done`.
+ * @returns The counts the server reported, or `undefined` when it reported none.
+ */
+function replyUsage(usage: RealtimeUsage | null | undefined): OpenAIRealtimeReplyUsage | undefined {
+  if (!usage || typeof usage !== 'object') return undefined;
+  const read: OpenAIRealtimeReplyUsage = {};
+  const inputText = tokenCount(usage.input_token_details?.text_tokens);
+  const outputText = tokenCount(usage.output_token_details?.text_tokens);
+  const outputAudio = tokenCount(usage.output_token_details?.audio_tokens);
+  if (inputText !== undefined) read.inputTextTokens = inputText;
+  if (outputText !== undefined) read.outputTextTokens = outputText;
+  if (outputAudio !== undefined) read.outputAudioTokens = outputAudio;
+  return Object.keys(read).length > 0 ? read : undefined;
+}
+
+/** The error of an `error` frame or of a failed reply, as the server sends it. */
+interface RealtimeServerError {
+  type?: string;
+  code?: string | null;
+  message?: string;
+  /** The client event an `error` frame answers. */
+  event_id?: string | null;
 }
 
 /** The fields of a Realtime server event the session reads. */
@@ -119,10 +185,11 @@ interface RealtimeServerEvent {
   response?: {
     id?: string;
     status?: string;
-    status_details?: { error?: { message?: string } } | null;
+    status_details?: { error?: RealtimeServerError | null } | null;
     metadata?: { tag?: string } | null;
+    usage?: RealtimeUsage | null;
   };
-  error?: { code?: string; message?: string; event_id?: string | null };
+  error?: RealtimeServerError;
 }
 
 /** One reply: the text of one `flush()`, and the response that speaks it. */
@@ -200,6 +267,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
     const model = this.config.model ?? 'gpt-realtime-2.1-mini';
     const baseUrl = this.config.baseUrl ?? 'wss://api.openai.com/v1/realtime';
     const url = `${baseUrl}?model=${encodeURIComponent(model)}`;
+    const speed = openAIRealtimeSpeed(this.sessionConfig.expressiveness?.speed);
 
     return new Promise<void>((resolve, reject) => {
       let ready = false;
@@ -245,6 +313,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
                   output: {
                     voice: this.sessionConfig.voice ?? 'alloy',
                     format: { type: 'audio/pcm', rate: 24000 },
+                    ...(speed !== undefined ? { speed } : {}),
                   },
                 },
               },
@@ -472,7 +541,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
       }
       if (refused) this.lastReplySpoken = false;
       const cuts = this.cuts;
-      this.reportError(new Error(String(msg.error?.message ?? 'Unknown error')));
+      this.reportError(sessionRefusal(String(msg.error?.message ?? 'Unknown error'), msg.error));
       if (refused && this.cuts === cuts) this.startNext();
     }
   }
@@ -487,15 +556,17 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
   }
 
   /**
-   * Emits a reply's transcript and its verdict, for a session opened with `outputTranscript`. A listener that throws is
-   * reported as a `'warning'`, and the reply ends as it would have.
+   * Emits a reply's transcript, its verdict and the token counts its `response.done` reported, for a session opened with
+   * `outputTranscript`. A listener that throws is reported as a `'warning'`, and the reply ends as it would have.
    */
-  private emitTranscript(request: SpeechRequest): void {
+  private emitTranscript(request: SpeechRequest, done: RealtimeServerEvent): void {
     const transcript = [...(request.transcript?.values() ?? [])].join(' ');
+    const usage = replyUsage(done.response?.usage);
     const reply: OpenAIRealtimeReplyTranscript = {
       text: request.text,
       transcript,
       verdict: spokenMatch(request.text, transcript, this.sessionConfig.language ?? 'und'),
+      ...(usage ? { usage } : {}),
     };
     try {
       this.emit('reply_transcript', reply);
@@ -507,9 +578,11 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
 
   /**
    * Ends the reply at its `response.done`: `completed` is spoken, `incomplete` warns and counts what was said, and any
-   * other status fails it. With `outputTranscript` the reply's transcript is emitted first. A listener that cuts the
-   * session (`cancel()` or `close()`) ends the reply there. A listener's flush with text starts its reply at once; the
-   * drain a flush with no text would start waits for this reply's status, so the flushes end once.
+   * other status fails it. The `'error'` of a failed reply carries what OpenAI refused it for (`sessionRefusal`), since
+   * OpenAI can take a key at the session's setup and refuse it only here, as it does one with no credit left. With
+   * `outputTranscript` the reply's transcript is emitted first. A listener that cuts the session (`cancel()` or
+   * `close()`) ends the reply there. A listener's flush with text starts its reply at once; the drain a flush with no
+   * text would start waits for this reply's status, so the flushes end once.
    */
   private endReply(request: SpeechRequest, msg: RealtimeServerEvent): void {
     const cuts = this.cuts;
@@ -518,7 +591,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
     if (this.config.outputTranscript) {
       this.endingReply = true;
       try {
-        this.emitTranscript(request);
+        this.emitTranscript(request, msg);
       } finally {
         this.endingReply = false;
       }
@@ -535,7 +608,10 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
     if (status === 'incomplete') {
       this.reportWarning(new Error('OpenAI Realtime response ended before all of its text was spoken'));
     } else if (!this.lastReplySpoken) {
-      this.reportError(new Error(String(msg.response?.status_details?.error?.message ?? `OpenAI Realtime response ended with status ${status}`)));
+      const error = msg.response?.status_details?.error;
+      const named = error?.code ?? error?.type;
+      const ended = `OpenAI Realtime response ended with status ${status}${named ? ` (${named})` : ''}`;
+      this.reportError(sessionRefusal(String(error?.message || ended), error));
     }
     if (this.cuts === cuts) this.startNext();
   }
@@ -597,11 +673,28 @@ export class OpenAIRealtimeTTS implements IStreamingTTS, HealthyProvider {
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
+    return this.withSession(config, async (session) => session);
+  }
+
+  /**
+   * Opens a session and runs `use` on it inside the key pool's attempt, for a caller that needs the whole reply before
+   * it returns. With a list of keys, a key refused while `use` runs is then handled as one refused at the upgrade: `use`
+   * rejects with the session's `'error'`, the key is marked, and `use` runs again on a session of the next usable key.
+   * An `OpenAIConnectionRefusal` with `afterOutput` marks the key and is thrown.
+   *
+   * @param config - The options of each session.
+   * @param use - Reads the session to the end of its work and closes it. Runs once for each key tried.
+   * @returns What `use` resolved to.
+   */
+  async withSession<Result>(
+    config: StreamingTTSConfig | undefined,
+    use: (session: StreamingTTSSession) => Promise<Result>
+  ): Promise<Result> {
     const providerConfig = { ...this.config };
     return this.keyPool.run(async (apiKey) => {
       const session = new OpenAIRealtimeTTSSession(providerConfig, config ?? {});
       await session.connect(apiKey);
-      return session;
+      return use(session);
     });
   }
 }

@@ -90,6 +90,16 @@ describe('providerCatalog', () => {
     expect(findSpeechProviderCatalogEntry('openai-tts')!.defaultModel).toBeUndefined();
   });
 
+  it('should default OpenAI Realtime speech to gpt-realtime-2.1-mini and the voice marin', () => {
+    // The replacement OpenAI names for the /v1/audio/speech models, which runs only on
+    // the Realtime API; marin is a Realtime voice.
+    const entry = findSpeechProviderCatalogEntry('openai-realtime')!;
+    expect(entry.kind).toBe('tts');
+    expect(entry.envVars).toEqual(['OPENAI_API_KEY']);
+    expect(entry.defaultModel).toBe('gpt-realtime-2.1-mini');
+    expect(entry.defaultVoice).toBe('marin');
+  });
+
   it('should list OpenAI Realtime transcription as a streaming STT provider keyed by OPENAI_API_KEY', () => {
     const entry = findSpeechProviderCatalogEntry('openai-realtime-transcription');
     expect(entry).toBeDefined();

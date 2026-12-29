@@ -22,6 +22,11 @@ const IMAGE = { created: 1, data: [{ url: 'https://example.test/image.png' }] };
 let testEndpoint: string;
 let endpointNumber = 0;
 const AUDIO = Buffer.from('synthetic audio');
+/**
+ * A fixed clock before 6 January 2027, when OpenAI shuts down tts-1: OpenAIBatchTTS names no model by itself and
+ * refuses the one it is given from that date, so these tests name tts-1 and read no real date.
+ */
+const SPEECH_ENDPOINT_SERVED = (): number => Date.parse('2026-12-24T00:00:00Z');
 const TRANSCRIPT = { text: 'bonjour', duration: 1 };
 const COMPLETION = {
   id: 'test-completion', object: 'chat.completion', created: 1, model: 'gpt-4o-mini',
@@ -74,7 +79,8 @@ const clients: Client[] = [
   },
   {
     name: 'batch TTS',
-    request: async (apiKey) => (await new OpenAIBatchTTS({ apiKey }).synthesize('hello')).audio,
+    request: async (apiKey) =>
+      (await new OpenAIBatchTTS({ apiKey, model: 'tts-1', now: SPEECH_ENDPOINT_SERVED }).synthesize('hello')).audio,
     response: () => new Response('synthetic audio'),
     output: AUDIO,
   },
@@ -243,7 +249,7 @@ it.each(['before', 'after'] as const)(
       return synthesisKeys.length === 1 ? firstSynthesis : new Response('synthetic audio');
     });
     vi.stubGlobal('fetch', fetchStub);
-    const provider = new OpenAIBatchTTS({ apiKey: KEYS });
+    const provider = new OpenAIBatchTTS({ apiKey: KEYS, model: 'tts-1', now: SPEECH_ENDPOINT_SERVED });
     const synthesis = provider.synthesize('first call');
     now += 10;
     const health = provider.healthCheck();

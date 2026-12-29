@@ -1,8 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { ExtensionManager } from '../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_STT_PROVIDER, EXTENSION_KIND_TTS_PROVIDER } from '../../../extensions/types.js';
+import { expectNoNetwork, refuseFetch } from '../../voice-pipeline/__tests__/no-network.js';
 import { SpeechRuntime } from '../SpeechRuntime.js';
 import { SpeechProviderResolver } from '../SpeechProviderResolver.js';
+
+vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-network.js')).refusedWs());
 
 /**
  * `refresh()` registers an entry for every core provider id. An id that already
@@ -11,13 +14,19 @@ import { SpeechProviderResolver } from '../SpeechProviderResolver.js';
  * that resolves `null`.
  */
 describe('SpeechProviderResolver.refresh and provider instances', () => {
+  beforeEach(refuseFetch);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reaches no network', expectNoNetwork);
+
   it('keeps the providers SpeechRuntime built and registered', async () => {
     const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'test-key' } });
     const stt = runtime.getSTT();
     const tts = runtime.getTTS();
     const vad = runtime.resolver.resolveVAD();
     expect(stt?.id).toBe('openai-whisper');
-    expect(tts?.id).toBe('openai-tts');
+    // With no OPENAI_TTS_DEFAULT_MODEL the OpenAI speech provider a host gets is openai-realtime.
+    expect(tts?.id).toBe('openai-realtime');
     expect(vad.id).toBe('agentos-adaptive-vad');
 
     await runtime.resolver.refresh();
@@ -162,6 +171,68 @@ describe('SpeechProviderResolver.refresh and provider instances', () => {
     await resolver.refresh();
 
     expect(resolver.listProviders('tts').find((r) => r.id === 'openai-tts')?.priority).toBe(100);
+  });
+
+  describe('a provider the host puts under openai-tts itself', () => {
+    /** The host's own speech provider, built with a model of its own, under the id of a core one. */
+    const hostSpeech = () => ({
+      id: 'openai-tts',
+      getProviderName: () => 'Host speech',
+      synthesize: vi.fn(async () => ({ audioBuffer: Buffer.from('host clip'), mimeType: 'audio/mpeg', cost: 0 })),
+    });
+    const keys = { OPENAI_API_KEY: 'test-key', ELEVENLABS_API_KEY: 'test-key' };
+
+    it('stays the default of getTTS() and of a session, with no refresh and after one', async () => {
+      const runtime = new SpeechRuntime({ env: keys });
+      const provider = hostSpeech();
+      runtime.registerTtsProvider(provider);
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect(runtime.resolver.resolveTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+
+      await runtime.resolver.refresh();
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+      expect(provider.synthesize).toHaveBeenCalledTimes(2);
+    });
+
+    it('stays the default when it replaces the registration in the resolver of a runtime', async () => {
+      const { resolver } = new SpeechRuntime({ env: keys });
+      const provider = hostSpeech();
+      const entry = resolver.listProviders('tts').find((r) => r.id === 'openai-tts')!;
+      resolver.register({ ...entry, provider });
+
+      expect(resolver.resolveTTS()).toBe(provider);
+      await resolver.refresh();
+      expect(resolver.resolveTTS()).toBe(provider);
+    });
+
+    it('speaks for a host whose extension pack brings it', async () => {
+      const manager = new ExtensionManager();
+      const provider = hostSpeech();
+      await manager
+        .getRegistry(EXTENSION_KIND_TTS_PROVIDER)
+        .register({ id: 'openai-tts', kind: EXTENSION_KIND_TTS_PROVIDER, payload: provider });
+      const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'test-key' } });
+      runtime.hydrateFromExtensionManager(manager);
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+    });
+
+    it('is the default beside an openai-realtime the host registers too, in a runtime that builds neither', async () => {
+      const runtime = new SpeechRuntime({ autoRegisterFromEnv: false });
+      const realtime = { ...hostSpeech(), id: 'openai-realtime' };
+      const provider = hostSpeech();
+      runtime.registerTtsProvider(provider);
+      runtime.registerTtsProvider(realtime);
+
+      expect(runtime.getTTS()).toBe(provider);
+      expect((await runtime.createSession().speak('hello')).audioBuffer.toString()).toBe('host clip');
+      expect(realtime.synthesize).not.toHaveBeenCalled();
+    });
   });
 
   it("matches a streaming requirement against a pack provider's own supportsStreaming", async () => {

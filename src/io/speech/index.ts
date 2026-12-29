@@ -8,6 +8,7 @@ export * from './FallbackProxy.js';
 export * from './SpeechSession.js';
 export * from './SpeechRuntime.js';
 export * from './providers/OpenAITextToSpeechProvider.js';
+export * from './providers/OpenAIRealtimeTextToSpeechProvider.js';
 export * from './providers/ElevenLabsTextToSpeechProvider.js';
 export * from './providers/DeepgramTextToSpeechProvider.js';
 export * from './providers/AzureSpeechTTSProvider.js';

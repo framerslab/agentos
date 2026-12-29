@@ -114,12 +114,32 @@ describe('spokenMatch', () => {
   });
   it('keeps the comparison of two long texts bounded', () => {
     const words = Array.from({ length: 2000 }, (_, at) => `w${at}`);
-    // The shared start and end are counted; past a million pairs of words between them, nothing more is.
-    expect(spokenMatch([...words, 'x'].join(' '), ['y', ...words].join(' '), 'en')).toEqual({ match: false, ratio: 0 });
+    // The shared start and end are counted; past a million pairs of words between them, nothing more is, and the verdict
+    // says that its ratio is the least the two share.
+    expect(spokenMatch([...words, 'x'].join(' '), ['y', ...words].join(' '), 'en')).toEqual({
+      match: false,
+      ratio: 0,
+      ratioIsFloor: true,
+    });
     const long = Array.from({ length: 3000 }, (_, at) => `w${at}`);
     const changed = long.map((word, at) => (at === 1500 ? 'other' : word));
     expect(spokenMatch(long.join(' '), changed.join(' '), 'en').ratio).toBeCloseTo(2999 / 3000, 9);
     expect(spokenMatch(long.join(' '), long.join(' '), 'en')).toEqual({ match: true, ratio: 1 });
+  });
+  it('flags the ratio of a long text as a floor only when it did not compare the words between two differences', () => {
+    // Words of letters alone: a word that mixes letters and digits is cut where they meet and would count as two.
+    const text = Array.from({ length: 1100 }, (_, at) => `w${String(at).replace(/\d/g, (digit) => 'abcdefghij'[Number(digit)]!)}`);
+    /** The text with its 10th word and the word at `last` written another way. */
+    const heard = (last: number): string => text.map((word, at) => (at === 9 || at === last ? `other${word}` : word)).join(' ');
+    // 1,081 words lie between the 10th and the 1,090th on each side: over a million pairs, so 9 + 10 of 1,100 are counted.
+    const far = spokenMatch(text.join(' '), heard(1089), 'en');
+    expect(far.match).toBe(false);
+    expect(far.ratio).toBeCloseTo(19 / 1100, 9);
+    expect(far.ratioIsFloor).toBe(true);
+    // 991 words between the 10th and the 1,000th: compared, and the ratio is the share.
+    const near = spokenMatch(text.join(' '), heard(999), 'en');
+    expect(near.ratio).toBeCloseTo(1098 / 1100, 9);
+    expect('ratioIsFloor' in near).toBe(false);
   });
 });
 

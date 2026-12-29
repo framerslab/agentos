@@ -68,6 +68,9 @@ export const AGENTOS_EVENTS = {
     persistenceFrom: { enum: ['host', 'environment', 'default'] },
     dateTool: { enum: ['on', 'off'] },
   },
+  // OPENAI_TTS_DEFAULT_MODEL names a model OpenAI has shut down: SpeechRuntime reads the variable as unset, and
+  // openai-realtime speaks the calls that name no model. Written once a runtime.
+  'speech.default_model_shut_down': { variable: { enum: ['OPENAI_TTS_DEFAULT_MODEL'] }, model: 'word' },
   // A GMI turn's sentiment analysis failed (a provider error, or a reply that did not parse after its repair): the
   // error's listed type and code, never its message. The turn goes on without the analysis.
   'gmi.sentiment_failed': { type: 'word', code: 'word' },

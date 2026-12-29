@@ -362,6 +362,12 @@ export interface SpeechRuntimeConfig {
   preferredTtsProviderId?: string;
   /** Optional resolver for the batch speech implementations used by this runtime. */
   importer?: import('./probe.js').ModuleImporter;
+  /**
+   * The clock the runtime reads the shutdown dates of OpenAI's speech models against, in milliseconds since the epoch.
+   * Injectable for tests.
+   * @default Date.now
+   */
+  now?: () => number;
 }
 
 // Backward-compatible aliases for the Rabbithole backend speech contracts.

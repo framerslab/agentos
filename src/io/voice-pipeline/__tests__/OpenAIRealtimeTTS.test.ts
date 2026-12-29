@@ -12,7 +12,8 @@
  * - a `response.cancel` without one cuts only a response in the default conversation;
  * - any other `response.cancel` gets an `error` frame of code `response_cancel_not_active`, with the socket open.
  *
- * No test here calls the vendor: a live test needs an OpenAI key and a paid call, which CI does not hold.
+ * No test here calls the vendor: a live test needs an OpenAI key and a paid call, which CI does not hold. A socket to
+ * any host but 127.0.0.1 and any `fetch` throw (`no-network.ts`), so a provider that lost its `baseUrl` dials nobody.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,7 +29,7 @@ import {
 import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
 import { VoicePipelineOrchestrator } from '../VoicePipelineOrchestrator.js';
 import { createVoiceProvidersFromEnv } from '../env-constructor.js';
-import { AggregateVoiceError } from '../VoicePipelineError.js';
+import { AggregateVoiceError, VoicePipelineError } from '../VoicePipelineError.js';
 import { defaultCapabilities, type HealthyProvider } from '../HealthyProvider.js';
 import type { ProviderPolicy } from '../ProviderPolicy.js';
 import type {
@@ -42,6 +43,11 @@ import type {
   StreamingSTTSession,
   StreamingTTSSession,
 } from '../types.js';
+import { expectNoNetwork, refuseFetch } from './no-network.js';
+
+vi.mock('ws', async (importOriginal) =>
+  (await import('./no-network.js')).loopbackWs(await importOriginal<{ default: new (...args: any[]) => EventEmitter }>())
+);
 
 /** A frame on the socket, either way. */
 type Frame = Record<string, any>;
@@ -267,15 +273,19 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
   };
 
   beforeEach(async () => {
+    refuseFetch();
     server = new LocalRealtimeServer();
     await server.start();
     tts = new OpenAIRealtimeTTS({ apiKey: 'test-key', baseUrl: server.url });
   });
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     for (const session of open.splice(0)) session.close();
     await server.stop();
   });
+
+  it('reaches no host but its own server', expectNoNetwork);
 
   describe('cancel', () => {
     it('a cancel with no response in progress reports no error and the session goes on', async () => {
@@ -460,6 +470,14 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
         output_modalities: ['audio'],
         audio: { output: { voice: 'shimmer', format: { type: 'audio/pcm', rate: 24000 } } },
       });
+    });
+
+    it('asks for the speed of the session, within the range the interface takes', async () => {
+      open.push(await tts.startSession({ voice: 'shimmer', expressiveness: { speed: 1.2 } }));
+      open.push(await tts.startSession({ voice: 'shimmer', expressiveness: { speed: 2 } }));
+
+      const speeds = server.sent('session.update').map((frame) => frame.session.audio.output.speed);
+      expect(speeds).toEqual([1.2, 1.5]);
     });
 
     it('opens only once the server has taken the session', async () => {
@@ -691,6 +709,27 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
 
       expect(log.errors.map((error) => error.message)).toEqual(['The model failed']);
       expect(log.flushes).toBe(0);
+    });
+
+    it.each([
+      [{ type: 'insufficient_quota', code: 'insufficient_quota', message: 'You exceeded your current quota' }, 'quota', 'You exceeded your current quota'],
+      [{ type: 'server_error', code: null, message: 'The model failed' }, 'service', 'The model failed'],
+      [{ type: 'insufficient_quota' }, 'quota', 'OpenAI Realtime response ended with status failed (insufficient_quota)'],
+      [{ type: 'invalid_request_error', code: 'invalid_value', message: 'Refused' }, 'unknown', 'Refused'],
+    ])('reports a response failed with %j as class %s', async (error, errorClass, message) => {
+      const session = await start();
+      const log = record(session);
+      session.pushTokens('A reply.');
+      const flush = session.flush();
+      await until(() => server.running.size === 1, 'the response');
+      await delay(SOCKET_TURN_MS);
+
+      server.finish(server.responseId(0), 'failed', { type: 'failed', error });
+      await flush;
+
+      expect(log.errors.map((failure) => failure.message)).toEqual([message]);
+      const classified = VoicePipelineError.classifyError(log.errors[0], { kind: 'tts', provider: 'openai-realtime' });
+      expect(classified.errorClass).toBe(errorClass);
     });
 
     it('warns of a response cut short, and the reply ends', async () => {
@@ -925,6 +964,49 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
       await flush;
 
       expect(log.transcripts).toEqual([{ text: 'Hello there.', transcript: '', verdict: { match: false, ratio: 0 } }]);
+    });
+
+    it('carries the token counts a reply reports at its end, and none when it reports none', async () => {
+      const session = await startWithTranscript();
+      const log = order(session);
+      const done = (index: number, usage?: Frame): void => {
+        const id = server.responseId(index);
+        const metadata = server.running.get(id)?.metadata ?? null;
+        server.running.delete(id);
+        server.send({
+          type: 'response.done',
+          response: { id, status: 'completed', status_details: null, metadata, ...(usage ? { usage } : {}) },
+        });
+      };
+
+      session.pushTokens('Hello there.');
+      const first = session.flush();
+      await until(() => server.running.size === 1, 'the first response');
+      await delay(SOCKET_TURN_MS);
+      server.audio(server.responseId(0));
+      server.transcript(server.responseId(0), 'Hello there.');
+      done(0, {
+        total_tokens: 151,
+        input_tokens: 42,
+        output_tokens: 109,
+        input_token_details: { text_tokens: 42, audio_tokens: 0, cached_tokens: 0 },
+        output_token_details: { text_tokens: 9, audio_tokens: 100 },
+      });
+      await first;
+
+      session.pushTokens('Hello again.');
+      const second = session.flush();
+      await until(() => server.running.size === 1, 'the second response');
+      await delay(SOCKET_TURN_MS);
+      server.audio(server.responseId(1));
+      server.transcript(server.responseId(1), 'Hello again.');
+      // Counts that are no whole numbers from zero up are no counts.
+      done(1, { input_token_details: { text_tokens: '42' }, output_token_details: { text_tokens: -1, audio_tokens: 1.5 } });
+      await second;
+
+      expect(log.transcripts).toHaveLength(2);
+      expect(log.transcripts[0]!.usage).toEqual({ inputTextTokens: 42, outputTextTokens: 9, outputAudioTokens: 100 });
+      expect('usage' in log.transcripts[1]!).toBe(false);
     });
 
     it("keeps each reply's transcript to its own reply, and drops a cut reply's late transcript", async () => {

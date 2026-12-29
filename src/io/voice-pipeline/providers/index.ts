@@ -7,7 +7,8 @@
  * - {@link MoonshineBrowserSTT}: on-device streaming STT in the browser (Moonshine through WebAssembly)
  * - {@link ElevenLabsStreamingTTS} — ElevenLabs WebSocket streaming TTS
  * - {@link AgentSessionVoiceAdapter} — AgentOS session → voice pipeline adapter
- * - {@link OpenAIBatchTTS} — OpenAI batch (one-shot) TTS
+ * - {@link OpenAIBatchTTS} — OpenAI batch (one-shot) TTS on `/v1/audio/speech`, whose models OpenAI removes on 6 January 2027
+ * - {@link OpenAIRealtimeBatchTTS}: OpenAI batch (one-shot) TTS on the Realtime API
  * - {@link ElevenLabsBatchTTS} — ElevenLabs batch (one-shot) TTS
  * - {@link GeminiBatchTTS} — Gemini batch (one-shot) TTS
  * - {@link BatchTTSFallback} — Priority-ordered multi-provider TTS fallback
@@ -62,7 +63,11 @@ export {
   type DeepgramAuraStreamingTTSConfig,
 } from './DeepgramAuraStreamingTTS.js';
 export { AgentSessionVoiceAdapter } from './AgentSessionVoiceAdapter.js';
-export { OpenAIBatchTTS, type OpenAIBatchTTSConfig } from './OpenAIBatchTTS.js';
+export {
+  OpenAIBatchTTS,
+  OPENAI_BATCH_TTS_NO_MODEL_MESSAGE,
+  type OpenAIBatchTTSConfig,
+} from './OpenAIBatchTTS.js';
 export { ElevenLabsBatchTTS, type ElevenLabsBatchTTSConfig } from './ElevenLabsBatchTTS.js';
 export {
   GeminiBatchTTS,
@@ -112,7 +117,17 @@ export {
   OpenAIRealtimeTTS,
   type OpenAIRealtimeTTSConfig,
   type OpenAIRealtimeReplyTranscript,
+  type OpenAIRealtimeReplyUsage,
 } from './OpenAIRealtimeTTS.js';
+export {
+  OpenAIRealtimeBatchTTS,
+  OPENAI_REALTIME_VOICES,
+  OPENAI_REALTIME_SAMPLE_RATE_HZ,
+  openAIRealtimeVoiceFor,
+  wavFromPcm16Mono,
+  type OpenAIRealtimeBatchTTSConfig,
+  type OpenAIRealtimeVoice,
+} from './OpenAIRealtimeBatchTTS.js';
 export {
   StreamingSTTChain,
   type StreamingSTTChainOptions,

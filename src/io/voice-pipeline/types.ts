@@ -34,6 +34,7 @@
 
 import type { EventEmitterLike, VoiceEventListener } from './VoiceEventEmitter.js';
 import type { TransportDtmfEvent } from './dtmf.js';
+import type { SpokenMatch } from './spokenMatch.js';
 
 // ============================================================================
 // Section 1 -- Raw audio types
@@ -1433,7 +1434,10 @@ export interface TTSExpressiveness {
   similarityBoost?: number;
   /** Style exaggeration, 0-1. */
   style?: number;
-  /** Speaking-rate multiplier (provider-dependent range; ~0.7-1.2 on ElevenLabs, 0.25-4 on OpenAI). */
+  /**
+   * Speaking-rate multiplier (provider-dependent range; ~0.7-1.2 on ElevenLabs, 0.25-4 on OpenAI's speech endpoint,
+   * 0.25-1.5 on its Realtime API).
+   */
   speed?: number;
   /** ElevenLabs speaker-boost toggle. */
   useSpeakerBoost?: boolean;
@@ -1523,6 +1527,28 @@ export interface BatchTTSResult {
     /** Audio output tokens, reported by the provider or estimated from duration. */
     audioTokens?: number;
   };
+  /**
+   * What the audio says, from a provider that does not promise to read the text word for word
+   * (`OpenAIRealtimeBatchTTS`). Unset from a provider that renders the text as given.
+   */
+  spoken?: BatchTTSSpoken;
+}
+
+/**
+ * What a clip says and how that compares with the text it was asked to read. A host reads it before it stores or
+ * replays a clip whose words must be the text's.
+ */
+export interface BatchTTSSpoken {
+  /** The provider's own transcript of the clip's audio. */
+  transcript: string;
+  /**
+   * `spokenMatch(text, transcript, language)`. `match` is true when every word of the text was read and no other.
+   * With `match` false the clip does not read the text word for word, and `ratio` is the share of words the two hold
+   * in common, in order, over the longer of them. `OpenAIRealtimeBatchTTS` returns no clip whose share is under 0.5.
+   * With `ratioIsFloor` the two were too long to compare whole: `ratio` is the least they share, which can be near 0 for
+   * a clip that reads nearly every word, and such a clip is returned.
+   */
+  verdict: SpokenMatch;
 }
 
 /**

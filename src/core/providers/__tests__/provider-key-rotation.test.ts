@@ -33,7 +33,12 @@ describe('Provider key rotation integration', () => {
   it('OpenAIBatchTTS rotates keys on 429', async () => {
     const { OpenAIBatchTTS } = await import('../../../io/voice-pipeline/providers/OpenAIBatchTTS.js');
 
-    const tts = new OpenAIBatchTTS({ apiKey: 'sk_a,sk_b' });
+    // The provider names no model by itself, and refuses tts-1 from 6 January 2027: a fixed clock before that day.
+    const tts = new OpenAIBatchTTS({
+      apiKey: 'sk_a,sk_b',
+      model: 'tts-1',
+      now: () => Date.parse('2026-12-24T00:00:00Z'),
+    });
 
     const mockFetch = vi.fn()
       .mockResolvedValueOnce({

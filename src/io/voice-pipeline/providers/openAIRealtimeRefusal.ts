@@ -33,15 +33,28 @@ export function readUpgradeRefusal(
   response.on('end', () => rejectRefusal());
 }
 
-/** Translate key-related session error envelopes into the HTTP classifier's inputs. */
+/**
+ * Translates the error of a session, an `error` frame's or the `status_details.error` of a failed reply, into the HTTP
+ * answer it stands for, so the key pool and `VoicePipelineError.classifyError` read it as they read one. A key error, a
+ * throttle and a server error get that answer's status; any other error stays a plain `Error`.
+ *
+ * A reply that ran into a rate limit fails with the code `inference_rate_limit_exceeded`, which OpenAI's reference does
+ * not list (LiveKit's client names it:
+ * https://github.com/livekit/agents/blob/main/livekit-agents/livekit/agents/llm/_realtime/openai.py).
+ *
+ * @param message - The error's message.
+ * @param error - The error OpenAI sent, with its `code` and `type`.
+ */
 export function sessionRefusal(message: string, error: unknown): Error {
   if (!error || typeof error !== 'object') return new Error(message);
   const envelope = error as { status?: unknown; code?: unknown; type?: unknown };
+  const names = (value: string): boolean => envelope.code === value || envelope.type === value;
   const body = JSON.stringify({ error });
   let status: number | undefined;
   if (typeof envelope.status === 'number') status = envelope.status;
   else if (classifyKeyFailure(403, body) === 'auth') status = 401;
   else if (classifyKeyFailure(429, body) === 'billing') status = 429;
-  else if (envelope.code === 'rate_limit_exceeded' || envelope.type === 'rate_limit_exceeded') status = 429;
+  else if (names('rate_limit_exceeded') || names('inference_rate_limit_exceeded')) status = 429;
+  else if (names('server_error')) status = 500;
   return status === undefined ? new Error(message) : new OpenAIConnectionRefusal(message, { status, body });
 }
