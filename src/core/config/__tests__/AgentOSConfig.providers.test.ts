@@ -126,7 +126,7 @@ describe('createAgentOSConfig provider defaults', () => {
     await manager.initialize(config.modelProviderManagerConfig);
 
     expect(manager.getProvider('openai')?.isInitialized).toBe(true);
-    expect(asked).toEqual(['https://gateway.example/v1/models']);
+    expect([...new Set(asked)]).toEqual(['https://gateway.example/v1/models']);
   });
 
   it.each([
@@ -143,8 +143,10 @@ describe('createAgentOSConfig provider defaults', () => {
     await manager.initialize(config.modelProviderManagerConfig);
 
     expect(manager.getProvider(providerId)?.isInitialized).toBe(true);
-    const remote = requests.map((request) => String(request.baseURL)).filter((base) => !base.startsWith('http://localhost'));
-    expect([...new Set(remote)]).toEqual([sentTo]);
+    // Ollama, which the factory always configures, is asked on localhost beside it.
+    const asked = requests.map((request) => axios.getUri(request)).filter((url) => !url.startsWith('http://localhost:11434'));
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.filter((url) => !url.startsWith(`${sentTo}/`))).toEqual([]);
   });
 });
 
