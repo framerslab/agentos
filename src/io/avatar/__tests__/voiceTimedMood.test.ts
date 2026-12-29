@@ -54,4 +54,66 @@ describe('voiceTimedMood', () => {
     const typed = createVoiceTimedMoodController<NarrowMood>('neutral');
     expect(typed.step({ nowMs: 100, postureMood: 'angry', voiceActive: false, immediate: true })).toBe('angry');
   });
+
+  it('preserves voice-start cue-0 unlock across an active acuteOverride, keeps shown pure under immediate, and returns settled mood on NaN clock', () => {
+    const ctrl = createVoiceTimedMoodController('neutral');
+    expect(ctrl.step({ nowMs: 0, postureMood: 'neutral', voiceActive: false })).toBe('neutral');
+    // Voice starts at 100ms while acuteOverride 'afraid' is active
+    expect(
+      ctrl.step({
+        nowMs: 100,
+        postureMood: 'neutral',
+        trackMood: 'happy',
+        acuteOverride: 'afraid',
+        voiceActive: true,
+      }),
+    ).toBe('afraid');
+    // Override expires at 200ms -> cue-0 'happy' unlocks immediately rather than staying stuck on 'neutral'
+    expect(
+      ctrl.step({
+        nowMs: 200,
+        postureMood: 'neutral',
+        trackMood: 'happy',
+        acuteOverride: null,
+        voiceActive: true,
+      }),
+    ).toBe('happy');
+    expect(ctrl.current).toBe('happy');
+    expect(ctrl.sinceMs).toBe(200);
+
+    // Non-finite clock ignores acuteOverride and returns settled shown mood
+    expect(
+      ctrl.step({
+        nowMs: Number.NaN,
+        postureMood: 'sad',
+        acuteOverride: 'afraid',
+        voiceActive: false,
+      }),
+    ).toBe('happy');
+
+    // immediate: true returns acuteOverride without polluting ctrl.current
+    ctrl.reset('sad', 500);
+    expect(ctrl.current).toBe('sad');
+    expect(
+      ctrl.step({
+        nowMs: 550,
+        postureMood: 'sad',
+        acuteOverride: 'afraid',
+        voiceActive: false,
+        immediate: true,
+      }),
+    ).toBe('afraid');
+    expect(ctrl.current).toBe('sad');
+
+    // unvoicedSpeech steps phrase mood after hold
+    expect(
+      ctrl.step({
+        nowMs: 1400,
+        postureMood: 'sad',
+        trackMood: 'curious',
+        voiceActive: false,
+        unvoicedSpeech: true,
+      }),
+    ).toBe('curious');
+  });
 });

@@ -73,6 +73,7 @@ export function createVoiceTimedMoodController<TMood extends string = string>(
   let pendingSinceMs = Number.NaN;
   let lastPendingKey: string | null = null;
   let wasVoiceActive = false;
+  let voiceUnlockPending = false;
 
   return {
     get current() {
@@ -87,11 +88,12 @@ export function createVoiceTimedMoodController<TMood extends string = string>(
       pendingSinceMs = Number.NaN;
       lastPendingKey = null;
       wasVoiceActive = false;
+      voiceUnlockPending = false;
     },
     step(input: VoiceTimedMoodStepInput<TMood>): TMood {
       const { nowMs } = input;
       if (!Number.isFinite(nowMs)) {
-        return input.acuteOverride ?? shown;
+        return shown;
       }
 
       if (Number.isFinite(sinceMs) && nowMs < sinceMs) {
@@ -115,20 +117,24 @@ export function createVoiceTimedMoodController<TMood extends string = string>(
         pendingSinceMs = Number.NaN;
       }
 
-      const voiceJustStarted = input.voiceActive && !wasVoiceActive;
+      if (input.voiceActive && !wasVoiceActive) {
+        voiceUnlockPending = true;
+      } else if (!input.voiceActive) {
+        voiceUnlockPending = false;
+      }
       wasVoiceActive = input.voiceActive;
 
       if (input.immediate) {
-        const target =
-          input.acuteOverride ??
-          ((input.voiceActive || input.unvoicedSpeech) && input.trackMood
+        const nonAcuteTarget =
+          (input.voiceActive || input.unvoicedSpeech) && input.trackMood
             ? input.trackMood
-            : input.postureMood);
-        if (target !== shown || !Number.isFinite(sinceMs)) {
-          shown = target;
+            : input.postureMood;
+        if (nonAcuteTarget !== shown || !Number.isFinite(sinceMs)) {
+          shown = nonAcuteTarget;
           sinceMs = nowMs;
         }
-        return shown;
+        voiceUnlockPending = false;
+        return input.acuteOverride ?? shown;
       }
 
       // Anchor initial mount timestamp before any acute return so subsequent clock jumps stay bounded.
@@ -141,6 +147,9 @@ export function createVoiceTimedMoodController<TMood extends string = string>(
               : input.postureMood;
         shown = initialCandidate;
         sinceMs = nowMs;
+        if (input.acuteOverride == null) {
+          voiceUnlockPending = false;
+        }
       }
 
       if (input.acuteOverride != null) {
@@ -156,10 +165,13 @@ export function createVoiceTimedMoodController<TMood extends string = string>(
           ? input.trackMood
           : input.postureMood;
 
-      if (candidate !== shown && (voiceJustStarted || nowMs - sinceMs >= EXPRESSION_HOLD_MS)) {
+      const unlockNow = voiceUnlockPending;
+      voiceUnlockPending = false;
+
+      if (candidate !== shown && (unlockNow || nowMs - sinceMs >= EXPRESSION_HOLD_MS)) {
         shown = candidate;
         sinceMs = nowMs;
-      } else if (voiceJustStarted) {
+      } else if (unlockNow) {
         sinceMs = nowMs;
       }
 

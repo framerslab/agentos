@@ -211,7 +211,7 @@ export function sampleContinuousVisemeTargets(
       const total = Math.max(1e-4, halfPrev + gap + half);
       return blendTargets(prevTarget, curTarget, (halfPrev + gap + intoStart) / total, dst);
     }
-    return blendTargets(SILENT_TARGET, curTarget, 0.5 + 0.5 * (intoStart / half), dst);
+    return blendTargets(SILENT_TARGET, curTarget, intoStart / half, dst);
   }
 
   const beforeEnd = cue.endSec - timeSec;
@@ -224,7 +224,7 @@ export function sampleContinuousVisemeTargets(
       const total = Math.max(1e-4, half + gap + halfNext);
       return blendTargets(curTarget, nextTarget, (half - beforeEnd) / total, dst);
     }
-    return blendTargets(curTarget, SILENT_TARGET, 0.5 * (1 - beforeEnd / half), dst);
+    return blendTargets(curTarget, SILENT_TARGET, 1 - beforeEnd / half, dst);
   }
 
   return copyTarget(curTarget, dst);
@@ -288,10 +288,9 @@ export function fuseVisemeWithAudio(
       ? clamp01(audio.openness)
       : 0.72;
   const acousticJaw = clamp01(env * (0.34 + 0.72 * open));
-  const isSilentCue = jaw <= 0.001 && close <= 0.001 && pucker <= 0.001;
-  const visemeShape = isSilentCue
-    ? 0.78
-    : clamp((0.44 + 0.76 * jaw) * (1 - 0.56 * close), 0.32, 1.16);
+  const articulation = clamp01(Math.max(jaw, close, pucker) / 0.12);
+  const articulatedShape = clamp((0.44 + 0.76 * jaw) * (1 - 0.56 * close), 0.32, 1.16);
+  const visemeShape = 0.78 * (1 - articulation) + articulatedShape * articulation;
 
   const visemeWidth = 1 + 0.28 * spread - 0.3 * pucker - 0.08 * close;
   const acousticWidth = 1.14 - 0.28 * open;
