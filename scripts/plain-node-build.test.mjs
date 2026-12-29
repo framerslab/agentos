@@ -41,12 +41,12 @@ test('the multimodal indexer takes a vision pipeline and makes its memory bridge
   assert.ok(indexer.createMemoryBridge() instanceof MultimodalMemoryBridge);
 });
 
-test('the neo4j store type is found', { timeout: 60000 }, async () => {
+test('the neo4j store type is found', async () => {
   const { VectorStoreManager } = await dist('cognition/rag/VectorStoreManager.js');
-  const provider = { id: 'graph', type: 'neo4j', uri: 'bolt://127.0.0.1:1', username: 'u', password: 'p' };
+  const provider = { id: 'graph', type: 'neo4j' };
   const failure = await new VectorStoreManager().initialize({ managerId: 'm', providers: [provider], defaultProviderId: 'graph' }, []).then(() => undefined, (error) => error);
-  // No server answers there. The store was still made: a missing one names `require` or the module.
-  assert.doesNotMatch(String(failure?.details?.underlyingError ?? failure), /require is not defined|Cannot find module '\.|Neo4jVectorStore/);
+  // Only the store itself can say what its settings lack: one that is not found names `require` or its module.
+  assert.match(String(failure?.details?.underlyingError ?? failure), /Neo4jVectorStoreConfig requires either connectionManager or neo4j connection config/);
 });
 
 test('no source file switches off the rule against require()', () => {
