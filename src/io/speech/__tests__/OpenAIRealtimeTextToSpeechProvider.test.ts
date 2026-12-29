@@ -1,18 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   OpenAIRealtimeTextToSpeechProvider,
   type OpenAIRealtimeSpeechResponse,
   type OpenAIRealtimeTextToSpeechProviderConfig,
 } from '../providers/OpenAIRealtimeTextToSpeechProvider.js';
 import { VoicePipelineError } from '../../voice-pipeline/VoicePipelineError.js';
+import { expectNoNetwork, refuseFetch } from '../../voice-pipeline/__tests__/no-network.js';
 import {
   scriptedRealtimeSockets,
   type ScriptedReply,
 } from '../../voice-pipeline/__tests__/scripted-realtime-socket.js';
 
+vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-network.js')).refusedWs());
+
 /**
  * The `openai-realtime` speech provider, run for real over the one-shot Realtime provider and its session, against a
- * scripted socket handed in through `socketFactory`. No test here opens a network socket or calls the vendor.
+ * scripted socket handed in through `socketFactory`. No test here opens a network socket or calls the vendor: `ws` builds
+ * no socket and `fetch` sends nothing.
  */
 
 /** Three frames of PCM, each filled with its own byte: 4,800 bytes, a tenth of a second at 24 kHz. */
@@ -34,6 +38,11 @@ const sessionVoice = (socket: { sentOf(type: string): Array<Record<string, any>>
 const socketModel = (socket: { url: string }): string | null => new URL(socket.url).searchParams.get('model');
 
 describe('OpenAIRealtimeTextToSpeechProvider', () => {
+  beforeEach(refuseFetch);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reaches no network', expectNoNetwork);
+
   it('is the provider openai-realtime', () => {
     const provider = new OpenAIRealtimeTextToSpeechProvider({ apiKey: 'test-key' });
 

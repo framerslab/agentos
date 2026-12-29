@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { expectNoNetwork, refuseFetch } from '../../voice-pipeline/__tests__/no-network.js';
 import { SpeechRuntime } from '../SpeechRuntime.js';
 import { OpenAITextToSpeechProvider } from '../providers/OpenAITextToSpeechProvider.js';
+
+vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-network.js')).refusedWs());
 
 /**
  * Every model OpenAI's /v1/audio/speech takes (tts-1, tts-1-hd, gpt-4o-mini-tts)
@@ -31,9 +34,12 @@ describe('OpenAI TTS model choice', () => {
     return { session, errors };
   };
 
+  beforeEach(refuseFetch);
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+
+  it('reaches no network', expectNoNetwork);
 
   it('openai-tts in a runtime with only OPENAI_API_KEY refuses to speak before any request', async () => {
     const fetchStub = stubFetch();

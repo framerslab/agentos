@@ -6,10 +6,11 @@
  * `session.updated` for a `session.update`, and for a `response.create` the reply its script holds
  * (`response.created`, the audio frames, the transcript, `response.done`).
  *
- * No test here opens a network socket or calls the vendor.
+ * No test here opens a network socket or calls the vendor: `ws` builds no socket and `fetch` sends nothing
+ * (`no-network.ts`), so a provider that stopped using its factory would fail here and dial nobody.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BatchTTSFallback } from '../providers/BatchTTSFallback.js';
 import {
   OPENAI_REALTIME_SAMPLE_RATE_HZ,
@@ -21,7 +22,13 @@ import {
 } from '../providers/OpenAIRealtimeBatchTTS.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import type { BatchTTSResult, IBatchTTS } from '../types.js';
+import { expectNoNetwork, refuseFetch } from './no-network.js';
 import { scriptedRealtimeSockets, type ScriptedReply } from './scripted-realtime-socket.js';
+
+vi.mock('ws', async () => (await import('./no-network.js')).refusedWs());
+
+beforeEach(refuseFetch);
+afterEach(() => vi.unstubAllGlobals());
 
 /** A provider whose every session runs on a scripted socket, and the sockets it opened. */
 function scripted(reply: ScriptedReply, config: Partial<OpenAIRealtimeBatchTTSConfig> = {}) {
@@ -44,6 +51,8 @@ const FRAMES = [Buffer.alloc(1600, 0x11), Buffer.alloc(2400, 0x22), Buffer.alloc
 const PCM = Buffer.concat(FRAMES);
 
 describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
+  it('reaches no network', expectNoNetwork);
+
   describe('the clip', () => {
     it('returns one WAV clip: a RIFF header, then the PCM of every frame in order, with what was spoken', async () => {
       const { tts, sockets } = scripted({ frames: FRAMES, transcript: 'Hello there.' });
@@ -375,8 +384,8 @@ describe('OpenAIRealtimeBatchTTS against a scripted Realtime socket', () => {
     });
 
     it('throws an auth error with no key, before any socket opens', async () => {
-      // The address answers nothing: a call that reached the socket would fail as a network error, not as auth.
-      const tts = new OpenAIRealtimeBatchTTS({ apiKey: '', baseUrl: 'ws://127.0.0.1:9', connectTimeoutMs: 200 });
+      // A call that got as far as a socket would fail on the refused one, not as auth.
+      const tts = new OpenAIRealtimeBatchTTS({ apiKey: '' });
 
       const failure = await failureOf(tts.synthesize('Hello there.'));
 

@@ -12,7 +12,8 @@
  * - a `response.cancel` without one cuts only a response in the default conversation;
  * - any other `response.cancel` gets an `error` frame of code `response_cancel_not_active`, with the socket open.
  *
- * No test here calls the vendor: a live test needs an OpenAI key and a paid call, which CI does not hold.
+ * No test here calls the vendor: a live test needs an OpenAI key and a paid call, which CI does not hold. A socket to
+ * any host but 127.0.0.1 and any `fetch` throw (`no-network.ts`), so a provider that lost its `baseUrl` dials nobody.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,6 +43,11 @@ import type {
   StreamingSTTSession,
   StreamingTTSSession,
 } from '../types.js';
+import { expectNoNetwork, refuseFetch } from './no-network.js';
+
+vi.mock('ws', async (importOriginal) =>
+  (await import('./no-network.js')).loopbackWs(await importOriginal<{ default: new (...args: any[]) => EventEmitter }>())
+);
 
 /** A frame on the socket, either way. */
 type Frame = Record<string, any>;
@@ -267,15 +273,19 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
   };
 
   beforeEach(async () => {
+    refuseFetch();
     server = new LocalRealtimeServer();
     await server.start();
     tts = new OpenAIRealtimeTTS({ apiKey: 'test-key', baseUrl: server.url });
   });
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     for (const session of open.splice(0)) session.close();
     await server.stop();
   });
+
+  it('reaches no host but its own server', expectNoNetwork);
 
   describe('cancel', () => {
     it('a cancel with no response in progress reports no error and the session goes on', async () => {

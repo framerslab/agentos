@@ -4,7 +4,7 @@
  * The one-shot Realtime provider with a list of keys: a key refused at the upgrade or at the session's setup gives way
  * to the next, as the streaming provider's own failover test holds it
  * (`src/core/providers/__tests__/openai-realtime-key-failover.test.ts`). `ws` is replaced by a socket that reads the
- * key each upgrade carries, so no test here opens a network socket or calls the vendor.
+ * key each upgrade carries, and `fetch` sends nothing, so no test here opens a network socket or calls the vendor.
  */
 
 import { EventEmitter } from 'node:events';
@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { OpenAIRealtimeBatchTTS } from '../providers/OpenAIRealtimeBatchTTS.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
+import { refuseFetch } from './no-network.js';
 
 const FIRST = 'sk-test-first';
 const SECOND = 'sk-test-second';
@@ -103,6 +104,7 @@ vi.mock('ws', () => ({
 }));
 
 beforeEach(() => {
+  refuseFetch();
   vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_OPENAI', 'ordered');
   FakeSocket.keys = [];
   FakeSocket.status = undefined;
@@ -111,6 +113,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });

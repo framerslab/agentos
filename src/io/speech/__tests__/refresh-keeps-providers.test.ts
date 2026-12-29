@@ -1,8 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { ExtensionManager } from '../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_STT_PROVIDER, EXTENSION_KIND_TTS_PROVIDER } from '../../../extensions/types.js';
+import { expectNoNetwork, refuseFetch } from '../../voice-pipeline/__tests__/no-network.js';
 import { SpeechRuntime } from '../SpeechRuntime.js';
 import { SpeechProviderResolver } from '../SpeechProviderResolver.js';
+
+vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-network.js')).refusedWs());
 
 /**
  * `refresh()` registers an entry for every core provider id. An id that already
@@ -11,6 +14,11 @@ import { SpeechProviderResolver } from '../SpeechProviderResolver.js';
  * that resolves `null`.
  */
 describe('SpeechProviderResolver.refresh and provider instances', () => {
+  beforeEach(refuseFetch);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reaches no network', expectNoNetwork);
+
   it('keeps the providers SpeechRuntime built and registered', async () => {
     const runtime = new SpeechRuntime({ env: { OPENAI_API_KEY: 'test-key' } });
     const stt = runtime.getSTT();

@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { expectNoNetwork, refuseFetch } from '../../voice-pipeline/__tests__/no-network.js';
 import { findSpeechProviderCatalogEntry } from '../providerCatalog.js';
 import { SpeechRuntime, createSpeechRuntimeFromEnv, getDefaultSpeechProviderId } from '../SpeechRuntime.js';
+
+vi.mock('ws', async () => (await import('../../voice-pipeline/__tests__/no-network.js')).refusedWs());
 
 /**
  * Which OpenAI speech provider a host gets from SpeechRuntime when it names none.
@@ -11,7 +14,8 @@ import { SpeechRuntime, createSpeechRuntimeFromEnv, getDefaultSpeechProviderId }
  * default as before, and `openai-realtime` registers after every other provider.
  *
  * No test here opens a network socket or calls the vendor: the Realtime provider is replaced through the runtime's
- * importer, and the speech endpoint by a stubbed fetch.
+ * importer, and the speech endpoint by a stubbed fetch. A call that takes another way fails on a socket and a fetch that
+ * refuse.
  */
 
 const REALTIME_MODULE = './providers/OpenAIRealtimeTextToSpeechProvider.js';
@@ -48,9 +52,12 @@ const speechOrder = (runtime: SpeechRuntime): string[] =>
     .map((registration) => registration.id);
 
 describe('the OpenAI speech provider SpeechRuntime gives a host that names none', () => {
+  beforeEach(refuseFetch);
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+
+  it('reaches no network', expectNoNetwork);
 
   it('is openai-realtime with only OPENAI_API_KEY, ahead of openai-tts', async () => {
     const { built, spoken, importer } = fixtureRealtime();
