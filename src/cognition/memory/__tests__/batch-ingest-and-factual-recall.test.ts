@@ -888,4 +888,261 @@ describe('chunkConversationExchanges', () => {
     expect(Date.now() - startMs).toBeLessThan(150);
     expect(fastChunks[0].speakers).toEqual(['user']);
   });
+
+  it('covers empty inputs, explicit turn.speaker, role-less turns, Speaker N labels, compound names, inferInlineSpeakers: false, and windowSize: 1', () => {
+    expect(chunkConversationExchanges([])).toEqual([]);
+    expect(chunkConversationExchanges([{ content: '   ' }])).toEqual([]);
+
+    // Explicit `turn.speaker` both with and without duplicate inline speaker prefix.
+    const explicitChunks = chunkConversationExchanges(
+      [
+        { speaker: 'Caroline', content: 'Caroline: Already prefixed line.' },
+        { speaker: 'Melanie', content: 'Unprefixed line.' },
+      ],
+      { windowSize: 1 },
+    );
+    expect(explicitChunks).toHaveLength(2);
+    expect(explicitChunks[0].text).toBe('Caroline: Already prefixed line.');
+    expect(explicitChunks[1].text).toBe('Melanie: Unprefixed line.');
+
+    // Omitted `role` and `speaker`: canonical role, knownSpeakers, compound/hyphenated names, Speaker N, and plain fallback.
+    const rolelessChunks = chunkConversationExchanges(
+      [
+        { content: 'user: canonical role without turn.role' },
+        { content: "O'Brien: compound apostrophe speaker" },
+        { content: 'Mary-Jane: compound hyphenated speaker' },
+        { content: 'Speaker 1: numbered speaker turn one' },
+        { content: 'Speaker 1: numbered speaker turn two' },
+        { content: 'Console Host: allowlisted speaker' },
+        { content: 'plain unattributed observation' },
+      ],
+      { windowSize: 10, knownSpeakers: ['Console Host'] },
+    );
+    expect(rolelessChunks).toHaveLength(1);
+    expect(rolelessChunks[0].speakers).toEqual([
+      'user',
+      "O'Brien",
+      'Mary-Jane',
+      'Speaker 1',
+      'Console Host',
+      'speaker',
+    ]);
+
+    // `inferInlineSpeakers: false` keeps `user` even on single-word person names unless listed in `knownSpeakers`.
+    const noInfer = chunkConversationExchanges(
+      [
+        { role: 'user', content: 'Caroline: Should stay under user when inference is disabled.' },
+        { role: 'user', content: 'Melanie: Listed in knownSpeakers so still attributed.' },
+      ],
+      { inferInlineSpeakers: false, knownSpeakers: ['Melanie'] },
+    );
+    expect(noInfer[0].speakers).toEqual(['user', 'Melanie']);
+    expect(noInfer[0].text).toContain('user: Caroline: Should stay under user');
+    expect(noInfer[0].text).toContain('\nMelanie: Listed in knownSpeakers');
+  });
+});
+
+describe('Batch edge-case branch coverage: empty arrays, graph copies + enableGraphActivation, session handles, cold durable rollback, and FTS fallbacks', () => {
+  it('handles storeBatch([]) and encodeBatch([]), default graph/supersession paths, enableGraphActivation, withPreparedEncoding, forSession().encodeBatch, and mind-row manager refusal', async () => {
+    const dbPath = createTempSqlitePath();
+    const brain = await Brain.openSqlite(dbPath, { brainId: 'full-branch-brain' });
+    const sqlKg = new SqlKnowledgeGraph(brain);
+    await sqlKg.initialize();
+    const embedder = new CountingEmbedder();
+    const vectorStore = await createVectorStore();
+
+    const manager = new CognitiveMemoryManager();
+    await manager.initialize({
+      agentId: 'full-branch-agent',
+      traits: {
+        openness: 0.5,
+        conscientiousness: 0.5,
+        extraversion: 0.5,
+        agreeableness: 0.5,
+        emotionality: 0.5,
+        honesty: 0.5,
+      },
+      moodProvider: () => NEUTRAL_MOOD,
+      featureDetectionStrategy: 'keyword',
+      workingMemory: new InMemoryWorkingMemory(),
+      knowledgeGraph: sqlKg,
+      vectorStore,
+      embeddingManager: embedder as unknown as IEmbeddingManager,
+      brain,
+      enableGraphActivation: true,
+      consolidation: { enabled: false },
+    });
+    cleanups.push(async () => {
+      await manager.shutdown();
+      await brain.close();
+    });
+
+    // Fast empty returns
+    await expect(manager.getStore().storeBatch([])).resolves.toBeUndefined();
+    await expect(manager.encodeBatch([])).resolves.toEqual([]);
+
+    // Default options (`skipGraphCopy` false, `skipAsyncSupersession` false, `enableGraphActivation` true)
+    // plus quarantined, speakerProvenance, turnUserId, and perspectiveSource metadata branches.
+    const preparedText = 'Alice and Bob visited Kyoto Station together.';
+    const batchOut = await manager.withPreparedEncoding!(preparedText, async () =>
+      manager.encodeBatch(
+        [
+          {
+            input: preparedText,
+            options: {
+              scope: 'user',
+              scopeId: 'u-full',
+              speakerProvenance: 'user_asserted',
+              turnUserId: 'second-user',
+              perspectiveSource: { eventId: 'ev-1', eventHash: 'hash-1' },
+            },
+          },
+          {
+            input: 'Unverified rumour quarantined from graph and supersession.',
+            options: {
+              scope: 'user',
+              scopeId: 'u-full',
+              quarantinedFromSemanticPromotion: true,
+            },
+          },
+          {
+            input: 'I live in Montreal.',
+            options: { scope: 'user', scopeId: 'u-full' },
+          },
+        ],
+        { batchSize: 2 },
+      ),
+    );
+
+    expect(batchOut).toHaveLength(3);
+    expect(batchOut[0].turnUserId).toBe('second-user');
+    expect(batchOut[0].entities.length).toBeGreaterThan(0);
+    expect(batchOut[1].tags).toContain('premise:quarantined');
+
+    // Graph copies + IMemoryGraph nodes + entity graph nodes were written to knowledge_nodes for non-quarantined items.
+    const kgNodes = await brain.get<{ n: number }>(
+      `SELECT count(*) AS n FROM ${brain.tables.knowledge_nodes} WHERE brain_id = ?`,
+      [brain.brainId],
+    );
+    expect(Number(kgNodes?.n ?? 0)).toBeGreaterThan(0);
+
+    // Default `skipAsyncSupersession: false` enqueued non-quarantined user statements.
+    const supCycle = await manager.flushSupersession();
+    expect(supCycle.tracesInspected).toBeGreaterThanOrEqual(1);
+
+    // `forSession().encodeBatch(...)` focuses into the session's own working memory without mutating root working memory.
+    const rootIdsBefore = manager.getWorkingMemory().getSlots().map((s) => s.traceId);
+    const sessionView = manager.forSession();
+    const sessionEncoded = await sessionView.encodeBatch!([
+      { input: 'Session-scoped batch memory trace.', options: { scope: 'user', scopeId: 'u-full' } },
+    ]);
+    expect(sessionEncoded).toHaveLength(1);
+    expect(sessionView.getWorkingMemory().getSlots().map((s) => s.traceId)).toEqual([
+      sessionEncoded[0].id,
+    ]);
+    expect(manager.getWorkingMemory().getSlots().map((s) => s.traceId)).toEqual(rootIdsBefore);
+
+    // `rows: 'mind'` refusal on `CognitiveMemoryManager.encodeBatch`.
+    const mindManager = new CognitiveMemoryManager();
+    await mindManager.initialize({
+      agentId: 'mind-agent',
+      traits: {},
+      moodProvider: () => NEUTRAL_MOOD,
+      featureDetectionStrategy: 'keyword',
+      workingMemory: new InMemoryWorkingMemory(),
+      knowledgeGraph: new KnowledgeGraph() as unknown as IKnowledgeGraph,
+      vectorStore: await createVectorStore(),
+      embeddingManager: new CountingEmbedder() as unknown as IEmbeddingManager,
+      rows: 'mind',
+      consolidation: { enabled: false },
+    });
+    cleanups.push(async () => {
+      await mindManager.shutdown();
+    });
+    await expect(
+      mindManager.encodeBatch([{ input: 'Unfiled turn on mind manager' }]),
+    ).rejects.toThrow(/CognitiveMemoryManager\.encodeBatch:.*souled agent's mind/);
+  });
+
+  it('rolls back vector writes when durable Brain transaction fails (preserving cold durable rows) and falls back to fullTextRebuild when rowid move fails', async () => {
+    const dbPath = createTempSqlitePath();
+    const brain = await Brain.openSqlite(dbPath, { brainId: 'durable-fail-brain' });
+    const sqlKg = new SqlKnowledgeGraph(brain);
+    await sqlKg.initialize();
+    const embedder = new CountingEmbedder();
+
+    // 1. Seed a durable row on store1, then open a cold store2 over the same Brain + fresh vectorStore
+    //    so `coldLookupIds` snapshots the cold row from SQLite before a durable failure rolls back!
+    const seedStore = new MemoryStore({
+      vectorStore: await createVectorStore(),
+      embeddingManager: embedder as unknown as IEmbeddingManager,
+      knowledgeGraph: sqlKg,
+      collectionPrefix: 'cogmem-seed',
+    });
+    seedStore.setBrain(brain);
+    await seedStore.store(buildTrace('cold-prior', 'Cold durable prior sentence.', { scopeId: 'u-cold' }));
+
+    const coldVectorStore = await createVectorStore();
+    const coldDeleteSpy = vi.spyOn(coldVectorStore, 'delete');
+    const coldStore = new MemoryStore({
+      vectorStore: coldVectorStore,
+      embeddingManager: embedder as unknown as IEmbeddingManager,
+      knowledgeGraph: sqlKg,
+      collectionPrefix: 'cogmem-cold',
+      hydration: 'scopes',
+    });
+    coldStore.setBrain(brain);
+    cleanups.push(async () => {
+      seedStore.dispose();
+      coldStore.dispose();
+      await brain.close();
+    });
+
+    // Force `brain.transaction` to fail on the batch write -> triggers durable catch + vector rollback.
+    const txSpy = vi.spyOn(brain, 'transaction').mockRejectedValueOnce(new Error('disk full'));
+    const freshFailTrace = buildTrace('brand-new-fail', 'Should be deleted from vectorStore on SQL failure.', {
+      scopeId: 'u-cold',
+    });
+    await expect(
+      coldStore.storeBatch([
+        buildTrace('cold-prior', 'Attempted overwrite that fails in SQL.', { scopeId: 'u-cold' }),
+        freshFailTrace,
+      ]),
+    ).rejects.toThrow('MemoryStore.storeBatch: durable trace write failed');
+    expect(freshFailTrace.isActive).toBe(false);
+    expect(coldDeleteSpy).toHaveBeenCalledWith('cogmem-cold_user_u-cold', ['brand-new-fail']);
+    txSpy.mockRestore();
+
+    // 2. When SQLite rowid relocation fails on a revived row during storeBatch, falls back to `fullTextRebuild()`.
+    if (await ftsAvailable(brain)) {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const origTransaction = brain.transaction.bind(brain);
+      vi.spyOn(brain, 'transaction').mockImplementationOnce(async (fn) =>
+        origTransaction(async (trx) => {
+          const origRun = trx.run.bind(trx);
+          const wrappedTrx = new Proxy(trx, {
+            get(target, prop) {
+              if (prop === 'run') {
+                return async (sql: string, params?: unknown[]) => {
+                  if (sql.includes('SET rowid =')) {
+                    throw new Error('simulated rowid move lock');
+                  }
+                  return origRun(sql, params as never);
+                };
+              }
+              const val = Reflect.get(target, prop, target);
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+          return fn(wrappedTrx);
+        }),
+      );
+
+      await seedStore.storeBatch([
+        buildTrace('cold-prior', 'Revived via fallback rebuild keyword Zephyrvale.', { scopeId: 'u-cold' }),
+      ]);
+      expect(await ftsMatchIds(brain, 'Zephyrvale')).toEqual(['cold-prior']);
+      expect(warnSpy).toHaveBeenCalled();
+    }
+  });
 });
