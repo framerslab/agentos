@@ -19,6 +19,17 @@ import type { AgentKeySource } from '../types.js';
  */
 const nodeCrypto = globalThis.process?.getBuiltinModule?.('node:crypto');
 
+/** What stands before the 32 bytes of an Ed25519 key in PKCS#8 and in SPKI, the DER forms Node reads. */
+const PRIVATE_KEY_HEADER = '302e020100300506032b657004220420';
+const PUBLIC_KEY_HEADER = '302a300506032b6570032100';
+
+/**
+ * A key as Node reads it. `@noble/ed25519` makes a key of its 32 bytes alone, so one made in a browser, or by a release
+ * that used it on Node, gets its header here.
+ */
+const derOf = (key: Buffer | Uint8Array, header: string): Buffer =>
+  key.length === 32 ? Buffer.concat([Buffer.from(header, 'hex'), key]) : Buffer.from(key);
+
 // =============================================================================
 // AgentKeyManager
 // =============================================================================
@@ -85,7 +96,7 @@ export class AgentKeyManager {
 
     if (nodeCrypto) {
       const keyObject = nodeCrypto.createPrivateKey({
-        key: this.privateKey as Buffer,
+        key: derOf(this.privateKey, PRIVATE_KEY_HEADER),
         format: 'der',
         type: 'pkcs8',
       });
@@ -114,7 +125,7 @@ export class AgentKeyManager {
     if (nodeCrypto) {
       try {
         const keyObject = nodeCrypto.createPublicKey({
-          key: pubKeyBytes as Buffer,
+          key: derOf(pubKeyBytes, PUBLIC_KEY_HEADER),
           format: 'der',
           type: 'spki',
         });
@@ -149,7 +160,7 @@ export class AgentKeyManager {
     if (nodeCrypto) {
       try {
         const keyObject = nodeCrypto.createPublicKey({
-          key: pubKeyBytes,
+          key: derOf(pubKeyBytes, PUBLIC_KEY_HEADER),
           format: 'der',
           type: 'spki',
         });

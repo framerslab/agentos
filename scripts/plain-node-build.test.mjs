@@ -51,5 +51,6 @@ test('the neo4j store type is found', async () => {
 
 test('no source file switches off the rule against require()', () => {
   const found = spawnSync('git', ['grep', '-n', 'no-require-imports', '--', 'src'], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' });
-  assert.equal(found.stdout, '');
+  // git grep ends with 1 when it searched and found nothing, and with 128 when it could not search.
+  assert.deepEqual([found.status, found.stdout], [1, '']);
 });
