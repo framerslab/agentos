@@ -174,6 +174,8 @@ export class TogetherProvider implements IProvider {
       // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
       // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
       keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('together').strategy ?? 'round-robin' },
+      // The transport's log events and its error for a pool with no key left name this provider, not `openai`.
+      servedAs: { providerId: 'together' },
     });
 
     this.isInitialized = true;

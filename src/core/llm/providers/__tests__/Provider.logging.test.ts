@@ -4,6 +4,12 @@ import { setLogger, resetLoggerFactory } from '../../../logging/loggerFactory.js
 import { OpenAIProvider } from '../implementations/OpenAIProvider.js';
 import { AnthropicProvider } from '../implementations/AnthropicProvider.js';
 import { GeminiProvider } from '../implementations/GeminiProvider.js';
+import { GroqProvider } from '../implementations/GroqProvider.js';
+import { TogetherProvider } from '../implementations/TogetherProvider.js';
+import { MistralProvider } from '../implementations/MistralProvider.js';
+import { LiteLLMProvider } from '../implementations/LiteLLMProvider.js';
+import { MiniMaxProvider } from '../implementations/MiniMaxProvider.js';
+import { XAIProvider } from '../implementations/XAIProvider.js';
 import type { ModelCompletionOptions, ModelCompletionResponse } from '../IProvider.js';
 
 const sentinel = 'sentinel-words-7731-é';
@@ -56,6 +62,28 @@ describe('provider stream diagnostics', () => {
     // The provider writes these diagnostics as events, and none reaches the console.
     expect(warn).not.toHaveBeenCalled();
     expect(JSON.stringify(warn.mock.calls)).not.toContain('sentinel-words-7731');
+  });
+
+  // Each of these sends through OpenAIProvider, whose events would read as OpenAI's own.
+  it.each([
+    ['groq', () => new GroqProvider()],
+    ['together', () => new TogetherProvider()],
+    ['mistral', () => new MistralProvider()],
+    ['litellm', () => new LiteLLMProvider()],
+    ['minimax', () => new MiniMaxProvider()],
+    ['xai', () => new XAIProvider()],
+  ] as const)('names %s, not openai, in the events of the transport it shares', async (providerId, create) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ data: [] }));
+    vi.stubGlobal('fetch', fetch);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const provider = create();
+    await provider.initialize({ apiKey: 'test-key' });
+    fetch.mockResolvedValueOnce(streamResponse(`data: ${sentinel}\n\ndata: [DONE]\n\n`));
+
+    await drain(provider.generateCompletionStream('a-model', messages, {}));
+
+    expect(logged.filter((line) => line.event === 'llm.stream_invalid')).toEqual([expect.objectContaining({ provider: providerId })]);
+    expect(logged.filter((line) => line.provider === 'openai')).toEqual([]);
   });
 
   it.each(['stream', 'completion'] as const)('keeps content out of Anthropic %s warnings', async (path) => {
