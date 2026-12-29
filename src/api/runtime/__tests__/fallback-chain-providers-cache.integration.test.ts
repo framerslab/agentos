@@ -172,9 +172,10 @@ describe('a failed call is retried on the other providers whose keys are in the 
       ...TAIL.map(([provider, , model]) => `${provider}:${model}`),
     ]);
     expect(buildFallbackChain('groq').map((entry) => entry.provider)).not.toContain('groq');
-    // The one tail leg on a GPT-6 model reasons inside the caller's budget, so it is bounded and gets room.
-    expect(buildFallbackChain().filter((entry) => entry.maxTokensHeadroom !== undefined).map((entry) => entry.provider)).toEqual(['anthropic', 'gemini', 'requesty']);
+    // The two tail legs on a GPT-6 model reason inside the caller's budget, so they are bounded and get room.
+    expect(buildFallbackChain().filter((entry) => entry.maxTokensHeadroom !== undefined).map((entry) => entry.provider)).toEqual(['anthropic', 'gemini', 'requesty', 'opper']);
     expect(buildFallbackChain().find((entry) => entry.provider === 'requesty')).toEqual({ provider: 'requesty', model: 'openai/gpt-6.2-sol', effort: 'low', maxTokensHeadroom: 1024 });
+    expect(buildFallbackChain().find((entry) => entry.provider === 'opper')).toEqual({ provider: 'opper', model: 'gpt-6.2-sol', effort: 'low', maxTokensHeadroom: 1024 });
   });
 });
 
