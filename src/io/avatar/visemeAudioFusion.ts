@@ -133,6 +133,12 @@ function blendTargets(
   return dst;
 }
 
+function cueHalfCrossfadeSec(cue: TimedVisemeCue): number {
+  const span = Math.max(1e-4, cue.endSec - cue.startSec);
+  const half = Math.min(CONTINUOUS_VISEME_CROSSFADE_SEC * 0.5, span * 0.35);
+  return half <= 1e-4 ? 0 : half;
+}
+
 /**
  * Sample continuous 60fps articulatory viseme targets at `timeSec` from an
  * aligned viseme timeline without 12fps stop-motion quantization or morphology
@@ -173,8 +179,11 @@ export function sampleContinuousVisemeTargets(
     const prev = hi >= 0 ? cues[hi] : undefined;
     const next = lo < cues.length ? cues[lo] : undefined;
     if (prev && next && next.startSec - prev.endSec <= MAX_CONTIGUOUS_GAP_SEC) {
-      const gap = Math.max(1e-4, next.startSec - prev.endSec);
-      const t = (timeSec - prev.endSec) / gap;
+      const gap = Math.max(0, next.startSec - prev.endSec);
+      const halfPrev = cueHalfCrossfadeSec(prev);
+      const halfNext = cueHalfCrossfadeSec(next);
+      const total = Math.max(1e-4, halfPrev + gap + halfNext);
+      const t = (halfPrev + (timeSec - prev.endSec)) / total;
       return blendTargets(
         VISEME_ARTICULATION_TARGETS[prev.code] ?? SILENT_TARGET,
         VISEME_ARTICULATION_TARGETS[next.code] ?? SILENT_TARGET,
@@ -187,31 +196,35 @@ export function sampleContinuousVisemeTargets(
 
   const cue = cues[hit]!;
   const curTarget = VISEME_ARTICULATION_TARGETS[cue.code] ?? SILENT_TARGET;
-  const span = Math.max(1e-4, cue.endSec - cue.startSec);
-  const half = Math.min(CONTINUOUS_VISEME_CROSSFADE_SEC * 0.5, span * 0.35);
-  if (half <= 1e-4) {
+  const half = cueHalfCrossfadeSec(cue);
+  if (half <= 0) {
     return copyTarget(curTarget, dst);
   }
 
   const intoStart = timeSec - cue.startSec;
   if (intoStart < half) {
     const prev = hit > 0 ? cues[hit - 1] : undefined;
-    const prevTarget =
-      prev && cue.startSec - prev.endSec <= MAX_CONTIGUOUS_GAP_SEC
-        ? (VISEME_ARTICULATION_TARGETS[prev.code] ?? SILENT_TARGET)
-        : SILENT_TARGET;
-    // Midpoint (0.5) at exact boundary -> 1.0 at +half inside cue
-    return blendTargets(prevTarget, curTarget, 0.5 + 0.5 * (intoStart / half), dst);
+    if (prev && cue.startSec - prev.endSec <= MAX_CONTIGUOUS_GAP_SEC) {
+      const prevTarget = VISEME_ARTICULATION_TARGETS[prev.code] ?? SILENT_TARGET;
+      const gap = Math.max(0, cue.startSec - prev.endSec);
+      const halfPrev = cueHalfCrossfadeSec(prev);
+      const total = Math.max(1e-4, halfPrev + gap + half);
+      return blendTargets(prevTarget, curTarget, (halfPrev + gap + intoStart) / total, dst);
+    }
+    return blendTargets(SILENT_TARGET, curTarget, 0.5 + 0.5 * (intoStart / half), dst);
   }
 
   const beforeEnd = cue.endSec - timeSec;
   if (beforeEnd < half) {
     const next = hit + 1 < cues.length ? cues[hit + 1] : undefined;
-    const nextTarget =
-      next && next.startSec - cue.endSec <= MAX_CONTIGUOUS_GAP_SEC
-        ? (VISEME_ARTICULATION_TARGETS[next.code] ?? SILENT_TARGET)
-        : SILENT_TARGET;
-    return blendTargets(curTarget, nextTarget, 0.5 * (1 - beforeEnd / half), dst);
+    if (next && next.startSec - cue.endSec <= MAX_CONTIGUOUS_GAP_SEC) {
+      const nextTarget = VISEME_ARTICULATION_TARGETS[next.code] ?? SILENT_TARGET;
+      const gap = Math.max(0, next.startSec - cue.endSec);
+      const halfNext = cueHalfCrossfadeSec(next);
+      const total = Math.max(1e-4, half + gap + halfNext);
+      return blendTargets(curTarget, nextTarget, (half - beforeEnd) / total, dst);
+    }
+    return blendTargets(curTarget, SILENT_TARGET, 0.5 * (1 - beforeEnd / half), dst);
   }
 
   return copyTarget(curTarget, dst);

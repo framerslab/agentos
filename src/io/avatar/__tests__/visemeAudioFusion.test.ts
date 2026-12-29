@@ -62,4 +62,24 @@ describe('visemeAudioFusion', () => {
     const unmeasured = fuseVisemeWithAudio(VISEME_ARTICULATION_TARGETS.A, { active: true, energy: undefined });
     expect(unmeasured.jawOpen).toBeGreaterThan(0.7);
   });
+
+  it('keeps crossfade weights monotonic and continuous across positive gaps between contiguous cues', () => {
+    const cues: readonly TimedVisemeCue[] = [
+      { startSec: 0, endSec: 0.25, code: 'A' },
+      { startSec: 0.28, endSec: 0.55, code: 'M' },
+    ];
+    let prevJaw = sampleContinuousVisemeTargets(cues, 0.235).jawOpen;
+    for (let ms = 236; ms <= 300; ms += 1) {
+      const curJaw = sampleContinuousVisemeTargets(cues, ms / 1000).jawOpen;
+      expect(curJaw).toBeLessThanOrEqual(prevJaw + 1e-6);
+      prevJaw = curJaw;
+    }
+    const atEndA = sampleContinuousVisemeTargets(cues, 0.25).jawOpen;
+    const afterEndA = sampleContinuousVisemeTargets(cues, 0.2501).jawOpen;
+    expect(Math.abs(afterEndA - atEndA)).toBeLessThan(0.02);
+
+    const beforeStartM = sampleContinuousVisemeTargets(cues, 0.2799).jawOpen;
+    const atStartM = sampleContinuousVisemeTargets(cues, 0.28).jawOpen;
+    expect(Math.abs(atStartM - beforeStartM)).toBeLessThan(0.02);
+  });
 });
