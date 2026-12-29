@@ -1315,11 +1315,14 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // message the output cap cut off ends the step on that reason instead.
         let stepRefusalReason: string | null = null;
         stepTextSoFar = '';
-        let sawChunk = false;
+        // Whether a chunk held any of an answer: a choice, or a piece of one. A chunk of usage alone is a report.
+        let answered = false;
 
         try {
           for await (const chunk of stream) {
-            sawChunk = true;
+            answered ||= Boolean(
+              chunk.choices?.length || chunk.responseTextDelta || chunk.refusalDelta || chunk.reasoningTextDelta || chunk.toolCallsDeltas?.length,
+            );
             if (resolved.providerId === 'minimax' && chunk.reasoningTextDelta) {
               stepReasoningText += chunk.reasoningTextDelta;
             }
@@ -1481,7 +1484,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // A provider stream that did not read the signal ran to its end: its
         // usage is charged above, and the stream ends here on the signal's reason.
         opts.abortSignal?.throwIfAborted();
-        if (!sawChunk) throw noAnswerError(resolved.providerId, 'an empty stream');
+        if (!answered) throw noAnswerError(resolved.providerId, 'an empty stream');
 
         const stepText = reconstructor.getFullText();
         const finalChunk = reconstructor.getFinalChunk();

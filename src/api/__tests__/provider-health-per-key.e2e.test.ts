@@ -216,13 +216,17 @@ describe('an answer with no choices', () => {
     ],
   };
 
+  /** What gpt-4.1 streams before [DONE]. */
+  let streamedNothing = '';
+
   beforeEach(() => {
+    streamedNothing = '';
     // gpt-4.1 answers with nothing; any other model answers.
     const served = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string; stream?: boolean };
       if (body.model !== 'gpt-4.1') return served(url, init);
-      if (body.stream) return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+      if (body.stream) return new Response(`${streamedNothing}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
       return jsonResponse({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } });
     });
   });
@@ -241,6 +245,17 @@ describe('an answer with no choices', () => {
     }
     return text;
   };
+
+  it('is an error of a stream that reports its usage and nothing else, and the usage still counts', async () => {
+    streamedNothing = `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'gpt-4.1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 } })}\n\n`;
+    const result = streamText({ ...CALL, fallbackProviders: [{ provider: 'openai', model: 'gpt-4o' }] });
+    let text = '';
+    for await (const piece of result.textStream) text += piece;
+
+    expect(text).toBe('Served.');
+    // The 5 tokens of the empty answer, and what the fallback's answer reports.
+    expect((await result.usage).promptTokens).toBeGreaterThan(5);
+  });
 
   it.each([
     ['generateText() in prompt tool mode', async (call: Call) => (await generateText({ ...call, ...PROMPT_TOOLS })).text],

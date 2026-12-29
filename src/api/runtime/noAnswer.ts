@@ -1,7 +1,8 @@
 /**
  * @module api/runtime/noAnswer
  *
- * The error of a provider that answered with nothing: a body without a choice, or a stream that ended without a chunk.
+ * The error of a provider that answered with nothing: a body without a choice, or a stream that ended with no more than
+ * its usage.
  * Read as an answer it is an empty one that finished, which the caller cannot tell from a model with nothing to say.
  */
 import { ProviderError } from '../../core/llm/providers/errors/ProviderError.js';
