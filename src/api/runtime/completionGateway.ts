@@ -18,6 +18,7 @@ import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegi
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
 import { resolveModelOption, resolveProvider, createProviderManager, type ModelOption } from '../model.js';
+import { noAnswerError } from './noAnswer.js';
 import { providerHealthKey } from './providerHealthKey.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './credentialOwner.js';
 import {
@@ -1060,6 +1061,8 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
     async function* run(): AsyncGenerator<ModelCompletionResponse, void, undefined> {
       let delivered = false;
       let completed = false;
+      // Whether the final chunk came, which every provider stream ends on (IProvider).
+      let ended = false;
       const buffer: ModelCompletionResponse[] = [];
       try {
         // A turn the caller stopped before this attempt began (a session's close()
@@ -1080,6 +1083,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
         const signal = callOptions.abortSignal;
         for await (const raw of signal ? untilAborted(chunks, signal, resolution, onLateUsage) : chunks) {
           if (structured && raw.schemaInPayload === false) schemaInPayload = false;
+          ended ||= raw.isFinal === true;
           const chunk = lift(raw);
           if (chunk.error) {
             // An abort is the caller's own stop: it is never walked to another
@@ -1110,6 +1114,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
           }
           yield chunk;
         }
+        if (!ended) throw noAnswerError(resolution.providerId, 'a stream that did not end');
         // A normal end with no content chunk (an empty reply, a content-filter stop,
         // a usage-only trailing chunk) still reaches the GMI.
         if (!delivered) {

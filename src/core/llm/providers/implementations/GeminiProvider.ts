@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForGemini } from '../openrouter-only-params';
 import { redactUrlSecrets } from '../url-secrets';
 import { GeminiProviderError } from '../errors/GeminiProviderError';
@@ -1067,8 +1068,10 @@ export class GeminiProvider implements IProvider {
     const abortHandler = () => { /* consumer checks abortSignal each iteration */ };
     abortSignal?.addEventListener('abort', abortHandler, { once: true });
 
+    // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
+    const reading: { failure?: Error } = {};
     try {
-      for await (const rawData of this.parseSseStream(stream)) {
+      for await (const rawData of untilReadFails(this.parseSseStream(stream), reading)) {
         // The abort chunk is the stream's last: an event already buffered behind it yields no success chunk.
         if (abortSignal?.aborted) {
           yield this.buildAbortChunk(modelId);
@@ -1204,6 +1207,24 @@ export class GeminiProvider implements IProvider {
       const toolCalls = this.assembleToolCalls(toolCallAccum);
       const hasToolCalls = toolCalls.length > 0;
       const usage = this.mapUsage(lastUsage, modelId);
+
+      // With no finish reason "the model has not stopped generating tokens"
+      // (https://ai.google.dev/api/generate-content#candidate), so the body
+      // ended before the answer did. A blocked prompt has no candidate at all.
+      if (!lastFinishReason && !promptBlockReason) {
+        const delivered = Boolean(accumulatedContent || accumulatedReasoning || toolCallIndex > 0);
+        yield {
+          id: responseId,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          ...requestedModel(modelId),
+          choices: [],
+          error: cutStreamError('Gemini', delivered, reading.failure?.message),
+          ...(lastUsage ? { usage } : {}),
+          isFinal: true,
+        };
+        return;
+      }
 
       // Surface a content-policy block (a blocked prompt, or a filter's finish
       // reason with no content) as a thrown content_filter error, as the

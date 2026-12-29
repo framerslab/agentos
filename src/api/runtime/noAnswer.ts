@@ -1,9 +1,9 @@
 /**
  * @module api/runtime/noAnswer
  *
- * The error of a provider that answered with nothing: a body without a choice, or a stream that ended with no more than
- * its usage.
- * Read as an answer it is an empty one that finished, which the caller cannot tell from a model with nothing to say.
+ * The error of a provider that did not answer: a body without a choice, a stream that ended with no more than its
+ * usage, or one that stopped with no final chunk. Read as an answer it is an empty or half one that finished, which the
+ * caller cannot tell from the model's own.
  */
 import { ProviderError } from '../../core/llm/providers/errors/ProviderError.js';
 
@@ -14,6 +14,9 @@ import { ProviderError } from '../../core/llm/providers/errors/ProviderError.js'
  * @param providerId - The provider that answered.
  * @param answeredWith - What it answered with.
  */
-export function noAnswerError(providerId: string, answeredWith: 'no choices' | 'an empty stream' = 'no choices'): ProviderError & { httpStatus: number } {
+export function noAnswerError(
+  providerId: string,
+  answeredWith: 'no choices' | 'an empty stream' | 'a stream that did not end' = 'no choices',
+): ProviderError & { httpStatus: number } {
   return Object.assign(new ProviderError(`${providerId} answered with ${answeredWith}`, 'INVALID_RESPONSE', providerId), { httpStatus: 502 });
 }

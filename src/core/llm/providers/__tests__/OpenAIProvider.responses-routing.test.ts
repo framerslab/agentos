@@ -106,6 +106,12 @@ function soleFinal(chunks: ModelCompletionResponse[]): ModelCompletionResponse {
   return finals[0];
 }
 
+/** An overload as the API sends it inside a stream that began with a 200. */
+const OVERLOADED = {
+  type: 'error',
+  error: { type: 'service_unavailable_error', code: 'server_is_overloaded', message: 'Our servers are currently overloaded. Please try again later.' },
+  sequence_number: 3,
+};
 const RESPONSE_META = { id: 'resp_1', object: 'response', created_at: 1700000000, model: 'gpt-6-sol' };
 const created = (model = 'gpt-6-sol'): Json => ({
   type: 'response.created',
@@ -959,6 +965,7 @@ describe('OpenAIProvider /v1/responses streaming', () => {
       'stream_error',
       undefined,
     ],
+    ['an overload after output', [created(), textDelta('Par'), OVERLOADED], 'stream_error', undefined],
     ['a body with no terminal event', [created(), textDelta('Hi')], 'stream_truncated', undefined],
     ['a completed response with no output and nothing streamed', [created(), completed([])], 'invalid_response', undefined],
   ])('ends %s with exactly one final chunk', async (_label, events, errorType, finishReason) => {
@@ -968,6 +975,7 @@ describe('OpenAIProvider /v1/responses streaming', () => {
     const final = soleFinal(await collect(provider.generateCompletionStream('gpt-5.3-codex', USER, {})));
 
     expect(final.error?.type).toBe(errorType);
+    if (events.includes(OVERLOADED)) expect(final.error).toMatchObject({ code: 'server_is_overloaded', message: OVERLOADED.error.message });
     if (errorType === 'response_failed') expect(final.error).toMatchObject({ code: 'server_error', message: 'The model failed.' });
     if (finishReason) expect(final.choices[0].finishReason).toBe(finishReason);
   });
@@ -1000,6 +1008,12 @@ describe('OpenAIProvider /v1/responses streaming', () => {
       'a rate-limited error event',
       [created(), { type: 'error', code: 'rate_limit_exceeded', message: 'Slow down.', param: null }],
       { code: 'RESPONSES_STREAM_ERROR', openaiErrorCode: 'rate_limit_exceeded', httpStatus: 429 },
+    ],
+    [
+      // The shape the API sends an overload in, after a 200.
+      "an error event that holds its fields one level down, in 'error'",
+      [created(), OVERLOADED],
+      { code: 'RESPONSES_STREAM_ERROR', openaiErrorCode: 'server_is_overloaded', httpStatus: 503, message: OVERLOADED.error.message },
     ],
     [
       'a failed response for an invalid prompt',

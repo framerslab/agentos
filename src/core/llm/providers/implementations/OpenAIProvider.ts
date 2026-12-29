@@ -34,6 +34,8 @@ import {
   AttemptOutcome,
 } from '../IProvider';
 import { responseModel } from '../responseModel';
+import { failedAnswerOf, inBodyErrorOf, statusOfErrorWord, type InBodyError } from '../in-body-error.js';
+import { cutStreamError, doneChoice, untilReadFails } from '../stream-ending.js';
 import { stripParamsForOpenAI } from '../openrouter-only-params';
 import { resolveOpenAiCacheRetentionParams, resolvePromptCacheKey } from '../openai-cache-params';
 import { OpenAIProviderError } from '../errors/OpenAIProviderError';
@@ -178,7 +180,8 @@ namespace OpenAIAPITypes {
   }
   export interface StreamChoice {
     index: number;
-    delta: StreamDelta;
+    /** Left out by some servers on the chunk that carries the finish reason. */
+    delta?: StreamDelta;
     finish_reason: string | null;
     logprobs?: unknown;
   }
@@ -297,10 +300,14 @@ namespace OpenAIAPITypes {
     refusal?: string;
     /** function_call_arguments.done: the complete argument text. */
     arguments?: string;
-    /** The `error` event. */
+    /**
+     * The `error` event. The streaming-events reference gives these fields on the event itself; the API also sends
+     * them one level down, in `error`, with a `type` beside them.
+     */
     code?: string | null;
     message?: string;
     param?: string | null;
+    error?: { type?: string; code?: string | null; message?: string };
   }
 }
 
@@ -965,65 +972,6 @@ interface ChatStreamRefusal {
   answered: boolean;
 }
 
-/**
- * HTTP-equivalent statuses of the `/v1/responses` error codes that mean the
- * request may succeed later or elsewhere. A stream that fails with one of them
- * before any output throws with this status, so the fallback walker treats it
- * like the HTTP error a failed request returns.
- */
-const RESPONSES_RETRYABLE_ERROR_STATUS: Record<string, number> = {
-  server_error: 500,
-  rate_limit_exceeded: 429,
-  vector_store_timeout: 504,
-};
-
-/** The HTTP-equivalent status of a `/v1/responses` error code, when it is a retryable one. */
-function responsesErrorStatus(code: string | null | undefined): number | undefined {
-  return typeof code === 'string' ? RESPONSES_RETRYABLE_ERROR_STATUS[code] : undefined;
-}
-
-/** A failure an answer reports in its body, after the server accepted the request with a 200. */
-interface InBodyError {
-  message: string;
-  /** The status it names as a number, else the provider's own word for it. */
-  code?: string | number;
-  /** The provider's class for it, such as `server_error`. */
-  type?: string;
-  /** The HTTP status it stands for, when it names one that can be told of this key. */
-  status?: number;
-  /** The `error` field as it came. */
-  raw: unknown;
-}
-
-/**
- * The failure a Chat Completions answer, or one event of its stream, reports in an `error` field; else undefined. The
- * field is an object with a message, a type and a code, as OpenAI and the gateways that speak its API send it, or the
- * message alone. The code is a word (`server_error`), or a status as a number or as digits (LiteLLM's `"429"`).
- *
- * A 401 or 403 in here was answered to an attempt behind the endpoint that accepted this key. The message says it, so
- * the next provider is tried, and it is not given as the status, which would be held against this key.
- */
-function inBodyErrorOf(body: unknown): InBodyError | undefined {
-  const raw = (body as { error?: unknown } | null | undefined)?.error;
-  if (!raw) return undefined;
-  const fields = (typeof raw === 'object' ? raw : { message: String(raw) }) as Record<string, unknown>;
-  const word = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
-  const named = [fields.code, fields.status_code]
-    .map((value) => (typeof value === 'number' || word(value) !== undefined ? Number(value) : NaN))
-    .find((value) => Number.isInteger(value) && value >= 400 && value <= 599);
-  const behindTheEndpoint = named === 401 || named === 403;
-  const message = word(fields.message) ?? 'The provider reported an error in its answer';
-  const type = word(fields.type);
-  const code = named ?? word(fields.code) ?? type;
-  return {
-    message: behindTheEndpoint ? `In-body error ${named}: ${message}` : message,
-    ...(code !== undefined ? { code } : {}),
-    ...(type !== undefined ? { type } : {}),
-    status: named === undefined ? responsesErrorStatus(word(fields.code)) ?? responsesErrorStatus(type) : behindTheEndpoint ? undefined : named,
-    raw,
-  };
-}
-
 /** The error an in-body failure throws, as a failed HTTP request does, with what it billed in `details.usage`. */
 function inBodyProviderError(failure: InBodyError, usage?: ModelUsage): OpenAIProviderError {
   return new OpenAIProviderError(
@@ -1039,7 +987,7 @@ function inBodyProviderError(failure: InBodyError, usage?: ModelUsage): OpenAIPr
 /** The HTTP-equivalent status of a `/v1/responses` body marked `failed` with a retryable error code; else undefined. */
 function retryableFailedResponseStatus(body: unknown): number | undefined {
   const response = body as Partial<OpenAIAPITypes.ResponsesResponse> | null | undefined;
-  return response?.status === 'failed' ? responsesErrorStatus(response.error?.code) : undefined;
+  return response?.status === 'failed' ? statusOfErrorWord(response.error?.code) : undefined;
 }
 
 /**
@@ -1057,7 +1005,7 @@ function responsesFailedError(
     'RESPONSES_FAILED',
     response?.error?.code ?? undefined,
     'response_failed',
-    responsesErrorStatus(response?.error?.code),
+    statusOfErrorWord(response?.error?.code),
     { error: response?.error, ...(usage ? { usage } : {}) },
   );
 }
@@ -1674,7 +1622,7 @@ export class OpenAIProvider implements IProvider {
     );
 
     // A 200 can hold an error in place of an answer; mapped, it would read as an empty reply that finished.
-    const failure = apiResponse?.choices?.length ? undefined : inBodyErrorOf(apiResponse);
+    const failure = failedAnswerOf(apiResponse);
     if (failure) {
       throw inBodyProviderError(failure, apiResponse.usage
         ? this.withReportedCost(this.calculateUsage(apiResponse.usage, apiResponse.model ?? modelId), apiResponse)
@@ -1796,7 +1744,7 @@ export class OpenAIProvider implements IProvider {
    * with the abort chunk.
    *
    * A stream can fail after its 200: an event carries an `error`, or the body
-   * ends with neither a finish reason nor `[DONE]`. Before any text, refusal or
+   * ends, or fails to read, with neither a finish reason nor `[DONE]`. Before any text, refusal or
    * tool call has gone out, either throws an {@link OpenAIProviderError}, as a
    * failed HTTP request does, so callers can fail over. After output it ends the
    * stream on one final chunk that carries the error, and the partial answer
@@ -1815,10 +1763,17 @@ export class OpenAIProvider implements IProvider {
     let done = false;
     // Whether any text, refusal or tool call has gone out to the caller.
     let delivered = false;
+    // Whether a chunk held a choice, and whether a final chunk has gone out.
+    let answering = false;
+    let ended = false;
+    // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
+    const reading: { failure?: Error } = {};
     // The model a chunk named, kept once one names it, for the abort and cut-off chunks this stream ends with.
     let answeredModel: string | undefined;
     // Response-header reported cost (e.g. X-BF16-Cost-USD), applied at most once on terminal usage.
     const streamReportedCost = this.servedAs?.reportedCostHeader ? reportedCosts.get(stream) : undefined;
+    const headerUsage: ModelUsage | undefined =
+      streamReportedCost !== undefined ? { totalTokens: 0, costUSD: streamReportedCost } : undefined;
     let usageEmitted = false;
     // When a response-level cost header is present and a finish-bearing chunk arrives without inline SSE
     // usage, hold it until either a trailing SSE usage chunk arrives or the stream ends, so exactly one
@@ -1840,7 +1795,7 @@ export class OpenAIProvider implements IProvider {
       isFinal: true,
     });
 
-    for await (const data of this.parseSseStream(stream, abortSignal)) {
+    for await (const data of untilReadFails(this.parseSseStream(stream, abortSignal), reading)) {
       if (abortSignal?.aborted) break;
       // OpenAI ends the stream with [DONE]; the finish and usage chunks come before it.
       if (data === '[DONE]') {
@@ -1863,9 +1818,7 @@ export class OpenAIProvider implements IProvider {
       } else if (failure) {
         const usage = apiChunk.usage
           ? this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model ?? answeredModel ?? modelId), apiChunk, streamReportedCost)
-          : streamReportedCost !== undefined
-            ? { totalTokens: 0, costUSD: streamReportedCost }
-            : undefined;
+          : headerUsage;
         if (!delivered) throw inBodyProviderError(failure, usage);
         yield failedChunk('error', {
           message: failure.message,
@@ -1887,6 +1840,7 @@ export class OpenAIProvider implements IProvider {
         log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(data).byteLength, reason: 'json' });
         continue;
       }
+      if (mapped.choices[0]) answering = true;
       if (mapped.choices[0]?.finishReason) {
         finished = true;
       }
@@ -1912,6 +1866,7 @@ export class OpenAIProvider implements IProvider {
             isFinal: true,
           };
           pendingFinishChunk = undefined;
+          ended = true;
           yield merged;
           continue;
         }
@@ -1919,6 +1874,7 @@ export class OpenAIProvider implements IProvider {
         pendingFinishChunk = undefined;
       }
       if (mapped.isFinal && mapped.usage) usageEmitted = true;
+      if (mapped.isFinal) ended = true;
       yield mapped;
     }
 
@@ -1933,27 +1889,38 @@ export class OpenAIProvider implements IProvider {
     // included: it is not a refusal the caller can rely on, so the stream ends
     // on an error.
     if (!finished && chatRefused(accumulatedRefusal.text, accumulatedRefusal.seen, accumulatedRefusal.answered)) {
-      yield failedChunk('truncated', { message: 'OpenAI chat stream ended before the refused answer finished', type: 'stream_truncated' });
+      yield failedChunk('truncated', { message: 'OpenAI chat stream ended before the refused answer finished', type: 'stream_truncated' }, headerUsage);
       return;
     }
-    // Neither a finish reason nor [DONE]: the body was cut (a gateway that went away, a proxy's time limit), and what
-    // came is not the whole answer. A server that sends one of the two and not the other still ends its answer.
-    if (!finished && !done) {
-      const message = `${this.servedAs?.providerId ?? 'OpenAI'} chat stream ended before the answer finished`;
+    // Neither a finish reason, nor usage, nor [DONE]: the body was cut (a dropped connection, a gateway that went
+    // away, a proxy's time limit), and what came is not the whole answer. A server that sends one of them and not the
+    // others still ends its answer.
+    if (!finished && !done && !ended) {
+      const error = cutStreamError(`${this.servedAs?.providerId ?? 'OpenAI'} chat`, delivered, reading.failure?.message);
       // As a dropped connection does, before anything arrived: another try, or another provider, can serve it.
-      if (!delivered) throw new OpenAIProviderError(message, 'NETWORK_ERROR', undefined, 'stream_truncated');
-      yield failedChunk('truncated', { message, type: 'stream_truncated' });
+      if (!delivered) {
+        throw new OpenAIProviderError(error.message, 'NETWORK_ERROR', undefined, error.type, undefined, headerUsage ? { usage: headerUsage } : reading.failure);
+      }
+      yield failedChunk('truncated', error, headerUsage);
+      return;
+    }
+    if (!finished && !ended) {
+      yield {
+        id: `openai-final-${Date.now()}`,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        ...responseModel(answeredModel, modelId),
+        choices: answering ? [doneChoice(accumulatedToolCalls.values())] : [],
+        ...(headerUsage ? { usage: headerUsage } : {}),
+        isFinal: true,
+      };
       return;
     }
     // If the stream reported its billed cost solely via the response header and emitted no SSE usage chunk,
     // attach that charge onto the retained finish-bearing chunk and emit a single terminal chunk so callers
     // see exactly one `isFinal: true` emission with finishReason, deltas, and costUSD intact.
-    if (pendingFinishChunk && !usageEmitted && streamReportedCost !== undefined) {
-      yield {
-        ...pendingFinishChunk,
-        usage: { totalTokens: 0, costUSD: streamReportedCost },
-        isFinal: true,
-      };
+    if (pendingFinishChunk && !usageEmitted && headerUsage) {
+      yield { ...pendingFinishChunk, usage: headerUsage, isFinal: true };
     }
   }
 
@@ -1989,7 +1956,7 @@ export class OpenAIProvider implements IProvider {
    *     `error` event, and a body that ends or fails to read before a terminal
    *     event throw an {@link OpenAIProviderError}, as a failed HTTP request
    *     does: the status of a retryable error code
-   *     ({@link RESPONSES_RETRYABLE_ERROR_STATUS}) or `NETWORK_ERROR` for the
+   *     ({@link statusOfErrorWord}) or `NETWORK_ERROR` for the
    *     cut-off or failed body, and a failed response's billed usage in
    *     `details.usage`. Callers can then fail over and meter the attempt.
    *   - After output, those failures and a caller abort each yield one final
@@ -2020,8 +1987,10 @@ export class OpenAIProvider implements IProvider {
     const deliveredOutput = (): boolean => emittedText.length > 0 || emittedRefusal.length > 0 || calls.length > 0;
     // A read that failed mid-body (a dropped connection) ends the event loop
     // like a body cut off before its terminal event.
-    const reading: { failure?: OpenAIProviderError } = {};
+    const reading: { failure?: Error } = {};
     const streamReportedCost = this.servedAs?.reportedCostHeader ? reportedCosts.get(stream) : undefined;
+    const headerUsage: ModelUsage | undefined =
+      streamReportedCost !== undefined ? { totalTokens: 0, costUSD: streamReportedCost } : undefined;
 
     const noteResponse = (response: OpenAIAPITypes.ResponsesResponse | undefined): void => {
       if (!response) return;
@@ -2063,7 +2032,7 @@ export class OpenAIProvider implements IProvider {
       return call;
     };
 
-    for await (const data of this.readResponsesSse(stream, abortSignal, reading)) {
+    for await (const data of untilReadFails(this.parseSseStream(stream, abortSignal), reading)) {
       if (abortSignal?.aborted) break;
       // /v1/responses sends no [DONE]; treat one as the end of the body.
       if (data === '[DONE]') break;
@@ -2180,9 +2149,7 @@ export class OpenAIProvider implements IProvider {
 
           const usage = response?.usage
             ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response, streamReportedCost)
-            : streamReportedCost !== undefined
-              ? { totalTokens: 0, costUSD: streamReportedCost }
-              : undefined;
+            : headerUsage;
           const status = response?.status ?? (event.type === 'response.incomplete' ? 'incomplete' : 'completed');
           if (summary.itemCount === 0 && emittedText.length === 0 && !refused && calls.length === 0) {
             // Nothing streamed and nothing in the output: the malformed body
@@ -2239,9 +2206,7 @@ export class OpenAIProvider implements IProvider {
           // A provider that reports its bill (servedAs.reportedCostHeader) charged the failed result what it reported.
           const usage = response?.usage
             ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response, streamReportedCost)
-            : streamReportedCost !== undefined
-              ? { totalTokens: 0, costUSD: streamReportedCost }
-              : undefined;
+            : headerUsage;
           if (!deliveredOutput()) throw responsesFailedError(response, usage);
           yield chunk({
             choices: [],
@@ -2258,14 +2223,16 @@ export class OpenAIProvider implements IProvider {
         }
 
         case 'error': {
-          const message = event.message ?? 'OpenAI /responses stream error';
+          const failure: { type?: string; code?: string | null; message?: string } = event.error ?? event;
+          const message = failure.message ?? 'OpenAI /responses stream error';
           if (!deliveredOutput()) {
             throw new OpenAIProviderError(
               message,
               'RESPONSES_STREAM_ERROR',
-              event.code ?? undefined,
+              failure.code ?? undefined,
               'stream_error',
-              responsesErrorStatus(event.code),
+              statusOfErrorWord(failure.code) ?? statusOfErrorWord(failure.type),
+              headerUsage ? { usage: headerUsage } : undefined,
             );
           }
           yield chunk({
@@ -2273,8 +2240,9 @@ export class OpenAIProvider implements IProvider {
             error: {
               message,
               type: 'stream_error',
-              ...(event.code ? { code: event.code } : {}),
+              ...(failure.code ? { code: failure.code } : {}),
             },
+            ...(headerUsage ? { usage: headerUsage } : {}),
             isFinal: true,
           });
           return;
@@ -2296,7 +2264,7 @@ export class OpenAIProvider implements IProvider {
     if (!deliveredOutput()) {
       // A connection cut before anything arrived, which a retry or another
       // provider can serve.
-      throw new OpenAIProviderError(endMessage, 'NETWORK_ERROR', undefined, 'stream_truncated', undefined, reading.failure);
+      throw new OpenAIProviderError(endMessage, 'NETWORK_ERROR', undefined, 'stream_truncated', undefined, headerUsage ? { usage: headerUsage } : reading.failure);
     }
     yield chunk({
       choices: [],
@@ -2304,6 +2272,7 @@ export class OpenAIProvider implements IProvider {
         message: endMessage,
         type: 'stream_truncated',
       },
+      ...(headerUsage ? { usage: headerUsage } : {}),
       isFinal: true,
     });
   }
@@ -3167,7 +3136,7 @@ export class OpenAIProvider implements IProvider {
 
         // After the usage-only sentinel above, a healthy chunk always carries a
         // choice. Guard defensively so the non-optional accesses below
-        // (choice.index, choice.delta.role) can't crash on a malformed chunk.
+        // (choice.index) can't crash on a malformed chunk.
         if (!choice) {
             return {
                 id: apiChunk.id,
@@ -3239,7 +3208,7 @@ export class OpenAIProvider implements IProvider {
         const responseChoice: ModelCompletionChoice = {
             index: choice.index,
             message: {
-                role: (choice.delta.role || 'assistant') as ModelCompletionChoice['message']['role'], // Role usually comes once or is 'assistant'
+                role: (choice.delta?.role || 'assistant') as ModelCompletionChoice['message']['role'], // Role usually comes once or is 'assistant'
                 content: responseTextDelta || null, // Content is delta
                  // For final chunk, assemble complete tool_calls
                 tool_calls: isFinal ? Array.from(accumulatedToolCalls.values()).map(accTc => ({
@@ -3272,7 +3241,7 @@ export class OpenAIProvider implements IProvider {
             choices: [responseChoice],
             responseTextDelta,
             ...(refusalDelta !== undefined ? { refusalDelta } : {}),
-            ...(this.providerId === 'minimax' && choice.delta.reasoning_content !== undefined
+            ...(this.providerId === 'minimax' && choice.delta?.reasoning_content !== undefined
               ? { reasoningTextDelta: choice.delta.reasoning_content } : {}),
             toolCallsDeltas,
             isFinal,
@@ -3798,29 +3767,6 @@ export class OpenAIProvider implements IProvider {
       return this.calculateUsage(usage as { prompt_tokens: number; completion_tokens: number; total_tokens: number }, model);
     }
     return counted('promptTokens', 'completionTokens', 'totalTokens') ? (usage as ModelUsage) : undefined;
-  }
-
-  /**
-   * {@link parseSseStream} for the /v1/responses mapper: a read that fails
-   * mid-body (parseSseStream's `STREAM_PARSING_ERROR`) ends the stream and is
-   * recorded on `reading.failure` instead of propagating, so the mapper
-   * handles it like a body cut off before its terminal event.
-   * @private
-   */
-  private async *readResponsesSse(
-    stream: ReadableStream<Uint8Array>,
-    abortSignal: AbortSignal | undefined,
-    reading: { failure?: OpenAIProviderError },
-  ): AsyncGenerator<string, void, undefined> {
-    try {
-      yield* this.parseSseStream(stream, abortSignal);
-    } catch (error: unknown) {
-      if (error instanceof OpenAIProviderError && error.code === 'STREAM_PARSING_ERROR') {
-        reading.failure = error;
-        return;
-      }
-      throw error;
-    }
   }
 
   /**

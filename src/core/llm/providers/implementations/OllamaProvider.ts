@@ -31,6 +31,7 @@ import {
   EmbeddingObject,
 } from '../IProvider';
 import { requestedModel, responseModel } from '../responseModel';
+import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripForeignVendorParams } from '../openrouter-only-params';
 import { OllamaProviderError } from '../errors/OllamaProviderError';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
@@ -595,11 +596,13 @@ export class OllamaProvider implements IProvider {
       else if (remainder.trim()) yield remainder;
     }
 
+    // A read that failed mid-body (a dropped connection) ends the loop as a body that ends there does.
+    const reading: { failure?: Error } = {};
     try {
-      for await (const jsonObjStr of readJsonLines()) {
+      for await (const jsonObjStr of untilReadFails(readJsonLines(), reading)) {
         if (abortSignal?.aborted) {
           yield { id: `ollama-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
-          break;
+          return;
         }
         try {
           const parsedChunk = JSON.parse(jsonObjStr) as OllamaChatResponseChunk;
@@ -667,20 +670,18 @@ export class OllamaProvider implements IProvider {
           // Optionally yield an error chunk or decide to continue
         }
       }
-    } catch (streamError: unknown) {
       // The request carries the caller's signal, so an abort errors the body's read: a body that stalled ends here
       // with the terminal abort chunk, not a stream error.
       if (abortSignal?.aborted) {
         yield { id: `ollama-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
         return;
       }
-      const message = streamError instanceof Error ? streamError.message : 'Ollama stream processing error';
-      console.error(`OllamaProvider stream error for model ${modelId}:`, message, streamError);
-      // Yield a final error chunk to the consumer
+      // The line marked done ends an answer and returns above: this body stopped before it.
+      const delivered = Boolean(accumulatedContent || accumulatedToolCalls.length > 0);
       yield {
         id: responseId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000),
         ...requestedModel(modelId), choices: [], isFinal: true,
-        error: { message, type: 'STREAM_PROCESSING_ERROR' }
+        error: cutStreamError('Ollama', delivered, reading.failure?.message),
       };
     } finally {
       stream?.destroy?.();

@@ -1221,12 +1221,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         stepTextSoFar = '';
         // Whether a chunk held any of an answer: a choice, or a piece of one. A chunk of usage alone is a report.
         let answered = false;
+        // Whether the final chunk came, which every provider stream ends on (IProvider).
+        let ended = false;
 
         try {
           for await (const chunk of stream) {
             answered ||= Boolean(
               chunk.choices?.length || chunk.responseTextDelta || chunk.refusalDelta || chunk.reasoningTextDelta || chunk.toolCallsDeltas?.length,
             );
+            ended ||= chunk.isFinal === true;
             if (resolved.providerId === 'minimax' && chunk.reasoningTextDelta) {
               stepReasoningText += chunk.reasoningTextDelta;
             }
@@ -1389,6 +1392,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // usage is charged above, and the stream ends here on the signal's reason.
         opts.abortSignal?.throwIfAborted();
         if (!answered) throw noAnswerError(resolved.providerId, 'an empty stream');
+        if (!ended) throw noAnswerError(resolved.providerId, 'a stream that did not end');
 
         const stepText = reconstructor.getFullText();
         const finalChunk = reconstructor.getFinalChunk();

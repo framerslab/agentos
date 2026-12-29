@@ -77,7 +77,8 @@ it('intercepts actual stream parse and embedding failure diagnostics', async () 
   for await (const chunk of provider.generateCompletionStream(
     'fixture-model', [{ role: 'user', content: canary }], {},
   )) chunks.push(chunk);
-  expect(chunks).toEqual([]);
+  // Nothing of an answer came: only the final chunk every stream ends on.
+  expect(chunks).toEqual([expect.objectContaining({ isFinal: true, choices: [] })]);
   const embed = vi.fn(async () => { throw new Error(canary); });
   const manager = new EmbeddingManager();
   await manager.initialize({

@@ -22,6 +22,8 @@ import {
 } from '../IProvider';
 import { responseModel } from '../responseModel';
 import { RequestyProviderError } from '../errors/RequestyProviderError';
+import { failedAnswerOf, inBodyErrorOf, type InBodyError } from '../in-body-error.js';
+import { cutStreamError, doneChoice, untilReadFails } from '../stream-ending.js';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../providers/quotaErrors.js';
 import {
@@ -143,6 +145,13 @@ interface RequestyChatCompletionAPIResponse {
     total_tokens: number;
     cost?: number;
   };
+}
+
+/** The usage an answer, or the last event of its stream, reports. */
+function requestyUsage(usage: RequestyChatCompletionAPIResponse['usage']): ModelUsage | undefined {
+  return usage
+    ? { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens, totalTokens: usage.total_tokens, costUSD: usage.cost }
+    : undefined;
 }
 
 interface RequestyEmbeddingAPIResponse {
@@ -523,6 +532,13 @@ export class RequestyProvider implements IProvider {
     // ever sending finish_reason. Track whether a final chunk went out so one
     // can be synthesized in that case.
     let finalEmitted = false;
+    // Whether the stream said it was done, whether a chunk held a choice, and
+    // whether any text or tool call has gone out to the caller.
+    let done = false;
+    let answering = false;
+    let delivered = false;
+    // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
+    const reading: { failure?: Error } = {};
 
     try {
       const stream = await this.makeApiRequest<NodeJS.ReadableStream>(
@@ -535,18 +551,13 @@ export class RequestyProvider implements IProvider {
         { apiKeyOverride: options.apiKeyOverride, signal: abortSignal }
       );
 
-      for await (const rawChunk of this.parseSseStream(stream)) {
+      for await (const rawChunk of untilReadFails(this.parseSseStream(stream), reading)) {
         if (abortSignal?.aborted) {
-          pendingFinal = undefined;
-          finalEmitted = true;
           yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
-          break;
+          return;
         }
-        if (rawChunk.startsWith('data: ') && rawChunk.includes('[DONE]')) {
-          const doneData = rawChunk.substring('data: '.length).trim();
-          if (doneData === '[DONE]') break;
-        }
-        if (rawChunk === 'data: [DONE]') {
+        if (rawChunk.startsWith('data: ') && rawChunk.substring('data: '.length).trim() === '[DONE]') {
+          done = true;
           break;
         }
 
@@ -566,7 +577,18 @@ export class RequestyProvider implements IProvider {
               { payloadLength: jsonData.length, parseError: error instanceof Error ? error.message : String(error) }
             );
           }
+          // An event can report a failure in place of a piece of the answer. The
+          // catch below ends the stream on it; an answer that had finished keeps
+          // its ending, and the usage the event reports.
+          const failure = inBodyErrorOf(apiChunk);
+          if (failure && pendingFinal) {
+            pendingFinal = { ...pendingFinal, usage: requestyUsage(apiChunk.usage) ?? pendingFinal.usage };
+            break;
+          }
+          if (failure) throw this.inBodyError(failure, requestyUsage(apiChunk.usage));
           const mapped = this.mapApiToStreamChunkResponse(apiChunk, modelId, accumulatedToolCalls);
+          if (mapped.choices.length > 0) answering = true;
+          if (mapped.responseTextDelta || mapped.toolCallsDeltas?.length) delivered = true;
           // Don't break on finish_reason: with stream_options.include_usage,
           // Requesty (like OpenAI) emits a trailing usage-only chunk AFTER
           // the finish_reason chunk and BEFORE [DONE]. Breaking here would
@@ -586,20 +608,26 @@ export class RequestyProvider implements IProvider {
           }
         }
       }
+      // The request carries the caller's signal, so an abort fails the body's read.
+      if (abortSignal?.aborted && !done) {
+        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
+        return;
+      }
       if (pendingFinal) {
         // [DONE] (or end of stream) arrived without a usage-only chunk.
         finalEmitted = true;
         yield pendingFinal;
       } else if (!finalEmitted) {
-        // Stream ended without any finish_reason or usage chunk. Emit the
-        // terminal chunk the provider contract requires so consumers see
-        // completion.
+        // Stream ended without any finish_reason or usage chunk. At [DONE] the
+        // answer is whole and gets the terminal chunk the provider contract
+        // requires; a body that ends without it was cut.
         yield {
           id: `requesty-final-${Date.now()}`,
           object: 'chat.completion.chunk',
           created: Math.floor(Date.now() / 1000),
           modelId,
-          choices: [{ index: 0, message: { role: 'assistant', content: null }, finishReason: 'stop' }],
+          choices: done && answering ? [doneChoice(accumulatedToolCalls.values())] : [],
+          ...(done ? {} : { error: cutStreamError('Requesty', delivered, reading.failure?.message) }),
           isFinal: true,
         };
       }
@@ -612,7 +640,18 @@ export class RequestyProvider implements IProvider {
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      yield { id: `requesty-error-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message, type: 'api_error' }, isFinal: true };
+      const failure = error instanceof RequestyProviderError ? error : undefined;
+      const usage = (failure?.details as { usage?: ModelUsage } | undefined)?.usage;
+      yield {
+        id: `requesty-error-${Date.now()}`,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        modelId,
+        choices: [],
+        error: { message, type: 'api_error', ...(failure?.httpStatus !== undefined ? { code: failure.httpStatus } : {}) },
+        ...(usage ? { usage } : {}),
+        isFinal: true,
+      };
       return;
     }
   }
@@ -755,13 +794,27 @@ export class RequestyProvider implements IProvider {
     console.log('RequestyProvider shutdown: Instance marked as uninitialized and cache cleared.');
   }
 
+  /** The error a failure reported in a 200 answer throws, as a failed HTTP request does, with what it billed. */
+  private inBodyError(failure: InBodyError, usage?: ModelUsage): RequestyProviderError {
+    return new RequestyProviderError(
+      failure.status !== undefined ? `[${failure.status}] ${failure.message}` : failure.message,
+      'CHAT_ERROR_IN_BODY',
+      failure.status,
+      failure.type,
+      { error: failure.raw, ...(usage ? { usage } : {}) },
+    );
+  }
+
   private mapApiToCompletionResponse(
     apiResponse: RequestyChatCompletionAPIResponse,
     requestedModelId: string
   ): ModelCompletionResponse {
-    const choice = apiResponse.choices[0];
+    const failure = failedAnswerOf(apiResponse);
+    if (failure) throw this.inBodyError(failure, requestyUsage(apiResponse?.usage));
+    const choice = apiResponse?.choices?.[0];
     if (!choice) {
-      throw new RequestyProviderError("Received empty choices array from Requesty.", "API_RESPONSE_MALFORMED", undefined, undefined, { responseId: apiResponse.id });
+      // An unusable answer from upstream: another provider can serve the call.
+      throw new RequestyProviderError("Received empty choices array from Requesty.", "API_RESPONSE_MALFORMED", 502, undefined, { responseId: apiResponse?.id });
     }
     const choiceWithoutMessage = apiResponse.choices.find(c => !c.message || typeof c.message !== 'object');
     if (choiceWithoutMessage) {
@@ -774,12 +827,7 @@ export class RequestyProvider implements IProvider {
       );
     }
 
-    const usage: ModelUsage | undefined = apiResponse.usage ? {
-      promptTokens: apiResponse.usage.prompt_tokens,
-      completionTokens: apiResponse.usage.completion_tokens,
-      totalTokens: apiResponse.usage.total_tokens,
-      costUSD: apiResponse.usage.cost,
-    } : undefined;
+    const usage = requestyUsage(apiResponse.usage);
 
     return {
       id: apiResponse.id,
@@ -805,7 +853,7 @@ export class RequestyProvider implements IProvider {
       requestedModelId: string,
       accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }>
   ): ModelCompletionResponse {
-      const choice = apiChunk.choices[0];
+      const choice = apiChunk.choices?.[0];
 
       // With stream_options.include_usage, Requesty (like OpenAI) emits a
       // trailing chunk with an empty choices array and a populated usage
@@ -820,20 +868,15 @@ export class RequestyProvider implements IProvider {
           ...responseModel(apiChunk.model, requestedModelId),
           choices: [],
           isFinal: true,
-          usage: {
-            promptTokens: apiChunk.usage.prompt_tokens,
-            completionTokens: apiChunk.usage.completion_tokens,
-            totalTokens: apiChunk.usage.total_tokens,
-            costUSD: apiChunk.usage.cost,
-          },
+          usage: requestyUsage(apiChunk.usage),
         };
       }
 
+      // An event with no choice and no usage holds nothing of the answer.
       if (!choice) {
         return {
           id: apiChunk.id, object: apiChunk.object, created: apiChunk.created,
-          ...responseModel(apiChunk.model, requestedModelId), choices: [], isFinal: true,
-          error: { message: "Stream chunk contained no choices.", type: "invalid_response" }
+          ...responseModel(apiChunk.model, requestedModelId), choices: [],
         };
       }
 
@@ -876,14 +919,7 @@ export class RequestyProvider implements IProvider {
       const finalChoices: ModelCompletionChoice[] = [];
 
       if (isFinal) {
-        if (apiChunk.usage) {
-          finalUsage = {
-            promptTokens: apiChunk.usage.prompt_tokens,
-            completionTokens: apiChunk.usage.completion_tokens,
-            totalTokens: apiChunk.usage.total_tokens,
-            costUSD: apiChunk.usage.cost,
-          };
-        }
+        finalUsage = requestyUsage(apiChunk.usage);
         const finalMessage: ChatMessage = {
           role: choice.delta?.role || (accumulatedToolCalls.size > 0 ? 'assistant' : (choice.message?.role || 'assistant')),
           content: responseTextDelta || (choice.message?.content || null),

@@ -533,6 +533,19 @@ describe('CompletionGateway.stream', () => {
     expect(await attempt.outcome).toEqual({ kind: 'delivered' });
   });
 
+  it('a stream that stops with no final chunk has failed: the hop before content, an error chunk after it', async () => {
+    const gateway = createCompletionGateway();
+    const before = gateway.stream(resolutionWith(async function* () { yield { choices: [] }; }), [], {});
+    expect(await drain(before)).toEqual([]);
+    expect(await before.outcome).toMatchObject({ kind: 'hopFailed', retryable: true, error: expect.objectContaining({ code: 'INVALID_RESPONSE' }) });
+
+    const after = gateway.stream(resolutionWith(async function* () { yield { responseTextDelta: 'Partial' }; }), [], {});
+    const chunks = await drain(after);
+    expect(chunks.map((c) => Boolean(c.error))).toEqual([false, true]);
+    expect(chunks[1]).toMatchObject({ isFinal: true });
+    expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 2 });
+  });
+
   it('an in-band error after content ends the attempt there and counts against the provider', async () => {
     for (let i = 0; i < 2; i++) globalLLMProviderHealth.recordFailure('openai', Object.assign(new Error('429'), { httpStatus: 429 }));
     const attempt = createCompletionGateway().stream(resolutionWith(async function* () {
@@ -555,7 +568,7 @@ describe('CompletionGateway.stream', () => {
 
   it('merges the hop overrides over the caller options and always streams', async () => {
     let seen: Record<string, unknown> = {};
-    const res = resolutionWith(async function* (options) { seen = options; yield { responseTextDelta: 'x' }; }, { optionOverrides: { maxTokens: 400, cache: false } as never });
+    const res = resolutionWith(async function* (options) { seen = options; yield stop('x'); }, { optionOverrides: { maxTokens: 400, cache: false } as never });
     await drain(createCompletionGateway().stream(res, [], { temperature: 0.2, maxTokens: 100 }));
     expect(seen).toMatchObject({ temperature: 0.2, maxTokens: 400, cache: false, stream: true });
   });
@@ -563,7 +576,7 @@ describe('CompletionGateway.stream', () => {
   it('forwards hop requestParams into customModelParams without overwriting caller overrides', async () => {
     let seen: Record<string, unknown> = {};
     const res = resolutionWith(
-      async function* (options) { seen = options; yield { responseTextDelta: 'x' }; },
+      async function* (options) { seen = options; yield stop('x'); },
       { requestParams: { provider: { zdr: true, only: ['Mistral'] }, reasoning: { enabled: false } } },
     );
     await drain(
@@ -588,7 +601,7 @@ describe('CompletionGateway.stream', () => {
     const gateway = createCompletionGateway();
     const rateLimited = () => resolutionWith(async function* () { throw Object.assign(new Error('429'), { httpStatus: 429 }); });
     for (let i = 0; i < 2; i++) await drain(gateway.stream(rateLimited(), [], {}));
-    await drain(gateway.stream(resolutionWith(async function* () { yield { responseTextDelta: 'ok' }; }), [], {}));
+    await drain(gateway.stream(resolutionWith(async function* () { yield stop('ok'); }), [], {}));
     await drain(gateway.stream(rateLimited(), [], {}));
     expect(globalLLMProviderHealth.isOpen('openai')).toBe(false);
     for (let i = 0; i < 2; i++) await drain(gateway.stream(rateLimited(), [], {}));
