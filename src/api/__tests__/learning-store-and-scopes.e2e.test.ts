@@ -11686,7 +11686,7 @@ describe("two tenants with one user id on a host's one database, and the same ru
         const os = await plainRuntime(db, k);
         await turn(os, { userId: 'ana', sessionId: 's-1', textInput: 'Canary OWL-2.' });
         await stopRuntime(os);
-        expect(await tablesStarting(db, 'conversation')).toEqual(['conversation_messages', 'conversations']);
+        expect(await tablesStarting(db, 'conversation')).toEqual(['conversation_messages', 'conversation_owners', 'conversations']);
         expect((await db.all<{ content: string }>('SELECT content FROM conversation_messages')).some((row) => row.content.includes('OWL-2'))).toBe(true);
 
         if (String(db.kind ?? '').includes('postgres')) {
