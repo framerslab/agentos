@@ -136,6 +136,7 @@ describe('MissionPlanner', () => {
       ['on the node', { type: 'tool', toolName: 'web_search', args: { query: 'solar' } }],
       ['in its config', { type: 'tool', executorConfig: { type: 'tool', toolName: 'web_search', args: { query: 'solar' } } }],
       ["beside the prompt's example config", { type: 'tool', toolName: 'web_search', args: { query: 'solar' }, executorConfig: { type: 'gmi', instructions: 'Search' } }],
+      ['beside a config with none', { type: 'tool', args: { query: 'solar' }, executorConfig: { type: 'tool', toolName: 'web_search', args: null } }],
     ])('keep the tool and the arguments a tool step names %s', async (_where, fields) => {
       const { nodes } = await graphOf([{ id: 'search', ...fields }]);
 
@@ -194,6 +195,15 @@ describe('MissionPlanner', () => {
         { type: 'expression', expr: 'scratch.score > 0.5' },
         { type: 'expression', expr: 'scratch.score <= 0.5' },
       ]);
+    });
+
+    it('leave out a condition the runtime could not run', async () => {
+      const { edges } = await graphOf([{ id: 'a', type: 'gmi', instructions: 'A' }], [
+        { source: 'a', target: 'b', type: 'conditional', condition: { type: 'function' } },
+        { source: 'a', target: 'c', type: 'conditional', condition: { type: 'expression' } },
+      ]);
+
+      expect(edges.map((edge) => edge.condition)).toEqual([undefined, undefined]);
     });
   });
 

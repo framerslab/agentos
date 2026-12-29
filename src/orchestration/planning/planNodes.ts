@@ -7,10 +7,12 @@
 import type { GraphCondition, GraphEdge, GraphNode, NodeLlmConfig, VoiceNodeConfig } from '../ir/types.js';
 import { END, START } from '../ir/types.js';
 
+/** Whether a value a model wrote is an object with fields: not null, and not a list. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** A complexity between 0 and 1: a number outside is moved to the nearer end, and anything that is no number is left out. */
 export function clampComplexity(value: number | undefined): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   return Math.max(0, Math.min(1, value));
@@ -45,7 +47,13 @@ function modelStep(instructions: string, fields: Record<string, unknown>): Graph
  */
 export function buildExecutorConfig(raw: Record<string, unknown>, fallbackId: string): GraphNode['executorConfig'] {
   const given = isRecord(raw.executorConfig) ? raw.executorConfig : undefined;
-  const fields: Record<string, unknown> = { ...raw, ...given, type: raw.type ?? given?.type ?? 'gmi' };
+  const fields: Record<string, unknown> = {
+    ...raw,
+    ...given,
+    type: raw.type ?? given?.type ?? 'gmi',
+    // An empty place for arguments in the config does not undo the ones on the node.
+    args: isRecord(given?.args) ? given.args : raw.args,
+  };
   // The prompts show a `gmi` config as their example, and a model copies it onto a tool step. The step is still a tool
   // step when it names its tool. A config with no kind of its own is read as fields of the node.
   const copiedExample = raw.type === 'tool' && given?.type === 'gmi' && toolNameOf(fields) !== undefined;
@@ -107,10 +115,15 @@ export function buildExecutorConfig(raw: Record<string, unknown>, fallbackId: st
   }
 }
 
-/** The condition of a router or an edge: one with a `type`, or an expression written as plain text. */
+/**
+ * The condition of a router or an edge: an expression, as an object or as plain text, or a function a host's own patch
+ * holds. Anything else is left out: the runtime would call a function that is not there and end the run.
+ */
 function conditionOf(raw: unknown): GraphCondition | undefined {
   if (typeof raw === 'string' && raw.trim() !== '') return { type: 'expression', expr: raw };
-  return isRecord(raw) && raw.type ? raw as unknown as GraphCondition : undefined;
+  if (!isRecord(raw)) return undefined;
+  const written = (raw.type === 'expression' && typeof raw.expr === 'string') || (raw.type === 'function' && typeof raw.fn === 'function');
+  return written ? raw as unknown as GraphCondition : undefined;
 }
 
 /** A graph node from the fields a model wrote. */

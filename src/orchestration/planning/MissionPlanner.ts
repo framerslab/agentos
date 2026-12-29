@@ -395,7 +395,7 @@ export class MissionPlanner {
     const config = raw.executorConfig;
     return normalizeNode(
       isRecord(config) && config.type === 'tool' && !isRecord(config.args)
-        ? { ...raw, ...config, executorConfig: undefined }
+        ? { ...raw, ...config, args: raw.args, executorConfig: undefined }
         : raw,
     );
   }
