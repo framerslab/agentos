@@ -192,7 +192,7 @@ describe('the router of one call, asked by generateText() and by streamText()', 
     };
     const call = {
       provider: 'openai', model: 'gpt-4.1', system: 'Be brief.', prompt: 'Hello?', fallbackProviders: [], tools: TOOLS,
-      router, routerParams: { contentIntent: 'chat' }, hostPolicy: { optimizationPreference: 'speed_optimized' }, policyTier: 'mature', customModelParams: { user: 'person-1' },
+      router, routerParams: { contentIntent: 'general' }, hostPolicy: { optimizationPreference: 'speed' }, policyTier: 'mature', customModelParams: { user: 'person-1' },
     } as unknown as GenerateTextOptions;
 
     await generateText(call);
@@ -200,7 +200,7 @@ describe('the router of one call, asked by generateText() and by streamText()', 
 
     expect(asked).toHaveLength(2);
     expect(asked[1]).toEqual(asked[0]);
-    expect(asked[0]).toMatchObject({ taskHint: 'Be brief.', contentIntent: 'chat', optimizationPreference: 'speed_optimized', requiredCapabilities: ['function_calling'], policyTier: 'mature' });
+    expect(asked[0]).toMatchObject({ taskHint: 'Be brief.', contentIntent: 'general', optimizationPreference: 'speed', requiredCapabilities: ['function_calling'], policyTier: 'mature' });
     expect(hoisted.sent.map(({ stream, modelId }) => [stream, modelId])).toEqual([[false, 'gpt-4o'], [true, 'gpt-4o']]);
     for (const { options } of hoisted.sent) {
       // The router's fields go under the caller's own, and the tools it took off the call are not sent.
