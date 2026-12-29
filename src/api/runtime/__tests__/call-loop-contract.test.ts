@@ -1,36 +1,48 @@
 /**
  * @file call-loop-contract.test.ts
- * One call made through `generateText()` and through `streamText()`, natively and in prompt tool mode, is the same call:
- * the provider gets the same request options from each. A difference between the paths fails here; one that is meant is
- * written down in the test that covers it.
+ * One call made through `generateText()` and through `streamText()` is the same call: the provider gets the same request
+ * options from each, natively and in prompt tool mode, and the model reads the same back about each tool call. A
+ * difference between the paths fails here; one that is meant is written down in the test that covers it.
  *
- * Runs the real loops and model resolution. Only the provider manager is faked: it records the options of each request
- * and answers in one step.
+ * Runs the real loops and model resolution. Only the provider manager is faked: it records each request, asks for the
+ * scripted tool calls first when there are any, and then answers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Options = Record<string, unknown>;
 
 const hoisted = vi.hoisted(() => {
-  const sent: Array<{ stream: boolean; options: Record<string, unknown> }> = [];
+  type Turn = { role: string; content: unknown };
+  const sent: Array<{ stream: boolean; options: Record<string, unknown>; messages: Turn[] }> = [];
+  /** The tool calls the first answer of a call asks for: the name and the arguments, as the model writes them. */
+  const script: { toolCalls: Array<[name: string, args: string]> } = { toolCalls: [] };
   const usage = { promptTokens: 5, completionTokens: 2, totalTokens: 7 };
-  const reply = (modelId: string, object: string) => ({
-    id: 'reply', object, created: 1, modelId, usage,
-    choices: [{ index: 0, message: { role: 'assistant', content: 'Answered.' }, finishReason: 'stop' }],
-  });
+  const reply = (modelId: string, object: string, messages: Turn[]) => {
+    const asks = script.toolCalls.length > 0 && !messages.some((message) => message.role === 'tool');
+    const message = asks
+      ? {
+          role: 'assistant',
+          content: null,
+          tool_calls: script.toolCalls.map(([name, args], n) => ({ id: `call-${n}`, type: 'function', function: { name, arguments: args } })),
+        }
+      : { role: 'assistant', content: 'Answered.' };
+    return { id: 'reply', object, created: 1, modelId, usage, choices: [{ index: 0, message, finishReason: asks ? 'tool_calls' : 'stop' }] };
+  };
   const createProviderManager = vi.fn(async () => ({
     getProvider: () => ({
-      generateCompletion: async (modelId: string, _messages: unknown, options: Record<string, unknown>) => {
-        sent.push({ stream: false, options });
-        return reply(modelId, 'chat.completion');
+      generateCompletion: async (modelId: string, messages: Turn[], options: Record<string, unknown>) => {
+        sent.push({ stream: false, options, messages: [...messages] });
+        return reply(modelId, 'chat.completion', messages);
       },
-      async *generateCompletionStream(modelId: string, _messages: unknown, options: Record<string, unknown>) {
-        sent.push({ stream: true, options });
-        yield { ...reply(modelId, 'chat.completion.chunk'), responseTextDelta: 'Answered.', isFinal: true };
+      async *generateCompletionStream(modelId: string, messages: Turn[], options: Record<string, unknown>) {
+        sent.push({ stream: true, options, messages: [...messages] });
+        const answer = reply(modelId, 'chat.completion.chunk', messages);
+        const text = answer.choices[0].message.content;
+        yield { ...answer, ...(text ? { responseTextDelta: text } : {}), isFinal: true };
       },
     }),
   }));
-  return { sent, createProviderManager };
+  return { sent, script, createProviderManager };
 });
 
 vi.mock('../../model.js', async (importOriginal) => ({
@@ -114,6 +126,8 @@ async function bothOf(call: GenerateTextOptions): Promise<{ whole: Options; stre
 }
 
 beforeEach(() => {
+  hoisted.sent.length = 0;
+  hoisted.script.toolCalls = [];
   globalLLMProviderHealth.reset();
   vi.stubEnv('OPENAI_API_KEY', 'sk-contract-test');
 });
@@ -151,6 +165,88 @@ describe('the request options of one call, from generateText() and from streamTe
     for (const options of [whole, streamed]) {
       expect(Object.entries(options).filter(([, value]) => value !== undefined)).toEqual([]);
     }
+  });
+});
+
+describe('what the model reads back about each tool call, from generateText() and from streamText()', () => {
+  const tool = (execute: () => Promise<unknown>) => ({ description: 'A tool.', parameters: { type: 'object', properties: {} }, execute });
+  const TOOLS = {
+    works: tool(async () => ({ success: true, output: { found: 3 } })),
+    says_nothing: tool(async () => ({ success: true })),
+    fails: tool(async () => ({ success: false, error: 'No such word.' })),
+    fails_silently: tool(async () => ({ success: false })),
+    throws: tool(async () => { throw new Error('Connection lost.'); }),
+    not_wanted: tool(async () => ({ success: true, output: 'never' })),
+  };
+  /** Each call the model makes, and the tool message its next step reads. */
+  const CALLS: Array<[name: string, args: string, read: string]> = [
+    ['works', '{}', '{"found":3}'],
+    ['says_nothing', '{}', '""'],
+    ['fails', '{}', '{"error":"No such word."}'],
+    ['fails_silently', '{}', '{"error":"Tool execution failed."}'],
+    ['throws', '{}', '{"error":"Connection lost."}'],
+    ['not_wanted', '{}', '{"skipped":true}'],
+    ['missing', '{}', JSON.stringify({ error: 'Tool "missing" not found.' })],
+    ['works', '{"found":', JSON.stringify({ error: 'Tool "works" arguments were not valid JSON.' })],
+  ];
+
+  /** One call that makes all of them in its first step: what its second request read, what its hook was asked, and its records. */
+  async function toolRound(run: (call: GenerateTextOptions) => Promise<unknown>) {
+    hoisted.sent.length = 0;
+    hoisted.script.toolCalls = CALLS.map(([name, args]) => [name, args]);
+    const asked: string[] = [];
+    const records = await run({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      prompt: 'Hello?',
+      fallbackProviders: [],
+      maxSteps: 3,
+      tools: TOOLS,
+      onBeforeToolExecution: async (info) => {
+        asked.push(info.name);
+        return info.name === 'not_wanted' ? null : info;
+      },
+    } as unknown as GenerateTextOptions);
+    expect(hoisted.sent).toHaveLength(2);
+    return { records, asked, read: hoisted.sent[1].messages.filter((message) => message.role === 'tool').map((message) => message.content) };
+  }
+
+  it('is the same, says when a call failed, and is asked of the hook only for a tool that exists', async () => {
+    const whole = await toolRound(async (call) => (await generateText(call)).toolCalls);
+    const streamed = await toolRound(async (call) => {
+      const result = streamText(call);
+      for await (const part of result.fullStream) void part;
+      return result.toolCalls;
+    });
+
+    expect(whole.read).toEqual(CALLS.map(([, , read]) => read));
+    expect(streamed).toEqual(whole);
+    expect(whole.asked).toEqual(['works', 'says_nothing', 'fails', 'fails_silently', 'throws', 'not_wanted']);
+    expect(whole.records).toEqual([
+      { name: 'works', args: {}, result: { found: 3 } },
+      { name: 'says_nothing', args: {} },
+      { name: 'fails', args: {}, error: 'No such word.' },
+      { name: 'fails_silently', args: {}, error: 'Tool execution failed.' },
+      { name: 'throws', args: {}, error: 'Connection lost.' },
+      { name: 'not_wanted', args: {}, error: 'Skipped by onBeforeToolExecution hook' },
+      { name: 'missing', args: {}, error: 'Tool "missing" not found.' },
+      { name: 'works', args: '{"found":', error: 'Tool "works" arguments were not valid JSON.' },
+    ]);
+  });
+
+  it('is shown on a stream as a call, once the guards let it through, and then as its result', async () => {
+    hoisted.script.toolCalls = [['works', '{}'], ['missing', '{}'], ['works', '{']];
+    const shown: unknown[] = [];
+    const call = { provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?', fallbackProviders: [], maxSteps: 3, tools: TOOLS } as unknown as GenerateTextOptions;
+    for await (const part of streamText(call).fullStream) if (part.type !== 'text') shown.push(part);
+
+    expect(shown).toEqual([
+      { type: 'tool-call', toolName: 'works', args: {} },
+      { type: 'tool-result', toolName: 'works', result: { found: 3 } },
+      { type: 'tool-call', toolName: 'missing', args: {} },
+      { type: 'tool-result', toolName: 'missing', result: { error: 'Tool "missing" not found.' } },
+      { type: 'tool-result', toolName: 'works', result: { error: 'Tool "works" arguments were not valid JSON.' } },
+    ]);
   });
 });
 
