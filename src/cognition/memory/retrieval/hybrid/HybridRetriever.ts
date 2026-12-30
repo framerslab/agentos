@@ -33,6 +33,7 @@ import type {
   ScoredMemoryTrace,
 } from '../../core/types.js';
 import type { PADState } from '../../core/config.js';
+import type { ScoringWeights } from '../../core/decay/RetrievalPriorityScorer.js';
 import type { FactStore } from '../fact-graph/FactStore.js';
 import type { Fact } from '../fact-graph/types.js';
 import { PREDICATE_SCHEMA, hashPredicate, hashSubject } from '../fact-graph/canonicalization.js';
@@ -205,6 +206,22 @@ export interface HybridRetrieveOptions {
    * resolves to `isHistoricalPriorQuery(query)`.
    */
   includeSuperseded?: boolean;
+  /** Optional 6-signal retrieval weight overrides forwarded to dense `query` and sparse `scoreForRecall`. */
+  scoringWeights?: Partial<ScoringWeights>;
+  /**
+   * Disable emotional congruence bias during cognitive scoring. When omitted,
+   * defaults to `true` when `mood.valence === 0 && mood.arousal === 0 && mood.dominance === 0`.
+   */
+  neutralMood?: boolean;
+  /**
+   * Normalize unreranked `retrievalScore` values against the highest-ranked returned
+   * RRF candidate in `[0, 1]` (monotonically non-increasing) so sparse-only BM25 hits
+   * are not starved by `vectorSimilarity = 0` downstream score floors.
+   * When `false` (default), `retrievalScore` preserves each trace's 6-signal cognitive
+   * score untouched while `rrfScore` records the normalized `[0, 1]` RRF score.
+   * @default false
+   */
+  normalizeUnrerankedScores?: boolean;
 }
 
 /** Diagnostics reported for sparse-only BM25 hydration and reserve placement. */
@@ -275,7 +292,11 @@ interface StoreLookupAccess {
   scoreForRecall?: (
     traces: readonly MemoryTrace[],
     currentMood: PADState,
-    opts?: { now?: number },
+    opts?: {
+      now?: number;
+      neutralMood?: boolean;
+      scoringWeights?: Partial<ScoringWeights>;
+    },
   ) => ScoredMemoryTrace[];
 }
 
@@ -470,6 +491,7 @@ function collectValidRerankScores(
 function cloneScoredTrace(trace: ScoredMemoryTrace): ScoredMemoryTrace {
   return {
     ...trace,
+    ...(trace.rrfScore !== undefined ? { rrfScore: trace.rrfScore } : {}),
     scoreBreakdown: { ...trace.scoreBreakdown },
   };
 }
@@ -691,9 +713,17 @@ export class HybridRetriever {
     // Step 1: Raw fast retrieval (0 LLM calls). BM25 always runs on the raw query.
     const factGraphTraces = this.factStore ? this.buildFactGraphTraces(query, scope) : [];
 
+    const resolvedNeutralMood =
+      options.neutralMood ??
+      (mood.valence === 0 && mood.arousal === 0 && mood.dominance === 0);
+
     const denseQueryOpts: CognitiveRetrievalOptions & { includeSuperseded?: boolean } = {
       topK: overFetchTopK,
       scopes: [scope],
+      neutralMood: resolvedNeutralMood,
+      ...(options.scoringWeights !== undefined
+        ? { scoringWeights: options.scoringWeights }
+        : {}),
       ...(options.at !== undefined ? { at: options.at } : {}),
       ...(options.includeSuperseded !== undefined || includeSuperseded
         ? { includeSuperseded }
@@ -910,7 +940,13 @@ export class HybridRetriever {
             this.memoryStore,
             eligibleRaw,
             mood,
-            options.at !== undefined ? { now: options.at } : {},
+            {
+              neutralMood: resolvedNeutralMood,
+              ...(options.scoringWeights !== undefined
+                ? { scoringWeights: options.scoringWeights }
+                : {}),
+              ...(options.at !== undefined ? { now: options.at } : {}),
+            },
           );
           const scoredById = new Map(scored.map((s) => [s.id, cloneScoredTrace(s)]));
           for (const raw of eligibleRaw) {
@@ -1177,7 +1213,12 @@ export class HybridRetriever {
       orderedAll = [...rerankWindow, ...unrerankedTail];
       stageIds.reranked = orderedAll.map((t) => t.id);
     } else {
-      orderedAll = this.buildUnrerankedOrder(factGraphTraces, merged, candidateById);
+      orderedAll = this.buildUnrerankedOrder(
+        factGraphTraces,
+        merged,
+        candidateById,
+        options.normalizeUnrerankedScores === true,
+      );
     }
 
     const truncated = orderedAll.slice(0, recallTopK);
@@ -1345,21 +1386,52 @@ export class HybridRetriever {
     factGraphTraces: readonly ScoredMemoryTrace[],
     merged: ReadonlyArray<{ id: string; score: number }>,
     candidateById: ReadonlyMap<string, ScoredMemoryTrace>,
+    normalizeScores = false,
   ): ScoredMemoryTrace[] {
     const seen = new Set<string>();
     const out: ScoredMemoryTrace[] = [];
+    let prevScore = 1;
     for (const fg of factGraphTraces) {
       if (!seen.has(fg.id)) {
         seen.add(fg.id);
-        out.push(cloneScoredTrace(fg));
+        const cloned = cloneScoredTrace(fg);
+        if (normalizeScores) {
+          cloned.retrievalScore = Math.max(0, Math.min(1, cloned.retrievalScore ?? 1));
+          prevScore = Math.min(prevScore, cloned.retrievalScore);
+        }
+        out.push(cloned);
       }
     }
+    // Derive the normalization denominator from the first `merged` entry that actually
+    // exists in `candidateById` (and was not already emitted as a synthetic fact-graph
+    // trace), so unhydrated or ineligible head entries in `merged` never understate the
+    // best returned candidate below 1.0.
+    const bestRrf =
+      merged.find((m) => !seen.has(m.id) && candidateById.has(m.id))?.score ?? 0;
+
     for (const m of merged) {
       if (seen.has(m.id)) continue;
       const trace = candidateById.get(m.id);
       if (trace) {
         seen.add(trace.id);
-        out.push(trace);
+        const cloned = cloneScoredTrace(trace);
+        const normRrf = bestRrf > 0 ? Math.max(0, Math.min(1, m.score / bestRrf)) : 0;
+        cloned.rrfScore = normRrf;
+        if (normalizeScores) {
+          // Opt-in unreranked score normalization prevents hydrated sparse-only BM25 hits
+          // (whose cognitive `vectorSimilarity = 0` produces low raw scores) from being
+          // filtered out by downstream score floors:
+          // - `'rrf-normalized'` stamps pure `normRrf` in [0, 1];
+          // - `'cognitive'` lifts via `max(cognitiveScore, normRrf)` and clamps to `prevScore`
+          //   so `retrievalScore` remains monotonically non-increasing in [0, 1] along RRF order.
+          const rawScore =
+            this.rerankBlendBase === 'rrf-normalized'
+              ? normRrf
+              : Math.max(cloned.retrievalScore ?? 0, normRrf);
+          cloned.retrievalScore = Math.min(prevScore, Math.max(0, Math.min(1, rawScore)));
+          prevScore = cloned.retrievalScore;
+        }
+        out.push(cloned);
       }
     }
     return out;

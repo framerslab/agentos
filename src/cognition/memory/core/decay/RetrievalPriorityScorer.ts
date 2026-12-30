@@ -45,6 +45,22 @@ export const DEFAULT_SCORING_WEIGHTS: ScoringWeights = {
   importance: 0.05,
 };
 
+/**
+ * Retrieval weights tuned for neutral-mood and multi-session conversational
+ * fact recall. Elevates vector similarity (`0.78`) and zeros emotional
+ * congruence (`0.0`) so punctuation or emotional-keyword boosts in
+ * `encodingStrength` do not outrank calm declarative factual statements with
+ * higher semantic similarity.
+ */
+export const FACTUAL_SCORING_WEIGHTS: ScoringWeights = {
+  similarity: 0.78,
+  strength: 0.08,
+  recency: 0.04,
+  emotionalCongruence: 0.0,
+  graphActivation: 0.05,
+  importance: 0.05,
+};
+
 // ---------------------------------------------------------------------------
 // Individual score components
 // ---------------------------------------------------------------------------

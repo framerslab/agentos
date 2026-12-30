@@ -44,7 +44,11 @@ import {
 } from './core/encoding/ContentFeatureDetector.js';
 import { computeCurrentStrength } from './core/decay/DecayModel.js';
 import { eventTimeOf } from './core/eventTime.js';
-import { MemoryStore, mindFilingRefusal } from './retrieval/store/MemoryStore.js';
+import {
+  MemoryStore,
+  isUsableEmbedding,
+  mindFilingRefusal,
+} from './retrieval/store/MemoryStore.js';
 import {
   MEMORY_RECALL_CAPTURE_VERSION,
   candidatesFrom,
@@ -157,6 +161,83 @@ interface GuardrailSearchOptions {
   now?: number;
 }
 
+/** Per-trace options accepted by {@link ICognitiveMemoryManager.encode} and {@link EncodeBatchItem.options}. */
+export type EncodeOptions = ExtractionCallOptions & {
+  type?: MemoryType;
+  scope?: MemoryScope;
+  scopeId?: string;
+  sourceType?: MemoryTrace['provenance']['sourceType'];
+  contentSentiment?: number;
+  /** Keep this trace as an episode only, even if the caller requested a fact. */
+  quarantinedFromSemanticPromotion?: boolean;
+  /** The verdict and speaker classification contain no turn text. */
+  premiseGuardVerdict?: import('../../safety/guardrails/builtin/PremiseContradictionGuardrail.js').PremiseGuardVerdict;
+  speakerProvenance?: 'user_asserted' | 'agreed';
+  confidence?: number;
+  tags?: string[];
+  entities?: string[];
+  /** {@link MemoryTrace.turnUserId}: set on a trace a turn with no learner files for a second user. */
+  turnUserId?: string;
+  /**
+   * {@link MemoryTrace.filing}: set on a trace a souled agent's mind files for a turn. A manager configured with
+   * `rows: 'mind'` files a `conversation` trace that carries one, under the conversation key of its subject
+   * (`scopeId`), and rejects any other before its text reaches the feature detector or the embedding model.
+   *
+   * @internal
+   */
+  filing?: MemoryTrace['filing'];
+  /**
+   * When encoding a subjective trace from `PerspectiveObserver`
+   * (`@framers/agentos/memory/pipeline/observation/PerspectiveObserver`),
+   * thread the source-event identifiers through so the resulting
+   * {@link MemoryTrace} carries the `MechanismMetadata` fields that
+   * `applyReconsolidation` reads at retrieval time.
+   */
+  perspectiveSource?: { eventId: string; eventHash: string };
+  /**
+   * When the input was said, in Unix milliseconds; unset is `Date.now()`. A host that files a past conversation
+   * (an import, a migration, a replay) passes each turn's own time. The trace's `createdAt`,
+   * `provenance.sourceTimestamp` and first `lastAccessedAt` take it, and the memory graph's node its
+   * `createdAt`; `updatedAt` stays the wall clock, as does every other clock the write reads (working memory,
+   * the mechanisms, durability stamps). Consolidation's decay sweep and the mechanisms that age a trace (temporal
+   * gist, involuntary recall, feeling-of-knowing) compare the wall clock with the `createdAt` or `lastAccessedAt`
+   * this sets, so a trace filed at a past time is that old to them, and is pruned or gisted at their next run
+   * unless a recall with no `at` reaches it first. A store opened afresh over the Brain loads its 1,000 traces
+   * newest by `createdAt`, so after a restart a past-dated trace loads only while it is among them; a host filing
+   * past conversations calls `getStore().hydrateScope(scope, scopeId)` for the scopes it serves. A value that is
+   * not a finite number is refused with a `TypeError` naming `at`, and one that is not a whole number of
+   * milliseconds, is at or before the epoch, or lies more than a day after the wall clock with a `RangeError`
+   * naming it, before anything is filed.
+   */
+  at?: number;
+  /** Optional clamped [0.85, 1.35] relational salience multiplier supplied by RelationshipEngine. */
+  relationshipSalience?: number;
+};
+
+/** One item passed to {@link ICognitiveMemoryManager.encodeBatch}. */
+export interface EncodeBatchItem {
+  input: string;
+  mood?: PADState;
+  gmiMood?: string;
+  options?: EncodeOptions;
+}
+
+/** Batch execution options for {@link ICognitiveMemoryManager.encodeBatch}. */
+export interface EncodeBatchOptions {
+  /** Maximum texts embedded per `embeddingManager.generateEmbeddings` call. @default 64 */
+  batchSize?: number;
+  /**
+   * Skip recording redundant episodic memory copies in `knowledgeGraph` and `IMemoryGraph`
+   * when `enableGraphActivation` is false. @default false
+   */
+  skipGraphCopy?: boolean;
+  /**
+   * Skip enqueuing background async fact-supersession scans during bulk historical loads.
+   * @default false
+   */
+  skipAsyncSupersession?: boolean;
+}
+
 export interface ICognitiveMemoryManager {
   /** Read exact words for premise verification without triggering ordinary recall side effects. */
   searchExactWordsForGuardrail?(query: string, options: GuardrailSearchOptions): Promise<MemoryTrace[]>;
@@ -178,58 +259,18 @@ export interface ICognitiveMemoryManager {
     input: string,
     mood: PADState,
     gmiMood: string,
-    options?: ExtractionCallOptions & {
-      type?: MemoryType;
-      scope?: MemoryScope;
-      scopeId?: string;
-      sourceType?: MemoryTrace['provenance']['sourceType'];
-      contentSentiment?: number;
-      /** Keep this trace as an episode only, even if the caller requested a fact. */
-      quarantinedFromSemanticPromotion?: boolean;
-      /** The verdict and speaker classification contain no turn text. */
-      premiseGuardVerdict?: import('../../safety/guardrails/builtin/PremiseContradictionGuardrail.js').PremiseGuardVerdict;
-      speakerProvenance?: 'user_asserted' | 'agreed';
-      confidence?: number;
-      tags?: string[];
-      entities?: string[];
-      /** {@link MemoryTrace.turnUserId}: set on a trace a turn with no learner files for a second user. */
-      turnUserId?: string;
-      /**
-       * {@link MemoryTrace.filing}: set on a trace a souled agent's mind files for a turn. A manager configured with
-       * `rows: 'mind'` files a `conversation` trace that carries one, under the conversation key of its subject
-       * (`scopeId`), and rejects any other before its text reaches the feature detector or the embedding model.
-       *
-       * @internal
-       */
-      filing?: MemoryTrace['filing'];
-      /**
-       * When encoding a subjective trace from `PerspectiveObserver`
-       * (`@framers/agentos/memory/pipeline/observation/PerspectiveObserver`),
-       * thread the source-event identifiers through so the resulting
-       * {@link MemoryTrace} carries the `MechanismMetadata` fields that
-       * `applyReconsolidation` reads at retrieval time.
-       */
-      perspectiveSource?: { eventId: string; eventHash: string };
-      /**
-       * When the input was said, in Unix milliseconds; unset is `Date.now()`. A host that files a past conversation
-       * (an import, a migration, a replay) passes each turn's own time. The trace's `createdAt`,
-       * `provenance.sourceTimestamp` and first `lastAccessedAt` take it, and the memory graph's node its
-       * `createdAt`; `updatedAt` stays the wall clock, as does every other clock the write reads (working memory,
-       * the mechanisms, durability stamps). Consolidation's decay sweep and the mechanisms that age a trace (temporal
-       * gist, involuntary recall, feeling-of-knowing) compare the wall clock with the `createdAt` or `lastAccessedAt`
-       * this sets, so a trace filed at a past time is that old to them, and is pruned or gisted at their next run
-       * unless a recall with no `at` reaches it first. A store opened afresh over the Brain loads its 1,000 traces
-       * newest by `createdAt`, so after a restart a past-dated trace loads only while it is among them; a host filing
-       * past conversations calls `getStore().hydrateScope(scope, scopeId)` for the scopes it serves. A value that is
-       * not a finite number is refused with a `TypeError` naming `at`, and one that is not a whole number of
-       * milliseconds, is at or before the epoch, or lies more than a day after the wall clock with a `RangeError`
-       * naming it, before anything is filed.
-       */
-      at?: number;
-      /** Optional clamped [0.85, 1.35] relational salience multiplier supplied by RelationshipEngine. */
-      relationshipSalience?: number;
-    }
+    options?: EncodeOptions
   ): Promise<MemoryTrace>;
+
+  /**
+   * Encode a batch of inputs into long-term memory traces in bulk, pre-computing
+   * embeddings in `batchSize` chunks (default `64`) at most once per unique text
+   * and committing vector and durable SQL rows in a single batched write.
+   */
+  encodeBatch?(
+    items: readonly EncodeBatchItem[],
+    batchOptions?: EncodeBatchOptions,
+  ): Promise<MemoryTrace[]>;
 
   /** Retrieve relevant memories for a query. Called before prompt construction. */
   retrieve(
@@ -459,9 +500,6 @@ export interface ICognitiveMemoryManager {
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
-
-/** The options of {@link ICognitiveMemoryManager.encode}. */
-type EncodeOptions = NonNullable<Parameters<ICognitiveMemoryManager['encode']>[3]>;
 
 /**
  * Generate a globally unique trace ID.
@@ -912,8 +950,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   forSession(): ICognitiveMemoryManager {
     this.ensureInitialized();
     const workingMemory = this.createWorkingMemory(this.config);
-    const own: Pick<ICognitiveMemoryManager, 'encode' | 'retrieve' | 'assembleForPrompt' | 'getWorkingMemory' | 'shutdown'> = {
+    const own: Pick<ICognitiveMemoryManager, 'encode' | 'encodeBatch' | 'retrieve' | 'assembleForPrompt' | 'getWorkingMemory' | 'shutdown'> = {
       encode: (input, mood, gmiMood, options) => this.encodeInto(workingMemory, input, mood, gmiMood, options),
+      encodeBatch: (items, batchOptions) => this.encodeBatchInto(workingMemory, items, batchOptions),
       retrieve: (query, mood, options) => this.retrieveWith(workingMemory, query, mood, options),
       assembleForPrompt: (query, tokenBudget, mood, options) => this.assembleWith(own.retrieve, query, tokenBudget, mood, options),
       getWorkingMemory: () => workingMemory,
@@ -958,6 +997,13 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     options: EncodeOptions = {}
   ): Promise<MemoryTrace> {
     return this.encodeInto(this.workingMemory, input, mood, gmiMood, options);
+  }
+
+  async encodeBatch(
+    items: readonly EncodeBatchItem[],
+    batchOptions: EncodeBatchOptions = {},
+  ): Promise<MemoryTrace[]> {
+    return this.encodeBatchInto(this.workingMemory, items, batchOptions);
   }
 
   /**
@@ -1185,6 +1231,286 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
 
     return trace;
+  }
+
+  /** {@link encodeBatch}, focusing only the tail `workingMemory` capacity traces into `workingMemory`. */
+  private async encodeBatchInto(
+    workingMemory: CognitiveWorkingMemory,
+    items: readonly EncodeBatchItem[],
+    batchOptions: EncodeBatchOptions = {},
+  ): Promise<MemoryTrace[]> {
+    this.ensureInitialized();
+    if (items.length === 0) return [];
+
+    const rawBatchSize = batchOptions.batchSize;
+    const batchSize =
+      typeof rawBatchSize === 'number' && Number.isFinite(rawBatchSize) && rawBatchSize >= 1
+        ? Math.floor(rawBatchSize)
+        : 64;
+
+    // Up-front validation of `at` and `rows === 'mind'` across every item before any model or DB call.
+    const parsedTimes: Array<number | undefined> = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const options = items[i].options ?? {};
+      parsedTimes[i] = eventTimeOf(options.at, 'CognitiveMemoryManager.encodeBatch');
+      if (this.config.rows === 'mind') {
+        const refused = mindFilingRefusal(
+          options.scope ?? 'user',
+          options.scopeId ?? this.config.agentId,
+          options.filing,
+        );
+        if (refused) throw new Error(`CognitiveMemoryManager.encodeBatch: ${refused}`);
+      }
+    }
+
+    const now = Date.now();
+    const encodingConfig = { ...DEFAULT_ENCODING_CONFIG, ...this.config.encoding };
+    const defaultMood: PADState =
+      typeof this.config.moodProvider === 'function'
+        ? this.config.moodProvider()
+        : { valence: 0, arousal: 0, dominance: 0 };
+
+    // Detect content features once per unique text across the batch (reusing preparedFeatures when present).
+    const featuresByText = new Map<string, ContentFeatures>();
+    const uncachedFeatureTexts: string[] = [];
+    for (const item of items) {
+      if (featuresByText.has(item.input)) continue;
+      const prepared = this.preparedFeatures.get(item.input)?.features;
+      if (prepared) {
+        featuresByText.set(item.input, prepared);
+      } else {
+        featuresByText.set(item.input, undefined as unknown as ContentFeatures);
+        uncachedFeatureTexts.push(item.input);
+      }
+    }
+    for (let offset = 0; offset < uncachedFeatureTexts.length; offset += batchSize) {
+      const slice = uncachedFeatureTexts.slice(offset, offset + batchSize);
+      const detected = await Promise.all(slice.map((text) => this.featureDetector.detect(text)));
+      for (let i = 0; i < slice.length; i++) {
+        featuresByText.set(slice[i], detected[i]);
+      }
+    }
+
+    const traces: MemoryTrace[] = new Array(items.length);
+    const quarantinedFlags: boolean[] = new Array(items.length);
+    const initialStrengths: number[] = new Array(items.length);
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const options = item.options ?? {};
+      const mood = item.mood ?? defaultMood;
+      const gmiMood = item.gmiMood ?? 'neutral';
+      const filedAt = parsedTimes[i] ?? now;
+      const features = featuresByText.get(item.input)!;
+
+      const encoding = computeEncodingStrength(
+        mood,
+        this.config.traits,
+        features,
+        options.contentSentiment ?? 0,
+        encodingConfig,
+        options.relationshipSalience,
+      );
+      const emotionalContext = buildEmotionalContext(mood, gmiMood, options.contentSentiment);
+      const resolvedEntities =
+        options.entities !== undefined
+          ? options.entities
+          : this.config.enableGraphActivation
+            ? extractEntities(item.input)
+            : [];
+
+      const resolvedSourceType = options.sourceType ?? 'user_statement';
+      const quarantined =
+        options.quarantinedFromSemanticPromotion === true ||
+        isQuarantinedFromSemanticPromotion(options);
+      const tags = options.tags ?? [];
+
+      const trace: MemoryTrace = {
+        id: generateTraceId(),
+        type: quarantined ? 'episodic' : options.type ?? 'episodic',
+        scope: options.scope ?? 'user',
+        scopeId: options.scopeId ?? this.config.agentId,
+        content: item.input,
+        entities: resolvedEntities,
+        tags:
+          quarantined && !tags.includes(PREMISE_QUARANTINE_TAG)
+            ? [...tags, PREMISE_QUARANTINE_TAG]
+            : tags,
+        provenance: {
+          sourceType: resolvedSourceType,
+          sourceTimestamp: filedAt,
+          confidence: quarantined
+            ? Math.min(options.confidence ?? 0.25, 0.35)
+            : (options.confidence ?? 0.8),
+          verificationCount: 0,
+        },
+        policy: {
+          ...DEFAULT_TRUST_POLICY_BY_SOURCE[resolvedSourceType],
+          ...(quarantined ? { usableForAuthorization: false, usableForFactClaim: false } : {}),
+        },
+        emotionalContext,
+        encodingStrength: encoding.initialStrength,
+        stability: encoding.stability,
+        retrievalCount: 0,
+        lastAccessedAt: filedAt,
+        accessCount: 0,
+        reinforcementInterval: 3_600_000,
+        associatedTraceIds: [],
+        createdAt: filedAt,
+        updatedAt: now,
+        isActive: true,
+      };
+
+      if (quarantined || options.speakerProvenance) {
+        trace.structuredData = {
+          premiseGuard: {
+            quarantinedFromSemanticPromotion: quarantined,
+            ...(options.premiseGuardVerdict ? { verdict: options.premiseGuardVerdict } : {}),
+            ...(options.speakerProvenance ? { speakerProvenance: options.speakerProvenance } : {}),
+          },
+        };
+      }
+      if (options.turnUserId) trace.turnUserId = options.turnUserId;
+      if (options.filing) {
+        trace.filing = { ...options.filing, subject: { ...options.filing.subject } };
+      }
+      if (options.perspectiveSource) {
+        trace.structuredData = {
+          ...(trace.structuredData ?? {}),
+          mechanismMetadata: {
+            ...(((trace.structuredData ?? {}) as Record<string, unknown>).mechanismMetadata ?? {}),
+            perspectiveEncoded: true,
+            perspectiveSourceEventId: options.perspectiveSource.eventId,
+            perspectiveSourceHash: options.perspectiveSource.eventHash,
+          },
+        };
+      }
+
+      traces[i] = trace;
+      quarantinedFlags[i] = quarantined;
+      initialStrengths[i] = encoding.initialStrength;
+    }
+
+    // Pre-embed uncached unique texts in `batchSize` slices and hold prepared embeddings across
+    // both `mechanismsEngine.onEncoding` and `store.storeBatch` so embeddings are generated at most ONCE.
+    const releases: Array<() => void> = [];
+    try {
+      const textsToEmbed: string[] = [];
+      const seenTexts = new Set<string>();
+      for (const trace of traces) {
+        if (seenTexts.has(trace.content)) continue;
+        seenTexts.add(trace.content);
+        if (!this.store.preparedEmbeddingOf(trace.content)) {
+          textsToEmbed.push(trace.content);
+        }
+      }
+
+      for (let offset = 0; offset < textsToEmbed.length; offset += batchSize) {
+        const chunkTexts = textsToEmbed.slice(offset, offset + batchSize);
+        const response = await this.config.embeddingManager.generateEmbeddings({
+          texts: chunkTexts,
+        });
+        const returned = response?.embeddings ?? [];
+        for (let i = 0; i < chunkTexts.length; i++) {
+          const emb = returned[i];
+          if (!isUsableEmbedding(emb)) {
+            const failingTrace = traces.find((t) => t.content === chunkTexts[i]);
+            throw new Error(
+              `CognitiveMemoryManager.encodeBatch: refusing to persist an empty embedding vector for trace ${failingTrace?.id ?? 'unknown'} ` +
+                `(the embedding manager returned no vector for its content); a zero-vector would corrupt recall.`,
+            );
+          }
+          releases.push(this.store.holdPreparedEmbedding(chunkTexts[i], emb));
+        }
+      }
+
+      if (this.mechanismsEngine) {
+        for (let i = 0; i < traces.length; i++) {
+          if (quarantinedFlags[i]) continue;
+          try {
+            const emb = this.store.preparedEmbeddingOf(traces[i].content);
+            if (emb) {
+              this.mechanismsEngine.onEncoding(traces[i], emb);
+            }
+          } catch {
+            // Non-critical — schema encoding is best-effort
+          }
+        }
+      }
+
+      await this.store.storeBatch(traces, {
+        batchSize,
+        skipGraphCopy: batchOptions.skipGraphCopy,
+      });
+    } finally {
+      for (const release of releases) release();
+    }
+
+    // Focus only the tail working-memory capacity traces to avoid wasted intermediate slot evictions.
+    const wmCapacity =
+      typeof workingMemory.getCapacity === 'function' ? workingMemory.getCapacity() : 7;
+    const focusStart = Math.max(0, traces.length - wmCapacity);
+    for (let i = focusStart; i < traces.length; i++) {
+      await workingMemory.focus(traces[i].id, initialStrengths[i]);
+    }
+
+    const shouldAddGraphNode =
+      Boolean(this.graph) &&
+      !(batchOptions.skipGraphCopy === true && !this.config.enableGraphActivation);
+    const shouldEnqueueSupersession = batchOptions.skipAsyncSupersession !== true;
+
+    for (let i = 0; i < traces.length; i++) {
+      if (quarantinedFlags[i]) continue;
+      const trace = traces[i];
+
+      if (shouldAddGraphNode) {
+        await this.graph!.addNode(trace.id, {
+          type: trace.type,
+          scope: trace.scope,
+          scopeId: trace.scopeId,
+          strength: trace.encodingStrength,
+          createdAt: trace.createdAt,
+        });
+      }
+
+      this.graphRag?.enqueue(trace);
+
+      if (shouldEnqueueSupersession) {
+        const resolvedSourceType = trace.provenance.sourceType;
+        const isAssistantReply =
+          resolvedSourceType === 'agent_inference' &&
+          Array.isArray(trace.tags) &&
+          trace.tags.includes('assistant');
+        if (
+          !isAssistantReply &&
+          (resolvedSourceType === 'user_statement' ||
+            resolvedSourceType === 'fact_graph' ||
+            trace.type === 'semantic')
+        ) {
+          this.asyncSupersession?.enqueue(trace);
+        }
+      }
+
+      if (
+        this.typedNetworkExtractAtEncode &&
+        this.typedNetworkObserver &&
+        this.typedNetworkStore
+      ) {
+        try {
+          const facts = await this.typedNetworkObserver.extract(trace.content, trace.id);
+          for (const fact of facts) {
+            this.typedNetworkStore.addFact(fact);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(
+            `[CognitiveMemoryManager.encodeBatch typed-network extraction failed] ${msg}\n`,
+          );
+        }
+      }
+    }
+
+    return traces;
   }
 
   // =========================================================================

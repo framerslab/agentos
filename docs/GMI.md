@@ -36,6 +36,36 @@ Reusable without a GMI: the eight memory mechanisms, the observer and reflector 
 
 The [GMI versus agent() Study](./evaluation/GMI_VS_AGENT.md) measures whether these additions improve companion conversation, against `agent()` and a bare model loop.
 
+## Inbound and Outbound Turn Pipeline
+
+A configured GMI turn spans up to four inbound preparation stages into the session core and four outbound execution and commit stages. Guardrails (`02`, `07`), long-term memory recall and durable filing (`04`, memory commit in `08`), and tool or agency rounds (`05`) run when enabled on the active runtime or GMI options; an unconfigured `AgentOS` instance without a `cognitiveMemoryFactory` or a `'light'` `gmi()` without `memory` skips cognitive recall and storage.
+
+```mermaid
+flowchart LR
+  s01["01 Channel Ingress (37 Adapters)"] --> s02["02 Input Guardrails and PII (optional)"]
+  s02 --> s03["03 SOUL.md and PAD Mood"]
+  s03 --> s04["04 Hybrid SQLite/Postgres Recall (optional)"]
+  s04 --> core["GMI Session Core"]
+  core --> s05["05 Tool Forge and Agency (optional)"]
+  s05 --> s06["06 15-Provider LLM Stream"]
+  s06 --> s07["07 PremiseGuard and Stream Redactor (optional)"]
+  s07 --> s08["08 Verified Egress and Memory Commit"]
+```
+
+| Stage | Phase | Responsibility | Key modules |
+|---|---|---|---|
+| **01 Channel Ingress** | Inbound | Normalizes messages from 37 channel adapters or direct SDK calls and verifies session ownership before any guard or model reads the transcript | [`AgentOS.ts`](https://github.com/framerslab/agentos/blob/master/src/api/AgentOS.ts), [`TurnExecutionPipeline.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/TurnExecutionPipeline.ts) |
+| **02 Input Guardrails & PII** *(when configured)* | Inbound | Evaluates `GUARDS.md` policies, prompt-injection filters, and reversible PII redaction on the user turn before prompt assembly | [`guardsPolicy.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/guardsPolicy.ts), [`ParallelGuardrailDispatcher.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/ParallelGuardrailDispatcher.ts), [`standalonePiiGuard.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/standalonePiiGuard.ts) |
+| **03 SOUL.md & PAD Mood** | Inbound | Resolves persona instructions, HEXACO traits, per-session overlays, and the Pleasure-Arousal-Dominance (PAD) mood state | [`GMI.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/GMI.ts), [`SentimentTracker.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/SentimentTracker.ts) |
+| **04 Hybrid SQLite/Postgres Recall** *(when cognitive memory is enabled)* | Inbound | Runs dense vector search, BM25 / FTS5 lexical search, graph spreading activation, and tiered reranking within the turn's token budget. A zero PAD mood resolves `neutralMood: true` automatically; callers opt into similarity-weighted factual scoring via `scoringWeights: FACTUAL_SCORING_WEIGHTS` | [`CognitiveMemoryManager.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/CognitiveMemoryManager.ts), [`HybridRetriever.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/hybrid/HybridRetriever.ts) |
+| **GMI Session Core** | Core | Combines the fixed persona prefix, assembled memory block (when present), bounded session history window, and active tool definitions for the turn loop | [`PromptEngine.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/PromptEngine.ts), [`gmiSession.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/gmiSession.ts) |
+| **05 Tool Forge & Agency** *(when tools or agencies are registered)* | Outbound | Dispatches capability discovery, typed tool execution, human-in-the-loop gates, and multi-agent `agency()` delegation rounds | [`ToolOrchestrator.ts`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolOrchestrator.ts), [`agency.ts`](https://github.com/framerslab/agentos/blob/master/src/api/agency.ts) |
+| **06 15-Provider LLM Stream** | Outbound | Streams completions across 15 model providers with pre-output hop fallback and Zod-validated structured JSON repair | [`AIModelProviderManager.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/AIModelProviderManager.ts), [`generateObject.ts`](https://github.com/framerslab/agentos/blob/master/src/api/generateObject.ts) |
+| **07 PremiseGuard & Stream Redactor** *(when configured)* | Outbound | Checks assistant drafts against stored conversational facts (`PremiseContradictionGuardrail`) and redacts sensitive tokens in flight | [`PremiseContradictionGuardrail.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/builtin/PremiseContradictionGuardrail.ts), [`standalonePremiseGuard.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/guardrails/standalonePremiseGuard.ts) |
+| **08 Verified Egress & Memory Commit** | Outbound | Delivers verified output chunks, records session transcript deltas, and (when cognitive memory is enabled) files turn traces into durable SQLite or PostgreSQL storage | [`CognitiveMemoryBridge.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/CognitiveMemoryBridge.ts), [`MemoryStore.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/MemoryStore.ts) |
+
+When cognitive memory is enabled, live conversational turns commit one exchange at Stage 08 through `encode()`. When importing multi-session transcripts, migrations, or evaluation corpora offline, call `CognitiveMemoryManager.encodeBatch()` (backed by `MemoryStore.storeBatch()` and optional `chunkConversationExchanges()` turn grouping) so embeddings are generated in batched requests outside the database transaction and durable rows plus targeted full-text index entries commit together.
+
 ## Getting a GMI
 
 ```typescript

@@ -123,6 +123,7 @@ export {
   computeRecencyBoost,
   computeEmotionalCongruence,
   DEFAULT_SCORING_WEIGHTS,
+  FACTUAL_SCORING_WEIGHTS,
 } from './core/decay/RetrievalPriorityScorer.js';
 export type {
   ScoringWeights,
@@ -166,6 +167,7 @@ export type {
   MemoryStoreTraceEvent,
   ApplySupersessionOptions,
   ApplySupersessionResult,
+  StoreBatchOptions,
 } from './retrieval/store/MemoryStore.js';
 
 // --- SQLite Storage ---
@@ -235,6 +237,12 @@ export type {
   SessionSummarizerOptions,
   SummarizerStats,
 } from './ingest/SessionSummarizer.js';
+export { chunkConversationExchanges } from './ingest/chunkConversationExchanges.js';
+export type {
+  ConversationExchangeTurn,
+  ChunkConversationExchangesOptions,
+  ConversationExchangeChunk,
+} from './ingest/chunkConversationExchanges.js';
 
 // --- Session-Level Hierarchical Retrieval (Step 2) ---
 // Two-stage retriever (xMemory / TACITREE pattern, session-granularity
@@ -479,7 +487,14 @@ export type {
 } from './extraction/policy.js';
 
 export { CognitiveMemoryManager } from './CognitiveMemoryManager.js';
-export type { ICognitiveMemoryManager, FlushReflectionResult, MemoryDeletion } from './CognitiveMemoryManager.js';
+export type {
+  ICognitiveMemoryManager,
+  EncodeOptions,
+  EncodeBatchItem,
+  EncodeBatchOptions,
+  FlushReflectionResult,
+  MemoryDeletion,
+} from './CognitiveMemoryManager.js';
 
 // ---------------------------------------------------------------------------
 // Cognitive Mechanisms (optional)
