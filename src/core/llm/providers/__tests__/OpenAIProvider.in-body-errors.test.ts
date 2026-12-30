@@ -27,6 +27,8 @@ const failedChoice = (content: string) => ({ index: 0, finish_reason: 'error', e
 const NO_ERROR: Array<[string, unknown]> = [['null', null], ['an empty object', {}], ['empty fields', { message: '', type: null, code: null }]];
 /** MiniMax's report on its own API, which comes with a 200 and no choices. */
 const MINIMAX_LIMIT = { id: 'mm-1', choices: null, base_resp: { status_code: 2056, status_msg: 'usage limit exceeded' } };
+/** MiniMax's report on a call that went well, as a number or as digits. */
+const MINIMAX_FINE: Array<[string, unknown]> = [['0', { status_code: 0, status_msg: '' }], ['"0"', { status_code: '0', status_msg: 'success' }]];
 
 /** A 200 whose body streams these events and then ends. */
 function streamOf(...events: unknown[]): Response {
@@ -147,6 +149,18 @@ describe('an error event in a chat stream', () => {
     expect(thrown).toMatchObject({ code: 'CHAT_ERROR_IN_BODY', httpStatus: 502, message: 'MiniMax error 2056: usage limit exceeded' });
   });
 
+  it.each(MINIMAX_FINE)("is no failure when MiniMax's own report says %s", async (_code, base_resp) => {
+    const provider = new MiniMaxProvider();
+    await provider.initialize({ apiKey: 'test-key' });
+    answer = () => streamOf({ ...text('Whole.'), base_resp }, { ...FINISH, base_resp }, DONE);
+
+    const { chunks, thrown } = await read(provider.generateCompletionStream('MiniMax-M4', messages, {}));
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Whole.');
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+  });
+
   it('takes nothing from an answer that had finished', async () => {
     answer = () => streamOf(text('Whole.'), FINISH, SERVER_ERROR, DONE);
     const { chunks, thrown } = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
@@ -228,6 +242,22 @@ describe('a chat stream whose body stops', () => {
     const { chunks, thrown } = await read(provider.generateCompletionStream('deepseek/deepseek-v4.1-flash-uncensored', messages, {}));
 
     expect(thrown?.details?.usage ?? chunks.at(-1)?.usage).toEqual({ totalTokens: 0, costUSD: 0.0021 });
+  });
+
+  it('counts the cost its headers reported once, when the usage had come before the failure', async () => {
+    const provider = new BF16Provider();
+    await provider.initialize({ apiKey: 'test-key' });
+    const usage = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } };
+    answer = () => {
+      const response = streamOf(ROLE, text('Half'), usage, SERVER_ERROR);
+      response.headers.set('x-bf16-cost-usd', '0.0021');
+      return response;
+    };
+
+    const { chunks } = await read(provider.generateCompletionStream('deepseek/deepseek-v4.1-flash-uncensored', messages, {}));
+
+    expect(chunks.filter((chunk) => chunk.usage?.costUSD !== undefined).map((chunk) => chunk.usage?.costUSD)).toEqual([0.0021]);
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, error: { type: 'stream_error' } });
   });
 
   // A server that leaves out one of the two still ends its answer.

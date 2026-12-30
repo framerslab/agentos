@@ -532,11 +532,9 @@ export class RequestyProvider implements IProvider {
     // ever sending finish_reason. Track whether a final chunk went out so one
     // can be synthesized in that case.
     let finalEmitted = false;
-    // Whether the stream said it was done, whether a chunk held a choice, and
-    // whether any text or tool call has gone out to the caller.
+    // Whether the stream said it was done, and whether a chunk held a choice.
     let done = false;
     let answering = false;
-    let delivered = false;
     // Usage reported before any finish reason, for the final chunk.
     let earlyUsage: ModelUsage | undefined;
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
@@ -555,7 +553,7 @@ export class RequestyProvider implements IProvider {
 
       for await (const rawChunk of untilReadFails(this.parseSseStream(stream), reading)) {
         if (abortSignal?.aborted) {
-          yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
+          yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(earlyUsage ? { usage: earlyUsage } : {}), isFinal: true };
           return;
         }
         if (rawChunk.startsWith('data: ') && rawChunk.substring('data: '.length).trim() === '[DONE]') {
@@ -568,16 +566,12 @@ export class RequestyProvider implements IProvider {
           let apiChunk: RequestyChatCompletionAPIResponse;
           try {
             apiChunk = JSON.parse(jsonData) as RequestyChatCompletionAPIResponse;
-          } catch (error: unknown) {
-            // Do not log or attach the raw payload: it can hold completion
-            // text or tool arguments. Only the length is safe metadata.
-            throw new RequestyProviderError(
-              `Malformed SSE data chunk from Requesty (${jsonData.length} bytes could not be parsed as JSON).`,
-              'STREAM_CHUNK_MALFORMED',
-              undefined,
-              undefined,
-              { payloadLength: jsonData.length, parseError: error instanceof Error ? error.message : String(error) }
-            );
+          } catch {
+            // A line that is no JSON is skipped, as the other providers skip it: a body cut inside a line then ends as
+            // a cut stream, and one cut after its finish reason keeps its answer. Its text is not logged: it can hold
+            // the completion or tool arguments.
+            console.warn(`RequestyProvider: skipped an SSE data line that is not JSON (${jsonData.length} bytes).`);
+            continue;
           }
           // An event can report a failure in place of a piece of the answer. The
           // catch below ends the stream on it; an answer that had finished keeps
@@ -593,7 +587,6 @@ export class RequestyProvider implements IProvider {
           // An event with no choice and no usage (Azure's verdict on the prompt) holds nothing of the answer.
           if (!mapped.isFinal && mapped.choices.length === 0) continue;
           if (mapped.choices.length > 0) answering = true;
-          if (mapped.responseTextDelta || mapped.toolCallsDeltas?.length) delivered = true;
           // Don't break on finish_reason: with stream_options.include_usage,
           // Requesty (like OpenAI) emits a trailing usage-only chunk AFTER
           // the finish_reason chunk and BEFORE [DONE]. Breaking here would
@@ -614,7 +607,7 @@ export class RequestyProvider implements IProvider {
       }
       // The request carries the caller's signal, so an abort fails the body's read.
       if (abortSignal?.aborted && !done) {
-        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
+        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(earlyUsage ? { usage: earlyUsage } : {}), isFinal: true };
         return;
       }
       if (pendingFinal) {
@@ -630,7 +623,7 @@ export class RequestyProvider implements IProvider {
           created: Math.floor(Date.now() / 1000),
           modelId,
           choices: done && answering ? [doneChoice(accumulatedToolCalls.values())] : [],
-          ...(done ? {} : { error: cutStreamError('Requesty', delivered, reading.failure?.message) }),
+          ...(done ? {} : { error: cutStreamError('Requesty', reading.failure?.message) }),
           ...(earlyUsage ? { usage: earlyUsage } : {}),
           isFinal: true,
         };
@@ -640,12 +633,12 @@ export class RequestyProvider implements IProvider {
       // even on error. If request setup or SSE iteration throws, surface it as
       // a final error chunk instead of letting the generator throw.
       if (abortSignal?.aborted) {
-        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, isFinal: true };
+        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(earlyUsage ? { usage: earlyUsage } : {}), isFinal: true };
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
       const failure = error instanceof RequestyProviderError ? error : undefined;
-      const usage = (failure?.details as { usage?: ModelUsage } | undefined)?.usage;
+      const usage = (failure?.details as { usage?: ModelUsage } | undefined)?.usage ?? earlyUsage;
       yield {
         id: `requesty-error-${Date.now()}`,
         object: 'chat.completion.chunk',

@@ -1816,8 +1816,8 @@ export class OpenAIProvider implements IProvider {
         apiChunk = { ...apiChunk, model: apiChunk.model ?? answeredModel ?? modelId, choices: [] };
       } else if (failure) {
         const usage = apiChunk.usage
-          ? this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model ?? answeredModel ?? modelId), apiChunk, streamReportedCost)
-          : headerUsage;
+          ? this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model ?? answeredModel ?? modelId), apiChunk, usageEmitted ? undefined : streamReportedCost)
+          : usageEmitted ? undefined : headerUsage;
         if (!delivered) throw inBodyProviderError(failure, usage);
         yield failedChunk('error', {
           message: failure.message,
@@ -1848,7 +1848,8 @@ export class OpenAIProvider implements IProvider {
       if (typeof mapped.modelId === 'string' && mapped.modelId !== '' && mapped.modelIdSource !== 'requested') {
         answeredModel = mapped.modelId;
       }
-      if (mapped.responseTextDelta || mapped.refusalDelta || mapped.toolCallsDeltas?.length) delivered = true;
+      // Pieces of a tool call are nothing a caller can use yet: a stream that fails after them alone still throws.
+      if (mapped.responseTextDelta || mapped.refusalDelta) delivered = true;
       if (streamReportedCost !== undefined && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
         if (pendingFinishChunk) {
           yield { ...pendingFinishChunk, isFinal: false };
@@ -1897,7 +1898,7 @@ export class OpenAIProvider implements IProvider {
     // time limit), and what came is not the whole answer. A server that sends one of the two and not the other still
     // ends its answer. A usage report ends none: it can come while the answer is written.
     if (!finished && !done) {
-      const error = cutStreamError(`${this.servedAs?.providerId ?? 'OpenAI'} chat`, delivered, reading.failure?.message);
+      const error = cutStreamError(`${this.servedAs?.providerId ?? 'OpenAI'} chat`, reading.failure?.message);
       // As a dropped connection does, before anything arrived: another try, or another provider, can serve it.
       if (!delivered) {
         throw new OpenAIProviderError(error.message, 'NETWORK_ERROR', undefined, error.type, undefined, unreportedCost ? { usage: unreportedCost } : reading.failure);

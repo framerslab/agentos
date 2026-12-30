@@ -535,9 +535,9 @@ describe('CompletionGateway.stream', () => {
 
   it('a stream that stops with no final chunk has failed: the hop before content, an error chunk after it', async () => {
     const gateway = createCompletionGateway();
-    const before = gateway.stream(resolutionWith(async function* () { yield { choices: [] }; }), [], {});
+    const before = gateway.stream(resolutionWith(async function* () { yield { choices: [{ index: 0, message: { role: 'assistant', content: null }, finishReason: null }] }; }), [], {});
     expect(await drain(before)).toEqual([]);
-    expect(await before.outcome).toMatchObject({ kind: 'hopFailed', retryable: true, error: expect.objectContaining({ code: 'INVALID_RESPONSE' }) });
+    expect(await before.outcome).toMatchObject({ kind: 'hopFailed', retryable: true, error: expect.objectContaining({ code: 'INVALID_RESPONSE', message: 'openai answered with a stream that did not end' }) });
 
     const after = gateway.stream(resolutionWith(async function* () { yield { responseTextDelta: 'Partial' }; }), [], {});
     const chunks = await drain(after);

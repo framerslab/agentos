@@ -8,22 +8,19 @@
 import type { ModelCompletionChoice, ModelCompletionResponse } from './IProvider';
 
 /**
- * The `error` of the final chunk of a stream whose body stopped before the answer did.
+ * The `error` of the final chunk of a stream whose body stopped before the answer did. It carries the code of a failed
+ * connection, which another provider may not share. Whether the call goes on to one is the reader's decision, by what
+ * it has shown its own caller: `streamText()` and the completion gateway go on while they have shown nothing (thinking
+ * and pieces of a tool call are nothing yet), and never start half an answer again.
  *
  * @param provider - The provider, as its messages name it.
- * @param delivered - Whether any of the answer has gone out to the caller. While none has, the error carries the code of
- *   a failed connection, so the call goes on to another provider; half an answer is not started again on one.
  * @param failure - What reading the body failed with, when it did not just end.
  */
-export function cutStreamError(
-  provider: string,
-  delivered: boolean,
-  failure?: string,
-): NonNullable<ModelCompletionResponse['error']> {
+export function cutStreamError(provider: string, failure?: string): NonNullable<ModelCompletionResponse['error']> {
   return {
     message: `${provider} stream ended before the answer finished${failure ? `: ${failure}` : ''}`,
     type: 'stream_truncated',
-    ...(delivered ? {} : { code: 'NETWORK_ERROR' }),
+    code: 'NETWORK_ERROR',
   };
 }
 

@@ -236,9 +236,9 @@ A provider can also answer 200 and then fail: it sends an error inside the
 stream, or the body holds an error and no answer, or the stream stops before the
 answer has finished, because the connection dropped or the body just ended.
 Before any text that is a failed request like any other, and the call moves on
-when the error is a retryable one, which a stream that stopped always is. After
-some text the stream ends with an `error` part and `finishReason: 'error'`, and
-`text` keeps what came. An answer that had finished keeps its ending, whatever
+when the error is a retryable one; for `streamText()` and a completion gateway a
+stream that stopped always is. After some text the stream ends with an `error`
+part and `finishReason: 'error'`, and `text` keeps what came. An answer that had finished keeps its ending, whatever
 the connection does after it.
 
 A failover never repeats work the caller already received or that had side

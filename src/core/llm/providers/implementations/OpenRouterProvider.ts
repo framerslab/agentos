@@ -1253,12 +1253,10 @@ export class OpenRouterProvider implements IProvider {
     let yieldedText = '';
     let held: { decline: OpenRouterDecline; refusal: string | null; usage?: ModelUsage } | null = null;
     let readError: unknown;
-    // Whether the stream said it was done, whether a chunk gave the finish reason, whether one held a choice, and
-    // whether any text or tool call has gone out to the caller.
+    // Whether the stream said it was done, whether a chunk gave the finish reason, and whether one held a choice.
     let done = false;
     let finished = false;
     let answering = false;
-    let delivered = false;
     // An error on a choice (not the documented event, which ends the
     // stream) is held while the usage-only line that may follow is read,
     // so the failed attempt's tokens are not lost. Initialised through the
@@ -1462,7 +1460,6 @@ export class OpenRouterProvider implements IProvider {
             yieldedText = (yieldedText + mapped.responseTextDelta).slice(0, yieldedTextCap);
           }
           if (mapped.choices.length > 0) answering = true;
-          if (mapped.responseTextDelta || mapped.toolCallsDeltas?.length) delivered = true;
           if (mapped.choices[0]?.finishReason) finished = true;
           // The finish chunk goes out at once, with the usage its line reports, so a caller that stops the call
           // before the usage-only line still meters what the finish billed; an abort after it ends the stream with
@@ -1526,7 +1523,7 @@ export class OpenRouterProvider implements IProvider {
           created: Math.floor(Date.now() / 1000),
           ...responseModel(undefined, modelId),
           choices: done && answering ? [doneChoice(accumulatedToolCalls.values())] : [],
-          ...(done ? {} : { error: cutStreamError('OpenRouter', delivered, readError instanceof Error ? readError.message : undefined) }),
+          ...(done ? {} : { error: cutStreamError('OpenRouter', readError instanceof Error ? readError.message : undefined) }),
           isFinal: true,
         };
       }

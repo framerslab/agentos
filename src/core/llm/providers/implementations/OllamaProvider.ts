@@ -677,11 +677,10 @@ export class OllamaProvider implements IProvider {
         return;
       }
       // The line marked done ends an answer and returns above: this body stopped before it.
-      const delivered = Boolean(accumulatedContent || accumulatedToolCalls.length > 0);
       yield {
         id: responseId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000),
         ...requestedModel(modelId), choices: [], isFinal: true,
-        error: cutStreamError('Ollama', delivered, reading.failure?.message),
+        error: cutStreamError('Ollama', reading.failure?.message),
       };
     } finally {
       stream?.destroy?.();

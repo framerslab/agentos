@@ -95,6 +95,11 @@ let server: Server;
 let url: string;
 /** What the server streams to a POST, and how it stops after it. */
 let answer: { body: string; stop: (typeof STOPS)[number] };
+/** Destroys the socket of the answer being streamed, and when the server wrote that answer. */
+let drop: (() => void) | undefined;
+let wroteAt = 0;
+/** How long after the server wrote, and after the client's last chunk, the socket goes. */
+const QUIET_MS = 400;
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -106,8 +111,10 @@ beforeAll(async () => {
     req.resume();
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(answer.body);
-    // The client reads what came before the socket goes: a body that fails drops whatever is still unread in it.
-    if (answer.stop === 'the connection drops') setTimeout(() => res.destroy(), 100);
+    // A body that fails drops whatever is still unread in it, so the socket goes only once the client has read what
+    // came: the test says when (`drop`).
+    wroteAt = Date.now();
+    if (answer.stop === 'the connection drops') drop = () => res.destroy();
     else res.end();
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -133,12 +140,25 @@ async function stream(create: () => IProvider, body: string, stop: (typeof STOPS
   const provider = create();
   await provider.initialize({ apiKey: 'test-key', baseURL: url });
   const chunks: ModelCompletionResponse[] = [];
+  // The socket goes once the request has arrived and the client has been quiet for a while: after the last chunk it
+  // could make of what was sent.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const quiet = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => (drop && Date.now() - wroteAt >= QUIET_MS ? drop() : quiet()), QUIET_MS);
+  };
+  drop = undefined;
   try {
-    for await (const chunk of provider.generateCompletionStream('m-1', messages, {})) chunks.push(chunk);
+    quiet();
+    for await (const chunk of provider.generateCompletionStream('m-1', messages, {})) {
+      chunks.push(chunk);
+      quiet();
+    }
     return { chunks };
   } catch (thrown) {
     return { chunks, thrown };
   } finally {
+    clearTimeout(timer);
     await provider.shutdown();
   }
 }
@@ -153,9 +173,9 @@ describe('a stream whose body stops before the answer does', () => {
     expect(thrown).toBeUndefined();
     expect(textOf(chunks)).toBe('Half an answer');
     expect(chunks.filter((chunk) => chunk.isFinal)).toHaveLength(1);
-    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [], error: { type: 'stream_truncated', message: expect.stringMatching(/stream ended before the answer finished/) } });
-    // Half an answer is not started again on another provider.
-    expect(chunks.at(-1)?.error?.code).toBeUndefined();
+    // A dropped connection is told apart from a body that just ended: its message carries what the read failed with.
+    const ending = stop === 'the connection drops' ? /stream ended before the answer finished: ./ : /stream ended before the answer finished$/;
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [], error: { type: 'stream_truncated', code: 'NETWORK_ERROR', message: expect.stringMatching(ending) } });
   });
 
   it.each(everyStop)('%s: %s before any text', async (_name, stop, create, wire) => {
@@ -194,6 +214,22 @@ describe('a stream whose body stops before the answer does', () => {
     expect(thrown).toBeUndefined();
     expect(chunks.at(-1)).toMatchObject({ isFinal: true, error: { type: 'stream_truncated' } });
     expect(chunks.filter((chunk) => chunk.usage)).toEqual([expect.objectContaining({ usage: expect.objectContaining({ totalTokens: 7 }) })]);
+  });
+
+  it.each(CHAT_PROVIDERS)('%s: a body cut inside a line after the finish reason keeps the answer', async (_name, create, wire) => {
+    const { chunks, thrown } = await stream(create, wire.opening + wire.half + wire.ending + 'data: {"id":"c1","choices":[],"usa', 'the body ends');
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Half an answer');
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
+  });
+
+  it.each(CHAT_PROVIDERS)('%s: pieces of a tool call before the cut are nothing a caller can use', async (_name, create) => {
+    const piece = sse(chatChunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q"' } }] }));
+    const { chunks, thrown } = await stream(create, piece, 'the body ends');
+
+    expect(thrown ?? chunks.at(-1)?.error).toMatchObject({ code: 'NETWORK_ERROR' });
   });
 
   it('reports what the call used so far, where the provider has said it', async () => {

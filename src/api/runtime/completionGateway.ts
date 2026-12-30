@@ -1118,8 +1118,8 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
         }
         if (!answered) throw noAnswerError(resolution.providerId, 'an empty stream');
         if (!ended) throw noAnswerError(resolution.providerId, 'a stream that did not end');
-        // A normal end with no content chunk (an empty reply, a content-filter stop,
-        // a usage-only trailing chunk) still reaches the GMI.
+        // A normal end with no content chunk (an empty reply, a content-filter stop)
+        // still reaches the GMI, with the usage chunk that may follow it.
         if (!delivered) {
           delivered = true;
           yield* buffer.splice(0);

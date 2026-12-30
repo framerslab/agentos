@@ -1600,8 +1600,6 @@ export class AnthropicProvider implements IProvider {
           })
         : undefined;
     const abortChunk = (): ModelCompletionResponse => this.buildAbortChunk(sentModelId, partialUsage());
-    /** Whether any text or tool call has gone out to the caller. */
-    let delivered = false;
     // A read that failed mid-body (a dropped connection, a stall past the idle limit) ends the event loop as a body
     // that ends there does.
     const reading: { failure?: Error } = {};
@@ -1678,7 +1676,6 @@ export class AnthropicProvider implements IProvider {
               const textDelta = event.delta.text;
               accumulatedContent += textDelta;
               streamedOutputChars += textDelta.length;
-              delivered = true;
 
               yield {
                 id: responseId,
@@ -1698,7 +1695,6 @@ export class AnthropicProvider implements IProvider {
               const accum = toolCallAccum.get(event.index);
               if (accum) {
                 accum.argsJson += event.delta.partial_json;
-                delivered = true;
 
                 yield {
                   id: responseId,
@@ -1902,7 +1898,7 @@ export class AnthropicProvider implements IProvider {
           created: Math.floor(Date.now() / 1000),
           ...requestedModel(sentModelId),
           choices: [],
-          error: cutStreamError('Anthropic', delivered, reading.failure?.message),
+          error: cutStreamError('Anthropic', reading.failure?.message),
           ...(usage ? { usage } : {}),
           isFinal: true,
         };

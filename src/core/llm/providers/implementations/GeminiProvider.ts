@@ -1214,14 +1214,13 @@ export class GeminiProvider implements IProvider {
       // (https://ai.google.dev/api/generate-content#candidate), so the body
       // ended before the answer did. A blocked prompt has no candidate at all.
       if (!lastFinishReason && !promptBlockReason) {
-        const delivered = Boolean(accumulatedContent || accumulatedReasoning || toolCallIndex > 0);
         yield {
           id: responseId,
           object: 'chat.completion.chunk',
           created: Math.floor(Date.now() / 1000),
           ...requestedModel(modelId),
           choices: [],
-          error: cutStreamError('Gemini', delivered, reading.failure?.message),
+          error: cutStreamError('Gemini', reading.failure?.message),
           ...(lastUsage ? { usage } : {}),
           isFinal: true,
         };

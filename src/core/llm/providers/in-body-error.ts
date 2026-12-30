@@ -94,7 +94,8 @@ export function inBodyErrorOf(body: unknown): InBodyError | undefined {
   const reported = readError(answer.error) ?? (choice?.finish_reason === 'error' ? readError(choice.error) : undefined);
   if (reported) return reported;
   const own = answer.base_resp;
-  if (!own?.status_code) return undefined;
+  // 0, as a number or as digits, is a success.
+  if (!own?.status_code || Number(own.status_code) === 0) return undefined;
   const code = String(own.status_code);
   return { message: `MiniMax error ${code}: ${word(own.status_msg) ?? 'no message'}`, code, status: 502, raw: own };
 }
