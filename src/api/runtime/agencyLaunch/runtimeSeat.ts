@@ -24,6 +24,7 @@ import {
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { composeReceivedGate, type ApprovalGateFn } from '../approval-gate.js';
 import { TurnLock } from '../gmiSession.js';
+import { gmiStepFinishReason } from '../gmiResults.js';
 import type { SeatHandle } from './sessionSeat.js';
 import { SEAT_SUMMARY_CHARS, type AgencyLaunchFrame, type LaunchSeatRecord } from './types.js';
 
@@ -252,7 +253,7 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
       text,
       usage,
       toolCalls: [...calls.values()],
-      finishReason: lastStep?.finishReason === 'length' ? 'length' : 'stop',
+      finishReason: gmiStepFinishReason(lastStep),
     };
   };
 

@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveModelOption, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { providerRow } from '../core/llm/providers/provider-rows.js';
+import { normalizeFinishReason, type FinishReason } from '../core/llm/providers/finish-reason.js';
 import { assertCircuitClosed, LLMProviderCircuitOpenError, routeCall } from './runtime/callRoute.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
@@ -120,8 +121,8 @@ import type {
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('generate_text');
 
-// Re-export multimodal types for downstream consumers
-export type { MessageContent, MessageContentPart };
+// Re-export the shared result and message types for downstream consumers.
+export type { FinishReason, MessageContent, MessageContentPart };
 export type { HostLLMPolicy } from './runtime/hostPolicy.js';
 export type { TextGuardrailOptions, TextGuardrailReport, TextGuardrailVerdict };
 
@@ -823,11 +824,9 @@ export interface GenerateTextOptions {
    */
   accountIdOf?: LlmUsageAccountResolver;
   /**
-   * Internal — DO NOT set from application code. The outermost call's
-   * `Date.now()` start, threaded into the provider-fallback recursion so
-   * the winning hop's usage-observer `durationMs` reports true end-to-end
-   * wall-clock (spanning failed primary attempts) rather than only its own
-   * leg. Absent on a top-level call, where it defaults to that call's start.
+   * The outermost call's start in epoch milliseconds. Fallback attempts
+   * measure `durationMs` and streaming `ttfbMs` from this same start.
+   * Leave this unset in application code.
    *
    * @internal
    */
@@ -1180,26 +1179,16 @@ export interface GenerateTextResult {
   /** Ordered list of every tool call made during the run. */
   toolCalls: ToolCallRecord[];
   /**
-   * Reason the model stopped generating.
-   * - `"stop"`: natural end of response.
-   * - `"length"`: `maxTokens` limit reached.
-   * - `"tool-calls"`: loop exhausted `maxSteps` while still calling tools.
-   * - `"error"`: provider returned an error.
-   *
-   * An answer the model refused keeps the reason it reports here (`"stop"`,
-   * or `"length"` when the output cap cut the refusal message off) and
-   * carries the message in {@link GenerateTextResult.refusal}.
+   * Why the final step ended, in native and prompt tool mode.
+   * A token limit gives `length`. A filter gives `content_filter`.
+   * Either can cut the text or the {@link GenerateTextResult.refusal} short.
    */
-  finishReason: 'stop' | 'length' | 'tool-calls' | 'error';
+  finishReason: FinishReason;
   /**
-   * The model's refusal message when it declined the request with one
-   * (OpenAI's refusal): present only when the model refused, and possibly the
-   * empty string. `text` is empty then, unless the model wrote text beside
-   * the message in the same reply: `text` keeps that text. `finishReason` is `'stop'`
-   * beside a whole message, and `'length'` when the output cap cut the
-   * message off, with the piece that came here. Read this field to tell a
-   * refusal from an empty answer. Set by `generateText()`; other surfaces
-   * that return this shape may leave it unset.
+   * The model's refusal message, which can be empty. Check for `undefined`
+   * to tell a refusal from an empty answer. `text` keeps only the text
+   * written beside the refusal in the same reply. A whole message gives
+   * `stop`. A cap or filter leaves the part that arrived here.
    */
   refusal?: string;
   /**
@@ -1853,10 +1842,8 @@ const RETRYABLE_PROVIDER_ERROR_TYPES = new Set(['api_error', 'overloaded_error']
  *   - Anthropic: HTTP 400 with messages like "blocked by Anthropic's
  *     usage policies" or "violates safety guidelines". Recent SDKs
  *     also emit `error.type: 'content_filter'`.
- *   - Gemini: Doesn't error: instead returns `finishReason: 'SAFETY'`
- *     in the response. Caller-side detection catches that path; this
- *     helper only matches the error-shaped variants because the
- *     fallback chain only fires on thrown errors.
+ *   - Gemini throws for a blocked prompt or an empty filtered answer.
+ *     A partial answer keeps its `content_filter` finish reason.
  *   - OpenRouter: forwards the upstream provider's error mostly
  *     verbatim, so the OpenAI/Anthropic patterns above also catch
  *     OpenRouter routes against gpt-4o / claude.
@@ -2766,19 +2753,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
   if (budget) opts = { ...opts, budget };
   // Where this call's usage events read their account.
   const usageAccount: LlmUsageAccountSource = { budget, accountIdOf: opts.accountIdOf };
-  const startedAt = Date.now();
-  // Root-of-call start for observer `durationMs`. On a provider-fallback the
-  // primary attempt fails and generateText recurses (below) targeting the
-  // fallback provider; the WINNING recursive call fires the single usage
-  // observer and returns straight up, so the outer call never fires its own.
-  // Without threading, that event's durationMs would time only the winning
-  // hop and hide the failed-primary wait — making a slow fallback turn read
-  // as fast, exactly the case a latency dashboard must surface. Inherit the
-  // outermost start (passed as the internal `__rootStartedAt`) so the fired
-  // durationMs is true end-to-end wall-clock. Internal-only; not part of the
-  // public GenerateTextOptions surface.
-  const rootStartedAt =
-    typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : startedAt;
+  // Every billed attempt reports its own usage and elapsed time from the same start.
+  const rootStartedAt = typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: TokenUsage | undefined;
   let metricProviderId: string | undefined;
@@ -3131,10 +3107,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
-              // The provider's finish reason: the loop ends on the output cap as the native loop does.
-              ...(answer?.finishReason ? { finishReason: answer.finishReason } : {}),
-              // The model's refusal message, a whole one or the piece the cap cut off: the loop ends on it.
-              ...(typeof answer?.refusal === 'string' ? { refusal: answer.refusal } : {}),
+              finishReason: answer.finishReason,
+              ...(typeof answer.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
           },
         });
@@ -3148,13 +3122,11 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // Dual-emit the same root-span attribute pairs as the native
         // terminals below — the shim early-return is a first-class chat
         // terminal, not a bypass (spec batch-1 residual).
-        // A reply the output cap cut off, a refused one included, ends the call on `length`, as the native loop does.
-        const shimFinishReason = loopResult.cut ? 'length' : loopResult.finishReason;
         const shimRefused = loopResult.refusal !== undefined;
         // With guards set, a refusal message the output guards block ends the call on an error: the span and the
         // usage event say so (the guards' wrapper reads the same verdict when it delivers the message).
         const shimGuardEnd = shimRefused ? await refusalGuardEnd(opts.__guardRun, loopResult.refusal, opts.abortSignal) : undefined;
-        const shimRecordedReason = shimGuardEnd ? 'error' : shimFinishReason;
+        const shimRecordedReason = shimGuardEnd ? 'error' : loopResult.finishReason;
         const shimRecordedRefused = shimRefused && shimGuardEnd !== 'aborted';
         span?.setAttribute('agentos.api.finish_reason', shimRecordedReason);
         if (shimRecordedRefused) span?.setAttribute('agentos.api.refused', true);
@@ -3186,8 +3158,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           text: loopResult.text,
           usage: shimUsage,
           toolCalls: shimToolCalls,
-          finishReason: shimFinishReason,
-          // The model's refusal message, a whole one or the piece the output cap cut off.
+          finishReason: loopResult.finishReason,
           ...(loopResult.refusal !== undefined ? { refusal: loopResult.refusal } : {}),
           plan: resolvedPlan,
         };
@@ -3336,18 +3307,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
         // A reply that holds the model's refusal message ends the call on it.
         // OpenAI may send function calls beside the refusal: they are not run.
-        // The finish reason stays the provider's, except that the calls' own
-        // reason no longer holds once they are dropped: the call then stopped
-        // on the model's answer, unless the output cap or a content filter
-        // cut that answer off.
         const refused = typeof choice.refusal === 'string';
-        const refusedWithCalls = refused && toolCallsInChoice.length > 0;
-        if (refusedWithCalls) toolCallsInChoice = [];
-        const reportedFinishReason = choice.finishReason ?? 'stop';
-        const stepFinishReason =
-          refusedWithCalls && reportedFinishReason !== 'length' && reportedFinishReason !== 'content_filter'
-            ? 'stop'
-            : reportedFinishReason;
+        if (refused) toolCallsInChoice = [];
+        const stepFinishReason = normalizeFinishReason(choice.finishReason, refused);
         // With guards set, the output guards judge the refusal message before
         // the caller reads it, and a block ends the call on an error: the span
         // and the usage event say how the call ended (the guards' wrapper
@@ -3410,8 +3372,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             text: textContent,
             usage: totalUsage,
             toolCalls: allToolCalls,
-            finishReason: stepFinishReason as GenerateTextResult['finishReason'],
-            // The model's refusal message, a whole one or the piece the output cap cut off.
+            finishReason: stepFinishReason,
             ...(typeof choice.refusal === 'string' ? { refusal: choice.refusal } : {}),
             plan: resolvedPlan,
           };
@@ -3501,9 +3462,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           text: textContent,
           usage: totalUsage,
           toolCalls: allToolCalls,
-          finishReason: stepFinishReason as GenerateTextResult['finishReason'],
-          // The model's refusal message: a whole one beside finish reason 'stop', or the piece of one the output cap
-          // cut off beside finish reason 'length' (a cut answer, which keeps what the model sent).
+          finishReason: stepFinishReason,
           ...(typeof choice.refusal === 'string' ? { refusal: choice.refusal } : {}),
           plan: resolvedPlan,
         };

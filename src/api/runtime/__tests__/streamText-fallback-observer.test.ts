@@ -47,6 +47,7 @@ vi.mock('../../model.js', () => ({
 }));
 
 import { setGlobalLlmObserver, type LlmUsageEvent } from '../../observers.js';
+import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { streamText } from '../streamText.js';
 
 /** Final chunk carrying the step's usage (providers report usage here). */
@@ -79,6 +80,7 @@ describe('streamText usage observer — fallback + error terminals', () => {
   let events: LlmUsageEvent[];
 
   beforeEach(() => {
+    globalLLMProviderHealth.reset();
     hoisted.generateCompletion.mockReset();
     hoisted.generateCompletionStream.mockReset();
     events = [];
@@ -117,6 +119,46 @@ describe('streamText usage observer — fallback + error terminals', () => {
     expect(streamEvents[0]!.fallbackDepth).toBe(1);
     expect(streamEvents[0]!.source).toBe('narrator_turn');
     expect(streamEvents[0]!.usage.completionTokens).toBe(2000);
+  });
+
+  it('times the first part and the end of a nested fallback from the start of the primary', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      hoisted.generateCompletionStream
+        .mockImplementationOnce(async function* () {
+          now += 700;
+          throw new Error('[429] rate limited');
+        })
+        .mockImplementationOnce(async function* () {
+          now += 100;
+          throw Object.assign(new Error('[503] unavailable'), {
+            details: { usage: { promptTokens: 5, completionTokens: 0, totalTokens: 5 } },
+          });
+        })
+        .mockImplementationOnce(async function* () {
+          now += 20;
+          yield { ...finalChunk('First', 'plain-leg'), isFinal: false, usage: undefined, choices: [] };
+          now += 80;
+          yield finalChunk(' part', 'plain-leg');
+        });
+
+      const result = streamText({
+        provider: 'openai', model: 'gpt-5.5', prompt: 'Hello',
+        fallbackProviders: [{ provider: 'gemini', model: 'thinking-leg' }, { provider: 'anthropic', model: 'plain-leg' }],
+      });
+      expect(await drain(result.textStream)).toBe('First part');
+      expect(events).toHaveLength(2);
+      expect(events.find((event) => event.provider === 'anthropic')).toMatchObject({
+        fallbackDepth: 2, finishReason: 'stop', ttfbMs: 820, durationMs: 900, usage: { totalTokens: 10000 },
+      });
+      const failed = events.find((event) => event.provider === 'gemini');
+      expect(failed).toMatchObject({ fallbackDepth: 1, finishReason: 'error', durationMs: 900, usage: { totalTokens: 5 } });
+      expect(failed).not.toHaveProperty('ttfbMs');
+      expect((await result.usage).totalTokens).toBe(10005);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('applies an entry effort and maxTokens headroom to its own hop only, over the ORIGINAL call', async () => {

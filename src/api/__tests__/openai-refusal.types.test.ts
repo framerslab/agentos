@@ -1,22 +1,20 @@
 /**
  * @file openai-refusal.types.test.ts
- * The model's refusal is carried in optional fields beside the result types
- * callers already read: code written before the fields existed compiles
- * unchanged, a switch over every finish reason included. The typecheck job
- * runs these assertions; the test runner only loads the file.
+ * Refusal messages are optional. An exhaustive switch over either result
+ * must handle a filter even when there is no refusal message.
  */
 import { describe, expect, expectTypeOf, it } from 'vitest';
 // Types only: the assertions read the package entry's declarations without loading it.
 import type * as Entry from '../../index.js';
-import type { GenerateTextResult, LlmUsageEvent, StreamFinishReason, StreamTextResult } from '../../index.js';
+import type { FinishReason, GenerateTextResult, LlmUsageEvent, StreamFinishReason, StreamTextResult } from '../../index.js';
 import type { ModelCompletionChoice, ModelCompletionResponse } from '../../core/llm/providers/IProvider.js';
 
 declare const generateText: typeof Entry.generateText;
 declare const streamText: typeof Entry.streamText;
 declare const normalizeStreamFinishReason: typeof Entry.normalizeStreamFinishReason;
 
-/** Every finish reason a caller could list before the refusal fields existed. */
-type Reason = 'stop' | 'length' | 'tool-calls' | 'error';
+/** Every finish reason a caller can receive. */
+type Reason = 'stop' | 'length' | 'tool-calls' | 'content_filter' | 'error';
 
 /** A caller's switch over every finish reason: its default compiles only while there is no other reason. */
 function label(reason: Reason): string {
@@ -27,6 +25,8 @@ function label(reason: Reason): string {
       return 'cut';
     case 'tool-calls':
       return 'tools';
+    case 'content_filter':
+      return 'filtered';
     case 'error':
       return 'failed';
     default: {
@@ -47,6 +47,7 @@ const _types = async () => {
     case 'stop':
     case 'length':
     case 'tool-calls':
+    case 'content_filter':
     case 'error':
       break;
     default: {
@@ -54,6 +55,7 @@ const _types = async () => {
       void unlisted;
     }
   }
+  expectTypeOf<FinishReason>().toEqualTypeOf<Reason>();
   expectTypeOf<GenerateTextResult['finishReason']>().toEqualTypeOf<Reason>();
 
   const stream = streamText({ prompt: 'x' });
@@ -63,6 +65,7 @@ const _types = async () => {
   expectTypeOf<StreamFinishReason>().toEqualTypeOf<Reason>();
   expectTypeOf(stream.finishReason).resolves.toEqualTypeOf<Reason>();
   expectTypeOf(normalizeStreamFinishReason).returns.toEqualTypeOf<Reason>();
+  expectTypeOf<LlmUsageEvent['finishReason']>().toEqualTypeOf<Reason | undefined>();
 
   // The provider's choice reports its finish reason as the plain string it always was.
   expectTypeOf<ModelCompletionChoice['finishReason']>().toEqualTypeOf<string | null>();

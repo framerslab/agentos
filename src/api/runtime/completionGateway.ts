@@ -11,6 +11,7 @@
  */
 import type { ZodType } from 'zod';
 import type { ChatMessage, ModelCompletionOptions, ModelCompletionResponse, ModelUsage } from '../../core/llm/providers/IProvider.js';
+import { normalizeFinishReason } from '../../core/llm/providers/finish-reason.js';
 import type { AIModelProviderManager } from '../../core/llm/providers/AIModelProviderManager.js';
 import type { ITool } from '../../core/tools/ITool.js';
 import type { IModelRouter, ModelRouteParams } from '../../core/llm/routing/IModelRouter.js';
@@ -684,13 +685,9 @@ function withSystemMessage(messages: ChatMessage[], text: string): ChatMessage[]
   return [...messages.slice(0, at), { role: 'system', content: text }, ...messages.slice(at)];
 }
 
-/**
- * True when a chunk stopped at the output limit: `length`, the providers'
- * mapping of Anthropic's `max_tokens`, or the raw `max_tokens`.
- */
+/** Whether the provider stopped at a token limit. */
 function stoppedAtOutputLimit(chunk: ModelCompletionResponse): boolean {
-  const reason = chunk.choices?.[0]?.finishReason;
-  return reason === 'length' || reason === 'max_tokens';
+  return normalizeFinishReason(chunk.choices?.[0]?.finishReason) === 'length';
 }
 
 /**

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { normalizeFinishReason, type FinishReason } from '../../../core/llm/providers/finish-reason.js';
 import type { ITool } from '../../../core/tools/ITool';
 import type { GenerateTextOptions, ToolCallRecord } from '../../generateText.js';
 import { toolCallOutcome, toolTextMask, type ToolCallOutcome, type ToolCallSource, type ToolTextMask } from '../runToolCall.js';
@@ -75,17 +76,9 @@ function toolResponse({ record, result, message }: ToolCallOutcome, mask: ToolTe
 export interface EmulatedToolLoopResult {
   text: string;
   toolCalls: EmulatedToolCallRecord[];
-  finishReason: 'stop' | 'tool-calls';
-  /**
-   * Set when the output cap cut off the reply that ended the loop (the
-   * provider's finish reason `length`), a refused one included. `finishReason`
-   * is `stop` then, and the caller reports the cut.
-   */
-  cut?: true;
-  /**
-   * The model's refusal message when the reply that ended the loop held one
-   * (an empty one included), or the piece of it the output cap cut off.
-   */
+  /** The last reply's reason, or `tool-calls` when the loop ran out of rounds. */
+  finishReason: FinishReason;
+  /** The refusal message, possibly empty or cut short by a cap or filter. */
   refusal?: string;
   totalTokens: number;
 }
@@ -98,8 +91,7 @@ export interface EmulatedToolLoopResult {
  * side by side, each with an id of its own, and are recorded in the order the
  * model wrote them. A reply that holds the
  * model's refusal message ends the loop with the message in `refusal`, and the
- * tool calls beside it, if any, are not run. A reply the output cap cut off
- * and that calls no tool ends it with `cut` set.
+ * tool calls beside it, if any, are not run.
  */
 export async function runEmulatedToolLoop(
   opts: RunEmulatedToolLoopOptions
@@ -128,14 +120,14 @@ export async function runEmulatedToolLoop(
     const { text, usage, finishReason: modelFinish, refusal: modelRefusal } = await opts.callModel(messages);
     totalTokens += usage?.totalTokens ?? 0;
     const { calls, cleanedText, parseErrors } = parseToolCalls(text);
-    const cut = modelFinish === 'length' ? { cut: true as const } : {};
 
-    // The model declined: the loop ends on its refusal, and no call it wrote beside it runs.
-    if (modelRefusal !== undefined) {
-      return { text: cleanedText, toolCalls, finishReason: 'stop', ...cut, refusal: modelRefusal, totalTokens };
-    }
-    if (calls.length === 0 && parseErrors.length === 0) {
-      return { text: cleanedText, toolCalls, finishReason: 'stop', ...cut, totalTokens };
+    // A refusal ends the loop even when the model wrote a tool call beside it.
+    if (modelRefusal !== undefined || (calls.length === 0 && parseErrors.length === 0)) {
+      return {
+        text: cleanedText, toolCalls, totalTokens,
+        finishReason: normalizeFinishReason(modelFinish, modelRefusal !== undefined),
+        ...(modelRefusal !== undefined ? { refusal: modelRefusal } : {}),
+      };
     }
 
     messages.push({ role: 'assistant', content: text });

@@ -12,6 +12,7 @@
  * text; an ERROR chunk ends it as `'error'` with the GMI's code.
  */
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
+import { normalizeFinishReason, type FinishReason } from '../../core/llm/providers/finish-reason.js';
 import {
   GMIOutputChunkType,
   type GMIOutput,
@@ -21,7 +22,7 @@ import {
   type ToolResultChunkPayload,
 } from '../../cognition/substrate/IGMI.js';
 import { addModelUsage, type GenerateTextResult, type TokenUsage, type ToolCallRecord } from '../generateText.js';
-import { normalizeStreamFinishReason, type StreamPart, type StreamTextResult } from '../streamText.js';
+import type { StreamPart, StreamTextResult } from '../streamText.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
 import type { PromptHistoryOmission } from '../../core/llm/IPromptEngine.js';
@@ -40,6 +41,12 @@ export interface GmiFailedAttempt {
   providerId?: string;
   modelId?: string;
   usage: TokenUsage;
+}
+
+/** A schema tool supplies the answer itself. A filter can still cut that answer short. */
+export function gmiStepFinishReason(step: StepFinishedChunkPayload | undefined): FinishReason {
+  const reason = normalizeFinishReason(step?.finishReason, step?.refused);
+  return step?.structuredOutput !== undefined && reason === 'tool-calls' ? 'stop' : reason;
 }
 
 function emptyUsage(): TokenUsage {
@@ -391,10 +398,8 @@ export class GmiTurnFolder {
   finishReason(options: { ignoreFailure?: boolean } = {}): GenerateTextResult['finishReason'] {
     if (this.failure && !options.ignoreFailure) return 'error';
     const last = this.steps.at(-1);
-    // The schema answer is the turn's reply, whatever stop reason carried it.
-    if (last?.structuredOutput !== undefined) return 'stop';
-    if (this.lastStepCalledTools && this.calls.length > 0 && !this.text()) return 'tool-calls';
-    return normalizeStreamFinishReason(last?.finishReason ?? null);
+    if (last?.structuredOutput === undefined && this.lastStepCalledTools && this.calls.length > 0 && !this.text()) return 'tool-calls';
+    return gmiStepFinishReason(last);
   }
 
   /** The error the turn ended with, as a GMIError keeping the GMI's code. */

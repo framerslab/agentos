@@ -16,8 +16,10 @@ type Options = Record<string, unknown>;
 const hoisted = vi.hoisted(() => {
   type Turn = { role: string; content: unknown };
   const sent: Array<{ stream: boolean; modelId: string; options: Record<string, unknown>; messages: Turn[] }> = [];
-  /** The tool calls the first answer of a call asks for: the name and the arguments, as the model writes them. */
-  const script: { toolCalls: Array<[name: string, args: string]> } = { toolCalls: [] };
+  /** The calls the first round asks for and the reply that ends the loop. */
+  const script: { toolCalls: Array<[name: string, args: string]>; text: string; finishReason: string } = {
+    toolCalls: [], text: 'Answered.', finishReason: 'stop',
+  };
   const usage = { promptTokens: 5, completionTokens: 2, totalTokens: 7 };
   const reply = (modelId: string, object: string, messages: Turn[], options: Record<string, unknown>) => {
     // The tool block of prompt mode names `<tool_response>` in its instructions, a system message: only a user turn holds one.
@@ -32,8 +34,9 @@ const hoisted = vi.hoisted(() => {
           content: null,
           tool_calls: script.toolCalls.map(([name, args], n) => ({ id: `call-${n}`, type: 'function', function: { name, arguments: args } })),
         }
-      : { role: 'assistant', content: 'Answered.' };
-    return { id: 'reply', object, created: 1, modelId, usage, choices: [{ index: 0, message, finishReason: asks && options.tools !== undefined ? 'tool_calls' : 'stop' }] };
+      : { role: 'assistant', content: script.text };
+    const finishReason = asks && options.tools !== undefined ? 'tool_calls' : script.finishReason;
+    return { id: 'reply', object, created: 1, modelId, usage, choices: [{ index: 0, message, finishReason }] };
   };
   const createProviderManager = vi.fn(async () => ({
     getProvider: () => ({
@@ -58,6 +61,7 @@ vi.mock('../../model.js', async (importOriginal) => ({
 }));
 
 import { generateText, type GenerateTextOptions, type ToolCallHookInfo } from '../../generateText.js';
+import { setGlobalLlmObserver, type LlmUsageEvent } from '../../observers.js';
 import { streamText } from '../../streamText.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { routeCall } from '../callRoute.js';
@@ -136,12 +140,57 @@ async function bothOf(call: GenerateTextOptions): Promise<{ whole: Options; stre
 beforeEach(() => {
   hoisted.sent.length = 0;
   hoisted.script.toolCalls = [];
+  hoisted.script.text = 'Answered.';
+  hoisted.script.finishReason = 'stop';
   globalLLMProviderHealth.reset();
   vi.stubEnv('OPENAI_API_KEY', 'sk-contract-test');
 });
 
 afterEach(() => {
+  setGlobalLlmObserver(null);
   vi.unstubAllEnvs();
+});
+
+describe.each(['native', 'prompt'] as const)('finish reasons in %s tool mode', (toolMode) => {
+  it.each([
+    ['tool_calls', 'tool-calls', 'Looking it up.'],
+    ['max_tokens', 'length', ''],
+    ['content_filter', 'content_filter', 'Partial'],
+    ['unrecognized', 'stop', 'Answered.'],
+  ])('reports %s as %s on both results and usage events', async (raw, expected, text) => {
+    hoisted.script.finishReason = raw;
+    hoisted.script.text = text;
+    const events: LlmUsageEvent[] = [];
+    setGlobalLlmObserver((event) => { events.push(event); });
+    const call = { ...CALL, toolMode };
+
+    const whole = await generateText(call);
+    const streamed = streamText(call);
+    for await (const part of streamed.fullStream) void part;
+
+    expect(hoisted.sent.map((request) => request.stream)).toEqual([false, toolMode === 'native']);
+    expect(whole.text).toBe(text);
+    expect(await streamed.text).toBe(text);
+    expect(whole.finishReason).toBe(expected);
+    expect(await streamed.finishReason).toBe(expected);
+    expect(events.map((event) => [event.surface, event.finishReason])).toEqual([
+      ['generateText', expected],
+      ['streamText', expected],
+    ]);
+  });
+
+  it('reports tool-calls when the last allowed step runs a tool', async () => {
+    hoisted.script.toolCalls = [['lookup', '{"word":"hello"}']];
+    const call = { ...CALL, toolMode, maxSteps: 1 };
+    const whole = await generateText(call);
+    const streamed = streamText(call);
+    for await (const part of streamed.fullStream) void part;
+
+    expect(whole.toolCalls).toHaveLength(1);
+    expect(await streamed.toolCalls).toHaveLength(1);
+    expect(whole.finishReason).toBe('tool-calls');
+    expect(await streamed.finishReason).toBe('tool-calls');
+  });
 });
 
 describe('the request options of one call, from generateText() and from streamText()', () => {

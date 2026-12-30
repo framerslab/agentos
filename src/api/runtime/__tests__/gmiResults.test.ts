@@ -97,11 +97,14 @@ describe('GmiTurnFolder', () => {
     expect(exhausted.finishReason()).toBe('tool-calls');
   });
 
-  it('a structured step: text is the JSON string, the object is exposed, the turn ends with stop', () => {
+  it.each([
+    ['tool_use', 'stop'],
+    ['content_filter', 'content_filter'],
+  ])('a structured step keeps the object and reports %s as %s', (raw, expected) => {
     const f = new GmiTurnFolder();
     f.push(c(GMIOutputChunkType.TEXT_DELTA, 'Here you go.'));
-    f.push(step(0, 'Here you go.', 'tool_use', undefined, { structuredOutput: { city: 'Lyon' } }));
-    expect(f.toGenerateTextResult()).toMatchObject({ text: '{"city":"Lyon"}', finishReason: 'stop' });
+    f.push(step(0, 'Here you go.', raw, undefined, { structuredOutput: { city: 'Lyon' } }));
+    expect(f.toGenerateTextResult()).toMatchObject({ text: '{"city":"Lyon"}', finishReason: expected });
     expect(f.structuredOutput()).toEqual({ city: 'Lyon' });
   });
 

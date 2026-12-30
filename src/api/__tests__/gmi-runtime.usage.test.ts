@@ -144,6 +144,25 @@ describe("agent({ runtime: 'gmi' }) usage", () => {
     expect(events.map((e) => [e.finishReason, e.usage.totalTokens, e.surface])).toEqual([['stop', 15, 'streamText']]);
   });
 
+  it('keeps a filter on both session results and their usage events', async () => {
+    const filtered = () => reply.text('Partial').map((chunk) => ({
+      ...chunk,
+      choices: chunk.choices.map((choice) => ({ ...choice, finishReason: 'content_filter' })),
+    }));
+    const k = key();
+    script('openai', k, { replies: [filtered(), filtered()] });
+    const session = agent(base(k)).session('s');
+
+    expect((await session.send('hi')).finishReason).toBe('content_filter');
+    const streamed = session.stream('again');
+    expect(await streamed.text).toBe('Partial');
+    expect(await streamed.finishReason).toBe('content_filter');
+    expect(events.map((event) => [event.surface, event.finishReason])).toEqual([
+      ['generateText', 'content_filter'],
+      ['streamText', 'content_filter'],
+    ]);
+  });
+
   it("each model call of a turn carries the account the agent's budget names, on send and stream; with none the field is absent", async () => {
     const k = key(); script('openai', k, { replies: [reply.tools([{ id: 'c1', name: 'lookup', args: { q: 'x' } }]), reply.text('Found.'), reply.text('Streamed.'), reply.text('Plain.')] });
     const session = agent(base(k, { tools: [lookup], budget: { maxCostUSD: 100, unpriced: 'allow', accountId: 'acct-1' } })).session('s');

@@ -53,6 +53,7 @@ import {
   type ResolvedFallbackEntry,
 } from './generateText.js';
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
+import { normalizeFinishReason, type FinishReason } from '../core/llm/providers/finish-reason.js';
 import { checkContextFit } from './runtime/contextWindowFit.js';
 import { asSpendBudget, costOfUsageUSD, holdCall, withReservation, type HelperCall } from './runtime/spendBudget.js';
 import { isCallerStop } from './runtime/callerStop.js';
@@ -180,44 +181,14 @@ export type StreamPart =
   | { type: 'tool-result'; toolName: string; result: unknown }
   | { type: 'error'; error: Error };
 
-/**
- * Canonical finish-reason union for the streaming surface. Mirrors
- * {@link GenerateTextResult.finishReason} so hosts can branch on one
- * vocabulary regardless of which API produced the text.
- */
-export type StreamFinishReason = 'stop' | 'length' | 'tool-calls' | 'error';
+/** The same {@link FinishReason} as `generateText()`, including `content_filter` for a filtered answer. */
+export type StreamFinishReason = FinishReason;
 
-/**
- * Normalize a provider-reported finish reason onto the canonical
- * {@link StreamFinishReason} union.
- *
- * Providers disagree on vocabulary: OpenAI-compatible hosts emit
- * `length` / `tool_calls` / `stop`; Anthropic's adapter maps its raw
- * `stop_reason` before it reaches this layer but raw `max_tokens` /
- * `tool_use` / `end_turn` are accepted here too so a provider that
- * skips that mapping still normalizes. Unknown strings and null/undefined
- * degrade to `'stop'` — the pre-existing semantics of the streaming
- * surface, which fabricated `'stop'` unconditionally.
- */
+/** Map a provider reason to the public one. Missing and unknown reasons give `stop`. */
 export function normalizeStreamFinishReason(
   raw: string | null | undefined,
 ): StreamFinishReason {
-  if (raw == null) return 'stop';
-  switch (raw.toLowerCase()) {
-    case 'length':
-    case 'max_tokens':
-    case 'model_length':
-      return 'length';
-    case 'tool-calls':
-    case 'tool_calls':
-    case 'tool_use':
-    case 'function_call':
-      return 'tool-calls';
-    case 'error':
-      return 'error';
-    default:
-      return 'stop';
-  }
+  return normalizeFinishReason(raw);
 }
 
 /**
@@ -328,40 +299,18 @@ export interface StreamTextResult {
    */
   memoryWrite?: Promise<import('./runtime/memoryWriteRecord.js').MemoryWriteRecord>;
   /**
-   * Resolves to the reason the FINAL model step stopped emitting, on the
-   * same cadence as {@link usage} (when the stream completes):
-   *
-   * - `'stop'` — natural end of turn (or an unknown provider vocabulary).
-   * - `'length'` — the provider's output token cap cut the text off; the
-   *   assembled reply is TRUNCATED mid-thought. Hosts that persist or
-   *   cache streamed prose as canonical should branch on this before
-   *   doing so (wilds-ai narrator truncation guard, 2026-07-08).
-   * - `'tool-calls'` — the run ended with outstanding tool calls and no
-   *   final text (maxSteps exhaustion).
-   * - `'error'` — the stream emitted an `error` part.
-   *
-   * An answer the model refused keeps the reason it reports here (`'stop'`,
-   * or `'length'` when the output cap cut the refusal message off);
-   * {@link refusal} resolves to the message, and the text stream carried
-   * none of it.
-   *
-   * Historically the streaming surface discarded the provider's reason
-   * and fabricated `'stop'`; the provider layer always had it (final
-   * chunk `choices[0].finishReason`; Anthropic maps `max_tokens` →
-   * `length` in its adapter). Settled via the generator's cleanup on
-   * early abandonment too, so awaiting it after a partial consume does
-   * not hang. On a stream the consumer abandoned it does not say why the
-   * stream ended: it reports the latest step that finished. The
-   * prompt-shim tool-emulation path reports `'length'` when the output cap
-   * cut off the reply that ended it, and `'stop'` otherwise (its internal
-   * calls do not thread any other per-step reason).
+   * Resolves when the stream ends. Native and prompt tool mode both report
+   * the final step's {@link FinishReason}. Check for `length` or `content_filter`
+   * before saving the text as complete. An error part gives `error`.
+   * If the reader stops early, the promise still settles with the latest
+   * completed step's reason.
    */
   finishReason: Promise<StreamFinishReason>;
   /**
    * The model's refusal message when the final step declined the request
    * with one (OpenAI's refusal): resolves with {@link finishReason}, to the
    * whole message (possibly the empty string) when that is `'stop'`, to the
-   * piece that came when the output cap cut the message off (`'length'`),
+   * piece that came before a cap (`'length'`) or filter (`'content_filter'`),
    * and to `undefined` when the model did not refuse or the stream ended on
    * an error. The message never goes out as a `text` part. Read this promise
    * to tell a refusal from an empty answer. Set by `streamText()`; other
@@ -484,7 +433,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   });
   // The refusal message of the step (or fallback leg) that ended the stream,
   // set before the finish reason settles: a whole one (finish reason 'stop')
-  // or the piece the output cap cut off ('length'). Set only when the model
+  // or the piece a cap or filter cut off. Set only when the model
   // refused, so it is also the call's "was refused" flag. The refusal
   // promise follows the finish reason, so every terminal path settles both;
   // a stream that ended on an error has none.
@@ -533,6 +482,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   let answeredBy: { provider: string; model: string } | undefined;
 
   async function* runStream(): AsyncGenerator<StreamPart> {
+    // Each fallback meters its own usage, but all of them time the same call.
+    const rootStartedAt = typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : Date.now();
     // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
     if (opts.__historyAtStart) {
       const history = await opts.__historyAtStart();
@@ -540,7 +491,6 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     }
     // What a tool returns, as the call's mask leaves it (an agency seat's), for the prompt shim and the native loop alike.
     const toolMask = toolTextMask(opts.__maskError);
-    const startedAt = Date.now();
     const rootSpan = startAgentOSSpan('agentos.api.stream_text');
     const usage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     // Usage the current step's final chunks reported so far, so a refusal
@@ -591,10 +541,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         hops,
       });
     };
-    // Raw provider finish reason of the most recent step's final chunk.
-    // The LAST step's reason is the one that describes the assembled
-    // reply (earlier steps end on tool calls by construction).
-    let lastStepFinishReason: string | null = null;
+    // A later answer replaces the reason of an earlier tool step.
+    let lastStepFinishReason: StreamFinishReason = 'stop';
     // Cache-diagnostics threading (opts.cacheDiagnostics): mirrors
     // generateText. The object form seeds the FIRST step with the caller's
     // prior-request message id (cross-request threading); `true` seeds null.
@@ -881,10 +829,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
-              // The provider's finish reason: the loop ends on the output cap as the native loop does.
-              ...(answer?.finishReason ? { finishReason: answer.finishReason } : {}),
-              // The model's refusal message, a whole one or the piece the cap cut off: the loop ends on it.
-              ...(typeof answer?.refusal === 'string' ? { refusal: answer.refusal } : {}),
+              finishReason: answer.finishReason,
+              ...(typeof answer.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
           },
         });
@@ -892,18 +838,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // signal's reason, once the round has run, instead of settling it.
         opts.abortSignal?.throwIfAborted();
         finalText = loopResult.text;
-        // A loop whose last reply the output cap cut off, a refused one
-        // included, settles the stream on `length`: the finish reason follows
-        // lastStepFinishReason where the stream ends. The refusal message of
-        // a reply that held one goes with it.
-        if (loopResult.cut) lastStepFinishReason = 'length';
-        // A refused reply ends the stream on the model's answer: a stop, or
-        // `length` when the cap cut it. A native tool step before the shim
-        // took over left its own reason here, which no longer holds.
-        if (loopResult.refusal !== undefined) {
-          finalRefusal = loopResult.refusal;
-          lastStepFinishReason = loopResult.cut ? 'length' : 'stop';
-        }
+        lastStepFinishReason = loopResult.finishReason;
+        finalRefusal = loopResult.refusal;
         // Native rounds that ran before the provider refused native tools belong to the call too.
         const shimToolCalls: ToolCallRecord[] = [...allToolCalls, ...loopResult.toolCalls];
         if (loopResult.text) {
@@ -914,18 +850,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         resolveText!(finalText);
         resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
         resolveToolCalls!(shimToolCalls);
-        // A refusal settles the stream here, before the generator's finally,
-        // so the finally reads it as a finished stream: the output guards
-        // judge the message there, and the span and the usage event say how
-        // the call ended. The tool calls of a native step before the shim do
-        // not make it a 'tool-calls' ending.
-        // The root span names that ending too; a block by the guards turns it
-        // into 'error' in the finally.
-        if (loopResult.refusal !== undefined) {
-          const refusalFinish = normalizeStreamFinishReason(lastStepFinishReason);
-          resolveFinishReason!(refusalFinish);
-          rootSpan?.setAttribute('agentos.api.finish_reason', refusalFinish);
-        }
+        resolveFinishReason!(lastStepFinishReason);
         settleServed();
       }
       if (tools.length > 0 && toolMode === 'prompt') {
@@ -986,8 +911,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // empty one included). Pieces alone do not make the step a refusal:
         // an answer that never finished is no refusal the caller can rely on.
         let stepRefused = false;
-        // The finish reason of the chunk that carried the whole message: a
-        // message the output cap cut off ends the step on that reason instead.
+        // The chunk carrying the refusal also says whether a cap or filter cut it short.
         let stepRefusalReason: string | null = null;
         stepTextSoFar = '';
         // Whether any of an answer came, and whether the final chunk did, which every provider stream ends on (IProvider).
@@ -1134,14 +1058,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
         const stepText = reconstructor.getFullText();
         const finalChunk = reconstructor.getFinalChunk();
-        // Capture the provider's reported reason for THIS step ending.
-        // Anthropic's adapter has already mapped its raw stop_reason
-        // (max_tokens → length); OpenAI-compatible providers report
-        // length/tool_calls/stop verbatim on the final chunk's choice.
-        {
-          const rawStepFinish = finalChunk?.choices?.[0]?.finishReason;
-          if (rawStepFinish != null) lastStepFinishReason = rawStepFinish;
-        }
+        // A usage-only tail can follow the chunk carrying the refusal and its reason.
+        lastStepFinishReason = normalizeFinishReason(
+          stepRefusalReason ?? finalChunk?.choices?.[0]?.finishReason,
+          stepRefused,
+        );
         let streamedToolCalls = resolveDynamicToolCalls(
           finalChunk?.choices?.[0]?.message?.tool_calls ??
           reconstructor
@@ -1186,19 +1107,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         if (stepRefused && streamedToolCalls && streamedToolCalls.length > 0) streamedToolCalls = [];
 
         if (!streamedToolCalls || streamedToolCalls.length === 0) {
-          // A refused step ends on the reason its answer always reported: a
-          // stop, or, for a message the output cap or a content filter cut
-          // off, the reason the provider gave with it, the piece that came
-          // kept. The chunk that carried the message decides it: the OpenAI
-          // chat stream's last final chunk is its usage-only chunk, which
-          // names no reason, and the reason of calls that came beside the
-          // message and were dropped no longer holds.
-          if (stepRefused) {
-            lastStepFinishReason = stepRefusalReason === 'length' || stepRefusalReason === 'content_filter' ? stepRefusalReason : 'stop';
-            finalRefusal = stepRefusal;
-          }
-          const stepFinish = normalizeStreamFinishReason(lastStepFinishReason);
-          rootSpan?.setAttribute('agentos.api.finish_reason', stepFinish);
+          if (stepRefused) finalRefusal = stepRefusal;
           rootSpan?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
           attachUsageAttributes(rootSpan, usage);
           if (recordedProviderId && recordedModelId) {
@@ -1218,7 +1127,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           resolveText!(stepRefused && !effectiveStepText ? '' : finalText);
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
           resolveToolCalls!(allToolCalls);
-          resolveFinishReason!(stepFinish);
+          resolveFinishReason!(lastStepFinishReason);
           settleServed();
           return;
         }
@@ -1282,7 +1191,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       resolveFinishReason!(
         allToolCalls.length > 0 && !finalText
           ? 'tool-calls'
-          : normalizeStreamFinishReason(lastStepFinishReason),
+          : lastStepFinishReason,
       );
       settleServed();
     } catch (err: any) {
@@ -1466,6 +1375,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               // Stamp the leg's observer events with its hop depth (see
               // LlmUsageEvent.fallbackDepth).
               __fallbackDepth: (opts.__fallbackDepth ?? 0) + 1,
+              __rootStartedAt: rootStartedAt,
               // The hop's own key and URL, when its entry carries them (an
               // agency's seating writes them); otherwise the fallback
               // provider's environment, never the primary's overrides.
@@ -1561,7 +1471,6 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // The recursive leg computed its own reason; the stream was
             // drained above, so the promise is already settled.
             fallbackFinishReason = await fallbackResult.finishReason;
-            // A leg that ended on a refusal, or on a refusal the cap cut off, hands its refusal message on.
             finalRefusal = await fallbackResult.refusal;
             if (opts.cacheDiagnostics) {
               // Adopt the leg's verdict + thread key. Resolving with the
@@ -1686,14 +1595,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // Belt-and-suspenders like the routing Promises above: every
       // normal terminal already settled finishReason with a specific
       // value (Promise semantics make this a no-op there); this covers
-      // early consumer abandonment, thrown-before-terminal paths, and
-      // the prompt-shim delegation so awaiters never hang.
+      // early consumer abandonment and thrown-before-terminal paths.
       resolveFinishReason!(
         metricStatus === 'error'
           ? 'error'
           : allToolCalls.length > 0 && !finalText
             ? 'tool-calls'
-            : normalizeStreamFinishReason(lastStepFinishReason),
+            : lastStepFinishReason,
       );
       // The failover trail too: a no-op after a terminal settled it; on
       // early abandonment it names the run that was streaming.
@@ -1719,11 +1627,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // Whether the model refused: the answer that ended the stream held a refusal message, and nothing ended the call
       // on an error but the guards' block of that message.
       const refused = finalRefusal !== undefined && metricStatus !== 'error' && guardEnd !== 'aborted';
-      if (endedOnError) {
-        rootSpan?.setAttribute('agentos.api.finish_reason', 'error');
-      } else if (settledFinishReason === 'tool-calls') {
-        rootSpan?.setAttribute('agentos.api.finish_reason', 'tool-calls');
-      }
+      const recordedFinishReason = endedOnError ? 'error' : settledFinishReason ?? lastStepFinishReason;
+      rootSpan?.setAttribute('agentos.api.finish_reason', recordedFinishReason);
       if (refused) rootSpan?.setAttribute('agentos.api.refused', true);
       if (guardEnd === 'blocked') rootSpan?.setAttribute('agentos.api.guard_blocked', true);
       attachUsageAttributes(rootSpan, usage);
@@ -1753,10 +1658,12 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       } catch {
         // Helper-level usage persistence is best-effort and should not break streaming.
       }
+      const durationMs = Date.now() - rootStartedAt;
+      const firstPartTiming = firstPartAt !== undefined ? { ttfbMs: firstPartAt - rootStartedAt } : {};
       recordAgentOSTurnMetrics({
-        durationMs: Date.now() - startedAt,
+        durationMs,
         status: metricStatus,
-        ...(firstPartAt !== undefined ? { ttfbMs: firstPartAt - startedAt } : {}),
+        ...firstPartTiming,
         usage: toTurnMetricUsage(fallbackLegRan && attemptUsage ? attemptUsage : usage),
       });
       // 2026-05-29 — fire the global LLM usage observer with the
@@ -1787,7 +1694,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           finishReason: 'error',
           ...(attemptUsage.completionTokensEstimated ? { usageEstimated: true } : {}),
           surface: 'streamText',
-          durationMs: Date.now() - startedAt,
+          durationMs,
         }, usageAccount);
       }
       if (!fallbackLegRan && (metricStatus !== 'error' || accruedBillableUsage)) {
@@ -1799,16 +1706,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           source: opts.source,
           ...(opts.__fallbackDepth ? { fallbackDepth: opts.__fallbackDepth } : {}),
           // The reason the stream settled on, as the caller reads it, and whether the model refused.
-          finishReason:
-            endedOnError
-              ? 'error'
-              : settledFinishReason ?? normalizeStreamFinishReason(lastStepFinishReason),
+          finishReason: recordedFinishReason,
           ...(refused ? { refused: true as const } : {}),
           ...(endedByAbort ? { aborted: true } : {}),
           ...(usage.completionTokensEstimated ? { usageEstimated: true } : {}),
           surface: 'streamText',
-          durationMs: Date.now() - startedAt,
-          ...(firstPartAt !== undefined ? { ttfbMs: firstPartAt - startedAt } : {}),
+          durationMs,
+          ...firstPartTiming,
         }, usageAccount);
       }
     }

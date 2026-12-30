@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { GEMINI_FILTER_REASONS } from '../finish-reason.js';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForGemini } from '../openrouter-only-params';
 import { redactUrlSecrets } from '../url-secrets';
@@ -172,23 +173,6 @@ const IMAGE_TYPE_BY_EXTENSION: Readonly<Record<string, string>> = {
   gif: 'image/gif',
   avif: 'image/avif',
 };
-
-/**
- * Finish reasons that mean Google's filters stopped the answer (the v1beta
- * `Candidate.finishReason` enum). A response that ends on one of them with no
- * content is a content-policy decline, as is any prompt Gemini blocked
- * (`PromptFeedback.blockReason`), which gets no candidates.
- */
-const CONTENT_FILTER_FINISH_REASONS: ReadonlySet<string> = new Set([
-  'SAFETY',
-  'RECITATION',
-  'BLOCKLIST',
-  'PROHIBITED_CONTENT',
-  'SPII',
-  'IMAGE_SAFETY',
-  'IMAGE_PROHIBITED_CONTENT',
-  'IMAGE_RECITATION',
-]);
 
 /** The value of an ASCII hex digit, or -1. */
 function hexValue(byte: number): number {
@@ -1839,7 +1823,7 @@ export class GeminiProvider implements IProvider {
 
     // A blocked prompt returns no candidates, and a filter's finish reason
     // (SAFETY, RECITATION, PROHIBITED_CONTENT and the rest of
-    // CONTENT_FILTER_FINISH_REASONS) returns no content. Surface either as a
+    // GEMINI_FILTER_REASONS) returns no content. Surface either as a
     // content-policy error (code 'content_filter', recognized by
     // isContentPolicyRefusal) so the policy-aware fallback chain can engage an
     // uncensored model. Returning an empty 200 here stranded the caller: the
@@ -1879,7 +1863,7 @@ export class GeminiProvider implements IProvider {
    * The content-policy error for a response with no content that Google's
    * filters stopped: a prompt block reason (any value, since a blocked prompt
    * gets no candidates), or a finish reason in
-   * `CONTENT_FILTER_FINISH_REASONS`. `undefined` when neither applies.
+   * `GEMINI_FILTER_REASONS`. `undefined` when neither applies.
    * The message names the reason. The usage Gemini reported for the request
    * goes on the error as `details.usage`, where the fallback chain and the
    * completion gateway read a failed attempt's tokens.
@@ -1918,7 +1902,7 @@ export class GeminiProvider implements IProvider {
    * - `STOP` -> `"stop"` (natural completion)
    * - `MAX_TOKENS` -> `"length"` (hit token limit)
    * - `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and
-   *   the `IMAGE_` filter reasons (`CONTENT_FILTER_FINISH_REASONS`) ->
+   *   the `IMAGE_` filter reasons (`GEMINI_FILTER_REASONS`) ->
    *   `"content_filter"` (stopped by Google's filters)
    * - anything else -> its lowercase name
    *
@@ -1929,7 +1913,7 @@ export class GeminiProvider implements IProvider {
   private mapFinishReason(finishReason: string | null): string {
     if (finishReason === 'STOP') return 'stop';
     if (finishReason === 'MAX_TOKENS') return 'length';
-    if (finishReason && CONTENT_FILTER_FINISH_REASONS.has(finishReason)) return 'content_filter';
+    if (finishReason && GEMINI_FILTER_REASONS.has(finishReason)) return 'content_filter';
     return finishReason?.toLowerCase() ?? 'stop';
   }
 
