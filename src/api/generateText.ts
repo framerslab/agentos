@@ -19,6 +19,7 @@ import { providerHealthKey } from './runtime/providerHealthKey.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
 import { toolCallOutcome, toolTextMask } from './runtime/runToolCall.js';
+import { afterGeneration, beforeGeneration } from './runtime/stepHooks.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountResolver, type LlmUsageAccountSource } from './observers.js';
 import {
@@ -62,7 +63,7 @@ import {
   type SpendBudget,
   type SpendBudgetOptions,
 } from './runtime/spendBudget.js';
-import { isCallerStop, markHookStop } from './runtime/callerStop.js';
+import { isCallerStop } from './runtime/callerStop.js';
 import { guardedGenerateText, refusalGuardEnd, type TextGuardRun, type TextGuardrailOptions, type TextGuardrailReport, type TextGuardrailVerdict } from './runtime/textGuardrails.js';
 
 /**
@@ -1554,36 +1555,8 @@ export async function createPlan(
   spend?.budget.record(costOfUsageUSD(spend.providerId, modelId, response.usage), response.usage?.totalTokens ?? 0, spend.what);
 
   // Accumulate planning call usage
-  if (response.usage) {
-    config?.onUsageReport?.();
-    totalUsage.promptTokens += response.usage.promptTokens ?? 0;
-    totalUsage.completionTokens += response.usage.completionTokens ?? 0;
-    totalUsage.totalTokens += response.usage.totalTokens ?? 0;
-    if (typeof response.usage.costUSD === 'number') {
-      totalUsage.costUSD = (totalUsage.costUSD ?? 0) + response.usage.costUSD;
-    }
-    // Provider-layer ModelUsage carries prompt-cache metrics that were
-    // previously dropped by the TokenUsage mapping. Plumb them through
-    // so callers can see cache hit rate and per-hit savings.
-    const cacheRead = (response.usage as { cacheReadInputTokens?: number }).cacheReadInputTokens;
-    const cacheCreate = (response.usage as { cacheCreationInputTokens?: number }).cacheCreationInputTokens;
-    // typeof-only guards: a REPORTED zero is meaningful (cache miss on a
-    // cache-capable call) and must be preserved, not collapsed into absent.
-    if (typeof cacheRead === 'number') {
-      totalUsage.cacheReadTokens = (totalUsage.cacheReadTokens ?? 0) + cacheRead;
-    }
-    if (typeof cacheCreate === 'number') {
-      totalUsage.cacheCreationTokens = (totalUsage.cacheCreationTokens ?? 0) + cacheCreate;
-    }
-    const planCacheCreateExtended = (response.usage as { cacheCreationExtendedInputTokens?: number }).cacheCreationExtendedInputTokens;
-    if (typeof planCacheCreateExtended === 'number') {
-      totalUsage.cacheCreationExtendedTokens = (totalUsage.cacheCreationExtendedTokens ?? 0) + planCacheCreateExtended;
-    }
-    const planInclusiveIn = (response.usage as { inclusiveInputTokens?: number }).inclusiveInputTokens;
-    if (typeof planInclusiveIn === 'number') {
-      totalUsage.inclusiveInputTokens = (totalUsage.inclusiveInputTokens ?? 0) + planInclusiveIn;
-    }
-  }
+  if (response.usage) config?.onUsageReport?.();
+  addModelUsage(totalUsage, response.usage);
 
   const rawContent = response.choices?.[0]?.message?.content;
   const planText = typeof rawContent === 'string' ? rawContent: '';
@@ -1727,6 +1700,13 @@ export function addModelUsage(target: TokenUsage, usage: unknown): void {
   const inclusive = num(u.inclusiveInputTokens);
   if (inclusive !== undefined) target.inclusiveInputTokens = (target.inclusiveInputTokens ?? 0) + inclusive;
   if (u.completionTokensEstimated === true) target.completionTokensEstimated = true;
+}
+
+/** A provider's usage report as a {@link TokenUsage}; no report is one of no tokens. */
+export function usageOf(report: unknown): TokenUsage {
+  const usage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  addModelUsage(usage, report);
+  return usage;
 }
 
 /**
@@ -3281,24 +3261,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // an attempt that fails on a later round still reports what its
             // earlier rounds consumed. The loop's own {totalTokens} sum is
             // left unused, or it would count twice.
-            if (r.usage) {
-              if (typeof r.usage.totalTokens === 'number') totalUsage.totalTokens += r.usage.totalTokens;
-              if (typeof r.usage.promptTokens === 'number') totalUsage.promptTokens += r.usage.promptTokens;
-              if (typeof r.usage.completionTokens === 'number') totalUsage.completionTokens += r.usage.completionTokens;
-              if (typeof r.usage.costUSD === 'number') totalUsage.costUSD = (totalUsage.costUSD ?? 0) + r.usage.costUSD;
-              if (typeof r.usage.cacheReadInputTokens === 'number') {
-                totalUsage.cacheReadTokens = (totalUsage.cacheReadTokens ?? 0) + r.usage.cacheReadInputTokens;
-              }
-              if (typeof r.usage.cacheCreationInputTokens === 'number') {
-                totalUsage.cacheCreationTokens = (totalUsage.cacheCreationTokens ?? 0) + r.usage.cacheCreationInputTokens;
-              }
-              if (typeof r.usage.cacheCreationExtendedInputTokens === 'number') {
-                totalUsage.cacheCreationExtendedTokens = (totalUsage.cacheCreationExtendedTokens ?? 0) + r.usage.cacheCreationExtendedInputTokens;
-              }
-              if (typeof r.usage.inclusiveInputTokens === 'number') {
-                totalUsage.inclusiveInputTokens = (totalUsage.inclusiveInputTokens ?? 0) + r.usage.inclusiveInputTokens;
-              }
-            }
+            addModelUsage(totalUsage, r.usage);
             if (typeof r.modelId === 'string' && r.modelId) lastResponseModelId = r.modelId;
             if (typeof r.serviceTier === 'string' && r.serviceTier) lastServiceTier = r.serviceTier;
             // A request whose provider did not read the signal ran to its end:
@@ -3403,28 +3366,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // The step's index in the whole call: a fallback leg that continues
         // after completed tool rounds numbers on from them.
         const runStep = stepOffset + step;
-        // --- onBeforeGeneration hook ---
-        let effectiveMessages = messages;
-        if (opts.onBeforeGeneration) {
-          try {
-            const hookCtx: GenerationHookContext = {
-              messages: [...messages] as any,
-              system: opts.system,
-              tools: Array.from(toolMap.values()),
-              model: resolved.modelId,
-              provider: resolved.providerId,
-              step: runStep,
-              prompt: opts.prompt ?? opts._continuation?.prompt,
-            };
-            const modified = await opts.onBeforeGeneration(hookCtx);
-            if (modified) {
-              effectiveMessages = modified.messages as any;
-            }
-          } catch (hookErr) {
-            if (opts.hookErrors === 'throw') throw markHookStop(hookErr);
-            console.warn('[agentos] onBeforeGeneration hook error:', hookErr);
-          }
-        }
+        const effectiveMessages = await beforeGeneration({ source: 'generateText', opts, step: runStep, messages, tools: toolMap, route: resolved });
 
         // A continuation leg's first send carries its completed tool rounds.
         // Later steps are not checked again.
@@ -3511,35 +3453,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           response.usage?.totalTokens ?? 0,
           'generate_text.step',
         );
-        if (response.usage) {
-          totalUsage.promptTokens += response.usage.promptTokens ?? 0;
-          totalUsage.completionTokens += response.usage.completionTokens ?? 0;
-          totalUsage.totalTokens += response.usage.totalTokens ?? 0;
-          if (typeof response.usage.costUSD === 'number') {
-            totalUsage.costUSD = (totalUsage.costUSD ?? 0) + response.usage.costUSD;
-          }
-          // Plumb prompt-cache metrics through so generateText() callers
-          // can measure cache hit rate. Provider-layer ModelUsage carries
-          // these fields; TokenUsage was dropping them.
-          const cacheRead = (response.usage as { cacheReadInputTokens?: number }).cacheReadInputTokens;
-          const cacheCreate = (response.usage as { cacheCreationInputTokens?: number }).cacheCreationInputTokens;
-          // typeof-only guards: a REPORTED zero is meaningful (cache miss on
-          // a cache-capable call) and must be preserved, not dropped.
-          if (typeof cacheRead === 'number') {
-            totalUsage.cacheReadTokens = (totalUsage.cacheReadTokens ?? 0) + cacheRead;
-          }
-          if (typeof cacheCreate === 'number') {
-            totalUsage.cacheCreationTokens = (totalUsage.cacheCreationTokens ?? 0) + cacheCreate;
-          }
-          const stepCacheCreateExtended = (response.usage as { cacheCreationExtendedInputTokens?: number }).cacheCreationExtendedInputTokens;
-          if (typeof stepCacheCreateExtended === 'number') {
-            totalUsage.cacheCreationExtendedTokens = (totalUsage.cacheCreationExtendedTokens ?? 0) + stepCacheCreateExtended;
-          }
-          const stepInclusiveIn = (response.usage as { inclusiveInputTokens?: number }).inclusiveInputTokens;
-          if (typeof stepInclusiveIn === 'number') {
-            totalUsage.inclusiveInputTokens = (totalUsage.inclusiveInputTokens ?? 0) + stepInclusiveIn;
-          }
-        }
+        addModelUsage(totalUsage, response.usage);
         // A request whose provider did not read the signal ran to its end: its
         // usage is counted above, and the call stops here.
         opts.abortSignal?.throwIfAborted();
@@ -3556,43 +3470,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           step: runStep,
           toolsAvailable: tools.length > 0,
         });
-
-        // --- onAfterGeneration hook ---
-        if (opts.onAfterGeneration) {
-          try {
-            const stepUsage: TokenUsage = {
-              promptTokens: response.usage?.promptTokens ?? 0,
-              completionTokens: response.usage?.completionTokens ?? 0,
-              totalTokens: response.usage?.totalTokens ?? 0,
-              costUSD: response.usage?.costUSD,
-              cacheReadTokens: (response.usage as { cacheReadInputTokens?: number } | undefined)?.cacheReadInputTokens,
-              cacheCreationTokens: (response.usage as { cacheCreationInputTokens?: number } | undefined)?.cacheCreationInputTokens,
-            };
-            const toolCallRecords: ToolCallRecord[] = toolCallsInChoice.map((tc: any) => ({
-              name: (tc as any).function?.name ?? (tc as any).name ?? '',
-              args: (tc as any).function?.arguments ?? '{}',
-            }));
-            const hookResult: GenerationHookResult = {
-              text: textContent,
-              toolCalls: toolCallRecords,
-              usage: stepUsage,
-              step: runStep,
-              ...(response.cacheDiagnostics !== undefined
-                ? { cacheDiagnostics: response.cacheDiagnostics }
-                : {}),
-            };
-            const modified = await opts.onAfterGeneration(hookResult);
-            if (modified) {
-              textContent = modified.text;
-              if (modified.toolCalls.length === 0 && toolCallsInChoice.length > 0) {
-                toolCallsInChoice = [];
-              }
-            }
-          } catch (hookErr) {
-            if (opts.hookErrors === 'throw') throw markHookStop(hookErr);
-            console.warn('[agentos] onAfterGeneration hook error:', hookErr);
-          }
-        }
+        ({ text: textContent, toolCalls: toolCallsInChoice } = await afterGeneration({
+          source: 'generateText', opts, step: runStep, text: textContent, toolCalls: toolCallsInChoice,
+          usage: usageOf(response.usage), cacheDiagnostics: response.cacheDiagnostics,
+        }));
         // An abort while the hook ran ends the call here: the step's reply is
         // not returned, and its tools do not run.
         opts.abortSignal?.throwIfAborted();

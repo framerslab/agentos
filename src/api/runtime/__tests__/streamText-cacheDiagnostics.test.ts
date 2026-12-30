@@ -6,7 +6,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  * - opting in forwards `{ previousMessageId }` to the provider stream call
  *   (`true` = null seed; object form = the caller's prior-turn message id)
  * - the final chunk's verdict + provider message id resolve on the result's
- *   `cacheDiagnostics` / `providerMessageId` promises
+ *   `cacheDiagnostics` / `providerMessageId` promises, and the verdict on
+ *   the step's `onAfterGeneration` hook
  * - without the option, the provider sees no cacheDiagnostics and both
  *   promises resolve null
  */
@@ -85,6 +86,7 @@ describe('streamText cache diagnostics', () => {
   });
 
   it('forwards the caller\'s prior-turn message id from the object form', async () => {
+    const verdicts: unknown[] = [];
     hoisted.generateCompletionStream.mockImplementationOnce(
       finalChunk({
         cacheDiagnostics: {
@@ -97,6 +99,9 @@ describe('streamText cache diagnostics', () => {
       model: 'anthropic:claude-opus-4-8',
       prompt: 'next turn',
       cacheDiagnostics: { previousMessageId: 'msg_prior_turn' },
+      onAfterGeneration: async (step) => {
+        verdicts.push(step.cacheDiagnostics);
+      },
     });
     await drain(result.textStream);
 
@@ -106,6 +111,7 @@ describe('streamText cache diagnostics', () => {
     await expect(result.cacheDiagnostics).resolves.toEqual({
       cacheMissReason: { type: 'system_changed', cacheMissedInputTokens: 900 },
     });
+    expect(verdicts).toEqual([{ cacheMissReason: { type: 'system_changed', cacheMissedInputTokens: 900 } }]);
     await expect(result.providerMessageId).resolves.toBe('msg_stream_final');
   });
 

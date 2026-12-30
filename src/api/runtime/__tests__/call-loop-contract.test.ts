@@ -1,8 +1,9 @@
 /**
  * @file call-loop-contract.test.ts
  * One call made through `generateText()` and through `streamText()` is the same call: the provider gets the same request
- * options from each, natively and in prompt tool mode, and the model reads the same back about each tool call. A
- * difference between the paths fails here; one that is meant is written down in the test that covers it.
+ * options from each, natively and in prompt tool mode, the model reads the same back about each tool call, and the
+ * generation hooks are told the same about each step. A difference between the paths fails here; one that is meant is
+ * written down in the test that covers it.
  *
  * Runs the real loops and model resolution. Only the provider manager is faked: it records each request, asks for the
  * scripted tool calls first when there are any, and then answers.
@@ -168,18 +169,19 @@ describe('the request options of one call, from generateText() and from streamTe
   });
 });
 
+const tool = (execute: () => Promise<unknown>) => ({ description: 'A tool.', parameters: { type: 'object', properties: {} }, execute });
+const TOOLS = {
+  works: tool(async () => ({ success: true, output: { found: 3 } })),
+  says_nothing: tool(async () => ({ success: true })),
+  fails: tool(async () => ({ success: false, error: 'No such word.' })),
+  fails_silently: tool(async () => ({ success: false })),
+  fails_blankly: tool(async () => ({ success: false, error: '' })),
+  fails_with_details: tool(async () => ({ success: false, error: 'Refused.', output: { reason: 'too long' } })),
+  throws: tool(async () => { throw new Error('Connection lost.'); }),
+  not_wanted: tool(async () => ({ success: true, output: 'never' })),
+};
+
 describe('what the model reads back about each tool call, from generateText() and from streamText()', () => {
-  const tool = (execute: () => Promise<unknown>) => ({ description: 'A tool.', parameters: { type: 'object', properties: {} }, execute });
-  const TOOLS = {
-    works: tool(async () => ({ success: true, output: { found: 3 } })),
-    says_nothing: tool(async () => ({ success: true })),
-    fails: tool(async () => ({ success: false, error: 'No such word.' })),
-    fails_silently: tool(async () => ({ success: false })),
-    fails_blankly: tool(async () => ({ success: false, error: '' })),
-    fails_with_details: tool(async () => ({ success: false, error: 'Refused.', output: { reason: 'too long' } })),
-    throws: tool(async () => { throw new Error('Connection lost.'); }),
-    not_wanted: tool(async () => ({ success: true, output: 'never' })),
-  };
   /** Each call the model makes, and the tool message its next step reads. */
   const CALLS: Array<[name: string, args: string, read: string]> = [
     ['works', '{}', '{"found":3}'],
@@ -253,6 +255,56 @@ describe('what the model reads back about each tool call, from generateText() an
       { type: 'tool-result', toolName: 'missing', result: { error: 'Tool "missing" not found.' } },
       { type: 'tool-result', toolName: 'works', result: { error: 'Tool "works" arguments were not valid JSON.' } },
     ]);
+  });
+});
+
+describe('the generation hooks of one call, from generateText() and from streamText()', () => {
+  type Hooks = Pick<GenerateTextOptions, 'onBeforeGeneration' | 'onAfterGeneration'>;
+
+  /** One call whose model asks for a tool first: its text and usage, and how each function ran it. */
+  async function eachWay(hooks: Hooks) {
+    const call = { provider: 'openai', model: 'gpt-4.1', system: 'Be brief.', prompt: 'Hello?', fallbackProviders: [], maxSteps: 3, tools: TOOLS, ...hooks } as unknown as GenerateTextOptions;
+    hoisted.script.toolCalls = [['works', '{}']];
+    const { text, usage } = await generateText(call);
+    const requests = hoisted.sent.splice(0);
+    const result = streamText(call);
+    for await (const part of result.fullStream) void part;
+    return { whole: { text, usage, requests }, streamed: { text: await result.text, usage: await result.usage, requests: hoisted.sent.splice(0) } };
+  }
+
+  it('are told the same about each step, its own usage among it', async () => {
+    const before: unknown[] = [];
+    const after: unknown[] = [];
+
+    const { whole, streamed } = await eachWay({
+      onBeforeGeneration: async ({ tools, ...context }) => { before.push({ ...context, tools: tools.map((each) => each.name) }); },
+      onAfterGeneration: async (step) => { after.push(step); },
+    });
+
+    const usage = { promptTokens: 5, completionTokens: 2, totalTokens: 7 };
+    const steps = [
+      { text: '', toolCalls: [{ name: 'works', args: '{}' }], usage, step: 0 },
+      { text: 'Answered.', toolCalls: [], usage, step: 1 },
+    ];
+    expect(after).toEqual([...steps, ...steps]);
+    expect(before).toHaveLength(4);
+    expect(before.slice(2)).toEqual(before.slice(0, 2));
+    expect(before[1]).toMatchObject({ system: 'Be brief.', prompt: 'Hello?', provider: 'openai', model: 'gpt-4.1', step: 1, tools: Object.keys(TOOLS) });
+    expect(whole).toMatchObject({ text: 'Answered.', usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 } });
+    expect(streamed).toMatchObject({ text: whole.text, usage: whole.usage });
+  });
+
+  it('are obeyed the same way: the messages, the text, and tool calls that are dropped', async () => {
+    const { whole, streamed } = await eachWay({
+      onBeforeGeneration: async (context) => ({ ...context, messages: [...context.messages, { role: 'user', content: 'Added.' }] }),
+      onAfterGeneration: async (step) => ({ ...step, text: 'Rewritten.', toolCalls: [] }),
+    });
+
+    for (const { text, requests } of [whole, streamed]) {
+      expect(text).toBe('Rewritten.');
+      expect(requests).toHaveLength(1);
+      expect(requests[0].messages.at(-1)).toEqual({ role: 'user', content: 'Added.' });
+    }
   });
 });
 

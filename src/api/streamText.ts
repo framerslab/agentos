@@ -13,6 +13,7 @@ import { providerHealthKey } from './runtime/providerHealthKey.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
 import { runToolCall, toolTextMask } from './runtime/runToolCall.js';
+import { afterGeneration, beforeGeneration } from './runtime/stepHooks.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountSource } from './observers.js';
 import { hostPolicyToRouteParams, mergeRequiredCapabilities } from './runtime/hostPolicy.js';
@@ -47,8 +48,6 @@ import {
   type FallbackSignal,
   type FallbackSkipReason,
   type GenerateTextOptions,
-  type GenerationHookContext,
-  type GenerationHookResult,
   type Plan,
   type SystemContentBlock,
   type TokenUsage,
@@ -58,7 +57,7 @@ import {
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { checkContextFit } from './runtime/contextWindowFit.js';
 import { asSpendBudget, costOfUsageUSD, holdCall, withReservation, type HelperCall } from './runtime/spendBudget.js';
-import { isCallerStop, markHookStop } from './runtime/callerStop.js';
+import { isCallerStop } from './runtime/callerStop.js';
 import { guardedStreamText, refusalGuardEnd, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import type { CacheDiagnostics } from '../core/llm/providers/IProvider.js';
 import { toProviderReplayMessage } from './sessionTranscript.js';
@@ -984,25 +983,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // a stream that fails on a later round still reports what its
             // earlier rounds consumed. The loop's own {totalTokens} sum is
             // left unused, or it would count twice.
-            if (r.usage) {
-              opts.__onUsageReport?.();
-              if (typeof r.usage.totalTokens === 'number') usage.totalTokens += r.usage.totalTokens;
-              if (typeof r.usage.promptTokens === 'number') usage.promptTokens += r.usage.promptTokens;
-              if (typeof r.usage.completionTokens === 'number') usage.completionTokens += r.usage.completionTokens;
-              if (typeof r.usage.costUSD === 'number') usage.costUSD = (usage.costUSD ?? 0) + r.usage.costUSD;
-              if (typeof r.usage.cacheReadInputTokens === 'number') {
-                usage.cacheReadTokens = (usage.cacheReadTokens ?? 0) + r.usage.cacheReadInputTokens;
-              }
-              if (typeof r.usage.cacheCreationInputTokens === 'number') {
-                usage.cacheCreationTokens = (usage.cacheCreationTokens ?? 0) + r.usage.cacheCreationInputTokens;
-              }
-              if (typeof r.usage.cacheCreationExtendedInputTokens === 'number') {
-                usage.cacheCreationExtendedTokens = (usage.cacheCreationExtendedTokens ?? 0) + r.usage.cacheCreationExtendedInputTokens;
-              }
-              if (typeof r.usage.inclusiveInputTokens === 'number') {
-                usage.inclusiveInputTokens = (usage.inclusiveInputTokens ?? 0) + r.usage.inclusiveInputTokens;
-              }
-            }
+            if (r.usage) opts.__onUsageReport?.();
+            addModelUsage(usage, r.usage);
             if (typeof r.modelId === 'string' && r.modelId) lastResponseModelId = r.modelId;
             if (typeof r.serviceTier === 'string' && r.serviceTier) lastServiceTier = r.serviceTier;
             // A request whose provider did not read the signal ran to its end:
@@ -1076,28 +1058,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         opts.abortSignal?.throwIfAborted();
         if (step > 0) refreshTools();
         stepUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-        // --- onBeforeGeneration hook ---
-        let effectiveMessages = messages;
-        if (opts.onBeforeGeneration) {
-          try {
-            const hookCtx: GenerationHookContext = {
-              messages: [...messages] as any,
-              system: opts.system,
-              tools: Array.from(toolMap.values()),
-              model: resolved.modelId,
-              provider: resolved.providerId,
-              step,
-              prompt: opts.prompt,
-            };
-            const modified = await opts.onBeforeGeneration(hookCtx);
-            if (modified) {
-              effectiveMessages = modified.messages as any;
-            }
-          } catch (hookErr) {
-            if (opts.hookErrors === 'throw') throw markHookStop(hookErr);
-            console.warn('[agentos] onBeforeGeneration hook error:', hookErr);
-          }
-        }
+        const effectiveMessages = await beforeGeneration({ source: 'streamText', opts, step, messages, tools: toolMap, route: resolved });
 
         // A leg's first send is checked against its model's window; later
         // steps are not checked again.
@@ -1204,37 +1165,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               // A report of zero tokens is a report: the caller that asked is told one came.
               opts.__onUsageReport?.();
               addModelUsage(stepUsage, chunk.usage);
-              usage.promptTokens += chunk.usage.promptTokens ?? 0;
-              usage.completionTokens += chunk.usage.completionTokens ?? 0;
-              usage.totalTokens += chunk.usage.totalTokens ?? 0;
-              if (typeof chunk.usage.costUSD === 'number') {
-                usage.costUSD = (usage.costUSD ?? 0) + chunk.usage.costUSD;
-              }
-              // Prompt-cache metrics from the provider layer. Provider
-              // surfaces these as cacheReadInputTokens /
-              // cacheCreationInputTokens on the final chunk's usage
-              // (mirrors Anthropic's cache_read_input_tokens /
-              // cache_creation_input_tokens); forward them onto the
-              // aggregated TokenUsage so downstream cost trackers see
-              // cache hits.
-              const cacheRead = (chunk.usage as { cacheReadInputTokens?: number }).cacheReadInputTokens;
-              const cacheCreate = (chunk.usage as { cacheCreationInputTokens?: number }).cacheCreationInputTokens;
-              if (typeof cacheRead === 'number') {
-                usage.cacheReadTokens = (usage.cacheReadTokens ?? 0) + cacheRead;
-              }
-              if (typeof cacheCreate === 'number') {
-                usage.cacheCreationTokens = (usage.cacheCreationTokens ?? 0) + cacheCreate;
-              }
-              const cacheCreateExtended = (chunk.usage as { cacheCreationExtendedInputTokens?: number }).cacheCreationExtendedInputTokens;
-              if (typeof cacheCreateExtended === 'number') {
-                usage.cacheCreationExtendedTokens = (usage.cacheCreationExtendedTokens ?? 0) + cacheCreateExtended;
-              }
-              const chunkInclusiveIn = (chunk.usage as { inclusiveInputTokens?: number }).inclusiveInputTokens;
-              if (typeof chunkInclusiveIn === 'number') {
-                usage.inclusiveInputTokens = (usage.inclusiveInputTokens ?? 0) + chunkInclusiveIn;
-              }
-              // A stream the caller aborted before the provider's output count reports an estimate, marked so.
-              if (chunk.usage.completionTokensEstimated === true) usage.completionTokensEstimated = true;
+              addModelUsage(usage, chunk.usage);
               attachUsageAttributes(stepSpan, {
                 promptTokens: chunk.usage.promptTokens,
                 completionTokens: chunk.usage.completionTokens,
@@ -1349,40 +1280,12 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           },
         );
 
-        // --- onAfterGeneration hook ---
-        let effectiveStepText = stepText;
-        if (opts.onAfterGeneration) {
-          try {
-            const stepUsage: TokenUsage = {
-              promptTokens: usage.promptTokens,
-              completionTokens: usage.completionTokens,
-              totalTokens: usage.totalTokens,
-              costUSD: usage.costUSD,
-              cacheReadTokens: usage.cacheReadTokens,
-              cacheCreationTokens: usage.cacheCreationTokens,
-            };
-            const toolCallRecords: ToolCallRecord[] = (streamedToolCalls ?? []).map((tc: any) => ({
-              name: tc.function?.name ?? '',
-              args: tc.function?.arguments ?? '{}',
-            }));
-            const hookResult: GenerationHookResult = {
-              text: stepText,
-              toolCalls: toolCallRecords,
-              usage: stepUsage,
-              step,
-            };
-            const modified = await opts.onAfterGeneration(hookResult);
-            if (modified) {
-              effectiveStepText = modified.text;
-              if (modified.toolCalls.length === 0 && streamedToolCalls && streamedToolCalls.length > 0) {
-                streamedToolCalls = [];
-              }
-            }
-          } catch (hookErr) {
-            if (opts.hookErrors === 'throw') throw markHookStop(hookErr);
-            console.warn('[agentos] onAfterGeneration hook error:', hookErr);
-          }
-        }
+        const left = await afterGeneration({
+          source: 'streamText', opts, step, text: stepText, toolCalls: streamedToolCalls,
+          usage: { ...stepUsage }, cacheDiagnostics: finalChunk?.cacheDiagnostics,
+        });
+        const effectiveStepText = left.text;
+        streamedToolCalls = left.toolCalls;
         // An abort while the hook ran ends the stream here: the step does not
         // settle the stream, and its tools do not run.
         opts.abortSignal?.throwIfAborted();

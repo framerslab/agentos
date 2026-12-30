@@ -52,9 +52,9 @@ result.cacheDiagnostics; // null = prefix stable | { cacheMissReason: {...} }
 Per-step verdicts surface on the `onAfterGeneration` hook
 (`GenerationHookResult.cacheDiagnostics`); the final result carries the last
 step's verdict (`GenerateTextResult.cacheDiagnostics`). `cacheDiagnostics: {
-previousMessageId }` seeds the first step with an earlier response's id, and
-`streamText()` takes the same option and resolves `result.cacheDiagnostics`
-when the stream ends.
+previousMessageId }` seeds the first step with an earlier response's id.
+`streamText()` takes the same option, gives the hook each step's verdict as
+well, and resolves `result.cacheDiagnostics` when the stream ends.
 
 ## GMI turns
 
