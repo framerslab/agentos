@@ -597,10 +597,11 @@ The check can miss these updates.
 
 A proper name used another way can still be read as a new fact. “I joined Planet Fitness.” reads as a new employer, not a gym.
 
-Fact replacement is on by default, even with hourly consolidation off. On the GMI runtime, set `memory.consolidation.asyncSupersession.enabled` to `false` in `agent()`, `gmi()` or `souledAgent()`. If you use `cognition.memory`, put the setting there. This example turns off both the timer and fact replacement.
+Fact replacement is on by default, even with hourly consolidation off. On the GMI runtime, set `memory.consolidation.asyncSupersession.enabled` to `false` in `agent()`, `gmi()` or `souledAgent()`. If you use `cognition.memory`, put the setting there. Added to an agent's other `memory` settings, this turns off both the timer and fact replacement.
 
 ```ts
 const memory = {
+  ...settings,
   consolidation: { enabled: false, asyncSupersession: { enabled: false } },
 };
 ```

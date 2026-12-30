@@ -384,34 +384,41 @@ const AMBIGUOUS_WORDS = new Set([
 ]);
 const NAME_CONNECTORS = new Set([
   'of', 'the', 'de', 'del', 'la', 'van', 'von', 'da', '&',
-  'der', 'den', 'dos', 'das', 'du', 'ten', 'al', 'bin',
+  'der', 'den', 'dos', 'das', 'du', 'ten', 'al', 'bin', 'and',
 ]);
+const COMPANY_SUFFIX = /^(?:inc|ltd|llc|llp|corp|co|gmbh|plc|sa|ag)\.?$/i;
+
+/** A part of a day, a date or an hour: "Monday", "July 4", "9 AM", "next Friday". */
+function isTimeWord(word: string): boolean {
+  const lower = word.toLowerCase().replace(/[.,]$/, '');
+  return !/\D/.test(lower) || /^(?:\d{1,2}(?::\d\d)?(?:am|pm)|am|pm|next|this|last)$/.test(lower) ||
+    TIME_WORDS.has(lower) || (lower.endsWith('s') && TIME_WORDS.has(lower.slice(0, -1)));
+}
 
 /** Each word needs a capital somewhere, except interior particles and accompanying numbers. */
 function extractName(raw: string, predicate: string, prefix: string): string {
   if (predicate === 'marriedTo' && prefix.endsWith(' is ') && !prefix.endsWith(' name is ')) return '';
-  const tail = raw.search(/ (?:as|from|with) |\p{Extended_Pictographic}/u);
-  const span = trimSpanPunctuation(tail < 0 ? raw : raw.slice(0, tail));
-  // A place of work for one day need not be the person's employer.
+  // A place of work for one day need not be the person's employer, nor a call or a lunch somebody joined.
   if (
     (prefix.endsWith('work at ') || prefix.endsWith('working at ')) &&
     !prefix.includes('started ') &&
-    / (?:today|tonight|tomorrow|yesterday|right now)$/i.test(span)
+    / (?:today|tonight|tomorrow|yesterday|right now)$/i.test(trimSpanPunctuation(raw))
   ) return '';
+  if (prefix === 'i joined ' && / for /i.test(raw)) return '';
+  const tail = raw.search(/ (?:as|from|with|for) |\p{Extended_Pictographic}/u);
+  const span = trimSpanPunctuation(tail < 0 ? raw : raw.slice(0, tail));
   const value = cleanExtractedObject(span, false);
   if (!value || value.length > 80) return '';
   const words = value.split(' ');
   if (words[0]!.toLowerCase() === 'the') words.shift();
-  const lower = words.join(' ').toLowerCase();
-  if (TIME_WORDS.has(lower) || (lower.endsWith('s') && TIME_WORDS.has(lower.slice(0, -1)))) return '';
-  if (lower.startsWith('next ') && TIME_WORDS.has(lower.slice(5))) return '';
-  if (AMBIGUOUS_WORDS.has(lower) || lower.includes(' for ')) return '';
+  if (words.every(isTimeWord) || AMBIGUOUS_WORDS.has(words.join(' ').toLowerCase())) return '';
 
   let hasName = false;
   for (const [i, part] of words.entries()) {
     const inside = i < words.length - 1;
     if (i > 0 && inside && NAME_CONNECTORS.has(part)) continue;
-    const word = predicate === 'livesIn' && inside && part.endsWith(',') ? part.slice(0, -1) : part;
+    const comma = inside && part.endsWith(',') && (predicate === 'livesIn' || COMPANY_SUFFIX.test(words[i + 1]!));
+    const word = comma ? part.slice(0, -1) : part;
     if (word && !/\D/.test(word)) continue;
     if (!/[\p{Lu}\p{Lt}]/u.test(word)) return '';
     if (/[^\p{L}\p{M}\d.'’&/-]/u.test(word) || /^[&/]|[&/]$/.test(word)) return '';
@@ -749,13 +756,15 @@ function analyzeClauses(
   ): void => {
     if (!isValidPredicate(predicate)) return;
     let obj: string;
-    if (checkNames && EXCLUSIVE_PREDICATES.has(predicate)) {
+    // Earlier versions did not know these phrases, so no clause was marked by them: they need a name to find one, too.
+    const newSpousePhrase = predicate === 'marriedTo' && prefix.endsWith(' name is ');
+    if (EXCLUSIVE_PREDICATES.has(predicate) && (checkNames || newSpousePhrase)) {
       const { text } = clauses[clauseIndex]!;
       obj = text === text.toUpperCase() ? '' : extractName(rawObject, predicate, prefix);
-      // Ignore only a value the old phrase produced and today's rule rejects or shortens.
-      const newSpousePhrase = predicate === 'marriedTo' && prefix.endsWith(' name is ');
+      // Ignore only a value the old phrase produced and today's rule rejects or shortens. Consolidation can have added
+      // the mood in brackets to the words since.
       if (rejected && !newSpousePhrase && obj !== rawObject) {
-        const previous = cleanExtractedObject(rawObject);
+        const previous = cleanExtractedObject(rawObject.replace(/ \[[^\]]*\]$/, ''));
         if (previous && previous !== obj) rejected.add(`${predicate}\0${previous}`);
       }
     } else {
@@ -854,9 +863,8 @@ function analyzeClauses(
       ? saved.filter((s) => s.subject !== 'user' || !rejected.has(`${s.predicate}\0${s.object}`))
       : saved;
     const keys = new Set(kept.map(canonicalSlotKey));
-    const missing = slots.filter(
-      (s) => EXCLUSIVE_PREDICATES.has(s.predicate) && !keys.has(canonicalSlotKey(s)),
-    );
+    // What the words state counts beside what was saved: a memory with a live fact is never replaced whole.
+    const missing = slots.filter((s) => !keys.has(canonicalSlotKey(s)));
     slots = missing.length ? kept.concat(missing) : kept;
   }
 
@@ -893,21 +901,23 @@ const EXPLICIT_SUBJECT_PREFIXES: readonly string[] = [
  * - Finds marked clauses by phrase, even if their values would no longer pass the name check.
  * - Restores `"I "` on surviving subject-ellipsis continuations (`"I live in NYC and work at Stripe"` -> `"I work at Stripe"`).
  * - Preserves unaffected unrecognized clauses (`"I live in NYC. My dog is called Fido."` -> `"My dog is called Fido"`).
- * - Returns `strippedAny: false` when deterministic rules could not isolate the superseded clause so the caller can
- *   append an explicit `[superseded slot: ...]` marker.
+ * - Returns `strippedAny: false` when deterministic rules could not isolate the superseded clause, and `missed: true`
+ *   when they isolated one and not another, so the caller can append an explicit `[superseded slot: ...]` marker.
  */
 export function projectActiveClauseContent(
   content: string,
   supersededSlots: readonly string[],
-): { text: string; strippedAny: boolean; allStripped: boolean } {
+): { text: string; strippedAny: boolean; allStripped: boolean; missed: boolean } {
   if (!content || supersededSlots.length === 0) {
-    return { text: content, strippedAny: false, allStripped: false };
+    return { text: content, strippedAny: false, allStripped: false, missed: false };
   }
   const suppressed = new Set(supersededSlots);
   const analysis = analyzeClauses(content, false);
   if (analysis.clauses.length === 0) {
-    return { text: content, strippedAny: false, allStripped: false };
+    return { text: content, strippedAny: false, allStripped: false, missed: true };
   }
+  const stated = new Set(analysis.clauseSlots.map(({ slot }) => canonicalSlotKey(slot)));
+  const missed = supersededSlots.some((key) => !stated.has(key));
 
   const slotKeysByClause = new Map<number, string[]>();
   for (const { slot, clauseIndex } of analysis.clauseSlots) {
@@ -957,10 +967,10 @@ export function projectActiveClauseContent(
   }
 
   if (omittedCount === 0) {
-    return { text: content, strippedAny: false, allStripped: false };
+    return { text: content, strippedAny: false, allStripped: false, missed };
   }
   if (kept.length === 0) {
-    return { text: '', strippedAny: true, allStripped: true };
+    return { text: '', strippedAny: true, allStripped: true, missed };
   }
 
   let out = kept[0]!.text;
@@ -968,7 +978,7 @@ export function projectActiveClauseContent(
     const cur = kept[i]!;
     out += cur.continuesKeptSentence ? ` and ${cur.text}` : `. ${cur.text}`;
   }
-  return { text: out, strippedAny: true, allStripped: false };
+  return { text: out, strippedAny: true, allStripped: false, missed };
 }
 
 /** Extract explicit `<new> instead of <old>` / `switched from <old> to <new>` hint pairs in O(n) time. */
@@ -1629,6 +1639,8 @@ export class AsyncFactSupersession {
       stats.tracesInspected += 1;
 
       const newSlots = analyzeClauses(newTrace.content, true, newTrace.factSlots).slots;
+      // Saved facts stay as the row holds them: another process may have added to them since this trace was read.
+      const newSlotsToSave = newTrace.factSlots?.length ? [] : newSlots;
       if (newSlots.length > 0 && (!newTrace.factSlots || newTrace.factSlots.length === 0)) {
         newTrace.factSlots = newSlots.map((s) => ({ ...s }));
       }
@@ -1709,8 +1721,8 @@ export class AsyncFactSupersession {
               oldTrace,
               record,
               mode,
-              newSlots,
-              oldSlots,
+              newSlotsToSave,
+              oldTrace.factSlots?.length ? [] : oldSlots,
             );
             if (applied) {
               alreadyResolvedLosers.add(oldTrace.id);
@@ -1757,7 +1769,7 @@ export class AsyncFactSupersession {
         if (candidateMap.size >= this.maxSemanticNeighbors) break;
         if (alreadyResolvedLosers.has(oldTrace.id) || oldTrace.supersededBy) continue;
 
-        const oldSlots = this.getOrExtractSlots(oldTrace);
+        const oldSlots = analyzeClauses(oldTrace.content, true, oldTrace.factSlots).slots;
         const sharesSlotOrPolarity =
           newSlots.length > 0 &&
           newSlots.some((ns) =>
@@ -1841,8 +1853,12 @@ export class AsyncFactSupersession {
           continue;
         }
 
-        const oldAnalysis = analyzeClauses(loser.content, true, loser.factSlots);
-        const oldSlots = oldAnalysis.slots;
+        // The model judges what a sentence says. Every phrase counts as a fact here, so one the name check refuses still
+        // keeps its memory from being replaced whole.
+        const oldAnalysis = analyzeClauses(loser.content, false);
+        const stated = oldAnalysis.slots;
+        const savedKeys = new Set((loser.factSlots ?? []).map(canonicalSlotKey));
+        const oldSlots = [...(loser.factSlots ?? []), ...stated.filter((s) => !savedKeys.has(canonicalSlotKey(s)))];
         const rawFactKey =
           item.factKey && item.factKey.includes(':') ? item.factKey : undefined;
         let validFactKey: string | undefined;
@@ -1901,8 +1917,8 @@ export class AsyncFactSupersession {
           loser,
           record,
           mode,
-          newSlots,
-          oldSlots,
+          newSlotsToSave,
+          loser.factSlots?.length ? [] : extractDeterministicFactSlots(loser.content),
           winnerContentSnapshot,
           loserContentSnapshots.get(loser.id),
         );
@@ -1958,9 +1974,8 @@ export class AsyncFactSupersession {
     const res = await this.store.applySupersession(winner.id, loser.id, record, {
       mode,
       maxProvenanceHistory: this.maxProvenanceHistory,
-      // The store replaces each supplied array in full. Keep even saved names that failed the check.
-      winnerFactSlots: winner.factSlots?.length ? winner.factSlots : [...winnerSlots],
-      loserFactSlots: loser.factSlots?.length ? loser.factSlots : [...loserSlots],
+      ...(winnerSlots.length > 0 ? { winnerFactSlots: [...winnerSlots] } : {}),
+      ...(loserSlots.length > 0 ? { loserFactSlots: [...loserSlots] } : {}),
       ...(expectedWinnerContent !== undefined ? { expectedWinnerContent } : {}),
       ...(expectedLoserContent !== undefined ? { expectedLoserContent } : {}),
     });

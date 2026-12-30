@@ -257,6 +257,9 @@ describe('First-person fact replacement', () => {
     ['My name is Alice.', 'Call me Friday.'],
     ['My name is Alice.', 'Call me Mondays.'],
     ['My name is Alice.', 'Call me Next Monday.'],
+    ['My name is Alice.', 'Call me July 4.'],
+    ['My name is Alice.', 'Call me Monday for lunch.'],
+    ['My name is Alice.', 'Call me this Friday at 9 AM.'],
     ['My name is Alice.', 'Call me when you get home.'],
     ['My name is Alice.', 'I go by bus.'],
     ['My name is Alice.', 'I go by Bus.'],
@@ -272,6 +275,9 @@ describe('First-person fact replacement', () => {
     ['I work at Acme.', 'I joined Zoom For The Call.'],
     ['I work at Acme.', "I'm working at Starbucks today."],
     ['I work at Acme.', 'I am working at Starbucks tomorrow.'],
+    ['I work at Acme.', "I'm working at Starbucks ☕ today."],
+    ['I work at Acme.', 'I joined Zoom with Sam for the call.'],
+    ['I work at Acme.', 'I work at 9 AM.'],
     ['I work at Acme.', 'I work at Home.'],
     ['I work at Acme.', 'My company is hiring.'],
     ['I work at Acme.', 'My company is Hiring.'],
@@ -344,6 +350,8 @@ describe('First-person fact replacement', () => {
     ['I work at Acme.', 'I work at Planet Fitness.', 'Planet Fitness'],
     ['I work at Acme.', 'I started working at Initech today.', 'Initech'],
     ['I work at Acme.', 'I work at Church & Dwight.', 'Church & Dwight'],
+    ['I work at Acme.', 'I joined Initech, Inc.', 'Initech, Inc'],
+    ['I work at Acme.', 'I work at Johnson and Johnson.', 'Johnson and Johnson'],
     ['I work at Acme.', 'I work at the University of Oslo.', 'the University of Oslo'],
     ['I work at Acme.', "I work at McDonald's.", "McDonald's"],
     ['I work at Acme.', "I work at Lowe's.", "Lowe's"],
@@ -355,6 +363,8 @@ describe('First-person fact replacement', () => {
     ['I live in Paris.', 'I moved to Lisbon.', 'Lisbon'],
     ['I live in Boston.', 'I moved to Lisbon from Boston.', 'Lisbon'],
     ['I live in Boston.', 'I moved to Lisbon with my family.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon for a new job.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Trinidad and Tobago.', 'Trinidad and Tobago'],
     ['I live in Boston.', 'I moved to Lisbon😊', 'Lisbon'],
     ['I live in Boston.', 'I moved to Austin, Texas.', 'Austin, Texas'],
     ['I live in Austin, Texas.', 'I moved to Paris, France.', 'Paris, France'],
@@ -442,7 +452,24 @@ describe('First-person fact replacement', () => {
     expect(factStore.getLatest('user', 'u-shared', 'user', 'ownsPet')?.object).toBe('Fido');
   });
 
+  it('keeps a stated fact alive that was not saved with the memory', async () => {
+    const spouse = [{ subject: 'user', predicate: 'marriedTo', object: 'Grace' }];
+    const { old } = await sweepSavedPair("My wife's name is Grace. I am allergic to peanuts.", spouse, 'I married Alice.', []);
+    expect(old.supersededBy).toBeUndefined();
+    expect(old.supersededSlots).toEqual(['user:marriedTo']);
+    expect(old.factSlots).toEqual(spouse);
+    expect(projectCurrentTraceContent(old)).toBe('I am allergic to peanuts');
+  });
+
+  it('still refuses a mistaken saved name after consolidation has added a mood to the words', async () => {
+    const name = (object: string) => [{ subject: 'user', predicate: 'isNamed', object }];
+    const { old } = await sweepSavedPair('My name is Alice.', name('Alice'), 'Call me tomorrow [neutral]', name('tomorrow'));
+    expect(old.supersededSlots).toBeUndefined();
+  });
+
   it.each<[string, string[], string]>([
+    ["My wife's name is on the lease. I married Grace. I like tea.", ['user:marriedTo'], "My wife's name is on the lease. I like tea"],
+    ["My wife's name is Grace. Home is Boston. I like tea.", ['user:marriedTo', 'user:livesIn'], 'Home is Boston. I like tea [superseded slot: user:marriedTo, user:livesIn]'],
     ['I live in the Netherlands. I work at Acme. I like tea.', ['user:livesIn', 'user:worksAt'], 'I like tea'],
     ['I live in Austin, Texas. I work at Acme. My dog is called Fido.', ['user:livesIn', 'user:worksAt'], 'My dog is called Fido'],
     ['I live in Austin, Texas. I prefer Python.', ['user:prefers'], 'I live in Austin, Texas'],
