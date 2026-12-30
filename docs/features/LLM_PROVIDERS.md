@@ -239,9 +239,15 @@ Before any text that is a failed request like any other, and the call moves on
 when the error is a retryable one; a stream that stopped always is, for
 `streamText()` and for a completion gateway (which also counts a piece of a tool
 call as text that came). After some text the stream ends with an `error`
-part and `finishReason: 'error'`, and `text` keeps what came. An answer that had finished keeps its ending, whatever
-the connection does after it. If Anthropic's stream is cut on every attempt,
-`generateText()` moves on to the next provider.
+part and `finishReason: 'error'`, and `text` keeps what came. An answer that
+has finished keeps its ending, whatever the connection does after it.
+
+Anthropic's answer ends when a `message_delta` names a stop reason. If the
+stream is cut before then on every attempt, `generateText()` discards the
+partial answer and moves on to the next provider. The call's usage includes
+each cut stream's reported input and cache counts from `message_start`.
+Without a final output count, the provider estimates it and sets
+`completionTokensEstimated: true`.
 
 A failover never repeats work the caller already received or that had side
 effects. A stream that has delivered text or tool activity is not restarted
@@ -261,7 +267,9 @@ The structured-output fields follow the same rule: OpenAI's `response_format`
 does not reach Anthropic or Gemini, and Anthropic's `output_config` does not
 reach OpenAI or Gemini, so an OpenAI call that fails over to Claude (or the
 reverse) sends the leg only fields its API defines; the leg's own structured
-output is built for it by its provider.
+output is built for it by its provider. The Anthropic provider ignores
+`customModelParams.stream` so the request matches the reader. Set
+`streamCompletions: false` on the provider to request a whole answer as JSON.
 
 With `planning` on, the planning call carries the caller's messages, so it
 takes OpenRouter's routing controls and `plugins` from `customModelParams`: a

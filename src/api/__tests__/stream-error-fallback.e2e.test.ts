@@ -13,6 +13,8 @@ const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
 import { generateText } from '../generateText.js';
+import { setGlobalLlmObserver, type LlmUsageEvent } from '../observers.js';
+import { SpendBudget } from '../runtime/spendBudget.js';
 import { streamText, type StreamPart } from '../streamText.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
 
@@ -68,6 +70,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setGlobalLlmObserver(null);
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -126,7 +129,11 @@ describe('a provider that fails after its 200', () => {
     expect(result.provider).toBe('anthropic');
   });
 
-  it('generateText moves on to OpenAI when Anthropic stops after message_start', async () => {
+  it('generateText counts the cut Anthropic request and the OpenAI answer once each', async () => {
+    const budget = new SpendBudget({ maxCostUSD: 100 });
+    const events: LlmUsageEvent[] = [];
+    setGlobalLlmObserver((event) => { events.push(event); });
+    const onFallback = vi.fn();
     serve(
       () => Response.json({
         id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1',
@@ -141,11 +148,40 @@ describe('a provider that fails after its 200', () => {
       model: 'claude-opus-5-5',
       prompt: 'Hello?',
       maxAttempts: 1,
+      budget,
+      onFallback,
       fallbackProviders: [{ provider: 'openai', model: 'gpt-4.1' }],
     });
 
     expect(askedAnthropic()).toBe(1);
+    expect(onFallback).toHaveBeenCalledTimes(1);
+    const error = onFallback.mock.calls[0][0];
+    expect(error).toMatchObject({ code: 'NETWORK_ERROR', details: { streamCode: 'STREAM_INCOMPLETE' } });
+    expect(error).not.toHaveProperty('details.missingMessageDelta');
     expect(result.text).toBe('Served by OpenAI.');
     expect(result.provider).toBe('openai');
+    expect(events).toMatchObject([
+      { provider: 'anthropic', finishReason: 'error', usage: { promptTokens: 12, completionTokens: 1, totalTokens: 13, completionTokensEstimated: true } },
+      { provider: 'openai', finishReason: 'stop', usage: { totalTokens: 8 } },
+    ]);
+    expect(result.usage).toMatchObject({ promptTokens: 17, completionTokens: 4, totalTokens: 21, completionTokensEstimated: true });
+    expect(budget.tokensUsed()).toBe(21);
+    // At the two models' prices, 68 millionths of a dollar for the cut and 34 for the answer.
+    expect(result.usage.costUSD).toBeCloseTo(0.000102, 10);
+    expect(budget.spentUSD()).toBeCloseTo(0.000102, 10);
+  });
+
+  it('generateText stops on an invalid request even when the SSE data line has no space', async () => {
+    const openAi = vi.fn(() => Response.json(FAILED));
+    serve(openAi, () => new Response('data:{"type":"error","error":{"type":"invalid_request_error","message":"bad field"}}\n\n'));
+
+    await expect(generateText({
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      prompt: 'Hello?',
+      maxAttempts: 1,
+      fallbackProviders: [{ provider: 'openai', model: 'gpt-4.1' }],
+    })).rejects.toMatchObject({ code: 'STREAM_ERROR_EVENT', anthropicErrorType: 'invalid_request_error' });
+    expect(openAi).not.toHaveBeenCalled();
   });
 });
