@@ -175,6 +175,8 @@ describe('what the model reads back about each tool call, from generateText() an
     says_nothing: tool(async () => ({ success: true })),
     fails: tool(async () => ({ success: false, error: 'No such word.' })),
     fails_silently: tool(async () => ({ success: false })),
+    fails_blankly: tool(async () => ({ success: false, error: '' })),
+    fails_with_details: tool(async () => ({ success: false, error: 'Refused.', output: { reason: 'too long' } })),
     throws: tool(async () => { throw new Error('Connection lost.'); }),
     not_wanted: tool(async () => ({ success: true, output: 'never' })),
   };
@@ -184,6 +186,8 @@ describe('what the model reads back about each tool call, from generateText() an
     ['says_nothing', '{}', '""'],
     ['fails', '{}', '{"error":"No such word."}'],
     ['fails_silently', '{}', '{"error":"Tool execution failed."}'],
+    ['fails_blankly', '{}', '{"error":"Tool execution failed."}'],
+    ['fails_with_details', '{}', '{"reason":"too long"}'],
     ['throws', '{}', '{"error":"Connection lost."}'],
     ['not_wanted', '{}', '{"skipped":true}'],
     ['missing', '{}', JSON.stringify({ error: 'Tool "missing" not found.' })],
@@ -221,12 +225,14 @@ describe('what the model reads back about each tool call, from generateText() an
 
     expect(whole.read).toEqual(CALLS.map(([, , read]) => read));
     expect(streamed).toEqual(whole);
-    expect(whole.asked).toEqual(['works', 'says_nothing', 'fails', 'fails_silently', 'throws', 'not_wanted']);
+    expect(whole.asked).toEqual(['works', 'says_nothing', 'fails', 'fails_silently', 'fails_blankly', 'fails_with_details', 'throws', 'not_wanted']);
     expect(whole.records).toEqual([
       { name: 'works', args: {}, result: { found: 3 } },
       { name: 'says_nothing', args: {} },
       { name: 'fails', args: {}, error: 'No such word.' },
       { name: 'fails_silently', args: {}, error: 'Tool execution failed.' },
+      { name: 'fails_blankly', args: {}, error: 'Tool execution failed.' },
+      { name: 'fails_with_details', args: {}, result: { reason: 'too long' }, error: 'Refused.' },
       { name: 'throws', args: {}, error: 'Connection lost.' },
       { name: 'not_wanted', args: {}, error: 'Skipped by onBeforeToolExecution hook' },
       { name: 'missing', args: {}, error: 'Tool "missing" not found.' },

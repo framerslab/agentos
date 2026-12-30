@@ -138,8 +138,9 @@ export interface ToolCallShown {
  *
  * The order is: the arguments are parsed; the guards judge them as the model sent them; a tool that does not exist ends
  * the call, with nobody asked about it; `onBeforeToolExecution` may skip the call or change its arguments; the approval
- * gate is asked about the arguments the hook left; the tool runs. Every way out answers the model with JSON, and a call
- * that failed says `{"error": ...}`, so it never reads as a tool that returned nothing.
+ * gate is asked about the arguments the hook left; the tool runs. Every way out answers the model with JSON. A call that
+ * failed says `{"error": ...}`, so it never reads as a tool that returned nothing; a tool that fails with an output of its
+ * own (a refusal's details) is told by that output, and the record holds the error.
  *
  * @throws What the caller stops the call with: its signal's reason, or a hook's error under `hookErrors: 'throw'`.
  */
@@ -212,7 +213,8 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
     const error = typeof returned.error === 'string' ? mask.error(returned.error) : returned.error;
     const output = mask.value(returned.output);
     record.result = output;
-    record.error = returned.success ? undefined : (error ?? 'Tool execution failed.');
+    // A failure with no reason, or a blank one, still reads as a failure.
+    record.error = returned.success ? undefined : (error || 'Tool execution failed.');
     const turn = turnJson(output, returned.success ? (error ?? '') : { error: record.error }, returned.output);
     const sent = asJson(returned.success ? mask.output(turn) : mask.error(turn), turn);
     return outcome(sent, sent === turn ? (output ?? { error: record.error ?? error }) : JSON.parse(sent));
