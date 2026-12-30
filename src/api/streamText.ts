@@ -831,28 +831,14 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             refreshTools();
             return Array.from(toolMap.values());
           },
-          onToolExecute: () => {
-            shimRanTool = true;
+          // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
+          // context, the seat's mask.
+          call: {
+            source: 'streamText', runId: helperToolRunId, opts, mask: toolMask,
+            onExecute: () => {
+              shimRanTool = true;
+            },
           },
-          // The hook, then the approval gate, before each parsed call runs,
-          // as on the native loop below.
-          onBeforeToolExecution: opts.onBeforeToolExecution,
-          hookErrors: opts.hookErrors,
-          approvalGate: opts.__approvalGate,
-          // The guards of the call judge each parsed call before the hook.
-          // A caller's abort while the guards were judging ends the round before any tool runs.
-          judgeToolCall: opts.__guardRun
-            ? async (call) => {
-                const refusal = await opts.__guardRun!.judgeToolCall(call);
-                opts.abortSignal?.throwIfAborted();
-                return refusal;
-              }
-            : undefined,
-          // A seat's mask reaches the shim's tool errors too, and a successful
-          // output passes the listed values alone.
-          maskToolError: opts.__maskError ? toolMask.error : undefined,
-          maskToolOutput: opts.__maskError ? toolMask.output : undefined,
-          maskToolValue: opts.__maskError ? toolMask.value : undefined,
           // Native tool turns in the history become the shim's own
           // <tool_call> / <tool_response> text.
           messages: toShimMessages(messages),
@@ -916,11 +902,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           finalRefusal = loopResult.refusal;
           lastStepFinishReason = loopResult.cut ? 'length' : 'stop';
         }
-        const shimToolCalls: ToolCallRecord[] = loopResult.toolCalls.map((c) => ({
-          name: c.name,
-          args: c.args,
-          ...(c.error ? { error: c.error } : {}),
-        }));
+        const shimToolCalls: ToolCallRecord[] = loopResult.toolCalls;
         if (loopResult.text) {
           const part: StreamPart = { type: 'text', text: loopResult.text };
           parts.push(part);

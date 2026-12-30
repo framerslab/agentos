@@ -3085,29 +3085,14 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             refreshTools();
             return Array.from(toolMap.values());
           },
-          onToolExecute: () => {
-            toolProgress.shimRanTool = true;
+          // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
+          // context, the seat's mask. The step is the call's own (a continuation's shim starts after the rounds before it).
+          call: {
+            source: 'generateText', runId: helperToolRunId, opts, mask: toolMask, stepOffset,
+            onExecute: () => {
+              toolProgress.shimRanTool = true;
+            },
           },
-          // The hook, then the approval gate, before each parsed call runs,
-          // as on the native loop below.
-          onBeforeToolExecution: opts.onBeforeToolExecution,
-          hookErrors: opts.hookErrors,
-          approvalGate: opts.__approvalGate,
-          // The guards of the call judge each parsed call before the hook.
-          // The step is the call's own (a continuation's shim starts after the rounds before it), and a caller's
-          // abort while the guards were judging ends the round before any tool runs.
-          judgeToolCall: opts.__guardRun
-            ? async (call) => {
-                const refusal = await opts.__guardRun!.judgeToolCall({ ...call, step: stepOffset + call.step });
-                opts.abortSignal?.throwIfAborted();
-                return refusal;
-              }
-            : undefined,
-          // A seat's mask reaches the shim's tool errors too, and a successful
-          // output passes the listed values alone.
-          maskToolError: opts.__maskError ? toolMask.error : undefined,
-          maskToolOutput: opts.__maskError ? toolMask.output : undefined,
-          maskToolValue: opts.__maskError ? toolMask.value : undefined,
           // Native tool turns (session history, a failover continuation)
           // become the shim's own <tool_call> / <tool_response> text.
           messages: toShimMessages(messages),
@@ -3197,11 +3182,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           ...(lastServiceTier !== undefined ? { serviceTier: lastServiceTier } : {}),
           text: loopResult.text,
           usage: shimUsage,
-          toolCalls: loopResult.toolCalls.map((c) => ({
-            name: c.name,
-            args: c.args,
-            ...(c.error ? { error: c.error } : {}),
-          })) as ToolCallRecord[],
+          toolCalls: loopResult.toolCalls,
           finishReason: shimFinishReason,
           // The model's refusal message, a whole one or the piece the output cap cut off.
           ...(loopResult.refusal !== undefined ? { refusal: loopResult.refusal } : {}),

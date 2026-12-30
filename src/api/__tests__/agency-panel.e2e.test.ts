@@ -2378,11 +2378,11 @@ describe('24. a tool table that grows mid-call', () => {
     const r = await team.generate('go', { toolMode: 'prompt' });
     expect(r.text).toBe('manager done');
     const managerRequests = calls(OPENAI_CHAT, 'POST').filter(isManager);
-    // The spawned specialist's delegate tool is in the manager's next tool block, and its answer, not an "unknown
-    // tool", is the tool response the round after it carries.
+    // The spawned specialist's delegate tool is in the manager's next tool block, and its answer, not a "not found",
+    // is the tool response the round after it carries.
     expect(managerRequests.map((c) => shimToolNames(c).includes('delegate_to_helper'))).toEqual([false, true, true]);
     expect(JSON.stringify(managerRequests[2].body!.messages)).toContain('helped');
-    expect(JSON.stringify(managerRequests[2].body!.messages)).not.toContain('unknown tool');
+    expect(JSON.stringify(managerRequests[2].body!.messages)).not.toContain('not found');
     expect(r.agentCalls.map((c) => [c.agent, c.output])).toEqual([['helper', 'helped']]);
   });
 });

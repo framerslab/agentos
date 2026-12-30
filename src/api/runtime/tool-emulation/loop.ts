@@ -1,22 +1,34 @@
-import type { ITool, ToolExecutionContext } from '../../../core/tools/ITool';
-import { APPROVAL_GRANTED, askApprovalGate, type ApprovalGateFn } from '../approval-gate';
+import { randomUUID } from 'node:crypto';
+
+import type { ITool } from '../../../core/tools/ITool';
+import type { GenerateTextOptions, ToolCallRecord } from '../../generateText.js';
+import { toolCallOutcome, toolTextMask, type ToolCallOutcome, type ToolCallSource, type ToolTextMask } from '../runToolCall.js';
 import { renderToolSystemBlock } from './renderer';
 import { parseToolCalls } from './parser';
-import { formatToolResponse } from './activation';
-import { markHookStop } from '../callerStop';
-import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
-
-/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
-const console = createContentSafeConsole('tool_loop');
 
 export interface EmulatedLoopMessage { role: string; content: string; }
 
 /**
- * One parsed call. `args` are the arguments the model sent, before
- * `onBeforeToolExecution`, as the native tool loops record them, so a value a
- * hook adds (a credential) never lands in the result.
+ * One parsed call, as the native tool loops record it: `args` are the arguments the model sent, before
+ * `onBeforeToolExecution`, so a value a hook adds (a credential) never lands in the result.
  */
-export interface EmulatedToolCallRecord { name: string; args: Record<string, unknown>; error?: string; }
+export type EmulatedToolCallRecord = ToolCallRecord;
+
+/** The call the loop's tools run for: what the native loops hand `runToolCall()`. */
+export interface EmulatedLoopCall {
+  /** The function the loop runs in; a tool reads it in its context. */
+  source: ToolCallSource;
+  /** The id of the call's tool run: tools see one session across its steps. */
+  runId: string;
+  /** The options of the call: its guards, hook, approval gate, signal and user. */
+  opts: GenerateTextOptions;
+  /** The call's mask (an agency seat's), for what a tool returns. */
+  mask: ToolTextMask;
+  /** The steps the call ran before this loop (a continuation's shim starts after the rounds before it). */
+  stepOffset?: number;
+  /** Called with the tool's name right before a parsed call runs it, for example to refuse a failover that would run it again. */
+  onExecute?: (toolName: string) => void;
+}
 
 export interface RunEmulatedToolLoopOptions {
   tools: ITool[];
@@ -35,52 +47,27 @@ export interface RunEmulatedToolLoopOptions {
    */
   callModel: (messages: EmulatedLoopMessage[]) => Promise<{ text: string; usage?: { totalTokens?: number }; finishReason?: string | null; refusal?: string }>;
   maxRoundtrips: number;
-  /** Execution context passed to each tool.execute(). */
-  toolContext?: ToolExecutionContext;
   /**
-   * Called with the tool's name right before a parsed call runs the tool.
-   * Callers use it to learn that a tool had side effects, for example to
-   * refuse a failover that would run the call again.
+   * The call the tools run for. Each parsed call goes through `runToolCall()`, as a native one does: the guards, a
+   * tool that does not exist, `onBeforeToolExecution`, the approval gate, the tool with its execution context, the
+   * mask. Left out, the tools run for a call with no options.
    */
-  onToolExecute?: (toolName: string) => void;
-  /**
-   * Asked about each parsed call before `onBeforeToolExecution`, with the
-   * arguments the model sent. An answer other than null refuses the call: no
-   * hook is called, the tool does not run and the model reads `error`, with
-   * the guard's `reasonCode` when it gave one.
-   */
-  judgeToolCall?: (call: { name: string; args: Record<string, unknown>; step: number; index: number; registered: boolean }) => Promise<{ error: string; result: { reasonCode?: string } } | null>;
-  /**
-   * Called before each parsed call runs, on `{ name, args, id: '', step }`.
-   * The returned `args` replace the call's; `null` skips the tool. A hook
-   * that throws is logged and the tool runs, unless `hookErrors` is `'throw'`.
-   */
-  onBeforeToolExecution?: (info: { name: string; args: Record<string, unknown>; id: string; step: number }) => Promise<{ args: Record<string, unknown> } | null>;
-  /**
-   * What an error thrown by `onBeforeToolExecution` does: `'warn'` (the
-   * default) logs it and the tool runs; `'throw'` ends the loop with it,
-   * marked as the caller's stop, and that call's tool does not run. The calls
-   * of one turn run side by side, so a tool of another call in the same turn
-   * may still run.
-   */
-  hookErrors?: 'warn' | 'throw';
-  /** The agency approval gate, called after the hook: anything but its exact approval skips the tool. */
-  approvalGate?: ApprovalGateFn;
-  /** Masks a tool's error text before it is recorded and returned to the model (an agency seat's mask). */
-  maskToolError?: (text: string) => string;
-  /**
-   * Masks a successful tool response before the model reads it. An agency
-   * seat passes the listed values alone here, so a URL a tool returns keeps
-   * its query; without it, `maskToolError` masks the whole response.
-   */
-  maskToolOutput?: (text: string) => string;
-  /**
-   * Masks a tool's output as a value before the response is serialized: each
-   * string, and each number whose digits hold a listed value, so a secret JSON
-   * escaping would change is masked whole. An agency seat passes its call
-   * mask's value form here.
-   */
-  maskToolValue?: (output: unknown) => unknown;
+  call?: EmulatedLoopCall;
+}
+
+/**
+ * A call's `<tool_response>` block: its output, or the error its record holds, with a guard's reason code when the
+ * guards refused it. The whole block then passes the call's mask, a successful output included: a tool that returns a
+ * credential of the call would otherwise send it to the provider. A success takes the output mask (the listed values
+ * alone), a failure the error mask.
+ */
+function toolResponse({ record, result }: ToolCallOutcome, mask: ToolTextMask): string {
+  if (record.error === undefined) {
+    return mask.output(`<tool_response>${JSON.stringify({ name: record.name, output: record.result ?? null })}</tool_response>`);
+  }
+  const code = record.result === undefined ? (result as { reasonCode?: unknown } | null | undefined)?.reasonCode : undefined;
+  const error = typeof code === 'string' && code ? `${record.error} Code: ${code}.` : record.error;
+  return mask.error(`<tool_response>${JSON.stringify({ name: record.name, error })}</tool_response>`);
 }
 
 export interface EmulatedToolLoopResult {
@@ -105,7 +92,9 @@ export interface EmulatedToolLoopResult {
  * Buffered prompt-based tool loop. Renders the tool system block, then on each
  * roundtrip calls the model (buffered), parses <tool_call> blocks, executes the
  * matched tools, appends <tool_response> blocks, and repeats until the model
- * replies with no tool calls or maxRoundtrips is hit. A reply that holds the
+ * replies with no tool calls or maxRoundtrips is hit. The calls of one turn run
+ * side by side, each with an id of its own, and are recorded in the order the
+ * model wrote them. A reply that holds the
  * model's refusal message ends the loop with the message in `refusal`, and the
  * tool calls beside it, if any, are not run. A reply the output cap cut off
  * and that calls no tool ends it with `cut` set.
@@ -121,6 +110,7 @@ export async function runEmulatedToolLoop(
   ];
   const toolCalls: EmulatedToolCallRecord[] = [];
   let totalTokens = 0;
+  const call: EmulatedLoopCall = opts.call ?? { source: 'generateText', runId: randomUUID(), opts: {} as GenerateTextOptions, mask: toolTextMask(undefined) };
 
   for (let step = 0; step < opts.maxRoundtrips; step++) {
     // A tool the last round added (a spawned specialist's delegate tool) is
@@ -153,79 +143,24 @@ export async function runEmulatedToolLoop(
       responses.push(`<tool_response>${JSON.stringify({ error: pe.message })}</tool_response>`);
     }
     // Execute all calls in the turn (batch / parallel within the turn).
-    const results = await Promise.all(
-      calls.map(async (call, index) => {
-        const tool = toolMap.get(call.name);
-        // Guards judge the call before anything else sees it, an unknown tool's call included.
-        if (opts.judgeToolCall) {
-          const refusal = await opts.judgeToolCall({ name: call.name, args: call.arguments, step, index, registered: tool !== undefined });
-          if (refusal) {
-            toolCalls.push({ name: call.name, args: call.arguments, error: refusal.error });
-            return formatToolResponse(call.name, { success: false, error: refusal.result.reasonCode ? `${refusal.error} Code: ${refusal.result.reasonCode}.` : refusal.error });
-          }
-        }
-        if (!tool) {
-          return formatToolResponse(call.name, { success: false, error: `unknown tool "${call.name}"` });
-        }
-        let args: Record<string, unknown> = call.arguments;
-        if (opts.onBeforeToolExecution) {
-          try {
-            const hooked = await opts.onBeforeToolExecution({ name: call.name, args, id: '', step });
-            if (hooked === null) {
-              toolCalls.push({ name: call.name, args: call.arguments, error: 'Skipped by onBeforeToolExecution hook' });
-              return formatToolResponse(call.name, { success: false, error: 'skipped by onBeforeToolExecution hook' });
-            }
-            args = hooked.args;
-          } catch (hookErr) {
-            if (opts.hookErrors === 'throw') throw markHookStop(hookErr);
-            console.warn('[agentos] onBeforeToolExecution hook error:', hookErr);
-          }
-        }
-        if (opts.approvalGate) {
-          const verdict = await askApprovalGate(opts.approvalGate, { name: call.name, args: args ?? {}, id: '', step });
-          if (verdict !== APPROVAL_GRANTED) {
-            toolCalls.push({ name: call.name, args: call.arguments, error: `Skipped: ${verdict.reason}` });
-            return formatToolResponse(call.name, { success: false, error: `skipped: ${verdict.reason}` });
-          }
-        }
-        try {
-          opts.onToolExecute?.(call.name);
-          const raw = await tool.execute(args, opts.toolContext as ToolExecutionContext);
-          // The output is masked as a value before the response is written,
-          // and a returned failure is masked before the model reads it, and
-          // recorded as the native loops record it.
-          const result = {
-            ...raw,
-            ...(opts.maskToolValue && raw.output !== undefined ? { output: opts.maskToolValue(raw.output) } : {}),
-            ...(opts.maskToolError && raw.success === false && typeof raw.error === 'string' ? { error: opts.maskToolError(raw.error) } : {}),
-          };
-          // The response is written before the call is recorded, so an output
-          // no serializer can write (a getter or a toJSON that throws, a
-          // cycle) is recorded once, as the failure the catch below records.
-          // The masked copy reads such a getter as undefined, so the output as
-          // the tool returned it is written first, and fails the tool as an
-          // unmasked response does.
-          if (result.success && result.output !== raw.output && raw.output != null) JSON.stringify(raw.output);
-          const response = formatToolResponse(call.name, result);
-          toolCalls.push({
-            name: call.name,
-            args: call.arguments,
-            ...(result.success === false && typeof result.error === 'string' ? { error: result.error } : {}),
-          });
-          // The whole response passes the mask, a successful output included:
-          // a tool that returns a credential of the call would otherwise send
-          // it to the seat's provider. A successful response takes the output
-          // mask when the caller gives one (the listed values alone), a failed
-          // one the error mask.
-          const maskResponse = result.success === false ? opts.maskToolError : (opts.maskToolOutput ?? opts.maskToolError);
-          return maskResponse ? maskResponse(response) : response;
-        } catch (err) {
-          const error = opts.maskToolError ? opts.maskToolError(String(err)) : String(err);
-          toolCalls.push({ name: call.name, args: call.arguments, error });
-          return formatToolResponse(call.name, { success: false, error });
-        }
-      })
+    const runStep = (call.stepOffset ?? 0) + step;
+    const outcomes = await Promise.all(
+      calls.map((parsed, index) =>
+        toolCallOutcome({
+          toolCall: { id: `call_${runStep + 1}_${index}`, type: 'function', function: { name: parsed.name, arguments: parsed.arguments } },
+          index,
+          step: runStep,
+          tools: toolMap,
+          source: call.source,
+          runId: call.runId,
+          opts: call.opts,
+          mask: call.mask,
+          onExecute: call.onExecute,
+        }),
+      ),
     );
+    toolCalls.push(...outcomes.map((outcome) => outcome.record));
+    const results = outcomes.map((outcome) => toolResponse(outcome, call.mask));
     messages.push({ role: 'user', content: [...responses, ...results].join('\n') });
   }
 

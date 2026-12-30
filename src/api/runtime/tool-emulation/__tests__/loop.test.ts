@@ -38,7 +38,8 @@ describe('runEmulatedToolLoop', () => {
     });
     expect(out.text).toBe('ok');
     const secondCallMessages = callModel.mock.calls[1][0];
-    expect(JSON.stringify(secondCallMessages)).toContain('error');
+    expect(secondCallMessages.at(-1).content).toBe('<tool_response>{"name":"nope","error":"Tool \\"nope\\" not found."}</tool_response>');
+    expect(out.toolCalls).toEqual([{ name: 'nope', args: {}, error: 'Tool "nope" not found.' }]);
   });
 
   it('stops at maxRoundtrips and returns best-effort text', async () => {

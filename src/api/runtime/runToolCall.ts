@@ -114,6 +114,8 @@ export interface ToolCallRun {
   /** The options of the call: its guards, hook, approval gate, signal and user. */
   opts: GenerateTextOptions;
   mask: ToolTextMask;
+  /** Called with the tool's name right before it runs: from then on the call has had its side effects. */
+  onExecute?: (toolName: string) => void;
 }
 
 /** What became of a tool call. */
@@ -205,6 +207,7 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
   }
 
   try {
+    run.onExecute?.(name);
     const returned = await tool.execute(args as Record<string, unknown>, toolContext(source, run.runId, step, id || undefined, opts._callerUser));
     // One masked output serves the record, the stream part and the turn, so the next request carries no credential of the
     // call. The output is masked as a value before it is serialized, then the whole turn as text: a success by the listed
