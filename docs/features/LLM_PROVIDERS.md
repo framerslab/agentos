@@ -240,7 +240,8 @@ when the error is a retryable one; a stream that stopped always is, for
 `streamText()` and for a completion gateway (which also counts a piece of a tool
 call as text that came). After some text the stream ends with an `error`
 part and `finishReason: 'error'`, and `text` keeps what came. An answer that had finished keeps its ending, whatever
-the connection does after it.
+the connection does after it. If Anthropic's stream is cut on every attempt,
+`generateText()` moves on to the next provider.
 
 A failover never repeats work the caller already received or that had side
 effects. A stream that has delivered text or tool activity is not restarted

@@ -24,9 +24,10 @@ const sse = (events: unknown[]): Response =>
 const delta = (content: string) => ({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'gpt-4.1', choices: [{ index: 0, delta: { content }, finish_reason: null }] });
 const FAILED = { error: { message: 'The server had an error while processing your request.', type: 'server_error', code: null } };
 
+const anthropicStart = { type: 'message_start', message: { id: 'msg_fb', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } } };
 const anthropicAnswer = (text: string): Response =>
   sse([
-    { type: 'message_start', message: { id: 'msg_fb', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } } },
+    anthropicStart,
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
     { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
     { type: 'content_block_stop', index: 0 },
@@ -123,5 +124,28 @@ describe('a provider that fails after its 200', () => {
 
     expect(result.text).toBe('Served by the fallback.');
     expect(result.provider).toBe('anthropic');
+  });
+
+  it('generateText moves on to OpenAI when Anthropic stops after message_start', async () => {
+    serve(
+      () => Response.json({
+        id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-4.1',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'Served by OpenAI.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+      }),
+      () => sse([anthropicStart]),
+    );
+
+    const result = await generateText({
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      prompt: 'Hello?',
+      maxAttempts: 1,
+      fallbackProviders: [{ provider: 'openai', model: 'gpt-4.1' }],
+    });
+
+    expect(askedAnthropic()).toBe(1);
+    expect(result.text).toBe('Served by OpenAI.');
+    expect(result.provider).toBe('openai');
   });
 });

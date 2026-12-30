@@ -2810,7 +2810,7 @@ describe('AnthropicProvider', () => {
       }
     });
 
-    it('aborts a mid-body stall after streamIdleTimeoutMs instead of hanging', async () => {
+    it('reports a request timeout when the body stalls for streamIdleTimeoutMs', async () => {
       const idleProvider = new AnthropicProvider();
       await idleProvider.initialize({ apiKey: 'k', streamIdleTimeoutMs: 40, maxRetries: 1 });
       fetchMock.mockResolvedValueOnce(stallingSseResponse([
@@ -2825,7 +2825,11 @@ describe('AnthropicProvider', () => {
           // is the 25-min codegen stall this transport exists to prevent.
           { requestTimeout: 1_500_000 },
         ),
-      ).rejects.toThrow(/Stream idle/);
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/Stream idle/),
+        code: 'REQUEST_TIMEOUT',
+        details: { streamCode: 'STREAM_IDLE_TIMEOUT' },
+      });
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
@@ -2866,26 +2870,45 @@ describe('AnthropicProvider', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
-    it('throws on a stream that ends without message_delta (incomplete)', async () => {
-      // Single attempt: the retry-era default would re-read the one-shot mock
-      // Response on retry and mask the incomplete-stream error.
-      const singleShot = new AnthropicProvider();
-      await singleShot.initialize({ apiKey: 'k', maxRetries: 1 });
-      fetchMock.mockResolvedValueOnce({
-        ok: true, status: 200, statusText: 'OK', headers: new Headers(),
-        json: () => Promise.reject(new Error('SSE body, not JSON')),
-        body: createSseStream([
-          d({ type: 'message_start', message: { ...makeAnthropicResponse(), content: [], stop_reason: null } }),
-        ]),
-      } as unknown as Response);
+    it('reports a network error when every attempt ends before message_delta', async () => {
+      const retryProvider = new AnthropicProvider();
+      await retryProvider.initialize({ apiKey: 'k', maxRetries: 2 });
+      // Both bodies have text but end before message_delta and message_stop.
+      const events = sseEventsFromMessage(makeAnthropicResponse()).slice(0, -2);
+      const cut = () => new Response(createSseStream(events));
+      fetchMock.mockResolvedValueOnce(cut()).mockResolvedValueOnce(cut());
 
       await expect(
-        singleShot.generateCompletion(
+        retryProvider.generateCompletion(
           'claude-sonnet-4-20250514',
           [{ role: 'user', content: 'Hi' }],
           {},
         ),
-      ).rejects.toThrow(/incomplete/i);
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/ended before message_delta/),
+        code: 'NETWORK_ERROR',
+        details: { streamCode: 'STREAM_INCOMPLETE' },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('reports a network error when reading the response body fails', async () => {
+      const singleShot = new AnthropicProvider();
+      await singleShot.initialize({ apiKey: 'k', maxRetries: 1 });
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.error(new Error('Body read failed'));
+        },
+      });
+      fetchMock.mockResolvedValueOnce(new Response(body));
+
+      await expect(
+        singleShot.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {}),
+      ).rejects.toMatchObject({
+        message: 'Body read failed',
+        code: 'NETWORK_ERROR',
+        details: { streamCode: 'STREAM_PARSING_ERROR' },
+      });
     });
 
     it('throws the API error from an SSE error event', async () => {
@@ -2906,7 +2929,11 @@ describe('AnthropicProvider', () => {
           [{ role: 'user', content: 'Hi' }],
           {},
         ),
-      ).rejects.toThrow(/Overloaded/);
+      ).rejects.toMatchObject({
+        message: 'Overloaded',
+        code: 'STREAM_ERROR_EVENT',
+        anthropicErrorType: 'overloaded_error',
+      });
     });
 
     it('falls back to the single-shot JSON transport when streamCompletions: false', async () => {

@@ -1075,7 +1075,11 @@ export class AnthropicProvider implements IProvider {
    * @param tally Filled in with the attempts sent, so a re-send on another
    *   route gets only what is left of the call's count.
    * @throws {AnthropicProviderError} `REQUEST_ABORTED` when the caller's signal
-   *   ends the request.
+   *   ends the request. After the last attempt, a stream that ends early or
+   *   fails during reading or processing raises `NETWORK_ERROR`, and an idle
+   *   stream raises `REQUEST_TIMEOUT`. Both keep the original stream code in
+   *   `details.streamCode`. Truncated JSON for a caller's tool on a completed
+   *   turn still raises `STREAM_INCOMPLETE`.
    * @throws {RangeError} When `maxAttempts` is not a whole number of 1 or more,
    *   or the operation id header's name is refused (`operationIdHeader`).
    * @private
@@ -1159,7 +1163,7 @@ export class AnthropicProvider implements IProvider {
           }
         }
         if (!this.isRetryableStreamError(lastError) || attempt === attempts - 1) {
-          throw lastError;
+          throw this.completionRequestError(lastError);
         }
         // Honor the server's Retry-After when the failed attempt carried one
         // (429s from makeStreamRequest stash it on error.details) — parity
@@ -1174,7 +1178,32 @@ export class AnthropicProvider implements IProvider {
         await waitForRetry(sleepMs, abortSignal);
       }
     }
-    throw lastError;
+    throw this.completionRequestError(lastError);
+  }
+
+  /**
+   * Nothing from this answer has reached the caller, so a failed transport
+   * can be retried on another provider. A completed turn with invalid tool
+   * JSON also raises `STREAM_INCOMPLETE`, but its connection finished normally.
+   * @private
+   */
+  private completionRequestError(error: AnthropicProviderError): AnthropicProviderError {
+    if (error.httpStatus !== undefined) return error;
+    const streamCode = error.code;
+    const details = error.details as Record<string, unknown> | undefined;
+    const networkFailure =
+      (streamCode === 'STREAM_INCOMPLETE' && details?.missingMessageDelta === true) ||
+      streamCode === 'STREAM_PARSING_ERROR' ||
+      streamCode === 'STREAM_PROCESSING_ERROR';
+    if (!networkFailure && streamCode !== 'STREAM_IDLE_TIMEOUT') return error;
+
+    return new AnthropicProviderError(
+      error.message,
+      networkFailure ? 'NETWORK_ERROR' : 'REQUEST_TIMEOUT',
+      undefined,
+      error.anthropicErrorType,
+      { ...details, streamCode },
+    );
   }
 
   /**
@@ -1352,6 +1381,9 @@ export class AnthropicProvider implements IProvider {
       throw new AnthropicProviderError(
         'Stream ended before message_delta — response incomplete (connection dropped mid-message).',
         'STREAM_INCOMPLETE',
+        undefined,
+        undefined,
+        { missingMessageDelta: true },
       );
     }
 
