@@ -481,6 +481,13 @@ export interface AgentOSSpendMeterConfig {
   unitsOf?(input: AgentOSInput): number;
 }
 
+/** How a log line and an error name a pack that has no identifier: a module given as a path or a URL by its file name alone. */
+function packLabel(source: string): string {
+  if (/^data:/i.test(source)) return 'data module';
+  if (!/^(?:\.{0,2}[\\/]|[a-z]:[\\/]|file:|https?:)/i.test(source)) return source;
+  return source.split(/[?#]/, 1)[0].split(/[\\/]/).pop() || 'module';
+}
+
 /** Writes the full runtime's startup events through the current logging target. */
 const runtimeLog = moduleLogger('AgentOS', 'library');
 
@@ -1177,7 +1184,7 @@ export class AgentOS implements IAgentOS {
       // A factory's null says "not here", which an optional pack may do quietly. A required one may not.
       if (result.reason === 'unresolved' && result.factoryReturnedNull && !result.required) continue;
 
-      const name = result.identifier || result.sourceName;
+      const name = result.identifier || packLabel(result.sourceName);
       const cause = result.reason === 'failed' ? result.error : new Error('The extension pack could not be resolved.');
       this.packLog.error('runtime.pack_load_failed', {
         pack: safePath(name.replace(/^@/, '')),
@@ -1203,6 +1210,7 @@ export class AgentOS implements IAgentOS {
       try {
         assertRequiredGuardrails(this.listActiveGuardrails(), this.config.requiredGuardrails);
       } catch (error) {
+        await this.extensionManager.shutdown(extensionLifecycleContext);
         throw AgentOSServiceError.wrap(error, GMIErrorCode.CONFIGURATION_ERROR, 'A required guardrail is missing.', 'AgentOS.initialize');
       }
     }
@@ -1265,11 +1273,12 @@ export class AgentOS implements IAgentOS {
           }>(EXTENSION_KIND_PROVENANCE)
           .getActive('provenance-system');
         const provenanceHooks = provenanceDescriptor?.payload?.result?.hooks;
+        // The policy is checked against the names of the tables, whether or not there is a hook to write through.
+        if (provenanceHooks) provenancePolicy = provenanceDescriptor?.payload?.config?.storagePolicy;
         if (typeof provenanceHooks?.onBeforeWrite === 'function' || typeof provenanceHooks?.onAfterWrite === 'function') {
           storageAdapter = wrapStorageAdapterWithWriteHooks(storageAdapter, provenanceHooks, {
             logger: this.logger,
           });
-          provenancePolicy = provenanceDescriptor?.payload?.config?.storagePolicy;
           this.logger.info('[AgentOS][Provenance] Storage write hooks enabled');
         } else if (provenanceDescriptor || packResults.some((result) => result.loaded && result.pack.name === 'provenance')) {
           this.packLog.warn('runtime.provenance_hooks_missing');

@@ -218,6 +218,27 @@ describe('ExtensionRegistry', () => {
       expect(registry.listHistory('test-tool')).toHaveLength(1);
     });
 
+    it('gives the id to nobody who was removed while it came back', async () => {
+      let comeBack!: () => void;
+      const held = new Promise<void>((resolve) => {
+        comeBack = resolve;
+      });
+      const first = createTestDescriptor('test-tool');
+      await registry.register(first);
+      const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockReturnValueOnce(held);
+      const undoSecond = await registry.registerWithUndo(createTestDescriptor('test-tool', undefined, { onActivate }));
+      await registry.register(createTestDescriptor('test-tool'));
+
+      const removal = registry.unregister('test-tool');
+      await vi.waitFor(() => expect(onActivate).toHaveBeenCalledTimes(2));
+      const second = undoSecond();
+      comeBack();
+      await Promise.all([removal, second]);
+
+      expect(registry.getActive('test-tool')?.payload).toBe(first.payload);
+      expect(registry.listHistory('test-tool')).toHaveLength(1);
+    });
+
     it('should delete stack when last descriptor is unregistered', async () => {
       const descriptor = createTestDescriptor('test-tool');
       await registry.register(descriptor);
@@ -333,6 +354,18 @@ describe('ExtensionRegistry', () => {
       expect(registry.listActive()).toEqual([]);
       expect(registry.getActive('tool1')).toBeUndefined();
       expect(registry.getActive('tool2')).toBeUndefined();
+    });
+
+    it('runs every onDeactivate when one of them throws, and throws the first failure', async () => {
+      const error = new Error('did not close');
+      const onDeactivate = vi.fn();
+      await registry.register(createTestDescriptor('first', undefined, { onDeactivate: async () => { throw error; } }));
+      await registry.register(createTestDescriptor('second', undefined, { onDeactivate }));
+
+      await expect(registry.clear()).rejects.toBe(error);
+
+      expect(onDeactivate).toHaveBeenCalledTimes(1);
+      expect(registry.listActive()).toEqual([]);
     });
 
     it('should call onDeactivate for all descriptors', async () => {

@@ -538,13 +538,20 @@ export class ExtensionManager {
       priority: override?.priority ?? descriptor.priority ?? ctx.manifestEntry?.priority ?? 0,
       source: descriptor.source ?? ctx.source,
     };
-    registrations.push(await registry.registerWithUndo(payloadDescriptor, this.enrichLifecycleContext(lifecycleContext)));
-    this.emitDescriptorEvent({
-      type: 'descriptor:activated',
-      timestamp: new Date().toISOString(),
-      kind: descriptor.kind,
-      descriptor: payloadDescriptor,
+    const undo = await registry.registerWithUndo(payloadDescriptor, this.enrichLifecycleContext(lifecycleContext));
+    const tell = (type: ExtensionDescriptorEvent['type'], told: ExtensionDescriptor): void =>
+      this.emitDescriptorEvent({ type, timestamp: new Date().toISOString(), kind: descriptor.kind, descriptor: told });
+    registrations.push(async () => {
+      try {
+        await undo();
+      } finally {
+        // A listener that took the descriptor in (the workflow engine) drops it, and takes back the one that holds the id now.
+        tell('descriptor:deactivated', payloadDescriptor);
+        const holder = registry.getActive(descriptor.id);
+        if (holder) tell('descriptor:activated', holder);
+      }
     });
+    tell('descriptor:activated', payloadDescriptor);
   }
 
   private enrichLifecycleContext(

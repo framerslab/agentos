@@ -155,17 +155,20 @@ export class ExtensionRegistry<TPayload = unknown> {
       failures.push(error);
     }
 
-    // A registration that completed during a hook holds the id by now, and ran its own hooks.
-    while (stack.active === holder) {
+    // A registration that completed during a hook holds the id by now, and ran its own hooks. A cleared stack is nobody's.
+    while (stack.active === holder && this.stacks.get(descriptor.id) === stack) {
       const next = this.computeActive(stack);
       try {
         await next?.onActivate?.(context ?? {});
-        if (stack.active === holder) stack.active = next;
-        break;
       } catch (error) {
         failures.push(error);
         without(next!);
+        continue;
       }
+      // One that was itself removed while it came back does not hold the id: the one below it is tried.
+      if (next && !stack.descriptors.includes(next)) continue;
+      if (stack.active === holder) stack.active = next;
+      break;
     }
     if (stack.descriptors.length === 0 && this.stacks.get(descriptor.id) === stack) {
       this.stacks.delete(descriptor.id);
@@ -210,13 +213,20 @@ export class ExtensionRegistry<TPayload = unknown> {
   }
 
   /**
-   * Clears all stacks, calling deactivate hooks for active descriptors.
+   * Clears all stacks, calling deactivate hooks for active descriptors. Every
+   * hook runs, and the first failure is thrown at the end.
    */
   public async clear(context?: ExtensionLifecycleContext): Promise<void> {
-    for (const [id] of this.stacks) {
-      await this.removeStack(id, context);
+    const failures: unknown[] = [];
+    for (const id of [...this.stacks.keys()]) {
+      try {
+        await this.removeStack(id, context);
+      } catch (error) {
+        failures.push(error);
+      }
     }
     this.stacks.clear();
+    if (failures.length > 0) throw failures[0];
   }
 
   private getOrCreateStack(id: string): DescriptorStackEntry<TPayload> {

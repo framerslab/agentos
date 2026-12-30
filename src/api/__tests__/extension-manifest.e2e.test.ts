@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 /** Starts the full runtime and keeps a successful instance for teardown. */
-async function start(packs: ExtensionPackManifestEntry[], logger?: ILogger): Promise<AgentOS> {
+async function start(packs: ExtensionPackManifestEntry[], logger?: ILogger, more: Partial<Parameters<typeof AgentOS.create>[0]> = {}): Promise<AgentOS> {
   runtime = await AgentOS.create({
     modelProviderManagerConfig: {
       providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'manifest-test' } }],
@@ -40,6 +40,7 @@ async function start(packs: ExtensionPackManifestEntry[], logger?: ILogger): Pro
     turnPlanning: { enabled: false },
     storageAdapter: db,
     extensionManifest: { packs },
+    ...more,
   }, logger);
   return runtime;
 }
@@ -98,6 +99,21 @@ describe('extension packs at startup', () => {
     expect(log.error).not.toHaveBeenCalled();
   });
 
+  it('names a module by its file, without its folders and its query', async () => {
+    await expect(start([{ module: 'file:///private/folder/missing-pack.mjs?token=private', required: true }])).rejects.toMatchObject({
+      message: "Required extension pack 'missing-pack.mjs' did not load.",
+    });
+    expect(log.error.mock.calls.map(([, fields]) => fields?.pack)).toEqual(['missing-pack.mjs']);
+  });
+
+  it('shuts down the packs that did start when a required guardrail is missing', async () => {
+    const onDeactivate = vi.fn();
+    await expect(start([{ factory: () => ({ name: 'started', descriptors: [], onDeactivate }) }], undefined, {
+      requiredGuardrails: [{ id: 'pii', stages: ['input'], timeoutMs: 100 }],
+    })).rejects.toThrow(/pii/);
+    expect(onDeactivate).toHaveBeenCalledTimes(1);
+  });
+
   it.each([{ module: '' }, { factory: () => null }])('rejects a required unresolved entry %j', async (entry) => {
     await expect(start([{ ...entry, identifier: 'redaction', required: true }])).rejects.toMatchObject({
       message: expect.stringContaining('redaction'), cause: expect.any(Error),
@@ -132,5 +148,14 @@ describe('extension packs at startup', () => {
       descriptors: [{ kind: 'provenance', id: 'provenance-system', payload: { result } }],
     }) }]);
     expect(log.warn.mock.calls.filter(([event]) => event === 'runtime.provenance_hooks_missing')).toHaveLength(1);
+  });
+
+  it('still refuses a sealed policy that leaves the conversation tables out, when the pack gives no hook to write through', async () => {
+    db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3', 'sqljs'], quiet: true });
+    const storagePolicy = { mode: 'sealed', protectedTables: ['conversations', 'conversation_messages'] };
+    await expect(start([{ factory: () => ({
+      name: 'provenance',
+      descriptors: [{ kind: 'provenance', id: 'provenance-system', payload: { result: { hooks: {} }, config: { storagePolicy } } }],
+    }) }], undefined, { conversationManagerConfig: { persistenceEnabled: true, tablePrefix: 'agentos_' } })).rejects.toThrow(/agentos_conversations, agentos_conversation_messages/);
   });
 });

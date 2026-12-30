@@ -665,6 +665,25 @@ describe('ExtensionManager', () => {
       expect(onActivate).toHaveBeenCalledTimes(2);
     });
 
+    it('tells listeners that a rolled back descriptor left, and which one holds the id again', async () => {
+      const original = createTestDescriptor('report', 'workflow');
+      await manager.loadPackFromFactory(createTestPack('original', [original]));
+      const told: Array<[string, unknown]> = [];
+      manager.on((event) => {
+        if ('descriptor' in event) told.push([event.type, event.descriptor.payload]);
+      });
+      const replacement = createTestDescriptor('report', 'workflow');
+      const broken = { ...createTestDescriptor('broken'), onActivate: () => { throw new Error('failed'); } };
+
+      await expect(manager.loadPackFromFactory(createTestPack('other', [replacement, broken]))).rejects.toThrow('failed');
+
+      expect(told).toEqual([
+        ['descriptor:activated', replacement.payload],
+        ['descriptor:deactivated', replacement.payload],
+        ['descriptor:activated', original.payload],
+      ]);
+    });
+
     it('does not list a guard that failed to come back after its replacement failed', async () => {
       const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('did not come back'));
       await manager.loadPackFromFactory(createTestPack('original', [{ ...createTestDescriptor('pii', 'guardrail'), onActivate }]));
