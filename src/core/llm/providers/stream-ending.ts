@@ -10,8 +10,9 @@ import type { ModelCompletionChoice, ModelCompletionResponse } from './IProvider
 /**
  * The `error` of the final chunk of a stream whose body stopped before the answer did. It carries the code of a failed
  * connection, which another provider may not share. Whether the call goes on to one is the reader's decision, by what
- * it has shown its own caller: `streamText()` and the completion gateway go on while they have shown nothing (thinking
- * and pieces of a tool call are nothing yet), and never start half an answer again.
+ * it has shown its own caller, and none starts half an answer again: `streamText()` goes on while no part has reached
+ * its consumer (thinking and pieces of a tool call are no part yet), the completion gateway while no text and no piece
+ * of a tool call has reached the GMI.
  *
  * @param provider - The provider, as its messages name it.
  * @param failure - What reading the body failed with, when it did not just end.

@@ -1871,6 +1871,9 @@ export class OpenAIProvider implements IProvider {
           yield merged;
           continue;
         }
+        // A chunk that holds nothing new after the finish reason (an empty delta some servers send last) is passed
+        // over, and the finish chunk stays held: it is the stream's final one.
+        if (!mapped.isFinal && !mapped.responseTextDelta && !mapped.refusalDelta && !mapped.toolCallsDeltas?.length) continue;
         yield { ...pendingFinishChunk, isFinal: false };
         pendingFinishChunk = undefined;
       }
@@ -1922,8 +1925,9 @@ export class OpenAIProvider implements IProvider {
     // If the stream reported its billed cost solely via the response header and emitted no SSE usage chunk,
     // attach that charge onto the retained finish-bearing chunk and emit a single terminal chunk so callers
     // see exactly one `isFinal: true` emission with finishReason, deltas, and costUSD intact.
-    if (pendingFinishChunk && unreportedCost) {
-      yield { ...pendingFinishChunk, usage: unreportedCost, isFinal: true };
+    // A held finish chunk always goes out, as the final one: with the cost, unless a usage chunk before it carried it.
+    if (pendingFinishChunk) {
+      yield { ...pendingFinishChunk, ...(unreportedCost ? { usage: unreportedCost } : {}), isFinal: true };
     }
   }
 
@@ -2271,9 +2275,12 @@ export class OpenAIProvider implements IProvider {
     }
     yield chunk({
       choices: [],
+      // The code of a failed connection: a reader that has shown its caller nothing (pieces of a tool call are nothing
+      // yet) goes on to another provider.
       error: {
         message: endMessage,
         type: 'stream_truncated',
+        code: 'NETWORK_ERROR',
       },
       ...(headerUsage ? { usage: headerUsage } : {}),
       isFinal: true,

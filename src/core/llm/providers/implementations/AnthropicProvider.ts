@@ -1745,6 +1745,8 @@ export class AnthropicProvider implements IProvider {
             // double-counts output tokens and over-reports billing. Mirrors the
             // streamMessagesToResponse path.
             outputTokens = event.usage?.output_tokens ?? outputTokens;
+            // The message ends on the delta that names its stop reason; one without it only reports the count so far.
+            if (!event.delta.stop_reason) break;
             const stopReason = this.mapStopReason(event.delta.stop_reason);
 
             // Assemble final tool_calls array from accumulated blocks. The

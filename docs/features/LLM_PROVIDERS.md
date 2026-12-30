@@ -236,8 +236,9 @@ A provider can also answer 200 and then fail: it sends an error inside the
 stream, or the body holds an error and no answer, or the stream stops before the
 answer has finished, because the connection dropped or the body just ended.
 Before any text that is a failed request like any other, and the call moves on
-when the error is a retryable one; for `streamText()` and a completion gateway a
-stream that stopped always is. After some text the stream ends with an `error`
+when the error is a retryable one; a stream that stopped always is, for
+`streamText()` and for a completion gateway (which also counts a piece of a tool
+call as text that came). After some text the stream ends with an `error`
 part and `finishReason: 'error'`, and `text` keeps what came. An answer that had finished keeps its ending, whatever
 the connection does after it.
 

@@ -54,17 +54,18 @@ interface ChatAnswer {
 
 const word = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
 
-/** Reads an `error` field; one that is absent, or says nothing (`{}`), reports nothing. */
+/** Reads an `error` field; one that is absent, or says nothing (`{}`, or every field of it empty), reports nothing. */
 function readError(raw: unknown): InBodyError | undefined {
   if (!raw) return undefined;
   const fields = (typeof raw === 'object' ? raw : { message: String(raw) }) as Record<string, unknown>;
+  if (!Object.values(fields).some((value) => value !== null && value !== undefined && value !== '')) return undefined;
   const named = [fields.code, fields.status_code]
     .map((value) => (typeof value === 'number' || word(value) !== undefined ? Number(value) : NaN))
     .find((value) => Number.isInteger(value) && value >= 400 && value <= 599);
   const said = word(fields.message);
   const type = word(fields.type);
-  const code = named ?? word(fields.code) ?? type;
-  if (said === undefined && code === undefined) return undefined;
+  // A code of the vendor's own is kept as it came; an error that says something in fields not read here is still one.
+  const code = named ?? word(fields.code) ?? (typeof fields.code === 'number' ? fields.code : undefined) ?? type;
   const behindTheEndpoint = named === 401 || named === 403;
   const message = said ?? 'The provider reported an error in its answer';
   return {

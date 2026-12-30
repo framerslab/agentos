@@ -535,8 +535,10 @@ export class RequestyProvider implements IProvider {
     // Whether the stream said it was done, and whether a chunk held a choice.
     let done = false;
     let answering = false;
-    // Usage reported before any finish reason, for the final chunk.
+    // Usage reported before any finish reason, for the final chunk; and what the stream has reported so far, for an
+    // ending that is not the answer's own.
     let earlyUsage: ModelUsage | undefined;
+    const usageSoFar = (): ModelUsage | undefined => pendingFinal?.usage ?? earlyUsage;
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
     const reading: { failure?: Error } = {};
 
@@ -553,7 +555,7 @@ export class RequestyProvider implements IProvider {
 
       for await (const rawChunk of untilReadFails(this.parseSseStream(stream), reading)) {
         if (abortSignal?.aborted) {
-          yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(earlyUsage ? { usage: earlyUsage } : {}), isFinal: true };
+          yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(usageSoFar() ? { usage: usageSoFar() } : {}), isFinal: true };
           return;
         }
         if (rawChunk.startsWith('data: ') && rawChunk.substring('data: '.length).trim() === '[DONE]') {
@@ -607,7 +609,7 @@ export class RequestyProvider implements IProvider {
       }
       // The request carries the caller's signal, so an abort fails the body's read.
       if (abortSignal?.aborted && !done) {
-        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(earlyUsage ? { usage: earlyUsage } : {}), isFinal: true };
+        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(usageSoFar() ? { usage: usageSoFar() } : {}), isFinal: true };
         return;
       }
       if (pendingFinal) {
@@ -633,12 +635,12 @@ export class RequestyProvider implements IProvider {
       // even on error. If request setup or SSE iteration throws, surface it as
       // a final error chunk instead of letting the generator throw.
       if (abortSignal?.aborted) {
-        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(earlyUsage ? { usage: earlyUsage } : {}), isFinal: true };
+        yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(usageSoFar() ? { usage: usageSoFar() } : {}), isFinal: true };
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
       const failure = error instanceof RequestyProviderError ? error : undefined;
-      const usage = (failure?.details as { usage?: ModelUsage } | undefined)?.usage ?? earlyUsage;
+      const usage = (failure?.details as { usage?: ModelUsage } | undefined)?.usage ?? usageSoFar();
       yield {
         id: `requesty-error-${Date.now()}`,
         object: 'chat.completion.chunk',
@@ -959,7 +961,8 @@ export class RequestyProvider implements IProvider {
         created: apiChunk.created,
         ...responseModel(apiChunk.model, requestedModelId),
         choices: finalChoices,
-        responseTextDelta: isFinal ? undefined : responseTextDelta,
+        // Text can come on the chunk that carries the finish reason: it is a piece of the answer like any other.
+        responseTextDelta,
         toolCallsDeltas: isFinal ? undefined : toolCallsDeltas,
         isFinal,
         usage: finalUsage,

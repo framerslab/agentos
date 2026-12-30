@@ -232,6 +232,27 @@ describe('a stream whose body stops before the answer does', () => {
     expect(thrown ?? chunks.at(-1)?.error).toMatchObject({ code: 'NETWORK_ERROR' });
   });
 
+  it('Anthropic: a count of tokens so far, with no stop reason, does not end the answer', async () => {
+    const count = sse({ type: 'message_delta', delta: { stop_reason: null, stop_sequence: null }, usage: { output_tokens: 3 } });
+    const { chunks } = await stream(() => new AnthropicProvider(), ANTHROPIC.opening + ANTHROPIC.half + count, 'the body ends');
+
+    expect(chunks.filter((chunk) => chunk.isFinal)).toEqual([expect.objectContaining({ choices: [], error: expect.objectContaining({ type: 'stream_truncated' }) })]);
+  });
+
+  it('Ollama: an answer the output cap cut says so', async () => {
+    const capped = `${JSON.stringify({ model: 'llama3', created_at: '2026-12-29T00:00:00Z', message: { role: 'assistant', content: '' }, done: true, done_reason: 'length', prompt_eval_count: 3, eval_count: 4 })}\n`;
+    const { chunks } = await stream(() => new OllamaProvider(), OLLAMA.opening + OLLAMA.half + capped, 'the body ends');
+
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'length' }] });
+  });
+
+  it.each(CHAT_PROVIDERS)('%s: text on the chunk that carries the finish reason is a piece of the answer', async (_name, create, wire) => {
+    const { chunks, thrown } = await stream(create, wire.opening + wire.half + sse(chatChunk({ content: ', whole.' }, 'stop'), '[DONE]'), 'the body ends');
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Half an answer, whole.');
+  });
+
   it('reports what the call used so far, where the provider has said it', async () => {
     const fromAnthropic = await stream(() => new AnthropicProvider(), ANTHROPIC.opening + ANTHROPIC.half, 'the body ends');
     const fromGemini = await stream(() => new GeminiProvider(), GEMINI.opening + GEMINI.half, 'the body ends');

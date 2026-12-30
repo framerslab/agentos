@@ -419,6 +419,9 @@ function namedErrorCode(code: unknown): string | undefined {
  */
 function streamChunkError(apiChunk: OpenRouterChatCompletionAPIResponse): OpenRouterErrorEnvelope | undefined {
   if (apiChunk.error && typeof apiChunk.error === 'object') return apiChunk.error;
+  // The message alone, as some upstreams send it.
+  const bare: unknown = apiChunk.error;
+  if (typeof bare === 'string' && bare !== '') return { message: bare } as OpenRouterErrorEnvelope;
   const choice = Array.isArray(apiChunk.choices) ? apiChunk.choices[0] : undefined;
   if (choice && choice.finish_reason === 'error' && choice.error && typeof choice.error === 'object') {
     return choice.error;
@@ -1343,8 +1346,22 @@ export class OpenRouterProvider implements IProvider {
           // part). Any other error still surfaces as an upstream_error chunk
           // and ends the stream.
           const streamError = streamChunkError(apiChunk);
-          // An answer that had finished keeps its ending.
-          if (streamError && finished) break;
+          // An answer that had finished keeps its ending, and the usage the event reports is still read.
+          if (streamError && finished) {
+            const billed = mapOpenRouterUsage(apiChunk.usage);
+            if (billed) {
+              yield {
+                id: apiChunk.id ?? `openrouter-usage-${Date.now()}`,
+                object: 'chat.completion.chunk',
+                created: apiChunk.created ?? Math.floor(Date.now() / 1000),
+                ...responseModel(apiChunk.model, modelId),
+                choices: [],
+                isFinal: true,
+                usage: billed,
+              };
+            }
+            break;
+          }
           if (streamError) {
             // The stream is an HTTP 200, so the in-body 403 row applies here too.
             const decline = classifyOpenRouterDecline(streamError, { inBody: true });

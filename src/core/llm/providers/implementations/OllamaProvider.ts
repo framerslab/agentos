@@ -95,6 +95,8 @@ interface OllamaChatMessage {
  */
 interface OllamaChatResponseChunk {
   model: string;
+  /** Why the answer ended, on the line marked done: `stop`, or `length` at the output cap. */
+  done_reason?: string;
   created_at: string;
   message?: {
     role: ChatMessage['role'];
@@ -476,7 +478,8 @@ export class OllamaProvider implements IProvider {
             content: data.message.content,
             ...(hasToolCalls && { tool_calls: normalizedToolCalls }),
           },
-          finishReason: hasToolCalls ? 'tool_calls' : (data.done ? 'stop' : 'length'),
+          // `done_reason` is `length` when the output cap (`num_predict`) cut the answer.
+          finishReason: hasToolCalls ? 'tool_calls' : (data.done && data.done_reason !== 'length' ? 'stop' : 'length'),
         }] : [],
         usage,
       };
@@ -654,7 +657,7 @@ export class OllamaProvider implements IProvider {
                 content: accumulatedContent,
                 ...(isFinalChunk && hasAnyToolCalls && { tool_calls: accumulatedToolCalls }),
               },
-              finishReason: isFinalChunk ? (hasAnyToolCalls ? 'tool_calls' : 'stop') : null,
+              finishReason: isFinalChunk ? (hasAnyToolCalls ? 'tool_calls' : parsedChunk.done_reason === 'length' ? 'length' : 'stop') : null,
             }] : [],
             responseTextDelta: deltaContent,
             isFinal: isFinalChunk,

@@ -975,6 +975,8 @@ describe('OpenAIProvider /v1/responses streaming', () => {
     const final = soleFinal(await collect(provider.generateCompletionStream('gpt-5.3-codex', USER, {})));
 
     expect(final.error?.type).toBe(errorType);
+    // A cut carries the code of a failed connection, so a reader that has shown nothing goes on to another provider.
+    if (errorType === 'stream_truncated') expect(final.error?.code).toBe('NETWORK_ERROR');
     if (events.includes(OVERLOADED)) expect(final.error).toMatchObject({ code: 'server_is_overloaded', message: OVERLOADED.error.message });
     if (errorType === 'response_failed') expect(final.error).toMatchObject({ code: 'server_error', message: 'The model failed.' });
     if (finishReason) expect(final.choices[0].finishReason).toBe(finishReason);

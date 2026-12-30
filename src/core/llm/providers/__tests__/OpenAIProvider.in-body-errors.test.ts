@@ -111,6 +111,8 @@ describe('an error event in a chat stream', () => {
     // The endpoint took this key; the refusal came from behind it, so it is not this key's status.
     ['a 401 from behind the endpoint', { message: 'Incorrect API key', code: 401 }, undefined, 'In-body error 401: Incorrect API key'],
     ['its message alone', 'model runner has stopped', undefined, 'model runner has stopped'],
+    ['a field this reader does not know', { detail: 'upstream died' }, undefined, 'The provider reported an error in its answer'],
+    ["a code of the vendor's own", { code: 1302 }, undefined, 'The provider reported an error in its answer'],
   ])('reads %s', async (_shape, error, httpStatus, message) => {
     answer = () => streamOf({ error });
     const { thrown } = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
@@ -258,6 +260,27 @@ describe('a chat stream whose body stops', () => {
 
     expect(chunks.filter((chunk) => chunk.usage?.costUSD !== undefined).map((chunk) => chunk.usage?.costUSD)).toEqual([0.0021]);
     expect(chunks.at(-1)).toMatchObject({ isFinal: true, error: { type: 'stream_error' } });
+  });
+
+  it.each([
+    ['an empty delta after the finish reason', (_usage: unknown) => [text('Whole.'), FINISH, { ...ROLE, choices: [{ index: 0, delta: {}, finish_reason: null }] }, DONE]],
+    ['its usage before the finish reason', (usage: unknown) => [usage, text('Whole.'), FINISH, DONE]],
+  ])('ends a stream whose cost comes in a header on its finish chunk: %s', async (_shape, events) => {
+    const provider = new BF16Provider();
+    await provider.initialize({ apiKey: 'test-key' });
+    const usage = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } };
+    answer = () => {
+      const response = streamOf(...events(usage));
+      response.headers.set('x-bf16-cost-usd', '0.0021');
+      return response;
+    };
+
+    const { chunks, thrown } = await read(provider.generateCompletionStream('deepseek/deepseek-v4.1-flash-uncensored', messages, {}));
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Whole.');
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
+    expect(chunks.filter((chunk) => chunk.usage?.costUSD !== undefined).map((chunk) => chunk.usage?.costUSD)).toEqual([0.0021]);
   });
 
   // A server that leaves out one of the two still ends its answer.
