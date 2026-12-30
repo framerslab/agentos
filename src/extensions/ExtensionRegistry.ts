@@ -18,6 +18,7 @@ interface DescriptorStackEntry<TPayload> {
  * Maintains layered stacks of descriptors for a particular extension kind.
  * New registrations push onto the stack, allowing later descriptors to
  * override earlier ones while maintaining history for fallbacks or debugging.
+ * A pack can undo its own registrations without disturbing other entries.
  */
 export class ExtensionRegistry<TPayload = unknown> {
   private readonly stacks: Map<string, DescriptorStackEntry<TPayload>> = new Map();
@@ -45,12 +46,25 @@ export class ExtensionRegistry<TPayload = unknown> {
   }
 
   /**
-   * Registers a descriptor, making it the active entry for its id.
+   * Registers a descriptor, activating it if it wins by priority and insertion order.
+   * A failed activation leaves no entry in the stack.
    */
   public async register(
     descriptor: ExtensionDescriptor<TPayload>,
     context?: ExtensionLifecycleContext,
   ): Promise<void> {
+    await this.registerWithUndo(descriptor, context);
+  }
+
+  /**
+   * Registers a descriptor and returns a function that removes this exact entry,
+   * even if another registration holds the same id when a pack rolls back.
+   * @internal
+   */
+  public async registerWithUndo(
+    descriptor: ExtensionDescriptor<TPayload>,
+    context?: ExtensionLifecycleContext,
+  ): Promise<() => Promise<void>> {
     const stack = this.getOrCreateStack(descriptor.id);
     const resolvedPriority = descriptor.priority ?? 0;
     const prevActive = stack.active ?? this.computeActive(stack);
@@ -61,14 +75,18 @@ export class ExtensionRegistry<TPayload = unknown> {
     };
 
     stack.descriptors.push(activeDescriptor);
+    const undo = () => this.removeDescriptor(activeDescriptor, context);
 
     const nextActive = this.computeActive(stack);
     if (prevActive !== nextActive) {
-      await prevActive?.onDeactivate?.(context ?? {});
-      await nextActive?.onActivate?.(context ?? {});
-    } else if (!prevActive && nextActive) {
-      // First descriptor registered in this stack.
-      await nextActive.onActivate?.(context ?? {});
+      try {
+        await prevActive?.onDeactivate?.(context ?? {});
+        await nextActive?.onActivate?.(context ?? {});
+      } catch (error) {
+        // The caller has no undo handle yet. Keep the original hook failure.
+        await undo().catch(() => undefined);
+        throw error;
+      }
     }
 
     // Read the stack again: a registration under the same id that completed
@@ -84,44 +102,44 @@ export class ExtensionRegistry<TPayload = unknown> {
         console.warn('[ExtensionRegistry] a registration listener threw:', error);
       }
     }
+    return undo;
   }
 
   /**
-   * Removes the active descriptor for an id. If older descriptors exist in the
-   * stack, they become active again.
+   * Removes the active descriptor for an id and activates the next one by priority.
    */
   public async unregister(id: string, context?: ExtensionLifecycleContext): Promise<boolean> {
-    const stack = this.stacks.get(id);
-    if (!stack || stack.descriptors.length === 0) {
-      return false;
-    }
-
-    const prevActive = stack.active ?? this.computeActive(stack);
-    if (!prevActive) {
-      // No active descriptor, but the stack has descriptors; treat as best-effort.
-      const last = stack.descriptors.pop();
-      if (last) {
-        await last.onDeactivate?.(context ?? {});
-      }
-    } else {
-      const idx = stack.descriptors.findIndex((d) => d.stackIndex === prevActive.stackIndex);
-      if (idx >= 0) {
-        stack.descriptors.splice(idx, 1);
-      }
-      await prevActive.onDeactivate?.(context ?? {});
-    }
-
-    if (stack.descriptors.length === 0) {
-      this.stacks.delete(id);
-      return true;
-    }
-
-    const nextActive = this.computeActive(stack);
-    if (nextActive) {
-      await nextActive.onActivate?.(context ?? {});
-    }
-    stack.active = nextActive;
+    const active = this.getActive(id);
+    if (!active) return false;
+    await this.removeDescriptor(active, context);
     return true;
+  }
+
+  /** Removes one registration by identity. Only removing the winner changes lifecycle state. */
+  private async removeDescriptor(
+    descriptor: ActiveExtensionDescriptor<TPayload>,
+    context?: ExtensionLifecycleContext,
+  ): Promise<void> {
+    const stack = this.stacks.get(descriptor.id);
+    if (!stack) return;
+    const index = stack.descriptors.indexOf(descriptor);
+    if (index < 0) return;
+
+    // During a failed activation the cache still points at the guard we just switched off.
+    const wasActive = this.computeActive(stack) === descriptor;
+    stack.descriptors.splice(index, 1);
+    const nextActive = this.computeActive(stack);
+    stack.active = nextActive;
+    if (!nextActive) this.stacks.delete(descriptor.id);
+    if (!wasActive) return;
+
+    try {
+      await descriptor.onDeactivate?.(context ?? {});
+    } finally {
+      if (nextActive && this.getActive(descriptor.id) === nextActive) {
+        await nextActive.onActivate?.(context ?? {});
+      }
+    }
   }
 
   /**

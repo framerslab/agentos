@@ -1,11 +1,13 @@
 import type { ExtensionDescriptor, ExtensionLifecycleContext, ExtensionSourceMetadata } from './types';
 import type { ISharedServiceRegistry } from './ISharedServiceRegistry';
 
+/** Where to get a pack. A factory can return `null` to skip an optional pack. */
 export type ExtensionPackResolver =
   | { package: string; version?: string }
   | { module: string }
-  | { factory: () => Promise<ExtensionPack> | ExtensionPack };
+  | { factory: () => Promise<ExtensionPack | null> | ExtensionPack | null };
 
+/** A pack resolver and its startup and registration settings. Packs are optional by default. */
 export type ExtensionPackManifestEntry = ExtensionPackResolver & {
   /**
    * Priority applied to descriptors emitted by this pack unless they override it individually.
@@ -16,6 +18,11 @@ export type ExtensionPackManifestEntry = ExtensionPackResolver & {
    */
   enabled?: boolean;
   /**
+   * When true, AgentOS refuses to start if this enabled pack fails to load or
+   * cannot be resolved, including when its factory returns null.
+   */
+  required?: boolean;
+  /**
    * Optional configuration payload passed to the pack factory.
    */
   options?: Record<string, unknown>;
@@ -25,6 +32,7 @@ export type ExtensionPackManifestEntry = ExtensionPackResolver & {
   identifier?: string;
 };
 
+/** Ordered pack entries and descriptor overrides for the extension manager. */
 export interface ExtensionManifest {
   packs: ExtensionPackManifestEntry[];
   overrides?: ExtensionOverrides;

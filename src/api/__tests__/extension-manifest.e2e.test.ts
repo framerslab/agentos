@@ -1,0 +1,136 @@
+/** Full runtime startup with a real extension manager and a stub model provider. */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { AgentOS } from '../AgentOS';
+import { resetLoggerFactory, setLoggerFactory, type ILogger } from '../../core/logging';
+import { createCurrentDateTimeTool } from '../../core/tools/builtins/currentDateTime';
+import type { ExtensionPackManifestEntry } from '../../extensions/manifest';
+import { script, scripts } from './helpers/stubProviders';
+
+vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({
+  OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai'),
+}));
+
+const log = { info: vi.fn(), warn: vi.fn<ILogger['warn']>(), error: vi.fn<ILogger['error']>() };
+let runtime: AgentOS | undefined;
+let db: StorageAdapter | undefined;
+
+beforeEach(() => {
+  script('openai', 'manifest-test');
+  setLoggerFactory(() => log);
+});
+
+afterEach(async () => {
+  await runtime?.shutdown();
+  await db?.close();
+  runtime = undefined;
+  db = undefined;
+  scripts.clear();
+  resetLoggerFactory();
+  vi.clearAllMocks();
+});
+
+/** Starts the full runtime and keeps a successful instance for teardown. */
+async function start(packs: ExtensionPackManifestEntry[], logger?: ILogger): Promise<AgentOS> {
+  runtime = await AgentOS.create({
+    modelProviderManagerConfig: {
+      providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'manifest-test' } }],
+    },
+    personas: [{ id: 'test', name: 'Test', description: 'Test persona', version: '1.0.0', baseSystemPrompt: 'Hello' }],
+    turnPlanning: { enabled: false },
+    storageAdapter: db,
+    extensionManifest: { packs },
+  }, logger);
+  return runtime;
+}
+
+describe('extension packs at startup', () => {
+  const cause = Object.assign(new TypeError('private factory message'), { code: 'ECONNRESET' });
+  const broken = { identifier: 'audit', factory: () => { throw cause; } };
+
+  it('reports one optional failure without its message and keeps the other packs active', async () => {
+    const tool = createCurrentDateTimeTool();
+    const os = await start([
+      { factory: () => ({ name: 'clock', descriptors: [{ kind: 'tool', id: tool.name, payload: tool }] }) },
+      broken,
+      { factory: () => ({
+        name: 'guards',
+        descriptors: [{ kind: 'guardrail', id: 'pii', payload: { evaluateInput: async () => null } }],
+      }) },
+    ]);
+
+    expect(log.error.mock.calls).toEqual([['runtime.pack_load_failed', {
+      pack: 'audit', reason: 'failed', type: 'TypeError', code: 'ECONNRESET',
+    }]]);
+    expect(await os.getToolOrchestrator().getTool(tool.name)).toBe(tool);
+    expect(os.getExtensionManager().getRegistry('guardrail').getActive('pii')).toBeDefined();
+  });
+
+  it('names a required pack, keeps its cause and shuts down packs that did start', async () => {
+    const onDeactivate = vi.fn(() => { throw new Error('private cleanup message'); });
+    await expect(start([
+      { factory: () => ({ name: 'started', descriptors: [], onDeactivate }) },
+      { ...broken, required: true },
+      { identifier: 'missing', module: '' },
+    ])).rejects.toMatchObject({ message: expect.stringContaining('audit'), cause });
+    expect(log.error.mock.calls.map(([, fields]) => fields?.pack)).toEqual(['audit', 'missing']);
+    expect(onDeactivate).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith('extension.cleanup_failed', {
+      stage: 'pack', type: 'Error', code: 'unknown',
+    });
+  });
+
+  it('reports safe fields to the supplied logger even if a previous write threw', async () => {
+    const supplied = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn().mockImplementationOnce(() => { throw new Error('logger unavailable'); }),
+    };
+    const unlisted = Object.assign(new Error('private message'), { name: 'PrivateError', code: 'PRIVATE_CODE' });
+    await start([
+      { identifier: 'missing', module: '' },
+      { identifier: 'private words', factory: () => { throw unlisted; } },
+    ], supplied);
+    expect(supplied.error.mock.calls).toEqual([
+      ['runtime.pack_load_failed', { pack: 'missing', reason: 'unresolved', type: 'Error', code: 'unknown' }],
+      ['runtime.pack_load_failed', { pack: 'unknown', reason: 'failed', type: 'unknown', code: 'unknown' }],
+    ]);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it.each([{ module: '' }, { factory: () => null }])('rejects a required unresolved entry %j', async (entry) => {
+    await expect(start([{ ...entry, identifier: 'redaction', required: true }])).rejects.toMatchObject({
+      message: expect.stringContaining('redaction'), cause: expect.any(Error),
+    });
+    expect(log.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('quietly skips an optional null factory, disabled entries and packs already loaded', async () => {
+    const os = await start([
+      { factory: async () => null },
+      { ...broken, enabled: false, required: true },
+      { identifier: 'audit', factory: () => ({ name: 'audit', descriptors: [] }) },
+      { ...broken, required: true },
+    ]);
+    expect(log.error).not.toHaveBeenCalled();
+    const manager = os.getExtensionManager();
+    const ignored: Promise<void> = manager.loadManifest();
+    await ignored;
+    expect(manager.listLoadedPacks().map((pack) => pack.name)).toContain('audit');
+  });
+
+  it('leaves storage alone without a provenance pack', async () => {
+    db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3', 'sqljs'], quiet: true });
+    await start([]);
+    expect(log.warn.mock.calls.some(([event]) => event === 'runtime.provenance_hooks_missing')).toBe(false);
+  });
+
+  it.each([{}, { hooks: {} }])('warns when the provenance descriptor supplies no storage hooks in %j', async (result) => {
+    db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3', 'sqljs'], quiet: true });
+    await start([{ factory: () => ({
+      name: 'provenance',
+      descriptors: [{ kind: 'provenance', id: 'provenance-system', payload: { result } }],
+    }) }]);
+    expect(log.warn.mock.calls.filter(([event]) => event === 'runtime.provenance_hooks_missing')).toHaveLength(1);
+  });
+});

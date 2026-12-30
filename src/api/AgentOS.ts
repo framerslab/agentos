@@ -120,6 +120,8 @@ import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
 import { isOwner } from '../core/conversation/conversationOwner.js';
 import { uuidv4 } from '../core/utils/uuid.js';
 import { ILogger } from '../core/logging/ILogger';
+import { listedErrorFields, safePath } from '../core/logging/events';
+import { sinkCall } from '../core/logging/forward';
 import { createLogger, moduleLogger } from '../core/logging/loggerFactory';
 import {
   configureAgentOSObservability,
@@ -470,12 +472,6 @@ export interface AgentOSStandaloneMemoryConfig {
   rollingSummarySink?: boolean | StandaloneMemoryRollingSummarySinkOptions;
 }
 
-/**
- * @interface AgentOSConfig
- * @description Defines the comprehensive configuration structure required to initialize and operate
- * the `AgentOS` service. This configuration object aggregates settings for all major
- * sub-components and dependencies of the AgentOS platform.
- */
 /** The spend meter `processRequest` reserves against, and how a request maps to an account and units. */
 export interface AgentOSSpendMeterConfig {
   meter: ISpendMeter;
@@ -485,8 +481,8 @@ export interface AgentOSSpendMeterConfig {
   unitsOf?(input: AgentOSInput): number;
 }
 
-/** Writes the one `runtime.defaults` event a runtime's initialization ends with. */
-const runtimeDefaultsLog = moduleLogger('AgentOS', 'library');
+/** Writes the full runtime's startup events through the current logging target. */
+const runtimeLog = moduleLogger('AgentOS', 'library');
 
 /** The error code a refused reservation answers with. */
 const SPEND_DENIAL_CODE: Record<SpendDenyReason, GMIErrorCode> = {
@@ -506,6 +502,7 @@ function isOutputGuardrailBlock(chunk: AgentOSResponse): boolean {
   return chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE && Array.isArray(output) && output.some((e) => String(e?.action).toLowerCase() === 'block');
 }
 
+/** Full runtime settings, including the extension packs and guards required at startup. */
 export interface AgentOSConfig {
   /** Configuration for the {@link GMIManager}. */
   gmiManagerConfig: GMIManagerConfig;
@@ -712,7 +709,7 @@ export interface AgentOSConfig {
    * It's recommended that the concrete class for this service implements both interfaces if needed.
    */
   utilityAIService?: IUtilityAI & IPromptEngineUtilityAI;
-  /** Optional extension manifest describing packs to load. */
+  /** Packs to load at startup. Set `required: true` on any entry the runtime cannot run without. */
   extensionManifest?: ExtensionManifest;
   /** Declarative overrides applied after packs are loaded. */
   extensionOverrides?: ExtensionOverrides;
@@ -913,11 +910,14 @@ export interface AgentOSRuntimeSnapshot {
  * It provides a unified API for interacting with the system, managing the lifecycle of core
  * components, and orchestrating complex AI interactions. This class ensures that all
  * operations adhere to the defined architectural tenets, including robust error handling,
- * comprehensive documentation, and strict type safety.
+ * comprehensive documentation, and strict type safety. Startup reports extension
+ * pack failures to the host before the runtime accepts requests.
  *
  * @category Core
  */
 export class AgentOS implements IAgentOS {
+  private readonly logger: ILogger;
+  private readonly packLog: Pick<typeof runtimeLog, 'error' | 'warn'>;
   private initialized: boolean = false;
   private readonly runningContinuations = new Map<string, Set<symbol>>();
   private readonly personaRefreshes = new Set<string>();
@@ -956,8 +956,16 @@ export class AgentOS implements IAgentOS {
   /**
    * Constructs an `AgentOS` instance. The instance is not operational until
    * `initialize()` is called and successfully completes.
+   * @param logger - Optional host logger for runtime messages and pack diagnostics.
+   * A failed diagnostic write does not change whether a pack is required.
    */
-  constructor(private readonly logger: ILogger = createLogger('AgentOS')) {}
+  constructor(logger?: ILogger) {
+    this.logger = logger ?? createLogger('AgentOS');
+    this.packLog = logger ? {
+      error: (event, fields) => sinkCall(() => logger.error(event, fields)),
+      warn: (event, fields) => sinkCall(() => logger.warn(event, fields)),
+    } : runtimeLog;
+  }
 
   /**
    * Convenience factory: build an `AgentOS` instance with a fully-populated
@@ -971,6 +979,7 @@ export class AgentOS implements IAgentOS {
    * value from `ENABLE_PERSISTENCE` (`true` when unset). An explicit host
    * value wins. Other nested objects are not deep-merged. Provenance is an extension pack
    * (`createProvenancePack()` in `extensionManifest`), not a config key.
+   * A required manifest entry that fails to load rejects creation with its cause.
    *
    * A persona that names no provider or model runs on the default provider
    * entry and its default model (`gmiManagerConfig.defaultGMIBaseConfigDefaults`).
@@ -1059,7 +1068,11 @@ export class AgentOS implements IAgentOS {
    * Initializes the `AgentOS` service and all its core dependencies.
    * This method must be called and successfully awaited before any other operations
    * can be performed on the `AgentOS` instance. It sets up configurations,
-   * instantiates managers, and prepares the system for operation.
+   * instantiates managers, and prepares the system for operation. Each failed or
+   * unresolved pack is logged once. Optional factories may return null quietly.
+   * A required pack that fails or cannot be resolved stops initialization. The
+   * error names the first such pack and carries the cause. When a loaded provenance
+   * pack supplies no write hooks for the configured storage adapter, startup warns.
    *
    * @public
    * @async
@@ -1157,7 +1170,33 @@ export class AgentOS implements IAgentOS {
       overrides: this.config.extensionOverrides,
     });
     const extensionLifecycleContext: ExtensionLifecycleContext = { logger: this.logger };
-    await this.extensionManager.loadManifest(extensionLifecycleContext);
+    const packResults = await this.extensionManager.loadManifest(extensionLifecycleContext);
+    let requiredFailure: AgentOSServiceError | undefined;
+    for (const result of packResults) {
+      if (result.loaded || (result.reason !== 'failed' && result.reason !== 'unresolved')) continue;
+      if (result.reason === 'unresolved' && result.factoryReturnedNull && !result.required) continue;
+
+      const name = result.identifier || result.sourceName;
+      const cause = result.reason === 'failed' ? result.error : new Error('The extension pack could not be resolved.');
+      this.packLog.error('runtime.pack_load_failed', {
+        pack: safePath(name.replace(/^@/, '')),
+        reason: result.reason,
+        ...listedErrorFields(cause),
+      });
+      if (result.required && !requiredFailure) {
+        requiredFailure = new AgentOSServiceError(
+          `Required extension pack '${name}' did not load.`,
+          GMIErrorCode.INITIALIZATION_FAILED,
+          undefined,
+          'AgentOS.initialize',
+          cause,
+        );
+      }
+    }
+    if (requiredFailure) {
+      await this.extensionManager.shutdown(extensionLifecycleContext);
+      throw requiredFailure;
+    }
     await this.registerConfigGuardrailService(extensionLifecycleContext);
     if (this.config.requiredGuardrails?.length) {
       try {
@@ -1219,20 +1258,23 @@ export class AgentOS implements IAgentOS {
     if (storageAdapter) {
       try {
         const provenanceDescriptor = this.extensionManager
-          .getRegistry<any>(EXTENSION_KIND_PROVENANCE)
+          .getRegistry<{
+            result?: { hooks?: StorageWriteHooks } | null;
+            config?: { storagePolicy?: StoragePolicyConfig };
+          }>(EXTENSION_KIND_PROVENANCE)
           .getActive('provenance-system');
-        const provenanceHooks = (provenanceDescriptor as any)?.payload?.result?.hooks;
-        if (provenanceHooks) {
+        const provenanceHooks = provenanceDescriptor?.payload?.result?.hooks;
+        if (typeof provenanceHooks?.onBeforeWrite === 'function' || typeof provenanceHooks?.onAfterWrite === 'function') {
           storageAdapter = wrapStorageAdapterWithWriteHooks(storageAdapter, provenanceHooks, {
             logger: this.logger,
           });
-          provenancePolicy = (provenanceDescriptor as any)?.payload?.config?.storagePolicy;
+          provenancePolicy = provenanceDescriptor?.payload?.config?.storagePolicy;
           this.logger.info('[AgentOS][Provenance] Storage write hooks enabled');
+        } else if (provenanceDescriptor || packResults.some((result) => result.loaded && result.pack.name === 'provenance')) {
+          this.packLog.warn('runtime.provenance_hooks_missing');
         }
-      } catch (error: any) {
-        this.logger.warn?.('[AgentOS][Provenance] Failed to apply storage write hooks', {
-          error: error?.message ?? error,
-        });
+      } catch (error) {
+        this.packLog.warn('runtime.provenance_hooks_missing', listedErrorFields(error));
       }
     }
 
@@ -1525,7 +1567,7 @@ export class AgentOS implements IAgentOS {
     }
 
     this.initialized = true;
-    runtimeDefaultsLog.info('runtime.defaults', {
+    runtimeLog.info('runtime.defaults', {
       promptProfile: this.config.orchestratorConfig.promptProfileConfig == null ? 'none' : 'host',
       persistence: this.conversationalPersistenceOn() ? 'on' : 'off',
       persistenceFrom: this.persistenceFrom

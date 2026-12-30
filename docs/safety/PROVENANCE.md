@@ -55,6 +55,8 @@ On activation the pack makes or imports the Ed25519 key pair, creates its tables
 
 The pack logs one warning per instance when it uses unprefixed tables. Give each pack a distinct prefix when several packs share an adapter.
 
+Set `required: true` on the manifest entry if startup must stop when the pack cannot load. If the pack loads but provides no write hooks, AgentOS logs `runtime.provenance_hooks_missing` and continues with the storage adapter unwrapped.
+
 The four presets ([`PolicyProfiles.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/provenance/config/PolicyProfiles.ts)):
 
 | Profile | Mode | Signing | Anchoring |

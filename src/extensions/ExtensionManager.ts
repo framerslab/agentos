@@ -36,9 +36,12 @@ import {
   EXTENSION_KIND_WAKE_WORD_PROVIDER,
 } from './types';
 import { getSecretDefinition } from '../core/config/extensionSecrets';
+import { listedErrorFields } from '../core/logging/events';
+import { moduleLogger } from '../core/logging/loggerFactory';
 import { EXTENSION_KIND_STREAMING_STT, EXTENSION_KIND_STREAMING_TTS, EXTENSION_KIND_VAD_SESSION, EXTENSION_KIND_AUDIO_ENDPOINT } from './types.js';
 import { isScopedVoiceAdapter, type ScopedVoiceAdapter } from '../io/speech/VoiceAdapter.js';
 
+const log = moduleLogger('extensions', 'library');
 const DEFAULT_EXTENSIONS_KIND_TOOL = 'tool';
 const DEFAULT_EXTENSIONS_KIND_GUARDRAIL = 'guardrail';
 const DEFAULT_EXTENSIONS_KIND_RESPONSE = 'response-processor';
@@ -61,9 +64,20 @@ interface ExtensionManagerOptions {
   overrides?: ExtensionOverrides;
 }
 
+/** The result of loading one entry. A factory returning null is distinct from a missing resolver. */
+export type ExtensionPackLoadResult =
+  | { loaded: true; key: string; pack: { name: string; version?: string; identifier?: string } }
+  | { loaded: false; skipped: true; reason: 'disabled' | 'already_loaded'; key?: string }
+  | { loaded: false; skipped: true; reason: 'unresolved'; key?: string; sourceName: string; factoryReturnedNull: boolean }
+  | { loaded: false; skipped: false; reason: 'failed'; key?: string; error: Error; sourceName: string };
+
+/** One manifest entry's load result, diagnostic identifier and startup requirement. */
+export type ExtensionManifestLoadResult = ExtensionPackLoadResult & { identifier?: string; required: boolean };
+
 /**
  * Coordinates discovery and lifecycle management for extension packs. Packs
- * emit descriptors which are registered into kind-specific registries.
+ * emit descriptors which are registered into kind-specific registries. Loading
+ * a manifest reports each result so the host can decide whether to continue.
  */
 export class ExtensionManager {
   private readonly emitter = new EventEmitter();
@@ -98,19 +112,23 @@ export class ExtensionManager {
   }
 
   /**
-    * Loads packs defined in the manifest, registering their descriptors in the
-    * appropriate registries. Supports factory-based packs as well as resolving
-    * packs from `package` and `module` manifest entries.
-    */
-  public async loadManifest(context?: ExtensionLifecycleContext): Promise<void> {
-    const manifest = this.options.manifest;
-    if (!manifest) {
-      return;
+   * Loads packs in manifest order, continuing after a failure.
+   * An existing caller expecting `Promise<void>` can discard the results.
+   * @typeParam R - Inferred from the caller. A caller reading the array always gets the full result union.
+   * @returns One result with its startup requirement per entry, including skips,
+   * or an empty array without a manifest.
+   */
+  public loadManifest<R extends ExtensionManifestLoadResult[] | void = ExtensionManifestLoadResult[]>(
+    context?: ExtensionLifecycleContext,
+  ): Promise<R | (void extends R ? void : ExtensionManifestLoadResult[])>;
+  public async loadManifest(context?: ExtensionLifecycleContext): Promise<ExtensionManifestLoadResult[] | void> {
+    const results: ExtensionManifestLoadResult[] = [];
+    for (const entry of this.options.manifest?.packs ?? []) {
+      const { identifier, required } = entry;
+      const result = await this.loadPackEntry(entry, context);
+      results.push({ ...result, identifier, required: required === true });
     }
-
-    for (const entry of manifest.packs) {
-      await this.loadPackEntry(entry, context);
-    }
+    return results;
   }
 
   /**
@@ -156,15 +174,12 @@ export class ExtensionManager {
    *
    * This enables schema-on-demand / lazy-loading flows where an agent can
    * enable an extension pack mid-session.
+   * @returns The loaded pack, a skip reason, or the error and source of a failure.
    */
   public async loadPackEntry(
     entry: ExtensionPackManifestEntry,
     lifecycleContext?: ExtensionLifecycleContext,
-  ): Promise<
-    | { loaded: true; key: string; pack: { name: string; version?: string; identifier?: string } }
-    | { loaded: false; skipped: true; reason: 'disabled' | 'already_loaded' | 'unresolved'; key?: string }
-    | { loaded: false; skipped: false; reason: 'failed'; key?: string; error: Error; sourceName: string }
-  > {
+  ): Promise<ExtensionPackLoadResult> {
     if (entry.enabled === false) {
       return { loaded: false, skipped: true, reason: 'disabled' };
     }
@@ -174,13 +189,18 @@ export class ExtensionManager {
       return { loaded: false, skipped: true, reason: 'already_loaded', key: preKey };
     }
 
+    let sourceName = ('package' in entry ? entry.package : 'module' in entry ? entry.module : '') || entry.identifier;
     try {
       this.hydrateSecretsFromPackEntry(entry);
       const pack = await this.resolvePack(entry, lifecycleContext);
       if (!pack) {
-        return { loaded: false, skipped: true, reason: 'unresolved', key: preKey ?? undefined };
+        return {
+          loaded: false, skipped: true, reason: 'unresolved', key: preKey ?? undefined,
+          sourceName: sourceName || 'inline-pack', factoryReturnedNull: pack === null,
+        };
       }
 
+      sourceName ||= pack.name;
       const key = this.resolvePackKey(entry, pack);
       if (key && this.loadedPackKeys.has(key)) {
         return { loaded: false, skipped: true, reason: 'already_loaded', key };
@@ -217,12 +237,7 @@ export class ExtensionManager {
         pack: { name: pack.name, version: pack.version ?? undefined, identifier: entry.identifier ?? undefined },
       };
     } catch (error) {
-      const sourceName =
-        'package' in entry
-          ? entry.package
-          : 'module' in entry
-          ? entry.module
-          : entry.identifier ?? 'inline-pack';
+      sourceName ||= 'inline-pack';
       const err = error instanceof Error ? error : new Error(String(error));
       this.emitPackEvent({
         type: 'pack:failed',
@@ -238,18 +253,14 @@ export class ExtensionManager {
   }
 
   /**
-   * Convenience: load an extension pack by npm package name at runtime.
+   * Loads an npm package at runtime and returns its single-entry result.
    */
   public async loadPackFromPackage(
     packageName: string,
     options?: Record<string, unknown>,
     identifier?: string,
     lifecycleContext?: ExtensionLifecycleContext,
-  ): Promise<
-    | { loaded: true; key: string; pack: { name: string; version?: string; identifier?: string } }
-    | { loaded: false; skipped: true; reason: 'disabled' | 'already_loaded' | 'unresolved'; key?: string }
-    | { loaded: false; skipped: false; reason: 'failed'; key?: string; error: Error; sourceName: string }
-  > {
+  ): Promise<ExtensionPackLoadResult> {
     const entry: ExtensionPackManifestEntry = {
       package: packageName,
       identifier: identifier ?? `runtime:${packageName}`,
@@ -259,18 +270,14 @@ export class ExtensionManager {
   }
 
   /**
-   * Convenience: load an extension pack by local module specifier at runtime.
+   * Loads a local module at runtime and returns its single-entry result.
    */
   public async loadPackFromModule(
     moduleSpecifier: string,
     options?: Record<string, unknown>,
     identifier?: string,
     lifecycleContext?: ExtensionLifecycleContext,
-  ): Promise<
-    | { loaded: true; key: string; pack: { name: string; version?: string; identifier?: string } }
-    | { loaded: false; skipped: true; reason: 'disabled' | 'already_loaded' | 'unresolved'; key?: string }
-    | { loaded: false; skipped: false; reason: 'failed'; key?: string; error: Error; sourceName: string }
-  > {
+  ): Promise<ExtensionPackLoadResult> {
     const entry: ExtensionPackManifestEntry = {
       module: moduleSpecifier,
       identifier: identifier ?? `runtime:${moduleSpecifier}`,
@@ -323,15 +330,15 @@ export class ExtensionManager {
   /**
    * Deactivates all loaded descriptors and extension packs.
    *
-   * This is intentionally best-effort: one failing deactivation should not
-   * prevent other packs/descriptors from shutting down.
+   * Cleanup also runs when startup refuses a required pack. Failures are reported
+   * with listed error fields and do not prevent the remaining packs from shutting down.
    */
   public async shutdown(context?: ExtensionLifecycleContext): Promise<void> {
     const lifecycleContext = this.enrichLifecycleContext(context);
 
     for (const registry of this.registries.values()) {
       await registry.clear(lifecycleContext).catch((err) => {
-        console.warn(`ExtensionManager: Failed clearing registry during shutdown`, err);
+        log.warn('extension.cleanup_failed', { stage: 'registry', ...listedErrorFields(err) });
       });
     }
 
@@ -339,7 +346,7 @@ export class ExtensionManager {
       try {
         await pack.onDeactivate?.(lifecycleContext);
       } catch (err) {
-        console.warn(`ExtensionManager: Pack '${pack.name}' onDeactivate failed`, err);
+        log.warn('extension.cleanup_failed', { stage: 'pack', ...listedErrorFields(err) });
       }
     }
 
@@ -347,7 +354,7 @@ export class ExtensionManager {
     this.loadedPackKeys.clear();
     this.loadedPackRecords.length = 0;
     await this.services.releaseAll().catch((err) => {
-      console.warn(`ExtensionManager: Failed releasing shared services during shutdown`, err);
+      log.warn('extension.cleanup_failed', { stage: 'services', ...listedErrorFields(err) });
     });
   }
 
@@ -392,10 +399,11 @@ export class ExtensionManager {
     return null;
   }
 
+  /** Returns undefined for an entry without a resolver, reserving null for an explicit factory skip. */
   private async resolvePack(
     entry: ExtensionPackManifestEntry,
     lifecycleContext?: ExtensionLifecycleContext,
-  ): Promise<ExtensionPack | null> {
+  ): Promise<ExtensionPack | null | undefined> {
     if ('factory' in entry && typeof entry.factory === 'function') {
       return await entry.factory();
     }
@@ -413,14 +421,15 @@ export class ExtensionManager {
       return this.resolvePackFromModule(mod, entry, ctx);
     }
 
-    return null;
+    return undefined;
   }
 
+  /** Accepts a pack export or a factory, including asynchronous factories that opt out with null. */
   private resolvePackFromModule(
     mod: any,
     entry: ExtensionPackManifestEntry,
     lifecycleContext: ExtensionLifecycleContext,
-  ): ExtensionPack {
+  ): ExtensionPack | null | Promise<ExtensionPack | null> {
     const factory = mod?.createExtensionPack ?? mod?.default?.createExtensionPack ?? mod?.default;
     if (typeof factory === 'function') {
       const packContext: ExtensionPackContext = {
@@ -430,7 +439,7 @@ export class ExtensionManager {
         getSecret: lifecycleContext.getSecret,
         services: lifecycleContext.services,
       };
-      return factory(packContext) as ExtensionPack;
+      return factory(packContext);
     }
 
     const candidate = mod?.default ?? mod;
@@ -450,6 +459,7 @@ export class ExtensionManager {
     );
   }
 
+  /** Activates a pack and rolls back its registrations in reverse order if any descriptor fails. */
   private async registerPack(
     pack: ExtensionPack,
     entry: ExtensionPackManifestEntry,
@@ -457,10 +467,7 @@ export class ExtensionManager {
   ): Promise<void> {
     const enrichedLifecycleContext = this.enrichLifecycleContext(lifecycleContext);
 
-    let packActivated = false;
-    // Pack-level lifecycle hook (used by several curated packs for initialization).
     await pack.onActivate?.(enrichedLifecycleContext);
-    packActivated = true;
 
     const ctx: ExtensionPackContext = {
       manifestEntry: entry,
@@ -475,27 +482,33 @@ export class ExtensionManager {
       services: enrichedLifecycleContext.services,
     };
 
+    const registrations: Array<() => Promise<void>> = [];
     try {
       for (const descriptor of pack.descriptors) {
-        await this.registerDescriptor(descriptor, ctx, lifecycleContext);
+        await this.registerDescriptor(descriptor, ctx, registrations, lifecycleContext);
       }
       this.loadedPacks.push(pack);
     } catch (err) {
-      // Best-effort cleanup to avoid leaking resources for partially-registered packs.
-      if (packActivated) {
-        try {
-          await pack.onDeactivate?.(enrichedLifecycleContext);
-        } catch (cleanupErr) {
-          console.warn(`ExtensionManager: Pack '${pack.name}' onDeactivate failed after registration error`, cleanupErr);
-        }
+      // A broken cleanup hook must not strand other entries or mask the load error.
+      for (const undo of registrations.reverse()) {
+        await undo().catch((error) => {
+          log.warn('extension.cleanup_failed', { stage: 'descriptor', ...listedErrorFields(error) });
+        });
+      }
+      try {
+        await pack.onDeactivate?.(enrichedLifecycleContext);
+      } catch (error) {
+        log.warn('extension.cleanup_failed', { stage: 'pack', ...listedErrorFields(error) });
       }
       throw err;
     }
   }
 
+  /** Records how to remove a registered descriptor before notifying listeners. Skips add no cleanup. */
   private async registerDescriptor(
     descriptor: ExtensionDescriptor,
     ctx: ExtensionPackContext,
+    registrations: Array<() => Promise<void>>,
     lifecycleContext?: ExtensionLifecycleContext,
   ): Promise<void> {
     const override = this.resolveOverride(descriptor.kind, descriptor.id);
@@ -525,7 +538,7 @@ export class ExtensionManager {
       priority: override?.priority ?? descriptor.priority ?? ctx.manifestEntry?.priority ?? 0,
       source: descriptor.source ?? ctx.source,
     };
-    await registry.register(payloadDescriptor, this.enrichLifecycleContext(lifecycleContext));
+    registrations.push(await registry.registerWithUndo(payloadDescriptor, this.enrichLifecycleContext(lifecycleContext)));
     this.emitDescriptorEvent({
       type: 'descriptor:activated',
       timestamp: new Date().toISOString(),
