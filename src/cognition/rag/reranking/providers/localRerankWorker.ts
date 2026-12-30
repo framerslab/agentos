@@ -41,6 +41,7 @@ async function serve(): Promise<void> {
       return;
     }
     const { id, query, texts, topN, maxSequenceLength, batchSize, pieceMaxChars, maxQueryTokens } = message;
+    const passStarted = performance.now();
     try {
       const output = await model.scorePass(
         { query, documents: texts.map((content, index) => ({ id: String(index), content })) },
@@ -52,12 +53,22 @@ async function serve(): Promise<void> {
           ...(maxQueryTokens !== undefined ? { maxQueryTokens } : {}),
         },
       );
+      const workerElapsedMs = Math.max(0, performance.now() - passStarted);
+      const workerRssBytes =
+        typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : undefined;
       reply({
         kind: 'result',
         id,
         value: {
           scores: output.results.map(({ id: index, relevanceScore }) => ({ index: Number(index), relevanceScore })),
-          diagnostics: output.diagnostics,
+          diagnostics: output.diagnostics && {
+            ...output.diagnostics,
+            providerMetrics: {
+              ...(output.diagnostics.providerMetrics ?? {}),
+              ...(workerRssBytes !== undefined ? { workerRssBytes } : {}),
+            },
+          },
+          workerElapsedMs,
         },
       });
     } catch {

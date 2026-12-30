@@ -119,9 +119,10 @@ export interface RerankOutcome {
   scores: Map<string, number>;
 }
 
-/** A provider the memory reranker can drive: the local cross-encoder's `initialize` and `dispose` are optional. */
+/** A provider the memory reranker can drive: the local cross-encoder's `initialize`, `allReady`, and `dispose` are optional. */
 export type RecallRerankProvider = IRerankerProvider & {
   initialize?: (modelId?: string) => Promise<void>;
+  allReady?: () => Promise<void>;
   dispose?: () => Promise<void>;
 };
 
@@ -181,6 +182,8 @@ function localProvider(setting: Extract<RerankSetting, { kind: 'local' }>, deps:
           batchSize: setting.batchSize ?? undefined,
           intraOpNumThreads: setting.intraOpNumThreads ?? undefined,
           interOpNumThreads: setting.interOpNumThreads ?? undefined,
+          workerPoolSize: setting.workerPoolSize ?? undefined,
+          modelFileName: setting.modelFileName?.trim() || undefined,
           dtype: setting.dtype ?? undefined,
           ...(deps.cacheDir ? { cacheDir: deps.cacheDir } : {}),
           ...(deps.localFilesOnly ? { localFilesOnly: true } : {}),
@@ -190,6 +193,7 @@ function localProvider(setting: Extract<RerankSetting, { kind: 'local' }>, deps:
     providerId: 'local',
     isAvailable: async () => (await provider()).isAvailable(),
     initialize: async (modelId) => (await provider()).initialize?.(modelId),
+    allReady: async () => (await provider()).allReady?.(),
     rerank: async (input, config) => (await provider()).rerank(input, config),
     // Nothing to release when the provider was never loaded.
     dispose: async () => {
@@ -301,9 +305,21 @@ export class RecallReranker {
     );
   }
 
-  /** Resolves when the load settles or this reranker is stopped. For deploy warm-up and tests. */
+  /** Resolves when the first worker's load settles or this reranker is stopped. For deploy warm-up and tests. */
   ready(): Promise<void> {
     return this.settled;
+  }
+
+  /** Resolves once every worker in a configured multi-worker pool has settled startup. */
+  async allReady(): Promise<void> {
+    await this.settled;
+    if (this.state === 'ready' && !this.disposed) {
+      try {
+        await this.provider.allReady?.();
+      } catch {
+        // Secondary worker warm-up failures are isolated inside the pool.
+      }
+    }
   }
 
   /** Maximum number of top candidates passed to the reranker provider per call. */

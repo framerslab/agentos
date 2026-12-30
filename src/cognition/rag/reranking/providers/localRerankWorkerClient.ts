@@ -6,10 +6,13 @@ import { importOptional } from '../../../../core/utils/importOptional.js';
 import type { RerankerDiagnostics } from '../IRerankerService.js';
 import type { LocalCrossEncoderConfig } from './LocalCrossEncoderReranker.js';
 
-/** Delay before another call may start a replacement for a failed worker. @internal */
+/** Maximum delay before another call may start a replacement for a failed worker. @internal */
 export const LOCAL_RERANK_BACKOFF_MS = 60_000;
+/** Minimum hard kill timeout after a caller abandons an in-flight worker request. @internal */
+export const LOCAL_RERANK_MIN_WEDGED_KILL_MS = 5_000;
 const WORKER_SHUTDOWN_GRACE_MS = 1_000;
 const WORKER_IDLE_GRACE_MS = 1_000;
+const BASE_SLOT_RESPAWN_DELAY_MS = 1_000;
 
 /** Cache settings that can be copied to the worker's Transformers.js module. @internal */
 export type LocalRerankCacheSettings = Record<string, string | boolean | undefined>;
@@ -37,6 +40,8 @@ export interface LocalRerankWorkerRequest {
 export interface LocalRerankWorkerScores {
   scores: Array<{ index: number; relevanceScore: number }>;
   diagnostics?: RerankerDiagnostics;
+  /** Elapsed scoring time measured inside the child worker (ms), used to compute `ipcMs`. */
+  workerElapsedMs?: number;
 }
 
 /** Messages from a worker, with failures described without request text. @internal */
@@ -75,15 +80,37 @@ export function isLocalRerankQueueFullError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && queueFullErrors.has(error);
 }
 
-interface Request {
+interface QueuedRequest {
   message: LocalRerankWorkerRequest;
+  enqueuedAt: number;
+  timeoutMs?: number;
   finish: (error?: unknown, scores?: LocalRerankWorkerScores) => void;
   settled: boolean;
+  onAbandoned?: () => void;
 }
+
+interface ActiveSlotRequest {
+  request: QueuedRequest;
+  dispatchedAt: number;
+}
+
+interface WorkerSlot {
+  readonly index: number;
+  worker?: ChildProcess;
+  startup?: Promise<ChildProcess>;
+  warm: boolean;
+  active?: ActiveSlotRequest;
+  wedgedTimer?: ReturnType<typeof setTimeout>;
+  failures: number;
+  backoffUntil: number;
+  lastError?: LocalRerankWorkerError;
+}
+
+const roundMs = (ms: number): number => Math.max(0, Math.round(ms * 100) / 100);
 
 const sessions = new Map<string, LocalRerankWorkerClient>();
 
-/** Share a single model load and FIFO between providers with matching options. @internal */
+/** Share a model pool and bounded FIFO between providers with matching canonical options. @internal */
 export function acquireLocalRerankWorker(options: LocalRerankWorkerOptions): LocalRerankWorkerClient {
   const key = JSON.stringify(options);
   let session = sessions.get(key);
@@ -98,23 +125,35 @@ export function acquireLocalRerankWorker(options: LocalRerankWorkerOptions): Loc
   return session;
 }
 
-/** Maintains one active request and a bounded FIFO on the caller's thread. @internal */
+/** Maintains a bounded FIFO queue and 1..N forked worker slots on the caller's thread. @internal */
 export class LocalRerankWorkerClient {
+  private readonly poolSize: number;
+  private readonly slots: WorkerSlot[];
   private users = 0;
   private nextId = 0;
-  private worker?: ChildProcess;
-  private startup?: Promise<ChildProcess>;
-  private warm = false;
+  private entryPromise?: Promise<URL>;
   private closing?: Promise<unknown>;
   private idleTimer?: ReturnType<typeof setTimeout>;
+  private backoffTimer?: ReturnType<typeof setTimeout>;
   private failure?: { error: LocalRerankWorkerError; until: number };
-  private active?: Request;
-  private readonly waiting: Request[] = [];
+  private readonly waiting: QueuedRequest[] = [];
 
   constructor(
     private readonly options: LocalRerankWorkerOptions,
     private readonly remove: () => void,
-  ) {}
+  ) {
+    const rawPool = options.config.workerPoolSize;
+    this.poolSize =
+      typeof rawPool === 'number' && Number.isFinite(rawPool) && rawPool >= 1
+        ? Math.min(32, Math.floor(rawPool))
+        : 1;
+    this.slots = Array.from({ length: this.poolSize }, (_, index) => ({
+      index,
+      warm: false,
+      failures: 0,
+      backoffUntil: 0,
+    }));
+  }
 
   retain(): void {
     if (this.idleTimer) {
@@ -126,12 +165,91 @@ export class LocalRerankWorkerClient {
 
   release(): Promise<unknown> | undefined {
     this.users -= 1;
-    this.idle();
+    this.checkIdle();
     return this.closing;
   }
 
+  /** Resolves as soon as at least one worker in the pool is warm. */
   async ready(): Promise<void> {
-    await this.getWorker();
+    if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
+      throw this.failure.error;
+    }
+    const now = Date.now();
+    const alreadyWarm = this.hasAnyWarmSlot();
+    const startups: Array<Promise<ChildProcess>> = [];
+    for (const slot of this.slots) {
+      if (slot.warm && slot.worker) continue;
+      if (slot.startup) {
+        startups.push(slot.startup);
+      } else if (now >= slot.backoffUntil) {
+        const p = this.ensureSlotStarted(slot);
+        // Prevent unhandled rejections on secondary slot startups when ready() resolves on the first worker.
+        p.catch(() => undefined);
+        startups.push(p);
+      }
+    }
+    if (alreadyWarm) return;
+    if (startups.length === 0) {
+      throw (
+        this.failure?.error ??
+        this.earliestBackoffError() ??
+        new LocalRerankWorkerError('load_failed')
+      );
+    }
+    await new Promise<void>((resolve, reject) => {
+      let remaining = startups.length;
+      let firstError: unknown;
+      for (const p of startups) {
+        p.then(
+          () => resolve(),
+          (err: unknown) => {
+            firstError ??= err;
+            remaining -= 1;
+            if (remaining === 0) reject(firstError);
+          },
+        );
+      }
+    });
+  }
+
+  /** Resolves once all worker slots in the pool have settled their startup. */
+  async allReady(): Promise<void> {
+    if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
+      throw this.failure.error;
+    }
+    const now = Date.now();
+    const startups: Array<Promise<ChildProcess>> = [];
+    for (const slot of this.slots) {
+      if (slot.warm && slot.worker) continue;
+      if (slot.startup) {
+        startups.push(slot.startup);
+      } else if (now >= slot.backoffUntil) {
+        const p = this.ensureSlotStarted(slot);
+        p.catch(() => undefined);
+        startups.push(p);
+      }
+    }
+    if (startups.length === 0) {
+      if (!this.hasAnyWarmSlot()) {
+        throw (
+          this.failure?.error ??
+          this.earliestBackoffError() ??
+          new LocalRerankWorkerError('load_failed')
+        );
+      }
+      return;
+    }
+    const results = await Promise.allSettled(startups);
+    if (!this.hasAnyWarmSlot()) {
+      const rejected = results.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      throw (
+        (rejected?.reason instanceof LocalRerankWorkerError ? rejected.reason : undefined) ??
+        this.failure?.error ??
+        new LocalRerankWorkerError('load_failed')
+      );
+    }
   }
 
   rerank(
@@ -142,12 +260,22 @@ export class LocalRerankWorkerClient {
   ): Promise<LocalRerankWorkerScores> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (timeoutMs !== undefined && timeoutMs <= 0) return Promise.reject(localRerankTimeout());
-    if (this.active && this.waiting.length >= bound) return Promise.reject(localRerankTimeout('queue_full'));
 
+    // Prune any already-settled entries before checking admission capacity.
+    while (this.waiting.length > 0 && this.waiting[0].settled) {
+      this.waiting.shift();
+    }
+    if (this.activeSlotCount() + this.waiting.length >= this.poolSize + bound) {
+      return Promise.reject(localRerankTimeout('queue_full'));
+    }
+
+    const enqueuedAt = performance.now();
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const request: Request = {
+      const request: QueuedRequest = {
         message: { ...input, id: this.nextId++ },
+        enqueuedAt,
+        timeoutMs,
         settled: false,
         finish: (error, scores) => {
           if (request.settled) return;
@@ -161,201 +289,579 @@ export class LocalRerankWorkerClient {
       const cancel = (reason: unknown): void => {
         const index = this.waiting.indexOf(request);
         if (index !== -1) this.waiting.splice(index, 1);
-        // An already posted pass still owns its slot until its matching reply arrives.
+        // An already posted pass still owns its slot until its matching reply arrives or the wedged timer fires.
         request.finish(reason);
+        request.onAbandoned?.();
       };
       const abort = (): void => cancel(signal?.reason);
       signal?.addEventListener('abort', abort, { once: true });
       if (timeoutMs !== undefined) {
-        timer = setTimeout(() => cancel(localRerankTimeout()), Math.max(1, Math.min(timeoutMs, 2_147_483_647)));
+        timer = setTimeout(
+          () => cancel(localRerankTimeout()),
+          Math.max(1, Math.min(timeoutMs, 2_147_483_647)),
+        );
       }
       this.waiting.push(request);
       this.dispatch();
     });
   }
 
-  private dispatch(): void {
-    if (this.active) return;
-    const request = this.waiting.shift();
-    if (!request) {
-      this.idle();
+  private hasAnyWarmSlot(): boolean {
+    return this.slots.some((s) => s.warm && Boolean(s.worker));
+  }
+
+  private hasAnyStartingSlot(): boolean {
+    return this.slots.some((s) => Boolean(s.startup));
+  }
+
+  private activeSlotCount(): number {
+    let count = 0;
+    for (const s of this.slots) {
+      if (s.active) count += 1;
+    }
+    return count;
+  }
+
+  private earliestBackoffError(): LocalRerankWorkerError | undefined {
+    let chosen: WorkerSlot | undefined;
+    for (const s of this.slots) {
+      if (s.lastError && (!chosen || s.backoffUntil < chosen.backoffUntil)) {
+        chosen = s;
+      }
+    }
+    return chosen?.lastError;
+  }
+
+  private unrefSlot(slot: WorkerSlot): void {
+    if (slot.active) return;
+    slot.worker?.unref();
+    slot.worker?.channel?.unref();
+    (slot.worker?.stderr as Socket | null)?.unref?.();
+  }
+
+  private clearSlotWedgedTimer(slot: WorkerSlot): void {
+    if (slot.wedgedTimer) {
+      clearTimeout(slot.wedgedTimer);
+      slot.wedgedTimer = undefined;
+    }
+  }
+
+  private armWedgedSlotKillTimer(slot: WorkerSlot, timeoutMs: number | undefined): void {
+    if (slot.wedgedTimer || !slot.active || !slot.worker) return;
+    const hardKillMs = Math.max(
+      LOCAL_RERANK_MIN_WEDGED_KILL_MS,
+      Math.floor((timeoutMs ?? 1_500) * 3),
+    );
+    const stuckWorker = slot.worker;
+    slot.wedgedTimer = setTimeout(() => {
+      slot.wedgedTimer = undefined;
+      if (slot.worker !== stuckWorker) return;
+      this.evictWedgedSlot(slot, stuckWorker);
+    }, Math.min(hardKillMs, 2_147_483_647));
+    slot.wedgedTimer.unref?.();
+  }
+
+  private evictWedgedSlot(slot: WorkerSlot, stuckWorker: ChildProcess): void {
+    this.clearSlotWedgedTimer(slot);
+    slot.worker = undefined;
+    slot.startup = undefined;
+    slot.warm = false;
+    const abandoned = slot.active?.request;
+    slot.active = undefined;
+    abandoned?.finish(localRerankTimeout());
+    const delayMs = Math.min(
+      LOCAL_RERANK_BACKOFF_MS,
+      BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
+    );
+    slot.failures += 1;
+    slot.backoffUntil = Date.now() + delayMs;
+    slot.lastError = new LocalRerankWorkerError('worker_exit');
+    try {
+      stuckWorker.kill('SIGKILL');
+    } catch {
+      // Child already exited.
+    }
+    if (this.users > 0 || this.waiting.length > 0) {
+      this.dispatch();
+    } else {
+      this.checkIdle();
+    }
+  }
+
+  private sendToSlot(slot: WorkerSlot, request: QueuedRequest): void {
+    const worker = slot.worker;
+    if (!worker || !slot.warm) {
+      this.waiting.unshift(request);
       return;
     }
-    this.active = request;
-    void this.getWorker().then((worker) => {
-      if (this.active !== request) return;
-      if (request.settled) {
-        this.complete();
-        return;
+    const dispatchedAt = performance.now();
+    slot.active = { request, dispatchedAt };
+    request.onAbandoned = () => {
+      if (slot.active?.request === request) {
+        this.armWedgedSlotKillTimer(slot, request.timeoutMs);
       }
-      worker.ref();
-      worker.channel?.ref();
-      worker.send(request.message, (error) => {
-        if (error && this.worker === worker) this.fail(new LocalRerankWorkerError('worker_exit'));
-      });
-      // The worker owns the text after it is posted. Keep only the request id here.
-      request.message.query = '';
-      request.message.texts = [];
-    }).catch((error: unknown) => {
-      if (this.active !== request) return;
-      request.finish(error);
-      this.complete();
+    };
+    worker.ref();
+    worker.channel?.ref();
+    worker.send(request.message, (error) => {
+      if (error && slot.worker === worker) {
+        this.handleWarmSlotExit(slot, worker);
+      }
     });
+    // The worker owns the text after it is posted. Keep only the request id here.
+    request.message.query = '';
+    request.message.texts = [];
   }
 
-  private complete(): void {
-    this.active = undefined;
+  private dispatch(): void {
+    if (this.users === 0 && this.waiting.length === 0) {
+      this.checkIdle();
+      return;
+    }
+
+    while (this.waiting.length > 0 && this.waiting[0].settled) {
+      this.waiting.shift();
+    }
+
+    if (this.waiting.length === 0) {
+      if (this.backoffTimer) {
+        clearTimeout(this.backoffTimer);
+        this.backoffTimer = undefined;
+      }
+      this.checkIdle();
+      return;
+    }
+
+    const now = Date.now();
+    if (
+      this.failure &&
+      now < this.failure.until &&
+      !this.hasAnyWarmSlot() &&
+      !this.hasAnyStartingSlot()
+    ) {
+      const err = this.failure.error;
+      for (const req of this.waiting.splice(0)) req.finish(err);
+      this.checkIdle();
+      return;
+    }
+
+    // Dispatch ONLY to already warm, idle slots — never strand a request behind a cold slot!
+    while (this.waiting.length > 0) {
+      const head = this.waiting[0];
+      if (head.settled) {
+        this.waiting.shift();
+        continue;
+      }
+      const idleWarmSlot = this.slots.find((s) => s.warm && Boolean(s.worker) && !s.active);
+      if (!idleWarmSlot) break;
+      this.waiting.shift();
+      this.sendToSlot(idleWarmSlot, head);
+    }
+
+    if (this.waiting.length === 0) {
+      if (this.backoffTimer) {
+        clearTimeout(this.backoffTimer);
+        this.backoffTimer = undefined;
+      }
+      return;
+    }
+
+    // Requests remain queued: start eligible cold/crashed slots on demand (up to remaining queue demand).
+    const checkNow = Date.now();
+    let startingCount = 0;
+    for (const s of this.slots) {
+      if (s.startup) startingCount += 1;
+    }
+    let earliestRetryAt = Number.POSITIVE_INFINITY;
+    for (const slot of this.slots) {
+      if (slot.worker || slot.startup) continue;
+      if (checkNow >= slot.backoffUntil) {
+        if (startingCount < this.waiting.length || !this.hasAnyWarmSlot()) {
+          startingCount += 1;
+          void this.ensureSlotStarted(slot).catch(() => undefined);
+        }
+      } else if (slot.backoffUntil < earliestRetryAt) {
+        earliestRetryAt = slot.backoffUntil;
+      }
+    }
+
+    // If zero slots are warm and zero slots are starting (every slot is currently in backoff),
+    // reject queued requests immediately with the backoff error rather than hanging until caller timeout.
+    if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
+      const err =
+        this.failure?.error ??
+        this.earliestBackoffError() ??
+        new LocalRerankWorkerError('worker_exit');
+      for (const req of this.waiting.splice(0)) req.finish(err);
+      this.checkIdle();
+      return;
+    }
+
+    // At least one sibling is warm (busy) or starting, while another crashed slot is cooling down:
+    // schedule a non-blocking wakeup when its backoff expires in case work is still waiting.
+    if (Number.isFinite(earliestRetryAt) && !this.backoffTimer) {
+      const waitMs = Math.max(1, earliestRetryAt - checkNow);
+      this.backoffTimer = setTimeout(() => {
+        this.backoffTimer = undefined;
+        this.dispatch();
+      }, waitMs);
+      this.backoffTimer.unref?.();
+    }
+  }
+
+  private completeSlotPass(slot: WorkerSlot): void {
+    this.clearSlotWedgedTimer(slot);
+    if (slot.active) {
+      slot.active.request.onAbandoned = undefined;
+    }
+    slot.active = undefined;
     this.dispatch();
+    if (!slot.active) {
+      this.unrefSlot(slot);
+      this.checkIdle();
+    }
   }
 
-  private getWorker(): Promise<ChildProcess> {
-    if (this.failure && Date.now() < this.failure.until) return Promise.reject(this.failure.error);
-    if (this.startup) return this.startup;
+  private ensureSlotStarted(slot: WorkerSlot): Promise<ChildProcess> {
+    if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
+      return Promise.reject(this.failure.error);
+    }
+    if (slot.startup) return slot.startup;
+    if (slot.warm && slot.worker) return Promise.resolve(slot.worker);
+
     this.failure = undefined;
-    const startup = this.startWorker().catch((error: unknown) => {
-      const failure = error instanceof LocalRerankWorkerError ? error : new LocalRerankWorkerError('load_failed');
-      if (this.startup === startup) this.fail(failure);
-      throw failure;
-    });
-    this.startup = startup;
+    const startup = this.startSlotWorker(slot)
+      .then((worker) => {
+        if (slot.startup === startup) {
+          slot.startup = undefined;
+        }
+        return worker;
+      })
+      .catch((error: unknown) => {
+        if (slot.startup === startup) {
+          slot.startup = undefined;
+        }
+        const failure =
+          error instanceof LocalRerankWorkerError
+            ? error
+            : new LocalRerankWorkerError('load_failed');
+
+        if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
+          this.failPool(failure);
+        } else {
+          const delayMs = Math.min(
+            LOCAL_RERANK_BACKOFF_MS,
+            BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
+          );
+          slot.failures += 1;
+          slot.backoffUntil = Date.now() + delayMs;
+          slot.lastError = failure;
+          if (this.users > 0 || this.waiting.length > 0) {
+            this.dispatch();
+          }
+        }
+        throw failure;
+      });
+    slot.startup = startup;
     return startup;
   }
 
-  private async startWorker(): Promise<ChildProcess> {
-    await this.closing;
-    let worker: ChildProcess;
-    try {
+  private getWorkerEntry(): Promise<URL> {
+    if (this.entryPromise) return this.entryPromise;
+    const promise = (async () => {
       const url = new URL(import.meta.url);
-      const entry = new URL(url.pathname.endsWith('.ts')
-        ? '../../../../../dist/cognition/rag/reranking/providers/localRerankWorker.js'
-        : './localRerankWorker.js', url);
+      const entry = new URL(
+        url.pathname.endsWith('.ts')
+          ? '../../../../../dist/cognition/rag/reranking/providers/localRerankWorker.js'
+          : './localRerankWorker.js',
+        url,
+      );
       const { stat } = await importOptional<typeof import('node:fs/promises')>('node:fs/promises');
       if (entry.protocol !== 'file:' || !(await stat(entry)).isFile()) {
         throw new LocalRerankWorkerError('worker_unavailable');
       }
-      const { fork } = await importOptional<typeof import('node:child_process')>('node:child_process');
-      // A separate process also isolates native libraries already loaded by the host.
+      return entry;
+    })().catch((err) => {
+      if (this.entryPromise === promise) {
+        this.entryPromise = undefined;
+      }
+      throw err instanceof LocalRerankWorkerError
+        ? err
+        : new LocalRerankWorkerError('worker_unavailable');
+    });
+    this.entryPromise = promise;
+    return promise;
+  }
+
+  private async startSlotWorker(slot: WorkerSlot): Promise<ChildProcess> {
+    await this.closing;
+    if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
+      throw this.failure.error;
+    }
+
+    let worker: ChildProcess;
+    try {
+      const entry = await this.getWorkerEntry();
+      if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
+        throw this.failure.error;
+      }
+      const { fork } = await importOptional<typeof import('node:child_process')>(
+        'node:child_process',
+      );
+      // A separate process isolates native libraries already loaded by the host.
       worker = fork(entry, [], {
         execArgv: [],
         serialization: 'advanced',
         stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       });
-    } catch {
-      throw new LocalRerankWorkerError('worker_unavailable');
+    } catch (err) {
+      const unavailable =
+        err instanceof LocalRerankWorkerError
+          ? err
+          : new LocalRerankWorkerError('worker_unavailable');
+      if (!this.hasAnyWarmSlot()) {
+        this.failure = { error: unavailable, until: Date.now() + LOCAL_RERANK_BACKOFF_MS };
+      }
+      throw unavailable;
     }
-    this.worker = worker;
+
+    slot.worker = worker;
     return new Promise((resolve, reject) => {
       let ready = false;
+      let settledStartup = false;
       let diagnostic: string | undefined;
       let stderrTail = '';
+
       worker.stderr?.on('data', (chunk: Buffer) => {
         if (ready || diagnostic) return;
         // Recognize a few runtime codes and discard all other child output.
         const output = stderrTail + chunk.toString();
-        diagnostic = /\b(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|ERR_REQUIRE_ESM)\b/.exec(output)?.[1];
+        diagnostic = /\b(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|ERR_REQUIRE_ESM)\b/.exec(
+          output,
+        )?.[1];
         stderrTail = output.slice(-32);
       });
+
       worker.once('close', (code, signal) => {
         if (!ready && worker.pid) {
-          createLogger('rag.reranking.local').warn('Local reranker worker exited during startup', { code, signal, diagnostic });
+          createLogger('rag.reranking.local').warn(
+            'Local reranker worker exited during startup',
+            { code, signal, diagnostic },
+          );
         }
       });
+
       const died = (): void => {
-        if (this.worker !== worker) return;
-        const error = !ready && !worker.pid
+        if (slot.worker !== worker) return;
+        if (ready) {
+          this.handleWarmSlotExit(slot, worker);
+          return;
+        }
+        slot.worker = undefined;
+        slot.warm = false;
+        const error = !worker.pid
           ? new LocalRerankWorkerError('worker_unavailable')
-          : new LocalRerankWorkerError(ready ? 'worker_exit' : 'load_failed');
-        if (ready) this.fail(error);
-        else reject(error);
+          : new LocalRerankWorkerError('load_failed');
+        if (!settledStartup) {
+          settledStartup = true;
+          reject(error);
+        }
       };
+
       worker.on('error', died);
       worker.on('disconnect', died);
       worker.on('exit', died);
       worker.on('message', (message: LocalRerankWorkerMessage) => {
-        if (this.worker !== worker) return;
+        if (slot.worker !== worker) return;
         if (message.kind === 'ready') {
           ready = true;
-          this.warm = true;
+          settledStartup = true;
+          slot.warm = true;
+          slot.backoffUntil = 0;
+          slot.lastError = undefined;
           stderrTail = '';
           (worker.stderr as Socket | null)?.unref?.();
           resolve(worker);
-          if (!this.active) this.idle();
+          this.dispatch();
+          if (!slot.active) {
+            this.unrefSlot(slot);
+            this.checkIdle();
+          }
           return;
         }
         if (message.kind === 'load_failed') {
-          reject(new LocalRerankWorkerError('load_failed'));
+          slot.worker = undefined;
+          slot.warm = false;
+          if (!settledStartup) {
+            settledStartup = true;
+            reject(new LocalRerankWorkerError('load_failed'));
+          }
           return;
         }
-        const request = this.active;
-        if (!request || request.message.id !== message.id) return;
-        if (message.kind === 'result') request.finish(undefined, message.value);
-        else request.finish(new Error('Local cross-encoder scoring failed'));
-        this.complete();
+
+        const active = slot.active;
+        if (!active || active.request.message.id !== message.id) return;
+        const receivedAt = performance.now();
+        if (message.kind === 'result') {
+          slot.failures = 0;
+          slot.lastError = undefined;
+          const queueMs = roundMs(active.dispatchedAt - active.request.enqueuedAt);
+          const roundTripMs = Math.max(0, receivedAt - active.dispatchedAt);
+          const workerElapsedMs =
+            typeof message.value.workerElapsedMs === 'number' &&
+            Number.isFinite(message.value.workerElapsedMs)
+              ? Math.max(0, message.value.workerElapsedMs)
+              : roundTripMs;
+          const ipcMs = roundMs(Math.max(0, roundTripMs - workerElapsedMs));
+          const enrichedValue: LocalRerankWorkerScores = {
+            scores: message.value.scores,
+            diagnostics: message.value.diagnostics && {
+              ...message.value.diagnostics,
+              providerMetrics: {
+                ...(message.value.diagnostics.providerMetrics ?? {}),
+                queueMs,
+                ipcMs,
+              },
+            },
+          };
+          active.request.finish(undefined, enrichedValue);
+        } else {
+          active.request.finish(new Error('Local cross-encoder scoring failed'));
+        }
+        this.completeSlotPass(slot);
       });
+
       worker.send(this.options, (error) => {
         if (error) died();
       });
     });
   }
 
-  private fail(error: LocalRerankWorkerError): void {
+  private handleWarmSlotExit(slot: WorkerSlot, worker: ChildProcess): void {
+    if (slot.worker !== worker) return;
+    this.clearSlotWedgedTimer(slot);
+    slot.worker = undefined;
+    slot.startup = undefined;
+    slot.warm = false;
+
+    const error = new LocalRerankWorkerError('worker_exit');
+    const delayMs = Math.min(
+      LOCAL_RERANK_BACKOFF_MS,
+      BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
+    );
+    slot.failures += 1;
+    slot.backoffUntil = Date.now() + delayMs;
+    slot.lastError = error;
+
+    const active = slot.active;
+    slot.active = undefined;
+    if (active) {
+      active.request.onAbandoned = undefined;
+      active.request.finish(error);
+    }
+
+    if (this.users > 0 || this.waiting.length > 0) {
+      this.dispatch();
+    }
+    this.checkIdle();
+  }
+
+  private failPool(error: LocalRerankWorkerError): void {
     this.failure = { error, until: Date.now() + LOCAL_RERANK_BACKOFF_MS };
-    this.active?.finish(error);
-    this.active = undefined;
-    for (const request of this.waiting.splice(0)) request.finish(error);
+    for (const slot of this.slots) {
+      this.clearSlotWedgedTimer(slot);
+      const active = slot.active;
+      slot.active = undefined;
+      if (active) {
+        active.request.onAbandoned = undefined;
+        active.request.finish(error);
+      }
+    }
+    for (const request of this.waiting.splice(0)) {
+      request.finish(error);
+    }
     this.close();
   }
 
-  private idle(): void {
-    if (this.active) return;
-    if (this.startup && !this.warm) return;
-    this.worker?.unref();
-    this.worker?.channel?.unref();
+  private checkIdle(): void {
+    if (this.activeSlotCount() > 0) return;
+    for (const slot of this.slots) {
+      if (slot.warm && slot.worker && !slot.active) {
+        this.unrefSlot(slot);
+      }
+    }
+    if (this.hasAnyStartingSlot() && !this.hasAnyWarmSlot()) return;
     // A replacement may still be importing the backend and acquiring its share.
     if (this.users !== 0 || this.idleTimer) return;
-    if (!this.warm) {
+    if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
       this.close();
       return;
     }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      this.close();
+      if (this.users === 0 && this.activeSlotCount() === 0) {
+        this.close();
+      }
     }, WORKER_IDLE_GRACE_MS);
-    this.idleTimer.unref();
+    this.idleTimer.unref?.();
   }
 
   private close(): void {
-    // Pending startup must settle before disposing its process.
-    if (!this.worker && this.startup && !this.failure) return;
+    // Pending cold startup must settle before disposing its process unless a systemic failure fired.
+    if (!this.hasAnyWarmSlot() && this.hasAnyStartingSlot() && !this.failure) return;
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
     }
-    const worker = this.worker;
-    this.warm = false;
-    this.worker = undefined;
-    this.startup = undefined;
-    if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
-      const exited = new Promise<void>((resolve) => {
-        // A failed tokenizer load can leave a model download pending during cleanup.
-        const grace = setTimeout(() => worker.kill('SIGKILL'), WORKER_SHUTDOWN_GRACE_MS);
-        worker.once('exit', () => {
-          clearTimeout(grace);
-          resolve();
-        });
-        worker.ref();
-        worker.channel?.ref();
-        // Let ONNX and other native dependencies release resources before the worker exits.
-        if (worker.connected) {
-          worker.send('dispose', (error) => {
-            if (error) worker.kill();
-          });
-        }
-      });
-      const closing = exited.then(() => {
+    if (this.backoffTimer) {
+      clearTimeout(this.backoffTimer);
+      this.backoffTimer = undefined;
+    }
+
+    const exitPromises: Array<Promise<void>> = [];
+    for (const slot of this.slots) {
+      this.clearSlotWedgedTimer(slot);
+      const worker = slot.worker;
+      slot.warm = false;
+      slot.worker = undefined;
+      slot.startup = undefined;
+      if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
+        exitPromises.push(
+          new Promise<void>((resolve) => {
+            const grace = setTimeout(() => {
+              try {
+                worker.kill('SIGKILL');
+              } catch {
+                // Already exited.
+              }
+            }, WORKER_SHUTDOWN_GRACE_MS);
+            worker.once('exit', () => {
+              clearTimeout(grace);
+              resolve();
+            });
+            worker.ref();
+            worker.channel?.ref();
+            if (worker.connected) {
+              worker.send('dispose', (error) => {
+                if (error) {
+                  try {
+                    worker.kill();
+                  } catch {
+                    // Already exited.
+                  }
+                }
+              });
+            }
+          }),
+        );
+      }
+    }
+
+    if (exitPromises.length > 0) {
+      const closing = Promise.all(exitPromises).then(() => {
         if (this.closing !== closing) return;
         this.closing = undefined;
-        if (this.users === 0 && !this.startup) this.remove();
+        if (this.users === 0 && !this.hasAnyStartingSlot()) this.remove();
       });
       this.closing = closing;
     } else if (this.users === 0 && !this.closing) {

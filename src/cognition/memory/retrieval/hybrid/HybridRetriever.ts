@@ -30,6 +30,8 @@ import type {
   CognitiveRetrievalResult,
   MemoryScope,
   MemoryTrace,
+  NeighborExpansionConfig,
+  RecallOutputOrdering,
   ScoredMemoryTrace,
 } from '../../core/types.js';
 import type { PADState } from '../../core/config.js';
@@ -43,8 +45,17 @@ import {
   type RecallRerankerDeps,
   type RerankSetting,
 } from '../recall/rerank.js';
-import { assertRecallConfig, rejectRecallOption } from '../recall/budget.js';
+import {
+  assertNeighborExpansionSetting,
+  assertRecallConfig,
+  rejectRecallOption,
+} from '../recall/budget.js';
 import { isMemoryQuestion } from '../recall/memoryQuestion.js';
+import {
+  applyRecallOutputOrdering,
+  expandExchangeNeighbors,
+  type NeighborExpansionDiagnostics,
+} from '../expandNeighborTraces.js';
 
 /**
  * Canonical pinned local cross-encoder preset for {@link HybridRetriever.createTiered}.
@@ -97,6 +108,25 @@ export interface HybridEscalationConfig {
   maxRerankCandidates?: number;
   /** Max bottom-fraction traces split in `refineAmbiguous`. @default 5 */
   maxSplitCandidates?: number;
+}
+
+/** Whether local cross-encoder reranking runs unconditionally or uses two-stage selective gating. */
+export type HybridLocalRerankMode = 'always' | 'selective';
+
+/** Thresholds for `localRerankMode: 'selective'` (zero-ONNX fast bypass + two-stage neural probe). */
+export interface HybridSelectiveRerankConfig {
+  /** Number of top `rerankWindow` candidates scored in the Stage-1 cross-encoder probe. @default 6 */
+  probeTopN?: number;
+  /** Minimum Stage-1 probe cross-encoder score required to stop without scoring remaining tail candidates. @default 0.92 */
+  probeHighConfidence?: number;
+  /** Minimum Stage-1 probe margin (`bestProbe - secondBestProbe`) required for early probe acceptance. @default 0.15 */
+  probeMinMargin?: number;
+  /** Minimum dense similarity drop `1 - sim(K) / sim(1)` required for zero-ONNX fast bypass. @default 0.28 */
+  minSimilarityDrop?: number;
+  /** Minimum top dense raw `similarityScore` required for zero-ONNX fast bypass. @default 0.72 */
+  minTopSimilarity?: number;
+  /** Skip ONNX when `rerankWindow.length <= recallTopK` (reranking only reorders within `topK`). @default false */
+  skipWhenWindowFitsTopK?: boolean;
 }
 
 /**
@@ -164,11 +194,31 @@ export interface HybridRetrieverOptions {
   /** Gating, timeout caps, and candidate bounds for fast vs. escalated stages. */
   escalation?: HybridEscalationConfig;
   /**
-   * Base score used when blending reranker output (`0.7 * baseScore + 0.3 * neural`).
+   * Base score used when blending reranker output (`(1 - rerankWeight) * baseScore + rerankWeight * neural`).
    * Defaults to `'cognitive'` when effective `escalation.mode === 'always'`,
    * and `'rrf-normalized'` when effective `escalation.mode === 'gated' | 'never'`.
    */
   rerankBlendBase?: 'rrf-normalized' | 'cognitive';
+  /**
+   * Weight in `[0, 1]` given to the neural/LLM reranker score when blending `(1 - w) * baseScore + w * neural`.
+   * @default 0.3
+   */
+  rerankWeight?: number;
+  /**
+   * Local cross-encoder execution policy (`'always'` scores the full rerank window; `'selective'`
+   * applies zero-ONNX similarity-drop bypass and a two-stage `probeTopN` cross-encoder probe).
+   * @default 'always'
+   */
+  localRerankMode?: HybridLocalRerankMode;
+  /** Tuning parameters for `localRerankMode: 'selective'`. */
+  selectiveRerank?: HybridSelectiveRerankConfig;
+  /**
+   * Optional post-rerank adjacent exchange neighbor expansion (`prevTraceId` / `nextTraceId`).
+   * Off when omitted or `false`.
+   */
+  neighborExpansion?: false | NeighborExpansionConfig;
+  /** Default output ordering applied to the final `recallTopK` set. @default 'relevance' */
+  orderOutput?: RecallOutputOrdering;
 }
 
 /** Options accepted by {@link HybridRetriever.createTiered}. */
@@ -222,6 +272,19 @@ export interface HybridRetrieveOptions {
    * @default false
    */
   normalizeUnrerankedScores?: boolean;
+  /** Per-call override in `[0, 1]` for neural reranker blend weight (`(1 - w) * baseScore + w * neural`). */
+  rerankWeight?: number;
+  /** Per-call override for local cross-encoder mode (`'always' | 'selective'`). */
+  localRerankMode?: HybridLocalRerankMode;
+  /** Per-call override for two-stage selective rerank thresholds. */
+  selectiveRerank?: HybridSelectiveRerankConfig;
+  /** Per-call override for post-rerank adjacent exchange neighbor expansion (`false` disables). */
+  neighborExpansion?: false | NeighborExpansionConfig;
+  /**
+   * Ordering applied to the final `recallTopK` traces (`'relevance'` or `'chronological'`).
+   * @default 'relevance'
+   */
+  orderOutput?: RecallOutputOrdering;
 }
 
 /** Diagnostics reported for sparse-only BM25 hydration and reserve placement. */
@@ -236,6 +299,7 @@ export interface HybridSparseHydrationDiagnostics {
 /** Outcome status of the primary local cross-encoder pass on a query. */
 export type HybridLocalRerankStatus =
   | 'applied'
+  | 'skipped-selective'
   | 'loading'
   | 'unavailable'
   | 'timeout'
@@ -250,6 +314,9 @@ export interface HybridEscalationDiagnostics {
   memoryQuestion: boolean;
   hydeFired: boolean;
   localRerankStatus: HybridLocalRerankStatus;
+  localRerankMode?: HybridLocalRerankMode;
+  localRerankProbeAccepted?: boolean;
+  localRerankCandidatesScored?: number;
   llmRerankFired: boolean;
   splitFired: boolean;
 }
@@ -263,6 +330,7 @@ export type BaseCognitiveRetrievalDiagnostics = NonNullable<
 export interface HybridRetrievalDiagnostics extends BaseCognitiveRetrievalDiagnostics {
   sparseHydration?: HybridSparseHydrationDiagnostics;
   escalation?: HybridEscalationDiagnostics;
+  neighborExpansion?: NeighborExpansionDiagnostics;
 }
 
 /** Retrieval result returned by {@link HybridRetriever.retrieve}, assignable to {@link CognitiveRetrievalResult}. */
@@ -475,6 +543,17 @@ function isSupportedRerankScore(score: unknown): score is number {
   return typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 1;
 }
 
+function assertValidRerankWeight(weight: number | undefined, where: string): void {
+  if (weight === undefined) return;
+  if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0 || weight > 1) {
+    rejectRecallOption(
+      'rerankWeight',
+      'invalid_value',
+      `${where}: rerankWeight must be a finite number in [0, 1].`,
+    );
+  }
+}
+
 function collectValidRerankScores(
   entries: Iterable<readonly [string, unknown]>,
   submittedIds: ReadonlySet<string>,
@@ -556,6 +635,11 @@ export class HybridRetriever {
   private readonly hydrateSparseOnly: boolean;
   private readonly escalation: ResolvedEscalationConfig;
   private readonly rerankBlendBase: 'rrf-normalized' | 'cognitive';
+  private readonly defaultRerankWeight: number;
+  private readonly defaultLocalRerankMode: HybridLocalRerankMode;
+  private readonly defaultSelectiveRerank?: HybridSelectiveRerankConfig;
+  private readonly defaultNeighborExpansion?: false | NeighborExpansionConfig;
+  private readonly defaultOrderOutput: RecallOutputOrdering;
 
   /**
    * Construct a tiered {@link HybridRetriever} wired with the pinned local
@@ -620,6 +704,13 @@ export class HybridRetriever {
 
     this.rerankBlendBase =
       opts.rerankBlendBase ?? (effectiveMode === 'always' ? 'cognitive' : 'rrf-normalized');
+    assertValidRerankWeight(opts.rerankWeight, 'HybridRetriever');
+    assertNeighborExpansionSetting(opts.neighborExpansion, 'HybridRetriever');
+    this.defaultRerankWeight = opts.rerankWeight ?? RERANK_DEFAULTS.blendRerank;
+    this.defaultLocalRerankMode = opts.localRerankMode ?? 'always';
+    this.defaultSelectiveRerank = opts.selectiveRerank;
+    this.defaultNeighborExpansion = opts.neighborExpansion;
+    this.defaultOrderOutput = opts.orderOutput ?? 'relevance';
 
     if (opts.localRerank === undefined || opts.localRerank === false) {
       this.localReranker = undefined;
@@ -672,9 +763,14 @@ export class HybridRetriever {
     this.localReranker?.start();
   }
 
-  /** Resolves once any configured local cross-encoder warm-up settles. */
+  /** Resolves once any configured local cross-encoder warm-up settles (first worker ready). */
   ready(): Promise<void> {
     return this.localReranker?.ready() ?? Promise.resolve();
+  }
+
+  /** Resolves once every worker in a configured multi-worker local cross-encoder pool settles. */
+  allReady(): Promise<void> {
+    return this.localReranker?.allReady() ?? Promise.resolve();
   }
 
   /** Dispose any local cross-encoder worker owned by this retriever (never disposes caller-injected instances). */
@@ -691,12 +787,30 @@ export class HybridRetriever {
     options: HybridRetrieveOptions = {},
   ): Promise<HybridRetrievalResult> {
     const startTime = Date.now();
+    assertValidRerankWeight(options.rerankWeight, 'HybridRetriever.retrieve');
+    if (options.neighborExpansion !== undefined) {
+      assertNeighborExpansionSetting(options.neighborExpansion, 'HybridRetriever.retrieve');
+    }
     const recallTopK = options.recallTopK ?? 10;
     const overFetchMultiplier = options.overFetchMultiplier ?? 3;
     const overFetchTopK = recallTopK * overFetchMultiplier;
     const wDense = options.denseWeight ?? this.defaultDenseWeight;
     const wSparse = options.sparseWeight ?? this.defaultSparseWeight;
     const rrfK = options.rrfK ?? this.defaultRrfK;
+    const wRerank = options.rerankWeight ?? this.defaultRerankWeight;
+    const wBase = 1 - wRerank;
+    const effectiveLocalMode: HybridLocalRerankMode =
+      options.localRerankMode ?? this.defaultLocalRerankMode;
+    const selectiveCfg: HybridSelectiveRerankConfig = {
+      ...(this.defaultSelectiveRerank ?? {}),
+      ...(options.selectiveRerank ?? {}),
+    };
+    const effectiveNeighborExpansion =
+      options.neighborExpansion !== undefined
+        ? options.neighborExpansion
+        : this.defaultNeighborExpansion;
+    const effectiveOrderOutput: RecallOutputOrdering =
+      options.orderOutput ?? this.defaultOrderOutput;
     const includeSuperseded = options.includeSuperseded ?? isHistoricalPriorQuery(query);
     const effectiveMode = this.escalation.mode;
 
@@ -1090,34 +1204,176 @@ export class HybridRetriever {
       }
     }
 
-    // Step 4: Primary local cross-encoder rerank (bounded by stricter of localRerankTimeoutMs and reranker setting).
-    let localRerankStatus: HybridLocalRerankStatus = this.localReranker ? 'unavailable' : 'none';
+    // Step 4: Primary local cross-encoder rerank (always vs two-stage selective mode).
+    let localRerankStatus: HybridLocalRerankStatus = this.localReranker
+      ? rerankWindow.length === 0
+        ? this.localReranker.canAttemptRerank()
+          ? 'applied'
+          : 'unavailable'
+        : 'unavailable'
+      : 'none';
     let activeNeuralScores = new Map<string, number>();
     let activeRerankerKind: 'local' | 'llm' | 'none' = 'none';
     let activeLlmProviderId: string | undefined;
     let topLocalScore = 0;
+    let localRerankProbeAccepted = false;
+    let localRerankCandidatesScored = 0;
+    let localProbedCount = 0;
 
     if (this.localReranker && rerankWindow.length > 0) {
-      const localOutcome = await this.runBoundedLocalRerank(
-        query,
-        rerankWindow.map((t) => ({
-          id: t.id,
-          content: t.content,
-          score: baseScore.get(t.id) ?? t.retrievalScore,
-        })),
-      );
-      localRerankStatus = localOutcome.status;
-      if (localOutcome.scores.size > 0) {
-        activeNeuralScores = localOutcome.scores;
-        activeRerankerKind = 'local';
-        topLocalScore = Math.max(...localOutcome.scores.values());
+      const windowDocs = rerankWindow.map((t) => ({
+        id: t.id,
+        content: t.content,
+        score: baseScore.get(t.id) ?? t.retrievalScore,
+      }));
+
+      if (effectiveLocalMode === 'selective') {
+        if (!this.localReranker.canAttemptRerank()) {
+          // Truthfully report loading / unavailable / backoff state without claiming a selective skip.
+          const stateOutcome = await this.runBoundedLocalRerank(query, windowDocs.slice(0, 1));
+          localRerankStatus = stateOutcome.status;
+          if (stateOutcome.scores.size > 0) {
+            if (windowDocs.length === 1) {
+              activeNeuralScores = stateOutcome.scores;
+              activeRerankerKind = 'local';
+              topLocalScore = Math.max(...stateOutcome.scores.values());
+              localRerankCandidatesScored = 1;
+            } else {
+              const restOutcome = await this.runBoundedLocalRerank(query, windowDocs);
+              localRerankStatus = restOutcome.status;
+              if (restOutcome.scores.size > 0) {
+                activeNeuralScores = restOutcome.scores;
+                activeRerankerKind = 'local';
+                topLocalScore = Math.max(...restOutcome.scores.values());
+                localRerankCandidatesScored = windowDocs.length;
+              }
+            }
+          }
+        } else {
+          // Fast zero-ONNX bypass gates:
+          const skipFitsTopK =
+            selectiveCfg.skipWhenWindowFitsTopK === true &&
+            rerankWindow.length <= recallTopK;
+          const denseTopKIds = new Set(
+            rawDenseScored.slice(0, Math.max(1, recallTopK)).map((t) => t.id),
+          );
+          const fusedMatchesDenseRank1 =
+            rawDenseScored.length >= 2 &&
+            merged.length > 0 &&
+            merged[0].id === rawDenseScored[0].id &&
+            reservedSparseIds.size === 0 &&
+            (sparseResults.length === 0 || denseTopKIds.has(sparseResults[0].id));
+          const sim0 = rawDenseScored[0]?.scoreBreakdown?.similarityScore ?? 0;
+          const kIdx = Math.min(Math.max(1, recallTopK), rawDenseScored.length) - 1;
+          const simK = kIdx > 0 ? (rawDenseScored[kIdx]?.scoreBreakdown?.similarityScore ?? 0) : 0;
+          const simDrop = sim0 > 0 && kIdx > 0 ? 1 - simK / sim0 : 0;
+          const minTopSim = selectiveCfg.minTopSimilarity ?? 0.72;
+          const minSimDrop = selectiveCfg.minSimilarityDrop ?? 0.28;
+          const highConfidenceBypass =
+            fusedMatchesDenseRank1 && sim0 >= minTopSim && simDrop >= minSimDrop;
+
+          if (rerankWindow.length <= 1 || skipFitsTopK || highConfidenceBypass) {
+            localRerankStatus = 'skipped-selective';
+            localRerankCandidatesScored = 0;
+          } else {
+            // Two-stage neural probe (`probeTopN`, default 6):
+            const probeTopN = Math.max(1, Math.floor(selectiveCfg.probeTopN ?? 6));
+            if (windowDocs.length <= probeTopN) {
+              const fullProbe = await this.runBoundedLocalRerank(query, windowDocs);
+              localRerankStatus = fullProbe.status;
+              if (fullProbe.scores.size > 0) {
+                activeNeuralScores = fullProbe.scores;
+                activeRerankerKind = 'local';
+                topLocalScore = Math.max(...fullProbe.scores.values());
+                localRerankCandidatesScored = windowDocs.length;
+              }
+            } else {
+              const probeDocs = windowDocs.slice(0, probeTopN);
+              const probeStarted = Date.now();
+              const probeOutcome = await this.runBoundedLocalRerank(query, probeDocs);
+              if (probeOutcome.status !== 'applied' || probeOutcome.scores.size === 0) {
+                localRerankStatus = probeOutcome.status;
+              } else {
+                let maxProbeScore = Number.NEGATIVE_INFINITY;
+                let secondBestProbeScore = Number.NEGATIVE_INFINITY;
+                let winnerIdx = -1;
+                for (let idx = 0; idx < probeDocs.length; idx++) {
+                  const s = probeOutcome.scores.get(probeDocs[idx].id);
+                  if (s === undefined) continue;
+                  if (s > maxProbeScore) {
+                    secondBestProbeScore = maxProbeScore;
+                    maxProbeScore = s;
+                    winnerIdx = idx;
+                  } else if (s > secondBestProbeScore) {
+                    secondBestProbeScore = s;
+                  }
+                }
+                if (!Number.isFinite(secondBestProbeScore)) secondBestProbeScore = 0;
+
+                const probeHighConfidence = selectiveCfg.probeHighConfidence ?? 0.92;
+                const probeMinMargin = selectiveCfg.probeMinMargin ?? 0.15;
+                const acceptProbeEarly =
+                  maxProbeScore >= probeHighConfidence &&
+                  (winnerIdx === 0 || winnerIdx === 1) &&
+                  maxProbeScore - secondBestProbeScore >= probeMinMargin;
+
+                if (acceptProbeEarly) {
+                  localRerankStatus = 'applied';
+                  localRerankProbeAccepted = true;
+                  localProbedCount = probeDocs.length;
+                  localRerankCandidatesScored = probeDocs.length;
+                  activeNeuralScores = probeOutcome.scores;
+                  activeRerankerKind = 'local';
+                  topLocalScore = maxProbeScore;
+                } else {
+                  const elapsedProbeMs = Math.max(0, Date.now() - probeStarted);
+                  const remainingMs = Math.max(
+                    1,
+                    this.escalation.localRerankTimeoutMs - elapsedProbeMs,
+                  );
+                  const tailDocs = windowDocs.slice(probeTopN);
+                  const tailOutcome = await this.runBoundedLocalRerank(
+                    query,
+                    tailDocs,
+                    remainingMs,
+                  );
+                  if (tailOutcome.status === 'applied' && tailOutcome.scores.size > 0) {
+                    const mergedScores = new Map<string, number>(probeOutcome.scores);
+                    for (const [id, score] of tailOutcome.scores) {
+                      mergedScores.set(id, score);
+                    }
+                    localRerankStatus = 'applied';
+                    localRerankCandidatesScored = windowDocs.length;
+                    activeNeuralScores = mergedScores;
+                    activeRerankerKind = 'local';
+                    topLocalScore = Math.max(...mergedScores.values());
+                  } else {
+                    localRerankStatus = tailOutcome.status;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        const localOutcome = await this.runBoundedLocalRerank(query, windowDocs);
+        localRerankStatus = localOutcome.status;
+        if (localOutcome.scores.size > 0) {
+          activeNeuralScores = localOutcome.scores;
+          activeRerankerKind = 'local';
+          topLocalScore = Math.max(...localOutcome.scores.values());
+          localRerankCandidatesScored = windowDocs.length;
+        }
       }
     }
 
     // Step 5: Gated LLM rerank escalation (<= 10_000ms, AbortSignal-wired).
-    // Explicit F2 guard: `localRerankStatus === 'loading'` NEVER triggers LLM escalation.
+    // Explicit guards: neither `'loading'` nor `'skipped-selective'` (nor an accepted high-confidence selective probe)
+    // triggers gated paid LLM rerank escalation.
     const llmTarget = this.llmRerankerService ?? this.rerankerService;
     const localIsLoading = localRerankStatus === 'loading';
+    const localSelectiveSatisfied =
+      localRerankStatus === 'skipped-selective' || localRerankProbeAccepted;
     const localFailedNonLoading =
       localRerankStatus === 'timeout' ||
       localRerankStatus === 'error' ||
@@ -1130,6 +1386,7 @@ export class HybridRetriever {
       !localIsLoading &&
       (effectiveMode === 'always' ||
         (effectiveMode === 'gated' &&
+          !localSelectiveSatisfied &&
           (gateFired ||
             (localRerankStatus === 'applied' &&
               topLocalScore < this.escalation.localConfidenceFloor) ||
@@ -1163,55 +1420,99 @@ export class HybridRetriever {
     let orderedAll: ScoredMemoryTrace[];
 
     if (activeNeuralScores.size > 0) {
-      for (const trace of rerankWindow) {
-        const base = baseScore.get(trace.id) ?? trace.retrievalScore;
-        const neural = activeNeuralScores.get(trace.id);
-        trace.retrievalScore =
-          neural !== undefined
-            ? Math.max(
-                0,
-                Math.min(
-                  1,
-                  RERANK_DEFAULTS.blendScore * base + RERANK_DEFAULTS.blendRerank * neural,
-                ),
-              )
-            : base;
-      }
+      if (localRerankProbeAccepted && activeRerankerKind === 'local' && localProbedCount > 0) {
+        const probedHead = rerankWindow.slice(0, localProbedCount);
+        for (const trace of probedHead) {
+          const base = baseScore.get(trace.id) ?? trace.retrievalScore;
+          const neural = activeNeuralScores.get(trace.id);
+          trace.retrievalScore =
+            neural !== undefined
+              ? Math.max(0, Math.min(1, wBase * base + wRerank * neural))
+              : base;
+        }
+        probedHead.sort((a, b) => b.retrievalScore - a.retrievalScore);
 
-      const sortedWindowScores = rerankWindow
-        .map((t) => t.retrievalScore)
-        .sort((a, b) => b - a);
-      const top5BlendedSpread =
-        sortedWindowScores.length < 2
-          ? 0
-          : sortedWindowScores[0] -
-            sortedWindowScores[Math.min(4, sortedWindowScores.length - 1)];
-
-      const threshold = this.splitAmbiguousThreshold;
-      const shouldRunSplit =
-        threshold !== undefined &&
-        threshold > 0 &&
-        rerankWindow.length > 0 &&
-        (effectiveMode === 'always' ||
-          (effectiveMode === 'gated' && gateFired && top5BlendedSpread < 0.15));
-
-      if (shouldRunSplit && threshold !== undefined) {
-        splitDiagnostic = await this.refineAmbiguous(
-          rerankWindow,
-          baseScore,
-          activeNeuralScores,
-          activeRerankerKind,
-          activeLlmProviderId,
-          llmTarget,
-          query,
-          threshold,
+        const unprobedSlice = this.orderWindowByCalibratedBase(
+          rerankWindow.slice(localProbedCount),
+          factGraphIds,
+          reservedSparseIds,
+          merged,
+          rrfById,
+          sparseRankById,
+          bestRrf,
+          rrfK,
+          wSparse,
+          recallTopK,
+          true,
         );
-      }
+        orderedAll = [...probedHead, ...unprobedSlice, ...unrerankedTail];
+        stageIds.reranked = orderedAll.map((t) => t.id);
+      } else {
+        for (const trace of rerankWindow) {
+          const base = baseScore.get(trace.id) ?? trace.retrievalScore;
+          const neural = activeNeuralScores.get(trace.id);
+          trace.retrievalScore =
+            neural !== undefined
+              ? Math.max(0, Math.min(1, wBase * base + wRerank * neural))
+              : base;
+        }
 
-      // Reorder ONLY `rerankWindow`; append `unrerankedTail` untouched so scales never mix.
-      rerankWindow.sort((a, b) => b.retrievalScore - a.retrievalScore);
-      orderedAll = [...rerankWindow, ...unrerankedTail];
-      stageIds.reranked = orderedAll.map((t) => t.id);
+        const sortedWindowScores = rerankWindow
+          .map((t) => t.retrievalScore)
+          .sort((a, b) => b - a);
+        const top5BlendedSpread =
+          sortedWindowScores.length < 2
+            ? 0
+            : sortedWindowScores[0] -
+              sortedWindowScores[Math.min(4, sortedWindowScores.length - 1)];
+
+        const threshold = this.splitAmbiguousThreshold;
+        const shouldRunSplit =
+          threshold !== undefined &&
+          threshold > 0 &&
+          rerankWindow.length > 0 &&
+          (effectiveMode === 'always' ||
+            (effectiveMode === 'gated' && gateFired && top5BlendedSpread < 0.15));
+
+        if (shouldRunSplit && threshold !== undefined) {
+          splitDiagnostic = await this.refineAmbiguous(
+            rerankWindow,
+            baseScore,
+            activeNeuralScores,
+            activeRerankerKind,
+            activeLlmProviderId,
+            llmTarget,
+            query,
+            threshold,
+            wBase,
+            wRerank,
+          );
+        }
+
+        // Reorder ONLY `rerankWindow`; append `unrerankedTail` untouched so scales never mix.
+        rerankWindow.sort((a, b) => b.retrievalScore - a.retrievalScore);
+        orderedAll = [...rerankWindow, ...unrerankedTail];
+        stageIds.reranked = orderedAll.map((t) => t.id);
+      }
+    } else if (reservedSparseIds.size > 0 || localRerankStatus === 'skipped-selective') {
+      // Preserve reserved sparse-only BM25 hits inside `rerankWindow` on any skip/timeout/unreranked fallback,
+      // and keep a consistent `[0, 1]` score scale across selective-skipped and selective-applied queries.
+      const stampNormalizedScores =
+        options.normalizeUnrerankedScores === true || localRerankStatus === 'skipped-selective';
+      const orderedWindow = this.orderWindowByCalibratedBase(
+        rerankWindow,
+        factGraphIds,
+        reservedSparseIds,
+        merged,
+        rrfById,
+        sparseRankById,
+        bestRrf,
+        rrfK,
+        wSparse,
+        recallTopK,
+        stampNormalizedScores,
+      );
+      orderedAll = [...orderedWindow, ...unrerankedTail];
     } else {
       orderedAll = this.buildUnrerankedOrder(
         factGraphTraces,
@@ -1221,8 +1522,53 @@ export class HybridRetriever {
       );
     }
 
-    const truncated = orderedAll.slice(0, recallTopK);
+    // Step 7: Post-rerank deletion & liveness recheck, optional adjacent exchange expansion, and output ordering.
+    const storeCheck = this.memoryStore as unknown as StoreLookupAccess;
+    const hasStoreIsDeleted = typeof storeCheck.isDeleted === 'function';
+    const hasStoreGetTrace = typeof storeCheck.getTrace === 'function';
+    const isStillLive = (trace: ScoredMemoryTrace): boolean => {
+      if (!trace.isActive) return false;
+      if (factGraphIds.has(trace.id)) return true;
+      if (hasStoreIsDeleted && storeCheck.isDeleted!.call(this.memoryStore, trace.id)) {
+        return false;
+      }
+      if (hasStoreGetTrace) {
+        const current = storeCheck.getTrace!.call(this.memoryStore, trace.id);
+        if (current !== undefined) {
+          if (!current.isActive) return false;
+          if (current.scope !== scope.scope || current.scopeId !== scope.scopeId) return false;
+          if (!includeSuperseded && isTraceSuperseded(current)) return false;
+        }
+      }
+      return true;
+    };
+
+    const liveOrderedAll = orderedAll.filter(isStillLive);
+    let truncated = liveOrderedAll.slice(0, recallTopK);
+    let neighborDiagnostics: NeighborExpansionDiagnostics | undefined;
+
+    if (effectiveNeighborExpansion && recallTopK > 0 && truncated.length > 0) {
+      const expanded = await expandExchangeNeighbors(
+        truncated,
+        recallTopK,
+        effectiveNeighborExpansion,
+        this.memoryStore,
+        mood,
+        {
+          scopes: [scope],
+          includeSuperseded,
+          now: options.at,
+          neutralMood: resolvedNeutralMood,
+          scoringWeights: options.scoringWeights,
+        },
+        candidateById,
+      );
+      truncated = expanded.traces.filter(isStillLive);
+      neighborDiagnostics = expanded.diagnostics;
+    }
+
     completeRawRetrieval?.(truncated);
+    truncated = applyRecallOutputOrdering(truncated, effectiveOrderOutput);
     stageIds.final = truncated.map((t) => t.id);
 
     const candidatesScanned =
@@ -1252,9 +1598,13 @@ export class HybridRetriever {
         memoryQuestion: memoryQ,
         hydeFired,
         localRerankStatus,
+        localRerankMode: effectiveLocalMode,
+        localRerankProbeAccepted,
+        localRerankCandidatesScored,
         llmRerankFired,
         splitFired: splitDiagnostic !== undefined,
       },
+      ...(neighborDiagnostics ? { neighborExpansion: neighborDiagnostics } : {}),
     });
   }
 
@@ -1382,6 +1732,107 @@ export class HybridRetriever {
     return accepted;
   }
 
+  /**
+   * Orders a `rerankWindow` (or unprobed suffix) descending by calibrated RRF base score so
+   * `factGraphTraces` lead, dual-leg and top dense hits preserve exact RRF order, and reserved
+   * sparse-only BM25 hits (`reservedSparseIds`) stay inside `recallTopK` instead of falling behind
+   * dense rank 30..80 when reranking is skipped or times out.
+   */
+  private orderWindowByCalibratedBase(
+    windowSlice: readonly ScoredMemoryTrace[],
+    factGraphIds: ReadonlySet<string>,
+    reservedSparseIds: ReadonlySet<string>,
+    merged: ReadonlyArray<{ id: string; score: number }>,
+    rrfById: ReadonlyMap<string, number>,
+    sparseRankById: ReadonlyMap<string, number>,
+    bestRrf: number,
+    rrfK: number,
+    wSparse: number,
+    recallTopK: number,
+    stampNormalizedScores: boolean,
+  ): ScoredMemoryTrace[] {
+    if (windowSlice.length === 0) return [];
+    const mergedOrderById = new Map<string, number>();
+    for (let i = 0; i < merged.length; i++) {
+      if (!mergedOrderById.has(merged[i].id)) {
+        mergedOrderById.set(merged[i].id, i);
+      }
+    }
+
+    let topDenseNormRrf = 0;
+    for (const trace of windowSlice) {
+      if (factGraphIds.has(trace.id) || reservedSparseIds.has(trace.id)) continue;
+      const norm = bestRrf > 0 ? Math.min(1, (rrfById.get(trace.id) ?? 0) / bestRrf) : 0;
+      if (norm > topDenseNormRrf) topDenseNormRrf = norm;
+    }
+    if (topDenseNormRrf <= 0 && bestRrf > 0) topDenseNormRrf = 1;
+
+    const safeTopK = Math.max(1, recallTopK);
+    const topKReserve = Math.min(
+      reservedSparseIds.size,
+      Math.max(1, Math.floor(safeTopK * 0.25)),
+    );
+    const anchorRank = Math.max(2, safeTopK - topKReserve + 1);
+    const reserveAnchorFactor = Math.max(0.85, (rrfK + 1) / (rrfK + anchorRank));
+
+    const entries = windowSlice.map((trace, windowIdx) => {
+      const cloned = cloneScoredTrace(trace);
+      let calibratedRrf: number;
+      if (factGraphIds.has(cloned.id)) {
+        calibratedRrf = 1.0;
+      } else {
+        const rawNorm = bestRrf > 0 ? Math.max(0, Math.min(1, (rrfById.get(cloned.id) ?? 0) / bestRrf)) : 0;
+        if (wSparse > 0 && reservedSparseIds.has(cloned.id) && topDenseNormRrf > 0) {
+          const sRank = sparseRankById.get(cloned.id) ?? 1;
+          const sparseLegNorm = (rrfK + 1) / (rrfK + sRank);
+          const floor = Math.min(1, reserveAnchorFactor * topDenseNormRrf * sparseLegNorm);
+          calibratedRrf = Math.max(rawNorm, floor);
+        } else {
+          calibratedRrf = rawNorm;
+        }
+        cloned.rrfScore = calibratedRrf;
+      }
+      const mergedIdx = mergedOrderById.get(cloned.id) ?? Number.MAX_SAFE_INTEGER;
+      const isFactGraph = factGraphIds.has(cloned.id);
+      return {
+        trace: cloned,
+        isFactGraph,
+        calibratedRrf,
+        mergedIdx,
+        windowIdx,
+      };
+    });
+
+    entries.sort((a, b) => {
+      if (a.isFactGraph !== b.isFactGraph) return a.isFactGraph ? -1 : 1;
+      if (b.calibratedRrf !== a.calibratedRrf) return b.calibratedRrf - a.calibratedRrf;
+      if (a.mergedIdx !== b.mergedIdx) return a.mergedIdx - b.mergedIdx;
+      return a.windowIdx - b.windowIdx;
+    });
+
+    if (stampNormalizedScores) {
+      let prevScore = 1;
+      for (const entry of entries) {
+        if (entry.isFactGraph) {
+          entry.trace.retrievalScore = Math.max(0, Math.min(1, entry.trace.retrievalScore ?? 1));
+          prevScore = Math.min(prevScore, entry.trace.retrievalScore);
+        } else {
+          const rawScore =
+            this.rerankBlendBase === 'rrf-normalized'
+              ? entry.calibratedRrf
+              : Math.max(entry.trace.retrievalScore ?? 0, entry.calibratedRrf);
+          entry.trace.retrievalScore = Math.min(
+            prevScore,
+            Math.max(0, Math.min(1, rawScore)),
+          );
+          prevScore = entry.trace.retrievalScore;
+        }
+      }
+    }
+
+    return entries.map((e) => e.trace);
+  }
+
   private buildUnrerankedOrder(
     factGraphTraces: readonly ScoredMemoryTrace[],
     merged: ReadonlyArray<{ id: string; score: number }>,
@@ -1445,11 +1896,12 @@ export class HybridRetriever {
   private async runBoundedLocalRerank(
     query: string,
     documents: ReadonlyArray<{ id: string; content: string; score: number }>,
+    timeoutOverrideMs?: number,
   ): Promise<{ status: HybridLocalRerankStatus; scores: Map<string, number> }> {
     if (!this.localReranker || documents.length === 0) {
       return { status: this.localReranker ? 'applied' : 'none', scores: new Map() };
     }
-    const timeoutMs = this.escalation.localRerankTimeoutMs;
+    const timeoutMs = timeoutOverrideMs ?? this.escalation.localRerankTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const call = this.localReranker.rerank(query, documents);
     call.catch(() => undefined);
@@ -1552,6 +2004,7 @@ export class HybridRetriever {
       };
       sparseHydration?: HybridSparseHydrationDiagnostics;
       escalation?: HybridEscalationDiagnostics;
+      neighborExpansion?: NeighborExpansionDiagnostics;
     },
   ): HybridRetrievalResult {
     return {
@@ -1568,6 +2021,7 @@ export class HybridRetriever {
         ...(d.stageIds ? { stageIds: d.stageIds } : {}),
         ...(d.sparseHydration ? { sparseHydration: d.sparseHydration } : {}),
         ...(d.escalation ? { escalation: d.escalation } : {}),
+        ...(d.neighborExpansion ? { neighborExpansion: d.neighborExpansion } : {}),
       },
     };
   }
@@ -1587,6 +2041,8 @@ export class HybridRetriever {
     llmTarget: RerankerService | undefined,
     query: string,
     threshold: number,
+    wBase: number = RERANK_DEFAULTS.blendScore,
+    wRerank: number = RERANK_DEFAULTS.blendRerank,
   ): Promise<{ threshold: number; candidateCount: number; replacedIds: string[] }> {
     const replacedIds: string[] = [];
 
@@ -1725,10 +2181,7 @@ export class HybridRetriever {
       trace.content = winningText;
       trace.retrievalScore = Math.max(
         0,
-        Math.min(
-          1,
-          RERANK_DEFAULTS.blendScore * base + RERANK_DEFAULTS.blendRerank * effectiveNeural,
-        ),
+        Math.min(1, wBase * base + wRerank * effectiveNeural),
       );
       replacedIds.push(s.traceId);
     }

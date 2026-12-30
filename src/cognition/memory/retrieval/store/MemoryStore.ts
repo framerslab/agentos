@@ -348,6 +348,13 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
     ...(trace.structuredData?.premiseGuard
       ? { premiseGuardJson: JSON.stringify(trace.structuredData.premiseGuard) }
       : {}),
+    ...(trace.structuredData?.exchange
+      ? { exchangeJson: JSON.stringify(trace.structuredData.exchange) }
+      : {}),
+    ...(Array.isArray(trace.structuredData?.temporalAnnotations) &&
+    trace.structuredData.temporalAnnotations.length > 0
+      ? { temporalAnnotationsJson: JSON.stringify(trace.structuredData.temporalAnnotations) }
+      : {}),
     policyJson: trace.policy ? JSON.stringify(trace.policy) : undefined,
     createdAt: trace.createdAt,
     isActive: trace.isActive ? 1 : 0,
@@ -449,9 +456,10 @@ interface RowFields {
   createdAt: number;
 }
 
-/** What a row held for a trace when a store last wrote or read it: its words, type, creation time, policy, statement and supersession digest, copied. */
+/** What a row held for a trace when a store last wrote or read it: its words, type, creation time, policy, statement, supersession digest, and structuredData digest, copied. */
 interface SeenRow extends RowStatement, RowFields {
   supersessionDigest: string;
+  structuredDataDigest: string;
 }
 
 function isSupersessionRecord(value: unknown): value is TraceSupersessionRecord {
@@ -590,6 +598,33 @@ function supersessionDigestOfRow(row: Pick<MemoryTraceRow, 'metadata'>): string 
   return supersessionDigestFromFields(parseSupersessionMetadata(parseTraceMetadata(row.metadata)));
 }
 
+function structuredDataDigestFromObject(sd: unknown): string {
+  if (!isJsonObject(sd)) return '';
+  const premiseGuard = sd.premiseGuard;
+  const exchange = sd.exchange;
+  const temporalAnnotations = sd.temporalAnnotations;
+  if (
+    premiseGuard === undefined &&
+    exchange === undefined &&
+    temporalAnnotations === undefined
+  ) {
+    return '';
+  }
+  return JSON.stringify({
+    ...(premiseGuard !== undefined ? { premiseGuard } : {}),
+    ...(exchange !== undefined ? { exchange } : {}),
+    ...(temporalAnnotations !== undefined ? { temporalAnnotations } : {}),
+  });
+}
+
+function structuredDataDigestOfTrace(trace: Pick<MemoryTrace, 'structuredData'>): string {
+  return structuredDataDigestFromObject(trace.structuredData);
+}
+
+function structuredDataDigestOfRow(row: Pick<MemoryTraceRow, 'metadata'>): string {
+  return structuredDataDigestFromObject(parseTraceMetadata(row.metadata).structuredData);
+}
+
 function applySupersessionFieldsToTrace(target: MemoryTrace, fields: ParsedSupersessionFields): void {
   if (fields.supersededBy !== undefined) target.supersededBy = fields.supersededBy;
   else delete target.supersededBy;
@@ -666,7 +701,12 @@ function sameRowFields(a: RowFields, b: RowFields): boolean {
   return a.content === b.content && a.type === b.type && a.createdAt === b.createdAt;
 }
 
-function seenRowOf(fields: RowFields, statement: RowStatement, supersessionDigest = ''): SeenRow {
+function seenRowOf(
+  fields: RowFields,
+  statement: RowStatement,
+  supersessionDigest = '',
+  structuredDataDigest = '',
+): SeenRow {
   return {
     content: fields.content,
     type: fields.type,
@@ -674,16 +714,18 @@ function seenRowOf(fields: RowFields, statement: RowStatement, supersessionDiges
     ...(statement.policy ? { policy: { ...statement.policy } } : {}),
     ...(statement.provenance ? { provenance: { ...statement.provenance } } : {}),
     supersessionDigest,
+    structuredDataDigest,
   };
 }
 
-/** Whether two rows hold the same words, type, creation time, policy, statement, and supersession state. */
+/** Whether two rows hold the same words, type, creation time, policy, statement, supersession state, and structuredData. */
 function sameSeenRow(a: SeenRow, b: SeenRow): boolean {
   return (
     sameRowFields(a, b) &&
     (a.policy && b.policy ? sameTrustPolicy(a.policy, b.policy) : !a.policy && !b.policy) &&
     (a.provenance && b.provenance ? sameStatement(a.provenance, b.provenance) : !a.provenance && !b.provenance) &&
-    a.supersessionDigest === b.supersessionDigest
+    a.supersessionDigest === b.supersessionDigest &&
+    a.structuredDataDigest === b.structuredDataDigest
   );
 }
 
@@ -918,8 +960,26 @@ function metadataToTracePartial(metadata: Record<string, any>, accessState: bool
   const premiseGuard = typeof metadata.premiseGuardJson === 'string'
     ? safeParseJson<Record<string, unknown>>(metadata.premiseGuardJson)
     : undefined;
+  const exchange = typeof metadata.exchangeJson === 'string'
+    ? safeParseJson<Record<string, unknown>>(metadata.exchangeJson)
+    : undefined;
+  const temporalAnnotations = typeof metadata.temporalAnnotationsJson === 'string'
+    ? safeParseJson<unknown[]>(metadata.temporalAnnotationsJson)
+    : undefined;
+  const structuredData =
+    premiseGuard ||
+    exchange ||
+    (Array.isArray(temporalAnnotations) && temporalAnnotations.length > 0)
+      ? {
+          ...(premiseGuard ? { premiseGuard } : {}),
+          ...(exchange ? { exchange } : {}),
+          ...(Array.isArray(temporalAnnotations) && temporalAnnotations.length > 0
+            ? { temporalAnnotations }
+            : {}),
+        }
+      : undefined;
   return {
-    ...(premiseGuard ? { structuredData: { premiseGuard } } : {}),
+    ...(structuredData ? { structuredData } : {}),
     ...(accessState ? reinforcementSchedule(metadata) : {}),
     type: metadata.type as MemoryType,
     scope: metadata.scope as MemoryScope,
@@ -2075,22 +2135,57 @@ export class MemoryStore {
    * `supersedes`, `factSlots`) from a Brain row onto a warm cached trace when another store/process
    * updated supersession metadata without rewriting the trace's words, type, or creation time.
    */
+  /**
+   * Reconciles durable `structuredData` (such as `exchange` neighbor pointers, `temporalAnnotations`,
+   * and `premiseGuard`) from a Brain row onto a hydrated or cached trace while preserving any
+   * in-memory `mechanismMetadata` fields.
+   */
+  private applyDurableStructuredData(
+    trace: MemoryTrace,
+    row: MemoryTraceRow | undefined,
+  ): void {
+    if (row && Number(row.deleted ?? 0) === 0) {
+      const rowMeta = parseTraceMetadata(row.metadata);
+      if (isJsonObject(rowMeta.structuredData)) {
+        const existingMechanism = isJsonObject(trace.structuredData)
+          ? trace.structuredData.mechanismMetadata
+          : undefined;
+        trace.structuredData = {
+          ...(isJsonObject(trace.structuredData) ? trace.structuredData : {}),
+          ...rowMeta.structuredData,
+          ...(existingMechanism !== undefined &&
+          rowMeta.structuredData.mechanismMetadata === undefined
+            ? { mechanismMetadata: existingMechanism }
+            : {}),
+        };
+      }
+    }
+    this.applyDurableQuarantine(trace, row);
+  }
+
   private reconcileCachedState(trace: MemoryTrace, row: MemoryTraceRow): void {
     this.applyDurableQuarantine(trace, row);
     const seen = this.rowSeen.get(trace);
     if (!sameRowFields(rowFieldsOf(row), seen ?? trace)) return;
     const rowDigest = supersessionDigestOfRow(row);
     const cachedDigest = seen ? seen.supersessionDigest : supersessionDigestOfTrace(trace);
-    if (rowDigest === cachedDigest) return;
+    const rowSdDigest = structuredDataDigestOfRow(row);
+    const cachedSdDigest = seen ? seen.structuredDataDigest : structuredDataDigestOfTrace(trace);
+    if (rowDigest === cachedDigest && rowSdDigest === cachedSdDigest) return;
 
     const meta = parseTraceMetadata(row.metadata);
-    const fields = parseSupersessionMetadata(meta);
-    applySupersessionFieldsToTrace(trace, fields);
-    this.indexSupersessionLinks(trace);
+    if (rowSdDigest !== cachedSdDigest) {
+      this.applyDurableStructuredData(trace, row);
+    }
+    if (rowDigest !== cachedDigest) {
+      const fields = parseSupersessionMetadata(meta);
+      applySupersessionFieldsToTrace(trace, fields);
+      this.indexSupersessionLinks(trace);
+    }
     const statement = seen
       ? { policy: seen.policy, provenance: seen.provenance }
       : rowStatementOf(row);
-    this.rowSeen.set(trace, seenRowOf(rowFieldsOf(row), statement, rowDigest));
+    this.rowSeen.set(trace, seenRowOf(rowFieldsOf(row), statement, rowDigest, rowSdDigest));
   }
 
   /**
@@ -2180,6 +2275,7 @@ export class MemoryStore {
               prevSeen,
               { policy: prevSeen.policy, provenance: prevSeen.provenance },
               supersessionDigestOfTrace(trace),
+              structuredDataDigestOfTrace(trace),
             ),
           );
         }
@@ -2751,14 +2847,19 @@ export class MemoryStore {
             // The row replaces the old policy. A hold still restricts even a row with no policy.
             if (statement.policy) trace.policy = { ...statement.policy };
             else delete trace.policy;
-            this.applyDurableQuarantine(trace, current);
+            this.applyDurableStructuredData(trace, current);
             if (statement.provenance) trace.provenance = { ...statement.provenance };
             const currentMeta = parseTraceMetadata(current.metadata);
             applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(currentMeta));
             this.indexSupersessionLinks(trace);
             this.rowSeen.set(
               trace,
-              seenRowOf(rowFieldsOf(current), statement, supersessionDigestOfTrace(trace)),
+              seenRowOf(
+                rowFieldsOf(current),
+                statement,
+                supersessionDigestOfTrace(trace),
+                structuredDataDigestOfTrace(trace),
+              ),
             );
             recordTrace(current, trace, false, beforeGetRefiles);
           });
@@ -2854,7 +2955,12 @@ export class MemoryStore {
    * compared as it is, a policy the row no longer holds included.
    */
   private rowChangedSince(trace: MemoryTrace, row: MemoryTraceRow): boolean {
-    const now = seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfRow(row));
+    const now = seenRowOf(
+      rowFieldsOf(row),
+      rowStatementOf(row),
+      supersessionDigestOfRow(row),
+      structuredDataDigestOfRow(row),
+    );
     const seen = this.rowSeen.get(trace);
     if (seen) return !sameSeenRow(seen, now);
     // A trace filed here from another store's write (a sibling's revival): its row held what it holds now, so a row
@@ -2863,7 +2969,8 @@ export class MemoryStore {
       rowRestatesTrace(now, trace) ||
       !sameRowFields(now, trace) ||
       (!now.policy && Boolean(trace.policy)) ||
-      now.supersessionDigest !== supersessionDigestOfTrace(trace)
+      now.supersessionDigest !== supersessionDigestOfTrace(trace) ||
+      now.structuredDataDigest !== structuredDataDigestOfTrace(trace)
     );
   }
 
@@ -3108,7 +3215,12 @@ export class MemoryStore {
     syncedDecayStates.set(trace, decay);
     this.rowSeen.set(
       trace,
-      seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfTrace(trace)),
+      seenRowOf(
+        rowFieldsOf(row),
+        rowStatementOf(row),
+        supersessionDigestOfTrace(trace),
+        structuredDataDigestOfTrace(trace),
+      ),
     );
     return trace;
   }
@@ -3641,6 +3753,7 @@ export class MemoryStore {
                 provenance: isStoredProvenance(trace.provenance) ? trace.provenance : undefined,
               },
               supersessionDigestOfTrace(trace),
+              structuredDataDigestOfTrace(trace),
             ),
           );
         }
@@ -3828,6 +3941,7 @@ export class MemoryStore {
             provenance: isStoredProvenance(trace.provenance) ? trace.provenance : undefined,
           },
           supersessionDigestOfTrace(trace),
+          structuredDataDigestOfTrace(trace),
         ),
       );
     }
@@ -4333,7 +4447,7 @@ export class MemoryStore {
               } as MemoryTrace);
 
             if (!cached && row && Number(row.deleted ?? 0) === 0) {
-              this.applyDurableQuarantine(trace, row);
+              this.applyDurableStructuredData(trace, row);
               applySupersessionFieldsToTrace(
                 trace,
                 parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
@@ -4352,7 +4466,12 @@ export class MemoryStore {
               if (row && Number(row.deleted ?? 0) === 0) {
                 this.rowSeen.set(
                   trace,
-                  seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfTrace(trace)),
+                  seenRowOf(
+                    rowFieldsOf(row),
+                    rowStatementOf(row),
+                    supersessionDigestOfTrace(trace),
+                    structuredDataDigestOfTrace(trace),
+                  ),
                 );
               }
               this.cacheTrace(trace);
@@ -4882,7 +5001,7 @@ export class MemoryStore {
             // A document of this collection is a trace of its scope.
             const trace: MemoryTrace = { ...this.traceFromVectorDocument(doc), scope, scopeId };
             if (row && Number(row.deleted ?? 0) === 0) {
-              this.applyDurableQuarantine(trace, row);
+              this.applyDurableStructuredData(trace, row);
               applySupersessionFieldsToTrace(
                 trace,
                 parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
@@ -4893,7 +5012,12 @@ export class MemoryStore {
             if (row && Number(row.deleted ?? 0) === 0) {
               this.rowSeen.set(
                 trace,
-                seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfTrace(trace)),
+                seenRowOf(
+                  rowFieldsOf(row),
+                  rowStatementOf(row),
+                  supersessionDigestOfTrace(trace),
+                  structuredDataDigestOfTrace(trace),
+                ),
               );
             }
             this.cacheTrace(trace);
@@ -5655,6 +5779,7 @@ export class MemoryStore {
             keptFields,
             keptStatement,
             supersessionDigestFromFields(effectiveSupersession),
+            structuredDataDigestOfTrace(trace),
           ),
         );
       });
@@ -6034,7 +6159,12 @@ export class MemoryStore {
             : rowStatementOf(txResult.winnerRowInfo);
         this.rowSeen.set(
           winnerCached,
-          seenRowOf(keptFields, keptStmt, supersessionDigestOfTrace(winnerCached)),
+          seenRowOf(
+            keptFields,
+            keptStmt,
+            supersessionDigestOfTrace(winnerCached),
+            structuredDataDigestOfTrace(winnerCached),
+          ),
         );
       }
       if (loserCached) {
@@ -6068,7 +6198,12 @@ export class MemoryStore {
             : rowStatementOf(txResult.loserRowInfo);
         this.rowSeen.set(
           loserCached,
-          seenRowOf(keptFields, keptStmt, supersessionDigestOfTrace(loserCached)),
+          seenRowOf(
+            keptFields,
+            keptStmt,
+            supersessionDigestOfTrace(loserCached),
+            structuredDataDigestOfTrace(loserCached),
+          ),
         );
       }
 
@@ -7078,7 +7213,7 @@ export class MemoryStore {
             scopeId,
           } as MemoryTrace);
 
-        if (!cached) this.applyDurableQuarantine(trace, row);
+        if (!cached) this.applyDurableStructuredData(trace, row);
         if (!cached && row && Number(row.deleted ?? 0) === 0) {
           applySupersessionFieldsToTrace(
             trace,

@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalCrossEncoderConfig } from '../../../../rag/reranking/providers/LocalCrossEncoderReranker.js';
+import { assertRecallConfig, RecallOptionError } from '../budget.js';
 import { RecallReranker, RERANK_DEFAULTS } from '../rerank.js';
 
 const constructed: LocalCrossEncoderConfig[] = [];
+let allReadyCalls = 0;
 
 vi.mock('../../../../rag/reranking/providers/LocalCrossEncoderReranker.js', () => ({
   LocalCrossEncoderReranker: class {
@@ -17,6 +19,11 @@ vi.mock('../../../../rag/reranking/providers/LocalCrossEncoderReranker.js', () =
     }
 
     async initialize(): Promise<void> {
+      return undefined;
+    }
+
+    async allReady(): Promise<void> {
+      allReadyCalls += 1;
       return undefined;
     }
 
@@ -45,6 +52,7 @@ describe('RecallReranker local provider configuration', () => {
 
   beforeEach(() => {
     constructed.length = 0;
+    allReadyCalls = 0;
   });
 
   it('defaults maxSequenceLength to RERANK_DEFAULTS.localMaxSequenceLength (256) when omitted', async () => {
@@ -60,6 +68,8 @@ describe('RecallReranker local provider configuration', () => {
         revision: BASE.revision,
         maxSequenceLength: 256,
       });
+      expect(constructed[0].workerPoolSize).toBeUndefined();
+      expect(constructed[0].modelFileName).toBeUndefined();
     } finally {
       await reranker.dispose();
     }
@@ -77,6 +87,67 @@ describe('RecallReranker local provider configuration', () => {
       } finally {
         await reranker.dispose();
       }
+    }
+  });
+
+  it('validates workerPoolSize, modelFileName, and neighborExpansion in assertRecallConfig and forwards to LocalCrossEncoderReranker', async () => {
+    expect(() =>
+      assertRecallConfig(
+        {
+          rerank: {
+            ...BASE,
+            workerPoolSize: 2,
+            modelFileName: 'model_qint8_arm64',
+          },
+          neighborExpansion: { window: 1, maxSeedHits: 4, maxNeighborSlots: 4 },
+        },
+        'test',
+      ),
+    ).not.toThrow();
+
+    for (const badPool of [0, -1, 33, 1.5, Number.NaN, '2' as unknown as number]) {
+      expect(() =>
+        assertRecallConfig({ rerank: { ...BASE, workerPoolSize: badPool } }, 'test'),
+      ).toThrow(RecallOptionError);
+    }
+
+    for (const badFile of ['', '   ', '../secret.onnx', 42 as unknown as string]) {
+      expect(() =>
+        assertRecallConfig({ rerank: { ...BASE, modelFileName: badFile } }, 'test'),
+      ).toThrow(RecallOptionError);
+    }
+
+    expect(() =>
+      assertRecallConfig(
+        { neighborExpansion: { window: 2 as unknown as 1 } },
+        'test',
+      ),
+    ).toThrow(RecallOptionError);
+
+    expect(() =>
+      assertRecallConfig(
+        { neighborExpansion: { maxNeighborSlots: -1 } },
+        'test',
+      ),
+    ).toThrow(RecallOptionError);
+
+    const reranker = new RecallReranker({
+      ...BASE,
+      workerPoolSize: 3,
+      modelFileName: '  model_qint8_arm64  ',
+    });
+    try {
+      reranker.start();
+      await reranker.ready();
+      await reranker.allReady();
+      expect(allReadyCalls).toBe(1);
+      expect(constructed).toHaveLength(1);
+      expect(constructed[0]).toMatchObject({
+        workerPoolSize: 3,
+        modelFileName: 'model_qint8_arm64',
+      });
+    } finally {
+      await reranker.dispose();
     }
   });
 });

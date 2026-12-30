@@ -1,0 +1,260 @@
+import { describe, expect, it } from 'vitest';
+import {
+  chunkConversationExchanges,
+  formatAnchorCalendarDate,
+  parseAnchorCalendarDate,
+  resolveRelativeDates,
+} from '../../index.js';
+
+describe('resolveRelativeDates deterministic calendar resolution', () => {
+  it('excludes idiomatic "just yesterday" / "feels like yesterday" / "born yesterday" / "no tomorrow" (Rule 1)', () => {
+    const dressLine = 'John: It feels like just yesterday I put this dress on for the gala.';
+    expect(resolveRelativeDates(dressLine, '2023-08-09')).toEqual({
+      annotations: [],
+      contextSummary: '',
+    });
+
+    for (const idiom of [
+      'It feels like yesterday we graduated.',
+      'Seems like just yesterday they moved in.',
+      'I remember it like it was yesterday.',
+      'She was not born yesterday.',
+      'They danced like there is no tomorrow.',
+      'Here today gone tomorrow.',
+    ]) {
+      expect(resolveRelativeDates(idiom, '2023-08-09').annotations, idiom).toEqual([]);
+    }
+  });
+
+  it('ignores non-calendar nouns after last/next/this ("last talked", "last time", "last chat", "last basket", "next level") (Rule 2)', () => {
+    const nonCalendar =
+      'Since we last talked during our last chat, I made the last basket to reach the next level last time.';
+    expect(resolveRelativeDates(nonCalendar, '2023-08-09')).toEqual({
+      annotations: [],
+      contextSummary: '',
+    });
+
+    // Common English words colliding with abbreviated weekdays ("sat", "sun", "wed") must NEVER fire without modifiers
+    const bareWords = 'I sat on the bench under the sun after they wed.';
+    expect(resolveRelativeDates(bareWords, '2023-08-09').annotations).toEqual([]);
+  });
+
+  it('resolves "last weekend" to the previous full Saturday-Sunday on Wednesday, Saturday, and Sunday alike (Rule 3)', () => {
+    // Wednesday 9 August 2023 -> previous weekend is 5–6 August 2023
+    const wed = resolveRelativeDates('I ran a charity 5K last weekend.', '2023-08-09');
+    expect(wed.annotations).toEqual([
+      {
+        phrase: 'last weekend',
+        resolvedText: '5\u20136 August 2023',
+        startIso: '2023-08-05',
+        endIso: '2023-08-06',
+        startOffset: 19,
+        endOffset: 31,
+      },
+    ]);
+    expect(wed.contextSummary).toBe('Temporal context: "last weekend" -> 5\u20136 August 2023');
+
+    // Saturday 12 August 2023 -> "last weekend" STILL means 5–6 August 2023 (NOT current 12–13 August!)
+    const sat = resolveRelativeDates('We went camping last weekend.', '2023-08-12');
+    expect(sat.annotations[0]).toMatchObject({
+      phrase: 'last weekend',
+      resolvedText: '5\u20136 August 2023',
+      startIso: '2023-08-05',
+      endIso: '2023-08-06',
+    });
+
+    // Sunday 13 August 2023 -> "last weekend" STILL means 5–6 August 2023 (NOT current 12–13 August!)
+    const sun = resolveRelativeDates('We went camping last weekend.', '2023-08-13');
+    expect(sun.annotations[0]).toMatchObject({
+      phrase: 'last weekend',
+      resolvedText: '5\u20136 August 2023',
+      startIso: '2023-08-05',
+      endIso: '2023-08-06',
+    });
+
+    // "this weekend" vs "next weekend" on Saturday 12 August 2023
+    const thisWknd = resolveRelativeDates('Are you free this weekend or next weekend?', '2023-08-12');
+    expect(thisWknd.annotations.map((a) => a.resolvedText)).toEqual([
+      '12\u201313 August 2023',
+      '19\u201320 August 2023',
+    ]);
+  });
+
+  it('treats "in the last month" / "over the past week" as trailing durations and skips already-anchored "of <Month>" phrases (Rule 4)', () => {
+    // Standalone "last month" on 9 August 2023 -> July 2023
+    const standalone = resolveRelativeDates('We moved last month.', '2023-08-09');
+    expect(standalone.annotations[0]).toMatchObject({
+      phrase: 'last month',
+      resolvedText: 'July 2023',
+      startIso: '2023-07-01',
+      endIso: '2023-07-31',
+    });
+
+    // "in the last month" on 9 August 2023 -> trailing 1-month window 9 July–9 August 2023 (NOT calendar July 2023!)
+    const trailingMonth = resolveRelativeDates('I practiced guitar in the last month.', '2023-08-09');
+    expect(trailingMonth.annotations[0]).toMatchObject({
+      phrase: 'in the last month',
+      resolvedText: '9 July\u20139 August 2023',
+      startIso: '2023-07-09',
+      endIso: '2023-08-09',
+    });
+
+    // "over the past week" and "for the past 3 days"
+    const trailingWeek = resolveRelativeDates(
+      'Rain fell over the past week and for the last 3 days.',
+      '2023-08-09',
+    );
+    expect(trailingWeek.annotations.map((a) => ({ p: a.phrase, r: a.resolvedText }))).toEqual([
+      { p: 'over the past week', r: '2\u20139 August 2023' },
+      { p: 'for the last 3 days', r: '6\u20139 August 2023' },
+    ]);
+
+    // Already-anchored "of <Month>" / "of <Year>" must be skipped completely!
+    for (const anchored of [
+      'We booked the cabin for the last week of June.',
+      'The festival runs on the first weekend of August.',
+      'They married on the last Friday of July.',
+      'Sales peaked in the last month of 2022.',
+    ]) {
+      expect(resolveRelativeDates(anchored, '2023-08-09').annotations, anchored).toEqual([]);
+    }
+  });
+
+  it('resolves abbreviated and full weekdays ("last Fri", "last Tues", "next Mon") cleanly (Rule 5)', () => {
+    // Anchor: Wednesday 9 August 2023
+    const res = resolveRelativeDates(
+      'I met Samantha last Fri, called her last Tues, and will see her next Mon.',
+      '2023-08-09',
+    );
+    expect(res.annotations.map((a) => ({ phrase: a.phrase, resolvedText: a.resolvedText, iso: a.startIso }))).toEqual([
+      { phrase: 'last Fri', resolvedText: '4 August 2023', iso: '2023-08-04' },
+      { phrase: 'last Tues', resolvedText: '8 August 2023', iso: '2023-08-08' },
+      { phrase: 'next Mon', resolvedText: '14 August 2023', iso: '2023-08-14' },
+    ]);
+  });
+
+  it('produces identical output regardless of host TZ and handles leap years, year rollovers, and English session dates (Rules 6 & 7)', () => {
+    // Leap year: 2024-03-01 "yesterday" -> 29 February 2024 (vs non-leap 2023-03-01 -> 28 February 2023)
+    const leap = resolveRelativeDates('We signed the lease yesterday.', '2024-03-01');
+    expect(leap.annotations[0]).toMatchObject({
+      resolvedText: '29 February 2024',
+      startIso: '2024-02-29',
+    });
+    const nonLeap = resolveRelativeDates('We signed the lease yesterday.', '2023-03-01');
+    expect(nonLeap.annotations[0]).toMatchObject({
+      resolvedText: '28 February 2023',
+      startIso: '2023-02-28',
+    });
+
+    // Month & year rollover: 2023-11-09 "next month" -> December 2023; 2023-12-15 "next month" -> January 2024; "last year" -> 2022
+    const nov = resolveRelativeDates('Our exhibition opens next month.', '2023-11-09');
+    expect(nov.annotations[0]).toMatchObject({
+      resolvedText: 'December 2023',
+      startIso: '2023-12-01',
+      endIso: '2023-12-31',
+    });
+    const dec = resolveRelativeDates('Classes resume next month after last year.', '2023-12-15');
+    expect(dec.annotations.map((a) => a.resolvedText)).toEqual(['January 2024', '2022']);
+
+    // Conversational timestamp header format ("1:56 pm on 9 August, 2023") must never confuse "1" or "56" with day!
+    expect(parseAnchorCalendarDate('1:56 pm on 9 August, 2023')).toEqual({
+      year: 2023,
+      month: 8,
+      day: 9,
+    });
+    expect(formatAnchorCalendarDate('August 9, 2023')).toBe('9 August 2023');
+
+    // Explicit IANA timeZone on a UTC instant (`2023-08-10T03:00:00Z` is still 9 August in America/Los_Angeles, 10 August in UTC)
+    const instant = new Date('2023-08-10T03:00:00Z');
+    const inUtc = resolveRelativeDates('We arrived yesterday.', instant, { timeZone: 'UTC' });
+    const inPacific = resolveRelativeDates('We arrived yesterday.', instant, {
+      timeZone: 'America/Los_Angeles',
+    });
+    expect(inUtc.annotations[0].resolvedText).toBe('9 August 2023');
+    expect(inPacific.annotations[0].resolvedText).toBe('8 August 2023');
+
+    // Relative count offsets: "3 days ago", "two weeks ago", "6 months from now", "the day before yesterday", "the day after tomorrow"
+    const counts = resolveRelativeDates(
+      'Started two weeks ago, shipped 3 days ago, reviewed the day before yesterday, launching the day after tomorrow, follow-up 2 months from now.',
+      '2023-08-09',
+    );
+    expect(counts.annotations.map((a) => a.resolvedText)).toEqual([
+      '26 July 2023',
+      '6 August 2023',
+      '7 August 2023',
+      '11 August 2023',
+      '9 October 2023',
+    ]);
+  });
+
+  it('excludes code blocks, inline backticks, and URLs, and runs in linear O(n) time on pathological input', () => {
+    const withCodeAndUrl = [
+      'Check https://example.com/events/yesterday/next-month for the recap.',
+      'Run `git log --since="last week" --until="yesterday"` in terminal.',
+      '```ts',
+      'const label = "last weekend tomorrow next year";',
+      '```',
+      'Actual prose: we met last weekend.',
+    ].join('\n');
+
+    const res = resolveRelativeDates(withCodeAndUrl, '2023-08-09');
+    expect(res.annotations).toHaveLength(1);
+    expect(res.annotations[0].phrase).toBe('last weekend');
+    expect(res.annotations[0].resolvedText).toBe('5\u20136 August 2023');
+    expect(withCodeAndUrl.slice(res.annotations[0].startOffset, res.annotations[0].endOffset)).toBe(
+      'last weekend',
+    );
+
+    const t0 = Date.now();
+    const pathological = `${'last '.repeat(20_000)}talked ${'in the '.repeat(15_000)}end`;
+    const fast = resolveRelativeDates(pathological, '2023-08-09');
+    expect(fast.annotations).toEqual([]);
+    expect(Date.now() - t0).toBeLessThan(200);
+  });
+
+  it('integrates with chunkConversationExchanges via bracketed session header while keeping speaker words 100% verbatim (Rule 8)', () => {
+    const turns = [
+      { speaker: 'John', content: 'I completed a community event last weekend!', id: 'D29:2' },
+      { speaker: 'James', content: 'Nice! Which event was that?', id: 'D29:3' },
+      { speaker: 'John', content: 'It was the riverside charity run.', id: 'D29:4' },
+      { speaker: 'James', content: 'Feels like just yesterday we started training.', id: 'D29:5' },
+    ];
+
+    const chunks = chunkConversationExchanges(turns, {
+      windowSize: 2,
+      overlapTurns: 0,
+      header: '[9 August 2023]',
+      anchorDate: '9 August 2023',
+      appendTemporalHeader: true,
+      episodeGroupId: 'conv-41-d29',
+    });
+
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].chunkIndex).toBe(0);
+    expect(chunks[0].episodeGroupId).toBe('conv-41-d29');
+    expect(chunks[0].temporalHeader).toBe('Referenced dates: last weekend = 5\u20136 August 2023');
+    // Header line gets the bracketed temporal note; speaker dialogue lines stay 100% verbatim!
+    expect(chunks[0].text).toBe(
+      [
+        '[9 August 2023 | Referenced dates: last weekend = 5\u20136 August 2023]',
+        'John: I completed a community event last weekend!',
+        'James: Nice! Which event was that?',
+      ].join('\n'),
+    );
+    expect(chunks[0].temporalAnnotations).toHaveLength(1);
+    const ann = chunks[0].temporalAnnotations![0];
+    expect(chunks[0].text.slice(ann.startOffset, ann.endOffset)).toBe('last weekend');
+
+    // Second chunk has only idiomatic "just yesterday" -> zero annotations, header untouched!
+    expect(chunks[1].chunkIndex).toBe(1);
+    expect(chunks[1].temporalAnnotations).toEqual([]);
+    expect(chunks[1].temporalHeader).toBeUndefined();
+    expect(chunks[1].text).toBe(
+      [
+        '[9 August 2023]',
+        'John: It was the riverside charity run.',
+        'James: Feels like just yesterday we started training.',
+      ].join('\n'),
+    );
+  });
+});

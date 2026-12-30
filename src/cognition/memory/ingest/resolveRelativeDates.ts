@@ -1,0 +1,958 @@
+/**
+ * @file resolveRelativeDates.ts
+ * @description Deterministic, linear-time `O(n)` calendar resolver for conversational
+ * relative date expressions (`"last weekend"`, `"yesterday"`, `"next month"`,
+ * `"last Fri"`, `"3 days ago"`, etc.).
+ *
+ * Designed with zero regular expressions (eliminating any polynomial backtracking risk)
+ * and pure UTC calendar arithmetic so results are identical across host `TZ` settings.
+ * Never mutates input text.
+ *
+ * @module agentos/memory/ingest/resolveRelativeDates
+ */
+
+import type { RelativeDateAnnotation } from '../core/types.js';
+
+const DAY_MS = 86_400_000;
+
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+const MONTH_LOOKUP = new Map<string, number>([
+  ['january', 1],
+  ['jan', 1],
+  ['february', 2],
+  ['feb', 2],
+  ['march', 3],
+  ['mar', 3],
+  ['april', 4],
+  ['apr', 4],
+  ['may', 5],
+  ['june', 6],
+  ['jun', 6],
+  ['july', 7],
+  ['jul', 7],
+  ['august', 8],
+  ['aug', 8],
+  ['september', 9],
+  ['sep', 9],
+  ['sept', 9],
+  ['october', 10],
+  ['oct', 10],
+  ['november', 11],
+  ['nov', 11],
+  ['december', 12],
+  ['dec', 12],
+]);
+
+const WEEKDAY_LOOKUP = new Map<string, number>([
+  ['sunday', 0],
+  ['sun', 0],
+  ['monday', 1],
+  ['mon', 1],
+  ['tuesday', 2],
+  ['tue', 2],
+  ['tues', 2],
+  ['wednesday', 3],
+  ['wed', 3],
+  ['weds', 3],
+  ['thursday', 4],
+  ['thu', 4],
+  ['thur', 4],
+  ['thurs', 4],
+  ['friday', 5],
+  ['fri', 5],
+  ['saturday', 6],
+  ['sat', 6],
+]);
+
+const NUMBER_WORDS = new Map<string, number>([
+  ['a', 1],
+  ['an', 1],
+  ['one', 1],
+  ['two', 2],
+  ['three', 3],
+  ['four', 4],
+  ['five', 5],
+  ['six', 6],
+  ['seven', 7],
+  ['eight', 8],
+  ['nine', 9],
+  ['ten', 10],
+  ['eleven', 11],
+  ['twelve', 12],
+]);
+
+const DURATION_PREPOSITIONS = new Set([
+  'in',
+  'over',
+  'for',
+  'during',
+  'within',
+  'throughout',
+]);
+
+const PAST_MODIFIERS = new Set(['last', 'past', 'previous']);
+const FUTURE_MODIFIERS = new Set(['next', 'coming', 'upcoming']);
+
+type CalendarUnit = 'day' | 'week' | 'month' | 'year';
+
+const UNIT_LOOKUP = new Map<string, CalendarUnit>([
+  ['day', 'day'],
+  ['days', 'day'],
+  ['week', 'week'],
+  ['weeks', 'week'],
+  ['month', 'month'],
+  ['months', 'month'],
+  ['year', 'year'],
+  ['years', 'year'],
+]);
+
+export interface ResolveRelativeDatesOptions {
+  /**
+   * Optional explicit IANA time zone (e.g. `'America/Los_Angeles'`, `'UTC'`) applied when
+   * converting an instant (`Date`, Unix timestamp, or ISO timestamp with `'Z'` / offset) to its
+   * anchor calendar date. When omitted, UTC / literal date components are used so output is
+   * invariant across host `TZ` settings.
+   */
+  timeZone?: string;
+  /** First day of week for `"last week"` / `"next week"` (`0` = Sunday, `1` = Monday). @default 1 */
+  weekStartsOn?: 0 | 1;
+}
+
+export interface ResolveRelativeDatesResult {
+  annotations: RelativeDateAnnotation[];
+  contextSummary: string;
+}
+
+interface CalendarYmd {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+}
+
+interface ScanToken {
+  raw: string;
+  lower: string;
+  start: number;
+  end: number;
+  sepBefore: 'start' | 'space' | 'punct';
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isWordCode(code: number): boolean {
+  return isAsciiAlpha(code) || isAsciiDigit(code);
+}
+
+function isHorizontalSpace(code: number): boolean {
+  return code === 32 || code === 9;
+}
+
+function isAnyWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function pad4(n: number): string {
+  if (n >= 1000) return String(n);
+  if (n >= 100) return `0${n}`;
+  if (n >= 10) return `00${n}`;
+  return `000${n}`;
+}
+
+function daysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function isValidYmd(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || year < 1000 || year > 9999) return false;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return false;
+  if (!Number.isInteger(day) || day < 1 || day > daysInMonth(year, month)) return false;
+  return true;
+}
+
+function ymdToUtcMs(ymd: CalendarYmd): number {
+  return Date.UTC(ymd.year, ymd.month - 1, ymd.day);
+}
+
+function utcMsToYmd(ms: number): CalendarYmd {
+  const d = new Date(ms);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+  };
+}
+
+function ymdToIso(ymd: CalendarYmd): string {
+  return `${pad4(ymd.year)}-${pad2(ymd.month)}-${pad2(ymd.day)}`;
+}
+
+function formatSingleDay(ymd: CalendarYmd): string {
+  return `${ymd.day} ${MONTH_NAMES[ymd.month - 1]} ${ymd.year}`;
+}
+
+function formatDayRange(startYmd: CalendarYmd, endYmd: CalendarYmd): string {
+  if (
+    startYmd.year === endYmd.year &&
+    startYmd.month === endYmd.month &&
+    startYmd.day === endYmd.day
+  ) {
+    return formatSingleDay(startYmd);
+  }
+  if (startYmd.year === endYmd.year && startYmd.month === endYmd.month) {
+    return `${startYmd.day}\u2013${endYmd.day} ${MONTH_NAMES[startYmd.month - 1]} ${startYmd.year}`;
+  }
+  if (startYmd.year === endYmd.year) {
+    return `${startYmd.day} ${MONTH_NAMES[startYmd.month - 1]}\u2013${endYmd.day} ${MONTH_NAMES[endYmd.month - 1]} ${startYmd.year}`;
+  }
+  return `${formatSingleDay(startYmd)}\u2013${formatSingleDay(endYmd)}`;
+}
+
+function addMonthsClamped(ymd: CalendarYmd, deltaMonths: number): CalendarYmd {
+  const zeroBasedTotal = ymd.year * 12 + (ymd.month - 1) + deltaMonths;
+  const targetYear = Math.floor(zeroBasedTotal / 12);
+  const targetMonth = ((zeroBasedTotal % 12) + 12) % 12 + 1;
+  const clampedDay = Math.min(ymd.day, daysInMonth(targetYear, targetMonth));
+  return { year: targetYear, month: targetMonth, day: clampedDay };
+}
+
+function parsePositiveIntStrict(token: string, maxVal: number): number | undefined {
+  if (token.length === 0 || token.length > 4) return undefined;
+  let value = 0;
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (!isAsciiDigit(code)) return undefined;
+    value = value * 10 + (code - 48);
+  }
+  return value >= 1 && value <= maxVal ? value : undefined;
+}
+
+function instantToYmd(ms: number, timeZone?: string): CalendarYmd | null {
+  if (!Number.isFinite(ms)) return null;
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(new Date(ms));
+      let year = 0;
+      let month = 0;
+      let day = 0;
+      for (const p of parts) {
+        if (p.type === 'year') year = Number(p.value);
+        else if (p.type === 'month') month = Number(p.value);
+        else if (p.type === 'day') day = Number(p.value);
+      }
+      if (isValidYmd(year, month, day)) {
+        return { year, month, day };
+      }
+    } catch {
+      return null;
+    }
+  }
+  const ymd = utcMsToYmd(ms);
+  return isValidYmd(ymd.year, ymd.month, ymd.day) ? ymd : null;
+}
+
+function parseLeadingIsoPrefix(trimmed: string): { ymd: CalendarYmd; hasTimePart: boolean } | null {
+  if (trimmed.length < 8) return null;
+  for (let i = 0; i < 4; i++) {
+    if (!isAsciiDigit(trimmed.charCodeAt(i))) return null;
+  }
+  const sep1 = trimmed.charCodeAt(4);
+  if (sep1 !== 45 && sep1 !== 47) return null; // '-' or '/'
+  let pos = 5;
+  let monthDigits = 0;
+  while (pos < trimmed.length && monthDigits < 2 && isAsciiDigit(trimmed.charCodeAt(pos))) {
+    pos++;
+    monthDigits++;
+  }
+  if (monthDigits === 0 || pos >= trimmed.length || trimmed.charCodeAt(pos) !== sep1) {
+    return null;
+  }
+  pos++;
+  const dayStart = pos;
+  let dayDigits = 0;
+  while (pos < trimmed.length && dayDigits < 2 && isAsciiDigit(trimmed.charCodeAt(pos))) {
+    pos++;
+    dayDigits++;
+  }
+  if (dayDigits === 0) return null;
+  if (pos < trimmed.length && isWordCode(trimmed.charCodeAt(pos)) && trimmed.charCodeAt(pos) !== 84 && trimmed.charCodeAt(pos) !== 116) {
+    return null;
+  }
+  const year = Number(trimmed.slice(0, 4));
+  const month = Number(trimmed.slice(5, 5 + monthDigits));
+  const day = Number(trimmed.slice(dayStart, dayStart + dayDigits));
+  if (!isValidYmd(year, month, day)) return null;
+  const rest = trimmed.slice(pos).trim();
+  const hasTimePart = rest.length > 0 && (trimmed[pos] === 'T' || trimmed[pos] === 't' || rest.includes(':'));
+  return { ymd: { year, month, day }, hasTimePart };
+}
+
+function parseEnglishDateTokens(trimmed: string): CalendarYmd | null {
+  // Scan alphanumeric tokens with adjacent characters so clock fragments like "1:56" are never mistaken for day numbers.
+  const parts: Array<{ lower: string; start: number; end: number }> = [];
+  let start = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (isWordCode(trimmed.charCodeAt(i))) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      parts.push({ lower: trimmed.slice(start, i).toLowerCase(), start, end: i });
+      start = -1;
+    }
+  }
+  if (start !== -1) {
+    parts.push({ lower: trimmed.slice(start).toLowerCase(), start, end: trimmed.length });
+  }
+
+  const isClockAdjacent = (tok: { start: number; end: number }): boolean => {
+    const prev = tok.start > 0 ? trimmed.charCodeAt(tok.start - 1) : 0;
+    const next = tok.end < trimmed.length ? trimmed.charCodeAt(tok.end) : 0;
+    return prev === 58 || next === 58; // ':'
+  };
+
+  for (let i = 0; i < parts.length; i++) {
+    const month = MONTH_LOOKUP.get(parts[i].lower);
+    if (month === undefined) continue;
+
+    // Form 1: "<day> <Month>[,] <year>" (e.g. "9 August 2023" or "1:56 pm on 8 May, 2023")
+    if (i >= 1 && i + 1 < parts.length && !isClockAdjacent(parts[i - 1])) {
+      const day = parsePositiveIntStrict(parts[i - 1].lower, 31);
+      const year = parsePositiveIntStrict(parts[i + 1].lower, 9999);
+      if (day !== undefined && year !== undefined && isValidYmd(year, month, day)) {
+        return { year, month, day };
+      }
+    }
+
+    // Form 2: "<Month> <day>[,] <year>" (e.g. "August 9, 2023")
+    if (i + 2 < parts.length && !isClockAdjacent(parts[i + 1])) {
+      const day = parsePositiveIntStrict(parts[i + 1].lower, 31);
+      const year = parsePositiveIntStrict(parts[i + 2].lower, 9999);
+      if (day !== undefined && year !== undefined && isValidYmd(year, month, day)) {
+        return { year, month, day };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministic host-`TZ`-invariant parser converting `anchorDate` into `{ year, month, day }`.
+ */
+export function parseAnchorCalendarDate(
+  anchorDate: Date | number | string,
+  options?: ResolveRelativeDatesOptions,
+): CalendarYmd | null {
+  if (typeof anchorDate === 'number') {
+    return instantToYmd(anchorDate, options?.timeZone);
+  }
+  if (anchorDate instanceof Date) {
+    return instantToYmd(anchorDate.getTime(), options?.timeZone);
+  }
+  if (typeof anchorDate === 'string') {
+    const trimmed = anchorDate.trim();
+    if (trimmed.length === 0) return null;
+    const isoLead = parseLeadingIsoPrefix(trimmed);
+    if (isoLead) {
+      if (options?.timeZone && isoLead.hasTimePart) {
+        const parsedMs = Date.parse(trimmed);
+        if (Number.isFinite(parsedMs)) {
+          return instantToYmd(parsedMs, options.timeZone);
+        }
+      }
+      return isoLead.ymd;
+    }
+    const english = parseEnglishDateTokens(trimmed);
+    if (english) return english;
+    if (options?.timeZone) {
+      const parsedMs = Date.parse(trimmed);
+      if (Number.isFinite(parsedMs)) {
+        return instantToYmd(parsedMs, options.timeZone);
+      }
+    }
+  }
+  return null;
+}
+
+/** Formats a parsed `anchorDate` as `"D Month YYYY"` (e.g. `"9 August 2023"`), or `undefined` when invalid. */
+export function formatAnchorCalendarDate(
+  anchorDate: Date | number | string,
+  options?: ResolveRelativeDatesOptions,
+): string | undefined {
+  const ymd = parseAnchorCalendarDate(anchorDate, options);
+  return ymd ? formatSingleDay(ymd) : undefined;
+}
+
+/**
+ * Mark excluded code spans (fenced ```...``` and single-line `...`) and URLs (`http://`, `https://`, `www.`)
+ * in a single `O(n)` pass so tokens inside code or links are never treated as natural-language dates.
+ */
+function buildExcludedMask(text: string): Uint8Array {
+  const len = text.length;
+  const mask = new Uint8Array(len);
+  let i = 0;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+
+    // Backtick code spans
+    if (code === 96) {
+      if (i + 2 < len && text.charCodeAt(i + 1) === 96 && text.charCodeAt(i + 2) === 96) {
+        const closeFence = text.indexOf('```', i + 3);
+        const end = closeFence === -1 ? len : closeFence + 3;
+        mask.fill(1, i, end);
+        i = end;
+        continue;
+      }
+      // Single-line inline backtick span: close before next newline
+      let closeTick = -1;
+      for (let j = i + 1; j < len; j++) {
+        const c = text.charCodeAt(j);
+        if (c === 10 || c === 13) break;
+        if (c === 96) {
+          closeTick = j;
+          break;
+        }
+      }
+      if (closeTick !== -1) {
+        mask.fill(1, i, closeTick + 1);
+        i = closeTick + 1;
+        continue;
+      }
+    }
+
+    // URL spans starting at word boundary (`http://`, `https://`, `www.`)
+    if (i === 0 || !isWordCode(text.charCodeAt(i - 1))) {
+      const isHttp =
+        (code === 104 || code === 72) &&
+        (text.startsWith('http://', i) ||
+          text.startsWith('https://', i) ||
+          text.startsWith('HTTP://', i) ||
+          text.startsWith('HTTPS://', i));
+      const isWww =
+        (code === 119 || code === 87) &&
+        (text.startsWith('www.', i) || text.startsWith('WWW.', i));
+      if (isHttp || isWww) {
+        let end = i;
+        while (end < len) {
+          const c = text.charCodeAt(end);
+          if (isAnyWhitespace(c) || c === 60 || c === 62 || c === 34) break;
+          end++;
+        }
+        mask.fill(1, i, end);
+        i = end;
+        continue;
+      }
+    }
+
+    i++;
+  }
+  return mask;
+}
+
+function tokenizeNonExcluded(text: string, mask: Uint8Array): ScanToken[] {
+  const tokens: ScanToken[] = [];
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    if (mask[i] === 1 || !isWordCode(text.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < len && mask[i] === 0 && isWordCode(text.charCodeAt(i))) {
+      i++;
+    }
+    const end = i;
+    let sepBefore: 'start' | 'space' | 'punct' = 'start';
+    if (tokens.length > 0) {
+      const prevEnd = tokens[tokens.length - 1].end;
+      let onlyHorizSpace = end > prevEnd;
+      for (let k = prevEnd; k < start; k++) {
+        if (mask[k] === 1 || !isHorizontalSpace(text.charCodeAt(k))) {
+          onlyHorizSpace = false;
+          break;
+        }
+      }
+      sepBefore = onlyHorizSpace ? 'space' : 'punct';
+    }
+    const raw = text.slice(start, end);
+    tokens.push({
+      raw,
+      lower: raw.toLowerCase(),
+      start,
+      end,
+      sepBefore,
+    });
+  }
+  return tokens;
+}
+
+function isSpaceLinked(tokens: readonly ScanToken[], idx: number): boolean {
+  return idx > 0 && idx < tokens.length && tokens[idx].sepBefore === 'space';
+}
+
+/**
+ * True when `tokens[endIdx]` is immediately followed by `"of <Month>"`, `"of <YYYY>"`,
+ * or `"of the <month|year|Month>"` (e.g. `"last week of June"`, `"first weekend of August"`).
+ */
+function isFollowedByAnchoredOf(tokens: readonly ScanToken[], endIdx: number): boolean {
+  if (!isSpaceLinked(tokens, endIdx + 1) || tokens[endIdx + 1].lower !== 'of') {
+    return false;
+  }
+  if (!isSpaceLinked(tokens, endIdx + 2)) return false;
+  const target = tokens[endIdx + 2].lower;
+  if (MONTH_LOOKUP.has(target)) return true;
+  const yr = parsePositiveIntStrict(target, 2200);
+  if (yr !== undefined && yr >= 1900) return true;
+  if (target === 'the' && isSpaceLinked(tokens, endIdx + 3)) {
+    const afterThe = tokens[endIdx + 3].lower;
+    if (
+      afterThe === 'month' ||
+      afterThe === 'year' ||
+      MONTH_LOOKUP.has(afterThe)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseCountToken(lower: string): number | undefined {
+  const fromWord = NUMBER_WORDS.get(lower);
+  if (fromWord !== undefined) return fromWord;
+  return parsePositiveIntStrict(lower, 3650);
+}
+
+function isIdiomaticYesterday(tokens: readonly ScanToken[], idx: number): boolean {
+  if (!isSpaceLinked(tokens, idx)) return false;
+  const prev1 = tokens[idx - 1].lower;
+  // "just yesterday", "feels like just yesterday", "like it was just yesterday"
+  if (prev1 === 'just') return true;
+  // "feels like yesterday", "seems like yesterday", "looks like yesterday"
+  if (prev1 === 'like') return true;
+  // "born yesterday"
+  if (prev1 === 'born') return true;
+  // "like it was yesterday", "as if it were yesterday"
+  if ((prev1 === 'was' || prev1 === 'were') && isSpaceLinked(tokens, idx - 1)) {
+    const prev2 = tokens[idx - 2].lower;
+    if (prev2 === 'it' && isSpaceLinked(tokens, idx - 2)) {
+      const prev3 = tokens[idx - 3].lower;
+      if (prev3 === 'like' || prev3 === 'if' || prev3 === 'as') return true;
+    }
+  }
+  return false;
+}
+
+function isIdiomaticTomorrow(tokens: readonly ScanToken[], idx: number): boolean {
+  if (!isSpaceLinked(tokens, idx)) return false;
+  const prev1 = tokens[idx - 1].lower;
+  return prev1 === 'no' || prev1 === 'gone';
+}
+
+function makeSingleDayAnnotation(
+  text: string,
+  startOffset: number,
+  endOffset: number,
+  dayMs: number,
+): RelativeDateAnnotation {
+  const ymd = utcMsToYmd(dayMs);
+  return {
+    phrase: text.slice(startOffset, endOffset),
+    resolvedText: formatSingleDay(ymd),
+    startIso: ymdToIso(ymd),
+    startOffset,
+    endOffset,
+  };
+}
+
+function makeRangeAnnotation(
+  text: string,
+  startOffset: number,
+  endOffset: number,
+  startMs: number,
+  endMs: number,
+): RelativeDateAnnotation {
+  const sYmd = utcMsToYmd(startMs);
+  const eYmd = utcMsToYmd(endMs);
+  const sIso = ymdToIso(sYmd);
+  const eIso = ymdToIso(eYmd);
+  return {
+    phrase: text.slice(startOffset, endOffset),
+    resolvedText: formatDayRange(sYmd, eYmd),
+    startIso: sIso,
+    ...(eIso !== sIso ? { endIso: eIso } : {}),
+    startOffset,
+    endOffset,
+  };
+}
+
+function makeMonthAnnotation(
+  text: string,
+  startOffset: number,
+  endOffset: number,
+  year: number,
+  month: number,
+): RelativeDateAnnotation {
+  const lastDay = daysInMonth(year, month);
+  return {
+    phrase: text.slice(startOffset, endOffset),
+    resolvedText: `${MONTH_NAMES[month - 1]} ${year}`,
+    startIso: ymdToIso({ year, month, day: 1 }),
+    endIso: ymdToIso({ year, month, day: lastDay }),
+    startOffset,
+    endOffset,
+  };
+}
+
+function makeYearAnnotation(
+  text: string,
+  startOffset: number,
+  endOffset: number,
+  year: number,
+): RelativeDateAnnotation {
+  return {
+    phrase: text.slice(startOffset, endOffset),
+    resolvedText: String(year),
+    startIso: `${pad4(year)}-01-01`,
+    endIso: `${pad4(year)}-12-31`,
+    startOffset,
+    endOffset,
+  };
+}
+
+function shiftByCalendarUnit(
+  anchorYmd: CalendarYmd,
+  anchorMs: number,
+  count: number,
+  unit: CalendarUnit,
+  direction: -1 | 1,
+): number {
+  const signed = count * direction;
+  if (unit === 'day') return anchorMs + signed * DAY_MS;
+  if (unit === 'week') return anchorMs + signed * 7 * DAY_MS;
+  if (unit === 'month') return ymdToUtcMs(addMonthsClamped(anchorYmd, signed));
+  return ymdToUtcMs(addMonthsClamped(anchorYmd, signed * 12));
+}
+
+/**
+ * Resolve relative calendar phrases in `text` against `anchorDate` without mutating `text`.
+ */
+export function resolveRelativeDates(
+  text: string,
+  anchorDate: Date | number | string,
+  options?: ResolveRelativeDatesOptions,
+): ResolveRelativeDatesResult {
+  if (typeof text !== 'string' || text.length === 0) {
+    return { annotations: [], contextSummary: '' };
+  }
+  const anchorYmd = parseAnchorCalendarDate(anchorDate, options);
+  if (!anchorYmd) {
+    return { annotations: [], contextSummary: '' };
+  }
+
+  const weekStartsOn: 0 | 1 = options?.weekStartsOn === 0 ? 0 : 1;
+  const anchorMs = ymdToUtcMs(anchorYmd);
+  const anchorDow = new Date(anchorMs).getUTCDay(); // 0 = Sun .. 6 = Sat
+
+  const mask = buildExcludedMask(text);
+  const tokens = tokenizeNonExcluded(text, mask);
+  const annotations: RelativeDateAnnotation[] = [];
+
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const w = tok.lower;
+
+    // 1. "(the) day before yesterday" / "(the) day after tomorrow"
+    if (
+      w === 'the' &&
+      isSpaceLinked(tokens, i + 1) &&
+      tokens[i + 1].lower === 'day' &&
+      isSpaceLinked(tokens, i + 2) &&
+      isSpaceLinked(tokens, i + 3)
+    ) {
+      const prep = tokens[i + 2].lower;
+      const target = tokens[i + 3].lower;
+      if (prep === 'before' && target === 'yesterday') {
+        annotations.push(
+          makeSingleDayAnnotation(text, tok.start, tokens[i + 3].end, anchorMs - 2 * DAY_MS),
+        );
+        i += 4;
+        continue;
+      }
+      if (prep === 'after' && target === 'tomorrow') {
+        annotations.push(
+          makeSingleDayAnnotation(text, tok.start, tokens[i + 3].end, anchorMs + 2 * DAY_MS),
+        );
+        i += 4;
+        continue;
+      }
+    }
+    if (
+      w === 'day' &&
+      isSpaceLinked(tokens, i + 1) &&
+      isSpaceLinked(tokens, i + 2)
+    ) {
+      const prep = tokens[i + 1].lower;
+      const target = tokens[i + 2].lower;
+      if (prep === 'before' && target === 'yesterday') {
+        annotations.push(
+          makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, anchorMs - 2 * DAY_MS),
+        );
+        i += 3;
+        continue;
+      }
+      if (prep === 'after' && target === 'tomorrow') {
+        annotations.push(
+          makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, anchorMs + 2 * DAY_MS),
+        );
+        i += 3;
+        continue;
+      }
+    }
+
+    // 2. Trailing duration prepositions: "in/over/for/during/within/throughout the last/past <unit | N units>"
+    if (
+      DURATION_PREPOSITIONS.has(w) &&
+      isSpaceLinked(tokens, i + 1) &&
+      tokens[i + 1].lower === 'the' &&
+      isSpaceLinked(tokens, i + 2) &&
+      (tokens[i + 2].lower === 'last' || tokens[i + 2].lower === 'past') &&
+      isSpaceLinked(tokens, i + 3)
+    ) {
+      const afterMod = tokens[i + 3].lower;
+      const singleUnit = UNIT_LOOKUP.get(afterMod);
+      if (
+        singleUnit !== undefined &&
+        (afterMod === 'day' || afterMod === 'week' || afterMod === 'month' || afterMod === 'year')
+      ) {
+        if (!isFollowedByAnchoredOf(tokens, i + 3)) {
+          const startMs = shiftByCalendarUnit(anchorYmd, anchorMs, 1, singleUnit, -1);
+          annotations.push(
+            makeRangeAnnotation(text, tok.start, tokens[i + 3].end, startMs, anchorMs),
+          );
+        }
+        i += 4;
+        continue;
+      }
+      const count = parseCountToken(afterMod);
+      if (count !== undefined && isSpaceLinked(tokens, i + 4)) {
+        const pluralUnit = UNIT_LOOKUP.get(tokens[i + 4].lower);
+        if (pluralUnit !== undefined) {
+          if (!isFollowedByAnchoredOf(tokens, i + 4)) {
+            const startMs = shiftByCalendarUnit(anchorYmd, anchorMs, count, pluralUnit, -1);
+            annotations.push(
+              makeRangeAnnotation(text, tok.start, tokens[i + 4].end, startMs, anchorMs),
+            );
+          }
+          i += 5;
+          continue;
+        }
+      }
+    }
+
+    // 3. Standalone "yesterday" / "tomorrow" (excluding idioms)
+    if (w === 'yesterday') {
+      if (!isIdiomaticYesterday(tokens, i)) {
+        annotations.push(makeSingleDayAnnotation(text, tok.start, tok.end, anchorMs - DAY_MS));
+      }
+      i += 1;
+      continue;
+    }
+    if (w === 'tomorrow') {
+      if (!isIdiomaticTomorrow(tokens, i)) {
+        annotations.push(makeSingleDayAnnotation(text, tok.start, tok.end, anchorMs + DAY_MS));
+      }
+      i += 1;
+      continue;
+    }
+
+    // 4. Modifier + closed calendar noun ("last weekend", "this past weekend", "next month", "last Fri", "last Tues", etc.)
+    let modKind: 'past' | 'future' | 'this' | null = null;
+    let nounIdx = -1;
+    if (
+      w === 'this' &&
+      isSpaceLinked(tokens, i + 1) &&
+      (tokens[i + 1].lower === 'past' || tokens[i + 1].lower === 'coming') &&
+      isSpaceLinked(tokens, i + 2)
+    ) {
+      modKind = tokens[i + 1].lower === 'past' ? 'past' : 'future';
+      nounIdx = i + 2;
+    } else if (PAST_MODIFIERS.has(w) && isSpaceLinked(tokens, i + 1)) {
+      modKind = 'past';
+      nounIdx = i + 1;
+    } else if (FUTURE_MODIFIERS.has(w) && isSpaceLinked(tokens, i + 1)) {
+      modKind = 'future';
+      nounIdx = i + 1;
+    } else if (w === 'this' && isSpaceLinked(tokens, i + 1)) {
+      modKind = 'this';
+      nounIdx = i + 1;
+    }
+
+    if (modKind !== null && nounIdx !== -1) {
+      const nounTok = tokens[nounIdx];
+      const noun = nounTok.lower;
+      const isClosedNoun =
+        noun === 'weekend' ||
+        noun === 'week' ||
+        noun === 'month' ||
+        noun === 'year' ||
+        WEEKDAY_LOOKUP.has(noun);
+
+      if (isClosedNoun) {
+        if (isFollowedByAnchoredOf(tokens, nounIdx)) {
+          // Already anchored (e.g. "last week of June", "last weekend of August") -> skip whole phrase.
+          i = nounIdx + 3;
+          continue;
+        }
+
+        if (noun === 'weekend') {
+          let satOffset: number;
+          if (modKind === 'past') {
+            // On Saturday (-7) or Sunday (-8), "last weekend" means the previous full Sat-Sun weekend.
+            satOffset = anchorDow === 6 ? -7 : anchorDow === 0 ? -8 : -(anchorDow + 1);
+          } else if (modKind === 'this') {
+            satOffset = anchorDow === 6 ? 0 : anchorDow === 0 ? -1 : 6 - anchorDow;
+          } else {
+            satOffset = anchorDow === 6 ? 7 : anchorDow === 0 ? 6 : 6 - anchorDow;
+          }
+          const satMs = anchorMs + satOffset * DAY_MS;
+          const sunMs = satMs + DAY_MS;
+          annotations.push(makeRangeAnnotation(text, tok.start, nounTok.end, satMs, sunMs));
+          i = nounIdx + 1;
+          continue;
+        }
+
+        if (noun === 'week') {
+          const daysSinceStart = (anchorDow - weekStartsOn + 7) % 7;
+          const currentWeekStartMs = anchorMs - daysSinceStart * DAY_MS;
+          const weekShift = modKind === 'past' ? -7 : modKind === 'future' ? 7 : 0;
+          const startMs = currentWeekStartMs + weekShift * DAY_MS;
+          const endMs = startMs + 6 * DAY_MS;
+          annotations.push(makeRangeAnnotation(text, tok.start, nounTok.end, startMs, endMs));
+          i = nounIdx + 1;
+          continue;
+        }
+
+        if (noun === 'month') {
+          const monthDelta = modKind === 'past' ? -1 : modKind === 'future' ? 1 : 0;
+          const shifted = addMonthsClamped({ year: anchorYmd.year, month: anchorYmd.month, day: 1 }, monthDelta);
+          annotations.push(
+            makeMonthAnnotation(text, tok.start, nounTok.end, shifted.year, shifted.month),
+          );
+          i = nounIdx + 1;
+          continue;
+        }
+
+        if (noun === 'year') {
+          const targetYear =
+            modKind === 'past'
+              ? anchorYmd.year - 1
+              : modKind === 'future'
+                ? anchorYmd.year + 1
+                : anchorYmd.year;
+          annotations.push(makeYearAnnotation(text, tok.start, nounTok.end, targetYear));
+          i = nounIdx + 1;
+          continue;
+        }
+
+        const targetDow = WEEKDAY_LOOKUP.get(noun);
+        if (targetDow !== undefined) {
+          let delta: number;
+          if (modKind === 'past') {
+            delta = -(((anchorDow - targetDow + 7) % 7) || 7);
+          } else if (modKind === 'future') {
+            delta = ((targetDow - anchorDow + 7) % 7) || 7;
+          } else {
+            delta = (targetDow - anchorDow + 7) % 7;
+          }
+          annotations.push(
+            makeSingleDayAnnotation(text, tok.start, nounTok.end, anchorMs + delta * DAY_MS),
+          );
+          i = nounIdx + 1;
+          continue;
+        }
+      }
+    }
+
+    // 5. "<N> <days|weeks|months|years> ago | later | from now"
+    const countVal = parseCountToken(w);
+    if (countVal !== undefined && isSpaceLinked(tokens, i + 1)) {
+      const unit = UNIT_LOOKUP.get(tokens[i + 1].lower);
+      if (unit !== undefined && isSpaceLinked(tokens, i + 2)) {
+        const dirWord = tokens[i + 2].lower;
+        if (dirWord === 'ago') {
+          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countVal, unit, -1);
+          annotations.push(
+            makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, resolvedMs),
+          );
+          i += 3;
+          continue;
+        }
+        if (dirWord === 'later') {
+          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countVal, unit, 1);
+          annotations.push(
+            makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, resolvedMs),
+          );
+          i += 3;
+          continue;
+        }
+        if (dirWord === 'from' && isSpaceLinked(tokens, i + 3) && tokens[i + 3].lower === 'now') {
+          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countVal, unit, 1);
+          annotations.push(
+            makeSingleDayAnnotation(text, tok.start, tokens[i + 3].end, resolvedMs),
+          );
+          i += 4;
+          continue;
+        }
+      }
+    }
+
+    i += 1;
+  }
+
+  if (annotations.length === 0) {
+    return { annotations: [], contextSummary: '' };
+  }
+
+  const seenPairs = new Set<string>();
+  const summaryParts: string[] = [];
+  for (const ann of annotations) {
+    const dedupKey = `${ann.phrase.toLowerCase()}=>${ann.resolvedText}`;
+    if (seenPairs.has(dedupKey)) continue;
+    seenPairs.add(dedupKey);
+    summaryParts.push(`"${ann.phrase}" -> ${ann.resolvedText}`);
+  }
+
+  return {
+    annotations,
+    contextSummary: `Temporal context: ${summaryParts.join('; ')}`,
+  };
+}

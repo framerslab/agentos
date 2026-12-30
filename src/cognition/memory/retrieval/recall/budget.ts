@@ -135,6 +135,28 @@ function assertRerankSetting(rerank: unknown, where: string): void {
         rejectRecallOption(`rerank.${field}`, 'invalid_value', `${where}: memory.recall.rerank.${field} must be a positive safe integer.`);
       }
     }
+    const poolSize = setting.workerPoolSize;
+    if (
+      poolSize != null &&
+      !(typeof poolSize === 'number' && Number.isSafeInteger(poolSize) && poolSize >= 1 && poolSize <= 32)
+    ) {
+      rejectRecallOption(
+        'rerank.workerPoolSize',
+        'invalid_value',
+        `${where}: memory.recall.rerank.workerPoolSize must be an integer from 1 to 32.`,
+      );
+    }
+    const modelFileName = setting.modelFileName;
+    if (
+      modelFileName != null &&
+      !(isNonBlank(modelFileName) && !(modelFileName as string).includes('..'))
+    ) {
+      rejectRecallOption(
+        'rerank.modelFileName',
+        'invalid_value',
+        `${where}: memory.recall.rerank.modelFileName must be a non-blank weights file name without '..'.`,
+      );
+    }
     const dtype = setting.dtype;
     if (dtype != null && !(typeof dtype === 'string' && Object.prototype.hasOwnProperty.call(LOCAL_RERANK_DTYPES, dtype))) {
       rejectRecallOption('rerank.dtype', 'invalid_value', `${where}: memory.recall.rerank.dtype must be a supported local provider dtype.`);
@@ -156,6 +178,41 @@ function assertRerankSetting(rerank: unknown, where: string): void {
       'invalid_value',
       `${where}: memory.recall.rerank.timeoutMs must be at most ${MAX_TIMEOUT_MS} (a timer's longest delay); a timer set past it runs after 1 ms.`,
     );
+  }
+}
+
+/**
+ * Validates `neighborExpansion` settings (`false`, `undefined`, or `{ window?: 1, maxSeedHits?, maxNeighborSlots? }`).
+ */
+export function assertNeighborExpansionSetting(neighborExpansion: unknown, where: string): void {
+  if (neighborExpansion == null || neighborExpansion === false) return;
+  if (!isSettingsObject(neighborExpansion)) {
+    rejectRecallOption(
+      'neighborExpansion',
+      'invalid_value',
+      `${where}: memory.recall.neighborExpansion must be false or an object ({ window?: 1, maxSeedHits?, maxNeighborSlots? }).`,
+    );
+  }
+  const setting = neighborExpansion as Record<string, unknown>;
+  if (setting.window != null && setting.window !== 1) {
+    rejectRecallOption(
+      'neighborExpansion.window',
+      'invalid_value',
+      `${where}: memory.recall.neighborExpansion.window must be 1.`,
+    );
+  }
+  for (const field of ['maxSeedHits', 'maxNeighborSlots'] as const) {
+    const value = setting[field];
+    if (
+      value != null &&
+      !(typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_RECALL_COUNT)
+    ) {
+      rejectRecallOption(
+        `neighborExpansion.${field}`,
+        'invalid_value',
+        `${where}: memory.recall.neighborExpansion.${field} must be an integer from 0 to ${MAX_RECALL_COUNT}.`,
+      );
+    }
   }
 }
 
@@ -200,6 +257,7 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
     rejectRecallOption('order', 'invalid_value', `${where}: memory.recall.order must be 'cognitive' or 'relevance'.`);
   }
   assertRerankSetting(recall.rerank, where);
+  assertNeighborExpansionSetting(recall.neighborExpansion, where);
   const memoryQuestion: unknown = recall.memoryQuestion;
   if (memoryQuestion != null && typeof memoryQuestion !== 'function') {
     rejectRecallOption('memoryQuestion', 'invalid_value', `${where}: recall.memoryQuestion must be a function of the turn's text.`);

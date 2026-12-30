@@ -34,6 +34,10 @@ import {
   type ScopedGraphRagManager,
 } from './scopedGraphRag.js';
 import { admitSupplied } from './supplied.js';
+import {
+  applyRecallOutputOrdering,
+  expandExchangeNeighbors,
+} from '../expandNeighborTraces.js';
 
 /** What a pipeline reads, each at every run: a manager's store, graph and settings can change after it is made. */
 export interface RecallPipelineDeps {
@@ -326,6 +330,11 @@ export class RecallPipeline {
     return this.reranker?.ready() ?? Promise.resolve();
   }
 
+  /** Resolves once all workers in a multi-worker local reranker pool settle startup. */
+  allReady(): Promise<void> {
+    return this.reranker?.allReady() ?? Promise.resolve();
+  }
+
   /**
    * Reorders the head of `cut`, the candidates the reranker scored, by the blend of each one's score and its rerank
    * score; the rest keep their order after it. With no reranker, or one that did not answer, `cut` is returned as it
@@ -589,14 +598,49 @@ export class RecallPipeline {
     const denseOrder = (!rerankApplied && dense.baseline ? denseBase : liveDense).map((trace) => trace.id);
     const finalPartial = !rerankApplied && dense.baseline ? dense.baseline.partial : dense.partial;
 
+    const liveFinalScored = finalScored.filter(
+      (trace) =>
+        isLive(store, trace.id) &&
+        (includeSuperseded ||
+          !((typeof store.getTrace === 'function' ? store.getTrace(trace.id)?.supersededBy : undefined) ??
+            trace.supersededBy)),
+    );
+
+    const effectiveNeighborCfg =
+      input.options.neighborExpansion !== undefined
+        ? input.options.neighborExpansion
+        : settings?.neighborExpansion;
+    let expandedDense = liveFinalScored;
+    if (effectiveNeighborCfg && safeDenseTopK > 0) {
+      const knownDenseById = new Map(liveDense.map((t) => [t.id, t]));
+      const expanded = await expandExchangeNeighbors(
+        liveFinalScored,
+        safeDenseTopK,
+        effectiveNeighborCfg,
+        store,
+        input.mood,
+        {
+          scopes: denseGraphRagQuery.scopes,
+          includeSuperseded,
+          types: denseGraphRagQuery.types,
+          minConfidence: denseGraphRagQuery.minConfidence,
+          after: denseGraphRagQuery.after,
+          usableFor: denseGraphRagQuery.usableFor,
+          now: denseNow,
+          neutralMood: denseOpts.neutralMood,
+          scoringWeights: denseOpts.scoringWeights,
+        },
+        knownDenseById,
+      );
+      expandedDense = expanded.traces.filter((trace) => isLive(store, trace.id));
+    }
+    const orderedOutputDense = applyRecallOutputOrdering(
+      expandedDense,
+      input.options.orderOutput,
+    );
+
     return {
-      scored: finalScored.filter(
-        (trace) =>
-          isLive(store, trace.id) &&
-          (includeSuperseded ||
-            !((typeof store.getTrace === 'function' ? store.getTrace(trace.id)?.supersededBy : undefined) ??
-              trace.supersededBy)),
-      ),
+      scored: orderedOutputDense,
       denseOrder,
       partial: finalPartial,
       storeTimings: dense.storeTimings,
@@ -952,8 +996,52 @@ export class RecallPipeline {
       ranked = byFused.map((candidate) => (keptIds.has(candidate.id) && next < orderedKept.length ? orderedKept[next++] : candidate));
     }
 
+    let finalHybridScored = [...shownCut, ...shownReserved].map((entry) => entry.trace);
+    const effectiveNeighborCfg =
+      options.neighborExpansion !== undefined
+        ? options.neighborExpansion
+        : settings.neighborExpansion;
+    if (effectiveNeighborCfg && safeTopK > 0) {
+      const knownPoolById = new Map<string, ScoredMemoryTrace>();
+      for (const entry of validPool) {
+        if (!shownSupplied.has(entry.id)) {
+          knownPoolById.set(entry.id, entry.trace);
+        }
+      }
+      const maxExpandedCap = Math.max(safeTopK, finalHybridScored.length);
+      const expanded = await expandExchangeNeighbors(
+        finalHybridScored,
+        maxExpandedCap,
+        effectiveNeighborCfg,
+        store,
+        input.mood,
+        {
+          scopes: legQuery.scopes,
+          includeSuperseded,
+          types: legQuery.types,
+          minConfidence: legQuery.minConfidence,
+          after: legQuery.after,
+          usableFor: legQuery.usableFor,
+          now,
+          neutralMood: options.neutralMood,
+          scoringWeights: options.scoringWeights,
+          relationshipSalience: options.relationshipSalience,
+          excludeSeedIds: shownSupplied,
+          protectedIds: shownReservedIds,
+        },
+        knownPoolById,
+      );
+      finalHybridScored = expanded.traces.filter(
+        (trace) => shownSupplied.has(trace.id) || isLive(store, trace.id),
+      );
+    }
+    const orderedOutputHybrid = applyRecallOutputOrdering(
+      finalHybridScored,
+      options.orderOutput,
+    );
+
     return {
-      scored: [...shownCut, ...shownReserved].map((entry) => entry.trace),
+      scored: orderedOutputHybrid,
       reranker: reranked.record,
       ...(reranked.scores.size > 0 ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
       rerankMs: reranked.ms,
