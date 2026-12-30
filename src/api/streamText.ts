@@ -12,12 +12,12 @@ import { resolveModelOption, resolveProvider, createProviderManager } from './mo
 import { providerHealthKey } from './runtime/providerHealthKey.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
+import { runToolCall, toolTextMask } from './runtime/runToolCall.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountSource } from './observers.js';
 import { hostPolicyToRouteParams, mergeRequiredCapabilities } from './runtime/hostPolicy.js';
 import { adaptTools, isSingleUseToolInput, toolInputNames } from './runtime/toolAdapter.js';
 import { runEmulatedToolLoop, toShimMessages, type ToolMode } from './runtime/tool-emulation/index.js';
-import { APPROVAL_GRANTED, askApprovalGate } from './runtime/approval-gate.js';
 import {
   advanceFallbackWalk,
   awaitWithAbort,
@@ -52,7 +52,6 @@ import {
   type Plan,
   type SystemContentBlock,
   type TokenUsage,
-  type ToolCallHookInfo,
   type ToolCallRecord,
   type ResolvedFallbackEntry,
 } from './generateText.js';
@@ -65,13 +64,12 @@ import type { CacheDiagnostics } from '../core/llm/providers/IProvider.js';
 import { toProviderReplayMessage } from './sessionTranscript.js';
 import type { ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import { resolveDynamicToolCalls } from './runtime/dynamicToolCalling.js';
-import type { ITool, ToolExecutionContext } from '../core/tools/ITool.js';
+import type { ITool } from '../core/tools/ITool.js';
 import { StreamingReconstructor } from '../core/llm/streaming/StreamingReconstructor.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { recordAgentOSTurnMetrics, startAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 import { moduleLogger } from '../core/logging/loggerFactory.js';
 import { listedErrorFields, providerName, safePath } from '../core/logging/events.js';
-import { isCallMask } from './runtime/pool/redact.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
@@ -393,32 +391,6 @@ export interface StreamTextResult {
   providerMessageId: Promise<string | null>;
 }
 
-function buildHelperToolExecutionContext(
-  source: 'streamText',
-  runId: string,
-  stepIndex: number,
-  correlationId?: string,
-  callerUser?: GenerateTextOptions['_callerUser'],
-): ToolExecutionContext {
-  return {
-    gmiId: `${source}:${runId}`,
-    personaId: `${source}:persona`,
-    userContext: {
-      // The session's user when an agent made the call; a direct call has none, and tools read `system` as no user.
-      userId: callerUser?.userId ?? 'system',
-      ...(callerUser ? { memorySubject: callerUser.subject } : {}),
-      source,
-    },
-    correlationId: correlationId ?? `${source}:tool:${stepIndex + 1}:${randomUUID()}`,
-    sessionData: {
-      sessionId: callerUser?.sessionId ?? `${source}:${runId}`,
-      source,
-      stepIndex,
-    },
-    ...(callerUser?.providerUserId !== undefined ? { callerTurn: { providerUserId: callerUser.providerUserId } } : {}),
-  };
-}
-
 function formatPlanForPrompt(plan: Plan): string {
   const lines = plan.steps.map(
     (s, i) =>
@@ -568,52 +540,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       const history = await opts.__historyAtStart();
       opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
     }
-    // A tool's error text as the call's mask leaves it (an agency seat's), one
-    // redacted string for the call record, the tool-result part and the tool
-    // turn. Declared first so the prompt shim and the native loop both see it.
-    const maskToolText = (text: string): string => {
-      const masked = opts.__maskError?.(text);
-      return typeof masked === 'string' ? masked : text;
-    };
-    /**
-     * A tool's successful output as the next request carries it. Under an
-     * agency's call mask the listed values alone are replaced, so a URL the
-     * tool returns keeps its query and its credentials as the tool gave them;
-     * a bare mask is applied as it is. A failed tool's text takes the error mask.
-     */
-    const maskToolOutput = (text: string): string => (isCallMask(opts.__maskError) ? opts.__maskError.text(text) : maskToolText(text));
-    /**
-     * A tool's output as a value, masked before it is serialized: under an
-     * agency's call mask each string, and each number whose digits hold a
-     * listed value, is replaced, so a secret JSON escaping would change (one
-     * with a quote or a backslash) is masked whole, and the call record and
-     * the tool-result part hold the masked output. A bare mask reads text only.
-     */
-    const maskToolValue = (output: unknown): unknown => (isCallMask(opts.__maskError) ? opts.__maskError.strings(output, true) : output);
-    /** A masked turn as the request carries it: the JSON it still is, else (a replacement inside what a class wrote through toJSON) the masked text as a JSON string. */
-    const asJsonText = (sent: string, turn: string): string => {
-      if (sent === turn) return sent;
-      try {
-        JSON.parse(sent);
-        return sent;
-      } catch {
-        return JSON.stringify(sent);
-      }
-    };
-    /**
-     * A tool turn's JSON: the output's, else `absent`'s, for an output that
-     * is absent or that JSON leaves out (a function, a symbol, a toJSON that
-     * returns nothing). A tool that succeeded with such an output is sent as
-     * one that returned nothing, never as a failure. When the mask made a copy
-     * of the output, `returned` (the output as the tool gave it) is written
-     * first: the copy reads a getter that throws as undefined, so an output no
-     * serializer can write (such a getter, a toJSON that throws) fails the tool
-     * here as it does without a mask.
-     */
-    const toolTurnJson = (output: unknown, absent: unknown, returned: unknown = output): string => {
-      if (returned !== output && returned != null) JSON.stringify(returned);
-      return (output == null ? undefined : (JSON.stringify(output) as string | undefined)) ?? (JSON.stringify(absent) as string | undefined) ?? '""';
-    };
+    // What a tool returns, as the call's mask leaves it (an agency seat's), for the prompt shim and the native loop alike.
+    const toolMask = toolTextMask(opts.__maskError);
     const startedAt = Date.now();
     const rootSpan = startAgentOSSpan('agentos.api.stream_text');
     const usage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -1026,9 +954,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             : undefined,
           // A seat's mask reaches the shim's tool errors too, and a successful
           // output passes the listed values alone.
-          maskToolError: opts.__maskError ? maskToolText : undefined,
-          maskToolOutput: opts.__maskError ? maskToolOutput : undefined,
-          maskToolValue: opts.__maskError ? maskToolValue : undefined,
+          maskToolError: opts.__maskError ? toolMask.error : undefined,
+          maskToolOutput: opts.__maskError ? toolMask.output : undefined,
+          maskToolValue: opts.__maskError ? toolMask.value : undefined,
           // Native tool turns in the history become the shim's own
           // <tool_call> / <tool_response> text.
           messages: toShimMessages(messages),
@@ -1522,208 +1450,21 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             : {}),
         } as any);
 
-        for (const [callIndex, toolCall] of streamedToolCalls.entries()) {
-          const fnName = toolCall.function?.name ?? '';
-          const rawArgs = toolCall.function?.arguments ?? '{}';
-          const toolCallId = toolCall.id ?? '';
-          const toolCallRecord: ToolCallRecord = {
-            name: fnName,
-            args: rawArgs,
-          };
-          let parsedArgs: unknown;
-
-          try {
-            parsedArgs = typeof rawArgs === 'string' ? JSON.parse(rawArgs): rawArgs;
-            toolCallRecord.args = parsedArgs;
-          } catch {
-            toolCallRecord.error = `Tool "${fnName}" arguments were not valid JSON.`;
-            const resultPart: StreamPart = {
-              type: 'tool-result',
-              toolName: fnName,
-              result: { error: toolCallRecord.error },
-            };
-            parts.push(resultPart);
-            yield resultPart;
-            messages.push({
-              role: 'tool',
-              tool_call_id: toolCallId,
-              content: JSON.stringify({ error: toolCallRecord.error }),
-            } as any);
-            allToolCalls.push(toolCallRecord);
-            continue;
+        for (const [index, toolCall] of streamedToolCalls.entries()) {
+          const running = runToolCall({
+            toolCall, index, step, tools: toolMap, source: 'streamText', runId: helperToolRunId, opts, mask: toolMask,
+          });
+          let next = await running.next();
+          for (; !next.done; next = await running.next()) {
+            parts.push(next.value);
+            yield next.value;
           }
-          // --- guards: judged before any hook, on the arguments the model sent, and before a reader sees the call ---
-          if (opts.__guardRun) {
-            const refusal = await opts.__guardRun.judgeToolCall({ name: fnName, args: parsedArgs, step, index: callIndex, registered: toolMap.has(fnName) });
-            // a caller's abort while the guards were judging: no hook and no tool runs
-            opts.abortSignal?.throwIfAborted();
-            // a refused call is not shown as a call: its result says it was refused, as a call with bad arguments is shown by its result alone
-            if (refusal) {
-              toolCallRecord.error = refusal.error;
-              const resultPart: StreamPart = { type: 'tool-result', toolName: fnName, result: refusal.result };
-              parts.push(resultPart);
-              yield resultPart;
-              messages.push({ role: 'tool', tool_call_id: toolCallId, content: JSON.stringify(refusal.result) } as any);
-              allToolCalls.push(toolCallRecord);
-              continue;
-            }
-          }
-          const requestPart: StreamPart = { type: 'tool-call', toolName: fnName, args: parsedArgs };
-          parts.push(requestPart);
-          yield requestPart;
-
-          const tool = toolMap.get(fnName);
-          if (!tool) {
-            toolCallRecord.error = `Tool "${fnName}" not found.`;
-            const resultPart: StreamPart = {
-              type: 'tool-result',
-              toolName: fnName,
-              result: { error: toolCallRecord.error },
-            };
-            parts.push(resultPart);
-            yield resultPart;
-            messages.push({
-              role: 'tool',
-              tool_call_id: toolCallId,
-              content: JSON.stringify({ error: toolCallRecord.error }),
-            } as any);
-            allToolCalls.push(toolCallRecord);
-            continue;
-          }
-
-          // --- onBeforeToolExecution hook ---
-          if (opts.onBeforeToolExecution) {
-            try {
-              const hookInfo: ToolCallHookInfo = {
-                name: fnName,
-                args: parsedArgs as Record<string, unknown>,
-                id: toolCallId || '',
-                step,
-              };
-              const hookResult = await opts.onBeforeToolExecution(hookInfo);
-              if (hookResult === null) {
-                toolCallRecord.error = 'Skipped by onBeforeToolExecution hook';
-                const resultPart: StreamPart = {
-                  type: 'tool-result',
-                  toolName: fnName,
-                  result: { skipped: true },
-                };
-                parts.push(resultPart);
-                yield resultPart;
-                messages.push({
-                  role: 'tool',
-                  tool_call_id: toolCallId,
-                  content: JSON.stringify({ skipped: true }),
-                } as any);
-                allToolCalls.push(toolCallRecord);
-                continue;
-              }
-              parsedArgs = hookResult.args;
-            } catch (hookErr) {
-              if (opts.hookErrors === 'throw') throw markHookStop(hookErr);
-              console.warn('[agentos] onBeforeToolExecution hook error:', hookErr);
-            }
-          }
-
-          // --- approval gate (agency hitl.approvals.beforeTool) ---
-          // Runs after the hook, on the arguments the hook left. Anything but
-          // the exact approval skips the tool and tells the model.
-          if (opts.__approvalGate) {
-            const verdict = await askApprovalGate(opts.__approvalGate, {
-              name: fnName,
-              args: (parsedArgs ?? {}) as Record<string, unknown>,
-              id: toolCallId || '',
-              step,
-            });
-            if (verdict !== APPROVAL_GRANTED) {
-              toolCallRecord.error = `Skipped: ${verdict.reason}`;
-              const resultPart: StreamPart = {
-                type: 'tool-result',
-                toolName: fnName,
-                result: { skipped: true, reason: verdict.reason },
-              };
-              parts.push(resultPart);
-              yield resultPart;
-              messages.push({
-                role: 'tool',
-                tool_call_id: toolCallId,
-                content: JSON.stringify({ skipped: true, reason: verdict.reason }),
-              } as any);
-              allToolCalls.push(toolCallRecord);
-              continue;
-            }
-          }
-
-          try {
-            const result = await tool.execute(
-              parsedArgs as any,
-              buildHelperToolExecutionContext(
-                'streamText',
-                helperToolRunId,
-                step,
-                toolCallId || undefined,
-                opts._callerUser,
-              ),
-            );
-            // One masked output serves the record, the tool-result part and
-            // the tool turn: the seat's next request carries no key. The
-            // output is masked as a value before it is serialized, then the
-            // whole turn passes the text mask: a tool that returns a
-            // credential of the call would otherwise send it to the seat's
-            // provider. A successful output passes the listed values alone, so
-            // a URL it returns is sent as the tool gave it; a failed tool's
-            // turn takes the error mask, URL patterns included. A turn a
-            // replacement left as no JSON is sent as a JSON string, and the
-            // part is read back from a turn the text mask changed. An output
-            // that is absent or that JSON leaves out (a function, a symbol)
-            // is sent as generateText sends it: a successful tool's as the
-            // empty string's JSON, never as an error, a failed one's as its
-            // error. An output no serializer can write fails here, masked or
-            // not.
-            const errorText = typeof result.error === 'string' ? maskToolText(result.error) : result.error;
-            const output = maskToolValue(result.output);
-            toolCallRecord.result = output;
-            toolCallRecord.error = result.success ? undefined: errorText;
-            const turn = toolTurnJson(output, result.success ? (errorText ?? '') : { error: errorText ?? 'Tool execution failed.' }, result.output);
-            const sentTurn = asJsonText(result.success ? maskToolOutput(turn) : maskToolText(turn), turn);
-            let partResult: unknown = output ?? { error: errorText };
-            if (sentTurn !== turn) {
-              try {
-                partResult = JSON.parse(sentTurn);
-              } catch {
-                // Not reached: asJsonText sends JSON. Kept so a part is never lost to a parse.
-                partResult = sentTurn;
-              }
-            }
-            const resultPart: StreamPart = {
-              type: 'tool-result',
-              toolName: fnName,
-              result: partResult,
-            };
-            parts.push(resultPart);
-            yield resultPart;
-            messages.push({
-              role: 'tool',
-              tool_call_id: toolCallId,
-              content: sentTurn,
-            } as any);
-          } catch (err: any) {
-            toolCallRecord.error = maskToolText(err?.message ?? String(err));
-            const resultPart: StreamPart = {
-              type: 'tool-result',
-              toolName: fnName,
-              result: { error: toolCallRecord.error },
-            };
-            parts.push(resultPart);
-            yield resultPart;
-            messages.push({
-              role: 'tool',
-              tool_call_id: toolCallId,
-              content: JSON.stringify({ error: toolCallRecord.error }),
-            } as any);
-          }
-
-          allToolCalls.push(toolCallRecord);
+          const { record, message, result } = next.value;
+          const resultPart: StreamPart = { type: 'tool-result', toolName: record.name, result };
+          parts.push(resultPart);
+          yield resultPart;
+          messages.push(message as any);
+          allToolCalls.push(record);
         }
       }
       } catch (loopErr) {

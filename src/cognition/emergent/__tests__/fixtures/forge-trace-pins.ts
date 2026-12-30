@@ -429,9 +429,9 @@ const JUDGE_CANDIDATE = [
  * - `judgePrompt`: the arguments of the judge's one model call for the forge of `judgePromptArgs()`. The test output
  *   holds a date, a function and a list with an empty place, which JSON writes as a text, nothing and `null`.
  * - `generateTextTurn`: the content of the `tool` message generateText sends with its next model call. A failed
- *   call's output is its result when it has one; forge_tool's own refusal has none, so its turn is the error text's
- *   JSON, and a throw from forge_tool's `execute` is sent as `{ error }`.
- * - `streamTextTurn`: the same for streamText, which sends a failed call with no output as `{ error }`.
+ *   call's output is its result when it has one; forge_tool's own refusal and a throw from `execute` have none, so
+ *   both are sent as `{ error }`.
+ * - `streamTextTurn`: the same for streamText, unified through runToolCall.
  * - `streamTextPart`: the `result` of streamText's `tool-result` part: the output when there is one, else `{ error }`.
  * - `gmiPart`: the `result` of gmi()'s `tool-result` part: the output of a call that succeeded, else `{ error }`
  *   with the message the tool result carries.
@@ -508,7 +508,7 @@ export const PINS: {
     approved: approvedJson(GENERATE_TEXT_AGENT, HELPER_SESSION),
     judge_rejected: REJECTED_RESULT_JSON,
     code_validation: CODE_VALIDATION_RESULT_JSON,
-    description_missing: JSON.stringify(DESCRIPTION_MISSING),
+    description_missing: JSON.stringify({ error: DESCRIPTION_MISSING }),
     thrown: '{"error":"register failed"}',
   },
   streamTextTurn: {

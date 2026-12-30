@@ -78,8 +78,8 @@ export function runGovernedToolSuite(name: string, open: () => Promise<StoreUnde
       const { result, told } = await viaModel(governed, muteOf(message('m1'), { quotes: [{ messageId: 'm1', quote: 'You are worthless and everyone here knows iT' }] }));
       expect(result.success).toBe(false);
       expect(governance(result)).toMatchObject({ outcome: 'voided_evidence', code: 'QUOTE_MISMATCH' });
-      expect(typeof told).toBe('string');
-      expect(String(told)).not.toContain('worthless');
+      expect(told).toEqual({ error: expect.any(String) });
+      expect(JSON.stringify(told)).not.toContain('worthless');
       expect(mute.execute).not.toHaveBeenCalled();
       expect(audit.outcomes()).toEqual(['voided_evidence']);
       expect(lines.filter((line) => line.event === 'action.ended')).toEqual([expect.objectContaining({ action: 'mute_in_room', outcome: 'voided_evidence', code: 'QUOTE_MISMATCH', mode: 'enforce' })]);
