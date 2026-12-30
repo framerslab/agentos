@@ -94,21 +94,24 @@ export interface CallRoute extends PickedModel {
 /** Finds where a call goes: the model it names or its router picks, and the credentials it is sent on. */
 export async function routeCall(opts: GenerateTextOptions): Promise<CallRoute> {
   const named = resolveModelOption(opts, 'text');
+  // Read with the model they are for, before anything is awaited: a host may reuse its options object for its next call.
+  const { apiKey, baseUrl } = opts;
+  // An agency seat resolves strictly: no provider-less default, no reroute.
+  const strict = opts.__strictCredentials === true;
   const picked = await pickModel(named, opts, () => ({
     taskHint: (typeof opts.system === 'string' ? opts.system : undefined) ?? opts.prompt ?? '',
     toolNames: toolInputNames(opts.tools),
   }));
   const { providerId, modelId, ownProvider } = picked;
-  // An agency seat resolves strictly: no provider-less default, no reroute. A call a router moved to another provider
-  // takes none of its own key and URL there, and only a seat's call carries the strict flag.
-  const strict = opts.__strictCredentials === true;
+  // A call a router moved to another provider takes none of its own key and URL there, and only a seat's call carries
+  // the strict flag.
   const resolved = resolveProvider(
     providerId,
     modelId,
-    ownProvider ? { apiKey: opts.apiKey, baseUrl: opts.baseUrl, strict } : strict ? { strict } : undefined,
+    ownProvider ? { apiKey, baseUrl, strict } : strict ? { strict } : undefined,
   );
   // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
-  const ownCredentials = ownProvider && (opts.apiKey !== undefined || opts.baseUrl !== undefined);
+  const ownCredentials = ownProvider && (apiKey !== undefined || baseUrl !== undefined);
   // A key or base URL of the call's own, when it differs from the provider's, has a health record of its own. So do the
   // credentials a seat's strict resolution reaches when they differ from the provider's: a default that names no provider
   // serves the provider's other callers and never a seat. The provider's are read quietly: that lookup sends nothing, to

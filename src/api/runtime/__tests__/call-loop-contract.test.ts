@@ -54,6 +54,7 @@ vi.mock('../../model.js', async (importOriginal) => ({
 import { generateText, type GenerateTextOptions, type ToolCallHookInfo } from '../../generateText.js';
 import { streamText } from '../../streamText.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
+import { routeCall } from '../callRoute.js';
 import { stepProviderOptions } from '../stepRequest.js';
 
 const signal = new AbortController().signal;
@@ -207,6 +208,14 @@ describe('the router of one call, asked by generateText() and by streamText()', 
       expect(options.customModelParams).toEqual({ seed: 7, user: 'person-1' });
       expect(options.tools).toBeUndefined();
     }
+  });
+
+  it('sends a call on the key it was made with, when the host changes its options object right after', async () => {
+    const options: GenerateTextOptions = { provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?', apiKey: 'sk-first' };
+    const route = routeCall(options);
+    Object.assign(options, { provider: 'anthropic', model: 'claude-opus-5-5', apiKey: 'sk-ant-second' });
+
+    expect((await route).resolved).toMatchObject({ providerId: 'openai', apiKey: 'sk-first' });
   });
 });
 
