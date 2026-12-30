@@ -1445,14 +1445,18 @@ export class OpenRouterProvider implements IProvider {
           // A chunk of an unexpected shape (no choices array, a malformed
           // tool call) is logged and skipped, as it was when the parse and
           // the mapping shared one catch.
-          let mapped: ModelCompletionResponse;
+          let mapped: ModelCompletionResponse | undefined;
           try {
-            mapped = this.mapApiToStreamChunkResponse(apiChunk, modelId, accumulatedToolCalls);
+            // An event that names no choices at all, and no usage, is no chunk of a completion.
+            if (Array.isArray(apiChunk.choices) || apiChunk.usage) mapped = this.mapApiToStreamChunkResponse(apiChunk, modelId, accumulatedToolCalls);
           } catch {
+            mapped = undefined;
+          }
+          if (!mapped) {
             log.warn('llm.stream_invalid', { provider: 'openrouter', bytes: new TextEncoder().encode(jsonData).byteLength, reason: 'mapping' });
             continue;
           }
-          // An event with no choice and no usage (Azure's verdict on the prompt) holds nothing of the answer.
+          // An event with an empty list of choices and no usage (Azure's verdict on the prompt) holds nothing of the answer.
           if (!mapped.isFinal && mapped.choices.length === 0) continue;
           if (mapped.responseTextDelta && yieldedText.length < yieldedTextCap) {
             yieldedText = (yieldedText + mapped.responseTextDelta).slice(0, yieldedTextCap);
