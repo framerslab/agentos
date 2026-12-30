@@ -742,6 +742,28 @@ describe("a stream's fallback names who answered, whichever way the stream ends"
     await drain(capped);
     expect(await capped.finishReason).toBe('tool-calls');
     expect(await capped.fallback).toEqual(served(true));
+
+    // The same with text beside the call and no reason from the provider.
+    const asked = toolCallsChunk(['soft']);
+    hoisted.generateCompletionStream.mockImplementationOnce(async function* () {
+      yield textChunk('Checking', false);
+      yield { ...asked, choices: [{ ...asked.choices[0], finishReason: null }] };
+    });
+    const unnamed = streamText({ provider: 'openai', model: 'gpt-5.5', prompt: 'hi', tools: [SOFT] as never, maxSteps: 1 });
+    await drain(unnamed);
+    expect(await unnamed.finishReason).toBe('tool-calls');
+  });
+
+  it("reads as the leg's when the consumer stops at the leg's text: its reason among them", async () => {
+    const cut = reply('Partial');
+    hoisted.generateCompletion
+      .mockRejectedValueOnce(status(503, 'busy'))
+      .mockResolvedValueOnce({ ...cut, choices: [{ ...cut.choices[0], finishReason: 'content_filter' }] });
+    const r = streamText({ provider: 'openai', model: 'gpt-5.5', prompt: 'hi', tools: [SOFT] as never, toolMode: 'prompt', fallbackProviders: [{ provider: 'anthropic', model: 'claude-x' }] });
+    for await (const part of r.fullStream) if (part.type === 'text') break;
+
+    expect(await r.text).toBe('Partial');
+    expect(await r.finishReason).toBe('content_filter');
   });
 
   it('names the leg whose output reached the consumer before it failed', async () => {

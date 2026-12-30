@@ -114,6 +114,7 @@ export interface LlmUsageEvent {
    * and `streamText`, the serving attempt includes time spent on earlier
    * attempts. A billed failure can have its own event with the same start.
    * Use the serving event for latency. Adding durations counts time twice.
+   * What `guards` around the call take is not in it.
    * A GMI session times each model call separately.
    */
   durationMs?: number;

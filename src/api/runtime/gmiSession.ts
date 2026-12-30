@@ -499,6 +499,8 @@ interface MeteredCall {
   /** The gateway hop that served the call; 0 or undefined for the primary. */
   hop: number | undefined;
   finishReason: GenerateTextResult['finishReason'];
+  /** The model declined the request with a refusal message. */
+  refused?: true;
   /** When the call started, in epoch milliseconds. */
   startedAt: number;
 }
@@ -523,6 +525,7 @@ function meterCall(ledger: AgentOSUsageLedgerOptions | undefined, surface: GmiTu
     usage: { ...usage },
     ...(call.hop ? { fallbackDepth: call.hop } : {}),
     finishReason: call.finishReason,
+    ...(call.refused ? { refused: true as const } : {}),
     surface,
     durationMs: Date.now() - call.startedAt,
   }, account);
@@ -1171,6 +1174,7 @@ export async function* runGmiTurn(
                 usage: step.usage,
                 hop: step.hop,
                 finishReason: gmiStepFinishReason(step),
+                refused: step.refused,
                 startedAt: callStartedAt,
               }, usageAccount),
             );

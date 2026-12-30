@@ -1185,14 +1185,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       resolveText!(finalText);
       resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
       resolveToolCalls!(allToolCalls);
-      // maxSteps exhausted. Outstanding tool calls with no final text is
-      // the classic 'tool-calls' ending; otherwise the last step's own
-      // reason describes the assembled reply.
-      resolveFinishReason!(
-        allToolCalls.length > 0 && !finalText
-          ? 'tool-calls'
-          : lastStepFinishReason,
-      );
+      // maxSteps exhausted: an answer that calls no tool returned above, so the last step asked for one, whatever reason
+      // its provider gave and whatever text came beside it.
+      resolveFinishReason!('tool-calls');
       settleServed();
     } catch (err: any) {
       // The caller's signal ended the stream, whatever error the provider made
@@ -1435,7 +1430,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
                 provider: legSignal?.finalProvider || legProvider,
                 model: legSignal?.finalModel || (await fallbackResult.model) || (legSentAs.model ?? ''),
               };
-              if (legDelivered) answeredBy = legAnswer;
+              if (legDelivered) {
+                answeredBy = legAnswer;
+                // A consumer that stops reading here reads the leg's reason, as it reads its text and usage.
+                lastStepFinishReason = await fallbackResult.finishReason;
+              }
             }
 
             if (legError) {

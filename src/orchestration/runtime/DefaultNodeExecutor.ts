@@ -495,7 +495,8 @@ function createGmiExecutor(
       });
       const failed = result.toolCalls.filter((call) => call.error !== undefined);
       const succeeded = result.toolCalls.filter((call) => call.error === undefined);
-      const iterationsExhausted = result.finishReason === 'tool-calls';
+      // A provider can name tool calls and send none: that is an answer, and no round ran out.
+      const iterationsExhausted = result.finishReason === 'tool-calls' && result.toolCalls.length > 0;
       // A model that called tools and wrote no text (its rounds ran out, or its provider sends
       // no text beside tool calls) still hands the next node what its tools found.
       const output = !result.text.trim() && result.toolCalls.length > 0
