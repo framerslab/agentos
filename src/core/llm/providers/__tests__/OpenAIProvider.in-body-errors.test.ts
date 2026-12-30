@@ -4,11 +4,14 @@
  * neither a finish reason nor `[DONE]`, or a whole answer holds an `error` in place of choices. None of them is a
  * finished answer. Before any output the call throws, as a failed HTTP request does; after output the stream ends on
  * one chunk that carries the error. Driven through OpenAIProvider and through providers that send through it.
+ * cut-streams.http.test.ts holds the same rule for a body that stops, on every provider.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAIProvider } from '../implementations/OpenAIProvider.js';
+import { BF16Provider } from '../implementations/BF16Provider.js';
 import { GroqProvider } from '../implementations/GroqProvider.js';
 import { LiteLLMProvider } from '../implementations/LiteLLMProvider.js';
+import { MiniMaxProvider } from '../implementations/MiniMaxProvider.js';
 import type { ModelCompletionResponse } from '../IProvider.js';
 
 const messages = [{ role: 'user' as const, content: 'hello' }];
@@ -18,6 +21,14 @@ const ROLE = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-
 const FINISH = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] };
 const DONE = '[DONE]';
 const SERVER_ERROR = { error: { message: 'The server had an error while processing your request.', type: 'server_error', param: null, code: null } };
+/** A choice that a failure of the model ended, with the failure on it, as OpenRouter sends it. */
+const failedChoice = (content: string) => ({ index: 0, finish_reason: 'error', error: { code: 502, message: 'Provider disconnected' }, delta: { content }, message: { role: 'assistant', content } });
+/** `error` fields that say nothing. */
+const NO_ERROR: Array<[string, unknown]> = [['null', null], ['an empty object', {}], ['empty fields', { message: '', type: null, code: null }]];
+/** MiniMax's report on its own API, which comes with a 200 and no choices. */
+const MINIMAX_LIMIT = { id: 'mm-1', choices: null, base_resp: { status_code: 2056, status_msg: 'usage limit exceeded' } };
+/** MiniMax's report on a call that went well, as a number or as digits. */
+const MINIMAX_FINE: Array<[string, unknown]> = [['0', { status_code: 0, status_msg: '' }], ['"0"', { status_code: '0', status_msg: 'success' }]];
 
 /** A 200 whose body streams these events and then ends. */
 function streamOf(...events: unknown[]): Response {
@@ -100,12 +111,56 @@ describe('an error event in a chat stream', () => {
     // The endpoint took this key; the refusal came from behind it, so it is not this key's status.
     ['a 401 from behind the endpoint', { message: 'Incorrect API key', code: 401 }, undefined, 'In-body error 401: Incorrect API key'],
     ['its message alone', 'model runner has stopped', undefined, 'model runner has stopped'],
+    ['a field this reader does not know', { detail: 'upstream died' }, undefined, 'The provider reported an error in its answer'],
+    ["a code of the vendor's own", { code: 1302 }, undefined, 'The provider reported an error in its answer'],
   ])('reads %s', async (_shape, error, httpStatus, message) => {
     answer = () => streamOf({ error });
     const { thrown } = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
 
     expect(thrown).toMatchObject({ code: 'CHAT_ERROR_IN_BODY', message });
     expect(thrown.httpStatus).toBe(httpStatus);
+  });
+
+  it.each(NO_ERROR)('is no failure when it says nothing: %s', async (_shape, error) => {
+    answer = () => streamOf({ ...text('Whole.'), error }, { ...FINISH, error }, DONE);
+    const { chunks, thrown } = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Whole.');
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+  });
+
+  it('is read from the choice it ended', async () => {
+    answer = () => streamOf(ROLE, { ...FINISH, choices: [failedChoice('')] }, DONE);
+    const before = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
+    answer = () => streamOf(ROLE, text('Half'), { ...FINISH, choices: [failedChoice('')] }, DONE);
+    const after = await read((await openAi()).generateCompletionStream('gpt-4o', messages, {}));
+
+    expect(before.thrown).toMatchObject({ code: 'CHAT_ERROR_IN_BODY', httpStatus: 502, message: 'Provider disconnected' });
+    expect(after.thrown).toBeUndefined();
+    expect(after.chunks.at(-1)).toMatchObject({ isFinal: true, choices: [], error: { type: 'stream_error', code: 502, message: 'Provider disconnected' } });
+  });
+
+  it("is read from MiniMax's own report, which names no status", async () => {
+    const provider = new MiniMaxProvider();
+    await provider.initialize({ apiKey: 'test-key' });
+    answer = () => streamOf(MINIMAX_LIMIT);
+
+    const { thrown } = await read(provider.generateCompletionStream('MiniMax-M4', messages, {}));
+
+    expect(thrown).toMatchObject({ code: 'CHAT_ERROR_IN_BODY', httpStatus: 502, message: 'MiniMax error 2056: usage limit exceeded' });
+  });
+
+  it.each(MINIMAX_FINE)("is no failure when MiniMax's own report says %s", async (_code, base_resp) => {
+    const provider = new MiniMaxProvider();
+    await provider.initialize({ apiKey: 'test-key' });
+    answer = () => streamOf({ ...text('Whole.'), base_resp }, { ...FINISH, base_resp }, DONE);
+
+    const { chunks, thrown } = await read(provider.generateCompletionStream('MiniMax-M4', messages, {}));
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Whole.');
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
   });
 
   it('takes nothing from an answer that had finished', async () => {
@@ -174,9 +229,64 @@ describe('a chat stream whose body stops', () => {
     expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [], error: { type: 'stream_truncated' } });
   });
 
+  it.each([
+    ['before any text', [ROLE]],
+    ['after some', [ROLE, text('Half an answer')]],
+  ])('keeps the cost its headers reported, %s', async (_when, events) => {
+    const provider = new BF16Provider();
+    await provider.initialize({ apiKey: 'test-key' });
+    answer = () => {
+      const response = streamOf(...events);
+      response.headers.set('x-bf16-cost-usd', '0.0021');
+      return response;
+    };
+
+    const { chunks, thrown } = await read(provider.generateCompletionStream('deepseek/deepseek-v4.1-flash-uncensored', messages, {}));
+
+    expect(thrown?.details?.usage ?? chunks.at(-1)?.usage).toEqual({ totalTokens: 0, costUSD: 0.0021 });
+  });
+
+  it('counts the cost its headers reported once, when the usage had come before the failure', async () => {
+    const provider = new BF16Provider();
+    await provider.initialize({ apiKey: 'test-key' });
+    const usage = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } };
+    answer = () => {
+      const response = streamOf(ROLE, text('Half'), usage, SERVER_ERROR);
+      response.headers.set('x-bf16-cost-usd', '0.0021');
+      return response;
+    };
+
+    const { chunks } = await read(provider.generateCompletionStream('deepseek/deepseek-v4.1-flash-uncensored', messages, {}));
+
+    expect(chunks.filter((chunk) => chunk.usage?.costUSD !== undefined).map((chunk) => chunk.usage?.costUSD)).toEqual([0.0021]);
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, error: { type: 'stream_error' } });
+  });
+
+  it.each([
+    ['an empty delta after the finish reason', (_usage: unknown) => [text('Whole.'), FINISH, { ...ROLE, choices: [{ index: 0, delta: {}, finish_reason: null }] }, DONE]],
+    ['its usage before the finish reason', (usage: unknown) => [usage, text('Whole.'), FINISH, DONE]],
+  ])('ends a stream whose cost comes in a header on its finish chunk: %s', async (_shape, events) => {
+    const provider = new BF16Provider();
+    await provider.initialize({ apiKey: 'test-key' });
+    const usage = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm-1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } };
+    answer = () => {
+      const response = streamOf(...events(usage));
+      response.headers.set('x-bf16-cost-usd', '0.0021');
+      return response;
+    };
+
+    const { chunks, thrown } = await read(provider.generateCompletionStream('deepseek/deepseek-v4.1-flash-uncensored', messages, {}));
+
+    expect(thrown).toBeUndefined();
+    expect(textOf(chunks)).toBe('Whole.');
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
+    expect(chunks.filter((chunk) => chunk.usage?.costUSD !== undefined).map((chunk) => chunk.usage?.costUSD)).toEqual([0.0021]);
+  });
+
   // A server that leaves out one of the two still ends its answer.
   it.each([
     ['a finish reason and no [DONE]', [text('Whole.'), FINISH]],
+    ['a finish reason on a chunk with no delta', [text('Whole.'), { ...FINISH, choices: [{ index: 0, finish_reason: 'stop' }] }]],
     ['[DONE] and no finish reason', [text('Whole.'), DONE]],
   ])('is finished by %s', async (_end, events) => {
     answer = () => streamOf(...events);
@@ -185,10 +295,43 @@ describe('a chat stream whose body stops', () => {
     expect(thrown).toBeUndefined();
     expect(textOf(chunks)).toBe('Whole.');
     expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
   });
 });
 
 describe('a whole chat answer that holds an error', () => {
+  const whole = (fields: Record<string, unknown>) => () => Response.json({ id: 'c1', object: 'chat.completion', created: 1, model: 'm-1', ...fields });
+  const emptyChoice = { index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' };
+
+  it.each([
+    ['beside a choice that holds nothing', { ...SERVER_ERROR, choices: [emptyChoice] }, { httpStatus: 500, message: SERVER_ERROR.error.message }],
+    ['on a choice it ended, half an answer with it', { choices: [failedChoice('Half')] }, { httpStatus: 502, message: 'Provider disconnected' }],
+    ["as MiniMax's own report", MINIMAX_LIMIT, { httpStatus: 502, message: 'MiniMax error 2056: usage limit exceeded' }],
+  ])('throws it %s', async (_where, body, expected) => {
+    answer = whole(body);
+    const provider = await openAi();
+
+    await expect(provider.generateCompletion('gpt-4o', messages, {})).rejects.toMatchObject({ code: 'CHAT_ERROR_IN_BODY', ...expected });
+  });
+
+  it('is the refusal when the answer holds one, an empty one included', async () => {
+    answer = whole({ ...SERVER_ERROR, choices: [{ index: 0, message: { role: 'assistant', content: null, refusal: '' }, finish_reason: 'stop' }] });
+    const provider = await openAi();
+
+    const result = await provider.generateCompletion('gpt-4o', messages, {});
+
+    expect(result.choices[0]).toMatchObject({ refusal: '', finishReason: 'stop' });
+  });
+
+  it.each(NO_ERROR)('is an answer with nothing in it when the error says nothing: %s', async (_shape, error) => {
+    answer = whole({ error, choices: [emptyChoice] });
+    const provider = await openAi();
+
+    const result = await provider.generateCompletion('gpt-4o', messages, {});
+
+    expect(result.choices[0]).toMatchObject({ message: { content: '' }, finishReason: 'stop' });
+  });
+
   it('throws it, with the status it names', async () => {
     answer = () => Response.json({ error: { message: 'Overloaded', type: 'server_error', code: 503 } });
     const provider = await openAi();

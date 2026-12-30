@@ -34,13 +34,13 @@ const anthropicAnswer = (text: string): Response =>
     { type: 'message_stop' },
   ]);
 
-/** Answers OpenAI's model listing, its chat call with `openAi()`, and Anthropic with the fallback's text. */
-function serve(openAi: () => Response): void {
+/** Answers OpenAI's model listing, its chat call with `openAi()`, and Anthropic with `anthropic()`, the fallback's text by default. */
+function serve(openAi: () => Response, anthropic = () => anthropicAnswer('Served by the fallback.')): void {
   fetchMock.mockImplementation(async (input: unknown) => {
     const url = String(input);
     if (url === 'https://api.openai.com/v1/models') return Response.json({ data: [] });
     if (url === 'https://api.openai.com/v1/chat/completions') return openAi();
-    if (url === 'https://api.anthropic.com/v1/messages') return anthropicAnswer('Served by the fallback.');
+    if (url === 'https://api.anthropic.com/v1/messages') return anthropic();
     throw new Error(`unexpected request ${url}`);
   });
 }
@@ -85,6 +85,20 @@ describe('a provider that fails after its 200', () => {
     expect(text).toBe('Served by the fallback.');
     expect(await result.finishReason).toBe('stop');
     expect(globalLLMProviderHealth.getStats('openai')).toMatchObject({ failureCount: 1 });
+  });
+
+  it('streamText moves on when the connection drops before any text', async () => {
+    const dropped = () =>
+      new Response(new ReadableStream({ pull: (controller) => controller.error(new TypeError('terminated')) }), { headers: { 'content-type': 'text/event-stream' } });
+    serve(() => sse([delta('Served by OpenAI.'), { ...delta(''), choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }, '[DONE]']), dropped);
+
+    const result = streamText({ provider: 'anthropic', model: 'claude-opus-5-5', prompt: 'Hello?', fallbackProviders: [{ provider: 'openai', model: 'gpt-4.1' }] });
+    let text = '';
+    for await (const piece of result.textStream) text += piece;
+
+    expect(text).toBe('Served by OpenAI.');
+    expect(await result.finishReason).toBe('stop');
+    expect(globalLLMProviderHealth.getStats('anthropic')).toMatchObject({ failureCount: 1 });
   });
 
   it('streamText ends as an error after some text, and asks nobody else', async () => {

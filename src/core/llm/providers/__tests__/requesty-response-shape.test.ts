@@ -104,6 +104,40 @@ describe('RequestyProvider response shape tolerance', () => {
     expect(chunks[0].isFinal).toBe(false);
   });
 
+  describe('an answer that failed after its 200', () => {
+    const OVERLOADED = { error: { message: 'Overloaded', type: 'overloaded_error', code: 503 } };
+    const USAGE = { prompt_tokens: 9, completion_tokens: 0, total_tokens: 9, cost: 0.0004 };
+    const HI = [{ role: 'user' as const, content: 'hi' }];
+
+    it.each([
+      ['an error and no choices', { id: 'gen-1', ...OVERLOADED, usage: USAGE }, { code: 'CHAT_ERROR_IN_BODY', message: '[503] Overloaded', httpStatus: 503, details: { usage: { costUSD: 0.0004 } } }],
+      ['no choices', { id: 'gen-1', choices: [] }, { code: 'API_RESPONSE_MALFORMED', httpStatus: 502 }],
+      ['nothing at all', '', { code: 'API_RESPONSE_MALFORMED', httpStatus: 502 }],
+    ])('throws a retryable error for a body with %s', async (_shape, data, expected) => {
+      const { provider, client } = await mountProvider([CHAT_MODEL]);
+      client.request.mockResolvedValueOnce({ data });
+
+      await expect(provider.generateCompletion('openai/gpt-4o-mini', HI, {})).rejects.toMatchObject(expected);
+    });
+
+    it('ends a stream on the error an event reports, with its status and what it billed', async () => {
+      const { provider, client } = await mountProvider([CHAT_MODEL]);
+      client.request.mockResolvedValueOnce({ data: makeReadableSse([`data: ${JSON.stringify({ ...OVERLOADED, usage: USAGE })}\n\n`, 'data: [DONE]\n\n']) });
+
+      const chunks = [];
+      for await (const chunk of provider.generateCompletionStream('openai/gpt-4o-mini', HI, {})) chunks.push(chunk);
+
+      expect(chunks).toEqual([
+        expect.objectContaining({
+          isFinal: true,
+          choices: [],
+          error: { message: '[503] Overloaded', type: 'api_error', code: 503 },
+          usage: expect.objectContaining({ promptTokens: 9, costUSD: 0.0004 }),
+        }),
+      ]);
+    });
+  });
+
   it('raises API_RESPONSE_MALFORMED when the embeddings response lacks data or usage', async () => {
     const { provider, client } = await mountProvider([EMBEDDING_MODEL]);
     client.request.mockResolvedValueOnce({ data: { object: 'list', model: 'openai/text-embedding-3-small' } });
