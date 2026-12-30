@@ -124,7 +124,9 @@ describe('OpenRouterProvider keeps API keys out of errors and logs', () => {
     await provider.initialize({ apiKey: 'test-key' });
     const events = [];
     for await (const event of provider.generateCompletionStream('openai/gpt-4o', messages, {})) events.push(event);
-    expect(events).toEqual([]);
+    expect(events).toEqual([expect.objectContaining({ isFinal: true, choices: [] })]);
+    expect(events[0].error).toBeUndefined();
+    expect(renderings(events)).not.toContain('sentinel-words-7731');
     expect(logged.filter((line) => line.event === 'llm.stream_invalid')).toEqual([
       expect.objectContaining({ provider: 'openrouter', bytes: Buffer.byteLength(raw), reason }),
     ]);

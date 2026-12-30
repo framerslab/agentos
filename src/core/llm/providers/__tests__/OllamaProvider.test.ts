@@ -75,7 +75,8 @@ describe('OllamaProvider multimodal message mapping', () => {
     try {
       const events = [];
       for await (const event of provider.generateCompletionStream('llava', [], {})) events.push(event);
-      expect(events).toEqual([]);
+      expect(events).toEqual([expect.objectContaining({ isFinal: true, choices: [], error: expect.objectContaining({ type: 'stream_truncated' }) })]);
+      expect(JSON.stringify(events)).not.toContain('sentinel-words-7731');
       expect(warn).toHaveBeenCalledExactlyOnceWith(
         'OllamaProvider: Could not parse stream chunk JSON:',
         { eventBytes: Buffer.byteLength(raw), error: 'Invalid stream JSON.' },
