@@ -188,6 +188,36 @@ describe('ExtensionRegistry', () => {
       expect(onActivate1).toHaveBeenCalled();
     });
 
+    it('leaves the id with the outgoing descriptor until its onDeactivate has returned', async () => {
+      let finish!: () => void;
+      const held = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      await registry.register(createTestDescriptor('test-tool', undefined, { onDeactivate: () => held }));
+
+      const removal = registry.unregister('test-tool');
+      expect(registry.getActive('test-tool')).toBeDefined();
+      expect(await registry.unregister('test-tool')).toBe(false);
+      finish();
+
+      expect(await removal).toBe(true);
+      expect(registry.getActive('test-tool')).toBeUndefined();
+    });
+
+    it('passes over an earlier descriptor whose onActivate throws, and holds the id with the one below it', async () => {
+      const error = new Error('did not come back');
+      const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
+      const first = createTestDescriptor('test-tool');
+      await registry.register(first);
+      await registry.register(createTestDescriptor('test-tool', undefined, { onActivate }));
+      await registry.register(createTestDescriptor('test-tool'));
+
+      await expect(registry.unregister('test-tool')).rejects.toBe(error);
+
+      expect(registry.getActive('test-tool')?.payload).toBe(first.payload);
+      expect(registry.listHistory('test-tool')).toHaveLength(1);
+    });
+
     it('should delete stack when last descriptor is unregistered', async () => {
       const descriptor = createTestDescriptor('test-tool');
       await registry.register(descriptor);

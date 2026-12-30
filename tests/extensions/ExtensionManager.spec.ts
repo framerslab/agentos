@@ -665,6 +665,17 @@ describe('ExtensionManager', () => {
       expect(onActivate).toHaveBeenCalledTimes(2);
     });
 
+    it('does not list a guard that failed to come back after its replacement failed', async () => {
+      const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('did not come back'));
+      await manager.loadPackFromFactory(createTestPack('original', [{ ...createTestDescriptor('pii', 'guardrail'), onActivate }]));
+      const replacement = { ...createTestDescriptor('pii', 'guardrail'), onActivate: () => { throw new Error('replacement failed'); } };
+
+      await expect(manager.loadPackFromFactory(createTestPack('other', [replacement]))).rejects.toThrow('replacement failed');
+
+      expect(onActivate).toHaveBeenCalledTimes(2);
+      expect(manager.getRegistry('guardrail').listActive()).toEqual([]);
+    });
+
     it('should use descriptor source if provided', async () => {
       const pack: ExtensionPack = {
         name: 'source-pack',

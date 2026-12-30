@@ -1174,6 +1174,7 @@ export class AgentOS implements IAgentOS {
     let requiredFailure: AgentOSServiceError | undefined;
     for (const result of packResults) {
       if (result.loaded || (result.reason !== 'failed' && result.reason !== 'unresolved')) continue;
+      // A factory's null says "not here", which an optional pack may do quietly. A required one may not.
       if (result.reason === 'unresolved' && result.factoryReturnedNull && !result.required) continue;
 
       const name = result.identifier || result.sourceName;

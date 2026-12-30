@@ -4,6 +4,10 @@ import type {
   ExtensionLifecycleContext,
   ExtensionKind,
 } from './types';
+import { listedErrorFields } from '../core/logging/events';
+import { moduleLogger } from '../core/logging/loggerFactory';
+
+const log = moduleLogger('extensions', 'library');
 
 /**
  * Internal representation of a descriptor stack for a given id.
@@ -75,7 +79,9 @@ export class ExtensionRegistry<TPayload = unknown> {
     };
 
     stack.descriptors.push(activeDescriptor);
-    const undo = () => this.removeDescriptor(activeDescriptor, context);
+    const undo = async () => {
+      await this.removeDescriptor(activeDescriptor, context);
+    };
 
     const nextActive = this.computeActive(stack);
     if (prevActive !== nextActive) {
@@ -83,8 +89,10 @@ export class ExtensionRegistry<TPayload = unknown> {
         await prevActive?.onDeactivate?.(context ?? {});
         await nextActive?.onActivate?.(context ?? {});
       } catch (error) {
-        // The caller has no undo handle yet. Keep the original hook failure.
-        await undo().catch(() => undefined);
+        // The caller has no undo handle yet. It gets the original hook failure; one during the undo is logged.
+        await undo().catch((undoError) => {
+          log.warn('extension.cleanup_failed', { stage: 'descriptor', ...listedErrorFields(undoError) });
+        });
         throw error;
       }
     }
@@ -107,39 +115,63 @@ export class ExtensionRegistry<TPayload = unknown> {
 
   /**
    * Removes the active descriptor for an id and activates the next one by priority.
+   * False when nothing is registered under the id, or its removal is already under way.
    */
   public async unregister(id: string, context?: ExtensionLifecycleContext): Promise<boolean> {
     const active = this.getActive(id);
-    if (!active) return false;
-    await this.removeDescriptor(active, context);
-    return true;
+    return active ? this.removeDescriptor(active, context) : false;
   }
 
-  /** Removes one registration by identity. Only removing the winner changes lifecycle state. */
+  /**
+   * Removes one registration by identity; false when it is already gone. Only
+   * removing the winner runs hooks. Whoever held the id keeps it until they have
+   * run, so a tool being replaced can still be found while it shuts down.
+   *
+   * An earlier registration holds the id again only once its `onActivate` has
+   * succeeded. One that throws is removed as well, and the one below it is
+   * tried: a guard that did not come back never reads as active. Every hook
+   * runs before the first failure is thrown.
+   */
   private async removeDescriptor(
     descriptor: ActiveExtensionDescriptor<TPayload>,
     context?: ExtensionLifecycleContext,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const stack = this.stacks.get(descriptor.id);
-    if (!stack) return;
-    const index = stack.descriptors.indexOf(descriptor);
-    if (index < 0) return;
+    if (!stack?.descriptors.includes(descriptor)) return false;
 
-    // During a failed activation the cache still points at the guard we just switched off.
-    const wasActive = this.computeActive(stack) === descriptor;
-    stack.descriptors.splice(index, 1);
-    const nextActive = this.computeActive(stack);
-    stack.active = nextActive;
-    if (!nextActive) this.stacks.delete(descriptor.id);
-    if (!wasActive) return;
+    // After a failed activation `stack.active` is still the previous winner, so work the winner out.
+    const wasWinner = this.computeActive(stack) === descriptor;
+    const without = (gone: ActiveExtensionDescriptor<TPayload>) => {
+      stack.descriptors = stack.descriptors.filter((entry) => entry !== gone);
+    };
+    without(descriptor);
+    if (!wasWinner) return true;
 
+    const holder = stack.active;
+    const failures: unknown[] = [];
     try {
       await descriptor.onDeactivate?.(context ?? {});
-    } finally {
-      if (nextActive && this.getActive(descriptor.id) === nextActive) {
-        await nextActive.onActivate?.(context ?? {});
+    } catch (error) {
+      failures.push(error);
+    }
+
+    // A registration that completed during a hook holds the id by now, and ran its own hooks.
+    while (stack.active === holder) {
+      const next = this.computeActive(stack);
+      try {
+        await next?.onActivate?.(context ?? {});
+        if (stack.active === holder) stack.active = next;
+        break;
+      } catch (error) {
+        failures.push(error);
+        without(next!);
       }
     }
+    if (stack.descriptors.length === 0 && this.stacks.get(descriptor.id) === stack) {
+      this.stacks.delete(descriptor.id);
+    }
+    if (failures.length > 0) throw failures[0];
+    return true;
   }
 
   /**
