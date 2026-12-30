@@ -14,7 +14,6 @@ const origins = {
   'src/api/observers.ts': 'observers',
   'src/api/runtime/approval-gate.ts': 'approval_gate',
   'src/api/runtime/spendBudget.ts': 'spend_budget',
-  'src/api/runtime/tool-emulation/loop.ts': 'tool_loop',
   'src/cognition/rag/EmbeddingManager.ts': 'embedding_manager',
   'src/core/safety/LLMProviderHealthRegistry.ts': 'provider_health',
   'src/core/llm/providers/AIModelProviderManager.ts': 'provider_manager',
@@ -65,7 +64,9 @@ it('binds a fixed component at every covered source module', async () => {
     expect(components).toContain(component);
   }
   const owners = new Set<string>([...Object.values(origins), ...Object.values(handles).map(([, origin]) => origin)]);
-  expect(components).toHaveLength(owners.size + 4);
+  // The four of the library itself, and `tool_loop`: the prompt-mode loop writes nothing of its own any more, and a host's
+  // budget may still name it.
+  expect(components).toHaveLength(owners.size + 5);
   expect(new Set(components).size).toBe(components.length);
 });
 

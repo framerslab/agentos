@@ -69,6 +69,29 @@ it('toolMode:auto falls back to the shim when the native call rejects tool use',
   expect(hoisted.generateCompletion.mock.calls[1][2]?.tools).toBeUndefined();
 });
 
+it('a call whose provider refuses native tools after a native round counts on from it, and keeps its record', async () => {
+  const native = { id: 'c1', type: 'function', function: { name: 'recall', arguments: '{}' } };
+  hoisted.generateCompletion
+    .mockResolvedValueOnce({ modelId: 'uncensored-x', usage: { totalTokens: 5 }, choices: [{ message: { role: 'assistant', content: null, tool_calls: [native] }, finishReason: 'tool_calls' }] })
+    .mockRejectedValueOnce(new Error('No endpoints found that support tool use. Try disabling tools.'))
+    .mockResolvedValueOnce(okStep('<tool_call>{"name":"recall","arguments":{}}</tool_call>'))
+    .mockResolvedValueOnce(okStep('You went to the beach.'));
+
+  const asked: Array<{ step: number; id: string }> = [];
+  const result = await generateText({
+    model: 'openai:uncensored-x', prompt: 'where did I go?', tools: [recall] as any, maxSteps: 5,
+    onBeforeToolExecution: async (info) => {
+      asked.push({ step: info.step, id: info.id });
+      return info;
+    },
+  });
+
+  expect(result.text).toBe('You went to the beach.');
+  expect(result.toolCalls).toHaveLength(2);
+  expect(asked.map(({ step }) => step)).toEqual([0, 1]);
+  expect(asked[1].id).not.toBe(asked[0].id);
+});
+
 it("toolMode:prompt: the call's usage event carries the account its budget names", async () => {
   hoisted.generateCompletion.mockResolvedValueOnce(okStep('You went to the beach.'));
   const events: LlmUsageEvent[] = [];

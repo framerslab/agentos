@@ -215,12 +215,14 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
     // masked or not.
     const error = typeof returned.error === 'string' ? mask.error(returned.error) : returned.error;
     const output = mask.value(returned.output);
-    record.result = output;
     // A failure with no reason, or a blank one, still reads as a failure.
     record.error = returned.success ? undefined : (error || 'Tool execution failed.');
     const turn = turnJson(output, returned.success ? (error ?? '') : { error: record.error }, returned.output);
     const sent = asJson(returned.success ? mask.output(turn) : mask.error(turn), turn);
-    return outcome(sent, sent === turn ? (output ?? { error: record.error ?? error }) : JSON.parse(sent));
+    const told = sent === turn ? output : JSON.parse(sent);
+    // The record holds the output as it was told, never one that could not be written.
+    record.result = output == null ? output : told;
+    return outcome(sent, told ?? { error: record.error ?? error });
   } catch (err) {
     return failed(mask.error((err as { message?: string } | undefined)?.message ?? String(err)));
   }

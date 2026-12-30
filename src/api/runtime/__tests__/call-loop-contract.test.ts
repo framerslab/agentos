@@ -398,8 +398,11 @@ describe('a tool call in prompt tool mode, from generateText() and from streamTe
 
     expect(responses.slice(0, CALLS.length)).toEqual(CALLS.map(([name, read]) => ({ name, ...read })));
     // Each call of the round has an id of its own, which the hook is told and the tool reads in its context.
-    expect(asked).toEqual([['works', 'call_1_0'], ['says_nothing', 'call_1_1'], ['fails', 'call_1_2'], ['fails_silently', 'call_1_3'], ['fails_with_details', 'call_1_4'], ['not_wanted', 'call_1_5'], ['reads_context', 'call_1_7']]);
-    expect(responses.at(-1)).toEqual({ name: 'reads_context', output: { id: 'call_1_7', source, step: 0 } });
+    expect(asked.map(([name]) => name)).toEqual(['works', 'says_nothing', 'fails', 'fails_silently', 'fails_with_details', 'not_wanted', 'reads_context']);
+    expect(new Set(asked.map(([, id]) => id)).size).toBe(asked.length);
+    const id = asked.at(-1)?.[1];
+    expect(id).toMatch(/^call_./);
+    expect(responses.at(-1)).toEqual({ name: 'reads_context', output: { id, source, step: 0 } });
     expect(records).toEqual([
       { name: 'works', args: {}, result: { found: 3 } },
       { name: 'says_nothing', args: {} },
@@ -408,7 +411,7 @@ describe('a tool call in prompt tool mode, from generateText() and from streamTe
       { name: 'fails_with_details', args: {}, result: { reason: 'too long' }, error: 'Refused.' },
       { name: 'not_wanted', args: {}, error: 'Skipped by onBeforeToolExecution hook' },
       { name: 'missing', args: {}, error: 'Tool "missing" not found.' },
-      { name: 'reads_context', args: {}, result: { id: 'call_1_7', source, step: 0 } },
+      { name: 'reads_context', args: {}, result: { id, source, step: 0 } },
     ]);
   });
 });

@@ -61,9 +61,11 @@ export interface RunEmulatedToolLoopOptions {
  * credential of the call would otherwise send it to the provider. A success takes the output mask (the listed values
  * alone), a failure the error mask.
  */
-function toolResponse({ record, result }: ToolCallOutcome, mask: ToolTextMask): string {
+function toolResponse({ record, result, message }: ToolCallOutcome, mask: ToolTextMask): string {
   if (record.error === undefined) {
-    return mask.output(`<tool_response>${JSON.stringify({ name: record.name, output: record.result ?? null })}</tool_response>`);
+    // The output was written as JSON once, inside the call, where one that cannot be written fails the tool alone.
+    const output = record.result == null ? 'null' : message.content;
+    return mask.output(`<tool_response>{"name":${JSON.stringify(record.name)},"output":${output}}</tool_response>`);
   }
   const code = record.result === undefined ? (result as { reasonCode?: unknown } | null | undefined)?.reasonCode : undefined;
   const error = typeof code === 'string' && code ? `${record.error} Code: ${code}.` : record.error;
@@ -147,7 +149,7 @@ export async function runEmulatedToolLoop(
     const outcomes = await Promise.all(
       calls.map((parsed, index) =>
         toolCallOutcome({
-          toolCall: { id: `call_${runStep + 1}_${index}`, type: 'function', function: { name: parsed.name, arguments: parsed.arguments } },
+          toolCall: { id: `call_${randomUUID()}`, type: 'function', function: { name: parsed.name, arguments: parsed.arguments } },
           index,
           step: runStep,
           tools: toolMap,

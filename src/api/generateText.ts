@@ -3088,7 +3088,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
           // context, the seat's mask. The step is the call's own (a continuation's shim starts after the rounds before it).
           call: {
-            source: 'generateText', runId: helperToolRunId, opts, mask: toolMask, stepOffset,
+            source: 'generateText', runId: helperToolRunId, opts, mask: toolMask,
+            stepOffset: stepOffset + (toolProgress.completedToolRounds?.steps ?? 0),
             onExecute: () => {
               toolProgress.shimRanTool = true;
             },
@@ -3140,6 +3141,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // An abort during the shim's last tool round ends the call here, once
         // the round has run, instead of returning the round as the result.
         opts.abortSignal?.throwIfAborted();
+        // Native rounds that ran before the provider refused native tools belong to the call too.
+        const shimToolCalls = [...allToolCalls, ...loopResult.toolCalls];
         const shimUsage: TokenUsage = { ...totalUsage };
         metricUsage = shimUsage;
         // Dual-emit the same root-span attribute pairs as the native
@@ -3156,7 +3159,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         span?.setAttribute('agentos.api.finish_reason', shimRecordedReason);
         if (shimRecordedRefused) span?.setAttribute('agentos.api.refused', true);
         if (shimGuardEnd === 'blocked') span?.setAttribute('agentos.api.guard_blocked', true);
-        span?.setAttribute('agentos.api.tool_calls', loopResult.toolCalls.length);
+        span?.setAttribute('agentos.api.tool_calls', shimToolCalls.length);
         attachUsageAttributes(span, shimUsage);
         attachGenAiAttributes(span, { providerName: resolved.providerId, operationName: 'chat', requestModel: resolved.modelId, responseModel: lastResponseModelId, usage: shimUsage, ...(opts.serviceTier !== undefined ? { requestServiceTier: opts.serviceTier } : {}), ...(lastServiceTier !== undefined ? { responseServiceTier: lastServiceTier } : {}) });
         fireLlmUsageObserver({
@@ -3182,7 +3185,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           ...(lastServiceTier !== undefined ? { serviceTier: lastServiceTier } : {}),
           text: loopResult.text,
           usage: shimUsage,
-          toolCalls: loopResult.toolCalls,
+          toolCalls: shimToolCalls,
           finishReason: shimFinishReason,
           // The model's refusal message, a whole one or the piece the output cap cut off.
           ...(loopResult.refusal !== undefined ? { refusal: loopResult.refusal } : {}),

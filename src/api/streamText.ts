@@ -514,6 +514,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
   const parts: StreamPart[] = [];
   const allToolCalls: ToolCallRecord[] = [];
+  // The native tool rounds that have run: a prompt-mode loop that takes over counts on from them.
+  let completedSteps = 0;
   // Wall-clock of the FIRST StreamPart handed to the consumer (text or
   // tool-call alike), stamped by the timing wrapper around `runStream`
   // below. Read by the usage-observer fire in runStream's finally to
@@ -834,7 +836,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
           // context, the seat's mask.
           call: {
-            source: 'streamText', runId: helperToolRunId, opts, mask: toolMask,
+            source: 'streamText', runId: helperToolRunId, opts, mask: toolMask, stepOffset: completedSteps,
             onExecute: () => {
               shimRanTool = true;
             },
@@ -902,7 +904,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           finalRefusal = loopResult.refusal;
           lastStepFinishReason = loopResult.cut ? 'length' : 'stop';
         }
-        const shimToolCalls: ToolCallRecord[] = loopResult.toolCalls;
+        // Native rounds that ran before the provider refused native tools belong to the call too.
+        const shimToolCalls: ToolCallRecord[] = [...allToolCalls, ...loopResult.toolCalls];
         if (loopResult.text) {
           const part: StreamPart = { type: 'text', text: loopResult.text };
           parts.push(part);
@@ -1249,6 +1252,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           messages.push(message as any);
           allToolCalls.push(record);
         }
+        completedSteps = step + 1;
       }
       } catch (loopErr) {
         // 'auto' reactive fallback: if the provider rejected native tool-use
