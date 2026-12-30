@@ -684,6 +684,33 @@ describe('ExtensionManager', () => {
       ]);
     });
 
+    it('does not announce a removed descriptor that only keeps the id until another pack has started', async () => {
+      let started!: () => void;
+      const starting = new Promise<void>((resolve) => { started = resolve; });
+      let fail!: () => void;
+      const failing = new Promise<void>((_resolve, reject) => { fail = () => reject(new Error('failed')); });
+      const told: Array<[string, unknown]> = [];
+      manager.on((event) => {
+        if ('descriptor' in event && event.descriptor.id === 'report') told.push([event.type, event.descriptor.payload]);
+      });
+      const first = createTestDescriptor('report', 'workflow');
+      const second = { ...createTestDescriptor('report', 'workflow'), onActivate: () => starting };
+
+      const broken = manager.loadPackFromFactory(createTestPack('one', [first, { ...createTestDescriptor('last'), onActivate: () => failing }]));
+      await vi.waitFor(() => expect(told).toHaveLength(1));
+      const other = manager.loadPackFromFactory(createTestPack('two', [second]));
+      fail();
+      await expect(broken).rejects.toThrow('failed');
+      started();
+      await other;
+
+      expect(told).toEqual([
+        ['descriptor:activated', first.payload],
+        ['descriptor:deactivated', first.payload],
+        ['descriptor:activated', second.payload],
+      ]);
+    });
+
     it('does not list a guard that failed to come back after its replacement failed', async () => {
       const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('did not come back'));
       await manager.loadPackFromFactory(createTestPack('original', [{ ...createTestDescriptor('pii', 'guardrail'), onActivate }]));

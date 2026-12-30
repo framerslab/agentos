@@ -1,13 +1,13 @@
 import type { ExtensionDescriptor, ExtensionLifecycleContext, ExtensionSourceMetadata } from './types';
 import type { ISharedServiceRegistry } from './ISharedServiceRegistry';
 
-/** Where to get a pack. A factory can return `null` to skip an optional pack. */
+/** Where to get a pack. On the full runtime (`AgentOS`) a factory can return `null` to skip an optional pack. `gmi()` runs with every pack it lists. */
 export type ExtensionPackResolver =
   | { package: string; version?: string }
   | { module: string }
   | { factory: () => Promise<ExtensionPack | null> | ExtensionPack | null };
 
-/** A pack resolver and its startup and registration settings. Packs are optional by default. */
+/** A pack resolver and its startup and registration settings. On the full runtime packs are optional by default. */
 export type ExtensionPackManifestEntry = ExtensionPackResolver & {
   /**
    * Priority applied to descriptors emitted by this pack unless they override it individually.
@@ -18,8 +18,9 @@ export type ExtensionPackManifestEntry = ExtensionPackResolver & {
    */
   enabled?: boolean;
   /**
-   * When true, AgentOS refuses to start if this enabled pack fails to load or
-   * cannot be resolved, including when its factory returns null.
+   * When true, AgentOS refuses to start if this enabled pack fails to load,
+   * cannot be resolved (a factory that returns null included), or leaves an
+   * item out because a secret it needs is missing.
    */
   required?: boolean;
   /**

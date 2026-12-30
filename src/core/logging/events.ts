@@ -70,11 +70,12 @@ export const AGENTOS_EVENTS = {
     dateTool: { enum: ['on', 'off'] },
   },
   // One manifest entry failed to load. A scoped package name omits its leading @ to fit a path.
-  'runtime.pack_load_failed': { pack: 'path', reason: { enum: ['failed', 'unresolved'] }, type: 'word', code: 'word' },
+  // `entry` is its place in the manifest, from 0: a name that could be a credential is written as `unknown`.
+  'runtime.pack_load_failed': { pack: 'path', entry: 'int', reason: { enum: ['failed', 'unresolved', 'missing_secret'] }, type: 'word', code: 'word' },
   // A loaded provenance pack left storage unwrapped. Include listed fields if applying the hooks threw.
   'runtime.provenance_hooks_missing': { type: 'word', code: 'word' },
   // Rollback or shutdown continues after a cleanup hook throws.
-  'extension.cleanup_failed': { stage: { enum: ['descriptor', 'registry', 'pack', 'services'] }, type: 'word', code: 'word' },
+  'extension.cleanup_failed': { stage: { enum: ['descriptor', 'registry', 'pack', 'services'] }, id: 'path', type: 'word', code: 'word' },
   // OPENAI_TTS_DEFAULT_MODEL names a model OpenAI has shut down: SpeechRuntime reads the variable as unset, and
   // openai-realtime speaks the calls that name no model. Written once a runtime.
   'speech.default_model_shut_down': { variable: { enum: ['OPENAI_TTS_DEFAULT_MODEL'] }, model: 'word' },

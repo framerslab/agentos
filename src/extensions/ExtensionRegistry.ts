@@ -4,7 +4,7 @@ import type {
   ExtensionLifecycleContext,
   ExtensionKind,
 } from './types';
-import { listedErrorFields } from '../core/logging/events';
+import { listedErrorFields, safePath } from '../core/logging/events';
 import { moduleLogger } from '../core/logging/loggerFactory';
 
 const log = moduleLogger('extensions', 'library');
@@ -16,6 +16,8 @@ interface DescriptorStackEntry<TPayload> {
   descriptors: ActiveExtensionDescriptor<TPayload>[];
   nextStackIndex: number;
   active?: ActiveExtensionDescriptor<TPayload>;
+  /** Registrations whose own hooks are running. Each settles the id itself when they are done. */
+  starting: Set<ActiveExtensionDescriptor<TPayload>>;
 }
 
 /**
@@ -84,14 +86,17 @@ export class ExtensionRegistry<TPayload = unknown> {
     };
 
     const nextActive = this.computeActive(stack);
-    if (prevActive !== nextActive) {
+    if (nextActive && prevActive !== nextActive) {
+      stack.starting.add(nextActive);
       try {
         await prevActive?.onDeactivate?.(context ?? {});
-        await nextActive?.onActivate?.(context ?? {});
+        await nextActive.onActivate?.(context ?? {});
+        stack.starting.delete(nextActive);
       } catch (error) {
+        stack.starting.delete(nextActive);
         // The caller has no undo handle yet. It gets the original hook failure; one during the undo is logged.
         await undo().catch((undoError) => {
-          log.warn('extension.cleanup_failed', { stage: 'descriptor', ...listedErrorFields(undoError) });
+          log.warn('extension.cleanup_failed', { stage: 'descriptor', id: safePath(descriptor.id), ...listedErrorFields(undoError) });
         });
         throw error;
       }
@@ -158,6 +163,8 @@ export class ExtensionRegistry<TPayload = unknown> {
     // A registration that completed during a hook holds the id by now, and ran its own hooks. A cleared stack is nobody's.
     while (stack.active === holder && this.stacks.get(descriptor.id) === stack) {
       const next = this.computeActive(stack);
+      // One that is still in its own registration's hooks is not started a second time.
+      if (next && stack.starting.has(next)) break;
       try {
         await next?.onActivate?.(context ?? {});
       } catch (error) {
@@ -218,7 +225,8 @@ export class ExtensionRegistry<TPayload = unknown> {
    */
   public async clear(context?: ExtensionLifecycleContext): Promise<void> {
     const failures: unknown[] = [];
-    for (const id of [...this.stacks.keys()]) {
+    // The live map: what a hook registers meanwhile is stopped too.
+    for (const id of this.stacks.keys()) {
       try {
         await this.removeStack(id, context);
       } catch (error) {
@@ -234,7 +242,7 @@ export class ExtensionRegistry<TPayload = unknown> {
     if (existing) {
       return existing;
     }
-    const entry: DescriptorStackEntry<TPayload> = { descriptors: [], nextStackIndex: 0 };
+    const entry: DescriptorStackEntry<TPayload> = { descriptors: [], nextStackIndex: 0, starting: new Set() };
     this.stacks.set(id, entry);
     return entry;
   }

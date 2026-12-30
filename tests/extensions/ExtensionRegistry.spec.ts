@@ -218,6 +218,33 @@ describe('ExtensionRegistry', () => {
       expect(registry.listHistory('test-tool')).toHaveLength(1);
     });
 
+    it('leaves a registration that is still starting to settle the id itself', async () => {
+      const gate = () => {
+        let open!: () => void;
+        const opened = new Promise<void>((resolve) => { open = resolve; });
+        return { open, opened };
+      };
+      const stop = gate();
+      const start = gate();
+      const onDeactivate = vi.fn().mockReturnValueOnce(stop.opened).mockResolvedValue(undefined);
+      await registry.register(createTestDescriptor('test-tool', undefined, { onDeactivate }));
+      const onActivate = vi.fn().mockReturnValue(start.opened);
+      const newer = createTestDescriptor('test-tool', undefined, { onActivate });
+
+      const removal = registry.unregister('test-tool');
+      const registration = registry.register(newer);
+      await vi.waitFor(() => expect(onActivate).toHaveBeenCalledTimes(1));
+      stop.open();
+      expect(await removal).toBe(true);
+      start.open();
+      await registration;
+
+      expect(onActivate).toHaveBeenCalledTimes(1);
+      expect(registry.getActive('test-tool')?.payload).toBe(newer.payload);
+      expect(await registry.unregister('test-tool')).toBe(true);
+      expect(registry.listHistory('test-tool')).toEqual([]);
+    });
+
     it('gives the id to nobody who was removed while it came back', async () => {
       let comeBack!: () => void;
       const held = new Promise<void>((resolve) => {
@@ -354,6 +381,18 @@ describe('ExtensionRegistry', () => {
       expect(registry.listActive()).toEqual([]);
       expect(registry.getActive('tool1')).toBeUndefined();
       expect(registry.getActive('tool2')).toBeUndefined();
+    });
+
+    it('stops what a hook registers meanwhile, too', async () => {
+      const onDeactivate = vi.fn();
+      await registry.register(createTestDescriptor('first', undefined, {
+        onDeactivate: () => registry.register(createTestDescriptor('late', undefined, { onDeactivate })),
+      }));
+
+      await registry.clear();
+
+      expect(onDeactivate).toHaveBeenCalledTimes(1);
+      expect(registry.listActive()).toEqual([]);
     });
 
     it('runs every onDeactivate when one of them throws, and throws the first failure', async () => {

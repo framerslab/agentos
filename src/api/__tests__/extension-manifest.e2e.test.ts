@@ -61,7 +61,7 @@ describe('extension packs at startup', () => {
     ]);
 
     expect(log.error.mock.calls).toEqual([['runtime.pack_load_failed', {
-      pack: 'audit', reason: 'failed', type: 'TypeError', code: 'ECONNRESET',
+      pack: 'audit', entry: 1, reason: 'failed', type: 'TypeError', code: 'ECONNRESET',
     }]]);
     expect(await os.getToolOrchestrator().getTool(tool.name)).toBe(tool);
     expect(os.getExtensionManager().getRegistry('guardrail').getActive('pii')).toBeDefined();
@@ -93,8 +93,8 @@ describe('extension packs at startup', () => {
       { identifier: 'private words', factory: () => { throw unlisted; } },
     ], supplied);
     expect(supplied.error.mock.calls).toEqual([
-      ['runtime.pack_load_failed', { pack: 'missing', reason: 'unresolved', type: 'Error', code: 'unknown' }],
-      ['runtime.pack_load_failed', { pack: 'unknown', reason: 'failed', type: 'unknown', code: 'unknown' }],
+      ['runtime.pack_load_failed', { pack: 'missing', entry: 0, reason: 'unresolved', type: 'Error', code: 'unknown' }],
+      ['runtime.pack_load_failed', { pack: 'unknown', entry: 1, reason: 'failed', type: 'unknown', code: 'unknown' }],
     ]);
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -104,6 +104,40 @@ describe('extension packs at startup', () => {
       message: "Required extension pack 'missing-pack.mjs' did not load.",
     });
     expect(log.error.mock.calls.map(([, fields]) => fields?.pack)).toEqual(['missing-pack.mjs']);
+  });
+
+  it('refuses a required pack that left an item out for want of a key, and runs with an optional one', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const search = { identifier: 'search', factory: () => ({
+      name: 'search',
+      descriptors: [{ kind: 'tool', id: 'webSearch', payload: createCurrentDateTimeTool(), requiredSecrets: [{ id: 'manifest.test.key' }] }],
+    }) };
+
+    await expect(start([{ ...search, required: true }])).rejects.toMatchObject({
+      message: expect.stringContaining('search'), cause: { message: 'The extension pack needs manifest.test.key.' },
+    });
+    expect(log.error.mock.calls).toEqual([['runtime.pack_load_failed', { pack: 'search', entry: 0, reason: 'missing_secret', type: 'Error', code: 'unknown' }]]);
+
+    log.error.mockClear();
+    await start([search]);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it("takes a failed pack's workflow out of the workflow engine", async () => {
+    const os = await start([]);
+    const workflow = { id: 'weekly-report', displayName: 'Weekly report', tasks: [] };
+    const listed = () => os.listWorkflowDefinitions().map((definition) => definition.id);
+    let seen: string[] = [];
+    await expect(os.getExtensionManager().loadPackFromFactory({
+      name: 'reports',
+      descriptors: [
+        { kind: 'workflow', id: 'weekly-report', payload: { definition: workflow } },
+        { kind: 'tool', id: 'broken', payload: {}, onActivate: () => { seen = listed(); throw cause; } },
+      ],
+    })).rejects.toBe(cause);
+
+    expect(seen).toContain('weekly-report');
+    expect(listed()).not.toContain('weekly-report');
   });
 
   it('shuts down the packs that did start when a required guardrail is missing', async () => {

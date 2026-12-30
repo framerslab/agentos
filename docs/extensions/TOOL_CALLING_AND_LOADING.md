@@ -61,9 +61,9 @@ AgentOS supports three ways to resolve a pack entry:
 2. `package`: dynamic `import()` of an npm package exporting `createExtensionPack()`
 3. `module`: dynamic `import()` of a local module path exporting `createExtensionPack()`
 
-Packs are optional by default. If an entry fails to load or cannot be resolved, `AgentOS.initialize()` logs one `runtime.pack_load_failed` error and continues. The line includes the pack name and the error's [listed type and code](../observability/LOGGING.md#errors-in-a-line). Give an inline factory an `identifier` so the error can name the pack even if the factory throws. An optional factory can return `null` to skip the pack quietly.
+Packs are optional by default. If an entry fails to load or cannot be resolved, `AgentOS.initialize()` logs one `runtime.pack_load_failed` error and continues. The line includes the pack's name, its place in the manifest (from 0) and the error's [listed type and code](../observability/LOGGING.md#errors-in-a-line). A name that could be a credential (20 letters and digits in a row) is written as `unknown`. Give an inline factory an `identifier` so the error can name the pack even if the factory throws. An optional factory can return `null` to skip the pack quietly.
 
-Set `required: true` on any of the three entry types to stop startup if the pack cannot load, including when its factory returns `null`. Both `AgentOS.create()` and `initialize()` reject with an error that names the first required pack that failed. Its `cause` holds the original error or explains that the pack could not be resolved. Disabled entries and packs already loaded are skipped.
+Set `required: true` on any of the three entry types to stop startup if the pack cannot load, including when its factory returns `null` or when it leaves an item out because a secret it needs is missing. Both `AgentOS.create()` and `initialize()` reject with an error that names the first required pack that failed. Its `cause` holds the original error or explains that the pack could not be resolved. Disabled entries and packs already loaded are skipped.
 
 `ExtensionManager.loadManifest()` returns one result per entry in manifest order, including skips. If a descriptor fails to register, the manager removes that pack's registrations and reactivates any descriptors they replaced.
 

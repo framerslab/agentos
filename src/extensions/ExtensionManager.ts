@@ -36,7 +36,7 @@ import {
   EXTENSION_KIND_WAKE_WORD_PROVIDER,
 } from './types';
 import { getSecretDefinition } from '../core/config/extensionSecrets';
-import { listedErrorFields } from '../core/logging/events';
+import { listedErrorFields, safePath } from '../core/logging/events';
 import { moduleLogger } from '../core/logging/loggerFactory';
 import { EXTENSION_KIND_STREAMING_STT, EXTENSION_KIND_STREAMING_TTS, EXTENSION_KIND_VAD_SESSION, EXTENSION_KIND_AUDIO_ENDPOINT } from './types.js';
 import { isScopedVoiceAdapter, type ScopedVoiceAdapter } from '../io/speech/VoiceAdapter.js';
@@ -66,7 +66,11 @@ interface ExtensionManagerOptions {
 
 /** The result of loading one entry. A factory returning null is distinct from a missing resolver. */
 export type ExtensionPackLoadResult =
-  | { loaded: true; key: string; pack: { name: string; version?: string; identifier?: string } }
+  | {
+      loaded: true; key: string; pack: { name: string; version?: string; identifier?: string };
+      /** The ids of secrets the pack needs and does not have. The items that need them are not registered. */
+      missingSecrets?: string[];
+    }
   | { loaded: false; skipped: true; reason: 'disabled' | 'already_loaded'; key?: string }
   | { loaded: false; skipped: true; reason: 'unresolved'; key?: string; sourceName: string; factoryReturnedNull: boolean }
   | { loaded: false; skipped: false; reason: 'failed'; key?: string; error: Error; sourceName: string };
@@ -206,7 +210,7 @@ export class ExtensionManager {
         return { loaded: false, skipped: true, reason: 'already_loaded', key };
       }
 
-      await this.registerPack(pack, entry, lifecycleContext);
+      const missingSecrets = await this.registerPack(pack, entry, lifecycleContext);
 
       if (key) {
         this.loadedPackKeys.add(key);
@@ -235,6 +239,7 @@ export class ExtensionManager {
         loaded: true,
         key: key ?? pack.name,
         pack: { name: pack.name, version: pack.version ?? undefined, identifier: entry.identifier ?? undefined },
+        ...(missingSecrets.length > 0 ? { missingSecrets } : {}),
       };
     } catch (error) {
       sourceName ||= 'inline-pack';
@@ -459,12 +464,15 @@ export class ExtensionManager {
     );
   }
 
-  /** Activates a pack and rolls back its registrations in reverse order if any descriptor fails. */
+  /**
+   * Activates a pack and rolls back its registrations in reverse order if any descriptor fails.
+   * @returns The ids of the secrets that were missing for items it left out.
+   */
   private async registerPack(
     pack: ExtensionPack,
     entry: ExtensionPackManifestEntry,
     lifecycleContext?: ExtensionLifecycleContext,
-  ): Promise<void> {
+  ): Promise<string[]> {
     const enrichedLifecycleContext = this.enrichLifecycleContext(lifecycleContext);
 
     await pack.onActivate?.(enrichedLifecycleContext);
@@ -483,18 +491,16 @@ export class ExtensionManager {
     };
 
     const registrations: Array<() => Promise<void>> = [];
+    const missingSecrets = new Set<string>();
     try {
       for (const descriptor of pack.descriptors) {
-        await this.registerDescriptor(descriptor, ctx, registrations, lifecycleContext);
+        for (const id of await this.registerDescriptor(descriptor, ctx, registrations, lifecycleContext)) missingSecrets.add(id);
       }
       this.loadedPacks.push(pack);
+      return [...missingSecrets];
     } catch (err) {
       // A broken cleanup hook must not strand other entries or mask the load error.
-      for (const undo of registrations.reverse()) {
-        await undo().catch((error) => {
-          log.warn('extension.cleanup_failed', { stage: 'descriptor', ...listedErrorFields(error) });
-        });
-      }
+      for (const undo of registrations.reverse()) await undo();
       try {
         await pack.onDeactivate?.(enrichedLifecycleContext);
       } catch (error) {
@@ -504,19 +510,22 @@ export class ExtensionManager {
     }
   }
 
-  /** Records how to remove a registered descriptor before notifying listeners. Skips add no cleanup. */
+  /**
+   * Records how to remove a registered descriptor before notifying listeners. Skips add no cleanup.
+   * @returns The ids of the secrets it was left out for, none when it was registered.
+   */
   private async registerDescriptor(
     descriptor: ExtensionDescriptor,
     ctx: ExtensionPackContext,
     registrations: Array<() => Promise<void>>,
     lifecycleContext?: ExtensionLifecycleContext,
-  ): Promise<void> {
+  ): Promise<string[]> {
     const override = this.resolveOverride(descriptor.kind, descriptor.id);
     if (override?.enabled === false) {
       ctx.logger?.info?.(
         `ExtensionManager: Skipping descriptor '${descriptor.id}' (${descriptor.kind}) due to override`,
       );
-      return;
+      return [];
     }
 
     if (descriptor.requiredSecrets?.length) {
@@ -528,7 +537,7 @@ export class ExtensionManager {
             .map((req) => req.id)
             .join(', ')}`,
         );
-        return;
+        return blocking.map((req) => req.id);
       }
     }
 
@@ -544,14 +553,17 @@ export class ExtensionManager {
     registrations.push(async () => {
       try {
         await undo();
-      } finally {
-        // A listener that took the descriptor in (the workflow engine) drops it, and takes back the one that holds the id now.
-        tell('descriptor:deactivated', payloadDescriptor);
-        const holder = registry.getActive(descriptor.id);
-        if (holder) tell('descriptor:activated', holder);
+      } catch (error) {
+        log.warn('extension.cleanup_failed', { stage: 'descriptor', id: safePath(descriptor.id), ...listedErrorFields(error) });
       }
+      // A listener that took the descriptor in (the workflow engine) drops it, and takes back the one that holds the id
+      // now. One that is only keeping the id until another registration is done is not in the registry any more.
+      tell('descriptor:deactivated', payloadDescriptor);
+      const holder = registry.getActive(descriptor.id);
+      if (holder && registry.listHistory(descriptor.id).includes(holder)) tell('descriptor:activated', holder);
     });
     tell('descriptor:activated', payloadDescriptor);
+    return [];
   }
 
   private enrichLifecycleContext(

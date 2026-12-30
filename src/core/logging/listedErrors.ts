@@ -71,9 +71,9 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'SFXNotSupportedError', 'VoiceStoreConflict',
 ]);
 
-/** Every literal code the library's own source gives an error, in upper or lower case, and Node.js's network codes. */
+/** Every literal code the library's own source gives an error, in upper or lower case, and Node.js's codes for the network and for a module that is not there. */
 export const LISTED_ERROR_CODES: ReadonlySet<string> = closedList([
-  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ABORT_ERR',
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ABORT_ERR', 'ERR_MODULE_NOT_FOUND',
   'GUARDRAIL_BLOCKED', 'GUARDRAIL_HELD', 'GUARDRAIL_UNAVAILABLE',
   'AGENT_CONFIG_INVALID', 'AGENT_NOT_INITIALIZED', 'AGENT_OPTION_UNSUPPORTED', 'ALL_KEYS_FAILED', 'ALREADY_EXISTS', 'API_CLIENT_ERROR',
   'API_ERROR', 'API_KEY_MISSING', 'API_REQUEST_FAILED', 'API_RESPONSE_MALFORMED', 'API_SERVER_ERROR',

@@ -1179,16 +1179,29 @@ export class AgentOS implements IAgentOS {
     const extensionLifecycleContext: ExtensionLifecycleContext = { logger: this.logger };
     const packResults = await this.extensionManager.loadManifest(extensionLifecycleContext);
     let requiredFailure: AgentOSServiceError | undefined;
-    for (const result of packResults) {
-      if (result.loaded || (result.reason !== 'failed' && result.reason !== 'unresolved')) continue;
-      // A factory's null says "not here", which an optional pack may do quietly. A required one may not.
-      if (result.reason === 'unresolved' && result.factoryReturnedNull && !result.required) continue;
-
-      const name = result.identifier || packLabel(result.sourceName);
-      const cause = result.reason === 'failed' ? result.error : new Error('The extension pack could not be resolved.');
+    for (const [entry, result] of packResults.entries()) {
+      let name: string;
+      let reason: 'failed' | 'unresolved' | 'missing_secret';
+      let cause: Error;
+      if (result.loaded) {
+        // A pack that left an item out for want of a key is there, but not all of it. The manager warned of each item.
+        if (!result.missingSecrets || !result.required) continue;
+        name = result.identifier || result.pack.name;
+        reason = 'missing_secret';
+        cause = new Error(`The extension pack needs ${result.missingSecrets.join(', ')}.`);
+      } else if (result.reason === 'failed' || result.reason === 'unresolved') {
+        // A factory's null says "not here", which an optional pack may do quietly. A required one may not.
+        if (result.reason === 'unresolved' && result.factoryReturnedNull && !result.required) continue;
+        name = result.identifier || packLabel(result.sourceName);
+        reason = result.reason;
+        cause = result.reason === 'failed' ? result.error : new Error('The extension pack could not be resolved.');
+      } else {
+        continue;
+      }
       this.packLog.error('runtime.pack_load_failed', {
         pack: safePath(name.replace(/^@/, '')),
-        reason: result.reason,
+        entry,
+        reason,
         ...listedErrorFields(cause),
       });
       if (result.required && !requiredFailure) {
@@ -1202,7 +1215,7 @@ export class AgentOS implements IAgentOS {
       }
     }
     if (requiredFailure) {
-      await this.extensionManager.shutdown(extensionLifecycleContext);
+      await this.closePacks(extensionLifecycleContext);
       throw requiredFailure;
     }
     await this.registerConfigGuardrailService(extensionLifecycleContext);
@@ -1210,7 +1223,7 @@ export class AgentOS implements IAgentOS {
       try {
         assertRequiredGuardrails(this.listActiveGuardrails(), this.config.requiredGuardrails);
       } catch (error) {
-        await this.extensionManager.shutdown(extensionLifecycleContext);
+        await this.closePacks(extensionLifecycleContext);
         throw AgentOSServiceError.wrap(error, GMIErrorCode.CONFIGURATION_ERROR, 'A required guardrail is missing.', 'AgentOS.initialize');
       }
     }
@@ -1728,6 +1741,15 @@ export class AgentOS implements IAgentOS {
         context
       );
     }
+  }
+
+  /** Closes what the packs opened before a start is refused. A pack that never finishes closing holds the refusal ten seconds at most. */
+  private async closePacks(context: ExtensionLifecycleContext): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 10_000);
+    });
+    await Promise.race([this.extensionManager.shutdown(context), bound]).finally(() => clearTimeout(timer));
   }
 
   /** Every active guard with the id a required guard is named by: its own `id`, else its descriptor's. */
