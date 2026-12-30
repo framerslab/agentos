@@ -6,7 +6,8 @@
  * Invariants enforced by provider layer (see IProvider.ts):
  *  - `responseTextDelta` values are append-only fragments of assistant text.
  *  - `toolCallsDeltas` supply incremental JSON argument substrings via `arguments_delta` per choice index.
- *  - Exactly one chunk per stream has `isFinal: true` (terminal chunk; may contain error and usage).
+ *  - A stream ends on a chunk with `isFinal: true` (terminal chunk; may contain error and usage). A Chat Completions
+ *    stream can mark two: the one that ends the answer, and one after it that reports the usage alone.
  *
  * This module centralizes reconstruction logic so UI code, tests, and higher-level orchestration
  * avoid duplicating fragile merge routines.
@@ -44,6 +45,18 @@ interface ReconstructionAccumulator {
 }
 
 /**
+ * A stream's final chunk, once `next` has come after `first`. A chunk that reports the usage alone completes the one
+ * that ended the answer, and does not take its finish reason away.
+ */
+function finalChunkOf(first: ModelCompletionResponse | undefined, next: ModelCompletionResponse): ModelCompletionResponse {
+  if (!first) return next;
+  const ending = next.error || next.choices?.length ? next : first;
+  const usage = next.usage ?? first.usage;
+  const serviceTier = next.serviceTier ?? first.serviceTier;
+  return { ...ending, ...(usage ? { usage } : {}), ...(serviceTier !== undefined ? { serviceTier } : {}) };
+}
+
+/**
  * Incrementally applies a streaming chunk to the accumulator.
  * @param acc Current accumulator.
  * @param chunk Incoming streaming `ModelCompletionResponse` piece.
@@ -60,7 +73,7 @@ function applyChunk(acc: ReconstructionAccumulator, chunk: ModelCompletionRespon
       acc.toolBuffers[d.index] = buf;
     }
   }
-  if (chunk.isFinal) acc.finalChunk = chunk;
+  if (chunk.isFinal) acc.finalChunk = finalChunkOf(acc.finalChunk, chunk);
 }
 
 /**
