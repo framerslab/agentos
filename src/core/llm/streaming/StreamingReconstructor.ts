@@ -52,7 +52,8 @@ function finalChunkOf(first: ModelCompletionResponse | undefined, next: ModelCom
   if (!first) return next;
   const ending = next.error || next.choices?.length ? next : first;
   const usage = next.usage ?? first.usage;
-  return { ...ending, ...(usage ? { usage } : {}) };
+  const serviceTier = next.serviceTier ?? first.serviceTier;
+  return { ...ending, ...(usage ? { usage } : {}), ...(serviceTier !== undefined ? { serviceTier } : {}) };
 }
 
 /**

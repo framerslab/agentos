@@ -10,6 +10,7 @@ function makeChunk(partial: Partial<ModelCompletionResponse>): ModelCompletionRe
     modelId: partial.modelId || 'test-model',
     choices: partial.choices || [{ index: 0, message: { role: 'assistant', content: null } as ChatMessage, finishReason: null }],
     usage: partial.usage,
+    serviceTier: partial.serviceTier,
     error: partial.error,
     responseTextDelta: partial.responseTextDelta,
     toolCallsDeltas: partial.toolCallsDeltas,
@@ -35,13 +36,14 @@ describe('StreamingReconstructor', () => {
 
   it('keeps the finish reason when the usage comes on a chunk of its own after it', () => {
     const ending = makeChunk({ isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: null } as ChatMessage, finishReason: 'length' }] });
-    const usage = makeChunk({ isFinal: true, choices: [], usage: { totalTokens: 7 } });
+    const usage = makeChunk({ isFinal: true, choices: [], usage: { totalTokens: 7 }, serviceTier: 'default' });
 
     for (const order of [[ending, usage], [usage, ending]]) {
       const r = new StreamingReconstructor();
       order.forEach((chunk) => r.push(chunk));
       expect(r.getFinalChunk()?.choices[0]?.finishReason).toBe('length');
       expect(r.getUsage()).toEqual({ totalTokens: 7 });
+      expect(r.getFinalChunk()?.serviceTier).toBe('default');
     }
   });
 
