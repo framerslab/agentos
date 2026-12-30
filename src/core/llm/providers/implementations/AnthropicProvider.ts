@@ -35,6 +35,7 @@ import {
 } from '../IProvider';
 import { anthropicToolResult } from '../anthropicContent';
 import { requestedModel } from '../responseModel';
+import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForAnthropic } from '../openrouter-only-params';
 import { AnthropicProviderError } from '../errors/AnthropicProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
@@ -1587,28 +1588,30 @@ export class AnthropicProvider implements IProvider {
     // An abort after message_start ends the stream with what the call used: the input and cache counts message_start
     // gave, and an estimate of the output streamed so far, since Anthropic reports the output count only on
     // message_delta. Once the final chunk has reported the counts, the abort chunk reports nothing, so none counts twice.
-    const abortChunk = (): ModelCompletionResponse =>
-      this.buildAbortChunk(
-        sentModelId,
-        messageStarted && !finalUsageReported
-          ? this.partialStreamUsage(modelId, {
-              inputTokens,
-              outputTokens: Math.max(startOutputTokens, Math.ceil(streamedOutputChars / ESTIMATED_CHARS_PER_TOKEN)),
-              cacheCreationTokens,
-              cacheReadTokens,
-              cacheCreationSplit,
-            })
-          : undefined,
-      );
+    // A stream whose body stops before message_delta reports the same.
+    const partialUsage = (): ModelUsage | undefined =>
+      messageStarted && !finalUsageReported
+        ? this.partialStreamUsage(modelId, {
+            inputTokens,
+            outputTokens: Math.max(startOutputTokens, Math.ceil(streamedOutputChars / ESTIMATED_CHARS_PER_TOKEN)),
+            cacheCreationTokens,
+            cacheReadTokens,
+            cacheCreationSplit,
+          })
+        : undefined;
+    const abortChunk = (): ModelCompletionResponse => this.buildAbortChunk(sentModelId, partialUsage());
+    // A read that failed mid-body (a dropped connection, a stall past the idle limit) ends the event loop as a body
+    // that ends there does.
+    const reading: { failure?: Error } = {};
 
     const abortHandler = () => { /* consumer checks abortSignal each iteration */ };
     abortSignal?.addEventListener('abort', abortHandler, { once: true });
 
     try {
-      for await (const rawEvent of this.parseSseStream(stream)) {
+      for await (const rawEvent of untilReadFails(this.parseSseStream(stream), reading)) {
         if (abortSignal?.aborted) {
           yield abortChunk();
-          break;
+          return;
         }
 
         let event: AnthropicStreamEvent;
@@ -1742,6 +1745,8 @@ export class AnthropicProvider implements IProvider {
             // double-counts output tokens and over-reports billing. Mirrors the
             // streamMessagesToResponse path.
             outputTokens = event.usage?.output_tokens ?? outputTokens;
+            // The message ends on the delta that names its stop reason; one without it only reports the count so far.
+            if (!event.delta.stop_reason) break;
             const stopReason = this.mapStopReason(event.delta.stop_reason);
 
             // Assemble final tool_calls array from accumulated blocks. The
@@ -1857,6 +1862,8 @@ export class AnthropicProvider implements IProvider {
             if (keyKind && streamAttempt.apiKey && this.keyPool) {
               this.keyPool.markFailed(streamAttempt.apiKey, keyKind, { at: streamAttempt.startedAt });
             }
+            // An answer that had finished keeps its ending.
+            if (finalUsageReported) return;
             yield {
               id: responseId,
               object: 'chat.completion.chunk',
@@ -1876,6 +1883,27 @@ export class AnthropicProvider implements IProvider {
           default:
             break;
         }
+      }
+
+      // The caller's signal rides on the fetch, so an abort mid-stream fails the body's read, and the stream ends with
+      // the abort chunk.
+      if (abortSignal?.aborted && (reading.failure || !finalUsageReported)) {
+        yield abortChunk();
+        return;
+      }
+      // message_delta, which carries the stop reason, never came: the body stopped before the answer did.
+      if (!finalUsageReported) {
+        const usage = partialUsage();
+        yield {
+          id: responseId,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          ...requestedModel(sentModelId),
+          choices: [],
+          error: cutStreamError('Anthropic', reading.failure?.message),
+          ...(usage ? { usage } : {}),
+          isFinal: true,
+        };
       }
     } catch (streamError: unknown) {
       // A refusal propagates as a thrown content-policy error, as

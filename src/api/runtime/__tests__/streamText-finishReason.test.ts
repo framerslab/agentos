@@ -142,6 +142,20 @@ describe('streamText finishReason', () => {
     await expect(result.finishReason).resolves.toBe('error');
   });
 
+  it("resolves 'error' when the stream stops with no final chunk, and keeps the text that came", async () => {
+    hoisted.generateCompletionStream.mockImplementationOnce(async function* () {
+      yield { ...finalTextChunk('Half an answer', null), isFinal: false, usage: undefined };
+    });
+
+    const result = streamText({ model: 'openai:gpt-4.1-mini', prompt: 'Stop.', fallbackProviders: [] });
+    const parts: Array<{ type: string }> = [];
+    for await (const part of result.fullStream) parts.push(part);
+
+    expect(parts.at(-1)).toMatchObject({ type: 'error', error: expect.objectContaining({ code: 'INVALID_RESPONSE' }) });
+    await expect(result.finishReason).resolves.toBe('error');
+    await expect(result.text).resolves.toBe('Half an answer');
+  });
+
   it('reports the LAST step reason on a multi-step tool run', async () => {
     // Step 1: model requests a tool call (finishReason tool_calls).
     hoisted.generateCompletionStream.mockImplementationOnce(async function* () {

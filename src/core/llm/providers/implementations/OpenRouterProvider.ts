@@ -21,6 +21,7 @@ import {
   ModelCompletionChoice,
 } from '../IProvider';
 import { responseModel } from '../responseModel';
+import { cutStreamError, doneChoice } from '../stream-ending.js';
 import { OpenRouterProviderError } from '../errors/OpenRouterProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../providers/quotaErrors.js';
@@ -418,6 +419,9 @@ function namedErrorCode(code: unknown): string | undefined {
  */
 function streamChunkError(apiChunk: OpenRouterChatCompletionAPIResponse): OpenRouterErrorEnvelope | undefined {
   if (apiChunk.error && typeof apiChunk.error === 'object') return apiChunk.error;
+  // The message alone, as some upstreams send it.
+  const bare: unknown = apiChunk.error;
+  if (typeof bare === 'string' && bare !== '') return { message: bare } as OpenRouterErrorEnvelope;
   const choice = Array.isArray(apiChunk.choices) ? apiChunk.choices[0] : undefined;
   if (choice && choice.finish_reason === 'error' && choice.error && typeof choice.error === 'object') {
     return choice.error;
@@ -1252,6 +1256,10 @@ export class OpenRouterProvider implements IProvider {
     let yieldedText = '';
     let held: { decline: OpenRouterDecline; refusal: string | null; usage?: ModelUsage } | null = null;
     let readError: unknown;
+    // Whether the stream said it was done, whether a chunk gave the finish reason, and whether one held a choice.
+    let done = false;
+    let finished = false;
+    let answering = false;
     // An error on a choice (not the documented event, which ends the
     // stream) is held while the usage-only line that may follow is read,
     // so the failed attempt's tokens are not lost. Initialised through the
@@ -1300,7 +1308,10 @@ export class OpenRouterProvider implements IProvider {
           }
           if (!rawChunk.startsWith('data: ')) continue;
           const jsonData = rawChunk.substring('data: '.length);
-          if (jsonData.trim() === '[DONE]') break;
+          if (jsonData.trim() === '[DONE]') {
+            done = true;
+            break;
+          }
 
           // The parse has its own catch, so a decline thrown while HANDLING
           // a chunk is never swallowed as a parse failure. A line that is not
@@ -1335,6 +1346,22 @@ export class OpenRouterProvider implements IProvider {
           // part). Any other error still surfaces as an upstream_error chunk
           // and ends the stream.
           const streamError = streamChunkError(apiChunk);
+          // An answer that had finished keeps its ending, and the usage the event reports is still read.
+          if (streamError && finished) {
+            const billed = mapOpenRouterUsage(apiChunk.usage);
+            if (billed) {
+              yield {
+                id: apiChunk.id ?? `openrouter-usage-${Date.now()}`,
+                object: 'chat.completion.chunk',
+                created: apiChunk.created ?? Math.floor(Date.now() / 1000),
+                ...responseModel(apiChunk.model, modelId),
+                choices: [],
+                isFinal: true,
+                usage: billed,
+              };
+            }
+            break;
+          }
           if (streamError) {
             // The stream is an HTTP 200, so the in-body 403 row applies here too.
             const decline = classifyOpenRouterDecline(streamError, { inBody: true });
@@ -1410,7 +1437,7 @@ export class OpenRouterProvider implements IProvider {
               continue;
             }
             yield errorChunk;
-            break;
+            return;
           }
 
           if (held) {
@@ -1433,16 +1460,24 @@ export class OpenRouterProvider implements IProvider {
           // A chunk of an unexpected shape (no choices array, a malformed
           // tool call) is logged and skipped, as it was when the parse and
           // the mapping shared one catch.
-          let mapped: ModelCompletionResponse;
+          let mapped: ModelCompletionResponse | undefined;
           try {
-            mapped = this.mapApiToStreamChunkResponse(apiChunk, modelId, accumulatedToolCalls);
+            // An event that names no choices at all, and no usage, is no chunk of a completion.
+            if (Array.isArray(apiChunk.choices) || apiChunk.usage) mapped = this.mapApiToStreamChunkResponse(apiChunk, modelId, accumulatedToolCalls);
           } catch {
+            mapped = undefined;
+          }
+          if (!mapped) {
             log.warn('llm.stream_invalid', { provider: 'openrouter', bytes: new TextEncoder().encode(jsonData).byteLength, reason: 'mapping' });
             continue;
           }
+          // An event with an empty list of choices and no usage (Azure's verdict on the prompt) holds nothing of the answer.
+          if (!mapped.isFinal && mapped.choices.length === 0) continue;
           if (mapped.responseTextDelta && yieldedText.length < yieldedTextCap) {
             yieldedText = (yieldedText + mapped.responseTextDelta).slice(0, yieldedTextCap);
           }
+          if (mapped.choices.length > 0) answering = true;
+          if (mapped.choices[0]?.finishReason) finished = true;
           // The finish chunk goes out at once, with the usage its line reports, so a caller that stops the call
           // before the usage-only line still meters what the finish billed; an abort after it ends the stream with
           // the abort chunk, which carries the usage line when that line is what shows the abort.
@@ -1458,8 +1493,12 @@ export class OpenRouterProvider implements IProvider {
         // decline: it is thrown below with the usage held so far.
         if (held) readError = error;
         // A read error during the wait for a held error's usage line does
-        // not replace the failure already read.
-        else if (!pendingError) throw error;
+        // not replace the failure already read. Any other read error ends the
+        // stream below, as a body that ends before the answer does.
+        else if (!pendingError) {
+          if (!(error instanceof OpenRouterProviderError) || error.code !== 'STREAM_PARSING_ERROR') throw error;
+          readError = error;
+        }
       }
       const heldErrorChunk: ModelCompletionResponse | null = pendingError;
       if (heldErrorChunk) {
@@ -1487,9 +1526,25 @@ export class OpenRouterProvider implements IProvider {
           readError,
         });
       }
-      if (readCutByAbort) {
+      if (readCutByAbort || (abortSignal?.aborted && !finished)) {
         yield abortChunk('Stream aborted by caller');
         return;
+      }
+      if (!finished) {
+        // No finish reason came. At [DONE] the answer is whole and this is the
+        // final chunk it lacks; without it the body was cut. A usage report
+        // ends no answer: it can come while one is written.
+        yield {
+          id: `openrouter-final-${Date.now()}`,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          ...responseModel(undefined, modelId),
+          choices: done && answering ? [doneChoice(accumulatedToolCalls.values())] : [],
+          ...(done ? {} : { error: cutStreamError('OpenRouter', readError instanceof Error ? readError.message : undefined) }),
+          // As on every chunk of a stream whose request left the schema out of its payload.
+          ...(schemaLeftPayload ? { schemaInPayload: false as const } : {}),
+          isFinal: true,
+        };
       }
     } finally {
       if (pendingWaitTimer !== undefined) clearTimeout(pendingWaitTimer);
@@ -1646,9 +1701,10 @@ export class OpenRouterProvider implements IProvider {
     apiResponse: OpenRouterChatCompletionAPIResponse,
     requestedModelId: string
   ): ModelCompletionResponse {
-    const choice = apiResponse.choices[0];
+    const choice = apiResponse.choices?.[0];
     if (!choice) {
-      throw new OpenRouterProviderError("Received empty choices array from OpenRouter.", "API_RESPONSE_MALFORMED", undefined, undefined, { responseId: apiResponse.id });
+      // An unusable answer from upstream: another provider can serve the call.
+      throw new OpenRouterProviderError("Received empty choices array from OpenRouter.", "API_RESPONSE_MALFORMED", 502, undefined, { responseId: apiResponse.id });
     }
 
     const usage: ModelUsage | undefined = mapOpenRouterUsage(apiResponse.usage);
@@ -1681,7 +1737,7 @@ export class OpenRouterProvider implements IProvider {
       requestedModelId: string,
       accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }>
   ): ModelCompletionResponse {
-      const choice = apiChunk.choices[0];
+      const choice = apiChunk.choices?.[0];
 
       // With stream_options.include_usage, OpenRouter (like OpenAI) emits a
       // trailing chunk with an empty choices array and a populated usage
@@ -1704,8 +1760,7 @@ export class OpenRouterProvider implements IProvider {
       if (!choice) {
         return {
           id: apiChunk.id, object: apiChunk.object, created: apiChunk.created,
-          ...responseModel(apiChunk.model, requestedModelId), choices: [], isFinal: true,
-          error: { message: "Stream chunk contained no choices.", type: "invalid_response" }
+          ...responseModel(apiChunk.model, requestedModelId), choices: [],
         };
       }
 
