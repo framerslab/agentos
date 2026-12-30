@@ -1541,6 +1541,8 @@ export class OpenRouterProvider implements IProvider {
           ...responseModel(undefined, modelId),
           choices: done && answering ? [doneChoice(accumulatedToolCalls.values())] : [],
           ...(done ? {} : { error: cutStreamError('OpenRouter', readError instanceof Error ? readError.message : undefined) }),
+          // As on every chunk of a stream whose request left the schema out of its payload.
+          ...(schemaLeftPayload ? { schemaInPayload: false as const } : {}),
           isFinal: true,
         };
       }

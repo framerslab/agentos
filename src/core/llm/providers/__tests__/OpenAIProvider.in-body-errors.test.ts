@@ -314,6 +314,15 @@ describe('a whole chat answer that holds an error', () => {
     await expect(provider.generateCompletion('gpt-4o', messages, {})).rejects.toMatchObject({ code: 'CHAT_ERROR_IN_BODY', ...expected });
   });
 
+  it('is the refusal when the answer holds one, an empty one included', async () => {
+    answer = whole({ ...SERVER_ERROR, choices: [{ index: 0, message: { role: 'assistant', content: null, refusal: '' }, finish_reason: 'stop' }] });
+    const provider = await openAi();
+
+    const result = await provider.generateCompletion('gpt-4o', messages, {});
+
+    expect(result.choices[0]).toMatchObject({ refusal: '', finishReason: 'stop' });
+  });
+
   it.each(NO_ERROR)('is an answer with nothing in it when the error says nothing: %s', async (_shape, error) => {
     answer = whole({ error, choices: [emptyChoice] });
     const provider = await openAi();

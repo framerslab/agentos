@@ -108,6 +108,7 @@ export function inBodyErrorOf(body: unknown): InBodyError | undefined {
 export function failedAnswerOf(body: unknown): InBodyError | undefined {
   const choice = (body as ChatAnswer | null | undefined)?.choices?.[0];
   const message = choice?.message;
-  const answered = choice?.finish_reason !== 'error' && Boolean(message?.content || message?.tool_calls?.length || message?.refusal);
+  // A refusal is an answer, an empty one included.
+  const answered = choice?.finish_reason !== 'error' && (Boolean(message?.content || message?.tool_calls?.length) || typeof message?.refusal === 'string');
   return answered ? undefined : inBodyErrorOf(body);
 }
