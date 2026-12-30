@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { readSse } from '../sse.js';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForGemini } from '../openrouter-only-params';
 import { redactUrlSecrets } from '../url-secrets';
@@ -1071,7 +1072,9 @@ export class GeminiProvider implements IProvider {
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
     const reading: { failure?: Error } = {};
     try {
-      for await (const rawData of untilReadFails(this.parseSseStream(stream), reading)) {
+      for await (const data of untilReadFails(readSse(stream), reading)) {
+        const rawData = data.trim();
+        if (!rawData || rawData === '[DONE]') continue;
         // The abort chunk is the stream's last: an event already buffered behind it yields no success chunk.
         if (abortSignal?.aborted) {
           yield this.buildAbortChunk(modelId);
@@ -2410,95 +2413,6 @@ export class GeminiProvider implements IProvider {
           : 'Failed to connect to Gemini stream.',
         'STREAM_CONNECTION_FAILED',
       );
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // SSE parsing
-  // -------------------------------------------------------------------------
-
-  /**
-   * Parses an SSE (Server-Sent Events) stream from Gemini.
-   *
-   * Gemini SSE events follow the standard format:
-   * ```
-   * data: <json_payload>
-   *
-   * data: <json_payload>
-   * ```
-   *
-   * This parser extracts the `data:` line content for each event and yields
-   * the raw JSON strings for the caller to parse and dispatch.
-   *
-   * @param {ReadableStream<Uint8Array>} stream - The raw SSE byte stream.
-   * @returns {AsyncGenerator<string>} Yields JSON string payloads.
-   * @private
-   */
-  private async *parseSseStream(
-    stream: ReadableStream<Uint8Array>,
-  ): AsyncGenerator<string, void, undefined> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // Process complete events (separated by double newlines)
-        const events = buffer.split('\n\n');
-        // Keep the last incomplete chunk in the buffer
-        buffer = events.pop() || '';
-
-        for (const event of events) {
-          const trimmed = event.trim();
-          if (!trimmed) continue;
-
-          // Extract content after "data: " prefix
-          // Events may have multi-line data (though Gemini typically uses single-line)
-          const lines = trimmed.split('\n');
-          const dataLines: string[] = [];
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              dataLines.push(line.slice(6));
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5));
-            }
-          }
-
-          if (dataLines.length > 0) {
-            const data = dataLines.join('\n').trim();
-            // Skip empty data or the [DONE] signal
-            if (data && data !== '[DONE]') {
-              yield data;
-            }
-          }
-        }
-      }
-
-      // Process any remaining buffer content
-      if (buffer.trim()) {
-        const lines = buffer.trim().split('\n');
-        const dataLines: string[] = [];
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            dataLines.push(line.slice(6));
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5));
-          }
-        }
-        if (dataLines.length > 0) {
-          const data = dataLines.join('\n').trim();
-          if (data && data !== '[DONE]') {
-            yield data;
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock();
     }
   }
 }

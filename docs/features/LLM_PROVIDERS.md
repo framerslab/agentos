@@ -974,6 +974,8 @@ does not cover:
    neither the request goes to `https://api.openai.com/v1`; no request is
    built on a blank base.
 
+   For streaming, end each event with a blank line and flush it right away so callers see each piece as it arrives (LF, CRLF and CR all work, with or without a space after `data:`).
+
 2. **A gateway.** [OpenRouter](#openrouter), [Requesty](#requesty),
    [Opper](#opper) and a self-hosted [LiteLLM](#litellm) proxy each put many
    vendors behind one provider id.

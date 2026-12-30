@@ -314,7 +314,7 @@ describe('AnthropicProvider', () => {
       try {
         const encoder = new TextEncoder();
         // Emits the opening event, then stalls forever: never enqueues another
-        // chunk and never closes. Pre-fix, parseSseStream's reader.read() would
+        // chunk and never closes. Without the watchdog, reader.read() would
         // await this second chunk indefinitely (until the caller's outer
         // timeout). The idle watchdog must bound it.
         const stalled = new ReadableStream<Uint8Array>({
@@ -1381,7 +1381,7 @@ describe('AnthropicProvider', () => {
   // -------------------------------------------------------------------------
   // Streaming completion transport (default)
   //
-  // generateCompletion rides the SSE path so parseSseStream's idle watchdog
+  // generateCompletion rides the SSE path so the idle watchdog
   // bounds mid-body stalls. A non-streaming POST cannot distinguish a hung
   // connection from a slow generation, so a caller's generous requestTimeout
   // (codegen passes 25 min) turned each hang into a 25-min silence.
