@@ -119,6 +119,8 @@ export const AGENTOS_EVENTS = {
   'memory.legacy_pages': { count: 'int' },
   // At open, a souled agent's store holds traces an earlier version filed under the agent's plain id. They stay in the store and no turn reads them.
   'memory.legacy_traces': { count: 'int' },
+  // A committed change to one fact. Only the predicate and the two trace ids, never the subject or either value.
+  'memory.fact_replaced': { predicate: 'word', winnerId: 'word', loserId: 'word' },
   'memory.legacy_gmi_store': { traces: 'int', call: { enum: ['copyLegacyGmiMemory'] } },
   // A one-shot generate() or stream() on a souled agent names no user: nothing is filed for it and it recalls the operator's pages alone. Written once an agent.
   'memory.one_shot_unfiled': {},

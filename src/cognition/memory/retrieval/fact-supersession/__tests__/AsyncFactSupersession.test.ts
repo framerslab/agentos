@@ -12,10 +12,12 @@ import { fileURLToPath } from 'node:url';
 
 import { CognitiveMemoryManager } from '../../../CognitiveMemoryManager.js';
 import type { CognitiveMemoryConfig, PADState } from '../../../core/config.js';
-import type { MemoryTrace } from '../../../core/types.js';
+import type { MemoryTrace, TraceFactSlot } from '../../../core/types.js';
+import { projectCurrentTraceContent } from '../../../core/prompt/MemoryFormatters.js';
 import { assembleMemoryContext } from '../../../core/prompt/MemoryPromptAssembler.js';
 import { CognitiveMechanismsEngine } from '../../../mechanisms/CognitiveMechanismsEngine.js';
 import { FactStore } from '../../fact-graph/FactStore.js';
+import { AsyncFactSupersession } from '../AsyncFactSupersession.js';
 import { GraphologyMemoryGraph } from '../../graph/GraphologyMemoryGraph.js';
 import { KnowledgeGraphMemoryGraph } from '../../graph/KnowledgeGraphMemoryGraph.js';
 import { KnowledgeGraph } from '../../graph/knowledge/KnowledgeGraph.js';
@@ -26,6 +28,7 @@ import { MemoryStore, type MemoryStoreConfig } from '../../store/MemoryStore.js'
 import { SqlMemoryGraph } from '../../store/SqlMemoryGraph.js';
 import { InMemoryVectorStore } from '../../../../rag/vector_stores/InMemoryVectorStore.js';
 import type { IEmbeddingManager } from '../../../../../core/embeddings/IEmbeddingManager.js';
+import { resetLoggerFactory, setLoggerFactory } from '../../../../../core/logging/loggerFactory.js';
 import type { VectorStoreProviderConfig } from '../../../../../core/vector-store/IVectorStore.js';
 import type { IWorkingMemory } from '../../../../substrate/memory/IWorkingMemory.js';
 
@@ -36,6 +39,7 @@ const openBrains: Brain[] = [];
 const openManagers: CognitiveMemoryManager[] = [];
 
 afterEach(async () => {
+  resetLoggerFactory();
   while (openManagers.length > 0) {
     const mgr = openManagers.pop()!;
     await mgr.shutdown().catch(() => undefined);
@@ -228,6 +232,265 @@ function makeRawTrace(
     ...extra,
   };
 }
+
+describe('First-person fact replacement', () => {
+  it('logs one line per applied change with only the predicate and trace ids', async () => {
+    const info = vi.fn();
+    setLoggerFactory(() => ({ info, warn: vi.fn(), error: vi.fn() }));
+    const { manager } = await createInitializedManager();
+    const old = await manager.encode('My name is Alice.', NEUTRAL_MOOD, 'neutral', { at: Date.now() - 1000 });
+    const current = await manager.encode('Call me Alicia.', NEUTRAL_MOOD, 'neutral');
+    await manager.flushSupersession();
+    await new AsyncFactSupersession({ store: manager.getStore() }).sweepAllKnownScopes();
+    expect(info.mock.calls.filter(([event]) => event === 'memory.fact_replaced')).toEqual([
+      ['memory.fact_replaced', { predicate: 'isNamed', winnerId: current.id, loserId: old.id }],
+    ]);
+  });
+
+  it.each([
+    ['My name is Alice.', 'Call me tomorrow.'],
+    ['My name is Alice.', 'Call me ASAP.'],
+    ['My name is Alice.', 'Call me Monday.'],
+    ['My name is Alice.', 'Call me April.'],
+    ['My name is Alice.', 'Call me May.'],
+    ['My name is Alice.', 'Actually, call me ali.'],
+    ['My name is Alice.', 'Call me Friday.'],
+    ['My name is Alice.', 'Call me Mondays.'],
+    ['My name is Alice.', 'Call me Next Monday.'],
+    ['My name is Alice.', 'Call me when you get home.'],
+    ['My name is Alice.', 'I go by bus.'],
+    ['My name is Alice.', 'I go by Bus.'],
+    ['My name is Beth.', 'Call me tomorrow.'],
+    ['My name is Alice.', 'My full name is hard to spell.'],
+    ['My name is Alice.', 'my name is alicia.'],
+    ['My name is Alice.', 'My name is 李明.'],
+    ['My name is Alice.', 'MY NAME IS ALICIA.'],
+    ['My name is Alice.', 'Alicia is my name.'],
+    ['My name is Alice.', 'CALL ME BACK.'],
+    ['I work at Acme.', 'I joined the gym.'],
+    ['I work at Acme.', 'I joined Zoom for the call.'],
+    ['I work at Acme.', 'I joined Zoom For The Call.'],
+    ['I work at Acme.', "I'm working at Starbucks today."],
+    ['I work at Acme.', 'I am working at Starbucks tomorrow.'],
+    ['I work at Acme.', 'I work at Home.'],
+    ['I work at Acme.', 'My company is hiring.'],
+    ['I work at Acme.', 'My company is Hiring.'],
+    ['My company is hiring.', 'I joined Initech.'],
+    ['I work at Acme.', 'i work for free.'],
+    ['I work at Acme.', 'I work at night.'],
+    ['I work at Acme.', 'I work at Christmas.'],
+    ['I work at Acme.', 'I work at Easter.'],
+    ['I work at Acme.', 'I work at Thanksgiving.'],
+    ['I work at Acme.', 'I joined 123.'],
+    ['I work at Acme.', 'I joined the 123.'],
+    ['I work at Acme.', 'My employer is very kind.'],
+    ['I work at Acme.', 'I live in Rome and work for myself.'],
+    ['I work at Acme.', 'I joined Initech for lunch.'],
+    ['I live in Paris.', 'I moved to the couch.'],
+    ['I live in Boston.', 'i moved to lisbon.'],
+    ['i live in berlin.', 'I moved to Lisbon.'],
+    ['I live in Paris.', 'i live in fear.'],
+    ['I live in Paris.', 'I live in Hell right now.'],
+    ['I live in Paris.', 'I moved from bed to the sofa.'],
+    ['I live in Paris.', 'My current address is private.'],
+    ['I live in Paris.', 'I am moving to a new apartment.'],
+    ['I attend Stanford.', 'I attend church.'],
+    ['I attend Stanford.', 'I attend Church.'],
+    ['I attend Stanford.', 'I attend Mass.'],
+    ['I attend Stanford.', 'I attend Sunday services.'],
+    ['I attend Stanford.', 'I study at home.'],
+    ['I attend Stanford.', 'I enrolled at the library.'],
+    ['I married Grace.', 'My wife is pregnant.'],
+    ['I married Grace.', 'My wife is Italian.'],
+    ['I married Grace.', 'My spouse is away.'],
+    ['I married Grace.', 'My spouse is Catholic.'],
+    ['I married John.', 'My husband is Catholic.'],
+    ['I married John.', 'My husband is working in London.'],
+    ['I married John.', 'I married my best friend.'],
+    ['I married Grace.', 'My wife is Alice.'],
+    ['I married John.', 'My husband is Mark.'],
+    ['I married Grace.', "My spouse is Anne-Marie O'Neil."],
+  ])('keeps "%s" after "%s"', async (before, after) => {
+    const { manager } = await createInitializedManager();
+    const earlier = await manager.encode(before, NEUTRAL_MOOD, 'neutral', { at: Date.now() - 1000 });
+    const later = await manager.encode(after, NEUTRAL_MOOD, 'neutral');
+    await manager.flushSupersession();
+    const stored = manager.getStore().getTrace(earlier.id)!;
+    expect(stored.supersededBy).toBeUndefined();
+    expect(stored.supersededSlots).toBeUndefined();
+    expect(manager.getStore().getTrace(later.id)!.supersedes).toBeUndefined();
+  });
+
+  it.each([
+    ['My name is Alice.', 'My name is Alicia.', 'Alicia'],
+    ['My name is Alice.', 'My name is Beth.', 'Beth'],
+    ['My name is Alice.', 'Call me Élodie.', 'Élodie'],
+    ['My name is Alice.', "My name is O'Brien.", "O'Brien"],
+    ['My name is Alice.', 'Call me Mary-Jane.', 'Mary-Jane'],
+    ['My name is Alice.', 'My name is April Smith.', 'April Smith'],
+    ['My name is Alice.', 'My name is Ursula von der Leyen.', 'Ursula von der Leyen'],
+    ['My name is Alice.', 'My name is Jan van den Berg.', 'Jan van den Berg'],
+    ['My name is Alice.', 'My name is Ana dos Santos.', 'Ana dos Santos'],
+    ['My name is Alice.', 'My name is Ana das Neves.', 'Ana das Neves'],
+    ['My name is Alice.', 'My name is Jean du Pont.', 'Jean du Pont'],
+    ['My name is Alice.', 'My name is Erik ten Hag.', 'Erik ten Hag'],
+    ['My name is Alice.', 'My name is Ali bin Omar al Said.', 'Ali bin Omar al Said'],
+    ['I work at Acme.', 'I joined Initech.', 'Initech'],
+    ['I work at Acme.', 'I joined Initech as an engineer.', 'Initech'],
+    ['I work at Acme.', 'I joined Initech 🎉', 'Initech'],
+    ['I work at Acme.', 'I work at AT&T.', 'AT&T'],
+    ['I work at Acme.', 'I work at A/B.', 'A/B'],
+    ['I work at Acme.', 'I work at Home Depot.', 'Home Depot'],
+    ['I work at Acme.', 'I work at Planet Fitness.', 'Planet Fitness'],
+    ['I work at Acme.', 'I started working at Initech today.', 'Initech'],
+    ['I work at Acme.', 'I work at Church & Dwight.', 'Church & Dwight'],
+    ['I work at Acme.', 'I work at the University of Oslo.', 'the University of Oslo'],
+    ['I work at Acme.', "I work at McDonald's.", "McDonald's"],
+    ['I work at Acme.', "I work at Lowe's.", "Lowe's"],
+    ['I work at Acme.', 'I work at eBay.', 'eBay'],
+    ['I work at Acme.', 'I work at 3M.', '3M'],
+    ['I work at Acme.', 'I work at Uber.', 'Uber'],
+    ['I work at Acme.', 'I work at Studio 54.', 'Studio 54'],
+    ['I work at Acme.', 'I live in fear and work at Initech.', 'Initech'],
+    ['I live in Paris.', 'I moved to Lisbon.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon from Boston.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon with my family.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon😊', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Austin, Texas.', 'Austin, Texas'],
+    ['I live in Austin, Texas.', 'I moved to Paris, France.', 'Paris, France'],
+    ['I live in Paris.', 'I moved to Oslo.', 'Oslo'],
+    ['I live in Paris.', 'I moved to St. Louis.', 'St. Louis'],
+    ['I live in Paris.', 'I live in the Netherlands.', 'the Netherlands'],
+    ['I live in Paris.', 'I moved to New York City last week.', 'New York City'],
+    ['I live in Paris.', 'I moved from Paris to New York last week.', 'New York'],
+    ['I attend Stanford.', 'I enrolled at University of Toronto.', 'University of Toronto'],
+    ['I attend Stanford.', 'I attend the University of Oslo.', 'the University of Oslo'],
+    ['I married Grace.', 'I married Alice.', 'Alice'],
+    ['I married Grace.', 'I am married to Alice.', 'Alice'],
+    ['I married Grace.', "My wife's name is Alice.", 'Alice'],
+    ['I married Grace.', 'My wife’s name is Alice.', 'Alice'],
+    ['I married John.', "My husband's name is Mark.", 'Mark'],
+    ['I married John.', 'My husband’s name is Mark.', 'Mark'],
+    ['I married Grace.', "My spouse's name is Anne-Marie O'Neil.", "Anne-Marie O'Neil"],
+    ['I married Grace.', 'My spouse’s name is Alice.', 'Alice'],
+  ])('updates "%s" after "%s"', async (before, after, value) => {
+    const { manager } = await createInitializedManager();
+    const earlier = await manager.encode(before, NEUTRAL_MOOD, 'neutral', { at: Date.now() - 1000 });
+    const later = await manager.encode(after, NEUTRAL_MOOD, 'neutral');
+    await manager.flushSupersession();
+    expect(manager.getStore().getTrace(earlier.id)!.supersededBy).toBe(later.id);
+    expect(manager.getStore().getTrace(later.id)!.supersedes?.[0]?.currentValue).toBe(value);
+  });
+
+  async function sweepSavedPair(
+    before: string, oldSlots: TraceFactSlot[],
+    after: string, newSlots: TraceFactSlot[],
+  ) {
+    const { manager } = await createInitializedManager();
+    const store = manager.getStore();
+    const factStore = new FactStore();
+    const now = Date.now();
+    await store.store(makeRawTrace('old', before, now - 1000, { factSlots: oldSlots }));
+    await store.store(makeRawTrace('new', after, now, { factSlots: newSlots }));
+    await new AsyncFactSupersession({ store, factStore }).sweepAllKnownScopes();
+    return { old: store.getTrace('old')!, current: store.getTrace('new')!, factStore };
+  }
+
+  it.each([
+    ['isNamed', 'My name is Alice.', 'Alice', 'Call me tomorrow.', 'tomorrow'],
+    ['isNamed', 'My name is Alice.', 'Alice', 'Actually, call me ali.', 'ali'],
+    ['isNamed', 'My name is Alice.', 'Alice', 'MY NAME IS ALICIA.', 'ALICIA'],
+    ['isNamed', 'Call me tomorrow.', 'tomorrow', 'My name is Alicia.', 'Alicia'],
+    ['marriedTo', 'I married Grace.', 'Grace', 'My wife is Italian.', 'Italian'],
+    ['worksAt', 'My company is hiring.', 'hiring', 'I joined Initech.', 'Initech'],
+    ['worksAt', 'I work at Acme.', 'Acme', "I'm working at Starbucks today.", 'Starbucks'],
+    ['livesIn', 'I live in Boston.', 'Boston', 'i moved to lisbon.', 'lisbon'],
+    ['studiesAt', 'I attend Stanford.', 'Stanford', 'I attend church.', 'church'],
+  ])('rejects a stale %s value in "%s" (%s) or "%s" (%s)', async (predicate, before, from, after, to) => {
+    const slot = (object: string) => [{ subject: 'user', predicate, object }];
+    const { old, current } = await sweepSavedPair(before, slot(from), after, slot(to));
+    expect(old.supersededBy).toBeUndefined();
+    expect(old.supersededSlots).toBeUndefined();
+    expect(current.supersedes).toBeUndefined();
+  });
+
+  it.each([
+    ['My name is Alice.', 'The user is called Alicia'],
+    ['The user is called Alice', 'My name is Alicia.'],
+    ['My name is Alice.', 'Call me tomorrow.'],
+  ])('uses an independently saved name in "%s" or "%s"', async (before, after) => {
+    const name = (object: string) => [{ subject: 'user', predicate: 'isNamed', object }];
+    const { old, current, factStore } = await sweepSavedPair(before, name('Alice'), after, name('Alicia'));
+    expect(old.supersededSlots).toEqual(['user:isNamed']);
+    expect(current.supersedes?.[0]).toMatchObject({ previousValue: 'Alice', currentValue: 'Alicia' });
+    expect(factStore.getLatest('user', 'u-shared', 'user', 'isNamed')?.object).toBe('Alicia');
+  });
+
+  it.each([
+    ['I live in Paris. Peanuts make me ill.', 'I moved to Oslo.'],
+    ['I live in Paris.', 'I moved to Oslo.'],
+  ])('keeps saved facts on both memories when "%s" changes', async (before, after) => {
+    const allergy = { subject: 'user', predicate: 'allergicTo', object: 'peanuts' };
+    const pet = { subject: 'user', predicate: 'ownsPet', object: 'Fido' };
+    const factSlots = [{ subject: 'user', predicate: 'livesIn', object: 'Paris' }, allergy];
+    const { old, current, factStore } = await sweepSavedPair(before, factSlots, after, [pet]);
+    expect(old.supersededBy).toBeUndefined();
+    expect(old.supersededSlots).toEqual(['user:livesIn']);
+    expect(old.factSlots).toEqual(factSlots);
+    expect(current.factSlots).toContainEqual(pet);
+    expect(factStore.getLatest('user', 'u-shared', 'user', 'allergicTo')?.object).toBe('peanuts');
+    expect(factStore.getLatest('user', 'u-shared', 'user', 'ownsPet')?.object).toBe('Fido');
+  });
+
+  it.each<[string, string[], string]>([
+    ['I live in the Netherlands. I work at Acme. I like tea.', ['user:livesIn', 'user:worksAt'], 'I like tea'],
+    ['I live in Austin, Texas. I work at Acme. My dog is called Fido.', ['user:livesIn', 'user:worksAt'], 'My dog is called Fido'],
+    ['I live in Austin, Texas. I prefer Python.', ['user:prefers'], 'I live in Austin, Texas'],
+    ['I live in paris. I work at Acme. I like tea.', ['user:livesIn', 'user:worksAt'], 'I like tea'],
+    ['My wife is Grace. I like tea.', ['user:marriedTo'], 'I like tea'],
+    ['My husband is John. I like tea.', ['user:marriedTo'], 'I like tea'],
+    ['My spouse is Pat. I like tea.', ['user:marriedTo'], 'I like tea'],
+    ['My spouse’s name is Pat. I like tea.', ['user:marriedTo'], 'I like tea'],
+  ])('hides marked clauses of "%s" in ordinary recall', (content, supersededSlots, expected) => {
+    const trace = makeRawTrace('marked', content, Date.now(), { supersededSlots });
+    expect(projectCurrentTraceContent(trace)).toBe(expected);
+    expect(projectCurrentTraceContent(trace, { includeSuperseded: true })).toBe(content);
+  });
+
+  it.each([
+    'My name is Alice. I live in Rome.',
+    'My name is Alice and I live in Rome.',
+  ])('keeps the name in "%s" after a request and a move', async (content) => {
+    const { manager } = await createInitializedManager();
+    const now = Date.now();
+    const old = await manager.encode(content, NEUTRAL_MOOD, 'neutral', { at: now - 2000 });
+    await manager.encode('Call me tomorrow.', NEUTRAL_MOOD, 'neutral', { at: now - 1000 });
+    await manager.encode('I moved to Lisbon.', NEUTRAL_MOOD, 'neutral', { at: now });
+    await manager.flushSupersession();
+    const stored = manager.getStore().getTrace(old.id)!;
+    expect(stored.supersededBy).toBeUndefined();
+    expect(stored.supersededSlots).toEqual(['user:livesIn']);
+    expect(projectCurrentTraceContent(stored)).toBe('My name is Alice');
+  });
+
+  it('updates a home after consolidation changed only the cached statement', async () => {
+    const brain = await Brain.openSqlite(createTempSqlitePath(), { brainId: 'gist' });
+    openBrains.push(brain);
+    const { manager } = await createInitializedManager({ brain });
+    const store = manager.getStore();
+    await store.store(makeRawTrace('home', 'I live in Boston.', Date.now() - 70 * 86_400_000));
+    const home = store.getTrace('home')!;
+    const engine = new CognitiveMechanismsEngine({ temporalGist: { enabled: true } });
+    await engine.onConsolidation([home], async () => 'I currently live in Boston.');
+    expect(home.content).toBe('I currently live in Boston.');
+    const move = makeRawTrace('move', 'I moved to Lisbon.', Date.now());
+    await store.store(move);
+    const worker = new AsyncFactSupersession({ store });
+    worker.enqueue(move);
+    await worker.flush();
+    expect(store.getTrace('home')!.supersededBy).toBe(move.id);
+  });
+});
 
 describe('AsyncFactSupersession & Spec 2 B1 Contracts', () => {
   // -------------------------------------------------------------------------

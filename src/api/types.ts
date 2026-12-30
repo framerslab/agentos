@@ -104,17 +104,22 @@ export interface MemoryConfig {
     strategy?: string;
   } | (() => string | Promise<string>);
   /**
-   * Configuration for periodic background consolidation of episodic → semantic memory.
+   * Hourly consolidation and post-turn fact replacement on the GMI runtime.
    * On the GMI path (`agent({ runtime: 'gmi' })`), `enabled: true` starts the memory
    * manager's hourly consolidation cycle and `interval` is not applied (docs/GMI.md,
    * "GMIs from agent()"). `souledAgent()` refuses `enabled: true` on that path: a cycle can
    * merge two people's traces, and a souled agent files each person's memory under a key of their own.
    */
   consolidation?: {
-    /** Whether automatic consolidation is enabled. */
+    /** Whether to start the hourly timer. This does not control fact replacement. */
     enabled: boolean;
     /** Cron-style or ISO-duration interval between consolidation passes (e.g. `"PT1H"`). */
     interval?: string;
+    /** A new statement can replace an older name, spouse, home, employer or school. */
+    asyncSupersession?: {
+      /** Set to false to stop new replacements. Facts already replaced stay replaced. Defaults to true. */
+      enabled: boolean;
+    };
   };
   /**
    * Embedding model for cognitive memory on the GMI path (`agent({ runtime: 'gmi' })`).

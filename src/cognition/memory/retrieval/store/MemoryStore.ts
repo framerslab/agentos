@@ -23,6 +23,8 @@ import type {
   RetrievedVectorDocument,
 } from '../../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../../core/embeddings/IEmbeddingManager.js';
+import { safeWord } from '../../../../core/logging/events.js';
+import { isValidPredicate } from '../fact-graph/canonicalization.js';
 import type { IKnowledgeGraph } from '../graph/knowledge/IKnowledgeGraph.js';
 import type { LiveCoOccursNeighborsOptions, ScopedLiveNeighborsResult } from './SqlKnowledgeGraph.js';
 import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
@@ -5700,6 +5702,7 @@ export class MemoryStore {
    * - Chronological order `winner.createdAt >= loser.createdAt` (unless `options.allowOlderWinner === true`)
    *
    * Cache, `rowSeen`, and best-effort vector metadata mutate strictly AFTER SQL commit.
+   * Each successful write logs the predicate (when known) and both trace ids.
    */
   async applySupersession(
     winnerId: string,
@@ -5730,7 +5733,16 @@ export class MemoryStore {
         ) {
           return { applied: false, reason: 'deleted_or_missing' };
         }
-        return this.applySupersessionLocked(winnerId, loserId, record, options);
+        const result = await this.applySupersessionLocked(winnerId, loserId, record, options);
+        if (result.applied) {
+          const predicate = record.factKey?.split(':').pop();
+          memoryLog.info('memory.fact_replaced', {
+            predicate: predicate && isValidPredicate(predicate) ? predicate : 'unknown',
+            winnerId: safeWord(winnerId),
+            loserId: safeWord(loserId),
+          });
+        }
+        return result;
       });
     });
   }
