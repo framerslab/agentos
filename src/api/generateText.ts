@@ -1679,6 +1679,8 @@ export function addModelUsage(target: TokenUsage, usage: unknown): void {
   }
   const inclusive = num(u.inclusiveInputTokens);
   if (inclusive !== undefined) target.inclusiveInputTokens = (target.inclusiveInputTokens ?? 0) + inclusive;
+  // A stream the caller aborted before the provider's own output count reports an estimate, and says so: the total
+  // it is added to is then an estimate too.
   if (u.completionTokensEstimated === true) target.completionTokensEstimated = true;
 }
 
