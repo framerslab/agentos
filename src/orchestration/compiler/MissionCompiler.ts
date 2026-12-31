@@ -16,6 +16,7 @@ import type {
   GraphEdge,
   CompiledExecutionGraph,
   MemoryConsistencyMode,
+  NodeLlmConfig,
 } from '../ir/types.js';
 import { START, END } from '../ir/types.js';
 import { gmiNode, toolNode, humanNode, guardrailNode } from '../builders/nodes.js';
@@ -145,6 +146,11 @@ export interface SimplePlan {
      * plan. Falls back to `plannerConfig.maxIterationsPerNode` when unset.
      */
     maxIterations?: number;
+    /**
+     * The provider and model a `'reasoning'` step runs on, in place of the mission's own. A plan the model wrote
+     * carries `.executionModel()` here, so the plan alone runs the same way in another process.
+     */
+    llm?: NodeLlmConfig;
   }>;
 }
 
@@ -699,6 +705,7 @@ export class MissionCompiler {
             parallelTools: config.plannerConfig.parallelTools,
           }),
           id: step.id,
+          ...(step.llm ? { llm: step.llm } : {}),
         };
       }
     }

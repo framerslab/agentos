@@ -270,8 +270,8 @@ export class MissionBuilder {
   }
 
   /**
-   * Override the model on generated steps for `style: 'llm'`.
-   * Anchors keep their own assignments.
+   * Override the model on generated steps for `style: 'llm'`. The plan records it on each step,
+   * so a plan saved from `explain()` runs on the same model. Anchors keep their own assignments.
    *
    * @param model - Model id, optionally prefixed with a provider and a colon.
    */
@@ -359,6 +359,7 @@ export class CompiledMission {
   private readonly planLimit?: number;
   private pending?: Promise<GeneratedMission>;
   private planned?: GeneratedMission;
+  private costShown = false;
 
   /**
    * @param config          - Mission configuration collected by the builder.
@@ -389,10 +390,16 @@ export class CompiledMission {
   // Private helpers
   // -------------------------------------------------------------------------
 
-  /** Share one attempt, including graph validation. Only a failed attempt is discarded. */
-  private async prepareIR(): Promise<CompiledExecutionGraph> {
-    const limit = this.planLimit;
-    if (limit === undefined || this.planned) return this.compileIR();
+  /**
+   * The graph to run. A template's or a supplied plan's is compiled at once, so the run takes its input as it stands
+   * at the call. A planned one is awaited: callers share one attempt, graph validation included, and only a failed
+   * attempt is discarded.
+   */
+  private prepareIR(): CompiledExecutionGraph | Promise<CompiledExecutionGraph> {
+    return this.planLimit === undefined || this.planned ? this.compileIR() : this.plan(this.planLimit);
+  }
+
+  private async plan(limit: number): Promise<CompiledExecutionGraph> {
     this.pending ??= import('../compiler/generateMissionPlan.js')
       .then(({ generateMissionPlan }) => generateMissionPlan(this.config, this.defaults, limit))
       .catch(cause => {
@@ -412,6 +419,16 @@ export class CompiledMission {
       throw new Error(`Mission "${this.config.name}" has no plan yet. Please await explain() first.`);
     }
     return this.planned.ir;
+  }
+
+  /** A graph to hand out: the mission keeps its own, which a host's edit of a node or an edge must not reach. */
+  private exported(ir: CompiledExecutionGraph): CompiledExecutionGraph {
+    if (this.planLimit === undefined) return ir;
+    return {
+      ...ir,
+      nodes: ir.nodes.map(node => ({ ...node, executorConfig: { ...node.executorConfig } })),
+      edges: ir.edges.map(edge => ({ ...edge })),
+    };
   }
 
   /**
@@ -436,7 +453,8 @@ export class CompiledMission {
    * @returns The final `GraphState.artifacts` value once all nodes have completed.
    */
   async invoke(input: unknown): Promise<unknown> {
-    const ir = await this.prepareIR();
+    const prepared = this.prepareIR();
+    const ir = prepared instanceof Promise ? await prepared : prepared;
     return this.createRuntime().invoke(ir, input);
   }
 
@@ -452,14 +470,13 @@ export class CompiledMission {
     if (this.planLimit !== undefined) {
       yield { type: 'mission:planning_start', goal: this.config.goalTemplate };
     }
-    const ir = await this.prepareIR();
+    const prepared = this.prepareIR();
+    const ir = prepared instanceof Promise ? await prepared : prepared;
     if (this.planned) {
-      yield {
-        type: 'mission:graph_compiled',
-        nodeCount: ir.nodes.length,
-        edgeCount: ir.edges.length,
-        estimatedCost: this.planned.planning.usage.costUSD ?? 0,
-      };
+      // The plan is paid for once: the stream that first shows it carries its cost, a later one carries 0.
+      const estimatedCost = this.costShown ? 0 : this.planned.planning.usage.costUSD ?? 0;
+      this.costShown = true;
+      yield { type: 'mission:graph_compiled', nodeCount: ir.nodes.length, edgeCount: ir.edges.length, estimatedCost };
     }
     yield* this.createRuntime().stream(ir, input);
   }
@@ -472,10 +489,23 @@ export class CompiledMission {
    * @returns The final `GraphState.artifacts` value once execution completes.
    */
   async resume(checkpointId: string, _patch?: Partial<GraphState>): Promise<unknown> {
+    const savedPlan = `pass the plan the run was made with as planner({ plan })`;
     if (this.planLimit !== undefined && !this.planned) {
-      throw new Error(`To resume mission "${this.config.name}", pass the saved plan as planner({ plan }).`);
+      throw new Error(`To resume mission "${this.config.name}", ${savedPlan}.`);
     }
     const ir = this.compileIR();
+    // As the runtime finds it. A run continues only on the steps it was made with: another plan would run its own
+    // steps from the top over the old run's results.
+    const checkpoint = (await this.checkpointStore.latest(checkpointId)) ?? (await this.checkpointStore.get(checkpointId));
+    if (checkpoint) {
+      const ids = new Set(ir.nodes.map(node => node.id));
+      const foreign = this.planLimit !== undefined
+        ? checkpoint.graphId !== ir.id
+        : checkpoint.visitedNodes.some(id => !ids.has(id));
+      if (foreign) {
+        throw new Error(`Run "${checkpoint.runId}" was not made with this mission's steps. To resume it, ${savedPlan}.`);
+      }
+    }
     return this.createRuntime().resume(ir, checkpointId);
   }
 
@@ -508,9 +538,9 @@ export class CompiledMission {
     plan?: GeneratedMission['plan'];
     planning?: GeneratedMission['planning'];
   }> {
-    const ir = await this.prepareIR();
+    const ir = this.exported(await this.prepareIR());
     return {
-      ...(this.planned && { plan: this.planned.plan, planning: this.planned.planning }),
+      ...(this.planned && { plan: structuredClone(this.planned.plan), planning: this.planned.planning }),
       steps: ir.nodes.map(n => ({
         id: n.id,
         type: n.type,
@@ -528,7 +558,7 @@ export class CompiledMission {
    * @returns The compiled IR, suitable for passing directly to `GraphRuntime`.
    */
   toWorkflow(): CompiledExecutionGraph {
-    return this.compileIR();
+    return this.exported(this.compileIR());
   }
 
   /**
@@ -537,6 +567,6 @@ export class CompiledMission {
    * @returns The compiled IR.
    */
   toIR(): CompiledExecutionGraph {
-    return this.compileIR();
+    return this.exported(this.compileIR());
   }
 }

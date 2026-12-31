@@ -56,26 +56,27 @@ Call `.planner()` with a configuration object. All its fields are optional. The 
 |---|---|
 | `plan` | A finished `SimplePlan`. It takes precedence over every style, including `'llm'`. The compiler checks for at least one step, unique ids, known actions and phases, and a tool name on tool calls. |
 | `style: 'llm'` | A model writes the steps once for this compiled mission. |
-| `style: 'research'` | `gather-info`, `process-info`, `deliver-result`, `refine-output` |
-| `style: 'qa'` | `research-quick`, `answer` |
-| `style: 'creative'` | `brainstorm`, `develop-concept`, `produce-artifact`, `polish` |
+| `style: 'research'` | `gather-info` (gather, 8 iterations), `process-info` (process), `deliver-result` (deliver), `refine-output` (deliver) |
+| `style: 'qa'` | `research-quick` (gather, 5 iterations), `answer` (deliver) |
+| `style: 'creative'` | `brainstorm` (gather), `develop-concept` (process), `produce-artifact` (deliver), `polish` (deliver) |
 | Neither `plan` nor `style` | `MissionCompiler.classifyGoal()` picks a template. Question openings such as `what is` and `explain` give `qa`. Creative openings such as `write a` and `design a` give `creative`. Remaining questions of up to 120 characters ending in `?` give `qa`. Other goals give `research`. |
 
 - `maxSteps` limits model-generated steps, excluding anchors. It defaults to 8. For model planning, `compile()` rejects anything except an integer of at least 1. Templates and supplied plans ignore the limit.
-- `maxIterationsPerNode` caps a reasoning node's iterations. A step can request a lower limit. The compiler forwards `parallelTools` to each reasoning node.
+- Each template step is a reasoning (`gmi`) node whose instructions say which tools to use: the research template asks for several `web_search` calls, `image_search` and `web_scrape`.
+- `maxIterationsPerNode` caps a reasoning node's iterations and never raises them. A step can request a lower limit. The compiler forwards `parallelTools` to each reasoning node.
 - `strategy` is accepted for compatibility and has no effect.
 
 #### Model planning
 
 The first `explain()`, `invoke()` or iteration of `stream()` asks [`generateObject()`](./STRUCTURED_OUTPUT_API.md) for one list of steps. The prompt includes the goal, both schemas, the step limit and the names and descriptions of the tools passed to `compile()`. A run's input values stay out of the planning prompt. Concurrent callers share the attempt. Leaving a stream does not cancel planning for other callers.
 
-The model writes an `id`, a `phase` and `instructions` for each step. Every step becomes a reasoning node (`gmi`) with the goal before its instructions. The runtime follows the phases `gather`, `process`, `validate`, `deliver`, preserving list order within each phase. The default executor gives each step the input, previous results and access to the mission's tools. The last step is asked to write the result. The runtime still returns artifacts keyed by node id.
+The model writes an `id`, a `phase` and `instructions` for each step. Every step becomes a reasoning node (`gmi`) with the goal before its instructions. The runtime follows the phases `gather`, `process`, `validate`, `deliver`, preserving list order within each phase. The default executor gives each step the input, previous results and access to the mission's tools. The planner is told that the last step writes the result; nothing checks that it does. The runtime still returns artifacts keyed by node id. An anchor's `after` can name a generated step only once you know its id, so place anchors of a planned mission by `phase`.
 
-The schema requires a nonempty list within the limit and nonblank instructions. Ids are unique slugs of up to 64 lowercase letters and digits with single hyphens between words. Anchor ids and the graph's start and end ids are reserved. An invalid reply gets up to two correction attempts. If planning fails, the call rejects or the stream throws `Mission planning failed for "<name>": <reason>` with the original error in `cause`. No template runs. The next call tries planning again.
+The schema requires a nonempty list within the limit and nonblank instructions. Ids are unique slugs of up to 64 lowercase letters and digits with single hyphens between words. Anchor ids and the graph's start and end ids are reserved. An invalid reply gets up to two correction attempts. If planning fails, the call rejects or the stream throws `Mission planning failed for "<name>": <reason>` with the original error in `cause`. No template runs and no other provider is tried in place of the planning model. The next call tries planning again.
 
 #### Models and cost
 
-Planning uses the `provider`, `model`, `apiKey` and `baseUrl` passed to `compile()`, with the usual provider defaults. A host executor in `deps` only replaces step execution. Use `.plannerModel('anthropic:claude-opus-5-5')` to override the planning model alone. Use `.executionModel('gpt-4o-mini')` to set the generated nodes' `llm` assignment. An override that switches providers leaves the mission's key and base URL behind. Without an execution override, the steps use the same defaults as template steps.
+Planning uses the `provider`, `model`, `apiKey` and `baseUrl` passed to `compile()`, with the usual provider defaults. A host executor in `deps` only replaces step execution. Use `.plannerModel('anthropic:claude-opus-5-5')` to override the planning model alone. Use `.executionModel('gpt-4o-mini')` to set the model of the generated steps; the plan records it on each step (`llm`), and anchors keep their own. A bare model id stays on the mission's provider, a default from `setDefaultProvider()` included. A `provider:` prefix switches provider and leaves the mission's key and base URL behind. A mission on Ollama reads a colon id as an Ollama tag, so it cannot switch provider this way. Without an execution override, the steps use the same defaults as template steps.
 
 `explain()` returns the resolved planning provider, model and usage in `planning`. The usage includes correction attempts. `planning.usage.costUSD` is the reported planning cost, when available. A later call on the same compiled mission reports the original usage. Count it once. The separate [`MissionPlanner`](./MISSION_PLANNER.md) class explores candidate graphs. `mission()` never calls it.
 
@@ -117,6 +118,7 @@ mission('research')
 | `phase` | `gather`, `process`, `validate` or `deliver`; the anchor joins that phase, after the phase's plan steps |
 | `after` | The id of a node already placed; the anchor goes right after it. An id not placed yet puts the anchor at the phase's end |
 | `before` | Accepted and not read |
+| `required` | Required by the type; not read |
 
 An anchor without a phase goes at the end of the graph. The compiled node takes the anchor's `id`. The graph is a straight chain from the first step to the last.
 
@@ -149,13 +151,13 @@ The default node executor takes `tools`, `guardrails`, `provider`, `model`, `api
 `invoke(input)` resolves to the run's artifacts. Each node writes under its id unless an executor returns its own artifact update. `stream(input)` yields runtime events from `run_start` through `run_end`. Model planning adds two events before `run_start`, including on a run that reuses a plan.
 
 1. `mission:planning_start` carries the goal.
-2. `mission:graph_compiled` carries the node and edge counts and `estimatedCost`, the planning call's reported cost in USD or 0 when unknown.
+2. `mission:graph_compiled` carries the node and edge counts and `estimatedCost`: the planning call's reported cost in USD on the stream that first shows the plan, and 0 when it is unknown or the plan is reused.
 
 ## Resuming a run
 
 The runtime checkpoints after every node. Call `resume(runId)` or `resume(checkpointId)` on the same compiled mission to continue. The optional second argument, `patch`, is ignored. `inspect()` returns `{}`.
 
-For a restart, use a [durable checkpoint store](./CHECKPOINTING.md) from the first run and save the `plan` from `explain()` alongside the run id. A new mission with `style: 'llm'` and no plan rejects `resume()` because a new plan could change the node ids. Restore the original steps with `.planner({ plan })`.
+For a restart, use a [durable checkpoint store](./CHECKPOINTING.md) from the first run and save the `plan` from `explain()` alongside the run id. A new mission with `style: 'llm'` rejects `resume()` of a run it did not start, whether it has planned or not: a new plan could name other steps. A mission given a plan rejects a run that visited a step the plan does not have. Restore the original steps with `.planner({ plan })`.
 
 The following code uses the `trip` factory above. Both instances use the same store. In a different process, load the saved plan and run id and reconnect to that store.
 
@@ -176,21 +178,21 @@ const restored = trip().planner({ plan: saved.plan }).compile(options);
 const result = await restored.resume(saved.runId);
 ```
 
-`savePlan` and `loadRun` are host functions. A `SimplePlan` contains the steps and their descriptions, including the goal. Restore the same anchors, policies, iteration settings and tools separately. If you used `.executionModel()`, pass that execution model and its provider options to `compile()` for the supplied plan.
+`savePlan` and `loadRun` are host functions. A `SimplePlan` contains the steps and their descriptions, including the goal. It also holds the model each step runs on when you used `.executionModel()`. Restore the same anchors, policies, iteration settings, tools and `compile()` options separately.
 
 ## Introspection
 
 `explain(input)` returns `steps` (each node's id, type and executor config) and `ir` without executing nodes. With model planning it also returns `plan` and `planning`. The node list shows the supplied or generated order followed by anchors. Follow `ir.edges` for execution order.
 
-Both graph exports are synchronous. Before a model-generated graph is ready they throw an error asking you to await `explain(input)` first.
+Both graph exports are synchronous, and for a planned mission each call returns a copy, as `explain()` does. Before a model-generated graph is ready they throw an error asking you to await `explain(input)` first.
 
-`toWorkflow()` and `toIR()` return the [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts). The example below uses the graph from the quick start as a subgraph. The host supplies [subgraph resolution and runtime creation](./ORCHESTRATION.md) in `deps`.
+`toWorkflow()` and `toIR()` return the [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts). The example below uses the graph from the quick start as a subgraph. The host supplies [subgraph resolution and runtime creation](./ORCHESTRATION.md) in `deps`. A subgraph reads its input from the outer graph's `scratch` through `inputMapping`, so a node before it has to write the city there.
 
 ```typescript
 import { AgentGraph, subgraphNode, START, END } from '@framers/agentos/orchestration';
 
-const outer = new AgentGraph({ input: z.object({ city: z.string() }), scratch: z.object({}), artifacts: z.object({}) })
-  .addNode('trip', subgraphNode(m.toWorkflow()))
+const outer = new AgentGraph({ input: z.object({ city: z.string() }), scratch: z.object({ city: z.string() }), artifacts: z.object({}) })
+  .addNode('trip', subgraphNode(m.toWorkflow(), { inputMapping: { city: 'city' } }))
   .addEdge(START, 'trip')
   .addEdge('trip', END)
   .compile({ deps });

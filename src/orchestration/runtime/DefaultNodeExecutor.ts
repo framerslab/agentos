@@ -47,7 +47,7 @@
  * also passes `gmiExecutor`, which then runs them.
  */
 
-import type { GraphNode, GraphState, NodeLlmConfig } from '../ir/types.js';
+import type { GraphNode, GraphState } from '../ir/types.js';
 import {
   NodeExecutor,
   toolActivityText,
@@ -438,12 +438,9 @@ async function resolvedProvider(target: { provider?: string; model?: string }): 
  * `setDefaultProvider()` default naming it, else its environment variables) and the
  * assignment's model, else its default model.
  */
-export async function gmiCallTarget(
-  options: DefaultNodeExecutorOptions,
-  llm?: Partial<NodeLlmConfig>,
-): Promise<GmiCallTarget> {
-  const assignedProvider = nonEmpty(llm?.providerId);
-  const assignedModel = nonEmpty(llm?.model);
+async function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): Promise<GmiCallTarget> {
+  const assignedProvider = nonEmpty(node?.llm?.providerId);
+  const assignedModel = nonEmpty(node?.llm?.model);
   const assigned = assignedProvider !== undefined || assignedModel !== undefined;
   const provider = assignedProvider ?? options.provider;
   let ownProvider = true;
@@ -466,7 +463,8 @@ function createGmiExecutor(
   loadTools: (() => Promise<ToolSet>) | undefined,
 ): NonNullable<NodeExecutorDeps['gmiExecutor']> {
   return async (config: GmiNodeConfig, state: Partial<GraphState>, node?: GraphNode): Promise<NodeExecutionResult> => {
-    const target = await gmiCallTarget(options, node?.llm);
+    // A node's own assignment (a mission's provider strategy writes one) wins over the executor's.
+    const target = await gmiCallTarget(options, node);
     if (target.provider === undefined && target.model === undefined) {
       const [{ autoDetectProvider }, { getDefaultProvider }] = await Promise.all([
         import('../../api/runtime/provider-defaults.js'),
