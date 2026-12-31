@@ -2165,14 +2165,15 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     expect(fetchVectorsSpy).not.toHaveBeenCalled();
 
     // Simulate an uncached direct vector replacement with new text + new vector, then link on coldReader3's cached trace:
-    await coldVecVs.upsert('coldlink_user_u-cold', [
+    const divergedSeed = await coldVecVs.upsert('coldlink_user_u-cold', [
       {
         id: 'cold-prev-1',
         textContent: 'Diverged replacement words from partial write.',
-        embedding: [0, 1, 0, 0],
+        embedding: deterministicEmbedding('Diverged replacement words from partial write.'),
         metadata: { type: 'episodic', scope: 'user', scopeId: 'u-cold', createdAt: 14_000, isActive: 1 },
       },
     ]);
+    expect(divergedSeed.failedCount).toBe(0);
     await coldReader3.linkNextExchangeTrace('cold-prev-1', 'cold-next-3', {
       scope: 'user',
       scopeId: 'u-cold',
@@ -2242,11 +2243,11 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       supersededAt: 15_350,
     });
     // Seed stale pre-delete supersession metadata on `scrubCachedWinner` in `vs` to prove `store.deleteTraces` overwrites it:
-    await vs.upsert('lnorm_user_u-scrub', [
+    const staleSeed = await vs.upsert('lnorm_user_u-scrub', [
       {
         id: scrubCachedWinner.id,
         textContent: scrubCachedWinner.content,
-        embedding: [1, 0, 0, 0],
+        embedding: deterministicEmbedding(scrubCachedWinner.content),
         metadata: {
           type: 'semantic',
           scope: 'user',
@@ -2257,6 +2258,7 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
         },
       },
     ]);
+    expect(staleSeed.failedCount).toBe(0);
     expect(store.getTrace(scrubColdWinner.id)).toBeUndefined();
     await store.deleteTraces([scrubLoser.id]);
     const scrubbedDocs = await vs.fetchByIds(
