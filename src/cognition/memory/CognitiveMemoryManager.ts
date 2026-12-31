@@ -1275,51 +1275,67 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // When encoding sequential live turns with `exchange.prevTraceId`, back-link `nextTraceId`
     // onto the preceding same-scope, same-episode trace so forward neighbor expansion works out-of-the-box.
     if (cleanExchange?.prevTraceId && cleanExchange.prevTraceId !== trace.id) {
-      const prevTrace = this.store.getTrace(cleanExchange.prevTraceId);
-      const prevExchange =
-        prevTrace && typeof prevTrace.structuredData?.exchange === 'object'
-          ? (prevTrace.structuredData.exchange as Record<string, unknown>)
-          : undefined;
-      const existingNextId =
-        typeof prevExchange?.nextTraceId === 'string' && prevExchange.nextTraceId.length > 0
-          ? prevExchange.nextTraceId
-          : undefined;
-      const canSetNextId =
-        existingNextId === undefined ||
-        this.store.isDeleted(existingNextId) ||
-        this.store.getTrace(existingNextId)?.isActive === false;
-      if (
-        prevTrace &&
-        prevTrace.isActive &&
-        !this.store.isDeleted(prevTrace.id) &&
-        prevTrace.scope === trace.scope &&
-        prevTrace.scopeId === trace.scopeId &&
-        (prevTrace.turnUserId ?? null) === (trace.turnUserId ?? null) &&
-        prevExchange &&
-        prevExchange.episodeGroupId === cleanExchange.episodeGroupId &&
-        canSetNextId
-      ) {
-        const sameSubject =
-          !prevTrace.filing && !trace.filing
-            ? true
-            : Boolean(
-                prevTrace.filing &&
-                  trace.filing &&
-                  prevTrace.filing.subject.kind === trace.filing.subject.kind &&
-                  prevTrace.filing.subject.id === trace.filing.subject.id,
-              );
-        if (sameSubject) {
-          prevTrace.structuredData = {
-            ...(prevTrace.structuredData ?? {}),
-            exchange: {
-              ...(prevTrace.structuredData?.exchange as MemoryExchangeMetadata),
-              nextTraceId: trace.id,
-            },
-          };
-          try {
-            await this.store.persistTraceMetadata(prevTrace.id);
-          } catch {
-            // Best-effort forward neighbor back-link; never fail the current turn's encode.
+      if (typeof this.store.linkNextExchangeTrace === 'function') {
+        try {
+          await this.store.linkNextExchangeTrace(cleanExchange.prevTraceId, trace.id, {
+            scope: trace.scope,
+            scopeId: trace.scopeId,
+            turnUserId: trace.turnUserId ?? null,
+            episodeGroupId: cleanExchange.episodeGroupId,
+            filingSubject: trace.filing
+              ? { kind: trace.filing.subject.kind, id: trace.filing.subject.id }
+              : null,
+          });
+        } catch {
+          // Best-effort forward neighbor back-link; never fail the current turn's encode.
+        }
+      } else {
+        const prevTrace = this.store.getTrace(cleanExchange.prevTraceId);
+        const prevExchange =
+          prevTrace && typeof prevTrace.structuredData?.exchange === 'object'
+            ? (prevTrace.structuredData.exchange as Record<string, unknown>)
+            : undefined;
+        const existingNextId =
+          typeof prevExchange?.nextTraceId === 'string' && prevExchange.nextTraceId.length > 0
+            ? prevExchange.nextTraceId
+            : undefined;
+        const canSetNextId =
+          existingNextId === undefined ||
+          this.store.isDeleted(existingNextId) ||
+          this.store.getTrace(existingNextId)?.isActive === false;
+        if (
+          prevTrace &&
+          prevTrace.isActive &&
+          !this.store.isDeleted(prevTrace.id) &&
+          prevTrace.scope === trace.scope &&
+          prevTrace.scopeId === trace.scopeId &&
+          (prevTrace.turnUserId ?? null) === (trace.turnUserId ?? null) &&
+          prevExchange &&
+          prevExchange.episodeGroupId === cleanExchange.episodeGroupId &&
+          canSetNextId
+        ) {
+          const sameSubject =
+            !prevTrace.filing && !trace.filing
+              ? true
+              : Boolean(
+                  prevTrace.filing &&
+                    trace.filing &&
+                    prevTrace.filing.subject.kind === trace.filing.subject.kind &&
+                    prevTrace.filing.subject.id === trace.filing.subject.id,
+                );
+          if (sameSubject) {
+            prevTrace.structuredData = {
+              ...(prevTrace.structuredData ?? {}),
+              exchange: {
+                ...(prevTrace.structuredData?.exchange as MemoryExchangeMetadata),
+                nextTraceId: trace.id,
+              },
+            };
+            try {
+              await this.store.persistTraceMetadata(prevTrace.id);
+            } catch {
+              // Best-effort forward neighbor back-link; never fail the current turn's encode.
+            }
           }
         }
       }

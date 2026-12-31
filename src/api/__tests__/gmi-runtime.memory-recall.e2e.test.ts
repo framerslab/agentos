@@ -560,7 +560,23 @@ describe.each(ENGINES)("agent({ runtime: 'gmi' }) memory.recall over a durable s
         const block = memoryBlockOf(s, turnStatements.length);
         // The user question turn held 'HX9941', while ONLY the adjacent assistant reply held 'Samantha Chen on Pier 7.'!
         expect(block).toContain('HX9941');
-        expect(block).toContain('Samantha Chen on Pier 7.');
+        let diag = 'expected adjacent reply neighbor in memory block';
+        if (!block.includes('Samantha Chen on Pier 7.')) {
+          const probe = await db.store();
+          if ('adapter' in probe) {
+            const { adapter, brainId } = probe as { adapter: StorageAdapter; brainId: string };
+            const rows = await adapter.all<{ id: string; scope: string; scope_id: string; created_at: unknown; content: string; metadata: string }>(
+              'SELECT id, scope, scope_id, created_at, content, metadata FROM memory_traces WHERE brain_id = ? ORDER BY id',
+              [brainId],
+            );
+            const rowSummary = rows.slice(0, 6).map((r) => {
+              const ex = (JSON.parse(r.metadata) as { structuredData?: { exchange?: Record<string, unknown> } }).structuredData?.exchange;
+              return `${r.id}(${r.scope}:${r.scope_id},t=${typeof r.created_at}:${String(r.created_at)}) ex=${JSON.stringify(ex)} :: ${r.content.slice(0, 36)}`;
+            });
+            diag = `rows=${rowSummary.join(' | ')} recall=${JSON.stringify(answer.memoryRecall)}`;
+          }
+        }
+        expect(block, diag).toContain('Samantha Chen on Pier 7.');
       } finally {
         await reader.close();
       }

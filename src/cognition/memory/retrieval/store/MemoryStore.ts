@@ -695,7 +695,7 @@ function writeSupersessionFieldsToMetadata(
 }
 
 function rowFieldsOf(row: Pick<MemoryTraceRow, 'content' | 'type' | 'created_at'>): RowFields {
-  return { content: row.content, type: row.type, createdAt: row.created_at };
+  return { content: row.content, type: row.type, createdAt: Number(row.created_at) };
 }
 
 /** Whether two rows hold the same words, type and creation time. */
@@ -1078,6 +1078,11 @@ interface DurableTraceStates {
   ok: boolean;
   /** Each checked trace's row by trace id, as the check first read it: none for a trace with no row, or with no Brain. */
   rows: Map<string, MemoryTraceRow>;
+  /**
+   * Whether `rows.get(traceId)` was read with no concurrent or subsequent in-process mutation on `traceId`,
+   * so reconciling a warm cached trace against `rows.get(traceId)` cannot roll back a newer committed write.
+   */
+  isRowFresh?: (traceId: string, trace?: MemoryTrace) => boolean;
 }
 
 /**
@@ -1188,6 +1193,8 @@ interface NamespaceCoordinator {
    * changed since its read.
    */
   refileEpoch: number;
+  /** Counts in-process durable trace row/metadata writes so unlocked bulk reads never clobber newer cached mutations. */
+  metadataEpoch: number;
   pendingOperations: number;
   operations: Map<string, TraceOperationState>;
   stores: Set<ReferenceLike<StoreCoordinationTarget>>;
@@ -1214,6 +1221,7 @@ function getNamespaceCoordinator(namespace: object): NamespaceCoordinator {
     coordinator = {
       deleteEpoch: 0,
       refileEpoch: 0,
+      metadataEpoch: 0,
       pendingOperations: 0,
       operations: new Map(),
       stores: new Set(),
@@ -1844,6 +1852,8 @@ export class MemoryStore {
    * a gist of its words), stands.
    */
   private readonly rowSeen = new WeakMap<MemoryTrace, SeenRow>();
+  /** Monotonic namespace `metadataEpoch` recorded when this store last mutated `trace` in process. */
+  private readonly localMutationEpoch = new WeakMap<MemoryTrace, number>();
   /** Reverse lookup `loserId -> Set<winnerId>` for fast O(1) GDPR supersession scrubbing on `deleteTraces`. */
   private readonly supersededByWinners = new Map<string, Set<string>>();
   /** The callers told when this store files or stops serving a trace ({@link addTraceListener}). */
@@ -2661,19 +2671,33 @@ export class MemoryStore {
    *
    * @returns Whether the rows could be read, and the rows read, by trace id.
    */
+  private recordLocalTraceMutation(trace?: MemoryTrace): void {
+    const coordinator = getNamespaceCoordinator(this.coordinationNamespace);
+    coordinator.metadataEpoch += 1;
+    if (trace) {
+      this.localMutationEpoch.set(trace, coordinator.metadataEpoch);
+    }
+  }
+
   private async reconcileDurableTraceStates(
     traceIds: string[],
     namespace: object,
     brain: import('./Brain.js').Brain | null,
   ): Promise<DurableTraceStates> {
-    if (!brain || traceIds.length === 0) return { ok: true, rows: new Map() };
+    if (!brain || traceIds.length === 0) return { ok: true, rows: new Map(), isRowFresh: () => true };
 
-    const initial = await this.getDurableTraceRows(traceIds, brain);
+    const coordinator = getNamespaceCoordinator(namespace);
+    const epochAtStart = coordinator.metadataEpoch;
+    const uniqueTraceIds = [...new Set(traceIds)];
+    const inFlightAtStart = new Set(
+      uniqueTraceIds.filter((id) => (coordinator.operations.get(id)?.pending ?? 0) > 0),
+    );
+    const initial = await this.getDurableTraceRows(uniqueTraceIds, brain);
     if (!initial.ok) return { ok: false, rows: new Map() };
 
     let validationAvailable = true;
     const stateChanges = new Set<string>();
-    for (const traceId of new Set(traceIds)) {
+    for (const traceId of uniqueTraceIds) {
       const row = initial.rows.get(traceId);
       if (!row || row.deleted === 1 || hasDeletedTrace(namespace, traceId)) {
         stateChanges.add(traceId);
@@ -2736,7 +2760,13 @@ export class MemoryStore {
         ),
       ),
     );
-    return { ok: validationAvailable, rows: initial.rows };
+    const isRowFresh = (traceId: string, trace?: MemoryTrace): boolean => {
+      if (inFlightAtStart.has(traceId)) return false;
+      if ((coordinator.operations.get(traceId)?.pending ?? 0) > 0) return false;
+      if (coordinator.metadataEpoch === epochAtStart) return true;
+      return trace !== undefined && (this.localMutationEpoch.get(trace) ?? 0) <= epochAtStart;
+    };
+    return { ok: validationAvailable, rows: initial.rows, isRowFresh };
   }
 
   /**
@@ -2775,7 +2805,7 @@ export class MemoryStore {
         let durableSupersededBy: string | undefined;
         if (row && Number(row.deleted ?? 0) === 0) {
           durableSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
-          if (trace) {
+          if (trace && (!durable.isRowFresh || durable.isRowFresh(traceId, trace))) {
             this.reconcileCachedState(trace, row);
           }
         }
@@ -3456,16 +3486,16 @@ export class MemoryStore {
       emotionalContext: emotions,
       encodingStrength: row.strength,
       stability: decay.stability,
-      retrievalCount: row.retrieval_count ?? 0,
-      lastAccessedAt: row.last_accessed ?? row.created_at,
+      retrievalCount: Number(row.retrieval_count ?? 0),
+      lastAccessedAt: Number(row.last_accessed ?? row.created_at),
       accessCount: decay.accessCount,
       reinforcementInterval: decay.reinforcementInterval,
       ...(decay.nextReinforcementAt !== undefined
         ? { nextReinforcementAt: decay.nextReinforcementAt }
         : {}),
       associatedTraceIds: Array.isArray(meta.associatedTraceIds) ? (meta.associatedTraceIds as string[]) : [],
-      createdAt: row.created_at,
-      updatedAt: row.created_at,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.created_at),
       isActive: true,
       importance: typeof meta.importance === 'number' ? meta.importance : undefined,
       structuredData: meta.structuredData,
@@ -4021,6 +4051,7 @@ export class MemoryStore {
               structuredDataDigestOfTrace(trace),
             ),
           );
+          this.recordLocalTraceMutation(trace);
         }
       }
 
@@ -4209,6 +4240,7 @@ export class MemoryStore {
           structuredDataDigestOfTrace(trace),
         ),
       );
+      this.recordLocalTraceMutation(trace);
     }
 
     trace.isActive = true;
@@ -4695,7 +4727,7 @@ export class MemoryStore {
             let rowSupersededBy: string | undefined;
             if (row && Number(row.deleted ?? 0) === 0) {
               rowSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
-              if (cached) {
+              if (cached && (!durable.isRowFresh || durable.isRowFresh(result.id, cached))) {
                 this.reconcileCachedState(cached, row);
               }
             }
@@ -5251,7 +5283,7 @@ export class MemoryStore {
     // listed under this one until the store follows the move.
     results = collectCachedResults().filter((trace) => {
       const row = cachedState.rows.get(trace.id);
-      if (row && Number(row.deleted ?? 0) === 0) {
+      if (row && Number(row.deleted ?? 0) === 0 && (!cachedState.isRowFresh || cachedState.isRowFresh(trace.id, trace))) {
         this.reconcileCachedState(trace, row);
       }
       return !(row && rowFiledElsewhere(row, scope, scopeId));
@@ -5297,7 +5329,7 @@ export class MemoryStore {
           // Nor is another writer's, to a store of the mind's rows: the document stays in the index it shares.
           if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
           if (cached) {
-            if (row && Number(row.deleted ?? 0) === 0) {
+            if (row && Number(row.deleted ?? 0) === 0 && (!providerState.isRowFresh || providerState.isRowFresh(doc.id, cached))) {
               this.reconcileCachedState(cached, row);
             }
             // A document left behind in a collection its trace moved out of lists the trace under its own scope only.
@@ -5962,6 +5994,208 @@ export class MemoryStore {
     );
   }
 
+  /**
+   * Atomically stamps `structuredData.exchange.nextTraceId = nextTraceId` onto `prevTraceId`
+   * under `prevTraceId`'s per-trace operation lock and Brain transaction, verifying scope,
+   * user/subject attribution, `episodeGroupId`, and `nextTraceId` slot availability against
+   * the authoritative durable row (or warm cache on in-memory-only stores).
+   */
+  async linkNextExchangeTrace(
+    prevTraceId: string,
+    nextTraceId: string,
+    expected: {
+      scope: MemoryScope;
+      scopeId: string;
+      turnUserId: string | null;
+      episodeGroupId: string;
+      filingSubject: { kind: string; id: string } | null;
+    },
+  ): Promise<boolean> {
+    if (!prevTraceId || !nextTraceId || prevTraceId === nextTraceId) return false;
+    this.beginOperation();
+    const namespace = this.coordinationNamespace;
+    return withTraceOperation(
+      namespace,
+      prevTraceId,
+      'normal',
+      async ({ blockedByDelete, isDeletePending }) => {
+        if (
+          blockedByDelete ||
+          isDeletePending() ||
+          this.tombstonedTraceIds.has(prevTraceId) ||
+          hasDeletedTrace(namespace, prevTraceId)
+        ) {
+          return false;
+        }
+        const cached = this.traceCache.get(prevTraceId);
+        if (cached && !cached.isActive) return false;
+
+        const isNextTargetReusable = (existingNextId: string | undefined): boolean => {
+          if (!existingNextId) return true;
+          if (this.isDeleted(existingNextId)) return true;
+          if (this.traceCache.get(existingNextId)?.isActive === false) return true;
+          return false;
+        };
+
+        const brain = this.brain;
+        let linked = false;
+        if (brain) {
+          await this.runBrainTransaction(brain, async (tx) => {
+            const row = await tx.get<{
+              scope: string;
+              scope_id: string | null;
+              content: string;
+              type: string;
+              created_at: number;
+              metadata: string | null;
+            }>(
+              `SELECT scope, scope_id, content, type, created_at, metadata
+                 FROM ${brain.tables.memory_traces}
+                WHERE brain_id = ? AND id = ? AND deleted = 0`,
+              [brain.brainId, prevTraceId],
+            );
+            if (!row) return;
+            const nextMeta = parseTraceMetadata(row.metadata);
+            const effectiveScopeId = rowScopeId(row);
+            if (row.scope !== expected.scope || effectiveScopeId !== expected.scopeId) return;
+
+            const rowTurnUser =
+              typeof nextMeta.turnUserId === 'string' && nextMeta.turnUserId.length > 0
+                ? nextMeta.turnUserId
+                : null;
+            if (rowTurnUser !== expected.turnUserId) return;
+
+            const rowFiling = filingInMetadata(nextMeta);
+            const rowSubject = rowFiling ? rowFiling.subject : null;
+            if (Boolean(rowSubject) !== Boolean(expected.filingSubject)) return;
+            if (
+              rowSubject &&
+              expected.filingSubject &&
+              (rowSubject.kind !== expected.filingSubject.kind ||
+                rowSubject.id !== expected.filingSubject.id)
+            ) {
+              return;
+            }
+
+            const existingRowSd = isJsonObject(nextMeta.structuredData)
+              ? nextMeta.structuredData
+              : {};
+            const rowEx = isJsonObject(existingRowSd.exchange)
+              ? existingRowSd.exchange
+              : cached && isJsonObject(cached.structuredData?.exchange)
+                ? (cached.structuredData.exchange as Record<string, unknown>)
+                : undefined;
+            if (!rowEx || rowEx.episodeGroupId !== expected.episodeGroupId) return;
+
+            const existingNextId =
+              typeof rowEx.nextTraceId === 'string' && rowEx.nextTraceId.length > 0
+                ? rowEx.nextTraceId
+                : undefined;
+            if (!isNextTargetReusable(existingNextId)) {
+              const targetRow = await tx.get<{ deleted: number }>(
+                `SELECT deleted FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
+                [brain.brainId, existingNextId!],
+              );
+              if (targetRow && Number(targetRow.deleted ?? 0) === 0) return;
+            }
+
+            const updatedExchange: Record<string, unknown> = {
+              ...rowEx,
+              nextTraceId,
+            };
+            const updatedSd: Record<string, unknown> = {
+              ...existingRowSd,
+              exchange: updatedExchange,
+            };
+            delete updatedSd.mechanismMetadata;
+            nextMeta.structuredData = updatedSd;
+            const nextMetaJson = JSON.stringify(nextMeta);
+            await tx.run(
+              `UPDATE ${brain.tables.memory_traces}
+                  SET metadata = ?
+                WHERE brain_id = ? AND id = ? AND deleted = 0`,
+              [nextMetaJson, brain.brainId, prevTraceId],
+            );
+            linked = true;
+
+            if (cached) {
+              const existingMechanism = isJsonObject(cached.structuredData)
+                ? cached.structuredData.mechanismMetadata
+                : undefined;
+              cached.structuredData = {
+                ...updatedSd,
+                ...(existingMechanism !== undefined ? { mechanismMetadata: existingMechanism } : {}),
+              };
+              const updatedRow = {
+                metadata: nextMetaJson,
+                content: row.content,
+                type: row.type,
+                created_at: Number(row.created_at),
+              };
+              const prevSeen = this.rowSeen.get(cached);
+              const fieldsMatchCached = sameRowFields(rowFieldsOf(updatedRow), prevSeen ?? cached);
+              const keptFields = fieldsMatchCached ? rowFieldsOf(updatedRow) : (prevSeen ?? cached);
+              const keptStatement = fieldsMatchCached
+                ? rowStatementOf(updatedRow)
+                : prevSeen
+                  ? { policy: prevSeen.policy, provenance: prevSeen.provenance }
+                  : rowStatementOf(updatedRow);
+              this.rowSeen.set(
+                cached,
+                seenRowOf(
+                  keptFields,
+                  keptStatement,
+                  prevSeen?.supersessionDigest ?? supersessionDigestOfRow(updatedRow),
+                  structuredDataDigestOfRow(updatedRow),
+                ),
+              );
+            }
+            this.recordLocalTraceMutation(cached);
+          });
+        } else {
+          if (!cached || !cached.isActive) return false;
+          if (cached.scope !== expected.scope || cached.scopeId !== expected.scopeId) return false;
+          if ((cached.turnUserId ?? null) !== expected.turnUserId) return false;
+          const cachedSubject = cached.filing ? cached.filing.subject : null;
+          if (Boolean(cachedSubject) !== Boolean(expected.filingSubject)) return false;
+          if (
+            cachedSubject &&
+            expected.filingSubject &&
+            (cachedSubject.kind !== expected.filingSubject.kind ||
+              cachedSubject.id !== expected.filingSubject.id)
+          ) {
+            return false;
+          }
+          const prevExchange = isJsonObject(cached.structuredData?.exchange)
+            ? (cached.structuredData.exchange as Record<string, unknown>)
+            : undefined;
+          if (!prevExchange || prevExchange.episodeGroupId !== expected.episodeGroupId) return false;
+          const existingNextId =
+            typeof prevExchange.nextTraceId === 'string' && prevExchange.nextTraceId.length > 0
+              ? prevExchange.nextTraceId
+              : undefined;
+          if (!isNextTargetReusable(existingNextId)) return false;
+
+          cached.structuredData = {
+            ...(isJsonObject(cached.structuredData) ? cached.structuredData : {}),
+            exchange: {
+              ...prevExchange,
+              nextTraceId,
+            },
+          };
+          this.recordLocalTraceMutation(cached);
+          linked = true;
+        }
+
+        if (linked && cached) {
+          await this.refreshVectorMetadataBestEffort(cached);
+          if (!isDeletePending()) this.notifyServing(cached);
+        }
+        return linked;
+      },
+    );
+  }
+
   private runBrainTransaction<T>(
     brain: import('./Brain.js').Brain,
     fn: (tx: StorageAdapter) => Promise<T>,
@@ -6181,6 +6415,16 @@ export class MemoryStore {
           };
           trace.structuredData =
             Object.keys(syncedLocalSd).length > 0 ? syncedLocalSd : undefined;
+        } else if (
+          sameRowFields(rowFieldsOf(row), prevSeen ?? trace) &&
+          structuredDataDigestOfRow(row) !== traceSdDigest
+        ) {
+          this.applyDurableStructuredData(
+            trace,
+            { ...row, deleted: 0 } as MemoryTraceRow,
+            prevSeen ?? trace,
+            seenSdDigest,
+          );
         }
         const nextMetaJson = JSON.stringify(nextMeta);
         await tx.run(
@@ -6193,7 +6437,7 @@ export class MemoryStore {
           metadata: nextMetaJson,
           content: row.content,
           type: row.type,
-          created_at: row.created_at,
+          created_at: Number(row.created_at),
         };
         const fieldsMatchCached = sameRowFields(rowFieldsOf(updatedRow), prevSeen ?? trace);
         const keptFields = fieldsMatchCached ? rowFieldsOf(updatedRow) : (prevSeen ?? trace);
@@ -6211,6 +6455,7 @@ export class MemoryStore {
             structuredDataDigestOfRow(updatedRow),
           ),
         );
+        this.recordLocalTraceMutation(trace);
       });
     }
 
@@ -6651,6 +6896,9 @@ export class MemoryStore {
         );
       }
 
+      if (winnerCached) this.recordLocalTraceMutation(winnerCached);
+      if (loserCached) this.recordLocalTraceMutation(loserCached);
+      if (!winnerCached && !loserCached) this.recordLocalTraceMutation();
       if (winnerCached) await this.refreshVectorMetadataBestEffort(winnerCached);
       if (loserCached) await this.refreshVectorMetadataBestEffort(loserCached);
       return { applied: true };
