@@ -12,10 +12,11 @@
  * the system prompt so the tool loop executes with awareness of the strategy.
  */
 import { randomUUID } from 'node:crypto';
-import { resolveModelOption, resolveProvider, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
+import { resolveModelOption, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { providerRow } from '../core/llm/providers/provider-rows.js';
-import { providerHealthKey } from './runtime/providerHealthKey.js';
+import { normalizeFinishReason, type FinishReason } from '../core/llm/providers/finish-reason.js';
+import { assertCircuitClosed, LLMProviderCircuitOpenError, routeCall } from './runtime/callRoute.js';
 import { noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
 import { toolCallOutcome, toolTextMask } from './runtime/runToolCall.js';
@@ -108,26 +109,6 @@ function safeBuildLegResponseFormat(
   }
 }
 
-/**
- * Internal error type thrown when the provider-health registry reports
- * the resolved primary provider as currently open. Carries
- * `httpStatus: 503` so the existing `isRetryableError` check at
- * line ~756 routes the failure into the fallback chain without any
- * special-case handling. The synthetic message contains the
- * remaining cooldown so the log line tells operators when the
- * breaker will close on its own.
- *
- * @internal
- */
-class LLMProviderCircuitOpenError extends Error {
-  /** Mirrors the HTTP status field on typed provider errors so
-   *  {@link isRetryableError} recognizes this as retryable. */
-  readonly httpStatus = 503;
-  constructor(providerId: string, cooldownRemainingMs: number) {
-    super(`[503] Provider '${providerId}' circuit open; cooldown ${cooldownRemainingMs}ms`);
-    this.name = 'LLMProviderCircuitOpenError';
-  }
-}
 import type { IModelRouter, ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import { toProviderReplayMessage, type SessionTranscriptMessage } from './sessionTranscript.js';
 import type {
@@ -140,8 +121,8 @@ import type {
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('generate_text');
 
-// Re-export multimodal types for downstream consumers
-export type { MessageContent, MessageContentPart };
+// Re-export the shared result and message types for downstream consumers.
+export type { FinishReason, MessageContent, MessageContentPart };
 export type { HostLLMPolicy } from './runtime/hostPolicy.js';
 export type { TextGuardrailOptions, TextGuardrailReport, TextGuardrailVerdict };
 
@@ -843,11 +824,9 @@ export interface GenerateTextOptions {
    */
   accountIdOf?: LlmUsageAccountResolver;
   /**
-   * Internal — DO NOT set from application code. The outermost call's
-   * `Date.now()` start, threaded into the provider-fallback recursion so
-   * the winning hop's usage-observer `durationMs` reports true end-to-end
-   * wall-clock (spanning failed primary attempts) rather than only its own
-   * leg. Absent on a top-level call, where it defaults to that call's start.
+   * The outermost call's start in epoch milliseconds. Fallback attempts
+   * measure `durationMs` and streaming `ttfbMs` from this same start.
+   * Leave this unset in application code.
    *
    * @internal
    */
@@ -1200,26 +1179,18 @@ export interface GenerateTextResult {
   /** Ordered list of every tool call made during the run. */
   toolCalls: ToolCallRecord[];
   /**
-   * Reason the model stopped generating.
-   * - `"stop"`: natural end of response.
-   * - `"length"`: `maxTokens` limit reached.
-   * - `"tool-calls"`: loop exhausted `maxSteps` while still calling tools.
-   * - `"error"`: provider returned an error.
-   *
-   * An answer the model refused keeps the reason it reports here (`"stop"`,
-   * or `"length"` when the output cap cut the refusal message off) and
-   * carries the message in {@link GenerateTextResult.refusal}.
+   * Why the final step ended, in native and prompt tool mode.
+   * Only `stop` is a whole answer: a token limit (`length`), a filter
+   * (`content_filter`) or another cause (`other`) can cut the text or the
+   * {@link GenerateTextResult.refusal} short, and `tool-calls` means that
+   * `maxSteps` ran out while the model was still calling tools.
    */
-  finishReason: 'stop' | 'length' | 'tool-calls' | 'error';
+  finishReason: FinishReason;
   /**
-   * The model's refusal message when it declined the request with one
-   * (OpenAI's refusal): present only when the model refused, and possibly the
-   * empty string. `text` is empty then, unless the model wrote text beside
-   * the message in the same reply: `text` keeps that text. `finishReason` is `'stop'`
-   * beside a whole message, and `'length'` when the output cap cut the
-   * message off, with the piece that came here. Read this field to tell a
-   * refusal from an empty answer. Set by `generateText()`; other surfaces
-   * that return this shape may leave it unset.
+   * The model's refusal message, which can be empty. Check for `undefined`
+   * to tell a refusal from an empty answer. `text` keeps only the text
+   * written beside the refusal in the same reply. A whole message gives
+   * `stop`. A cap or filter leaves the part that arrived here.
    */
   refusal?: string;
   /**
@@ -1699,6 +1670,8 @@ export function addModelUsage(target: TokenUsage, usage: unknown): void {
   }
   const inclusive = num(u.inclusiveInputTokens);
   if (inclusive !== undefined) target.inclusiveInputTokens = (target.inclusiveInputTokens ?? 0) + inclusive;
+  // A stream the caller aborted before the provider's own output count reports an estimate, and says so: the total
+  // it is added to is then an estimate too.
   if (u.completionTokensEstimated === true) target.completionTokensEstimated = true;
 }
 
@@ -1871,10 +1844,8 @@ const RETRYABLE_PROVIDER_ERROR_TYPES = new Set(['api_error', 'overloaded_error']
  *   - Anthropic: HTTP 400 with messages like "blocked by Anthropic's
  *     usage policies" or "violates safety guidelines". Recent SDKs
  *     also emit `error.type: 'content_filter'`.
- *   - Gemini: Doesn't error: instead returns `finishReason: 'SAFETY'`
- *     in the response. Caller-side detection catches that path; this
- *     helper only matches the error-shaped variants because the
- *     fallback chain only fires on thrown errors.
+ *   - Gemini throws for a blocked prompt or an empty filtered answer.
+ *     A partial answer keeps its `content_filter` finish reason.
  *   - OpenRouter: forwards the upstream provider's error mostly
  *     verbatim, so the OpenAI/Anthropic patterns above also catch
  *     OpenRouter routes against gpt-4o / claude.
@@ -2784,19 +2755,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
   if (budget) opts = { ...opts, budget };
   // Where this call's usage events read their account.
   const usageAccount: LlmUsageAccountSource = { budget, accountIdOf: opts.accountIdOf };
-  const startedAt = Date.now();
-  // Root-of-call start for observer `durationMs`. On a provider-fallback the
-  // primary attempt fails and generateText recurses (below) targeting the
-  // fallback provider; the WINNING recursive call fires the single usage
-  // observer and returns straight up, so the outer call never fires its own.
-  // Without threading, that event's durationMs would time only the winning
-  // hop and hide the failed-primary wait — making a slow fallback turn read
-  // as fast, exactly the case a latency dashboard must surface. Inherit the
-  // outermost start (passed as the internal `__rootStartedAt`) so the fired
-  // durationMs is true end-to-end wall-clock. Internal-only; not part of the
-  // public GenerateTextOptions surface.
-  const rootStartedAt =
-    typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : startedAt;
+  // Every billed attempt reports its own usage and elapsed time from the same start.
+  const rootStartedAt = typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: TokenUsage | undefined;
   let metricProviderId: string | undefined;
@@ -2835,92 +2795,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
   try {
     const successResult: GenerateTextResult = await withAgentOSSpan('agentos.api.generate_text', async (span) => {
-      let { providerId, modelId } = resolveModelOption(opts, 'text');
-      // The provider the call's own key and base URL are for. A router that
-      // moves the call to another provider sends it there on that provider's
-      // own credentials, as a fallback leg runs.
-      const credentialProviderId = providerId;
-      // The call's own model: with that provider, the pair a caller's
-      // structured-output payload (`_responseFormat`) is built for.
-      const ownModelId = modelId;
-
-      // --- Model routing (optional) ---
-      let routeOmitTools = false;
-      let routeRequestParams: Record<string, unknown> | undefined;
-      if (opts.router) {
-        try {
-          const toolNames = toolInputNames(opts.tools);
-          const hostPolicyRouteParams = hostPolicyToRouteParams(opts.hostPolicy);
-          const requiredCapabilities = mergeRequiredCapabilities(
-            hostPolicyRouteParams.requiredCapabilities,
-            opts.routerParams?.requiredCapabilities,
-            toolNames.length > 0 ? ['function_calling']: undefined,
-          );
-          const routeParams: ModelRouteParams = {
-            taskHint:
-              opts.routerParams?.taskHint ?? (typeof opts.system === 'string' ? opts.system: undefined) ?? opts.prompt ?? '',
-            ...hostPolicyRouteParams,
-            ...opts.routerParams,
-            optimizationPreference:
-              opts.routerParams?.optimizationPreference
-              ?? hostPolicyRouteParams.optimizationPreference
-              ?? 'balanced',
-            requiredCapabilities,
-            preferredProviderIds:
-              opts.routerParams?.preferredProviderIds
-              ?? hostPolicyRouteParams.preferredProviderIds,
-            policyTier:
-              opts.routerParams?.policyTier
-              ?? opts.policyTier
-              ?? hostPolicyRouteParams.policyTier,
-          };
-          const routeResult = await opts.router.selectModel(
-            routeParams,
-            undefined,
-          );
-          const applied = applyRoutedSelection(
-            { providerId, modelId },
-            routeResult,
-            { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-          );
-          providerId = applied.providerId;
-          modelId = applied.modelId;
-          routeOmitTools = applied.omitTools;
-          routeRequestParams = applied.requestParams;
-        } catch (routerErr) {
-          console.warn(
-            '[agentos] Model router error, falling back to standard resolution:',
-            routerErr,
-          );
-        }
-      }
-      if (modelId === 'router-default') {
-        const applied = applyRoutedSelection(
-          { providerId, modelId },
-          undefined,
-          { apiKey: opts.apiKey, baseUrl: opts.baseUrl },
-        );
-        providerId = applied.providerId;
-        modelId = applied.modelId;
-      }
-      const effectiveCustomModelParams = mergeRequestParams(routeRequestParams, opts.customModelParams);
-
-      // A blank baseUrl counts here and changes nothing: resolveProvider drops it, so the record is the provider's own.
-      const ownCredentials =
-        providerId === credentialProviderId && (opts.apiKey !== undefined || opts.baseUrl !== undefined);
-      // An agency seat resolves strictly: no provider-less default, no reroute.
-      // A call a router moved to another provider takes none of its own key
-      // and URL there, and only a seat's call carries the strict flag.
-      const strict = opts.__strictCredentials === true;
-      const resolved = resolveProvider(
-        providerId,
-        modelId,
-        providerId === credentialProviderId
-          ? { apiKey: opts.apiKey, baseUrl: opts.baseUrl, strict }
-          : strict
-            ? { strict }
-            : undefined,
-      );
+      const route = await routeCall(opts);
+      const { resolved, healthId } = route;
+      const effectiveCustomModelParams = route.customModelParams;
       metricProviderId = resolved.providerId;
       metricModelId = resolved.modelId;
 
@@ -2936,43 +2813,16 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // the schema and keep the schema instructions out of the prompt. A call
       // sent to its own provider and model, and a call with no builder, sends
       // the caller's payload as it is.
-      const movedByRouter = providerId !== credentialProviderId || modelId !== ownModelId;
-      const sentToAnotherProvider = resolved.providerId !== providerId;
       const responseFormat: GenerateTextOptions['_responseFormat'] =
-        (movedByRouter || sentToAnotherProvider) && typeof opts._responseFormatBuilder === 'function'
+        route.moved && typeof opts._responseFormatBuilder === 'function'
           ? safeBuildLegResponseFormat(opts._responseFormatBuilder, resolved.providerId, resolved.modelId, routingLogger)
           : opts._responseFormat;
 
-      // A key or base URL of the call's own, when it differs from the
-      // provider's, has a health record of its own. So do the credentials a
-      // seat's strict resolution reaches when they differ from the provider's:
-      // a default that names no provider serves the provider's other callers
-      // and never a seat. The provider's are read quietly: that lookup sends
-      // nothing, to OpenRouter or anywhere else.
-      const healthId = providerHealthKey(
-        resolved,
-        ownCredentials || strict ? () => resolveProvider(providerId, modelId, { quiet: true }) : undefined,
-      );
       healthProviderId = healthId;
 
-      // ── Provider health circuit-breaker ──────────────────────────────
-      // If the resolved primary has tripped its breaker (e.g. a recent
-      // 402 / 401), skip the network call entirely and let the catch
-      // block route us into the fallback chain. The synthetic 503-coded
-      // error matches `isRetryableError`'s retryable-status list and
-      // flows through `fallback_fired` like any other transient
-      // failure: but with zero network latency. See
-      // {@link LLMProviderHealthRegistry} for the policy that decides
-      // when a provider is considered open. This check runs BEFORE
-      // `createProviderManager` so we don't spend the SDK init cost
-      // on a known-bad provider either.
-      if (globalLLMProviderHealth.isOpen(healthId)) {
-        const stats = globalLLMProviderHealth.getStats(healthId);
-        throw new LLMProviderCircuitOpenError(
-          resolved.providerId,
-          stats?.cooldownRemainingMs ?? 0,
-        );
-      }
+      // Before the provider is set up: a call to one known to be down goes to
+      // the fallback chain at once.
+      assertCircuitClosed(resolved.providerId, healthId);
 
       const manager = await createProviderManager(resolved);
       const provider = manager.getProvider(resolved.providerId);
@@ -2981,9 +2831,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       span?.setAttribute('llm.provider', resolved.providerId);
       span?.setAttribute('llm.model', resolved.modelId);
 
-      let tools = routeOmitTools ? [] : adaptTools(opts.tools);
+      let tools = route.omitTools ? [] : adaptTools(opts.tools);
       // The names the table held when it was last adapted.
-      let adaptedNames = routeOmitTools ? [] : toolInputNames(opts.tools);
+      let adaptedNames = route.omitTools ? [] : toolInputNames(opts.tools);
       let toolMap = new Map<string, ITool>();
       for (const t of tools) toolMap.set(t.name, t);
 
@@ -3091,7 +2941,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // unchanged keeps the tools of the first read and is not adapted again,
       // and a table given as a single-use iterable (a generator), which the
       // first read exhausted, is not read again.
-      const reusableTools = !routeOmitTools && !isSingleUseToolInput(opts.tools);
+      const reusableTools = !route.omitTools && !isSingleUseToolInput(opts.tools);
       const refreshTools = (): void => {
         if (!reusableTools) return;
         const names = toolInputNames(opts.tools);
@@ -3213,33 +3063,20 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             refreshTools();
             return Array.from(toolMap.values());
           },
-          onToolExecute: () => {
-            toolProgress.shimRanTool = true;
+          // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
+          // context, the seat's mask. The step is the call's own (a continuation's shim starts after the rounds before it).
+          call: {
+            source: 'generateText', runId: helperToolRunId, opts, mask: toolMask,
+            stepOffset: stepOffset + (toolProgress.completedToolRounds?.steps ?? 0),
+            onExecute: () => {
+              toolProgress.shimRanTool = true;
+            },
           },
-          // The hook, then the approval gate, before each parsed call runs,
-          // as on the native loop below.
-          onBeforeToolExecution: opts.onBeforeToolExecution,
-          hookErrors: opts.hookErrors,
-          approvalGate: opts.__approvalGate,
-          // The guards of the call judge each parsed call before the hook.
-          // The step is the call's own (a continuation's shim starts after the rounds before it), and a caller's
-          // abort while the guards were judging ends the round before any tool runs.
-          judgeToolCall: opts.__guardRun
-            ? async (call) => {
-                const refusal = await opts.__guardRun!.judgeToolCall({ ...call, step: stepOffset + call.step });
-                opts.abortSignal?.throwIfAborted();
-                return refusal;
-              }
-            : undefined,
-          // A seat's mask reaches the shim's tool errors too, and a successful
-          // output passes the listed values alone.
-          maskToolError: opts.__maskError ? toolMask.error : undefined,
-          maskToolOutput: opts.__maskError ? toolMask.output : undefined,
-          maskToolValue: opts.__maskError ? toolMask.value : undefined,
           // Native tool turns (session history, a failover continuation)
           // become the shim's own <tool_call> / <tool_response> text.
           messages: toShimMessages(messages),
-          maxRoundtrips: shimMaxRoundtrips,
+          // The rounds the provider ran natively before it refused count against the call's limit.
+          maxRoundtrips: Math.max(1, shimMaxRoundtrips - (toolProgress.completedToolRounds?.steps ?? 0)),
           callModel: async (msgs) => {
             // No round starts once the caller's signal has aborted.
             opts.abortSignal?.throwIfAborted();
@@ -3273,33 +3110,31 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
-              // The provider's finish reason: the loop ends on the output cap as the native loop does.
-              ...(answer?.finishReason ? { finishReason: answer.finishReason } : {}),
-              // The model's refusal message, a whole one or the piece the cap cut off: the loop ends on it.
-              ...(typeof answer?.refusal === 'string' ? { refusal: answer.refusal } : {}),
+              finishReason: answer.finishReason,
+              ...(typeof answer.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
           },
         });
         // An abort during the shim's last tool round ends the call here, once
         // the round has run, instead of returning the round as the result.
         opts.abortSignal?.throwIfAborted();
+        // Native rounds that ran before the provider refused native tools belong to the call too.
+        const shimToolCalls = [...allToolCalls, ...loopResult.toolCalls];
         const shimUsage: TokenUsage = { ...totalUsage };
         metricUsage = shimUsage;
         // Dual-emit the same root-span attribute pairs as the native
         // terminals below — the shim early-return is a first-class chat
         // terminal, not a bypass (spec batch-1 residual).
-        // A reply the output cap cut off, a refused one included, ends the call on `length`, as the native loop does.
-        const shimFinishReason = loopResult.cut ? 'length' : loopResult.finishReason;
         const shimRefused = loopResult.refusal !== undefined;
         // With guards set, a refusal message the output guards block ends the call on an error: the span and the
         // usage event say so (the guards' wrapper reads the same verdict when it delivers the message).
         const shimGuardEnd = shimRefused ? await refusalGuardEnd(opts.__guardRun, loopResult.refusal, opts.abortSignal) : undefined;
-        const shimRecordedReason = shimGuardEnd ? 'error' : shimFinishReason;
+        const shimRecordedReason = shimGuardEnd ? 'error' : loopResult.finishReason;
         const shimRecordedRefused = shimRefused && shimGuardEnd !== 'aborted';
         span?.setAttribute('agentos.api.finish_reason', shimRecordedReason);
         if (shimRecordedRefused) span?.setAttribute('agentos.api.refused', true);
         if (shimGuardEnd === 'blocked') span?.setAttribute('agentos.api.guard_blocked', true);
-        span?.setAttribute('agentos.api.tool_calls', loopResult.toolCalls.length);
+        span?.setAttribute('agentos.api.tool_calls', shimToolCalls.length);
         attachUsageAttributes(span, shimUsage);
         attachGenAiAttributes(span, { providerName: resolved.providerId, operationName: 'chat', requestModel: resolved.modelId, responseModel: lastResponseModelId, usage: shimUsage, ...(opts.serviceTier !== undefined ? { requestServiceTier: opts.serviceTier } : {}), ...(lastServiceTier !== undefined ? { responseServiceTier: lastServiceTier } : {}) });
         fireLlmUsageObserver({
@@ -3325,13 +3160,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           ...(lastServiceTier !== undefined ? { serviceTier: lastServiceTier } : {}),
           text: loopResult.text,
           usage: shimUsage,
-          toolCalls: loopResult.toolCalls.map((c) => ({
-            name: c.name,
-            args: c.args,
-            ...(c.error ? { error: c.error } : {}),
-          })) as ToolCallRecord[],
-          finishReason: shimFinishReason,
-          // The model's refusal message, a whole one or the piece the output cap cut off.
+          toolCalls: shimToolCalls,
+          finishReason: loopResult.finishReason,
           ...(loopResult.refusal !== undefined ? { refusal: loopResult.refusal } : {}),
           plan: resolvedPlan,
         };
@@ -3398,7 +3228,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 held: stepHold.providerOptions,
                 customModelParams: effectiveCustomModelParams,
                 autoCacheFloorSystemBlockIndices,
-                native: { tools: toolSchemas, toolsTakenOff: routeOmitTools, previousMessageId: lastProviderMessageId, responseFormat },
+                native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId, responseFormat },
               })
             );
             attachUsageAttributes(stepSpan, {
@@ -3480,18 +3310,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
         // A reply that holds the model's refusal message ends the call on it.
         // OpenAI may send function calls beside the refusal: they are not run.
-        // The finish reason stays the provider's, except that the calls' own
-        // reason no longer holds once they are dropped: the call then stopped
-        // on the model's answer, unless the output cap or a content filter
-        // cut that answer off.
         const refused = typeof choice.refusal === 'string';
-        const refusedWithCalls = refused && toolCallsInChoice.length > 0;
-        if (refusedWithCalls) toolCallsInChoice = [];
-        const reportedFinishReason = choice.finishReason ?? 'stop';
-        const stepFinishReason =
-          refusedWithCalls && reportedFinishReason !== 'length' && reportedFinishReason !== 'content_filter'
-            ? 'stop'
-            : reportedFinishReason;
+        if (refused) toolCallsInChoice = [];
+        const stepFinishReason = normalizeFinishReason(choice.finishReason, toolCallsInChoice.length > 0);
         // With guards set, the output guards judge the refusal message before
         // the caller reads it, and a block ends the call on an error: the span
         // and the usage event say how the call ended (the guards' wrapper
@@ -3554,8 +3375,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             text: textContent,
             usage: totalUsage,
             toolCalls: allToolCalls,
-            finishReason: stepFinishReason as GenerateTextResult['finishReason'],
-            // The model's refusal message, a whole one or the piece the output cap cut off.
+            finishReason: stepFinishReason,
             ...(typeof choice.refusal === 'string' ? { refusal: choice.refusal } : {}),
             plan: resolvedPlan,
           };
@@ -3645,9 +3465,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           text: textContent,
           usage: totalUsage,
           toolCalls: allToolCalls,
-          finishReason: stepFinishReason as GenerateTextResult['finishReason'],
-          // The model's refusal message: a whole one beside finish reason 'stop', or the piece of one the output cap
-          // cut off beside finish reason 'length' (a cut answer, which keeps what the model sent).
+          finishReason: stepFinishReason,
           ...(typeof choice.refusal === 'string' ? { refusal: choice.refusal } : {}),
           plan: resolvedPlan,
         };

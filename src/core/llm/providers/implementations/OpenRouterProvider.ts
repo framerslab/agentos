@@ -21,6 +21,7 @@ import {
   ModelCompletionChoice,
 } from '../IProvider';
 import { responseModel } from '../responseModel';
+import { readSse } from '../sse.js';
 import { cutStreamError, doneChoice } from '../stream-ending.js';
 import { OpenRouterProviderError } from '../errors/OpenRouterProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
@@ -1236,7 +1237,7 @@ export class OpenRouterProvider implements IProvider {
     const accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }> = new Map();
 
     if (abortSignal?.aborted) {
-      // The response is already open, and parseSseStream, which closes it,
+      // The response is already open, and readSse, which closes it,
       // never runs on this path.
       (stream as NodeJS.ReadableStream & { destroy?: () => void }).destroy?.();
       yield abortChunk('Stream aborted prior to first chunk');
@@ -1282,33 +1283,41 @@ export class OpenRouterProvider implements IProvider {
     // Set when the body's read ended because the caller aborted: the request carries the signal, so axios errors
     // the body at the abort, and a body that stalled ends there with the abort chunk instead of a read error.
     let readCutByAbort = false as boolean;
-    const quietClose = (): boolean => {
-      if (pendingWaitEnded) return true;
+    const onReadError = (error: unknown): void => {
+      // Closing a bounded wait or aborting the request ends the read quietly.
+      if (pendingWaitEnded) return;
       if (abortSignal?.aborted) {
         readCutByAbort = true;
-        return true;
+        return;
       }
-      return false;
+      // An AxiosError can hold the request config. Only keep its description.
+      const message = this.redactSecrets(
+        error instanceof Error ? error.message : 'OpenRouter stream parsing/reading error',
+      );
+      const description = this.describeError(error);
+      log.error('llm.stream_failed', { provider: 'openrouter', ...listedErrorFields(error) });
+      if (error instanceof OpenRouterProviderError) throw error;
+      throw new OpenRouterProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, description);
     };
 
     try {
       try {
-        for await (const rawChunk of this.parseSseStream(stream, quietClose)) {
+        for await (const data of readSse(stream, { onReadError })) {
+          const jsonData = data.trimEnd();
           if (abortSignal?.aborted) {
             // The line that shows the abort is usually the trailing usage line:
             // the one a held decline or a held error was waiting for, or the one
             // that follows a normal finish. Read what it reports before leaving,
             // so the request's bill rides the abort chunk.
-            const lineUsage = this.usageOfSseLine(rawChunk);
+            const lineUsage = this.usageOfSseData(jsonData);
             if (held) held.usage = lineUsage ?? held.usage;
             const pendingAtAbort: ModelCompletionResponse | null = pendingError;
             if (pendingAtAbort) pendingError = { ...pendingAtAbort, usage: lineUsage ?? pendingAtAbort.usage };
             yield abortChunk('Stream aborted by caller', held?.usage ?? (pendingError as ModelCompletionResponse | null)?.usage ?? lineUsage);
             return;
           }
-          if (!rawChunk.startsWith('data: ')) continue;
-          const jsonData = rawChunk.substring('data: '.length);
-          if (jsonData.trim() === '[DONE]') {
+          if (!jsonData) continue;
+          if (jsonData.trimStart() === '[DONE]') {
             done = true;
             break;
           }
@@ -2383,64 +2392,15 @@ export class OpenRouterProvider implements IProvider {
     return { message: this.redactSecrets(String(error)) };
   }
 
-  /** The usage a raw SSE line reports, when it is a data line that carries one. */
-  private usageOfSseLine(rawChunk: string): ModelUsage | undefined {
-    if (!rawChunk.startsWith('data: ')) return undefined;
+  /** Usage reported by the event that arrives as the caller aborts. */
+  private usageOfSseData(data: string): ModelUsage | undefined {
     try {
-      const parsed: unknown = JSON.parse(rawChunk.substring('data: '.length));
+      const parsed: unknown = JSON.parse(data);
       return parsed && typeof parsed === 'object'
         ? mapOpenRouterUsage((parsed as OpenRouterChatCompletionAPIResponse).usage)
         : undefined;
     } catch {
       return undefined;
-    }
-  }
-
-  /**
-   * The stream's SSE lines. `quietClose` answers true when the caller ended
-   * the stream itself (a bounded wait ran out, or the caller's signal aborted
-   * the request): the read then ends as a normal end of stream instead of a
-   * logged read error.
-   */
-  private async *parseSseStream(
-    stream: NodeJS.ReadableStream,
-    quietClose?: () => boolean,
-  ): AsyncGenerator<string, void, undefined> {
-    let buffer = '';
-    const readableStream = stream as NodeJS.ReadableStream & { destroy?: () => void };
-
-    try {
-      for await (const chunk of readableStream) {
-        buffer += chunk.toString();
-        let eolIndex;
-        while ((eolIndex = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.substring(0, eolIndex).trim();
-          buffer = buffer.substring(eolIndex + 1);
-          if (line) {
-            yield line;
-          }
-        }
-      }
-      if (buffer.trim()) {
-        yield buffer.trim();
-      }
-    } catch (error: unknown) {
-      if (quietClose?.()) return;
-      const message = this.redactSecrets(
-        error instanceof Error ? error.message : "OpenRouter stream parsing/reading error",
-      );
-      // A stream error can be an AxiosError holding the request config, so
-      // only its description is logged and kept.
-      const description = this.describeError(error);
-      log.error('llm.stream_failed', { provider: 'openrouter', ...listedErrorFields(error) });
-      if (error instanceof OpenRouterProviderError) throw error;
-      throw new OpenRouterProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, description);
-    } finally {
-      if (typeof readableStream.destroy === 'function') {
-        readableStream.destroy();
-      } else if (typeof (readableStream as any).close === 'function') {
-        (readableStream as any).close();
-      }
     }
   }
 }

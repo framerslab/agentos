@@ -12,6 +12,7 @@
  * text; an ERROR chunk ends it as `'error'` with the GMI's code.
  */
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
+import { normalizeFinishReason, type FinishReason } from '../../core/llm/providers/finish-reason.js';
 import {
   GMIOutputChunkType,
   type GMIOutput,
@@ -21,7 +22,7 @@ import {
   type ToolResultChunkPayload,
 } from '../../cognition/substrate/IGMI.js';
 import { addModelUsage, type GenerateTextResult, type TokenUsage, type ToolCallRecord } from '../generateText.js';
-import { normalizeStreamFinishReason, type StreamPart, type StreamTextResult } from '../streamText.js';
+import type { StreamPart, StreamTextResult } from '../streamText.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
 import type { PromptHistoryOmission } from '../../core/llm/IPromptEngine.js';
@@ -40,6 +41,26 @@ export interface GmiFailedAttempt {
   providerId?: string;
   modelId?: string;
   usage: TokenUsage;
+}
+
+/**
+ * Why a GMI's step ended. A schema tool supplies the answer itself, and a filter can still cut that answer short.
+ *
+ * @param calledTools - Whether the step asked for tools. Gemini ends such a step on `STOP`, as it ends an answer.
+ */
+export function gmiStepFinishReason(step: StepFinishedChunkPayload | undefined, calledTools = false): FinishReason {
+  const asked = calledTools && step?.structuredOutput === undefined && !step?.refused;
+  const reason = normalizeFinishReason(step?.finishReason, asked);
+  return asked && reason === 'stop' ? 'tool-calls' : reason;
+}
+
+/**
+ * Why a GMI's turn ended: out of steps when its last one asked for tools that nobody answers any more, whatever the
+ * provider said of it, and otherwise for that step's own reason. A refusal cancels the tools its step had asked for.
+ */
+export function gmiTurnFinishReason(last: StepFinishedChunkPayload | undefined, calledTools: boolean): FinishReason {
+  const open = calledTools && last?.structuredOutput === undefined && !last?.refused;
+  return open ? 'tool-calls' : gmiStepFinishReason(last);
 }
 
 function emptyUsage(): TokenUsage {
@@ -381,8 +402,8 @@ export class GmiTurnFolder {
 
   /**
    * How the run ended, by streamText's rules: the last step's own reason when
-   * that step requested no tools; when it did, the step limit ran out, and a run
-   * with calls outstanding and no text ended as 'tool-calls'.
+   * that step requested no tools; when it did, the step limit ran out, and the
+   * run ended as 'tool-calls', whatever text the step wrote beside them.
    *
    * @param options.ignoreFailure - Report the finished steps even when the turn
    *   failed: for a stream its consumer abandoned, whose turn ends with the
@@ -390,11 +411,7 @@ export class GmiTurnFolder {
    */
   finishReason(options: { ignoreFailure?: boolean } = {}): GenerateTextResult['finishReason'] {
     if (this.failure && !options.ignoreFailure) return 'error';
-    const last = this.steps.at(-1);
-    // The schema answer is the turn's reply, whatever stop reason carried it.
-    if (last?.structuredOutput !== undefined) return 'stop';
-    if (this.lastStepCalledTools && this.calls.length > 0 && !this.text()) return 'tool-calls';
-    return normalizeStreamFinishReason(last?.finishReason ?? null);
+    return gmiTurnFinishReason(this.steps.at(-1), this.lastStepCalledTools);
   }
 
   /** The error the turn ended with, as a GMIError keeping the GMI's code. */

@@ -10,6 +10,7 @@ import {
   StreamingPiiRedactor,
 } from '../guardStream';
 import { createPiiGuard, redactPii } from '../standalonePiiGuard';
+import { createGuardPipeline } from '../createGuardPipeline';
 
 const SYNTH_OPENAI_164 = ['sk', 'proj', '9kLmN0pQrStUvWxYz' + 'A'.repeat(139)].join('-');
 const SYNTH_JWT_350 = [
@@ -274,5 +275,50 @@ describe('guardStream: Partition-Equivalence & adversarial streaming invariants'
     const nextPromise = gen.next();
     ac.abort(new Error('cancelled-mid-read'));
     await expect(nextPromise).rejects.toThrow('cancelled-mid-read');
+  });
+});
+
+describe.each([
+  ['guardStream', guardStream],
+  ['a pipeline with filtering off', createGuardPipeline({ pii: false }).guardStream],
+])('%s and its source', (_name, guard) => {
+  const long = 'Hello '.repeat(100);
+
+  it('leaves a source whose return() never settles', async () => {
+    let told = false;
+    const source: AsyncIterable<string> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => ({ done: false, value: long }),
+        return: () => { told = true; return new Promise(() => undefined); },
+      }),
+    };
+    for await (const text of guard(source)) {
+      expect(text.startsWith('Hello')).toBe(true);
+      break;
+    }
+    await Promise.resolve();
+    expect(told).toBe(true);
+  });
+
+  it("gives the source's own error, whatever its return() does", async () => {
+    const source: AsyncIterable<string> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => { throw new Error('source failed'); },
+        return: () => { throw new Error('return failed'); },
+      }),
+    };
+    await expect(guard(source).next()).rejects.toThrow('source failed');
+  });
+
+  it('ends a web read that waits when the signal fires, and cancels the stream', async () => {
+    const caller = new AbortController();
+    let cancelled: unknown;
+    const source = new ReadableStream<string>({ cancel(reason) { cancelled = reason; } });
+    const next = guard(source, { signal: caller.signal }).next();
+    const reason = new Error('chat closed');
+    caller.abort(reason);
+    await expect(next).rejects.toBe(reason);
+    expect(cancelled).toBe(reason);
+    expect(source.locked).toBe(false);
   });
 });

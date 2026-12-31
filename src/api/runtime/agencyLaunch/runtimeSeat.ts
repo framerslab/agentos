@@ -24,6 +24,7 @@ import {
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { composeReceivedGate, type ApprovalGateFn } from '../approval-gate.js';
 import { TurnLock } from '../gmiSession.js';
+import { gmiTurnFinishReason } from '../gmiResults.js';
 import type { SeatHandle } from './sessionSeat.js';
 import { SEAT_SUMMARY_CHARS, type AgencyLaunchFrame, type LaunchSeatRecord } from './types.js';
 
@@ -191,6 +192,8 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
     let output: GMIOutput | undefined;
     let failure: { details?: Record<string, unknown>; content: unknown } | undefined;
     let lastStep: StepFinishedChunkPayload | undefined;
+    let calledTools = false;
+    let lastStepCalledTools = false;
     let streamed = '';
     try {
       const turn = options.gmi.processTurnStream({
@@ -219,7 +222,10 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
           streamed += chunk.content;
         } else if (chunk.type === GMIOutputChunkType.STEP_FINISHED) {
           lastStep = chunk.content as StepFinishedChunkPayload;
+          lastStepCalledTools = calledTools;
+          calledTools = false;
         } else if (chunk.type === GMIOutputChunkType.TOOL_CALL_REQUEST && Array.isArray(chunk.content)) {
+          calledTools ||= chunk.content.length > 0;
           for (const call of chunk.content as ToolCallRequest[]) calls.set(call.id, { name: call.name, args: call.arguments });
         } else if (chunk.type === GMIOutputChunkType.TOOL_RESULT) {
           const result = chunk.content as ToolResultChunkPayload;
@@ -252,7 +258,8 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
       text,
       usage,
       toolCalls: [...calls.values()],
-      finishReason: lastStep?.finishReason === 'length' ? 'length' : 'stop',
+      // A seat whose last step still called tools ran out of steps, as a session's turn does.
+      finishReason: gmiTurnFinishReason(lastStep, lastStepCalledTools),
     };
   };
 

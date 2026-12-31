@@ -40,6 +40,7 @@ import {
   type ApprovalGateFn,
   type ApprovalSlot,
 } from '../approval-gate.js';
+import { leftUnfinished } from '../../../core/llm/providers/finish-reason.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 
 const agencyLogger = lazyLogger('agency');
@@ -568,7 +569,7 @@ export function compilePanel(
           ...base,
           ...answered,
           status,
-          truncated: status === 'ok' && (answered.finishReason === 'length' || answered.finishReason === 'tool-calls') ? true : undefined,
+          truncated: status === 'ok' && leftUnfinished(answered.finishReason) ? true : undefined,
           durationMs,
           error: failure,
         });
@@ -702,7 +703,7 @@ export function compilePanel(
       entry: chairLine?.entry,
       ...answered,
       status: 'ok',
-      truncated: answered.finishReason === 'length' || answered.finishReason === 'tool-calls' ? true : undefined,
+      truncated: leftUnfinished(answered.finishReason) ? true : undefined,
       durationMs: chairOutcome.durationMs,
     });
     on.agentEnd?.({ agent: 'chair', output: answered.text, durationMs: chairOutcome.durationMs, timestamp: Date.now() });

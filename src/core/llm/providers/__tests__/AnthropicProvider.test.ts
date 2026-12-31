@@ -314,7 +314,7 @@ describe('AnthropicProvider', () => {
       try {
         const encoder = new TextEncoder();
         // Emits the opening event, then stalls forever: never enqueues another
-        // chunk and never closes. Pre-fix, parseSseStream's reader.read() would
+        // chunk and never closes. Without the watchdog, reader.read() would
         // await this second chunk indefinitely (until the caller's outer
         // timeout). The idle watchdog must bound it.
         const stalled = new ReadableStream<Uint8Array>({
@@ -1381,7 +1381,7 @@ describe('AnthropicProvider', () => {
   // -------------------------------------------------------------------------
   // Streaming completion transport (default)
   //
-  // generateCompletion rides the SSE path so parseSseStream's idle watchdog
+  // generateCompletion rides the SSE path so the idle watchdog
   // bounds mid-body stalls. A non-streaming POST cannot distinguish a hung
   // connection from a slow generation, so a caller's generous requestTimeout
   // (codegen passes 25 min) turned each hang into a 25-min silence.
@@ -2998,9 +2998,28 @@ describe('AnthropicProvider', () => {
         },
       })));
 
-      await expect(provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal }))
-        .rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+      const error = await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal })
+        .catch((e: unknown) => e);
+      // The answer had come whole, so it is billed: the error carries what it used.
+      expect(error).toMatchObject({ code: 'REQUEST_ABORTED', details: { usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } } });
+      expect(error).not.toHaveProperty('details.usage.completionTokensEstimated');
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('adds nothing to a streamed answer that has ended when the caller aborts after it', async () => {
+      const caller = new AbortController();
+      fetchMock.mockResolvedValueOnce(new Response(createSseStream(sseEventsFromMessage(makeAnthropicResponse()))));
+
+      const finals = [];
+      for await (const chunk of provider.generateCompletionStream('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal })) {
+        if (!chunk.isFinal) continue;
+        finals.push(chunk);
+        caller.abort();
+      }
+
+      expect(finals).toHaveLength(1);
+      expect(finals[0]).toMatchObject({ choices: [{ finishReason: 'stop' }], usage: { promptTokens: 10, completionTokens: 5 } });
+      expect(finals[0].error).toBeUndefined();
     });
 
     it('reports a request timeout when the body stalls for streamIdleTimeoutMs', async () => {

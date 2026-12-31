@@ -114,6 +114,8 @@ export interface ToolCallRun {
   /** The options of the call: its guards, hook, approval gate, signal and user. */
   opts: GenerateTextOptions;
   mask: ToolTextMask;
+  /** Called with the tool's name right before it runs: from then on the call has had its side effects. */
+  onExecute?: (toolName: string) => void;
 }
 
 /** What became of a tool call. */
@@ -154,8 +156,9 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
   const outcome = (content: string, result: unknown): ToolCallOutcome => ({ record, message: { role: 'tool', tool_call_id: id, content }, result });
   const answer = (told: Record<string, unknown>): ToolCallOutcome => outcome(JSON.stringify(told), told);
   const failed = (error: string): ToolCallOutcome => {
-    record.error = error;
-    return answer({ error });
+    // A failure with no reason, or a blank one, still reads as a failure.
+    record.error = error.trim() ? error : 'Tool execution failed.';
+    return answer({ error: record.error });
   };
 
   let args: unknown;
@@ -205,6 +208,7 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
   }
 
   try {
+    run.onExecute?.(name);
     const returned = await tool.execute(args as Record<string, unknown>, toolContext(source, run.runId, step, id || undefined, opts._callerUser));
     // One masked output serves the record, the stream part and the turn, so the next request carries no credential of the
     // call. The output is masked as a value before it is serialized, then the whole turn as text: a success by the listed
@@ -212,12 +216,20 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
     // masked or not.
     const error = typeof returned.error === 'string' ? mask.error(returned.error) : returned.error;
     const output = mask.value(returned.output);
-    record.result = output;
-    // A failure with no reason, or a blank one, still reads as a failure.
     record.error = returned.success ? undefined : (error || 'Tool execution failed.');
-    const turn = turnJson(output, returned.success ? (error ?? '') : { error: record.error }, returned.output);
+    let turn: string;
+    try {
+      turn = turnJson(output, returned.success ? (error ?? '') : { error: record.error }, returned.output);
+    } catch (unwritable) {
+      // A tool that failed is told by its own reason, not by what is wrong with its output.
+      if (record.error !== undefined) return failed(record.error);
+      throw unwritable;
+    }
     const sent = asJson(returned.success ? mask.output(turn) : mask.error(turn), turn);
-    return outcome(sent, sent === turn ? (output ?? { error: record.error ?? error }) : JSON.parse(sent));
+    const told = sent === turn ? output : JSON.parse(sent);
+    // The record holds the output as it was told, never one that could not be written.
+    record.result = output == null ? output : told;
+    return outcome(sent, told ?? { error: record.error ?? error });
   } catch (err) {
     return failed(mask.error((err as { message?: string } | undefined)?.message ?? String(err)));
   }

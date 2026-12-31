@@ -243,6 +243,7 @@ describe('mid-stream upstream error surfacing', () => {
       chunks.push(chunk as never);
     }
 
+    expect(chunks[0]).toMatchObject({ responseTextDelta: 'Once' });
     const errChunk = chunks.find((c) => c.error);
     expect(errChunk).toBeDefined();
     expect(errChunk!.error!.message).toBe('[502] Provider returned error');

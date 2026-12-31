@@ -35,6 +35,7 @@ import {
 } from '../IProvider';
 import { anthropicToolResult } from '../anthropicContent';
 import { requestedModel } from '../responseModel';
+import { readSse, type SseOptions } from '../sse.js';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForAnthropic } from '../openrouter-only-params';
 import { AnthropicProviderError } from '../errors/AnthropicProviderError';
@@ -959,7 +960,7 @@ export class AnthropicProvider implements IProvider {
       }
     }
 
-    // Default: ride the SSE path so parseSseStream's idle watchdog bounds
+    // Default: ride the SSE path so the idle watchdog bounds
     // mid-body stalls. A non-streaming POST cannot tell a hung connection
     // from a slow generation, so a caller's generous requestTimeout
     // (codegen passes 25 min) turned each hang into a 25-minute silence;
@@ -1158,7 +1159,18 @@ export class AnthropicProvider implements IProvider {
           operationHeaders,
         );
         const accumulated = await this.accumulateMessagesStream(stream, String(payload.model ?? ''), tally, schemaToolName);
-        abortSignal?.throwIfAborted();
+        if (abortSignal?.aborted) {
+          // The answer came whole and is billed, though the caller no longer wants it.
+          const { usage } = accumulated;
+          tally.cutUsage = addCutUsage(this.partialStreamUsage(accumulated.model || String(payload.model ?? ''), {
+            inputTokens: usage.input_tokens,
+            outputTokens: usage.output_tokens,
+            cacheCreationTokens: cacheWriteTotal(usage.cache_creation_input_tokens, usage.cache_creation),
+            cacheReadTokens: usage.cache_read_input_tokens,
+            cacheCreationSplit: usage.cache_creation,
+          }, false), tally.cutUsage);
+          abortSignal.throwIfAborted();
+        }
         if (attemptInfo.apiKey) this.keyPool?.markSuccess(attemptInfo.apiKey, attemptInfo.startedAt);
         return accumulated;
       } catch (error: unknown) {
@@ -1300,7 +1312,7 @@ export class AnthropicProvider implements IProvider {
    *   event, `NETWORK_ERROR` when the stream ends before a `message_delta`
    *   names a stop reason, `STREAM_INCOMPLETE` when a completed turn has
    *   truncated tool_use input JSON (other than the schema call's at
-   *   an output limit), plus whatever {@link parseSseStream} throws
+   *   an output limit), plus whatever {@link readSse} throws
    *   (`STREAM_IDLE_TIMEOUT`, parse errors).
    * @private
    */
@@ -1418,13 +1430,13 @@ export class AnthropicProvider implements IProvider {
       return null;
     };
 
-    // Once the answer has ended, a failure of the connection is no error of this call.
-    let ended = false;
-    const events = this.parseSseStream(stream, () => ended);
+    const events = readSse(stream, this.sseOptions(() => !!stopReason));
     try {
       // The answer is whole at its stop reason: a later read must not undo it or hide a refusal.
-      for (let event = await events.next(); !event.done; event = await events.next()) {
-        stopReason = collect(event.value);
+      for await (const event of events) {
+        const data = event.trim();
+        if (!data) continue;
+        stopReason = collect(data);
         if (stopReason) break;
       }
       if (!stopReason) {
@@ -1437,7 +1449,6 @@ export class AnthropicProvider implements IProvider {
         );
       }
     } catch (error: unknown) {
-      await events.return().catch(() => undefined);
       if (startOutputTokens !== undefined) {
         // Count the buffered output only when no answer came of it. A running count is a floor, never an increment.
         let chars = 0;
@@ -1455,12 +1466,6 @@ export class AnthropicProvider implements IProvider {
       }
       throw error;
     }
-    // What is left of the body (`message_stop`) is read behind the answer: a body that is dropped half read closes its
-    // connection, and the next request would open a new one. Nothing that goes wrong there concerns the answer.
-    ended = true;
-    void (async () => {
-      while (!(await events.next()).done);
-    })().catch(() => undefined);
 
     const content: AnthropicContentBlock[] = Array.from(blocks.entries())
       // A refusal can cut a tool input off mid-JSON. The refused turn is
@@ -1486,8 +1491,7 @@ export class AnthropicProvider implements IProvider {
             // The turn finished, so its counts are Anthropic's own. It is sent again, or given up: count it.
             const usage = this.partialStreamUsage(model || requestedModelId, {
               inputTokens, outputTokens, cacheCreationTokens: cacheWriteTotal(cacheCreationTokens, cacheCreationSplit), cacheReadTokens, cacheCreationSplit,
-            });
-            delete usage.completionTokensEstimated;
+            }, false);
             tally.cutUsage = addCutUsage(usage, tally.cutUsage);
             throw new AnthropicProviderError(
               `Tool input JSON for "${block.name}" truncated mid-stream — response incomplete.`,
@@ -1696,7 +1700,7 @@ export class AnthropicProvider implements IProvider {
     let startOutputTokens = 0;
     /** The characters of text, tool input and thinking streamed so far: what an abort before message_delta reports. */
     let streamedOutputChars = 0;
-    /** Whether the final chunk, which carries the provider's own counts, has been yielded. */
+    /** Whether the stop reason and the provider's final counts have arrived. */
     let finalUsageReported = false;
     // An abort after message_start ends the stream with what the call used: the input and cache counts message_start
     // gave, and an estimate of the output streamed so far, since Anthropic reports the output count only on
@@ -1721,7 +1725,11 @@ export class AnthropicProvider implements IProvider {
     abortSignal?.addEventListener('abort', abortHandler, { once: true });
 
     try {
-      for await (const rawEvent of untilReadFails(this.parseSseStream(stream), reading)) {
+      const events = readSse(stream, this.sseOptions(() => finalUsageReported));
+      for await (const data of untilReadFails(events, reading)) {
+        const rawEvent = data.trim();
+        // Some gateways end the answer with the marker chat streams use.
+        if (!rawEvent || rawEvent === '[DONE]') continue;
         if (abortSignal?.aborted) {
           yield abortChunk();
           return;
@@ -1860,6 +1868,7 @@ export class AnthropicProvider implements IProvider {
             outputTokens = event.usage?.output_tokens ?? outputTokens;
             // The message ends on the delta that names its stop reason; one without it only reports the count so far.
             if (!event.delta.stop_reason) break;
+            finalUsageReported = true;
             const stopReason = this.mapStopReason(event.delta.stop_reason);
 
             // Assemble final tool_calls array from accumulated blocks. The
@@ -1939,7 +1948,6 @@ export class AnthropicProvider implements IProvider {
               throw this.refusalError(modelId, event.delta.stop_details, accumulatedContent, usage);
             }
 
-            finalUsageReported = true;
             yield {
               id: responseId,
               object: 'chat.completion.chunk',
@@ -1963,7 +1971,8 @@ export class AnthropicProvider implements IProvider {
               }),
               isFinal: true,
             };
-            break;
+            // The answer has ended. Whatever comes after it, an abort included, changes nothing about it.
+            return;
           }
 
           case 'error': {
@@ -1975,8 +1984,6 @@ export class AnthropicProvider implements IProvider {
             if (keyKind && streamAttempt.apiKey && this.keyPool) {
               this.keyPool.markFailed(streamAttempt.apiKey, keyKind, { at: streamAttempt.startedAt });
             }
-            // An answer that had finished keeps its ending.
-            if (finalUsageReported) return;
             yield {
               id: responseId,
               object: 'chat.completion.chunk',
@@ -2000,24 +2007,22 @@ export class AnthropicProvider implements IProvider {
 
       // The caller's signal rides on the fetch, so an abort mid-stream fails the body's read, and the stream ends with
       // the abort chunk.
-      if (abortSignal?.aborted && (reading.failure || !finalUsageReported)) {
+      if (abortSignal?.aborted) {
         yield abortChunk();
         return;
       }
       // message_delta, which carries the stop reason, never came: the body stopped before the answer did.
-      if (!finalUsageReported) {
-        const usage = partialUsage();
-        yield {
-          id: responseId,
-          object: 'chat.completion.chunk',
-          created: Math.floor(Date.now() / 1000),
-          ...requestedModel(sentModelId),
-          choices: [],
-          error: cutStreamError('Anthropic', reading.failure?.message),
-          ...(usage ? { usage } : {}),
-          isFinal: true,
-        };
-      }
+      const usage = partialUsage();
+      yield {
+        id: responseId,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        ...requestedModel(sentModelId),
+        choices: [],
+        error: cutStreamError('Anthropic', reading.failure?.message),
+        ...(usage ? { usage } : {}),
+        isFinal: true,
+      };
     } catch (streamError: unknown) {
       // A refusal propagates as a thrown content-policy error, as
       // GeminiProvider's safety block does, so the fallback chain can act on
@@ -3887,6 +3892,8 @@ export class AnthropicProvider implements IProvider {
    * message_start reported, and an output count estimated from the characters streamed, marked
    * {@link ModelUsage.completionTokensEstimated}. Priced like the final chunk's usage.
    *
+   * @param estimated Pass false for an answer that came whole and that the call does not give: its counts are
+   *   Anthropic's own.
    * @private
    */
   private partialStreamUsage(
@@ -3898,6 +3905,7 @@ export class AnthropicProvider implements IProvider {
       cacheReadTokens: number | undefined;
       cacheCreationSplit: AnthropicCacheCreationBreakdown | null | undefined;
     },
+    estimated = true,
   ): ModelUsage {
     const { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens, cacheCreationSplit } = counts;
     return {
@@ -3915,7 +3923,7 @@ export class AnthropicProvider implements IProvider {
       ...oneHourCacheWrites(cacheCreationSplit),
       ...(cacheReadTokens !== undefined && { cacheReadInputTokens: cacheReadTokens }),
       inclusiveInputTokens: inputTokens + (cacheReadTokens ?? 0) + (cacheCreationTokens ?? 0),
-      completionTokensEstimated: true,
+      ...(estimated && { completionTokensEstimated: true }),
     };
   }
 
@@ -4270,7 +4278,7 @@ export class AnthropicProvider implements IProvider {
 
     // Bounds the CONNECTION phase only (request + response headers) — it is
     // cleared the moment headers arrive. Mid-body stalls are the idle
-    // watchdog's job (streamIdleTimeoutMs in parseSseStream), so a caller's
+    // watchdog's job (streamIdleTimeoutMs in sseOptions), so a caller's
     // generous per-call override here cannot extend how long a dead
     // connection sits silent once streaming has begun.
     const connectionTimeout =
@@ -4536,109 +4544,24 @@ export class AnthropicProvider implements IProvider {
     });
   }
 
-  // -------------------------------------------------------------------------
-  // SSE parsing
-  // -------------------------------------------------------------------------
-
-  /**
-   * Parses an SSE (Server-Sent Events) stream from Anthropic.
-   *
-   * Anthropic SSE events follow the format:
-   * ```
-   * event: <event_type>
-   * data: <json_payload>
-   * ```
-   *
-   * This parser extracts the `data:` line content with or without a space
-   * after the colon and yields the JSON strings for the caller to parse.
-   *
-   * @param {ReadableStream<Uint8Array>} stream - The raw SSE byte stream.
-   * @param quiet - Asked when a read fails: true when nobody is waiting for the rest, and the failure is not logged.
-   * @returns {AsyncGenerator<string>} Yields JSON string payloads.
-   * @private
-   */
-  private async *parseSseStream(
-    stream: ReadableStream<Uint8Array>,
-    quiet?: () => boolean,
-  ): AsyncGenerator<string, void, undefined> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    // Stream-idle watchdog. `reader.read()` has no built-in deadline, and
-    // `makeStreamRequest` clears its connection timeout the moment response
-    // headers arrive — so a provider that sends headers then stalls mid-body
-    // leaves this loop awaiting a chunk that never comes, hanging until the
-    // CALLER's outer timeout fires (observed: a 25-min orchestrator stall at
-    // iterations:0, 2026-06-05). Bound each read: if no chunk arrives within
-    // streamIdleTimeoutMs, abort and throw STREAM_IDLE_TIMEOUT so the caller
-    // can retry or fail fast instead of hanging.
-    const streamIdleTimeoutMs =
-      this.config.streamIdleTimeoutMs ?? this.config.requestTimeout ?? 90_000;
-
-    try {
-      while (true) {
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        const readResult = (await Promise.race([
-          reader.read(),
-          new Promise<never>((_, reject) => {
-            idleTimer = setTimeout(
-              () =>
-                reject(
-                  new AnthropicProviderError(
-                    `Stream idle: no data received for ${streamIdleTimeoutMs}ms (provider stalled mid-stream).`,
-                    'STREAM_IDLE_TIMEOUT',
-                  ),
-                ),
-              streamIdleTimeoutMs,
-            );
-          }),
-        ]).finally(() => {
-          if (idleTimer) clearTimeout(idleTimer);
-        })) as ReadableStreamReadResult<Uint8Array>;
-        const { done, value } = readResult;
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // SSE events are separated by double newlines
-        let eolIndex;
-        while ((eolIndex = buffer.indexOf('\n\n')) >= 0) {
-          const messageBlock = buffer.substring(0, eolIndex);
-          buffer = buffer.substring(eolIndex + 2);
-
-          // Extract data: lines from the event block
-          const lines = messageBlock.split('\n');
-          for (const line of lines) {
-            if (line.startsWith('data:')) {
-              const dataContent = line.substring('data:'.length).trim();
-              if (dataContent) yield dataContent;
-            }
-          }
-        }
-      }
-
-      // Process any trailing content in the buffer
-      if (buffer.trim()) {
-        const lines = buffer.split('\n');
-        for (const line of lines) {
-          if (line.startsWith('data:')) {
-            const dataContent = line.substring('data:'.length).trim();
-            if (dataContent) yield dataContent;
-          }
-        }
-      }
-    } catch (error: unknown) {
-      // Preserve a typed provider error (e.g. STREAM_IDLE_TIMEOUT) so the
-      // caller can distinguish a mid-stream stall from a generic parse failure
-      // and decide whether to retry, instead of mislabeling it.
-      if (error instanceof AnthropicProviderError) throw error;
-      const message = error instanceof Error ? error.message : 'SSE stream parsing error';
-      if (!quiet?.()) console.error('AnthropicProvider: Error reading SSE stream:', message);
-      throw new AnthropicProviderError(message, 'STREAM_PARSING_ERROR');
-    } finally {
-      // Ensure the reader is released
-      try { await reader.cancel(); } catch { /* swallow cleanup errors */ }
-    }
+  /** The connection timeout ends at headers. Bound each read up to the stop reason. */
+  private sseOptions(answerComplete: () => boolean): SseOptions {
+    const ms = this.config.streamIdleTimeoutMs ?? this.config.requestTimeout ?? 90_000;
+    return {
+      answerComplete,
+      idle: {
+        ms,
+        error: () => new AnthropicProviderError(
+          `Stream idle: no data received for ${ms}ms (provider stalled mid-stream).`,
+          'STREAM_IDLE_TIMEOUT',
+        ),
+      },
+      onReadError(error) {
+        if (error instanceof AnthropicProviderError) throw error;
+        const message = error instanceof Error ? error.message : 'SSE stream parsing error';
+        console.error('AnthropicProvider: Error reading SSE stream:', message);
+        throw new AnthropicProviderError(message, 'STREAM_PARSING_ERROR');
+      },
+    };
   }
 }
