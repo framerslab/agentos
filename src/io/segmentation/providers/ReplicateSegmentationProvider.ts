@@ -7,6 +7,7 @@
  */
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { getImageProviderOptions } from '../../media/images/IImageProvider.js';
+import { imagePartType } from '../../media/images/blobPart.js';
 import { SegmentationProviderError, SegmentationModeNotSupportedError } from '../errors.js';
 import { computeMaskBbox } from '../maskGeometry.js';
 import type {
@@ -137,7 +138,8 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
   private buildInput(
     request: SegmentationRequest, providerOptions?: ReplicateSegmentationOptions,
   ): Record<string, unknown> {
-    const imageDataUrl = `data:image/png;base64,${request.image.toString('base64')}`;
+    const mimeType = imagePartType(request.image)?.mimeType ?? 'image/png';
+    const imageDataUrl = `data:${mimeType};base64,${request.image.toString('base64')}`;
     const input: Record<string, unknown> = { image: imageDataUrl, ...(providerOptions?.input ?? {}) };
     if (request.mode === 'text') {
       // GroundedSAM uses `mask_prompt` for the open-vocabulary phrase.

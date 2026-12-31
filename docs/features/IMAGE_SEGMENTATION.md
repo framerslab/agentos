@@ -31,6 +31,7 @@ text prompts route to a GroundedSAM chain.
 For Replicate, the default model is selected by prompt mode. Set
 `providerOptions.replicate.groundedSamModelId` or `samModelId` to override
 the corresponding default. An explicit `model` takes precedence over both.
+PNG, JPEG and WebP inputs are sent with their detected media type.
 
 | Capability | Description |
 |------------|-------------|

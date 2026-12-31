@@ -159,6 +159,18 @@ describe('segment model selection', () => {
     expect(mockFetch.mock.calls[0][0]).toBe('https://api.replicate.com/v1/models/custom/grounded');
     expect(JSON.parse(mockFetch.mock.calls[2][1].body).version).toBe('version');
   });
+
+  it.each(['jpeg', 'webp', 'png'] as const)('labels %s inputs with their actual media type', async (format) => {
+    const sharp = (await import('sharp')).default;
+    const image = await sharp(await sourceImage()).toFormat(format).toBuffer();
+    mockFetch
+      .mockResolvedValueOnce(modelVersion('version'))
+      .mockResolvedValueOnce(ok({ status: 'succeeded', output: [] }));
+
+    await segment({ image, automatic: true });
+    const input = JSON.parse(mockFetch.mock.calls[1][1].body).input;
+    expect(input.image).toBe(`data:image/${format};base64,${image.toString('base64')}`);
+  });
 });
 
 describe('ReplicateSegmentationProvider — polling and errors', () => {
