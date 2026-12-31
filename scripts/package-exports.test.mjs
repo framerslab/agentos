@@ -356,26 +356,42 @@ test('the claims subpaths verify signed evidence read back from a sealed bundle'
   assert.equal((await readBackBundle(store, 'evidence', digest)).ok, false);
 });
 
-test('pnpm security overrides keep transitive grpc-js, ws, mongoose, glob, and js-yaml above patched floors', () => {
+test('pnpm security overrides keep transitive grpc-js, ws, mongoose, mongodb, glob, and js-yaml above patched floors', () => {
   const overrides = pkg.pnpm?.overrides ?? {};
   assert.equal(overrides['@grpc/grpc-js'], '>=1.14.7');
-  assert.equal(overrides['glob@^14.0.0'], '14.0.9');
+  assert.equal(overrides['glob@^15.0.0'], '15.0.20');
   assert.equal(overrides['js-yaml@^3.0.0'], '3.15.3');
   assert.equal(overrides['js-yaml@^4.0.0'], '4.3.3');
   assert.equal(overrides.mongoose, '8.24.15');
+  assert.equal(overrides['mongodb@~6.20.0'], '6.22.0');
   assert.equal(overrides['ws@<5.2.10'], '5.2.10');
   assert.equal(overrides['ws@^7.0.0'], '7.5.16');
   assert.equal(overrides['ws@^8.0.0'], '8.23.4');
 
   const lockfile = readFileSync(resolve(pkgRoot, 'pnpm-lock.yaml'), 'utf8');
-  const grpcVersions = [...lockfile.matchAll(/^  '@grpc\/grpc-js@(\d+)\.(\d+)\.(\d+)(?:[-+][^':\s]+)?(?:\([^)]*\))?':$/gm)]
-    .map(([, major, minor, patch]) => [Number(major), Number(minor), Number(patch)]);
+  // Match top-level pnpm-lock.yaml package keys (`  '<name>@X.Y.Z(-pre)?(+build)?(peers)?':`)
+  // and reject prereleases at the exact patched floor (`1.14.7-beta.1 < 1.14.7`).
+  const meetsSemverFloor = ([major, minor, patch, prerelease], [floorMajor, floorMinor, floorPatch]) =>
+    major > floorMajor ||
+    (major === floorMajor && minor > floorMinor) ||
+    (major === floorMajor && minor === floorMinor && patch > floorPatch) ||
+    (major === floorMajor && minor === floorMinor && patch === floorPatch && !prerelease);
+
+  const grpcVersions = [...lockfile.matchAll(/^  '@grpc\/grpc-js@(\d+)\.(\d+)\.(\d+)(-[^+':(\s]+)?(?:\+[^':(\s]+)?(?:\([^)]*\))?':$/gm)]
+    .map(([, major, minor, patch, pre]) => [Number(major), Number(minor), Number(patch), Boolean(pre)]);
   assert.ok(grpcVersions.length > 0, 'pnpm-lock.yaml resolves @grpc/grpc-js');
-  for (const [major, minor, patch] of grpcVersions) {
-    const meetsFloor =
-      major > 1 ||
-      (major === 1 && minor > 14) ||
-      (major === 1 && minor === 14 && patch >= 7);
-    assert.ok(meetsFloor, `@grpc/grpc-js@${major}.${minor}.${patch} is below 1.14.7`);
+  assert.equal(meetsSemverFloor([1, 14, 7, true], [1, 14, 7]), false);
+  for (const entry of grpcVersions) {
+    assert.ok(meetsSemverFloor(entry, [1, 14, 7]), `@grpc/grpc-js@${entry.slice(0, 3).join('.')} is below 1.14.7`);
+  }
+
+  // The glob CLI advisory applies only to >= 9.2.0 (< 15.0.14); legacy glob 7.x is unaffected.
+  const modernGlobVersions = [...lockfile.matchAll(/^  '?glob@(\d+)\.(\d+)\.(\d+)(-[^+':(\s]+)?(?:\+[^':(\s]+)?(?:\([^)]*\))?'?:$/gm)]
+    .map(([, major, minor, patch, pre]) => [Number(major), Number(minor), Number(patch), Boolean(pre)])
+    .filter(([major, minor]) => major > 9 || (major === 9 && minor >= 2));
+  assert.ok(modernGlobVersions.length > 0, 'pnpm-lock.yaml resolves modern glob');
+  assert.equal(meetsSemverFloor([15, 0, 14, true], [15, 0, 14]), false);
+  for (const entry of modernGlobVersions) {
+    assert.ok(meetsSemverFloor(entry, [15, 0, 14]), `glob@${entry.slice(0, 3).join('.')} is in vulnerable >=9.2.0 <15.0.14 range`);
   }
 });
