@@ -11,6 +11,7 @@
 
 import type { GraphState } from '../ir/types.js';
 import type { Checkpoint, CheckpointMetadata, ICheckpointStore } from './ICheckpointStore.js';
+import { patchCheckpointState } from './patchState.js';
 
 /**
  * Derives a `CheckpointMetadata` descriptor from a full `Checkpoint` without copying the
@@ -127,21 +128,7 @@ export class InMemoryCheckpointStore implements ICheckpointStore {
     forked.id = crypto.randomUUID();
     forked.timestamp = Date.now();
 
-    // Apply optional state patches — each partition is merged independently.
-    if (patchState !== undefined) {
-      if (patchState.input !== undefined) {
-        Object.assign(forked.state.input as object, patchState.input);
-      }
-      if (patchState.scratch !== undefined) {
-        Object.assign(forked.state.scratch as object, patchState.scratch);
-      }
-      if (patchState.artifacts !== undefined) {
-        Object.assign(forked.state.artifacts as object, patchState.artifacts);
-      }
-      if (patchState.diagnostics !== undefined) {
-        Object.assign(forked.state.diagnostics, patchState.diagnostics);
-      }
-    }
+    if (patchState !== undefined) patchCheckpointState(forked.state, patchState);
 
     await this.save(forked);
     return forked.runId;

@@ -39,6 +39,7 @@
 
 import YAML from 'yaml';
 import { memoryLog } from '../cognition/memory/log.js';
+import { setOwn, setPathValue } from '../core/utils/propertyPath.js';
 
 import { agent as createAgent } from './agent.js';
 import { agency as createAgency } from './agency.js';
@@ -115,15 +116,7 @@ function setAtPointer(root: Record<string, unknown>, pointer: string, value: unk
   if (forbidden !== undefined) {
     throw new Error(`Invalid JSON Pointer "${pointer}": the segment "${forbidden}" is not allowed`);
   }
-  let node: Record<string, unknown> = root;
-  for (const part of parts.slice(0, -1)) {
-    const next = Object.prototype.hasOwnProperty.call(node, part) ? node[part] : undefined;
-    if (next === null || typeof next !== 'object') {
-      node[part] = {};
-    }
-    node = node[part] as Record<string, unknown>;
-  }
-  node[parts[parts.length - 1]] = value;
+  setPathValue(root, parts, value);
 }
 
 function isInstanceMarker(value: unknown): boolean {
@@ -183,7 +176,7 @@ function restoreDocument(
     // `process.env.X!` with X unset stays unrestored and is listed.
     const restored = Object.prototype.hasOwnProperty.call(secrets, pointer) ? secrets[pointer] : undefined;
     if (typeof restored === 'string' && restored !== '') {
-      (parent as Record<string, unknown>)[key as string] = restored;
+      setOwn(parent!, key!, restored);
       return;
     }
     const siblings = parent && !Array.isArray(parent) ? parent : undefined;
@@ -370,7 +363,7 @@ export function importAgent(exportConfig: AgentExportConfig, options: ImportAgen
     // it into an empty config seat.
     const roster: Record<string, unknown> = {};
     for (const [name, seat] of Object.entries(doc.agents)) {
-      roster[name] = isAgent(seat as BaseAgentConfig) ? { prebuilt: true } : seat;
+      setOwn(roster, name, isAgent(seat as BaseAgentConfig) ? { prebuilt: true } : seat);
     }
     Object.defineProperty(agencyInstance, '__config', {
       value: { ...doc.config, agents: doc.agents },

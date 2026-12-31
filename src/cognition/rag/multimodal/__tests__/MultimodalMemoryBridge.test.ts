@@ -23,28 +23,25 @@
  * - Memory encoding failure is non-fatal (RAG still succeeds)
  */
 
+import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
 import { MultimodalMemoryBridge } from '../MultimodalMemoryBridge.js';
 import type { MultimodalIndexer } from '../MultimodalIndexer.js';
 import type { ICognitiveMemoryManager } from '../../../memory/CognitiveMemoryManager.js';
 
-// Mock child_process.exec to control ffprobe/ffmpeg availability in tests.
-// Without this, tests on machines WITH ffmpeg installed would try to actually
-// process "fake video data" and hang or fail unpredictably.
-vi.mock('node:child_process', () => ({
-  exec: vi.fn((_cmd: string, ...args: any[]) => {
-    // Extract the callback — it's always the last argument
-    const cb = typeof args[args.length - 1] === 'function'
-      ? args[args.length - 1]
-      : typeof args[0] === 'function'
-        ? args[0]
-        : null;
-
-    if (cb) {
-      // Simulate ffprobe/ffmpeg not found
-      cb(new Error('command not found: ffprobe'), '', '');
-    }
-  }),
+const { execFile, directory } = vi.hoisted(() => ({
+  execFile: vi.fn(),
+  directory: '/tmp/video "clips"',
+}));
+vi.mock('node:child_process', () => ({ execFile }));
+vi.mock('node:crypto', () => ({ randomUUID: () => 'id' }));
+vi.mock('node:fs/promises', () => ({
+  mkdtemp: async () => directory,
+  writeFile: async () => {},
+  readFile: async () => Buffer.from('output'),
+  readdir: async () => ['frame-0001.jpg'],
+  unlink: async () => {},
+  rmdir: async () => {},
 }));
 
 // ---------------------------------------------------------------------------
@@ -149,6 +146,9 @@ describe('MultimodalMemoryBridge', () => {
   let bridge: MultimodalMemoryBridge;
 
   beforeEach(() => {
+    execFile.mockReset().mockImplementation((...args) => {
+      args[args.length - 1](new Error('command not found: ffprobe'));
+    });
     indexer = createMockIndexer();
     memoryManager = createMockMemoryManager();
     bridge = new MultimodalMemoryBridge(indexer, memoryManager);
@@ -262,11 +262,29 @@ describe('MultimodalMemoryBridge', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Video ingestion (no ffprobe)
+  // Video ingestion
   // -------------------------------------------------------------------------
 
+  it('passes each media path and frame filter as one argument', async () => {
+    execFile.mockImplementation((...args) => { args[args.length - 1](null); });
+    const result = await bridge.ingestVideo(Buffer.from('video'), { frameIntervalSec: 2.5 });
+    const video = join(directory, 'input-id.mp4');
+    expect(execFile.mock.calls).toEqual([
+      ['ffprobe', ['-version'], expect.any(Function)],
+      ['ffmpeg', [
+        '-i', video, '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1',
+        join(directory, 'output-id.wav'), '-y',
+      ], { timeout: 60_000 }, expect.any(Function)],
+      ['ffmpeg', [
+        '-i', video, '-vf', 'fps=1/2.5', '-f', 'image2', '-q:v', '2',
+        join(directory, 'frame-%04d.jpg'), '-y',
+      ], { timeout: 120_000 }, expect.any(Function)],
+    ]);
+    expect(result.details.frameCount).toBe(1);
+    expect(result.ragDocumentIds).toEqual(['rag-audio-001', 'rag-img-001']);
+  });
+
   it('should degrade gracefully when ffprobe is not available', async () => {
-    // exec('ffprobe -version') will naturally fail in test environment
     const videoBuffer = Buffer.from('fake video data');
     const result = await bridge.ingestVideo(videoBuffer, {
       extractFrames: true,

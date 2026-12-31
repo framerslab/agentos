@@ -3,7 +3,7 @@
  * @module agentos/core/llm/auth/utils
  */
 
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { platform } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import type { OAuthTokenSet } from './types.js';
@@ -32,24 +32,29 @@ export function sameStoredGrant(stored: OAuthTokenSet, held: OAuthTokenSet): boo
 }
 
 /**
- * Attempt to open a URL in the user's default browser.
- * Returns true if the command was launched, false on failure (e.g., headless environment).
+ * Open an HTTP or HTTPS address in the default browser.
+ * Returns false for other addresses or when the launcher fails.
  */
 export function openBrowser(url: string): Promise<boolean> {
+  return launchBrowser(url, 5000);
+}
+
+/** Start the platform's browser launcher with the flow's timeout in milliseconds (zero disables it). */
+export function launchBrowser(url: string, timeout: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const os = platform();
-    let cmd: string;
+    try {
+      const { protocol } = new URL(url);
+      if (protocol !== 'http:' && protocol !== 'https:') {
+        resolve(false);
+        return;
+      }
 
-    if (os === 'darwin') {
-      cmd = `open "${url}"`;
-    } else if (os === 'win32') {
-      cmd = `start "" "${url}"`;
-    } else {
-      cmd = `xdg-open "${url}"`;
+      const os = platform();
+      const file = os === 'darwin' ? 'open' : os === 'win32' ? 'rundll32' : 'xdg-open';
+      const args = os === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
+      execFile(file, args, { timeout }, (err) => resolve(!err));
+    } catch {
+      resolve(false);
     }
-
-    exec(cmd, { timeout: 5000 }, (err) => {
-      resolve(!err);
-    });
   });
 }

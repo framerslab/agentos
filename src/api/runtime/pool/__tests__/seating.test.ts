@@ -30,6 +30,12 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('policies', () => {
+  it('keeps a seat named __proto__ in the roster and its seating record', () => {
+    const result = seat({ agents: { ['__proto__']: { instructions: 'Read the draft' } } }).run();
+    expect(Object.keys(result.roster)).toEqual(['__proto__']);
+    expect(Object.keys(result.record.seats)).toEqual(['__proto__']);
+  });
+
   const three = { a: { instructions: '1' }, b: { instructions: '2' }, c: { instructions: '3' } };
   it("preferred with distinct false puts every seat on the first available entry; under panel 'vendor' spreads them", () => {
     const s = seat({ agents: three }); expect(entries(s.run())).toEqual({ a: 'opus', b: 'opus', c: 'opus' });
