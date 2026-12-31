@@ -1281,7 +1281,14 @@ class MeteredHold implements CallHold {
       }
       ended = !left();
     } catch (error) {
-      if (left()) return;
+      if (left()) {
+        // What the provider says the cut request was billed is counted, here and by the stream's caller. What an abort
+        // guessed is not: the reader never saw it.
+        const billed = (error as { details?: { usage?: { completionTokensEstimated?: unknown } } } | null)?.details?.usage;
+        if (!billed || billed.completionTokensEstimated === true) return;
+        usage = billed;
+        throw error;
+      }
       failure = { error, afterOutput: output };
       throw error;
     } finally {

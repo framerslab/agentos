@@ -2216,7 +2216,6 @@ export class GeminiProvider implements IProvider {
               throw this.allKeysFailedError(errorMessage, response.status, errorStatus);
             }
           }
-          abortSignal?.throwIfAborted();
 
           // Non-retryable client errors (auth, bad request, not found)
           if (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 404) {

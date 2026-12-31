@@ -1608,7 +1608,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // to await text/usage/toolCalls without hanging. Values reflect what
       // streamed before the abandonment; normal completions already settled
       // these, making the calls no-ops (first settle wins).
-      resolveText!(stepTextSoFar || finalText);
+      const said = stepTextSoFar || finalText;
+      resolveText!(unreadText && said.endsWith(unreadText) ? said.slice(0, -unreadText.length) : said);
       resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
       resolveToolCalls!(allToolCalls);
       resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
@@ -1752,10 +1753,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // so first-settle Promise semantics keep the serving leg's identity intact.
   // Whether any of the answer's text reached the reader: tool parts alone are no answer to keep.
   let textRead = false;
+  let unreadText = '';
   async function* runStreamTimed(): AsyncGenerator<StreamPart> {
     for await (const part of runStream()) {
-      // Work already in progress (in particular a tool) may finish after close.
-      if (stop.left) return;
+      // Work already in progress (in particular a tool) may finish after close. A piece of text that came with the
+      // leave was never read, and `text` leaves it out.
+      if (stop.left) {
+        if (part.type === 'text') unreadText = part.text;
+        return;
+      }
       textRead ||= part.type === 'text';
       if (firstPartAt === undefined) {
         firstPartAt = Date.now();
@@ -1768,7 +1774,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
   const fullStreamIterable = interruptibleStream(runStreamTimed(), () => {
     if (stop.interrupt() && !textRead) opts.__onLeftUnread?.();
-  });
+  }, stop.release);
 
   const textStreamIterable: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {

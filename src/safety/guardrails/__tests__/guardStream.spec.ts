@@ -326,6 +326,23 @@ describe.each([
     await expect(next).rejects.toThrow('stopped elsewhere');
   });
 
+  it("stops listening to such a signal once the stream has ended", async () => {
+    const target = new EventTarget();
+    const removed: string[] = [];
+    const signal = {
+      aborted: false,
+      reason: undefined as unknown,
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: (type: string, listener: EventListener) => {
+        removed.push(type);
+        target.removeEventListener(type, listener);
+      },
+    };
+    const source = (async function* () { yield 'Hello'; })();
+    for await (const text of guard(source, { signal: signal as unknown as AbortSignal })) expect(text).toBe('Hello');
+    expect(removed).toContain('abort');
+  });
+
   it('ends when the source fires the signal itself and then waits', async () => {
     const caller = new AbortController();
     const source: AsyncIterable<string> = {

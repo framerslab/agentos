@@ -633,7 +633,7 @@ it('leaves a call whose route is never decided, with no usage event', async () =
   expect(events).toEqual([]);
 });
 
-it('reports no failure and no block for a guard that the leaving reader cut short', async () => {
+it.each(['rejects at the stop', 'never answers'])('reports no failure and no block for a guard that the leaving reader cut short (it %s)', async (guard) => {
   reply = (res) => res.end(sse(chat('Hello'), chat('', 'stop'), '[DONE]'));
   const warn = vi.fn();
   setLoggerFactory(() => ({ info: vi.fn(), warn, error: vi.fn() }));
@@ -644,7 +644,7 @@ it('reports no failure and no block for a guard that the leaving reader cut shor
     config: { failClosed: true },
     evaluateOutput: ({ chunk, deadlineSignal }) => new Promise((resolve, reject) => {
       if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) return resolve(null);
-      deadlineSignal!.addEventListener('abort', () => reject(new Error('request aborted')), { once: true });
+      if (guard === 'rejects at the stop') deadlineSignal!.addEventListener('abort', () => reject(new Error('request aborted')), { once: true });
       judging();
     }),
   };

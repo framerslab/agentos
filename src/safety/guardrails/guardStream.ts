@@ -787,7 +787,7 @@ export function guardStream(
     }
     return redactor.getReceipt();
   }
-  return interruptibleStream(run(), stop.interrupt);
+  return interruptibleStream(run(), stop.interrupt, stop.release);
 }
 
 /**

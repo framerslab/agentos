@@ -2721,6 +2721,8 @@ export function extractStartUserText(opts: GenerateTextOptions): string | undefi
  */
 export async function awaitWithAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
+  // The work goes on when nobody waits for it, and may fail.
+  void work.catch(() => undefined);
   signal.throwIfAborted();
   let onAbort!: () => void;
   const aborted = new Promise<never>((_, reject) => {
@@ -2733,7 +2735,6 @@ export async function awaitWithAbort<T>(work: Promise<T>, signal?: AbortSignal):
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
-  void work.catch(() => undefined);
   try {
     return await Promise.race([work, aborted]);
   } finally {

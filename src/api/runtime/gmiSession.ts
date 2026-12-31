@@ -1662,7 +1662,15 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
       if (!committed && !stop.left && callerSignal?.aborted) stoppedBy = abortReasonError(callerSignal);
     },
   });
-  const chunks = runGmiTurn(deps, input, { ...turn, abortSignal: stop.signal }, folder, 'streamText');
+  const run = runGmiTurn(deps, input, { ...turn, abortSignal: stop.signal }, folder, 'streamText');
+  // The caller's signal outlives the turn: it is followed only until the turn has ended.
+  const chunks = (async function* () {
+    try {
+      return yield* run;
+    } finally {
+      stop.release();
+    }
+  })();
   // runGmiTurn pushes every chunk into `folder` (with the onAfterGeneration replacements); the stream reads that folder.
   // A turn the caller's signal stopped ends with the signal's reason in its error part, as streamText reports it,
   // whatever error the GMI made of the abort.

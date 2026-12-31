@@ -3543,9 +3543,9 @@ export class OpenAIProvider implements IProvider {
       let sent = false;
       let attemptStartedAt = Date.now();
       // A stop while an error body is read: the attempt is reported with the status that came, and nothing more is sent.
-      const endUnread = (status: number): void => {
+      const endUnread = (status: number, usage?: unknown): void => {
         if (!abortSignal?.aborted) return;
-        report(attempt, status, false);
+        report(attempt, status, false, usage);
         abortSignal.throwIfAborted();
       };
 
@@ -3577,7 +3577,7 @@ export class OpenAIProvider implements IProvider {
             at: attemptStartedAt,
             ...(serverRetryAfterMs !== null ? { retryAfterMs: serverRetryAfterMs } : {}),
           });
-          endUnread(response.status);
+          endUnread(response.status, keyErrorData?.usage);
           if (this.keyPool.usable() === 0) {
             if (kind !== 'quota') {
               // Every send of this attempt answered: the attempt is reported with its last answer, not as one that
@@ -3604,7 +3604,7 @@ export class OpenAIProvider implements IProvider {
 
         if (!response.ok) {
           const errorData: OpenAIAPITypes.APIErrorResponse = keyErrorData ?? (await response.json().catch(() => ({})));
-          endUnread(response.status);
+          endUnread(response.status, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);
           // Reported once its body is read, so the attempt carries the tokens the body says it billed; a body that
           // parsed to null is still reported with its status.
           report(attempt, response.status, false, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);

@@ -21,15 +21,20 @@ const isOwnRealm = (signal: unknown): boolean => signal instanceof AbortSignal;
 export function streamStop(caller?: AbortSignal) {
   const reader = new AbortController();
   let signal = reader.signal;
+  let release = (): void => undefined;
   if (caller && isOwnRealm(caller)) {
     signal = AbortSignal.any([caller, reader.signal]);
   } else if (caller?.aborted) {
     reader.abort(caller.reason);
-  } else {
-    caller?.addEventListener('abort', () => reader.abort(caller.reason), { once: true });
+  } else if (caller) {
+    const follow = (): void => reader.abort(caller.reason);
+    caller.addEventListener('abort', follow, { once: true });
+    release = () => caller.removeEventListener('abort', follow);
   }
   return {
     signal,
+    /** The stream has ended: a caller's signal of another realm is listened to no longer. */
+    release,
     /** The reader leaves. Answers false when the caller stopped the stream first. */
     interrupt(): boolean {
       if (!signal.aborted && !caller?.aborted) reader.abort(new StreamReaderClosed());
@@ -43,29 +48,35 @@ export function streamStop(caller?: AbortSignal) {
 
 /**
  * Tells a stream's work at once that its reader leaves. A generator queues `return` and `throw` behind a `next` that is
- * waiting, so `leave` runs before them. It does not run for a stream that was never read or has ended. Only wrap a
- * fresh generator owned by this stream.
+ * waiting, so `leave` runs before them. It does not run for a stream that was never read or has ended. `over` runs
+ * once, when the stream has ended or its reader has left. Only wrap a fresh generator owned by this stream.
  */
 export function interruptibleStream<T, R, N>(
   stream: AsyncGenerator<T, R, N>,
   leave: () => void,
+  over?: () => void,
 ): AsyncGenerator<T, R, N> {
   const next = stream.next.bind(stream);
   const close = stream.return.bind(stream);
   const fail = stream.throw.bind(stream);
   let started = false;
   let ended = false;
+  const end = (): void => {
+    if (!ended) over?.();
+    ended = true;
+  };
   const leaving = (): void => {
     if (started && !ended) leave();
+    end();
   };
   stream.next = async (...args) => {
     started = true;
     try {
       const result = await next(...args);
-      if (result.done) ended = true;
+      if (result.done) end();
       return result;
     } catch (error) {
-      ended = true;
+      end();
       throw error;
     }
   };

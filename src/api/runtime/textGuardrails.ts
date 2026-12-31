@@ -1709,7 +1709,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
 
   const fullStream = interruptibleStream(runGuarded(), () => {
     if (stop.interrupt() && !delivered) opts.__onLeftUnread?.();
-  });
+  }, stop.release);
   const textStream: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {
       const all = fullStream[Symbol.asyncIterator]();

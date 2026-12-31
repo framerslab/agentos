@@ -744,7 +744,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
   ): AsyncGenerator<string, StreamGuardReceipt, void> => {
     if (!pii || policy.boundaries.streamOutput === 'off') {
       const stop = streamStop(streamOpts?.signal);
-      return interruptibleStream(passthroughStream(source, stop, streamOpts), stop.interrupt);
+      return interruptibleStream(passthroughStream(source, stop, streamOpts), stop.interrupt, stop.release);
     }
     const effectiveMode =
       policy.boundaries.streamOutput === 'flag'

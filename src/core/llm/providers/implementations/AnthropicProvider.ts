@@ -4142,7 +4142,6 @@ export class AnthropicProvider implements IProvider {
               throw this.allKeysFailedError(errorMessage, response.status, errorType);
             }
           }
-          abortSignal?.throwIfAborted();
 
           // Non-retryable client errors
           if (response.status === 401 || response.status === 403 || response.status === 400 || response.status === 404) {
