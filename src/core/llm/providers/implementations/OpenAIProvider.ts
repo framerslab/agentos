@@ -3784,17 +3784,12 @@ export class OpenAIProvider implements IProvider {
     return counted('promptTokens', 'completionTokens', 'totalTokens') ? (usage as ModelUsage) : undefined;
   }
 
-  /** Both Chat Completions and Responses can end with a bare marker at EOF. */
+  /** How both Chat Completions and Responses read their body. */
   private sseOptions(signal?: AbortSignal): SseOptions {
     return {
       signal,
       onUnframedTail: (tail) => {
-        const marker = tail.trim();
-        if (marker === '[DONE]') return marker;
-        if (marker) {
-          log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(tail).byteLength, reason: 'framing' });
-        }
-        return undefined;
+        if (tail.trim()) log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(tail).byteLength, reason: 'framing' });
       },
       onReadError: (error) => {
         const message = error instanceof Error ? error.message : 'Stream parsing error';
