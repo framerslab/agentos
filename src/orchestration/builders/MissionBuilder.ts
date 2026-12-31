@@ -4,8 +4,8 @@
  *
  * The `mission()` factory function returns a `MissionBuilder` that collects
  * configuration through a chainable interface before compiling the mission into
- * a `CompiledMission`. The current compiler emits a fixed phase-ordered graph
- * and applies anchors and mission-wide policies on top of that stub plan.
+ * a `CompiledMission`. The compiler applies the same phase ordering, anchors
+ * and policies to template steps, supplied plans and model-generated plans.
  *
  * Typical usage:
  * ```ts
@@ -13,7 +13,7 @@
  *   .input(z.object({ topic: z.string() }))
  *   .goal('Research {{topic}} and produce a concise summary')
  *   .returns(z.object({ summary: z.string() }))
- *   .planner({ strategy: 'linear', maxSteps: 6 })
+ *   .planner({ style: 'llm', maxSteps: 6 })
  *   .policy({ guardrails: ['content-safety'] })
  *   .compile();
  *
@@ -25,6 +25,7 @@ import type { GraphNode, CompiledExecutionGraph, GraphState } from '../ir/types.
 import type { ICheckpointStore } from '../checkpoint/ICheckpointStore.js';
 import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.js';
 import { MissionCompiler, type MissionConfig } from '../compiler/MissionCompiler.js';
+import type { GeneratedMission } from '../compiler/generateMissionPlan.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
 import {
   createDefaultNodeExecutor,
@@ -41,8 +42,7 @@ import type { GraphEvent } from '../events/GraphEvent.js';
 /**
  * Create a new `MissionBuilder` for the named mission.
  *
- * @param name - Human-readable mission name; used as the compiled graph's display name
- *               and as a stable slug prefix for run ids and checkpoint keys.
+ * @param name - The compiled graph's display name.
  * @returns A fresh `MissionBuilder` instance ready to be configured.
  *
  * @example
@@ -51,7 +51,7 @@ import type { GraphEvent } from '../events/GraphEvent.js';
  *   .input(inputSchema)
  *   .goal('Summarise {{url}} in three bullet points')
  *   .returns(outputSchema)
- *   .planner({ strategy: 'linear', maxSteps: 4 })
+ *   .planner({ style: 'qa' })
  *   .compile();
  * ```
  */
@@ -94,7 +94,7 @@ export class MissionBuilder {
   private _maxAgents: number | undefined;
   /** @internal Number of Tree of Thought branches to explore. */
   private _branchCount: number | undefined;
-  /** @internal Planner model identifier (for ToT planning phases). */
+  /** @internal Model used to write the steps for style 'llm'. */
   private _plannerModel: string | undefined;
   /** @internal Execution model identifier (for agent nodes). */
   private _executionModel: string | undefined;
@@ -112,8 +112,7 @@ export class MissionBuilder {
    * Declare the input schema for this mission.
    *
    * Accepts a Zod schema object or a plain JSON-Schema `Record<string, unknown>`.
-   * The schema is stored in the compiled graph's `stateSchema.input` field and used
-   * by the runtime for optional input validation.
+   * Model planning sees the schema as JSON Schema. The runtime does not validate input.
    *
    * @param schema - Zod or JSON-Schema object describing the expected input payload.
    */
@@ -126,9 +125,8 @@ export class MissionBuilder {
    * Set the goal template for this mission.
    *
    * The template is a free-form string that describes what the mission should achieve.
-   * It may include `{{variable}}` placeholders. The current stub compiler passes
-   * the template through verbatim into generated node instructions; future planner
-   * integrations may interpolate it from runtime input.
+   * Generated instructions keep `{{variable}}` placeholders as written.
+   * The runtime passes the input to the steps separately.
    *
    * Example: `'Research {{topic}} and produce a concise summary'`
    *
@@ -153,14 +151,10 @@ export class MissionBuilder {
   }
 
   /**
-   * Configure planner hints recorded on the mission config.
+   * Supply a plan, select a template or use `style: 'llm'` to generate steps
+   * from the goal on the first invoke(), stream() or explain().
    *
-   * Today the compiler emits a fixed stub plan regardless of strategy. These
-   * settings are still preserved so planner-backed mission compilation can adopt
-   * them without changing the authoring API.
-   *
-   * @param config - Planner settings including strategy name, step budget, and
-   *                 per-node iteration and tool-parallelism caps.
+   * @param config - Plan source, step limit and reasoning node options.
    */
   planner(config: MissionConfig['plannerConfig']): this {
     this._plannerConfig = config;
@@ -206,13 +200,7 @@ export class MissionBuilder {
   // -------------------------------------------------------------------------
 
   /**
-   * Set the autonomy mode for this mission.
-   *
-   * - `autonomous` — all expansion gates auto-approve. Only stops at hard caps.
-   * - `guided` — every expansion requires explicit user approval.
-   * - `guardrailed` — auto-approves below configurable thresholds, asks above.
-   *
-   * @param mode - Autonomy mode.
+   * Store the autonomy mode. The mission runtime does not read it.
    */
   autonomy(mode: 'autonomous' | 'guided' | 'guardrailed'): this {
     this._autonomy = mode;
@@ -220,7 +208,7 @@ export class MissionBuilder {
   }
 
   /**
-   * Set the provider assignment strategy for this mission.
+   * Store a provider strategy. The mission runtime does not read it.
    *
    * @param strategy - Strategy name: best, cheapest, balanced, explicit, mixed.
    * @param options - Optional explicit assignments and fallback strategy.
@@ -241,7 +229,7 @@ export class MissionBuilder {
   }
 
   /**
-   * Set the maximum cost in USD before execution pauses for approval.
+   * Store a cost cap. The mission runtime does not enforce it.
    *
    * @param amount - Cost cap in USD.
    */
@@ -251,7 +239,7 @@ export class MissionBuilder {
   }
 
   /**
-   * Set the maximum number of concurrent agents.
+   * Store an agent count cap. The mission runtime does not enforce it.
    *
    * @param count - Agent count cap.
    */
@@ -261,9 +249,9 @@ export class MissionBuilder {
   }
 
   /**
-   * Set the number of Tree of Thought branches to explore during planning.
+   * Store a branch count. The mission planner does not read it.
    *
-   * @param count - Branch count (default: 3, max: 3 for linear/parallel/hierarchical).
+   * @param count - Branch count.
    */
   branches(count: number): this {
     this._branchCount = count;
@@ -271,12 +259,10 @@ export class MissionBuilder {
   }
 
   /**
-   * Set the model used for Tree of Thought planning phases.
+   * Override the model that writes the plan for `style: 'llm'`.
+   * Defaults to the model passed to compile().
    *
-   * Use a strong reasoning model here (e.g., claude-opus-5-5, gpt-6.2-sol) for
-   * better plan quality. Defaults to the same model as execution if not set.
-   *
-   * @param model - Model identifier string (e.g., 'claude-opus-5-5').
+   * @param model - Model id, optionally prefixed with a provider and a colon.
    */
   plannerModel(model: string): this {
     this._plannerModel = model;
@@ -284,12 +270,10 @@ export class MissionBuilder {
   }
 
   /**
-   * Set the default model used for agent node execution.
+   * Override the model on generated steps for `style: 'llm'`.
+   * Anchors keep their own assignments.
    *
-   * Can differ from the planner model — e.g., use Opus for planning
-   * but GPT-5.4 for actual agent output generation.
-   *
-   * @param model - Model identifier string (e.g., 'gpt-5.4').
+   * @param model - Model id, optionally prefixed with a provider and a colon.
    */
   executionModel(model: string): this {
     this._executionModel = model;
@@ -368,16 +352,16 @@ export class MissionBuilder {
 // ---------------------------------------------------------------------------
 
 /**
- * Execution wrapper for a compiled mission.
- *
- * Lazily re-compiles the IR on each call so that changes to the underlying
- * config are reflected without needing to rebuild the mission object.  In
- * production callers typically compile once and reuse the `CompiledMission`
- * for many invocations.
+ * Execution wrapper for a compiled mission. Model planning is shared across
+ * runs of this instance. Each run has its own runtime and graph state.
  */
 export class CompiledMission {
+  private readonly planLimit?: number;
+  private pending?: Promise<GeneratedMission>;
+  private planned?: GeneratedMission;
+
   /**
-   * @param config          - Frozen mission configuration snapshot.
+   * @param config          - Mission configuration collected by the builder.
    * @param checkpointStore - Checkpoint persistence backend.
    * @param deps            - Optional runtime executors forwarded to `NodeExecutor`.
    *                          See {@link WorkflowRuntimeDeps}.
@@ -389,18 +373,45 @@ export class CompiledMission {
     private readonly checkpointStore: ICheckpointStore,
     private readonly deps: WorkflowRuntimeDeps = {},
     private readonly defaults: DefaultNodeExecutorOptions = {},
-  ) {}
+  ) {
+    if (config.plannerConfig.style === 'llm' && !config.plannerConfig.plan) {
+      const { maxSteps = 8 } = config.plannerConfig;
+      if (!Number.isInteger(maxSteps) || maxSteps < 1) {
+        throw new Error("planner.maxSteps must be a positive integer for style 'llm'.");
+      }
+      this.planLimit = maxSteps;
+      // Further builder edits must not change the plan while the model is writing it.
+      this.config = { ...config, plannerConfig: { ...config.plannerConfig }, anchors: [...config.anchors] };
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Private helpers
   // -------------------------------------------------------------------------
 
-  /**
-   * Run `MissionCompiler.compile()` to produce a fresh `CompiledExecutionGraph`.
-   * Called lazily by each execution method so the IR is always up-to-date.
-   */
+  /** Share one attempt, including graph validation. Only a failed attempt is discarded. */
+  private async prepareIR(): Promise<CompiledExecutionGraph> {
+    const limit = this.planLimit;
+    if (limit === undefined || this.planned) return this.compileIR();
+    this.pending ??= import('../compiler/generateMissionPlan.js')
+      .then(({ generateMissionPlan }) => generateMissionPlan(this.config, this.defaults, limit))
+      .catch(cause => {
+        this.pending = undefined;
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw Object.assign(new Error(`Mission planning failed for "${this.config.name}": ${reason}`), { cause });
+      });
+    this.planned = await this.pending;
+    this.pending = undefined;
+    return this.planned.ir;
+  }
+
+  /** Synchronous access never starts a planning call. */
   private compileIR(): CompiledExecutionGraph {
-    return MissionCompiler.compile(this.config);
+    if (this.planLimit === undefined) return MissionCompiler.compile(this.config);
+    if (!this.planned) {
+      throw new Error(`Mission "${this.config.name}" has no plan yet. Please await explain() first.`);
+    }
+    return this.planned.ir;
   }
 
   /**
@@ -425,7 +436,7 @@ export class CompiledMission {
    * @returns The final `GraphState.artifacts` value once all nodes have completed.
    */
   async invoke(input: unknown): Promise<unknown> {
-    const ir = this.compileIR();
+    const ir = await this.prepareIR();
     return this.createRuntime().invoke(ir, input);
   }
 
@@ -438,7 +449,18 @@ export class CompiledMission {
    * @yields `GraphEvent` objects emitted by the runtime at each node lifecycle point.
    */
   async *stream(input: unknown): AsyncIterable<GraphEvent> {
-    const ir = this.compileIR();
+    if (this.planLimit !== undefined) {
+      yield { type: 'mission:planning_start', goal: this.config.goalTemplate };
+    }
+    const ir = await this.prepareIR();
+    if (this.planned) {
+      yield {
+        type: 'mission:graph_compiled',
+        nodeCount: ir.nodes.length,
+        edgeCount: ir.edges.length,
+        estimatedCost: this.planned.planning.usage.costUSD ?? 0,
+      };
+    }
     yield* this.createRuntime().stream(ir, input);
   }
 
@@ -450,6 +472,9 @@ export class CompiledMission {
    * @returns The final `GraphState.artifacts` value once execution completes.
    */
   async resume(checkpointId: string, _patch?: Partial<GraphState>): Promise<unknown> {
+    if (this.planLimit !== undefined && !this.planned) {
+      throw new Error(`To resume mission "${this.config.name}", pass the saved plan as planner({ plan }).`);
+    }
     const ir = this.compileIR();
     return this.createRuntime().resume(ir, checkpointId);
   }
@@ -458,10 +483,9 @@ export class CompiledMission {
    * Retrieve a diagnostic snapshot of a completed or in-progress run.
    *
    * @param _runId - Run id assigned by the runtime at invocation time.
-   * @returns A `RunInspection`-shaped object (stub — full implementation in Task 17+).
+   * @returns An empty object. Run inspection is not implemented.
    */
   async inspect(_runId: string): Promise<unknown> {
-    // Stub — RunInspection API wired in a future task
     return {};
   }
 
@@ -474,14 +498,19 @@ export class CompiledMission {
    *
    * Useful for debugging, testing, and displaying "what will happen" summaries in UIs.
    *
-   * @param _input - Input payload (currently unused; reserved for future goal interpolation).
-   * @returns An object containing:
-   *   - `steps`: flat array of `{ id, type, config }` descriptors for each node.
-   *   - `ir`: the full `CompiledExecutionGraph` for deeper inspection.
+   * @param _input - Unused. Planning depends on the goal and schemas, never a run's input.
+   * @returns The nodes and graph. Model planning also returns the reusable plan
+   * and the provider, model and usage of the planning call.
    */
-  async explain(_input: unknown): Promise<{ steps: any[]; ir: CompiledExecutionGraph }> {
-    const ir = this.compileIR();
+  async explain(_input: unknown): Promise<{
+    steps: any[];
+    ir: CompiledExecutionGraph;
+    plan?: GeneratedMission['plan'];
+    planning?: GeneratedMission['planning'];
+  }> {
+    const ir = await this.prepareIR();
     return {
+      ...(this.planned && { plan: this.planned.plan, planning: this.planned.planning }),
       steps: ir.nodes.map(n => ({
         id: n.id,
         type: n.type,
@@ -494,8 +523,7 @@ export class CompiledMission {
   /**
    * Export the compiled plan as a static `CompiledExecutionGraph`.
    *
-   * Allows callers to "graduate" a dynamically-planned mission to a fixed workflow or
-   * graph for performance-sensitive deployments where replanning is not desired.
+   * For model planning, await explain() first to prepare the graph.
    *
    * @returns The compiled IR, suitable for passing directly to `GraphRuntime`.
    */

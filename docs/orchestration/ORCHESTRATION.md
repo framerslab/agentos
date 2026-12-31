@@ -57,7 +57,7 @@ const artifacts = await graph.invoke({ service: 'billing' });
 
 | Node type | Default executor | Host dependency that replaces it |
 |---|---|---|
-| `gmi` | Calls `generateText()`: the node's `instructions` are the system prompt, the run's input, results so far (`artifacts`) and notes (`scratch`) are the user message, and the model may call the tools in `tools` for up to `maxInternalIterations` rounds (default 10), each call's arguments checked against the tool's `inputSchema` before the tool runs, as a `tool` node's are (a call the schema rejects does not run the tool, and the model receives the error). The provider and model come from the node's own `llm` assignment (a mission's provider strategy writes one), then `provider` and `model`, else from the provider key set in the environment. `apiKey` and `baseUrl` go with the provider `provider` and `model` reach as `generateText()` resolves them (`provider`, else the prefix of `model`, else the `setDefaultProvider()` default or the provider key in the environment): a node assigned another provider calls it with that provider's own key and base URL, and with the assignment's model, else that provider's default model. With none of those, no `setDefaultProvider()` default naming a provider and no key, the node logs a warning and succeeds with the output `'gmi-placeholder'`; a `provider` or `model` that `generateText()` cannot reach fails the node with its error. When the model calls tools and writes no text (its rounds run out), the node's output lists each tool result and error under a header naming the case. | `deps.loopController` and `deps.providerCall` together, or `deps.gmiExecutor`. A host that passes only one of the pair, without `deps.gmiExecutor`, turns the default off, and the node succeeds with `'gmi-placeholder'`. |
+| `gmi` | Calls `generateText()`: the node's `instructions` are the system prompt, the run's input, results so far (`artifacts`) and notes (`scratch`) are the user message, and the model may call the tools in `tools` for up to `maxInternalIterations` rounds (default 10), each call's arguments checked against the tool's `inputSchema` before the tool runs, as a `tool` node's are (a call the schema rejects does not run the tool, and the model receives the error). The provider and model come from the node's own `llm` assignment (set by `executionModel()` on generated mission steps), then `provider` and `model`, else from the provider key set in the environment. `apiKey` and `baseUrl` go with the provider `provider` and `model` reach as `generateText()` resolves them (`provider`, else the prefix of `model`, else the `setDefaultProvider()` default or the provider key in the environment): a node assigned another provider calls it with that provider's own key and base URL, and with the assignment's model, else that provider's default model. With none of those, no `setDefaultProvider()` default naming a provider and no key, the node logs a warning and succeeds with the output `'gmi-placeholder'`; a `provider` or `model` that `generateText()` cannot reach fails the node with its error. When the model calls tools and writes no text (its rounds run out), the node's output lists each tool result and error under a header naming the case. | `deps.loopController` and `deps.providerCall` together, or `deps.gmiExecutor`. A host that passes only one of the pair, without `deps.gmiExecutor`, turns the default off, and the node succeeds with `'gmi-placeholder'`. |
 | `tool` | Runs the tool of the node's `toolName` from `tools` with the node's `args`, after checking them against the tool's `inputSchema`. A name not in `tools`, and arguments the schema rejects, fail the node. A graph has no persona and no approver: a tool runs with the capabilities it names and no approval step. | `deps.toolOrchestrator`, for a host that applies its permission and approval rules to graph tools |
 | `guardrail` | Judges the text a `gmi` node would receive, uncut, with the guards in `guardrails` (an array matched by each guard's `id`, or a record keyed by id), in the order the node names them: `evaluateInput`, or `evaluateOutput` for a guard that judges replies only. A `block` or `sanitize` verdict, a hold, an answer without a known action, a guard that throws, a guard with no method for the stages it declares and an id with no guard fail the check; a `sanitize` verdict fails because the graph's state is structured and the rewritten text has no single place to go. Route a recovery branch with `onViolation: 'reroute'`. Without `guardrails`, the node passes and logs a warning. A `human` node's post-approval check runs the guards registered under `pii-redaction` and `code-safety` and skips those ids when they are not registered. | `deps.guardrailEngine` |
 | `subgraph` | Succeeds with the output `'subgraph-placeholder'` | `deps.subgraphResolver` with `deps.createSubgraphRuntime` |
@@ -392,7 +392,7 @@ A step's `memory`, `discovery` and `guardrails` policies are stored and not read
 
 ## mission()
 
-`mission()` builds a linear graph from a goal and a plan template ([mission() API](./MISSION_API.md)).
+`mission()` builds a linear graph from a template, a supplied plan or steps generated from the goal ([mission() API](./MISSION_API.md)).
 
 ```typescript
 import { mission } from '@framers/agentos/orchestration';
@@ -402,17 +402,17 @@ const research = mission('research')
   .input(z.object({ topic: z.string() }))
   .goal('Research quantum error correction and produce a concise 3-paragraph summary with citations.')
   .returns(z.object({ summary: z.string() }))
-  .planner({ strategy: 'linear', maxSteps: 8, style: 'research' })
+  .planner({ style: 'research' })
   .compile({ deps });
 
 const artifacts = await research.invoke({ topic: 'quantum error correction' });
 // outputs under gather-info, process-info, deliver-result, refine-output
 ```
 
-- `planner.style` picks the template (`research`, `qa` or `creative`); without it the compiler classifies the goal's wording. `strategy` and `maxSteps` are required and not read; a pre-built plan goes in `planner.plan`.
-- The goal is wrapped in `<mission_goal>` tags at the start of every step's instructions. `{{variable}}` placeholders are not filled.
-- `.anchor(id, node, { phase, after })` splices a node of your own into the chain.
-- `autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()`, `branches()`, `plannerModel()` and `executionModel()` store values the compiler does not read.
+- `planner.plan` takes precedence. Otherwise `style` selects a template (`research`, `qa` or `creative`) or asks a model for steps (`llm`). Omit `style` to select a template from the goal.
+- With `style: 'llm'`, the first `explain()`, `invoke()` or `stream()` plans once. `maxSteps` defaults to 8. Await `explain(input)` before exporting the graph and save its `plan` for [resuming elsewhere](./MISSION_API.md#resuming-a-run).
+- Generated instructions start with the goal in `<mission_goal>` tags. The compiler leaves `{{variable}}` placeholders in place. `.anchor(id, node, constraints)` splices a node into the chain.
+- `plannerModel()` overrides the planning model and `executionModel()` sets the model for generated steps. `strategy`, `autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` have no effect.
 
 ---
 
@@ -553,7 +553,7 @@ for await (const event of graph.stream({ topic: 'AI safety' })) {
 | `guardrail:hitl-override` | `nodeId`, `guardrailId`, `reason` | A human node's post-approval guardrails rejected the approval |
 | `run_end` | `runId`, `finalOutput` (the artifacts), `totalDurationMs` | The run ends |
 
-A `GraphRuntime` built with an `expansionHandler` also emits `mission:*` events; none of the builders sets one. The checkpoint it saves before an expansion is described in [Checkpointing](./CHECKPOINTING.md#the-checkpoint-before-an-expansion). The other event types the union declares (`text_delta`, `tool_call`, `tool_result`, `memory_read`, `memory_write`, `discovery_result`, `guardrail_result`) are not emitted by the runtime.
+A model-planned mission yields `mission:planning_start` and `mission:graph_compiled` before `run_start` on every stream. A `GraphRuntime` built with an `expansionHandler` also emits `mission:*` events; none of the builders sets one. The checkpoint it saves before an expansion is described in [Checkpointing](./CHECKPOINTING.md#the-checkpoint-before-an-expansion). The other event types the union declares (`text_delta`, `tool_call`, `tool_result`, `memory_read`, `memory_write`, `discovery_result`, `guardrail_result`) are not emitted by the runtime.
 
 ---
 
@@ -563,7 +563,7 @@ A `GraphRuntime` built with an `expansionHandler` also emits `mission:*` events;
 |---|---|
 | Known steps in a fixed order | `workflow()` |
 | Routing on a node's output | `AgentGraph` with a `routerNode` |
-| A graph built from a goal and a plan template | `mission()` |
+| A linear graph built from a goal | `mission()` |
 | Several agents working on one task | [`agency()`](./AGENCY_API.md) (`sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `graph`) |
 | One model call | `generateText()` / `streamText()` |
 | A voice turn inside a graph | `AgentGraph` with `voiceNode` |
@@ -574,7 +574,8 @@ A `GraphRuntime` built with an `expansionHandler` also emits `mission:*` events;
 
 - [AgentGraph](../architecture/AGENT_GRAPH.md): node and edge types, state, subgraphs
 - [workflow() DSL](./WORKFLOW_DSL.md): steps, branches, parallel steps
-- [mission() API](./MISSION_API.md): plan templates, anchors, introspection
+- [mission() API](./MISSION_API.md) — planning from a goal, templates, anchors and introspection
+- [MissionPlanner](./MISSION_PLANNER.md) — comparing candidate graphs
 - [Checkpointing](./CHECKPOINTING.md): [`ICheckpointStore`](https://github.com/framerslab/agentos/blob/master/src/orchestration/checkpoint/ICheckpointStore.ts), resume, forks
 - [Unified Orchestration](./UNIFIED_ORCHESTRATION.md): the shared IR and runtime
 - [Human-in-the-Loop](../safety/HUMAN_IN_THE_LOOP.md): approval flows

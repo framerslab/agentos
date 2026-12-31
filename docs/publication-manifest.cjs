@@ -153,6 +153,7 @@ const publicationManifest = [
   }),
   agentosDoc('UNIFIED_ORCHESTRATION.md', 'features/unified-orchestration.md', 'Unified Orchestration Layer', 'Orchestration', 2),
   agentosDoc('MISSION_API.md', 'features/mission-api.md', 'mission() API', 'Orchestration', 3),
+  agentosDoc('MISSION_PLANNER.md', 'features/mission-planner.md', 'MissionPlanner', 'Orchestration', 3.5),
   agentosDoc('WORKFLOW_DSL.md', 'features/workflow-dsl.md', 'workflow() DSL', 'Orchestration', 4),
   agentosDoc('AGENT_GRAPH.md', 'features/agent-graph.md', 'AgentGraph', 'Orchestration', 5),
   agentosDoc('CHECKPOINTING.md', 'features/checkpointing.md', 'Checkpointing and Time-Travel', 'Orchestration', 6),

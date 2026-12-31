@@ -5,7 +5,7 @@ keywords: [agent planning engine, llm task decomposition, plan generation, refle
 
 # AgentOS Planning Engine
 
-> **Deprecated.** No part of AgentOS uses this engine, and its autonomous loop never runs a step that depends on another ([why](#running-the-plan)). To plan from a goal, use [`MissionPlanner`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planning/MissionPlanner.ts): [`GraphRuntime`](https://github.com/framerslab/agentos/blob/master/src/orchestration/runtime/GraphRuntime.ts) runs the `compiledGraph` of its result. To run steps you write yourself, use [`workflow()`](./WORKFLOW_DSL.md). The engine will be removed once [`mission()`](./MISSION_API.md) plans from its goal ([#1200](https://github.com/framerslab/agentos/issues/1200)).
+> **Deprecated.** No part of AgentOS uses this engine, and its autonomous loop never runs a step that depends on another ([why](#running-the-plan)). Use [`mission()`](./MISSION_API.md) with `.planner({ style: 'llm' })` to plan from a goal, [`MissionPlanner`](./MISSION_PLANNER.md) to compare candidate graphs or [`workflow()`](./WORKFLOW_DSL.md) to run steps you write yourself. Removal is tracked in [#1200](https://github.com/framerslab/agentos/issues/1200).
 
 [`PlanningEngine`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planner/PlanningEngine.ts) asks a model for a step-by-step plan toward a goal, runs the steps, reflects on the results and changes the plan. A host calls it directly: no other part of AgentOS creates one.
 

@@ -273,7 +273,7 @@ export type GraphEvent =
   // Mission orchestrator events
   // -------------------------------------------------------------------------
 
-  /** Emitted when the Tree of Thought planner begins decomposing a goal. */
+  /** Begins planning or introduces a previously generated plan on a mission stream. */
   | { type: 'mission:planning_start'; goal: string }
 
   /** Emitted for each candidate branch generated during Phase 1 (divergent exploration). */
@@ -290,7 +290,10 @@ export type GraphEvent =
   /** Emitted when Phase 3 (Reflexion) applies refinements to the selected branch. */
   | { type: 'mission:refinement_applied'; changes: string[] }
 
-  /** Emitted when the planned graph compiles to `CompiledExecutionGraph`. */
+  /**
+   * The graph is ready. On a mission stream, `estimatedCost` is the reported planning cost in USD or 0.
+   * The standalone MissionPlanner reports the selected branch's estimate.
+   */
   | { type: 'mission:graph_compiled'; nodeCount: number; edgeCount: number; estimatedCost: number }
 
   /** Emitted when an expansion is proposed (agent request, supervisor, or planner loop). */

@@ -11,7 +11,7 @@ graph TD
     subgraph Authoring["Authoring APIs"]
         AG["AgentGraph&lt;S&gt;<br/><em>Full graph control</em>"]
         WF["workflow()<br/><em>Deterministic DAG</em>"]
-        MS["mission()<br/><em>Goal-first, compiled from a plan template</em>"]
+        MS["mission()<br/><em>Steps from a goal, template or supplied plan</em>"]
     end
 
     subgraph IR["Compiled IR"]
@@ -108,7 +108,7 @@ const wf = workflow('onboarding')
 
 ### mission() — Intent-Driven Orchestration
 
-Describe what you want to achieve and the mission compiler builds the graph from a fixed plan template: `research`, `qa` or `creative`, picked by `planner.style` or from the goal text. Your goal is kept in the generated reasoning nodes, and the anchors and mission-level policies you attach are added.
+Choose a template (`research`, `qa` or `creative`), let the goal text select one or supply a finished plan. To generate steps from the goal, set `style: 'llm'`. The first `explain()`, `invoke()` or `stream()` plans for the lifetime of that compiled mission. All paths use the same anchors and policies.
 
 ```typescript
 import { mission } from '@framers/agentos/orchestration';
@@ -118,7 +118,7 @@ const m = mission('deep-research')
   .input(z.object({ topic: z.string() }))
   .goal('Research quantum computing and produce a structured report')
   .returns(z.object({ report: z.string() }))
-  .planner({ strategy: 'linear', maxSteps: 8 })
+  .planner({ style: 'research' })
   .compile();
 ```
 
@@ -128,8 +128,8 @@ const m = mission('deep-research')
 | --- | --- |
 | Exact steps known upfront | `workflow()` |
 | Routing on a node's output | [`AgentGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/AgentGraph.ts) with a router node |
-| Goal-first authoring from a plan template | `mission()` |
-| Prototype quickly, then reuse the generated IR directly | `mission()` -> `toWorkflow()` |
+| A linear plan for a goal | `mission()` |
+| Prototype quickly, then reuse the generated IR directly | `mission()` → await `explain(input)` → `toWorkflow()` |
 
 ## Why One IR
 
@@ -141,4 +141,5 @@ const m = mission('deep-research')
 - [AgentGraph](../architecture/AGENT_GRAPH.md)
 - [workflow() DSL](./WORKFLOW_DSL.md)
 - [mission() API](./MISSION_API.md)
+- [MissionPlanner](./MISSION_PLANNER.md)
 - [Checkpointing](./CHECKPOINTING.md)
