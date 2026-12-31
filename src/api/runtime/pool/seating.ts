@@ -202,6 +202,7 @@ export function seatRoster(
   const availableByName = new Map<string, Candidate>(available.map((c) => [c.name, c]));
   const noEntryReason = (names: string[]): string => `no available entry (${names.map((c) => `${c}: ${skipReason.get(c) ?? 'unavailable'}`).join('; ')})`;
 
+  // Keyed by the host's seat names, `constructor` among them if it likes: nothing may be found here that was not put here.
   const seats: Record<string, SeatingSeatRecord> = Object.create(null);
   const roster: Record<string, SeatedConfig | Agent> = Object.create(null);
   const unseated: Record<string, string> = Object.create(null);
