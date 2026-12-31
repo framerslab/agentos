@@ -66,8 +66,8 @@
 
 import { inlineFence } from '../safety/validation/jsonText.js';
 import type { ICheckpointStore } from '../orchestration/checkpoint/ICheckpointStore.js';
-import { loadRun, openRun, type LoadedRun } from './runtime/savedRun.js';
-import { compileStrategy, isAgent } from './runtime/strategies/index.js';
+import { copyApprovalRequest, loadRun, openRun, type LoadedRun } from './runtime/savedRun.js';
+import { compileSequential, compileStrategy, isAgent } from './runtime/strategies/index.js';
 import { setOwn } from '../core/utils/propertyPath.js';
 import { noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
 import { callAgencyCallback } from './runtime/agencyLog.js';
@@ -112,7 +112,7 @@ import {
   resolveApprovalDecision,
   type ApprovalSlot,
 } from './runtime/approval-gate.js';
-import { createBufferedAsyncReplay } from './runtime/streamBuffer';
+import { agencyStreams, createBufferedAsyncReplay } from './runtime/streamBuffer';
 import { parseJsonWithDistinctKeys } from './runtime/structuredReply.js';
 import {
   createAgencyProvenanceRecorder,
@@ -464,6 +464,8 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     secretsHolder.list = [...new Set([...secretsHolder.list, ...collectCallSecrets(opts, seated.secrets)])]
       .sort((a, b) => b.length - a.length);
     seated.commit();
+    // The dispatcher reads adaptive again. Only sequential consumes the saved pass.
+    if (store) return { strategy: compileSequential(seated.roster, opts), seated };
     return { strategy: compileStrategy(chosenStrategy, seated.roster, opts, seated), seated };
   };
 
@@ -503,10 +505,11 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     const secrets = secretsHolder.list;
     if (Array.isArray(finalized.agentCalls)) {
       finalized.agentCalls = (finalized.agentCalls as AgentCallRecord[]).map((call) =>
-        call && Array.isArray(call.toolCalls) && call.toolCalls.some((t) => typeof t?.error === 'string')
+        call && Array.isArray(call.toolCalls) && (store || call.toolCalls.some((t) => typeof t?.error === 'string'))
           ? {
               ...call,
-              toolCalls: call.toolCalls.map((t) => {
+              // A record restored from another pool has never passed this pool's tool mask.
+              toolCalls: (store ? mask.strings(call.toolCalls, true) : call.toolCalls).map((t) => {
                 const error = t?.error;
                 return typeof error === 'string' ? { ...t, error: redactText(error, secrets) } : t;
               }),
@@ -636,7 +639,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
             streamPartBuffer.push(part);
           }
         : undefined,
-      run?.end,
+      run,
     );
 
     // A replacement the approval carried is the handler's text, which no
@@ -1288,6 +1291,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     // A pre-built agent carries no exportable config; import refuses the marker.
     setOwn(agencySubAgentConfigs, name, isAgent(agentOrConfig) ? { prebuilt: true } : agentOrConfig);
   }
+  agencyStreams.add(agentObj.stream);
   Object.defineProperty(agentObj, '__agencyConfig', {
     value: {
       agents: agencySubAgentConfigs,
@@ -1303,6 +1307,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     /** Resume through the same strategy surface that started the saved pass. */
     (agentObj as AgencyInstance).resume = async (id, callOpts) => {
       const saved = await loadRun(store, id);
+      if (pooled) saved.prompt = mask.text(saved.prompt);
       if (saved.mode === 'generate') {
         return await wrappedExecute(saved.prompt, callOpts, undefined, saved) as AgencyResult;
       }
@@ -2005,14 +2010,16 @@ function buildSessionPrompt(
   return `${transcript}\nUser: ${text}`;
 }
 
+/** Save a refusal only when this approval or its post-approval check refused the output. */
 async function maybeApproveFinalResult(
   opts: AgencyOptions,
   agencyName: string,
   result: Record<string, unknown>,
   elapsedMs: number,
   emitStreamPart?: (part: AgencyStreamPart) => void,
-  onRefusal?: () => Promise<void>,
+  run?: ReturnType<typeof openRun>,
 ): Promise<Record<string, unknown>> {
+  run?.signal?.throwIfAborted();
   if (!opts.hitl?.approvals?.beforeReturn || !opts.hitl.handler) {
     return result;
   }
@@ -2035,9 +2042,11 @@ async function maybeApproveFinalResult(
     },
   };
 
-  opts.on?.approvalRequested?.(request);
-  emitStreamPart?.({ type: 'approval-requested', request });
-  const decision = await resolveApprovalDecision(opts.hitl, request);
+  opts.on?.approvalRequested?.(run ? copyApprovalRequest(request) : request);
+  emitStreamPart?.({ type: 'approval-requested', request: run ? copyApprovalRequest(request) : request });
+  // The callback can cancel the request. Once asked, the approver's answer stands.
+  run?.signal?.throwIfAborted();
+  const decision = await resolveApprovalDecision(opts.hitl, run ? copyApprovalRequest(request) : request);
   opts.on?.approvalDecided?.(copyDecision(decision));
   emitStreamPart?.({
     type: 'approval-decided',
@@ -2046,7 +2055,7 @@ async function maybeApproveFinalResult(
   });
 
   if (!decision.approved) {
-    if (onRefusal) await onRefusal();
+    if (run) await run.end();
     throw new AgencyConfigError(
       decision.reason
         ? `Final output rejected by HITL: ${decision.reason}`
@@ -2092,7 +2101,7 @@ async function maybeApproveFinalResult(
         toolName: 'return',
         timestamp: Date.now(),
       });
-      if (onRefusal) await onRefusal();
+      if (run) await run.end();
       throw new AgencyConfigError(
         `Guardrail overrode HITL approval for final output — ${overrideResult.guardrailId}: ${overrideResult.reason}`,
       );

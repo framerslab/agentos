@@ -924,6 +924,8 @@ and the result joins all the seats' text in order. For `generate()` it uses the
 last answer. A resume finishes one pass. If the text fails the current
 `output` schema, `parsed` is `undefined`. Only an initial call can retry the
 whole roster with a revised prompt.
+Before any callback runs, `resume()` rejects a record that lists a completed
+seat twice or has missing or nonnumeric usage counts.
 
 ### What a crash or a stop can repeat
 
@@ -939,12 +941,15 @@ whole roster with a revised prompt.
 Run only one call of a run at a time, including the initial call. Wait for
 it to settle before resuming. There is no lock, so two concurrent calls can
 both pay for the remaining seats. Leaving a stream's loop lets the run
-continue. Use `abortSignal` to stop it. Once the signal fires the agency
-starts no more saves.
+continue. Use `abortSignal` to stop it. The agency checks the signal before
+each seat and before asking for final approval. If the signal fires while
+the approver is deciding, the agency still acts on the answer and saves the
+end of the run.
 
 With a store, a failed seat ends the call even under `stream()`. A custom
-seat can report a failed stream by throwing, rejecting its `text`, `usage`
-or `toolCalls` promise, or returning the finish reason `error`. A model refusal
+seat can report a failed stream by throwing, rejecting its `text`, `usage`,
+`toolCalls`, `provider`, `model`, `finishReason` or `fallback` promise, or
+returning the finish reason `error`. A model refusal
 or an answer cut short with `length`, `content_filter` or `tool-calls` counts
 as an answer. The next seat receives it, and its record keeps the finish
 reason. To repeat that seat, fork the preceding checkpoint if one exists.
@@ -1011,7 +1016,9 @@ seat brings back its call record. Other result fields such as its own
 Returning or refusing the final text saves an end without an answer or
 decision. The default approval timeout counts as refusal. For a slow
 approver, increase `timeoutMs` or set `onTimeout: 'error'` to leave the run
-open. A handler that throws also leaves it open.
+open. A handler that throws also leaves it open. If the handler's `approved`
+field is missing or contains anything other than the boolean `true` or
+`false`, the call fails and a resume asks again.
 
 Forking the end gives another ended run. To ask again without repeating a
 seat, fork the checkpoint immediately before it. The store lists the newest
@@ -1212,8 +1219,9 @@ hierarchical manager and the specialists it spawns, and nested agencies.
   end by throwing it. A strategy that fails after that error (a later seat's
   own failure, a `beforeAgent` handler that throws) does not replace it: the
   call still rejects with the approval error, and the strategy's error goes to
-  `on.error`. A strategy that fails returns no result, so that run adds no
-  usage to the totals.
+  `on.error`. If the strategy fails, the agency adds the usage of the seats
+  it saved during this call to the totals. Without a checkpoint store, a
+  failed strategy adds no usage.
 - After the handler approves, the post-approval guardrails
   (`hitl.postApprovalGuardrails`, default `pii-redaction` and `code-safety`)
   run over the arguments unless `hitl.guardrailOverride` is `false`; a block

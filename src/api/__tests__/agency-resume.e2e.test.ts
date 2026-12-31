@@ -1,5 +1,7 @@
 /** Sequential runs over the real providers and stores. Only the HTTP boundary is scripted. */
 import fs from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
@@ -8,6 +10,7 @@ import { z } from 'zod';
 import { agency } from '../agency.js';
 import { agent } from '../agent.js';
 import { gmi } from '../gmi.js';
+import { hitl } from '../hitl.js';
 import { sessionSeat } from '../runtime/agencyLaunch/sessionSeat.js';
 import { AgencyConfigError, type AgencyInstance, type AgencyOptions, type AgencyStreamPart, type AgentCallRecord, type ApprovalRequest, type HitlConfig } from '../types.js';
 import { GuardrailAction, type IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
@@ -24,6 +27,7 @@ import { SqlCheckpointStore } from '../../orchestration/checkpoint/SqlCheckpoint
 const base = { name: 'notes', provider: 'openai', model: 'gpt-4.1', apiKey: 'test-agency-key' };
 const prompt = 'Write the notes.';
 const modes = ['generate', 'stream'] as const;
+const realFetch = globalThis.fetch;
 type Mode = typeof modes[number];
 type Request = { seat: string; messages: string; stream: boolean; store?: boolean; authorization: string | null };
 const requests: Request[] = [];
@@ -308,27 +312,170 @@ describe.each(modes)('%s at a seat boundary', mode => {
   });
 });
 
-it.each(['text', 'usage', 'toolCalls'])('observes a custom %s rejection after a partial chunk and retries the seat', async field => {
+/** Bound only the custom seat's wait, after the provider for the previous seat has finished. */
+function seatDeadline() {
+  let start!: () => void;
+  const deadline = new Promise<void>(resolve => { start = () => { setImmediate(resolve); }; });
+  return { start, deadline };
+}
+
+it.each(['text', 'usage', 'toolCalls', 'provider', 'model', 'finishReason', 'fallback'])('observes a custom %s rejection and retries the seat', async field => {
   const failure = new Error(`${field} did not finish`);
+  const limit = seatDeadline();
   let calls = 0;
   const b = { ...agent({ ...base, ...agents.b }), stream: () => {
     calls++;
+    if (calls === 1) limit.start();
     return {
       textStream: (async function* () { yield calls === 1 ? 'half' : 'complete'; })(),
-      fullStream: (async function* () { throw new Error('custom fullStream read'); })(),
-      text: Promise.resolve('complete'), usage: Promise.resolve({}), toolCalls: Promise.resolve([]),
+      fullStream: (async function* () { yield { type: 'text', text: 'half' }; })(),
+      text: calls === 1 ? new Promise<never>(() => {}) : Promise.resolve('complete'),
+      usage: Promise.resolve({}), toolCalls: Promise.resolve([]),
       ...(calls === 1 && { [field]: Promise.reject(failure) }),
     };
   } };
   const t = team({ agents: { ...agents, b } });
-  await expect(t.stream(prompt).result).rejects.toBe(failure);
+  const stream = t.stream(prompt);
+  await expect(Promise.race([stream.result, limit.deadline])).rejects.toBe(failure);
   expect(requests).toHaveLength(1);
   expect(record(await store.latest(runId)).next).toBe('b');
   expect((await t.resume(runId)).text).toBe('AcompleteC');
   expect(calls).toBe(2);
 });
 
+it.each(['abort', 'failure', 'abort after text'])('interrupts a pending seat on %s and observes every sibling rejection', async kind => {
+  const limit = seatDeadline();
+  const abort = new AbortController();
+  const reason = new Error('cancelled while reading');
+  const b = { ...agent({ ...base, ...agents.b }), stream: () => {
+    let fail!: (error: Error) => void;
+    const request = new Promise<never>((_, reject) => { fail = reject; });
+    return {
+      textStream: (async function* () {
+        yield 'half';
+        if (kind === 'abort after text') {
+          setImmediate(() => { abort.abort(reason); limit.start(); });
+          return;
+        }
+        limit.start();
+        if (kind === 'abort') abort.abort(reason);
+        else fail(reason);
+        await new Promise<never>(() => {});
+      })(),
+      fullStream: (async function* () { throw new Error('unexpected full stream'); })(),
+      text: request.then(), usage: request.then(), toolCalls: request.then(),
+      provider: request.then(), model: request.then(), finishReason: request.then(),
+    };
+  } };
+  const stream = team({ agents: { ...agents, b } }).stream(prompt, { abortSignal: abort.signal });
+  await expect(Promise.race([stream.result, limit.deadline])).rejects.toBe(reason);
+  expect(record(await store.latest(runId)).next).toBe('b');
+  expect(requests.map(r => r.seat)).toEqual(['a']);
+});
+
+it.each(['textStream', 'fullStream'] as const)('bills the saved seat before %s throws even without a rejection reason', async member => {
+  const b = { ...agent({ ...base, ...agents.b }), stream: () => ({
+    textStream: (async function* () {
+      yield 'half';
+      if (member === 'fullStream') await Promise.reject();
+    })(),
+    fullStream: (async function* () { throw new Error('unexpected full stream'); })(),
+    text: member === 'textStream' ? Promise.reject() : Promise.resolve('half'), usage: Promise.resolve({}),
+  }) };
+  const t = team({ agents: { ...agents, b } });
+  const stream = t.stream(prompt);
+  const seen: unknown[] = [];
+  let failure: unknown;
+  try {
+    for await (const part of stream[member]) seen.push(part);
+  } catch (error) {
+    failure = error;
+  }
+  expect(await t.usage()).toMatchObject({ totalTokens: 7 });
+  expect(failure).toBeInstanceOf(Error);
+  await expect(stream.result).rejects.toBe(failure);
+  if (member === 'textStream') expect(seen[0]).toBe('A');
+  else expect(seen.slice(-2)).toMatchObject([{ type: 'error', error: failure }, { type: 'agent-end', agent: 'b' }]);
+});
+
+it('ignores an open telemetry stream on a custom seat that reports memory recall', async () => {
+  let read = false;
+  const a = { ...agent({ ...base, ...agents.a }), stream: () => ({
+    textStream: (async function* () { yield 'answer'; })(),
+    fullStream: (async function* () {
+      read = true;
+      yield { type: 'telemetry' };
+      await new Promise<never>(() => {});
+    })(),
+    text: Promise.resolve('answer'), usage: Promise.resolve({}), memoryRecall: Promise.resolve(undefined),
+  }) };
+  const stream = team({ agents: { a } }).stream(prompt);
+  await expect(Promise.race([stream.result, new Promise<void>(resolve => setImmediate(resolve))])).resolves.toMatchObject({ text: 'answer' });
+  expect(read).toBe(false);
+});
+
+it('ends a streamed seat whose GMI rejects voice during construction', async () => {
+  const t = team({ agents: { ...agents, b: { ...agents.b, runtime: 'gmi', voice: { enabled: true } } } });
+  const stream = t.stream(prompt);
+  const parts: AgencyStreamPart[] = [];
+  await expect(drain(stream.fullStream, parts)).rejects.toThrow(/voice/);
+  expect(parts.slice(-3)).toMatchObject([
+    { type: 'agent-start', agent: 'b' }, { type: 'error', agent: 'b' }, { type: 'agent-end', agent: 'b' },
+  ]);
+  await expect(stream.result).rejects.toThrow(/voice/);
+  expect(record(await store.latest(runId)).next).toBe('b');
+  expect(requests.map(r => r.seat)).toEqual(['a']);
+});
+
 describe.each(modes)('final approval after %s', mode => {
+  it.each([true, false])('saves the final decision %s even if the signal fired during approval', async approved => {
+    const abort = new AbortController();
+    const t = team({ hitl: { approvals: beforeReturn, handler: async () => {
+      abort.abort(new Error('deadline passed'));
+      return { approved, modifications: { output: 'approved' } };
+    } } });
+    const result = run(t, mode, { abortSignal: abort.signal });
+    if (approved) await expect(result).resolves.toMatchObject({ text: 'approved' });
+    else await expect(result).rejects.toThrow(/Final output rejected/);
+    expect((await store.latest(runId))?.nodeId).toBe('__END__');
+    await expect(t.resume(runId)).rejects.toThrow(/has ended/);
+  });
+
+  it.each(['seat', 'return'])('checks cancellation before asking for %s approval on resume', async stage => {
+    failAt(stage === 'seat' ? 'b' : '');
+    await expect(run(team({ hitl: interrupted }), mode)).rejects.toThrow(stage === 'seat' ? /desk offline/ : pause);
+    const cp = (await store.latest(runId))!;
+    failAt('');
+    const count = requests.length;
+    const asked: string[] = [];
+    const t = team({
+      on: { approvalRequested: r => { asked.push(r.type); } },
+      hitl: { approvals: { beforeAgent: ['b'], beforeReturn: true }, handler: async r => {
+        asked.push(r.type);
+        return { approved: true };
+      } },
+    });
+    const reason = new Error('deadline passed');
+    await expect(t.resume(cp.id, { abortSignal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+    expect(asked).toEqual([]);
+    expect(requests).toHaveLength(count);
+    expect(await store.latest(runId)).toEqual(cp);
+  });
+
+  it('skips the final handler when the request callback cancels the call', async () => {
+    const abort = new AbortController();
+    const reason = new Error('reviewer unavailable');
+    let asked = false;
+    const t = team({
+      agents: { a: agents.a },
+      on: { approvalRequested: () => abort.abort(reason) },
+      hitl: { approvals: beforeReturn, handler: async () => { asked = true; return { approved: true }; } },
+    });
+    await expect(run(t, mode, { abortSignal: abort.signal })).rejects.toBe(reason);
+    expect(asked).toBe(false);
+    expect((await store.list(base.name)).map(cp => cp.nodeId)).toEqual(['a']);
+  });
+
   it('applies a new agency’s output guards, approval and schema with every seat already saved', async () => {
     await expect(run(team({ hitl: interrupted }), mode)).rejects.toBe(pause);
     const events: string[] = [];
@@ -388,12 +535,45 @@ describe.each(modes)('final approval after %s', mode => {
     } });
     await expect(run(t, mode)).rejects.toThrow(kind === 'error' ? /timed out/ : kind === 'blocked' ? /overrode/ : /rejected/);
     if (kind === 'error') {
-      expect((await team().resume(runId)).text).toBe(mode === 'stream' ? 'ABC' : 'C');
+      const asked: unknown[] = [];
+      const next = team({ hitl: { approvals: beforeReturn, handler: async r => {
+        asked.push(r.details.output);
+        return { approved: true };
+      } } });
+      expect((await next.resume(runId)).text).toBe(mode === 'stream' ? 'ABC' : 'C');
+      expect(asked).toEqual([mode === 'stream' ? 'ABC' : 'C']);
     } else {
       await expect(team().resume(runId)).rejects.toThrow(/has ended/);
     }
     expect(requests).toHaveLength(3);
   });
+});
+
+it('asks the webhook again after a non-boolean final decision without repeating a seat', async () => {
+  let calls = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(++calls === 1 ? '{"approved":"false"}' : '{"approved":true}');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/approve`;
+    const provider = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: string, init?: RequestInit) =>
+      input === url ? realFetch(input, init) : provider(input, init));
+    const t = team({ hitl: { approvals: beforeReturn, handler: hitl.webhook(url) } });
+    await expect(t.generate(prompt)).rejects.toThrow(/approved must be a boolean/);
+    expect((await store.latest(runId))?.nodeId).toBe('c');
+    expect((await t.resume(runId)).text).toBe('C');
+    expect(calls).toBe(2);
+    expect(requests.map(r => r.seat)).toEqual(['a', 'b', 'c']);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 it('leaves a handler failure open even when it threw another run’s refusal', async () => {
@@ -430,7 +610,7 @@ it('writes only the prepared prompt and call records to SQLite, then a text-free
   try {
     answer = withTool;
     const t = team({ tools, agents: { b: agents.b } }, new SqlCheckpointStore({ db }));
-    const result = await t.generate(prompt, { apiKey: 'test-call-key', store: false, promptCacheKey: 'call-option-only' });
+    await t.generate(prompt, { apiKey: 'test-call-key', store: false, promptCacheKey: 'call-option-only' });
     const rows = await db.all<{ state_json: string }>('SELECT state_json FROM agentos_checkpoints ORDER BY save_seq');
     expect(rows).toHaveLength(2);
     const [first, end] = rows.map(row => JSON.parse(row.state_json));
@@ -444,9 +624,17 @@ it('writes only the prepared prompt and call records to SQLite, then a text-free
     });
     expect(first.state.input).toBe(prompt);
     expect(first.state.scratch).toStrictEqual({ [key]: {
-      v: 1, mode: 'generate', next: null, seats: JSON.parse(JSON.stringify(result.agentCalls)),
+      v: 1, mode: 'generate', next: null, seats: [{
+        agent: 'b', input: prompt, output: 'B', durationMs: expect.any(Number),
+        toolCalls: [{ name: 'lookup', args: { page: 2 }, result: 'page two' }],
+        usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14, costUSD: expect.any(Number) },
+        provider: base.provider, model: base.model, finishReason: 'stop',
+        fallback: {
+          fired: false, finalProvider: base.provider, finalModel: base.model,
+          hops: [{ provider: base.provider, model: base.model, ok: true }],
+        },
+      }],
     } });
-    expect(first.state.scratch[key].seats[0].toolCalls).toMatchObject([{ name: 'lookup', args: { page: 2 }, result: 'page two' }]);
     for (const value of [base.apiKey, 'test-call-key', 'call-option-only', agents.b.instructions]) {
       expect(JSON.stringify(rows)).not.toContain(value);
     }
@@ -456,6 +644,41 @@ it('writes only the prepared prompt and call records to SQLite, then a text-free
   } finally {
     await db.close();
   }
+});
+
+it('keeps only documented fallback fields on the saved trail and on each hop', async () => {
+  const entry = { provider: base.provider, model: base.model, apiKey: base.apiKey, baseUrl: 'https://test.invalid' };
+  const fallback = {
+    fired: true, finalProvider: base.provider, finalModel: base.model, entry,
+    hops: [{ provider: 'first', ok: false, apiKey: base.apiKey }, { ...entry, ok: true }],
+  };
+  const a = { ...agent({ ...base, ...agents.a }), generate: async () => ({ text: 'A', fallback }) };
+  const t = team({ agents: { a } });
+  const live = await t.generate(prompt);
+  expect(live.agentCalls[0].fallback).toEqual(fallback);
+  const saved = (await store.load(runId, 'a'))!;
+  const expected = {
+    fired: true, finalProvider: base.provider, finalModel: base.model,
+    hops: [{ provider: 'first', ok: false }, { provider: base.provider, model: base.model, ok: true }],
+  };
+  expect(record(saved).seats[0].fallback).toStrictEqual(expected);
+  expect((await t.resume(await store.fork(saved.id))).fallback).toStrictEqual(expected);
+});
+
+it('can resume a custom seat with unnamed tools, invalid entries and non-finite counts', async () => {
+  const a = { ...agent({ ...base, ...agents.a }), generate: async () => ({
+    text: 'A', usage: { promptTokens: 4, totalTokens: 'bad', costUSD: NaN },
+    toolCalls: [null, 1, { toolName: 'lookup', input: {} }, { name: 'second', args: {} }],
+  }) };
+  const t = team({ agents: { a, b: agents.b } });
+  failAt('b');
+  await expect(t.generate(prompt)).rejects.toThrow(/desk offline/);
+  const saved = record(await store.latest(runId)).seats[0];
+  expect(saved.toolCalls).toStrictEqual([{}, { name: 'second', args: {} }]);
+  expect(saved.usage).toStrictEqual({ promptTokens: 4, completionTokens: 0, totalTokens: 0 });
+  failAt('');
+  expect((await t.resume(runId)).agentCalls[0]).toEqual(saved);
+  expect(requests.map(r => r.seat)).toEqual(['b', 'b']);
 });
 
 it('encodes each tool field separately and keeps the first result and the in-memory record independent', async () => {
@@ -572,7 +795,14 @@ it('refuses malformed checkpoints before a callback or request', async () => {
   const original = record(cp);
   const starts: unknown[] = [];
   const t = team({ on: { agentStart: e => { starts.push(e); } } });
-  for (const patch of [{ v: 2 }, { next: 1 }, { mode: 'other' }, { seats: [] }, { seats: [{ agent: 'a', output: 3, toolCalls: [] }] }]) {
+  const first = original.seats[0];
+  for (const patch of [
+    { v: 2 }, { next: 1 }, { mode: 'other' }, { seats: [] }, { seats: [{ ...first, output: 3 }] },
+    { seats: [first, first] }, { seats: [{ ...first, usage: null }] },
+    { seats: [{ ...first, usage: { ...first.usage, totalTokens: '7' } }] },
+    { seats: [{ ...first, usage: { ...first.usage, cacheReadTokens: '1' } }] },
+    { seats: [{ ...first, usage: { ...first.usage, costUSD: Infinity } }] },
+  ]) {
     const fork = await store.fork(cp.id, { scratch: { [key]: { ...original, ...patch } } });
     await expect(t.resume(fork)).rejects.toThrow(/holds no agency/);
   }
@@ -630,6 +860,93 @@ it('masks the pooled prompt and saved inputs while preserving names and checking
   expect(requests[3].messages).toContain('Quote [redacted]');
 });
 
+describe.each(modes)('resuming a %s pass', mode => {
+  const pool = {
+    modelPool: { main: { provider: base.provider, model: base.model, apiKey: '123456789' } },
+    agents: { a: { instructions: agents.a.instructions }, b: { instructions: agents.b.instructions } },
+  };
+
+  it('stays sequential when the pooled agency options change after construction', async () => {
+    failAt('b');
+    await expect(run(team({ agents: pool.agents }), mode)).rejects.toThrow(/desk offline/);
+    const options: AgencyOptions & { checkpointStore: ICheckpointStore } = { ...base, ...pool, checkpointStore: store };
+    const resumed = agency(options);
+    options.adaptive = true;
+    options.strategy = 'parallel';
+    failAt('');
+    const result = await resumed.resume(runId);
+    expect(requests.map(r => r.seat)).toEqual(['a', 'b', 'b']);
+    expect(requests[2].messages).toContain('Previous agent (a) output:\\nA');
+    expect(record(await store.load(runId, 'b')).seats.map(c => c.agent)).toEqual(['a', 'b']);
+    expect(result.text).toBe(mode === 'stream' ? 'AB' : 'B');
+  });
+
+  it('masks restored text and numeric tool values before the next seat, approvals and saves', async () => {
+    const text = 'Answer 123456789';
+    const toolCalls = [{ name: 'lookup', args: { id: 123456789 }, result: [123456789, text] }];
+    const a = {
+      ...agent({ ...base, ...agents.a }),
+      generate: async () => ({ text, toolCalls }),
+      stream: () => ({
+        textStream: (async function* () { yield text; })(),
+        fullStream: (async function* () { throw new Error('unexpected full stream'); })(),
+        text: Promise.resolve(text), toolCalls: Promise.resolve(toolCalls), usage: Promise.resolve({}),
+      }),
+    };
+    failAt('b');
+    await expect(run(team({ agents: { a, b: agents.b } }), mode)).rejects.toThrow(/desk offline/);
+    const original = (await store.latest(runId))!;
+    failAt('');
+    const asked: ApprovalRequest[] = [];
+    const t = team({ ...pool, hitl: { approvals: { beforeAgent: ['b'], beforeReturn: true }, handler: async request => {
+      asked.push(request);
+      return { approved: true };
+    } } });
+    const result = await t.resume(runId);
+    const masked = 'Answer [redacted]';
+    expect(asked.map(r => r.type)).toEqual(['agent', 'output']);
+    expect(asked[0].details.input).toContain(masked);
+    expect(requests[1].messages).toContain(masked);
+    expect(result.text).toBe(mode === 'stream' ? masked + 'B' : 'B');
+    const saved = record(await store.load(runId, 'b'));
+    for (const calls of [result.agentCalls, saved.seats, ...asked.map(r => r.context.agentCalls)]) {
+      expect(calls[0]).toMatchObject({
+        output: masked, toolCalls: [{ args: { id: '[redacted]' }, result: ['[redacted]', masked] }],
+      });
+      expect(JSON.stringify(calls)).not.toContain('123456789');
+    }
+    expect(record(original).seats[0]).toMatchObject({ output: text, toolCalls });
+  });
+
+  it('keeps edits by approval callbacks and handlers out of the next request, answer and totals', async () => {
+    failAt('b');
+    await expect(run(team(), mode)).rejects.toThrow(/desk offline/);
+    failAt('');
+    const seen: string[] = [];
+    /** Change both a record and its nested usage as a host might when preparing a display. */
+    function edit(request: ApprovalRequest) {
+      const first = request.context.agentCalls[0];
+      seen.push(first.output);
+      first.output = 'edited';
+      first.usage.totalTokens = 0;
+    }
+    const t = team({
+      on: { approvalRequested: edit },
+      hitl: { approvals: { beforeAgent: ['b', 'c'], beforeReturn: true }, handler: async r => {
+        edit(r);
+        return { approved: true };
+      } },
+    });
+    const result = await t.resume(runId);
+    expect(seen).toEqual(['A', 'A', 'A', 'A', 'A', 'A']);
+    expect(result.text).toBe(mode === 'stream' ? 'ABC' : 'C');
+    expect(result.usage.totalTokens).toBe(21);
+    expect(await t.usage()).toMatchObject({ totalTokens: 14 });
+    expect(result.agentCalls[0]).toMatchObject({ output: 'A', usage: { totalTokens: 7 } });
+    expect(record(await store.load(runId, 'c')).seats[0]).toEqual(result.agentCalls[0]);
+  });
+});
+
 it.each(['provider', 'signal', 'guard'])('reruns the entire nested seat after an inner %s failure', async kind => {
   const abort = new AbortController();
   const reason = new Error('stopped in the nested agency');
@@ -647,7 +964,8 @@ it.each(['provider', 'signal', 'guard'])('reruns the entire nested seat after an
     return r.seat.toUpperCase();
   };
   const stream = t.stream(prompt, { abortSignal: abort.signal });
-  await expect(stream.result).rejects.toThrow(kind === 'guard' ? /overrode/ : kind === 'provider' ? /desk offline/ : /stopped in the nested agency|abort/i);
+  if (kind === 'signal') await expect(stream.result).rejects.toBe(reason);
+  else await expect(stream.result).rejects.toThrow(kind === 'guard' ? /overrode/ : /desk offline/);
   expect(requests.map(r => r.seat)).toEqual(['a', 'x', 'y']);
   expect(record(await store.latest(runId))).toMatchObject({ next: 'b', seats: [{ agent: 'a' }] });
   failAt('');
@@ -658,10 +976,14 @@ it.each(['provider', 'signal', 'guard'])('reruns the entire nested seat after an
   ]);
 });
 
-it('streams only the nested replacement, saves it as one seat and forwards it on resume', async () => {
-  const b = agency({ ...base, agents: { x: seat('x'), y: seat('y') }, hitl: {
+it.each(['original', 'copy', 'wrapper'])('streams only the nested replacement from a %s and forwards it on resume', async kind => {
+  const inner = agency({ ...base, agents: { x: seat('x'), y: seat('y') }, hitl: {
     approvals: beforeReturn, handler: async () => ({ approved: true, modifications: { output: 'revised' } }),
   } });
+  const b = kind === 'original' ? inner : {
+    ...inner, description: 'Research',
+    ...(kind === 'wrapper' && { stream: (input: string) => inner.stream(input) }),
+  };
   const t = team({ agents: { ...agents, b } });
   failAt('c');
   const parts: AgencyStreamPart[] = [];
@@ -673,6 +995,20 @@ it('streams only the nested replacement, saves it as one seat and forwards it on
   expect(result.text).toBe('ArevisedC');
   expect(requests.map(r => r.seat)).toEqual(['a', 'x', 'y', 'c', 'c']);
   for (const r of requests.slice(3)) expect(r.messages).toContain('revised');
+});
+
+it.each(['copy', 'wrapper'])('fails a nested %s when an inner seat fails and the inner stream could continue', async kind => {
+  const inner = agency({ ...base, agents: { x: seat('x'), y: seat('y') } });
+  const b = {
+    ...inner, description: 'Research',
+    ...(kind === 'wrapper' && { stream: (input: string) => inner.stream(input) }),
+  };
+  failAt('y');
+  const stream = team({ agents: { ...agents, b } }).stream(prompt);
+  await expect(stream.result).rejects.toThrow(/desk offline/);
+  expect(record(await store.latest(runId))).toMatchObject({ next: 'b', seats: [{ agent: 'a' }] });
+  expect(requests.map(r => r.seat)).toEqual(['a', 'x', 'y']);
+  if (kind === 'copy') expect(requests.slice(1).map(r => r.stream)).toEqual([false, false]);
 });
 
 it('skips a nested agency no seat answered and never saves it', async () => {
@@ -752,6 +1088,21 @@ describe.each(modes)('settings and usage on %s', mode => {
     expect(approvals[0].context).toMatchObject({ totalTokens: 21, totalCostUSD: result.usage.costUSD });
     expect(approvals[0].context.agentCalls).toHaveLength(3);
     expect(result.usage.costUSD).toBeCloseTo(usage.costUSD * 1.5, 9);
+  });
+
+  it('checks the two remaining calls against a one-call limit before final approval', async () => {
+    failAt('b');
+    await expect(run(team(), mode)).rejects.toThrow(/desk offline/);
+    failAt('');
+    const asked: ApprovalRequest[] = [];
+    const next = team({
+      controls: { maxAgentCalls: 1, onLimitReached: 'error' },
+      hitl: { approvals: beforeReturn, handler: async r => { asked.push(r); return { approved: true }; } },
+    });
+    await expect(next.resume(runId)).rejects.toThrow('Agent call limit exceeded: 2 > 1');
+    expect(asked).toEqual([]);
+    expect(await next.usage()).toMatchObject({ totalTokens: 14 });
+    expect(record(await store.latest(runId)).next).toBeNull();
   });
 
   it('leaves a limit failure open and checks the instance totals on resume', async () => {
