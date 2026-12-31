@@ -1439,44 +1439,22 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       knowledgeGraph: kg,
       embeddingManager: makeEmbedder(),
       collectionPrefix: 'lnorm',
-      brain,
     });
+    store.setBrain(brain);
     cleanups.push(async () => {
       await brain.close();
     });
 
-    const t1 = await store.store({
-      type: 'episodic',
-      scope: 'user',
-      scopeId: 'u-main',
-      content: 'ALPHA7711 primary dock manifest entry one.',
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 1_000,
-        confidence: 0.9,
-        verificationCount: 0,
-      },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      isActive: true,
+    const t1 = mkScoredTrace('lnorm-t1', 0.9, 'ALPHA7711 primary dock manifest entry one.', {
+      createdAt: 1_000,
+      updatedAt: 1_000,
     });
-    const t2 = await store.store({
-      type: 'episodic',
-      scope: 'user',
-      scopeId: 'u-main',
-      content: 'ALPHA7711 secondary dock manifest entry two.',
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 2_000,
-        confidence: 0.9,
-        verificationCount: 0,
-      },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      isActive: true,
+    const t2 = mkScoredTrace('lnorm-t2', 0.85, 'ALPHA7711 secondary dock manifest entry two.', {
+      createdAt: 2_000,
+      updatedAt: 2_000,
     });
+    await store.store(t1);
+    await store.store(t2);
 
     // 1. Mid-rerank deletion during failed rerank: surviving candidate t2 MUST normalize to 1.0 (not 61/62)!
     const failingDeleteReranker = {
@@ -1501,27 +1479,23 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     expect(normOut.retrieved[0].retrievalScore).toBe(1);
 
     // 2. Cold/loading selective RecallReranker (`!canAttemptRerank()` initially) running 2-stage state probe + rest pass and merging `providerMetrics` (including `workerRssBytes`)
-    const t3 = await store.store({
-      type: 'episodic',
-      scope: 'user',
-      scopeId: 'u-main',
-      content: 'ALPHA7711 tertiary dock manifest entry three with winning answer.',
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 3_000,
-        confidence: 0.9,
-        verificationCount: 0,
+    const t3 = mkScoredTrace(
+      'lnorm-t3',
+      0.8,
+      'ALPHA7711 tertiary dock manifest entry three with winning answer.',
+      {
+        createdAt: 3_000,
+        updatedAt: 3_000,
       },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      isActive: true,
-    });
+    );
+    await store.store(t3);
+
     let probeCalls = 0;
     const coldProvider: RecallRerankProvider = {
+      providerId: 'local',
+      isAvailable: async () => true,
       initialize: async () => {
-        // Resolve after tick so `canAttemptRerank()` starts false ('loading') before first retrieve
-        await new Promise((r) => setTimeout(r, 15));
+        await new Promise((r) => setTimeout(r, 10));
       },
       rerank: async (input) => {
         probeCalls += 1;
@@ -1549,11 +1523,11 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     };
     const coldRecallReranker = new RecallReranker(
       { ...DEFAULT_LOCAL_RERANK_SETTING, maxCandidates: 10, timeoutMs: 5_000 },
-      () => coldProvider,
+      { createProvider: () => coldProvider },
     );
     coldRecallReranker.start();
     cleanups.push(async () => {
-      await coldRecallReranker.close();
+      await coldRecallReranker.dispose();
     });
 
     const tieredCold = HybridRetriever.createTiered({
@@ -1566,7 +1540,6 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     tieredCold.bm25.addDocument(t2.id, t2.content, { scope: 'user', scopeId: 'u-main' });
     tieredCold.bm25.addDocument(t3.id, t3.content, { scope: 'user', scopeId: 'u-main' });
 
-    // Wait until coldRecallReranker settles ready so `rerank()` returns scores, while flexing fake `canAttemptRerank` -> false branch
     await coldRecallReranker.ready();
     const origCanAttempt = coldRecallReranker.canAttemptRerank.bind(coldRecallReranker);
     let firstCheck = true;
@@ -1584,47 +1557,20 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       { recallTopK: 2 },
     );
     expect(coldTieredOut.retrieved[0].id).toBe(t3.id);
-    expect(coldTieredOut.diagnostics.escalation?.localRerankProviderMetrics).toMatchObject({
+    expect(coldTieredOut.diagnostics.localRerank?.providerMetrics).toMatchObject({
       forwardPasses: 2,
       pairsScored: 2,
       workerRssBytes: 52_000_000,
     });
 
-    // 3. Direct `expandExchangeNeighbors` eligibility guards (filing mismatch, minConfidence, after, types, and loadTracesForRecall throw fallback)
-    const makeNeighborCandidate = (
-      id: string,
-      overrides: Partial<MemoryTrace> = {},
-    ): MemoryTrace => ({
-      id,
-      type: 'episodic',
-      scope: 'user',
-      scopeId: 'u-main',
-      content: `Distinct neighbor exchange body for ${id}`,
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 5_000,
-        confidence: 0.4,
-        verificationCount: 0,
-      },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      strength: 1,
-      stability: 1_000,
-      retrievalCount: 0,
-      lastAccessedAt: 5_000,
-      accessCount: 0,
-      reinforcementInterval: 3_600_000,
-      createdAt: 5_000,
-      updatedAt: 5_000,
-      isActive: true,
-      structuredData: { exchange: { episodeGroupId: 'ep-elig', chunkIndex: 1 } },
-      ...overrides,
-    });
-
-    const seedTrace: ScoredMemoryTrace = {
-      ...(makeNeighborCandidate('seed-elig', {
-        content: 'Primary seed turn asking about warehouse cold room.',
+    // 3. Direct `expandExchangeNeighbors` eligibility guards (minConfidence, after, types, and loadTracesForRecall throw fallback)
+    const seedTrace = mkScoredTrace(
+      'seed-elig',
+      0.9,
+      'Primary seed turn asking about warehouse cold room.',
+      {
+        createdAt: 4_000,
+        updatedAt: 4_000,
         structuredData: {
           exchange: { episodeGroupId: 'ep-elig', chunkIndex: 0, nextTraceId: 'nb-low-conf' },
         },
@@ -1634,18 +1580,24 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
           confidence: 0.95,
           verificationCount: 0,
         },
-      }) as ScoredMemoryTrace),
-      retrievalScore: 0.9,
-      scoreBreakdown: {
-        strengthScore: 1,
-        similarityScore: 0.9,
-        recencyScore: 1,
-        emotionalCongruenceScore: 0,
-        graphActivationScore: 0,
-        importanceScore: 0.5,
       },
-    };
-    const lowConfNeighbor = makeNeighborCandidate('nb-low-conf');
+    );
+    const lowConfNeighbor: MemoryTrace = mkScoredTrace(
+      'nb-low-conf',
+      0.3,
+      'Distinct neighbor exchange body for nb-low-conf',
+      {
+        createdAt: 5_000,
+        updatedAt: 5_000,
+        structuredData: { exchange: { episodeGroupId: 'ep-elig', chunkIndex: 1 } },
+        provenance: {
+          sourceType: 'user_statement',
+          sourceTimestamp: 5_000,
+          confidence: 0.4,
+          verificationCount: 0,
+        },
+      },
+    );
     const throwingInMemStore = {
       loadTracesForRecall: async () => {
         throw new Error('simulated transient load error');
@@ -1654,107 +1606,94 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       isDeleted: () => false,
     };
 
-    // Rejected by minConfidence (0.4 < 0.8)
-    const rejConf = await expandExchangeNeighbors([seedTrace], 2, throwingInMemStore, {
-      window: 1,
-      eligibility: {
+    const rejConf = await expandExchangeNeighbors(
+      [seedTrace],
+      2,
+      { window: 1 },
+      throwingInMemStore,
+      NEUTRAL_MOOD,
+      {
         scopes: [USER_SCOPE],
         includeSuperseded: false,
         minConfidence: 0.8,
       },
-    });
+    );
     expect(rejConf.traces).toHaveLength(1);
 
-    // Accepted when minConfidence is 0.3 (exercising the in-memory fallback when loadTracesForRecall throws!)
-    const accFallback = await expandExchangeNeighbors([seedTrace], 2, throwingInMemStore, {
-      window: 1,
-      eligibility: {
+    const accFallback = await expandExchangeNeighbors(
+      [seedTrace],
+      2,
+      { window: 1 },
+      throwingInMemStore,
+      NEUTRAL_MOOD,
+      {
         scopes: [USER_SCOPE],
         includeSuperseded: false,
         minConfidence: 0.3,
         after: 4_500,
         types: ['episodic'],
       },
-    });
+    );
     expect(accFallback.traces.map((t) => t.id)).toEqual(['seed-elig', 'nb-low-conf']);
 
     // 4. Gisted cached trace still reconciles durable `exchange.nextTraceId`, and `applySupersession` preserves unpersisted `structuredData` baseline for `persistTraceMetadata()`
-    const gistTrace = await store.store({
-      type: 'episodic',
-      scope: 'user',
-      scopeId: 'u-gist',
-      content: 'Original verbatim harbour crane inspection transcript before gisting.',
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 6_000,
-        confidence: 0.9,
-        verificationCount: 0,
+    const gistTrace = mkScoredTrace(
+      'lnorm-gist',
+      0.8,
+      'Original verbatim harbour crane inspection transcript before gisting.',
+      {
+        scope: 'user',
+        scopeId: 'u-gist',
+        createdAt: 6_000,
+        updatedAt: 6_000,
+        structuredData: { exchange: { episodeGroupId: 'ep-gist', chunkIndex: 0 } },
       },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      isActive: true,
-      structuredData: { exchange: { episodeGroupId: 'ep-gist', chunkIndex: 0 } },
-    });
-    // Simulate TemporalGist mutating cached `trace.content` in memory while SQLite row keeps verbatim content
-    gistTrace.content = '[Gist] Harbour crane inspection summary.';
-    // Another writer updates SQLite durable metadata with `nextTraceId: 'mt_next_99'`
+    );
+    await store.store(gistTrace);
+    const cachedGist = store.getTrace(gistTrace.id)!;
+    cachedGist.content = '[Gist] Harbour crane inspection summary.';
+
     const secondStore = new MemoryStore({
       vectorStore: vs,
       knowledgeGraph: kg,
       embeddingManager: makeEmbedder(),
       collectionPrefix: 'lnorm',
-      brain,
+      hydration: 'scopes',
     });
+    secondStore.setBrain(brain);
     await secondStore.hydrateScope('user', 'u-gist');
     const remoteCopy = secondStore.getTrace(gistTrace.id)!;
     remoteCopy.structuredData = {
       exchange: { episodeGroupId: 'ep-gist', chunkIndex: 0, nextTraceId: 'mt_next_99' },
     };
-    await secondStore.persistTraceMetadata(remoteCopy);
+    await secondStore.persistTraceMetadata(remoteCopy.id);
 
-    const reconciledList = await store.loadTracesForRecall([gistTrace.id]);
-    const reconciledGist = reconciledList.find((t) => t.id === gistTrace.id);
+    const reconciledResult = await store.loadTracesForRecall([gistTrace.id]);
+    const reconciledGist = reconciledResult.traces.get(gistTrace.id);
     expect(
       (reconciledGist?.structuredData as { exchange?: { nextTraceId?: string } })?.exchange
         ?.nextTraceId,
     ).toBe('mt_next_99');
 
-    // Supersession baseline preservation: mutate `winner.structuredData` in memory BEFORE `applySupersession`, then call `persistTraceMetadata`
-    const loser = await store.store({
+    const loser = mkScoredTrace('lnorm-loser', 0.7, 'Old webhook limit is 100 rpm.', {
       type: 'semantic',
       scope: 'user',
       scopeId: 'u-sup',
-      content: 'Old webhook limit is 100 rpm.',
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 7_000,
-        confidence: 0.9,
-        verificationCount: 0,
-      },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      isActive: true,
+      createdAt: 7_000,
+      updatedAt: 7_000,
     });
-    const winner = await store.store({
+    const winner = mkScoredTrace('lnorm-winner', 0.85, 'New webhook limit is 250 rpm.', {
       type: 'semantic',
       scope: 'user',
       scopeId: 'u-sup',
-      content: 'New webhook limit is 250 rpm.',
-      entities: [],
-      tags: [],
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: 8_000,
-        confidence: 0.95,
-        verificationCount: 0,
-      },
-      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
-      isActive: true,
+      createdAt: 8_000,
+      updatedAt: 8_000,
       structuredData: { exchange: { episodeGroupId: 'ep-sup', chunkIndex: 1 } },
     });
-    winner.structuredData = {
+    await store.store(loser);
+    await store.store(winner);
+    const cachedWinner = store.getTrace(winner.id)!;
+    cachedWinner.structuredData = {
       exchange: { episodeGroupId: 'ep-sup', chunkIndex: 1, nextTraceId: 'mt_after_sup' },
     };
     const supRes = await store.applySupersession(winner.id, loser.id, {
@@ -1766,10 +1705,18 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       supersededAt: 8_500,
     });
     expect(supRes.applied).toBe(true);
-    await store.persistTraceMetadata(winner);
+    await store.persistTraceMetadata(winner.id);
 
-    await secondStore.hydrateScope('user', 'u-sup');
-    const reloadedWinner = secondStore.getTrace(winner.id);
+    const thirdStore = new MemoryStore({
+      vectorStore: vs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'lnorm',
+      hydration: 'scopes',
+    });
+    thirdStore.setBrain(brain);
+    await thirdStore.hydrateScope('user', 'u-sup');
+    const reloadedWinner = thirdStore.getTrace(winner.id);
     expect(
       (reloadedWinner?.structuredData as { exchange?: { nextTraceId?: string } })?.exchange
         ?.nextTraceId,
