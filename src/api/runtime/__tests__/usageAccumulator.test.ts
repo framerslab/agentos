@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   createEmptyUsageAggregate,
   accumulateUsage,
+  mergeAggregates,
 } from '../usageAccumulator.js';
 
 describe('createEmptyUsageAggregate', () => {
@@ -60,5 +61,15 @@ describe('accumulateUsage', () => {
     }
     expect(target.totalTokens).toBe(1000);
     expect(target.calls).toBe(100);
+  });
+});
+
+describe('mergeAggregates', () => {
+  const tokens = { promptTokens: 1, completionTokens: 1, totalTokens: 2, costUSD: 0, calls: 1 };
+
+  it('adds the media counts either side holds, and leaves media off when neither holds any', () => {
+    const merged = mergeAggregates({ ...tokens, media: { images: 2 } }, { ...tokens, media: { images: 1, videos: 3 } });
+    expect(merged).toMatchObject({ totalTokens: 4, calls: 2, media: { images: 3, videos: 3 } });
+    expect(mergeAggregates(tokens, tokens)).not.toHaveProperty('media');
   });
 });

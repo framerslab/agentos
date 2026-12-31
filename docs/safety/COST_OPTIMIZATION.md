@@ -59,7 +59,7 @@ const assistant = agent({
 
 When a call returns media, the ledger tracks `media.images`, `media.videos` and `media.audioClips` separately from token totals. The counts are whole numbers; a stored `media` that holds anything else is left off and its row keeps its tokens and cost. Rows written before this version hold no media counts, and their video and audio calls still count one token each.
 
-A ledger reports what it holds. A call it could not write (a file the process cannot append to) and a reply that reported no tokens and no cost are not in its totals.
+A ledger reports what it holds. A call it could not write (a file the process cannot append to) and a reply that reported no tokens, no cost and no media are not in its totals.
 
 Pass an explicit ledger to `getRecordedAgentOSUsage({ ledger })` to read its totals outside an agent, including totals for a ledger selected on an individual call. The reader also accepts a JSONL path. `readRecordedAgentOSUsageEvents()` returns the individual events, each with its provider, model, source and session id.
 
