@@ -189,6 +189,7 @@ export {
   recheckStructuredReply,
   structuredRepairMessage,
   StructuredReplyConfigError,
+  type JsonSchemaObject,
   type StructuredReplySpec,
   type StructuredOutputMeta,
   type StructuredReplyOutput,

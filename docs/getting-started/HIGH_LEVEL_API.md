@@ -5,7 +5,7 @@ Everything is one import. Pick the function that fits your task:
 ```typescript
 import {
   generateText, streamText,        // Text generation
-  generateObject, streamObject,    // Structured output (Zod validated)
+  generateObject, streamObject,    // Structured output (Zod 4 or JSON Schema)
   generateImage, transferStyle,    // Image generation & style transfer
   removeBackground,                // Subject cut-out on a transparent PNG
   generateVideo, analyzeVideo,     // Video generation & analysis
@@ -24,7 +24,8 @@ import {
 |----------|-------------|---------|
 | `generateText()` | One-shot text generation | `await generateText({ provider: 'openai', prompt: '...' })` |
 | `streamText()` | Stream text in real-time | `for await (const d of streamText({...}).textStream) {}` |
-| `generateObject()` | Extract structured JSON (Zod) | `await generateObject({ schema: z.object({...}), prompt: '...' })` |
+| `generateObject()` | Check a reply against Zod 4 or JSON Schema | `await generateObject({ schema: storedSchema, prompt })` |
+| `streamObject()` | Read partial values and check the final reply | `streamObject({ schema: storedSchema, prompt })` |
 | `generateImage()` | Generate images (with character consistency) | `await generateImage({ provider: 'openai', prompt: '...' })` |
 | `transferStyle()` | Restyle an image after a reference image, sending the provider both | `await transferStyle({ image: src, styleReference: ref, prompt: '...' })` |
 | `removeBackground()` | Cut the subject out of an image onto a transparent PNG (fal BiRefNet) | `await removeBackground({ image: 'https://example.com/hero.png' })` |
@@ -408,6 +409,34 @@ console.log(await result.text);
 - **`output: 'stream'`.** Text flows as it arrives, and only a guard with `evaluateStreamingChunks` can stop it mid-stream. The final guards still judge the whole reply: a `BLOCK` arrives as an `error` part after the text, one that carries a `replacementText` included, since the text is already out and nothing can take its place. A rewrite is reported with `enforced: false` and not applied.
 
 `text` resolves with what was delivered and nothing else when a guard stopped, replaced or rewrote the reply; when they passed it, `text` resolves as it does for the same call without guards (the last step's text). An input stop ends the stream the same way, before any request. The `error` part is in `fullStream`: a caller that reads `textStream` alone sees the text stop and no error, so it also reads `finishReason` or `guardReport`. In a dry run the reply streams as it arrives, the output guards judge it whole once it was delivered, and `text` resolves as it does for the same call without guards (the last step's text).
+
+## `generateObject()` and `streamObject()`
+
+Both functions infer the result type from a Zod 4 schema. A [stored JSON Schema](../orchestration/STRUCTURED_OUTPUT_API.md#stored-json-schema) gives a checked value of type `unknown`. Narrow it before using a field.
+
+```ts
+import { generateObject, streamObject, type JsonSchemaObject } from '@framers/agentos';
+
+const storedSchema: JsonSchemaObject = {
+  type: 'object',
+  required: ['city'],
+  properties: { city: { type: 'string' } },
+};
+const input = { provider: 'openai', schema: storedSchema, prompt: 'Which city is the Eiffel Tower in?' };
+const { object } = await generateObject(input);
+if (object && typeof object === 'object' && 'city' in object && typeof object.city === 'string') {
+  console.log(object.city);
+}
+
+// For a streaming call, read the previews to start and finish the request.
+const result = streamObject(input);
+for await (const partial of result.partialObjectStream) console.log(partial);
+const checked: unknown = await result.object;
+```
+
+The default dialect is draft-07. For 2020-12, set `$schema` to `https://json-schema.org/draft/2020-12/schema`. Other dialects and unsupported keywords fail before the call. Each provider receives the stored schema in the prompt and uses JSON mode where available.
+
+`generateObject()` retries a failed check twice by default. On exhaustion, read `ObjectGenerationError.issues` for JSON Schema and `validationErrors` for Zod. A stream checks only the final value and makes no validation retries. If the stream is cut or the value fails, `object` rejects. Only Zod accepts `elements`.
 
 ## Cancellation
 

@@ -85,13 +85,19 @@ describe('generateObject', () => {
     expect(hoisted.generateCompletion).not.toHaveBeenCalled();
   });
 
-  it('rejects a plain object before calling the provider', async () => {
+  it('rejects a bare Zod shape before calling the provider', async () => {
     await expect(generateObject({
-      schema: {} as z.ZodType,
+      schema: { name: z.string() },
       prompt: 'List the items',
       maxRetries: 0,
     })).rejects.toThrow(/Zod 4 schema/);
     expect(hoisted.generateCompletion).not.toHaveBeenCalled();
+  });
+
+  it('accepts an unconstrained JSON Schema', async () => {
+    hoisted.generateCompletion.mockResolvedValue(mockResponse('{"items":[]}'));
+    const result = await generateObject({ schema: {}, prompt: 'List the items' });
+    expect(result.object).toEqual({ items: [] });
   });
 
   it('parses valid JSON and validates against the Zod schema', async () => {

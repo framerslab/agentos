@@ -46,6 +46,7 @@
  * ```
  */
 
+import type { JsonSchemaObject } from '../../runtime/structuredReply.js';
 import type { ILogger } from '../../../core/logging/ILogger';
 
 // ============================================================================
@@ -57,6 +58,7 @@ import type { ILogger } from '../../../core/logging/ILogger';
  * Follows JSON Schema Draft 2020-12 specification.
  *
  * @see https://json-schema.org/draft/2020-12/json-schema-core
+ * @deprecated Use the `type` keyword of a `JsonSchemaObject`.
  */
 export type JSONSchemaType =
   | 'string'
@@ -69,6 +71,7 @@ export type JSONSchemaType =
 
 /**
  * String format validators supported by the schema.
+ * @deprecated Use the `format` keyword of a `JsonSchemaObject`.
  */
 export type JSONSchemaStringFormat =
   | 'date-time'
@@ -90,8 +93,9 @@ export type JSONSchemaStringFormat =
  * This interface supports the commonly used JSON Schema keywords
  * for defining structured LLM outputs. It's designed to be compatible
  * with OpenAI's structured output API and similar implementations.
+ * @deprecated Use `JsonSchemaObject` with `generateObject()` or `streamObject()`.
  */
-export interface JSONSchema {
+export interface JSONSchema extends JsonSchemaObject {
   /** The data type of the schema */
   type?: JSONSchemaType | JSONSchemaType[];
 
@@ -207,6 +211,7 @@ export interface JSONSchema {
 
 /**
  * Strategy for enforcing structured output.
+ * @deprecated Use `generateObject()`, which chooses the output format per provider.
  */
 export type StructuredOutputStrategy =
   | 'json_mode'           // Use provider's native JSON mode
@@ -217,6 +222,7 @@ export type StructuredOutputStrategy =
 
 /**
  * Options for structured output generation.
+ * @deprecated Pass `schema` and `prompt` or `messages` to `generateObject()`.
  */
 export interface StructuredGenerationOptions {
   /** The prompt or messages to send to the LLM */
@@ -270,6 +276,7 @@ export interface StructuredGenerationOptions {
 
 /**
  * Options for parallel function/tool calls.
+ * @deprecated Use `GenerateTextOptions` and validate arguments in each tool handler.
  */
 export interface ParallelFunctionCallOptions {
   /** The prompt requesting actions */
@@ -299,6 +306,7 @@ export interface ParallelFunctionCallOptions {
 
 /**
  * Definition of a callable function/tool.
+ * @deprecated Define tools in `GenerateTextOptions.tools` and validate arguments in each handler.
  */
 export interface FunctionDefinition {
   /** Unique function name */
@@ -325,6 +333,7 @@ export interface FunctionDefinition {
  * Result of structured output generation.
  *
  * @typeParam T - The expected type of the parsed data
+ * @deprecated Use `GenerateObjectResult` and read its `object` field.
  */
 export interface StructuredGenerationResult<T = unknown> {
   /** Whether generation and validation succeeded */
@@ -367,6 +376,7 @@ export interface StructuredGenerationResult<T = unknown> {
 
 /**
  * A single validation issue found during schema validation.
+ * @deprecated Read `ObjectGenerationError.issues` for JSON Schema or `validationErrors` for Zod.
  */
 export interface ValidationIssue {
   /** JSON Pointer path to the invalid value */
@@ -390,6 +400,7 @@ export interface ValidationIssue {
 
 /**
  * Result of parallel function calls.
+ * @deprecated Use `GenerateTextResult.toolCalls`.
  */
 export interface ParallelFunctionCallResult {
   /** Whether all function calls were successful */
@@ -420,6 +431,7 @@ export interface ParallelFunctionCallResult {
 
 /**
  * Result of a single function call.
+ * @deprecated Use `ToolCallRecord` from `generateText()`.
  */
 export interface FunctionCallResult {
   /** Function that was called */
@@ -450,6 +462,7 @@ export interface FunctionCallResult {
 
 /**
  * Options for entity extraction from text.
+ * @deprecated Call `generateObject()` with an array schema for the entities.
  */
 export interface EntityExtractionOptions {
   /** Text to extract entities from */
@@ -479,6 +492,7 @@ export interface EntityExtractionOptions {
 
 /**
  * Result of entity extraction.
+ * @deprecated Read `GenerateObjectResult.object` after calling `generateObject()` with an array schema.
  */
 export interface EntityExtractionResult<T = unknown> {
   /** Whether extraction succeeded */
@@ -510,6 +524,7 @@ export interface EntityExtractionResult<T = unknown> {
 
 /**
  * Statistics about structured output operations.
+ * @deprecated Use `GenerateObjectResult.usage` and `ObjectGenerationError.usage` to track usage across calls.
  */
 export interface StructuredOutputStats {
   /** Total generation attempts */
@@ -623,6 +638,7 @@ export interface StructuredOutputStats {
  *   console.log(`${call.functionName}: ${JSON.stringify(call.executionResult)}`);
  * });
  * ```
+ * @deprecated Use `generateObject()` or `streamObject()`. Validate arguments inside each `generateText({ tools })` handler.
  */
 export interface IStructuredOutputManager {
   /**
@@ -824,6 +840,7 @@ export interface IStructuredOutputManager {
 
 /**
  * Error thrown when structured output generation fails.
+ * @deprecated Use `ObjectGenerationError`.
  */
 export class StructuredOutputError extends Error {
   /** Validation issues that caused the failure */

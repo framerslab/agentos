@@ -1,6 +1,31 @@
 # Structured Output Manager
 
-> **Deprecated.** Use [`generateObject()` or `streamObject()`](./STRUCTURED_OUTPUT_API.md) for an object that fits a schema, and `generateText({ tools })` for function calls on any provider whose model takes tools; this class makes them on OpenAI, Anthropic and OpenRouter only. It will be removed once `generateObject()` takes a JSON Schema as well as a Zod one ([#1200](https://github.com/framerslab/agentos/issues/1200)).
+> **Deprecated.** Use [`generateObject()` or `streamObject()`](./STRUCTURED_OUTPUT_API.md) for schema output. `generateText({ tools })` runs a tool without checking its arguments first.
+
+### Checking tool arguments
+
+The manager checks arguments before calling a handler. When moving to `generateText()`, validate at the start of `execute` so invalid input cannot reach the operation.
+
+```ts
+import { generateText } from '@framers/agentos';
+import { z } from 'zod';
+
+const parameters = z.object({ id: z.string().min(1) });
+await generateText({
+  provider: 'openai',
+  prompt: 'Look up order 123.',
+  tools: {
+    lookupOrder: {
+      description: 'Look up an order by ID',
+      parameters,
+      execute: async (args: unknown) => {
+        const { id } = parameters.parse(args);
+        return lookupOrder(id);
+      },
+    },
+  },
+});
+```
 
 ## Overview
 

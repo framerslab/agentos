@@ -586,6 +586,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       }
       const route = await routeCall(opts);
       const { resolved, healthId } = route;
+      // The recursive fallback call resolves its own format and array envelope.
+      const responseFormat = opts._responseFormatBuilder?.(resolved.providerId, resolved.modelId);
+      if (opts._systemForProvider) opts = { ...opts, system: opts._systemForProvider(resolved.providerId) };
       const effectiveCustomModelParams = route.customModelParams;
       recordedProviderId = resolved.providerId;
       recordedModelId = resolved.modelId;
@@ -904,7 +907,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             held: streamHold.providerOptions,
             customModelParams: effectiveCustomModelParams,
             autoCacheFloorSystemBlockIndices,
-            native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId },
+            native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId, responseFormat },
           })
         ));
 

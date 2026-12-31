@@ -1,17 +1,18 @@
 /**
  * @file schemaTokenEstimate.ts
  * @description Estimate the output-token budget needed to produce a complete
- * JSON object matching a given Zod schema.
+ * JSON value matching a Zod schema or a stored JSON Schema.
  *
  * Used by `generateObject()` to auto-size `maxTokens` when the caller doesn't
  * pass an explicit value. Without this, complex nested-array schemas (e.g.
  * `z.array(z.object({...}))`) reliably truncate at the provider default of
  * ~256–512 tokens and the resulting JSON fails to parse.
  *
- * Walks the Zod schema directly (not a lowered JSON Schema) so it works on
+ * Walks Zod schemas directly (without lowering them) so it works on
  * both Zod v3 (`_def.typeName`) and Zod v4 (`_def.type`) without a runtime
  * Zod dependency on a specific version.
  */
+import type { JsonSchemaObject } from './structuredReply.js';
 
 const TOKENS_PER_LEAF = 30;       // average tokens per primitive field
 const TOKENS_PER_ARRAY_ITEM = 60; // assumed per-element budget for typical strings
@@ -35,10 +36,76 @@ const MAX_DEPTH = 8;              // recursion safety on cyclic-ish schemas
  * @returns A token budget suitable for the provider's `max_tokens`/`max_output_tokens` field.
  */
 export function estimateMaxTokensForZodSchema(schema: unknown): number {
-  const estimate = Math.ceil(walk(schema, 0) * HEADROOM);
+  return budget(walk(schema, 0));
+}
+
+function budget(tokens: number): number {
+  const estimate = Math.ceil(tokens * HEADROOM);
   if (estimate < MIN_BUDGET) return MIN_BUDGET;
   if (estimate > MAX_BUDGET) return MAX_BUDGET;
   return estimate;
+}
+
+/** Follow local JSON Pointers only. Ajv handles reference validation, including recursive schemas. */
+export function referencedSchema(root: JsonSchemaObject, node: JsonSchemaObject): JsonSchemaObject {
+  for (let depth = 0; depth < MAX_DEPTH; depth++) {
+    const ref = node.$ref;
+    if (ref === '#') return root;
+    if (typeof ref !== 'string' || !ref.startsWith('#/')) break;
+    let target: unknown = root;
+    for (const part of ref.slice(2).split('/')) {
+      const key = decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~');
+      if (!target || typeof target !== 'object' || !Object.prototype.hasOwnProperty.call(target, key)) return node;
+      target = (target as JsonSchemaObject)[key];
+    }
+    if (!target || typeof target !== 'object') break;
+    node = target as JsonSchemaObject;
+  }
+  return node;
+}
+
+/** Apply the same field, array, string and branch estimates to a compiled JSON Schema's source. */
+export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
+  // Recursive alternatives can point to the same definition many times at a given depth.
+  const seen = Array.from({ length: MAX_DEPTH + 1 }, () => new Map<JsonSchemaObject, number>());
+  function estimate(value: unknown, depth: number): number {
+    if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return TOKENS_PER_LEAF;
+    const node = referencedSchema(root, value as JsonSchemaObject);
+    const cached = seen[depth].get(node);
+    if (cached !== undefined) return cached;
+    const child = (entry: unknown) => estimate(entry, depth + 1);
+    let tokens = 0;
+    if (node.type === 'object' || node.properties) {
+      tokens = 64;
+      for (const [key, field] of Object.entries(node.properties ?? {})) {
+        tokens += key.length + 8 + child(field);
+        if (tokens >= MAX_BUDGET) break;
+      }
+    }
+    const tuple = node.prefixItems ?? node.items;
+    if (Array.isArray(tuple)) {
+      tokens = Math.max(tokens, 24 + tuple.reduce((sum, item) => sum + child(item), 0));
+    } else if (node.type === 'array' || node.items !== undefined) {
+      const item = node.items && typeof node.items === 'object' ? referencedSchema(root, node.items as JsonSchemaObject) : undefined;
+      const count = Math.max(item?.type === 'object' || item?.properties ? 6 : 8, Number(node.minItems ?? 0));
+      tokens = Math.max(tokens, 24 + count * Math.max(child(item), TOKENS_PER_ARRAY_ITEM));
+    }
+    for (const choices of [node.anyOf, node.oneOf, node.allOf]) {
+      if (Array.isArray(choices)) {
+        for (const choice of choices) tokens = Math.max(tokens, child(choice));
+      }
+    }
+    const length = node.maxLength ?? node.minLength;
+    if (typeof length === 'number') tokens = Math.max(tokens, Math.ceil(length / 4));
+    if (Array.isArray(node.enum)) {
+      for (const option of node.enum) tokens = Math.max(tokens, String(option).length + 4);
+    }
+    if ('const' in node) tokens = Math.max(tokens, String(node.const).length + 4);
+    const result = tokens || TOKENS_PER_LEAF;
+    seen[depth].set(node, result);
+    return result;
+  }
+  return budget(estimate(root, 0));
 }
 
 /**

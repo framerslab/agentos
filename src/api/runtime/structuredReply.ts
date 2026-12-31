@@ -16,6 +16,7 @@ import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowerin
 // The spec a request carries and the output a reply returns
 // ---------------------------------------------------------------------------
 
+/** A stored JSON Schema object. The default dialect is draft-07. */
 export type JsonSchemaObject = Record<string, unknown>;
 
 export interface StructuredReplySpec {
@@ -88,7 +89,7 @@ export function isZodSchema(schema: unknown): schema is ZodType {
 /** Resolves a `schemaRef` through the registry; a spec that names no schema the runtime can reach is refused here, before any turn. */
 export function resolveStructuredReplySpec(spec: StructuredReplySpec, registry?: IStructuredSchemaRegistry): StructuredReplySpec & { schema: ZodType | JsonSchemaObject } {
   if (spec.schema !== undefined) {
-    if (!isZodSchema(spec.schema) && (typeof spec.schema !== 'object' || spec.schema === null || Array.isArray(spec.schema))) {
+    if (!isZodSchema(spec.schema) && Object.prototype.toString.call(spec.schema) !== '[object Object]') {
       throw new StructuredReplyConfigError('structuredReply.schema must be a Zod schema or a JSON Schema object.');
     }
     return { ...spec, schema: spec.schema };
@@ -122,14 +123,24 @@ export interface ResolvedStructuredReply {
   checkValue(value: unknown): StructuredCheck;
 }
 
-/**
- * The checks of the JSON Schemas requests name. Ajv reads a schema as JSON Schema draft-07, reports every error of a
- * value, checks the standard formats (`date-time`, `email`, `uri` and the others of `ajv-formats`), and passes over a
- * keyword it does not know, as JSON Schema says to, and a format it does not know (strict mode is off). A host may
- * send its schema anew with each request, under one `$id` too: each compile lets go of the `$id`s it registered, and
- * an Ajv instance compiles at most `SCHEMAS_PER_INSTANCE` schemas.
- */
-const structuredSchemaChecks = new SchemaChecks({ allErrors: true, strict: false });
+// Reject unknown keywords and formats instead of promising constraints the chosen dialect skips.
+const checkOptions = { allErrors: true, strict: false, strictSchema: true };
+const draft07 = new SchemaChecks(checkOptions);
+const draft2020 = new SchemaChecks(checkOptions, '2020-12');
+
+function compileReplySchema(schema: JsonSchemaObject): SchemaCheck {
+  if ('$async' in schema) throw new Error('schema is marked $async: structured replies require a synchronous check');
+  const dialect = schema.$schema;
+  if (dialect === undefined) return draft07.check(schema);
+  // Ajv registers the meta-schemas under their canonical URI only.
+  if (typeof dialect === 'string' && /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/.test(dialect)) {
+    return draft07.check({ ...schema, $schema: 'http://json-schema.org/draft-07/schema#' });
+  }
+  if (typeof dialect === 'string' && /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/.test(dialect)) {
+    return draft2020.check({ ...schema, $schema: 'https://json-schema.org/draft/2020-12/schema' });
+  }
+  throw new Error(`unsupported JSON Schema dialect "${String(dialect)}" (expected draft-07 or 2020-12)`);
+}
 
 /** Builds what a structured turn needs from the spec, or null when the request carries none. Throws on a spec without a usable schema. */
 export function resolveStructuredReply(spec: StructuredReplySpec | undefined | null): ResolvedStructuredReply | null {
@@ -154,19 +165,22 @@ export function resolveStructuredReply(spec: StructuredReplySpec | undefined | n
     };
   }
   let validate: SchemaCheck;
+  let jsonSchema: JsonSchemaObject;
   try {
-    validate = structuredSchemaChecks.check(schema);
+    // SchemaChecks caches by identity. Keep the prompt and check on the same version even if the host edits its object.
+    jsonSchema = structuredClone(schema);
+    validate = compileReplySchema(jsonSchema);
   } catch (e) {
     throw new StructuredReplyConfigError(`structuredReply.schema is not a valid JSON Schema: ${e instanceof Error ? e.message : String(e)}`);
   }
   return {
     name,
     description: spec.description,
-    jsonSchema: schema,
+    jsonSchema,
     maxRetries,
     onExhausted,
     streamDeltas,
-    instruction: buildSchemaInstructionText(schema, name, spec.description),
+    instruction: buildSchemaInstructionText(jsonSchema, name, spec.description, 'value'),
     checkValue: (value) => {
       if (validate(value)) return { ok: true, value };
       const issues = (validate.errors ?? []).slice(0, MAX_FEEDBACK_VALIDATION_ISSUES).map((e) => `- ${e.instancePath || '<root>'}: ${e.message ?? 'does not match the schema'}`);
@@ -207,7 +221,9 @@ export function structuredRepairMessage(issues: readonly string[], resolved: Res
     '',
     `Your reply was: ${summarizeBadResponse(badText)}`,
     '',
-    'Reply again with ONLY the corrected JSON object: no markdown, no code fences, no explanation.',
+    resolved.zod
+      ? 'Reply again with ONLY the corrected JSON object: no markdown, no code fences, no explanation.'
+      : 'Reply again with ONLY the corrected JSON in the requested format.',
   ].join('\n');
 }
 
@@ -235,10 +251,11 @@ export function buildSchemaInstructionText(
   jsonSchema: Record<string, unknown>,
   schemaName?: string,
   schemaDescription?: string,
+  kind: 'object' | 'value' = 'object',
 ): string {
   const parts: string[] = [];
-  parts.push('You MUST respond with ONLY a valid JSON object — no markdown, no code fences, no explanation.');
-  if (schemaName) parts.push(`The JSON object should be a "${schemaName}".`);
+  parts.push(`You MUST respond with ONLY a valid JSON ${kind} — no markdown, no code fences, no explanation.`);
+  if (schemaName) parts.push(`The JSON ${kind} should be a "${schemaName}".`);
   if (schemaDescription) parts.push(schemaDescription);
   parts.push('');
   parts.push(SCHEMA_INSTRUCTION_LEAD);
@@ -258,11 +275,12 @@ export function buildSchemaInstructionText(
  * key's last value, and the reply would lose the others without a sign.
  *
  * @param text - The raw text to parse.
+ * @param source - The description to use in a parse failure.
  * @returns The parsed value.
  * @throws {SyntaxError} When no valid JSON can be extracted, or when the JSON
  *   found holds an object that repeats a key.
  */
-export function extractJson(text: string): unknown {
+export function extractJson(text: string, source = 'LLM response'): unknown {
   const trimmed = text.trim();
 
   // Fast path: direct JSON parse
@@ -281,7 +299,7 @@ export function extractJson(text: string): unknown {
   const braced = bracedText(trimmed);
   if (braced) return withDistinctKeys(braced, JSON.parse(braced));
 
-  throw new SyntaxError(`No valid JSON found in LLM response: ${trimmed.slice(0, 200)}`);
+  throw new SyntaxError(`No valid JSON found in ${source}: ${trimmed.slice(0, 200)}`);
 }
 
 /**
