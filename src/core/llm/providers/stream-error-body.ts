@@ -45,6 +45,8 @@ export async function readErrorStream(
   signal?: AbortSignal,
 ): Promise<{ text: string; complete: boolean }> {
   if ('getReader' in stream) return readWebErrorStream(stream, signal);
+  // A const keeps the narrowed type inside the listeners below.
+  const node = stream;
   const chunks: Buffer[] = [];
   let size = 0;
   let ended = false;
@@ -53,9 +55,9 @@ export async function readErrorStream(
       const timer = setTimeout(finish, STREAM_ERROR_BODY_TIMEOUT_MS);
       function finish(): void {
         clearTimeout(timer);
-        stream.removeListener('data', onData);
-        stream.removeListener('end', onEnd);
-        stream.removeListener('error', finish);
+        node.removeListener('data', onData);
+        node.removeListener('end', onEnd);
+        node.removeListener('error', finish);
         signal?.removeEventListener('abort', finish);
         resolve();
       }
@@ -74,12 +76,12 @@ export async function readErrorStream(
         return;
       }
       signal?.addEventListener('abort', finish, { once: true });
-      stream.on('data', onData);
-      stream.once('end', onEnd);
-      stream.once('error', finish);
+      node.on('data', onData);
+      node.once('end', onEnd);
+      node.once('error', finish);
     });
   } finally {
-    stream.destroy?.();
+    node.destroy?.();
   }
   return {
     text: Buffer.concat(chunks).subarray(0, MAX_STREAM_ERROR_BODY_BYTES).toString('utf8'),
