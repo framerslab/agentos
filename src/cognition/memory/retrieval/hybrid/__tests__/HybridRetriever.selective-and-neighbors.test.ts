@@ -933,6 +933,23 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     expect(s1OutsideOnly.traces.map((t) => t.id)).toContain('mt-0001');
     expect(s1OutsideOnly.traces.map((t) => t.id)).toContain('mt-0002');
     expect(s1OutsideOnly.traces).toHaveLength(4);
+
+    // When a seed's `prevTraceId` is missing (`mt-0001`) while its `nextTraceId` (`mt-0003`) is already at the tail,
+    // inserting `prevTraceId` evicts middle filler (`mt-0005`) rather than the seed's in-window `nextTraceId`:
+    const prevMissingNextAtTail = await expandExchangeNeighbors(
+      [s1NeighborAtTail, fillerTail, s2NeighborOutside],
+      3,
+      { window: 1, maxSeedHits: 3, maxNeighborSlots: 1 },
+      tailProtectStore,
+      NEUTRAL_MOOD,
+      { scopes: [USER_SCOPE], includeSuperseded: false },
+      byId,
+    );
+    expect(prevMissingNextAtTail.traces.map((t) => t.id)).toEqual([
+      'mt-0002',
+      'mt-0001',
+      'mt-0003',
+    ]);
   });
 
   it('calibrates single-slot and top-10 sparse reserves, probes reservedSparseIds in selective mode, forwards shortened tail budgets, runs split refinement on accepted probes, honors normalizeUnrerankedScores:false, and surfaces localRerank telemetry', async () => {
