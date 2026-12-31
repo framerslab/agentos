@@ -78,7 +78,7 @@ The schema requires a nonempty list within the limit and nonblank instructions. 
 
 Planning uses the `provider`, `model`, `apiKey` and `baseUrl` passed to `compile()`, with the usual provider defaults. A host executor in `deps` only replaces step execution. Use `.plannerModel('anthropic:claude-opus-5-5')` to override the planning model alone. Use `.executionModel('gpt-4o-mini')` to set the model of the generated steps; the plan records it on each step (`llm`), and anchors keep their own. A bare model id stays on the mission's provider, a default from `setDefaultProvider()` included. A `provider:` prefix switches provider and leaves the mission's key and base URL behind. A mission on Ollama reads a colon id as an Ollama tag, so it cannot switch provider this way. Without an execution override, the steps use the same defaults as template steps.
 
-`explain()` returns the resolved planning provider, model and usage in `planning`. The usage includes correction attempts. `planning.usage.costUSD` is the reported planning cost, when available. A later call on the same compiled mission reports the original usage. Count it once. The separate [`MissionPlanner`](./MISSION_PLANNER.md) class explores candidate graphs. `mission()` never calls it.
+`explain()` returns the resolved planning provider, model and usage in `planning`. The usage includes correction attempts. `planning.usage.costUSD` is the reported planning cost, when available. A later call on the same compiled mission reports the original usage. Count it once: a stream after `explain()` carries 0 as its `estimatedCost`. The separate [`MissionPlanner`](./MISSION_PLANNER.md) class explores candidate graphs. `mission()` never calls it.
 
 ### .policy(config)
 
@@ -151,7 +151,7 @@ The default node executor takes `tools`, `guardrails`, `provider`, `model`, `api
 `invoke(input)` resolves to the run's artifacts. Each node writes under its id unless an executor returns its own artifact update. `stream(input)` yields runtime events from `run_start` through `run_end`. Model planning adds two events before `run_start`, including on a run that reuses a plan.
 
 1. `mission:planning_start` carries the goal.
-2. `mission:graph_compiled` carries the node and edge counts and `estimatedCost`: the planning call's reported cost in USD on the stream that first shows the plan, and 0 when it is unknown or the plan is reused.
+2. `mission:graph_compiled` carries the node and edge counts and `estimatedCost`: the planning call's reported cost in USD on the stream that first shows the plan, and 0 when it is unknown, the plan is reused or `explain()` has already returned it.
 
 ## Resuming a run
 

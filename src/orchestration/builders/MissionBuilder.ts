@@ -477,7 +477,7 @@ export class CompiledMission {
     const prepared = this.prepareIR();
     const ir = prepared instanceof Promise ? await prepared : prepared;
     if (this.planned) {
-      // The plan is paid for once: the stream that first shows it carries its cost, a later one carries 0.
+      // The plan is paid for once: its cost is told once, by explain() or by the stream that first shows the plan.
       const estimatedCost = this.costShown ? 0 : this.planned.planning.usage.costUSD ?? 0;
       this.costShown = true;
       yield { type: 'mission:graph_compiled', nodeCount: ir.nodes.length, edgeCount: ir.edges.length, estimatedCost };
@@ -543,6 +543,8 @@ export class CompiledMission {
     planning?: GeneratedMission['planning'];
   }> {
     const ir = this.exported(await this.prepareIR());
+    // The caller has the plan's cost from here: a stream after it carries 0.
+    if (this.planned) this.costShown = true;
     return {
       ...(this.planned && { plan: structuredClone(this.planned.plan), planning: structuredClone(this.planned.planning) }),
       steps: ir.nodes.map(n => ({

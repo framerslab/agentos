@@ -156,7 +156,12 @@ export interface SimplePlan {
 
 /** Delimit the objective as data, stripping nested goal tags in both planning and execution. */
 export function buildGoalBlock(config: MissionConfig): string {
-  const sanitized = String(config.goalTemplate ?? '').replace(/<\/?mission_goal>/gi, '');
+  // Until none is left: taking a tag out can join the text around it into another one.
+  let sanitized = String(config.goalTemplate ?? '');
+  for (let before = ''; before !== sanitized;) {
+    before = sanitized;
+    sanitized = sanitized.replace(/<\/?\s*mission_goal\b[^>]*>/gi, '');
+  }
   return `<mission_goal>\n${sanitized}\n</mission_goal>`;
 }
 

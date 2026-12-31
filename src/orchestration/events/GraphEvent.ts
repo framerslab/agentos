@@ -292,7 +292,7 @@ export type GraphEvent =
 
   /**
    * The graph is ready. On a mission stream, `estimatedCost` is the reported planning cost in USD on the stream that
-   * first shows the plan, and 0 when it is unknown or the plan is reused.
+   * first shows the plan, and 0 when it is unknown, the plan is reused or `explain()` has returned it already.
    * The standalone MissionPlanner reports the selected branch's estimate.
    */
   | { type: 'mission:graph_compiled'; nodeCount: number; edgeCount: number; estimatedCost: number }
