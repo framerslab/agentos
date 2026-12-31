@@ -63,7 +63,7 @@ The four presets ([`PolicyProfiles.ts`](https://github.com/framerslab/agentos/bl
 |---|---|---|---|
 | `mutableDev()` | `mutable` | off | none |
 | `revisionedVerified()` | `revisioned` | every event | every 5 minutes, batches of 100 events, no provider set |
-| `sealedAutonomous()` | `sealed` on `conversations`, `conversation_messages`, `messages` | every event | every minute, batches of 50 events, no provider set |
+| `sealedAutonomous()` | `sealed` on `conversations`, `conversation_messages`, `conversation_owners`, `messages` | every event | every minute, batches of 50 events, no provider set |
 | `sealedAuditable(rekorUrl?)` | as `sealedAutonomous()` | every event | Rekor (`https://rekor.sigstore.dev` by default) |
 
 `profiles.custom(base, overrides)` merges overrides into a preset.
@@ -74,13 +74,13 @@ The four presets ([`PolicyProfiles.ts`](https://github.com/framerslab/agentos/bl
 
 The write hooks read each statement's operation and table. `CREATE`, `ALTER` and `DROP` always pass, as do writes to the pack's own tables. `storagePolicy.protectedTables` limits the policy to the tables it names, by their exact names; without it every other table is protected, less those in `exemptTables`.
 
-A runtime that keeps its conversations under `conversationManagerConfig.tablePrefix` writes them to `<prefix>conversations` and `<prefix>conversation_messages`, so a policy that lists tables lists those names. When a `revisioned` or `sealed` policy protects `conversations` or `conversation_messages` and not the prefixed name (the sealed profiles list the default names), `AgentOS.initialize()` refuses to start with an error whose `code` is `'SYS_CONFIGURATION_ERROR'` and whose message names the tables to add:
+A runtime that keeps its conversations under `conversationManagerConfig.tablePrefix` writes them to `<prefix>conversations` and `<prefix>conversation_messages`, and who opened each one to `<prefix>conversation_owners`, so a policy that lists tables lists those names. When a `revisioned` or `sealed` policy protects `conversations` or `conversation_messages` and not the prefixed name (the sealed profiles list the default names), `AgentOS.initialize()` refuses to start with an error whose `code` is `'SYS_CONFIGURATION_ERROR'` and whose message names the tables to add:
 
 ```typescript
 const config = profiles.custom(profiles.sealedAutonomous(), {
   storagePolicy: {
     mode: 'sealed',
-    protectedTables: ['agentos_conversations', 'agentos_conversation_messages', 'messages'],
+    protectedTables: ['agentos_conversations', 'agentos_conversation_messages', 'agentos_conversation_owners', 'messages'],
   },
 });
 ```

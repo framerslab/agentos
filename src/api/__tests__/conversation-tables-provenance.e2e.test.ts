@@ -1,10 +1,11 @@
 /**
  * @file conversation-tables-provenance.e2e.test.ts
  * The full runtime's conversation tables under conversationManagerConfig.tablePrefix, with the provenance pack active
- * in sealed mode. A storage policy names the tables it protects exactly, and the sealed profiles name `conversations`
- * and `conversation_messages`: a runtime whose conversations a prefix would keep under names its policy leaves
- * unprotected refuses to start, naming the tables to add. Once the policy lists them, the runtime starts, saves a
- * conversation, and refuses to rewrite or delete its rows. With no prefix the sealed profile starts as it is.
+ * in sealed mode. A storage policy names the tables it protects exactly, and the sealed profiles name `conversations`,
+ * `conversation_messages` and `conversation_owners`: a runtime whose conversations a prefix would keep under names its
+ * policy leaves unprotected refuses to start, naming the tables to add. Once the policy lists them, the runtime starts,
+ * saves a conversation, and refuses to rewrite or delete its rows. With no prefix the sealed profile starts as it is,
+ * and nobody can be made the owner of another user's conversation.
  * AgentOS.create(); only the OpenAI provider class is stubbed, and no model is called.
  */
 import fs from 'node:fs';
@@ -105,7 +106,7 @@ describe("a sealed provenance policy and the runtime's conversation tables under
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(bootSealed(sealed(), 'agentos_')).rejects.toMatchObject({
       code: GMIErrorCode.CONFIGURATION_ERROR,
-      message: expect.stringMatching(/agentos_conversations, agentos_conversation_messages[\s\S]*protectedTables/),
+      message: expect.stringMatching(/agentos_conversations, agentos_conversation_messages, agentos_conversation_owners[\s\S]*protectedTables/),
     });
   });
 
@@ -116,7 +117,7 @@ describe("a sealed provenance policy and the runtime's conversation tables under
     });
   });
 
-  it('starts once the policy lists the prefixed tables, saves a conversation, and refuses to rewrite or delete its rows', async () => {
+  it('starts once the policy lists the prefixed conversations and messages, saves a conversation, and refuses to rewrite or delete its rows', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const agentos = await bootSealed(
       sealed(['conversations', 'conversation_messages', 'messages', 'agentos_conversations', 'agentos_conversation_messages']),
@@ -144,5 +145,24 @@ describe("a sealed provenance policy and the runtime's conversation tables under
     await expect(
       conversationsAdapterOf(agentos).run("UPDATE conversations SET title = 'rewritten' WHERE id = ?", ['conv-none']),
     ).rejects.toMatchObject({ code: 'SEALED_MUTATION_BLOCKED' });
+  });
+
+  it('records who opened a conversation under the sealed profile, and refuses to change or drop the owner', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const agentos = await bootSealed(sealed());
+    const manager = agentos.getConversationManager();
+    await manager.getOrCreateConversationContext('conv-owned', 'u-1');
+    const owners = () => adapter!.all("SELECT id, user_id FROM conversation_owners WHERE kind = 'conversation'");
+    expect(await owners()).toEqual([{ id: 'conv-owned', user_id: 'u-1' }]);
+
+    const through = conversationsAdapterOf(agentos);
+    for (const statement of [
+      "UPDATE conversation_owners SET user_id = 'u-2' WHERE id = 'conv-owned'",
+      "DELETE FROM conversation_owners WHERE id = 'conv-owned'",
+      "INSERT INTO conversation_owners (kind, id, user_id, claimed_at) VALUES ('conversation', 'conv-owned', 'u-2', 1) ON CONFLICT (kind, id) DO UPDATE SET user_id = 'u-2'",
+    ]) {
+      await expect(through.run(statement), statement).rejects.toMatchObject({ code: 'SEALED_MUTATION_BLOCKED' });
+    }
+    expect(await owners()).toEqual([{ id: 'conv-owned', user_id: 'u-1' }]);
   });
 });

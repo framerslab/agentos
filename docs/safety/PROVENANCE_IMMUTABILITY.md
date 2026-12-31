@@ -48,7 +48,7 @@ Use this for "immutable after setup" agents where identity/history should not be
 
 If you enable `sealed` storage policy and persist conversations, your persistence layer must avoid `UPDATE`/`DELETE` and upsert-style mutations on protected tables.
 
-`ConversationManagerConfig.appendOnlyPersistence=true` makes the built-in [`ConversationManager`](https://github.com/framerslab/agentos/blob/master/src/core/conversation/ConversationManager.ts) insert-only for `conversations` + `conversation_messages` and disables deletion. AgentOS does not turn it on for you: a host that runs a sealed profile sets it.
+`ConversationManagerConfig.appendOnlyPersistence=true` makes the built-in [`ConversationManager`](https://github.com/framerslab/agentos/blob/master/src/core/conversation/ConversationManager.ts) insert-only for `conversations`, `conversation_messages` and `conversation_owners` and disables deletion. AgentOS does not turn it on for you: a host that runs a sealed profile sets it.
 
 ## Toolset Pinning (Recommended)
 
