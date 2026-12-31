@@ -1,7 +1,7 @@
 /**
  * @module core/llm/providers/stream-error-body
  *
- * The error body of a request sent through axios with `responseType:
+ * The error body of a streamed request sent through fetch or axios with `responseType:
  * 'stream'`. axios rejects a non-2xx answer to such a request with the live
  * response stream as `error.response.data` (lib/adapters/http.js in axios
  * 1.20.0 sets `response.data` to the stream before it settles). That stream's
@@ -35,15 +35,16 @@ export function isReadableStream(value: unknown): value is NodeJS.ReadableStream
  * the read at once: a body read after an abort is never the whole body, and
  * the caller then reports the abort instead of classifying the answer.
  *
- * @param stream - The error response body axios returned as a stream.
+ * @param stream - The error response body from fetch or axios.
  * @param signal - The request's abort signal; its abort ends the read.
  * @returns The text read, possibly empty, and whether it is the whole body
  *   (false when the size limit, the timeout, a stream error or the abort cut it short).
  */
 export async function readErrorStream(
-  stream: NodeJS.ReadableStream & { destroy?: () => void },
+  stream: (NodeJS.ReadableStream & { destroy?: () => void }) | ReadableStream<Uint8Array>,
   signal?: AbortSignal,
 ): Promise<{ text: string; complete: boolean }> {
+  if ('getReader' in stream) return readWebErrorStream(stream, signal);
   const chunks: Buffer[] = [];
   let size = 0;
   let ended = false;
@@ -84,6 +85,41 @@ export async function readErrorStream(
     text: Buffer.concat(chunks).subarray(0, MAX_STREAM_ERROR_BODY_BYTES).toString('utf8'),
     complete: ended && size <= MAX_STREAM_ERROR_BODY_BYTES && !signal?.aborted,
   };
+}
+
+/** Read the same bounded prefix from a fetch body. Cancel any outstanding read on timeout or abort. */
+async function readWebErrorStream(stream: ReadableStream<Uint8Array>, signal?: AbortSignal) {
+  const reader = stream.getReader();
+  const bytes = new Uint8Array(MAX_STREAM_ERROR_BODY_BYTES);
+  let size = 0;
+  let complete = false;
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  const timer = setTimeout(cancel, STREAM_ERROR_BODY_TIMEOUT_MS);
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    while (!signal?.aborted && size < bytes.length) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = !cancelled;
+        break;
+      }
+      const part = value.subarray(0, bytes.length - size);
+      bytes.set(part, size);
+      size += part.length;
+    }
+  } catch {
+    // A dropped connection leaves the prefix read so far.
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+    if (!complete && !cancelled) cancel();
+    reader.releaseLock();
+  }
+  return { text: new TextDecoder().decode(bytes.subarray(0, size)), complete };
 }
 
 /** An error body read as text: the parsed JSON object when it is one, else the text. */

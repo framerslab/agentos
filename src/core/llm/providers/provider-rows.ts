@@ -54,10 +54,9 @@ export interface ProviderRow {
   hostsOtherMakers?: true;
   /**
    * Set when its request sends an assistant message's tool calls as each call's id, type and function alone, and
-   * leaves out what else a call carries, Gemini's `thoughtSignature` among it. OpenAI does, and the providers that
-   * send through its request builder, OpenRouter, and Ollama, which writes the three of each. Gemini sends the
-   * signature back, and Requesty sends the calls as given. Opper sends through OpenAI's request builder but gets the
-   * signature back, as `extra_content.google.thought_signature` (`OpenAITransportIdentity.toolCallSignatures`).
+   * leaves out other fields such as Gemini's `thoughtSignature`. OpenAI, OpenRouter, Ollama and Requesty send
+   * those three fields. Gemini sends the signature back. Opper uses OpenAI's request builder and opts in to
+   * `extra_content.google.thought_signature` through `OpenAITransportIdentity.toolCallSignatures`.
    */
   standardToolCalls?: true;
   /**
@@ -152,6 +151,7 @@ export const PROVIDER_ROWS = {
   requesty: {
     keyVar: 'REQUESTY_API_KEY',
     urlVar: 'REQUESTY_BASE_URL',
+    standardToolCalls: true,
     models: { text: `openai/${OPENAI_GENERAL_TEXT_MODEL}`, cheap: `openai/${OPENAI_SMALL_TEXT_MODEL}` },
   },
   opper: {

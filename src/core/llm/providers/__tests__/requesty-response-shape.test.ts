@@ -13,32 +13,21 @@
  * flags (https://docs.requesty.ai/api-reference/endpoint/models-list).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { Readable } from 'node:stream';
 import type { ModelCompletionOptions } from '../IProvider.js';
+import { customModelParamsAsSent } from '../openrouter-only-params.js';
 import { RequestyProvider } from '../implementations/RequestyProvider.js';
 
-interface MockClient {
-  request: ReturnType<typeof vi.fn>;
-  get: ReturnType<typeof vi.fn>;
-}
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
-function makeReadableSse(lines: string[]): NodeJS.ReadableStream {
-  return Readable.from(lines.map((l) => Buffer.from(l)));
-}
-
-async function mountProvider(models: Record<string, unknown>[]): Promise<{ provider: RequestyProvider; client: MockClient }> {
-  const client: MockClient = {
-    request: vi.fn(),
-    get: vi.fn().mockResolvedValue({ data: { data: [] } }),
-  };
-  const axios = (await import('axios')).default;
-  vi.spyOn(axios, 'create').mockReturnValue(client as never);
-  vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  client.request.mockResolvedValueOnce({ data: { data: models } });
-
+async function mountProvider(models: Record<string, unknown>[]) {
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: models }));
+  vi.stubGlobal('fetch', request);
   const provider = new RequestyProvider();
   await provider.initialize({ apiKey: 'sk-test' });
-  return { provider, client };
+  return { provider, request };
 }
 
 const CHAT_MODEL = {
@@ -58,10 +47,6 @@ const EMBEDDING_MODEL = {
 };
 
 describe('RequestyProvider response shape tolerance', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it('initializes when a /models entry has no prices', async () => {
     const { provider } = await mountProvider([
       { id: 'vendor/no-pricing', description: 'mock', context_window: 4096 },
@@ -76,7 +61,7 @@ describe('RequestyProvider response shape tolerance', () => {
   });
 
   it('emits exactly one final chunk when the stream ends without finish_reason', async () => {
-    const { provider, client } = await mountProvider([CHAT_MODEL]);
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
     const contentChunk = {
       id: 'gen-1',
       object: 'chat.completion.chunk',
@@ -84,9 +69,7 @@ describe('RequestyProvider response shape tolerance', () => {
       model: 'openai/gpt-4o-mini',
       choices: [{ index: 0, delta: { role: 'assistant', content: 'hello' }, finish_reason: null }],
     };
-    client.request.mockResolvedValueOnce({
-      data: makeReadableSse([`data: ${JSON.stringify(contentChunk)}\n\n`, 'data: [DONE]\n\n']),
-    });
+    request.mockResolvedValueOnce(new Response(`data: ${JSON.stringify(contentChunk)}\n\ndata: [DONE]\n\n`));
 
     const chunks = [];
     for await (const chunk of provider.generateCompletionStream(
@@ -110,45 +93,43 @@ describe('RequestyProvider response shape tolerance', () => {
     const HI = [{ role: 'user' as const, content: 'hi' }];
 
     it.each([
-      ['an error and no choices', { id: 'gen-1', ...OVERLOADED, usage: USAGE }, { code: 'CHAT_ERROR_IN_BODY', message: '[503] Overloaded', httpStatus: 503, details: { usage: { costUSD: 0.0004 } } }],
+      ['an error and no choices', { id: 'gen-1', ...OVERLOADED, usage: USAGE }, { code: 'CHAT_ERROR_IN_BODY', message: 'Overloaded', httpStatus: 503, details: { usage: { costUSD: 0.0004 } } }],
       ['no choices', { id: 'gen-1', choices: [] }, { code: 'API_RESPONSE_MALFORMED', httpStatus: 502 }],
       ['nothing at all', '', { code: 'API_RESPONSE_MALFORMED', httpStatus: 502 }],
     ])('throws a retryable error for a body with %s', async (_shape, data, expected) => {
-      const { provider, client } = await mountProvider([CHAT_MODEL]);
-      client.request.mockResolvedValueOnce({ data });
+      const { provider, request } = await mountProvider([CHAT_MODEL]);
+      request.mockResolvedValueOnce(data === '' ? new Response('') : Response.json(data));
 
       await expect(provider.generateCompletion('openai/gpt-4o-mini', HI, {})).rejects.toMatchObject(expected);
     });
 
-    it('ends a stream on the error an event reports, with its status and what it billed', async () => {
-      const { provider, client } = await mountProvider([CHAT_MODEL]);
-      client.request.mockResolvedValueOnce({ data: makeReadableSse([`data: ${JSON.stringify({ ...OVERLOADED, usage: USAGE })}\n\n`, 'data: [DONE]\n\n']) });
+    it('throws a first error event with its status and what it billed', async () => {
+      const { provider, request } = await mountProvider([CHAT_MODEL]);
+      request.mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ ...OVERLOADED, usage: USAGE })}\n\ndata: [DONE]\n\n`));
 
-      const chunks = [];
-      for await (const chunk of provider.generateCompletionStream('openai/gpt-4o-mini', HI, {})) chunks.push(chunk);
-
-      expect(chunks).toEqual([
-        expect.objectContaining({
-          isFinal: true,
-          choices: [],
-          error: { message: '[503] Overloaded', type: 'api_error', code: 503 },
-          usage: expect.objectContaining({ promptTokens: 9, costUSD: 0.0004 }),
-        }),
-      ]);
+      await expect(provider.generateCompletionStream(CHAT_MODEL.id, HI, {}).next()).rejects.toMatchObject({
+        name: 'OpenAIProviderError', message: 'Overloaded', code: 'CHAT_ERROR_IN_BODY', httpStatus: 503,
+        details: { usage: { promptTokens: 9, costUSD: 0.0004 } },
+      });
     });
   });
 
   it('raises API_RESPONSE_MALFORMED when the embeddings response lacks data or usage', async () => {
-    const { provider, client } = await mountProvider([EMBEDDING_MODEL]);
-    client.request.mockResolvedValueOnce({ data: { object: 'list', model: 'openai/text-embedding-3-small' } });
+    const { provider, request } = await mountProvider([EMBEDDING_MODEL]);
+    request.mockResolvedValueOnce(Response.json({ object: 'list', model: 'openai/text-embedding-3-small' }));
 
     await expect(
       provider.generateEmbeddings('openai/text-embedding-3-small', ['hi']),
     ).rejects.toMatchObject({ code: 'API_RESPONSE_MALFORMED' });
 
-    client.request.mockResolvedValueOnce({
-      data: { object: 'list', model: 'openai/text-embedding-3-small', data: [{ object: 'embedding', embedding: [0.1], index: 0 }] },
+    request.mockResolvedValueOnce(Response.json({ data: [{}], usage: { prompt_tokens: 1, total_tokens: 1 } }));
+    await expect(provider.generateEmbeddings(EMBEDDING_MODEL.id, ['hi'])).rejects.toMatchObject({
+      code: 'API_RESPONSE_MALFORMED',
     });
+
+    request.mockResolvedValueOnce(Response.json({
+      object: 'list', model: 'openai/text-embedding-3-small', data: [{ object: 'embedding', embedding: [0.1], index: 0 }],
+    }));
     await expect(
       provider.generateEmbeddings('openai/text-embedding-3-small', ['hi']),
     ).rejects.toMatchObject({ code: 'API_RESPONSE_MALFORMED' });
@@ -156,31 +137,187 @@ describe('RequestyProvider response shape tolerance', () => {
 });
 
 describe('RequestyProvider requests', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   const MESSAGES = [{ role: 'user' as const, content: 'hi' }];
   const CONTROLS = { temperature: 0.2, topP: 0.9, stopSequences: ['END'], presencePenalty: 0.5, frequencyPenalty: 0.5 };
   const SENT_CONTROLS = { temperature: 0.2, top_p: 0.9, stop: ['END'], presence_penalty: 0.5, frequency_penalty: 0.5 };
   const TOOL = { type: 'function', function: { name: 'look_up', parameters: { type: 'object', properties: {} } } };
 
+  it.each([
+    { stream: false, requestTimeout: undefined, ms: 60_000 },
+    { stream: true, requestTimeout: undefined, ms: 180_000 },
+    { stream: false, requestTimeout: 456, ms: 456 },
+    { stream: true, requestTimeout: 456, ms: 456 },
+  ])('times out after $ms ms with stream=$stream', async ({ stream, requestTimeout, ms }) => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    vi.useFakeTimers();
+    request.mockImplementationOnce((_url, init) => new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true });
+    }));
+    const options = { maxAttempts: 1, requestTimeout };
+    const result = stream
+      ? provider.generateCompletionStream(CHAT_MODEL.id, MESSAGES, options).next()
+      : provider.generateCompletion(CHAT_MODEL.id, MESSAGES, options);
+    const failure = expect(result).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT', message: `Request timed out after ${ms}ms.` });
+    await vi.advanceTimersByTimeAsync(ms);
+    await failure;
+  });
+
+  it('reports a lost connection and sends the request again', async () => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const onAttempt = vi.fn();
+    request.mockRejectedValueOnce(new TypeError('fetch failed')).mockResolvedValueOnce(Response.json({
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    }));
+    const answer = await provider.generateCompletion(CHAT_MODEL.id, MESSAGES, { maxAttempts: 2, onAttempt });
+    expect(answer).toMatchObject({ modelId: CHAT_MODEL.id, modelIdSource: 'requested' });
+    expect(onAttempt.mock.calls).toEqual([
+      [{ attempt: 1, status: null, ok: false }], [{ attempt: 2, status: 200, ok: true }],
+    ]);
+  });
+
   /** The body one call sends, streamed or read whole. */
   async function bodyOf(modelId: string, options: ModelCompletionOptions, streamed: boolean): Promise<Record<string, unknown>> {
-    const { provider, client } = await mountProvider([CHAT_MODEL]);
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
     if (streamed) {
-      client.request.mockResolvedValueOnce({ data: makeReadableSse(['data: [DONE]\n\n']) });
+      request.mockResolvedValueOnce(new Response('data: [DONE]\n\n'));
       const chunks: unknown[] = [];
       for await (const chunk of provider.generateCompletionStream(modelId, MESSAGES, options)) chunks.push(chunk);
       expect(chunks).toHaveLength(1);
     } else {
-      client.request.mockResolvedValueOnce({
-        data: { id: 'gen-1', object: 'chat.completion', created: 1, model: modelId, choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }] },
-      });
+      request.mockResolvedValueOnce(Response.json({
+        id: 'gen-1', object: 'chat.completion', created: 1, model: modelId,
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+      }));
       await provider.generateCompletion(modelId, MESSAGES, options);
     }
-    return client.request.mock.calls.at(-1)![0].data;
+    const [url, init] = request.mock.calls.at(-1)!;
+    expect(url).toBe('https://router.requesty.ai/v1/chat/completions');
+    return JSON.parse(String(init?.body));
   }
+
+  it('sends the plain Chat Completions body and reserves a bounded output', async () => {
+    expect(await bodyOf(CHAT_MODEL.id, {
+      ...CONTROLS, userId: 'reader', responseFormat: { type: 'json_object' }, store: true,
+    }, false)).toEqual({
+      model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], stream: false,
+      max_tokens: 4096, temperature: 0.2, top_p: 0.9, stop: ['END'], presence_penalty: 0.5,
+      frequency_penalty: 0.5, user: 'reader', response_format: { type: 'json_object' },
+    });
+  });
+
+  it('keeps GPT-6 tools on Chat Completions without an effort or a schema', async () => {
+    expect(await bodyOf('openai/gpt-6.2-sol', {
+      ...CONTROLS, effort: 'low', tools: [TOOL], toolChoice: 'auto',
+      responseFormat: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: {} } },
+    }, false)).toEqual({
+      model: 'openai/gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }], stream: false,
+      max_tokens: 8192, tools: [TOOL], tool_choice: 'auto',
+    });
+  });
+
+  it('keeps the named effort and the controls Requesty accepts with it', async () => {
+    expect(await bodyOf('openai/gpt-5.4', { ...CONTROLS, effort: 'max', maxTokens: 321 }, false)).toEqual({
+      model: 'openai/gpt-5.4', messages: [{ role: 'user', content: 'hi' }], stream: false,
+      max_tokens: 321, reasoning_effort: 'max', stop: ['END'], presence_penalty: 0.5, frequency_penalty: 0.5,
+    });
+  });
+
+  it('requests stream usage and clamps the cap to the model limit', async () => {
+    expect(await bodyOf(CHAT_MODEL.id, { maxTokens: 32000, responseFormat: { type: 'text' } }, true)).toEqual({
+      model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], stream: true,
+      stream_options: { include_usage: true }, max_tokens: 16384,
+    });
+  });
+
+  it('counts and sends only the passthrough fields for this gateway', async () => {
+    const params = {
+      provider: { order: ['Groq'] }, models: ['backup'], route: 'fallback', transforms: ['middle-out'],
+      venice_parameters: { include_venice_system_prompt: true }, thinkingConfig: {}, output_config: {}, seed: 7,
+    };
+    expect(await bodyOf(CHAT_MODEL.id, { customModelParams: params }, false)).toEqual({
+      model: CHAT_MODEL.id, messages: MESSAGES, stream: false, max_tokens: 4096, seed: 7,
+    });
+    expect(customModelParamsAsSent('requesty', params)).toEqual({ params: { seed: 7 }, atRoot: true });
+    expect(params.provider.order).toEqual(['Groq']);
+  });
+
+  it('applies the chat rules to the final model, tools and format without changing the reserved cap', async () => {
+    expect(await bodyOf(CHAT_MODEL.id, { ...CONTROLS, effort: 'low', customModelParams: {
+      model: 'openai/gpt-6.2-sol', max_completion_tokens: 99, temperature: 0.7, tools: [TOOL],
+      reasoning_effort: 'high', response_format: { type: 'json_schema' },
+    } }, true)).toEqual({
+      model: 'openai/gpt-6.2-sol', messages: MESSAGES, stream: true,
+      stream_options: { include_usage: true }, max_tokens: 4096, tools: [TOOL],
+    });
+  });
+
+  it('keeps the last text and tool arguments with the finish reason and trailing usage', async () => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const events = [
+      { choices: [{ index: 0, delta: { content: 'Looking', tool_calls: [
+        { index: 0, id: 'c', type: 'function', function: { name: 'look_up', arguments: '{"q":' } },
+      ] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: ' now', tool_calls: [
+        { index: 0, function: { arguments: '1}' } },
+      ] }, finish_reason: 'tool_calls' }] },
+      { choices: [], usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7, cost: 0.002 } },
+    ];
+    request.mockResolvedValueOnce(new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n'));
+    const chunks = [];
+    for await (const chunk of provider.generateCompletionStream('openai/gpt-6.2-sol', MESSAGES, { tools: [TOOL] })) {
+      chunks.push(chunk);
+    }
+    expect(chunks.map(c => c.responseTextDelta).join('')).toBe('Looking now');
+    expect(chunks.filter(c => c.isFinal)).toHaveLength(1);
+    expect(chunks.at(-1)).toMatchObject({
+      isFinal: true, modelId: 'openai/gpt-6.2-sol', modelIdSource: 'requested', responseTextDelta: ' now',
+      toolCallsDeltas: [{ index: 0, function: { arguments_delta: '1}' } }],
+      choices: [{ finishReason: 'tool_calls', message: { tool_calls: [
+        { id: 'c', type: 'function', function: { name: 'look_up', arguments: '{"q":1}' } },
+      ] } }],
+      usage: { totalTokens: 7, costUSD: 0.002 },
+    });
+  });
+
+  it.each([0.012, 0, undefined])('reads only the cost in usage (%s), even for a priced OpenAI id', async cost => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const usage = { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23, cost };
+    const choice = { index: 0, message: { role: 'assistant', content: 'yes' }, finish_reason: 'stop' };
+    request.mockResolvedValueOnce(Response.json({ model: 'gpt-4o', choices: [choice], usage, cost: 1 }));
+    const answer = await provider.generateCompletion('gpt-4o', MESSAGES, {});
+    expect(answer.usage?.costUSD).toBe(cost);
+
+    const end = { model: 'gpt-4o', choices: [{ index: 0, delta: { content: 'yes' }, finish_reason: 'stop' }], usage, cost: 1 };
+    request.mockResolvedValueOnce(new Response(`data: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`));
+    const chunks = [];
+    for await (const chunk of provider.generateCompletionStream('gpt-4o', MESSAGES, {})) chunks.push(chunk);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].usage?.costUSD).toBe(cost);
+    if (cost === undefined) {
+      expect(answer.usage).not.toHaveProperty('costUSD');
+      expect(chunks[0].usage).not.toHaveProperty('costUSD');
+    }
+  });
+
+  it('refreshes a missing embedding model once and sends the embedding options and override', async () => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    request.mockResolvedValueOnce(Response.json({ data: [EMBEDDING_MODEL] }));
+    request.mockResolvedValueOnce(Response.json({
+      data: [{ index: 0, embedding: [0.1] }], model: EMBEDDING_MODEL.id, usage: { prompt_tokens: 1, total_tokens: 1 },
+    }));
+    const answer = await provider.generateEmbeddings(EMBEDDING_MODEL.id, ['hi'], {
+      encodingFormat: 'float', dimensions: 1, inputType: 'search_query', apiKeyOverride: 'test-override',
+      customModelParams: { truncate: true, provider: {}, venice_parameters: {} },
+    });
+    expect(answer.usage).not.toHaveProperty('costUSD');
+    expect(await provider.getModelInfo(EMBEDDING_MODEL.id)).toMatchObject({ contextWindowSize: 8191 });
+    expect(request.mock.calls.map(([url]) => String(url).split('/').pop())).toEqual(['models', 'models', 'embeddings']);
+    const init = request.mock.calls[2][1]!;
+    expect(init.headers).toMatchObject({ Authorization: 'Bearer test-override' });
+    expect(JSON.parse(String(init.body))).toEqual({
+      model: EMBEDDING_MODEL.id, input: ['hi'], encoding_format: 'float', dimensions: 1, input_type: 'search_query', truncate: true,
+    });
+  });
 
   describe.each([false, true])('streamed: %s', (streamed) => {
     it.each(['openai/gpt-6.2-sol', 'openai/gpt-6-luna', 'azure/gpt-6-luna@swedencentral'])('sends %s none of the controls GPT-6 refuses', async (modelId) => {
@@ -328,10 +465,6 @@ const LISTED_LLAMA_405B = {
 };
 
 describe('RequestyProvider model list', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it('maps prices per million tokens, the context window and the output limit', async () => {
     const { provider } = await mountProvider([LISTED_GPT_4O_MINI]);
 
