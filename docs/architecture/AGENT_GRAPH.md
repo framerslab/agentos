@@ -137,8 +137,10 @@ Suspends execution for a human decision. With `autoAccept`, `autoReject`, or a `
 ```typescript
 import { humanNode } from '@framers/agentos/orchestration';
 
-humanNode({ prompt: 'Does this summary look accurate? (yes/no)', timeout: 86_400_000 })
+humanNode({ prompt: 'Does this summary look accurate? (yes/no)' })
 ```
+
+This step suspends at once. Neither `timeout` nor `onTimeout` sets a deadline for a person's answer. With a `judge`, `onTimeout` decides whether to accept, reject or fail the step (the default) if the step, its judge and the check after an approval together, takes longer than `timeout` milliseconds.
 
 ### routerNode
 
