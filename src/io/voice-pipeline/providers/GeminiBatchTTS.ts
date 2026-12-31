@@ -4,6 +4,7 @@
  * One-shot speech synthesis through the Gemini Interactions API.
  */
 
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 import { inspectWavPcm16 } from '../audioFormat.js';
@@ -183,7 +184,7 @@ export class GeminiBatchTTS implements IBatchTTS {
     this.model = config.model ?? 'gemini-3.8-flash-tts';
     this.voice = config.voice ?? 'Kore';
     const baseUrl = config.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta';
-    this.endpoint = `${baseUrl.replace(/\/+$/, '')}/interactions`;
+    this.endpoint = `${trimEnd(baseUrl, '/')}/interactions`;
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch;
   }
 

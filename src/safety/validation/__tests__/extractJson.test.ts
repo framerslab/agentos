@@ -1,3 +1,4 @@
+import { bracedText, multilineFence, withoutThinking } from '../jsonText.js';
 import { describe, it, expect } from 'vitest';
 import { extractJson } from '../extractJson.js';
 
@@ -64,4 +65,50 @@ describe('extractJson', () => {
     const input = '{"content":"She said \\"hello\\""}';
     expect(extractJson(input)).toBe(input);
   });
+});
+
+describe('JSON in surrounding text', () => {
+  it.each([
+    '', 'plain', '{}', '} before {', ' {one} {two} ', '{{inner}}', '{open', '\r\n{中文\r\n}\t',
+  ])('takes the first opening brace through the last closing brace in %j', (text) => {
+    expect(bracedText(text)).toBe(text.match(/\{[\s\S]*\}/)?.[0] ?? null);
+  });
+
+  it('stops after a run of unmatched braces', () => {
+    const text = '{'.repeat(200_000);
+    const start = performance.now();
+    expect(bracedText(text)).toBeNull();
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it.each([
+    '', 'plain', '```json\n1\n```', '```\na\n``` ```\nb\n```', '```\n```\nnested\n```',
+    '```json\nopen', '```json  \r\n "é" \r\n \t```', '```inline```', '```\n```', '```\n \n```',
+    '```\n\n```\n2\n```', '````json\n1```\n```', '```\n\n   \n  1\n\n```',
+  ])('reads a fence with line breaks in %j', (text) => {
+    const match = text.match(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/);
+    expect(multilineFence(text)).toBe(match?.[1].trim() || null);
+  });
+
+  it.each([
+    '', 'plain', '<thinking>1</thinking>2', '<thinking>1</thinking>a<THINKING>b</Thinking>',
+    '<thinking>outer<thinking>inner</thinking>end</thinking>', '<thinking>open',
+    ' \t<thinking>\r\né</thinking> 中文 ', '<THINKING>1</THINKING>',
+  ])('drops complete thinking spans in %j', (text) => {
+    expect(withoutThinking(text)).toBe(text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, ''));
+  });
+
+  it('leaves long unfinished blocks alone', () => {
+    const tags = '<thinking>'.repeat(20_000);
+    const fences = '```' + '\n'.repeat(200_000) + 'x';
+    const start = performance.now();
+    expect(extractJson(tags)).toBeNull();
+    expect(extractJson(fences)).toBeNull();
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
+it('does not reinterpret tag fragments joined by removing a block', () => {
+  const text = '<think<thinking>x</thinking>ing>{"a":1}</thinking>{"b":2}';
+  expect(extractJson(text)).toBe('{"a":1}');
 });

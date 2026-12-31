@@ -9,6 +9,7 @@
  * @see 'natural' library documentation
  */
 
+import { replaceDelimited } from '../../../core/utils/delimitedText.js';
 import * as fs from 'fs/promises'; // For loading resources
 import * as path from 'path';     // For path manipulation
 import { uuidv4 } from '../../../core/utils/uuid';
@@ -948,7 +949,7 @@ export class StatisticalUtilityAI implements IUtilityAI {
     const lang = options?.language || this.config.defaultLanguage || 'en';
 
     if (options?.stripHtml) {
-        normalizedText = normalizedText.replace(/<[^>]+>/g, ' ');
+      normalizedText = replaceDelimited(normalizedText, '<', '>', (body) => body ? ' ' : '<>');
     }
     if (options?.toLowerCase !== false) {
       normalizedText = normalizedText.toLowerCase();

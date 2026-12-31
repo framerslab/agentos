@@ -274,8 +274,11 @@ interface AnchoredPiece {
  */
 const SENTENCE_END = /(?<![.!?…。！？])[.!?…。！？]+["'”’)\]]*(?=\s)/g;
 
-/** A Markdown heading line, as the hierarchical strategy matches one. */
-const MARKDOWN_HEADING = /^(#{1,6})\s+(.+)$/;
+/**
+ * A Markdown heading line. The title starts with a non-space, or one last
+ * character if the line holds only spaces after the marker.
+ */
+const MARKDOWN_HEADING = /^(#{1,6})\s+(\S.*|.)$/;
 
 /** Whether a UTF-16 code unit is white space. */
 function isSpaceAt(text: string, at: number): boolean {
@@ -668,7 +671,8 @@ export class ChunkingEngine {
     chunkSize: number,
     chunkOverlap: number,
   ): DocumentChunk[] {
-    const headingRegex = /^(#{1,6})\s+(.+)$/gm;
+    // The title already runs to the end of the line.
+    const headingRegex = /^(#{1,6})\s+(.+)/gm;
 
     /** A raw section extracted from the document. */
     interface Section {

@@ -10,6 +10,7 @@
  * @see {@link generateObject} for the non-streaming counterpart.
  * @see {@link streamText} for the underlying streaming text primitive.
  */
+import { bracedText, inlineFence } from '../safety/validation/jsonText.js';
 import type { ZodType, ZodError } from 'zod';
 
 import { streamText } from './streamText.js';
@@ -582,18 +583,11 @@ function extractJson(text: string): unknown {
   }
   if (direct) return withDistinctKeys(trimmed, direct.value);
 
-  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
-  if (fenceMatch?.[1]) {
-    const fenced = fenceMatch[1].trim();
-    return withDistinctKeys(fenced, JSON.parse(fenced));
-  }
+  const fenced = inlineFence(trimmed);
+  if (fenced) return withDistinctKeys(fenced, JSON.parse(fenced));
 
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    const braced = trimmed.slice(firstBrace, lastBrace + 1);
-    return withDistinctKeys(braced, JSON.parse(braced));
-  }
+  const braced = bracedText(trimmed);
+  if (braced) return withDistinctKeys(braced, JSON.parse(braced));
 
   throw new SyntaxError(`No valid JSON found in streamed response: ${trimmed.slice(0, 200)}`);
 }

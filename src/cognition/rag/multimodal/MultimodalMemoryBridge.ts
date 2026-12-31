@@ -738,7 +738,7 @@ export class MultimodalMemoryBridge {
    * 5. Encode the combined text as a semantic memory trace
    *
    * Uses dynamic import of `pdf-parse` if available for robust extraction.
-   * Falls back to regex-based raw text extraction from the PDF buffer
+   * Falls back to raw text extraction from the PDF buffer
    * (limited but works for text-heavy PDFs without complex encoding).
    *
    * @param pdf - PDF file data as a Buffer
@@ -782,7 +782,7 @@ export class MultimodalMemoryBridge {
     let pageCount: number | undefined;
 
     // --- Text extraction ---
-    // Try pdf-parse first (optional peer dependency), fall back to regex
+    // Try pdf-parse first (optional peer dependency), fall back to a byte scan
     try {
       const pdfParse = await this._tryImportPdfParse();
       if (pdfParse) {
@@ -797,7 +797,7 @@ export class MultimodalMemoryBridge {
       );
     }
 
-    // Regex fallback: extract readable strings from raw PDF byte stream.
+    // Fallback: extract readable strings from raw PDF byte stream.
     // This handles simple text PDFs but misses complex encoding (CID fonts, etc.)
     if (!rawText || rawText.trim().length === 0) {
       rawText = this._extractTextFromPdfBuffer(pdf);
@@ -1167,10 +1167,10 @@ export class MultimodalMemoryBridge {
   }
 
   /**
-   * Fallback PDF text extraction using regex on the raw buffer.
+   * Fallback PDF text extraction from the raw buffer.
    *
    * Scans the PDF byte stream for text objects (between BT/ET markers)
-   * and string literals (parenthesized and hex-encoded). This works for
+   * and parenthesized string literals. This works for
    * simple text PDFs but misses content in complex encodings, CID fonts,
    * or image-only PDFs.
    *
@@ -1181,18 +1181,21 @@ export class MultimodalMemoryBridge {
     const raw = buf.toString('latin1');
     const textParts: string[] = [];
 
-    // Match text between BT (begin text) and ET (end text) markers.
-    // Inside, look for parenthesized strings (Tj/TJ operators).
-    const btEtRegex = /BT\s([\s\S]*?)ET/g;
-    let btMatch: RegExpExecArray | null;
+    const begin = /BT\s/g;
+    while (begin.test(raw)) {
+      const end = raw.indexOf('ET', begin.lastIndex);
+      if (end < 0) break;
+      const block = raw.slice(begin.lastIndex, end);
+      begin.lastIndex = end + 2;
 
-    while ((btMatch = btEtRegex.exec(raw)) !== null) {
-      const block = btMatch[1];
-      // Extract parenthesized string literals
-      const strRegex = /\(([^)]*)\)/g;
-      let strMatch: RegExpExecArray | null;
-      while ((strMatch = strRegex.exec(block)) !== null) {
-        const decoded = strMatch[1]
+      let cursor = 0;
+      while (cursor < block.length) {
+        const open = block.indexOf('(', cursor);
+        if (open < 0) break;
+        const close = block.indexOf(')', open + 1);
+        if (close < 0) break;
+        cursor = close + 1;
+        const decoded = block.slice(open + 1, close)
           // Unescape common PDF escape sequences
           .replace(/\\n/g, '\n')
           .replace(/\\r/g, '\r')

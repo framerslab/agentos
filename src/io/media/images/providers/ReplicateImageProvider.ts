@@ -1,3 +1,4 @@
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import {
   type GeneratedImage,
   getImageProviderOptions,
@@ -706,7 +707,7 @@ export class ReplicateImageProvider implements IImageProvider {
   /** Whether the provider's base URL is not Replicate's own. */
   private hasCustomEndpoint(): boolean {
     const baseURL = this.config?.baseURL;
-    return typeof baseURL === 'string' && baseURL.replace(/\/+$/, '') !== REPLICATE_BASE_URL;
+    return typeof baseURL === 'string' && trimEnd(baseURL, '/') !== REPLICATE_BASE_URL;
   }
 
   async listAvailableModels(): Promise<ImageModelInfo[]> {
@@ -809,7 +810,7 @@ export class ReplicateImageProvider implements IImageProvider {
    * @param apiKey - The key that uploaded them.
    */
   private async deleteUploads(uploads: string[], apiKey: string): Promise<void> {
-    const filesUrl = `${(this.config.baseURL ?? REPLICATE_BASE_URL).replace(/\/+$/, '')}/files/`;
+    const filesUrl = `${trimEnd(this.config.baseURL ?? REPLICATE_BASE_URL, '/')}/files/`;
     await Promise.all(
       uploads
         .filter((url) => url.startsWith(filesUrl))

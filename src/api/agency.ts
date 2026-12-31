@@ -64,6 +64,7 @@
  * ```
  */
 
+import { inlineFence } from '../safety/validation/jsonText.js';
 import { compileStrategy, isAgent } from './runtime/strategies/index.js';
 import { noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
 import { callAgencyCallback } from './runtime/agencyLog.js';
@@ -1914,10 +1915,10 @@ function parseStructuredOutput(text: string, schema: unknown): unknown {
   }
 
   /* Attempt 2: strip markdown code fences (```json ... ``` or ``` ... ```). */
-  const fenceMatch = text.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
-  if (fenceMatch?.[1]) {
+  const fenced = inlineFence(text);
+  if (fenced) {
     try {
-      const raw = parseJsonWithDistinctKeys(fenceMatch[1].trim());
+      const raw = parseJsonWithDistinctKeys(fenced);
       return zodSchema.parse(raw);
     } catch {
       /* Fall through to brace matching. */
@@ -2175,6 +2176,17 @@ export async function runPostApprovalGuardrails(
   return { passed: true };
 }
 
+/** Match an input file followed by a device output on the same line as the input value. */
+function writesToDevice(payload: string): boolean {
+  let input = false;
+  for (const part of payload.matchAll(/(dd\s+if=)|(of=\/dev)|[\r\n\u2028\u2029]/gi)) {
+    if (part[1]) input = true;
+    else if (!part[2]) input = false;
+    else if (input) return true;
+  }
+  return false;
+}
+
 /**
  * The built-in post-approval checks.
  *
@@ -2216,7 +2228,7 @@ function evaluatePostApprovalGuardrail(
         /rm\s+-rf\s+\.(?:["'\s/]|\\[nrt]|$)/i,
         /rm\s+-rf\s+\.\//i,
         /mkfs\./i,
-        /dd\s+if=.*of=\/dev/i,
+        { test: writesToDevice, source: String.raw`dd\s+if=.*of=\/dev` },
         /:(){ :\|:& };:/,
         /DROP\s+TABLE/i,
         /DROP\s+DATABASE/i,

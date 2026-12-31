@@ -18,6 +18,45 @@ describe('ProvenanceStorageHooks', () => {
     startTime: Date.now(),
   });
 
+  it.each([
+    ['ON CONFLICT DO UPDATE SET text = ?', true],
+    ['on conflict (id)\r\n  do\tupdate set text = ?', true],
+    ['ON CONFLICT (id) DO NOTHING', false],
+    ['DO UPDATE ON CONFLICT', false],
+  ])('takes an insert with %j for an update: %s', async (tail, refused) => {
+    const hooks = createProvenanceHooks(profiles.sealedAutonomous());
+    const ctx = makeContext(`INSERT INTO messages VALUES (?) ${tail}`);
+    const write = hooks.onBeforeWrite!(ctx);
+    if (refused) await expect(write).rejects.toThrow(ProvenanceViolationError);
+    else await expect(write).resolves.toBe(ctx);
+  });
+
+  it.each([
+    ['WHERE id = ?', 'id = ?'],
+    ['WHERE (id IN (1,2))  ; SELECT 1', '(id IN (1,2))'],
+    ['\nwhere id = ?\n  AND tenant = ?\n', 'id = ?\n  AND tenant = ?'],
+    ['WHERE(id = ?)', '(id = ?)'],
+    [', somewhere = ?', undefined],
+    ['WHERE ;', undefined],
+  ])('keeps the rows an update and a delete with %j match', async (tail, predicate) => {
+    const captureRevision = vi.fn().mockResolvedValue([]);
+    const createTombstone = vi.fn().mockResolvedValue([]);
+    const hooks = createProvenanceHooks(profiles.revisionedVerified(), undefined, { captureRevision } as any, { createTombstone } as any);
+    const calls = predicate === undefined ? [] : [['messages', predicate, []]];
+    await hooks.onBeforeWrite!(makeContext(`UPDATE messages SET text = ? ${tail}`));
+    expect(captureRevision.mock.calls).toEqual(calls);
+    await hooks.onBeforeWrite!(makeContext(`DELETE FROM messages ${tail}`));
+    expect(createTombstone.mock.calls).toEqual(calls);
+  });
+
+  it('reads repeated conflict markers in one statement', async () => {
+    const hooks = createProvenanceHooks(profiles.sealedAutonomous());
+    const insert = makeContext('INSERT INTO messages VALUES (?) ' + 'ON CONFLICT '.repeat(17_000));
+    const start = performance.now();
+    await hooks.onBeforeWrite!(insert);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   describe('sealed mode', () => {
     let hooks: ReturnType<typeof createProvenanceHooks>;
 

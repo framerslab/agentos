@@ -34,6 +34,7 @@
  * @module @framers/agentos/query-router/QueryClassifier
  */
 
+import { bracedText } from '../../../safety/validation/jsonText.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -859,12 +860,12 @@ export class QueryClassifier {
     classification: ClassificationResult;
     plan: ExecutionPlan;
   } {
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    const jsonMatch = bracedText(text);
     if (!jsonMatch) {
       throw new Error(`Failed to extract JSON from plan classifier response: ${text.slice(0, 200)}`);
     }
 
-    const raw: RawPlanClassifierResponse = JSON.parse(jsonMatch[0]);
+    const raw: RawPlanClassifierResponse = JSON.parse(jsonMatch);
 
     const tier = normalizeClassificationTier(raw.tier);
     const strategy: RetrievalStrategy =
@@ -1026,12 +1027,12 @@ export class QueryClassifier {
    */
   private parseResponse(text: string): ClassificationResult {
     // Extract JSON from the response — handle optional markdown code fences
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    const jsonMatch = bracedText(text);
     if (!jsonMatch) {
       throw new Error(`Failed to extract JSON from classifier response: ${text.slice(0, 200)}`);
     }
 
-    const raw: RawClassifierResponse = JSON.parse(jsonMatch[0]);
+    const raw: RawClassifierResponse = JSON.parse(jsonMatch);
 
     const tier = normalizeClassificationTier(raw.tier);
 

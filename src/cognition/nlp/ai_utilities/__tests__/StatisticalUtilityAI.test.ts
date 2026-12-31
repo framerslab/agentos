@@ -19,6 +19,21 @@ describe('StatisticalUtilityAI', () => {
     await statUtility.initialize(defaultConfig);
   });
 
+  it.each([
+    '', 'plain', '<b>bold</b>', '<a>one</a><b>two</b>', 'a<outer<inner>tail>', 'a<open',
+    ' \t<attr\r\né> 中文 ', 'keep<>this', 'before<<>>after',
+  ])('treats nonempty tags as word separators in %j', async (text) => {
+    const expected = await statUtility.normalizeText(text.replace(/<[^>]+>/g, ' '));
+    expect(await statUtility.normalizeText(text, { stripHtml: true })).toBe(expected);
+  });
+
+  it('reads a long run of opening brackets', async () => {
+    const text = '<'.repeat(200_000) + 'word';
+    const start = performance.now();
+    expect(await statUtility.normalizeText(text, { stripHtml: true })).toBe('word');
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it('should be defined and initialize without errors', () => {
     expect(statUtility).toBeDefined();
     expect(statUtility.utilityId).toContain('stat-utility');

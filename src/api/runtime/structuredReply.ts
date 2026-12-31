@@ -5,6 +5,7 @@
  * against a Zod or a JSON schema, the repair message a failed attempt is answered with, and the check again after
  * the output guardrails. `generateObject` shares the parsers here.
  */
+import { bracedText, inlineFence } from '../../safety/validation/jsonText.js';
 import type { ZodError, ZodType } from 'zod';
 import { SchemaChecks, type SchemaCheck } from '../../core/utils/schemaChecks.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
@@ -273,19 +274,11 @@ export function extractJson(text: string): unknown {
   if (direct) return withDistinctKeys(trimmed, direct.value);
 
   // Try extracting from markdown code fences (```json ... ``` or ``` ... ```)
-  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
-  if (fenceMatch?.[1]) {
-    const fenced = fenceMatch[1].trim();
-    return withDistinctKeys(fenced, JSON.parse(fenced));
-  }
+  const fenced = inlineFence(trimmed);
+  if (fenced) return withDistinctKeys(fenced, JSON.parse(fenced));
 
-  // Last resort: find the first { and last } to extract a JSON object
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    const braced = trimmed.slice(firstBrace, lastBrace + 1);
-    return withDistinctKeys(braced, JSON.parse(braced));
-  }
+  const braced = bracedText(trimmed);
+  if (braced) return withDistinctKeys(braced, JSON.parse(braced));
 
   throw new SyntaxError(`No valid JSON found in LLM response: ${trimmed.slice(0, 200)}`);
 }

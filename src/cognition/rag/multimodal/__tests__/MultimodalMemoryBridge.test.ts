@@ -28,6 +28,9 @@ import { MultimodalMemoryBridge } from '../MultimodalMemoryBridge.js';
 import type { MultimodalIndexer } from '../MultimodalIndexer.js';
 import type { ICognitiveMemoryManager } from '../../../memory/CognitiveMemoryManager.js';
 
+// Exercise the byte reader even when the optional PDF parser is installed.
+vi.mock('pdf-parse', () => ({ default: async () => ({ text: '', numpages: 1 }) }));
+
 // Mock child_process.exec to control ffprobe/ffmpeg availability in tests.
 // Without this, tests on machines WITH ffmpeg installed would try to actually
 // process "fake video data" and hang or fail unpredictably.
@@ -303,7 +306,33 @@ describe('MultimodalMemoryBridge', () => {
   // PDF ingestion
   // -------------------------------------------------------------------------
 
-  it('should extract text from PDF via regex fallback', async () => {
+  it.each([
+    '', '(outside)', 'BT (one)ET', 'BT (a)(b)ET BT (c)ET', 'BT (a(b)c) BT (d)ET ET',
+    'BT (open', 'BT (unclosed ET', ' BT\r\n (café) \r\n ET ', 'BT(a)ET', 'BT () (a\\nb) ET', 'BT (a\\tb\\r\\(c\\)d) ET',
+  ])('reads text objects and literals from %j', async (raw) => {
+    const words: string[] = [];
+    for (const block of raw.matchAll(/BT\s([\s\S]*?)ET/g)) {
+      for (const literal of block[1].matchAll(/\(([^)]*)\)/g)) {
+        words.push(literal[1]
+          .replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t')
+          .replace(/\\\\/g, '\\').replace(/\\\(/g, '(').replace(/\\\)/g, ')'));
+      }
+    }
+    const expected = words.join(' ').replace(/\s+/g, ' ').trim();
+    const result = bridge.ingestPDF(Buffer.from(raw, 'latin1'));
+    if (expected) expect((await result).extractedText).toBe(expected);
+    else await expect(result).rejects.toThrow('could not extract any text');
+  });
+
+  it('stops on unfinished text objects and literals', async () => {
+    const raw = 'BT (one)' + '('.repeat(200_000) + 'ET' + 'BT  '.repeat(50_000);
+    const buffer = Buffer.from(raw);
+    const start = performance.now();
+    expect((await bridge.ingestPDF(buffer)).extractedText).toBe('one');
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it('should extract text from PDF via the fallback reader', async () => {
     // Create a minimal PDF-like buffer with text objects
     // Real PDFs have BT/ET text blocks with parenthesized strings
     const pdfContent = '%PDF-1.4\n' +

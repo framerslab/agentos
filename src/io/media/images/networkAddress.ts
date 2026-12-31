@@ -50,12 +50,12 @@ function ipv4Parts(text: string): number[] | undefined {
 function ipv6Groups(address: string): number[] | undefined {
   let text = address;
   // A trailing dotted IPv4 address (::ffff:1.2.3.4) is the last two groups.
-  const dotted = /^(.*:)([^:]*\.[^:]*)$/.exec(text);
-  if (dotted) {
-    const parts = ipv4Parts(dotted[2]);
+  const colon = text.lastIndexOf(':');
+  if (colon >= 0 && text.includes('.', colon + 1)) {
+    const parts = ipv4Parts(text.slice(colon + 1));
     if (!parts) return undefined;
     const [w, x, y, z] = parts;
-    text = `${dotted[1]}${((w << 8) | x).toString(16)}:${((y << 8) | z).toString(16)}`;
+    text = `${text.slice(0, colon + 1)}${((w << 8) | x).toString(16)}:${((y << 8) | z).toString(16)}`;
   }
   const halves = text.split('::');
   if (halves.length > 2) return undefined;

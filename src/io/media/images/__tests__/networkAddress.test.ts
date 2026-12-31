@@ -171,3 +171,28 @@ describe('nat64PrefixesFrom', () => {
     ]);
   });
 });
+
+it.each([
+  '', 'plain', '::ffff:8.8.8.8', '::ffff:127.0.0.1', '::ffff:8.8.8.8.9', '::ffff:1.2.:3.4',
+  '64:ff9b::8.8.4.4', '::ffff:', ' \r\n[::ffff:8.8.8.8] ', '::ffff:é.1.2.3', '::ffff:08.8.8.8',
+  '2001:4860:4860::8888', '::ffff:8.8.\r\n8.8',
+])('reads a dotted tail after the final colon in %j', (address) => {
+  const text = address.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const match = /^(.*:)([^:]*\.[^:]*)$/.exec(text);
+  if (!match) {
+    expect(isPublicNetworkAddress(address)).toBe(text === '2001:4860:4860::8888');
+    return;
+  }
+  const bytes = match[2].split('.');
+  const valid = bytes.length === 4 && bytes.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+  const [a, b, c, d] = bytes.map(Number);
+  const hex = match[1] + (a * 256 + b).toString(16) + ':' + (c * 256 + d).toString(16);
+  expect(isPublicNetworkAddress(address)).toBe(valid && isPublicNetworkAddress(hex));
+});
+
+it('rejects a long malformed dotted tail', () => {
+  const address = '::ffff:' + '.'.repeat(200_000);
+  const start = performance.now();
+  expect(isPublicNetworkAddress(address)).toBe(false);
+  expect(performance.now() - start).toBeLessThan(1000);
+});

@@ -70,9 +70,8 @@ function isUpsertLikeMutation(statement: string): boolean {
   if (/INSERT\s+OR\s+REPLACE\s+INTO\s+/i.test(statement)) return true;
 
   // `INSERT ... ON CONFLICT ... DO UPDATE` (SQLite/Postgres) mutates existing rows.
-  if (/ON\s+CONFLICT[\s\S]*DO\s+UPDATE/i.test(statement)) return true;
-
-  return false;
+  const conflict = /ON\s+CONFLICT/i.exec(statement);
+  return conflict !== null && /DO\s+UPDATE/i.test(statement.slice(conflict.index + conflict[0].length));
 }
 
 function extractTableFromStatement(statement: string): string | undefined {
@@ -97,10 +96,11 @@ function extractTableFromStatement(statement: string): string | undefined {
   return undefined;
 }
 
-function extractWhereClause(statement: string): { clause: string; params: unknown[] } | null {
-  const whereMatch = statement.match(/WHERE\s+(.+?)(?:;|\s*$)/i);
-  if (!whereMatch) return null;
-  return { clause: whereMatch[1], params: [] };
+/** The predicate after the first WHERE, up to a semicolon or the statement's end. It may span lines. */
+function extractWhereClause(statement: string): string | null {
+  const where = /\bWHERE\b/i.exec(statement);
+  if (!where) return null;
+  return statement.slice(where.index + where[0].length).split(';', 1)[0].trim() || null;
 }
 
 function inferWhereParameters(whereClause: string, parameters?: unknown): unknown[] {
@@ -211,11 +211,7 @@ export function createProvenanceHooks(
             // Capture snapshot before the update
             const where = extractWhereClause(context.statement);
             if (where) {
-              await revisionManager.captureRevision(
-                table,
-                where.clause,
-                inferWhereParameters(where.clause, context.parameters),
-              );
+              await revisionManager.captureRevision(table, where, inferWhereParameters(where, context.parameters));
             }
           }
 
@@ -223,11 +219,7 @@ export function createProvenanceHooks(
             // Create tombstone and abort the actual DELETE
             const where = extractWhereClause(context.statement);
             if (where) {
-              await tombstoneManager.createTombstone(
-                table,
-                where.clause,
-                inferWhereParameters(where.clause, context.parameters),
-              );
+              await tombstoneManager.createTombstone(table, where, inferWhereParameters(where, context.parameters));
             }
             // Return undefined to abort the DELETE
             return undefined;

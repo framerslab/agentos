@@ -173,6 +173,17 @@ function evaluateBooleanExpression(expr: string, refs: Map<string, unknown>): bo
   return false;
 }
 
+/** Split `condition ? yes : no` at the first question mark and the first colon after it. */
+function splitTernary(text: string): [condition: string, yes: string, no: string] | null {
+  const question = text.indexOf('?');
+  const colon = question < 0 ? -1 : text.indexOf(':', question);
+  if (colon < 0) return null;
+  const condition = text.slice(0, question).trim();
+  const yes = text.slice(question + 1, colon).trim();
+  const no = text.slice(colon + 1).trim();
+  return condition && yes && no ? [condition, yes, no] : null;
+}
+
 /**
  * Safely evaluate a graph routing expression against state.
  *
@@ -198,11 +209,10 @@ export function safeEvaluateExpression(expr: string, state: Partial<GraphState>)
     const refs = resolveAllRefs(expr, state);
 
     // Handle ternary operator: `condition ? trueValue : falseValue`
-    const ternaryMatch = expr.match(/^(.+?)\s*\?\s*(.+?)\s*:\s*(.+)$/);
-    if (ternaryMatch) {
-      const [, condExpr, trueExpr, falseExpr] = ternaryMatch;
-      const condResult = evaluateBooleanExpression(condExpr!.trim(), refs);
-      const branch = condResult ? trueExpr!.trim() : falseExpr!.trim();
+    const ternary = splitTernary(expr);
+    if (ternary) {
+      const [condition, yes, no] = ternary;
+      const branch = evaluateBooleanExpression(condition, refs) ? yes : no;
       const resolved = parseToken(branch, refs);
       return String(resolved ?? 'false');
     }

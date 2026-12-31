@@ -1,3 +1,4 @@
+import { trimEnd } from "../../../../core/utils/trimCharacters.js";
 import {
   type IImageProvider,
   type ImageGenerationRequest,
@@ -40,7 +41,7 @@ export class MiniMaxImageProvider implements IImageProvider {
     }
     this.baseURL =
       typeof config.baseURL === "string" && config.baseURL.trim()
-        ? config.baseURL.trim().replace(/\/+$/, "")
+        ? trimEnd(config.baseURL.trim(), "/")
         : DEFAULT_BASE_URL;
     this.defaultModelId =
       typeof config.defaultModelId === "string" && config.defaultModelId

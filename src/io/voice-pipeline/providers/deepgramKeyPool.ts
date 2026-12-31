@@ -1,3 +1,4 @@
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import type { IncomingMessage } from 'node:http';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../core/providers/ApiKeyPool.js';
 import { getKeyPool } from '../../../core/providers/ApiKeyPoolRegistry.js';
@@ -23,7 +24,7 @@ function projectsUrl(target?: DeepgramProbeTarget): string | undefined {
     if (url.protocol === 'ws:') url.protocol = 'http:';
     if (url.protocol === 'wss:') url.protocol = 'https:';
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
-    const path = url.pathname.replace(/\/+$/, '');
+    const path = trimEnd(url.pathname, '/');
     if (target.endpoint && !path.endsWith(`/${target.endpoint}`)) return undefined;
     const basePath = target.endpoint ? path.slice(0, -target.endpoint.length - 1) : path;
     url.pathname = `${basePath}/projects`;

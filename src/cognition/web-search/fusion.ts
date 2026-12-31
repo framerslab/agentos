@@ -4,6 +4,7 @@
  * URL normalization and Reciprocal Rank Fusion (RRF) scoring.
  * Pure functions, no IO.
  */
+import { trimEnd } from '../../core/utils/trimCharacters';
 import type { RRFCandidate } from './types';
 
 /** Default RRF constant — prevents top-ranked results from dominating. */
@@ -23,7 +24,7 @@ export function normalizeUrl(url: string): string {
   const fragment = hashAt === -1 ? '' : address.slice(hashAt);
   const beforeFragment = hashAt === -1 ? address : address.slice(0, hashAt);
   const queryAt = beforeFragment.indexOf('?');
-  const path = (queryAt === -1 ? beforeFragment : beforeFragment.slice(0, queryAt)).replace(/\/+$/, '');
+  const path = trimEnd(queryAt === -1 ? beforeFragment : beforeFragment.slice(0, queryAt), '/');
   const kept =
     queryAt === -1
       ? []

@@ -9,6 +9,7 @@
  * while retaining consistent negotiation, auditing, and fallback behavior.
  */
 
+import { replaceDelimited } from '../../../core/utils/delimitedText.js';
 import type { TokenUsage } from '../../../api/generateText.js';
 
 /**
@@ -165,21 +166,17 @@ export interface ILanguageService {
 
 /** Utility to determine if a code block should be excluded from translation. */
 export function isLikelyCodeBlock(snippet: string): boolean {
-  return /```[a-zA-Z0-9_-]*[\s\S]*?```/.test(snippet) || /class\s+\w+|function\s+\w+|=>/.test(snippet);
+  const open = snippet.indexOf('```');
+  return (open >= 0 && snippet.includes('```', open + 3)) || /class\s+\w+|function\s+\w+|=>/.test(snippet);
 }
 
 /** Simple heuristic partition for mixed content translation strategies. */
 export function partitionCodeAndProse(content: string): { codeBlocks: string[]; prose: string } {
   const codeBlocks: string[] = [];
-  let prose = content;
-  const codeRegex = /```[\s\S]*?```/g;
-  const matches = content.match(codeRegex);
-  if (matches) {
-    matches.forEach(m => {
-      codeBlocks.push(m);
-      prose = prose.replace(m, `@@CODE_BLOCK_${codeBlocks.length - 1}@@`);
-    });
-  }
+  const prose = replaceDelimited(content, '```', '```', (body) => {
+    codeBlocks.push('```' + body + '```');
+    return `@@CODE_BLOCK_${codeBlocks.length - 1}@@`;
+  });
   return { codeBlocks, prose };
 }
 

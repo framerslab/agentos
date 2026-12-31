@@ -69,6 +69,7 @@
  * @see {@link FalImageProvider} for the image counterpart.
  */
 
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import type {
   VideoGenerateRequest,
@@ -544,7 +545,7 @@ export class FalVideoProvider implements IVideoGenerator {
     try {
       const target = new URL(url);
       if (target.origin === new URL(this._config.baseURL).origin) return url;
-      return `${this._config.baseURL.replace(/\/+$/, '')}${target.pathname}${target.search}`;
+      return `${trimEnd(this._config.baseURL, '/')}${target.pathname}${target.search}`;
     } catch {
       return undefined;
     }

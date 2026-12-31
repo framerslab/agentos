@@ -23,6 +23,7 @@
  * @module agentos/cognition/library/LibraryIndex
  */
 
+import { trimEnd } from '../../core/utils/trimCharacters.js';
 import { sha256Hex } from '../../core/utils/sha256.js';
 import { generateUUID } from '../../core/utils/uuid.js';
 import type {
@@ -672,7 +673,7 @@ function scopeMarkOf(scope: LibraryScope): string {
 function cursorEncode(cursor: LibraryCursor): string {
   let binary = '';
   for (const byte of new TextEncoder().encode(JSON.stringify(cursor))) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return trimEnd(btoa(binary).replace(/\+/g, '-').replace(/\//g, '_'), '=');
 }
 
 /**

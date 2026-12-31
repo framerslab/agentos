@@ -93,6 +93,7 @@
  * @see {@link IVideoGenerator} for the provider interface contract.
  */
 
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import type {
   ImageToVideoRequest,
@@ -313,8 +314,10 @@ export class GeminiVideoProvider implements IVideoGenerator {
 
     this._config = {
       apiKey,
-      baseURL: (text(config.baseURL) ?? text(config.baseUrl) ?? 'https://generativelanguage.googleapis.com/v1beta')
-        .replace(/\/+$/, ''),
+      baseURL: trimEnd(
+        text(config.baseURL) ?? text(config.baseUrl) ?? 'https://generativelanguage.googleapis.com/v1beta',
+        '/',
+      ),
       defaultModelId: text(config.defaultModelId) ?? DEFAULT_MODEL,
       timeoutMs,
       pollIntervalMs,

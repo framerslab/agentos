@@ -20,6 +20,7 @@
  * @module @framers/agentos/memory-router/classifier
  */
 
+import { trimBoth, trimEnd } from '../../../core/utils/trimCharacters.js';
 import {
   MEMORY_QUERY_CATEGORIES,
   type MemoryQueryCategory,
@@ -230,8 +231,8 @@ export function normalizeClassifierOutput(raw: string): string {
   }
   let cleaned = firstLine.trim().toLowerCase();
   cleaned = cleaned.replace(/^(category|type|answer|label|class)\s*[:\-=]\s*/, '');
-  cleaned = cleaned.replace(/^["'`]+|["'`]+$/g, '');
-  cleaned = cleaned.replace(/[.,;!?]+$/g, '');
+  cleaned = trimBoth(cleaned, '"\'`');
+  cleaned = trimEnd(cleaned, '.,;!?');
   return cleaned.trim();
 }
 

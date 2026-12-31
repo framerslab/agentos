@@ -31,6 +31,7 @@
  * ```
  */
 
+import { bracedText } from '../safety/validation/jsonText.js';
 import type { ApprovalRequest, ApprovalDecision } from './types.js';
 import type { GenerateTextResult } from './generateText.js';
 import { resolveJudgeLlm } from '../core/llm/providers/judge-config.js';
@@ -356,8 +357,8 @@ export const hitl = {
         });
 
         // Parse the JSON from the LLM response, tolerating surrounding text.
-        const jsonMatch = result.text.match(/\{[\s\S]*\}/);
-        const decision = JSON.parse(jsonMatch?.[0] ?? '{}');
+        const jsonMatch = bracedText(result.text);
+        const decision = JSON.parse(jsonMatch ?? '{}');
 
         if (
           typeof decision.approved === 'boolean' &&
