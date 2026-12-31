@@ -1281,7 +1281,7 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     const kg = new KnowledgeGraph();
     await kg.initialize();
     const wm = new InMemoryWorkingMemory();
-    await wm.initialize({ workingMemoryId: 'wm-chron', maxSlots: 12 });
+    await wm.initialize('wm-chron', { maxSlots: 12 });
 
     const manager = new CognitiveMemoryManager();
     await manager.initialize({
@@ -1293,7 +1293,7 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       traits: {},
       collectionPrefix: 'cogmem',
       brain,
-      graph: { enabled: true },
+      graph: { disabled: false },
       recall: {
         retrieval: 'hybrid',
         neighborExpansion: { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
