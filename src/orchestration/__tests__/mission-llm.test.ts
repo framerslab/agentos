@@ -125,15 +125,19 @@ describe("mission().planner({ style: 'llm' })", () => {
     expect(calls[2].prompt).toContain('Open Saturday');
   });
 
-  it('shares planning across concurrent calls but runs each input separately', async () => {
+  it('shares planning across calls at the same time and runs each input on its own', async () => {
     generate.mockResolvedValueOnce(plan(deliver));
     const m = trip().compile(defaults);
-    await Promise.all([m.invoke(input), m.invoke({ city: 'Porto' })]);
+    const [first, second] = await Promise.all([m.explain(input), m.explain({ city: 'Porto' })]);
+    expect(second.plan).toEqual(first.plan);
+    expect(generate).toHaveBeenCalledTimes(1);
+    await m.invoke(input);
+    await m.invoke({ city: 'Porto' });
     expect(generate).toHaveBeenCalledTimes(3);
     expect(generate.mock.calls.filter(([call]) => call.messages)).toHaveLength(1);
-    expect(generate.mock.calls.slice(1).map(([call]) => call.prompt)).toEqual(expect.arrayContaining([
+    expect(generate.mock.calls.slice(1).map(([call]) => call.prompt)).toEqual([
       expect.stringContaining('Lisbon'), expect.stringContaining('Porto'),
-    ]));
+    ]);
   });
 
   it('keeps the cause, drops the failed plan and tries again on the next call', async () => {
