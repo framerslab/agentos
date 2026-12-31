@@ -376,17 +376,38 @@ const TIME_WORDS = new Set([
   'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
   'september', 'october', 'november', 'december',
   'now', 'later', 'today', 'tonight', 'tomorrow', 'yesterday', 'soon', 'noon', 'midnight',
-  'christmas', 'easter', 'thanksgiving', 'asap',
+  'morning', 'afternoon', 'evening', 'night', 'weekend', 'eve',
+  'christmas', 'easter', 'thanksgiving', 'asap', 'eod', 'eob', 'cob',
 ]);
 // A few ordinary complements of these phrases also occur with an initial capital.
 const AMBIGUOUS_WORDS = new Set([
   'a', 'an', 'the', 'bus', 'gym', 'couch', 'church', 'mass', 'pregnant', 'hiring', 'free', 'home', 'hell',
+  'back', 'maybe', 'he', 'him', 'she', 'her', 'they', 'them', "new year's eve", "new year's day",
 ]);
 const NAME_CONNECTORS = new Set([
   'of', 'the', 'de', 'del', 'la', 'van', 'von', 'da', '&',
   'der', 'den', 'dos', 'das', 'du', 'ten', 'al', 'bin', 'and',
+  'am', 'an', 'auf', 'di', 'do', 'e', 'el', 'las', 'le', 'les', 'los', 'on', 'op', 'sur', 'upon', 'y',
 ]);
 const COMPANY_SUFFIX = /^(?:inc|ltd|llc|llp|corp|co|gmbh|plc|sa|ag)\.?$/i;
+/** What can follow a place, an employer or a school and say more about it. "Google headquarters" is not taken apart. */
+const AFTER_A_PLACE = new Set([
+  'after', 'around', 'at', 'because', 'before', 'by', 'close', 'during', 'full-time', 'in', 'near', 'on', 'remotely',
+  'since', 'so', 'to', 'until', 'when', 'where', 'which', 'while',
+]);
+const MONTH_OR_DAY = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|' +
+  'oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|(?:mon|tues|wednes|thurs|fri|satur|sun)days?';
+/** The time a statement gives behind the name: "in May", "last week", "on July 4", "at the end of the year", "two years ago". */
+const WHEN = new RegExp(
+  '^(?:(?:right )?now|today|yesterday|recently|again|already|finally|instead|permanently|soon|these days|at the moment' +
+    '|(?:\\S+ ){1,3}ago' +
+    '|(?:(?:back|early|late|since|on|in|at|the|start|beginning|middle|end|of|last|next|this|\\d{1,2}(?:st|nd|rd|th)) ){0,6}' +
+    `(?:${MONTH_OR_DAY}|spring|summer|autumn|fall|winter|week|month|year|decade|\\d{4})(?: \\d{1,2}(?:st|nd|rd|th)?)?(?:,? \\d{4})?` +
+    ')(?=$|[ ,.])[ ,.]*',
+  'i',
+);
+/** One shift or an afternoon at a table does not make a place somebody's employer. */
+const ONE_DAY = /\b(?:today|tonight|tomorrow|yesterday|right now|this (?:morning|afternoon|evening|week)|in the (?:morning|afternoon|evening))\b/i;
 
 /** A part of a day, a date or an hour: "Monday", "July 4", "9 AM", "next Friday". */
 function isTimeWord(word: string): boolean {
@@ -395,36 +416,81 @@ function isTimeWord(word: string): boolean {
     TIME_WORDS.has(lower) || (lower.endsWith('s') && TIME_WORDS.has(lower.slice(0, -1)));
 }
 
-/** Each word needs a capital somewhere, except interior particles and accompanying numbers. */
-function extractName(raw: string, predicate: string, prefix: string): string {
-  if (predicate === 'marriedTo' && prefix.endsWith(' is ') && !prefix.endsWith(' name is ')) return '';
-  // A place of work for one day need not be the person's employer, nor a call or a lunch somebody joined.
-  if (
-    (prefix.endsWith('work at ') || prefix.endsWith('working at ')) &&
-    !prefix.includes('started ') &&
-    / (?:today|tonight|tomorrow|yesterday|right now)$/i.test(trimSpanPunctuation(raw))
-  ) return '';
-  if (prefix === 'i joined ' && / for /i.test(raw)) return '';
-  const tail = raw.search(/ (?:as|from|with|for) |\p{Extended_Pictographic}/u);
-  const span = trimSpanPunctuation(tail < 0 ? raw : raw.slice(0, tail));
-  const value = cleanExtractedObject(span, false);
-  if (!value || value.length > 80) return '';
-  const words = value.split(' ');
-  if (words[0]!.toLowerCase() === 'the') words.shift();
-  if (words.every(isTimeWord) || AMBIGUOUS_WORDS.has(words.join(' ').toLowerCase())) return '';
+/** The part of a word a name can hold: up to an emoji, a bracket, a comma or any other sign. */
+function namePart(word: string): string {
+  return /^[\p{L}\p{M}\d.'’&/-]*/u.exec(word)![0];
+}
 
-  let hasName = false;
-  for (const [i, part] of words.entries()) {
-    const inside = i < words.length - 1;
-    if (i > 0 && inside && NAME_CONNECTORS.has(part)) continue;
-    const comma = inside && part.endsWith(',') && (predicate === 'livesIn' || COMPANY_SUFFIX.test(words[i + 1]!));
-    const word = comma ? part.slice(0, -1) : part;
-    if (word && !/\D/.test(word)) continue;
-    if (!/[\p{Lu}\p{Lt}]/u.test(word)) return '';
-    if (/[^\p{L}\p{M}\d.'’&/-]/u.test(word) || /^[&/]|[&/]$/.test(word)) return '';
-    hasName = true;
+/** A word written as a name is: with a capital somewhere, or a number beside one. */
+function isNameWord(word: string): boolean {
+  const part = namePart(word);
+  return /^\d+$/.test(part) || (/[\p{Lu}\p{Lt}]/u.test(part) && !/^[&/]|[&/]$/.test(part));
+}
+
+/** How many joining words stand at `at` inside a name ("von der" Leyen). None when no name goes on after them. */
+function connectorsAt(words: readonly string[], at: number): number {
+  let next = at;
+  while (next < words.length && NAME_CONNECTORS.has(words[next]!)) next++;
+  const goesOn = next < words.length && isNameWord(words[next]!) && !(words[next - 1] === 'on' && isTimeWord(words[next]!));
+  return goesOn ? next - at : 0;
+}
+
+/**
+ * The name a phrase gives, or undefined when its words are not written as one. It is the run of name words after the
+ * phrase, and what follows it must be something that can follow a name: a time, a reason, company, a remark behind a
+ * comma or in brackets, an emoji. `more` tells that the sentence says more than the name and a time.
+ */
+function readName(raw: string, predicate: string, prefix: string): { name: string; more: boolean } | undefined {
+  if (predicate === 'marriedTo' && prefix.endsWith(' is ') && !prefix.endsWith(' name is ')) return undefined;
+  if (/\bwork(?:ing)? (?:at|for) $/.test(prefix) && !prefix.includes('started ') && ONE_DAY.test(raw)) return undefined;
+  // People also join calls, lunches and clubs.
+  const joined = prefix === 'i joined ';
+  if (joined && / for /i.test(raw)) return undefined;
+  const ofPerson = predicate === 'isNamed' || predicate === 'marriedTo';
+
+  // A name has 80 characters at most. The rest of the sentence only has to begin like one that can follow it.
+  const words = trimSpanPunctuation(normalizeInlineWhitespace(raw.slice(0, 200).replace(/[™®©"“”]/g, ''))).split(' ');
+  const parts: string[] = [];
+  let at = 0;
+  let rest = '';
+  if (words.length > 1 && words[0]!.toLowerCase() === 'the') parts.push(words[at++]!);
+  const first = at;
+  while (at < words.length) {
+    const connectors = at > first ? connectorsAt(words, at) : 0;
+    if (connectors > 0) {
+      parts.push(...words.slice(at, at + connectors));
+      at += connectors;
+    }
+    const word = words[at]!;
+    const next = words[at + 1] ?? '';
+    // "2 years ago" is no part of the name, "Studio 54" is one.
+    if (!isNameWord(word) || (/^\d+$/.test(word) && /^(?:hour|day|week|month|year)s?\b/i.test(next))) break;
+    const part = namePart(word);
+    if (ofPerson && part.includes('/')) return undefined;
+    at++;
+    const goesOn = word === `${part},` && ((predicate === 'livesIn' && isNameWord(next)) || COMPANY_SUFFIX.test(next));
+    parts.push(goesOn ? word : part);
+    if (part !== word && !goesOn) {
+      rest = `${word.slice(part.length)} `;
+      break;
+    }
   }
-  return hasName ? value : '';
+  rest = (rest + words.slice(at).join(' ')).trim();
+
+  const name = cleanExtractedObject(parts.join(' '), false);
+  if (name.length > 80 || !/[\p{Lu}\p{Lt}]/u.test(name)) return undefined;
+  const plain = name.toLowerCase().replace(/^the /, '');
+  if (plain.split(' ').every(isTimeWord) || AMBIGUOUS_WORDS.has(plain)) return undefined;
+
+  if (!rest) return { name, more: false };
+  if (/^[^\p{L}\p{N}]/u.test(rest)) return { name, more: /[\p{L}\p{N}]/u.test(rest) };
+  const word = rest.split(' ', 1)[0]!.toLowerCase();
+  if (word === 'as' || word === 'from' || word === 'with' || word === 'for') return { name, more: true };
+  // "Call me Kim in May" asks for a call, and "I go by Uber to work" names a ride.
+  if (prefix === 'call me ' || prefix === 'i go by ') return undefined;
+  if (WHEN.test(rest)) return { name, more: rest.replace(WHEN, '') !== '' };
+  if (word === 'and' || word === 'but') return { name, more: true };
+  return !ofPerson && !joined && AFTER_A_PLACE.has(word) ? { name, more: true } : undefined;
 }
 
 /** Linear O(n) check for additive cues (`also`, `too`, `as well`, `second`, `another`, `part-time`, `both`). */
@@ -506,6 +572,8 @@ export interface DeterministicExtractionAnalysis {
    * from hiding unrecognized sentences such as `"My dog is called Fido."` (`Codex P1 #1`).
    */
   allClausesRecognized: boolean;
+  /** Clauses whose fact shares the clause with something else ("I live in Lisbon with my daughter Ana"). */
+  mixedClauses: ReadonlySet<number>;
 }
 
 const NON_TERMINAL_ABBREVIATIONS: ReadonlySet<string> = new Set([
@@ -737,14 +805,17 @@ function analyzeClauses(
       clauseSlots: [],
       slots: saved ?? [],
       allClausesRecognized: false,
+      mixedClauses: new Set(),
     };
   }
-  const clauses = splitIntoClauses(content);
+  // Consolidation shortens old words and adds the mood in brackets.
+  const clauses = splitIntoClauses(content.replace(/ \[[^[\]]*\]$/, ''));
   let slots: TraceFactSlot[] = [];
   const rejected = saved?.length ? new Set<string>() : undefined;
   const clauseSlots: ExtractedClauseSlot[] = [];
   const seen = new Set<string>();
   const recognizedClauseIndices = new Set<number>();
+  const mixedClauses = new Set<number>();
   let activeSentenceHasUserSubject = false;
 
   const pushSlot = (
@@ -755,20 +826,19 @@ function analyzeClauses(
     prefix = '',
   ): void => {
     if (!isValidPredicate(predicate)) return;
-    let obj: string;
-    // Earlier versions did not know these phrases, so no clause was marked by them: they need a name to find one, too.
-    const newSpousePhrase = predicate === 'marriedTo' && prefix.endsWith(' name is ');
-    if (EXCLUSIVE_PREDICATES.has(predicate) && (checkNames || newSpousePhrase)) {
+    let obj = cleanExtractedObject(rawObject);
+    if (EXCLUSIVE_PREDICATES.has(predicate)) {
       const { text } = clauses[clauseIndex]!;
-      obj = text === text.toUpperCase() ? '' : extractName(rawObject, predicate, prefix);
-      // Ignore only a value the old phrase produced and today's rule rejects or shortens. Consolidation can have added
-      // the mood in brackets to the words since.
-      if (rejected && !newSpousePhrase && obj !== rawObject) {
-        const previous = cleanExtractedObject(rawObject.replace(/ \[[^\]]*\]$/, ''));
-        if (previous && previous !== obj) rejected.add(`${predicate}\0${previous}`);
+      const read = text === text.toUpperCase() ? undefined : readName(rawObject, predicate, prefix);
+      if (read?.more) mixedClauses.add(clauseIndex);
+      // Earlier versions did not know these phrases, so no clause was marked by them: they need a name to find one, too.
+      const newSpousePhrase = predicate === 'marriedTo' && prefix.endsWith(' name is ');
+      if (checkNames || newSpousePhrase) {
+        const name = read?.name ?? '';
+        // Ignore only a value the old phrase produced and today's rule rejects or shortens.
+        if (rejected && !newSpousePhrase && obj && obj !== name) rejected.add(`${predicate}\0${obj}`);
+        obj = name;
       }
-    } else {
-      obj = cleanExtractedObject(rawObject);
     }
     if (!obj) return;
     const canonicalSubj = canonicalizeSubject(subject);
@@ -777,7 +847,7 @@ function analyzeClauses(
       predicate,
       object: obj,
     };
-    recognizedClauseIndices.add(clauseIndex);
+    if (!mixedClauses.has(clauseIndex)) recognizedClauseIndices.add(clauseIndex);
     clauseSlots.push({ slot, clauseIndex });
     const dedupeKey = `${canonicalSubj}\0${predicate}\0${obj.toLowerCase()}`;
     if (!seen.has(dedupeKey)) {
@@ -850,8 +920,8 @@ function analyzeClauses(
       if (rule.requiresInheritedUser && !activeSentenceHasUserSubject) continue;
       if (rhsLower.startsWith(rule.prefix)) {
         const rawObj = rhsCut.slice(rule.prefix.length);
-        // The prefix still supplies the subject of "and work at Acme" if its own value fails.
-        activeSentenceHasUserSubject = true;
+        // The prefix still supplies the subject of "and work at Acme" if its own value fails, unless it is about a spouse.
+        activeSentenceHasUserSubject = !(rule.predicate === 'marriedTo' && rule.prefix.startsWith('my '));
         pushSlot(clauseIndex, 'user', rule.predicate, rawObj, rule.prefix);
         break;
       }
@@ -874,6 +944,7 @@ function analyzeClauses(
     slots,
     allClausesRecognized:
       clauses.length > 0 && recognizedClauseIndices.size === clauses.length,
+    mixedClauses,
   };
 }
 
@@ -901,6 +972,7 @@ const EXPLICIT_SUBJECT_PREFIXES: readonly string[] = [
  * - Finds marked clauses by phrase, even if their values would no longer pass the name check.
  * - Restores `"I "` on surviving subject-ellipsis continuations (`"I live in NYC and work at Stripe"` -> `"I work at Stripe"`).
  * - Preserves unaffected unrecognized clauses (`"I live in NYC. My dog is called Fido."` -> `"My dog is called Fido"`).
+ * - Keeps a clause that says more than its superseded fact (`"I live in Lisbon with my daughter Ana"`).
  * - Returns `strippedAny: false` when deterministic rules could not isolate the superseded clause, and `missed: true`
  *   when they isolated one and not another, so the caller can append an explicit `[superseded slot: ...]` marker.
  */
@@ -917,7 +989,7 @@ export function projectActiveClauseContent(
     return { text: content, strippedAny: false, allStripped: false, missed: true };
   }
   const stated = new Set(analysis.clauseSlots.map(({ slot }) => canonicalSlotKey(slot)));
-  const missed = supersededSlots.some((key) => !stated.has(key));
+  let missed = supersededSlots.some((key) => !stated.has(key));
 
   const slotKeysByClause = new Map<number, string[]>();
   for (const { slot, clauseIndex } of analysis.clauseSlots) {
@@ -941,10 +1013,11 @@ export function projectActiveClauseContent(
       Boolean(clauseKeys && clauseKeys.length > 0) &&
       clauseKeys!.every((k) => suppressed.has(k));
 
-    if (isSupersededClause) {
+    if (isSupersededClause && !analysis.mixedClauses.has(idx)) {
       omittedCount += 1;
       continue;
     }
+    if (isSupersededClause) missed = true;
 
     const hadEarlierKeptInSentence = sentenceHasKeptHead.has(clause.sentenceIndex);
     let renderedClause = clause.text;
@@ -1639,8 +1712,6 @@ export class AsyncFactSupersession {
       stats.tracesInspected += 1;
 
       const newSlots = analyzeClauses(newTrace.content, true, newTrace.factSlots).slots;
-      // Saved facts stay as the row holds them: another process may have added to them since this trace was read.
-      const newSlotsToSave = newTrace.factSlots?.length ? [] : newSlots;
       if (newSlots.length > 0 && (!newTrace.factSlots || newTrace.factSlots.length === 0)) {
         newTrace.factSlots = newSlots.map((s) => ({ ...s }));
       }
@@ -1699,10 +1770,12 @@ export class AsyncFactSupersession {
             // Codex P1 #1: ONLY mark `whole-trace` superseded when deterministic extraction accounted
             // for ALL clauses in `oldTrace.content` AND every extracted slot is now superseded.
             // Unrecognized sentences/clauses (e.g. "My dog is called Fido.") stay live via `slot-only`.
+            // A memory whose every clause would be left out of a prompt has nothing left to recall either.
             const allLoserSlotsSuperseded =
-              oldAnalysis.allClausesRecognized &&
               oldAllSlotsKeys.length > 0 &&
-              oldAllSlotsKeys.every((k) => nextOldSupersededSlots.has(k));
+              oldAllSlotsKeys.every((k) => nextOldSupersededSlots.has(k)) &&
+              (oldAnalysis.allClausesRecognized ||
+                projectActiveClauseContent(oldTrace.content, [...nextOldSupersededSlots]).allStripped);
             const mode = allLoserSlotsSuperseded ? 'whole-trace' : 'slot-only';
             const now = Date.now();
             const record: TraceSupersessionRecord = {
@@ -1721,8 +1794,8 @@ export class AsyncFactSupersession {
               oldTrace,
               record,
               mode,
-              newSlotsToSave,
-              oldTrace.factSlots?.length ? [] : oldSlots,
+              newSlots,
+              oldSlots,
             );
             if (applied) {
               alreadyResolvedLosers.add(oldTrace.id);
@@ -1917,8 +1990,8 @@ export class AsyncFactSupersession {
           loser,
           record,
           mode,
-          newSlotsToSave,
-          loser.factSlots?.length ? [] : extractDeterministicFactSlots(loser.content),
+          newSlots,
+          analyzeClauses(loser.content, true, loser.factSlots).slots,
           winnerContentSnapshot,
           loserContentSnapshots.get(loser.id),
         );

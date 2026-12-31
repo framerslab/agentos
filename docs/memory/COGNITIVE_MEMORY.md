@@ -586,7 +586,7 @@ Context-based triggers use cosine similarity between the cue embedding and the c
 
 After a turn, cognitive memory checks for a change of name, home, employer, school or spouse. A new statement from the same person can replace the old fact. Ordinary recall skips that fact but keeps other facts in the same memory available. A fact hidden earlier stays hidden until the newer memory is deleted, even if you turn replacement off.
 
-The check looks for a proper name in a first-person statement. “My name is Alicia.” can replace “My name is Alice.” “Call me tomorrow.” and “I joined the gym.” change nothing. Each word needs a capital somewhere, except for a leading “the”, joining words and numbers.
+The check looks for a proper name in a first-person statement. “My name is Alicia.” can replace “My name is Alice.” “Call me tomorrow.” and “I joined the gym.” change nothing. Each word needs a capital somewhere, except for a leading “the”, joining words and numbers. A time, a reason or a remark may follow the name, as in “I moved to Lisbon in May.” or “My name is Alicia, nice to meet you.” A place somebody works at for a day, as in “I'm working at Starbucks today.”, changes nothing.
 
 The check can miss these updates.
 
@@ -594,6 +594,10 @@ The check can miss these updates.
 - clauses written entirely in capitals
 - names in scripts without capitals
 - statements like “My wife is …”, “My husband is …” and “My spouse is …”. Use “My wife’s name is Grace.” or “I married Grace.”
+- a name with another noun behind it, as in “I work at Google headquarters.”
+- an older statement without a name: “I work at a bank.” stays beside “I joined Google.”
+
+A statement the check does not take is not written to the fact index either.
 
 A proper name used another way can still be read as a new fact. “I joined Planet Fitness.” reads as a new employer, not a gym.
 

@@ -316,6 +316,22 @@ describe('First-person fact replacement', () => {
     ['I married Grace.', 'My wife is Alice.'],
     ['I married John.', 'My husband is Mark.'],
     ['I married Grace.', "My spouse is Anne-Marie O'Neil."],
+    ['My name is Alice.', 'I go by She/Her.'],
+    ['My name is Alice.', 'Call me EOD.'],
+    ['My name is Alice.', 'Call me Christmas Eve.'],
+    ['My name is Alice.', 'Call me Back in five minutes.'],
+    ['My name is Alice.', 'I go by Uber to work.'],
+    ['I work at Acme.', "I'm working at Starbucks today ☕"],
+    ['I work at Acme.', "I'm working at Starbucks today with Sam."],
+    ['I work at Acme.', "I'm working for Dave today."],
+    ['I work at Acme.', "I'm working at Starbucks this morning."],
+    ['I work at Acme.', 'I joined Zoom at 9.'],
+    ['I work at Acme.', 'I joined Zoom in the morning.'],
+    ['I work at Acme.', "I joined Sarah's team."],
+    ['I work at Acme.', 'My wife is pregnant and working at Google.'],
+    ['I live in Boston.', 'My husband is retired and living in Florida.'],
+    ['I live in Boston.', "I live in Mom's basement."],
+    ['I work at a bank.', 'I joined Google.'],
   ])('keeps "%s" after "%s"', async (before, after) => {
     const { manager } = await createInitializedManager();
     const earlier = await manager.encode(before, NEUTRAL_MOOD, 'neutral', { at: Date.now() - 1000 });
@@ -383,6 +399,23 @@ describe('First-person fact replacement', () => {
     ['I married John.', 'My husband’s name is Mark.', 'Mark'],
     ['I married Grace.', "My spouse's name is Anne-Marie O'Neil.", "Anne-Marie O'Neil"],
     ['I married Grace.', 'My spouse’s name is Alice.', 'Alice'],
+    ['My name is Alice.', 'My name is Alicia, nice to meet you.', 'Alicia'],
+    ['My name is Alice.', 'Call me Alicia from now on.', 'Alicia'],
+    ['I work at Acme.', 'I joined Google in March.', 'Google'],
+    ['I work at Acme.', 'I joined Google three weeks ago.', 'Google'],
+    ['I work at Acme.', 'I work at Google at the moment.', 'Google'],
+    ['I work at Acme.', 'I work at Google in Dublin.', 'Google'],
+    ['I live in Boston.', 'I moved to Lisbon in May.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon at the end of 2024.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon 2 years ago.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon 🇵🇹', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon :)', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon to be near my sister.', 'Lisbon'],
+    ['I live in Boston.', 'I moved to Lisbon and love it.', 'Lisbon'],
+    ['I live in Boston.', 'I live in Frankfurt am Main.', 'Frankfurt am Main'],
+    ['I live in Boston.', 'I moved to Stoke on Trent on Monday.', 'Stoke on Trent'],
+    ['I live in Boston [neutral]', 'I moved to Lisbon.', 'Lisbon'],
+    ['I work at Acme and my company is hiring.', 'I joined Initech.', 'Initech'],
   ])('updates "%s" after "%s"', async (before, after, value) => {
     const { manager } = await createInitializedManager();
     const earlier = await manager.encode(before, NEUTRAL_MOOD, 'neutral', { at: Date.now() - 1000 });
@@ -461,6 +494,13 @@ describe('First-person fact replacement', () => {
     expect(projectCurrentTraceContent(old)).toBe('I am allergic to peanuts');
   });
 
+  it('keeps what a sentence says beside a fact that changed', async () => {
+    const { old } = await sweepSavedPair('I live in Lisbon with my daughter Ana.', [], 'I moved to Oslo.', []);
+    expect(old.supersededBy).toBeUndefined();
+    expect(old.supersededSlots).toEqual(['user:livesIn']);
+    expect(projectCurrentTraceContent(old)).toBe('I live in Lisbon with my daughter Ana. [superseded slot: user:livesIn]');
+  });
+
   it('still refuses a mistaken saved name after consolidation has added a mood to the words', async () => {
     const name = (object: string) => [{ subject: 'user', predicate: 'isNamed', object }];
     const { old } = await sweepSavedPair('My name is Alice.', name('Alice'), 'Call me tomorrow [neutral]', name('tomorrow'));
@@ -498,6 +538,26 @@ describe('First-person fact replacement', () => {
     expect(stored.supersededBy).toBeUndefined();
     expect(stored.supersededSlots).toEqual(['user:livesIn']);
     expect(projectCurrentTraceContent(stored)).toBe('My name is Alice');
+  });
+
+  it('saves the facts of a memory whose words no longer state them', async () => {
+    const brain = await Brain.openSqlite(createTempSqlitePath(), { brainId: 'gist-slots' });
+    openBrains.push(brain);
+    const { manager } = await createInitializedManager({ brain });
+    const store = manager.getStore();
+    const worker = new AsyncFactSupersession({ store });
+    const now = Date.now();
+    const tell = async (id: string, content: string, at: number) => {
+      const trace = makeRawTrace(id, content, at);
+      await store.store(trace);
+      worker.enqueue(trace);
+      await worker.flush();
+    };
+    await tell('old', 'I live in Boston and work at Acme.', now - 3000);
+    store.getTrace('old')!.content = 'The user was at Acme, in Boston.';
+    await tell('move', 'I moved to Lisbon.', now - 2000);
+    await tell('job', 'I joined Google.', now - 1000);
+    expect(store.getTrace('old')!.supersededSlots).toEqual(['user:livesIn', 'user:worksAt']);
   });
 
   it('updates a home after consolidation changed only the cached statement', async () => {
