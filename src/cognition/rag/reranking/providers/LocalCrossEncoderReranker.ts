@@ -1137,6 +1137,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly maxQueuedPasses: number;
   private current?: LocalRerankLease;
   private changes: Promise<void> = Promise.resolve();
+  private pendingDisposals = 0;
 
   constructor(config: LocalCrossEncoderConfig) {
     super(config);
@@ -1183,12 +1184,15 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       await this.ensureHostModelReady();
       return;
     }
-    await this.drainPendingChanges();
-    if (!this.current) {
+    const leaseAtCall = this.current;
+    const disposingBeforeCall = this.pendingDisposals > 0;
+    const changesAtCall = this.changes;
+    await changesAtCall;
+    const current = this.current ?? (!disposingBeforeCall ? leaseAtCall : undefined);
+    if (!current) {
       await this.initialize();
       return;
     }
-    const current = this.current;
     if (current.host) {
       await this.initializeInHost(current);
       return;
@@ -1212,11 +1216,15 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       await this.ready();
       return;
     }
-    await this.drainPendingChanges();
-    if (!this.current) {
+    const leaseAtCall = this.current;
+    const disposingBeforeCall = this.pendingDisposals > 0;
+    const changesAtCall = this.changes;
+    await changesAtCall;
+    let current = this.current ?? (!disposingBeforeCall ? leaseAtCall : undefined);
+    if (!current) {
       await this.initialize();
+      current = this.current;
     }
-    const current = this.current;
     if (!current) return;
     if (current.host) {
       await this.initializeInHost(current);
@@ -1233,15 +1241,6 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       }
       return this.initializeInHost(current, true).then(() => undefined);
     });
-  }
-
-  private async drainPendingChanges(): Promise<void> {
-    let snapshot = this.changes;
-    await snapshot;
-    while (this.changes !== snapshot) {
-      snapshot = this.changes;
-      await snapshot;
-    }
   }
 
   /** Score documents, keeping their metadata on the calling thread. */
@@ -1324,11 +1323,16 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   /** Release this provider's share of the model. In-flight work can finish before the last worker closes. */
   public override async dispose(): Promise<void> {
     if (!this.runInWorker) return super.dispose();
-    return this.change(async () => {
-      const current = this.current;
-      this.current = undefined;
-      if (current) await this.release(current);
-    });
+    this.pendingDisposals += 1;
+    try {
+      return await this.change(async () => {
+        const current = this.current;
+        this.current = undefined;
+        if (current) await this.release(current);
+      });
+    } finally {
+      this.pendingDisposals -= 1;
+    }
   }
 
   private change(task: () => Promise<void>): Promise<void> {

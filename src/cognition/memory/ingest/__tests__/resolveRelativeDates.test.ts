@@ -131,6 +131,14 @@ describe('resolveRelativeDates deterministic calendar resolution', () => {
       { phrase: 'last Tues', resolvedText: '8 August 2023', iso: '2023-08-08' },
       { phrase: 'next Mon', resolvedText: '14 August 2023', iso: '2023-08-14' },
     ]);
+
+    // Object-pronoun "her" before non-weekday units ("met her last year", "called her last week") also resolves cleanly
+    const objHer = resolveRelativeDates(
+      'I met her last year and called her last week.',
+      '2023-08-09',
+    );
+    expect(objHer.annotations.map((a) => a.phrase)).toEqual(['last year', 'last week']);
+    expect(resolveRelativeDates('In her last year she studied abroad.', '2023-08-09').annotations).toEqual([]);
   });
 
   it('produces identical output regardless of host TZ and handles leap years, year rollovers, and English session dates (Rules 6 & 7)', () => {

@@ -193,8 +193,10 @@ export class LocalRerankWorkerClient {
     for (const slot of this.slots) {
       if (slot.warm && slot.worker) continue;
       if (slot.startup) {
-        slot.worker?.ref?.();
-        slot.worker?.channel?.ref?.();
+        if (this.users > 0) {
+          slot.worker?.ref?.();
+          slot.worker?.channel?.ref?.();
+        }
         startups.push(slot.startup);
       } else if (now >= slot.backoffUntil) {
         const p = this.ensureSlotStarted(slot);
@@ -237,8 +239,10 @@ export class LocalRerankWorkerClient {
     for (const slot of this.slots) {
       if (slot.warm && slot.worker) continue;
       if (slot.startup) {
-        slot.worker?.ref?.();
-        slot.worker?.channel?.ref?.();
+        if (this.users > 0) {
+          slot.worker?.ref?.();
+          slot.worker?.channel?.ref?.();
+        }
         startups.push(slot.startup);
       } else if (now >= slot.backoffUntil) {
         const p = this.ensureSlotStarted(slot);

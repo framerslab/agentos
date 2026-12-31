@@ -164,7 +164,6 @@ const POSSESSIVE_OR_DETERMINER_BEFORE_MOD = new Set([
   'my',
   'your',
   'his',
-  'her',
   'its',
   'our',
   'their',
@@ -172,6 +171,26 @@ const POSSESSIVE_OR_DETERMINER_BEFORE_MOD = new Set([
   'an',
   'each',
   'every',
+]);
+
+/**
+ * Words before `"her"` that introduce `"her"` as a possessive determiner (`"in her last year"`,
+ * `"during her next month of residency"`) rather than an object pronoun (`"called her last Tues"`,
+ * `"met her last year"`, `"will see her next Mon"`).
+ */
+const POSSESSIVE_HER_CUES = new Set([
+  'in',
+  'during',
+  'throughout',
+  'within',
+  'on',
+  'at',
+  'from',
+  'of',
+  'into',
+  'was',
+  'were',
+  'is',
 ]);
 
 const DURATION_PREPOSITIONS = new Set([
@@ -1094,12 +1113,19 @@ export function resolveRelativeDates(
 
       if (isClosedNoun) {
         // Discourse-relative "the next/previous/following <unit>" (e.g. "in 2019 ... and the next year")
-        // and determiner/possessive phrases ("my last year", "a next week") are not anchored to `anchorDate`.
+        // and determiner/possessive phrases ("my last year", "a next week", "in her last year") are not
+        // anchored to `anchorDate`, whereas object-pronoun "her" ("called her last Tues", "met her last year") is.
         const prevWord = i > 0 && isSpaceLinked(tokens, i) ? tokens[i - 1].lower : undefined;
+        const isPossessiveHer =
+          prevWord === 'her' &&
+          targetDow === undefined &&
+          (!isSpaceLinked(tokens, i - 1) ||
+            (i >= 2 && POSSESSIVE_HER_CUES.has(tokens[i - 2].lower)));
         if (
           (prevWord === 'the' &&
             (w === 'next' || w === 'previous' || w === 'following')) ||
           w === 'following' ||
+          isPossessiveHer ||
           (prevWord !== undefined && POSSESSIVE_OR_DETERMINER_BEFORE_MOD.has(prevWord))
         ) {
           i = nounIdx + 1;
