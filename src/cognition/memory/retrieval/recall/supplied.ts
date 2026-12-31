@@ -45,6 +45,7 @@ export function admitSupplied(options: CognitiveRetrievalOptions, now: number): 
     options.minConfidence != null ||
     (usableFor !== undefined && (!Array.isArray(usableFor) || usableFor.length > 0));
   const after = options.timeRange?.after;
+  const before = options.timeRange?.before;
   const seen = new Set<string>();
   for (const candidate of Array.isArray(options.supplied) ? options.supplied : []) {
     const scope = candidate && typeof candidate === 'object' ? candidate.scope : undefined;
@@ -56,7 +57,14 @@ export function admitSupplied(options: CognitiveRetrievalOptions, now: number): 
     const text = typeof candidate.text === 'string' ? candidate.text.trim() : '';
     const dated = typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt);
     const createdAt = dated ? (candidate.createdAt as number) : now;
-    if (asksWhatNoneCanShow || !id.trim() || !text || seen.has(id) || (after != null && createdAt < after)) {
+    if (
+      asksWhatNoneCanShow ||
+      !id.trim() ||
+      !text ||
+      seen.has(id) ||
+      (after != null && createdAt < after) ||
+      (before != null && createdAt > before)
+    ) {
       out.ineligible += 1;
       continue;
     }

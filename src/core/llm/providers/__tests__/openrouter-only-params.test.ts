@@ -26,6 +26,7 @@ import {
 import { AnthropicProvider } from '../implementations/AnthropicProvider';
 import { GeminiProvider } from '../implementations/GeminiProvider';
 import { OpenAIProvider } from '../implementations/OpenAIProvider';
+import { OpperProvider } from '../implementations/OpperProvider';
 import { VeniceProvider } from '../implementations/VeniceProvider';
 import { XAIProvider } from '../implementations/XAIProvider';
 import type { ChatMessage } from '../IProvider';
@@ -228,6 +229,21 @@ describe('Venice and xAI vendor-specific parameter stripping', () => {
       },
       atRoot: true,
     });
+  });
+
+  it('counts of an Opper request what OpperProvider writes into it', async () => {
+    const opper = new OpperProvider();
+    await opper.initialize({ apiKey: 'test-opper-key' });
+    const payload = (opper as any).delegate.buildChatCompletionPayload(
+      'claude-sonnet-4-6',
+      MESSAGES,
+      { customModelParams: { ...MIXED_PARAMS } },
+      false,
+    ) as Record<string, unknown>;
+
+    const asSent = customModelParamsAsSent('opper', MIXED_PARAMS);
+    expect(asSent).toEqual({ params: { metadata: { user_id: 'u1' } }, atRoot: true });
+    for (const key of Object.keys(MIXED_PARAMS)) expect(key in payload, key).toBe(key in asSent.params!);
   });
 
   it('VeniceProvider delegate payload preserves venice_parameters and drops OpenRouter provider; XAIProvider drops both', async () => {

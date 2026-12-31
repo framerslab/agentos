@@ -47,6 +47,54 @@ describe('ProvenanceStorageHooks', () => {
       hooks = createProvenanceHooks(config);
     });
 
+    it.each([
+      ['-- edit\nUPDATE conversations SET title = ?', 'UPDATE'],
+      ['UPDATE /* edit */ "conversations" SET title = ?', 'UPDATE'],
+      ['UPDATE [conversations] SET title = ?', 'UPDATE'],
+      ['UPDATE main.conversations SET title = ?', 'UPDATE'],
+      ['UPDATE "main" . `conversations` SET title = ?', 'UPDATE'],
+      ['uPdAtE Conversations SET title = ?', 'UPDATE'],
+      ['UPDATE OR IGNORE conversations SET title = ?', 'UPDATE'],
+      ['UPDATE ONLY conversations SET title = ?', 'UPDATE'],
+      ['DELETE /* old */ FROM ONLY conversations', 'DELETE'],
+      ['TRUNCATE conversations', 'DELETE'],
+      ['TRUNCATE TABLE ONLY public."conversations"', 'DELETE'],
+      ['MERGE INTO conversations c USING edits e ON c.id = e.id WHEN MATCHED THEN DELETE', 'UPDATE'],
+      ['REPLACE INTO conversations(id) VALUES (?)', 'INSERT'],
+      ['INSERT OR /* edit */ REPLACE INTO conversations VALUES (?)', 'INSERT'],
+      ['INSERT INTO conversations(id) VALUES (?) ON /* key */ CONFLICT(id) DO -- edit\nUPDATE SET title = ?', 'INSERT'],
+      ['WITH ids AS (SELECT id FROM edits) DELETE FROM conversations WHERE id IN (SELECT id FROM ids)', 'DELETE'],
+      ['WITH gone AS (DELETE FROM conversations RETURNING id) SELECT * FROM gone', 'DELETE'],
+      ['WITH added AS (INSERT INTO messages VALUES (?) RETURNING id) UPDATE conversations SET title = ?', 'UPDATE'],
+    ])('refuses %s (%s)', async (statement, operation) => {
+      await expect(hooks.onBeforeWrite!(makeContext(statement))).rejects.toMatchObject({
+        code: 'SEALED_MUTATION_BLOCKED',
+        operation,
+        table: expect.stringMatching(/^conversations$/i),
+      });
+    });
+
+    it.each([
+      'INSERT INTO conversations VALUES (?) ON CONFLICT DO NOTHING',
+      'INSERT OR IGNORE INTO conversations VALUES (?)',
+      "INSERT INTO conversations VALUES ('ON CONFLICT DO UPDATE')",
+      'INSERT INTO conversations VALUES (?) /* ON CONFLICT DO UPDATE */',
+      'INSERT INTO conversations VALUES ($text$ON CONFLICT DO UPDATE$text$)',
+      'UPDATE edits SET title = (SELECT title FROM conversations WHERE id = ?)',
+      'SELECT * FROM conversations FOR UPDATE',
+      'WITH ids AS (SELECT id FROM conversations FOR UPDATE) SELECT * FROM ids',
+      `WITH added AS (INSERT INTO conversations VALUES (1) RETURNING id)
+        INSERT INTO edits SELECT id FROM added ON CONFLICT (id) DO UPDATE SET title = 'new'`,
+    ])('allows %s', async (statement) => {
+      const ctx = makeContext(statement);
+      await expect(hooks.onBeforeWrite!(ctx)).resolves.toBe(ctx);
+    });
+
+    it('reads nested comments on PostgreSQL', async () => {
+      const ctx = makeContext('/* edit /* one */ row */ UPDATE conversations SET title = $1');
+      await expect(hooks.onBeforeWrite!({ ...ctx, adapterKind: 'postgres' })).rejects.toThrow(ProvenanceViolationError);
+    });
+
     it('should allow INSERT operations', async () => {
       const ctx = makeContext('INSERT INTO messages (id, text) VALUES (?, ?)');
       const result = await hooks.onBeforeWrite!(ctx);
@@ -80,7 +128,7 @@ describe('ProvenanceStorageHooks', () => {
         ...profiles.sealedAutonomous(),
         storagePolicy: {
           mode: 'sealed',
-          exemptTables: ['cache_table'],
+          exemptTables: ['Cache_Table'],
         },
       };
       const sealedHooks = createProvenanceHooks(config);
@@ -102,6 +150,40 @@ describe('ProvenanceStorageHooks', () => {
   });
 
   describe('revisioned mode', () => {
+    const managed = (protectedTables: string[]) => {
+      const config = profiles.revisionedVerified();
+      config.storagePolicy.protectedTables = protectedTables;
+      const captureRevision = vi.fn();
+      const createTombstone = vi.fn();
+      const hooks = createProvenanceHooks(config, undefined, { captureRevision } as any, { createTombstone } as any);
+      return { hooks, captureRevision, createTombstone };
+    };
+
+    it.each<[string, unknown[], unknown[][]]>([
+      ['UPDATE archive.conversations SET title = ? WHERE id = ?', ['new', 1], [['archive.conversations', 'id = ?', [1]]]],
+      ['UPDATE ONLY public . "Conversations" SET title = ? WHERE id = ?', ['new', 1], [['public."Conversations"', 'id = ?', [1]]]],
+      [`WITH edits AS (DELETE FROM drafts WHERE id = ? RETURNING id)
+        UPDATE conversations SET title = ? WHERE id = ?`, [7, 'new', 1], [['conversations', 'id = ?', [1]]]],
+      [`WITH closed AS (UPDATE conversations SET open = $2 WHERE id = $1 RETURNING id)
+        SELECT * FROM closed WHERE id > $3`, [1, false, 0], [['conversations', 'id = $1', [1]]]],
+      [`WITH closed AS (UPDATE conversations SET open = ? WHERE id = ? RETURNING id)
+        UPDATE messages SET open = ? WHERE thread = ?`, [0, 1, 0, 2], [['conversations', 'id = ?', [1]], ['messages', 'thread = ?', [2]]]],
+    ])('keeps the rows of each update in %s', async (statement, parameters, captured) => {
+      const { hooks, captureRevision } = managed(['conversations', 'messages']);
+      const ctx = { ...makeContext(statement), parameters };
+      await expect(hooks.onBeforeWrite!(ctx)).resolves.toBe(ctx);
+      expect(captureRevision.mock.calls).toEqual(captured);
+    });
+
+    it('stops a statement that deletes in a WITH, and marks the rows it names', async () => {
+      const { hooks, captureRevision, createTombstone } = managed(['conversations', 'messages']);
+      const ctx = makeContext(`WITH gone AS (DELETE FROM conversations WHERE id = ? RETURNING id)
+        UPDATE messages SET thread = NULL WHERE thread = ?`);
+      await expect(hooks.onBeforeWrite!({ ...ctx, parameters: [1, 2] })).resolves.toBeUndefined();
+      expect(createTombstone.mock.calls).toEqual([['conversations', 'id = ?', [1]]]);
+      expect(captureRevision).not.toHaveBeenCalled();
+    });
+
     it('should allow INSERT operations', async () => {
       const config = profiles.revisionedVerified();
       const hooks = createProvenanceHooks(config);
@@ -153,6 +235,28 @@ describe('ProvenanceStorageHooks', () => {
   });
 
   describe('onAfterWrite', () => {
+    it('records the first protected write in statement order', async () => {
+      const ledger = { appendEvent: vi.fn() };
+      const hooks = createProvenanceHooks(profiles.sealedAutonomous(), ledger as any);
+      const ctx = makeContext(`WITH edits AS (DELETE FROM drafts RETURNING id),
+        added AS (INSERT INTO conversations SELECT id FROM edits RETURNING id)
+        INSERT INTO messages SELECT id FROM added`);
+      await hooks.onAfterWrite!(ctx, { changes: 1 });
+      expect(ledger.appendEvent).toHaveBeenCalledTimes(1);
+      expect(ledger.appendEvent).toHaveBeenCalledWith(
+        'conversation.created',
+        expect.objectContaining({ table: 'conversations', operation: 'INSERT' }),
+      );
+    });
+
+    it('records a write on a table the policy leaves alone, and none on its own', async () => {
+      const ledger = { appendEvent: vi.fn() };
+      const hooks = createProvenanceHooks(profiles.sealedAutonomous(), ledger as any);
+      await hooks.onAfterWrite!(makeContext('UPDATE drafts SET title = ?'), { changes: 1 });
+      await hooks.onAfterWrite!(makeContext('INSERT INTO Signed_Events VALUES (?)'), { changes: 1 });
+      expect(ledger.appendEvent.mock.calls.map(([type, event]) => [type, event.table])).toEqual([['memory.revised', 'drafts']]);
+    });
+
     it('should log events to ledger when provenance is enabled', async () => {
       const mockLedger = {
         appendEvent: vi.fn().mockResolvedValue({ id: 'evt-1' }),

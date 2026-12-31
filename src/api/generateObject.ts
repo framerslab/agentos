@@ -456,13 +456,14 @@ const TRUNCATION_RETRY_FEEDBACK =
 
 /**
  * Grows the output-token budget after a truncated attempt, capped at
- * {@link TRUNCATION_RETRY_MAX_TOKENS}. The provider layer clamps the result to
+ * {@link TRUNCATION_RETRY_MAX_TOKENS}, or at the attempt's own budget where that was larger: a retry never gets less
+ * room than the attempt it repeats. The provider layer clamps the result to
  * the target model's real ceiling, so this can never produce a request the
  * model rejects.
  * @internal
  */
 function escalateForTruncation(current: number): number {
-  return Math.min(TRUNCATION_RETRY_MAX_TOKENS, Math.ceil(current * TRUNCATION_ESCALATION_FACTOR));
+  return Math.max(current, Math.min(TRUNCATION_RETRY_MAX_TOKENS, Math.ceil(current * TRUNCATION_ESCALATION_FACTOR)));
 }
 
 // ---------------------------------------------------------------------------

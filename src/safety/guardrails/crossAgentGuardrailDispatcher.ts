@@ -18,7 +18,7 @@
  * );
  * ```
  */
-import { AgentOSResponse, AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../api/types/AgentOSResponse';
+import { AgentOSResponse, AgentOSResponseChunkType, type AgentOSFinalResponseChunk, isToolCallRequestChunk } from '../../api/types/AgentOSResponse';
 import {
   GuardrailAction,
   type GuardrailContext,
@@ -31,9 +31,8 @@ import {
   shouldObserveAgent,
 } from './ICrossAgentGuardrailService';
 import { createGuardrailBlockedStream, type GuardrailOutputOptions } from './guardrailDispatcher';
+import { callWithTimeout, sanitizeOfToolCallAsBlock } from './ParallelGuardrailDispatcher';
 import { sanitizedFinalResponse } from './sanitizedFinalResponse';
-import { listedErrorFields, safeWord } from '../../core/logging/events.js';
-import { guardrailLog } from './log.js';
 
 /**
  * Context for cross-agent guardrail evaluation.
@@ -128,13 +127,14 @@ export async function evaluateCrossAgentGuardrails(
       context: guardrailContext,
     };
 
-    let evaluation: GuardrailEvaluationResult | null = null;
-    try {
-      evaluation = await guardrail.evaluateCrossAgentOutput(payload);
-    } catch (error) {
-      guardrailLog.warn('guardrail.failed', { guardrailId: safeWord((guardrail as { id?: unknown }).id), stage: 'output', posture: 'open', cause: 'error', ...listedErrorFields(error) });
-      continue;
-    }
+    const toolCall = isToolCallRequestChunk(currentChunk);
+    let evaluation = await callWithTimeout(
+      (deadlineSignal) => guardrail.evaluateCrossAgentOutput!(deadlineSignal ? { ...payload, deadlineSignal } : payload),
+      guardrail,
+      toolCall ? 'tool_call' : 'output',
+      undefined,
+      Boolean(guardrail.canInterruptOthers),
+    );
 
     if (!evaluation) {
       continue;
@@ -156,6 +156,10 @@ export async function evaluateCrossAgentGuardrails(
           },
         };
       }
+    }
+
+    if (toolCall) {
+      evaluation = sanitizeOfToolCallAsBlock(evaluation, guardrail);
     }
 
     evaluations.push(evaluation);

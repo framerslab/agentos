@@ -100,6 +100,18 @@ describe('PlanningEngine', () => {
     expect(JSON.stringify(Object.values(logger).map((spy) => spy.mock.calls))).not.toContain(sentinel);
   });
 
+  it.each<[unknown, boolean]>([[true, true], ['false', false], [{ approved: false }, false]])(
+    'after onApprovalRequired answers %j, the step has run: %s',
+    async (answer, runs) => {
+      const onApprovalRequired = vi.fn(async () => answer as boolean);
+      const loop = engine.runAutonomousLoop('Test goal', { requireApprovalFor: ['reasoning'], onApprovalRequired, maxIterations: 1 });
+      for await (const progress of loop) void progress;
+      expect(onApprovalRequired).toHaveBeenCalledTimes(1);
+      const asked = mockGenerateCompletion.mock.calls.map((call) => JSON.stringify(call));
+      expect(asked.some((call) => call.includes('Reason through: Step 1'))).toBe(runs);
+    },
+  );
+
   describe('generatePlan', () => {
     it('should generate a valid execution plan', async () => {
       const plan = await engine.generatePlan('Test goal', {}, { maxSteps: 10 });

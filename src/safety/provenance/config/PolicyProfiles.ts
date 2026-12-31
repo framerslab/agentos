@@ -92,6 +92,7 @@ export const profiles = {
         protectedTables: [
           'conversations',
           'conversation_messages',
+          'conversation_owners',
           'messages',
         ],
       },

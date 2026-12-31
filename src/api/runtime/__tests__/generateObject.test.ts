@@ -943,6 +943,19 @@ describe('generateObject', () => {
       expect(secondBudget).toBeGreaterThan(firstBudget);
     });
 
+    it.each([
+      [50_000, 64_000],
+      [80_000, 80_000],
+    ])('asks again for a reply cut at a budget of %i tokens with %i, never with less', async (maxTokens, retried) => {
+      hoisted.generateCompletion
+        .mockResolvedValueOnce(truncatedResponse('{"name": "Eve", "age":'))
+        .mockResolvedValueOnce(mockResponse('{"name": "Eve", "age": 31}'));
+
+      await generateObject({ schema: personSchema, prompt: 'Extract person info', maxTokens, maxRetries: 2 });
+
+      expect(hoisted.generateCompletion.mock.calls.map(([, , options]) => options.maxTokens)).toEqual([maxTokens, retried]);
+    });
+
     it('sizes the first budget of a GPT-6 model with room for its reasoning on top', async () => {
       const { resolveModelOption } = await import('../../model.js');
       const firstBudgetOn = async (modelId: string): Promise<number> => {

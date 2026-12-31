@@ -103,6 +103,13 @@ export function resolveRecallOptions(o: RecallOptionsInput): ResolvedRecallOptio
       `${o.where}: memory.recall.rerank needs cognitive memory, which runs on runtime: 'gmi' (or gmi()) with memory on; this agent's memory comes from memoryProvider.`,
     );
   }
+  if (recall?.neighborExpansion != null) {
+    rejectRecallOption(
+      'neighborExpansion',
+      'unsupported_runtime',
+      `${o.where}: memory.recall.neighborExpansion needs cognitive memory, which runs on runtime: 'gmi' (or gmi()) with memory on; this agent's memory comes from memoryProvider.`,
+    );
+  }
   const total = recall?.budget?.totalTokens ?? undefined;
   if (total !== undefined && o.providerTokenBudget !== undefined && total !== o.providerTokenBudget) {
     rejectRecallOption(
