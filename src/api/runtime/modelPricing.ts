@@ -75,6 +75,11 @@ function perMillion(perThousand: number): number {
   return Number((perThousand * 1000).toPrecision(12));
 }
 
+/** USD per 1K tokens from per million, at twelve significant digits, so a table's per-1K rate reads back as listed. */
+export function perThousand(perMillion: number): number {
+  return Number((perMillion / 1000).toPrecision(12));
+}
+
 /** Whether `rate` is one a cost can be counted with: a finite number, zero or more. */
 function countable(rate: unknown): rate is number {
   return typeof rate === 'number' && Number.isFinite(rate) && rate >= 0;
@@ -451,5 +456,114 @@ export function estimateMaxCallCostUSD(providerId: string, modelId: string, req:
     outputRate = Math.max(outputRate, card.outputPerMTokUSD);
   }
   return (inputTokens * inputRate + Math.ceil(cap) * outputRate) / 1_000_000;
+}
+
+/**
+ * The token counts of a finished call {@link costOfUsageUSD} prices: a provider's `ModelUsage` or a run's totals
+ * (`TokenUsage`), which carry the cache counts as `cacheReadInputTokens`, `cacheCreationInputTokens` and
+ * `cacheCreationExtendedInputTokens`, and as `cacheReadTokens`, `cacheCreationTokens` and
+ * `cacheCreationExtendedTokens`, respectively.
+ */
+export interface UsageForCost {
+  promptTokens?: number;
+  completionTokens?: number;
+  costUSD?: number;
+  /** Every input token, cache reads and writes included: Anthropic's `input_tokens` leave them out, OpenAI's prompt tokens hold them. */
+  inclusiveInputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  /**
+   * Of the cache writes, those made with the provider's longer lifetime: Anthropic's 1-hour writes
+   * (`usage.cache_creation.ephemeral_1h_input_tokens`), OpenAI's 12-hour writes
+   * (`cache_write_tokens_details.ttl_12h_tokens`).
+   */
+  cacheCreationExtendedInputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  /** {@link UsageForCost.cacheCreationExtendedInputTokens} under the name a run's totals carry it. */
+  cacheCreationExtendedTokens?: number;
+  /** True when completion token counts (and any cost derived from them) were estimated after an aborted or dropped stream. */
+  completionTokensEstimated?: boolean;
+}
+
+/** A token count a report gave, or 0 for none, a negative count or one that is not a finite number. */
+function tokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Providers built on the OpenAI provider (Groq, LiteLLM, Mistral, Together and xAI send through it, MiniMax
+ * extends it), which reports OpenAI's list price for a model id OpenAI's table holds (`openaiPricing.ts`): a cost the client
+ * computed, not one the gateway or the vendor billed. Opper sends through the OpenAI provider too and is not among
+ * them: its calls carry the cost Opper's API reported, or none.
+ */
+const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 'xai', 'venice', 'minimax']);
+
+/**
+ * A finished call's cost: the provider's own `costUSD` when it reported one, else its tokens at the table's rates
+ * ({@link modelPricing}: OpenAI's and Anthropic's tables and a table the host registered); undefined when neither is
+ * known. A reported cost that is not a finite number, zero or more, is not used: a budget would record nothing for a
+ * cost of NaN. For a provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Together, xAI, MiniMax), a row
+ * the host registered prices the call before the cost it reports, which is OpenAI's list price for the
+ * model id: the call is charged at the rate it was estimated at. A bill the provider's API returned (OpenRouter's and
+ * Requesty's `usage.cost`, Opper's `X-Opper-Cost` header and `cost`) stands; an Opper call whose answer reports no
+ * cost is priced at a row the host registered for `opper`, an estimate at the host's rate, and has no cost without
+ * one, since Opper bills the rate of the route that served the call.
+ *
+ * The prompt is `inclusiveInputTokens` where the report gives it (never fewer than `promptTokens`; for Anthropic, whose
+ * prompt tokens leave the cache out, the prompt tokens and the cache counts where it does not), so the cache reads and
+ * writes an Anthropic report keeps out of its prompt tokens are priced, and they count toward the long-context
+ * threshold; the long-context card prices the whole call where the prompt is over it. Of the prompt, the cache reads are
+ * priced at the card's cache-read rate (the input rate where the card has none); the writes the report names as made
+ * with the longer lifetime (`cacheCreationExtendedInputTokens`: Anthropic's `cache_creation.ephemeral_1h_input_tokens`,
+ * OpenAI's `cache_write_tokens_details.ttl_12h_tokens`) at the card's highest write rate (`cacheWritePerMTokUSD`:
+ * Anthropic's 1-hour write at 2x input, OpenAI's 12-hour write at 2.5x); every other write at the rate of a write with
+ * the provider's default lifetime (`defaultCacheWritePerMTokUSD`: Anthropic's 5-minute write and OpenAI's 30-minute
+ * write, both 1.25x input), the rate each provider bills a write at when the request names no lifetime. A report that
+ * does not split its writes by lifetime is thus priced as if every write had the default lifetime; a host row that
+ * names a single write rate (`cacheWritePerMTokUSD` alone) prices every write at that rate. No write is priced under
+ * the input rate, since a token written to the cache is read as input first. The rest of the prompt is priced at the
+ * input rate. An embedding prices its prompt tokens alone, at the standard card.
+ */
+export function costOfUsageUSD(
+  providerId: string,
+  modelId: string,
+  usage: UsageForCost | undefined,
+  isEmbedding = false,
+): number | undefined {
+  const hostRow = OPENAI_CLIENT_PRICED.has(providerId) ? modelPricing(providerId, modelId) : undefined;
+  const reported = usage?.costUSD;
+  if (!hostRow && typeof reported === 'number' && Number.isFinite(reported) && reported >= 0) return reported;
+  const price = hostRow ?? modelPricing(providerId, modelId);
+  if (!price || usage === undefined) return undefined;
+  const prompt = usage.promptTokens ?? 0;
+  if (isEmbedding) return (prompt / 1000) * perThousand(price.inputPerMTokUSD);
+  const cacheRead = tokenCount(usage.cacheReadInputTokens ?? usage.cacheReadTokens);
+  const cacheWrite = tokenCount(usage.cacheCreationInputTokens ?? usage.cacheCreationTokens);
+  const cacheWriteExtended = tokenCount(usage.cacheCreationExtendedInputTokens ?? usage.cacheCreationExtendedTokens);
+  // Anthropic's prompt tokens leave the cache out, so a report of its with no inclusive total is completed with them.
+  const inclusive = Math.max(
+    prompt,
+    usage.inclusiveInputTokens === undefined && providerId === 'anthropic' ? prompt + cacheRead + cacheWrite : tokenCount(usage.inclusiveInputTokens),
+  );
+  const read = Math.min(cacheRead, inclusive);
+  const write = Math.min(cacheWrite, inclusive - read);
+  const writeExtended = Math.min(cacheWriteExtended, write);
+  const writeDefault = write - writeExtended;
+  const card: ModelPriceTier = price.longContext && inclusive > price.longContext.thresholdTokens ? price.longContext : price;
+  const readRate = card.cacheReadPerMTokUSD ?? card.inputPerMTokUSD;
+  const extendedWriteRate = Math.max(card.inputPerMTokUSD, card.cacheWritePerMTokUSD ?? 0, card.automaticCacheWritePerMTokUSD ?? 0);
+  // A card that names no default-lifetime rate (a host row with one write rate) prices every write at the one it has.
+  const defaultWriteRate = Math.max(
+    card.inputPerMTokUSD,
+    card.defaultCacheWritePerMTokUSD ?? card.automaticCacheWritePerMTokUSD ?? card.cacheWritePerMTokUSD ?? 0,
+  );
+  return (
+    ((inclusive - read - write) / 1000) * perThousand(card.inputPerMTokUSD) +
+    (read > 0 ? (read / 1000) * perThousand(readRate) : 0) +
+    (writeDefault > 0 ? (writeDefault / 1000) * perThousand(defaultWriteRate) : 0) +
+    (writeExtended > 0 ? (writeExtended / 1000) * perThousand(extendedWriteRate) : 0) +
+    ((usage.completionTokens ?? 0) / 1000) * perThousand(card.outputPerMTokUSD)
+  );
 }
 
