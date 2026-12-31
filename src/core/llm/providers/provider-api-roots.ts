@@ -40,6 +40,9 @@
  * call with no base URL (OPPER_DEFAULT_BASE_URL in OpperProvider.ts) and under
  * which Opper's API reference serves its OpenAI-compatible chat, embeddings
  * and models routes (https://api.opper.ai/v3/openapi.yaml, read 2026-12-02).
+ * Voight's root is https://gateway.voight.xyz/v1, where agentos sends a Voight
+ * call with no base URL (VOIGHT_DEFAULT_BASE_URL in VoightProvider.ts;
+ * https://docs.voight.xyz/gateway/quickstart, read 2026-12-31).
  */
 const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
   openai: [
@@ -49,6 +52,7 @@ const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
   minimax: ['https://api.minimax.io/v1', 'https://api.minimax.cn/v1', 'https://api.minimaxi.com/v1'],
   anthropic: ['https://api.anthropic.com'],
   opper: ['https://api.opper.ai/v3/compat'],
+  voight: ['https://gateway.voight.xyz/v1'],
 };
 
 /**

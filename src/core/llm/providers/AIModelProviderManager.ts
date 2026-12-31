@@ -67,10 +67,11 @@ export interface AIModelProviderManagerConfig {
 
 /**
  * Gateways whose API takes a `vendor/model` id and sends it to that vendor's endpoint through the gateway (Opper's
- * `/v3/compat` reads `anthropic/claude-sonnet-4-6` as an endpoint pin). When one is the default provider, a
- * model-only lookup of such an id resolves to it before the vendor's own provider.
+ * `/v3/compat` reads `anthropic/claude-sonnet-4-6` as an endpoint pin), or names every model that way (Voight's
+ * `openai/gpt-oss-20b`). When one is the default provider, a model-only lookup of such an id resolves to it before the
+ * vendor's own provider.
  */
-const VENDOR_PINNING_GATEWAYS: ReadonlySet<string> = new Set(['opper']);
+const VENDOR_PINNING_GATEWAYS: ReadonlySet<string> = new Set(['opper', 'voight']);
 
 /**
  * @class AIModelProviderManager
@@ -325,7 +326,7 @@ export class AIModelProviderManager {
 
   /**
    * The default provider, for a `vendor/model` id, when the default is a gateway that reads such an id as a pin to
-   * that vendor's endpoint ({@link VENDOR_PINNING_GATEWAYS}, Opper). A namespaced id then goes through the gateway,
+   * that vendor's endpoint ({@link VENDOR_PINNING_GATEWAYS}, Opper and Voight). A namespaced id then goes through the gateway,
    * never to the vendor's own provider and its key.
    *
    * @param modelId - The model id.
@@ -343,7 +344,7 @@ export class AIModelProviderManager {
    * The provider a model id alone resolves to.
    *
    * 1. A `vendor/model` id goes to the default provider when the default is a gateway that pins a vendor's endpoint
-   *    by such an id ({@link VENDOR_PINNING_GATEWAYS}, Opper), before any catalog: with Opper the default,
+   *    by such an id ({@link VENDOR_PINNING_GATEWAYS}, Opper and Voight), before any catalog: with Opper the default,
    *    `anthropic/claude-sonnet-4-6` goes to Opper and never to Anthropic's provider with its key, and
    *    `openai/gpt-6-luna` goes to Opper though OpenRouter's catalog lists it. GMI routes such an id the same way.
    * 2. An id several catalogs list goes to the default provider when the default lists it (OpenAI and Opper both

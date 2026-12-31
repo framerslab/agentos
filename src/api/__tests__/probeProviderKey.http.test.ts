@@ -690,6 +690,15 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     expect(outside).toEqual([]);
   });
 
+  it('refuses a Voight base URL that would carry the key unencrypted, before any request', async () => {
+    const refusal = await rejectionOf(api.probeProviderKey({ provider: 'voight', apiKey: KEY, baseUrl: 'http://gateway.example/v1' }));
+
+    expect(refusal.message).toMatch(/must use https/);
+    expect(refusal.message).not.toContain(KEY);
+    expect(received).toHaveLength(0);
+    expect(outside).toEqual([]);
+  });
+
   it("probes a LiteLLM proxy with the first chat model it lists, at the proxy's address", async () => {
     routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'text-embedding-3-small' }, { id: 'gpt-4o-mini' }] });
     routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });

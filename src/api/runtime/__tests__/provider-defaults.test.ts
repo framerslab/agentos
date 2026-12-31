@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 
 const hoisted = vi.hoisted(() => ({
   spawnSync: vi.fn((_cmd: string, _args?: string[]) => ({ status: 1 })),
@@ -58,6 +58,11 @@ describe('PROVIDER_DEFAULTS', () => {
 
 describe('autoDetectProvider', () => {
   const origEnv = { ...process.env };
+
+  // A key the shell running the tests exports would be detected where a case expects none.
+  beforeEach(() => {
+    delete process.env.VOIGHT_API_KEY;
+  });
 
   afterEach(() => {
     hoisted.spawnSync.mockReset();
@@ -224,18 +229,15 @@ describe('autoDetectProvider', () => {
     }
   });
 
-  it('detects voight from VOIGHT_API_KEY after every other API key, ahead of the CLIs and Ollama', () => {
+  it('detects voight from VOIGHT_API_KEY after every other text runtime, the CLIs and Ollama included', () => {
     const otherKeys = [...API_KEYS_BEFORE_MINIMAX, 'MINIMAX_API_KEY', 'OPPER_API_KEY'];
     for (const key of otherKeys) delete process.env[key];
+    delete process.env.OLLAMA_BASE_URL;
+    hoisted.spawnSync.mockReturnValue({ status: 1 });
     process.env.VOIGHT_API_KEY = 'voight-test';
-    process.env.OLLAMA_BASE_URL = 'http://localhost:11434';
-    // Both CLI binaries are on PATH.
-    hoisted.spawnSync.mockReturnValue({ status: 0 });
 
     expect(autoDetectProvider('text')).toBe('voight');
     expect(resolveModelOption({}, 'text')).toEqual({ providerId: 'voight', modelId: 'z-ai/glm-5.4' });
-    // Voight serves no embeddings, so they stay where they were.
-    expect(autoDetectProvider('embedding')).toBe('ollama');
 
     // Any other API key still comes first.
     for (const key of otherKeys) {
@@ -243,6 +245,14 @@ describe('autoDetectProvider', () => {
       expect(autoDetectProvider('text'), key).not.toBe('voight');
       delete process.env[key];
     }
+
+    // So do Ollama and the CLI binaries.
+    process.env.OLLAMA_BASE_URL = 'http://localhost:11434';
+    expect(autoDetectProvider('text')).toBe('ollama');
+    // Voight serves no embeddings, so they stay where they were.
+    expect(autoDetectProvider('embedding')).toBe('ollama');
+    hoisted.spawnSync.mockReturnValue({ status: 0 });
+    expect(autoDetectProvider('text')).toBe('claude-code-cli');
   });
 
   it('keeps MiniMax after the other image providers', () => {

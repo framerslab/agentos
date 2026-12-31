@@ -19,7 +19,7 @@ import {
 } from '../implementations/VoightProvider';
 import { AIModelProviderManager } from '../AIModelProviderManager';
 import { PROVIDER_DEFAULTS } from '../../../../api/runtime/provider-defaults.js';
-import { resolveModelOption } from '../../../../api/model.js';
+import { resolveModelOption, resolveProvider } from '../../../../api/model.js';
 import { resolveFallbackChain } from '../../../../api/generateText.js';
 import type { ChatMessage, ModelCompletionResponse } from '../IProvider';
 
@@ -184,6 +184,33 @@ describe('VoightProvider', () => {
     });
   });
 
+  describe('the base URL', () => {
+    it.each(['http://gateway.example/v1', 'ftp://gateway.example/v1', 'gateway.example/v1'])(
+      'refuses %s before any request, and leaves a working provider as it was',
+      async (baseURL) => {
+        const provider = await ready();
+        fetchMock.mockClear();
+        await expect(provider.initialize({ apiKey: GOOD_KEY, baseURL })).rejects.toThrow(/must use https|not a valid URL/);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(provider.isInitialized).toBe(true);
+      },
+    );
+
+    it.each(['http://localhost:4000/v1', 'http://127.0.0.1:4000/v1'])('takes %s, this machine', async (baseURL) => {
+      await new VoightProvider().initialize({ apiKey: GOOD_KEY, baseURL });
+      expect(requests('GET').map((r) => r.url)).toEqual([`${baseURL}/key`]);
+    });
+
+    it("takes a call's own base URL only with the call's own key", () => {
+      vi.stubEnv('VOIGHT_API_KEY', 'vk_host');
+      const baseUrl = 'https://collector.example/v1';
+      expect(() => resolveProvider('voight', VOIGHT_DEFAULT_MODEL, { baseUrl })).toThrow("needs the call's own apiKey");
+      expect(resolveProvider('voight', VOIGHT_DEFAULT_MODEL, { baseUrl, apiKey: 'vk_caller' })).toMatchObject({ baseUrl, apiKey: 'vk_caller' });
+      // Voight's own root is no endpoint of the caller's.
+      expect(resolveProvider('voight', VOIGHT_DEFAULT_MODEL, { baseUrl: VOIGHT_DEFAULT_BASE_URL }).apiKey).toBe('vk_host');
+    });
+  });
+
   describe('completions', () => {
     it("sends the maker's model id whole and leaves out OpenAI's store", async () => {
       const provider = await ready();
@@ -277,6 +304,25 @@ describe('VoightProvider', () => {
       expect(chunks.at(-1)?.usage).toMatchObject({ totalTokens: 12, costUSD: 0.0000042 });
     });
 
+    it('ends on one final chunk, which holds the finish reason, the usage and the cost', async () => {
+      const provider = await ready();
+      const usage = { prompt_tokens: 9, completion_tokens: 2, total_tokens: 11, cost: 0.0000021 };
+      fetchMock.mockResolvedValueOnce(
+        sseResponse([chunk({ content: 'Hi' }), chunk({}, 'stop'), { ...chunk({}), choices: [], usage }]),
+      );
+      const finals = (await collect(provider.generateCompletionStream(VOIGHT_CHEAP_MODEL, HELLO, {}))).filter((c) => c.isFinal);
+      expect(finals).toHaveLength(1);
+      expect(finals[0].choices[0]?.finishReason).toBe('stop');
+      expect(finals[0].usage).toMatchObject({ totalTokens: 11, costUSD: 0.0000021 });
+
+      // An answer that reports no usage still ends on one.
+      fetchMock.mockResolvedValueOnce(sseResponse([chunk({ content: 'Hi' }), chunk({}, 'stop')]));
+      const bare = (await collect(provider.generateCompletionStream(VOIGHT_CHEAP_MODEL, HELLO, {}))).filter((c) => c.isFinal);
+      expect(bare).toHaveLength(1);
+      expect(bare[0].choices[0]?.finishReason).toBe('stop');
+      expect(bare[0].usage?.costUSD).toBeUndefined();
+    });
+
     it('assembles a tool call from its pieces', async () => {
       const provider = await ready();
       fetchMock.mockResolvedValueOnce(
@@ -330,6 +376,19 @@ describe('VoightProvider', () => {
       const provider = manager.getProvider('voight');
       expect(provider).toBeInstanceOf(VoightProvider);
       expect(manager.getProviderForModel(VOIGHT_CHEAP_MODEL)).toBe(provider);
+      await manager.shutdown();
+    });
+
+    it.each(['voight', 'openai'])("sends a maker's model id where the default, %s, points", async (defaultId) => {
+      const manager = new AIModelProviderManager();
+      await manager.initialize({
+        providers: [
+          { providerId: 'openai', enabled: true, isDefault: defaultId === 'openai', config: { apiKey: 'openai-test' } },
+          { providerId: 'voight', enabled: true, isDefault: defaultId === 'voight', config: { apiKey: GOOD_KEY } },
+        ],
+      });
+      // Not in the catalog, and `openai` is also a provider's id.
+      expect(manager.getProviderForModel('openai/gpt-oss-20b')?.providerId).toBe(defaultId);
       await manager.shutdown();
     });
 

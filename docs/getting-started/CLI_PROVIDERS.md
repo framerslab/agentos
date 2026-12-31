@@ -130,10 +130,10 @@ When no provider is explicitly configured, AgentOS probes in this order:
 11. requesty       → REQUESTY_API_KEY
 12. minimax        → MINIMAX_API_KEY (text)
 13. opper          → OPPER_API_KEY
-14. voight         → VOIGHT_API_KEY
-15. claude-code-cli → `which claude` (PATH detection)
-16. gemini-cli     → `which gemini` (PATH detection)
-17. ollama         → OLLAMA_BASE_URL
+14. claude-code-cli → `which claude` (PATH detection)
+15. gemini-cli     → `which gemini` (PATH detection)
+16. ollama         → OLLAMA_BASE_URL
+17. voight         → VOIGHT_API_KEY
 ```
 
-API-key providers take priority (explicitly configured). CLI providers come next. Ollama is last (local/free). For an image, MiniMax comes after the other image providers.
+API-key providers take priority (explicitly configured). CLI providers come next, then Ollama (local/free). Voight comes after them. For an image, MiniMax comes after the other image providers.

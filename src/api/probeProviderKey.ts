@@ -35,7 +35,7 @@ import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/
 import { VENICE_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/VeniceProvider.js';
 import { BF16_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/BF16Provider.js';
 import { OPPER_DEFAULT_BASE_URL, refuseInsecureOpperBaseUrl } from '../core/llm/providers/implementations/OpperProvider.js';
-import { VOIGHT_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/VoightProvider.js';
+import { VOIGHT_DEFAULT_BASE_URL, refuseInsecureVoightBaseUrl } from '../core/llm/providers/implementations/VoightProvider.js';
 import { operationIdHeaderNamed, resolveOperationIdHeader } from '../core/llm/providers/implementations/operation-id.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { keyFingerprint } from '../core/providers/ApiKeyPool.js';
@@ -80,7 +80,7 @@ export interface ProbeProviderKeyOptions {
    * `https://api.groq.com/openai/v1`, `https://api.together.xyz/v1`, `https://api.mistral.ai/v1`, `https://api.x.ai/v1`,
    * `https://api.venice.ai/api/v1`, `https://api.bf16.ai/v1`, `https://api.minimax.io/v1`, `https://api.opper.ai/v3/compat`,
    * `https://gateway.voight.xyz/v1` are the defaults; LiteLLM's is `http://localhost:4000/v1`, the proxy's own default address, so name the proxy you run). An empty or
-   * whitespace-only string is unset. Opper's has to be https, or name this machine, as on its provider.
+   * whitespace-only string is unset. Opper's and Voight's have to be https, or name this machine, as on their providers.
    */
   baseUrl?: string;
   /** How long the probe waits for its answers, in milliseconds, a positive finite number. Default: 10 seconds. */
@@ -188,6 +188,12 @@ async function opperProbe(apiKey: string, options: KeyProbeOptions): Promise<Key
   return openAICompatibleProbe('opper', OPPER_DEFAULT_BASE_URL, true)(apiKey, options);
 }
 
+/** Voight's probe: the OpenAI-compatible one, once the base URL is one a Voight key may be sent to. */
+async function voightProbe(apiKey: string, options: KeyProbeOptions): Promise<KeyProbeAnswer> {
+  if (options.baseURL) refuseInsecureVoightBaseUrl(options.baseURL);
+  return openAICompatibleProbe('voight', VOIGHT_DEFAULT_BASE_URL)(apiKey, options);
+}
+
 /** One probe, by provider: a fresh provider instance, so no pool, configuration or environment key takes part. */
 const PROBES: Record<ProbeableKeyProvider, (apiKey: string, options: KeyProbeOptions) => Promise<KeyProbeAnswer>> = {
   anthropic: (apiKey, options) => new AnthropicProvider().probeApiKey(apiKey, options),
@@ -203,7 +209,7 @@ const PROBES: Record<ProbeableKeyProvider, (apiKey: string, options: KeyProbeOpt
   bf16: openAICompatibleProbe('bf16', BF16_DEFAULT_BASE_URL),
   minimax: openAICompatibleProbe('minimax', 'https://api.minimax.io/v1'),
   opper: opperProbe,
-  voight: openAICompatibleProbe('voight', VOIGHT_DEFAULT_BASE_URL),
+  voight: voightProbe,
   litellm: liteLLMProbe,
 };
 
@@ -263,7 +269,7 @@ function detailOf(state: ProviderKeyState, answer: KeyProbeAnswer, timeoutMs: nu
  * never throws for an answer; it throws before any request for a provider it has no probe for (`RangeError`), a
  * missing key or a comma-separated list (`TypeError`), a `timeoutMs` that is not a positive finite number
  * (`RangeError`), an `AGENTOS_OPERATION_ID_HEADER` those providers refuse as a header name (`RangeError`), and an Opper
- * `baseUrl` that is neither https nor on this machine (`Error`).
+ * or Voight `baseUrl` that is neither https nor on this machine (`Error`).
  *
  * @param options The provider, the key, and optionally the model, the base URL, the timeout and an abort signal.
  * @returns The state, a detail line without the key, the key's fingerprint, and the status, model and Retry-After

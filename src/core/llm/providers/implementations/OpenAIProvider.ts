@@ -1885,7 +1885,7 @@ export class OpenAIProvider implements IProvider {
       }
       // Pieces of a tool call are nothing a caller can use yet: a stream that fails after them alone still throws.
       if (mapped.responseTextDelta || mapped.refusalDelta) delivered = true;
-      if (streamReportedCost !== undefined && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
+      if ((streamReportedCost !== undefined || this.servedAs?.reportsCostInBody) && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
         if (pendingFinishChunk) {
           yield { ...pendingFinishChunk, isFinal: false };
         }

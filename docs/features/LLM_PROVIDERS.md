@@ -137,10 +137,10 @@ order and uses the first one found:
 11. `REQUESTY_API_KEY` → Requesty
 12. `MINIMAX_API_KEY` → MiniMax (text)
 13. `OPPER_API_KEY` → Opper
-14. `VOIGHT_API_KEY` → Voight
-15. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
-16. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
-17. `OLLAMA_BASE_URL` → Ollama
+14. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
+15. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
+16. `OLLAMA_BASE_URL` → Ollama
+17. `VOIGHT_API_KEY` → Voight
 
 An `OLLAMA_BASE_URL` that is empty or whitespace alone is unset, as the call reads it, so detection passes over Ollama.
 

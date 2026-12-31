@@ -42,6 +42,33 @@ export const VOIGHT_CHEAP_MODEL = 'qwen/qwen4-35b-a3b';
  */
 export const VOIGHT_KEY_CHECK_PATH = '/key';
 
+/** The hosts a Voight base URL may name over plain http: the machine itself, as a local proxy or test server is. */
+const VOIGHT_PLAIN_HTTP_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
+
+/**
+ * Refuses a Voight base URL the key would cross the network in the clear to: one that is not https, unless its host is
+ * this machine (`localhost` or `127.0.0.1`), and one that is not a URL. Every Voight request carries the key as a
+ * bearer token, so this runs before anything is sent: in {@link VoightProvider.initialize}, for the config's `baseURL`
+ * (which `VOIGHT_BASE_URL` fills), and in the key probe for the base URL its caller names.
+ *
+ * @param baseUrl The base URL a Voight request would go to.
+ * @throws {Error} Naming the URL's scheme, when it is not https and the host is not local, or when it does not parse.
+ */
+export function refuseInsecureVoightBaseUrl(baseUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error("The Voight base URL (VOIGHT_BASE_URL, or the config's baseURL) is not a valid URL.");
+  }
+  if (url.protocol === 'https:') return;
+  if (url.protocol === 'http:' && VOIGHT_PLAIN_HTTP_HOSTS.has(url.hostname.toLowerCase())) return;
+  throw new Error(
+    `The Voight base URL (VOIGHT_BASE_URL, or the config's baseURL) must use https; ${url.protocol}// is allowed only ` +
+      'for localhost or 127.0.0.1, since every request carries the Voight key.',
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -197,19 +224,23 @@ export class VoightProvider implements IProvider {
    *
    * @param {VoightProviderConfig} config - Voight-specific configuration.
    * @returns {Promise<void>}
-   * @throws {Error} If the API key is missing, or Voight refuses it.
+   * @throws {Error} If Voight refuses the key. Also if the key is missing, or the base URL is not https and names a
+   *   host other than this machine ({@link refuseInsecureVoightBaseUrl}); nothing is sent then, and the provider's
+   *   state is unchanged.
    */
   public async initialize(config: VoightProviderConfig): Promise<void> {
     if (!config.apiKey) {
       throw new Error('API key is required for VoightProvider. Set VOIGHT_API_KEY.');
     }
+    // An empty or whitespace-only base URL is unset.
+    const baseURL = config.baseURL?.trim() ? config.baseURL : VOIGHT_DEFAULT_BASE_URL;
+    refuseInsecureVoightBaseUrl(baseURL);
     const defaultModelId = config.defaultModelId ?? VOIGHT_DEFAULT_MODEL;
 
     try {
       await this.delegate.initialize({
         apiKey: config.apiKey,
-        // An empty or whitespace-only base URL is unset.
-        baseURL: config.baseURL?.trim() ? config.baseURL : VOIGHT_DEFAULT_BASE_URL,
+        baseURL,
         defaultModelId,
         requestTimeout: config.requestTimeout ?? 60000,
         // The strategy is always given, so the transport never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names
