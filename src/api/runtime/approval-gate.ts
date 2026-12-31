@@ -99,14 +99,31 @@ function isDecision(answer: unknown): answer is ApprovalDecision {
   return answer !== null && typeof answer === 'object' && typeof (answer as { approved?: unknown }).approved === 'boolean';
 }
 
-/** Asks the handler without a timer and rejects any answer that lacks a boolean `approved` field. */
+/** `from` as an object of its own. A spread alone would lose a field that a class defines as a getter. */
+function ownCopy<T extends object>(from: T, fields: readonly (keyof T)[]): T {
+  const copy = { ...from };
+  for (const field of fields) if (from[field] !== undefined) copy[field] = from[field];
+  return copy;
+}
+
+/** A decision with the same answer, which nobody else holds. Every `approvalDecided` callback is handed one. */
+export function copyDecision(decision: ApprovalDecision): ApprovalDecision {
+  const copy = ownCopy(decision, ['approved', 'reason', 'modifications']);
+  if (copy.modifications) copy.modifications = ownCopy(copy.modifications, ['toolArgs', 'output', 'instructions']);
+  return copy;
+}
+
+/**
+ * Asks the handler without a timer and rejects any answer that lacks a boolean `approved` field. The caller gets a copy
+ * read at once: a handler can give two callers the same object.
+ */
 export async function askApprover(
   hitlConfig: NonNullable<AgencyOptions['hitl']>,
   request: ApprovalRequest,
 ): Promise<ApprovalDecision> {
   const answer: unknown = await hitlConfig.handler!(request);
   if (!isDecision(answer)) throw new AgencyConfigError('HITL handler returned a malformed decision: approved must be a boolean');
-  return answer;
+  return copyDecision(answer);
 }
 
 /**
@@ -248,17 +265,12 @@ export function createApprovalGate(o: CreateApprovalGateOptions): ApprovalGateFn
     const late = stopped();
     if (late) return late;
     try {
-      // approvalDecided is handed the decision itself, so the gate reads what
-      // it acts on first: a callback that edits the object changes nothing.
-      const approved = decision.approved;
-      const reason = decision.reason;
-      const toolArgs = decision.modifications?.toolArgs;
-      safeCall('approvalDecided', o.on?.approvalDecided, decision);
-      if (!approved) return refusal(reason ?? 'rejected by the approval handler');
+      safeCall('approvalDecided', o.on?.approvalDecided, copyDecision(decision));
+      if (!decision.approved) return refusal(decision.reason ?? 'rejected by the approval handler');
       // Arguments are rewritten in onBeforeToolExecution, never by a decision:
       // an approval that names other arguments is refused, so the call never
       // runs with the ones the approver meant to replace.
-      if (toolArgs != null) return refusal(TOOL_ARGS_NOT_APPLIED);
+      if (decision.modifications?.toolArgs != null) return refusal(TOOL_ARGS_NOT_APPLIED);
       if (o.hitl.guardrailOverride !== false) {
         const { runPostApprovalGuardrails } = await import('../agency.js');
         // The import yields, and the guardrails fire their events as soon as

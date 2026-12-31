@@ -164,6 +164,13 @@ it('generate() rejects when the final approval webhook returns approved as text'
   }
 });
 
+it('keeps a refusal of the final text that approvalDecided edits', async () => {
+  const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.approved = true; });
+  const crew = team(async () => ({ approved: false, reason: 'Too vague' }), { approvalDecided });
+  await expect(crew.generate(PROMPT)).rejects.toThrow('Final output rejected by HITL: Too vague');
+  expect(approvalDecided).toHaveBeenCalledTimes(1);
+});
+
 describe('a beforeReturn approval with modifications.output', () => {
   it('a replacement the post-approval check blocks: generate() rejects as for a blocked final text', async () => {
     const handler = approve({ output: BLOCKED });

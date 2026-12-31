@@ -132,6 +132,8 @@ export async function evaluateCrossAgentGuardrails(
       (deadlineSignal) => guardrail.evaluateCrossAgentOutput!(deadlineSignal ? { ...payload, deadlineSignal } : payload),
       guardrail,
       toolCall ? 'tool_call' : 'output',
+      undefined,
+      Boolean(guardrail.canInterruptOthers),
     );
 
     if (!evaluation) {

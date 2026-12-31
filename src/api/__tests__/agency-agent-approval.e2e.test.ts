@@ -126,13 +126,14 @@ const STRATEGIES: Array<{ name: string; strategy: string; opsInput: string; run:
   { name: 'hierarchical', strategy: 'hierarchical', opsInput: TASK, run: generated },
 ];
 
-function team(strategy: string, handler: (r: ApprovalRequest) => Promise<ApprovalDecision>, on: Json): Team {
+function team(strategy: string, handler: (r: ApprovalRequest) => Promise<ApprovalDecision>, on: Json, extra: Json = {}): Team {
   return agency({
     provider: 'openai', model: 'gpt-4.1', apiKey: KEY,
     agents: { ops: { instructions: OPS }, writer: { instructions: 'You write the summary.' } },
     strategy,
     hitl: { approvals: { beforeAgent: ['ops'] }, handler },
     on,
+    ...extra,
   } as never) as unknown as Team;
 }
 
@@ -157,19 +158,75 @@ describe('a sequential agent that needs approval', () => {
   });
 
   it('skips the agent when approvalDecided edits a refusal', async () => {
-    const answer = { approved: false };
-    const approvalDecided = (decision: ApprovalDecision) => { decision.approved = true; };
-    await generated(team('sequential', async () => answer, { approvalDecided }));
-    expect(answer.approved).toBe(true);
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.approved = true; });
+    await generated(team('sequential', async () => ({ approved: false }), { approvalDecided }));
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
     expect(opsRequests()).toHaveLength(0);
   });
 
   it('sends the original input when approvalDecided adds instructions', async () => {
-    const answer: ApprovalDecision = { approved: true, modifications: {} };
-    const approvalDecided = (decision: ApprovalDecision) => { decision.modifications!.instructions = BENIGN; };
-    await generated(team('sequential', async () => answer, { approvalDecided }));
-    expect(answer.modifications?.instructions).toBe(BENIGN);
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.modifications!.instructions = BENIGN; });
+    await generated(team('sequential', async () => ({ approved: true, modifications: {} }), { approvalDecided }));
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
     expect(opsRequests().map(userText)).toEqual([PROMPT]);
+  });
+
+  it('reads instructions that a class defines as a getter', async () => {
+    class Edits { get instructions() { return BENIGN; } }
+    await generated(team('sequential', async () => ({ approved: true, modifications: new Edits() }), {}));
+    expect(opsRequests().map(userText)).toEqual([`${PROMPT}\n\n${MARKER}: ${BENIGN}`]);
+  });
+});
+
+describe('agents that wait for an approval together', () => {
+  const both = (handler: (r: ApprovalRequest) => Promise<ApprovalDecision>) => ({
+    hitl: { approvals: { beforeAgent: ['ops', 'writer'] }, handler },
+  });
+  const writerRequests = () => chatBodies().filter((b) => said(b).includes('You write the summary.'));
+
+  it('each have their own decision when the handler gives both the same object', async () => {
+    const answer: ApprovalDecision = { approved: true };
+    const handler = async () => answer;
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.approved = false; });
+    await generated(team('parallel', handler, { approvalDecided }, both(handler)));
+    expect(approvalDecided).toHaveBeenCalledTimes(2);
+    expect(opsRequests()).toHaveLength(1);
+    expect(writerRequests()).toHaveLength(1);
+  });
+
+  it('do not start once another of their graph tier has failed', async () => {
+    let allowWriter: (decision: ApprovalDecision) => void = () => undefined;
+    const handler = (request: ApprovalRequest) => new Promise<ApprovalDecision>((resolve) => {
+      if (request.agent === 'writer') allowWriter = resolve;
+      else resolve({ approved: 'yes' } as unknown as ApprovalDecision);
+    });
+    await expect(team('graph', handler, {}, both(handler)).generate(PROMPT)).rejects.toThrow(/malformed decision/);
+    allowWriter({ approved: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(writerRequests()).toHaveLength(0);
+  });
+});
+
+describe('an answer that is no decision', () => {
+  const ways: Array<[string, (crew: Team) => Promise<unknown>]> = [
+    ['generate()', (crew) => crew.generate(PROMPT)],
+    ['stream()', async (crew) => {
+      const streamed = crew.stream(PROMPT);
+      for await (const part of streamed.fullStream) void part;
+      return streamed.text;
+    }],
+  ];
+  const cases = ['sequential', 'parallel', 'debate', 'review-loop', 'graph', 'hierarchical', 'panel']
+    .flatMap((strategy) => ways.map(([way, run]) => [strategy, way, run] as const));
+
+  it.each(cases)('keeps the agent from running under %s with %s', async (strategy, _way, run) => {
+    const approvalDecided = vi.fn();
+    const handler = vi.fn(async () => ({ approved: 'yes' }) as unknown as ApprovalDecision);
+    const crew = team(strategy, handler, { approvalDecided }, strategy === 'panel' ? { chair: false, quorum: { minAgents: 1 } } : {});
+    await run(crew).catch(() => undefined);
+    expect(handler).toHaveBeenCalled();
+    expect(opsRequests()).toHaveLength(0);
+    expect(approvalDecided).not.toHaveBeenCalled();
   });
 });
 
@@ -289,17 +346,14 @@ describe('a beforeEmergent approval', () => {
   });
 
   it('keeps the refusal and its reason when approvalDecided edits them', async () => {
-    const answer = { approved: false, reason: 'Use the current roster.' };
     const emergentForge = vi.fn();
-    const hierarchy = specialistTeam(async () => answer, {
-      emergentForge,
-      approvalDecided(decision: ApprovalDecision) {
-        decision.approved = true;
-        decision.reason = 'Edited';
-      },
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => {
+      decision.approved = true;
+      decision.reason = 'Edited';
     });
+    const hierarchy = specialistTeam(async () => ({ approved: false, reason: 'Use the current roster.' }), { emergentForge, approvalDecided });
     await hierarchy.generate(PROMPT);
-    expect(answer.approved).toBe(true);
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
     expect(said(chatBodies().at(-1)!)).toContain('Use the current roster.');
     expect(emergentForge).not.toHaveBeenCalled();
   });

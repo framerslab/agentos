@@ -12,7 +12,7 @@
  * @see {@link compileStrategy} -- the dispatcher that selects and invokes strategy compilers.
  */
 import { agent as createAgent } from '../agent.js';
-import { askApprover } from '../approval-gate.js';
+import { askApprover, copyDecision } from '../approval-gate.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
 import { baseUrlIfSet, knownProviderPrefixOf, routedProviderOf } from '../../model.js';
 import type {
@@ -604,11 +604,6 @@ export async function checkBeforeAgentInput(
   return runBeforeAgentGate(name, context, agentCalls, agencyConfig, true, parts);
 }
 
-/** Keeps the gate's decision separate from the object passed to `approvalDecided`. */
-function snapshotDecision({ approved, reason, modifications }: ApprovalDecision): ApprovalDecision {
-  return { approved, reason, modifications: modifications && { ...modifications } };
-}
-
 /**
  * The `beforeAgent` gate both entry points share: asks the handler, then
  * runs the post-approval check over the input the agent receives, which
@@ -650,13 +645,12 @@ async function runBeforeAgentGate(
   // Fire the approvalRequested callback so event consumers (UI, logs)
   // can display the pending approval.
   agencyConfig.on?.approvalRequested?.(request);
-  const answer = await askApprover(hitl, request);
-  const decision = snapshotDecision(answer);
+  const decision = await askApprover(hitl, request);
+  agencyConfig.on?.approvalDecided?.(copyDecision(decision));
 
   // The input the agent receives: built once, read by the check below and
   // sent by the strategy, so the text checked is the text sent.
   const input = appliesInstructions ? withApprovalInstructions(context, decision) : context;
-  agencyConfig.on?.approvalDecided?.(answer);
 
   // --- Post-approval guardrail override ---
   // Even after HITL approves, run guardrails as a final safety net. With
@@ -749,9 +743,8 @@ export async function checkBeforeEmergentSpawn(
   };
 
   agencyConfig.on?.approvalRequested?.(request);
-  const answer = await askApprover(hitl, request);
-  const decision = snapshotDecision(answer);
-  agencyConfig.on?.approvalDecided?.(answer);
+  const decision = await askApprover(hitl, request);
+  agencyConfig.on?.approvalDecided?.(copyDecision(decision));
 
   return decision;
 }

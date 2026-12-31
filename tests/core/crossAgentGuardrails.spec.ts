@@ -359,11 +359,29 @@ describe('wrapWithCrossAgentGuardrails', () => {
     requiresExternalToolResult: true,
   };
 
-  it('flags a failed check when the guard cannot interrupt even with failClosed', async () => {
-    const results = await supervise({
-      config: { failClosed: true },
-      async evaluateCrossAgentOutput() { throw new Error('Check failed'); },
-    }, toolCall);
+  it('leaves the deadline signal of a check that answered in time alone', async () => {
+    let signal: AbortSignal | undefined;
+    await supervise({
+      config: { timeoutMs: 20 },
+      async evaluateCrossAgentOutput({ deadlineSignal }) { signal = deadlineSignal; return null; },
+    }, createFinalResponseChunk('Done'));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(signal?.aborted).toBe(false);
+  });
+
+  it('flags a failed check when the guard cannot interrupt even with failClosed, and logs it as open', async () => {
+    const lines: Array<Record<string, unknown>> = [];
+    setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { lines.push(JSON.parse(line)); } }));
+    let results: AgentOSResponse[];
+    try {
+      results = await supervise({
+        config: { failClosed: true },
+        async evaluateCrossAgentOutput() { throw new Error('Check failed'); },
+      }, toolCall);
+    } finally {
+      resetLoggerFactory();
+    }
+    expect(lines).toEqual([expect.objectContaining({ event: 'guardrail.failed', stage: 'tool_call', posture: 'open', cause: 'error' })]);
     expect(results).toMatchObject([toolCall]);
     expect(results[0].metadata?.crossAgentGuardrail.evaluations).toMatchObject([{
       action: GuardrailAction.FLAG, reasonCode: 'GUARDRAIL_ERROR',

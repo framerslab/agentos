@@ -128,10 +128,16 @@ function whenReaderLeaves(stop: AbortSignal | undefined): { left: Promise<typeof
 /** The stage a guard judges at, as the `guardrail.*` events name it. */
 type GuardrailEventStage = 'input' | 'output' | 'tool_call';
 
-/** One `guardrail.failed` line. `error` is absent for a timeout. */
-function failed(svc: IGuardrailService, stage: GuardrailEventStage, cause: 'error' | 'timeout', error?: unknown): void {
+/** One `guardrail.failed` line. `error` is absent for a timeout; `blocks` says whether the failure keeps the content back. */
+function failed(
+  svc: IGuardrailService,
+  stage: GuardrailEventStage,
+  cause: 'error' | 'timeout',
+  error?: unknown,
+  blocks = svc.config?.failClosed === true,
+): void {
   guardrailLog.warn('guardrail.failed', {
-    guardrailId: safeWord(svc.id), stage, posture: svc.config?.failClosed ? 'closed' : 'open', cause,
+    guardrailId: safeWord(svc.id), stage, posture: blocks ? 'closed' : 'open', cause,
     ...(cause === 'error' ? listedErrorFields(error) : {}),
   });
 }
@@ -149,6 +155,7 @@ function failed(svc: IGuardrailService, stage: GuardrailEventStage, cause: 'erro
  * @param stage - The stage the guard judges at
  * @param stop  - The stream's signal: an evaluation its leaving reader cut short is waited for no longer and decided
  *   the same way, and is no failure of the guard to report
+ * @param canBlock - `false` for a guard whose BLOCK the caller turns into a FLAG, so its failure is logged as `open`
  * @returns The evaluation result, a synthetic BLOCK, or `null`
  */
 export async function callWithTimeout(
@@ -156,9 +163,12 @@ export async function callWithTimeout(
   svc: IGuardrailService,
   stage: GuardrailEventStage,
   stop?: AbortSignal,
+  canBlock = true,
 ): Promise<GuardrailEvaluationResult | null> {
   const timeoutMs = svc.config?.timeoutMs;
   const failClosed = svc.config?.failClosed;
+  const blocks = failClosed === true && canBlock;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const reader = whenReaderLeaves(stop);
   const cutShort = (): GuardrailEvaluationResult | null =>
     failClosed ? guardrailErrorBlock('Guardrail evaluation was cut short', 'error', svc) : null;
@@ -179,21 +189,25 @@ export async function callWithTimeout(
       reader.left,
       new Promise<typeof GUARDRAIL_TIMEOUT>((resolve) => {
         // the timeout settles first: a guard that answers from an abort listener cannot win the race
-        setTimeout(() => { resolve(GUARDRAIL_TIMEOUT); deadline.abort(); }, timeoutMs);
+        timer = setTimeout(() => { resolve(GUARDRAIL_TIMEOUT); deadline.abort(); }, timeoutMs);
       }),
     ]);
 
-    if (result === READER_LEFT) return cutShort();
+    if (result === READER_LEFT) {
+      deadline.abort();
+      return cutShort();
+    }
     if (result === GUARDRAIL_TIMEOUT) {
-      if (!readerLeft(stop)) failed(svc, stage, 'timeout');
+      if (!readerLeft(stop)) failed(svc, stage, 'timeout', undefined, blocks);
       return failClosed ? guardrailErrorBlock('Guardrail evaluation timed out', 'timeout', svc) : null;
     }
 
     return result;
   } catch (error) {
-    if (!readerLeft(stop)) failed(svc, stage, 'error', error);
+    if (!readerLeft(stop)) failed(svc, stage, 'error', error, blocks);
     return failClosed ? guardrailErrorBlock('Guardrail evaluation threw an error', 'error', svc) : null;
   } finally {
+    clearTimeout(timer);
     reader.forget();
   }
 }

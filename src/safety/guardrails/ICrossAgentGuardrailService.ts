@@ -70,9 +70,9 @@ export interface CrossAgentOutputPayload {
   context: GuardrailContext;
 
   /**
-   * Aborted when the dispatcher stops waiting for this evaluation: the guard's deadline (`config.timeoutMs`, or the
-   * one a required guard's spec gives it) has passed and the dispatcher has already answered. A guard that calls a
-   * vendor starts no further request once it is aborted. Absent when the guard runs with no deadline.
+   * Aborted when the dispatcher stops waiting for this evaluation: the guard's deadline (`config.timeoutMs`) has
+   * passed and the dispatcher has already answered. A guard that calls a vendor starts no further request once it is
+   * aborted. Absent when the guard has no deadline.
    */
   deadlineSignal?: AbortSignal;
 }
@@ -154,7 +154,8 @@ export interface ICrossAgentGuardrailService extends IGuardrailService {
    *
    * When `true`:
    * - {@link GuardrailAction.BLOCK} terminates the observed agent's stream
-   * - {@link GuardrailAction.SANITIZE} rewrites text and blocks a tool call.
+   * - {@link GuardrailAction.SANITIZE} rewrites text, and keeps back a call the host would run
+   *   (`executionMode: 'external'`). One the agent's runtime runs itself is not stopped here.
    *
    * When `false` (default):
    * - Guardrail can only observe and log (FLAG action)

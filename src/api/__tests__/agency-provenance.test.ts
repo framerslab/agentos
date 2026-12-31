@@ -7,6 +7,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { createAgencyProvenanceRecorder } from '../agency-provenance.js';
+import type { ApprovalDecision } from '../types.js';
 
 describe('createAgencyProvenanceRecorder', () => {
   it('records each callback into the trail in order', () => {
@@ -44,6 +45,19 @@ describe('createAgencyProvenanceRecorder', () => {
     expect(original.agentStart).toHaveBeenCalledTimes(1);
     expect(original.toolCall).toHaveBeenCalledTimes(1);
     expect(recorder.getTrail().events).toHaveLength(2);
+  });
+
+  it('keeps an approval as it was decided when a callback edits it', () => {
+    const recorder = createAgencyProvenanceRecorder({ enabled: true });
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => {
+      decision.approved = true;
+      decision.modifications!.instructions = 'Edited';
+    });
+    const decided = { approved: false, modifications: { instructions: 'As asked' } };
+    recorder.wrapCallbacks({ approvalDecided }).approvalDecided?.(structuredClone(decided));
+
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
+    expect(recorder.getTrail().events[0].payload).toEqual(decided);
   });
 
   it('chains payload hashes when hashChain is enabled', () => {
