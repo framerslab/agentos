@@ -485,7 +485,7 @@ await pending.catch((error) => console.log(error.name)); // 'AbortError'
 
 ## Attempts
 
-When attempts remain, the OpenAI, Anthropic, Gemini and OpenRouter retry loops send the same request again after HTTP 408, 409, 429 or any status of 500 or higher, or when no answer arrives.
+A request goes out again while the call has attempts left and the answer was HTTP 408, 409, 429 or 500 and above, or none came. Any other answer ends the call at its first send. OpenAI, the providers that send through it, Anthropic, Gemini and OpenRouter follow this rule; a `streamText()` call on Anthropic or Gemini sends one request and leaves the next attempt to the fallback chain.
 
 ```ts
 import { generateText, type AttemptOutcome } from '@framers/agentos';

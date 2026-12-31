@@ -3541,7 +3541,6 @@ export class OpenAIProvider implements IProvider {
       // Set once the fetch has begun, so a request that got no answer is reported as sent, and one whose
       // body would not serialize is not.
       let sent = false;
-      let status: number | undefined;
       let retryAfter: number | null = null;
       let attemptStartedAt = Date.now();
       // A stop while an error body is read: the attempt is reported with the status that came, and nothing more is sent.
@@ -3570,7 +3569,7 @@ export class OpenAIProvider implements IProvider {
         let keyErrorData: OpenAIAPITypes.APIErrorResponse | undefined;
         let keyHops = 0;
         while (!response.ok && fromPool && this.keyPool && this.keyPool.size > 1 && this.keyPool.has(currentKey)) {
-          keyErrorData = await response.json().catch(() => ({}));
+          keyErrorData = ((await response.json().catch(() => null)) ?? {}) as OpenAIAPITypes.APIErrorResponse;
           const kind = classifyKeyFailure(response.status, JSON.stringify(keyErrorData));
           if (!kind) break;
           const serverRetryAfterMs = retryAfterMs(response.headers.get('retry-after'), undefined, this.config.keyPool?.maxRetryAfterMs);
@@ -3605,13 +3604,10 @@ export class OpenAIProvider implements IProvider {
         if (response.ok) report(attempt, response.status, true);
 
         if (!response.ok) {
-          // Keep the status even if reading the vendor's error fields fails.
-          status = response.status;
-          const errorData: OpenAIAPITypes.APIErrorResponse = keyErrorData ?? (await response.json().catch(() => ({})));
-          endUnread(response.status, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);
-          // Reported once its body is read, so the attempt carries the tokens the body says it billed; a body that
-          // parsed to null is still reported with its status.
-          report(attempt, response.status, false, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);
+          const errorData = keyErrorData ?? (((await response.json().catch(() => null)) ?? {}) as OpenAIAPITypes.APIErrorResponse);
+          endUnread(response.status, errorData.usage);
+          // Reported once its body is read, so the attempt carries the tokens the body says it billed.
+          report(attempt, response.status, false, errorData.usage);
           const errorMessage = errorData.error?.message || `HTTP error ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           const errorCode = errorData.error?.code;
@@ -3702,7 +3698,6 @@ export class OpenAIProvider implements IProvider {
         }
         if (error instanceof OpenAIProviderError) {
           if (error.code === 'ALL_KEYS_FAILED') throw ending(error);
-          status ??= error.httpStatus;
           lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new OpenAIProviderError(`Request timed out after ${effectiveTimeout}ms.`, 'REQUEST_TIMEOUT', undefined, undefined, undefined, error);
@@ -3716,6 +3711,7 @@ export class OpenAIProvider implements IProvider {
           );
         }
 
+        const status = lastError.httpStatus;
         if (last || (status !== undefined && !isResendableStatus(status))) break;
         const waitMs = retryAfter ?? computeRetryBackoffMs(attempt);
         log.warn('llm.retry', { provider: this.eventProvider, status: status ?? 0, attempt: attempt + 1,

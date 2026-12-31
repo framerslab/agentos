@@ -40,7 +40,7 @@ import { isEffortLevel, type EffortLevel } from '../model-effort.js';
 import { GPT_6_3_ASTRA_MODELS, isOpenAIReasoningModel, openAIReasoningRoom, openAiReasoningContextWindow } from './openaiModelFamilies.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../errors/errorCodes.js';
 import { stripGeminiOnlyParams } from '../openrouter-only-params';
-import { baseUrlCredentials, redactUrlSecrets } from '../url-secrets.js';
+import { baseUrlCredentials, maskStrings, redactUrlSecrets } from '../url-secrets.js';
 import { buildSchemaInstructionText, SCHEMA_INSTRUCTION_LEAD } from '../../../../api/runtime/structuredReply.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
 import { listedErrorFields, safePath, safeWord } from '../../../logging/events.js';
@@ -2348,23 +2348,16 @@ export class OpenRouterProvider implements IProvider {
 
   /**
    * A response body as kept in error details, with the configured keys
-   * masked: text directly, JSON values through their serialized form.
-   * Anything that does not serialize, such as a live stream whose `req`
-   * holds the Authorization header, is replaced by a placeholder.
+   * masked in every string of it. Anything that does not serialize, such as
+   * a live stream whose `req` holds the Authorization header, is replaced by
+   * a placeholder.
    *
    * @param data - The response body as axios returned it.
    * @returns A plain value that is safe to log or serialize.
    */
   private redactResponseData(data: unknown): unknown {
-    if (data === undefined || data === null) return data;
-    if (typeof data === 'string') return this.redactSecrets(data);
     if (isReadableStream(data)) return '[stream body not read]';
-    try {
-      const json = JSON.stringify(data);
-      return json === undefined ? undefined : JSON.parse(this.redactSecrets(json));
-    } catch {
-      return '[unserializable response body]';
-    }
+    return maskStrings(data, (text) => this.redactSecrets(text));
   }
 
   /**

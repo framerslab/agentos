@@ -4,12 +4,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { resetLoggerFactory, setLogger } from '../../../logging/loggerFactory.js';
 import type { ChatMessage, IProvider, ModelCompletionOptions } from '../IProvider';
 import { AnthropicProvider } from '../implementations/AnthropicProvider';
+import { BF16Provider } from '../implementations/BF16Provider';
 import { GeminiProvider } from '../implementations/GeminiProvider';
+import { GroqProvider } from '../implementations/GroqProvider';
+import { LiteLLMProvider } from '../implementations/LiteLLMProvider';
+import { MiniMaxProvider } from '../implementations/MiniMaxProvider';
 import { MistralProvider } from '../implementations/MistralProvider';
 import { OllamaProvider } from '../implementations/OllamaProvider';
 import { OpenAIProvider } from '../implementations/OpenAIProvider';
 import { OpenRouterProvider } from '../implementations/OpenRouterProvider';
+import { OpperProvider } from '../implementations/OpperProvider';
 import { RequestyProvider } from '../implementations/RequestyProvider';
+import { TogetherProvider } from '../implementations/TogetherProvider';
+import { VeniceProvider } from '../implementations/VeniceProvider';
+import { XAIProvider } from '../implementations/XAIProvider';
 import * as backoff from '../implementations/retry-backoff.js';
 import * as streamBody from '../stream-error-body.js';
 import { startProviderStub, type ProviderStub, type StubAnswer } from './helpers/providerStub';
@@ -181,16 +189,12 @@ describe.each(providers)('$name', (row) => {
             ? { isFinal: true, error: { code: 'NETWORK_ERROR' } }
             : { code: 'NETWORK_ERROR' });
         } else if (row.streamCompletions === false) {
-          // Anthropic's JSON mapper throws on the missing content array.
-          await result.toBeInstanceOf(Error);
+          await result.toMatchObject({ name: 'AnthropicProviderError', code: 'API_REQUEST_FAILED', message: reason, httpStatus: 422, details: errorBody });
         } else if (row.name === 'Gemini') {
           await result.toMatchObject({
             name: 'GeminiProviderError', code: 'API_REQUEST_FAILED', message: reason,
             httpStatus: 422, geminiErrorStatus: 'INVALID_ARGUMENT', details: errorBody,
           });
-        } else if (row.name === 'Ollama' && !stream) {
-          // Ollama's whole answer expects a string in the error field.
-          await result.toMatchObject({ code: 'API_REQUEST_FAILED' });
         } else {
           await result.toMatchObject(stream
             ? { isFinal: true, error: { message: reason } }
@@ -211,8 +215,11 @@ describe.each(providers)('$name', (row) => {
       }
 
       if (header) {
-        it('moves a 402 to the second key inside the first attempt', async () => {
-          stub.queue(route, failure(402), good);
+        it.each([
+          ['with a message', () => failure(402)],
+          ['whose body is JSON null', (): StubAnswer => ({ status: 402, json: null })],
+        ])('moves a 402 %s to the second key inside the first attempt', async (_what, refused) => {
+          stub.queue(route, refused(), good);
           await expect(ask({ maxAttempts: 1 }, true)).resolves.toBe('ok');
           const prefix = header === 'authorization' ? 'Bearer ' : '';
           expect(stub.sent(route).map((req) => req.headers[header])).toEqual([prefix + 'fixture-a', prefix + 'fixture-b']);
@@ -228,7 +235,7 @@ describe.each(providers)('$name', (row) => {
 
       it('stops on a 422 even when the error body is JSON null', async () => {
         stub.queue(route, { status: 422, json: null }, good);
-        await expect(ask()).rejects.toBeInstanceOf(Error);
+        await expect(ask()).rejects.toMatchObject({ httpStatus: 422 });
         expect(stub.sent(route)).toHaveLength(1);
         expect(backoff.waitForRetry).not.toHaveBeenCalled();
       });
@@ -290,6 +297,107 @@ describe.each(providers)('$name', (row) => {
   }
 });
 
+/** The other providers that send through OpenAI's loop: what a call asks of it has to get there. */
+describe.each<[string, () => IProvider]>([
+  ['Groq', () => new GroqProvider()],
+  ['Together', () => new TogetherProvider()],
+  ['xAI', () => new XAIProvider()],
+  ['Venice', () => new VeniceProvider()],
+  ['bf16.ai', () => new BF16Provider()],
+  ['Opper', () => new OpperProvider()],
+  ['LiteLLM', () => new LiteLLMProvider()],
+  ['MiniMax', () => new MiniMaxProvider()],
+])('%s', (_name, make) => {
+  const route = 'POST /chat/completions';
+  const onAttempt = vi.fn();
+  let provider: IProvider;
+  beforeEach(async () => {
+    onAttempt.mockClear();
+    provider = make();
+    await provider.initialize({ baseURL: stub.origin, apiKey: 'fixture-a' });
+  });
+  afterEach(() => provider.shutdown());
+
+  it('sends a 503 again and a 422 once, and reports each attempt', async () => {
+    stub.queue(route, { status: 503, json: errorBody }, chatWire.whole, { status: 422, json: errorBody }, chatWire.whole);
+    const answer = await provider.generateCompletion(model, messages, { onAttempt });
+    expect(answer.choices[0]?.message.content).toBe('ok');
+    await expect(provider.generateCompletion(model, messages, { onAttempt })).rejects.toMatchObject({ httpStatus: 422 });
+    expect(stub.sent(route)).toHaveLength(3);
+    expect(onAttempt.mock.calls.map(([outcome]) => [outcome.attempt, outcome.status])).toEqual([[1, 503], [2, 200], [1, 422]]);
+  });
+
+  it('sends once with maxAttempts 1, whole and streamed', async () => {
+    stub.queue(route, { status: 503, json: errorBody }, { status: 503, json: errorBody });
+    await expect(provider.generateCompletion(model, messages, { maxAttempts: 1 })).rejects.toMatchObject({ httpStatus: 503 });
+    await expect(provider.generateCompletionStream(model, messages, { maxAttempts: 1 }).next()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(stub.sent(route)).toHaveLength(2);
+  });
+});
+
+describe('a Gemini 200 without an answer', () => {
+  const route = `POST /models/${model}:generateContent`;
+  const usageMetadata = { promptTokenCount: 5, candidatesTokenCount: 0, totalTokenCount: 5 };
+  let provider: GeminiProvider;
+  beforeEach(async () => {
+    provider = new GeminiProvider();
+    await provider.initialize({ baseURL: stub.origin, apiKey: 'fixture-a', defaultModelId: model });
+  });
+  afterEach(() => provider.shutdown());
+
+  it('is the error it reports, with what the request billed and without the key, also beside an empty candidate', async () => {
+    stub.queue(route, { json: { error: { code: 503, message: 'fixture-a: no capacity', status: 'UNAVAILABLE' }, candidates: [{}], usageMetadata } });
+    const error = await provider.generateCompletion(model, messages, {}).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({
+      name: 'GeminiProviderError', httpStatus: 503, message: '[redacted]: no capacity', details: { usage: { promptTokens: 5 } },
+    });
+    expect(JSON.stringify(error)).not.toContain('fixture-a');
+  });
+
+  it('keeps a 401 from behind the gateway out of the status, which would be held against this key', async () => {
+    stub.queue(route, { json: { error: { code: 401, message: 'upstream key refused' } } });
+    const error = await provider.generateCompletion(model, messages, {}).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ message: 'In-body error 401: upstream key refused' });
+    expect((error as { httpStatus?: number }).httpStatus).toBeUndefined();
+  });
+
+  it('is a blocked prompt first when it names a block reason', async () => {
+    stub.queue(route, { json: { promptFeedback: { blockReason: 'PROHIBITED_CONTENT' }, error: { code: 400, message: 'Rejected' } } });
+    await expect(provider.generateCompletion(model, messages, {})).rejects.toMatchObject({ code: 'content_filter' });
+  });
+
+  it('fails the health check', async () => {
+    stub.queue(route, { json: { error: { code: 503, message: reason } } });
+    await expect(provider.checkHealth()).resolves.toMatchObject({ isHealthy: false, details: { message: reason } });
+  });
+});
+
+describe('an Anthropic error event', () => {
+  const event = (type: string): StubAnswer => ({ sse: [{ type: 'error', error: { type, message: reason } }] });
+  const start = async (apiKey: string): Promise<AnthropicProvider> => {
+    const provider = new AnthropicProvider();
+    await provider.initialize({ baseURL: stub.origin, apiKey, keyPool: { strategy: 'ordered' } });
+    return provider;
+  };
+
+  it.each(['billing_error', 'request_too_large'])('of type %s is not sent again, as its HTTP status is not', async (type) => {
+    const provider = await start('fixture-a');
+    stub.queue('POST /v1/messages', event(type), anthropicStream);
+    await expect(provider.generateCompletion(model, messages, {})).rejects.toMatchObject({ anthropicErrorType: type });
+    expect(stub.sent('POST /v1/messages')).toHaveLength(1);
+    await provider.shutdown();
+  });
+
+  it('for an unpaid account moves to the next key', async () => {
+    const provider = await start('fixture-a,fixture-b');
+    stub.queue('POST /v1/messages', event('billing_error'), anthropicStream);
+    const answer = await provider.generateCompletion(model, messages, {});
+    expect(answer.choices[0]?.message.content).toBe('ok');
+    expect(stub.sent('POST /v1/messages').map((request) => request.headers['x-api-key'])).toEqual(['fixture-a', 'fixture-b']);
+    await provider.shutdown();
+  });
+});
+
 it('keeps the usage of a failed Responses result when a 422 ends the call', async () => {
   const provider = new OpenAIProvider();
   const onAttempt = vi.fn();
@@ -336,6 +444,26 @@ describe('Ollama streamed HTTP errors', () => {
     expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('fixture-pass');
   });
 
+  it('names the request in its details and never holds the conversation', async () => {
+    const secret: ChatMessage[] = [{ role: 'user', content: 'what I told my doctor' }];
+    stub.queue('POST /api/chat', { status: 404, json: { error: reason } }, { status: 404, json: { error: reason } });
+    const streamed = await provider.generateCompletionStream(model, secret, {}).next().catch((error: unknown) => error);
+    const whole = await provider.generateCompletion(model, secret, {}).catch((error: unknown) => error);
+    for (const error of [streamed, whole]) {
+      expect(error).toMatchObject({ message: reason, details: { requestEndpoint: '/chat', modelId: model } });
+      expect(JSON.stringify(error)).not.toContain('doctor');
+    }
+  });
+
+  it('masks a key that JSON writes with escapes, and leaves the text around a pattern whole', async () => {
+    const awkward = new OllamaProvider();
+    await awkward.initialize({ baseURL: stub.origin, apiKey: 'fix"ture\\key' });
+    stub.queue('POST /api/chat', { status: 502, json: { error: 'Post "http://h/c?key=abc": EOF', sent: 'fix"ture\\key' } });
+    const error = await awkward.generateCompletionStream(model, messages, {}).next().catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ details: { responseData: { error: 'Post "http://h/c?key=[redacted]": EOF', sent: '[redacted]' } } });
+    await awkward.shutdown();
+  });
+
   it('masks a credential cut by the error body limit', async () => {
     const partial = 'user:fixture-pa';
     const start = '{"error":"';
@@ -358,5 +486,7 @@ describe('Ollama streamed HTTP errors', () => {
     const chunks = provider.generateCompletionStream(model, messages, { abortSignal: controller.signal });
     await expect(chunks.next()).resolves.toMatchObject({ value: { isFinal: true, error: { type: 'abort' } } });
     await expect(chunks.next()).resolves.toMatchObject({ done: true });
+    expect(streamBody.readErrorStream).toHaveBeenCalledTimes(1);
+    expect(stub.sent('POST /api/chat')).toHaveLength(1);
   });
 });

@@ -212,7 +212,7 @@ const writer = agent({
 ## Fallback Behavior
 
 AgentOS supports automatic fallback when a provider request fails on a
-retryable error: HTTP 401, 402, 403, 429, 500, 502, 503, 504 or 529, a
+retryable error: HTTP 401, 402, 403, 408, 409, 429 or 500 and above, a
 network failure or request timeout, a primary provider that cannot initialize
 (for example a revoked key that its model listing rejects), a request larger
 than the model's context window, or a content-policy refusal

@@ -37,7 +37,8 @@ import { GEMINI_FILTER_REASONS } from '../finish-reason.js';
 import { readSse } from '../sse.js';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForGemini } from '../openrouter-only-params';
-import { redactUrlSecrets } from '../url-secrets';
+import { inBodyErrorOf } from '../in-body-error.js';
+import { maskStrings, redactUrlSecrets } from '../url-secrets';
 import { GeminiProviderError } from '../errors/GeminiProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../providers/quotaErrors.js';
@@ -1410,13 +1411,15 @@ export class GeminiProvider implements IProvider {
   public async checkHealth(): Promise<{ isHealthy: boolean; details?: unknown }> {
     try {
       const model = this.defaultModelId || GEMINI_BILLING_PROBE_MODEL;
-      await this.makeApiRequest<GeminiResponse>(
+      const answer = await this.makeApiRequest<GeminiResponse>(
         `/models/${model}:generateContent`,
         {
           contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
           generationConfig: { maxOutputTokens: 1 },
         },
       );
+      const failed = this.errorInAnswer(answer);
+      if (failed) throw failed;
       return { isHealthy: true };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Health check failed';
@@ -1793,11 +1796,6 @@ export class GeminiProvider implements IProvider {
     apiResponse: GeminiResponse,
     modelId: string,
   ): ModelCompletionResponse {
-    // A 200 can carry the same error envelope as a stream event in place of an answer.
-    if (apiResponse.error && !apiResponse.candidates?.length) {
-      const { message, code, status } = apiResponse.error;
-      throw new GeminiProviderError(message || 'Gemini reported an error in its answer.', 'API_REQUEST_FAILED', code, status, apiResponse);
-    }
     const candidate = apiResponse.candidates?.[0];
     const parts = candidate?.content?.parts ?? [];
 
@@ -1845,7 +1843,8 @@ export class GeminiProvider implements IProvider {
         candidate?.finishReason ?? null,
         apiResponse.usageMetadata ? usage : undefined,
       );
-      if (blocked) throw blocked;
+      const failed = blocked ?? this.errorInAnswer(apiResponse, apiResponse.usageMetadata ? usage : undefined);
+      if (failed) throw failed;
     }
 
     const choice: ModelCompletionChoice = {
@@ -1867,6 +1866,21 @@ export class GeminiProvider implements IProvider {
       choices: [choice],
       usage,
     };
+  }
+
+  /**
+   * The error a 200 without an answer reports in its body, as an event of a stream can; undefined when it reports
+   * none. The usage Gemini reported goes on `details.usage`, as on {@link contentFilterBlock}'s error.
+   */
+  private errorInAnswer(apiResponse: GeminiResponse, usage?: ModelUsage): GeminiProviderError | undefined {
+    const failure = inBodyErrorOf(apiResponse);
+    if (!failure) return undefined;
+    const keys = [this.config.apiKey, ...this.config.apiKey.split(',').map((key) => key.trim())];
+    const mask = (text: string): string => redactUrlSecrets(text, this.config.baseURL, keys);
+    return new GeminiProviderError(mask(failure.message), 'API_REQUEST_FAILED', failure.status, apiResponse.error?.status, {
+      error: maskStrings(failure.raw, mask),
+      ...(usage ? { usage } : {}),
+    });
   }
 
   /**
@@ -2157,7 +2171,7 @@ export class GeminiProvider implements IProvider {
     const url = `${this.config.baseURL}${endpoint}`;
     const attempts = resolveAttemptCount(maxAttempts, this.config.maxRetries!);
 
-    let lastError: Error = new GeminiProviderError(
+    let lastError = new GeminiProviderError(
       'Request failed after all retries.',
       'MAX_RETRIES_REACHED',
     );
@@ -2185,7 +2199,6 @@ export class GeminiProvider implements IProvider {
       const attemptStartedAt = Date.now();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
-      let status: number | undefined;
       let retryAfter: number | null = null;
       // A key hop re-sends within the same attempt, so the count stays.
       if (tally) tally.sent = attempt + 1;
@@ -2201,9 +2214,7 @@ export class GeminiProvider implements IProvider {
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-          // Keep the status even if reading the vendor's error fields fails.
-          status = response.status;
-          const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
+          const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<GeminiAPIError>;
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorStatus = errorData.error?.status;
 
@@ -2265,7 +2276,6 @@ export class GeminiProvider implements IProvider {
         }
         if (error instanceof GeminiProviderError) {
           if (error.code === 'ALL_KEYS_FAILED') throw error;
-          status ??= error.httpStatus;
           lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new GeminiProviderError(
@@ -2281,6 +2291,7 @@ export class GeminiProvider implements IProvider {
           );
         }
 
+        const status = lastError.httpStatus;
         if (attempt === attempts - 1 || (status !== undefined && !isResendableStatus(status))) break;
         const waitMs = retryAfter ?? computeRetryBackoffMs(attempt);
         log.warn('llm.retry', { provider: 'gemini', status: status ?? 0, attempt: attempt + 1, waitMs: Math.round(waitMs) });
@@ -2341,7 +2352,7 @@ export class GeminiProvider implements IProvider {
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
+        const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<GeminiAPIError>;
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         // A key-scoped failure takes the key out; the stream's hop loop reads the kind and what is left of the pool
         // on the error's details to move to the next usable key before any event reaches the caller.

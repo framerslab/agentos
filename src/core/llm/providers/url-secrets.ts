@@ -66,6 +66,30 @@ export function redactUrlSecrets(
     .replace(/(\/\/)[^/\s@"')]+@/g, '$1[redacted]@');
 }
 
+/**
+ * A plain JSON copy of `value` with every string in it, property names included, passed through `mask`. The strings are
+ * masked as they read, not as JSON writes them: an escape (`\"`, `\\`) would hide a secret from a literal match, and
+ * a pattern could take half of one along.
+ *
+ * @param value A response body, or anything else an error keeps in its details.
+ * @param mask What masks one text, such as {@link redactUrlSecrets} with a provider's own secrets.
+ * @returns The copy, or a placeholder for a value JSON cannot write, such as one that refers to itself.
+ */
+export function maskStrings(value: unknown, mask: (text: string) => string): unknown {
+  const masked = (node: unknown): unknown => {
+    if (typeof node === 'string') return mask(node);
+    if (Array.isArray(node)) return node.map(masked);
+    if (node === null || typeof node !== 'object') return node;
+    return Object.fromEntries(Object.entries(node).map(([name, child]) => [mask(name), masked(child)]));
+  };
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? undefined : masked(JSON.parse(json));
+  } catch {
+    return '[unserializable response body]';
+  }
+}
+
 /** Options for {@link redactUrlForExport}. */
 export interface RedactUrlForExportOptions {
   /** The URL is a webhook URL (by its property's name): keep the origin, replace the path and the query. */

@@ -75,6 +75,7 @@ import { computeRetryBackoffMs, isResendableStatus, resolveAttemptCount, waitFor
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
 import { recordCacheUsage } from './cacheLeakDetector.js';
 import { resolveCacheCapabilities } from '../model-cache-capabilities.js';
+import { inBodyErrorOf } from '../in-body-error.js';
 import { redactUrlSecrets } from '../url-secrets';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
@@ -219,6 +220,7 @@ export interface AnthropicProviderConfig {
 function keyFailureOfStreamError(type: string | undefined, message: string): KeyFailureKind | null {
   if (type === 'authentication_error' || type === 'permission_error') return 'auth';
   if (type === 'rate_limit_error') return 'quota';
+  if (type === 'billing_error') return 'billing';
   if (type === 'invalid_request_error' && message.toLowerCase().startsWith('your credit balance is too low')) return 'billing';
   return null;
 }
@@ -1148,7 +1150,7 @@ export class AnthropicProvider implements IProvider {
       }
       // A key hop re-sends within the same attempt, so the count stays.
       tally.sent = attempt + 1;
-      const attemptInfo: { apiKey?: string; startedAt?: number; timedOut?: boolean; errorStatus?: number } = {};
+      const attemptInfo: { apiKey?: string; startedAt?: number; timedOut?: boolean } = {};
       try {
         const stream = await this.makeStreamRequest(
           '/v1/messages',
@@ -1210,8 +1212,8 @@ export class AnthropicProvider implements IProvider {
             throw this.allKeysFailedError(lastError.message, lastError.httpStatus, lastError.anthropicErrorType);
           }
         }
-        const status = lastError.httpStatus ?? attemptInfo.errorStatus;
-        if (!this.isRetryableStreamError(lastError, status) || attempt === attempts - 1) {
+        const status = lastError.httpStatus;
+        if (!this.isRetryableStreamError(lastError) || attempt === attempts - 1) {
           throw this.completionRequestError(lastError, attemptInfo.timedOut);
         }
         // A timeout or conflict uses the usual backoff. Other HTTP retries keep the server's delay.
@@ -1257,14 +1259,16 @@ export class AnthropicProvider implements IProvider {
    * stream has no status, so its Anthropic error type decides instead.
    * @private
    */
-  private isRetryableStreamError(error: AnthropicProviderError, status = error.httpStatus): boolean {
+  private isRetryableStreamError(error: AnthropicProviderError): boolean {
     if (error.code === 'ALL_KEYS_FAILED') return false;
-    if (status !== undefined) return isResendableStatus(status);
+    if (error.httpStatus !== undefined) return isResendableStatus(error.httpStatus);
     const terminalTypes = new Set([
       'invalid_request_error',
       'authentication_error',
+      'billing_error',
       'permission_error',
       'not_found_error',
+      'request_too_large',
     ]);
     if (error.anthropicErrorType && terminalTypes.has(error.anthropicErrorType)) {
       return false;
@@ -3624,6 +3628,12 @@ export class AnthropicProvider implements IProvider {
   ): ModelCompletionResponse {
     const pricedModelId = apiResponse.model || requestedModelId || '';
 
+    // A 200 can hold an error in place of a message, as an event of a stream can.
+    const failure = Array.isArray(apiResponse.content) ? undefined : inBodyErrorOf(apiResponse);
+    if (failure) {
+      throw new AnthropicProviderError(failure.message, 'API_REQUEST_FAILED', failure.status, failure.type, { error: failure.raw });
+    }
+
     // Collect text content
     const textParts = apiResponse.content
       .filter(block => block.type === 'text' && block.text)
@@ -4050,7 +4060,7 @@ export class AnthropicProvider implements IProvider {
         ? requestTimeoutOverride
         : this.config.requestTimeout!;
 
-    let lastError: Error = new AnthropicProviderError(
+    let lastError = new AnthropicProviderError(
       'Request failed after all retries.',
       'MAX_RETRIES_REACHED',
     );
@@ -4076,7 +4086,6 @@ export class AnthropicProvider implements IProvider {
       const headers = this.buildHeaders(apiKey);
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), effRequestTimeout);
-      let status: number | undefined;
       let retryAfter: number | null = null;
 
       try {
@@ -4108,9 +4117,7 @@ export class AnthropicProvider implements IProvider {
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-          // Keep the status even if reading the vendor's error fields fails.
-          status = response.status;
-          const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
+          const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<AnthropicAPIError>;
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           this.logStrictSchemaRejection(body, response.status, errorMessage);
@@ -4189,7 +4196,6 @@ export class AnthropicProvider implements IProvider {
         }
         if (error instanceof AnthropicProviderError) {
           if (error.code === 'ALL_KEYS_FAILED') throw error;
-          status ??= error.httpStatus;
           lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new AnthropicProviderError(
@@ -4209,6 +4215,7 @@ export class AnthropicProvider implements IProvider {
           );
         }
 
+        const status = lastError.httpStatus;
         if (attempt === attempts - 1 || (status !== undefined && !isResendableStatus(status))) break;
         const waitMs = retryAfter ?? computeRetryBackoffMs(attempt);
         log.warn('llm.retry', { provider: 'anthropic', status: status ?? 0, attempt: attempt + 1, waitMs: Math.round(waitMs) });
@@ -4226,7 +4233,7 @@ export class AnthropicProvider implements IProvider {
    * @param {number} [requestTimeoutOverride] - Per-call connection timeout in ms, over the configured default.
    * @param {AbortSignal} [abortSignal] - Caller's signal. It aborts the request in flight, the
    *   returned body's reads included.
-   * @param [attemptOut] - Records the key, start time, timeout and any HTTP error status for this attempt.
+   * @param [attemptOut] - Filled with the key this attempt drew and when it started.
    * @param [operationHeaders] - The call's operation id header ({@link operationIdHeaders}), made once by the caller
    *   so every attempt of the call sends the same value.
    * @returns {Promise<ReadableStream<Uint8Array>>} The response body stream.
@@ -4239,7 +4246,7 @@ export class AnthropicProvider implements IProvider {
     body: Record<string, unknown>,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
-    attemptOut?: { apiKey?: string; startedAt?: number; timedOut?: boolean; errorStatus?: number },
+    attemptOut?: { apiKey?: string; startedAt?: number; timedOut?: boolean },
     operationHeaders: Record<string, string> = {},
   ): Promise<ReadableStream<Uint8Array>> {
     const url = `${this.config.baseURL}${endpoint}`;
@@ -4300,8 +4307,7 @@ export class AnthropicProvider implements IProvider {
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        if (attemptOut) attemptOut.errorStatus = response.status;
-        const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
+        const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<AnthropicAPIError>;
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         this.logStrictSchemaRejection(body, response.status, errorMessage);
         // A key-scoped failure takes this key out so the next stream or
