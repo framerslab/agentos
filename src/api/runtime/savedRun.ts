@@ -32,7 +32,8 @@ export async function loadRun(store: ICheckpointStore, id: string): Promise<Load
   const { runId, graphId, timestamp, state: { input } } = checkpoint;
   const record = agencyRunOf(checkpoint) as AgencyRunRecord | undefined;
   const unreadable = new AgencyConfigError(`agency(): checkpoint "${id}" holds no agency() run that this version can read`);
-  if (record?.v !== 1) throw unreadable;
+  // Every later save is stamped after this one, so it has to be a time.
+  if (record?.v !== 1 || !Number.isSafeInteger(timestamp)) throw unreadable;
   if (!latest && (await store.latest(runId))?.id !== checkpoint.id) {
     throw new AgencyConfigError(`agency(): checkpoint "${id}" is not the newest of run "${runId}"; resume the run by its id, or fork the checkpoint to run its later seats again`);
   }
@@ -172,8 +173,9 @@ export function openRun(
           }
           const saved = savedCall(call);
           seats.push(saved);
-          await writePass(nextSeat);
+          // Counted before the write: a store that refuses the save still leaves a seat that was paid for.
           unbilled.push(saved.usage);
+          await writePass(nextSeat);
           return true;
         },
         /** A run ending with skips must resume at finalization even if the handler then throws. */

@@ -1171,7 +1171,8 @@ describe.each(modes)('store writes under %s', mode => {
     const t = team({ hitl: { approvals: beforeReturn, handler: async () => { approvals++; return { approved: true }; } } });
     await expect(run(t, mode)).rejects.toBe(error);
     expect((await store.latest(runId))!.nodeId).toBe(node === 'b' ? 'a' : 'c');
-    expect(await t.usage()).toMatchObject({ totalTokens: node === 'b' ? 7 : 21 });
+    // Seat b answered and was paid for, though its save was refused.
+    expect(await t.usage()).toMatchObject({ totalTokens: node === 'b' ? 14 : 21 });
     expect(approvals).toBe(node === 'b' ? 0 : 1);
     fail = false;
     await t.resume(runId);
