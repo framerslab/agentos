@@ -596,11 +596,13 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
       workerPoolSize: 2,
     });
 
-    // Slot 0 becomes ready while Slot 1 stays cold/loading; releasing the provider triggers idle close.
+    // Slot 0 becomes ready while Slot 1 stays cold/loading; while users > 0, Slot 1 must stay ref'd so allReady() keeps the event loop alive!
     const init = poolProvider.initialize();
     await vi.waitFor(() => expect(children).toHaveLength(2));
     children[0].emit('message', { kind: 'ready' });
     await init;
+    expect(children[0].unref).toHaveBeenCalled();
+    expect(children[1].unref).not.toHaveBeenCalled();
 
     const allReadyPromise = poolProvider.allReady();
     const allReadyOutcome = allReadyPromise.then(
@@ -609,6 +611,8 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
     );
 
     const disposePromise = poolProvider.dispose();
+    // Once all providers release the pool (users === 0), starting Slot 1 is unref'd during the idle grace.
+    expect(children[1].unref).toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1_050);
     for (const c of children) {
       c.exitCode = 0;

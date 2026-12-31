@@ -193,6 +193,8 @@ export class LocalRerankWorkerClient {
     for (const slot of this.slots) {
       if (slot.warm && slot.worker) continue;
       if (slot.startup) {
+        slot.worker?.ref?.();
+        slot.worker?.channel?.ref?.();
         startups.push(slot.startup);
       } else if (now >= slot.backoffUntil) {
         const p = this.ensureSlotStarted(slot);
@@ -235,6 +237,8 @@ export class LocalRerankWorkerClient {
     for (const slot of this.slots) {
       if (slot.warm && slot.worker) continue;
       if (slot.startup) {
+        slot.worker?.ref?.();
+        slot.worker?.channel?.ref?.();
         startups.push(slot.startup);
       } else if (now >= slot.backoffUntil) {
         const p = this.ensureSlotStarted(slot);
@@ -356,7 +360,10 @@ export class LocalRerankWorkerClient {
     (slot.worker?.stderr as Socket | null)?.unref?.();
   }
 
-  private terminateWorkerProcess(worker: ChildProcess | undefined): Promise<void> {
+  private terminateWorkerProcess(
+    worker: ChildProcess | undefined,
+    keepLoopAlive = false,
+  ): Promise<void> {
     if (!worker?.pid || worker.exitCode !== null || worker.signalCode !== null) {
       return Promise.resolve();
     }
@@ -376,11 +383,17 @@ export class LocalRerankWorkerClient {
         }
         done();
       }, WORKER_SHUTDOWN_GRACE_MS);
-      grace.unref?.();
+      if (!keepLoopAlive) {
+        grace.unref?.();
+      }
       worker.once('exit', done);
       if (worker.exitCode !== null || worker.signalCode !== null) {
         done();
         return;
+      }
+      if (keepLoopAlive) {
+        worker.ref?.();
+        worker.channel?.ref?.();
       }
       if (worker.connected) {
         worker.send('dispose', (error) => {
@@ -399,9 +412,11 @@ export class LocalRerankWorkerClient {
           // Already exited.
         }
       }
-      worker.unref?.();
-      worker.channel?.unref?.();
-      (worker.stderr as Socket | null)?.unref?.();
+      if (!keepLoopAlive) {
+        worker.unref?.();
+        worker.channel?.unref?.();
+        (worker.stderr as Socket | null)?.unref?.();
+      }
     });
   }
 
@@ -929,7 +944,7 @@ export class LocalRerankWorkerClient {
   private checkIdle(): void {
     if (this.hasUnsettledActiveSlot()) return;
     for (const slot of this.slots) {
-      if (slot.worker && (!slot.active || slot.active.request.settled)) {
+      if (slot.warm && slot.worker && (!slot.active || slot.active.request.settled)) {
         this.unrefSlot(slot);
       }
     }
@@ -940,6 +955,11 @@ export class LocalRerankWorkerClient {
     if (this.activeSlotCount() > 0) {
       this.close();
       return;
+    }
+    for (const slot of this.slots) {
+      if (slot.worker) {
+        this.unrefSlot(slot);
+      }
     }
     if (this.idleTimer) return;
     if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
@@ -983,7 +1003,7 @@ export class LocalRerankWorkerClient {
       slot.worker = undefined;
       slot.startup = undefined;
       if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
-        exitPromises.push(this.terminateWorkerProcess(worker));
+        exitPromises.push(this.terminateWorkerProcess(worker, true));
       }
     }
 
