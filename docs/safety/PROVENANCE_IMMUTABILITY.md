@@ -26,11 +26,13 @@ Use this for development or agents that humans/programs are expected to edit fre
 
 ### 2) `revisioned`
 
-Updates and deletes are allowed, but the system records:
+An `UPDATE` runs after the rows its `WHERE` clause matches are saved. A `DELETE` does not run: the row stays, and a tombstone marks it as deleted. The system records:
 
 - **revisions** for updates
 - **tombstones** for deletes
-- **signed ledger events** for each write
+- **signed ledger events** for each write that changes rows
+
+A statement with no `WHERE` clause leaves no revision or tombstone ([Provenance](./PROVENANCE.md#revisioned)).
 
 Use this when you want *operational flexibility* while preserving an auditable history.
 
@@ -39,7 +41,7 @@ Use this when you want *operational flexibility* while preserving an auditable h
 Append-only semantics on protected tables.
 
 - `UPDATE`/`DELETE` are forbidden on protected tables
-- upsert-style mutations should be avoided on protected tables
+- upsert-style statements (`REPLACE`, `INSERT OR REPLACE`, `ON CONFLICT ... DO UPDATE`) are forbidden on protected tables too
 - ledger events are signed and can be externally anchored
 
 Use this for "immutable after setup" agents where identity/history should not be editable.

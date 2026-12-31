@@ -343,6 +343,7 @@ Read by `ingest()`:
 | `ingestion` config | `chunkStrategy` | `'semantic'` (runs as `fixed` through `Memory`) |
 | `ingestion` config | `chunkSize` | `512` characters |
 | `ingestion` config | `chunkOverlap` | `64` characters |
+| `ingestion` config | `fetchDocument` | `guardedFetch`: public addresses on ports 80 and 443, at most 25 MB in 30 seconds |
 | `ingest()` options | `recursive` | `true` |
 | `ingest()` options | `include`, `exclude` | none |
 | `ingest()` options | `onProgress` | none |
