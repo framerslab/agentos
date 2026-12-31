@@ -1,43 +1,34 @@
-const forbidden = new Set<PropertyKey>(['__proto__', 'prototype', 'constructor']);
+/**
+ * @module core/utils/propertyPath
+ *
+ * Fields under names and paths that come from a graph, a model or a host. Reading follows any field. Writing stays with
+ * the object it is given: assigning to a name such as `__proto__`, or following it, would change what other objects
+ * inherit.
+ */
 
-/** Read a literal key only when it belongs to the target. */
+/** What a target holds under a key of its own, and undefined for one it only inherits, as every object does `constructor`. */
 export function ownValue<T extends object, K extends keyof T>(target: T, key: K): T[K] | undefined {
   return Object.prototype.hasOwnProperty.call(target, key) ? target[key] : undefined;
 }
 
-/** Store a literal data key without invoking an inherited setter. */
+/** Set a key of the target's own, whatever its name. A new one is defined, so no inherited setter runs. */
 export function setOwn(target: object, key: PropertyKey, value: unknown): void {
-  // Existing data properties such as an array's length keep their attributes.
-  const existing = Object.getOwnPropertyDescriptor(target, key);
-  if (existing && 'value' in existing) {
-    Object.defineProperty(target, key, { value });
-    return;
+  if (Object.prototype.hasOwnProperty.call(target, key)) {
+    (target as Record<PropertyKey, unknown>)[key] = value;
+  } else {
+    Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
   }
-  Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
-/** Follow own properties only. A reserved segment reads like a missing field. */
+/** The value at a path, or undefined when a field on the way is missing. */
 export function resolvePathValue(root: unknown, parts: readonly PropertyKey[]): unknown {
   let current = root;
-  for (const key of parts) {
-    if (current == null || forbidden.has(key)) return undefined;
-    current = ownValue(current as Record<PropertyKey, unknown>, key);
-  }
+  for (const key of parts) current = (current as Record<PropertyKey, unknown> | null | undefined)?.[key];
   return current;
 }
 
-/** Check the entire path before creating intermediate objects or writing the final field. */
-export function setPathValue(
-  root: object,
-  parts: readonly PropertyKey[],
-  value: unknown,
-  label = 'Invalid state path',
-): void {
-  if (parts.length === 0) throw new Error('Cannot set the document root');
-  for (const key of parts) {
-    if (forbidden.has(key)) throw new Error(`${label}: the segment "${String(key)}" is not allowed`);
-  }
-
+/** Write the value at a path of at least one part, making the objects missing on the way. */
+export function setPathValue(root: object, parts: readonly PropertyKey[], value: unknown): void {
   let current = root;
   for (const key of parts.slice(0, -1)) {
     const next = ownValue(current as Record<PropertyKey, unknown>, key);

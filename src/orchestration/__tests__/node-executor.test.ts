@@ -14,7 +14,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { NodeExecutor } from '../runtime/NodeExecutor.js';
 import { subgraphNode } from '../builders/nodes.js';
-import { safeEvaluateExpression } from '../runtime/safeExpressionEvaluator.js';
 import type { GraphNode, GraphState } from '../ir/types.js';
 
 // ---------------------------------------------------------------------------
@@ -298,54 +297,42 @@ describe('NodeExecutor', () => {
       expect(invoke).toHaveBeenCalledWith(childGraph, { list: [1] });
     });
 
-    it.each(['__proto__', 'prototype', 'constructor'])('reads through %s as undefined', async (key) => {
-      const data = { nested: { [key]: { value: 42 } } };
-      const path = `nested.${key}.value`;
-      const { executor, invoke } = childReturning(data);
+    it.each(['__proto__', 'prototype', 'constructor'])('maps a field named %s like any other', async (key) => {
+      const { executor, invoke } = childReturning({ [key]: { answer: 42 } });
       const node = subgraphNode(childGraph, {
-        inputMapping: { [path]: 'q' },
-        outputMapping: { [path]: 'answer' },
+        inputMapping: { [`spec.${key}.id`]: `copy.${key}.id` },
+        outputMapping: { [`${key}.answer`]: `result.${key}.answer` },
       });
-      const result = await executor.execute(node, { scratch: data });
-      expect(invoke.mock.calls[0][1]).toStrictEqual({ q: undefined });
-      expect(result.scratchUpdate).toStrictEqual({ answer: undefined });
-      expect(safeEvaluateExpression(`scratch.${path} === undefined`, { scratch: data })).toBe('true');
+      const result = await executor.execute(node, { scratch: { spec: { [key]: { id: 'p-1' } } } });
+      expect(result.success).toBe(true);
+      expect(Object.entries((invoke.mock.calls[0][1] as { copy: object }).copy)).toEqual([[key, { id: 'p-1' }]]);
+      expect(Object.entries((result.scratchUpdate as { result: object }).result)).toEqual([[key, { answer: 42 }]]);
+      // Nothing was written into what every object inherits.
+      expect(({} as Record<string, unknown>).id).toBeUndefined();
+      expect(({} as Record<string, unknown>).answer).toBeUndefined();
     });
 
-    it.each(['__proto__', 'prototype', 'constructor'])('refuses %s before changing a mapped object', async (key) => {
-      const { executor, invoke } = childReturning({ answer: 42, data: { [key]: {} } });
-      const target = {};
-      const input = subgraphNode(childGraph, {
-        inputMapping: { target: 'copy', query: `copy.new.${key}` },
-      });
-      const result = await executor.execute(input, { scratch: { target, query: 'hello' } });
-      expect(result.success).toBe(false);
-      expect(result.error).toContain(key);
-      expect(target).toEqual({});
-      expect(invoke).not.toHaveBeenCalled();
-
-      const output = subgraphNode(childGraph, {
-        outputMapping: { data: 'result', answer: `result.${key}.value` },
-      });
-      const returned = await executor.execute(output, {});
-      expect(returned.success).toBe(false);
-      expect(returned.error).toContain(key);
-      expect(returned.scratchUpdate).toBeUndefined();
-    });
-
-    it('ignores inherited values and writes own fields without calling inherited setters', async () => {
-      const inherited = { branch: { text: 'original' }, set label(_value: string) { throw new Error('inherited setter'); } };
-      const target = Object.create(inherited);
+    it('reads what an object inherits, and writes only to the object itself', async () => {
+      class Upload { get size() { return 3; } }
+      const shared = { branch: { text: 'original' } };
       const { executor, invoke } = childReturning({});
       const node = subgraphNode(childGraph, {
-        inputMapping: { 'target.branch.text': 'prior', target: 'copy', query: 'copy.branch.text', label: 'copy.label' },
+        inputMapping: { 'file.size': 'size', 'target.branch.text': 'prior', target: 'copy', query: 'copy.branch.text' },
       });
-      const scratch = { target, query: 'new', label: 'local' };
-      expect(safeEvaluateExpression('scratch.target.branch.text === undefined', { scratch })).toBe('true');
-      const result = await executor.execute(node, { scratch });
+      const result = await executor.execute(node, { scratch: { file: new Upload(), target: Object.create(shared), query: 'new' } });
       expect(result.success).toBe(true);
-      expect(invoke.mock.calls[0][1]).toEqual({ prior: undefined, copy: { branch: { text: 'new' }, label: 'local' } });
-      expect(inherited.branch.text).toBe('original');
+      expect(invoke.mock.calls[0][1]).toEqual({ size: 3, prior: 'original', copy: { branch: { text: 'new' } } });
+      expect(shared.branch.text).toBe('original');
+    });
+
+    it('writes through a setter of the object itself', async () => {
+      let limit = 0;
+      const target = { get limit() { return limit; }, set limit(value: number) { limit = Math.min(value, 10); } };
+      const { executor } = childReturning({});
+      const node = subgraphNode(childGraph, { inputMapping: { target: 'copy', wanted: 'copy.limit' } });
+      const result = await executor.execute(node, { scratch: { target, wanted: 50 } });
+      expect(result.success).toBe(true);
+      expect(target.limit).toBe(10);
     });
   });
 

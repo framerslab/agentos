@@ -1,6 +1,6 @@
 import type { CapabilityDescriptor, CapabilityDiscoveryResult } from '../../cognition/discovery/types.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
-import { resolvePathValue, setPathValue } from '../../core/utils/propertyPath.js';
+import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
 
 export type SelfImprovementSkillDescriptor = {
   skillId: string;
@@ -53,7 +53,7 @@ export function getSelfImprovementRuntimeParam(
   param: string,
 ): unknown {
   const state = getSelfImprovementSessionRuntimeState(store, sessionKey, false);
-  return resolvePathValue(state.modelOptions, [param]) ?? resolvePathValue(state.userPreferences, [param]);
+  return ownValue(state.modelOptions as Record<string, unknown>, param) ?? ownValue(state.userPreferences, param);
 }
 
 export function setSelfImprovementRuntimeParam(
@@ -77,7 +77,7 @@ export function setSelfImprovementRuntimeParam(
     return;
   }
 
-  setPathValue(state.userPreferences, [param], value, 'Invalid session parameter');
+  setOwn(state.userPreferences, param, value);
 }
 
 export function applySelfImprovementSessionOverrides(

@@ -107,8 +107,16 @@ function escapeToken(token: string): string {
   return token.replace(/~/g, '~0').replace(/\//g, '~1');
 }
 
+const FORBIDDEN_POINTER_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function setAtPointer(root: Record<string, unknown>, pointer: string, value: unknown): void {
-  setPathValue(root, parsePointer(pointer), value, `Invalid JSON Pointer "${pointer}"`);
+  const parts = parsePointer(pointer);
+  if (parts.length === 0) throw new Error('Cannot set the document root');
+  const forbidden = parts.find((part) => FORBIDDEN_POINTER_SEGMENTS.has(part));
+  if (forbidden !== undefined) {
+    throw new Error(`Invalid JSON Pointer "${pointer}": the segment "${forbidden}" is not allowed`);
+  }
+  setPathValue(root, parts, value);
 }
 
 function isInstanceMarker(value: unknown): boolean {

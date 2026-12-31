@@ -8,7 +8,7 @@
 import type { ZodError, ZodType } from 'zod';
 import { SchemaChecks, type SchemaCheck } from '../../core/utils/schemaChecks.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
-import { resolvePathValue, setOwn, setPathValue } from '../../core/utils/propertyPath.js';
+import { setOwn } from '../../core/utils/propertyPath.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 
 // ---------------------------------------------------------------------------
@@ -364,7 +364,17 @@ export function repairStringEncodedContainers(
   let repaired = false;
   for (const issue of targets) {
     const path = issue.path ?? [];
-    const node = resolvePathValue(root, path);
+    // Resolve the offending node and its parent inside the clone.
+    let parent: Record<PropertyKey, unknown> | null = null;
+    let node: unknown = root;
+    for (const key of path) {
+      if (node === null || typeof node !== 'object') {
+        node = undefined;
+        break;
+      }
+      parent = node as Record<PropertyKey, unknown>;
+      node = parent[key];
+    }
     if (typeof node !== 'string') continue;
     const trimmed = node.trim();
     const expectsArray = issue.expected === 'array';
@@ -384,8 +394,8 @@ export function repairStringEncodedContainers(
       repaired = true;
       continue;
     }
-    if (root !== null && typeof root === 'object') {
-      setPathValue(root, path, inner);
+    if (parent) {
+      setOwn(parent, path[path.length - 1], inner);
       repaired = true;
     }
   }
@@ -433,7 +443,14 @@ export function repairEnumCasing(
     const allowed = allowedValues(issue);
     if (!allowed) return { value, repaired: false };
     const path = issue.path ?? [];
-    const node = resolvePathValue(value, path);
+    let node: unknown = value;
+    for (const key of path) {
+      if (node === null || typeof node !== 'object') {
+        node = undefined;
+        break;
+      }
+      node = (node as Record<PropertyKey, unknown>)[key];
+    }
     if (typeof node !== 'string') return { value, repaired: false };
     const lowered = node.toLowerCase();
     const matches = allowed.filter(
@@ -453,8 +470,12 @@ export function repairEnumCasing(
       root = fix.to;
       continue;
     }
-    if (root !== null && typeof root === 'object') {
-      setPathValue(root, fix.path, fix.to);
+    let parent: unknown = root;
+    for (const key of fix.path.slice(0, -1)) {
+      parent = parent === null || typeof parent !== 'object' ? undefined : (parent as Record<PropertyKey, unknown>)[key];
+    }
+    if (parent && typeof parent === 'object') {
+      setOwn(parent, fix.path[fix.path.length - 1], fix.to);
     }
   }
   return { value: root, repaired: true };

@@ -15,7 +15,7 @@
 
 import type { GraphNode, GraphState, GraphCondition, CompiledExecutionGraph, JudgeNodeConfig } from '../ir/types.js';
 import { resolveJudgeLlm } from '../../core/llm/providers/judge-config.js';
-import { ownValue, resolvePathValue, setPathValue } from '../../core/utils/propertyPath.js';
+import { resolvePathValue, setPathValue } from '../../core/utils/propertyPath.js';
 import type {
   GraphEvent,
   MissionExpansionTrigger,
@@ -828,10 +828,9 @@ export class NodeExecutor {
     try {
       // Build child input from parent scratch via inputMapping.
       const childInput: Record<string, unknown> = {};
-      const scratch = ownValue(state, 'scratch');
-      if (config.inputMapping && scratch) {
+      if (config.inputMapping && state.scratch) {
         for (const [parentPath, childPath] of Object.entries(config.inputMapping)) {
-          const val = resolvePathValue(scratch, parentPath.split('.'));
+          const val = resolvePathValue(state.scratch, parentPath.split('.'));
           setPathValue(childInput, childPath.split('.'), val);
         }
       }

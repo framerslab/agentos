@@ -14,17 +14,12 @@ import {
 } from '../selfImprovementRuntime.js';
 
 describe('AgentOS self-improvement runtime overrides', () => {
-  it.each(['__proto__', 'prototype', 'constructor'])('refuses %s as a session parameter', (key) => {
+  it.each(['__proto__', 'prototype', 'constructor', 'toString'])('has a session parameter named %s only once it is set', (key) => {
     const store = new Map<string, SelfImprovementSessionRuntimeState>();
-    expect(() => setSelfImprovementRuntimeParam(store, 'session', key, {})).toThrow(key);
     expect(getSelfImprovementRuntimeParam(store, 'session', key)).toBeUndefined();
-  });
-
-  it('reads a session parameter only after it has been set', () => {
-    const store = new Map<string, SelfImprovementSessionRuntimeState>();
-    expect(getSelfImprovementRuntimeParam(store, 'session', 'toString')).toBeUndefined();
-    setSelfImprovementRuntimeParam(store, 'session', 'toString', 'mine');
-    expect(getSelfImprovementRuntimeParam(store, 'session', 'toString')).toBe('mine');
+    setSelfImprovementRuntimeParam(store, 'session', key, 'mine');
+    expect(getSelfImprovementRuntimeParam(store, 'session', key)).toBe('mine');
+    expect(getSelfImprovementRuntimeParam(store, 'session', 'other')).toBeUndefined();
   });
 
   it('applies stored temperature overrides to later turns unless explicitly overridden', () => {

@@ -194,6 +194,19 @@ describe('InMemoryCheckpointStore', () => {
   });
 
   // -------------------------------------------------------------------------
+  it('fork keeps an input that is no object when a patch gives it fields', async () => {
+    const original = makeCheckpoint({ id: 'cp-text', runId: 'run-text' });
+    original.state = { ...original.state, input: 'hello' as never };
+    await store.save(original);
+
+    const newRunId = await store.fork('cp-text', { input: { a: 1 } as unknown, scratch: { note: 'x' } as unknown } as never);
+
+    const forked = await store.latest(newRunId);
+    expect(forked!.state.input).toBe('hello');
+    expect(forked!.state.scratch).toEqual({ note: 'x' });
+  });
+
+  // -------------------------------------------------------------------------
   it('fork with patchState applies patches and preserves unpatched fields', async () => {
     const original = makeCheckpoint({
       id: 'cp-patch',
