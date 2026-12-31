@@ -77,9 +77,9 @@ export interface PermissionCheckResult {
  * capabilities listed in the `tool.requiredCapabilities` array. If `false`, this check might be bypassed
  * or handled with more leniency (though generally not recommended for tools accessing sensitive resources).
  * @property {Record<string, FeatureFlag[]>} [toolToSubscriptionFeatures] - Optional. A mapping where keys are
- * tool IDs (`ITool.id`) or tool names (`ITool.name`), and values are arrays of `FeatureFlag` objects (or their string identifiers).
- * This allows linking specific tools to subscription features, meaning a user must have the corresponding
- * features enabled via their subscription tier to use the tool.
+ * tool IDs (`ITool.id`) or tool names (`ITool.name`), and values are arrays of `FeatureFlag` objects.
+ * The first non-empty list wins, checking the ID before the name. With a subscription service,
+ * the user's tier must include every feature on that list.
  * @property {boolean} [logToolCalls=false] - If true, detailed information about permission checks for tool calls will be logged. Defaults to false.
  * @example
  * // Example: Only users with "AdvancedAnalysisTools" and "PremiumSupport" features can use "financial_data_analyzer_v2"
@@ -189,9 +189,8 @@ export interface IToolPermissionManager {
    * @returns {Promise<{isAllowed: boolean, missingFeatures?: FeatureFlag[], reason?: string}>}
    * An object indicating if access is allowed by subscription. If `isAllowed` is `false`,
    * `missingFeatures` (if applicable) will list the specific subscription features the user lacks,
-   * and `reason` may provide additional context.
-   * @throws {GMIError} If the `ISubscriptionService` is not configured but this check is invoked
-   * for a tool that has required features (`GMIErrorCode.CONFIGURATION_ERROR` or `EXTERNAL_SERVICE_ERROR`).
+   * and `reason` may provide additional context. Access is allowed without an `ISubscriptionService`.
+   * @throws {GMIError} If the subscription service fails.
    */
   checkToolSubscriptionAccess(
     userId: string,

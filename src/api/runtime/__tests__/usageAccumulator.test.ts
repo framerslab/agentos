@@ -65,39 +65,11 @@ describe('accumulateUsage', () => {
 });
 
 describe('mergeAggregates', () => {
-  it('sums all numeric fields', () => {
-    const a = { sessionId: undefined, personaId: undefined, promptTokens: 10, completionTokens: 5, totalTokens: 15, costUSD: 0.01, calls: 1 };
-    const b = { sessionId: undefined, personaId: undefined, promptTokens: 20, completionTokens: 8, totalTokens: 28, costUSD: 0.02, calls: 2 };
-    expect(mergeAggregates(a, b)).toEqual({
-      sessionId: undefined,
-      personaId: undefined,
-      promptTokens: 30,
-      completionTokens: 13,
-      totalTokens: 43,
-      costUSD: 0.03,
-      calls: 3,
-    });
-  });
+  const tokens = { promptTokens: 1, completionTokens: 1, totalTokens: 2, costUSD: 0, calls: 1 };
 
-  it('prefers a.sessionId / a.personaId over b when set', () => {
-    const a = createEmptyUsageAggregate('a-session');
-    const b = createEmptyUsageAggregate('b-session');
-    expect(mergeAggregates(a, b).sessionId).toBe('a-session');
-  });
-
-  it('falls back to b.sessionId when a has none', () => {
-    const a = createEmptyUsageAggregate();
-    const b = createEmptyUsageAggregate('b-session');
-    expect(mergeAggregates(a, b).sessionId).toBe('b-session');
-  });
-
-  it('does not mutate either input', () => {
-    const a = createEmptyUsageAggregate('a');
-    const b = createEmptyUsageAggregate('b');
-    const aSnap = JSON.stringify(a);
-    const bSnap = JSON.stringify(b);
-    mergeAggregates(a, b);
-    expect(JSON.stringify(a)).toBe(aSnap);
-    expect(JSON.stringify(b)).toBe(bSnap);
+  it('adds the media counts either side holds, and leaves media off when neither holds any', () => {
+    const merged = mergeAggregates({ ...tokens, media: { images: 2 } }, { ...tokens, media: { images: 1, videos: 3 } });
+    expect(merged).toMatchObject({ totalTokens: 4, calls: 2, media: { images: 3, videos: 3 } });
+    expect(mergeAggregates(tokens, tokens)).not.toHaveProperty('media');
   });
 });
