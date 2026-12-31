@@ -1381,15 +1381,12 @@ export class HybridRetriever {
           const skipFitsTopK =
             selectiveCfg.skipWhenWindowFitsTopK === true &&
             rerankWindow.length <= recallTopK;
-          const denseTopKIds = new Set(
-            rawDenseScored.slice(0, Math.max(1, recallTopK)).map((t) => t.id),
-          );
           const fusedMatchesDenseRank1 =
             rawDenseScored.length >= 2 &&
             merged.length > 0 &&
             merged[0].id === rawDenseScored[0].id &&
             reservedSparseIds.size === 0 &&
-            (sparseResults.length === 0 || denseTopKIds.has(sparseResults[0].id));
+            sparseResults[0]?.id === rawDenseScored[0].id;
           const sim0 = rawDenseScored[0]?.scoreBreakdown?.similarityScore ?? 0;
           const kIdx = Math.min(Math.max(1, recallTopK), rawDenseScored.length) - 1;
           const simK = kIdx > 0 ? (rawDenseScored[kIdx]?.scoreBreakdown?.similarityScore ?? 0) : 0;

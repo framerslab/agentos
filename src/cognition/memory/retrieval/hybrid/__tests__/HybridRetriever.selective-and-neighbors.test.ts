@@ -412,9 +412,7 @@ describe('HybridRetriever calibration fixes, two-stage selective reranking & con
     });
     expect(batchesB).toHaveLength(2);
     expect(batchesB[0]).toEqual(['c0', 'c1', 'c2', 'c3', 'c4', 'c5']);
-    expect(batchesB[1]).toHaveLength(14);
-    expect(batchesB[1][0]).toBe('c6');
-    expect(batchesB[1]).toContain('c14');
+    expect(batchesB[1]).toEqual(Array.from({ length: 14 }, (_, i) => `c${i + 6}`));
     expect(resB.diagnostics.escalation).toMatchObject({
       localRerankStatus: 'applied',
       localRerankProbeAccepted: false,
@@ -1956,6 +1954,42 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       },
     });
     expect(hybridBounded.scored.map((t) => t.id)).toEqual(['lnorm-before-0']);
+
+    // Sub-key 3-way merge inside `persistTraceMetadata` preserves concurrent durable `nextTraceId` when updating another `exchange` field
+    const persistSubTrace = mkScoredTrace('lnorm-persist-sub', 0.81, 'Harbour crane berth check.', {
+      scope: 'user',
+      scopeId: 'u-3way',
+      createdAt: 11_000,
+      updatedAt: 11_000,
+      structuredData: { exchange: { episodeGroupId: 'ep-psub', chunkIndex: 0 } },
+    });
+    await store.store(persistSubTrace);
+    await secondStore.hydrateScope('user', 'u-3way');
+    const remotePsub = secondStore.getTrace(persistSubTrace.id)!;
+    remotePsub.structuredData = {
+      exchange: {
+        episodeGroupId: 'ep-psub',
+        chunkIndex: 0,
+        nextTraceId: 'mt_concurrent_next',
+      },
+    };
+    await secondStore.persistTraceMetadata(persistSubTrace.id);
+
+    const localPsub = store.getTrace(persistSubTrace.id)!;
+    localPsub.structuredData = {
+      exchange: {
+        episodeGroupId: 'ep-psub',
+        chunkIndex: 0,
+        prevTraceId: 'mt_local_prev',
+      },
+    };
+    await store.persistTraceMetadata(persistSubTrace.id);
+    expect(
+      (localPsub.structuredData as { exchange?: Record<string, unknown> })?.exchange,
+    ).toMatchObject({
+      prevTraceId: 'mt_local_prev',
+      nextTraceId: 'mt_concurrent_next',
+    });
 
     // Post-`completeSideEffects` liveness recheck drops trace soft-deleted while `recordCoActivation` awaited
     recallMode = 'dense';

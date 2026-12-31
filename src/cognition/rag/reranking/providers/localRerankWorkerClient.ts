@@ -973,12 +973,15 @@ export class LocalRerankWorkerClient {
 
   private checkIdle(): void {
     if (this.hasUnsettledActiveSlot()) return;
-    for (const slot of this.slots) {
-      if (slot.warm && slot.worker && (!slot.active || slot.active.request.settled)) {
-        this.unrefSlot(slot);
+    const hasWaiting = this.waiting.some((req) => !req.settled);
+    if (!hasWaiting) {
+      for (const slot of this.slots) {
+        if (slot.warm && slot.worker && (!slot.active || slot.active.request.settled)) {
+          this.unrefSlot(slot);
+        }
       }
     }
-    if (this.users !== 0) return;
+    if (this.users !== 0 || hasWaiting) return;
     // If all providers have released the pool and any remaining `slot.active` belongs to an
     // abandoned timed-out pass, shut down immediately so `release()` returns `this.closing`
     // and reaps wedged/sibling workers without pinning the event loop open.

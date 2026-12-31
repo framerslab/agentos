@@ -139,6 +139,8 @@ const COMPOUND_AND_SCALE_WORDS = new Set<string>([
   'billions',
 ]);
 
+const FRACTIONAL_PREFIX_WORDS = new Set<string>(['half', 'quarter']);
+
 const NUMBER_BOUNDARY_WORDS = new Set<string>([
   'zero',
   ...NUMBER_WORDS.keys(),
@@ -761,6 +763,47 @@ function hasAdjacentDecimalPoint(text: string, start: number, end: number): bool
   return false;
 }
 
+function hasAdjacentFractionSlash(
+  tokens: readonly ScanToken[],
+  text: string,
+  idx: number,
+  start: number,
+  end: number,
+): boolean {
+  // Compact `1/2`: numerator immediately before `/<digit>` or denominator immediately after `<digit>/`.
+  if (start >= 2 && text.charCodeAt(start - 1) === 47 && isAsciiDigit(text.charCodeAt(start - 2))) {
+    return true;
+  }
+  if (end + 1 < text.length && text.charCodeAt(end) === 47 && isAsciiDigit(text.charCodeAt(end + 1))) {
+    return true;
+  }
+  // Spaced `1 / 2`: adjacent digit token separated only by horizontal whitespace and a single `/`.
+  const onlySpacedSlashBetween = (leftEnd: number, rightStart: number): boolean => {
+    let slashes = 0;
+    for (let k = leftEnd; k < rightStart; k++) {
+      const ch = text.charCodeAt(k);
+      if (ch === 47) slashes += 1;
+      else if (!isHorizontalSpace(ch)) return false;
+    }
+    return slashes === 1;
+  };
+  if (
+    idx > 0 &&
+    isAllAsciiDigits(tokens[idx - 1].lower) &&
+    onlySpacedSlashBetween(tokens[idx - 1].end, start)
+  ) {
+    return true;
+  }
+  if (
+    idx + 1 < tokens.length &&
+    isAllAsciiDigits(tokens[idx + 1].lower) &&
+    onlySpacedSlashBetween(end, tokens[idx + 1].start)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function hasAdjacentThousandsComma(text: string, start: number, end: number): boolean {
   // Trailing 3-digit grouped fragment after `digits,` (e.g. `500` in `1,500 years ago`).
   if (
@@ -818,7 +861,8 @@ function parseCompoundCountAt(
   const tok = tokens[idx];
   if (
     hasAdjacentDecimalPoint(text, tok.start, tok.end) ||
-    hasAdjacentThousandsComma(text, tok.start, tok.end)
+    hasAdjacentThousandsComma(text, tok.start, tok.end) ||
+    hasAdjacentFractionSlash(tokens, text, idx, tok.start, tok.end)
   ) {
     return undefined;
   }
@@ -827,6 +871,7 @@ function parseCompoundCountAt(
     idx > 0 &&
     (isSpaceLinked(tokens, idx) || isSingleHyphenBetween(text, tokens[idx - 1].end, tok.start)) &&
     (isNumberBoundaryToken(tokens[idx - 1].lower) ||
+      FRACTIONAL_PREFIX_WORDS.has(tokens[idx - 1].lower) ||
       (tokens[idx - 1].lower === 'and' &&
         idx >= 2 &&
         isSpaceLinked(tokens, idx - 1) &&

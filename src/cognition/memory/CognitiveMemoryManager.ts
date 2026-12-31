@@ -1280,6 +1280,14 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         prevTrace && typeof prevTrace.structuredData?.exchange === 'object'
           ? (prevTrace.structuredData.exchange as Record<string, unknown>)
           : undefined;
+      const existingNextId =
+        typeof prevExchange?.nextTraceId === 'string' && prevExchange.nextTraceId.length > 0
+          ? prevExchange.nextTraceId
+          : undefined;
+      const canSetNextId =
+        existingNextId === undefined ||
+        this.store.isDeleted(existingNextId) ||
+        this.store.getTrace(existingNextId)?.isActive === false;
       if (
         prevTrace &&
         prevTrace.isActive &&
@@ -1289,7 +1297,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         (prevTrace.turnUserId ?? null) === (trace.turnUserId ?? null) &&
         prevExchange &&
         prevExchange.episodeGroupId === cleanExchange.episodeGroupId &&
-        !prevExchange.nextTraceId
+        canSetNextId
       ) {
         const sameSubject =
           !prevTrace.filing && !trace.filing

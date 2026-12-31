@@ -372,6 +372,11 @@ describe('resolveRelativeDates deterministic calendar resolution', () => {
       resolveRelativeDates('We met in 2019 and five years ago bought a house.', '2023-08-09')
         .annotations[0]?.startIso,
     ).toBe('2018-08-09');
+    expect(resolveRelativeDates('Moved half a year ago.', '2023-08-09').annotations).toEqual([]);
+    expect(resolveRelativeDates('Moved 1/2 year ago or 3 / 4 months ago.', '2023-08-09').annotations).toEqual([]);
+    expect(resolveRelativeDates('Moved a year ago.', '2023-08-09').annotations[0]?.startIso).toBe(
+      '2022-08-09',
+    );
 
     // 8. Additional anchor encodings, cross-year ranges, bare day-before/after, "this past/coming weekend", and tens counts
     expect(resolveRelativeDates('', '2023-08-09')).toEqual({ annotations: [], contextSummary: '' });

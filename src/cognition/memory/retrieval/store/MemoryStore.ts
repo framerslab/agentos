@@ -2171,7 +2171,14 @@ export class MemoryStore {
           ...Object.keys(localSd),
         ]);
         for (const key of candidateKeys) {
-          if (key === 'mechanismMetadata') continue;
+          if (
+            key === 'mechanismMetadata' ||
+            key === '__proto__' ||
+            key === 'constructor' ||
+            key === 'prototype'
+          ) {
+            continue;
+          }
           const seenValJson =
             seenSd[key] !== undefined ? JSON.stringify(seenSd[key]) : undefined;
           const rowValJson =
@@ -2191,6 +2198,13 @@ export class MemoryStore {
                 ...Object.keys(seenSub),
                 ...Object.keys(rowSub),
               ])) {
+                if (
+                  subKey === '__proto__' ||
+                  subKey === 'constructor' ||
+                  subKey === 'prototype'
+                ) {
+                  continue;
+                }
                 const prevSub =
                   seenSub[subKey] !== undefined ? JSON.stringify(seenSub[subKey]) : undefined;
                 const nextSub =
@@ -5948,6 +5962,18 @@ export class MemoryStore {
     );
   }
 
+  private runBrainTransaction<T>(
+    brain: import('./Brain.js').Brain,
+    fn: (tx: StorageAdapter) => Promise<T>,
+  ): Promise<T> {
+    const adapter = brain.adapter;
+    if (!adapter) return brain.transaction(fn);
+    if (heldBarrier(adapter)) return runInBarrierSavepoint(adapter, fn);
+    const activeTrx = activeTransactionOf(adapter);
+    if (activeTrx) return runWithSavepoint(activeTrx, fn);
+    return brain.transaction(fn);
+  }
+
   private async persistTraceMetadataWithTraceLock(
     traceId: string,
     isDeletePending: () => boolean,
@@ -5963,7 +5989,7 @@ export class MemoryStore {
 
     const brain = this.brain;
     if (brain) {
-      await brain.transaction(async (tx) => {
+      await this.runBrainTransaction(brain, async (tx) => {
         const row = await tx.get<{ content: string; type: string; created_at: number; metadata: string | null }>(
           `SELECT content, type, created_at, metadata
              FROM ${brain.tables.memory_traces}
@@ -6083,7 +6109,14 @@ export class MemoryStore {
             ...Object.keys(traceSd),
           ]);
           for (const key of candidateKeys) {
-            if (key === 'mechanismMetadata') continue;
+            if (
+              key === 'mechanismMetadata' ||
+              key === '__proto__' ||
+              key === 'constructor' ||
+              key === 'prototype'
+            ) {
+              continue;
+            }
             const prevValJson =
               seenSd[key] !== undefined ? JSON.stringify(seenSd[key]) : undefined;
             const nextValJson =
@@ -6091,6 +6124,33 @@ export class MemoryStore {
             if (nextValJson !== prevValJson) {
               if (traceSd[key] === undefined) {
                 delete mergedSd[key];
+              } else if (isJsonObject(traceSd[key]) && isJsonObject(existingRowSd[key])) {
+                const seenSub = isJsonObject(seenSd[key]) ? seenSd[key] : {};
+                const traceSub = traceSd[key] as Record<string, unknown>;
+                const subMerged: Record<string, unknown> = {
+                  ...(existingRowSd[key] as Record<string, unknown>),
+                };
+                for (const subKey of new Set([
+                  ...Object.keys(seenSub),
+                  ...Object.keys(traceSub),
+                ])) {
+                  if (
+                    subKey === '__proto__' ||
+                    subKey === 'constructor' ||
+                    subKey === 'prototype'
+                  ) {
+                    continue;
+                  }
+                  const prevSub =
+                    seenSub[subKey] !== undefined ? JSON.stringify(seenSub[subKey]) : undefined;
+                  const nextSub =
+                    traceSub[subKey] !== undefined ? JSON.stringify(traceSub[subKey]) : undefined;
+                  if (nextSub !== prevSub) {
+                    if (traceSub[subKey] === undefined) delete subMerged[subKey];
+                    else subMerged[subKey] = traceSub[subKey];
+                  }
+                }
+                mergedSd[key] = subMerged;
               } else {
                 mergedSd[key] = traceSd[key];
               }
@@ -6112,6 +6172,15 @@ export class MemoryStore {
           } else {
             delete nextMeta.structuredData;
           }
+          const existingMechanism = isJsonObject(trace.structuredData)
+            ? trace.structuredData.mechanismMetadata
+            : undefined;
+          const syncedLocalSd: Record<string, unknown> = {
+            ...mergedSd,
+            ...(existingMechanism !== undefined ? { mechanismMetadata: existingMechanism } : {}),
+          };
+          trace.structuredData =
+            Object.keys(syncedLocalSd).length > 0 ? syncedLocalSd : undefined;
         }
         const nextMetaJson = JSON.stringify(nextMeta);
         await tx.run(
@@ -6139,7 +6208,7 @@ export class MemoryStore {
             keptFields,
             keptStatement,
             supersessionDigestFromFields(effectiveSupersession),
-            structuredDataDigestOfTrace(trace),
+            structuredDataDigestOfRow(updatedRow),
           ),
         );
       });
@@ -6351,7 +6420,7 @@ export class MemoryStore {
             loserRowInfo: { content: string; type: string; created_at: number; metadata: string };
           };
 
-      const txResult = await brain.transaction<TxOutcome>(async (tx) => {
+      const txResult = await this.runBrainTransaction<TxOutcome>(brain, async (tx) => {
         type SupersessionRow = {
           id: string;
           type: string;
