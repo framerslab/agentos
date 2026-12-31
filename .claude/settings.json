@@ -38,7 +38,13 @@
       "Read(!.env.sample)",
       "Edit(!.env.sample)",
       "Read(!.env.template)",
-      "Edit(!.env.template)"
+      "Edit(!.env.template)",
+      "Read(!.env.*.example)",
+      "Edit(!.env.*.example)",
+      "Read(!.env.*.sample)",
+      "Edit(!.env.*.sample)",
+      "Read(!.env.*.template)",
+      "Edit(!.env.*.template)"
     ]
   },
   "hooks": {
