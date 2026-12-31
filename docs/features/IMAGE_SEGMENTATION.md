@@ -28,6 +28,10 @@ prompt, runs the appropriate model, and returns one [`SegmentMask`](https://gith
 region. Geometric prompts (point, box, automatic) route to SAM2; open-vocabulary
 text prompts route to a GroundedSAM chain.
 
+For Replicate, the default model is selected by prompt mode. Set
+`providerOptions.replicate.groundedSamModelId` or `samModelId` to override
+the corresponding default. An explicit `model` takes precedence over both.
+
 | Capability | Description |
 |------------|-------------|
 | **Text prompt** | "the chimney" → masks for matching regions (hosted GroundedSAM) |
