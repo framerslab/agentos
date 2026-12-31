@@ -20,6 +20,8 @@ function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined):
   if (!signal) return promise;
   return new Promise<T>((resolve, reject) => {
     const handleAbort = (): void => reject(abortError(signal));
+    // The read itself may have fired it, before anybody listened.
+    if (signal.aborted) handleAbort();
     signal.addEventListener('abort', handleAbort, { once: true });
     void promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', handleAbort));
   });
