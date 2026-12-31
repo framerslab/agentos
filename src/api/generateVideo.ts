@@ -538,6 +538,8 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
 
       metricUsage = result.usage;
       videoCount = result.videos.length;
+      // The provider that answered, which a fallback can make another than the first asked.
+      metricProviderId = result.providerId ?? metricProviderId;
       metricModelId = result.modelId;
       span?.setAttribute('agentos.api.videos_count', result.videos.length);
 

@@ -48,3 +48,19 @@ export function accumulateUsage(
   if (typeof usage.costUSD === 'number') target.costUSD = (target.costUSD ?? 0) + usage.costUSD;
   target.calls += 1;
 }
+
+/**
+ * Adds two aggregates field by field.
+ * @deprecated `usage()` no longer adds its tally to a ledger's totals. Kept for hosts that import it.
+ */
+export function mergeAggregates(a: AgentOSUsageAggregate, b: AgentOSUsageAggregate): AgentOSUsageAggregate {
+  return {
+    sessionId: a.sessionId ?? b.sessionId,
+    personaId: a.personaId ?? b.personaId,
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+    costUSD: (a.costUSD ?? 0) + (b.costUSD ?? 0),
+    calls: a.calls + b.calls,
+  };
+}

@@ -111,6 +111,7 @@ function imageUsage(totalImages: number, reported: OpenAIImageResponse['usage'])
   if (Number.isFinite(reported.input_tokens)) usage.promptTokens = reported.input_tokens;
   if (Number.isFinite(reported.output_tokens)) usage.completionTokens = reported.output_tokens;
   if (Number.isFinite(reported.total_tokens)) usage.totalTokens = reported.total_tokens;
+  else if (usage.promptTokens !== undefined && usage.completionTokens !== undefined) usage.totalTokens = usage.promptTokens + usage.completionTokens;
   return usage;
 }
 
@@ -214,7 +215,8 @@ export class OpenAIImageProvider implements IImageProvider {
     }
 
     const json = (await response.json()) as OpenAIImageResponse;
-    const images: GeneratedImage[] = (json.data ?? []).map((item) => {
+    // An entry with neither data nor a URL holds no image, and is not counted as one.
+    const images: GeneratedImage[] = (json.data ?? []).filter((item) => item.b64_json || item.url).map((item) => {
       if (item.b64_json) {
         const dataUrl = `data:image/${normalizeOutputFormat(request.outputFormat) ?? 'png'};base64,${item.b64_json}`;
         const parsed = parseDataUrl(dataUrl);

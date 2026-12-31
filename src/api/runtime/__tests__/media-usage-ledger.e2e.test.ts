@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { editImage } from '../../editImage.js';
+import { generateImage } from '../../generateImage.js';
 import { generateMusic } from '../../generateMusic.js';
 import { generateSFX } from '../../generateSFX.js';
 import { generateVideo } from '../../generateVideo.js';
 import { transferStyle } from '../../transferStyle.js';
 import { upscaleImage } from '../../upscaleImage.js';
 import { variateImage } from '../../variateImage.js';
-import { clearRecordedAgentOSUsage, getRecordedAgentOSUsage, readRecordedAgentOSUsageEvents } from '../usageLedger.js';
+import { clearRecordedAgentOSUsage, getRecordedAgentOSUsage, readRecordedAgentOSUsageEvents, recordAgentOSUsage } from '../usageLedger.js';
 
 const usageLedger = { path: join(tmpdir(), `agentos-media-${randomUUID()}.jsonl`) };
 const image = Buffer.from(
@@ -79,11 +80,34 @@ it('leaves the ledger empty when the edit fails', async () => {
   expect(await readRecordedAgentOSUsageEvents(usageLedger)).toEqual([]);
 });
 
-it('skips a file entry with a text image count', async () => {
-  const entry = {
-    recordedAt: '2026-01-01T00:00:00.000Z', sessionId: 'demo',
-    promptTokens: 0, completionTokens: 0, totalTokens: 0, media: { images: 'two' },
-  };
-  await appendFile(usageLedger.path, JSON.stringify(entry));
-  expect(await readRecordedAgentOSUsageEvents(usageLedger)).toEqual([]);
+it('counts a generated image only when the entry holds one, and adds the two token counts when OpenAI gives no total', async () => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    created: 1, data: [output, {}], usage: { input_tokens: 8, output_tokens: 15 },
+  }));
+  const result = await generateImage({ model: 'openai:gpt-image-2.5-flare', apiKey: 'test-key', prompt: 'A red kite.', usageLedger });
+  expect(result.images).toHaveLength(1);
+  expect(await getRecordedAgentOSUsage(usageLedger)).toMatchObject({ calls: 1, media: { images: 1 }, totalTokens: 23 });
+});
+
+it('keeps the tokens and cost of a row whose media counts are not whole numbers, zero or more', async () => {
+  const entry = { recordedAt: '2026-01-01T00:00:00.000Z', sessionId: 'demo', promptTokens: 4, completionTokens: 1, totalTokens: 5 };
+  const stored = [
+    { ...entry, media: { images: 'two' } },
+    { ...entry, media: null },
+    { ...entry, media: { images: -1.5, videos: 2 } },
+  ];
+  await appendFile(usageLedger.path, stored.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  expect(await recordAgentOSUsage({
+    providerId: 'provider', usage: { totalTokens: 100, media: { images: Number.NaN } }, options: { ...usageLedger, sessionId: 'demo' },
+  })).toBe(true);
+
+  const events = await readRecordedAgentOSUsageEvents(usageLedger);
+  expect(events.map((event) => event.media)).toEqual([undefined, undefined, { videos: 2 }, undefined]);
+  expect(await getRecordedAgentOSUsage(usageLedger)).toMatchObject({ calls: 4, totalTokens: 115, media: { videos: 2 } });
+});
+
+it('reads an empty session id as a session of its own', async () => {
+  await recordAgentOSUsage({ providerId: 'provider', usage: { media: { images: 3 } }, options: { ...usageLedger, sessionId: 'alice' } });
+  expect(await getRecordedAgentOSUsage({ ...usageLedger, sessionId: '' })).toMatchObject({ calls: 0 });
+  expect(await getRecordedAgentOSUsage({ ...usageLedger, sessionId: 'alice' })).toMatchObject({ calls: 1, media: { images: 3 } });
 });
