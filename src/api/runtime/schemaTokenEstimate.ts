@@ -46,12 +46,37 @@ function budget(tokens: number): number {
   return estimate;
 }
 
+/** The places a document names: `$anchor: 'rule'`, and draft-07's `$id: '#rule'`. */
+const anchors = new WeakMap<JsonSchemaObject, Map<string, JsonSchemaObject>>();
+function anchorsOf(root: JsonSchemaObject): Map<string, JsonSchemaObject> {
+  let named = anchors.get(root);
+  if (!named) {
+    named = new Map();
+    const read = (value: unknown, depth: number): void => {
+      if (!value || typeof value !== 'object' || depth > 64) return;
+      const { $anchor, $id } = value as JsonSchemaObject;
+      if (typeof $anchor === 'string') named!.set(`#${$anchor}`, value as JsonSchemaObject);
+      if (typeof $id === 'string' && $id.startsWith('#')) named!.set($id, value as JsonSchemaObject);
+      for (const inner of Object.values(value)) read(inner, depth + 1);
+    };
+    read(root, 0);
+    anchors.set(root, named);
+  }
+  return named;
+}
+
 /** The schema a node stands for: the end of its references inside the document. The checker has resolved every reference by then. */
 export function referencedSchema(root: JsonSchemaObject, node: JsonSchemaObject): JsonSchemaObject {
   for (let depth = 0; depth < MAX_DEPTH; depth++) {
     const ref = node.$ref;
     if (ref === '#') return root;
-    if (typeof ref !== 'string' || !ref.startsWith('#/')) break;
+    if (typeof ref !== 'string' || !ref.startsWith('#')) break;
+    if (!ref.startsWith('#/')) {
+      const named = anchorsOf(root).get(ref);
+      if (!named) break;
+      node = named;
+      continue;
+    }
     let target: unknown = root;
     for (const part of ref.slice(2).split('/')) {
       const key = decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~');

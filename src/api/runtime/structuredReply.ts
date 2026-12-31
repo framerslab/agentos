@@ -159,22 +159,29 @@ const DIALECTS = [
   ]),
 ];
 
-/** The keywords that hold schemas by name, and those that hold values a schema speaks of. */
+/** The keywords that hold a schema or a list of them, and those that hold schemas by name. */
+const HOLD_SCHEMAS = new Set([
+  'additionalItems', 'additionalProperties', 'allOf', 'anyOf', 'contains', 'contentSchema', 'else', 'if', 'items', 'not',
+  'oneOf', 'prefixItems', 'propertyNames', 'then', 'unevaluatedItems', 'unevaluatedProperties',
+]);
 const HOLD_NAMED_SCHEMAS = new Set(['$defs', 'definitions', 'dependencies', 'dependentSchemas', 'patternProperties', 'properties']);
-const HOLD_VALUES = new Set(['const', 'default', 'enum', 'example', 'examples']);
 
 /**
- * Every schema of a document, the document first. A key no dialect knows is read as holding one too, since a `$ref`
- * can point into it. A field that is named like a keyword is none, and neither is a value a schema lists.
+ * Every schema of a document that can apply to a value: the document, the schemas its keywords hold, and whatever a
+ * `$ref` inside it reaches, under a key no dialect knows too. A field that is named like a keyword is none, and neither
+ * is data under a key no reference leads to.
  */
-function schemasOf(document: unknown, found: JsonSchemaObject[] = []): JsonSchemaObject[] {
-  if (Array.isArray(document)) document.forEach((each) => schemasOf(each, found));
-  else if (document && typeof document === 'object') {
-    found.push(document as JsonSchemaObject);
-    for (const [keyword, value] of Object.entries(document)) {
-      if (HOLD_VALUES.has(keyword) || !value || typeof value !== 'object') continue;
-      schemasOf(HOLD_NAMED_SCHEMAS.has(keyword) && !Array.isArray(value) ? Object.values(value) : value, found);
+function schemasOf(root: JsonSchemaObject, schema: unknown = root, found = new Set<JsonSchemaObject>()): Set<JsonSchemaObject> {
+  if (Array.isArray(schema)) schema.forEach((each) => schemasOf(root, each, found));
+  else if (schema && typeof schema === 'object' && !found.has(schema as JsonSchemaObject)) {
+    const node = schema as JsonSchemaObject;
+    found.add(node);
+    for (const [keyword, value] of Object.entries(node)) {
+      if (!value || typeof value !== 'object') continue;
+      if (HOLD_SCHEMAS.has(keyword)) schemasOf(root, value, found);
+      else if (HOLD_NAMED_SCHEMAS.has(keyword) && !Array.isArray(value)) schemasOf(root, Object.values(value), found);
     }
+    if (node.$ref !== undefined) schemasOf(root, referencedSchema(root, node), found);
   }
   return found;
 }
@@ -193,7 +200,7 @@ function checkFor(document: JsonSchemaObject): SchemaCheck {
   const named = document.$schema;
   const read = named === undefined ? DIALECTS[0] : DIALECTS.find(({ names }) => typeof named === 'string' && names.test(named));
   if (!read) throw new Error(`"$schema" is ${JSON.stringify(named)}, and the dialects read are draft-07 and 2020-12`);
-  const schemas = schemasOf(document);
+  const schemas = [...schemasOf(document)];
   const unchecked = read.unchecked.find((keyword) => schemas.some((schema) => Object.prototype.hasOwnProperty.call(schema, keyword)))
     // Ajv counts every item of a list as evaluated once a `contains` on the same list has matched one.
     ?? (schemas.some((schema) => schema.unevaluatedItems !== undefined && appliesContains(document, schema)) ? 'unevaluatedItems' : undefined);
@@ -229,7 +236,14 @@ export function compileJsonSchema(schema: JsonSchemaObject): CompiledJsonSchema 
   return {
     jsonSchema: JSON.parse(text) as JsonSchemaObject,
     checkValue: (value) => {
-      if (check(value)) return { ok: true, value };
+      let passed: boolean;
+      try {
+        passed = check(value);
+      } catch (error) {
+        // Ajv compares a listed object by its own `toString` and `valueOf`, which a reply can hold as plain fields.
+        return { ok: false, issues: [`- <root>: the value could not be checked (${error instanceof Error ? error.message : String(error)})`], value };
+      }
+      if (passed) return { ok: true, value };
       const errors = check.errors ?? [];
       const issues = errors.slice(0, MAX_FEEDBACK_VALIDATION_ISSUES).map((e) => `- ${e.instancePath || '<root>'}: ${e.message ?? 'does not match the schema'}`);
       if (errors.length > issues.length) issues.push(`(${errors.length - issues.length} more issues omitted)`);

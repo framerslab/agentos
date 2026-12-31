@@ -93,7 +93,8 @@ export type JSONSchemaStringFormat =
  * for defining structured LLM outputs. It's designed to be compatible
  * with OpenAI's structured output API and similar implementations.
  * @deprecated Use `JsonSchemaObject` with `generateObject()` or `streamObject()`. A value of this type goes to them
- *   as `schema as JsonSchemaObject`.
+ *   as `schema as JsonSchemaObject`. They read a schema as draft-07 unless its `$schema` names 2020-12, which a schema
+ *   that uses `prefixItems` or another 2020-12 keyword has to do.
  */
 export interface JSONSchema {
   /** The data type of the schema */

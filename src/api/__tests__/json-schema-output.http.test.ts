@@ -157,8 +157,9 @@ describe('generateObject with a stored JSON Schema', () => {
     [{ $schema: draft, properties: { n: { $dynamicRef: '#n' } }, $defs: { n: { $dynamicAnchor: 'n', type: 'integer' } } }, /"\$dynamicRef"/],
     [{ $schema: draft, type: 'array', contains: { type: 'integer' }, unevaluatedItems: false }, /"unevaluatedItems"/],
     [{ $schema: draft, type: 'array', allOf: [{ contains: { type: 'integer' } }], unevaluatedItems: false }, /"unevaluatedItems"/],
-    // Reached by a reference alone, under a key no dialect knows.
+    // Reached by a reference alone, under a key no dialect knows, by a pointer or by a name.
     [{ $ref: '#/x-rule', 'x-rule': { type: 'object', dependentRequired: { a: ['b'] } } }, /"dependentRequired"/],
+    [{ $schema: draft, type: 'array', $ref: '#rule', unevaluatedItems: false, $defs: { rule: { $anchor: 'rule', contains: { type: 'integer' } } } }, /"unevaluatedItems"/],
     [{ name: z.string() }, /Zod 4 schema/],
     [{ user: { name: z.string() } }, /Zod 4 schema/],
     [{ type: 'object', properties: { name: z.string() } }, /Zod 4 schema/],
@@ -178,6 +179,8 @@ describe('generateObject with a stored JSON Schema', () => {
       type: 'object',
       'x-order': 1,
       example: { kind: 'note' },
+      // Data of another tool that no reference leads to, spelled like a keyword of the other dialect.
+      'x-editor': { dependentRequired: { a: ['b'] } },
       properties: { kind: { const: 'note' }, body: { type: 'string', format: 'markdown' }, prefixItems: { type: 'string' } },
       required: ['kind'],
       oneOf: [{ required: ['body'] }],
@@ -206,14 +209,20 @@ describe('generateObject with a stored JSON Schema', () => {
       properties: {
         counts: { type: 'array', contains: { type: 'integer' } },
         pair: { type: 'array', prefixItems: [{ type: 'string' }], unevaluatedItems: false },
-        kind: { const: { toString: 'x' } },
+        kind: { const: { unit: 'x' } },
       },
       required: ['counts', 'pair', 'kind', 'a-field-nothing-describes'],
     };
-    replies.push(answer('{"counts":[1],"pair":["a","b"],"kind":{"toString":"x"},"a-field-nothing-describes":1}'), answer('{"counts":[1],"pair":["a"],"kind":{"toString":"x"},"a-field-nothing-describes":1}'));
+    replies.push(
+      answer('{"counts":[1],"pair":["a","b"],"kind":{"unit":"x"},"a-field-nothing-describes":1}'),
+      // A listed object is compared by the reply's own `toString`, which is a plain field here.
+      answer('{"counts":[1],"pair":["a"],"kind":{"toString":"x"},"a-field-nothing-describes":1}'),
+      answer('{"counts":[1],"pair":["a"],"kind":{"unit":"x"},"a-field-nothing-describes":1}'),
+    );
     const result = await generateObject({ ...call, schema });
-    expect(result.object).toMatchObject({ pair: ['a'] });
+    expect(result.object).toMatchObject({ pair: ['a'], kind: { unit: 'x' } });
     expect(requests[1].messages.at(-1).content).toContain('/pair: must NOT have more than 1 item');
+    expect(requests[2].messages.at(-1).content).toContain('the value could not be checked');
   });
 
   it('sends and checks an OpenAPI `nullable` as it is written', async () => {
