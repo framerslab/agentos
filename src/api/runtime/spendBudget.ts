@@ -1624,8 +1624,9 @@ const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 
  * the provider's default lifetime (`defaultCacheWritePerMTokUSD`: Anthropic's 5-minute write and OpenAI's 30-minute
  * write, both 1.25x input), the rate each provider bills a write at when the request names no lifetime. A report that
  * does not split its writes by lifetime is thus priced as if every write had the default lifetime; a host row that
- * names a single write rate (`cacheWritePerMTokUSD` alone) prices every write at that rate. The rest of the prompt is
- * priced at the input rate. An embedding prices its prompt tokens alone, at the standard card.
+ * names a single write rate (`cacheWritePerMTokUSD` alone) prices every write at that rate. No write is priced under
+ * the input rate, since a token written to the cache is read as input first. The rest of the prompt is priced at the
+ * input rate. An embedding prices its prompt tokens alone, at the standard card.
  */
 export function costOfUsageUSD(
   providerId: string,

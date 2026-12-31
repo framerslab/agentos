@@ -718,17 +718,19 @@ provider:
 - a `setDefaultProvider()` default that names the provider and carries a
   `baseUrl` that is set (not empty or whitespace alone), or
 - the provider's URL variable, set to a value that is not empty or
-  whitespace alone. Nine providers have one:
+  whitespace alone. Eleven providers have one:
 
 | Provider | URL variable |
 | --- | --- |
 | `openai` | `OPENAI_BASE_URL` |
+| `anthropic` | `ANTHROPIC_BASE_URL` |
 | `openrouter` | `OPENROUTER_BASE_URL` |
 | `requesty` | `REQUESTY_BASE_URL` |
 | `opper` | `OPPER_BASE_URL` |
 | `minimax` | `MINIMAX_BASE_URL` |
 | `stability` | `STABILITY_BASE_URL` |
 | `replicate` | `REPLICATE_BASE_URL` |
+| `fal` | `FAL_BASE_URL` |
 | `ollama` | `OLLAMA_BASE_URL` |
 | `stable-diffusion-local` | `STABLE_DIFFUSION_LOCAL_BASE_URL` |
 
@@ -747,8 +749,8 @@ cases:
 - beside a provider agentos does not know;
 - beside a `model` with no `provider:` prefix and no `provider`.
 
-For a provider agentos knows that has no URL variable (`anthropic`,
-`gemini` and the rest), only a default that names the provider and carries
+For a provider agentos knows that has no URL variable (`gemini`,
+`groq` and the rest), only a default that names the provider and carries
 a `baseUrl` lets import drop it; without one it needs a `secrets` entry.
 
 ```typescript

@@ -2,7 +2,7 @@
 
 `workflow()` builds an execution graph from steps declared in the order they run. The compiler connects each step to the one before it, adds a router node for a branch and one node per parallel step, and returns the same [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts) IR the other builders produce, run by the same [`GraphRuntime`](https://github.com/framerslab/agentos/blob/master/src/orchestration/runtime/GraphRuntime.ts).
 
-Use `workflow()` when the steps are known and ordered. Use [`AgentGraph`](../architecture/AGENT_GRAPH.md) when a node's output decides which node runs next (a `routerNode` with static edges). Use [`mission()`](./MISSION_API.md) to build the graph from a goal and a plan template.
+Use `workflow()` when the steps are known and ordered. Use [`AgentGraph`](../architecture/AGENT_GRAPH.md) when a node's output decides which node runs next (a `routerNode` with static edges). Use [`mission()`](./MISSION_API.md) to build a linear graph from a goal, with steps from a template, a plan you supply or a model.
 
 ## Quick Start
 
@@ -269,7 +269,7 @@ const result = await onboarding.resume(runId!);
 ## See Also
 
 - [AgentGraph](../architecture/AGENT_GRAPH.md): router nodes and full graph control
-- [mission() API](./MISSION_API.md): graphs from a goal and a plan template
+- [mission() API](./MISSION_API.md): graphs from a goal, with steps from a template, a plan you supply or a model
 - [Checkpointing](./CHECKPOINTING.md): `ICheckpointStore`, resume, forks
 - [Orchestration Guide](./ORCHESTRATION.md): how a run schedules, routes and records outputs
 - [Unified Orchestration](./UNIFIED_ORCHESTRATION.md): architecture overview

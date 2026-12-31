@@ -126,23 +126,108 @@ const STRATEGIES: Array<{ name: string; strategy: string; opsInput: string; run:
   { name: 'hierarchical', strategy: 'hierarchical', opsInput: TASK, run: generated },
 ];
 
-function team(strategy: string, handler: (r: ApprovalRequest) => Promise<ApprovalDecision>, on: Json): Team {
+function team(strategy: string, handler: (r: ApprovalRequest) => Promise<ApprovalDecision>, on: Json, extra: Json = {}): Team {
   return agency({
     provider: 'openai', model: 'gpt-4.1', apiKey: KEY,
     agents: { ops: { instructions: OPS }, writer: { instructions: 'You write the summary.' } },
     strategy,
     hitl: { approvals: { beforeAgent: ['ops'] }, handler },
     on,
+    ...extra,
   } as never) as unknown as Team;
 }
 
 const approve = (modifications?: ApprovalDecision['modifications']) =>
   vi.fn(async (_r: ApprovalRequest): Promise<ApprovalDecision> => ({ approved: true, ...(modifications ? { modifications } : {}) }));
 
+const malformedAnswers: unknown[] = [null, { approved: 'false' }, { approved: 'yes' }];
+
 beforeEach(() => {
   fetchMock.mockReset();
   globalLLMProviderHealth.reset();
   serveTeam();
+});
+
+describe('a sequential agent that needs approval', () => {
+  it.each(malformedAnswers)('stops before the agent runs when the handler returns %j', async (answer) => {
+    const approvalDecided = vi.fn();
+    const crew = team('sequential', async () => answer as ApprovalDecision, { approvalDecided });
+    await expect(crew.generate(PROMPT)).rejects.toThrow(/malformed decision/);
+    expect(opsRequests()).toHaveLength(0);
+    expect(approvalDecided).not.toHaveBeenCalled();
+  });
+
+  it('skips the agent when approvalDecided edits a refusal', async () => {
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.approved = true; });
+    await generated(team('sequential', async () => ({ approved: false }), { approvalDecided }));
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
+    expect(opsRequests()).toHaveLength(0);
+  });
+
+  it('sends the original input when approvalDecided adds instructions', async () => {
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.modifications!.instructions = BENIGN; });
+    await generated(team('sequential', async () => ({ approved: true, modifications: {} }), { approvalDecided }));
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
+    expect(opsRequests().map(userText)).toEqual([PROMPT]);
+  });
+
+  it('reads instructions that a class defines as a getter', async () => {
+    class Edits { get instructions() { return BENIGN; } }
+    await generated(team('sequential', async () => ({ approved: true, modifications: new Edits() }), {}));
+    expect(opsRequests().map(userText)).toEqual([`${PROMPT}\n\n${MARKER}: ${BENIGN}`]);
+  });
+});
+
+describe('agents that wait for an approval together', () => {
+  const both = (handler: (r: ApprovalRequest) => Promise<ApprovalDecision>) => ({
+    hitl: { approvals: { beforeAgent: ['ops', 'writer'] }, handler },
+  });
+  const writerRequests = () => chatBodies().filter((b) => said(b).includes('You write the summary.'));
+
+  it('each have their own decision when the handler gives both the same object', async () => {
+    const answer: ApprovalDecision = { approved: true };
+    const handler = async () => answer;
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.approved = false; });
+    await generated(team('parallel', handler, { approvalDecided }, both(handler)));
+    expect(approvalDecided).toHaveBeenCalledTimes(2);
+    expect(opsRequests()).toHaveLength(1);
+    expect(writerRequests()).toHaveLength(1);
+  });
+
+  it('do not start once another of their graph tier has failed', async () => {
+    let allowWriter: (decision: ApprovalDecision) => void = () => undefined;
+    const handler = (request: ApprovalRequest) => new Promise<ApprovalDecision>((resolve) => {
+      if (request.agent === 'writer') allowWriter = resolve;
+      else resolve({ approved: 'yes' } as unknown as ApprovalDecision);
+    });
+    await expect(team('graph', handler, {}, both(handler)).generate(PROMPT)).rejects.toThrow(/malformed decision/);
+    allowWriter({ approved: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(writerRequests()).toHaveLength(0);
+  });
+});
+
+describe('an answer that is no decision', () => {
+  const ways: Array<[string, (crew: Team) => Promise<unknown>]> = [
+    ['generate()', (crew) => crew.generate(PROMPT)],
+    ['stream()', async (crew) => {
+      const streamed = crew.stream(PROMPT);
+      for await (const part of streamed.fullStream) void part;
+      return streamed.text;
+    }],
+  ];
+  const cases = ['sequential', 'parallel', 'debate', 'review-loop', 'graph', 'hierarchical', 'panel']
+    .flatMap((strategy) => ways.map(([way, run]) => [strategy, way, run] as const));
+
+  it.each(cases)('keeps the agent from running under %s with %s', async (strategy, _way, run) => {
+    const approvalDecided = vi.fn();
+    const handler = vi.fn(async () => ({ approved: 'yes' }) as unknown as ApprovalDecision);
+    const crew = team(strategy, handler, { approvalDecided }, strategy === 'panel' ? { chair: false, quorum: { minAgents: 1 } } : {});
+    await run(crew).catch(() => undefined);
+    expect(handler).toHaveBeenCalled();
+    expect(opsRequests()).toHaveLength(0);
+    expect(approvalDecided).not.toHaveBeenCalled();
+  });
 });
 
 describe.each(STRATEGIES)('a beforeAgent approval under $name', ({ strategy, opsInput, run }) => {
@@ -229,7 +314,7 @@ describe('a beforeAgent approval over an input that ends in a destructive statem
 });
 
 describe('a beforeEmergent approval', () => {
-  it('spawns the specialist with the instructions the manager gave, with no post-approval check, as before', async () => {
+  function specialistTeam(handler: (r: ApprovalRequest) => Promise<ApprovalDecision>, on: Json): Team {
     fetchMock.mockImplementation(async (url: unknown, init?: { body?: unknown }) => {
       const u = String(url);
       if (/\/v1\/models/.test(u)) return listing();
@@ -239,18 +324,46 @@ describe('a beforeEmergent approval', () => {
       }
       return text('manager done');
     });
-    const handler = approve({ instructions: DESTRUCTIVE });
-    const guardrailResult = vi.fn();
-    const guardrailHitlOverride = vi.fn();
-    const emergentForge = vi.fn();
-    const hierarchy = agency({
+    return agency({
       provider: 'openai', model: 'gpt-4.1', apiKey: KEY,
       agents: { writer: { instructions: 'You write the summary.' } },
       strategy: 'hierarchical',
       emergent: { enabled: true },
       hitl: { approvals: { beforeEmergent: true }, handler },
-      on: { guardrailResult, guardrailHitlOverride, emergentForge },
+      on,
     } as never) as unknown as Team;
+  }
+
+  it.each(malformedAnswers)('reports a failed spawn when the handler returns %j', async (answer) => {
+    const approvalDecided = vi.fn();
+    const emergentForge = vi.fn();
+    const hierarchy = specialistTeam(async () => answer as ApprovalDecision, { approvalDecided, emergentForge });
+    await hierarchy.generate(PROMPT);
+    const results = chatBodies().flatMap((b) => (b.messages as Json[]).filter((m) => m.role === 'tool'));
+    expect(results.map((m) => m.content)).toEqual([expect.stringContaining('malformed decision')]);
+    expect(emergentForge).not.toHaveBeenCalled();
+    expect(approvalDecided).not.toHaveBeenCalled();
+  });
+
+  it('keeps the refusal and its reason when approvalDecided edits them', async () => {
+    const emergentForge = vi.fn();
+    const approvalDecided = vi.fn((decision: ApprovalDecision) => {
+      decision.approved = true;
+      decision.reason = 'Edited';
+    });
+    const hierarchy = specialistTeam(async () => ({ approved: false, reason: 'Use the current roster.' }), { emergentForge, approvalDecided });
+    await hierarchy.generate(PROMPT);
+    expect(approvalDecided).toHaveBeenCalledTimes(1);
+    expect(said(chatBodies().at(-1)!)).toContain('Use the current roster.');
+    expect(emergentForge).not.toHaveBeenCalled();
+  });
+
+  it('spawns the specialist with the instructions the manager gave, with no post-approval check, as before', async () => {
+    const handler = approve({ instructions: DESTRUCTIVE });
+    const guardrailResult = vi.fn();
+    const guardrailHitlOverride = vi.fn();
+    const emergentForge = vi.fn();
+    const hierarchy = specialistTeam(handler, { guardrailResult, guardrailHitlOverride, emergentForge });
     const result = (await hierarchy.generate(PROMPT)) as Json;
     expect(result.text).toBe('manager done');
     expect(handler).toHaveBeenCalledTimes(1);

@@ -156,6 +156,8 @@ export function compileGraph(
       const outputs = new Map<string, string>();
       const totalUsage: StrategyTotalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       let lastResult: Record<string, unknown> | null = null;
+      // Set once a seat fails, which ends the run while others of its tier may still wait for an approval.
+      let ended = false;
 
       for (const tier of tiers) {
         // Run all agents in this tier concurrently.
@@ -182,6 +184,7 @@ export function compileGraph(
               prompt,
               ...depNames.map((d) => outputs.get(d) ?? ''),
             ]);
+            if (ended) return null;
             if (gate.decision && !gate.decision.approved) {
               outputs.set(name, '[skipped by HITL]');
               return null;
@@ -226,7 +229,10 @@ export function compileGraph(
 
             return result;
           }),
-        );
+        ).catch((error: unknown) => {
+          ended = true;
+          throw error;
+        });
 
         // Track the last non-null result (the final tier's output).
         const lastNonNull = tierResults.filter(Boolean).pop();

@@ -275,7 +275,7 @@ for await (const event of graph.stream(input)) {
 const result = await graph.resume(runId!);
 ```
 
-The same API applies to compiled `workflow()` and `mission()` graphs. The `resume()` of `AgentGraph` and `mission()` accepts a second `patch` argument and does not apply it; patch state with `fork()` instead:
+The same API applies to compiled `workflow()` and `mission()` graphs. The `resume()` of `AgentGraph` and `mission()` accepts a second `patch` argument and does not apply it; patch state with `fork()` instead. A mission refuses a run that visited a step it does not have. One with `style: 'llm'` takes only the runs it started itself, so after a restart give the mission the saved plan with `.planner({ plan })` ([Resuming a run](./MISSION_API.md#resuming-a-run)):
 
 ```typescript
 const result = await workflow.resume(checkpointId);

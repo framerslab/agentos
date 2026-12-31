@@ -14,6 +14,12 @@
  * @module agentos/memory/ingest/chunkConversationExchanges
  */
 
+import type { RelativeDateAnnotation } from '../core/types.js';
+import {
+  formatAnchorCalendarDate,
+  resolveRelativeDates,
+} from './resolveRelativeDates.js';
+
 const CANONICAL_ROLES = new Set(['user', 'assistant', 'system']);
 
 const HONORIFIC_PREFIXES = new Set(['dr.', 'mr.', 'ms.', 'mrs.', 'prof.']);
@@ -252,12 +258,38 @@ export interface ChunkConversationExchangesOptions {
    * @default true
    */
   inferInlineSpeakers?: boolean;
+  /**
+   * Optional session or episode identifier stamped onto each emitted chunk (`chunk.episodeGroupId`)
+   * so `CognitiveMemoryManager.encodeBatch` can link `prevTraceId` / `nextTraceId` within the session.
+   */
+  episodeGroupId?: string;
+  /**
+   * Optional session anchor date (`Date`, Unix ms timestamp, ISO string, or English date string)
+   * used to compute deterministic `temporalAnnotations` and `temporalHeader` via `resolveRelativeDates`.
+   */
+  anchorDate?: Date | number | string;
+  /**
+   * When `true` and `anchorDate` resolves at least one relative date in the chunk's dialogue,
+   * appends the resolved dates note onto the bracketed session header line
+   * (e.g. `[9 August 2023 | Referenced dates: last weekend = 5–6 August 2023]`) without mutating
+   * speaker dialogue lines.
+   * @default false
+   */
+  appendTemporalHeader?: boolean;
+  /** Optional explicit IANA time zone forwarded to `resolveRelativeDates` for instant `anchorDate` inputs. */
+  timeZone?: string;
+  /** Optional first day of week (`0` = Sunday, `1` = Monday) forwarded to `resolveRelativeDates`. @default 1 */
+  weekStartsOn?: 0 | 1;
 }
 
 /** One formatted conversational exchange chunk ready for `encodeBatch` / `storeBatch`. */
 export interface ConversationExchangeChunk {
   /** Formatted exchange lines (with optional `header` above them). */
   text: string;
+  /** Zero-based index of this chunk within the emitted exchange list. */
+  chunkIndex: number;
+  /** Optional session / episode group identifier when `options.episodeGroupId` was provided. */
+  episodeGroupId?: string;
   /** Inclusive `[firstTurnIndex, lastTurnIndex]` into the input `turns` array. */
   turnRange: [number, number];
   /** Distinct speaker labels participating in this exchange, in order of appearance. */
@@ -270,6 +302,10 @@ export interface ConversationExchangeChunk {
   endTimestamp?: number;
   /** Non-empty `turn.id` values included in this exchange. */
   turnIds: string[];
+  /** Structured relative-date annotations resolved against `options.anchorDate` when provided. */
+  temporalAnnotations?: RelativeDateAnnotation[];
+  /** Concise header note (`"Referenced dates: ..."`) when at least one relative date was resolved. */
+  temporalHeader?: string;
 }
 
 interface NormalizedTurn {
@@ -521,6 +557,19 @@ export function chunkConversationExchanges(
     typeof options.header === 'string' && options.header.trim().length > 0
       ? options.header.trim()
       : undefined;
+  const episodeGroupId =
+    typeof options.episodeGroupId === 'string' && options.episodeGroupId.trim().length > 0
+      ? options.episodeGroupId.trim()
+      : undefined;
+  const hasAnchorDate = options.anchorDate !== undefined;
+  const appendTemporalHeader = options.appendTemporalHeader === true;
+  const dateResolverOpts =
+    options.timeZone !== undefined || options.weekStartsOn !== undefined
+      ? {
+          ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
+          ...(options.weekStartsOn !== undefined ? { weekStartsOn: options.weekStartsOn } : {}),
+        }
+      : undefined;
 
   const knownSpeakers = new Map<string, string>();
   if (Array.isArray(options.knownSpeakers)) {
@@ -612,17 +661,64 @@ export function chunkConversationExchanges(
     }
 
     const body = slice.map((entry) => entry.line).join('\n');
-    const text = header ? `${header}\n${body}` : body;
+    let rawAnnotations: RelativeDateAnnotation[] | undefined;
+    let temporalHeader: string | undefined;
+    if (hasAnchorDate) {
+      const resolved = resolveRelativeDates(body, options.anchorDate!, dateResolverOpts);
+      rawAnnotations = resolved.annotations;
+      if (resolved.annotations.length > 0) {
+        const seen = new Set<string>();
+        const parts: string[] = [];
+        for (const ann of resolved.annotations) {
+          const key = `${ann.phrase.toLowerCase()}=>${ann.resolvedText}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          parts.push(`${ann.phrase} = ${ann.resolvedText}`);
+        }
+        temporalHeader = `Referenced dates: ${parts.join('; ')}`;
+      }
+    }
+
+    let effectiveHeader = header;
+    if (appendTemporalHeader && temporalHeader) {
+      if (header) {
+        effectiveHeader =
+          header.startsWith('[') && header.endsWith(']')
+            ? `${header.slice(0, -1)} | ${temporalHeader}]`
+            : `[${header} | ${temporalHeader}]`;
+      } else {
+        const anchorLabel = formatAnchorCalendarDate(options.anchorDate!, dateResolverOpts);
+        effectiveHeader = anchorLabel
+          ? `[${anchorLabel} | ${temporalHeader}]`
+          : `[${temporalHeader}]`;
+      }
+    }
+
+    const text = effectiveHeader ? `${effectiveHeader}\n${body}` : body;
+    const offsetShift = effectiveHeader ? effectiveHeader.length + 1 : 0;
+    const temporalAnnotations =
+      rawAnnotations !== undefined
+        ? rawAnnotations.map((ann) => ({
+            ...ann,
+            startOffset: ann.startOffset + offsetShift,
+            endOffset: ann.endOffset + offsetShift,
+          }))
+        : undefined;
     const timestamp = endTimestamp ?? startTimestamp;
+    const chunkIndex = chunks.length;
 
     chunks.push({
       text,
+      chunkIndex,
+      ...(episodeGroupId !== undefined ? { episodeGroupId } : {}),
       turnRange: [slice[0].origIndex, slice[slice.length - 1].origIndex],
       speakers,
       ...(timestamp !== undefined ? { timestamp } : {}),
       ...(startTimestamp !== undefined ? { startTimestamp } : {}),
       ...(endTimestamp !== undefined ? { endTimestamp } : {}),
       turnIds,
+      ...(temporalAnnotations !== undefined ? { temporalAnnotations } : {}),
+      ...(temporalHeader !== undefined ? { temporalHeader } : {}),
     });
 
     if (start + windowSize >= normalized.length) {

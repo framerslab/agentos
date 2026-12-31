@@ -26,11 +26,13 @@ Use this for development or agents that humans/programs are expected to edit fre
 
 ### 2) `revisioned`
 
-Updates and deletes are allowed, but the system records:
+On a table the policy protects, an `UPDATE` runs after the rows its `WHERE` clause matches are saved, and a `DELETE` does not run: the row stays, and a tombstone marks it as deleted. The system records:
 
 - **revisions** for updates
 - **tombstones** for deletes
-- **signed ledger events** for each write
+- a **ledger event** for each write that changes rows, signed as it is written under `signatureMode: 'every-event'`
+
+A statement with no `WHERE` clause leaves no revision or tombstone ([Provenance](./PROVENANCE.md#revisioned)).
 
 Use this when you want *operational flexibility* while preserving an auditable history.
 
@@ -39,7 +41,7 @@ Use this when you want *operational flexibility* while preserving an auditable h
 Append-only semantics on protected tables.
 
 - `UPDATE`/`DELETE` are forbidden on protected tables
-- upsert-style mutations should be avoided on protected tables
+- upsert-style statements (`REPLACE`, `INSERT OR REPLACE`, `ON CONFLICT ... DO UPDATE`) are forbidden on protected tables too
 - ledger events are signed and can be externally anchored
 
 Use this for "immutable after setup" agents where identity/history should not be editable.
@@ -48,7 +50,7 @@ Use this for "immutable after setup" agents where identity/history should not be
 
 If you enable `sealed` storage policy and persist conversations, your persistence layer must avoid `UPDATE`/`DELETE` and upsert-style mutations on protected tables.
 
-`ConversationManagerConfig.appendOnlyPersistence=true` makes the built-in [`ConversationManager`](https://github.com/framerslab/agentos/blob/master/src/core/conversation/ConversationManager.ts) insert-only for `conversations` + `conversation_messages` and disables deletion. AgentOS does not turn it on for you: a host that runs a sealed profile sets it.
+`ConversationManagerConfig.appendOnlyPersistence=true` makes the built-in [`ConversationManager`](https://github.com/framerslab/agentos/blob/master/src/core/conversation/ConversationManager.ts) insert-only for `conversations`, `conversation_messages` and `conversation_owners` and disables deletion. AgentOS does not turn it on for you: a host that runs a sealed profile sets it.
 
 ## Toolset Pinning (Recommended)
 

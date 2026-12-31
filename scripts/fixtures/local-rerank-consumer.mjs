@@ -325,6 +325,51 @@ test('a cold rerank finishes before disposal and keeps its worker shared', async
   }
 });
 
+test('a multi-worker pool dispatches concurrent passes across distinct forked PIDs and isolates a worker exit', async () => {
+  const modelId = 'fixture/multi-worker-pool';
+  const release = hold('inference');
+  const pool = new LocalCrossEncoderReranker({
+    providerId: 'local',
+    defaultModelId: modelId,
+    workerPoolSize: 2,
+    intraOpNumThreads: 1,
+  });
+  const run = (text, timeoutMs = 3500) => pool.rerank(
+    { query: 'query', documents: documents(text) },
+    { providerId: 'local', modelId, timeoutMs },
+  );
+  try {
+    await pool.initialize();
+    await pool.allReady();
+    const loads = loadLog(modelId);
+    assert.equal(loads.length, 2, 'workerPoolSize: 2 must warm two worker processes');
+    assert.notEqual(loads[0].pid, process.pid);
+    assert.notEqual(loads[1].pid, process.pid);
+    assert.notEqual(loads[0].pid, loads[1].pid, 'each worker slot must run in its own child process');
+
+    // Hold Worker 0 inside a blocking pass while Request 2 finishes immediately on Worker 1!
+    const slowPass = run('slow', 4500);
+    await delay(25);
+    const fastStarted = performance.now();
+    const fastOutput = await run('short', 2500);
+    assert.ok(performance.now() - fastStarted < 800, 'concurrent pass must complete on the idle sibling worker');
+    assert.deepEqual(fastOutput.results.map(({ id }) => id), ['second', 'first']);
+    assert.equal(typeof fastOutput.diagnostics.providerMetrics.queueMs, 'number');
+    assert.equal(typeof fastOutput.diagnostics.providerMetrics.ipcMs, 'number');
+    assert.equal(typeof fastOutput.diagnostics.providerMetrics.workerRssBytes, 'number');
+    release();
+    await slowPass;
+
+    // Crashing one worker fails only that request while the surviving sibling continues serving immediately!
+    await assert.rejects(run('crash', 2500), { name: 'LocalRerankWorkerError', reason: 'worker_exit' });
+    const survivorOutput = await run('short', 2500);
+    assert.deepEqual(survivorOutput.results.map(({ id }) => id), ['second', 'first']);
+  } finally {
+    release();
+    await pool.dispose();
+  }
+});
+
 test('the unpacked package scores in process when the worker entry is missing', async () => {
   const modelId = 'fixture/missing-worker';
   const loadedId = 'fixture/retained-worker';

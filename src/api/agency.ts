@@ -108,6 +108,7 @@ import {
   createApprovalGate,
   createApprovalSlot,
   composeReceivedGate,
+  copyDecision,
   resolveApprovalDecision,
   type ApprovalSlot,
 } from './runtime/approval-gate.js';
@@ -2037,7 +2038,7 @@ async function maybeApproveFinalResult(
   opts.on?.approvalRequested?.(request);
   emitStreamPart?.({ type: 'approval-requested', request });
   const decision = await resolveApprovalDecision(opts.hitl, request);
-  opts.on?.approvalDecided?.(decision);
+  opts.on?.approvalDecided?.(copyDecision(decision));
   emitStreamPart?.({
     type: 'approval-decided',
     requestId: request.id,

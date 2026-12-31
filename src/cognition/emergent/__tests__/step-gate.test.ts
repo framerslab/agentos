@@ -136,6 +136,23 @@ describe('createStepGate', () => {
     expect((result.details as Record<string, unknown>).code).toBeUndefined();
   });
 
+  it.each([{ approved: 'false' }, null])('refuses a step when the approval manager returns %j', async (answer) => {
+    const ran = vi.fn();
+    const gate = createStepGate({
+      resolve: () => undefined,
+      hitlManager: { requestApproval: async () => answer as unknown as ApprovalDecision },
+      hitl: { enabled: true },
+    });
+
+    const result = await gate.run(tool('send', true, ran), { text: 'hi' }, ctx);
+    expect(result).toMatchObject({
+      success: false,
+      error: 'the approval manager returned a malformed decision: approved must be a boolean',
+      details: { code: 'approval_failed' },
+    });
+    expect(ran).not.toHaveBeenCalled();
+  });
+
   it('a side-effecting step asks approval for that registration, and a rejection stops it', async () => {
     const ran = vi.fn();
     const requestApproval = vi.fn(
