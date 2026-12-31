@@ -68,6 +68,13 @@ export interface CrossAgentOutputPayload {
    * Guardrail context for policy decisions.
    */
   context: GuardrailContext;
+
+  /**
+   * Aborted when the dispatcher stops waiting for this evaluation: the guard's deadline (`config.timeoutMs`, or the
+   * one a required guard's spec gives it) has passed and the dispatcher has already answered. A guard that calls a
+   * vendor starts no further request once it is aborted. Absent when the guard runs with no deadline.
+   */
+  deadlineSignal?: AbortSignal;
 }
 
 /**
@@ -147,11 +154,13 @@ export interface ICrossAgentGuardrailService extends IGuardrailService {
    *
    * When `true`:
    * - {@link GuardrailAction.BLOCK} terminates the observed agent's stream
-   * - {@link GuardrailAction.SANITIZE} modifies the observed agent's output
+   * - {@link GuardrailAction.SANITIZE} rewrites text and blocks a tool call.
    *
    * When `false` (default):
    * - Guardrail can only observe and log (FLAG action)
-   * - BLOCK/SANITIZE actions are downgraded to FLAG
+   * - BLOCK and SANITIZE become FLAG, including a block from `config.failClosed`.
+   *
+   * A guard with `config.failClosed` must return `null` for chunk types it does not judge.
    *
    * @default false
    */
@@ -161,16 +170,15 @@ export interface ICrossAgentGuardrailService extends IGuardrailService {
    * Evaluate output from an observed agent.
    *
    * Called when an observed agent (per {@link observeAgentIds}) emits a chunk.
-   * The evaluation timing depends on {@link IGuardrailService.config}:
-   * - `evaluateStreamingChunks: true`: Called for each TEXT_DELTA
-   * - `evaluateStreamingChunks: false`: Called only for FINAL_RESPONSE
+   * Only non-final TEXT_DELTA chunks require `config.evaluateStreamingChunks: true`.
+   * The guard sees all other chunks.
    *
    * @param payload - Cross-agent context and chunk to evaluate
    * @returns Evaluation result, or `null` to allow without action
    *
    * @remarks
-   * - Only effective when {@link canInterruptOthers} is `true`
-   * - Falls back to this guardrail's own stream for logging/metadata
+   * Without {@link canInterruptOthers}, a block or rewrite becomes a flag
+   * in the observed chunk's `metadata.crossAgentGuardrail`.
    */
   evaluateCrossAgentOutput?(
     payload: CrossAgentOutputPayload,

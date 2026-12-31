@@ -299,6 +299,96 @@ describe('wrapWithCrossAgentGuardrails', () => {
     }
   }
 
+  async function supervise(guard: ICrossAgentGuardrailService, ...chunks: AgentOSResponse[]) {
+    const stream = wrapWithCrossAgentGuardrails(
+      [guard], crossAgentContext, baseContext, createMockStream(chunks), { streamId: 'test-stream' },
+    );
+    const results: AgentOSResponse[] = [];
+    for await (const chunk of stream) results.push(chunk);
+    return results;
+  }
+
+  it.each(['error', 'timeout'])('a supervisor that fails closed ends the stream and reports the cause as %s', async (cause) => {
+    const lines: Array<Record<string, unknown>> = [];
+    setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { lines.push(JSON.parse(line)); } }));
+    try {
+      const evaluateCrossAgentOutput = vi.fn(async (_payload: CrossAgentOutputPayload) => {
+        if (cause === 'error') throw new Error('Check failed');
+        return new Promise<never>(() => {});
+      });
+      const results = await supervise({
+        canInterruptOthers: true,
+        config: { evaluateStreamingChunks: true, failClosed: true, timeoutMs: cause === 'timeout' ? 20 : undefined },
+        evaluateCrossAgentOutput,
+      }, createTextDeltaChunk('Hello'), createFinalResponseChunk('Done'));
+
+      expect(results).toMatchObject([{
+        type: AgentOSResponseChunkType.ERROR, isFinal: true, code: 'GUARDRAIL_ERROR',
+        details: { metadata: { cause, failClosed: true } },
+      }]);
+      expect(lines.filter((line) => line.event === 'guardrail.failed')).toEqual([
+        expect.objectContaining({ stage: 'output', posture: 'closed', cause }),
+      ]);
+      if (cause === 'timeout') expect(evaluateCrossAgentOutput.mock.calls[0][0].deadlineSignal?.aborted).toBe(true);
+    } finally {
+      resetLoggerFactory();
+    }
+  }, 2_000);
+
+  it('passes the text through when a supervisor times out without failClosed', async () => {
+    const chunk = createTextDeltaChunk('Hello');
+    const evaluateCrossAgentOutput = vi.fn(() => new Promise<never>(() => {}));
+    const results = await supervise({
+      canInterruptOthers: true,
+      config: { evaluateStreamingChunks: true, timeoutMs: 20 },
+      evaluateCrossAgentOutput,
+    }, chunk);
+    expect(evaluateCrossAgentOutput).toHaveBeenCalledTimes(1);
+    expect(results).toEqual([chunk]);
+  }, 2_000);
+
+  const toolCall: AgentOSResponse = {
+    type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
+    streamId: 'test-stream',
+    gmiInstanceId: 'test-gmi',
+    personaId: 'test-persona',
+    isFinal: false,
+    timestamp: new Date().toISOString(),
+    toolCalls: [{ id: 'call-1', name: 'search', arguments: { query: 'weather' } }],
+    executionMode: 'external',
+    requiresExternalToolResult: true,
+  };
+
+  it('flags a failed check when the guard cannot interrupt even with failClosed', async () => {
+    const results = await supervise({
+      config: { failClosed: true },
+      async evaluateCrossAgentOutput() { throw new Error('Check failed'); },
+    }, toolCall);
+    expect(results).toMatchObject([toolCall]);
+    expect(results[0].metadata?.crossAgentGuardrail.evaluations).toMatchObject([{
+      action: GuardrailAction.FLAG, reasonCode: 'GUARDRAIL_ERROR',
+      metadata: { originalAction: GuardrailAction.BLOCK, downgraded: true },
+    }]);
+  });
+
+  it('blocks a tool call on SANITIZE only when the guard can interrupt', async () => {
+    const guard: ICrossAgentGuardrailService = {
+      async evaluateCrossAgentOutput() {
+        return { action: GuardrailAction.SANITIZE, modifiedText: 'Rewritten', reasonCode: 'REWRITE' };
+      },
+    };
+    expect(await supervise({ ...guard, canInterruptOthers: true }, toolCall)).toMatchObject([
+      { type: AgentOSResponseChunkType.ERROR, isFinal: true, code: 'REWRITE' },
+    ]);
+
+    const results = await supervise(guard, toolCall);
+    expect(results).toMatchObject([toolCall]);
+    expect(results[0].metadata?.crossAgentGuardrail.evaluations).toMatchObject([{
+      action: GuardrailAction.FLAG,
+      metadata: { originalAction: GuardrailAction.SANITIZE, downgraded: true },
+    }]);
+  });
+
   it('passes through chunks when no applicable guardrails', async () => {
     const guardrails: ICrossAgentGuardrailService[] = [];
     const chunks = [createTextDeltaChunk('Hello'), createFinalResponseChunk('Hello world')];

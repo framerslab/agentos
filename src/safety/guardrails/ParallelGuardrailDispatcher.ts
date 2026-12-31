@@ -151,7 +151,7 @@ function failed(svc: IGuardrailService, stage: GuardrailEventStage, cause: 'erro
  *   the same way, and is no failure of the guard to report
  * @returns The evaluation result, a synthetic BLOCK, or `null`
  */
-async function callWithTimeout(
+export async function callWithTimeout(
   fn: (deadlineSignal?: AbortSignal) => Promise<GuardrailEvaluationResult | null>,
   svc: IGuardrailService,
   stage: GuardrailEventStage,
@@ -283,7 +283,7 @@ function downgradePhase2Sanitize(
  * @param svc        - The guard that answered it
  * @returns The evaluation, with a SANITIZE turned into a BLOCK
  */
-function sanitizeOfToolCallAsBlock(
+export function sanitizeOfToolCallAsBlock(
   evaluation: GuardrailEvaluationResult,
   svc: IGuardrailService,
 ): GuardrailEvaluationResult {
