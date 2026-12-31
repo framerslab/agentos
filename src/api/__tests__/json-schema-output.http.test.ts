@@ -117,6 +117,17 @@ describe('generateObject with a stored JSON Schema', () => {
     expect(requests[1].messages.at(-1).content).toContain('/orders/0/count: must be >= 1');
   });
 
+  it('takes a schema of either kind through one variable, as options read off the function do', async () => {
+    const object = (schema: ZodType | JsonSchemaObject) => {
+      const opts: Parameters<typeof generateObject>[0] = { ...call, schema };
+      return generateObject(opts);
+    };
+    expectTypeOf(object).returns.resolves.toHaveProperty('object').toBeUnknown();
+    replies.push(answer(good), answer(good));
+    expect((await object(orders)).object).toEqual(JSON.parse(good));
+    expect((await object(z.object({ orders: z.array(z.unknown()) }))).object).toEqual(JSON.parse(good));
+  });
+
   it('keeps generic Zod wrappers and named options typed', async () => {
     async function generate<T extends ZodType>(schema: T): Promise<z.infer<T>> {
       const opts: GenerateObjectOptions<T> = { ...call, schema };
@@ -133,21 +144,40 @@ describe('generateObject with a stored JSON Schema', () => {
   });
 
   it.each([
+    [undefined, /JSON Schema object/],
     [true, /JSON Schema object/],
     [[], /JSON Schema object/],
     [{ type: 'wrong' }, /schema is invalid/],
     [{ $async: true }, /\$async/],
     [{ $schema: 'https://json-schema.org/draft/2019-09/schema' }, /2019-09/],
     [{ $ref: '#/definitions/missing' }, /missing/],
-    [{ properties: { tag: { prefixItems: [{ type: 'string' }] } } }, /prefixItems/],
-    [{ dependentRequired: { a: ['b'] } }, /dependentRequired/],
-    [{ $schema: draft, additionalItems: false }, /additionalItems/],
+    [{ properties: { tag: { prefixItems: [{ type: 'string' }] } } }, /"prefixItems" is not checked in JSON Schema draft-07/],
+    [{ dependentRequired: { a: ['b'] } }, /"dependentRequired" is not checked/],
+    [{ $schema: draft, additionalItems: false }, /"additionalItems" is not checked in JSON Schema 2020-12/],
     [{ name: z.string() }, /Zod 4 schema/],
   ] as const)('rejects %j before contacting either provider', async (schema, message) => {
-    const opts = { ...call, schema: schema as JsonSchemaObject };
-    await expect(generateObject(opts)).rejects.toThrow(message);
+    const opts = { ...call, schema: schema as unknown as JsonSchemaObject };
+    const refused = await generateObject(opts).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(TypeError);
+    expect(String(refused)).toMatch(message);
     expect(() => streamObject(opts)).toThrow(message);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('passes over what only describes a value: other tools\' keywords, a format nobody checks, a field named like a keyword', async () => {
+    const schema = {
+      type: 'object',
+      'x-order': 1,
+      example: { kind: 'note' },
+      properties: { kind: { const: 'note' }, body: { type: 'string', format: 'markdown' }, prefixItems: { type: 'string' } },
+      required: ['kind'],
+      oneOf: [{ required: ['body'] }],
+      discriminator: { propertyName: 'kind' },
+    };
+    replies.push(answer('{"kind":"note","body":"# Hi"}'));
+    const result = await generateObject({ ...call, schema });
+    expect(result.object).toEqual({ kind: 'note', body: '# Hi' });
+    expect(requests).toHaveLength(1);
   });
 
   it('uses a fresh snapshot if the caller changes a stored schema between calls', async () => {
@@ -221,29 +251,38 @@ describe('generateObject with a stored JSON Schema', () => {
     replies.push(answer('{"items":["2"]}'), answer('{"items":[2]}'));
     const result = await generateObject({ ...call, schema });
     expect(result.object).toEqual([2]);
-    expect(requests[0].messages[0].content).toContain('{"items": [...]}');
+    expect(requests[0].messages[0].content).toContain('{"items": ...}');
     expect(requests[0].messages[0].content).toContain(JSON.stringify(schema, null, 2));
     expect(requests[1].messages.at(-1).content).toContain('/0: must be integer');
   });
 
-  it('asks for a bare array on a prompt-only fallback and sends no forced tool or strict format', async () => {
+  it.each(['{"items":[1,2]}', '[1,2]'])('takes %s from a prompt-only fallback, which gets no forced tool and no strict format', async (text) => {
     const schema = { type: 'array', items: { type: 'integer' }, uniqueItems: true };
-    replies.push(Response.json({ error: { message: 'overloaded', type: 'server_error' } }, { status: 503 }), claude('[1,2]'));
+    replies.push(Response.json({ error: { message: 'overloaded', type: 'server_error' } }, { status: 503 }), claude(text));
     const result = await generateObject({ ...call, schema, fallbackProviders: [anthropic] });
     expect(result.object).toEqual([1, 2]);
     expect(result.fallback).toMatchObject({ fired: true, finalProvider: 'anthropic' });
     expect(requests[0].response_format).toEqual({ type: 'json_object' });
-    expect(requests[0].messages[0].content).toContain('{"items": [...]}');
     const leg = requests[1];
     expect(JSON.stringify(leg.system)).toContain('uniqueItems');
-    expect(JSON.stringify(leg.system)).not.toContain('[...]');
     expect(leg.tools).toBeUndefined();
     expect(leg.tool_choice).toBeUndefined();
     expect(leg.output_config?.format).toBeUndefined();
     expect(leg.response_format).toBeUndefined();
   });
 
-  it('adds JSON mode and an envelope when a prompt-only primary falls back to OpenAI', async () => {
+  it.each([
+    [{ type: 'string', maxLength: 4 }, '{"value":"spam"}', 'spam'],
+    [{ enum: ['spam', 'ham'] }, '{"value":"ham"}', 'ham'],
+    [{ type: ['integer', 'null'] }, '{"value":null}', null],
+  ])('asks for a root that is no object as the value of one (%j)', async (schema, text, expected) => {
+    replies.push(answer(text));
+    const result = await generateObject({ ...call, schema });
+    expect(result.object).toBe(expected);
+    expect(requests[0].messages[0].content).toContain('{"value": ...}');
+  });
+
+  it('adds JSON mode when a prompt-only primary falls back to OpenAI', async () => {
     // Anthropic began an answer and disconnected before sending any text.
     replies.push(events([start]), answer('{"items":[1,"two"]}'));
     const schema = {
@@ -254,8 +293,9 @@ describe('generateObject with a stored JSON Schema', () => {
     const result = await generateObject({ ...call, ...anthropic, schema, fallbackProviders: [openai] });
     expect(result.object).toEqual([1, 'two']);
     expect(result.provider).toBe('openai');
+    expect(requests[0].response_format).toBeUndefined();
     expect(requests[1].response_format).toEqual({ type: 'json_object' });
-    expect(requests[1].messages[0].content).toContain('{"items": [...]}');
+    expect(requests[1].messages[0].content).toContain('{"items": ...}');
   });
 });
 

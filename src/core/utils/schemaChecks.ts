@@ -52,6 +52,9 @@ export function checkValue(check: SchemaCheck, value: unknown): { valid: boolean
   return { valid, value: holder.value };
 }
 
+/** The JSON Schema dialects checked here. Ajv keeps each on a class of its own. */
+export type JsonSchemaDialect = 'draft-07' | '2020-12';
+
 /** Compiles JSON Schemas with Ajv instances of the options given, plus the standard formats of `ajv-formats`. */
 export class SchemaChecks {
   private ajv: Ajv | Ajv2020 | undefined;
@@ -59,8 +62,11 @@ export class SchemaChecks {
   private compiles = 0;
   private readonly compiled = new WeakMap<Record<string, any>, SchemaCheck>();
 
-  /** Each dialect has its own meta-schemas and vocabulary, kept on separate Ajv instances. */
-  constructor(private readonly options: Options, private readonly dialect: 'draft-07' | '2020-12' = 'draft-07') {}
+  /**
+   * @param options - Ajv's options. An instance is made on the first check, and again after every {@link SCHEMAS_PER_INSTANCE} compiles.
+   * @param dialect - The dialect every schema is read as.
+   */
+  constructor(private readonly options: Options, private readonly dialect: JsonSchemaDialect = 'draft-07') {}
 
   /**
    * The check for a schema: compiled on the schema object's first check, then the same check while that object

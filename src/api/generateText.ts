@@ -1050,8 +1050,6 @@ export interface GenerateTextOptions {
    * The provider implementations consume whatever shape is here.
    */
   _responseFormat?: { type: string } | Record<string, unknown>;
-  /** @internal An array reply needs an object envelope only on providers whose JSON mode requires one. */
-  _systemForProvider?: (providerId: string) => string | SystemContentBlock[];
   /**
    * @internal Rebuilds the provider-native structured-output payload for a
    * FALLBACK leg's provider, and for the provider and model a call resolves
@@ -2856,10 +2854,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         opts._schemaInstruction && !responseFormatCarriesSchema(responseFormat as Record<string, unknown> | undefined)
           ? opts._schemaInstruction
           : undefined;
-      const system = opts._systemForProvider?.(resolved.providerId) ?? opts.system;
       const { head: systemHead, limits: closingLimits } = schemaInstruction
-        ? splitHardLimits(system, opts._hardLimitsText)
-        : { head: system, limits: undefined };
+        ? splitHardLimits(opts.system, opts._hardLimitsText)
+        : { head: opts.system, limits: undefined };
 
       const autoCacheFloorSystemBlockIndices: number[] = [];
       if (typeof systemHead === 'string' || !systemHead) {

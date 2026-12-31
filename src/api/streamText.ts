@@ -586,9 +586,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       }
       const route = await routeCall(opts);
       const { resolved, healthId } = route;
-      // The recursive fallback call resolves its own format and array envelope.
+      // A fallback leg runs this again for its own provider.
       const responseFormat = opts._responseFormatBuilder?.(resolved.providerId, resolved.modelId);
-      if (opts._systemForProvider) opts = { ...opts, system: opts._systemForProvider(resolved.providerId) };
       const effectiveCustomModelParams = route.customModelParams;
       recordedProviderId = resolved.providerId;
       recordedModelId = resolved.modelId;

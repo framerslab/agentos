@@ -7,7 +7,7 @@
  */
 import { bracedText, inlineFence } from '../../safety/validation/jsonText.js';
 import type { ZodError, ZodType } from 'zod';
-import { SchemaChecks, type SchemaCheck } from '../../core/utils/schemaChecks.js';
+import { SchemaChecks, type JsonSchemaDialect } from '../../core/utils/schemaChecks.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
 import { setOwn } from '../../core/utils/propertyPath.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
@@ -16,7 +16,7 @@ import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowerin
 // The spec a request carries and the output a reply returns
 // ---------------------------------------------------------------------------
 
-/** A stored JSON Schema object. The default dialect is draft-07. */
+/** A JSON Schema: draft-07, or 2020-12 when its `$schema` says so. */
 export type JsonSchemaObject = Record<string, unknown>;
 
 export interface StructuredReplySpec {
@@ -123,23 +123,66 @@ export interface ResolvedStructuredReply {
   checkValue(value: unknown): StructuredCheck;
 }
 
-// Reject unknown keywords and formats instead of promising constraints the chosen dialect skips.
-const checkOptions = { allErrors: true, strict: false, strictSchema: true };
-const draft07 = new SchemaChecks(checkOptions);
-const draft2020 = new SchemaChecks(checkOptions, '2020-12');
+/**
+ * A dialect a JSON Schema is read as, with its checks. Ajv reports every error of a value, checks the standard formats
+ * (`date-time`, `email`, `uri` and the others of `ajv-formats`), and passes over a keyword it does not know, as JSON
+ * Schema says to, and a format it does not know (strict mode is off). A keyword that constrains a value in another
+ * dialect and not in this one is refused by its name: nothing would check it, and nobody would be told.
+ */
+function dialect(name: JsonSchemaDialect, uri: string, names: RegExp, unchecked: string[]) {
+  const keywords = unchecked.map((keyword) => ({
+    keyword,
+    compile: (): never => {
+      throw new Error(`"${keyword}" is not checked in JSON Schema ${name}: name the schema's dialect in "$schema"`);
+    },
+  }));
+  return { uri, names, checks: new SchemaChecks({ allErrors: true, strict: false, keywords }, name) };
+}
 
-function compileReplySchema(schema: JsonSchemaObject): SchemaCheck {
-  if ('$async' in schema) throw new Error('schema is marked $async: structured replies require a synchronous check');
-  const dialect = schema.$schema;
-  if (dialect === undefined) return draft07.check(schema);
-  // Ajv registers the meta-schemas under their canonical URI only.
-  if (typeof dialect === 'string' && /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/.test(dialect)) {
-    return draft07.check({ ...schema, $schema: 'http://json-schema.org/draft-07/schema#' });
-  }
-  if (typeof dialect === 'string' && /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/.test(dialect)) {
-    return draft2020.check({ ...schema, $schema: 'https://json-schema.org/draft/2020-12/schema' });
-  }
-  throw new Error(`unsupported JSON Schema dialect "${String(dialect)}" (expected draft-07 or 2020-12)`);
+/** The first is what a schema that names none is read as. */
+const DIALECTS = [
+  dialect('draft-07', 'http://json-schema.org/draft-07/schema#', /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/, [
+    'prefixItems', 'dependentRequired', 'dependentSchemas', 'unevaluatedProperties', 'unevaluatedItems',
+    'minContains', 'maxContains', '$dynamicRef', '$recursiveRef',
+  ]),
+  dialect('2020-12', 'https://json-schema.org/draft/2020-12/schema', /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/, ['additionalItems']),
+];
+
+/** A JSON Schema as it read when it was compiled, and its check. */
+export interface CompiledJsonSchema {
+  jsonSchema: JsonSchemaObject;
+  checkValue(value: unknown): StructuredCheck;
+}
+
+/** The last compile of each schema object a host passed: one that still reads the same is not compiled again. */
+const compiledSchemas = new WeakMap<JsonSchemaObject, { text: string; compiled: CompiledJsonSchema }>();
+
+/**
+ * Compiles a JSON Schema in the dialect its `$schema` names. The prompt and the check use one copy, so a host that
+ * changes its object while the model answers changes neither. A host may send its schema anew with each request, under
+ * one `$id` too.
+ *
+ * @throws {Error} For a schema that does not compile, names another dialect, or holds a keyword its dialect does not check.
+ */
+export function compileJsonSchema(schema: JsonSchemaObject): CompiledJsonSchema {
+  const text = JSON.stringify(schema);
+  const known = compiledSchemas.get(schema);
+  if (known?.text === text) return known.compiled;
+  const jsonSchema = JSON.parse(text) as JsonSchemaObject;
+  const named = jsonSchema.$schema;
+  const read = named === undefined ? DIALECTS[0] : DIALECTS.find(({ names }) => typeof named === 'string' && names.test(named));
+  if (!read) throw new Error(`"$schema" is ${JSON.stringify(named)}, and the dialects read are draft-07 and 2020-12`);
+  const check = read.checks.check({ ...jsonSchema, $schema: read.uri });
+  const compiled: CompiledJsonSchema = {
+    jsonSchema,
+    checkValue: (value) => {
+      if (check(value)) return { ok: true, value };
+      const issues = (check.errors ?? []).slice(0, MAX_FEEDBACK_VALIDATION_ISSUES).map((e) => `- ${e.instancePath || '<root>'}: ${e.message ?? 'does not match the schema'}`);
+      return { ok: false, issues: issues.length ? issues : ['- <root>: does not match the schema'], value };
+    },
+  };
+  compiledSchemas.set(schema, { text, compiled });
+  return compiled;
 }
 
 /** Builds what a structured turn needs from the spec, or null when the request carries none. Throws on a spec without a usable schema. */
@@ -164,28 +207,20 @@ export function resolveStructuredReply(spec: StructuredReplySpec | undefined | n
       checkValue: (value) => checkWithZod(value, schema),
     };
   }
-  let validate: SchemaCheck;
-  let jsonSchema: JsonSchemaObject;
+  let compiled: CompiledJsonSchema;
   try {
-    // SchemaChecks caches by identity. Keep the prompt and check on the same version even if the host edits its object.
-    jsonSchema = structuredClone(schema);
-    validate = compileReplySchema(jsonSchema);
+    compiled = compileJsonSchema(schema);
   } catch (e) {
     throw new StructuredReplyConfigError(`structuredReply.schema is not a valid JSON Schema: ${e instanceof Error ? e.message : String(e)}`);
   }
   return {
     name,
     description: spec.description,
-    jsonSchema,
+    ...compiled,
     maxRetries,
     onExhausted,
     streamDeltas,
-    instruction: buildSchemaInstructionText(jsonSchema, name, spec.description, 'value'),
-    checkValue: (value) => {
-      if (validate(value)) return { ok: true, value };
-      const issues = (validate.errors ?? []).slice(0, MAX_FEEDBACK_VALIDATION_ISSUES).map((e) => `- ${e.instancePath || '<root>'}: ${e.message ?? 'does not match the schema'}`);
-      return { ok: false, issues: issues.length ? issues : ['- <root>: does not match the schema'], value };
-    },
+    instruction: buildSchemaInstructionText(compiled.jsonSchema, name, spec.description),
   };
 }
 
@@ -207,13 +242,18 @@ export function checkStructuredReply(text: string, resolved: ResolvedStructuredR
   try {
     raw = extractJson(text);
   } catch (e) {
-    return { ok: false, issues: [`- <root>: the reply is not JSON (${e instanceof Error ? e.message : String(e)})`] };
+    return { ok: false, issues: [notJsonIssue(e)] };
   }
   return resolved.checkValue(raw);
 }
 
+/** The issue of a reply whose JSON did not parse. */
+export function notJsonIssue(error: unknown): string {
+  return `- <root>: the reply is not JSON (${error instanceof Error ? error.message : String(error)})`;
+}
+
 /** The message a failed attempt is answered with, inside the same turn. The schema itself stands in the system prompt. */
-export function structuredRepairMessage(issues: readonly string[], resolved: ResolvedStructuredReply, badText: string): string {
+export function structuredRepairMessage(issues: readonly string[], resolved: Pick<ResolvedStructuredReply, 'name'>, badText: string): string {
   return [
     `Your reply did not match the required JSON schema for "${resolved.name}".`,
     'Problems:',
@@ -221,9 +261,7 @@ export function structuredRepairMessage(issues: readonly string[], resolved: Res
     '',
     `Your reply was: ${summarizeBadResponse(badText)}`,
     '',
-    resolved.zod
-      ? 'Reply again with ONLY the corrected JSON object: no markdown, no code fences, no explanation.'
-      : 'Reply again with ONLY the corrected JSON in the requested format.',
+    'Reply again with ONLY the corrected JSON object: no markdown, no code fences, no explanation.',
   ].join('\n');
 }
 
@@ -251,11 +289,10 @@ export function buildSchemaInstructionText(
   jsonSchema: Record<string, unknown>,
   schemaName?: string,
   schemaDescription?: string,
-  kind: 'object' | 'value' = 'object',
 ): string {
   const parts: string[] = [];
-  parts.push(`You MUST respond with ONLY a valid JSON ${kind} — no markdown, no code fences, no explanation.`);
-  if (schemaName) parts.push(`The JSON ${kind} should be a "${schemaName}".`);
+  parts.push('You MUST respond with ONLY a valid JSON object — no markdown, no code fences, no explanation.');
+  if (schemaName) parts.push(`The JSON object should be a "${schemaName}".`);
   if (schemaDescription) parts.push(schemaDescription);
   parts.push('');
   parts.push(SCHEMA_INSTRUCTION_LEAD);

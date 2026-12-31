@@ -29,16 +29,11 @@ import { strictSchemasWithinLimits } from '../../core/llm/providers/model-strict
  */
 export const JSON_MODE_PROVIDERS = new Set(['openai', 'openrouter', 'opper', 'bf16']);
 
-/** Loose JSON mode only. Gemini and Ollama can also return a bare array in this mode. */
+/** The loose JSON mode of a provider that has one, for a schema that only the prompt carries. */
 export function jsonModeForProvider(providerId: string): Record<string, unknown> | undefined {
-  return jsonModeNeedsObject(providerId) || providerId === 'gemini' || providerId === 'ollama'
+  return JSON_MODE_PROVIDERS.has(providerId) || ['requesty', 'gemini', 'ollama'].includes(providerId)
     ? { type: 'json_object' }
     : undefined;
-}
-
-/** Whether the provider needs an object around an array response. */
-export function jsonModeNeedsObject(providerId: string): boolean {
-  return JSON_MODE_PROVIDERS.has(providerId) || providerId === 'requesty';
 }
 
 /** Inputs for {@link buildResponseFormatForProvider}. */

@@ -316,12 +316,14 @@ describe('a structured reply on processRequest', () => {
     booted = await boot();
     const items = { type: 'array', items: { type: 'object', properties: { date: { type: 'string' }, title: { type: 'string' }, heavy: { type: 'boolean' } }, required: ['date', 'title', 'heavy'] } };
     // Each schema with the words its refusal carries: 'nonsense' is no JSON Schema type; an $async schema's check
-    // answers a promise. The draft-07 meta-schema's own $id is Ajv's. Draft 2019-09 is unsupported.
+    // answers a promise; the draft-07 meta-schema's own $id is Ajv's; 2019-09 is a dialect that is not read; and
+    // nothing would check a 2020-12 keyword in a draft-07 schema.
     const uncompiled: Array<[Record<string, unknown>, string]> = [
       [{ type: 'object', properties: { items: { type: 'nonsense' } } }, 'schema is invalid'],
       [{ $async: true, type: 'object', properties: { items }, required: ['items'] }, 'marked $async'],
       [{ $id: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { items }, required: ['items'] }, 'already exists'],
       [{ $schema: 'https://json-schema.org/draft/2019-09/schema', type: 'object', properties: { items }, required: ['items'] }, '2019-09'],
+      [{ type: 'object', properties: { items }, dependentRequired: { items: ['week'] } }, '"dependentRequired" is not checked'],
     ];
     for (const [index, [schema, fault]] of uncompiled.entries()) {
       const refused = errorOf(await collect(booted, { structuredReply: { schema, name: 'week' } }, `s-uncompiled-${index}`));

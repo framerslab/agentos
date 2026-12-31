@@ -434,7 +434,7 @@ for await (const partial of result.partialObjectStream) console.log(partial);
 const checked: unknown = await result.object;
 ```
 
-The default dialect is draft-07. For 2020-12, set `$schema` to `https://json-schema.org/draft/2020-12/schema`. Other dialects and unsupported keywords fail before the call. Each provider receives the stored schema in the prompt and uses JSON mode where available.
+A stored schema is read as draft-07, or as 2020-12 when its `$schema` is `https://json-schema.org/draft/2020-12/schema`. One that does not compile fails before the call. The model reads the schema in the prompt, in JSON mode where the provider has it.
 
 `generateObject()` retries a failed check twice by default. On exhaustion, read `ObjectGenerationError.issues` for JSON Schema and `validationErrors` for Zod. A stream checks only the final value and makes no validation retries. If the stream is cut or the value fails, `object` rejects. Only Zod accepts `elements`.
 

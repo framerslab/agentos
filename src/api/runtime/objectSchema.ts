@@ -1,56 +1,80 @@
-/** Schema preparation shared by generateObject and streamObject. */
+/** What `generateObject()` and `streamObject()` share: the schema in the system prompt, and a stored JSON Schema. */
 import type { ZodType } from 'zod';
 import type { SystemContentBlock } from '../generateText.js';
-import { jsonModeNeedsObject } from './responseFormatForProvider.js';
 import { referencedSchema } from './schemaTokenEstimate.js';
-import { isZodSchema, resolveStructuredReply, type JsonSchemaObject } from './structuredReply.js';
+import { buildSchemaInstructionText, compileJsonSchema, isZodSchema, type CompiledJsonSchema, type JsonSchemaObject } from './structuredReply.js';
 
-/** Compile a stored schema once, before resolving a provider or starting a stream. */
-export function prepareObjectSchema(
+/** A stored JSON Schema, as an object call sends it and checks the answer. */
+export interface StoredSchema extends CompiledJsonSchema {
+  name: string;
+  /** The caller's system prompt and the schema. */
+  system: string | SystemContentBlock[];
+  /** The value in an answer, or in as much of one as has come. */
+  unwrap(answer: unknown): unknown;
+}
+
+/**
+ * The stored JSON Schema of an object call, compiled before anything is sent, or undefined when its schema is Zod's.
+ *
+ * JSON mode answers with an object. A schema for anything else is asked for as the one field of an object, whose value
+ * is then checked. The schema stands beside that object in the prompt and not inside a schema of it, where its
+ * references to itself (`#/definitions/...`) would point elsewhere.
+ *
+ * @throws {TypeError} For a schema that is neither kind, holds Zod schemas as an object's fields, or does not compile.
+ */
+export function storedSchemaOf(
   opts: {
     schema: ZodType | JsonSchemaObject;
     schemaName?: string;
     schemaDescription?: string;
     system?: string | SystemContentBlock[];
     schemaCacheTtl?: '5m' | '1h';
-    elements?: string;
   },
   caller: 'generateObject' | 'streamObject',
-) {
-  const { schema, schemaName, schemaDescription } = opts;
-  if (isZodSchema(schema)) return { zod: schema };
-  if (caller === 'streamObject' && opts.elements !== undefined) {
-    throw new TypeError('streamObject(): elements requires a Zod 4 schema.');
+): StoredSchema | undefined {
+  const { schema } = opts;
+  if (isZodSchema(schema)) return undefined;
+  if (Object.prototype.toString.call(schema) !== '[object Object]' || Object.values(schema).some(isZodSchema)) {
+    throw new TypeError(`${caller} requires a Zod 4 schema or a JSON Schema object.`);
   }
-  if (schema && Object.values(schema).some(isZodSchema)) {
-    throw new TypeError(`${caller} requires a Zod 4 schema.`);
+  let compiled: CompiledJsonSchema;
+  try {
+    compiled = compileJsonSchema(schema);
+  } catch (error) {
+    throw new TypeError(`${caller}: the schema is not a valid JSON Schema: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const reply = resolveStructuredReply({ schema, name: schemaName, description: schemaDescription })!;
-  const array = referencedSchema(reply.jsonSchema, reply.jsonSchema).type === 'array';
-  const system = buildSchemaSystemPrompt(opts.system, reply.instruction, opts.schemaCacheTtl);
-  // Keep the schema a document in its own right. Nesting it under properties.items would break local refs.
-  const envelope = array && buildSchemaSystemPrompt(opts.system, [
-    'Return ONLY a JSON object of the form {"items": [...]}.',
-    `The "items" array must match the JSON Schema for "${reply.name}" below.`,
-    schemaDescription,
-    JSON.stringify(reply.jsonSchema, null, 2),
-  ].filter(Boolean).join('\n'), opts.schemaCacheTtl);
+  const { jsonSchema } = compiled;
+  const name = opts.schemaName ?? 'response';
+  const root = referencedSchema(jsonSchema, jsonSchema);
+  const types = root.type === undefined && Array.isArray(root.enum) ? root.enum.map((value) => typeof value) : [root.type].flat();
+  const field = types[0] === undefined || types.includes('object') ? undefined : root.type === 'array' ? 'items' : 'value';
+  const instruction = field === undefined
+    ? buildSchemaInstructionText(jsonSchema, name, opts.schemaDescription)
+    : [
+        `You MUST respond with ONLY a valid JSON object of the form {"${field}": ...} — no markdown, no code fences, no explanation.`,
+        `The value of "${field}" should be a "${name}".`,
+        ...(opts.schemaDescription ? [opts.schemaDescription] : []),
+        '',
+        `The value of "${field}" MUST conform to this JSON Schema:`,
+        JSON.stringify(jsonSchema, null, 2),
+      ].join('\n');
   return {
-    raw: {
-      ...reply,
-      system,
-      systemForProvider: envelope ? (id: string) => jsonModeNeedsObject(id) ? envelope : system : undefined,
-      // During streaming previews the provider is still pending. The final check knows which hop answered.
-      unwrap(value: unknown, provider?: string): unknown {
-        if (!array || (provider && !jsonModeNeedsObject(provider))) return value;
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-        return (value as JsonSchemaObject).items;
-      },
-    },
+    ...compiled,
+    name,
+    system: buildSchemaSystemPrompt(opts.system, instruction, opts.schemaCacheTtl),
+    // An answer that came without the object is taken as it is: no object fits such a schema.
+    unwrap: (answer) =>
+      field !== undefined && answer !== null && typeof answer === 'object' && !Array.isArray(answer)
+        ? (answer as JsonSchemaObject)[field]
+        : answer,
   };
 }
 
-/** Append one schema block, preserving caller cache markers and any explicit schema TTL. */
+/**
+ * The system prompt of an object call: the caller's, then the schema's instruction. Blocks keep their cache flags, and
+ * the schema's block is marked for caching, with the lifetime the call names; with none named, the provider checks it
+ * against the shortest prefix its model caches. A string stays a string unless a lifetime is named.
+ */
 export function buildSchemaSystemPrompt(
   userSystem: string | SystemContentBlock[] | undefined,
   schemaText: string,
@@ -65,8 +89,8 @@ export function buildSchemaSystemPrompt(
     {
       text: schemaText,
       cacheBreakpoint: true,
-      // With no explicit TTL, the provider decides whether this prefix is long enough to cache.
       ...(schemaCacheTtl === undefined ? { _autoCacheFloor: true } : {}),
+      // The schema's bytes are stable per call site, so a site whose calls come more than five minutes apart asks for an hour.
       ...(schemaCacheTtl === '1h' ? { cacheTtl: '1h' as const } : {}),
     },
   ];

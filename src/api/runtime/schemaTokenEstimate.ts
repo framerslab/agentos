@@ -46,7 +46,7 @@ function budget(tokens: number): number {
   return estimate;
 }
 
-/** Follow local JSON Pointers only. Ajv handles reference validation, including recursive schemas. */
+/** The schema a node stands for: the end of its references inside the document. The checker has resolved every reference by then. */
 export function referencedSchema(root: JsonSchemaObject, node: JsonSchemaObject): JsonSchemaObject {
   for (let depth = 0; depth < MAX_DEPTH; depth++) {
     const ref = node.$ref;
@@ -64,9 +64,9 @@ export function referencedSchema(root: JsonSchemaObject, node: JsonSchemaObject)
   return node;
 }
 
-/** Apply the same field, array, string and branch estimates to a compiled JSON Schema's source. */
+/** {@link estimateMaxTokensForZodSchema} for a JSON Schema that has compiled, by the same rules. */
 export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
-  // Recursive alternatives can point to the same definition many times at a given depth.
+  // A definition that refers to itself comes up again at every depth, and is sized once at each.
   const seen = Array.from({ length: MAX_DEPTH + 1 }, () => new Map<JsonSchemaObject, number>());
   function estimate(value: unknown, depth: number): number {
     if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return TOKENS_PER_LEAF;
@@ -90,11 +90,11 @@ export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
       const count = Math.max(item?.type === 'object' || item?.properties ? 6 : 8, Number(node.minItems ?? 0));
       tokens = Math.max(tokens, 24 + count * Math.max(child(item), TOKENS_PER_ARRAY_ITEM));
     }
-    for (const choices of [node.anyOf, node.oneOf, node.allOf]) {
-      if (Array.isArray(choices)) {
-        for (const choice of choices) tokens = Math.max(tokens, child(choice));
-      }
+    // The fields of a branch come beside the node's own: one branch of a union, every branch of an intersection.
+    for (const union of [node.anyOf, node.oneOf]) {
+      if (Array.isArray(union)) tokens += Math.max(0, ...union.map(child));
     }
+    if (Array.isArray(node.allOf)) tokens += node.allOf.reduce((sum: number, part) => sum + child(part), 0);
     const length = node.maxLength ?? node.minLength;
     if (typeof length === 'number') tokens = Math.max(tokens, Math.ceil(length / 4));
     if (Array.isArray(node.enum)) {
