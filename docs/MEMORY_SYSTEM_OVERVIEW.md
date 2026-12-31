@@ -21,7 +21,7 @@ Same code on every storage backend, one set of benchmarks: **85.6% on LongMemEva
 | LongMemEval-S cost per correct | **$0.0090** | EmergenceMem Simple Fast measured $0.0581 (6.5x more) |
 | LongMemEval-S p50 latency | **3,558 ms** | EmergenceMem Internal 5,650 ms |
 | LongMemEval-M accuracy (1.5M-token haystacks, N=500) | **70.2%** [66.0%, 74.0%] | LongMemEval paper Top-5 round 65.7%, paper Top-10 round 72.0%, AgentBrain (closed) 71.7% |
-| Open-source memory libraries on LongMemEval-M above 65% | **AgentOS only** | Every other vendor (Mem0, Mastra, Supermemory, Hindsight, Zep, EmergenceMem, MemMachine, agentmemory) publishes only the easier S variant |
+| Open-source memory libraries on LongMemEval-M above 65% | **AgentOS only** | Every other vendor (Mem0, Mastra, Supermemory, Hindsight, Zep, EmergenceMem, MemMachine, rohitg00/agentmemory) publishes only the easier S variant |
 | License | Apache-2.0 | EmergenceMem Internal closed SaaS, EmergenceMem Simple Fast no LICENSE file |
 
 The next sections explain each piece, why it earned its place, and which adjacent ideas were tested and dropped.
@@ -598,7 +598,7 @@ Compared with the LongMemEval paper's GPT-4o configurations from [Wu et al., ICL
 
 AgentOS at Top-5 sits 4.5 above the round-level baseline (65.7%) and 1.2 below the session-level (71.4%). At the harder Top-5 reader budget, AgentOS is 1.8 below the paper's strongest GPT-4o result (72.0%, Top-10).
 
-Among open-source memory libraries with publicly reproducible runs (per-case run JSONs at fixed seed, single-CLI reproduction), **AgentOS is the only one on the public record above 65% on M**. Every other vendor (Mem0 v3 93.4%, Mastra OM 84.2-94.9%, Hindsight 91.4%, Zep 71.2%, EmergenceMem 86%, Supermemory 81.6-85.2%, MemMachine 93%, Memoria 88.78%, agentmemory 96.2%, Backboard 93.4%, ByteRover 92.8%) publishes only the easier S variant. M's 1.5M-token haystacks exceed every production LLM context window, so vendors with prompt-stuffing or compression-based architectures avoid the variant.
+Among open-source memory libraries with publicly reproducible runs (per-case run JSONs at fixed seed, single-CLI reproduction), **AgentOS is the only one on the public record above 65% on M**. Every other vendor (Mem0 v3 93.4%, Mastra OM 84.2-94.9%, Hindsight 91.4%, Zep 71.2%, EmergenceMem 86%, Supermemory 81.6-85.2%, MemMachine 93%, Memoria 88.78%, rohitg00/agentmemory 92.6%, Backboard 93.4%, ByteRover 92.8%) publishes only the easier S variant. M's 1.5M-token haystacks exceed every production LLM context window, so vendors with prompt-stuffing or compression-based architectures avoid the variant.
 
 ---
 
@@ -663,7 +663,7 @@ Direct accuracy comparison (LongMemEval-S, full N=500 except where noted; every 
 **Cross-provider numbers** are excluded from the headline cell because their methodology disclosures don't admit reproduction:
 
 - Mastra OM 94.87% with gpt-5-mini reader + gemini-2.5-flash observer (different reader and observer)
-- agentmemory 96.2% with Claude Opus 4.6 (different reader)
+- ContextStream 96.8% with Claude Opus 5.5 (different reader)
 - MemMachine 93.0% with GPT-5-mini (different reader)
 - Hindsight 91.4% (unspecified backbone)
 
