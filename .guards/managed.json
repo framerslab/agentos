@@ -1,0 +1,51 @@
+{
+  "agents": [
+    "claude",
+    "codex"
+  ],
+  "claudePermissionsDeny": [
+    "Read(**/.env)",
+    "Edit(**/.env)",
+    "Read(./.env)",
+    "Edit(./.env)",
+    "Read(**/.env.*)",
+    "Edit(**/.env.*)",
+    "Read(./.env.*)",
+    "Edit(./.env.*)",
+    "Read(**/*.pem)",
+    "Edit(**/*.pem)",
+    "Read(./*.pem)",
+    "Edit(./*.pem)",
+    "Read(**/*.key)",
+    "Edit(**/*.key)",
+    "Read(./*.key)",
+    "Edit(./*.key)",
+    "Read(**/*id_rsa*)",
+    "Edit(**/*id_rsa*)",
+    "Read(./*id_rsa*)",
+    "Edit(./*id_rsa*)",
+    "Edit(./GUARDS.md)",
+    "Edit(**/GUARDS.md)",
+    "Edit(./guards.lock)",
+    "Edit(**/guards.lock)",
+    "Edit(./.guards/**)",
+    "Edit(./.claude/settings.json)",
+    "Edit(./.claude/settings.local.json)",
+    "Edit(./.claude/hooks/**)",
+    "Edit(./.claude/commands/**)",
+    "Edit(./.claude/agents/**)",
+    "Edit(./.codex/**)",
+    "Edit(./.opencode/**)",
+    "Read(!.env.example)",
+    "Edit(!.env.example)",
+    "Read(!.env.sample)",
+    "Edit(!.env.sample)",
+    "Read(!.env.template)",
+    "Edit(!.env.template)"
+  ],
+  "openCodePermissions": [],
+  "createdFiles": [
+    ".claude/settings.json",
+    ".codex/hooks.json"
+  ]
+}

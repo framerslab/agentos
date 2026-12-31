@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(apply_patch|read_file|write_file|edit_file|view_file|Bash|shell|exec_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.guards/deny-paths-hook.mjs\" --agent codex --event pre",
+            "commandWindows": "node \"$(git rev-parse --show-toplevel)/.guards/deny-paths-hook.mjs\" --agent codex --event pre",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
