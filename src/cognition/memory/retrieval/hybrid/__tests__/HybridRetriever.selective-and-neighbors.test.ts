@@ -916,6 +916,22 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     expect(tailProtected.traces.map((t) => t.id)).toEqual([
       'mt-0001',
       'mt-0004',
+      'mt-0005',
+      'mt-0002',
+    ]);
+
+    const tailProtectedEvictsUnlinkedMiddle = await expandExchangeNeighbors(
+      [s1, s2, extraOutside, s1NeighborAtTail],
+      4,
+      { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
+      tailProtectStore,
+      NEUTRAL_MOOD,
+      { scopes: [USER_SCOPE], includeSuperseded: false },
+      byId,
+    );
+    expect(tailProtectedEvictsUnlinkedMiddle.traces.map((t) => t.id)).toEqual([
+      'mt-0001',
+      'mt-0004',
       'mt-0003',
       'mt-0002',
     ]);
