@@ -1750,10 +1750,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // reaches the consumer. For fallback legs, `runStream` already locked both
   // promises to `fallbackResult.provider`/`model` prior to yielding `fbPart`,
   // so first-settle Promise semantics keep the serving leg's identity intact.
+  // Whether any of the answer's text reached the reader: tool parts alone are no answer to keep.
+  let textRead = false;
   async function* runStreamTimed(): AsyncGenerator<StreamPart> {
     for await (const part of runStream()) {
       // Work already in progress (in particular a tool) may finish after close.
       if (stop.left) return;
+      textRead ||= part.type === 'text';
       if (firstPartAt === undefined) {
         firstPartAt = Date.now();
         resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
@@ -1763,8 +1766,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     }
   }
 
-  const fullStreamIterable = interruptibleStream(runStreamTimed(), (received) => {
-    if (stop.interrupt() && !received) opts.__onLeftUnread?.();
+  const fullStreamIterable = interruptibleStream(runStreamTimed(), () => {
+    if (stop.interrupt() && !textRead) opts.__onLeftUnread?.();
   });
 
   const textStreamIterable: AsyncIterable<string> = {

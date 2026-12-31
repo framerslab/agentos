@@ -1526,10 +1526,11 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
   const cacheDiagnostics = deferred<CacheDiagnostics | null>();
   const providerMessageId = deferred<string | null>();
 
+  // The text that reached the reader.
+  let delivered = '';
   async function* runGuarded(): AsyncGenerator<StreamPart> {
     let run: GuardRun | undefined;
     let source: StreamTextResult | undefined;
-    let delivered = '';
     // the model's refusal message as the output guards deliver it
     let deliveredRefusal: string | undefined;
     let finish: StreamFinishReason | undefined;
@@ -1706,8 +1707,8 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
     }
   }
 
-  const fullStream = interruptibleStream(runGuarded(), (received) => {
-    if (stop.interrupt() && !received) opts.__onLeftUnread?.();
+  const fullStream = interruptibleStream(runGuarded(), () => {
+    if (stop.interrupt() && !delivered) opts.__onLeftUnread?.();
   });
   const textStream: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {

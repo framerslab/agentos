@@ -43,28 +43,26 @@ export function streamStop(caller?: AbortSignal) {
 
 /**
  * Tells a stream's work at once that its reader leaves. A generator queues `return` and `throw` behind a `next` that is
- * waiting, so `leave` runs before them. It is told whether anything had reached the reader, and it does not run for a
- * stream that was never read or has ended. Only wrap a fresh generator owned by this stream.
+ * waiting, so `leave` runs before them. It does not run for a stream that was never read or has ended. Only wrap a
+ * fresh generator owned by this stream.
  */
 export function interruptibleStream<T, R, N>(
   stream: AsyncGenerator<T, R, N>,
-  leave: (received: boolean) => void,
+  leave: () => void,
 ): AsyncGenerator<T, R, N> {
   const next = stream.next.bind(stream);
   const close = stream.return.bind(stream);
   const fail = stream.throw.bind(stream);
   let started = false;
   let ended = false;
-  let received = false;
   const leaving = (): void => {
-    if (started && !ended) leave(received);
+    if (started && !ended) leave();
   };
   stream.next = async (...args) => {
     started = true;
     try {
       const result = await next(...args);
       if (result.done) ended = true;
-      else received = true;
       return result;
     } catch (error) {
       ended = true;

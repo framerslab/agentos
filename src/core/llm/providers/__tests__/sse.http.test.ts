@@ -456,6 +456,36 @@ describe('closing an outstanding pull from outside', () => {
     expect(await result.finishReason).toBe(who === 'reader' ? 'tool-calls' : 'error');
   });
 
+  it('starts no tool once the reader has left while its hook was deciding', async () => {
+    const tool = { index: 0, id: 'call1', type: 'function', function: { name: 'lookup', arguments: '{}' } };
+    reply = (res) => res.end(sse({
+      ...chat(''), choices: [{ index: 0, delta: { tool_calls: [tool] }, finish_reason: 'tool_calls' }],
+    }, '[DONE]'));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let deciding!: () => void;
+    const asked = new Promise<void>((resolve) => { deciding = resolve; });
+    const execute = vi.fn(async () => 'found');
+    const result = streamText({
+      ...call(), maxSteps: 2, tools: { lookup: { execute } },
+      onBeforeToolExecution: async (asking) => {
+        deciding();
+        await gate;
+        return asking;
+      },
+    });
+    const reader = result.fullStream[Symbol.asyncIterator]();
+    expect((await reader.next()).value).toMatchObject({ type: 'tool-call' });
+    const pull = reader.next();
+    await asked;
+    const closing = reader.return!();
+    release();
+    await closing;
+    expect(await pull).toMatchObject({ done: true });
+    expect(execute).not.toHaveBeenCalled();
+    expect(await result.toolCalls).toEqual([]);
+  });
+
   it.each([true, false])('interrupts a standalone guard read (filtering %s)', async (filtering) => {
     const closed = keepWriting('');
     const controller = new AbortController();
@@ -653,6 +683,36 @@ it.each([true, false])('keeps a closed session turn when some of its answer was 
     expect(await result.text).toBe(read ? 'Hello' : '');
     expect(session.messages().map(({ role, content }) => [role, content])).toEqual(read ? [['user', 'Hi'], ['assistant', 'Hello']] : []);
     expect(memoryProvider.observe).toHaveBeenCalledTimes(read ? 2 : 0);
+  } finally {
+    await a.close();
+  }
+});
+
+it('keeps nothing of a session turn closed during its tool round, before any word', async () => {
+  const tool = { index: 0, id: 'call1', type: 'function', function: { name: 'lookup', arguments: '{}' } };
+  reply = (res) => res.end(sse({
+    ...chat(''), choices: [{ index: 0, delta: { tool_calls: [tool] }, finish_reason: 'tool_calls' }],
+  }, '[DONE]'));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const execute = vi.fn(async () => {
+    await gate;
+    return 'found';
+  });
+  const a = agent({ ...sessionOptions(), maxSteps: 2, tools: { lookup: { description: 'Look up a word.', execute } } });
+  try {
+    const session = a.session('chat');
+    const result = session.stream('Hi');
+    const reader = result.textStream[Symbol.asyncIterator]();
+    const pull = reader.next();
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    const closing = reader.return!();
+    release();
+    await closing;
+    expect(await pull).toMatchObject({ done: true });
+    expect(await result.text).toBe('');
+    expect(session.messages()).toEqual([]);
+    expect(sockets).toHaveLength(1);
   } finally {
     await a.close();
   }
