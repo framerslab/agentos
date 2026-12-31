@@ -99,6 +99,16 @@ function isDecision(answer: unknown): answer is ApprovalDecision {
   return answer !== null && typeof answer === 'object' && typeof (answer as { approved?: unknown }).approved === 'boolean';
 }
 
+/** Asks the handler without a timer and rejects any answer that lacks a boolean `approved` field. */
+export async function askApprover(
+  hitlConfig: NonNullable<AgencyOptions['hitl']>,
+  request: ApprovalRequest,
+): Promise<ApprovalDecision> {
+  const answer: unknown = await hitlConfig.handler!(request);
+  if (!isDecision(answer)) throw new AgencyConfigError('HITL handler returned a malformed decision: approved must be a boolean');
+  return answer;
+}
+
 /**
  * Calls one of the agency's callbacks. One that throws is written as `agency.callback_failed`, with its name and the
  * error's listed type and code, never its message: a callback is handed the tool call's arguments and can throw them
@@ -134,7 +144,7 @@ export async function resolveApprovalDecision(
     // A handler that throws before returning a promise rejects here too, and
     // the timer is cleared either way.
     Promise.resolve()
-      .then(() => hitlConfig.handler!(request))
+      .then(() => askApprover(hitlConfig, request))
       .then((decision) => {
         clearTimeout(timer);
         resolve(decision);
@@ -229,11 +239,7 @@ export function createApprovalGate(o: CreateApprovalGateOptions): ApprovalGateFn
     };
     let decision: ApprovalDecision;
     try {
-      const answer: unknown = await resolveApprovalDecision(o.hitl, request);
-      // An answer whose `approved` is not a boolean (a webhook that answers
-      // `null`, a string) is a handler error, never an approval.
-      if (!isDecision(answer)) throw new AgencyConfigError('HITL handler returned a malformed decision: approved must be a boolean');
-      decision = answer;
+      decision = await resolveApprovalDecision(o.hitl, request);
     } catch (err) {
       return failed(err);
     }

@@ -155,7 +155,7 @@ interface ApprovalRequest {
 }
 ```
 
-…and must resolve to this:
+At all four approval points, the handler must return a decision with `approved` set to the boolean `true` or `false`. If the decision is missing or `approved` has any other value, the gate raises an `AgencyConfigError` and skips `approvalDecided`. The same rules apply as when the handler throws. A tool or agent cannot run on that answer, a request to add a specialist fails, and `generate()` rejects if the error occurs at final approval.
 
 ```typescript
 interface ApprovalDecision {
@@ -189,7 +189,7 @@ hitl: {
 | `onTimeout: 'approve'` | — | The request is approved as if the handler had approved it: the post-approval check runs, and the action proceeds unless the check vetoes it. Use sparingly. |
 | `onTimeout: 'error'` | — | The request fails with `AgencyConfigError('HITL approval timed out')`: on `beforeTool`, the tool and every later one are skipped and the call rejects with that error once the strategy settles; on `beforeReturn`, `generate()` rejects with it. Use for hard SLAs where neither approve nor reject is acceptable on timeout. |
 
-The timer covers `beforeTool` and `beforeReturn` requests, which `agency()` asks through `resolveApprovalDecision()` in [`src/api/runtime/approval-gate.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/approval-gate.ts). A `beforeAgent` or `beforeEmergent` request calls the handler directly, in `checkBeforeAgentInput()` and `checkBeforeEmergentSpawn()` ([`src/api/runtime/strategies/shared.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/strategies/shared.ts)), with no timer: the run waits for the handler's answer however long it takes, and `onTimeout` never applies.
+The timer covers `beforeTool` and `beforeReturn` requests, which `agency()` asks through `resolveApprovalDecision()` in [`src/api/runtime/approval-gate.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/approval-gate.ts). For `beforeAgent` and `beforeEmergent`, [`runBeforeAgentGate()` and `checkBeforeEmergentSpawn()`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/strategies/shared.ts) ask through `askApprover()` with no timer. The run waits for the handler's answer however long it takes, and `onTimeout` never applies.
 
 ## Guardrail-override post-approval safety net
 
@@ -257,6 +257,8 @@ interface IHumanInteractionManager {
   // ...checkpoint submission, feedback ingestion, status queries
 }
 ```
+
+If the manager returns no decision or its `approved` field is not a boolean, `ToolOrchestrator` refuses the call with `HITL error` and the standalone step gate refuses the step with `approval_failed`.
 
 [`PendingAction`](https://github.com/framerslab/agentos/blob/master/src/orchestration/hitl/IHumanInteractionManager.ts) carries the dimensions a high-stakes approval needs: a severity level, a category, whether the action is reversible, potential consequences, and an estimated cost.
 

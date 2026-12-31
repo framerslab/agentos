@@ -12,6 +12,7 @@
  * @see {@link compileStrategy} -- the dispatcher that selects and invokes strategy compilers.
  */
 import { agent as createAgent } from '../agent.js';
+import { askApprover } from '../approval-gate.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
 import { baseUrlIfSet, knownProviderPrefixOf, routedProviderOf } from '../../model.js';
 import type {
@@ -603,6 +604,11 @@ export async function checkBeforeAgentInput(
   return runBeforeAgentGate(name, context, agentCalls, agencyConfig, true, parts);
 }
 
+/** Keeps the gate's decision separate from the object passed to `approvalDecided`. */
+function snapshotDecision({ approved, reason, modifications }: ApprovalDecision): ApprovalDecision {
+  return { approved, reason, modifications: modifications && { ...modifications } };
+}
+
 /**
  * The `beforeAgent` gate both entry points share: asks the handler, then
  * runs the post-approval check over the input the agent receives, which
@@ -617,11 +623,10 @@ async function runBeforeAgentGate(
   appliesInstructions: boolean,
   parts: readonly string[] = [],
 ): Promise<BeforeAgentGate> {
-  const beforeAgent = agencyConfig.hitl?.approvals?.beforeAgent;
-  const handler = agencyConfig.hitl?.handler;
+  const hitl = agencyConfig.hitl;
 
   // Short-circuit: no gate configured or agent not in the approval list.
-  if (!beforeAgent?.includes(name) || !handler) {
+  if (!hitl?.approvals?.beforeAgent?.includes(name) || !hitl.handler) {
     return { decision: null, input: context };
   }
 
@@ -645,13 +650,13 @@ async function runBeforeAgentGate(
   // Fire the approvalRequested callback so event consumers (UI, logs)
   // can display the pending approval.
   agencyConfig.on?.approvalRequested?.(request);
-  const decision = await handler(request);
-  // Fire the approvalDecided callback so event consumers know the outcome.
-  agencyConfig.on?.approvalDecided?.(decision);
+  const answer = await askApprover(hitl, request);
+  const decision = snapshotDecision(answer);
 
   // The input the agent receives: built once, read by the check below and
   // sent by the strategy, so the text checked is the text sent.
   const input = appliesInstructions ? withApprovalInstructions(context, decision) : context;
+  agencyConfig.on?.approvalDecided?.(answer);
 
   // --- Post-approval guardrail override ---
   // Even after HITL approves, run guardrails as a final safety net. With
@@ -718,10 +723,9 @@ export async function checkBeforeEmergentSpawn(
   agentCalls: AgentCallRecord[],
   agencyConfig: AgencyOptions,
 ): Promise<ApprovalDecision | null> {
-  const beforeEmergent = agencyConfig.hitl?.approvals?.beforeEmergent;
-  const handler = agencyConfig.hitl?.handler;
+  const hitl = agencyConfig.hitl;
 
-  if (beforeEmergent !== true || !handler) {
+  if (hitl?.approvals?.beforeEmergent !== true || !hitl.handler) {
     return null;
   }
 
@@ -745,8 +749,9 @@ export async function checkBeforeEmergentSpawn(
   };
 
   agencyConfig.on?.approvalRequested?.(request);
-  const decision = await handler(request);
-  agencyConfig.on?.approvalDecided?.(decision);
+  const answer = await askApprover(hitl, request);
+  const decision = snapshotDecision(answer);
+  agencyConfig.on?.approvalDecided?.(answer);
 
   return decision;
 }

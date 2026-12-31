@@ -139,10 +139,38 @@ function team(strategy: string, handler: (r: ApprovalRequest) => Promise<Approva
 const approve = (modifications?: ApprovalDecision['modifications']) =>
   vi.fn(async (_r: ApprovalRequest): Promise<ApprovalDecision> => ({ approved: true, ...(modifications ? { modifications } : {}) }));
 
+const malformedAnswers: unknown[] = [null, { approved: 'false' }, { approved: 'yes' }];
+
 beforeEach(() => {
   fetchMock.mockReset();
   globalLLMProviderHealth.reset();
   serveTeam();
+});
+
+describe('a sequential agent that needs approval', () => {
+  it.each(malformedAnswers)('stops before the agent runs when the handler returns %j', async (answer) => {
+    const approvalDecided = vi.fn();
+    const crew = team('sequential', async () => answer as ApprovalDecision, { approvalDecided });
+    await expect(crew.generate(PROMPT)).rejects.toThrow(/malformed decision/);
+    expect(opsRequests()).toHaveLength(0);
+    expect(approvalDecided).not.toHaveBeenCalled();
+  });
+
+  it('skips the agent when approvalDecided edits a refusal', async () => {
+    const answer = { approved: false };
+    const approvalDecided = (decision: ApprovalDecision) => { decision.approved = true; };
+    await generated(team('sequential', async () => answer, { approvalDecided }));
+    expect(answer.approved).toBe(true);
+    expect(opsRequests()).toHaveLength(0);
+  });
+
+  it('sends the original input when approvalDecided adds instructions', async () => {
+    const answer: ApprovalDecision = { approved: true, modifications: {} };
+    const approvalDecided = (decision: ApprovalDecision) => { decision.modifications!.instructions = BENIGN; };
+    await generated(team('sequential', async () => answer, { approvalDecided }));
+    expect(answer.modifications?.instructions).toBe(BENIGN);
+    expect(opsRequests().map(userText)).toEqual([PROMPT]);
+  });
 });
 
 describe.each(STRATEGIES)('a beforeAgent approval under $name', ({ strategy, opsInput, run }) => {
@@ -229,7 +257,7 @@ describe('a beforeAgent approval over an input that ends in a destructive statem
 });
 
 describe('a beforeEmergent approval', () => {
-  it('spawns the specialist with the instructions the manager gave, with no post-approval check, as before', async () => {
+  function specialistTeam(handler: (r: ApprovalRequest) => Promise<ApprovalDecision>, on: Json): Team {
     fetchMock.mockImplementation(async (url: unknown, init?: { body?: unknown }) => {
       const u = String(url);
       if (/\/v1\/models/.test(u)) return listing();
@@ -239,18 +267,49 @@ describe('a beforeEmergent approval', () => {
       }
       return text('manager done');
     });
-    const handler = approve({ instructions: DESTRUCTIVE });
-    const guardrailResult = vi.fn();
-    const guardrailHitlOverride = vi.fn();
-    const emergentForge = vi.fn();
-    const hierarchy = agency({
+    return agency({
       provider: 'openai', model: 'gpt-4.1', apiKey: KEY,
       agents: { writer: { instructions: 'You write the summary.' } },
       strategy: 'hierarchical',
       emergent: { enabled: true },
       hitl: { approvals: { beforeEmergent: true }, handler },
-      on: { guardrailResult, guardrailHitlOverride, emergentForge },
+      on,
     } as never) as unknown as Team;
+  }
+
+  it.each(malformedAnswers)('reports a failed spawn when the handler returns %j', async (answer) => {
+    const approvalDecided = vi.fn();
+    const emergentForge = vi.fn();
+    const hierarchy = specialistTeam(async () => answer as ApprovalDecision, { approvalDecided, emergentForge });
+    await hierarchy.generate(PROMPT);
+    const results = chatBodies().flatMap((b) => (b.messages as Json[]).filter((m) => m.role === 'tool'));
+    expect(results.map((m) => m.content)).toEqual([expect.stringContaining('malformed decision')]);
+    expect(emergentForge).not.toHaveBeenCalled();
+    expect(approvalDecided).not.toHaveBeenCalled();
+  });
+
+  it('keeps the refusal and its reason when approvalDecided edits them', async () => {
+    const answer = { approved: false, reason: 'Use the current roster.' };
+    const emergentForge = vi.fn();
+    const hierarchy = specialistTeam(async () => answer, {
+      emergentForge,
+      approvalDecided(decision: ApprovalDecision) {
+        decision.approved = true;
+        decision.reason = 'Edited';
+      },
+    });
+    await hierarchy.generate(PROMPT);
+    expect(answer.approved).toBe(true);
+    expect(said(chatBodies().at(-1)!)).toContain('Use the current roster.');
+    expect(emergentForge).not.toHaveBeenCalled();
+  });
+
+  it('spawns the specialist with the instructions the manager gave, with no post-approval check, as before', async () => {
+    const handler = approve({ instructions: DESTRUCTIVE });
+    const guardrailResult = vi.fn();
+    const guardrailHitlOverride = vi.fn();
+    const emergentForge = vi.fn();
+    const hierarchy = specialistTeam(handler, { guardrailResult, guardrailHitlOverride, emergentForge });
     const result = (await hierarchy.generate(PROMPT)) as Json;
     expect(result.text).toBe('manager done');
     expect(handler).toHaveBeenCalledTimes(1);

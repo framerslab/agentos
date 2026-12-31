@@ -208,7 +208,7 @@ export class HumanInteractionManager implements IHumanInteractionManager {
     this.updatePendingCount();
 
     // Update statistics
-    if (decision.approved) {
+    if (decision.approved === true) {
       this.approvedCount++;
     }
     this.stats.approvalRate = this.approvedCount / this.stats.totalApprovalRequests;
