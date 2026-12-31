@@ -1033,6 +1033,13 @@ export interface GenerateTextOptions {
    */
   __onUsageReport?: () => void;
   /**
+   * Internal — set by an agent's streams. Called when the stream's reader leaves before any text of the answer reached
+   * it, so the agent keeps nothing of the turn, as of one its caller stopped. `generateText()` does not read it.
+   *
+   * @internal
+   */
+  __onLeftUnread?: () => void;
+  /**
    * @internal Used by generateObject and AgentSession.send (with
    * responseSchema) to forward a provider-specific response_format
    * payload to the provider. Not part of the public API.
@@ -2714,6 +2721,8 @@ export function extractStartUserText(opts: GenerateTextOptions): string | undefi
  */
 export async function awaitWithAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
+  // The work goes on when nobody waits for it, and may fail.
+  void work.catch(() => undefined);
   signal.throwIfAborted();
   let onAbort!: () => void;
   const aborted = new Promise<never>((_, reject) => {
@@ -2726,7 +2735,6 @@ export async function awaitWithAbort<T>(work: Promise<T>, signal?: AbortSignal):
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
-  void work.catch(() => undefined);
   try {
     return await Promise.race([work, aborted]);
   } finally {

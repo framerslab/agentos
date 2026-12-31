@@ -7,6 +7,7 @@
  * the verdicts and the stop error carry codes and ids and none of the text.
  */
 import { randomUUID } from 'node:crypto';
+import { interruptibleStream, readerLeft, streamStop } from '../../utils/interruptibleStream.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import {
   AgentOSResponseChunkType,
@@ -53,7 +54,7 @@ import {
   mergePremiseGuardOutcome,
   type TurnPremiseGuardOutcome,
 } from '../../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
-import { pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
+import { isGuardFailure, pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
 import { guardrailLog } from '../../safety/guardrails/log.js';
 import { AgentOptionUnsupportedError, GuardrailStopError } from '../errors.js';
 import type { FallbackSignal, GenerateTextOptions, GenerateTextResult, Message, MessageContent, MessageContentPart, TokenUsage, ToolCallRecord } from '../generateText.js';
@@ -978,8 +979,8 @@ class GuardRun implements TextGuardRun {
           }
         }
 
-        // an empty reply is not judged
-        if (original.length > 0) {
+        // A reader leaving the source ends it without a final reply to judge.
+        if (original.length > 0 && !readerLeft(evidence?.abortSignal)) {
           const evChunk = maybeAnnounceEvidence();
           if (evChunk) yield evChunk;
           yield { ...base, type: AgentOSResponseChunkType.FINAL_RESPONSE, isFinal: true, timestamp: new Date().toISOString(), finalResponseText: original } as AgentOSResponse;
@@ -1014,12 +1015,16 @@ class GuardRun implements TextGuardRun {
         finished = true;
         const allEvals = blocked ? [...attached, ...phase] : (verdict?.evaluations ? [...verdict.evaluations] : attached);
         finalEvaluations = allEvals;
-        // what every guard answered: the evaluations carried by the chunks that went out, then the phase that decided a block
-        report.output.push(...(blocked ? [...attached, ...phase] : attached).map(toModerationEvaluation));
+        // what every guard answered: the evaluations carried by the chunks that went out, then the phase that decided a
+        // block. The stand-in of a closed guard that the leaving reader cut short keeps its text back and is no answer.
+        const cutShort = (evaluation: GuardrailEvaluationResult): boolean => readerLeft(evidence?.abortSignal) && isGuardFailure(evaluation);
+        report.output.push(...(blocked ? [...attached, ...phase] : attached).filter((e) => !cutShort(e)).map(toModerationEvaluation));
         const judged = verdict?.originalText ?? null;
         if (blocked) {
           const decided = decide(phase) as Decided;
-          await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null }, evidence?.abortSignal);
+          if (!cutShort(decided.evaluation)) {
+            await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null }, evidence?.abortSignal);
+          }
           end = replacement !== undefined ? { kind: 'replaced' } : { kind: 'stopped', decided };
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE);
@@ -1503,6 +1508,8 @@ export async function guardedGenerateText(opts: GenerateTextOptions, inner: (opt
  * nothing else.
  */
 export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: GenerateTextOptions) => StreamTextResult): StreamTextResult {
+  const stop = streamStop(opts.abortSignal);
+  opts = { ...opts, abortSignal: stop.signal };
   const guards = opts.guards as TextGuardrailOptions;
   const hold = guards.output !== 'stream';
   const text = deferred<string>();
@@ -1519,10 +1526,11 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
   const cacheDiagnostics = deferred<CacheDiagnostics | null>();
   const providerMessageId = deferred<string | null>();
 
+  // The text that reached the reader.
+  let delivered = '';
   async function* runGuarded(): AsyncGenerator<StreamPart> {
     let run: GuardRun | undefined;
     let source: StreamTextResult | undefined;
-    let delivered = '';
     // the model's refusal message as the output guards deliver it
     let deliveredRefusal: string | undefined;
     let finish: StreamFinishReason | undefined;
@@ -1586,6 +1594,8 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         onBeforeGeneration: wrappedOnBefore,
         guards: undefined,
         __guardRun: run,
+        // The guards read the inner stream; the call's own reader is this stream's.
+        __onLeftUnread: undefined,
       };
       source = inner(innerOpts);
       // the call's routing settles as the inner stream routes, so a reader can await it while the reply is still open
@@ -1597,6 +1607,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         // nothing is held and nothing is changed; the whole reply is judged once it has been delivered
         let whole = '';
         for await (const part of source.fullStream) {
+          if (stop.left) return;
           if (part.type === 'text') {
             whole += part.text;
             delivered += part.text;
@@ -1604,6 +1615,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
           if (part.type === 'error') finish = 'error';
           yield part;
         }
+        if (stop.left) return;
         if (finish !== 'error') {
           const dryEvidence = currentOutputEvidence();
           await run.judgeReply(whole, dryEvidence);
@@ -1624,6 +1636,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
       guardOut = out;
       let inText = false;
       for await (const part of out.parts) {
+        if (stop.left) return;
         // held text goes out only once the guards judged it: a caller's abort while they judged ends the stream before
         // the first piece, and is not checked again while the reader takes the rest
         if (hold && part.type === 'text' && !inText) opts.abortSignal?.throwIfAborted();
@@ -1631,6 +1644,9 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         if (part.type === 'text') delivered += part.text;
         yield part;
       }
+      // The source can end quietly while the guards still hold some text.
+      // Only the text already released belongs to the reader.
+      if (stop.left) return;
       const end = out.end();
       // a caller's abort while the guards judged a reply they refused, or could not judge, ends the stream with the
       // reason, as generateText() rejects with it
@@ -1668,6 +1684,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         }
       }
     } catch (error) {
+      if (stop.left) return;
       // a configuration error (a mode or a context field the guards cannot take), or a fault of the pipe itself
       finish = 'error';
       yield { type: 'error', error: error instanceof Error ? error : new Error(String(error)) };
@@ -1690,7 +1707,9 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
     }
   }
 
-  const fullStream = runGuarded();
+  const fullStream = interruptibleStream(runGuarded(), () => {
+    if (stop.interrupt() && !delivered) opts.__onLeftUnread?.();
+  }, stop.release);
   const textStream: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {
       const all = fullStream[Symbol.asyncIterator]();
@@ -1705,6 +1724,10 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         async return() {
           await all.return?.(undefined);
           return { value: undefined, done: true as const };
+        },
+        async throw(error?: unknown) {
+          await all.return?.(undefined);
+          throw error;
         },
       };
     },

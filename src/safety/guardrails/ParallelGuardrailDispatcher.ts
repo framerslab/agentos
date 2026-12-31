@@ -72,6 +72,7 @@ import { sanitizedFinalResponse } from './sanitizedFinalResponse';
 import { listedErrorFields, safeWord } from '../../core/logging/events.js';
 import { carryGuardFailure, markGuardFailure } from './guardFailure';
 import { guardrailLog } from './log.js';
+import { readerLeft } from '../../utils/interruptibleStream.js';
 
 // ---------------------------------------------------------------------------
 // Severity map used by worstAction — SANITIZE is excluded because it is
@@ -104,6 +105,25 @@ function guardrailErrorBlock(reason: string, cause: 'error' | 'timeout', svc: IG
 }
 
 const GUARDRAIL_TIMEOUT = Symbol('guardrail-timeout');
+const READER_LEFT = Symbol('reader-left');
+
+/**
+ * Settles when a stream's reader leaves, so that a guard which does not read its signal keeps nobody waiting.
+ * `forget` takes the listener off a signal that outlives the evaluation.
+ */
+function whenReaderLeaves(stop: AbortSignal | undefined): { left: Promise<typeof READER_LEFT>; forget: () => void } {
+  let forget = (): void => undefined;
+  const left = new Promise<typeof READER_LEFT>((resolve) => {
+    if (!stop) return;
+    const tell = (): void => {
+      if (readerLeft(stop)) resolve(READER_LEFT);
+    };
+    stop.addEventListener('abort', tell, { once: true });
+    forget = () => stop.removeEventListener('abort', tell);
+    tell();
+  });
+  return { left, forget };
+}
 
 /** The stage a guard judges at, as the `guardrail.*` events name it. */
 type GuardrailEventStage = 'input' | 'output' | 'tool_call';
@@ -127,18 +147,25 @@ function failed(svc: IGuardrailService, stage: GuardrailEventStage, cause: 'erro
  * @param fn    - The async function to execute
  * @param svc   - The guard whose evaluation it is
  * @param stage - The stage the guard judges at
+ * @param stop  - The stream's signal: an evaluation its leaving reader cut short is waited for no longer and decided
+ *   the same way, and is no failure of the guard to report
  * @returns The evaluation result, a synthetic BLOCK, or `null`
  */
 async function callWithTimeout(
   fn: (deadlineSignal?: AbortSignal) => Promise<GuardrailEvaluationResult | null>,
   svc: IGuardrailService,
   stage: GuardrailEventStage,
+  stop?: AbortSignal,
 ): Promise<GuardrailEvaluationResult | null> {
   const timeoutMs = svc.config?.timeoutMs;
   const failClosed = svc.config?.failClosed;
+  const reader = whenReaderLeaves(stop);
+  const cutShort = (): GuardrailEvaluationResult | null =>
+    failClosed ? guardrailErrorBlock('Guardrail evaluation was cut short', 'error', svc) : null;
   try {
     if (!timeoutMs || timeoutMs <= 0) {
-      return await fn();
+      const answer = await Promise.race([fn(), reader.left]);
+      return answer === READER_LEFT ? cutShort() : answer;
     }
 
     // Race the evaluation against a timeout sentinel — kept distinct from a
@@ -149,21 +176,25 @@ async function callWithTimeout(
     const deadline = new AbortController();
     const result = await Promise.race([
       fn(deadline.signal),
+      reader.left,
       new Promise<typeof GUARDRAIL_TIMEOUT>((resolve) => {
         // the timeout settles first: a guard that answers from an abort listener cannot win the race
         setTimeout(() => { resolve(GUARDRAIL_TIMEOUT); deadline.abort(); }, timeoutMs);
       }),
     ]);
 
+    if (result === READER_LEFT) return cutShort();
     if (result === GUARDRAIL_TIMEOUT) {
-      failed(svc, stage, 'timeout');
+      if (!readerLeft(stop)) failed(svc, stage, 'timeout');
       return failClosed ? guardrailErrorBlock('Guardrail evaluation timed out', 'timeout', svc) : null;
     }
 
     return result;
   } catch (error) {
-    failed(svc, stage, 'error', error);
+    if (!readerLeft(stop)) failed(svc, stage, 'error', error);
     return failClosed ? guardrailErrorBlock('Guardrail evaluation threw an error', 'error', svc) : null;
+  } finally {
+    reader.forget();
   }
 }
 
@@ -431,6 +462,7 @@ async function evaluateToolCallGuards(
         ),
       svc,
       'tool_call',
+      callerAbortSignal,
     );
 
   // Screens first: a call one of them refuses reaches no other guard.
@@ -879,6 +911,7 @@ export class ParallelGuardrailDispatcher {
       const decisionPromise = (async (): Promise<'release' | 'hold'> => {
         const deadline = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        const reader = whenReaderLeaves(options.abortSignal);
         try {
           const invokePreflight = (): Promise<GuardrailOutputPreflightResult | null> =>
             withCombinedAbortSignal(deadline?.signal, options.abortSignal, (signal) =>
@@ -894,18 +927,25 @@ export class ParallelGuardrailDispatcher {
               }),
             );
 
-          const raw: GuardrailOutputPreflightResult | null | typeof GUARDRAIL_TIMEOUT =
-            timeoutMs && timeoutMs > 0
-              ? await Promise.race([
-                  invokePreflight(),
-                  new Promise<typeof GUARDRAIL_TIMEOUT>((resolve) => {
-                    timer = setTimeout(() => {
-                      resolve(GUARDRAIL_TIMEOUT);
-                      deadline?.abort();
-                    }, timeoutMs);
-                  }),
-                ])
-              : await invokePreflight();
+          const answer = await Promise.race([
+            invokePreflight(),
+            reader.left,
+            ...(timeoutMs && timeoutMs > 0
+              ? [new Promise<typeof GUARDRAIL_TIMEOUT>((resolve) => {
+                  timer = setTimeout(() => {
+                    resolve(GUARDRAIL_TIMEOUT);
+                    deadline?.abort();
+                  }, timeoutMs);
+                })]
+              : []),
+          ]);
+          // A reader that left waits for no guard. Its text stays held, as after a guard that failed.
+          if (answer === READER_LEFT) {
+            if (closed) failureBlock = guardrailErrorBlock('Guardrail evaluation was cut short', 'error', svc);
+            else failedOpen = true;
+            return closed ? 'hold' : 'release';
+          }
+          const raw: GuardrailOutputPreflightResult | null | typeof GUARDRAIL_TIMEOUT = answer;
 
           if (raw === GUARDRAIL_TIMEOUT) {
             failed(svc, 'output', 'timeout');
@@ -931,7 +971,7 @@ export class ParallelGuardrailDispatcher {
           }
           return validated.decision;
         } catch (error) {
-          failed(svc, 'output', 'error', error);
+          if (!readerLeft(options.abortSignal)) failed(svc, 'output', 'error', error);
           if (closed) {
             failureBlock = guardrailErrorBlock('Guardrail evaluation threw an error', 'error', svc);
             return 'hold';
@@ -940,6 +980,7 @@ export class ParallelGuardrailDispatcher {
           return 'release';
         } finally {
           if (timer !== undefined) clearTimeout(timer);
+          reader.forget();
         }
       })();
 
@@ -1137,6 +1178,7 @@ export class ParallelGuardrailDispatcher {
                 invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle, evalState),
               svc,
               'output',
+              options.abortSignal,
             );
 
         if (!raw) {
@@ -1186,6 +1228,7 @@ export class ParallelGuardrailDispatcher {
                 invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle, evalState),
               svc,
               'output',
+              options.abortSignal,
             ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
           });
         });
@@ -1514,6 +1557,7 @@ export class ParallelGuardrailDispatcher {
                 (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
                 svc,
                 'output',
+                options.abortSignal,
               );
 
               streamingEvaluationCounts.set(svcId, currentCount + 1);
@@ -1559,6 +1603,7 @@ export class ParallelGuardrailDispatcher {
                   (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
                   svc,
                   'output',
+                  options.abortSignal,
                 ).then((evaluation) => {
                   streamingEvaluationCounts.set(svcId, currentCount + 1);
                   return { evaluation, registrationIndex, svcId, svc };

@@ -12,6 +12,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { streamStop } from '../../utils/interruptibleStream.js';
 import type { ZodType } from 'zod';
 import type { ChatMessage } from '../../core/llm/providers/IProvider.js';
 import {
@@ -1166,7 +1167,13 @@ export async function* runGmiTurn(
             const step = chunk.content as StepFinishedChunkPayload;
             const completedStepCalls = stepCalls;
             stepCalls = [];
-            await afterGeneration(deps.opts, folder, step, completedStepCalls, turn.abortSignal);
+            // A wait that ends the turn before the guards have judged the step (a stop, a hook that throws) keeps its
+            // text out of every result, as a guard's own stop does.
+            const beforeJudged = <T>(wait: Promise<T>): Promise<T> => wait.catch((error: unknown) => {
+              if (turnJudgesOutput && guards) folder.withholdStep(step.stepIndex);
+              throw error;
+            });
+            await beforeJudged(afterGeneration(deps.opts, folder, step, completedStepCalls, turn.abortSignal));
             ledgerWrites.push(
               meterCall(deps.ledger, surface, {
                 providerId: step.providerId,
@@ -1206,7 +1213,7 @@ export async function* runGmiTurn(
                   | { kind: 'overflow' };
                 let shortWinner: ShortGmiRace;
                 try {
-                  shortWinner = await untilStopped(
+                  shortWinner = await beforeJudged(untilStopped(
                     Promise.race([
                       activePreflight.session.decisionPromise.then((decision) => ({
                         kind: 'preflight' as const,
@@ -1217,7 +1224,7 @@ export async function* runGmiTurn(
                       }),
                     ]),
                     turn.abortSignal,
-                  );
+                  ));
                 } finally {
                   if (shortTimer !== undefined) clearTimeout(shortTimer);
                 }
@@ -1642,8 +1649,9 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
   if (callerSignal?.aborted) {
     const reason = abortReasonError(callerSignal);
     const refused: AsyncIterable<GMIOutputChunk> = { [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(reason) }) };
-    return streamFromGmiTurn(refused, { guarded, observed, captureMemoryText });
+    return streamFromGmiTurn(refused, { guarded, observed, captureMemoryText, stop: () => false });
   }
+  const stop = streamStop(turn.abortSignal);
   // Whether the caller's signal had aborted when the turn's failure was recorded: then the stop ended the turn, and its
   // error part carries the signal's reason. A failure that came first (a provider's error, a budget's refusal) keeps
   // its own error, whatever the signal does after it.
@@ -1651,27 +1659,25 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
   const folder = new GmiTurnFolder({
     cacheDiagnostics: Boolean(turn.options?.cacheDiagnostics),
     onFailure: (committed) => {
-      if (!committed && callerSignal?.aborted) stoppedBy = abortReasonError(callerSignal);
+      if (!committed && !stop.left && callerSignal?.aborted) stoppedBy = abortReasonError(callerSignal);
     },
   });
-  // The turn stops when the caller's signal aborts (a session's close()) or when
-  // the consumer stops reading. The listener on the caller's signal, which
-  // outlives the turn, goes once the turn has ended.
-  const stop = new AbortController();
-  const forwardAbort = (): void => stop.abort();
-  if (turn.abortSignal?.aborted) stop.abort();
-  else turn.abortSignal?.addEventListener('abort', forwardAbort, { once: true });
   const run = runGmiTurn(deps, input, { ...turn, abortSignal: stop.signal }, folder, 'streamText');
+  // The caller's signal outlives the turn: it is followed only until the turn has ended.
   const chunks = (async function* () {
     try {
       return yield* run;
     } finally {
-      turn.abortSignal?.removeEventListener('abort', forwardAbort);
+      stop.release();
     }
   })();
   // runGmiTurn pushes every chunk into `folder` (with the onAfterGeneration replacements); the stream reads that folder.
   // A turn the caller's signal stopped ends with the signal's reason in its error part, as streamText reports it,
   // whatever error the GMI made of the abort.
   // The stream reads the turn from here on, so the turn's own code runs in this context.
-  return drivingTurnOn(deps.lock, () => streamFromGmiTurn(chunks, { folder, stop: () => stop.abort(), stoppedBy: () => stoppedBy, guarded, observed, captureMemoryText }));
+  return drivingTurnOn(deps.lock, () => streamFromGmiTurn(chunks, {
+    folder, guarded, observed, captureMemoryText,
+    stop: stop.interrupt,
+    stoppedBy: () => stoppedBy,
+  }));
 }
