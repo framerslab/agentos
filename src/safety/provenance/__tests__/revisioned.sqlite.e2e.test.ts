@@ -52,7 +52,7 @@ describe('an update of a protected table', () => {
     ['with no value in the clause', "UPDATE notes SET body = ? WHERE id = 'n1'", ['new'], ['n1']],
     ['with numbered values', `UPDATE notes SET body = $3
        WHERE box = $1 AND id = $2`, ['a', 'n2', 'new'], ['n2']],
-    ['with a value used twice and names in brackets', 'UPDATE notes SET body = ?2 WHERE [id] = ?1 OR [box] = ?1', ['n1', 'new'], ['n1']],
+    ['with names in brackets', 'UPDATE notes SET [body] = ? WHERE [id] = ? OR [box] = ?', ['new', 'n1', 'b'], ['n1', 'n3']],
     ['with named values', 'UPDATE notes SET body = @body WHERE id = @id', { body: 'new', id: 'n3' }, ['n3']],
   ])('%s keeps the rows it changes as they were', async (_name, statement, parameters, changed) => {
     await db.run(statement, parameters);
@@ -88,6 +88,7 @@ describe('a delete from a protected table', () => {
     ['with a limited subquery', `DELETE FROM notes WHERE box = ? AND id NOT IN (
          SELECT id FROM notes WHERE box = ? ORDER BY id LIMIT ?
        )`, ['a', 'a', 1], ['n2']],
+    ['with an order and a limit', 'DELETE FROM notes WHERE box = ? ORDER BY id DESC LIMIT ?', ['a', 1], ['n2']],
   ])('%s marks the rows it names and leaves them', async (_name, statement, parameters, marked) => {
     await db.run(statement, parameters);
 
@@ -99,14 +100,24 @@ describe('a delete from a protected table', () => {
 describe('the predicate of a statement', () => {
   it.each<[string, unknown, ReturnType<typeof predicateOf>]>([
     ['UPDATE t SET a = ? WHERE id = ?\nRETURNING id', [1, 2], { clause: 'id = ?', params: [2] }],
-    ['DELETE FROM t WHERE(id = ?) ORDER BY id LIMIT ?', [1, 2], { clause: '(id = ?)', params: [1] }],
+    ['DELETE FROM t WHERE(id = ?) ORDER BY id LIMIT ?', [1, 2], { clause: '(id = ?) ORDER BY id LIMIT ?', params: [1, 2] }],
+    ['DELETE FROM t WHERE a = ? RETURNING id, ? ORDER BY id LIMIT ?;', [1, 2, 3], { clause: 'a = ?  ORDER BY id LIMIT ?', params: [1, 3] }],
+    ['DELETE FROM t WHERE flag$limit = 1 AND a$returning = 2', undefined, { clause: 'flag$limit = 1 AND a$returning = 2', params: [] }],
+    ["UPDATE t SET a = $$don't$$, b = $q$ $$ it's where$q$ WHERE id = $1", [1], { clause: 'id = $1', params: [1] }],
+    ["UPDATE t SET a = E'it\\'s where' WHERE id = 1", undefined, { clause: 'id = 1', params: [] }],
+    ['UPDATE t SET a = 1 /* outer /* inner */ ) */ WHERE id = 1', undefined, { clause: 'id = 1', params: [] }],
+    ['UPDATE t SET a = 1 /* SQLite /* ends it here */ WHERE id = 1', undefined, { clause: 'id = 1', params: [] }],
     ['UPDATE t SET "where" = ?, `where` = ? WHERE id = ?; SELECT 1', [1, 2, 3], { clause: 'id = ?', params: [3] }],
     ["UPDATE t SET a = 'it''s where' /* where? */ WHERE b = 'x''y'", [], { clause: "b = 'x''y'", params: [] }],
     ['UPDATE t SET a = ? WHERE tags ?? ? AND tags ?| ? AND b = ?||?', [1, 2, 3, 4, 5], { clause: 'tags ?? ? AND tags ?| ? AND b = ?||?', params: [2, 3, 4, 5] }],
     ['UPDATE t SET a = $1 WHERE b = $3 AND c = $2 AND d = $3', [1, 2, 3], { clause: 'b = $1 AND c = $2 AND d = $3', params: [3, 2, 3] }],
     ['UPDATE t SET a = ?2 WHERE id = ?1 OR up = ?1', [1, 2], { clause: 'id = ?1 OR up = ?2', params: [1, 1] }],
+    ['UPDATE t SET a = ?1 WHERE id = ? AND up = ?', [1, 2, 3], { clause: 'id = ?1 AND up = ?2', params: [2, 3] }],
     ['UPDATE t SET a = 1 WHERE [limit] = ? AND t.[where] = ?', [1, 2], { clause: '[limit] = ? AND t.[where] = ?', params: [1, 2] }],
     ['UPDATE t SET a = 1 WHERE tags[1] = ? AND b = ANY(ARRAY[?, ?])', [1, 2, 3], { clause: 'tags[1] = ? AND b = ANY(ARRAY[?, ?])', params: [1, 2, 3] }],
+    ['UPDATE t SET a = 1 WHERE b = ANY(ARRAY [$1, $2]) AND tags [$3] = 1', [1, 2, 3], { clause: 'b = ANY(ARRAY [$1, $2]) AND tags [$3] = 1', params: [1, 2, 3] }],
+    ['UPDATE t SET a = @where WHERE b = :limit AND id = $returning', { where: 1, limit: 2, returning: 3 }, { clause: 'b = :limit AND id = $returning', params: { where: 1, limit: 2, returning: 3 } }],
+    ["UPDATE t SET a = 1 WHERE b::text = 'x' RETURNING a", undefined, { clause: "b::text = 'x'", params: [] }],
     ["UPDATE t SET a = $2 WHERE data ? 'k' AND id = $1", [1, 2], { clause: "data ? 'k' AND id = $1", params: [1] }],
     ["DELETE FROM t WHERE tags ? 'urgent'", undefined, { clause: "tags ? 'urgent'", params: [] }],
     ['UPDATE t SET somewhere = ?', [1], null],

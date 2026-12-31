@@ -8,24 +8,55 @@
 /** The values a statement is run with: in order, or by name. */
 export type StatementParameters = unknown[] | Record<string, unknown>;
 
-/** How each kind of text that holds none of a statement's own words ends, by how it starts. */
-const CLOSERS = new Map([["'", "'"], ['"', '"'], ['`', '`'], ['--', '\n'], ['/*', '*/']]);
-
 /**
- * What the scan stops at: quoted text and comments, a name in SQLite's square brackets (`[limit]`, where `tags[1]` and
- * `ARRAY[1]` are none), a bracket, a placeholder, PostgreSQL's operators on JSON (`??`, `?|`, `?&`), and the words around
- * a predicate.
+ * What the scan reads of a statement, in turn: what opens a comment or quoted text (the one group: PostgreSQL's
+ * `E'it\'s'` and `$tag$it's$tag$` beside the usual quotes), a name in SQLite's square brackets (`[limit]`; a list such
+ * as `ARRAY [$1, $2]` is read item by item), a placeholder, PostgreSQL's operators on JSON (`??`, `?|`, `?&`), a whole
+ * word (`flag$limit` is one) or named placeholder (`@returning`), and a bracket or semicolon.
  */
-const MARKS = new RegExp(
-  '[\'"`;()]|--|/\\*|(?<![\\w\\])"])\\[[^\\][]*\\]|\\?\\d+|\\?(?:\\?|\\|(?!\\|)|&(?!&))?|(?<![\\w$])\\$\\d+' +
-    '|\\b(?:where|returning|limit|order\\s+by)\\b',
+const TOKENS = new RegExp(
+  '(--|/\\*|e\'|\\$(?:[a-z_\\u0080-\\uffff][\\w\\u0080-\\uffff]*)?\\$|[\'"`])' +
+    '|\\[[^\\][?$,\'"]*\\]' +
+    '|[?$]\\d+|\\?(?:\\?|\\|(?!\\|)|&(?!&))?' +
+    '|[@:$]?[a-z_\\u0080-\\uffff][\\w$\\u0080-\\uffff]*' +
+    '|[();]',
   'gi',
 );
 
+/** Where the comment or quoted text ends that opened with `opener` before `from`; -1 when nothing closes it. */
+function endOfQuoted(statement: string, opener: string, from: number): number {
+  const first = (closer: string): number => {
+    const at = statement.indexOf(closer, from);
+    return at < 0 ? -1 : at + closer.length;
+  };
+  if (opener === '--') return first('\n');
+  if (opener === '/*') {
+    // PostgreSQL's comments nest. SQLite's end at the first closer, which the count then finds no end for.
+    const mark = /\/\*|\*\//g;
+    mark.lastIndex = from;
+    let open = 1;
+    for (let found = mark.exec(statement); found; found = mark.exec(statement)) {
+      open += found[0] === '/*' ? 1 : -1;
+      if (open === 0) return mark.lastIndex;
+    }
+    return first('*/');
+  }
+  if (opener.length === 2 && opener[1] === "'") {
+    // A backslash takes the character after it along.
+    const mark = /\\[\s\S]|'/g;
+    mark.lastIndex = from;
+    for (let found = mark.exec(statement); found; found = mark.exec(statement)) {
+      if (found[0] === "'") return mark.lastIndex;
+    }
+    return -1;
+  }
+  return first(opener);
+}
+
 /**
- * The predicate after a statement's own WHERE, up to a RETURNING, ORDER BY, LIMIT or semicolon, or the end, with the
- * values it uses. A WHERE in brackets (a subquery), in a literal, a quoted name or a comment is not the statement's own.
- * Null when it has none.
+ * The predicate after a statement's own WHERE, up to a RETURNING, a semicolon or the end, with the values it uses. An
+ * ORDER BY and a LIMIT belong to it: they choose among the rows. A WHERE in brackets (a subquery), in a literal, a
+ * quoted name or a comment is not the statement's own. Null when it has none.
  *
  * Numbered placeholders (`$2`, `?2`) are counted anew, since the query the predicate goes into binds no others. Named
  * ones (`@id`) come with the whole record.
@@ -33,45 +64,69 @@ const MARKS = new RegExp(
 export function predicateOf(statement: string, parameters?: unknown): { clause: string; params: StatementParameters } | null {
   const placeholders: { at: number; text: string }[] = [];
   let start = -1;
+  let returning = -1;
+  // Where an ORDER BY or a LIMIT goes on after a RETURNING, as SQLite writes them.
+  let rest = -1;
   let end = -1;
   let depth = 0;
-  const mark = new RegExp(MARKS);
-  for (let found = mark.exec(statement); found; found = mark.exec(statement)) {
+  const token = new RegExp(TOKENS);
+  for (let found = token.exec(statement); found; found = token.exec(statement)) {
     const word = found[0].toLowerCase();
-    const closer = CLOSERS.get(word);
-    if (closer !== undefined) {
-      const at = statement.indexOf(closer, mark.lastIndex);
-      if (at < 0) break;
-      mark.lastIndex = at + closer.length;
+    if (found[1] !== undefined) {
+      const after = endOfQuoted(statement, found[0], token.lastIndex);
+      if (after < 0) break;
+      token.lastIndex = after;
     } else if (word === '?' || /^[?$]\d/.test(word)) {
       placeholders.push({ at: found.index, text: word });
     } else if (word === '(') {
       depth++;
     } else if (word === ')') {
       depth--;
-    } else if (depth === 0 && end < 0 && /^[\w;]/.test(word)) {
-      if (word === 'where') start = start < 0 ? mark.lastIndex : start;
-      else if (start >= 0) end = found.index;
-      else if (word === ';') return null;
+    } else if (depth === 0 && end < 0) {
+      if (word === ';') {
+        if (start < 0) return null;
+        end = found.index;
+      } else if (start < 0) {
+        if (word === 'where') start = token.lastIndex;
+      } else if (returning < 0) {
+        if (word === 'returning') returning = found.index;
+      } else if (rest < 0 && (word === 'order' || word === 'limit')) {
+        rest = found.index;
+      }
     }
   }
   if (start < 0) return null;
   if (end < 0) end = statement.length;
 
   const values = Array.isArray(parameters) ? parameters : [];
-  // Beside numbered placeholders, and in a statement run without values, a lone `?` is an operator on JSON as well.
   const numbered = placeholders.some(({ text }) => text.length > 1);
+  // Beside PostgreSQL's `$1` a lone `?` is an operator on JSON.
+  const operators = placeholders.some(({ text }) => text[0] === '$');
+  // SQLite gives a lone `?` the number after the highest one before it.
+  let highest = 0;
+  const bound = placeholders
+    .filter(({ text }) => values.length > 0 && !(operators && text === '?'))
+    .map(({ at, text }) => {
+      const number = Number(text.slice(1)) || highest + 1;
+      highest = Math.max(highest, number);
+      return { at, text, number };
+    });
+
   const params: unknown[] = [];
   let clause = '';
-  let copied = start;
-  placeholders.forEach(({ at, text }, position) => {
-    if (at < start || at >= end || values.length === 0 || (numbered && text === '?')) return;
-    params.push(values[numbered ? Number(text.slice(1)) - 1 : position]);
-    if (!numbered) return;
-    clause += `${statement.slice(copied, at)}${text[0]}${params.length}`;
-    copied = at + text.length;
-  });
-  clause = (clause + statement.slice(copied, end)).trim();
+  const kept: [number, number][] = returning < 0 ? [[start, end]] : [[start, returning], [rest < 0 ? end : rest, end]];
+  for (const [from, to] of kept) {
+    let copied = from;
+    for (const { at, text, number } of bound) {
+      if (at < from || at >= to) continue;
+      params.push(values[number - 1]);
+      if (!numbered) continue;
+      clause += `${statement.slice(copied, at)}${text[0]}${params.length}`;
+      copied = at + text.length;
+    }
+    clause += `${statement.slice(copied, to)} `;
+  }
+  clause = clause.trim();
   if (!clause) return null;
   const named = typeof parameters === 'object' && parameters !== null && !Array.isArray(parameters);
   return { clause, params: named ? (parameters as Record<string, unknown>) : params };
