@@ -129,8 +129,16 @@ last agent of the final tier).
 
 ## Guarantees
 
+With a [checkpoint store](../orchestration/AGENCY_API.md#saved-runs-and-resume),
+a sequential agency waits for each completed seat's save before emitting
+its `agent-end` and starting the next seat. A failed seat emits `error`
+and `agent-end` and the stream throws. That seat has no save. A failed
+tool approval also ends the stream after the seat's `agent-end`. A nested
+agency delivers its final text in one part after it finishes. Leaving the
+loop lets the run continue. Use `abortSignal` to stop it.
+
 - `final-output` is emitted into `fullStream` after post-processing completes.
-- `sequential` and `graph` end their raw stream with an `agent-end` part for
+- On success, `sequential` and `graph` end their raw stream with an `agent-end` part for
   `__agency__` (`sequential` with the last agent's text as `output`, `graph`
   with an empty `output`), so that part comes before `final-output`.
 - After `final-output`, `fullStream` adds an `agent-end` for the agency (its

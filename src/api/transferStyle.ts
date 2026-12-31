@@ -46,7 +46,7 @@ import { REPLICATE_STYLE_TRANSFER_MODELS } from '../io/media/images/providers/Re
 import { FAL_STYLE_TRANSFER_MODELS } from '../io/media/images/providers/FalImageProvider.js';
 import { STABILITY_STYLE_TRANSFER_MODEL } from '../io/media/images/providers/StabilityImageProvider.js';
 import { STYLE_TRANSFER_DEFAULT_STRENGTH } from '../io/media/images/styleTransfer.js';
-import { recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
+import { imageUsageForLedger, recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { recordAgentOSTurnMetrics, withAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 
 // ---------------------------------------------------------------------------
@@ -171,6 +171,9 @@ export async function transferStyle(opts: TransferStyleOptions): Promise<Transfe
   const startedAt = Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: ImageGenerationResult['usage'];
+  let imageCount = 0;
+  let metricProviderId: string | undefined;
+  let metricModelId: string | undefined;
 
   try {
     return await withAgentOSSpan('agentos.api.transfer_style', async (span) => {
@@ -265,6 +268,9 @@ export async function transferStyle(opts: TransferStyleOptions): Promise<Transfe
       });
 
       metricUsage = result.usage;
+      imageCount = result.images.length;
+      metricProviderId = result.providerId;
+      metricModelId = result.modelId;
 
       return {
         images: result.images,
@@ -279,7 +285,9 @@ export async function transferStyle(opts: TransferStyleOptions): Promise<Transfe
   } finally {
     try {
       await recordAgentOSUsage({
-        usage: metricUsage ? { costUSD: metricUsage.totalCostUSD } : undefined,
+        providerId: metricProviderId,
+        modelId: metricModelId,
+        usage: metricStatus === 'ok' ? imageUsageForLedger(imageCount, metricUsage) : undefined,
         options: { ...opts.usageLedger, source: opts.usageLedger?.source ?? 'transferStyle' },
       });
     } catch { /* best-effort */ }

@@ -612,8 +612,7 @@ function compileHierarchicalGraph(
  *
  * @deprecated `agency()` does not use it, and the graph loses what a seat runs on: its model, provider and tools, and
  *   the instructions too of a seat that is a ready-made agent. Run the agency with `agency()`. For a run that is saved
- *   and resumed, write its steps with `workflow()` and give the workflow a checkpoint store. Removed once `agency()`
- *   saves and resumes a run:
+ *   and resumed, use `agency({ agents, checkpointStore })` with the sequential strategy, or write steps with `workflow()`.
  *   https://github.com/framerslab/agentos/issues/1200
  */
 export function compileAgencyToGraph(

@@ -13,6 +13,7 @@
  */
 import { agent as createAgent } from '../agent.js';
 import { askApprover, copyDecision } from '../approval-gate.js';
+import { copyApprovalRequest, type SavedPass } from '../savedRun.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
 import { baseUrlIfSet, knownProviderPrefixOf, routedProviderOf } from '../../model.js';
 import type {
@@ -585,6 +586,7 @@ export async function checkBeforeAgent(
  * @param parts - The texts the strategy built `context` from, each read on its
  *   own by the post-approval check. An empty text, or one equal to `context`,
  *   adds nothing.
+ * @param pass - A saved run keeps its records separate from each approval reader.
  * @returns The decision (`null` when no gate applies) and the agent's input.
  *
  * @example
@@ -600,8 +602,9 @@ export async function checkBeforeAgentInput(
   agentCalls: AgentCallRecord[],
   agencyConfig: AgencyOptions,
   parts: readonly string[] = [],
+  pass?: SavedPass,
 ): Promise<BeforeAgentGate> {
-  return runBeforeAgentGate(name, context, agentCalls, agencyConfig, true, parts);
+  return runBeforeAgentGate(name, context, agentCalls, agencyConfig, true, parts, pass);
 }
 
 /**
@@ -617,6 +620,7 @@ async function runBeforeAgentGate(
   agencyConfig: AgencyOptions,
   appliesInstructions: boolean,
   parts: readonly string[] = [],
+  pass?: SavedPass,
 ): Promise<BeforeAgentGate> {
   const hitl = agencyConfig.hitl;
 
@@ -644,8 +648,9 @@ async function runBeforeAgentGate(
 
   // Fire the approvalRequested callback so event consumers (UI, logs)
   // can display the pending approval.
-  agencyConfig.on?.approvalRequested?.(request);
-  const decision = await askApprover(hitl, request);
+  agencyConfig.on?.approvalRequested?.(pass ? copyApprovalRequest(request) : request);
+  pass?.signal?.throwIfAborted();
+  const decision = await askApprover(hitl, pass ? copyApprovalRequest(request) : request);
   agencyConfig.on?.approvalDecided?.(copyDecision(decision));
 
   // The input the agent receives: built once, read by the check below and

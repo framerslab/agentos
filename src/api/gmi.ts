@@ -109,7 +109,7 @@ import { endSessionGeneration, readSessionGeneration, sessionGenerationKey, type
 import { transcriptToConversation } from './runtime/gmiTranscript.js';
 import { SessionHistoryBuffer, SESSION_HISTORY_DEFAULTS } from './sessionHistory.js';
 import type { SessionTranscriptMessage } from './sessionTranscript.js';
-import { accumulateUsage, createEmptyUsageAggregate, mergeAggregates } from './runtime/usageAccumulator.js';
+import { accumulateUsage, createEmptyUsageAggregate } from './runtime/usageAccumulator.js';
 import type { AgentOSUsageAggregate, AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { exportAgentConfig, exportAgentConfigJSON } from './agentExportCore.js';
 import { getDeferredCapabilities, isMeaningfullyConfigured } from './runtime/lightweightAgentDiagnostics.js';
@@ -442,9 +442,10 @@ function mergeLedger(...parts: Array<AgentOSUsageLedgerOptions | undefined>): Ag
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-async function recordedUsage(ledger: AgentOSUsageLedgerOptions | undefined, sessionId?: string): Promise<AgentOSUsageAggregate> {
+async function recordedUsage(ledger: AgentOSUsageLedgerOptions | undefined, sessionId?: string): Promise<AgentOSUsageAggregate | undefined> {
   // Imported on use, as agent() imports it: the ledger reads files.
-  const { getRecordedAgentOSUsage } = await import('./runtime/usageLedger.js');
+  const { getRecordedAgentOSUsage, usageLedgerInEffect } = await import('./runtime/usageLedger.js');
+  if (!usageLedgerInEffect(ledger)) return undefined;
   return getRecordedAgentOSUsage({ enabled: ledger?.enabled, path: ledger?.path, ledger: ledger?.ledger, sessionId });
 }
 
@@ -2327,7 +2328,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         drainHistoryEvents: () => history?.drainHistoryEvents() ?? [],
         usage: async () => {
           const persisted = await recordedUsage(ledger, sessionId);
-          return (ledger?.ledger || ledger?.enabled) ? persisted : mergeAggregates(tally, persisted);
+          return persisted ?? { ...tally };
         },
         // An outside cost is charged to the agent's budget, as agent()'s session charges it; without one it does nothing.
         recordExternalCost: (costUSD: number, meta?: { kind?: string }) => agentBudget?.recordExternal(costUSD, meta?.kind ?? 'external'),
@@ -2412,7 +2413,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
     async usage(sessionId?: string): Promise<AgentOSUsageAggregate> {
       const persisted = await recordedUsage(ledger, sessionId);
       const inMemory = sessionId ? sessionTallies.get(sessionId) ?? createEmptyUsageAggregate(sessionId) : agentTally;
-      return (ledger?.ledger || ledger?.enabled) ? persisted : mergeAggregates(inMemory, persisted);
+      return persisted ?? { ...inMemory };
     },
 
     /**

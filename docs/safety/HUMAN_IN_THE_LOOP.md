@@ -173,6 +173,12 @@ When `approved: true` and `modifications` are set, the orchestrator applies them
 
 ## Timeout policy
 
+A [saved agency run](../orchestration/AGENCY_API.md#saved-runs-and-resume)
+asks again for every approval the remaining seats and the final return
+require. A rejected final text, including a default timeout or a block by
+the post-approval check, ends the run. A handler that throws or a timeout
+under `onTimeout: 'error'` leaves it open for another attempt.
+
 ```typescript
 hitl: {
   approvals: { beforeTool: ['delete-file'] },
@@ -455,7 +461,7 @@ For agencies that already use the higher-level `agency({ hitl: { approvals: { be
 
 **Do agency callbacks (`approvalRequested`, `approvalDecided`) fire for graph human nodes?** No — those callbacks are on [`AgencyCallbacks`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts) and only fire for [`HitlConfig`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts)-driven pauses. A human node that suspends yields an `interrupt` event on the compiled graph's `stream()`.
 
-**Can the LLM judge see the full agent call history?** No. A `beforeReturn` request carries the run's agent calls in `ApprovalRequest.context.agentCalls`; a `beforeAgent` or `beforeEmergent` request carries the strategy's own list of agent calls, not a copy, which grows as later calls finish, including calls of the same graph tier that finish while the request waits (under the `parallel` strategy it is an empty list of its own), and a `beforeTool` request carries none. `hitl.llmJudge()` sends the judge only the request's type, agent, action, description and details; a handler of your own can read `context` and pass it on.
+**Can the LLM judge see the full agent call history?** No. `hitl.llmJudge()` sends the judge only the request's type, agent, action, description and details. A handler of your own can read `ApprovalRequest.context.agentCalls` and pass it on. A `beforeReturn` request carries the run's agent calls and a `beforeTool` request carries none. With a checkpoint store, each handler and callback gets a copy of the calls completed so far. Otherwise a `beforeAgent` or `beforeEmergent` request carries the strategy's own list, which grows as later calls finish, including calls of the same graph tier that finish while the request waits. Under `parallel` the request has its own empty list.
 
 In a graph, a `humanNode` judge receives the question, criteria and the full input, results and notes so far. The judge's provider sees the entire draft in the example above. Top-level keys starting with `_` are left out of results and notes.
 
