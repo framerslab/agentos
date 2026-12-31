@@ -23,7 +23,7 @@ import type {
 } from '../io/media/images/IImageProvider.js';
 import { modelIsNamed, resolveModelOption, resolveMediaProvider } from './model.js';
 import { attachUsageAttributes, toTurnMetricUsage } from './observability.js';
-import { recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
+import { imageUsageForLedger, recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { recordAgentOSTurnMetrics, withAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 
 // ---------------------------------------------------------------------------
@@ -190,6 +190,7 @@ export async function editImage(opts: EditImageOptions): Promise<EditImageResult
   const startedAt = Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: ImageGenerationResult['usage'];
+  let imageCount = 0;
   let metricProviderId: string | undefined;
   let metricModelId: string | undefined;
 
@@ -325,6 +326,7 @@ export async function editImage(opts: EditImageOptions): Promise<EditImageResult
       });
 
       metricUsage = result.usage;
+      imageCount = result.images.length;
       metricModelId = result.modelId || metricModelId;
       if (result.modelId) span?.setAttribute('llm.model', result.modelId);
       span?.setAttribute('agentos.api.images_count', result.images.length);
@@ -347,11 +349,7 @@ export async function editImage(opts: EditImageOptions): Promise<EditImageResult
       await recordAgentOSUsage({
         providerId: metricProviderId,
         modelId: metricModelId,
-        usage: metricUsage
-          ? {
-              costUSD: metricUsage.totalCostUSD,
-            }
-          : undefined,
+        usage: metricStatus === 'ok' ? imageUsageForLedger(imageCount, metricUsage) : undefined,
         options: {
           ...opts.usageLedger,
           source: opts.usageLedger?.source ?? 'editImage',

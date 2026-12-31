@@ -31,7 +31,7 @@ import {
   type MediaProviderPreference,
 } from '../io/media/ProviderPreferences.js';
 import { attachUsageAttributes, toTurnMetricUsage } from './observability.js';
-import { recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
+import { imageUsageForLedger, recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { recordAgentOSTurnMetrics, withAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 
 // ---------------------------------------------------------------------------
@@ -352,6 +352,7 @@ export async function generateImage(opts: GenerateImageOptions): Promise<Generat
   const startedAt = Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: ImageGenerationResult['usage'];
+  let imageCount = 0;
   let metricProviderId: string | undefined;
   let metricModelId: string | undefined;
 
@@ -506,6 +507,7 @@ export async function generateImage(opts: GenerateImageOptions): Promise<Generat
       });
 
       metricUsage = result.usage;
+      imageCount = result.images.length;
       // What served the call: a fallback provider when the first one failed,
       // and a local server's own checkpoint when the call named no model.
       metricProviderId = result.providerId || metricProviderId;
@@ -537,14 +539,7 @@ export async function generateImage(opts: GenerateImageOptions): Promise<Generat
       await recordAgentOSUsage({
         providerId: metricProviderId,
         modelId: metricModelId,
-        usage: metricUsage
-          ? {
-              promptTokens: metricUsage.promptTokens,
-              completionTokens: metricUsage.completionTokens,
-              totalTokens: metricUsage.totalTokens,
-              costUSD: metricUsage.totalCostUSD,
-            }
-          : undefined,
+        usage: metricStatus === 'ok' ? imageUsageForLedger(imageCount, metricUsage) : undefined,
         options: {
           ...opts.usageLedger,
           source: opts.usageLedger?.source ?? 'generateImage',

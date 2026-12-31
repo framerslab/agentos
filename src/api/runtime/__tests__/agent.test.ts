@@ -15,7 +15,8 @@ vi.mock('../../streamText.js', () => ({
   streamText: hoisted.streamText,
 }));
 
-vi.mock('../usageLedger.js', () => ({
+vi.mock('../usageLedger.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../usageLedger.js')>()),
   getRecordedAgentOSUsage: hoisted.getRecordedAgentOSUsage,
 }));
 
