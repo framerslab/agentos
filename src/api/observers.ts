@@ -92,10 +92,10 @@ export interface LlmUsageEvent {
   aborted?: true;
   /**
    * True when `usage.completionTokens` holds an estimate rather than the provider's count
-   * (`usage.completionTokensEstimated`): a stream aborted before the provider sent its output count reports the
-   * characters it had streamed at four characters a token. Anthropic sends the output count only on its final
-   * `message_delta`, so an Anthropic stream aborted after `message_start` reports its input and cache counts exactly
-   * and its output this way. Absent when every count in `usage` is the provider's own.
+   * (`usage.completionTokensEstimated`): a stream that was cut or stopped before the provider sent its output count
+   * reports the characters it had streamed at four characters a token. Anthropic sends the output count only on its
+   * final `message_delta`, so an Anthropic answer that ends after `message_start` and before that reports its input and
+   * cache counts exactly and its output this way. Absent when every count in `usage` is the provider's own.
    */
   usageEstimated?: true;
   /**
@@ -290,7 +290,13 @@ export function fireLlmUsageObserver(event: LlmUsageEvent, account?: LlmUsageAcc
   if (!cb) return;
   try {
     const accountId = event.accountId === undefined && account ? accountIdOfEvent(event, account) : undefined;
-    const result = cb(accountId === undefined ? event : { ...event, accountId });
+    // Whoever fires it, an event says when a count in it is an estimate.
+    const estimated = event.usageEstimated === undefined && event.usage?.completionTokensEstimated === true;
+    const result = cb(accountId === undefined && !estimated ? event : {
+      ...event,
+      ...(accountId !== undefined ? { accountId } : {}),
+      ...(estimated ? { usageEstimated: true as const } : {}),
+    });
     if (result && typeof (result as Promise<void>).then === 'function') {
       void (result as Promise<void>).catch((err) => {
         // eslint-disable-next-line no-console

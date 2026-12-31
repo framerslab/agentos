@@ -35,6 +35,7 @@ import {
 } from '../IProvider';
 import { responseModel } from '../responseModel';
 import { failedAnswerOf, inBodyErrorOf, statusOfErrorWord, type InBodyError } from '../in-body-error.js';
+import { readSse, type SseOptions } from '../sse.js';
 import { cutStreamError, doneChoice, untilReadFails } from '../stream-ending.js';
 import { stripParamsForOpenAI } from '../openrouter-only-params';
 import { resolveOpenAiCacheRetentionParams, resolvePromptCacheKey } from '../openai-cache-params';
@@ -1794,8 +1795,12 @@ export class OpenAIProvider implements IProvider {
       isFinal: true,
     });
 
-    for await (const data of untilReadFails(this.parseSseStream(stream, abortSignal), reading)) {
+    // The answer is whole at its finish reason: a caller may leave there, before the usage and the end marker.
+    const events = readSse(stream, this.sseOptions(() => finished || done, abortSignal));
+    for await (const payload of untilReadFails(events, reading)) {
       if (abortSignal?.aborted) break;
+      const data = payload.trim();
+      if (!data) continue;
       // OpenAI ends the stream with [DONE]; the finish and usage chunks come before it.
       if (data === '[DONE]') {
         done = true;
@@ -2039,8 +2044,12 @@ export class OpenAIProvider implements IProvider {
       return call;
     };
 
-    for await (const data of untilReadFails(this.parseSseStream(stream, abortSignal), reading)) {
+    let terminal = false;
+    const events = readSse(stream, this.sseOptions(() => terminal, abortSignal));
+    for await (const payload of untilReadFails(events, reading)) {
       if (abortSignal?.aborted) break;
+      const data = payload.trim();
+      if (!data) continue;
       // /v1/responses sends no [DONE]; treat one as the end of the body.
       if (data === '[DONE]') break;
       let event: OpenAIAPITypes.ResponsesStreamEvent;
@@ -2107,6 +2116,7 @@ export class OpenAIProvider implements IProvider {
 
         case 'response.completed':
         case 'response.incomplete': {
+          terminal = true;
           const response = event.response;
           noteResponse(response);
           const output = response?.output ?? [];
@@ -2207,6 +2217,7 @@ export class OpenAIProvider implements IProvider {
         }
 
         case 'response.failed': {
+          terminal = true;
           const response = event.response;
           noteResponse(response);
           const message = response?.error?.message ?? 'OpenAI /responses reported the response as failed';
@@ -2230,6 +2241,7 @@ export class OpenAIProvider implements IProvider {
         }
 
         case 'error': {
+          terminal = true;
           const failure: { type?: string; code?: string | null; message?: string } = event.error ?? event;
           const message = failure.message ?? 'OpenAI /responses stream error';
           if (!deliveredOutput()) {
@@ -3521,7 +3533,7 @@ export class OpenAIProvider implements IProvider {
       const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
       // The caller's signal aborts this attempt's fetch as the timer does. The
       // listener is removed when the attempt settles; a returned stream body
-      // is cancelled by parseSseStream instead.
+      // is cancelled by the SSE reader on abort.
       const abortAttempt = () => controller.abort();
       abortSignal?.addEventListener('abort', abortAttempt, { once: true });
       // Set once the fetch has begun, so a request that got no answer is reported as sent, and one whose
@@ -3779,85 +3791,19 @@ export class OpenAIProvider implements IProvider {
     return counted('promptTokens', 'completionTokens', 'totalTokens') ? (usage as ModelUsage) : undefined;
   }
 
-  /**
-   * Parses an SSE (Server-Sent Events) stream and yields each `data:` payload.
-   *
-   * When `abortSignal` fires, the reader is cancelled at once, which settles
-   * a read that is waiting on the network, and the generator ends without
-   * yielding more; the caller then emits its abort chunk.
-   * @private
-   */
-  private async *parseSseStream(
-    stream: ReadableStream<Uint8Array>,
-    abortSignal?: AbortSignal,
-  ): AsyncGenerator<string, void, undefined> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const cancelOnAbort = () => {
-      reader.cancel().catch(() => undefined);
-    };
-    abortSignal?.addEventListener('abort', cancelOnAbort, { once: true });
-
-    try {
-      while (!abortSignal?.aborted) {
-        const { done, value } = await reader.read();
-        if (done || abortSignal?.aborted) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        
-        let eolIndex;
-        // An SSE event is typically defined by "data: ...\n\n"
-        // Or multiple "data: ..." lines followed by \n\n
-        while ((eolIndex = buffer.indexOf('\n\n')) >= 0) {
-            const messageBlock = buffer.substring(0, eolIndex);
-            buffer = buffer.substring(eolIndex + 2); // +2 for \n\n
-
-            const lines = messageBlock.split('\n');
-            for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const dataContent = line.substring('data: '.length).trim();
-                    if (dataContent) { // Ensure not empty data string
-                        yield dataContent;
-                    }
-                }
-            }
-        }
-      }
-      if (abortSignal?.aborted) return;
-      // A body that ends without the closing blank line leaves its last block
-      // in the buffer. Treat it as one block, so a terminal `event:` +
-      // `data:` pair (the /v1/responses framing) is read like any other.
-      buffer += decoder.decode();
-      const trailing = buffer.trim();
-      if (trailing) {
-        let sawData = false;
-        for (const line of buffer.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          sawData = true;
-          const dataContent = line.substring('data: '.length).trim();
-          if (dataContent) yield dataContent;
-        }
-        // Sometimes the final [DONE] is not prefixed by "data: ".
-        if (!sawData) {
-          if (trailing === '[DONE]') yield '[DONE]';
-          else log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(buffer).byteLength, reason: 'framing' });
-        }
-      }
-
-    } catch (error: unknown) {
-        // A read that fails because the caller aborted is the abort, not a stream error.
-        if (abortSignal?.aborted) return;
+  /** How both Chat Completions and Responses read their body. */
+  private sseOptions(answerComplete: () => boolean, signal?: AbortSignal): SseOptions {
+    return {
+      answerComplete,
+      signal,
+      onUnframedTail: (tail) => {
+        if (tail.trim()) log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(tail).byteLength, reason: 'framing' });
+      },
+      onReadError: (error) => {
         const message = error instanceof Error ? error.message : 'Stream parsing error';
         log.error('llm.stream_failed', { provider: this.eventProvider, ...listedErrorFields(error) });
         throw new OpenAIProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, undefined, error);
-    } finally {
-      abortSignal?.removeEventListener('abort', cancelOnAbort);
-      // Ensure stream is closed if `break` or `return` is called within the generator
-      if (!reader.closed) {
-          await reader.cancel().catch(err => log.warn('llm.stream_cancel_failed', { provider: this.eventProvider, ...listedErrorFields(err) }));
-      }
-      // console.log("OpenAIProvider: SSE Stream parsing finished.");
-    }
+      },
+    };
   }
 }

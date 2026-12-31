@@ -141,13 +141,13 @@ export function stripForeignVendorParams(
 }
 
 /**
- * A copy of `params` for AnthropicProvider: without OpenRouter's routing
- * controls, Gemini's request fields and OpenAI's `response_format`.
+ * A copy of `params` without foreign fields or `stream`. AnthropicProvider
+ * chooses the wire format to match the reader it uses for the response.
  */
 export function stripParamsForAnthropic(
   params: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
-  return withoutKeys(params, [...FOREIGN_VENDOR_PARAM_KEYS, ...OPENAI_FORMAT_PARAM_KEYS]);
+  return withoutKeys(params, [...FOREIGN_VENDOR_PARAM_KEYS, ...OPENAI_FORMAT_PARAM_KEYS, 'stream']);
 }
 
 /**

@@ -236,8 +236,8 @@ export interface TokenUsage {
   cacheCreationExtendedTokens?: number;
   /**
    * True when some step's {@link TokenUsage.completionTokens} is an estimate rather than the provider's count: a
-   * stream the caller aborted before the provider sent its output count (Anthropic sends it only on the final
-   * `message_delta`) reports the characters it had streamed, at four characters a token. Absent when every count is
+   * stream that was cut, or that the caller aborted, before the provider sent its output count (Anthropic sends it only
+   * on the final `message_delta`) reports the characters it had streamed, at four characters a token. Absent when every count is
    * the provider's own.
    */
   completionTokensEstimated?: true;

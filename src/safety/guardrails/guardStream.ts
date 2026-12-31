@@ -25,6 +25,7 @@ import {
   type StandalonePiiMatch,
   type StandaloneRedactionStyle,
 } from './standalonePiiGuard';
+import { readTextSource } from './textSource';
 
 /** Non-sensitive summary emitted when a guarded stream completes. */
 export interface StreamGuardReceipt {
@@ -759,47 +760,6 @@ export class StreamingPiiRedactor {
   }
 }
 
-function isReadableStream(source: unknown): source is ReadableStream<string> {
-  return (
-    Boolean(source) &&
-    typeof source === 'object' &&
-    typeof (source as ReadableStream<string>).getReader === 'function'
-  );
-}
-
-function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
-}
-
-function raceWithAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal | undefined,
-  onAbort?: () => void,
-): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    onAbort?.();
-    return Promise.reject(abortError(signal));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const handleAbort = (): void => {
-      onAbort?.();
-      reject(abortError(signal));
-    };
-    signal.addEventListener('abort', handleAbort, { once: true });
-    promise.then(
-      (val) => {
-        signal.removeEventListener('abort', handleAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener('abort', handleAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 /**
  * Wrap any `AsyncIterable<string>` or Web `ReadableStream<string>` with zero-leak
  * bounded-lookahead PII and secret redaction.
@@ -812,59 +772,9 @@ export async function* guardStream(
   options: StreamGuardOptions = {},
 ): AsyncGenerator<string, StreamGuardReceipt, void> {
   const redactor = new StreamingPiiRedactor(options);
-  const signal = options.signal;
-
-  if (signal?.aborted) {
-    if (isReadableStream(source)) {
-      const r = source.getReader();
-      await r.cancel(signal.reason).catch(() => undefined);
-      r.releaseLock();
-    }
-    throw abortError(signal);
-  }
-
-  if (isReadableStream(source)) {
-    const reader = source.getReader();
-    try {
-      while (true) {
-        if (signal?.aborted) {
-          await reader.cancel(signal.reason).catch(() => undefined);
-          throw abortError(signal);
-        }
-        const { done, value } = await raceWithAbort(reader.read(), signal, () => {
-          void reader.cancel(signal?.reason).catch(() => undefined);
-        });
-        if (done) break;
-        if (typeof value === 'string') {
-          const out = redactor.push(value);
-          if (out.length > 0) yield out;
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  } else {
-    const iter = source[Symbol.asyncIterator]();
-    try {
-      while (true) {
-        if (signal?.aborted) {
-          await iter.return?.().catch(() => undefined);
-          throw abortError(signal);
-        }
-        const { done, value } = await raceWithAbort(iter.next(), signal, () => {
-          void iter.return?.().catch(() => undefined);
-        });
-        if (done) break;
-        if (typeof value === 'string') {
-          const out = redactor.push(value);
-          if (out.length > 0) yield out;
-        }
-      }
-    } finally {
-      if (signal?.aborted) {
-        await iter.return?.().catch(() => undefined);
-      }
-    }
+  for await (const piece of readTextSource(source, options.signal)) {
+    const out = redactor.push(piece);
+    if (out.length > 0) yield out;
   }
 
   const tail = redactor.flush();

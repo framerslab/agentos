@@ -141,6 +141,7 @@ function usageBeyond(report: unknown, counted: TokenUsage): TokenUsage | undefin
     promptTokens: less(total.promptTokens, counted.promptTokens) ?? 0,
     completionTokens: less(total.completionTokens, counted.completionTokens) ?? 0,
     totalTokens: less(total.totalTokens, counted.totalTokens) ?? 0,
+    ...(total.completionTokensEstimated ? { completionTokensEstimated: true as const } : {}),
     ...(total.costUSD !== undefined ? { costUSD: less(total.costUSD, counted.costUSD) } : {}),
     ...(total.cacheReadTokens !== undefined ? { cacheReadTokens: less(total.cacheReadTokens, counted.cacheReadTokens) } : {}),
     ...(total.cacheCreationTokens !== undefined
