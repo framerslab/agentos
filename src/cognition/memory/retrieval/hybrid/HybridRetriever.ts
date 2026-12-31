@@ -2358,6 +2358,7 @@ export class HybridRetriever {
       };
       sparseHydration?: HybridSparseHydrationDiagnostics;
       escalation?: HybridEscalationDiagnostics;
+      localRerank?: HybridLocalRerankDiagnostics;
       neighborExpansion?: NeighborExpansionDiagnostics;
     },
   ): HybridRetrievalResult {
@@ -2375,6 +2376,7 @@ export class HybridRetriever {
         ...(d.stageIds ? { stageIds: d.stageIds } : {}),
         ...(d.sparseHydration ? { sparseHydration: d.sparseHydration } : {}),
         ...(d.escalation ? { escalation: d.escalation } : {}),
+        ...(d.localRerank ? { localRerank: d.localRerank } : {}),
         ...(d.neighborExpansion ? { neighborExpansion: d.neighborExpansion } : {}),
       },
     };
