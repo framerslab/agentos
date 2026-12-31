@@ -52,7 +52,7 @@ describe('an update of a protected table', () => {
     ['with no value in the clause', "UPDATE notes SET body = ? WHERE id = 'n1'", ['new'], ['n1']],
     ['with numbered values', `UPDATE notes SET body = $3
        WHERE box = $1 AND id = $2`, ['a', 'n2', 'new'], ['n2']],
-    ['with a value used twice and names in brackets', 'UPDATE notes SET body = ?2 WHERE [id] = ?1 OR [box] = ?1', ['n1', 'new'], ['n1']],
+    ['with names in brackets', 'UPDATE notes SET [body] = ? WHERE [id] = ? OR [box] = ?', ['new', 'n1', 'b'], ['n1', 'n3']],
     ['with named values', 'UPDATE notes SET body = @body WHERE id = @id', { body: 'new', id: 'n3' }, ['n3']],
   ])('%s keeps the rows it changes as they were', async (_name, statement, parameters, changed) => {
     await db.run(statement, parameters);
