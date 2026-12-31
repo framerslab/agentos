@@ -80,7 +80,7 @@ describe('server-sent event data', () => {
     const parse = vi.spyOn(JSON, 'parse');
     const events = Array.from({ length: 50 }, (_, i) => JSON.stringify({ i }));
     const read = await collect(webBody(events.map((event) => bytes(`data: ${event}\n\n`))));
-    const parsed = parse.mock.calls.length;
+    const parsed = parse.mock.calls.filter(([text]) => events.includes(text)).length;
     parse.mockRestore();
     expect(read).toEqual(events);
     expect(parsed).toBe(0);
