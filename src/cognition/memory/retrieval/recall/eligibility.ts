@@ -18,7 +18,17 @@ import type { LegQuery } from './legs/leg.js';
  */
 export function isEligibleForRecall(
   trace: MemoryTrace,
-  q: Pick<LegQuery, 'scopes' | 'types' | 'minConfidence' | 'after' | 'usableFor' | 'now' | 'includeSuperseded'>,
+  q: Pick<
+    LegQuery,
+    | 'scopes'
+    | 'types'
+    | 'minConfidence'
+    | 'after'
+    | 'before'
+    | 'usableFor'
+    | 'now'
+    | 'includeSuperseded'
+  >,
 ): boolean {
   if (!trace.isActive) return false;
   if (!q.includeSuperseded && Boolean(trace.supersededBy)) return false;
@@ -26,6 +36,7 @@ export function isEligibleForRecall(
   if (q.types?.length && !q.types.includes(trace.type)) return false;
   if (q.minConfidence != null && !((trace.provenance?.confidence ?? 0) >= q.minConfidence)) return false;
   if (q.after != null && !(trace.createdAt >= q.after)) return false;
+  if (q.before != null && !(trace.createdAt <= q.before)) return false;
   if (q.usableFor?.length && !q.usableFor.every((capability) => canUseFor(trace, capability, q.now))) return false;
   return true;
 }

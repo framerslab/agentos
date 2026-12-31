@@ -463,6 +463,33 @@ export class InMemoryVectorStore implements IVectorStore {
     return { updatedCount };
   }
 
+  /** Fetch documents by primary key without similarity ranking. */
+  public async fetchByIds(
+    collectionName: string,
+    ids: string[],
+    options?: { includeMetadata?: boolean; includeTextContent?: boolean },
+  ): Promise<RetrievedVectorDocument[]> {
+    if (ids.length === 0) return [];
+    const collection = this.getCollection(collectionName);
+    const found: RetrievedVectorDocument[] = [];
+    for (const id of new Set(ids)) {
+      const doc = collection.documents.get(id);
+      if (!doc) continue;
+      found.push({
+        id: doc.id,
+        similarityScore: 0,
+        embedding: [],
+        ...(options?.includeMetadata !== false && doc.metadata
+          ? { metadata: { ...doc.metadata } }
+          : {}),
+        ...(options?.includeTextContent !== false && doc.textContent !== undefined
+          ? { textContent: doc.textContent }
+          : {}),
+      });
+    }
+    return found;
+  }
+
   /** The vectors of the documents among `ids` that `filter` admits. */
   public async fetchVectors(collectionName: string, ids: string[], filter: MetadataFilter): Promise<StoredVector[]> {
     const collection = this.getCollection(collectionName);

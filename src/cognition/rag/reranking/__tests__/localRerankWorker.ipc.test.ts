@@ -172,6 +172,28 @@ describe('local rerank worker IPC entry', () => {
     await closed;
     expect(worker.exit).toHaveBeenCalledOnce();
   });
+
+  it('honors a dispose message received while model initialization is still in progress', async () => {
+    let releaseInit!: () => void;
+    loadModel.mockReturnValueOnce(
+      new Promise((resolve) => {
+        releaseInit = () => resolve(Object.assign(() => ({ logits: { dims: [1, 1], data: [1] } }), { dispose: disposeModel }));
+      }),
+    );
+    const worker = await openWorker();
+    const closed = worker.closed();
+    worker.send(options);
+    await vi.waitFor(() => expect(loadModel).toHaveBeenCalledOnce());
+
+    // Send 'dispose' BEFORE loadModel resolves: child must disconnect & exit immediately without waiting!
+    worker.send('dispose');
+    await closed;
+    expect(worker.exit).toHaveBeenCalledOnce();
+    releaseInit();
+    // Flush microtasks so serve()'s post-initialize cleanup finishes while the stubbed process is still active.
+    await Promise.resolve();
+    await Promise.resolve();
+  });
 });
 
 describe('local rerank parent transport', () => {
