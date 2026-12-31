@@ -578,6 +578,12 @@ form unless `redactSecrets` is `false`. A router, a memory provider built
 from a class and a `responseSchema` all export this way. Import throws on a
 marker until `values` supplies the object.
 
+An agency's [`checkpointStore`](../orchestration/AGENCY_API.md#saved-runs-and-resume)
+always exports as an instance marker, even for a plain object and even
+with redaction off. The marker holds the class name or `Object`. The export
+omits stored runs. Supply the store again on import with
+`values: { '/config/checkpointStore': store }`.
+
 A function stays in the object form (`exportAgentConfig()`,
 `agent.export()`) and is left out of JSON and YAML. There, a function inside
 an array is written as `null`, so every later item keeps its index and

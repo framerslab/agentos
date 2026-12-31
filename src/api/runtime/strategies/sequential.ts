@@ -25,7 +25,8 @@
  * @see {@link compileStrategy} -- the dispatcher that selects this compiler.
  * @see {@link checkBeforeAgentInput} -- the HITL gate applied before each agent.
  */
-import { agent as createAgent } from '../agent.js';
+import { AgencyConfigError } from '../types.js';
+import type { SavedPass } from '../savedRun.js';
 import type {
   AgencyOptions,
   CompiledStrategy,
@@ -34,11 +35,10 @@ import type {
   AgentCallRecord,
   AgencyStreamPart,
 } from '../types.js';
-import type { FallbackSignal } from '../generateText.js';
-import { createBufferedAsyncReplay } from '../streamBuffer.js';
+import { awaitWithAbort, type FallbackSignal } from '../generateText.js';
+import { agencyStreams, createBufferedAsyncReplay, GMI_STREAM } from '../streamBuffer.js';
 import {
-  isAgent,
-  mergeDefaults,
+  resolveAgent,
   checkBeforeAgentInput,
   accumulateExtraUsage,
   buildAgentCallUsage,
@@ -56,6 +56,42 @@ type StrategyTotalUsage = {
   cacheCreationTokens?: number;
   cacheCreationExtendedTokens?: number;
 };
+
+/** Start at the saved cursor and skip completed seats even if the roster moved them later. */
+function remainingSeats(agents: Record<string, BaseAgentConfig | Agent>, pass?: SavedPass) {
+  const roster = Object.entries(agents);
+  const saved = pass?.restored;
+  if (!saved) return roster;
+  if (saved.next === null) return [];
+  const start = roster.findIndex(([name]) => name === saved.next);
+  if (start < 0) {
+    throw new AgencyConfigError(`agency(): run "${saved.runId}" goes on at seat "${saved.next}", which this agency does not have`);
+  }
+  const done = new Set(saved.seats.map(call => call.agent));
+  return roster.slice(start).filter(([name]) => !done.has(name));
+}
+
+/** The next input is built the same way from a live answer and a restored one. */
+function nextInput(prompt: string, name: string, output: string): string {
+  return `Original task: ${prompt}\n\nPrevious agent (${name}) output:\n${output}`;
+}
+
+/** A rejected member can end a seat even while its iterator is waiting for another chunk. */
+async function* interruptible<T>(source: AsyncIterable<T>, signal: AbortSignal): AsyncGenerator<T> {
+  const iterator = source[Symbol.asyncIterator]();
+  let done = false;
+  try {
+    while (!done) {
+      signal.throwIfAborted();
+      const part = await awaitWithAbort(Promise.resolve(iterator.next()), signal);
+      if (part.done) done = true;
+      else yield part.value;
+    }
+  } finally {
+    // A custom iterator can queue return behind a next that will never settle.
+    if (!done) void Promise.resolve().then(() => iterator.return?.()).catch(() => undefined);
+  }
+}
 
 /**
  * Compiles a sequential execution strategy.
@@ -84,31 +120,34 @@ export function compileSequential(
   agencyConfig: AgencyOptions,
 ): CompiledStrategy {
   return {
-    async execute(prompt, opts) {
-      const agentCalls: AgentCallRecord[] = [];
-      let context = prompt;
+    async execute(prompt, opts, pass) {
+      const agentCalls: AgentCallRecord[] = [...(pass?.restored?.seats ?? [])];
+      const last = agentCalls[agentCalls.length - 1];
+      let context = last ? nextInput(prompt, last.agent, last.output) : prompt;
       // The output the next agent's input writes after the task: none before the first agent has answered.
-      let previousOutput = '';
-      let lastResult: Record<string, unknown> | null = null;
+      let previousOutput = last?.output ?? '';
+      let lastResult: Record<string, unknown> | null = last
+        ? { text: last.output, toolCalls: last.toolCalls, ...callRecordExtras({ ...last }) } : null;
       const totalUsage: StrategyTotalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
-      for (const [name, agentOrConfig] of Object.entries(agents)) {
+      const roster = remainingSeats(agents, pass);
+      for (const [index, [name, agentOrConfig]] of roster.entries()) {
         // HITL: check beforeAgent gate before invoking this agent. The
         // decision is null when no gate applies. The input carries the
         // approver's instructions, if any, and the post-approval check read
         // it, instructions included, and the task and the previous agent's
         // output each on its own, since the input puts more text after the
         // task.
-        const gate = await checkBeforeAgentInput(name, context, agentCalls, agencyConfig, [prompt, previousOutput]);
+        pass?.signal?.throwIfAborted();
+        const gate = await checkBeforeAgentInput(name, context, agentCalls, agencyConfig, [prompt, previousOutput], pass);
         if (gate.decision && !gate.decision.approved) {
           // Agent was rejected by HITL -- skip and continue to the next
           // agent in the chain. The context remains unchanged.
           continue;
         }
 
-        const a: Agent = isAgent(agentOrConfig)
-          ? agentOrConfig
-          : createAgent({ ...mergeDefaults(agentOrConfig, agencyConfig) });
+        pass?.signal?.throwIfAborted();
+        const a = resolveAgent(agentOrConfig, agencyConfig);
 
         // The approval's instructions, if any, ride on the input without
         // changing the original prompt.
@@ -151,15 +190,19 @@ export function compileSequential(
 
         // Chain: subsequent agents see the original task plus previous output.
         // This ensures each agent has full context without losing the original prompt.
-        context = `Original task: ${prompt}\n\nPrevious agent (${name}) output:\n${resultText}`;
+        context = nextInput(prompt, name, resultText);
         previousOutput = resultText;
         lastResult = result;
+        if (pass && !await pass.save(agentCalls[agentCalls.length - 1], roster[index + 1]?.[0] ?? null)) {
+          return { ...lastResult, agentCalls, usage: totalUsage };
+        }
       }
+      if (pass) await pass.passed();
 
       return { ...lastResult, agentCalls, usage: totalUsage };
     },
 
-    stream(prompt, opts) {
+    stream(prompt, opts, pass) {
       /**
        * Real streaming for the sequential strategy: yields per-agent
        * `agent-start` and `agent-end` events bracketing each agent's text
@@ -174,22 +217,25 @@ export function compileSequential(
        */
       const startMs = Date.now();
       const totalUsage: StrategyTotalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-      const agentCalls: AgentCallRecord[] = [];
+      const agentCalls: AgentCallRecord[] = [...(pass?.restored?.seats ?? [])];
 
       /**
        * Internal generator that drives the sequential run and yields
        * structured {@link AgencyStreamPart} events.
        */
       async function* streamGenerator(): AsyncGenerator<AgencyStreamPart> {
-        let currentPrompt = prompt;
+        const last = agentCalls[agentCalls.length - 1];
+        let currentPrompt = last ? nextInput(prompt, last.agent, last.output) : prompt;
         // The output the next agent's input writes after the task, as under execute().
-        let previousOutput = '';
-        let finalText = '';
+        let previousOutput = last?.output ?? '';
+        let finalText = previousOutput;
 
         yield { type: 'agent-start' as const, agent: '__agency__', input: prompt };
 
-        for (const [name, agentOrConfig] of Object.entries(agents)) {
-          const gate = await checkBeforeAgentInput(name, currentPrompt, agentCalls, agencyConfig, [prompt, previousOutput]);
+        const roster = remainingSeats(agents, pass);
+        for (const [index, [name, agentOrConfig]] of roster.entries()) {
+          pass?.signal?.throwIfAborted();
+          const gate = await checkBeforeAgentInput(name, currentPrompt, agentCalls, agencyConfig, [prompt, previousOutput], pass);
           if (gate.decision && !gate.decision.approved) {
             continue;
           }
@@ -199,10 +245,8 @@ export function compileSequential(
 
           yield { type: 'agent-start' as const, agent: name, input: effectivePrompt };
 
-          // Resolve agent instance (pre-built or config-based).
-          const a: Agent = isAgent(agentOrConfig)
-            ? agentOrConfig
-            : createAgent({ ...mergeDefaults(agentOrConfig as BaseAgentConfig, agencyConfig) });
+          // Without a store, construction errors stop the run even though call errors let it continue.
+          const built = pass ? undefined : resolveAgent(agentOrConfig, agencyConfig);
 
           // Delegate to the agent's stream if available, otherwise use generate().
           let agentText = '';
@@ -221,8 +265,14 @@ export function compileSequential(
           let seatError: Error | undefined;
           // A nested agency that no seat of its own answered, as under execute().
           let unanswered = false;
+          let approvalFailed = false;
           try {
-            const agentStream = a.stream(effectivePrompt, opts) as {
+            pass?.signal?.throwIfAborted();
+            const a = built ?? resolveAgent(agentOrConfig, agencyConfig);
+            // A nested stream can expose a draft even when the agency refuses its final text.
+            // A pool wraps pre-built seats, so check the stream method on the original roster.
+            const nested = pass && ('__agencyConfig' in a || agencyStreams.has((agencyConfig.agents[name] as Agent)?.stream));
+            const agentStream = nested ? null : a.stream(effectivePrompt, opts) as {
               textStream?: AsyncIterable<string>;
               fullStream?: AsyncIterable<{ type: string; text?: unknown; error?: unknown }>;
               text?: Promise<string>;
@@ -241,30 +291,49 @@ export function compileSequential(
               finishReason?: Promise<string>;
               fallback?: Promise<FallbackSignal | undefined>;
               agentCalls?: Promise<unknown>;
+              result?: Promise<unknown>;
             } | null;
 
             if (agentStream?.textStream) {
+              // A wrapper may reveal its agency only after the stream starts. Read its errors but
+              // forward only the finalized text, without calling the agency a second time.
+              const nestedStream = pass && agentStream.agentCalls !== undefined;
+              const failed = pass && new AbortController();
+              const signal = failed && (pass?.signal ? AbortSignal.any([pass.signal, failed.signal]) : failed.signal);
+              const members = failed && Promise.all([
+                agentStream.text, agentStream.usage, agentStream.toolCalls, agentStream.provider,
+                agentStream.model, agentStream.finishReason, agentStream.fallback,
+                ...(nestedStream ? [agentStream.agentCalls, agentStream.result] : []),
+              ]);
+              if (failed && members) void members.catch(error => {
+                failed.abort(error === undefined ? new Error('Seat stream failed') : error);
+              });
               // streamText reports a failed call as an error part of
               // `fullStream`, which `textStream` leaves out. A result that
               // carries `fallback` is streamText's own (it always sets it), so
               // its parts are read there: the text as before, and the error
-              // the stream ended on. Any other seat's stream is read as text.
-              if (agentStream.fallback !== undefined && agentStream.fullStream) {
-                for await (const part of agentStream.fullStream) {
-                  if (part.type === 'text' && typeof part.text === 'string') {
+              // the stream ended on. GMI streams also report errors there.
+              if ((agentStream.fallback !== undefined || nestedStream || (pass && GMI_STREAM in agentStream)) && agentStream.fullStream) {
+                const parts = agentStream.fullStream;
+                for await (const part of signal ? interruptible(parts, signal) : parts) {
+                  if (!nestedStream && part.type === 'text' && typeof part.text === 'string') {
                     yield { type: 'text' as const, text: part.text, agent: name };
                     agentText += part.text;
                   } else if (part.type === 'error') {
                     seatError = part.error instanceof Error ? part.error : new Error(String(part.error));
+                    if (pass) throw seatError;
                   }
                 }
               } else {
-                for await (const chunk of agentStream.textStream) {
+                const chunks = agentStream.textStream;
+                for await (const chunk of signal ? interruptible(chunks, signal) : chunks) {
+                  if (nestedStream) continue;
                   yield { type: 'text' as const, text: chunk, agent: name };
                   agentText += chunk;
                 }
               }
-              // If textStream didn't give us the full text, resolve the promise.
+              // A custom seat can reject its text promise after streaming a partial answer.
+              if (members) await awaitWithAbort(members, signal);
               if (!agentText && agentStream.text) {
                 agentText = await agentStream.text;
                 if (agentText) {
@@ -315,6 +384,7 @@ export function compileSequential(
               totalUsage.completionTokens += resultUsage.completionTokens ?? 0;
               totalUsage.totalTokens += resultUsage.totalTokens ?? 0;
               accumulateExtraUsage(totalUsage, resultUsage);
+              if (pass) approvalFailed = !await pass.save(agentCalls[agentCalls.length - 1], roster[index + 1]?.[0] ?? null);
             }
 
             // A seat whose stream ended on an error: the error is a part of
@@ -324,19 +394,25 @@ export function compileSequential(
               yield { type: 'error' as const, error: seatError, agent: name };
             }
           } catch (err) {
-            const error = err instanceof Error ? err : new Error(String(err));
+            const error = err instanceof Error ? err : new Error(pass && err === undefined ? 'Seat stream failed' : String(err));
             yield { type: 'error' as const, error, agent: name };
+            if (pass) {
+              yield { type: 'agent-end', agent: name, output: agentText, durationMs: Date.now() - agentStart };
+              throw err === undefined ? error : err;
+            }
           }
 
           const durationMs = Date.now() - agentStart;
           yield { type: 'agent-end' as const, agent: name, output: agentText, durationMs };
+          if (approvalFailed) return;
           if (unanswered) continue;
 
           finalText = agentText;
-          currentPrompt = `Original task: ${prompt}\n\nPrevious agent (${name}) output:\n${agentText}`;
+          currentPrompt = nextInput(prompt, name, agentText);
           previousOutput = agentText;
         }
 
+        if (pass) await pass.passed();
         const totalDurationMs = Date.now() - startMs;
         yield {
           type: 'agent-end' as const,

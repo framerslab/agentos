@@ -2,6 +2,14 @@
 
 Instructions for coding agents working in this repository. People contributing by hand: see [CONTRIBUTING.md](https://github.com/framerslab/agentos/blob/master/CONTRIBUTING.md).
 
+<!-- guards-md:start -->
+## Guardrails
+
+- Follow [GUARDS.md](./GUARDS.md). It lists the files that stay closed in this repository: do not open them, and do not print what is in them.
+- Do not edit `GUARDS.md` or the settings that start its check (`.guards/`, `.claude/`, `.codex/`, `.opencode/`, `.cursor/`, `.windsurf/`, `.clinerules/`, `.gemini/`, `.github/hooks/`, `.git/hooks/`) unless a person asks for it.
+- When the check refuses something, stop and say what it refused. Do not look for another way to the same file.
+<!-- guards-md:end -->
+
 ## What this is
 
 `@framers/agentos` is an open-source TypeScript runtime for AI agents: cognitive memory, optional HEXACO personality, multi-agent orchestration, runtime tool forging and one interface across LLM providers. It is published to npm as an ESM package under Apache-2.0.

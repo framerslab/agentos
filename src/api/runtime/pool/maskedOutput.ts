@@ -10,6 +10,7 @@
  */
 import type { Agent } from '../../types.js';
 import type { CallMask, ChunkRedactor } from './redact.js';
+import { GMI_STREAM } from '../streamBuffer.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 
@@ -289,6 +290,7 @@ export function maskPartStream(parts: AsyncIterable<unknown>, mask: CallMask): A
  */
 export function maskStreamMembers<T extends object>(result: T, mask: CallMask): T {
   const out: Record<string, unknown> = { ...(result as Record<string, unknown>) };
+  if (GMI_STREAM in result) Object.defineProperty(out, GMI_STREAM, { value: true });
   for (const [key, value] of Object.entries(result)) {
     if (isAsyncIterable(value)) {
       out[key] = key === 'textStream' || key === 'finalTextStream' ? maskTextStream(value, mask) : maskPartStream(value, mask);
