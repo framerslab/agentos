@@ -6,10 +6,12 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 // Types only: the assertions read the package entry's declarations without loading it.
 import type * as Entry from '../../index.js';
-import type { Agency, AgencyResult, AgencyStreamResult, PanelResult } from '../types.js';
+import type { Agency, AgencyInstance, AgencyResult, AgencyStreamResult, PanelResult } from '../types.js';
+import type { ICheckpointStore } from '../../orchestration/checkpoint/ICheckpointStore.js';
 
 declare const agency: typeof Entry.agency;
 declare const importAgent: typeof Entry.importAgent;
+declare const checkpointStore: ICheckpointStore;
 
 // Never called: the assertions below are type assertions the typecheck job runs.
 const _types = () => {
@@ -38,6 +40,12 @@ const _types = () => {
   const seats: Promise<PanelResult['seats']> = panel.generate('x').then((r) => r.seats);
   void seats;
   const plain = agency({ agents: { s: { instructions: 'x' } } });
+  const saved = agency({ agents: { s: {} }, checkpointStore });
+  expectTypeOf(saved.resume('id', { store: false })).resolves.toEqualTypeOf<AgencyResult>();
+  const { resume: optional, ...previous } = plain;
+  const compatible: AgencyInstance = previous;
+  void optional;
+  void compatible;
   expectTypeOf(plain.generate('x')).resolves.toEqualTypeOf<AgencyResult>();
   const asAgency: Agency = plain;
   void asAgency;

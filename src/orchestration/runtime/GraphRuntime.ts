@@ -26,6 +26,7 @@ import type {
   MissionGraphPatch,
 } from '../events/GraphEvent.js';
 import type { ICheckpointStore, Checkpoint } from '../checkpoint/ICheckpointStore.js';
+import { agencyRunOf } from '../checkpoint/agencyRun.js';
 import { StateManager, type ParallelBranchWrites } from './StateManager.js';
 import { NodeScheduler } from './NodeScheduler.js';
 import { NodeExecutor, type NodeExecutionResult } from './NodeExecutor.js';
@@ -1003,6 +1004,9 @@ export class GraphRuntime {
       await this.config.checkpointStore.latest(runOrCheckpointId)
       ?? await this.config.checkpointStore.get(runOrCheckpointId);
     if (!checkpoint) throw new Error(`No checkpoint found for identifier ${runOrCheckpointId}`);
+    if (agencyRunOf(checkpoint) !== undefined) {
+      throw new Error(`Checkpoint "${checkpoint.id}" of run "${checkpoint.runId}" was saved by agency(); resume it with that agency's resume()`);
+    }
 
     // Reconstruct graph state from the persisted snapshot.
     const stateManager = new StateManager(graph.reducers);

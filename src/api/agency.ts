@@ -65,6 +65,8 @@
  */
 
 import { inlineFence } from '../safety/validation/jsonText.js';
+import type { ICheckpointStore } from '../orchestration/checkpoint/ICheckpointStore.js';
+import { loadRun, openRun, type LoadedRun } from './runtime/savedRun.js';
 import { compileStrategy, isAgent } from './runtime/strategies/index.js';
 import { setOwn } from '../core/utils/propertyPath.js';
 import { noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
@@ -205,6 +207,10 @@ function guardedCallbacks(on: AgencyCallbacks, fire: (name: string, call: () => 
  * @category Core
  */
 export function agency(opts: AgencyOptions & { strategy: 'panel' }): AgencyInstance<PanelResult>;
+/** Creates a sequential agency whose saved runs can be resumed. */
+export function agency(
+  opts: AgencyOptions & { checkpointStore: ICheckpointStore },
+): AgencyInstance & Required<Pick<AgencyInstance, 'resume'>>;
 /**
  * Creates a multi-agent agency: the same factory, for any strategy. See the
  * overload above for what it validates and returns.
@@ -258,6 +264,10 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     ? 'hierarchical'
     : (opts.strategy ?? (hasDependsOn ? 'graph' : 'sequential'));
   const isPanel = chosenStrategy === 'panel';
+  const store = opts.checkpointStore;
+  if (store && chosenStrategy !== 'sequential') {
+    throw new AgencyConfigError(`agency(): checkpointStore saves the sequential strategy only, and this agency runs "${chosenStrategy}"`);
+  }
   // A pool, a panel or a pool-only option: checked here, and every call is
   // guarded, seated and masked. After the check, such an agency has a pool or
   // is a panel.
@@ -457,9 +467,10 @@ export function agency(opts: AgencyOptions): AgencyInstance {
   };
 
   /** Adds usage to the agency's and the session's totals. */
-  const billUsage = (usage: unknown, sessionId?: string): void => {
+  const billUsage = (usage: unknown, sessionId?: string, run?: ReturnType<typeof openRun>): void => {
     const totals = normalizeUsage(usage);
     addUsageTotals(agencyUsage, totals);
+    if (run) run.unbilled.length = 0;
     if (sessionId) {
       addUsageTotals(getSessionUsage(sessionUsage, sessionId), totals);
     }
@@ -478,7 +489,39 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     parsed?: unknown;
   };
 
-  const prepareExecutionPrompt = async (prompt: string): Promise<string> => {
+  /** Apply the same pool mask to a result and to the prompt and records about to be saved. */
+  const maskResult = (finalized: Record<string, unknown>): void => {
+    // Every string of the result through the call's list: the text, each
+    // call record with its output and its tool calls' arguments and
+    // results, and a panel's seat and chair records. The seats' answers
+    // leave them masked; this covers what a strategy builds from them too.
+    for (const key of Object.keys(finalized)) finalized[key] = mask.strings(finalized[key]);
+    // What the seats' own loops cannot mask: a pre-built seat's or a nested
+    // agency's tool errors, conversation delta and tool calls come back raw,
+    // and are masked here with the URL patterns an error's text gets.
+    const secrets = secretsHolder.list;
+    if (Array.isArray(finalized.agentCalls)) {
+      finalized.agentCalls = (finalized.agentCalls as AgentCallRecord[]).map((call) =>
+        call && Array.isArray(call.toolCalls) && call.toolCalls.some((t) => typeof t?.error === 'string')
+          ? {
+              ...call,
+              toolCalls: call.toolCalls.map((t) => {
+                const error = t?.error;
+                return typeof error === 'string' ? { ...t, error: redactText(error, secrets) } : t;
+              }),
+            }
+          : call,
+      );
+    }
+    if (finalized.transcriptDelta !== undefined) {
+      finalized.transcriptDelta = redactStrings(finalized.transcriptDelta, secrets);
+    }
+    if (Array.isArray(finalized.toolCalls)) {
+      finalized.toolCalls = redactStrings(finalized.toolCalls, secrets, true);
+    }
+  };
+
+  const prepareExecutionPrompt = async (prompt: string, restored?: LoadedRun): Promise<string> => {
     const guardConfig = normalizeGuardrails(opts.guardrails);
     const inputGuards = guardConfig?.input ?? [];
 
@@ -487,11 +530,11 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       preparedPrompt = await runGuardrails(preparedPrompt, inputGuards, 'input', opts.on);
     }
 
-    if (opts.rag) {
+    if (!restored && opts.rag) {
       preparedPrompt = await injectRagContext(preparedPrompt, opts.rag);
     }
 
-    if (opts.output) {
+    if (!restored && opts.output) {
       preparedPrompt = appendSchemaHint(preparedPrompt, opts.output);
     }
 
@@ -518,6 +561,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
    * @param sessionId - The session whose usage totals the run adds to, on a session's call.
    * @param streamPartBuffer - Under `stream()`, where the approval and final-output parts go.
    * @param seated - This call's seating, in an agency with a pool or a panel.
+   * @param run - The saved run, if this agency uses a store.
    * @returns The finalized result; a new object when the approval carries a replacement.
    */
   const finalizeExecutionResult = async (
@@ -526,6 +570,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     sessionId?: string,
     streamPartBuffer?: AgencyStreamPart[],
     seated?: SeatedRoster,
+    run?: ReturnType<typeof openRun>,
   ): Promise<FinalizedExecutionResult> => {
     const guardConfig = normalizeGuardrails(opts.guardrails);
     const outputGuards = guardConfig?.output ?? [];
@@ -558,36 +603,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     }
     delete finalized.provenanceTrail;
     if (seated) finalized.seating = seated.record;
-    if (pooled) {
-      // Every string of the result through the call's list: the text, each
-      // call record with its output and its tool calls' arguments and
-      // results, and a panel's seat and chair records. The seats' answers
-      // leave them masked; this covers what a strategy builds from them too.
-      for (const key of Object.keys(finalized)) finalized[key] = mask.strings(finalized[key]);
-      // What the seats' own loops cannot mask: a pre-built seat's or a nested
-      // agency's tool errors, conversation delta and tool calls come back raw,
-      // and are masked here with the URL patterns an error's text gets.
-      const secrets = secretsHolder.list;
-      if (Array.isArray(finalized.agentCalls)) {
-        finalized.agentCalls = (finalized.agentCalls as AgentCallRecord[]).map((call) =>
-          call && Array.isArray(call.toolCalls) && call.toolCalls.some((t) => typeof t?.error === 'string')
-            ? {
-                ...call,
-                toolCalls: call.toolCalls.map((t) => {
-                  const error = t?.error;
-                  return typeof error === 'string' ? { ...t, error: redactText(error, secrets) } : t;
-                }),
-              }
-            : call,
-        );
-      }
-      if (finalized.transcriptDelta !== undefined) {
-        finalized.transcriptDelta = redactStrings(finalized.transcriptDelta, secrets);
-      }
-      if (Array.isArray(finalized.toolCalls)) {
-        finalized.toolCalls = redactStrings(finalized.toolCalls, secrets, true);
-      }
-    }
+    if (pooled) maskResult(finalized);
 
     if (outputGuards.length) {
       finalized.text = await runGuardrails(finalized.text as string, outputGuards, 'output', opts.on);
@@ -597,11 +613,17 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     // itself breaches a limit is billed and the next call's pre-check sees it.
     const resultUsage = normalizeUsage(finalized.usage);
     finalized.usage = resultUsage;
-    billUsage(resultUsage, sessionId);
+    billUsage(resultUsage, sessionId, run);
 
+    const restored = run?.restored?.seats;
     if (controls) {
-      checkLimits(controls, finalized, elapsedMs, opts.on);
+      const current = restored
+        ? { usage: resultUsage, agentCalls: (finalized.agentCalls as AgentCallRecord[]).slice(restored.length) }
+        : finalized;
+      checkLimits(controls, current, elapsedMs, opts.on);
     }
+    if (run) finalized.runId = run.runId;
+    for (const call of restored ?? []) addUsageTotals(resultUsage, normalizeUsage(call.usage));
 
     const approvedResult = await maybeApproveFinalResult(
       opts,
@@ -613,6 +635,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
             streamPartBuffer.push(part);
           }
         : undefined,
+      run?.end,
     );
 
     // A replacement the approval carried is the handler's text, which no
@@ -712,6 +735,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     prompt: string,
     execOpts?: Record<string, unknown>,
     sessionId?: string,
+    restored?: LoadedRun,
   ): Promise<Record<string, unknown>> => {
     // A pooled or panel agency refuses a per-call option that would move every
     // seat off its seating: generate() rejects before anything runs.
@@ -720,14 +744,18 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     const slot = createApprovalSlot();
     const callOpts = buildCallOptions(execOpts, slot);
     const errors = callErrors(slot);
+    const run = store && openRun(
+      store, agencyName, 'generate', slot, callOpts?.abortSignal as AbortSignal | undefined, pooled ? maskResult : undefined, restored,
+    );
     fire('agentStart', () => opts.on?.agentStart?.({
+      ...(run && { runId: run.runId }),
       agent: agencyName,
       input: prompt,
       timestamp: start,
     }));
 
     try {
-      const preparedPrompt = await prepareExecutionPrompt(prompt);
+      const preparedPrompt = await prepareExecutionPrompt(prompt, restored);
       // Seated once per call: a validation retry runs on the same seating.
       const { strategy: strategyForCall, seated } = seatForCall(callOpts);
 
@@ -740,20 +768,22 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       let currentPrompt = preparedPrompt;
       let lastFinalized: FinalizedExecutionResult | null = null;
 
-      const maxAttempts = hasValidation ? maxValidationRetries + 1 : 1;
+      const maxAttempts = hasValidation && !restored ? maxValidationRetries + 1 : 1;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const result = (await strategyForCall.execute(currentPrompt, callOpts)) as Record<string, unknown>;
+        const result = (run
+          ? await strategyForCall.execute(currentPrompt, callOpts, run.pass(currentPrompt))
+          : await strategyForCall.execute(currentPrompt, callOpts)) as Record<string, unknown>;
         if (slot.error !== undefined) {
           // A handler error or an 'error' timeout inside a tool loop: the run
           // is billed and the call rejects with the handler's own error (in
           // an agency with a pool, a masked copy of it), before any
           // finalization step and before a validation retry.
           slot.settled = true;
-          billUsage(result.usage, sessionId);
+          billUsage(result.usage, sessionId, run);
           throw slot.error;
         }
-        const finalized = await finalizeExecutionResult(result, start, sessionId, undefined, seated);
+        const finalized = await finalizeExecutionResult(result, start, sessionId, undefined, seated, run);
         lastFinalized = finalized;
 
         // Success path: no validation required, OR validation produced a
@@ -769,8 +799,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
           noSeatAnswered(result) ||
           replacedByApproval.has(finalized)
         ) {
-          slot.settled = true;
-          return finalized;
+          break;
         }
 
         // Validation failed. If more attempts remain, retry with error feedback.
@@ -783,11 +812,12 @@ export function agency(opts: AgencyOptions): AgencyInstance {
         }
       }
 
-      // All attempts exhausted — return the last result (parsed will be undefined).
+      if (run) await run.end();
       slot.settled = true;
       return lastFinalized!;
     } catch (error) {
       slot.settled = true;
+      run?.unbilled.forEach(usage => billUsage(usage, sessionId));
       billLedger(error, sessionId);
       // The slot's error was reported by the gate that stored it; any other
       // error is reported here, masked, as the call rejects with it.
@@ -806,11 +836,15 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     prompt: string,
     streamOpts?: Record<string, unknown>,
     sessionId?: string,
+    restored?: LoadedRun,
   ): AgencyStreamResult & { result: Promise<AgencyResult> } => {
     const start = Date.now();
     const slot = createApprovalSlot();
     const callOpts = buildCallOptions(streamOpts, slot);
     const errors = callErrors(slot);
+    const run = store && openRun(
+      store, agencyName, 'stream', slot, callOpts?.abortSignal as AbortSignal | undefined, pooled ? maskResult : undefined, restored,
+    );
     let errorReported = false;
     const postStreamParts: AgencyStreamPart[] = [];
     // The call's seating, once the deferred stream has seated the roster.
@@ -836,17 +870,20 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     };
 
     fire('agentStart', () => opts.on?.agentStart?.({
+      ...(run && { runId: run.runId }),
       agent: agencyName,
       input: prompt,
       timestamp: start,
     }));
 
     const deferredStream = (async () => {
-      const preparedPrompt = await prepareExecutionPrompt(prompt);
+      const preparedPrompt = await prepareExecutionPrompt(prompt, restored);
       // Under stream() a seating error rejects the stream's promises, as a strategy error does.
       const { strategy: strategyForCall, seated } = seatForCall(callOpts);
       seatedRef.seated = seated;
-      const streamResult = strategyForCall.stream(preparedPrompt, callOpts) as CompiledStrategyStreamResult;
+      const streamResult: CompiledStrategyStreamResult = run
+        ? strategyForCall.stream(preparedPrompt, callOpts, run.pass(preparedPrompt))
+        : strategyForCall.stream(preparedPrompt, callOpts);
       // The text is read from the strategy's parts, and its own text promise
       // only when it streams none. That promise rejects when the strategy
       // fails (a beforeAgent handler that throws ends the sequential stream),
@@ -902,10 +939,11 @@ export function agency(opts: AgencyOptions): AgencyInstance {
         .filter((part): part is { type: 'text'; text: string; agent?: string } => part.type === 'text')
         .map((part) => part.text)
         .join('');
-      if (bufferedText) return bufferedText;
+      const prefix = restored?.seats.map(call => call.output).join('') ?? '';
+      if (bufferedText) return prefix + bufferedText;
 
       const streamResult = await deferredStream;
-      return streamResult.text ? await streamResult.text : '';
+      return prefix + (streamResult.text ? await streamResult.text : '');
     })();
 
     const resolvedUsagePromise: Promise<unknown> = (async () => {
@@ -949,14 +987,16 @@ export function agency(opts: AgencyOptions): AgencyInstance {
           // As on the generate path: billed, then rejected with the
           // handler's own error, before any finalization step.
           slot.settled = true;
-          billUsage(result.usage, sessionId);
+          billUsage(result.usage, sessionId, run);
           throw slot.error;
         }
-        const finalized = await finalizeExecutionResult(result, start, sessionId, postStreamParts, seatedRef.seated);
+        const finalized = await finalizeExecutionResult(result, start, sessionId, postStreamParts, seatedRef.seated, run);
+        if (run) await run.end();
         slot.settled = true;
         return finalized;
       } catch (error) {
         slot.settled = true;
+        run?.unbilled.forEach(usage => billUsage(usage, sessionId));
         billLedger(error, sessionId);
         reportError(error);
         throw errors.rejectionOf(error);
@@ -974,6 +1014,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     };
 
     return {
+      ...(run && { runId: run.runId }),
       textStream: (async function* () {
         try {
           for await (const part of rawPartReplay.iterable) {
@@ -985,7 +1026,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
           reportError(error);
           // After a tool approval error the stream ends as below: with that
           // error, once the run has settled.
-          if (slot.error !== undefined) await finalizedResultPromise.catch(() => undefined);
+          if (run || slot.error !== undefined) await finalizedResultPromise.catch(() => undefined);
           throw errors.rejectionOf(error);
         }
         // A handler error or an 'error' timeout ends the call: a consumer
@@ -1022,7 +1063,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
           }
         } catch (error) {
           reportError(error);
-          if (slot.error !== undefined) await finalizedResultPromise.catch(() => undefined);
+          if (run || slot.error !== undefined) await finalizedResultPromise.catch(() => undefined);
           throw errors.rejectionOf(error);
         }
       })(),
@@ -1256,6 +1297,18 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     enumerable: false,
     configurable: true,
   });
+
+  if (store) {
+    /** Resume through the same strategy surface that started the saved pass. */
+    (agentObj as AgencyInstance).resume = async (id, callOpts) => {
+      const saved = await loadRun(store, id);
+      if (saved.mode === 'generate') {
+        return await wrappedExecute(saved.prompt, callOpts, undefined, saved) as AgencyResult;
+      }
+      if (pooled) guardPerCallOptions(callOpts, 'pool');
+      return createStreamResult(saved.prompt, callOpts, undefined, saved).result;
+    };
+  }
 
   // ---------------------------------------------------------------------------
   // listen() — voice WebSocket transport
@@ -1957,6 +2010,7 @@ async function maybeApproveFinalResult(
   result: Record<string, unknown>,
   elapsedMs: number,
   emitStreamPart?: (part: AgencyStreamPart) => void,
+  onRefusal?: () => Promise<void>,
 ): Promise<Record<string, unknown>> {
   if (!opts.hitl?.approvals?.beforeReturn || !opts.hitl.handler) {
     return result;
@@ -1991,6 +2045,7 @@ async function maybeApproveFinalResult(
   });
 
   if (!decision.approved) {
+    if (onRefusal) await onRefusal();
     throw new AgencyConfigError(
       decision.reason
         ? `Final output rejected by HITL: ${decision.reason}`
@@ -2036,6 +2091,7 @@ async function maybeApproveFinalResult(
         toolName: 'return',
         timestamp: Date.now(),
       });
+      if (onRefusal) await onRefusal();
       throw new AgencyConfigError(
         `Guardrail overrode HITL approval for final output — ${overrideResult.guardrailId}: ${overrideResult.reason}`,
       );

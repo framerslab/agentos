@@ -173,6 +173,12 @@ When `approved: true` and `modifications` are set, the orchestrator applies them
 
 ## Timeout policy
 
+A [saved agency run](../orchestration/AGENCY_API.md#saved-runs-and-resume)
+asks again for every approval the remaining seats and the final return
+require. A rejected final text, including a default timeout or a block by
+the post-approval check, ends the run. A handler that throws or a timeout
+under `onTimeout: 'error'` leaves it open for another attempt.
+
 ```typescript
 hitl: {
   approvals: { beforeTool: ['delete-file'] },

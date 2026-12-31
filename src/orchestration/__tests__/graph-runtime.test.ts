@@ -12,6 +12,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
+import { agency } from '../../api/agency.js';
 import type { GraphExpansionContext, GraphExpansionHandler } from '../runtime/GraphRuntime.js';
 import { NodeExecutor } from '../runtime/NodeExecutor.js';
 import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.js';
@@ -483,6 +484,26 @@ describe('GraphRuntime', () => {
 
     // The resume should complete without throwing.
     expect(resumeResult).toBeDefined();
+  });
+
+  it('refuses an agency run before either entry point can emit run_start', async () => {
+    const store = new InMemoryCheckpointStore();
+    const team = agency({
+      name: 'same', checkpointStore: store,
+      provider: 'openai', model: 'gpt-4.1', apiKey: 'test-graph-agency',
+      agents: { a: { instructions: 'Read.', fallbackProviders: [] } },
+    });
+    vi.stubGlobal('fetch', async (url: unknown) => Response.json(/\/models/.test(String(url))
+      ? { object: 'list', data: [{ id: 'gpt-4.1', object: 'model', created: 1, owned_by: 'openai' }] }
+      : { id: 'c', object: 'chat.completion', created: 1, model: 'gpt-4.1',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'draft' }, finish_reason: 'stop' }] }));
+    const { runId } = await team.generate('Read.').finally(() => vi.unstubAllGlobals());
+    const saved = (await store.load(runId!, 'a'))!;
+    const runtime = new GraphRuntime({ checkpointStore: store });
+    const graph = makeLinearGraph('same', [makeNode('a')]);
+    await expect(runtime.resume(graph, runId!)).rejects.toThrow(/was saved by agency/);
+    await expect(runtime.streamResume(graph, saved.id).next()).rejects.toThrow(/was saved by agency/);
+    expect(await store.list('same')).toHaveLength(2);
   });
 
   it('accepts an exact checkpoint id in resume()', async () => {

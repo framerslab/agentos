@@ -8,6 +8,8 @@
  */
 
 import type { AdaptableToolInput } from './runtime/toolAdapter.js';
+import type { SavedPass } from './runtime/savedRun.js';
+import type { ICheckpointStore } from '../orchestration/checkpoint/ICheckpointStore.js';
 import type { FallbackProviderEntry, FallbackSignal, GenerateTextOptions, HostLLMPolicy } from './generateText.js';
 import type { IModelRouter, ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.js';
@@ -1013,6 +1015,8 @@ export interface AgentCallRecord {
 
 /** Emitted immediately before an agent begins processing its input. */
 export interface AgentStartEvent {
+  /** With a checkpoint store, the id of the run about to start or resume. */
+  runId?: string;
   /** Agent name. */
   agent: string;
   /** Input text provided to the agent. */
@@ -1309,6 +1313,8 @@ export interface CompiledStrategyStreamResult {
  * @typeParam R - The finalized result type `result` resolves to: {@link PanelResult} for a `panel` agency.
  */
 export interface AgencyStreamResult<R extends AgencyResult = AgencyResult> {
+  /** With a checkpoint store, the run's id as soon as `stream()` returns. */
+  runId?: string;
   /** Raw live text chunks from the underlying strategy. */
   textStream: AsyncIterable<string>;
   /**
@@ -1997,6 +2003,8 @@ export interface SeatMetadata {
  * See `BaseAgentConfig` for the shared config surface inherited by this interface.
  */
 export interface AgencyOptions extends BaseAgentConfig {
+  /** Saves a run each time a seat completes, so `resume()` can finish it. Sequential strategy only. */
+  checkpointStore?: ICheckpointStore;
   /**
    * Named roster of sub-agents.  Each value is either a seat config (the agency
    * builds it with `agent()`; see {@link AgencySeatConfig}) or a pre-built `Agent`
@@ -2067,17 +2075,19 @@ export interface CompiledStrategy {
    *
    * @param prompt - User prompt.
    * @param opts - Optional per-call overrides.
+   * @param pass - The current sequential pass when the agency saves runs.
    */
-  execute(prompt: string, opts?: Record<string, unknown>): Promise<unknown>;
+  execute(prompt: string, opts?: Record<string, unknown>, pass?: SavedPass): Promise<unknown>;
   /**
    * Stream the compiled strategy execution.
    *
    * @param prompt - User prompt.
    * @param opts - Optional per-call overrides.
+   * @param pass - The current sequential pass when the agency saves runs.
    * @returns The internal strategy stream surface consumed by the outer
    *   `agency()` wrapper.
    */
-  stream(prompt: string, opts?: Record<string, unknown>): CompiledStrategyStreamResult;
+  stream(prompt: string, opts?: Record<string, unknown>, pass?: SavedPass): CompiledStrategyStreamResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -2283,6 +2293,8 @@ export interface PanelQuorumRecord {
 
 /** What `agency().generate()` resolves to. */
 export interface AgencyResult {
+  /** With a checkpoint store, the run's id. */
+  runId?: string;
   text: string;
   usage: { promptTokens: number; completionTokens: number; totalTokens: number; costUSD?: number; cacheReadTokens?: number; cacheCreationTokens?: number; cacheCreationExtendedTokens?: number };
   agentCalls: AgentCallRecord[];
@@ -2327,6 +2339,11 @@ export interface PanelLedger {
  * @typeParam R - What `generate()` resolves to: {@link PanelResult} for a `panel` agency.
  */
 export interface AgencyInstance<R extends AgencyResult = AgencyResult> extends Agency {
+  /**
+   * Runs what is left of a saved run by its id or its newest checkpoint's id.
+   * Takes the same options as `generate()`. Present on agencies built with a checkpoint store.
+   */
+  resume?(runOrCheckpointId: string, opts?: Record<string, unknown>): Promise<R>;
   generate(prompt: string, opts?: Record<string, unknown>): Promise<R>;
   stream(prompt: string, opts?: Record<string, unknown>): AgencyStreamResult<R> & { result: Promise<R> };
 }
