@@ -10,15 +10,15 @@ export type StatementParameters = unknown[] | Record<string, unknown>;
 
 /**
  * What the scan reads of a statement, in turn: what opens a comment or quoted text (the one group: PostgreSQL's
- * `E'it\'s'` and `$tag$it's$tag$` beside the usual quotes), a name in SQLite's square brackets (`[limit]`, where
- * `tags[1]` and `ARRAY[1]` are none), a placeholder, PostgreSQL's operators on JSON (`??`, `?|`, `?&`), a whole word
- * (`flag$limit` is one), and a bracket or semicolon.
+ * `E'it\'s'` and `$tag$it's$tag$` beside the usual quotes), a name in SQLite's square brackets (`[limit]`; a list such
+ * as `ARRAY [$1, $2]` is read item by item), a placeholder, PostgreSQL's operators on JSON (`??`, `?|`, `?&`), a whole
+ * word (`flag$limit` is one) or named placeholder (`@returning`), and a bracket or semicolon.
  */
 const TOKENS = new RegExp(
   '(--|/\\*|e\'|\\$(?:[a-z_\\u0080-\\uffff][\\w\\u0080-\\uffff]*)?\\$|[\'"`])' +
-    '|(?<![\\w\\])"])\\[[^\\][]*\\]' +
+    '|\\[[^\\][?$,\'"]*\\]' +
     '|[?$]\\d+|\\?(?:\\?|\\|(?!\\|)|&(?!&))?' +
-    '|[a-z_\\u0080-\\uffff][\\w$\\u0080-\\uffff]*' +
+    '|[@:$]?[a-z_\\u0080-\\uffff][\\w$\\u0080-\\uffff]*' +
     '|[();]',
   'gi',
 );
