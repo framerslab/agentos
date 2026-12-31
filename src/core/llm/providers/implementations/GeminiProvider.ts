@@ -2193,6 +2193,7 @@ export class GeminiProvider implements IProvider {
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
+          abortSignal?.throwIfAborted();
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorStatus = errorData.error?.status;
 
@@ -2356,6 +2357,7 @@ export class GeminiProvider implements IProvider {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
+        abortSignal?.throwIfAborted();
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         // A key-scoped failure takes the key out; the stream's hop loop reads the kind and what is left of the pool
         // on the error's details to move to the next usable key before any event reaches the caller.

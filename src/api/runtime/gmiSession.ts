@@ -1167,7 +1167,13 @@ export async function* runGmiTurn(
             const step = chunk.content as StepFinishedChunkPayload;
             const completedStepCalls = stepCalls;
             stepCalls = [];
-            await afterGeneration(deps.opts, folder, step, completedStepCalls, turn.abortSignal);
+            // A wait that ends the turn before the guards have judged the step (a stop, a hook that throws) keeps its
+            // text out of every result, as a guard's own stop does.
+            const beforeJudged = <T>(wait: Promise<T>): Promise<T> => wait.catch((error: unknown) => {
+              if (turnJudgesOutput && guards) folder.withholdStep(step.stepIndex);
+              throw error;
+            });
+            await beforeJudged(afterGeneration(deps.opts, folder, step, completedStepCalls, turn.abortSignal));
             ledgerWrites.push(
               meterCall(deps.ledger, surface, {
                 providerId: step.providerId,
@@ -1207,7 +1213,7 @@ export async function* runGmiTurn(
                   | { kind: 'overflow' };
                 let shortWinner: ShortGmiRace;
                 try {
-                  shortWinner = await untilStopped(
+                  shortWinner = await beforeJudged(untilStopped(
                     Promise.race([
                       activePreflight.session.decisionPromise.then((decision) => ({
                         kind: 'preflight' as const,
@@ -1218,7 +1224,7 @@ export async function* runGmiTurn(
                       }),
                     ]),
                     turn.abortSignal,
-                  );
+                  ));
                 } finally {
                   if (shortTimer !== undefined) clearTimeout(shortTimer);
                 }

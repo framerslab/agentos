@@ -1032,8 +1032,8 @@ export type CallEnd =
   | { kind: 'completed'; usage?: unknown }
   /** It failed with `error`; `afterOutput` when some of its output came first; `usage` when a report came with it. */
   | { kind: 'failed'; error: unknown; afterOutput: boolean; usage?: unknown }
-  /** Its reader stopped reading after its request was sent. */
-  | { kind: 'left'; usage?: unknown };
+  /** Its reader stopped reading after its request was sent; `beforeOutput` when nothing of an answer had come. */
+  | { kind: 'left'; usage?: unknown; beforeOutput?: boolean };
 
 /**
  * What a held call hands its provider beside its own options: the attempt report, and on a budget with a spend meter
@@ -1285,7 +1285,7 @@ class MeteredHold implements CallHold {
       failure = { error, afterOutput: output };
       throw error;
     } finally {
-      await this.settle(failure ? { kind: 'failed', ...failure, usage } : ended ? { kind: 'completed', usage } : { kind: 'left', usage });
+      await this.settle(failure ? { kind: 'failed', ...failure, usage } : ended ? { kind: 'completed', usage } : { kind: 'left', usage, beforeOutput: !output });
     }
   }
 
@@ -1384,6 +1384,8 @@ class MeteredHold implements CallHold {
       return { outcome: 'consumed', costUSD: end.kind === 'failed' ? this.costOf(reported, this.billed) : this.costOf(reported) };
     }
     if (end.kind === 'failed' && failedCallSettles(end.error, this.attempts, end.afterOutput) === 'released') return this.billedOnly();
+    // A reader that left while a retry was waiting: every request sent so far was refused before it cost anything.
+    if (end.kind === 'left' && end.beforeOutput && this.attempts.length > 0 && !this.attempts.some(mayHaveBilled)) return this.billedOnly();
     return 'deferred';
   }
 

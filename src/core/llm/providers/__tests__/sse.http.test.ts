@@ -385,7 +385,7 @@ describe('closing an outstanding pull from outside', () => {
     expect(await result.finishReason).toBe('stop');
   });
 
-  it('lets a running tool finish without starting another request', async () => {
+  it.each(['reader', 'caller'])('lets a running tool finish without starting another request (the %s stops)', async (who) => {
     const tool = { index: 0, id: 'call1', type: 'function', function: { name: 'lookup', arguments: '{}' } };
     reply = (res) => res.end(sse({
       ...chat(''), choices: [{ index: 0, delta: { tool_calls: [tool] }, finish_reason: 'tool_calls' }],
@@ -398,17 +398,20 @@ describe('closing an outstanding pull from outside', () => {
       finished = true;
       return 'found';
     });
-    const result = streamText({ ...call(), maxSteps: 2, tools: { lookup: { execute } } });
+    const controller = new AbortController();
+    const result = streamText({ ...call(), maxSteps: 2, tools: { lookup: { execute } }, abortSignal: controller.signal });
     const reader = result.fullStream[Symbol.asyncIterator]();
     expect((await reader.next()).value).toMatchObject({ type: 'tool-call' });
     const pull = reader.next();
     await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    if (who === 'caller') controller.abort(new Error('caller stopped'));
     const closing = reader.return!();
     release();
     await closing;
-    expect(await pull).toMatchObject({ done: true });
+    if (who === 'reader') expect(await pull).toMatchObject({ done: true });
+    else await pull;
     expect(finished).toBe(true);
-    expect(await result.finishReason).toBe('tool-calls');
+    expect(await result.finishReason).toBe(who === 'reader' ? 'tool-calls' : 'error');
   });
 
   it.each([true, false])('interrupts a standalone guard read (filtering %s)', async (filtering) => {
@@ -511,14 +514,70 @@ describe('closing an outstanding pull from outside', () => {
     await waiting();
     await first.return!();
     expect(await firstPull).toMatchObject({ done: true });
-    expect(pending.destroyed).toBe(false);
-    await closePending(last, lastPull, closed);
+    // The other reader still gets what the server sends next.
+    pending.write(sse(chat('{"items":[1,2')));
+    expect((await lastPull).done).toBe(false);
+    await closePending(last, last.next(), closed);
     await expect(result.object).rejects.toThrow('reading stopped');
-    expect(await result.text).toBe('');
+    expect(await result.text).toBe('{"items":[1,2');
     expect(await result.usage).toEqual(zero);
     expect(await result.reportedUsage).toBeUndefined();
     expect(await result.skipped).toBe(0);
   });
+});
+
+it('ends every read an object reader had waiting when it left, while the other reader goes on', async () => {
+  const closed = keepWriting(sse(chat('{"items":[1,2')));
+  const result = streamObject({
+    ...sessionOptions(), prompt: 'Hi', schema: z.object({ items: z.array(z.number()) }), elements: 'items',
+  });
+  const partials = result.partialObjectStream[Symbol.asyncIterator]();
+  expect((await partials.next()).done).toBe(false);
+  const elements = result.elementStream[Symbol.asyncIterator]();
+  const reads = [elements.next(), elements.next(), elements.return!()];
+  expect((await Promise.all(reads)).at(-1)).toMatchObject({ done: true });
+  expect(pending.destroyed).toBe(false);
+  const leftAt = performance.now();
+  await partials.return!();
+  await closed(leftAt);
+  await expect(result.object).rejects.toThrow('reading stopped');
+});
+
+it('leaves a call whose route is never decided', async () => {
+  const result = streamText({
+    ...sessionOptions(), prompt: 'Hi', router: { selectModel: () => new Promise<never>(() => undefined) } as never,
+  });
+  const reader = result.textStream[Symbol.asyncIterator]();
+  const pull = reader.next();
+  await delay(20);
+  await reader.return!();
+  expect(await pull).toMatchObject({ done: true });
+  expect(await result.text).toBe('');
+  expect(await result.finishReason).toBe('stop');
+  expect(sockets).toHaveLength(0);
+});
+
+it.each([
+  ['openai', 'gpt-4o'],
+  ['gemini', 'gemini-3.8-flash'],
+])('reports the status %s answered with when the stop cuts its body off, and marks no key', async (provider, model) => {
+  const marked = vi.spyOn(ApiKeyPool.prototype, 'markFailed');
+  try {
+    const closed = keepWriting('', undefined, 429);
+    const onAttempt = vi.fn();
+    const result = streamText({ ...sessionOptions(), provider, model, prompt: 'Hi', maxAttempts: 2, onAttempt });
+    const reader = result.textStream[Symbol.asyncIterator]();
+    const pull = reader.next();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    // Time for the headers to reach the adapter, which then waits for the body.
+    await delay(50);
+    await closePending(reader, pull, closed);
+    // Gemini reports no attempts.
+    if (provider === 'openai') expect(onAttempt.mock.calls.map(([outcome]) => outcome.status)).toEqual([429]);
+    expect(marked).not.toHaveBeenCalled();
+  } finally {
+    marked.mockRestore();
+  }
 });
 
 it('keeps an earlier caller abort on a pending GMI session read', async () => {

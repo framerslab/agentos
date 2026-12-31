@@ -582,7 +582,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
       }
       preparing = false;
-      const route = await routeCall(opts);
+      const route = await awaitWithAbort(Promise.resolve(routeCall(opts)), opts.abortSignal);
       const { resolved, healthId } = route;
       const effectiveCustomModelParams = route.customModelParams;
       recordedProviderId = resolved.providerId;
@@ -598,8 +598,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       opts.abortSignal?.throwIfAborted();
       assertCircuitClosed(resolved.providerId, healthId);
 
-      const manager = await createProviderManager(resolved);
-      opts.abortSignal?.throwIfAborted();
+      const manager = await awaitWithAbort(createProviderManager(resolved), opts.abortSignal);
       const provider = manager.getProvider(resolved.providerId);
       if (!provider) throw new Error(`Provider ${resolved.providerId} not available.`);
 
@@ -1203,7 +1202,6 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       resolveFinishReason!('tool-calls');
       settleServed();
     } catch (err: any) {
-      if (stop.left) return;
       // The caller's signal ended the stream, whatever error the provider made
       // of the abort: the stream ends on the signal's reason and walks no
       // fallback leg.
@@ -1214,7 +1212,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // billed; the thrown error replaced the final chunk that reports it.
       // That usage is the request's running total, so what the step's
       // earlier final chunks already reported is left out.
-      const unreported = usageBeyond(usageOfError(err), stepUsage);
+      const billed = usageOfError(err);
+      // What an abort guesses an unfinished answer to have cost is left out for a reader that left, as on a break.
+      const unreported = stop.left && billed?.completionTokensEstimated ? undefined : usageBeyond(billed, stepUsage);
       if (unreported) {
         opts.__onUsageReport?.();
         addTokenUsage(usage, unreported);
@@ -1227,6 +1227,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         );
       }
       attemptUsage = { ...usage };
+      if (stop.left) return;
 
       // Record the failure on the provider-health registry. Synthetic
       // circuit-open errors are skipped because they're already a
@@ -1594,6 +1595,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // Whether a terminal settled the stream before this block: an early
       // abandonment settles it below.
       const settledAtTerminal = settledFinishReason !== undefined;
+      // The caller's signal had fired, and the reader left before the stream could end on it (a tool was still running).
+      if (!settledAtTerminal && opts.abortSignal?.aborted && !stop.left) metricStatus = 'error';
       // Belt-and-suspenders for the routing Promises: if the stream
       // errored before routing completed (e.g. resolveProvider option
       // threw), settle the Promises with whatever recorded ids exist

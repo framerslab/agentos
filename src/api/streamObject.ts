@@ -1105,6 +1105,8 @@ export function streamObject<T extends ZodType, K extends string = never>(
     let wake: (() => void) | undefined;
     let stopped = false;
     const more = async () => {
+      // A second next() can have been queued behind the one that was waiting when the reader left.
+      if (stopped) return false;
       await Promise.race([advance(), new Promise<void>((resolve) => { wake = resolve; })]);
       return !stopped;
     };
