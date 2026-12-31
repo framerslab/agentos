@@ -173,15 +173,17 @@ function evaluateBooleanExpression(expr: string, refs: Map<string, unknown>): bo
   return false;
 }
 
-/** Split `condition ? yes : no` at the first question mark and the first colon after it. */
+/** Split `condition ? yes : no` at the first question mark outside quotes and the first such colon after it. */
 function splitTernary(text: string): [condition: string, yes: string, no: string] | null {
-  const question = text.indexOf('?');
-  const colon = question < 0 ? -1 : text.indexOf(':', question);
-  if (colon < 0) return null;
-  const condition = text.slice(0, question).trim();
-  const yes = text.slice(question + 1, colon).trim();
-  const no = text.slice(colon + 1).trim();
-  return condition && yes && no ? [condition, yes, no] : null;
+  let question = -1;
+  // An apostrophe inside a word (`don't`) opens no quoted text.
+  for (const { 0: mark, index } of text.matchAll(/(?<!\w)(?:"[^"]*"|'[^']*')|[?:]/g)) {
+    if (mark === '?' && question < 0) question = index!;
+    else if (mark === ':' && question >= 0) {
+      return [text.slice(0, question).trim(), text.slice(question + 1, index).trim(), text.slice(index! + 1).trim()];
+    }
+  }
+  return null;
 }
 
 /**

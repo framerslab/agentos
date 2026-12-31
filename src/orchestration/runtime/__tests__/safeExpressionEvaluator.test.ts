@@ -9,12 +9,15 @@ it.each([
   ['true ? a ? b : c : d', 'a ? b'],
   ['scratch.count > 1\r\n  ? many\r\n  : one', 'many'],
   ['scratch.count > 5 ||\n  scratch.count === 0 ? off : on', 'on'],
+  ['scratch.text === "Ready?"\n  ? send : hold', 'send'],
+  ['scratch.text === "a:b" ? "x: y" : \'z?\'', 'z?'],
+  ["true ? don't : do", "don't"],
   ['true ? open', 'true ? open'],
-  ['true ? : z', 'true ? : z'],
-  ['true ? x :', 'true ? x :'],
+  ['scratch.count > 5 ? : retry', 'retry'],
+  ['true ? : z', ''],
   ['plain', 'plain'],
 ])('reads %j as %j', (text, expected) => {
-  expect(safeEvaluateExpression(text, { scratch: { count: 2 } })).toBe(expected);
+  expect(safeEvaluateExpression(text, { scratch: { count: 2, text: 'Ready?' } })).toBe(expected);
 });
 
 it('reads a long expression without a branch separator', () => {

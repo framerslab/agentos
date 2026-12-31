@@ -89,7 +89,7 @@ No enforcement. With signing on, writes are still recorded in the ledger.
 
 ### `revisioned`
 
-An `UPDATE` on a protected table first stores a snapshot of the rows its `WHERE` clause matches in the `revisions` table, then runs; an `UPDATE` with no `WHERE` clause runs and saves no snapshot. A `DELETE` writes a tombstone for the rows its `WHERE` clause matches to the `tombstones` table and does not run: the row stays. A `DELETE` with no `WHERE` clause does not run either, and leaves no tombstone. The table itself holds the latest version; earlier versions are read with `revisionManager.getRevisions(table, recordId)`, and deletions with `tombstoneManager.getTombstones(table?)`.
+An `UPDATE` on a protected table first stores a snapshot of the rows its `WHERE` clause matches in the `revisions` table, then runs; an `UPDATE` with no `WHERE` clause runs and saves no snapshot. A `DELETE` writes a tombstone for the rows its `WHERE` clause matches to the `tombstones` table and does not run: the row stays. A `DELETE` with no `WHERE` clause does not run either, and leaves no tombstone. The rows are looked up with that clause and the table's own name, so a statement that gives the table an alias, or an `UPDATE ... FROM` whose clause names the other table, fails with the database's error before it changes anything. The table itself holds the latest version; earlier versions are read with `revisionManager.getRevisions(table, recordId)`, and deletions with `tombstoneManager.getTombstones(table?)`.
 
 ### `sealed`
 

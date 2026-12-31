@@ -307,18 +307,19 @@ describe('MultimodalMemoryBridge', () => {
   // -------------------------------------------------------------------------
 
   it.each([
-    '', '(outside)', 'BT (one)ET', 'BT (a)(b)ET BT (c)ET', 'BT (a(b)c) BT (d)ET ET',
-    'BT (open', 'BT (unclosed ET', ' BT\r\n (café) \r\n ET ', 'BT(a)ET', 'BT () (a\\nb) ET', 'BT (a\\tb\\r\\(c\\)d) ET',
-  ])('reads text objects and literals from %j', async (raw) => {
-    const words: string[] = [];
-    for (const block of raw.matchAll(/BT\s([\s\S]*?)ET/g)) {
-      for (const literal of block[1].matchAll(/\(([^)]*)\)/g)) {
-        words.push(literal[1]
-          .replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t')
-          .replace(/\\\\/g, '\\').replace(/\\\(/g, '(').replace(/\\\)/g, ')'));
-      }
-    }
-    const expected = words.join(' ').replace(/\s+/g, ' ').trim();
+    ['', ''],
+    ['(outside)', ''],
+    ['BT (one)ET', 'one'],
+    ['BT (a)(b)ET BT (c)ET', 'a b c'],
+    ['BT (a(b)c) BT (d)ET ET', 'a(b d'],
+    ['BT (open', ''],
+    ['BT (unclosed ET', ''],
+    [' BT\r\n (café) \r\n ET ', 'café'],
+    ['BT(a)ET', ''],
+    ['BT () (a\\nb) ET', 'a b'],
+    ['BT (a\\tb\\(c) ET', 'a b(c'],
+    ['BT (C:\\\\new) ET', 'C:\\new'],
+  ])('reads text objects and literals from %j', async (raw, expected) => {
     const result = bridge.ingestPDF(Buffer.from(raw, 'latin1'));
     if (expected) expect((await result).extractedText).toBe(expected);
     else await expect(result).rejects.toThrow('could not extract any text');

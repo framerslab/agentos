@@ -14,6 +14,14 @@ describe('code fences in prose', () => {
     expect(partitionCodeAndProse(text)).toEqual({ codeBlocks, prose });
   });
 
+  it('takes many blocks out of a long text', () => {
+    const start = performance.now();
+    const { codeBlocks, prose } = partitionCodeAndProse('```x``` '.repeat(30_000));
+    expect(codeBlocks).toHaveLength(30_000);
+    expect(prose.endsWith('@@CODE_BLOCK_29999@@ ')).toBe(true);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it('stops after an unfinished language label', () => {
     const text = '```' + 'a'.repeat(200_000);
     const start = performance.now();

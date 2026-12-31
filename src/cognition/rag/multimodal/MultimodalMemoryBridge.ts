@@ -1195,15 +1195,10 @@ export class MultimodalMemoryBridge {
         const close = block.indexOf(')', open + 1);
         if (close < 0) break;
         cursor = close + 1;
-        const decoded = block.slice(open + 1, close)
-          // Unescape common PDF escape sequences
-          .replace(/\\n/g, '\n')
-          .replace(/\\r/g, '\r')
-          .replace(/\\t/g, '\t')
-          .replace(/\\\\/g, '\\')
-          .replace(/\\\(/g, '(')
-          .replace(/\\\)/g, ')');
-        textParts.push(decoded);
+        // Common PDF escapes, each read once: an escaped backslash before an n is no line break.
+        textParts.push(block.slice(open + 1, close).replace(/\\([nrt\\()])/g, (_escape, char: string) => (
+          char === 'n' ? '\n' : char === 'r' ? '\r' : char === 't' ? '\t' : char
+        )));
       }
     }
 
