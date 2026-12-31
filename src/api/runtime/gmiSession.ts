@@ -1173,7 +1173,7 @@ export async function* runGmiTurn(
                 modelId: step.modelId,
                 usage: step.usage,
                 hop: step.hop,
-                finishReason: gmiStepFinishReason(step),
+                finishReason: gmiStepFinishReason(step, completedStepCalls.length > 0),
                 refused: step.refused,
                 startedAt: callStartedAt,
               }, usageAccount),

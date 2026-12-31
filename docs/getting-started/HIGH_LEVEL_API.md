@@ -259,11 +259,12 @@ Read `result.finishReason` from `generateText()`. For `streamText()`, read the s
 |---|---|
 | `stop` | The model finished, or the provider gave no known reason. |
 | `length` | A token limit cut the answer short. |
-| `tool-calls` | The final step requested tools. This includes reaching `maxSteps` while calling tools. |
+| `tool-calls` | `maxSteps` ran out while the model was still calling tools. There is no final answer. |
 | `content_filter` | A provider filter stopped the answer. Any text may be incomplete. |
+| `other` | The provider stopped for another reason that leaves the answer unfinished, such as an invalid tool call. |
 | `error` | The call failed. Read `fullStream` for the error part on a stream. |
 
-If you switch over every reason, add a case for `content_filter`. Both functions and their usage events now report `tool_calls` as `tool-calls` and `max_tokens` as `length`. A filtered answer can arrive without a refusal message. Only `length` makes `generateObject()` raise the token budget on a retry.
+Save the text as a finished answer on `stop` alone. If you switch over every reason, add cases for `content_filter` and `other`. Both functions and their usage events now report `tool_calls` as `tool-calls` and `max_tokens` as `length`. A filtered answer can arrive without a refusal message. Only `length` makes `generateObject()` raise the token budget on a retry.
 
 ### A refusal from the model
 

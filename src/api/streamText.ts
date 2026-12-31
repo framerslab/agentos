@@ -29,7 +29,6 @@ import {
   fallbackHopOverrides,
   gateFallbackEntry,
   INITIAL_FALLBACK_WALK,
-  mergeRequestParams,
   resolveFallbackChain,
   resolvePolicyTier,
   addModelUsage,
@@ -300,10 +299,11 @@ export interface StreamTextResult {
   memoryWrite?: Promise<import('./runtime/memoryWriteRecord.js').MemoryWriteRecord>;
   /**
    * Resolves when the stream ends. Native and prompt tool mode both report
-   * the final step's {@link FinishReason}. Check for `length` or `content_filter`
-   * before saving the text as complete. An error part gives `error`.
-   * If the reader stops early, the promise still settles with the latest
-   * completed step's reason.
+   * the final step's {@link FinishReason}. Only `stop` is a whole answer: check
+   * for it before saving the text as complete. An error part gives `error`.
+   * If the reader stops early, the promise still settles: with the reason of
+   * the last step that finished, `stop` when none had. It does not say then why
+   * the stream ended.
    */
   finishReason: Promise<StreamFinishReason>;
   /**
@@ -465,6 +465,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   const allToolCalls: ToolCallRecord[] = [];
   // The native tool rounds that have run: a prompt-mode loop that takes over counts on from them.
   let completedSteps = 0;
+  /** The calls a prompt-mode loop ran, beside those in `allToolCalls`. */
+  let promptModeCalls = 0;
   // Wall-clock of the FIRST StreamPart handed to the consumer (text or
   // tool-call alike), stamped by the timing wrapper around `runStream`
   // below. Read by the usage-observer fire in runStream's finally to
@@ -483,7 +485,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
   async function* runStream(): AsyncGenerator<StreamPart> {
     // Each fallback meters its own usage, but all of them time the same call.
-    const rootStartedAt = typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : Date.now();
+    const startedAt = Date.now();
+    const rootStartedAt = typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : startedAt;
     // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
     if (opts.__historyAtStart) {
       const history = await opts.__historyAtStart();
@@ -582,7 +585,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       }
       const route = await routeCall(opts);
       const { resolved, healthId } = route;
-      const effectiveCustomModelParams = mergeRequestParams(route.requestParams, opts.customModelParams);
+      const effectiveCustomModelParams = route.customModelParams;
       recordedProviderId = resolved.providerId;
       recordedModelId = resolved.modelId;
       healthProviderId = healthId;
@@ -792,7 +795,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           // Native tool turns in the history become the shim's own
           // <tool_call> / <tool_response> text.
           messages: toShimMessages(messages),
-          maxRoundtrips: opts.maxSteps ?? 5,
+          // The rounds the provider ran natively before it refused count against the call's limit.
+          maxRoundtrips: Math.max(1, (opts.maxSteps ?? 5) - completedSteps),
           callModel: async (msgs) => {
             // No round starts once the caller's signal has aborted.
             opts.abortSignal?.throwIfAborted();
@@ -842,6 +846,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         finalRefusal = loopResult.refusal;
         // Native rounds that ran before the provider refused native tools belong to the call too.
         const shimToolCalls: ToolCallRecord[] = [...allToolCalls, ...loopResult.toolCalls];
+        promptModeCalls = loopResult.toolCalls.length;
         if (loopResult.text) {
           const part: StreamPart = { type: 'text', text: loopResult.text };
           parts.push(part);
@@ -1061,7 +1066,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // A usage-only tail can follow the chunk carrying the refusal and its reason.
         lastStepFinishReason = normalizeFinishReason(
           stepRefusalReason ?? finalChunk?.choices?.[0]?.finishReason,
-          stepRefused,
+          !stepRefused,
         );
         let streamedToolCalls = resolveDynamicToolCalls(
           finalChunk?.choices?.[0]?.message?.tool_calls ??
@@ -1108,6 +1113,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
         if (!streamedToolCalls || streamedToolCalls.length === 0) {
           if (stepRefused) finalRefusal = stepRefusal;
+          // The provider can name tool calls and send none, or a hook dropped them: the answer is what came.
+          lastStepFinishReason = normalizeFinishReason(lastStepFinishReason, false);
           rootSpan?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
           attachUsageAttributes(rootSpan, usage);
           if (recordedProviderId && recordedModelId) {
@@ -1613,7 +1620,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       resolveProviderMessageId!(
         opts.cacheDiagnostics && sawFinalProviderChunk ? lastProviderMessageId : null,
       );
-      rootSpan?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
+      rootSpan?.setAttribute('agentos.api.tool_calls', allToolCalls.length + promptModeCalls);
       // With guards set, the output guards judge the model's refusal message
       // before the caller reads it, and a block ends the call on an error. The
       // verdict is the one the guards' wrapper delivers, judged once, so the
@@ -1627,7 +1634,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // on an error but the guards' block of that message.
       const refused = finalRefusal !== undefined && metricStatus !== 'error' && guardEnd !== 'aborted';
       const recordedFinishReason = endedOnError ? 'error' : settledFinishReason ?? lastStepFinishReason;
-      rootSpan?.setAttribute('agentos.api.finish_reason', recordedFinishReason);
+      // A stream its reader left has no ending of its own to name.
+      if (endedOnError || settledAtTerminal) rootSpan?.setAttribute('agentos.api.finish_reason', recordedFinishReason);
       if (refused) rootSpan?.setAttribute('agentos.api.refused', true);
       if (guardEnd === 'blocked') rootSpan?.setAttribute('agentos.api.guard_blocked', true);
       attachUsageAttributes(rootSpan, usage);
@@ -1657,12 +1665,12 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       } catch {
         // Helper-level usage persistence is best-effort and should not break streaming.
       }
-      const durationMs = Date.now() - rootStartedAt;
-      const firstPartTiming = firstPartAt !== undefined ? { ttfbMs: firstPartAt - rootStartedAt } : {};
+      const endedAt = Date.now();
+      // The metrics hold each attempt's own time; the events count from the start of the call.
       recordAgentOSTurnMetrics({
-        durationMs,
+        durationMs: endedAt - startedAt,
         status: metricStatus,
-        ...firstPartTiming,
+        ...(firstPartAt !== undefined ? { ttfbMs: firstPartAt - startedAt } : {}),
         usage: toTurnMetricUsage(fallbackLegRan && attemptUsage ? attemptUsage : usage),
       });
       // 2026-05-29 — fire the global LLM usage observer with the
@@ -1693,7 +1701,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           finishReason: 'error',
           ...(attemptUsage.completionTokensEstimated ? { usageEstimated: true } : {}),
           surface: 'streamText',
-          durationMs,
+          durationMs: endedAt - rootStartedAt,
         }, usageAccount);
       }
       if (!fallbackLegRan && (metricStatus !== 'error' || accruedBillableUsage)) {
@@ -1710,8 +1718,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           ...(endedByAbort ? { aborted: true } : {}),
           ...(usage.completionTokensEstimated ? { usageEstimated: true } : {}),
           surface: 'streamText',
-          durationMs,
-          ...firstPartTiming,
+          durationMs: endedAt - rootStartedAt,
+          ...(firstPartAt !== undefined ? { ttfbMs: firstPartAt - rootStartedAt } : {}),
         }, usageAccount);
       }
     }

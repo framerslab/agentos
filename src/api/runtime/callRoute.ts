@@ -7,7 +7,7 @@
  */
 import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
-import { applyRoutedSelection, type GenerateTextOptions } from '../generateText.js';
+import { applyRoutedSelection, mergeRequestParams, type GenerateTextOptions } from '../generateText.js';
 import { resolveModelOption, resolveProvider } from '../model.js';
 import { hostPolicyToRouteParams, mergeRequiredCapabilities } from './hostPolicy.js';
 import { providerHealthKey } from './providerHealthKey.js';
@@ -41,50 +41,63 @@ export interface PickedModel {
  * @param named - The provider and model the call names.
  * @param opts - The call's router, its hints and its policy.
  * @param hintsOf - What the call itself tells the router, where `routerParams` does not. Read only when there is one.
+ * @returns The pick at once when the call has no router: its key and the defaults are then read at the moment it was made.
  */
-export async function pickModel(
+export function pickModel(
   named: { providerId: string; modelId: string },
   opts: RoutedOptions,
   hintsOf: () => { taskHint: string; toolNames: readonly string[] },
-): Promise<PickedModel> {
+): PickedModel | Promise<PickedModel> {
   const credentials = { apiKey: opts.apiKey, baseUrl: opts.baseUrl };
-  let picked: Omit<PickedModel, 'ownProvider'> = { ...named, omitTools: false };
-  if (opts.router) {
-    try {
-      const { taskHint, toolNames } = hintsOf();
-      const host = hostPolicyToRouteParams(opts.hostPolicy);
-      const own = opts.routerParams;
-      const answer = await opts.router.selectModel(
-        {
-          ...host,
-          ...own,
-          taskHint: own?.taskHint ?? taskHint,
-          optimizationPreference: own?.optimizationPreference ?? host.optimizationPreference ?? 'balanced',
-          requiredCapabilities: mergeRequiredCapabilities(
-            host.requiredCapabilities,
-            own?.requiredCapabilities,
-            toolNames.length > 0 ? ['function_calling'] : undefined,
-          ),
-          preferredProviderIds: own?.preferredProviderIds ?? host.preferredProviderIds,
-          policyTier: own?.policyTier ?? opts.policyTier ?? host.policyTier,
-        },
-        undefined,
-      );
-      picked = applyRoutedSelection(named, answer, credentials);
-    } catch (error) {
-      console.warn('[agentos] Model router error, falling back to standard resolution:', error);
-    }
+  const settled = (picked: Omit<PickedModel, 'ownProvider'>): PickedModel => {
+    const { providerId, modelId } = picked.modelId === 'router-default' ? applyRoutedSelection(picked, undefined, credentials) : picked;
+    return { ...picked, providerId, modelId, ownProvider: providerId === named.providerId };
+  };
+  const asNamed = { ...named, omitTools: false };
+  if (!opts.router) return settled(asNamed);
+  return askRouter(opts.router, named, opts, credentials, hintsOf).then((picked) => settled(picked ?? asNamed));
+}
+
+/** Asks the router. Undefined when it throws, which is logged. */
+async function askRouter(
+  router: NonNullable<RoutedOptions['router']>,
+  named: { providerId: string; modelId: string },
+  opts: RoutedOptions,
+  credentials: { apiKey?: string; baseUrl?: string },
+  hintsOf: () => { taskHint: string; toolNames: readonly string[] },
+): Promise<Omit<PickedModel, 'ownProvider'> | undefined> {
+  try {
+    const { taskHint, toolNames } = hintsOf();
+    const host = hostPolicyToRouteParams(opts.hostPolicy);
+    const own = opts.routerParams;
+    const answer = await router.selectModel(
+      {
+        ...host,
+        ...own,
+        taskHint: own?.taskHint ?? taskHint,
+        optimizationPreference: own?.optimizationPreference ?? host.optimizationPreference ?? 'balanced',
+        requiredCapabilities: mergeRequiredCapabilities(
+          host.requiredCapabilities,
+          own?.requiredCapabilities,
+          toolNames.length > 0 ? ['function_calling'] : undefined,
+        ),
+        preferredProviderIds: own?.preferredProviderIds ?? host.preferredProviderIds,
+        policyTier: own?.policyTier ?? opts.policyTier ?? host.policyTier,
+      },
+      undefined,
+    );
+    return applyRoutedSelection(named, answer, credentials);
+  } catch (error) {
+    console.warn('[agentos] Model router error, falling back to standard resolution:', error);
+    return undefined;
   }
-  if (picked.modelId === 'router-default') {
-    const { providerId, modelId } = applyRoutedSelection(picked, undefined, credentials);
-    picked = { ...picked, providerId, modelId };
-  }
-  return { ...picked, ownProvider: picked.providerId === named.providerId };
 }
 
 /** Where one call of `generateText()` or `streamText()` goes, and on what. */
 export interface CallRoute extends PickedModel {
   resolved: ReturnType<typeof resolveProvider>;
+  /** The call's own provider-only fields, over those its router adds. */
+  customModelParams: GenerateTextOptions['customModelParams'];
   /** The id the provider's health is recorded under for this call. */
   healthId: string;
   /** Whether the call goes to another provider or model than it named: its router's pick, or a credential's reroute. */
@@ -95,13 +108,15 @@ export interface CallRoute extends PickedModel {
 export async function routeCall(opts: GenerateTextOptions): Promise<CallRoute> {
   const named = resolveModelOption(opts, 'text');
   // Read with the model they are for, before anything is awaited: a host may reuse its options object for its next call.
-  const { apiKey, baseUrl } = opts;
+  const { apiKey, baseUrl, customModelParams } = opts;
   // An agency seat resolves strictly: no provider-less default, no reroute.
   const strict = opts.__strictCredentials === true;
-  const picked = await pickModel(named, opts, () => ({
+  const pick = pickModel(named, opts, () => ({
     taskHint: (typeof opts.system === 'string' ? opts.system : undefined) ?? opts.prompt ?? '',
     toolNames: toolInputNames(opts.tools),
   }));
+  // Without a router nothing is awaited: the default provider and the environment are read as they are now.
+  const picked = pick instanceof Promise ? await pick : pick;
   const { providerId, modelId, ownProvider } = picked;
   // A call a router moved to another provider takes none of its own key and URL there, and only a seat's call carries
   // the strict flag.
@@ -122,6 +137,7 @@ export async function routeCall(opts: GenerateTextOptions): Promise<CallRoute> {
   );
   return {
     ...picked,
+    customModelParams: mergeRequestParams(picked.requestParams, customModelParams),
     resolved,
     healthId,
     moved: !ownProvider || modelId !== named.modelId || resolved.providerId !== providerId,

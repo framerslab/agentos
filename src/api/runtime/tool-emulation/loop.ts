@@ -125,7 +125,7 @@ export async function runEmulatedToolLoop(
     if (modelRefusal !== undefined || (calls.length === 0 && parseErrors.length === 0)) {
       return {
         text: cleanedText, toolCalls, totalTokens,
-        finishReason: normalizeFinishReason(modelFinish, modelRefusal !== undefined),
+        finishReason: normalizeFinishReason(modelFinish, false),
         ...(modelRefusal !== undefined ? { refusal: modelRefusal } : {}),
       };
     }

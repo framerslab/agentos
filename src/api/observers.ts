@@ -78,7 +78,8 @@ export interface LlmUsageEvent {
    * True when the model sent a refusal message. A whole message gives
    * `stop`. A cap or filter can cut it short (`length` or `content_filter`).
    * If output guards block the message, the event keeps `refused` and
-   * reports `error`. The root span sets `agentos.api.guard_blocked`.
+   * reports `error` (a session's event is written before its guards judge,
+   * and keeps the reason). The root span sets `agentos.api.guard_blocked`.
    * A stream failure or an abort while guards judge the message omits
    * `refused`. A caller abort also sets `aborted` on a stream.
    */
@@ -114,7 +115,8 @@ export interface LlmUsageEvent {
    * and `streamText`, the serving attempt includes time spent on earlier
    * attempts. A billed failure can have its own event with the same start.
    * Use the serving event for latency. Adding durations counts time twice.
-   * What `guards` around the call take is not in it.
+   * Input guards and the check of a finished reply run around the call and
+   * are not in it. The check of a refusal message is.
    * A GMI session times each model call separately.
    */
   durationMs?: number;

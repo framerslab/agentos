@@ -63,8 +63,10 @@ vi.mock('../../model.js', async (importOriginal) => ({
 import { generateText, type GenerateTextOptions, type ToolCallHookInfo } from '../../generateText.js';
 import { setGlobalLlmObserver, type LlmUsageEvent } from '../../observers.js';
 import { streamText } from '../../streamText.js';
+import type { ITool } from '../../../core/tools/ITool.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { routeCall } from '../callRoute.js';
+import { toolCallOutcome, toolTextMask } from '../runToolCall.js';
 import { stepProviderOptions } from '../stepRequest.js';
 
 const signal = new AbortController().signal;
@@ -153,9 +155,12 @@ afterEach(() => {
 
 describe.each(['native', 'prompt'] as const)('finish reasons in %s tool mode', (toolMode) => {
   it.each([
-    ['tool_calls', 'tool-calls', 'Looking it up.'],
+    // No call came with it: the answer is what the model wrote.
+    ['tool_calls', 'stop', 'Looked it up.'],
     ['max_tokens', 'length', ''],
     ['content_filter', 'content_filter', 'Partial'],
+    ['malformed_function_call', 'other', 'Partial'],
+    ['continuation', 'length', 'Partial'],
     ['unrecognized', 'stop', 'Answered.'],
   ])('reports %s as %s on both results and usage events', async (raw, expected, text) => {
     hoisted.script.finishReason = raw;
@@ -263,6 +268,14 @@ describe('the router of one call, asked by generateText() and by streamText()', 
       expect(options.customModelParams).toEqual({ seed: 7, user: 'person-1' });
       expect(options.tools).toBeUndefined();
     }
+  });
+
+  it('sends a call with no router on the environment it was made in', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'sk-when-made');
+    const route = routeCall({ provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?' });
+    vi.stubEnv('OPENAI_API_KEY', 'sk-later');
+
+    expect((await route).resolved.apiKey).toBe('sk-when-made');
   });
 
   it('sends a call on the key it was made with, when the host changes its options object right after', async () => {
@@ -451,6 +464,8 @@ describe('a tool call in prompt tool mode, from generateText() and from streamTe
     expect(new Set(asked.map(([, id]) => id)).size).toBe(asked.length);
     const id = asked.at(-1)?.[1];
     expect(id).toMatch(/^call_./);
+    const again = await promptRound(source);
+    expect(asked.map(([, first]) => first).filter((first) => again.asked.some(([, second]) => second === first))).toEqual([]);
     expect(responses.at(-1)).toEqual({ name: 'reads_context', output: { id, source, step: 0 } });
     expect(records).toEqual([
       { name: 'works', args: {}, result: { found: 3 } },
@@ -462,6 +477,21 @@ describe('a tool call in prompt tool mode, from generateText() and from streamTe
       { name: 'missing', args: {}, error: 'Tool "missing" not found.' },
       { name: 'reads_context', args: {}, result: { id, source, step: 0 } },
     ]);
+  });
+});
+
+describe('toolCallOutcome()', () => {
+  it.each([
+    ['throws an error with no message', async () => { throw new Error(); }, 'Tool execution failed.'],
+    ['fails with an output JSON cannot hold', async () => ({ success: false, error: 'Not found', output: { count: 10n } }), 'Not found'],
+  ])('tells why when a tool %s', async (_name, execute, error) => {
+    const { record, message } = await toolCallOutcome({
+      toolCall: { id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }, index: 0, step: 0,
+      tools: new Map([['lookup', { name: 'lookup', execute } as unknown as ITool]]),
+      source: 'generateText', runId: 'run-1', opts: { prompt: 'Hello?' }, mask: toolTextMask(undefined),
+    });
+    expect(record.error).toBe(error);
+    expect(JSON.parse(message.content)).toEqual({ error });
   });
 });
 

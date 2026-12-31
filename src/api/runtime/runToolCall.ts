@@ -156,8 +156,9 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
   const outcome = (content: string, result: unknown): ToolCallOutcome => ({ record, message: { role: 'tool', tool_call_id: id, content }, result });
   const answer = (told: Record<string, unknown>): ToolCallOutcome => outcome(JSON.stringify(told), told);
   const failed = (error: string): ToolCallOutcome => {
-    record.error = error;
-    return answer({ error });
+    // A failure with no reason, or a blank one, still reads as a failure.
+    record.error = error.trim() ? error : 'Tool execution failed.';
+    return answer({ error: record.error });
   };
 
   let args: unknown;
@@ -215,9 +216,15 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
     // masked or not.
     const error = typeof returned.error === 'string' ? mask.error(returned.error) : returned.error;
     const output = mask.value(returned.output);
-    // A failure with no reason, or a blank one, still reads as a failure.
     record.error = returned.success ? undefined : (error || 'Tool execution failed.');
-    const turn = turnJson(output, returned.success ? (error ?? '') : { error: record.error }, returned.output);
+    let turn: string;
+    try {
+      turn = turnJson(output, returned.success ? (error ?? '') : { error: record.error }, returned.output);
+    } catch (unwritable) {
+      // A tool that failed is told by its own reason, not by what is wrong with its output.
+      if (record.error !== undefined) return failed(record.error);
+      throw unwritable;
+    }
     const sent = asJson(returned.success ? mask.output(turn) : mask.error(turn), turn);
     const told = sent === turn ? output : JSON.parse(sent);
     // The record holds the output as it was told, never one that could not be written.

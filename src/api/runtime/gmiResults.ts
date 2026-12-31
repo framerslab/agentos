@@ -43,10 +43,15 @@ export interface GmiFailedAttempt {
   usage: TokenUsage;
 }
 
-/** A schema tool supplies the answer itself. A filter can still cut that answer short. */
-export function gmiStepFinishReason(step: StepFinishedChunkPayload | undefined): FinishReason {
-  const reason = normalizeFinishReason(step?.finishReason, step?.refused);
-  return step?.structuredOutput !== undefined && reason === 'tool-calls' ? 'stop' : reason;
+/**
+ * Why a GMI's step ended. A schema tool supplies the answer itself, and a filter can still cut that answer short.
+ *
+ * @param calledTools - Whether the step asked for tools. Gemini ends such a step on `STOP`, as it ends an answer.
+ */
+export function gmiStepFinishReason(step: StepFinishedChunkPayload | undefined, calledTools = false): FinishReason {
+  const asked = calledTools && step?.structuredOutput === undefined && !step?.refused;
+  const reason = normalizeFinishReason(step?.finishReason, asked);
+  return asked && reason === 'stop' ? 'tool-calls' : reason;
 }
 
 function emptyUsage(): TokenUsage {
@@ -388,8 +393,8 @@ export class GmiTurnFolder {
 
   /**
    * How the run ended, by streamText's rules: the last step's own reason when
-   * that step requested no tools; when it did, the step limit ran out, and a run
-   * with calls outstanding and no text ended as 'tool-calls'.
+   * that step requested no tools; when it did, the step limit ran out, and the
+   * run ended as 'tool-calls', whatever text the step wrote beside them.
    *
    * @param options.ignoreFailure - Report the finished steps even when the turn
    *   failed: for a stream its consumer abandoned, whose turn ends with the
@@ -398,7 +403,7 @@ export class GmiTurnFolder {
   finishReason(options: { ignoreFailure?: boolean } = {}): GenerateTextResult['finishReason'] {
     if (this.failure && !options.ignoreFailure) return 'error';
     const last = this.steps.at(-1);
-    if (last?.structuredOutput === undefined && this.lastStepCalledTools && this.calls.length > 0 && !this.text()) return 'tool-calls';
+    if (last?.structuredOutput === undefined && this.lastStepCalledTools) return 'tool-calls';
     return gmiStepFinishReason(last);
   }
 

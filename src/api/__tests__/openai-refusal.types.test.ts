@@ -14,7 +14,7 @@ declare const streamText: typeof Entry.streamText;
 declare const normalizeStreamFinishReason: typeof Entry.normalizeStreamFinishReason;
 
 /** Every finish reason a caller can receive. */
-type Reason = 'stop' | 'length' | 'tool-calls' | 'content_filter' | 'error';
+type Reason = 'stop' | 'length' | 'tool-calls' | 'content_filter' | 'other' | 'error';
 
 /** A caller's switch over every finish reason: its default compiles only while there is no other reason. */
 function label(reason: Reason): string {
@@ -27,6 +27,8 @@ function label(reason: Reason): string {
       return 'tools';
     case 'content_filter':
       return 'filtered';
+    case 'other':
+      return 'unfinished';
     case 'error':
       return 'failed';
     default: {
@@ -48,6 +50,7 @@ const _types = async () => {
     case 'length':
     case 'tool-calls':
     case 'content_filter':
+    case 'other':
     case 'error':
       break;
     default: {

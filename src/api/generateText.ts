@@ -1180,8 +1180,10 @@ export interface GenerateTextResult {
   toolCalls: ToolCallRecord[];
   /**
    * Why the final step ended, in native and prompt tool mode.
-   * A token limit gives `length`. A filter gives `content_filter`.
-   * Either can cut the text or the {@link GenerateTextResult.refusal} short.
+   * Only `stop` is a whole answer: a token limit (`length`), a filter
+   * (`content_filter`) or another cause (`other`) can cut the text or the
+   * {@link GenerateTextResult.refusal} short, and `tool-calls` means that
+   * `maxSteps` ran out while the model was still calling tools.
    */
   finishReason: FinishReason;
   /**
@@ -2795,7 +2797,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
     const successResult: GenerateTextResult = await withAgentOSSpan('agentos.api.generate_text', async (span) => {
       const route = await routeCall(opts);
       const { resolved, healthId } = route;
-      const effectiveCustomModelParams = mergeRequestParams(route.requestParams, opts.customModelParams);
+      const effectiveCustomModelParams = route.customModelParams;
       metricProviderId = resolved.providerId;
       metricModelId = resolved.modelId;
 
@@ -3073,7 +3075,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           // Native tool turns (session history, a failover continuation)
           // become the shim's own <tool_call> / <tool_response> text.
           messages: toShimMessages(messages),
-          maxRoundtrips: shimMaxRoundtrips,
+          // The rounds the provider ran natively before it refused count against the call's limit.
+          maxRoundtrips: Math.max(1, shimMaxRoundtrips - (toolProgress.completedToolRounds?.steps ?? 0)),
           callModel: async (msgs) => {
             // No round starts once the caller's signal has aborted.
             opts.abortSignal?.throwIfAborted();
@@ -3309,7 +3312,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // OpenAI may send function calls beside the refusal: they are not run.
         const refused = typeof choice.refusal === 'string';
         if (refused) toolCallsInChoice = [];
-        const stepFinishReason = normalizeFinishReason(choice.finishReason, refused);
+        const stepFinishReason = normalizeFinishReason(choice.finishReason, toolCallsInChoice.length > 0);
         // With guards set, the output guards judge the refusal message before
         // the caller reads it, and a block ends the call on an error: the span
         // and the usage event say how the call ended (the guards' wrapper

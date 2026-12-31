@@ -1,45 +1,72 @@
 /**
- * Why a text call ended. A natural end or an unknown reason gives `stop`.
- * A token limit gives `length`. A provider filter gives `content_filter`.
- * A final tool request gives `tool-calls`. A failed call gives `error`.
+ * Why a text call ended.
+ * - `stop`: the model finished, or the provider gave no reason this library knows.
+ * - `length`: a token limit cut the answer short.
+ * - `tool-calls`: the last step asked for tools, and no round was left to answer in.
+ * - `content_filter`: a provider's filter stopped the answer.
+ * - `other`: the provider stopped for another reason that leaves the answer unfinished, such as an invalid tool call.
+ * - `error`: the call failed.
  */
-export type FinishReason = 'stop' | 'length' | 'tool-calls' | 'content_filter' | 'error';
+export type FinishReason = 'stop' | 'length' | 'tool-calls' | 'content_filter' | 'other' | 'error';
 
-/** Gemini candidate reasons that mean a filter stopped the answer. */
+/** Gemini candidate reasons that mean a filter stopped the answer (https://ai.google.dev/api/generate-content, `FinishReason`). */
 export const GEMINI_FILTER_REASONS: ReadonlySet<string> = new Set([
   'SAFETY',
   'RECITATION',
   'BLOCKLIST',
   'PROHIBITED_CONTENT',
   'SPII',
+  'MODEL_ARMOR',
+  'ESCALATION',
   'IMAGE_SAFETY',
   'IMAGE_PROHIBITED_CONTENT',
   'IMAGE_RECITATION',
 ]);
 
+/** The other Gemini reasons that end an answer before the model had finished it. */
+const GEMINI_UNFINISHED_REASONS: ReadonlySet<string> = new Set([
+  'OTHER',
+  'LANGUAGE',
+  'MALFORMED_FUNCTION_CALL',
+  'UNEXPECTED_TOOL_CALL',
+  'TOO_MANY_TOOL_CALLS',
+  'MISSING_THOUGHT_SIGNATURE',
+  'MALFORMED_RESPONSE',
+  'PUP_LIMITED_DISABLED',
+  'IMAGE_OTHER',
+  'NO_IMAGE',
+]);
+
 /**
  * Map the provider's word to the reason callers and observers read.
- * A refusal message cancels tool calls beside it. A cap or filter still counts.
+ *
+ * @param raw - The provider's finish reason.
+ * @param askedForTools - Whether the step asked for tools that are run. When it did not (it called none, or a refusal
+ *   message cancelled them), a reason that names tool calls says nothing: the answer is what came.
  */
-export function normalizeFinishReason(raw: string | null | undefined, refused = false): FinishReason {
+export function normalizeFinishReason(raw: string | null | undefined, askedForTools = true): FinishReason {
   if (typeof raw !== 'string') return 'stop';
   switch (raw.toLowerCase()) {
     case 'length':
     case 'max_tokens':
     case 'model_length':
     case 'model_context_window_exceeded':
+    case 'continuation':
       return 'length';
     case 'tool-calls':
     case 'tool_calls':
     case 'tool_use':
     case 'function_call':
-      return refused ? 'stop' : 'tool-calls';
+      return askedForTools ? 'tool-calls' : 'stop';
     case 'content_filter':
     case 'refusal':
       return 'content_filter';
     case 'error':
       return 'error';
-    default:
-      return GEMINI_FILTER_REASONS.has(raw.toUpperCase()) ? 'content_filter' : 'stop';
+    default: {
+      const word = raw.toUpperCase();
+      if (GEMINI_FILTER_REASONS.has(word)) return 'content_filter';
+      return GEMINI_UNFINISHED_REASONS.has(word) ? 'other' : 'stop';
+    }
   }
 }

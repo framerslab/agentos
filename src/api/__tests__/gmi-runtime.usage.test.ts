@@ -163,6 +163,24 @@ describe("agent({ runtime: 'gmi' }) usage", () => {
     ]);
   });
 
+  it('marks a request the model declined on the usage event of a send and of a stream', async () => {
+    const declined = () => reply.text('No.').map((chunk) => ({
+      ...chunk,
+      choices: chunk.choices.map((choice) => ({ ...choice, refusal: "I can't help with that." })),
+    }));
+    const k = key();
+    script('openai', k, { replies: [declined(), declined()] });
+    const session = agent(base(k)).session('s');
+
+    await session.send('hi');
+    await session.stream('again').text;
+
+    expect(events.map((event) => [event.surface, event.finishReason, event.refused])).toEqual([
+      ['generateText', 'stop', true],
+      ['streamText', 'stop', true],
+    ]);
+  });
+
   it("each model call of a turn carries the account the agent's budget names, on send and stream; with none the field is absent", async () => {
     const k = key(); script('openai', k, { replies: [reply.tools([{ id: 'c1', name: 'lookup', args: { q: 'x' } }]), reply.text('Found.'), reply.text('Streamed.'), reply.text('Plain.')] });
     const session = agent(base(k, { tools: [lookup], budget: { maxCostUSD: 100, unpriced: 'allow', accountId: 'acct-1' } })).session('s');
