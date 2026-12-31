@@ -447,9 +447,6 @@ export async function expandExchangeNeighbors(
   }
 
   const protectedIds = new Set<string>(eligibility.protectedIds ?? []);
-  for (const { seed } of seeds) {
-    protectedIds.add(seed.id);
-  }
   if (eligibility.excludeSeedIds) {
     for (const id of eligibility.excludeSeedIds) protectedIds.add(id);
   }
@@ -458,13 +455,31 @@ export async function expandExchangeNeighbors(
 
   for (const { seed, exchange, neighborIds } of seeds) {
     if (insertedNeighborIds.length >= maxNeighborSlots) break;
-    // Ensure the seed is still present in `working`.
+    // Ensure the seed is still present in `working`, then protect it so lower-ranked seeds cannot evict it.
     if (!working.some((t) => t.id === seed.id)) continue;
+    protectedIds.add(seed.id);
 
     for (const neighborId of neighborIds) {
       if (insertedNeighborIds.length >= maxNeighborSlots) break;
-      // Never duplicate a trace already inside the top-K working list.
-      if (working.some((t) => t.id === neighborId)) continue;
+      // Never duplicate a trace already inside the top-K working list, and protect a higher-ranked
+      // seed's eligible in-window neighbor so a lower-ranked seed's expansion cannot evict it from the tail.
+      if (working.some((t) => t.id === neighborId)) {
+        const existingRaw = rawById.get(neighborId);
+        if (
+          existingRaw &&
+          isEligibleNeighborForSeed(
+            existingRaw,
+            seed,
+            exchange,
+            storeAccess,
+            store,
+            eligibility,
+          )
+        ) {
+          protectedIds.add(neighborId);
+        }
+        continue;
+      }
 
       const rawNeighbor = rawById.get(neighborId);
       const scoredNeighbor = scoredNeighborById.get(neighborId);
