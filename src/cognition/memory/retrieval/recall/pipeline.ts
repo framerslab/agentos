@@ -641,10 +641,10 @@ export class RecallPipeline {
       expandedDense = expanded.traces;
       const postExpandVerify = await verifyRecallOutputs(
         store,
-        undefined,
+        graphRag,
         expandedDense.map((trace) => trace.id),
         activeGraphRagOnlyIds,
-        undefined,
+        graphRagRes?.contextItems,
         denseEligibility,
       );
       expandedDense = expandedDense.filter(postExpandVerify.isCandidateValid);
@@ -1063,10 +1063,10 @@ export class RecallPipeline {
       }
       const postVerify = await verifyRecallOutputs(
         store,
-        undefined,
+        graphRag,
         [...postExpandIds],
         hybridGraphRagOnlyIds,
-        undefined,
+        graphRagRes?.contextItems,
         hybridEligibility,
       );
       const postEntryValid = (entry: { id: string; trace: MemoryTrace }): boolean =>
