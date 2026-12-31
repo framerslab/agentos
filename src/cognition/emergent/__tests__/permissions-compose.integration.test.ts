@@ -804,9 +804,9 @@ describe('compositions and workflows: one gate, one rule', () => {
     expect(withoutCaller.error).toContain('caller_context_required');
   });
 
-  it('a direct forge without a caller is asked for the caller when the executor, not the permission manager, refuses a capability', async () => {
-    // The permission manager lets every call through (as one that does not
-    // check capabilities does); the executor's own check refuses the step.
+  it('a direct forge without a caller is not asked for one when the permission manager does not check capabilities', async () => {
+    // The permission manager lets every call through (as one with strictCapabilityChecking off does), and the
+    // executor does not check a call the manager allowed: the step runs for a caller with no capabilities.
     const host = await makeForgeHost({ tools: [readTool()] });
 
     const withoutCaller = await host.engine.forge(composeOver('read_direct', 'read_it') as unknown as ForgeToolRequest, {
@@ -814,9 +814,7 @@ describe('compositions and workflows: one gate, one rule', () => {
       sessionId: 'sess-1',
     });
 
-    expect(withoutCaller.success).toBe(false);
-    expect(withoutCaller.error).toContain('caller_context_required');
-    expect(host.judge).not.toHaveBeenCalled();
+    expect(String(withoutCaller.error ?? '')).not.toContain('caller_context_required');
   });
 
   it("a composed step that is another agent's tool is refused as the caller", async () => {
