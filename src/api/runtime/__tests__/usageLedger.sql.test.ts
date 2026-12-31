@@ -58,23 +58,35 @@ async function exercise(adapter: StorageAdapter) {
     await writeFile(path, `${edited}\r\n${line}\r\npartial record\r\n`);
     expect(await importUsageLedgerJsonl(path, ledger)).toEqual({ imported: 0, skipped: 3 });
 
-    // a text field of another type is not a usage event: the import skips the line and a read skips a stored row
+    // a text field of another type is not a usage event: the import skips the line and a read skips a stored row.
+    // A media value that is no count is left off, and its row keeps its tokens.
     const typedPath = join(dir, 'typed-usage.jsonl');
     await writeFile(typedPath, [
       JSON.stringify({ ...original, sessionId: 'typed', modelId: { toString: null } }),
       JSON.stringify({ ...original, sessionId: 'typed', providerId: 7 }),
+      JSON.stringify({ ...original, sessionId: 'typed', media: 'two images' }),
       JSON.stringify({ ...original, sessionId: 'typed', modelId: 'model' }),
     ].join('\n'));
-    expect(await importUsageLedgerJsonl(typedPath, ledger)).toEqual({ imported: 1, skipped: 2 });
+    expect(await importUsageLedgerJsonl(typedPath, ledger)).toEqual({ imported: 2, skipped: 2 });
     await adapter.run(
       'INSERT INTO agentos_usage_events (id, recorded_at, session_id, event_json) VALUES (?, ?, ?, ?)',
       ['typed-stored', original.recordedAt, 'typed', JSON.stringify({ ...original, sessionId: 'typed', modelId: { toString: null } })],
     );
-    expect(await getRecordedAgentOSUsage({ ledger, sessionId: 'typed' })).toMatchObject({ calls: 1, totalTokens: 4 });
+    await adapter.run(
+      'INSERT INTO agentos_usage_events (id, recorded_at, session_id, event_json) VALUES (?, ?, ?, ?)',
+      ['typed-media', original.recordedAt, 'typed', JSON.stringify({ ...original, sessionId: 'typed', media: { images: 'two' } })],
+    );
+    const typed = await getRecordedAgentOSUsage({ ledger, sessionId: 'typed' });
+    expect(typed).toMatchObject({ calls: 3, totalTokens: 12 });
+    expect(typed.media).toBeUndefined();
     await adapter.run('DELETE FROM agentos_usage_events WHERE session_id = ?', ['typed']);
 
     expect(await recordAgentOSUsage({
-      providerId: 'provider', usage: { promptTokens: 7, completionTokens: 2, totalTokens: 9, costUSD: 0.03 },
+      providerId: 'provider', usage: { promptTokens: 7, completionTokens: 2, totalTokens: 9, costUSD: 0.03, media: { images: 2 } },
+      options: { sessionId: 'fixture', ledger },
+    })).toBe(true);
+    expect(await recordAgentOSUsage({
+      providerId: 'provider', usage: { media: { images: 1, audioClips: 2 } },
       options: { sessionId: 'fixture', ledger },
     })).toBe(true);
     await adapter.run(
@@ -83,7 +95,7 @@ async function exercise(adapter: StorageAdapter) {
     );
     const reopened = { ledger: new SqlUsageLedger(adapter), sessionId: 'fixture' };
     expect(await getRecordedAgentOSUsage(reopened)).toMatchObject({
-      calls: 3, promptTokens: 13, completionTokens: 4, totalTokens: 17,
+      calls: 4, promptTokens: 13, completionTokens: 4, totalTokens: 17, media: { images: 3, audioClips: 2 },
     });
     expect((await getRecordedAgentOSUsage(reopened)).costUSD).toBeCloseTo(0.07);
     await clearRecordedAgentOSUsage(reopened);
