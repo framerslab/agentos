@@ -538,6 +538,14 @@ export class GMIManager {
     return this.allPersonaDefinitions.get(personaId);
   }
 
+  /**
+   * The tools a loaded persona lists in `toolIds`, for the permission manager. It never throws: a manager that has
+   * loaded no persona yet knows no list, which is no limit.
+   */
+  public personaToolIds(personaId: string): readonly string[] | undefined {
+    return this.allPersonaDefinitions.get(personaId)?.toolIds;
+  }
+
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {
     this.ensureInitialized();
     const normalizedUserId = userId ?? 'anonymous_user';

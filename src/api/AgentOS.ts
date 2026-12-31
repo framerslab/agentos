@@ -1343,7 +1343,7 @@ export class AgentOS implements IAgentOS {
         {
           ...this.config.toolPermissionManagerConfig,
           personaToolIds: this.config.toolPermissionManagerConfig.personaToolIds ??
-            ((id) => this.gmiManager?.getPersonaDefinition(id)?.toolIds),
+            ((id) => this.gmiManager?.personaToolIds(id)),
         },
         this.authService,
         this.subscriptionService
