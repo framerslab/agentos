@@ -73,7 +73,7 @@ export function predicateOf(
   parameters?: unknown,
   adapterKind?: string,
 ): { clause: string; params: StatementParameters } | null {
-  const nested = /postgres|^pg/i.test(adapterKind ?? '');
+  const nested = /postgres|supabase|^pg/i.test(adapterKind ?? '');
   const placeholders: { at: number; text: string }[] = [];
   let start = -1;
   let returning = -1;
