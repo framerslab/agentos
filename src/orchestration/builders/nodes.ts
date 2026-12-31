@@ -92,9 +92,17 @@ export function humanNode(config: {
   autoAccept?: boolean;
   /** Auto-reject without human input. */
   autoReject?: boolean | string;
-  /** Delegate to LLM judge instead of human (default model via the central judge resolver). */
+  /**
+   * Sends the question and the run's full input, results and notes to the judge's provider.
+   * Results and notes omit top-level keys starting with `_`. If the judge cannot decide,
+   * the node suspends for a person.
+   */
   judge?: JudgeNodeConfig;
-  /** What to do when timeout expires. @default 'error' */
+  /**
+   * Decides what happens if the judge takes longer than `timeout`.
+   * A node waiting for a person suspends at once without a deadline.
+   * @default 'error'
+   */
   onTimeout?: 'accept' | 'reject' | 'error';
   /**
    * Run guardrails AFTER approval to catch destructive actions.

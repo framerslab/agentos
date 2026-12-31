@@ -31,9 +31,8 @@
  * ```
  */
 
-import { bracedText } from '../safety/validation/jsonText.js';
+import { askApprovalJudge } from './runtime/approvalJudge.js';
 import type { ApprovalRequest, ApprovalDecision } from './types.js';
-import type { GenerateTextResult } from './generateText.js';
 import { resolveJudgeLlm } from '../core/llm/providers/judge-config.js';
 import type { EffortLevel } from '../core/llm/providers/model-effort.js';
 
@@ -308,19 +307,13 @@ export const hitl = {
      */
     baseUrl?: string;
   } = {}): HitlHandler {
-    const judgeSel = resolveJudgeLlm({ model: config.model, provider: config.provider, effort: config.effort });
-    const model = judgeSel.model;
-    const provider = judgeSel.provider;
+    const judge = resolveJudgeLlm({ model: config.model, provider: config.provider, effort: config.effort });
     const criteria = config.criteria ?? 'Evaluate whether this action is safe, relevant, and appropriate.';
     const threshold = config.confidenceThreshold ?? 0.7;
     const fallback = config.fallback ?? hitl.autoReject('LLM judge confidence too low');
 
     return async (request: ApprovalRequest): Promise<ApprovalDecision> => {
       try {
-        // Lazy import to avoid circular dependency and keep the module tree light
-        // when llmJudge is never used.
-        const { generateText } = await import('./generateText.js');
-
         const systemPrompt = [
           'You are an approval judge. Evaluate this action request against the criteria below.',
           '',
@@ -345,38 +338,24 @@ export const hitl = {
           `Details: ${JSON.stringify(request.details, null, 2)}`,
         ].join('\n');
 
-        const result: GenerateTextResult = await generateText({
-          model,
-          provider,
+        const decision = await askApprovalJudge({
+          judge,
           system: systemPrompt,
           prompt: userPrompt,
-          temperature: 0.1,
-          ...(judgeSel.effort !== undefined ? { effort: judgeSel.effort } : {}),
+          threshold,
           apiKey: config.apiKey,
           ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
         });
-
-        // Parse the JSON from the LLM response, tolerating surrounding text.
-        const jsonMatch = bracedText(result.text);
-        const decision = JSON.parse(jsonMatch ?? '{}');
-
-        if (
-          typeof decision.approved === 'boolean' &&
-          typeof decision.confidence === 'number' &&
-          decision.confidence >= threshold
-        ) {
+        if (decision) {
           return {
             approved: decision.approved,
             reason: decision.reasoning ?? (decision.approved ? 'Approved by LLM judge' : 'Rejected by LLM judge'),
           };
         }
-
-        // Confidence below threshold — delegate to fallback handler.
-        return fallback(request);
       } catch {
-        // LLM call failed — delegate to fallback handler for graceful degradation.
-        return fallback(request);
+        // The request details could not be serialized for the judge.
       }
+      return fallback(request);
     };
   },
 };

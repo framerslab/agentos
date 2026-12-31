@@ -223,6 +223,26 @@ describe('humanNode guardrail override', () => {
     expect(event.reason).toContain('dangerous command');
   });
 
+  it('interrupts for a person when the guardrail engine throws after the judge approves', async () => {
+    const decision = { approved: true, confidence: 0.95, reasoning: 'Ready to publish.' };
+    mockGenerateText.mockResolvedValueOnce({ text: JSON.stringify(decision) });
+    const evaluate = vi.fn().mockRejectedValueOnce(new Error('Guard unavailable'));
+    const executor = new NodeExecutor({ guardrailEngine: { evaluate } });
+    const prompt = 'Publish the draft?';
+    const node = makeHumanNode({ prompt, judge: { model: 'gpt-6-luna' } });
+
+    const result = await executor.execute(node, { scratch: { note: 'Edited yesterday.' } });
+
+    expect(mockGenerateText).toHaveBeenCalledWith(expect.objectContaining({
+      prompt: expect.stringContaining('Edited yesterday.'),
+    }));
+    expect(evaluate).toHaveBeenCalledWith(
+      { prompt, approval: { ...decision, decidedBy: 'llm-judge' } },
+      ['pii-redaction', 'code-safety'],
+    );
+    expect(result).toMatchObject({ success: false, interrupt: true, output: { prompt } });
+  });
+
   it('blocks timeout auto-accept when the post-approval guardrail fails', async () => {
     mockGenerateText.mockImplementation(
       () => new Promise((resolve) => setTimeout(() => resolve({

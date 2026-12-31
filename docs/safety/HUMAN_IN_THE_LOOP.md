@@ -216,6 +216,8 @@ The approver is asked before the evidence is checked: the gate runs before the t
 
 A human node suspends a graph run until the host resumes it. `workflow()` lowers `step('id', { human: { prompt } })` to `humanNode({ prompt, timeout })`: the step takes a prompt and the step's `timeout`, and nothing else, so it always suspends. The resolution modes below are options of [`humanNode()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/nodes.ts), which an [`AgentGraph`](../architecture/AGENT_GRAPH.md) takes as a node.
 
+If a judge takes longer than `timeout` milliseconds, `onTimeout` decides whether to accept, reject or fail the step (the default). A step that needs a person suspends at once. Neither `timeout` nor `onTimeout` applies while the run is suspended.
+
 ```typescript
 import { humanNode } from '@framers/agentos/orchestration';
 
@@ -235,10 +237,12 @@ Resolution modes, checked in this order:
 |---|---|
 | `autoAccept: true` | Resolve at once as approved. Use in tests. |
 | `autoReject: true` or `'reason string'` | Resolve at once as rejected. Use for dry-run pipelines. For a dry run of the actions a tool takes, a governed tool's own `mode: 'dryRun'` runs nothing and answers the model with its configured `dryRunOutput`, not the tool's own response. |
-| `judge: { model?, provider?, criteria?, confidenceThreshold? }` | Ask a model for `{ approved, confidence, reasoning }`. At or above `confidenceThreshold` (default `0.7`) its decision stands; below it, or when the call fails, the node suspends as with no mode. |
+| `judge: { model?, provider?, criteria?, confidenceThreshold? }` | The provider selected by `judge` receives the question, criteria and the run's full input, results (`artifacts`) and notes (`scratch`). Results and notes omit top-level keys starting with `_`. The node uses the judge's `{ approved, confidence, reasoning }` at or above `confidenceThreshold` (default `0.7`). A lower score, an incomplete reply or a failed call suspends the run for a person. |
 | (none of the above) | Suspend: the runtime saves a checkpoint and emits an `interrupt` event. |
 
-After an approval that no human gave (auto-accept, the judge, or `onTimeout: 'accept'`), the node runs the guardrail ids `pii-redaction` and `code-safety` through the graph's `deps.guardrailEngine` when one is wired, and a block turns the decision into `approved: false`; `guardrailOverride: false` turns that off.
+The judge's provider can differ from the one that wrote the draft. The node sends each section uncut, so long runs can cost more. If the provider refuses a request because it exceeds the model's context window, the run suspends for a person.
+
+After an automatic approval (`autoAccept`, the judge or `onTimeout: 'accept'`), the node asks the graph's `deps.guardrailEngine`, when present, to run `pii-redaction` and `code-safety`. This check reads only the question and the decision. A block turns the approval into `approved: false`. Setting `guardrailOverride: false` turns off the post-approval check. To check the run's content, put a [`guardrailNode`](../architecture/AGENT_GRAPH.md#guardrailnode) before the human node.
 
 `resume(checkpointId)` marks a suspended human node complete with its recorded output (`{ prompt }`). A host that has the human's answer writes it into the state with the checkpoint store's `fork(checkpointId, patch)` and resumes the fork ([Checkpointing](../orchestration/CHECKPOINTING.md)). Every human node has the effect class `human`, so on resume a node whose output is recorded is not run again.
 
@@ -450,6 +454,8 @@ For agencies that already use the higher-level `agency({ hitl: { approvals: { be
 **Do agency callbacks (`approvalRequested`, `approvalDecided`) fire for graph human nodes?** No — those callbacks are on [`AgencyCallbacks`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts) and only fire for [`HitlConfig`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts)-driven pauses. A human node that suspends yields an `interrupt` event on the compiled graph's `stream()`.
 
 **Can the LLM judge see the full agent call history?** No. A `beforeReturn` request carries the run's agent calls in `ApprovalRequest.context.agentCalls`; a `beforeAgent` or `beforeEmergent` request carries the strategy's own list of agent calls, not a copy, which grows as later calls finish, including calls of the same graph tier that finish while the request waits (under the `parallel` strategy it is an empty list of its own), and a `beforeTool` request carries none. `hitl.llmJudge()` sends the judge only the request's type, agent, action, description and details; a handler of your own can read `context` and pass it on.
+
+In a graph, a `humanNode` judge receives the question, criteria and the full input, results and notes so far. The judge's provider sees the entire draft in the example above. Top-level keys starting with `_` are left out of results and notes.
 
 ## See also
 

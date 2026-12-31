@@ -253,16 +253,17 @@ export type NodeExecutorConfig =
       /** When `true` or a string, the node auto-rejects. A string value is used as the rejection reason. */
       autoReject?: boolean | string;
       /**
-       * Delegates the approval decision to an LLM judge instead of a human.
-       * When the judge's confidence falls below `confidenceThreshold`, execution
-       * falls through to the normal human interrupt.
+       * Sends the question and the run's full input, results and notes to the judge's provider.
+       * Results and notes omit top-level keys starting with `_`. If the call fails or
+       * confidence falls below `confidenceThreshold`, the node suspends for a person.
        */
       judge?: JudgeNodeConfig;
       /**
-       * Behaviour when the node's `timeout` expires.
+       * Decides what happens if the judge takes longer than the node's `timeout`.
+       * A node waiting for a person suspends at once without a deadline.
        * - `'accept'` — auto-accept.
        * - `'reject'` — auto-reject.
-       * - `'error'`  — throw a timeout error (default behaviour).
+       * - `'error'`  — fail the node with a timeout error (default behaviour).
        * @default 'error'
        */
       onTimeout?: 'accept' | 'reject' | 'error';
