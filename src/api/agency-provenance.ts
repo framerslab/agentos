@@ -28,6 +28,7 @@ import type {
   GuardrailEvent,
   ApprovalDecision,
 } from './types.js';
+import { copyDecision } from './runtime/approval-gate.js';
 
 /** A single recorded event in the agency provenance trail. */
 export interface AgencyProvenanceEvent {
@@ -190,7 +191,8 @@ export function createAgencyProvenanceRecorder(
         original.guardrailResult?.(e);
       },
       approvalDecided: (e: ApprovalDecision) => {
-        append('approvalDecided', e as unknown as Record<string, unknown>);
+        // The callback below can edit what it is handed.
+        append('approvalDecided', copyDecision(e) as unknown as Record<string, unknown>);
         original.approvalDecided?.(e);
       },
       error: (e: { agent: string; error: Error; timestamp: number }) => {

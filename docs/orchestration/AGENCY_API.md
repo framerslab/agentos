@@ -1004,6 +1004,18 @@ const guarded = agency({
 `beforeStrategyOverride` is accepted and never asked: no strategy switches
 mid-run, so no `strategy-override` request is made.
 
+For `beforeTool`, `beforeAgent`, `beforeEmergent` and `beforeReturn`, the handler
+must return a decision whose `approved` field is the boolean `true` or `false`.
+A missing or malformed decision counts as a handler error. The agency skips
+`approvalDecided`. For an agent, a parallel or panel seat fails, a hierarchical
+manager receives a failed tool result and can delegate again, and a run under
+any other strategy rejects. For a new specialist, the manager receives a failed
+tool result and the roster stays unchanged. For the final answer, `generate()`
+rejects.
+
+`approvalDecided` is handed a copy of the decision, so a callback that edits it
+changes nothing.
+
 `beforeTool` lists tool names, or `'*'` for every tool. A listed call waits for
 the handler on every tool loop the agency runs: native tool calls, the
 prompt-tool path (`toolMode: 'prompt'`, and `'auto'` after a provider rejects

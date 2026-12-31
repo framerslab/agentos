@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ToolOrchestrator } from '../../../src/core/tools/ToolOrchestrator';
+import { HumanInteractionManager } from '../../../src/orchestration/hitl/HumanInteractionManager';
 import { ITool, ToolExecutionResult } from '../../../src/core/tools/ITool';
 import {
   IToolPermissionManager,
@@ -265,6 +266,34 @@ describe('ToolOrchestrator', () => {
     expect(String(result.errorDetails?.reason || result.errorDetails?.message || '')).toContain('HITL');
     expect(hitlManager.requestApproval).toHaveBeenCalledTimes(1);
     expect((toolExecutor as any).executeTool).toHaveBeenCalledTimes(0);
+  });
+
+  it('refuses a tool with side effects when the manager returns a malformed decision or no decision', async () => {
+    const manager = new HumanInteractionManager();
+    manager.setNotificationHandler(({ requestId }) => manager.submitApprovalDecision({
+      actionId: requestId,
+      approved: 'false' as unknown as boolean,
+      decidedBy: 'user',
+      decidedAt: new Date(),
+    }));
+    const orch = new ToolOrchestrator();
+    await orch.initialize(
+      { hitl: { enabled: true } },
+      permissionManager,
+      executor,
+      [buildEchoTool({ hasSideEffects: true })],
+      manager,
+    );
+
+    const refusal = {
+      isError: true,
+      errorDetails: { reason: 'HITL error', message: expect.stringContaining('malformed decision') },
+    };
+    expect(await orch.processToolCall(makeRequest())).toMatchObject(refusal);
+    expect(manager.getStatistics()).toMatchObject({ totalApprovalRequests: 1, approvalRate: 0 });
+    vi.spyOn(manager, 'requestApproval').mockResolvedValueOnce(null as never);
+    expect(await orch.processToolCall(makeRequest())).toMatchObject(refusal);
+    expect(executor.executeTool).not.toHaveBeenCalled();
   });
 
   it("keeps a tool's arguments and output out of the console when its logToolCalls is off, on an executor another orchestrator logs through", async () => {
