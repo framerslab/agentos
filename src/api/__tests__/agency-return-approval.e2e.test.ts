@@ -22,13 +22,17 @@
  * Real agent(), agency(), generateText, streamText and OpenAIProvider; only
  * fetch is stubbed.
  */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
+const realFetch = globalThis.fetch;
 const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
 import { agency } from '../agency.js';
+import { hitl } from '../hitl.js';
 import type { ApprovalDecision, ApprovalRequest } from '../types.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
 import { setLoggerFactory, resetLoggerFactory } from '../../core/logging/loggerFactory.js';
@@ -133,6 +137,38 @@ beforeEach(() => {
   fetchMock.mockReset();
   globalLLMProviderHealth.reset();
   serveAnswer();
+});
+
+it('generate() rejects when the final approval webhook returns approved as text', async () => {
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"approved":"false"}');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/approve`;
+    const provider = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: string, init?: RequestInit) =>
+      input === url ? realFetch(input, init) : provider(input, init),
+    );
+    const approvalDecided = vi.fn();
+    const crew = team(hitl.webhook(url), { approvalDecided });
+    await expect(crew.generate(PROMPT)).rejects.toThrow(/malformed decision/);
+    expect(approvalDecided).not.toHaveBeenCalled();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it('keeps a refusal of the final text that approvalDecided edits', async () => {
+  const approvalDecided = vi.fn((decision: ApprovalDecision) => { decision.approved = true; });
+  const crew = team(async () => ({ approved: false, reason: 'Too vague' }), { approvalDecided });
+  await expect(crew.generate(PROMPT)).rejects.toThrow('Final output rejected by HITL: Too vague');
+  expect(approvalDecided).toHaveBeenCalledTimes(1);
 });
 
 describe('a beforeReturn approval with modifications.output', () => {

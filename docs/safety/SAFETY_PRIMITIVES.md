@@ -446,16 +446,15 @@ A reservation still reserved is never deleted, and neither is a period meter's p
 
 ### Pricing a call before it is sent
 
-A meter that holds an allowance in money reserves each provider call's largest cost before the call and settles to what it cost after. `estimateMaxCallCostUSD(providerId, modelId, request)` gives that largest cost, an upper bound in US dollars, or `undefined` for a call it cannot bound, which the host refuses:
+A meter that holds an allowance in money reserves each call's largest cost before the call. `maxCallMicro(providerId, modelId, request)` rounds the dollar bound from `estimateMaxCallCostUSD` up to whole micro-dollars. This host refuses a call with no bound and settles a finished call with `settledCallMicro`.
 
 ```typescript
-import { costOfUsageUSD } from '@framers/agentos';
-import { estimateMaxCallCostUSD, registerModelPricing } from '@framers/agentos/safety/runtime';
+import { costOfUsageUSD, maxCallMicro, registerModelPricing, settledCallMicro } from '@framers/agentos/safety/runtime';
 
 // OpenRouter's models, refreshed from its models endpoint each day; OpenAI's and Anthropic's tables are built in.
 registerModelPricing('openrouter', (modelId) => openRouterPrices.get(modelId));
 
-const max = estimateMaxCallCostUSD('anthropic', body.model, {
+const max = maxCallMicro('anthropic', body.model, {
   messages: body.messages,
   system: body.system,
   tools: body.tools,
@@ -463,13 +462,19 @@ const max = estimateMaxCallCostUSD('anthropic', body.model, {
   cacheMarkers: body.cache_control !== undefined, // a request-level marker its messages do not show
 });
 if (max === undefined) return refuse(400, 'not_priced');
-const held = await meter.reserve({ accountId, operationId, units: Math.ceil(max * 1_000_000), requireFence: true });
+const held = await meter.reserve({ accountId, operationId, units: max, requireFence: true });
 if (held.status !== 'reserved') return refuse(402, held.reason); // the account's allowance cannot hold the call
-// Only now is the call sent. Once it has finished, it settles at what it cost and the rest of the hold is free;
-// a cost the table cannot give leaves `units` out, which consumes the whole hold.
-const actual = costOfUsageUSD('anthropic', body.model, usage);
-await meter.settle({ operationId, outcome: 'consumed', units: actual === undefined ? undefined : Math.ceil(actual * 1_000_000) });
+// Send the call now. Here the provider returns complete usage.
+const units = settledCallMicro('anthropic', body.model, usage, held.units);
+await meter.settle({
+  operationId,
+  outcome: 'consumed',
+  units,
+  usage: { totalCostUSD: costOfUsageUSD('anthropic', body.model, usage) },
+});
 ```
+
+`settledCallMicro` rounds the cost up to whole micro-dollars and caps it at the amount held. Without a model price and whole counts for both prompt and completion tokens, only a finite, nonnegative `costUSD` can settle the call for less. The meter can also record the unrounded dollar cost separately, as in the example.
 
 The bound:
 
@@ -483,7 +488,7 @@ A byte-level tokenizer's token covers at least one byte, so the prompt bound hol
 
 `undefined` comes back for a model with no price row, a request with no finite output cap, `n` above 1 (each completion bills its own output), a content part that is not text (an image, a document, audio, a file, a server tool's call or result; in Gemini's shape a part with `inlineData` or `fileData`, in its own `parts` or in a function response's, and a built-in tool's `toolCall` or `toolResponse`) or a message that replays an earlier audio answer (Chat Completions' assistant `audio`), a tool the provider defines or runs (any tool `type` but `function` or `custom`, and a Gemini tool with no `type` other than `functionDeclarations`, such as `googleSearch` or `codeExecution`), and a request flagged `nonTextParts`, `providerSideTools`, `priorityTier` (OpenAI's priority or fast tier, Anthropic's fast mode) or `regionalProcessing` (Anthropic's `inference_geo: 'us'`, OpenAI's regional endpoints), each of which bills by a measure or at a rate the text and the table do not show. A replayed thinking block counts by its bytes: its signature carries the whole thinking.
 
-`modelPricing(providerId, modelId)` reads the rates in US dollars per million tokens: OpenAI's table, Anthropic's table, then the table the host registered for the provider with `registerModelPricing(providerId, table)`. For `openai` and `anthropic` the host's table fills only the models the built-in table lacks; registering again replaces a table. A host row with a rate that is NaN, infinite or negative is no price, since a NaN estimate passes every budget check. A spend budget's estimate (`estimateCallCostUSD`) and its cost of a finished call (`costOfUsageUSD`) read the same rows; the estimate takes the long-context card once its prompt's assumed tokens (four characters a token) pass the threshold. A provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Together and xAI send through it, MiniMax extends it) reports OpenAI's list price for a model id OpenAI's table holds; where the host registered a row for that provider, `costOfUsageUSD` prices the call at that row instead, the rate it was estimated at. A bill the provider's API returned (OpenRouter's and Requesty's `usage.cost`) stands. An embedding on an OpenAI-compatible endpoint (`embedText` with Mistral, OpenRouter or Requesty) reports no cost and is priced at the host's row; a batch whose answer reports no prompt tokens is charged at the bound of its inputs, one token per UTF-8 byte and `MAX_COST_TOKENS_PER_MESSAGE` for each input, while the usage `embedText` returns stays what the answers counted. Where the provider reported no cost, `costOfUsageUSD` prices the whole prompt, cache reads and writes included (`inclusiveInputTokens`; Anthropic's prompt tokens leave the cache out), at the long-context card when that prompt is over its threshold: the cache reads at the card's cache-read rate (`cacheReadPerMTokUSD`: OpenAI's cached-input rate from its pricing page, Anthropic's cache-read rate; the input rate where the card has none), the writes the usage names as made with the longer lifetime (`cacheCreationExtendedInputTokens`: Anthropic's `cache_creation.ephemeral_1h_input_tokens`, OpenAI's `cache_write_tokens_details.ttl_12h_tokens`) at its highest write rate (`cacheWritePerMTokUSD`: 2x input on Anthropic, 2.5x on OpenAI), and every other write at the default lifetime's rate (`defaultCacheWritePerMTokUSD`: Anthropic's 5-minute and OpenAI's 30-minute write, 1.25x input each), the rate a write the request names no lifetime for is billed at. A usage that does not split its writes is priced as if every write had the default lifetime. A host row that names `cacheWritePerMTokUSD` alone prices every write at it.
+`modelPricing(providerId, modelId)` reads the rates in US dollars per million tokens: OpenAI's table, Anthropic's table, then the table the host registered for the provider with `registerModelPricing(providerId, table)`. For `openai` and `anthropic` the host's table fills only the models the built-in table lacks; registering again replaces a table. A host row with a rate that is NaN, infinite or negative is no price, since a NaN estimate passes every budget check. A spend budget's estimate (`estimateCallCostUSD`) and its cost of a finished call (`costOfUsageUSD`) read the same rows; the estimate takes the long-context card once its prompt's assumed tokens (four characters a token) pass the threshold. A provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Together, Venice and xAI send through it, MiniMax extends it) reports OpenAI's list price for a model id OpenAI's table holds; where the host registered a row for that provider, `costOfUsageUSD` prices the call at that row instead, the rate it was estimated at. A bill the provider's API returned (OpenRouter's and Requesty's `usage.cost`, the cost Opper and bf16.ai report) stands. An embedding on an OpenAI-compatible endpoint (`embedText` with Mistral, OpenRouter or Requesty) reports no cost and is priced at the host's row; a batch whose answer reports no prompt tokens is charged at the bound of its inputs, one token per UTF-8 byte and `MAX_COST_TOKENS_PER_MESSAGE` for each input, while the usage `embedText` returns stays what the answers counted. Where the provider reported no cost, `costOfUsageUSD` prices the whole prompt, cache reads and writes included (`inclusiveInputTokens`; Anthropic's prompt tokens leave the cache out), at the long-context card when that prompt is over its threshold: the cache reads at the card's cache-read rate (`cacheReadPerMTokUSD`: OpenAI's cached-input rate from its pricing page, Anthropic's cache-read rate; the input rate where the card has none), the writes the usage names as made with the longer lifetime (`cacheCreationExtendedInputTokens`: Anthropic's `cache_creation.ephemeral_1h_input_tokens`, OpenAI's `cache_write_tokens_details.ttl_12h_tokens`) at its highest write rate (`cacheWritePerMTokUSD`: 2x input on Anthropic, 2.5x on OpenAI), and every other write at the default lifetime's rate (`defaultCacheWritePerMTokUSD`: Anthropic's 5-minute and OpenAI's 30-minute write, 1.25x input each), the rate a write the request names no lifetime for is billed at. A usage that does not split its writes is priced as if every write had the default lifetime. A host row that names `cacheWritePerMTokUSD` alone prices every write at it. No write is priced under the input rate, since a token written to the cache is read as input first.
 
 The bound counts what the request carries. A request that draws in context stored with the provider (OpenAI's `previous_response_id`, `conversation` or a stored `prompt`) is billed for tokens its text does not show, so a host sends that context in `messages` or refuses the request. A request for output that is not text (OpenAI's `modalities` with `audio`) bills audio tokens at their own rates, so a host flags it `nonTextParts`.
 

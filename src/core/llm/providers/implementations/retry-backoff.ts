@@ -29,6 +29,16 @@ export interface RetryBackoffOptions {
 }
 
 /**
+ * Whether to send the same request again, following the
+ * [OpenAI](https://github.com/openai/openai-node#retries) and
+ * [Anthropic](https://github.com/anthropics/anthropic-sdk-typescript#retries) clients.
+ * A request that got no answer is also sent again while attempts remain.
+ */
+export function isResendableStatus(status: number): boolean {
+  return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+/**
  * Equal-jitter exponential backoff: returns a delay in `[ceiling/2, ceiling]`
  * where `ceiling = min(capMs, baseMs * 2 ** attempt)`.
  *

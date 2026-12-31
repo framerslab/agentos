@@ -11,7 +11,7 @@ import { ProvenanceViolationError } from '../types.js';
 import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
 import type { RevisionManager } from './RevisionManager.js';
 import type { TombstoneManager } from './TombstoneManager.js';
-import { predicateOf } from './predicateOf.js';
+import { predicateOf, writesOf, type SqlOperation, type StatementWrite } from './predicateOf.js';
 
 // =============================================================================
 // Hook Context Types (mirrors sql-storage-adapter WriteContext shape)
@@ -42,68 +42,17 @@ interface StorageHooks {
 }
 
 // =============================================================================
-// SQL Parsing Helpers
-// =============================================================================
-
-type SqlOperation = 'INSERT' | 'UPDATE' | 'DELETE' | 'CREATE' | 'ALTER' | 'DROP' | 'UNKNOWN';
-
-function detectSqlOperation(statement: string): SqlOperation {
-  const trimmed = statement.trim().toUpperCase();
-  if (trimmed.startsWith('INSERT')) return 'INSERT';
-  // SQLite supports `REPLACE INTO ...` which is semantically an upsert (delete + insert).
-  // Treat as INSERT for event mapping, but enforce in sealed mode as a mutation.
-  if (trimmed.startsWith('REPLACE')) return 'INSERT';
-  if (trimmed.startsWith('UPDATE')) return 'UPDATE';
-  if (trimmed.startsWith('DELETE')) return 'DELETE';
-  if (trimmed.startsWith('CREATE')) return 'CREATE';
-  if (trimmed.startsWith('ALTER')) return 'ALTER';
-  if (trimmed.startsWith('DROP')) return 'DROP';
-  return 'UNKNOWN';
-}
-
-function isUpsertLikeMutation(statement: string): boolean {
-  const upper = statement.trim().toUpperCase();
-
-  // `REPLACE INTO ...` (SQLite) overwrites existing rows.
-  if (upper.startsWith('REPLACE')) return true;
-
-  // `INSERT OR REPLACE INTO ...` (SQLite) overwrites existing rows.
-  if (/INSERT\s+OR\s+REPLACE\s+INTO\s+/i.test(statement)) return true;
-
-  // `INSERT ... ON CONFLICT ... DO UPDATE` (SQLite/Postgres) mutates existing rows.
-  const conflict = /ON\s+CONFLICT/i.exec(statement);
-  return conflict !== null && /DO\s+UPDATE/i.test(statement.slice(conflict.index + conflict[0].length));
-}
-
-function extractTableFromStatement(statement: string): string | undefined {
-  const trimmed = statement.trim();
-
-  // INSERT INTO <table>
-  const insertMatch = trimmed.match(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\S+)/i);
-  if (insertMatch) return insertMatch[1];
-
-  // REPLACE INTO <table>
-  const replaceMatch = trimmed.match(/REPLACE\s+INTO\s+(\S+)/i);
-  if (replaceMatch) return replaceMatch[1];
-
-  // UPDATE <table>
-  const updateMatch = trimmed.match(/UPDATE\s+(\S+)/i);
-  if (updateMatch) return updateMatch[1];
-
-  // DELETE FROM <table>
-  const deleteMatch = trimmed.match(/DELETE\s+FROM\s+(\S+)/i);
-  if (deleteMatch) return deleteMatch[1];
-
-  return undefined;
-}
-
-// =============================================================================
 // isTableProtected
 // =============================================================================
 
+/** Whether a table is one of provenance's own, which no policy covers and no ledger event names. */
+function isOwnTable(tableName: string): boolean {
+  return /signed_events|revisions|tombstones|anchors|agent_keys/i.test(tableName);
+}
+
 /**
- * Whether the storage policy enforces its mode on a table. Provenance's own tables never; a table in `exemptTables`
- * never; with `protectedTables` set, exactly the tables it names (by their exact names); otherwise every table.
+ * The policy skips its own tables and those in `exemptTables`. A nonempty `protectedTables` list limits
+ * protection to the names it lists. Both lists ignore case.
  *
  * @param tableName - The table a statement writes to.
  * @param config - The storage policy.
@@ -112,25 +61,19 @@ export function isTableProtected(
   tableName: string,
   config: ProvenanceSystemConfig['storagePolicy'],
 ): boolean {
-  // Skip provenance's own tables
-  if (
-    tableName.includes('signed_events') ||
-    tableName.includes('revisions') ||
-    tableName.includes('tombstones') ||
-    tableName.includes('anchors') ||
-    tableName.includes('agent_keys')
-  ) {
-    return false;
-  }
+  const table = tableName.toLowerCase();
+  const matches = (name: string) => name.toLowerCase() === table;
+
+  if (isOwnTable(table)) return false;
 
   // Check exempt tables
-  if (config.exemptTables?.includes(tableName)) {
+  if (config.exemptTables?.some(matches)) {
     return false;
   }
 
   // If protectedTables is specified, only those are protected
   if (config.protectedTables && config.protectedTables.length > 0) {
-    return config.protectedTables.includes(tableName);
+    return config.protectedTables.some(matches);
   }
 
   // Default: all tables are protected
@@ -156,50 +99,53 @@ export function createProvenanceHooks(
   revisionManager?: RevisionManager,
   tombstoneManager?: TombstoneManager,
 ): StorageHooks {
+  /** The writes a statement makes, those on provenance's own tables aside. A table the caller names goes before the one read. */
+  function writesIn({ statement, adapterKind, affectedTables }: WriteContext) {
+    return writesOf(statement, adapterKind)
+      .map((write, i) => ({ ...write, table: affectedTables?.[i] ?? write.table, source: affectedTables?.[i] ?? write.source }))
+      .filter(({ table }) => table && !isOwnTable(table));
+  }
+
   return {
     onBeforeWrite: async (context: WriteContext): Promise<WriteHookResult> => {
-      const operation = detectSqlOperation(context.statement);
-      const table = context.affectedTables?.[0] ?? extractTableFromStatement(context.statement);
+      const writes = writesIn(context).filter(({ table }) => isTableProtected(table, config.storagePolicy));
+      if (!writes.length) return context;
 
-      // Schema operations always allowed
-      if (operation === 'CREATE' || operation === 'ALTER' || operation === 'DROP') {
-        return context;
-      }
-
-      // Check if the table is protected
-      if (!table || !isTableProtected(table, config.storagePolicy)) {
-        return context;
-      }
-
-      const mode = config.storagePolicy.mode;
-
-      switch (mode) {
+      switch (config.storagePolicy.mode) {
         case 'sealed': {
-          const isUpsert = operation === 'INSERT' && isUpsertLikeMutation(context.statement);
-          if (operation === 'UPDATE' || operation === 'DELETE' || isUpsert) {
+          for (const { operation, table, overwrites } of writes) {
+            if (operation === 'INSERT' && !overwrites) continue;
             throw new ProvenanceViolationError(
-              `${isUpsert ? 'UPSERT' : operation} operations are forbidden in sealed mode on table '${table}'`,
+              `${overwrites ? 'UPSERT' : operation} operations are forbidden in sealed mode on table '${table}'`,
               { code: 'SEALED_MUTATION_BLOCKED', table, operation },
             );
           }
           break;
         }
 
-        case 'revisioned':
-          if (operation === 'UPDATE' && revisionManager) {
-            // Capture snapshot before the update
-            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
-            if (rows) await revisionManager.captureRevision(table, rows.clause, rows.params);
+        case 'revisioned': {
+          const rowsOf = (write: StatementWrite) =>
+            predicateOf(context.statement, context.parameters, context.adapterKind, write);
+
+          if (tombstoneManager) {
+            const deletes = writes.filter(({ operation }) => operation === 'DELETE');
+            for (const write of deletes) {
+              const rows = rowsOf(write);
+              if (rows) await tombstoneManager.createTombstone(write.source, rows.clause, rows.params);
+            }
+            // Return undefined to abort the statement: the rows stay
+            if (deletes.length) return undefined;
           }
 
-          if (operation === 'DELETE' && tombstoneManager) {
-            // Create tombstone and abort the actual DELETE
-            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
-            if (rows) await tombstoneManager.createTombstone(table, rows.clause, rows.params);
-            // Return undefined to abort the DELETE
-            return undefined;
+          if (revisionManager) {
+            // Capture the rows as they are before the statement runs
+            for (const write of writes) {
+              const rows = write.operation === 'UPDATE' ? rowsOf(write) : null;
+              if (rows) await revisionManager.captureRevision(write.source, rows.clause, rows.params);
+            }
           }
           break;
+        }
 
         case 'mutable':
           // No enforcement
@@ -215,28 +161,18 @@ export function createProvenanceHooks(
         return;
       }
 
-      const operation = detectSqlOperation(context.statement);
-      const table = context.affectedTables?.[0] ?? extractTableFromStatement(context.statement);
-
-      if (!table) return;
-
-      // Skip logging for provenance's own tables (prevent infinite recursion)
-      if (
-        table.includes('signed_events') ||
-        table.includes('revisions') ||
-        table.includes('tombstones') ||
-        table.includes('anchors') ||
-        table.includes('agent_keys')
-      ) {
-        return;
-      }
+      // The ledger names one write of a statement: the first on a protected table, else the first on any other.
+      const writes = writesIn(context);
+      const write = writes.find(({ table }) => isTableProtected(table, config.storagePolicy)) ?? writes[0];
+      if (!write) return;
+      const { operation, source } = write;
 
       // Map SQL operation to event type
-      const eventType = mapOperationToEventType(operation, table);
+      const eventType = mapOperationToEventType(operation, source.toLowerCase());
       if (!eventType) return;
 
       await ledger.appendEvent(eventType, {
-        table,
+        table: source,
         operation,
         changes: result.changes,
         operationId: context.operationId,

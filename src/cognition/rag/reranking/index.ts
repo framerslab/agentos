@@ -99,6 +99,7 @@ export {
 
 export {
   LocalCrossEncoderReranker,
+  resolveLocalRerankPoolBudget,
   type LocalCrossEncoderConfig,
   LOCAL_RERANKER_MODELS,
   LOCAL_RERANKER_DEFAULT_WEIGHTS,

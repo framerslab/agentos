@@ -338,7 +338,7 @@ function wrapStorageAdapterWithWriteHooks(
 
 /**
  * The runtime's conversation tables that a provenance storage policy protects under their default names
- * (`conversations`, `conversation_messages`) and would not protect under the names
+ * (`conversations`, `conversation_messages`, `conversation_owners`) and would not protect under the names
  * `conversationManagerConfig.tablePrefix` gives them: a policy names the tables it protects exactly, as the sealed
  * profiles do. A table the policy exempts by its prefixed name is the host's choice and is not listed.
  *
@@ -348,7 +348,7 @@ function wrapStorageAdapterWithWriteHooks(
 function conversationTablesLeftUnprotected(policy: StoragePolicyConfig, names: ConversationTableNames): string[] {
   if (policy.mode === 'mutable') return [];
   const plain = conversationTableNames();
-  return (['conversations', 'messages'] as const)
+  return (['conversations', 'messages', 'owners'] as const)
     .filter(
       (kind) =>
         names[kind] !== plain[kind] &&
@@ -1509,7 +1509,8 @@ export class AgentOS implements IAgentOS {
         beforeCreate: (tables: ConversationTableNames): void => {
           if (!policy) return;
           const unprotected = conversationTablesLeftUnprotected(policy, tables);
-          if (unprotected.length > 0) {
+          // The owner table alone does not stop the start: a policy written before the table existed lists the other two.
+          if (unprotected.some((table) => table !== tables.owners)) {
             throw new AgentOSServiceError(
               `The provenance storage policy (mode '${policy.mode}') protects the conversation tables by their default names, and conversationManagerConfig.tablePrefix keeps them as ${unprotected.join(', ')}: add ${unprotected.join(', ')} to the policy's storagePolicy.protectedTables, or set conversationManagerConfig.tablePrefix to the empty string.`,
               GMIErrorCode.CONFIGURATION_ERROR,

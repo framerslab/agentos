@@ -243,7 +243,7 @@ await indexer.indexImage({ image: readFileSync('./receipt.jpg'), metadata: { sou
 const hits = await indexer.search('receipt total');
 ```
 
-Pass the pipeline through this factory (or as `visionProvider: new PipelineVisionProvider(pipeline)`), not as `new MultimodalIndexer({ visionPipeline })`: that constructor path fails in the published ES module build. The indexer sends a `Buffer` to the pipeline as a data URL labelled with the type its first bytes show (PNG, JPEG, WebP or GIF; anything else as PNG), so the pipeline skips preprocessing.
+The constructor takes the pipeline too, as `new MultimodalIndexer({ embeddingManager, vectorStore, visionPipeline })` or as `visionProvider: new PipelineVisionProvider(pipeline)`; given both, it uses `visionPipeline`. The indexer sends a `Buffer` to the pipeline as a data URL labelled with the type its first bytes show (PNG, JPEG, WebP or GIF; anything else as PNG), so the pipeline skips preprocessing.
 
 `agent()` accepts a `rag` field (including `rag.multimodal.images`) and does not read it.
 

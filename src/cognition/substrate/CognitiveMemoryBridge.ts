@@ -266,6 +266,20 @@ export interface CognitiveMemoryEncodeOptions {
    * @internal
    */
   relationshipUserId?: string;
+  /**
+   * Conversation/session episode group identifier used to link consecutive live GMI turns via
+   * `structuredData.exchange` (`prevTraceId` / `nextTraceId`) so `neighborExpansion` works out-of-the-box.
+   *
+   * @internal
+   */
+  episodeGroupId?: string;
+  /**
+   * Common authorized chain key owner across a turn's paired user and assistant writes when
+   * `learning` is absent and `userCtx.userId` differs from `turnInput.sessionId`.
+   *
+   * @internal
+   */
+  episodeChainScopeId?: string;
 }
 
 
@@ -341,6 +355,68 @@ export class CognitiveMemoryBridge {
       relationshipUserId?: string | null;
     }
   >();
+
+  /** Bounded per-(scope, user, subject, episodeGroupId) live turn cursor for linking sequential turn traces. */
+  private readonly exchangeChains = new Map<
+    string,
+    { lastTraceId?: string; nextChunkIndex: number }
+  >();
+
+  private nextExchangeLink(
+    chainKey: string,
+    episodeGroupId: string,
+  ): {
+    prevTraceId?: string;
+    chunkIndex: number;
+    exchange: {
+      episodeGroupId: string;
+      chunkIndex: number;
+      turnRange: [number, number];
+      prevTraceId?: string;
+    };
+  } {
+    const existing = this.exchangeChains.get(chainKey);
+    const chunkIndex = existing?.nextChunkIndex ?? 0;
+    const prevTraceId = existing?.lastTraceId;
+    return {
+      prevTraceId,
+      chunkIndex,
+      exchange: {
+        episodeGroupId,
+        chunkIndex,
+        turnRange: [chunkIndex, chunkIndex],
+        ...(prevTraceId ? { prevTraceId } : {}),
+      },
+    };
+  }
+
+  private commitExchangeLink(
+    chainKey: string,
+    traceId: string,
+    nextChunkIndex: number,
+  ): void {
+    if (this.exchangeChains.has(chainKey)) {
+      this.exchangeChains.delete(chainKey);
+    } else if (this.exchangeChains.size >= 512) {
+      const oldestKey = this.exchangeChains.keys().next().value;
+      if (oldestKey !== undefined) this.exchangeChains.delete(oldestKey);
+    }
+    this.exchangeChains.set(chainKey, { lastTraceId: traceId, nextChunkIndex });
+  }
+
+  private rollbackExchangeLink(
+    chainKey: string,
+    undoneTraceId: string,
+    priorTraceId: string | undefined,
+  ): void {
+    const cur = this.exchangeChains.get(chainKey);
+    if (cur && cur.lastTraceId === undoneTraceId) {
+      this.exchangeChains.set(chainKey, {
+        ...(priorTraceId ? { lastTraceId: priorTraceId } : {}),
+        nextChunkIndex: cur.nextChunkIndex,
+      });
+    }
+  }
 
   /**
    * Creates a new CognitiveMemoryBridge.
@@ -971,12 +1047,26 @@ export class CognitiveMemoryBridge {
         : undefined;
     const padForWrite = this.getPadState(relCtx ? undefined : null);
     const filingOptions = this.filingOptions(options);
+    const episodeGroupId = nonBlank(options.episodeGroupId);
+    const turnUserKey = learning?.turnUserId ?? '';
+    const chainScopeId = learning
+      ? scopeId
+      : (nonBlank(options.episodeChainScopeId) ?? scopeId);
+    const chainKey = episodeGroupId
+      ? `user\0${chainScopeId}\0${turnUserKey}\0\0${episodeGroupId}`
+      : undefined;
+    let linkedPrevId: string | undefined;
     const observe = async (): Promise<void> => {
       if (filingOptions.quarantinedFromSemanticPromotion) return;
       await this.cognitiveMemory.observe?.(options.role, content, padForWrite);
     };
-    const file = async (): Promise<MemoryTrace> =>
-      this.cognitiveMemory.encode(content, padForWrite, this.getMood(), {
+    const file = async (): Promise<MemoryTrace> => {
+      const link =
+        chainKey && episodeGroupId
+          ? this.nextExchangeLink(chainKey, episodeGroupId)
+          : undefined;
+      linkedPrevId = link?.prevTraceId;
+      const stored = await this.cognitiveMemory.encode(content, padForWrite, this.getMood(), {
         ...filingOptions,
         scope: 'user',
         scopeId,
@@ -984,7 +1074,13 @@ export class CognitiveMemoryBridge {
         ...(learning?.turnUserId ? { turnUserId: learning.turnUserId } : {}),
         ...(options.at !== undefined ? { at: options.at } : {}),
         ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
+        ...(link ? { exchange: link.exchange } : {}),
       });
+      if (chainKey && link && stored?.id) {
+        this.commitExchangeLink(chainKey, stored.id, link.chunkIndex + 1);
+      }
+      return stored;
+    };
     try {
       if (!learning?.guard) {
         await observe();
@@ -994,6 +1090,9 @@ export class CognitiveMemoryBridge {
       const outcome = await learning.guard({
         apply: file,
         undo: async (trace) => {
+          if (chainKey && trace?.id) {
+            this.rollbackExchangeLink(chainKey, trace.id, linkedPrevId);
+          }
           if (typeof this.cognitiveMemory.deleteTraces !== 'function') {
             throw new Error('the memory manager has no deleteTraces');
           }
@@ -1064,7 +1163,19 @@ export class CognitiveMemoryBridge {
     // The time the turn's words were said, when it names one: both sides are filed at it.
     const turnTime = turnInput.metadata?.turnTime;
     const turnRelUserId = nonBlank(turnInput.userId);
+    const rawMeta = turnInput.metadata as Record<string, unknown> | undefined;
+    const episodeGroupId =
+      nonBlank(rawMeta?.conversationId) ??
+      nonBlank(turnInput.sessionId) ??
+      nonBlank(userCtx.userId) ??
+      this.getGmiId();
+    const episodeChainScopeId =
+      nonBlank(userCtx.userId) ??
+      nonBlank(turnInput.sessionId) ??
+      this.getGmiId();
     const dated = {
+      ...(episodeGroupId ? { episodeGroupId } : {}),
+      ...(episodeChainScopeId ? { episodeChainScopeId } : {}),
       ...(premiseGuard ? { premiseGuard } : {}),
       ...(turnTime !== undefined ? { at: turnTime } : {}),
       ...(turnRelUserId !== undefined ? { relationshipUserId: turnRelUserId } : {}),
@@ -1171,10 +1282,22 @@ export class CognitiveMemoryBridge {
         ? relSalience
         : undefined;
     const filingOptions = this.filingOptions(options);
+    const episodeGroupId = nonBlank(options.episodeGroupId);
     let kept: { text: string; pad: PADState } | undefined;
+    let soulChainKey: string | undefined;
+    let soulPrevId: string | undefined;
     const write = async (filing: SoulFiling): Promise<MemoryTrace> => {
       const stamped = filing.stamp === 'mood';
       const filedPad: PADState = stamped ? pad : { ...NEUTRAL_PAD };
+      const subjectKey = `${filing.filing.subject.kind}:${filing.filing.subject.id}`;
+      soulChainKey = episodeGroupId
+        ? `conversation\0${own.scopeId}\0${filing.turnUserId ?? ''}\0${subjectKey}\0${episodeGroupId}`
+        : undefined;
+      const link =
+        soulChainKey && episodeGroupId
+          ? this.nextExchangeLink(soulChainKey, episodeGroupId)
+          : undefined;
+      soulPrevId = link?.prevTraceId;
       const trace = await this.cognitiveMemory.encode(filing.text, filedPad, stamped ? mood : GMIMood.NEUTRAL, {
         ...filingOptions,
         scope: 'conversation',
@@ -1184,11 +1307,18 @@ export class CognitiveMemoryBridge {
         ...(filing.turnUserId ? { turnUserId: filing.turnUserId } : {}),
         ...(options.at !== undefined ? { at: options.at } : {}),
         ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
+        ...(link ? { exchange: link.exchange } : {}),
       });
+      if (soulChainKey && link && trace?.id) {
+        this.commitExchangeLink(soulChainKey, trace.id, link.chunkIndex + 1);
+      }
       kept = { text: filing.text, pad: filedPad };
       return trace;
     };
     const undo = async (trace: MemoryTrace): Promise<void> => {
+      if (soulChainKey && trace?.id) {
+        this.rollbackExchangeLink(soulChainKey, trace.id, soulPrevId);
+      }
       if (typeof this.cognitiveMemory.deleteTraces !== 'function') {
         throw new Error('the memory manager has no deleteTraces');
       }

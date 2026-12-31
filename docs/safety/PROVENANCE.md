@@ -63,7 +63,7 @@ The four presets ([`PolicyProfiles.ts`](https://github.com/framerslab/agentos/bl
 |---|---|---|---|
 | `mutableDev()` | `mutable` | off | none |
 | `revisionedVerified()` | `revisioned` | every event | every 5 minutes, batches of 100 events, no provider set |
-| `sealedAutonomous()` | `sealed` on `conversations`, `conversation_messages`, `messages` | every event | every minute, batches of 50 events, no provider set |
+| `sealedAutonomous()` | `sealed` on `conversations`, `conversation_messages`, `conversation_owners`, `messages` | every event | every minute, batches of 50 events, no provider set |
 | `sealedAuditable(rekorUrl?)` | as `sealedAutonomous()` | every event | Rekor (`https://rekor.sigstore.dev` by default) |
 
 `profiles.custom(base, overrides)` merges overrides into a preset.
@@ -72,15 +72,15 @@ The four presets ([`PolicyProfiles.ts`](https://github.com/framerslab/agentos/bl
 
 ## Storage policies
 
-The write hooks read each statement's operation and table. `CREATE`, `ALTER` and `DROP` always pass, as do writes to the pack's own tables. `storagePolicy.protectedTables` limits the policy to the tables it names, by their exact names; without it every other table is protected, less those in `exemptTables`.
+The write hooks read what each statement writes and to which table: the parts of a `WITH` and an `ON CONFLICT` clause too, with comments and quoted text left aside. `exec()` scripts and prepared statements do not pass through them. `CREATE`, `ALTER` and `DROP` always pass, as do writes to the pack's own tables. `storagePolicy.protectedTables` limits the policy to the tables it names, in any case; without it every other table is protected, less those in `exemptTables`. The ledger records a write on any table but the pack's own.
 
-A runtime that keeps its conversations under `conversationManagerConfig.tablePrefix` writes them to `<prefix>conversations` and `<prefix>conversation_messages`, so a policy that lists tables lists those names. When a `revisioned` or `sealed` policy protects `conversations` or `conversation_messages` and not the prefixed name (the sealed profiles list the default names), `AgentOS.initialize()` refuses to start with an error whose `code` is `'SYS_CONFIGURATION_ERROR'` and whose message names the tables to add:
+A runtime that keeps its conversations under `conversationManagerConfig.tablePrefix` writes them to `<prefix>conversations` and `<prefix>conversation_messages`, and who opened each one to `<prefix>conversation_owners`, so a policy that lists tables lists those names. When a `revisioned` or `sealed` policy protects `conversations` or `conversation_messages` and not the prefixed name (the sealed profiles list the default names), `AgentOS.initialize()` refuses to start with an error whose `code` is `'SYS_CONFIGURATION_ERROR'` and whose message names the tables to add:
 
 ```typescript
 const config = profiles.custom(profiles.sealedAutonomous(), {
   storagePolicy: {
     mode: 'sealed',
-    protectedTables: ['agentos_conversations', 'agentos_conversation_messages', 'messages'],
+    protectedTables: ['agentos_conversations', 'agentos_conversation_messages', 'agentos_conversation_owners', 'messages'],
   },
 });
 ```
@@ -91,7 +91,9 @@ No enforcement. With signing on, writes are still recorded in the ledger.
 
 ### `revisioned`
 
-An `UPDATE` on a protected table first stores a snapshot of the rows its `WHERE` clause matches in the `revisions` table, then runs; an `UPDATE` with no `WHERE` clause runs and saves no snapshot. A `DELETE` writes a tombstone for the rows its `WHERE` clause matches to the `tombstones` table and does not run: the row stays. A `DELETE` with no `WHERE` clause does not run either, and leaves no tombstone. The rows are looked up with that clause and the table's own name, so a statement that gives the table an alias, or an `UPDATE ... FROM` whose clause names the other table, fails with the database's error before it changes anything. The table itself holds the latest version; earlier versions are read with `revisionManager.getRevisions(table, recordId)`, and deletions with `tombstoneManager.getTombstones(table?)`.
+An `UPDATE` on a protected table first stores a snapshot of the rows its `WHERE` clause matches in the `revisions` table, then runs; an `UPDATE` with no `WHERE` clause, a `MERGE` and an upsert run and save no snapshot. A `DELETE` writes a tombstone for the rows its `WHERE` clause matches to the `tombstones` table and does not run: the row stays. A `DELETE` with no `WHERE` clause, or a `TRUNCATE`, does not run either, and leaves no tombstone. The same holds for an `UPDATE` or a `DELETE` inside a `WITH`, and a `DELETE` there stops the whole statement.
+
+The rows are looked up with that clause and the table's name as the statement writes it. A statement that gives the table an alias, a clause that reads from the statement's own `WITH`, or an `UPDATE ... FROM` whose clause names the other table, fails with the database's error before it changes anything. The table itself holds the latest version; earlier versions are read with `revisionManager.getRevisions(table, recordId)`, and deletions with `tombstoneManager.getTombstones(table?)`.
 
 ### `sealed`
 
