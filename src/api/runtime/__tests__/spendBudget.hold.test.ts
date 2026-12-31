@@ -453,6 +453,18 @@ describe('usage reported after a held call stopped', () => {
     expect(await fx.figures()).toEqual({ used: answerMicro(), reserved: 0 });
   });
 
+  it.each([
+    ['refused', [429], 0],
+    ['refused, and sent again without an answer', [429, null], undefined],
+  ])('frees the reservation of a call its reader left while it was only %s', async (_name, statuses, reserved) => {
+    const hold = await holdCall(metered(), chatCall('openai', MODEL));
+    statuses.forEach((status, i) => hold.onAttempt?.({ attempt: i + 1, status, ok: false }));
+    await hold.settle({ kind: 'left', beforeOutput: true });
+    const after = await fx.figures();
+    if (reserved === 0) expect(after).toEqual({ used: 0, reserved: 0 });
+    else expect(after.reserved).toBeGreaterThan(0);
+  });
+
   it('leaves a reservation held when what came is not a usage report', async () => {
     const hold = await holdCall(metered(), chatCall('openai', MODEL));
     await hold.settle({ kind: 'left' });

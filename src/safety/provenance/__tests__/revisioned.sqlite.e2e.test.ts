@@ -105,8 +105,11 @@ describe('the predicate of a statement', () => {
     ['DELETE FROM t WHERE flag$limit = 1 AND a$returning = 2', undefined, { clause: 'flag$limit = 1 AND a$returning = 2', params: [] }],
     ["UPDATE t SET a = $$don't$$, b = $q$ $$ it's where$q$ WHERE id = $1", [1], { clause: 'id = $1', params: [1] }],
     ["UPDATE t SET a = E'it\\'s where' WHERE id = 1", undefined, { clause: 'id = 1', params: [] }],
-    ['UPDATE t SET a = 1 /* outer /* inner */ ) */ WHERE id = 1', undefined, { clause: 'id = 1', params: [] }],
+    ["UPDATE t SET a = E'a''b\\'c where' WHERE id = 1", undefined, { clause: 'id = 1', params: [] }],
     ['UPDATE t SET a = 1 /* SQLite /* ends it here */ WHERE id = 1', undefined, { clause: 'id = 1', params: [] }],
+    ["UPDATE t SET a = 1 /* outer /* inner */\nWHERE id = 1 AND '*/' <> ''", undefined, { clause: "id = 1 AND '*/' <> ''", params: [] }],
+    ['DELETE FROM notes WHERE notes.returning = 1 AND notes . limit = 2', undefined, { clause: 'notes.returning = 1 AND notes . limit = 2', params: [] }],
+    ['DELETE FROM notes WHERE id = 1 RETURNING notes.limit, notes.order', undefined, { clause: 'id = 1', params: [] }],
     ['UPDATE t SET "where" = ?, `where` = ? WHERE id = ?; SELECT 1', [1, 2, 3], { clause: 'id = ?', params: [3] }],
     ["UPDATE t SET a = 'it''s where' /* where? */ WHERE b = 'x''y'", [], { clause: "b = 'x''y'", params: [] }],
     ['UPDATE t SET a = ? WHERE tags ?? ? AND tags ?| ? AND b = ?||?', [1, 2, 3, 4, 5], { clause: 'tags ?? ? AND tags ?| ? AND b = ?||?', params: [2, 3, 4, 5] }],
@@ -128,8 +131,15 @@ describe('the predicate of a statement', () => {
     expect(predicateOf(statement, parameters)).toEqual(expected);
   });
 
+  it("reads a comment inside a comment as PostgreSQL's on a PostgreSQL store", () => {
+    const statement = 'UPDATE t SET a = 1 /* outer /* inner */ ) */ WHERE id = $1';
+    expect(predicateOf(statement, [7], 'postgres')).toEqual({ clause: 'id = $1', params: [7] });
+    expect(predicateOf('UPDATE t SET a = 1 /* never /* closed */ WHERE id = 1', undefined, 'postgres')).toBeNull();
+  });
+
   it('is found in one pass', () => {
     const start = performance.now();
+    predicateOf(`UPDATE t SET a = 1 ${'/* /* */ '.repeat(20_000)}WHERE a = 1`, []);
     predicateOf(`UPDATE t SET a = 1 ${'WHERE a = ? '.repeat(20_000)}`, []);
     predicateOf(`UPDATE t SET a = 1 ${"order  '' (".repeat(20_000)}`, []);
     expect(performance.now() - start).toBeLessThan(1000);

@@ -310,6 +310,39 @@ describe.each([
     await expect(guard(source).next()).rejects.toThrow('source failed');
   });
 
+  it("follows a signal that is no instance of this realm's AbortSignal", async () => {
+    const target = new EventTarget();
+    const signal = {
+      aborted: false,
+      reason: undefined as unknown,
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+    };
+    const source = { [Symbol.asyncIterator]: () => ({ next: () => new Promise<IteratorResult<string>>(() => undefined) }) };
+    const next = guard(source, { signal: signal as unknown as AbortSignal }).next();
+    signal.aborted = true;
+    signal.reason = new Error('stopped elsewhere');
+    target.dispatchEvent(new Event('abort'));
+    await expect(next).rejects.toThrow('stopped elsewhere');
+  });
+
+  it("stops listening to such a signal once the stream has ended", async () => {
+    const target = new EventTarget();
+    const removed: string[] = [];
+    const signal = {
+      aborted: false,
+      reason: undefined as unknown,
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: (type: string, listener: EventListener) => {
+        removed.push(type);
+        target.removeEventListener(type, listener);
+      },
+    };
+    const source = (async function* () { yield 'Hello'; })();
+    for await (const text of guard(source, { signal: signal as unknown as AbortSignal })) expect(text).toBe('Hello');
+    expect(removed).toContain('abort');
+  });
+
   it('ends when the source fires the signal itself and then waits', async () => {
     const caller = new AbortController();
     const source: AsyncIterable<string> = {

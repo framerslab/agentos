@@ -474,9 +474,9 @@ export interface GmiStreamOptions {
   folder?: GmiTurnFolder;
   /**
    * Stops the turn. Called once when the consumer stops reading `textStream` or
-   * `fullStream` before the turn ended (a `break`, or `return()` on the iterator).
+   * `fullStream` before the turn ended. Returns false when the caller stopped it first.
    */
-  stop?: () => void;
+  stop?: () => boolean | void;
   /**
    * The error the stream's `error` part carries in place of the turn's when the
    * caller's signal stopped the turn (its reason); undefined to keep the turn's
@@ -529,16 +529,9 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
   const parts: StreamPart[] = [];
   let done = false;
   // A consumer that stops reading stops the turn. The abort that follows ends the
-  // turn with an error the consumer did not get; an error that arrived before
-  // the consumer stopped is the turn's own.
+  // turn with an error that consumer does not get, and one that reads the other
+  // stream does; an error that arrived before the consumer stopped is the turn's own.
   let abandoned = false;
-  let failedBeforeAbandoned = false;
-  const abandon = (): void => {
-    if (done || abandoned) return;
-    abandoned = true;
-    failedBeforeAbandoned = folder.error() !== undefined;
-    options.stop?.();
-  };
   let waiters: Array<() => void> = [];
   const wake = (): void => {
     const pending = waiters;
@@ -615,7 +608,7 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
       // Already resolved when the turn was routed; '' when it failed before routing.
       p.provider.resolve(folder.routed()?.providerId ?? last?.providerId ?? '');
       p.model.resolve(folder.routed()?.modelId ?? last?.modelId ?? '');
-      p.finishReason.resolve(folder.finishReason({ ignoreFailure: abandoned && !failedBeforeAbandoned }));
+      p.finishReason.resolve(folder.finishReason({ ignoreFailure: abandoned }));
       p.responseModel.resolve(last?.responseModel);
       p.serviceTier.resolve(last?.serviceTier);
       p.cacheDiagnostics.resolve((last?.cacheDiagnostics as Awaited<StreamTextResult['cacheDiagnostics']> | undefined) ?? null);
@@ -636,18 +629,32 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     return {
       [Symbol.asyncIterator]() {
         let i = 0;
+        let closed = false;
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          // When the caller aborted first, let the outstanding read get its error.
+          if (!done && !abandoned && !folder.error()) abandoned = options.stop?.() !== false;
+          if (abandoned) wake();
+        };
         return {
           async next(): Promise<IteratorResult<T>> {
+            if (closed) return { value: undefined, done: true };
             for (;;) {
               if (i < buffer.length) return { value: buffer[i++], done: false };
-              if (done) return { value: undefined as never, done: true };
+              if (done) break;
               await new Promise<void>((resolve) => waiters.push(resolve));
+              if (closed && abandoned) break;
             }
+            return { value: undefined, done: true };
           },
           async return(): Promise<IteratorResult<T>> {
-            i = Number.MAX_SAFE_INTEGER;
-            abandon();
-            return { value: undefined as never, done: true };
+            close();
+            return { value: undefined, done: true };
+          },
+          async throw(error?: unknown): Promise<IteratorResult<T>> {
+            close();
+            throw error;
           },
         };
       },

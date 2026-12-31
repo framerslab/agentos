@@ -8,6 +8,7 @@
  * yielded inline before the next LLM step begins.
  */
 import { randomUUID } from 'node:crypto';
+import { interruptibleStream, streamStop } from '../utils/interruptibleStream.js';
 import { createProviderManager } from './model.js';
 import { assertCircuitClosed, routeCall } from './runtime/callRoute.js';
 import { holdsAnswer, noAnswerError } from './runtime/noAnswer.js';
@@ -370,6 +371,10 @@ function formatPlanForPrompt(plan: Plan): string {
 export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // A call with guards runs its input and output stages once, around every leg (runtime/textGuardrails).
   if (opts.guards && !opts.__guardRun) return guardedStreamText(opts, streamText);
+  // Planning, prompt mode, native steps and recursive fallback legs all
+  // inherit the same stop through the request options.
+  const stop = streamStop(opts.abortSignal);
+  opts = { ...opts, abortSignal: stop.signal };
   // One budget instance for the whole stream: every options object built from
   // `opts` below (a fallback hop) carries it, so each hop is charged to the
   // same budget.
@@ -488,11 +493,6 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     // Each fallback meters its own usage, but all of them time the same call.
     const startedAt = Date.now();
     const rootStartedAt = typeof opts.__rootStartedAt === 'number' ? opts.__rootStartedAt : startedAt;
-    // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
-    if (opts.__historyAtStart) {
-      const history = await opts.__historyAtStart();
-      opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
-    }
     // What a tool returns, as the call's mask leaves it (an agency seat's), for the prompt shim and the native loop alike.
     const toolMask = toolTextMask(opts.__maskError);
     const rootSpan = startAgentOSSpan('agentos.api.stream_text');
@@ -560,31 +560,29 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         ? (opts.cacheDiagnostics.previousMessageId ?? null)
         : null;
     let lastCacheDiagnostics: CacheDiagnostics | null = null;
-    // Set when `__systemAtStart` rejects so the catch block emits an error part and settles all
-    // stream promises without falling back to another provider.
-    let startupPrepFailed = false;
+    // A session's history and system preparation run once. A failure here
+    // settles the stream without falling back to another provider.
+    let preparing = true;
 
     try {
       // A stream whose signal has already aborted ends before anything is set up or sent.
       opts.abortSignal?.throwIfAborted();
+      if (opts.__historyAtStart) {
+        const history = await awaitWithAbort(opts.__historyAtStart(), opts.abortSignal);
+        opts.abortSignal?.throwIfAborted();
+        opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
+      }
       if (opts.__systemAtStart) {
         const startUserText = extractStartUserText(opts);
-        let preparedSystem: string | SystemContentBlock[] | undefined;
-        try {
-          preparedSystem = await awaitWithAbort(
-            opts.__systemAtStart(
-              startUserText !== undefined ? { userText: startUserText } : undefined,
-            ),
-            opts.abortSignal,
-          );
-        } catch (prepErr) {
-          startupPrepFailed = true;
-          throw prepErr;
-        }
+        const preparedSystem = await awaitWithAbort(
+          opts.__systemAtStart(startUserText !== undefined ? { userText: startUserText } : undefined),
+          opts.abortSignal,
+        );
         opts.abortSignal?.throwIfAborted();
         opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
       }
-      const route = await routeCall(opts);
+      preparing = false;
+      const route = await awaitWithAbort(Promise.resolve(routeCall(opts)), opts.abortSignal);
       const { resolved, healthId } = route;
       // A fallback leg runs this again for its own provider.
       const responseFormat = opts._responseFormatBuilder?.(resolved.providerId, resolved.modelId);
@@ -599,9 +597,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
       // Before the provider is set up: a call to one known to be down goes to
       // the fallback chain at once.
+      opts.abortSignal?.throwIfAborted();
       assertCircuitClosed(resolved.providerId, healthId);
 
-      const manager = await createProviderManager(resolved);
+      const manager = await awaitWithAbort(createProviderManager(resolved), opts.abortSignal);
       const provider = manager.getProvider(resolved.providerId);
       if (!provider) throw new Error(`Provider ${resolved.providerId} not available.`);
 
@@ -632,7 +631,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         }
       } else {
         // Structured SystemContentBlock[]: convert to content parts with cache_control
-        const blocks = opts.system as import('./generateText.js').SystemContentBlock[];
+        const blocks = opts.system as SystemContentBlock[];
         const parts = blocks.map(block => ({
           type: 'text' as const,
           text: block.text,
@@ -874,6 +873,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         if (step > 0) refreshTools();
         stepUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
         const effectiveMessages = await beforeGeneration({ source: 'streamText', opts, step, messages, tools: toolMap, route: resolved });
+        opts.abortSignal?.throwIfAborted();
 
         // A leg's first send is checked against its model's window; later
         // steps are not checked again.
@@ -928,6 +928,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
         try {
           for await (const chunk of stream) {
+            // A break would never have read this chunk, including any usage
+            // the adapter estimated specifically for an abort.
+            if (stop.left) return;
             answered ||= holdsAnswer(chunk);
             ended ||= chunk.isFinal === true;
             if (resolved.providerId === 'minimax' && chunk.reasoningTextDelta) {
@@ -1177,6 +1180,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // 'auto' reactive fallback: if the provider rejected native tool-use
         // before any text streamed, re-run the turn through the prompt shim.
         if (
+          !opts.abortSignal?.aborted &&
           !streamedAnyText &&
           tools.length > 0 &&
           toolMode === 'auto' &&
@@ -1210,8 +1214,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // billed; the thrown error replaced the final chunk that reports it.
       // That usage is the request's running total, so what the step's
       // earlier final chunks already reported is left out.
-      const unreported = usageBeyond(usageOfError(err), stepUsage);
-      if (unreported) {
+      const billed = usageOfError(err);
+      // What an abort guesses an unfinished answer to have cost is left out for a reader that left, as on a break.
+      const unreported = usageBeyond(billed, stepUsage);
+      if (unreported && !(stop.left && unreported.completionTokensEstimated)) {
         opts.__onUsageReport?.();
         addTokenUsage(usage, unreported);
         // The spend budget is charged it too: the step's stream charged only
@@ -1223,6 +1229,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         );
       }
       attemptUsage = { ...usage };
+      if (stop.left) return;
 
       // Record the failure on the provider-health registry. Synthetic
       // circuit-open errors are skipped because they're already a
@@ -1275,7 +1282,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // a fresh one, and tools could run twice.
       // firstPartAt is stamped when the first part reaches the consumer.
       const deliveredOutput = firstPartAt !== undefined || shimRanTool;
-      const walks = !stoppedBy && !startupPrepFailed && isRetryableError(error) && !deliveredOutput;
+      const walks = !stoppedBy && !preparing && isRetryableError(error) && !deliveredOutput;
       // The top-level walk resolves the chain once (the failed first model's
       // policy leg dropped, explicit requirements applied, standing legs and
       // refills marked); a leg receives its resolved slice. Resolved only
@@ -1440,13 +1447,17 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
                 provider: legSignal?.finalProvider || legProvider,
                 model: legSignal?.finalModel || (await fallbackResult.model) || (legSentAs.model ?? ''),
               };
-              if (legDelivered) {
+              // So is the leg a reader left while it was starting.
+              if (legDelivered || stop.left) {
                 answeredBy = legAnswer;
                 // A consumer that stops reading here reads the leg's reason, as it reads its text and usage.
                 lastStepFinishReason = await fallbackResult.finishReason;
               }
             }
 
+            // The leg's finally above collected the partial answer, just as
+            // on a break. It did not complete or exhaust the walk.
+            if (stop.left) return;
             if (legError) {
               lastFallbackError = legError;
               // The leg ran tools before it failed, or it walked every entry
@@ -1503,6 +1514,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             }
             break;
           } catch (fbErr: any) {
+            if (stop.left) return;
             lastFallbackError = fbErr instanceof Error ? fbErr : new Error(String(fbErr));
             // A leg that failed before its stream was read has no trail of its own.
             if (!legAnswer) hopsTried.push({ provider: legProvider, model: legSentAs.model, ok: false });
@@ -1586,6 +1598,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // Whether a terminal settled the stream before this block: an early
       // abandonment settles it below.
       const settledAtTerminal = settledFinishReason !== undefined;
+      // The caller's signal had fired, and the reader left before the stream could end on it (a tool was still running).
+      if (!settledAtTerminal && opts.abortSignal?.aborted && !stop.left) metricStatus = 'error';
       // Belt-and-suspenders for the routing Promises: if the stream
       // errored before routing completed (e.g. resolveProvider option
       // threw), settle the Promises with whatever recorded ids exist
@@ -1596,7 +1610,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // to await text/usage/toolCalls without hanging. Values reflect what
       // streamed before the abandonment; normal completions already settled
       // these, making the calls no-ops (first settle wins).
-      resolveText!(stepTextSoFar || finalText);
+      const said = stepTextSoFar || finalText;
+      resolveText!(unreadText && said.endsWith(unreadText) ? said.slice(0, -unreadText.length) : said);
       resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
       resolveToolCalls!(allToolCalls);
       resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
@@ -1628,10 +1643,12 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // before the caller reads it, and a block ends the call on an error. The
       // verdict is the one the guards' wrapper delivers, judged once, so the
       // span and the usage event say how the call ended.
-      const guardEnd =
+      const judged =
         settledAtTerminal && metricStatus !== 'error'
           ? await refusalGuardEnd(opts.__guardRun, finalRefusal, opts.abortSignal)
           : undefined;
+      // A reader that left while they judged it aborted nothing: the call had ended.
+      const guardEnd = judged === 'aborted' && stop.left ? undefined : judged;
       const endedOnError = metricStatus === 'error' || guardEnd !== undefined;
       // Whether the model refused: the answer that ended the stream held a refusal message, and nothing ended the call
       // on an error but the guards' block of that message.
@@ -1693,7 +1710,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       //   left real spend unmetered; zero-usage failures stay silent.
       const accruedBillableUsage = hasBillableUsage(usage);
       // The caller's signal ended the call: its event says so, and says when an output count in it is an estimate.
-      const endedByAbort = (metricStatus === 'error' || guardEnd === 'aborted') && opts.abortSignal?.aborted === true;
+      const endedByAbort = (metricStatus === 'error' || guardEnd === 'aborted') && opts.abortSignal?.aborted === true && !stop.left;
+      // A reader that left before the call was routed: no provider was asked for anything.
+      const neverRouted = stop.left && recordedProviderId === undefined;
       if (fallbackLegRan && attemptUsage && hasBillableUsage(attemptUsage)) {
         fireLlmUsageObserver({
           provider: recordedProviderId ?? '',
@@ -1707,7 +1726,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           durationMs: endedAt - rootStartedAt,
         }, usageAccount);
       }
-      if (!fallbackLegRan && (metricStatus !== 'error' || accruedBillableUsage)) {
+      if (!fallbackLegRan && !neverRouted && (metricStatus !== 'error' || accruedBillableUsage)) {
         fireLlmUsageObserver({
           provider: recordedProviderId ?? '',
           model: recordedModelId ?? '',
@@ -1734,8 +1753,18 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // reaches the consumer. For fallback legs, `runStream` already locked both
   // promises to `fallbackResult.provider`/`model` prior to yielding `fbPart`,
   // so first-settle Promise semantics keep the serving leg's identity intact.
+  // Whether any of the answer's text reached the reader: tool parts alone are no answer to keep.
+  let textRead = false;
+  let unreadText = '';
   async function* runStreamTimed(): AsyncGenerator<StreamPart> {
     for await (const part of runStream()) {
+      // Work already in progress (in particular a tool) may finish after close. A piece of text that came with the
+      // leave was never read, and `text` leaves it out.
+      if (stop.left) {
+        if (part.type === 'text') unreadText = part.text;
+        return;
+      }
+      textRead ||= part.type === 'text';
       if (firstPartAt === undefined) {
         firstPartAt = Date.now();
         resolveProviderId!(answeredBy?.provider ?? recordedProviderId ?? '');
@@ -1745,7 +1774,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     }
   }
 
-  const fullStreamIterable = runStreamTimed();
+  const fullStreamIterable = interruptibleStream(runStreamTimed(), () => {
+    if (stop.interrupt() && !textRead) opts.__onLeftUnread?.();
+  }, stop.release);
 
   const textStreamIterable: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {

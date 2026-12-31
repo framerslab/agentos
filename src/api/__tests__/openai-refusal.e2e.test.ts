@@ -1261,6 +1261,36 @@ describe('the usage event of a refused call', () => {
     expect(events[0] && 'refused' in events[0]).toBe(false);
   });
 
+  it('of a streamText call its reader left while the output guards judged the refusal message says how the call had ended', async () => {
+    route([
+      [/api\.openai\.com\/v1\/models/, modelList],
+      [/api\.openai\.com\/v1\/chat\/completions/, chatRefusalStream],
+    ]);
+    const events = heard();
+    let judging!: () => void;
+    const started = new Promise<void>((resolve) => { judging = resolve; });
+    const waits: IGuardrailService = {
+      id: 'waits',
+      evaluateOutput: ({ chunk, deadlineSignal }) => new Promise((resolve) => {
+        if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) return resolve(null);
+        deadlineSignal!.addEventListener('abort', () => resolve(null), { once: true });
+        judging();
+      }),
+    };
+
+    const result = streamText(guarded([waits]));
+    const reader = result.fullStream[Symbol.asyncIterator]();
+    const pull = reader.next();
+    await started;
+    await reader.return!();
+    expect(await pull).toMatchObject({ done: true });
+    expect(await result.finishReason).toBe('stop');
+
+    await vi.waitFor(() => expect(events.length).toBe(1));
+    expect(events[0]).toMatchObject({ surface: 'streamText', finishReason: 'stop', refused: true });
+    expect(events[0] && 'aborted' in events[0]).toBe(false);
+  });
+
   it('and its root span say the same for a streamText call in prompt tool mode whose refusal the output guards blocked', async () => {
     const exporter = new InMemorySpanExporter();
     trace.disable();

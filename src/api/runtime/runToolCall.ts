@@ -207,6 +207,8 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
     }
   }
 
+  // The call was stopped while its hook or its approval was waited for: the tool does not start.
+  opts.abortSignal?.throwIfAborted();
   try {
     run.onExecute?.(name);
     const returned = await tool.execute(args as Record<string, unknown>, toolContext(source, run.runId, step, id || undefined, opts._callerUser));

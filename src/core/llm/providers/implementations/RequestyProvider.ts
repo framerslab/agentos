@@ -555,6 +555,7 @@ export class RequestyProvider implements IProvider {
       );
 
       const events = readSse(stream, {
+        signal: abortSignal,
         onReadError: (error) => {
           const message = error instanceof Error ? error.message : 'Requesty stream parsing/reading error';
           console.error('RequestyProvider: Error reading or parsing SSE stream:', message);

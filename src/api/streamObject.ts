@@ -23,6 +23,7 @@ import { ObjectGenerationError } from './generateObject.js';
 import { buildSchemaInstructionText, extractJson, notJsonIssue, type JsonSchemaObject } from './runtime/structuredReply.js';
 import { buildSchemaSystemPrompt, storedSchemaOf } from './runtime/objectSchema.js';
 import { jsonModeForProvider } from './runtime/responseFormatForProvider.js';
+import { interruptibleStream } from '../utils/interruptibleStream.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -1047,8 +1048,29 @@ export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown
     return finish(opts.abortSignal?.aborted ? { kind: 'aborted' } : { kind: 'abandoned' });
   }
 
+  // Wake just this reader when its next() is waiting on the shared read.
+  // Only the last reader tells streamText to interrupt the provider.
+  function reader<T>(
+    kind: 'partial' | 'element',
+    read: (more: () => Promise<boolean>) => AsyncGenerator<T>,
+  ): AsyncGenerator<T> {
+    let wake: (() => void) | undefined;
+    let stopped = false;
+    const more = async () => {
+      // A second next() can have been queued behind the one that was waiting when the reader left.
+      if (stopped) return false;
+      await Promise.race([advance(), new Promise<void>((resolve) => { wake = resolve; })]);
+      return !stopped;
+    };
+    return interruptibleStream(read(more), () => {
+      stopped = true;
+      void stopReading(kind);
+      wake?.();
+    });
+  }
+
   /** The partial objects, taken from the shared stream. */
-  async function* readPartials(): AsyncGenerator<unknown> {
+  async function* readPartials(more: () => Promise<boolean>): AsyncGenerator<unknown> {
     partialReader = 'reading';
     // A reader that starts once the stream is under way begins with the latest partial object.
     if (latestPartial !== undefined) pendingPartial = latestPartial;
@@ -1065,7 +1087,7 @@ export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown
           ended = true;
           return;
         }
-        await advance();
+        if (!(await more())) return;
       }
     } finally {
       if (!ended) await stopReading('partial');
@@ -1073,7 +1095,7 @@ export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown
   }
 
   /** The completed elements of the array field, taken from the shared stream. */
-  async function* readElements(): AsyncGenerator<unknown> {
+  async function* readElements(more: () => Promise<boolean>): AsyncGenerator<unknown> {
     elementReader = 'reading';
     let ended = false;
     try {
@@ -1108,7 +1130,7 @@ export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown
           }
           return;
         }
-        await advance();
+        if (!(await more())) return;
       }
     } finally {
       if (!ended) await stopReading('element');
@@ -1116,8 +1138,8 @@ export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown
   }
 
   return {
-    partialObjectStream: readPartials(),
-    elementStream: readElements(),
+    partialObjectStream: reader('partial', readPartials),
+    elementStream: reader('element', readElements),
     object: objectPromise,
     text: textPromise,
     usage: usagePromise,

@@ -193,6 +193,10 @@ describe("agent({ runtime: 'gmi' }) keeps what agent() does", () => {
     expect(deltas.join('')).toBe('Two.');
     expect(s.seen.map((call) => call.streamed)).toEqual([false, true]);
     expect(s.seen[0].options.abortSignal).toBe(controller.signal);
-    expect(s.seen[1].options.abortSignal).toBe(controller.signal);
+    // A stream's signal also fires when its reader leaves, so it is one of its own that follows the caller's.
+    const streamSignal = s.seen[1].options.abortSignal as AbortSignal;
+    expect(streamSignal.aborted).toBe(false);
+    controller.abort(new Error('stopped'));
+    expect(streamSignal.reason).toBe(controller.signal.reason);
   });
 });
