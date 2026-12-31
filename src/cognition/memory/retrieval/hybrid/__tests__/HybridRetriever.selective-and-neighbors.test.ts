@@ -2212,10 +2212,20 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     });
     await store.store(scrubLoser);
     await store.store(scrubCachedWinner);
-    // `secondStore` writes `scrubColdWinner` (uncached in `store`) and applies supersession on both winners in SQL:
-    await secondStore.hydrateScope('user', 'u-scrub');
-    await secondStore.store(scrubColdWinner);
-    await secondStore.applySupersession(scrubCachedWinner.id, scrubLoser.id, {
+    // `isolatedStore` (sharing SQL `brain`, isolated vector namespace) writes `scrubColdWinner` and applies supersession on both winners in SQL:
+    const isolatedVs = new InMemoryVectorStore();
+    await isolatedVs.initialize({ id: 'vs-scrub-iso', type: 'in_memory' } as VectorStoreProviderConfig);
+    const isolatedStore = new MemoryStore({
+      vectorStore: isolatedVs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'lnorm',
+      hydration: 'scopes',
+    });
+    isolatedStore.setBrain(brain);
+    await isolatedStore.hydrateScope('user', 'u-scrub');
+    await isolatedStore.store(scrubColdWinner);
+    await isolatedStore.applySupersession(scrubCachedWinner.id, scrubLoser.id, {
       traceId: scrubLoser.id,
       factKey: 'auth:primary_token',
       previousValue: 'Deprecated secret token alpha.',
@@ -2223,7 +2233,7 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       previousTimestamp: scrubLoser.createdAt,
       supersededAt: 15_300,
     });
-    await secondStore.applySupersession(scrubColdWinner.id, scrubLoser.id, {
+    await isolatedStore.applySupersession(scrubColdWinner.id, scrubLoser.id, {
       traceId: scrubLoser.id,
       factKey: 'auth:backup_token',
       previousValue: 'Deprecated secret token alpha.',
@@ -2231,8 +2241,24 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       previousTimestamp: scrubLoser.createdAt,
       supersededAt: 15_350,
     });
+    // Seed stale pre-delete supersession metadata on `scrubCachedWinner` in `vs` to prove `store.deleteTraces` overwrites it:
+    await vs.upsert('lnorm_user_u-scrub', [
+      {
+        id: scrubCachedWinner.id,
+        textContent: scrubCachedWinner.content,
+        embedding: [1, 0, 0, 0],
+        metadata: {
+          type: 'semantic',
+          scope: 'user',
+          scopeId: 'u-scrub',
+          createdAt: 15_100,
+          isActive: 1,
+          supersedesJson: JSON.stringify([{ traceId: scrubLoser.id, previousValue: 'Deprecated secret token alpha.' }]),
+        },
+      },
+    ]);
     expect(store.getTrace(scrubColdWinner.id)).toBeUndefined();
-    await store.softDelete(scrubLoser.id);
+    await store.deleteTraces([scrubLoser.id]);
     const scrubbedDocs = await vs.fetchByIds(
       'lnorm_user_u-scrub',
       [scrubCachedWinner.id, scrubColdWinner.id],
