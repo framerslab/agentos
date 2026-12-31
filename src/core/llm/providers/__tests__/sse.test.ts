@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readSse } from '../sse';
 
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -74,6 +74,16 @@ describe('server-sent event data', () => {
     })()).rejects.toThrow('terminated');
     expect(given).toEqual(['{"a":1}']);
     expect(web.locked).toBe(false);
+  });
+
+  it('parses nothing of an event that came whole', async () => {
+    const parse = vi.spyOn(JSON, 'parse');
+    const events = Array.from({ length: 50 }, (_, i) => JSON.stringify({ i }));
+    const read = await collect(webBody(events.map((event) => bytes(`data: ${event}\n\n`))));
+    const parsed = parse.mock.calls.length;
+    parse.mockRestore();
+    expect(read).toEqual(events);
+    expect(parsed).toBe(0);
   });
 
   it('stops taking in a body that never stops coming after the end of the answer', async () => {
