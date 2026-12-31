@@ -16,8 +16,9 @@
  * conversation, so the manager's own mood callback is neutral. The memory graph
  * runs on the `'knowledge-graph'` backend over the same in-memory knowledge
  * graph, because the `'graphology'` backend needs graphology, an optional peer
- * dependency. Consolidation runs only when
- * `memory.consolidation.enabled` is true. The build embeds one test text through
+ * dependency. The hourly timer runs only when `memory.consolidation.enabled`
+ * is true. Fact replacement runs after turns unless explicitly disabled.
+ * The build embeds one test text through
  * the embedding model it sets up, so a model that cannot answer, or answers with
  * another size than memory expects, fails the build instead of leaving memory empty.
  *
@@ -578,6 +579,7 @@ function resolveGraphRag(memory: MemoryConfig): MemoryGraphRagConfig | undefined
 
 /**
  * Builds and initialises the cognitive memory manager an agent's GMIs share.
+ * Set `memory.consolidation.asyncSupersession.enabled` to false to turn off fact replacement.
  *
  * @param opts - The persona, the memory config, the mechanisms and an optional embedding manager.
  * @returns The manager and a `close()` that releases it.
@@ -653,7 +655,10 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
     graph: { backend: 'knowledge-graph', ...definedEntries(personaMemory.graph) },
     ...(personaBudget ? { tokenBudget: definedEntries(personaBudget) } : {}),
     ...(opts.mechanisms ? { cognitiveMechanisms: opts.mechanisms } : {}),
-    consolidation: { enabled: consolidationEnabled },
+    consolidation: {
+      enabled: consolidationEnabled,
+      asyncSupersession: { enabled: opts.memory.consolidation?.asyncSupersession?.enabled !== false },
+    },
     ...(opts.getRelationshipDeltas ? { getRelationshipDeltas: opts.getRelationshipDeltas } : {}),
     ...(opts.brain ? { brain: opts.brain, archive } : {}),
     ...(opts.rows === 'mind' ? { rows: 'mind' as const } : {}),

@@ -28,6 +28,7 @@ vi.mock('../runtime/agentCognitiveMemory', async (importOriginal) => {
   };
 });
 import { agent, type AgentOptions } from '../agent';
+import type { MemoryConfig } from '../types';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
@@ -110,6 +111,38 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+});
+
+describe("agent({ runtime: 'gmi' }) and post-turn fact replacement", () => {
+  it.each([true, false])('uses the default or the opt-out with the hourly timer off (replacement %s)', async (enabled) => {
+    const k = key();
+    const emb = key();
+    script('openai', k, { replies: [reply.text('Hello.'), reply.text('Thanks.')] });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const memory: MemoryConfig = {
+      embedding: { provider: 'openai' },
+      consolidation: enabled ? { enabled: false } : { enabled: false, asyncSupersession: { enabled: false } },
+    };
+    const a = agent({
+      runtime: 'gmi', provider: 'openai', model: 'stub-model', apiKey: k, fallbackProviders: [],
+      cognition: { memory, mechanisms: false },
+    });
+    try {
+      const session = a.session('s');
+      await session.send('My name is Alice.');
+      await session.send('My name is Alicia.');
+      const manager = built.manager!;
+      await manager.flushSupersession();
+      const traces = manager.getStore().listTraces({ activeOnly: true });
+      const old = traces.find((t) => t.content === 'My name is Alice.')!;
+      const current = traces.find((t) => t.content === 'My name is Alicia.')!;
+      expect(old.supersededBy).toBe(enabled ? current.id : undefined);
+      expect(current.supersedes?.length ?? 0).toBe(enabled ? 1 : 0);
+    } finally {
+      await a.close();
+    }
+  });
 });
 
 describe("agent({ runtime: 'gmi' }): the assistant's own earlier reply in the memory block", () => {
