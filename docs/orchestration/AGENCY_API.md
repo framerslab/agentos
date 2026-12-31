@@ -176,7 +176,8 @@ own orchestrator and reach into agentos for the lower-level primitives
 The public API has several entry points. `agency()` builds its members with
 `agent()`, and `agent()` calls `generateText()` and `streamText()`; the
 orchestration builders (`workflow()`, `mission()`, `AgentGraph`) compile to a
-graph that `GraphRuntime` executes, with node executors the host supplies.
+graph that `GraphRuntime` executes on the default node executor, or on executors
+the host supplies in `deps`.
 
 | Entry point | Adds | Best for |
 |---|---|---|
@@ -338,8 +339,8 @@ plain `model` id (a `provider:` prefix is rejected) and may set `apiKey`,
 `baseUrl`, `effort`, `thinking` and `maxTokens` (the defaults of a seat that
 sits there and sets none of its own), `weight` (its share under `weighted` and
 `round-robin`) and `vendor` (who trained the model, when the ids do not say).
-A pool entry may name `openai`, `openrouter`, `requesty`, `ollama`, `anthropic`,
-`groq`, `together`, `mistral`, `xai`, `venice`, `bf16`, `gemini`, `claude-code-cli` or
+A pool entry may name `openai`, `openrouter`, `requesty`, `opper`, `minimax`, `ollama`,
+`anthropic`, `groq`, `together`, `mistral`, `xai`, `venice`, `bf16`, `gemini`, `claude-code-cli` or
 `gemini-cli`. A config seat that names neither `provider` nor `model` is a
 pooled seat: on every call it is filled from the pool, from the entries its
 `from` list names (default: every entry, in pool order). A seat with its own
@@ -365,7 +366,7 @@ const team = agency({
 });
 
 const result = await team.generate('Review this change.');
-result.seats;   // one record per seat: status, entry, provider, model, vendor, text, usage, durationMs, error
+result.seats;   // one record per seat: status, entry, provider, model, vendor, finishReason, truncated, text, usage, durationMs, error
 result.chair;   // the chair's record
 result.quorum;  // { met, healthy, providers, vendors, shortfall? }
 result.seating; // which entry sat in each seat, which entries were available, which were skipped and why
@@ -470,7 +471,10 @@ model, under `panel.seatDeadlineMs` (no default) and `panel.concurrency`
 (default: all). Each seat ends with one status: `ok` (it returned at least
 `panel.minChars` non-whitespace characters, default 1), `empty`, `error` (it
 threw, its breaker was open, or a tool approval failed during its call),
-`timeout`, `rejected` (by a `beforeAgent` gate) or `unseated`. A seat stopped
+`timeout`, `rejected` (by a `beforeAgent` gate) or `unseated`. An `ok` seat
+whose answer was cut off (`finishReason` is `length`, `tool-calls`,
+`content_filter` or `other`) carries `truncated: true` and counts toward the
+quorum; the chair's record carries it the same way. A seat stopped
 by its deadline is aborted: its request in flight ends, no further step or hop
 starts, and the timeout does not count against the provider's breaker. The
 caller's `abortSignal` settles every seat at once, a seat waiting on its
@@ -1749,7 +1753,7 @@ await contentPipeline.close();
 - [`docs/GUARDRAILS_USAGE.md`](../safety/GUARDRAILS_USAGE.md) — guardrail policies and custom guardrail authoring
 - [`docs/RAG_MEMORY_CONFIGURATION.md`](../memory/RAG_MEMORY_CONFIGURATION.md) — RAG and memory configuration reference
 - [`docs/OBSERVABILITY.md`](../observability/OBSERVABILITY.md) — OTEL integration and trace event reference
-- [`docs/STRUCTURED_OUTPUT.md`](./STRUCTURED_OUTPUT.md) — Zod schema output and extraction patterns
+- [`docs/STRUCTURED_OUTPUT_API.md`](./STRUCTURED_OUTPUT_API.md) — `generateObject()` and `streamObject()`: output checked against a Zod schema or a JSON Schema
 - [`docs/AGENT_GRAPH.md`](../architecture/AGENT_GRAPH.md) — [`AgentGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/AgentGraph.ts) programmatic graph builder (advanced)
 - [`src/api/types.ts`](../../src/api/types.ts) — canonical TypeScript type definitions
 - [`src/api/agency.ts`](../../src/api/agency.ts) — `agency()` implementation

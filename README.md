@@ -41,7 +41,7 @@ A student tells a tutor *"Fractions always trip me up"* on Monday and asks *"Can
 
 A writer agent and a reviewer agent can pass a draft back and forth across uncapped tool steps, with every extra pass billing another model call.
 
-[`agency()`](https://docs.agentos.sh/features/agency-api) coordinates `7` team strategies (`graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `panel`) across `15` LLM providers with human approval gates and `SpendBudget` + `CostGuard` ceilings. `workflow()` runs checkpointed DAGs, and agents can author runtime tools executed inside `node:vm` or `QuickJS` WASM.
+[`agency()`](https://docs.agentos.sh/features/agency-api) coordinates `7` team strategies (`graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `panel`) across `17` LLM providers with human approval gates and `SpendBudget` + `CostGuard` ceilings. `workflow()` runs checkpointed DAGs, and agents can author runtime tools executed inside `node:vm` or `QuickJS` WASM.
 
 ### 4. Voice, Telephony & Multi-Channel Assistants
 
@@ -260,7 +260,7 @@ We gave all four libraries the same `20` previously unseen `LongMemEval-S` quest
 | **Multi-Agent Teams & Workflows** | `agency()` (`7` team strategies, provider quorums, approval gates, runtime specialist spawning) plus `workflow()` DAGs, `AgentGraph`, `mission()`, and SQL checkpointing. |
 | **Guardrails & Safety** | Standalone [`createPremiseGuard()`](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) (`verifyPremise()`) for any stack, default-ON `PremiseContradictionGuardrail` on cognitive-memory GMIs, plus `6` streaming packs (PII redaction, ML classifiers, topicality, code safety, grounding, content policy). |
 | **Runtime Tool Forging** | `forge_tool` lets agents draft, test, and judge-verify JS tools running in `node:vm` or per-call `QuickJS` WASM (`QuickJSExecutor`), and export reusable `SKILL.md` skills. |
-| **15 Providers, Voice & Channels** | OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Together, Mistral, xAI, and multi-key pools with automatic fallback; streaming STT/TTS, telephony, and `37` channel packs. |
+| **17 Providers, Voice & Channels** | OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Together, Mistral, xAI, and multi-key pools with automatic fallback; streaming STT/TTS, telephony, and `37` channel packs. |
 
 [Framework comparison vs LangGraph, CrewAI & Vercel AI SDK →](https://docs.agentos.sh/blog/2026/02/20/agentos-vs-langgraph-vs-crewai) · [System architecture →](https://docs.agentos.sh/architecture/system-architecture)
 

@@ -343,6 +343,7 @@ Read by `ingest()`:
 | `ingestion` config | `chunkStrategy` | `'semantic'` (runs as `fixed` through `Memory`) |
 | `ingestion` config | `chunkSize` | `512` characters |
 | `ingestion` config | `chunkOverlap` | `64` characters |
+| `ingestion` config | `fetchDocument` | `guardedFetch` with limits of `ingest()`'s own: public addresses on ports 80 and 443, at most 10 redirects, 25 MB and 30 seconds, and only the types a loader can read (HTML, PDF, plain text, Markdown, CSV, JSON, XML, YAML, `application/octet-stream`) |
 | `ingest()` options | `recursive` | `true` |
 | `ingest()` options | `include`, `exclude` | none |
 | `ingest()` options | `onProgress` | none |

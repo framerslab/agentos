@@ -46,7 +46,7 @@ AgentOS resolves credentials in three layers, highest priority first:
 
 1. **Inline `apiKey` / `provider` / `baseUrl`** on the call.
 2. **Module-level default** set via `setDefaultProvider()` (see below).
-3. **Environment variable auto-detect chain**: `OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `VENICE_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` (text) → `OPPER_API_KEY` → `which claude` → `which gemini` → `OLLAMA_BASE_URL` → `STABILITY_API_KEY` → `REPLICATE_API_TOKEN` → `STABLE_DIFFUSION_LOCAL_BASE_URL` → `BFL_API_KEY` → `FAL_API_KEY` → `MINIMAX_API_KEY` (images). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset here, as the call reads it, so the chain goes on to the next runtime.
+3. **Environment variable auto-detect chain**: `OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `VENICE_API_KEY` → `BF16_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` (text) → `OPPER_API_KEY` → `which claude` → `which gemini` → `OLLAMA_BASE_URL` → `STABILITY_API_KEY` → `REPLICATE_API_TOKEN` → `STABLE_DIFFUSION_LOCAL_BASE_URL` → `BFL_API_KEY` → `FAL_API_KEY` → `MINIMAX_API_KEY` (images). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset here, as the call reads it, so the chain goes on to the next runtime.
 
 You only need one of these — pick whichever fits your deployment.
 
@@ -235,7 +235,7 @@ flowchart LR
 ```
 
 - **Agent** — the runtime loop. Receives input, calls the LLM, executes tool calls, retrieves memory, returns a response. `agent()` and `agency()` are the two factories that build one.
-- **LLM** — the language model. AgentOS routes through 14 provider adapters; the agent does not care which one you pick.
+- **LLM** — the language model. AgentOS routes through 17 provider adapters; the agent does not care which one you pick.
 - **Memory** — what survives across turns and sessions. On the full runtime, a GMI keeps working memory for its session and, when cognitive memory is attached, episodic, semantic and procedural traces with Ebbinghaus decay. `agent()` keeps each session's message history and reaches long-term memory through `memoryProvider` hooks; with `runtime: 'gmi'` its sessions are GMIs, and with `memory` set as well they share one cognitive memory manager.
 - **Tools** — functions the agent can invoke when the LLM decides it needs one. Pre-registered tools work the same way runtime-generated tools do once approved by the LLM judge.
 
