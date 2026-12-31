@@ -616,7 +616,9 @@ class QualityGateGuardrail implements ICrossAgentGuardrailService {
 
 ## Required Guards, Hold Mode and Replacement Replies
 
-A product whose safety rules are code names the guards it cannot run without, and the runtime holds them to it:
+Set `required: true` on an `extensionManifest.packs` entry to stop startup if the pack cannot load. A pack can load even when an override disables one of its guards. Use `requiredGuardrails` to check that the guard itself is active at each stage you need.
+
+This example requires the self-harm guard on both input and output and the never-do guard on output.
 
 ```typescript
 const agentos = await AgentOS.create({

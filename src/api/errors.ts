@@ -9,13 +9,14 @@ import type { TokenUsage } from './generateText.js';
 
 /**
  * Custom error class for errors specifically originating from the AgentOS service facade.
- * Provides a standardized way to represent errors encountered within the `AgentOS` class.
+ * The original cause can be kept separately from the message and serialized details.
  */
 export class AgentOSServiceError extends GMIError {
   public override readonly name: string = 'AgentOSServiceError';
 
-  constructor(message: string, code: GMIErrorCode | string, details?: any, componentOrigin?: string) {
-    super(message, code as GMIErrorCode, details, componentOrigin);
+  /** Creates a service error with an optional underlying cause. */
+  constructor(message: string, code: GMIErrorCode | string, details?: any, componentOrigin?: string, cause?: unknown) {
+    super(message, code, details, componentOrigin, undefined, cause);
     Object.setPrototypeOf(this, AgentOSServiceError.prototype);
   }
 

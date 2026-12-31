@@ -1,12 +1,13 @@
 /**
  * @file call-loop-contract.test.ts
  * One call made through `generateText()` and through `streamText()` is the same call: the provider gets the same request
- * options from each, natively and in prompt tool mode, the model reads the same back about each tool call, and the
- * generation hooks are told the same about each step. A difference between the paths fails here; one that is meant is
- * written down in the test that covers it.
+ * options from each, natively and in prompt tool mode, a router is asked the same and obeyed the same way, the model
+ * reads the same back about each tool call, and the generation hooks are told the same about each step. A difference
+ * between the paths fails here; one that is meant is written down in the test that covers it.
  *
  * Runs the real loops and model resolution. Only the provider manager is faked: it records each request, asks for the
- * scripted tool calls first when there are any, and then answers.
+ * scripted tool calls first when there are any (as native calls, or as `<tool_call>` text when the request carries no
+ * tools, which is prompt tool mode), and then answers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,30 +15,38 @@ type Options = Record<string, unknown>;
 
 const hoisted = vi.hoisted(() => {
   type Turn = { role: string; content: unknown };
-  const sent: Array<{ stream: boolean; options: Record<string, unknown>; messages: Turn[] }> = [];
-  /** The tool calls the first answer of a call asks for: the name and the arguments, as the model writes them. */
-  const script: { toolCalls: Array<[name: string, args: string]> } = { toolCalls: [] };
+  const sent: Array<{ stream: boolean; modelId: string; options: Record<string, unknown>; messages: Turn[] }> = [];
+  /** The calls the first round asks for and the reply that ends the loop. */
+  const script: { toolCalls: Array<[name: string, args: string]>; text: string; finishReason: string } = {
+    toolCalls: [], text: 'Answered.', finishReason: 'stop',
+  };
   const usage = { promptTokens: 5, completionTokens: 2, totalTokens: 7 };
-  const reply = (modelId: string, object: string, messages: Turn[]) => {
-    const asks = script.toolCalls.length > 0 && !messages.some((message) => message.role === 'tool');
-    const message = asks
+  const reply = (modelId: string, object: string, messages: Turn[], options: Record<string, unknown>) => {
+    // The tool block of prompt mode names `<tool_response>` in its instructions, a system message: only a user turn holds one.
+    const told = (message: Turn) => message.role === 'tool' || (message.role === 'user' && typeof message.content === 'string' && message.content.includes('<tool_response>'));
+    const asks = script.toolCalls.length > 0 && !messages.some(told);
+    const written = script.toolCalls.map(([name, args]) => `<tool_call>{"name":"${name}","arguments":${args}}</tool_call>`).join('\n');
+    const message = asks && options.tools === undefined
+      ? { role: 'assistant', content: written }
+      : asks
       ? {
           role: 'assistant',
           content: null,
           tool_calls: script.toolCalls.map(([name, args], n) => ({ id: `call-${n}`, type: 'function', function: { name, arguments: args } })),
         }
-      : { role: 'assistant', content: 'Answered.' };
-    return { id: 'reply', object, created: 1, modelId, usage, choices: [{ index: 0, message, finishReason: asks ? 'tool_calls' : 'stop' }] };
+      : { role: 'assistant', content: script.text };
+    const finishReason = asks && options.tools !== undefined ? 'tool_calls' : script.finishReason;
+    return { id: 'reply', object, created: 1, modelId, usage, choices: [{ index: 0, message, finishReason }] };
   };
   const createProviderManager = vi.fn(async () => ({
     getProvider: () => ({
       generateCompletion: async (modelId: string, messages: Turn[], options: Record<string, unknown>) => {
-        sent.push({ stream: false, options, messages: [...messages] });
-        return reply(modelId, 'chat.completion', messages);
+        sent.push({ stream: false, modelId, options, messages: [...messages] });
+        return reply(modelId, 'chat.completion', messages, options);
       },
       async *generateCompletionStream(modelId: string, messages: Turn[], options: Record<string, unknown>) {
-        sent.push({ stream: true, options, messages: [...messages] });
-        const answer = reply(modelId, 'chat.completion.chunk', messages);
+        sent.push({ stream: true, modelId, options, messages: [...messages] });
+        const answer = reply(modelId, 'chat.completion.chunk', messages, options);
         const text = answer.choices[0].message.content;
         yield { ...answer, ...(text ? { responseTextDelta: text } : {}), isFinal: true };
       },
@@ -52,8 +61,12 @@ vi.mock('../../model.js', async (importOriginal) => ({
 }));
 
 import { generateText, type GenerateTextOptions, type ToolCallHookInfo } from '../../generateText.js';
+import { setGlobalLlmObserver, type LlmUsageEvent } from '../../observers.js';
 import { streamText } from '../../streamText.js';
+import type { ITool } from '../../../core/tools/ITool.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
+import { routeCall } from '../callRoute.js';
+import { toolCallOutcome, toolTextMask } from '../runToolCall.js';
 import { stepProviderOptions } from '../stepRequest.js';
 
 const signal = new AbortController().signal;
@@ -129,12 +142,60 @@ async function bothOf(call: GenerateTextOptions): Promise<{ whole: Options; stre
 beforeEach(() => {
   hoisted.sent.length = 0;
   hoisted.script.toolCalls = [];
+  hoisted.script.text = 'Answered.';
+  hoisted.script.finishReason = 'stop';
   globalLLMProviderHealth.reset();
   vi.stubEnv('OPENAI_API_KEY', 'sk-contract-test');
 });
 
 afterEach(() => {
+  setGlobalLlmObserver(null);
   vi.unstubAllEnvs();
+});
+
+describe.each(['native', 'prompt'] as const)('finish reasons in %s tool mode', (toolMode) => {
+  it.each([
+    // No call came with it: the answer is what the model wrote.
+    ['tool_calls', 'stop', 'Looked it up.'],
+    ['max_tokens', 'length', ''],
+    ['content_filter', 'content_filter', 'Partial'],
+    ['malformed_function_call', 'other', 'Partial'],
+    ['continuation', 'length', 'Partial'],
+    ['unrecognized', 'stop', 'Answered.'],
+  ])('reports %s as %s on both results and usage events', async (raw, expected, text) => {
+    hoisted.script.finishReason = raw;
+    hoisted.script.text = text;
+    const events: LlmUsageEvent[] = [];
+    setGlobalLlmObserver((event) => { events.push(event); });
+    const call = { ...CALL, toolMode };
+
+    const whole = await generateText(call);
+    const streamed = streamText(call);
+    for await (const part of streamed.fullStream) void part;
+
+    expect(hoisted.sent.map((request) => request.stream)).toEqual([false, toolMode === 'native']);
+    expect(whole.text).toBe(text);
+    expect(await streamed.text).toBe(text);
+    expect(whole.finishReason).toBe(expected);
+    expect(await streamed.finishReason).toBe(expected);
+    expect(events.map((event) => [event.surface, event.finishReason])).toEqual([
+      ['generateText', expected],
+      ['streamText', expected],
+    ]);
+  });
+
+  it('reports tool-calls when the last allowed step runs a tool', async () => {
+    hoisted.script.toolCalls = [['lookup', '{"word":"hello"}']];
+    const call = { ...CALL, toolMode, maxSteps: 1 };
+    const whole = await generateText(call);
+    const streamed = streamText(call);
+    for await (const part of streamed.fullStream) void part;
+
+    expect(whole.toolCalls).toHaveLength(1);
+    expect(await streamed.toolCalls).toHaveLength(1);
+    expect(whole.finishReason).toBe('tool-calls');
+    expect(await streamed.finishReason).toBe('tool-calls');
+  });
 });
 
 describe('the request options of one call, from generateText() and from streamText()', () => {
@@ -180,6 +241,51 @@ const TOOLS = {
   throws: tool(async () => { throw new Error('Connection lost.'); }),
   not_wanted: tool(async () => ({ success: true, output: 'never' })),
 };
+
+describe('the router of one call, asked by generateText() and by streamText()', () => {
+  it('is told the same about it, and its pick is taken the same way', async () => {
+    const asked: unknown[] = [];
+    const router = {
+      selectModel: async (hints: unknown) => {
+        asked.push(hints);
+        return { provider: { providerId: 'openai' }, modelId: 'gpt-4o', metadata: { omitTools: true, requestParams: { seed: 7, user: 'nobody' } } };
+      },
+    };
+    const call = {
+      provider: 'openai', model: 'gpt-4.1', system: 'Be brief.', prompt: 'Hello?', fallbackProviders: [], tools: TOOLS,
+      router, routerParams: { contentIntent: 'general' }, hostPolicy: { optimizationPreference: 'speed' }, policyTier: 'mature', customModelParams: { user: 'person-1' },
+    } as unknown as GenerateTextOptions;
+
+    await generateText(call);
+    for await (const part of streamText(call).fullStream) void part;
+
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toEqual(asked[0]);
+    expect(asked[0]).toMatchObject({ taskHint: 'Be brief.', contentIntent: 'general', optimizationPreference: 'speed', requiredCapabilities: ['function_calling'], policyTier: 'mature' });
+    expect(hoisted.sent.map(({ stream, modelId }) => [stream, modelId])).toEqual([[false, 'gpt-4o'], [true, 'gpt-4o']]);
+    for (const { options } of hoisted.sent) {
+      // The router's fields go under the caller's own, and the tools it took off the call are not sent.
+      expect(options.customModelParams).toEqual({ seed: 7, user: 'person-1' });
+      expect(options.tools).toBeUndefined();
+    }
+  });
+
+  it('sends a call with no router on the environment it was made in', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'sk-when-made');
+    const route = routeCall({ provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?' });
+    vi.stubEnv('OPENAI_API_KEY', 'sk-later');
+
+    expect((await route).resolved.apiKey).toBe('sk-when-made');
+  });
+
+  it('sends a call on the key it was made with, when the host changes its options object right after', async () => {
+    const options: GenerateTextOptions = { provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?', apiKey: 'sk-first' };
+    const route = routeCall(options);
+    Object.assign(options, { provider: 'anthropic', model: 'claude-opus-5-5', apiKey: 'sk-ant-second' });
+
+    expect((await route).resolved).toMatchObject({ providerId: 'openai', apiKey: 'sk-first' });
+  });
+});
 
 describe('what the model reads back about each tool call, from generateText() and from streamText()', () => {
   /** Each call the model makes, and the tool message its next step reads. */
@@ -305,6 +411,87 @@ describe('the generation hooks of one call, from generateText() and from streamT
       expect(requests).toHaveLength(1);
       expect(requests[0].messages.at(-1)).toEqual({ role: 'user', content: 'Added.' });
     }
+  });
+});
+
+describe('a tool call in prompt tool mode, from generateText() and from streamText()', () => {
+  /** What a tool is handed beside its arguments. */
+  const reads_context = async (_args: unknown, context: { correlationId?: string; userContext?: { source?: string }; sessionData?: { stepIndex?: number } }) => ({
+    success: true,
+    output: { id: context?.correlationId, source: context?.userContext?.source, step: context?.sessionData?.stepIndex },
+  });
+  /** The calls of the native rows that a model can write as text, and the answer each gets back in its `<tool_response>`. */
+  const CALLS: Array<[name: string, read: Record<string, unknown>]> = [
+    ['works', { output: { found: 3 } }],
+    ['says_nothing', { output: null }],
+    ['fails', { error: 'No such word.' }],
+    ['fails_silently', { error: 'Tool execution failed.' }],
+    ['fails_with_details', { error: 'Refused.' }],
+    ['not_wanted', { error: 'Skipped by onBeforeToolExecution hook' }],
+    ['missing', { error: 'Tool "missing" not found.' }],
+  ];
+
+  async function promptRound(source: 'generateText' | 'streamText') {
+    hoisted.sent.length = 0;
+    hoisted.script.toolCalls = [...CALLS.map(([name]): [string, string] => [name, '{}']), ['reads_context', '{}']];
+    const asked: Array<[name: string, id: string]> = [];
+    const call = {
+      provider: 'openai', model: 'gpt-4.1', prompt: 'Hello?', fallbackProviders: [], maxSteps: 3, toolMode: 'prompt',
+      tools: { ...TOOLS, reads_context },
+      onBeforeToolExecution: async (info: ToolCallHookInfo) => {
+        asked.push([info.name, info.id]);
+        return info.name === 'not_wanted' ? null : info;
+      },
+    } as unknown as GenerateTextOptions;
+    let records: unknown;
+    if (source === 'generateText') records = (await generateText(call)).toolCalls;
+    else {
+      const result = streamText(call);
+      for await (const part of result.fullStream) void part;
+      records = await result.toolCalls;
+    }
+    expect(hoisted.sent).toHaveLength(2);
+    const responses = String(hoisted.sent[1].messages.at(-1)?.content).split('\n').map((block) => JSON.parse(block.replace(/<\/?tool_response>/g, '')));
+    return { records, asked, responses };
+  }
+
+  it.each(['generateText', 'streamText'] as const)('%s runs it as a native one: an id, the context, the hook, a record with its result', async (source) => {
+    const { records, asked, responses } = await promptRound(source);
+
+    expect(responses.slice(0, CALLS.length)).toEqual(CALLS.map(([name, read]) => ({ name, ...read })));
+    // Each call of the round has an id of its own, which the hook is told and the tool reads in its context.
+    expect(asked.map(([name]) => name)).toEqual(['works', 'says_nothing', 'fails', 'fails_silently', 'fails_with_details', 'not_wanted', 'reads_context']);
+    expect(new Set(asked.map(([, id]) => id)).size).toBe(asked.length);
+    const id = asked.at(-1)?.[1];
+    expect(id).toMatch(/^call_./);
+    const again = await promptRound(source);
+    expect(asked.map(([, first]) => first).filter((first) => again.asked.some(([, second]) => second === first))).toEqual([]);
+    expect(responses.at(-1)).toEqual({ name: 'reads_context', output: { id, source, step: 0 } });
+    expect(records).toEqual([
+      { name: 'works', args: {}, result: { found: 3 } },
+      { name: 'says_nothing', args: {} },
+      { name: 'fails', args: {}, error: 'No such word.' },
+      { name: 'fails_silently', args: {}, error: 'Tool execution failed.' },
+      { name: 'fails_with_details', args: {}, result: { reason: 'too long' }, error: 'Refused.' },
+      { name: 'not_wanted', args: {}, error: 'Skipped by onBeforeToolExecution hook' },
+      { name: 'missing', args: {}, error: 'Tool "missing" not found.' },
+      { name: 'reads_context', args: {}, result: { id, source, step: 0 } },
+    ]);
+  });
+});
+
+describe('toolCallOutcome()', () => {
+  it.each([
+    ['throws an error with no message', async () => { throw new Error(); }, 'Tool execution failed.'],
+    ['fails with an output JSON cannot hold', async () => ({ success: false, error: 'Not found', output: { count: 10n } }), 'Not found'],
+  ])('tells why when a tool %s', async (_name, execute, error) => {
+    const { record, message } = await toolCallOutcome({
+      toolCall: { id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }, index: 0, step: 0,
+      tools: new Map([['lookup', { name: 'lookup', execute } as unknown as ITool]]),
+      source: 'generateText', runId: 'run-1', opts: { prompt: 'Hello?' }, mask: toolTextMask(undefined),
+    });
+    expect(record.error).toBe(error);
+    expect(JSON.parse(message.content)).toEqual({ error });
   });
 });
 

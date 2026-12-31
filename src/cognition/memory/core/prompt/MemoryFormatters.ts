@@ -393,7 +393,8 @@ export function projectCurrentTraceContent(
 
   let nextBody: string;
   if (projected.strippedAny && !projected.allStripped && projected.text.length > 0) {
-    nextBody = projected.text;
+    // A clause was taken out and another marked one was not found: what is left may still state it.
+    nextBody = projected.missed ? `${projected.text} ${slotTag}` : projected.text;
   } else if (projected.allStripped) {
     nextBody = slotTag;
   } else {

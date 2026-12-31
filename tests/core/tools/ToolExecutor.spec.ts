@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ToolExecutor } from '../../../src/core/tools/ToolExecutor';
+import { ExtensionRegistry } from '../../../src/extensions/ExtensionRegistry';
 import { ITool, ToolExecutionContext, ToolExecutionResult } from '../../../src/core/tools/ITool';
 import { ToolCallRequest, UserContext } from '../../../src/cognition/substrate/IGMI.js';
 import * as publicApi from '../../../src/index';
@@ -75,6 +76,21 @@ describe('ToolExecutor', () => {
 
     expect(result.success).toBe(true);
     expect(result.output).toEqual({ text: 'hello' });
+  });
+
+  it('forgets a tool it has unregistered, also when the one below it fails to come back', async () => {
+    const registry = new ExtensionRegistry<ITool>('tool');
+    const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('did not come back'));
+    await registry.register({ id: 'echo', kind: 'tool', payload: makeTool(), onActivate });
+    const executor = new ToolExecutor(undefined, undefined, registry);
+    await executor.registerTool(makeTool());
+
+    await expect(executor.unregisterTool('echo')).rejects.toThrow('did not come back');
+    // A tool of the same name another pack brings is not the executor's to take away.
+    await registry.register({ id: 'echo', kind: 'tool', payload: makeTool({ id: 'from-a-pack' }) });
+    expect(await executor.unregisterTool('echo')).toBe(false);
+    expect(executor.getTool('echo')?.id).toBe('from-a-pack');
+    await executor.shutdownAllTools();
   });
 
   it('fails when tool not found', async () => {

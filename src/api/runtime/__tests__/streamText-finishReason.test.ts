@@ -10,9 +10,8 @@
  * streamed prose as canonical (wilds-ai narrator) therefore cached
  * token-cap-truncated text as if it were complete.
  *
- * These tests pin the new contract: `result.finishReason` resolves to the
- * canonical `'stop' | 'length' | 'tool-calls' | 'error'` union when the
- * stream completes, normalized across provider vocabularies.
+ * When the stream completes, `result.finishReason` resolves to the same
+ * public reason as `generateText()`.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -95,6 +94,19 @@ describe('streamText finishReason', () => {
     await drain(result.textStream);
 
     await expect(result.finishReason).resolves.toBe('length');
+  });
+
+  it('keeps a filter and the partial refusal message across a trailing usage chunk', async () => {
+    hoisted.generateCompletionStream.mockImplementationOnce(async function* () {
+      const chunk = finalTextChunk('', 'content_filter');
+      yield { ...chunk, usage: undefined, choices: [{ ...chunk.choices[0], refusal: 'I cannot' }] };
+      yield { ...chunk, choices: [] };
+    });
+
+    const result = streamText({ model: 'openai:gpt-4.1-mini', prompt: 'Write.' });
+    expect(await drain(result.textStream)).toBe('');
+    await expect(result.finishReason).resolves.toBe('content_filter');
+    await expect(result.refusal).resolves.toBe('I cannot');
   });
 
   it("resolves 'stop' on a natural completion", async () => {
@@ -219,6 +231,7 @@ describe('normalizeStreamFinishReason', () => {
     expect(normalizeStreamFinishReason('max_tokens')).toBe('length');
     expect(normalizeStreamFinishReason('MAX_TOKENS')).toBe('length');
     expect(normalizeStreamFinishReason('model_length')).toBe('length');
+    expect(normalizeStreamFinishReason('model_context_window_exceeded')).toBe('length');
     expect(normalizeStreamFinishReason('tool_calls')).toBe('tool-calls');
     expect(normalizeStreamFinishReason('tool-calls')).toBe('tool-calls');
     expect(normalizeStreamFinishReason('tool_use')).toBe('tool-calls');
@@ -230,6 +243,13 @@ describe('normalizeStreamFinishReason', () => {
     expect(normalizeStreamFinishReason(null)).toBe('stop');
     expect(normalizeStreamFinishReason(undefined)).toBe('stop');
     // Unknown provider strings degrade to 'stop' (today's semantics).
-    expect(normalizeStreamFinishReason('SAFETY')).toBe('stop');
+    expect(normalizeStreamFinishReason('unrecognized')).toBe('stop');
+  });
+
+  it.each([
+    'content_filter', 'refusal', 'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT',
+    'SPII', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION',
+  ])('recognizes %s as a filter', (raw) => {
+    expect(normalizeStreamFinishReason(raw)).toBe('content_filter');
   });
 });

@@ -356,7 +356,7 @@ describe("a seat's mask reaches a tool's error before the next request carries i
       .mockResolvedValueOnce(reply('done'));
     const shim = await generateText({ provider: 'openai', model: 'gpt-5.5', prompt: 'go', tools: [SOFT, BOOM] as never, toolMode: 'prompt', __maskError: mask });
     expect(shim.text).toBe('done');
-    expect(shim.toolCalls.map((c) => c.error)).toEqual(['soft saw [redacted]', 'Error: boom saw [redacted]']);
+    expect(shim.toolCalls.map((c) => c.error)).toEqual(['soft saw [redacted]', 'boom saw [redacted]']);
     expect(hoisted.generateCompletion).toHaveBeenCalledTimes(3);
     for (const sent of hoisted.generateCompletion.mock.calls.slice(1)) expect(JSON.stringify(sent)).not.toContain(SECRET);
   });
@@ -380,7 +380,7 @@ describe("a seat's mask reaches a tool's error before the next request carries i
     const shim = streamText({ provider: 'openai', model: 'gpt-5.5', prompt: 'go', tools: [SOFT, BOOM] as never, toolMode: 'prompt', __maskError: mask });
     await drain(shim);
     expect(await shim.text).toBe('done');
-    expect((await shim.toolCalls).map((c) => c.error)).toEqual(['soft saw [redacted]', 'Error: boom saw [redacted]']);
+    expect((await shim.toolCalls).map((c) => c.error)).toEqual(['soft saw [redacted]', 'boom saw [redacted]']);
     for (const sent of hoisted.generateCompletion.mock.calls.slice(1)) expect(JSON.stringify(sent)).not.toContain(SECRET);
   });
 
@@ -403,6 +403,26 @@ describe("a seat's mask reaches a tool's error before the next request carries i
     const streamedTurn = JSON.stringify(hoisted.generateCompletionStream.mock.calls[1]);
     expect(streamedTurn).not.toContain(SECRET);
     expect(streamedTurn).toContain('out saw [redacted]');
+  });
+
+  it("under an agency's call mask a failed tool's own output loses a URL's key in the record as in the turn, natively and in prompt mode", async () => {
+    const callMask = createErrorMask({ list: [SECRET] });
+    const REFUSED = {
+      id: 'r', name: 'refused', displayName: 'R', description: 'fails with details', inputSchema: { type: 'object', properties: {} },
+      execute: async () => ({ success: false, error: 'refused', output: { asked: 'https://h.local/?key=unlisted-0001' } }),
+    };
+    hoisted.generateCompletion.mockResolvedValueOnce(toolCallsReply(['refused'])).mockResolvedValueOnce(reply('done'));
+    const native = await generateText({ provider: 'openai', model: 'gpt-5.5', prompt: 'go', tools: [REFUSED] as never, maxSteps: 3, __maskError: callMask });
+    hoisted.generateCompletion
+      .mockResolvedValueOnce(reply('<tool_call>{"name":"refused","arguments":{}}</tool_call>'))
+      .mockResolvedValueOnce(reply('done'));
+    const shim = await generateText({ provider: 'openai', model: 'gpt-5.5', prompt: 'go', tools: [REFUSED] as never, toolMode: 'prompt', __maskError: callMask });
+    for (const { toolCalls } of [native, shim]) {
+      expect(toolCalls).toHaveLength(1);
+      expect(toolCalls[0].error).toBe('refused');
+      expect(JSON.stringify(toolCalls[0].result)).toContain('https://h.local/');
+      expect(JSON.stringify(toolCalls[0].result)).not.toContain('unlisted-0001');
+    }
   });
 
   it("under an agency's call mask a successful output is masked by the listed values alone: a URL the tool returns keeps its key parameter while the listed key is replaced, in both native loops and on the prompt shim", async () => {
@@ -608,11 +628,11 @@ describe("a seat's mask reaches a tool's error before the next request carries i
       return { result, sent: sentText(hoisted.generateCompletion.mock.calls[1]) };
     };
     const bareShim = await shimRun();
-    expect(bareShim.result.toolCalls.map((c) => [c.name, c.error])).toEqual([['getter', `Error: getter saw ${SECRET}`]]);
+    expect(bareShim.result.toolCalls.map((c) => [c.name, c.error])).toEqual([['getter', `getter saw ${SECRET}`]]);
     const maskedShim = await shimRun(callMask);
     expect(maskedShim.result.text).toBe('done');
-    expect(maskedShim.result.toolCalls.map((c) => [c.name, c.error])).toEqual([['getter', 'Error: getter saw [redacted]']]);
-    expect(maskedShim.sent).toContain('<tool_response>{"name":"getter","error":"Error: getter saw [redacted]"}</tool_response>');
+    expect(maskedShim.result.toolCalls.map((c) => [c.name, c.error])).toEqual([['getter', 'getter saw [redacted]']]);
+    expect(maskedShim.sent).toContain('<tool_response>{"name":"getter","error":"getter saw [redacted]"}</tool_response>');
     expect(maskedShim.sent).not.toContain(SECRET);
   });
 });
@@ -722,6 +742,28 @@ describe("a stream's fallback names who answered, whichever way the stream ends"
     await drain(capped);
     expect(await capped.finishReason).toBe('tool-calls');
     expect(await capped.fallback).toEqual(served(true));
+
+    // The same with text beside the call and no reason from the provider.
+    const asked = toolCallsChunk(['soft']);
+    hoisted.generateCompletionStream.mockImplementationOnce(async function* () {
+      yield textChunk('Checking', false);
+      yield { ...asked, choices: [{ ...asked.choices[0], finishReason: null }] };
+    });
+    const unnamed = streamText({ provider: 'openai', model: 'gpt-5.5', prompt: 'hi', tools: [SOFT] as never, maxSteps: 1 });
+    await drain(unnamed);
+    expect(await unnamed.finishReason).toBe('tool-calls');
+  });
+
+  it("reads as the leg's when the consumer stops at the leg's text: its reason among them", async () => {
+    const cut = reply('Partial');
+    hoisted.generateCompletion
+      .mockRejectedValueOnce(status(503, 'busy'))
+      .mockResolvedValueOnce({ ...cut, choices: [{ ...cut.choices[0], finishReason: 'content_filter' }] });
+    const r = streamText({ provider: 'openai', model: 'gpt-5.5', prompt: 'hi', tools: [SOFT] as never, toolMode: 'prompt', fallbackProviders: [{ provider: 'anthropic', model: 'claude-x' }] });
+    for await (const part of r.fullStream) if (part.type === 'text') break;
+
+    expect(await r.text).toBe('Partial');
+    expect(await r.finishReason).toBe('content_filter');
   });
 
   it('names the leg whose output reached the consumer before it failed', async () => {

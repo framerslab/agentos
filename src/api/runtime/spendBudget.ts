@@ -1365,14 +1365,17 @@ class MeteredHold implements CallHold {
    */
   private decide(end: CallEnd): HoldSettle | 'deferred' {
     if (end.kind === 'unsent') return this.billedOnly();
-    const reported = usageReport(end.usage) ?? (end.kind === 'failed' ? usageReport(usageOfFailure(end.error)) : undefined) ?? usageReport(this.late);
+    const onError = end.kind === 'failed' ? usageReport(usageOfFailure(end.error)) : undefined;
+    const reported = usageReport(end.usage) ?? onError ?? usageReport(this.late);
+    // What an error guesses a cut answer to have cost shows neither what it was billed nor what its other attempts were.
+    const guessed = reported !== undefined && reported === onError && (onError as { completionTokensEstimated?: unknown }).completionTokensEstimated === true;
     const earlierMayHaveBilled = this.attempts.slice(0, -1).some(mayHaveBilled);
     if (end.kind === 'completed') {
       if (earlierMayHaveBilled) return 'deferred';
       return { outcome: 'consumed', costUSD: reported ? this.costOf(reported) : undefined };
     }
     if (reported) {
-      if (earlierMayHaveBilled) return 'deferred';
+      if (earlierMayHaveBilled || guessed) return 'deferred';
       return { outcome: 'consumed', costUSD: end.kind === 'failed' ? this.costOf(reported, this.billed) : this.costOf(reported) };
     }
     if (end.kind === 'failed' && failedCallSettles(end.error, this.attempts, end.afterOutput) === 'released') return this.billedOnly();

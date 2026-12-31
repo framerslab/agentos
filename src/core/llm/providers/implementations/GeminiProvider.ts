@@ -33,6 +33,8 @@ import {
   ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { GEMINI_FILTER_REASONS } from '../finish-reason.js';
+import { readSse } from '../sse.js';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForGemini } from '../openrouter-only-params';
 import { redactUrlSecrets } from '../url-secrets';
@@ -172,23 +174,6 @@ const IMAGE_TYPE_BY_EXTENSION: Readonly<Record<string, string>> = {
   gif: 'image/gif',
   avif: 'image/avif',
 };
-
-/**
- * Finish reasons that mean Google's filters stopped the answer (the v1beta
- * `Candidate.finishReason` enum). A response that ends on one of them with no
- * content is a content-policy decline, as is any prompt Gemini blocked
- * (`PromptFeedback.blockReason`), which gets no candidates.
- */
-const CONTENT_FILTER_FINISH_REASONS: ReadonlySet<string> = new Set([
-  'SAFETY',
-  'RECITATION',
-  'BLOCKLIST',
-  'PROHIBITED_CONTENT',
-  'SPII',
-  'IMAGE_SAFETY',
-  'IMAGE_PROHIBITED_CONTENT',
-  'IMAGE_RECITATION',
-]);
 
 /** The value of an ASCII hex digit, or -1. */
 function hexValue(byte: number): number {
@@ -1071,7 +1056,9 @@ export class GeminiProvider implements IProvider {
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
     const reading: { failure?: Error } = {};
     try {
-      for await (const rawData of untilReadFails(this.parseSseStream(stream), reading)) {
+      for await (const data of untilReadFails(readSse(stream), reading)) {
+        const rawData = data.trim();
+        if (!rawData || rawData === '[DONE]') continue;
         // The abort chunk is the stream's last: an event already buffered behind it yields no success chunk.
         if (abortSignal?.aborted) {
           yield this.buildAbortChunk(modelId);
@@ -1839,7 +1826,7 @@ export class GeminiProvider implements IProvider {
 
     // A blocked prompt returns no candidates, and a filter's finish reason
     // (SAFETY, RECITATION, PROHIBITED_CONTENT and the rest of
-    // CONTENT_FILTER_FINISH_REASONS) returns no content. Surface either as a
+    // GEMINI_FILTER_REASONS) returns no content. Surface either as a
     // content-policy error (code 'content_filter', recognized by
     // isContentPolicyRefusal) so the policy-aware fallback chain can engage an
     // uncensored model. Returning an empty 200 here stranded the caller: the
@@ -1879,7 +1866,7 @@ export class GeminiProvider implements IProvider {
    * The content-policy error for a response with no content that Google's
    * filters stopped: a prompt block reason (any value, since a blocked prompt
    * gets no candidates), or a finish reason in
-   * `CONTENT_FILTER_FINISH_REASONS`. `undefined` when neither applies.
+   * `GEMINI_FILTER_REASONS`. `undefined` when neither applies.
    * The message names the reason. The usage Gemini reported for the request
    * goes on the error as `details.usage`, where the fallback chain and the
    * completion gateway read a failed attempt's tokens.
@@ -1918,7 +1905,7 @@ export class GeminiProvider implements IProvider {
    * - `STOP` -> `"stop"` (natural completion)
    * - `MAX_TOKENS` -> `"length"` (hit token limit)
    * - `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and
-   *   the `IMAGE_` filter reasons (`CONTENT_FILTER_FINISH_REASONS`) ->
+   *   the `IMAGE_` filter reasons (`GEMINI_FILTER_REASONS`) ->
    *   `"content_filter"` (stopped by Google's filters)
    * - anything else -> its lowercase name
    *
@@ -1929,7 +1916,7 @@ export class GeminiProvider implements IProvider {
   private mapFinishReason(finishReason: string | null): string {
     if (finishReason === 'STOP') return 'stop';
     if (finishReason === 'MAX_TOKENS') return 'length';
-    if (finishReason && CONTENT_FILTER_FINISH_REASONS.has(finishReason)) return 'content_filter';
+    if (finishReason && GEMINI_FILTER_REASONS.has(finishReason)) return 'content_filter';
     return finishReason?.toLowerCase() ?? 'stop';
   }
 
@@ -2410,95 +2397,6 @@ export class GeminiProvider implements IProvider {
           : 'Failed to connect to Gemini stream.',
         'STREAM_CONNECTION_FAILED',
       );
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // SSE parsing
-  // -------------------------------------------------------------------------
-
-  /**
-   * Parses an SSE (Server-Sent Events) stream from Gemini.
-   *
-   * Gemini SSE events follow the standard format:
-   * ```
-   * data: <json_payload>
-   *
-   * data: <json_payload>
-   * ```
-   *
-   * This parser extracts the `data:` line content for each event and yields
-   * the raw JSON strings for the caller to parse and dispatch.
-   *
-   * @param {ReadableStream<Uint8Array>} stream - The raw SSE byte stream.
-   * @returns {AsyncGenerator<string>} Yields JSON string payloads.
-   * @private
-   */
-  private async *parseSseStream(
-    stream: ReadableStream<Uint8Array>,
-  ): AsyncGenerator<string, void, undefined> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // Process complete events (separated by double newlines)
-        const events = buffer.split('\n\n');
-        // Keep the last incomplete chunk in the buffer
-        buffer = events.pop() || '';
-
-        for (const event of events) {
-          const trimmed = event.trim();
-          if (!trimmed) continue;
-
-          // Extract content after "data: " prefix
-          // Events may have multi-line data (though Gemini typically uses single-line)
-          const lines = trimmed.split('\n');
-          const dataLines: string[] = [];
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              dataLines.push(line.slice(6));
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5));
-            }
-          }
-
-          if (dataLines.length > 0) {
-            const data = dataLines.join('\n').trim();
-            // Skip empty data or the [DONE] signal
-            if (data && data !== '[DONE]') {
-              yield data;
-            }
-          }
-        }
-      }
-
-      // Process any remaining buffer content
-      if (buffer.trim()) {
-        const lines = buffer.trim().split('\n');
-        const dataLines: string[] = [];
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            dataLines.push(line.slice(6));
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5));
-          }
-        }
-        if (dataLines.length > 0) {
-          const data = dataLines.join('\n').trim();
-          if (data && data !== '[DONE]') {
-            yield data;
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock();
     }
   }
 }

@@ -716,7 +716,7 @@ No mechanism deletes a trace. The base decay model is Ebbinghaus forgetting, `S(
 
 With cognitive memory on, a GMI agent logs one `memory.mechanism_inactive` warning at construction for every mechanism the host explicitly enables whose hook cannot act. This includes involuntary recall and schema encoding. It also includes temporal gist, source-confidence decay, emotion regulation and persona drift when consolidation is off. Persona drift is an optional pass that proposes HEXACO trait changes from the traces a consolidation cycle reads.
 
-When a person gives a newer account that contradicts an older fact, both traces stay in their memory. Use `correctUserMemory` to replace the older trace or delete it. [Delete or correct one memory](./getting-started/HIGH_LEVEL_API.md#delete-or-correct-one-memory)
+When a person [replaces a fact](./memory/COGNITIVE_MEMORY.md#fact-replacement), both traces stay in memory. Ordinary recall skips a fully replaced trace. If only one fact changed, the prompt omits its clause or marks the fact as replaced when it cannot isolate the clause. A question about the past can still bring back the older fact. To change or delete the stored trace, use [`correctUserMemory`](./getting-started/HIGH_LEVEL_API.md#delete-or-correct-one-memory).
 
 ### Personality modulation
 

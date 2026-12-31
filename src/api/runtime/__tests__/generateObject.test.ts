@@ -949,12 +949,11 @@ describe('generateObject', () => {
       expect(await firstBudgetOn('gpt-6.2-sol')).toBe((await firstBudgetOn('gpt-4.1')) + 1024);
     });
 
-    it('does NOT escalate on a non-truncated parse failure (finishReason stop)', async () => {
-      // Malformed-but-complete JSON is a content error, not a budget problem —
-      // more tokens won't help, so the budget must stay flat (only corrective
-      // feedback is appended).
+    it.each(['stop', 'content_filter'])('keeps the budget on a parse failure with finishReason %s', async (finishReason) => {
+      const first = mockResponse('{"name": "Eve", "age":');
+      first.choices[0].finishReason = finishReason;
       hoisted.generateCompletion
-        .mockResolvedValueOnce(mockResponse('{"name": "Eve", "age":')) // finishReason 'stop'
+        .mockResolvedValueOnce(first)
         .mockResolvedValueOnce(mockResponse('{"name": "Eve", "age": 31}'));
 
       await generateObject({ schema: personSchema, prompt: 'Extract person info', maxRetries: 2 });

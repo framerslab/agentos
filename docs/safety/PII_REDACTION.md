@@ -53,6 +53,8 @@ const agentos = await AgentOS.create({
   extensionManifest: {
     packs: [
       {
+        identifier: 'pii-redaction',
+        required: true,
         factory: () =>
           createPiiRedactionGuardrail({
             entityTypes: ['EMAIL', 'PHONE', 'SSN', 'CREDIT_CARD', 'PERSON', 'MEDICAL_TERM'],
@@ -61,12 +63,13 @@ const agentos = await AgentOS.create({
             guardrailScope: 'both',
             confidenceThreshold: 0.6,
           }),
-        enabled: true,
       },
     ],
   },
 });
 ```
+
+With `required: true`, `AgentOS.create()` rejects if the redaction pack cannot load, so the runtime never starts without it.
 
 Three things are happening on every turn:
 
