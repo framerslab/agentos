@@ -298,7 +298,7 @@ const result = await graph.resume(newRunId);
 The `fork()` operation of `InMemoryCheckpointStore` and `SqlCheckpointStore`:
 1. Deep-clones the source checkpoint
 2. Assigns a fresh `runId` and checkpoint `id`, and the time of the fork as its `timestamp`
-3. Merges each `patchState` partition (`input`, `scratch`, `artifacts`, `diagnostics`) into the clone's partition
+3. Merges each `patchState` partition (`input`, `scratch`, `artifacts`, `diagnostics`) into the clone's partition; a partition that is no object, such as a text `input`, is replaced
 4. Persists the new checkpoint (`SqlCheckpointStore` records the source's id in its `parent_id`)
 5. Returns the new `runId`
 

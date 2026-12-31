@@ -11,6 +11,7 @@ import {
   extractJson,
   recheckStructuredReply,
   repairEnumCasing,
+  repairStringEncodedContainers,
   resolveStructuredReply,
   resolveStructuredReplySpec,
   StructuredReplyConfigError,
@@ -95,6 +96,26 @@ describe('checkStructuredReply', () => {
     const broken = recheckStructuredReply('[the reply was replaced]', previous, resolved);
     expect(broken.meta).toMatchObject({ valid: false, stage: 'post_guardrail' });
     expect(broken.meta.issues?.[0]).toMatch(/not JSON/);
+  });
+});
+
+describe('repair paths', () => {
+  it.each(['prototype', 'constructor'])('repairs a value under a field named %s', (key) => {
+    const value = { [key]: { items: '["a"]', answer: 'YES' } };
+    const containers = z.object({ [key]: z.object({ items: z.array(z.string()) }) }).safeParse(value);
+    const enums = z.object({ [key]: z.object({ answer: z.enum(['yes', 'no']) }) }).safeParse(value);
+    if (containers.success || enums.success) throw new Error('expected validation errors');
+    expect(repairStringEncodedContainers(value, containers.error)).toEqual({ value: { [key]: { items: ['a'], answer: 'YES' } }, repaired: true });
+    expect(repairEnumCasing(value, enums.error)).toEqual({ value: { [key]: { items: '["a"]', answer: 'yes' } }, repaired: true });
+  });
+
+  it('leaves a string alone whose split parts fail', () => {
+    const value = { codes: 'A,b' };
+    const parsed = z.object({
+      codes: z.preprocess((v) => (typeof v === 'string' ? v.split(',') : v), z.array(z.enum(['a', 'b']))),
+    }).safeParse(value);
+    if (parsed.success) throw new Error('expected validation errors');
+    expect(repairEnumCasing(value, parsed.error)).toEqual({ value, repaired: false });
   });
 });
 

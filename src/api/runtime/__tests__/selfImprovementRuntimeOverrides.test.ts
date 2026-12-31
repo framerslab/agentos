@@ -8,11 +8,20 @@ import {
   disableSelfImprovementSessionSkill,
   enableSelfImprovementSessionSkill,
   filterCapabilityDiscoveryResultByDisabledSkills,
+  getSelfImprovementRuntimeParam,
   setSelfImprovementRuntimeParam,
   type SelfImprovementSessionRuntimeState,
 } from '../selfImprovementRuntime.js';
 
 describe('AgentOS self-improvement runtime overrides', () => {
+  it.each(['__proto__', 'prototype', 'constructor', 'toString'])('has a session parameter named %s only once it is set', (key) => {
+    const store = new Map<string, SelfImprovementSessionRuntimeState>();
+    expect(getSelfImprovementRuntimeParam(store, 'session', key)).toBeUndefined();
+    setSelfImprovementRuntimeParam(store, 'session', key, 'mine');
+    expect(getSelfImprovementRuntimeParam(store, 'session', key)).toBe('mine');
+    expect(getSelfImprovementRuntimeParam(store, 'session', 'other')).toBeUndefined();
+  });
+
   it('applies stored temperature overrides to later turns unless explicitly overridden', () => {
     const runtimeStore = new Map<string, SelfImprovementSessionRuntimeState>();
     const sessionKey = buildSelfImprovementSessionRuntimeKey('session-1');

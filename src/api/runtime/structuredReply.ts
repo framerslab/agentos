@@ -9,6 +9,7 @@ import { bracedText, inlineFence } from '../../safety/validation/jsonText.js';
 import type { ZodError, ZodType } from 'zod';
 import { SchemaChecks, type SchemaCheck } from '../../core/utils/schemaChecks.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
+import { setOwn } from '../../core/utils/propertyPath.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 
 // ---------------------------------------------------------------------------
@@ -387,7 +388,7 @@ export function repairStringEncodedContainers(
       continue;
     }
     if (parent) {
-      parent[path[path.length - 1] as PropertyKey] = inner;
+      setOwn(parent, path[path.length - 1], inner);
       repaired = true;
     }
   }
@@ -467,7 +468,7 @@ export function repairEnumCasing(
       parent = parent === null || typeof parent !== 'object' ? undefined : (parent as Record<PropertyKey, unknown>)[key];
     }
     if (parent && typeof parent === 'object') {
-      (parent as Record<PropertyKey, unknown>)[fix.path[fix.path.length - 1]] = fix.to;
+      setOwn(parent, fix.path[fix.path.length - 1], fix.to);
     }
   }
   return { value: root, repaired: true };
@@ -599,11 +600,6 @@ function dropNullsAt(value: unknown, schema: ZodType, depth: number): unknown {
     default:
       return value;
   }
-}
-
-/** Sets an own data property, so a `__proto__` key from `JSON.parse` stays a key and never reaches the prototype. */
-function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** The array itself when `map` returns every item unchanged, else a copy with the changed items. */

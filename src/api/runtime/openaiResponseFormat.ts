@@ -21,6 +21,8 @@
  * @see https://platform.openai.com/docs/guides/structured-outputs
  */
 
+import { setOwn } from '../../core/utils/propertyPath.js';
+
 /**
  * Returns true when the schema is concrete enough to be wrapped in OpenAI's
  * strict json_schema mode. A schema with no `type` and no `properties` is
@@ -112,7 +114,7 @@ export function makeStrictJsonSchema(node: unknown): unknown {
     const required: string[] = [];
     for (const key of Object.keys(props)) {
       const strict = makeStrictJsonSchema(props[key]);
-      newProps[key] = declaredRequired.has(key) ? strict : withNull(strict);
+      setOwn(newProps, key, declaredRequired.has(key) ? strict : withNull(strict));
       required.push(key);
     }
     out.properties = newProps;

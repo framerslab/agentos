@@ -51,6 +51,7 @@ import { createIvrMatcher } from '../../io/ivr/matcher.js';
 import type { IIntentClassifier } from '../../io/ivr/types.js';
 import type { GatherIo } from '../../io/ivr/runGather.js';
 import type { ILogger } from '../../core/logging/ILogger.js';
+import { ownValue } from '../../core/utils/propertyPath.js';
 import { TERMINAL_CALL_STATES, type CallState } from '../../io/channels/telephony/types.js';
 
 /** The silence a `silence-timeout` node waits through, in milliseconds, when it sets no `silenceTimeoutMs`. */
@@ -492,7 +493,7 @@ export class VoiceNodeExecutor {
     // graph was suspended/restored, the prior turn count is in the checkpoint.
     // This lets the turn counter continue from where it left off rather than
     // resetting to zero, which would cause premature exits on maxTurns.
-    const checkpoint = (state as any)?.scratch?.[node.id] as VoiceNodeCheckpoint | undefined;
+    const checkpoint = (scratch && ownValue(scratch, node.id)) as VoiceNodeCheckpoint | undefined;
     const initialTurnCount = checkpoint?.turnIndex ?? 0;
 
     // Signal that the voice session is now active for this node.

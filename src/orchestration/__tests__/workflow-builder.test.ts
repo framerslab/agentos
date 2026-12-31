@@ -91,7 +91,7 @@ describe('workflow() DSL', () => {
         ],
         {
           strategy: 'all',
-          merge: { 'scratch.results': 'concat' },
+          merge: { 'scratch.results': 'concat', ['__proto__']: 'last' },
         },
       )
       .compile();
@@ -103,6 +103,7 @@ describe('workflow() DSL', () => {
 
     // Reducers should include the merge field from join config.
     expect(ir.reducers['scratch.results']).toBe('concat');
+    expect(Object.entries(ir.reducers)).toContainEqual(['__proto__', 'last']);
   });
 
   // ── Test 4 ────────────────────────────────────────────────────────────────

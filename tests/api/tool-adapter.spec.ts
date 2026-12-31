@@ -149,6 +149,15 @@ describe('adaptTools', () => {
     });
   });
 
+  it('preserves a tool named __proto__ when adapting and merging definitions', () => {
+    const tools = adaptToolsToMap({ ['__proto__']: { description: 'Read a draft' } });
+    expect(Object.keys(tools)).toEqual(['__proto__']);
+    const merged = mergeAdaptableTools(tools, { ['__proto__']: { description: 'Read a note' } });
+    expect(Object.keys(merged!)).toEqual(['__proto__']);
+    expect(merged!['__proto__'].description).toBe('Read a note');
+    expect(Object.getPrototypeOf(merged!)).toBe(Object.prototype);
+  });
+
   it('merges adaptable tool inputs with later inputs winning by name', () => {
     const merged = mergeAdaptableTools(
       new Map([

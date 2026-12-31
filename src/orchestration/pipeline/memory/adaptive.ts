@@ -36,6 +36,7 @@
  */
 
 import { MemoryRouter, type MemoryRouterOptions } from './MemoryRouter.js';
+import { setOwn } from '../../../core/utils/propertyPath.js';
 import {
   PRESET_TABLES,
   type MemoryBackendId,
@@ -145,31 +146,36 @@ export interface AdaptiveMemoryRouterOptions
 export function aggregateCalibration(
   samples: readonly CalibrationSample[],
 ): AggregatedCalibration {
-  const acc: Record<string, Record<string, { n: number; sumCost: number; sumCorrect: number }>> = {};
+  type Totals = { n: number; sumCost: number; sumCorrect: number };
+  const acc = new Map<MemoryQueryCategory, Map<MemoryBackendId, Totals>>();
 
   for (const s of samples) {
-    if (!acc[s.category]) acc[s.category] = {};
-    if (!acc[s.category]![s.backend]) {
-      acc[s.category]![s.backend] = { n: 0, sumCost: 0, sumCorrect: 0 };
+    let backends = acc.get(s.category);
+    if (!backends) {
+      backends = new Map();
+      acc.set(s.category, backends);
     }
-    const cell = acc[s.category]![s.backend]!;
+    let cell = backends.get(s.backend);
+    if (!cell) {
+      cell = { n: 0, sumCost: 0, sumCorrect: 0 };
+      backends.set(s.backend, cell);
+    }
     cell.n += 1;
     cell.sumCost += s.costUsd;
     cell.sumCorrect += s.correct;
   }
 
   const out: AggregatedCalibration = {};
-  for (const cat of Object.keys(acc) as MemoryQueryCategory[]) {
-    out[cat] = {};
-    const inner = out[cat]!;
-    for (const backend of Object.keys(acc[cat]!) as MemoryBackendId[]) {
-      const cell = acc[cat]![backend]!;
-      inner[backend] = {
+  for (const [category, backends] of acc) {
+    const cells: Partial<Record<MemoryBackendId, CalibrationCell>> = {};
+    for (const [backend, cell] of backends) {
+      setOwn(cells, backend, {
         n: cell.n,
         meanCost: cell.sumCost / cell.n,
         meanAccuracy: cell.sumCorrect / cell.n,
-      };
+      });
     }
+    setOwn(out, category, cells);
   }
   return out;
 }

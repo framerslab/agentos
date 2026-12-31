@@ -21,6 +21,7 @@ import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { retryLostCreate } from '../../cognition/memory/retrieval/store/migrations/lost-create.js';
 import type { GraphState } from '../ir/types.js';
 import type { Checkpoint, CheckpointMetadata, ICheckpointStore } from './ICheckpointStore.js';
+import { patchCheckpointState } from './patchState.js';
 
 /** The table's name when `tablePrefix` is left out. */
 const DEFAULT_TABLE_PREFIX = 'agentos_checkpoints';
@@ -345,21 +346,7 @@ export class SqlCheckpointStore implements ICheckpointStore {
     forked.id = crypto.randomUUID();
     forked.timestamp = Date.now();
 
-    // Each partition is merged independently, as InMemoryCheckpointStore merges it.
-    if (patchState !== undefined) {
-      if (patchState.input !== undefined) {
-        Object.assign(forked.state.input as object, patchState.input);
-      }
-      if (patchState.scratch !== undefined) {
-        Object.assign(forked.state.scratch as object, patchState.scratch);
-      }
-      if (patchState.artifacts !== undefined) {
-        Object.assign(forked.state.artifacts as object, patchState.artifacts);
-      }
-      if (patchState.diagnostics !== undefined) {
-        Object.assign(forked.state.diagnostics, patchState.diagnostics);
-      }
-    }
+    if (patchState !== undefined) patchCheckpointState(forked.state, patchState);
 
     await this.write(forked, checkpointId);
     return forked.runId;
