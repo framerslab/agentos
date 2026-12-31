@@ -182,7 +182,27 @@ describe('ExtensionManager', () => {
 
     it('should do nothing without manifest', async () => {
       const mgr = new ExtensionManager();
-      await mgr.loadManifest(); // Should not throw
+      expect(await mgr.loadManifest()).toEqual([]);
+    });
+
+    it('returns one result per entry in order, including failures and skips', async () => {
+      const error = new Error('factory failed');
+      const entry = { identifier: 'clock', factory: () => createTestPack('clock') };
+      const mgr = new ExtensionManager({ manifest: { packs: [
+        { ...entry, enabled: false },
+        { identifier: 'missing', module: '' },
+        { identifier: 'broken', required: true, factory: () => { throw error; } },
+        entry,
+        entry,
+      ] } });
+
+      expect(await mgr.loadManifest()).toMatchObject([
+        { loaded: false, reason: 'disabled' },
+        { loaded: false, reason: 'unresolved', sourceName: 'missing', required: false },
+        { loaded: false, reason: 'failed', sourceName: 'broken', required: true, error },
+        { loaded: true, pack: { name: 'clock' } },
+        { loaded: false, reason: 'already_loaded' },
+      ]);
     });
 
     it('should skip null packs from resolvePack', async () => {
@@ -592,6 +612,116 @@ describe('ExtensionManager', () => {
   });
 
   describe('descriptor registration', () => {
+    it('removes earlier descriptors and the one that threw, even if cleanup also throws', async () => {
+      const error = new Error('activation failed');
+      const onDeactivate = vi.fn();
+      const pack = createTestPack('broken', [
+        { ...createTestDescriptor('first'), onDeactivate },
+        { ...createTestDescriptor('guard', 'guardrail'), onDeactivate: () => { throw new Error('cleanup'); } },
+        { ...createTestDescriptor('last'), onActivate: async () => { throw error; } },
+      ]);
+
+      await expect(manager.loadPackFromFactory(pack)).rejects.toBe(error);
+      expect(manager.listLoadedPacks()).toEqual([]);
+      expect(onDeactivate).toHaveBeenCalledTimes(1);
+      for (const { kind, id } of pack.descriptors) {
+        expect(manager.getRegistry(kind).getActive(id)).toBeUndefined();
+        expect(manager.getRegistry(kind).listHistory(id)).toEqual([]);
+      }
+    });
+
+    it.each([10, -10])('removes only the pii entry from the failed pack at priority %i', async (priority) => {
+      const onActivate = vi.fn();
+      const onDeactivate = vi.fn();
+      const guard = { ...createTestDescriptor('pii', 'guardrail'), onActivate, onDeactivate };
+      await manager.loadPackFromFactory(createTestPack('original', [guard]));
+      const registry = manager.getRegistry('guardrail');
+      const original = registry.getActive('pii');
+
+      const replacement = { ...createTestDescriptor('pii', 'guardrail'), priority };
+      const broken = { ...createTestDescriptor('broken'), onActivate: () => { throw new Error('failed'); } };
+      await expect(manager.loadPackFromFactory(createTestPack('other', [replacement, broken]))).rejects.toThrow('failed');
+
+      expect(registry.getActive('pii')).toBe(original);
+      expect(registry.listHistory('pii')).toEqual([original]);
+      expect(onDeactivate).toHaveBeenCalledTimes(priority > 0 ? 1 : 0);
+      expect(onActivate).toHaveBeenCalledTimes(priority > 0 ? 2 : 1);
+    });
+
+    it('reactivates the previous guard when its replacement itself fails to activate', async () => {
+      const onActivate = vi.fn();
+      const guard = { ...createTestDescriptor('pii', 'guardrail'), onActivate };
+      await manager.loadPackFromFactory(createTestPack('original', [guard]));
+      const replacement = {
+        ...createTestDescriptor('pii', 'guardrail'),
+        priority: 10,
+        onActivate: () => { throw new Error('replacement failed'); },
+      };
+      await expect(manager.loadPackFromFactory(createTestPack('other', [replacement]))).rejects.toThrow('replacement failed');
+
+      const registry = manager.getRegistry('guardrail');
+      expect(registry.listHistory('pii')).toHaveLength(1);
+      expect(registry.getActive('pii')?.payload).toBe(guard.payload);
+      expect(onActivate).toHaveBeenCalledTimes(2);
+    });
+
+    it('tells listeners that a rolled back descriptor left, and which one holds the id again', async () => {
+      const original = createTestDescriptor('report', 'workflow');
+      await manager.loadPackFromFactory(createTestPack('original', [original]));
+      const told: Array<[string, unknown]> = [];
+      manager.on((event) => {
+        if ('descriptor' in event) told.push([event.type, event.descriptor.payload]);
+      });
+      const replacement = createTestDescriptor('report', 'workflow');
+      const broken = { ...createTestDescriptor('broken'), onActivate: () => { throw new Error('failed'); } };
+
+      await expect(manager.loadPackFromFactory(createTestPack('other', [replacement, broken]))).rejects.toThrow('failed');
+
+      expect(told).toEqual([
+        ['descriptor:activated', replacement.payload],
+        ['descriptor:deactivated', replacement.payload],
+        ['descriptor:activated', original.payload],
+      ]);
+    });
+
+    it('does not announce a removed descriptor that only keeps the id until another pack has started', async () => {
+      let started!: () => void;
+      const starting = new Promise<void>((resolve) => { started = resolve; });
+      let fail!: () => void;
+      const failing = new Promise<void>((_resolve, reject) => { fail = () => reject(new Error('failed')); });
+      const told: Array<[string, unknown]> = [];
+      manager.on((event) => {
+        if ('descriptor' in event && event.descriptor.id === 'report') told.push([event.type, event.descriptor.payload]);
+      });
+      const first = createTestDescriptor('report', 'workflow');
+      const second = { ...createTestDescriptor('report', 'workflow'), onActivate: () => starting };
+
+      const broken = manager.loadPackFromFactory(createTestPack('one', [first, { ...createTestDescriptor('last'), onActivate: () => failing }]));
+      await vi.waitFor(() => expect(told).toHaveLength(1));
+      const other = manager.loadPackFromFactory(createTestPack('two', [second]));
+      fail();
+      await expect(broken).rejects.toThrow('failed');
+      started();
+      await other;
+
+      expect(told).toEqual([
+        ['descriptor:activated', first.payload],
+        ['descriptor:deactivated', first.payload],
+        ['descriptor:activated', second.payload],
+      ]);
+    });
+
+    it('does not list a guard that failed to come back after its replacement failed', async () => {
+      const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('did not come back'));
+      await manager.loadPackFromFactory(createTestPack('original', [{ ...createTestDescriptor('pii', 'guardrail'), onActivate }]));
+      const replacement = { ...createTestDescriptor('pii', 'guardrail'), onActivate: () => { throw new Error('replacement failed'); } };
+
+      await expect(manager.loadPackFromFactory(createTestPack('other', [replacement]))).rejects.toThrow('replacement failed');
+
+      expect(onActivate).toHaveBeenCalledTimes(2);
+      expect(manager.getRegistry('guardrail').listActive()).toEqual([]);
+    });
+
     it('should use descriptor source if provided', async () => {
       const pack: ExtensionPack = {
         name: 'source-pack',

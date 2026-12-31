@@ -25,7 +25,7 @@ import {
   type ToolResultChunkPayload,
 } from '../../cognition/substrate/IGMI.js';
 import { addModelUsage, extractTextFromContent, type GenerateTextOptions, type GenerateTextResult, type MessageContent, type TokenUsage } from '../generateText.js';
-import { normalizeStreamFinishReason, type StreamTextResult } from '../streamText.js';
+import type { StreamTextResult } from '../streamText.js';
 import { ObjectGenerationError } from '../generateObject.js';
 import { GuardrailStopError } from '../errors.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
@@ -42,7 +42,7 @@ import type { LateAttemptUsage } from './completionGateway.js';
 import { costOfUsageUSD, type SpendBudget } from './spendBudget.js';
 import type { ApprovalGateFn } from './approval-gate.js';
 import type { AgencyLaunchFrame, ToolCallHook } from './agencyLaunch/types.js';
-import { GmiTurnFolder, streamFromGmiTurn } from './gmiResults.js';
+import { gmiStepFinishReason, GmiTurnFolder, streamFromGmiTurn } from './gmiResults.js';
 import { stepToTranscript, transcriptToConversation } from './gmiTranscript.js';
 import { observeWithoutWaiting } from './memoryObserveFailures.js';
 import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryShownItem, type MemoryWriteEntry, type MemoryWriteRecord } from './memoryWriteRecord.js';
@@ -498,7 +498,9 @@ interface MeteredCall {
   usage: unknown;
   /** The gateway hop that served the call; 0 or undefined for the primary. */
   hop: number | undefined;
-  finishReason: string;
+  finishReason: GenerateTextResult['finishReason'];
+  /** The model declined the request with a refusal message. */
+  refused?: true;
   /** When the call started, in epoch milliseconds. */
   startedAt: number;
 }
@@ -523,6 +525,7 @@ function meterCall(ledger: AgentOSUsageLedgerOptions | undefined, surface: GmiTu
     usage: { ...usage },
     ...(call.hop ? { fallbackDepth: call.hop } : {}),
     finishReason: call.finishReason,
+    ...(call.refused ? { refused: true as const } : {}),
     surface,
     durationMs: Date.now() - call.startedAt,
   }, account);
@@ -1170,8 +1173,8 @@ export async function* runGmiTurn(
                 modelId: step.modelId,
                 usage: step.usage,
                 hop: step.hop,
-                // A schema answer is the step's reply, whatever stop reason carried it.
-                finishReason: step.structuredOutput !== undefined ? 'stop' : normalizeStreamFinishReason(step.finishReason),
+                finishReason: gmiStepFinishReason(step, completedStepCalls.length > 0),
+                refused: step.refused,
                 startedAt: callStartedAt,
               }, usageAccount),
             );
@@ -1554,7 +1557,7 @@ export async function sendGmiTurn(
           maxRetries: maxRetries ?? 0,
           check: (reply) => {
             const maxTokens = turn.options?.maxTokens;
-            const cutOff = normalizeStreamFinishReason(reply.steps.at(-1)?.finishReason ?? null) === 'length';
+            const cutOff = gmiStepFinishReason(reply.steps.at(-1)) === 'length';
             try {
               object = parseStructured(reply, schema, cutOff, typeof maxTokens === 'number' ? maxTokens : undefined);
               return undefined;

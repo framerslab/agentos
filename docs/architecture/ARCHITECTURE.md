@@ -306,6 +306,8 @@ export function createMyExtensionPack(): ExtensionPack {
 
 Packs are loaded by including them in the `extensionManifest` passed to `AgentOS.create()` (`{ packs: [{ factory: () => createMyExtensionPack() }] }`, or a `package` or `module` entry), or by using the schema-on-demand meta-tools (`extensions_list`, `extensions_enable`) at runtime.
 
+AgentOS logs an error for each pack it cannot load. Set [`required: true`](../extensions/TOOL_CALLING_AND_LOADING.md#pack-resolution-modes) on a manifest entry to stop startup if that pack fails.
+
 ### Descriptor Kinds
 
 Every descriptor carries an `id`, a `kind` and a `payload`, plus optional `priority`, `enableByDefault`, `requiredSecrets` and lifecycle hooks ([`ExtensionDescriptor`](https://github.com/framerslab/agentos/blob/master/src/extensions/types.ts)).

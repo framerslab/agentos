@@ -129,7 +129,7 @@ describe('a listed tool waits for the handler', () => {
     const messages = chatBodies()[1].messages as Json[];
     const last = messages[messages.length - 1];
     expect(last.content).toContain('<tool_response>');
-    expect(last.content).toContain('skipped');
+    expect(last.content).toContain('Skipped: ');
   });
 
   it('a handler that throws: the tool never runs; the call rejects with that error after the run is billed', async () => {

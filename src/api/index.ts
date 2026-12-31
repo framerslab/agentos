@@ -24,6 +24,7 @@ export {
   buildPolicyAwareFallbackChain,
   type GenerateTextOptions,
   type GenerateTextResult,
+  type FinishReason,
   type FallbackProviderEntry,
   type HostLLMPolicy,
   type Message,

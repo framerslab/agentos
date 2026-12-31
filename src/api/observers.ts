@@ -34,7 +34,7 @@
  *
  * @module agentos/api/observers
  */
-import type { TokenUsage } from './generateText.js';
+import type { FinishReason, TokenUsage } from './generateText.js';
 import type { SpendBudget } from './runtime/spendBudget.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 import { isContentSafeTelemetryEnabled } from '../core/logging/contentSafeTelemetry.js';
@@ -65,28 +65,23 @@ export interface LlmUsageEvent {
    */
   source?: string;
   /**
-   * Set (>= 1) when this event was served by a provider-fallback leg
-   * rather than the requested primary; the value is the hop number.
-   * Absent on primary-served calls. Lets hosts tell a leg row from a
-   * primary row instead of inferring it from paired token counts —
-   * during the 2026-07-20..26 quota outage every diverted call was
-   * indistinguishable from primary traffic in cost telemetry.
+   * Depth of this fallback attempt, starting at 1. Absent on the primary.
+   * Two attempts at the same depth can have separate usage events.
    */
   fallbackDepth?: number;
   /**
-   * Mirrors the `finishReason` on the GenerateText result so observers
-   * can distinguish a clean stop from a token-cap truncation.
+   * The text result's reason. A filter gives `content_filter` even when
+   * the model sent no refusal message. A billed failure gives `error`.
    */
-  finishReason?: string;
+  finishReason?: FinishReason;
   /**
-   * True when the model refused the request with a refusal message (OpenAI's refusal), the result's `refusal` being
-   * set. `finishReason` is the reason that result reports: `'stop'`, or `'length'` when the output cap cut the message
-   * off. Absent on a call the model did not refuse, and on a `streamText` call whose model stream ended on an error
-   * or an abort. With `guards` set, the output guards judge the refusal message before the event fires: when they
-   * block it, the call rejects (in `streamText`, ends on an `error` part) and the event says `refused: true` beside
-   * `finishReason: 'error'`, the one event with both, and the root span has `agentos.api.guard_blocked`. A caller
-   * abort while they judge it reports `finishReason: 'error'` with no `refused` (and, in `streamText`, `aborted`).
-   * A reply that is not a refusal is reported as the model gave it, whatever the guards then decide.
+   * True when the model sent a refusal message. A whole message gives
+   * `stop`. A cap or filter can cut it short (`length` or `content_filter`).
+   * If output guards block the message, the event keeps `refused` and
+   * reports `error` (a session's event is written before its guards judge,
+   * and keeps the reason). The root span sets `agentos.api.guard_blocked`.
+   * A stream failure or an abort while guards judge the message omits
+   * `refused`. A caller abort also sets `aborted` on a stream.
    */
   refused?: true;
   /**
@@ -97,10 +92,10 @@ export interface LlmUsageEvent {
   aborted?: true;
   /**
    * True when `usage.completionTokens` holds an estimate rather than the provider's count
-   * (`usage.completionTokensEstimated`): a stream aborted before the provider sent its output count reports the
-   * characters it had streamed at four characters a token. Anthropic sends the output count only on its final
-   * `message_delta`, so an Anthropic stream aborted after `message_start` reports its input and cache counts exactly
-   * and its output this way. Absent when every count in `usage` is the provider's own.
+   * (`usage.completionTokensEstimated`): a stream that was cut or stopped before the provider sent its output count
+   * reports the characters it had streamed at four characters a token. Anthropic sends the output count only on its
+   * final `message_delta`, so an Anthropic answer that ends after `message_start` and before that reports its input and
+   * cache counts exactly and its output this way. Absent when every count in `usage` is the provider's own.
    */
   usageEstimated?: true;
   /**
@@ -116,29 +111,19 @@ export interface LlmUsageEvent {
     | 'embedText'
     | 'generateImage';
   /**
-   * Wall-clock duration of the whole call in milliseconds, measured from
-   * surface entry (post-option parse, pre-routing) to the moment the
-   * observer fires. For streaming surfaces this spans the full stream —
-   * first byte through final chunk — not just time-to-first-token.
-   *
-   * Fallback semantics: on a provider-fallback, `generateText` fires ONE
-   * event (from the winning hop) whose `durationMs` is threaded to span the
-   * whole call — failed primary attempts included — so a slow fallback turn
-   * reads as slow. `streamText` instead fires one event per hop: the inner
-   * hop event times that hop, and an aggregate outer event times the whole
-   * call. Either way `durationMs` is never less than the time the caller
-   * actually waited on the event that carries the final result.
-   *
-   * Optional so hosts tolerate events from older agentos versions.
+   * Milliseconds from the start of the call to this event. For `generateText`
+   * and `streamText`, the serving attempt includes time spent on earlier
+   * attempts. A billed failure can have its own event with the same start.
+   * Use the serving event for latency. Adding durations counts time twice.
+   * Input guards and the check of a finished reply run around the call and
+   * are not in it. The check of a refusal message is.
+   * A GMI session times each model call separately.
    */
   durationMs?: number;
   /**
-   * Time-to-first-part for streaming surfaces, in milliseconds: surface
-   * entry to the first StreamPart yielded to the consumer (text or
-   * tool-call alike). Undefined on non-streaming surfaces and when the
-   * stream errored before producing any part. The latency triage
-   * counterpart to `durationMs` — a high ttfb with a short remainder
-   * points at routing/prefill; the inverse points at generation length.
+   * Milliseconds from the same start as `durationMs` to the first part
+   * `streamText` yields, including a tool call. This includes the wait for
+   * failed providers. Absent for calls or attempts that yield no part.
    */
   ttfbMs?: number;
   /**
@@ -305,7 +290,13 @@ export function fireLlmUsageObserver(event: LlmUsageEvent, account?: LlmUsageAcc
   if (!cb) return;
   try {
     const accountId = event.accountId === undefined && account ? accountIdOfEvent(event, account) : undefined;
-    const result = cb(accountId === undefined ? event : { ...event, accountId });
+    // Whoever fires it, an event says when a count in it is an estimate.
+    const estimated = event.usageEstimated === undefined && event.usage?.completionTokensEstimated === true;
+    const result = cb(accountId === undefined && !estimated ? event : {
+      ...event,
+      ...(accountId !== undefined ? { accountId } : {}),
+      ...(estimated ? { usageEstimated: true as const } : {}),
+    });
     if (result && typeof (result as Promise<void>).then === 'function') {
       void (result as Promise<void>).catch((err) => {
         // eslint-disable-next-line no-console

@@ -188,6 +188,84 @@ describe('ExtensionRegistry', () => {
       expect(onActivate1).toHaveBeenCalled();
     });
 
+    it('leaves the id with the outgoing descriptor until its onDeactivate has returned', async () => {
+      let finish!: () => void;
+      const held = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      await registry.register(createTestDescriptor('test-tool', undefined, { onDeactivate: () => held }));
+
+      const removal = registry.unregister('test-tool');
+      expect(registry.getActive('test-tool')).toBeDefined();
+      expect(await registry.unregister('test-tool')).toBe(false);
+      finish();
+
+      expect(await removal).toBe(true);
+      expect(registry.getActive('test-tool')).toBeUndefined();
+    });
+
+    it('passes over an earlier descriptor whose onActivate throws, and holds the id with the one below it', async () => {
+      const error = new Error('did not come back');
+      const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
+      const first = createTestDescriptor('test-tool');
+      await registry.register(first);
+      await registry.register(createTestDescriptor('test-tool', undefined, { onActivate }));
+      await registry.register(createTestDescriptor('test-tool'));
+
+      await expect(registry.unregister('test-tool')).rejects.toBe(error);
+
+      expect(registry.getActive('test-tool')?.payload).toBe(first.payload);
+      expect(registry.listHistory('test-tool')).toHaveLength(1);
+    });
+
+    it('leaves a registration that is still starting to settle the id itself', async () => {
+      const gate = () => {
+        let open!: () => void;
+        const opened = new Promise<void>((resolve) => { open = resolve; });
+        return { open, opened };
+      };
+      const stop = gate();
+      const start = gate();
+      const onDeactivate = vi.fn().mockReturnValueOnce(stop.opened).mockResolvedValue(undefined);
+      await registry.register(createTestDescriptor('test-tool', undefined, { onDeactivate }));
+      const onActivate = vi.fn().mockReturnValue(start.opened);
+      const newer = createTestDescriptor('test-tool', undefined, { onActivate });
+
+      const removal = registry.unregister('test-tool');
+      const registration = registry.register(newer);
+      await vi.waitFor(() => expect(onActivate).toHaveBeenCalledTimes(1));
+      stop.open();
+      expect(await removal).toBe(true);
+      start.open();
+      await registration;
+
+      expect(onActivate).toHaveBeenCalledTimes(1);
+      expect(registry.getActive('test-tool')?.payload).toBe(newer.payload);
+      expect(await registry.unregister('test-tool')).toBe(true);
+      expect(registry.listHistory('test-tool')).toEqual([]);
+    });
+
+    it('gives the id to nobody who was removed while it came back', async () => {
+      let comeBack!: () => void;
+      const held = new Promise<void>((resolve) => {
+        comeBack = resolve;
+      });
+      const first = createTestDescriptor('test-tool');
+      await registry.register(first);
+      const onActivate = vi.fn().mockResolvedValueOnce(undefined).mockReturnValueOnce(held);
+      const undoSecond = await registry.registerWithUndo(createTestDescriptor('test-tool', undefined, { onActivate }));
+      await registry.register(createTestDescriptor('test-tool'));
+
+      const removal = registry.unregister('test-tool');
+      await vi.waitFor(() => expect(onActivate).toHaveBeenCalledTimes(2));
+      const second = undoSecond();
+      comeBack();
+      await Promise.all([removal, second]);
+
+      expect(registry.getActive('test-tool')?.payload).toBe(first.payload);
+      expect(registry.listHistory('test-tool')).toHaveLength(1);
+    });
+
     it('should delete stack when last descriptor is unregistered', async () => {
       const descriptor = createTestDescriptor('test-tool');
       await registry.register(descriptor);
@@ -303,6 +381,30 @@ describe('ExtensionRegistry', () => {
       expect(registry.listActive()).toEqual([]);
       expect(registry.getActive('tool1')).toBeUndefined();
       expect(registry.getActive('tool2')).toBeUndefined();
+    });
+
+    it('stops what a hook registers meanwhile, too', async () => {
+      const onDeactivate = vi.fn();
+      await registry.register(createTestDescriptor('first', undefined, {
+        onDeactivate: () => registry.register(createTestDescriptor('late', undefined, { onDeactivate })),
+      }));
+
+      await registry.clear();
+
+      expect(onDeactivate).toHaveBeenCalledTimes(1);
+      expect(registry.listActive()).toEqual([]);
+    });
+
+    it('runs every onDeactivate when one of them throws, and throws the first failure', async () => {
+      const error = new Error('did not close');
+      const onDeactivate = vi.fn();
+      await registry.register(createTestDescriptor('first', undefined, { onDeactivate: async () => { throw error; } }));
+      await registry.register(createTestDescriptor('second', undefined, { onDeactivate }));
+
+      await expect(registry.clear()).rejects.toBe(error);
+
+      expect(onDeactivate).toHaveBeenCalledTimes(1);
+      expect(registry.listActive()).toEqual([]);
     });
 
     it('should call onDeactivate for all descriptors', async () => {
