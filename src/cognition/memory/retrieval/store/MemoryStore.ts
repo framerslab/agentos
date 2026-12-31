@@ -2521,7 +2521,22 @@ export class MemoryStore {
       }
     }
     if (!embedding && !this.brain) {
-      if (typeof this.config.vectorStore.patchPassages === 'function') {
+      let storedContentMatches = true;
+      if (typeof this.config.vectorStore.fetchByIds === 'function') {
+        try {
+          const currentDocs = await this.config.vectorStore.fetchByIds(collection, [trace.id], {
+            includeMetadata: false,
+            includeTextContent: true,
+          });
+          if (isCanceledOrDeleted()) return;
+          const currentDoc = currentDocs.find((d) => d.id === trace.id);
+          storedContentMatches =
+            currentDoc !== undefined && currentDoc.textContent === trace.content;
+        } catch {
+          storedContentMatches = false;
+        }
+      }
+      if (storedContentMatches && typeof this.config.vectorStore.patchPassages === 'function') {
         try {
           if (isCanceledOrDeleted()) return;
           const patched = await this.config.vectorStore.patchPassages(collection, [
@@ -2536,7 +2551,11 @@ export class MemoryStore {
           // Fall through to vector lookup / embed + upsert.
         }
       }
-      if (typeof this.config.vectorStore.fetchVectors === 'function') {
+      if (
+        !embedding &&
+        storedContentMatches &&
+        typeof this.config.vectorStore.fetchVectors === 'function'
+      ) {
         try {
           const fetched = await this.config.vectorStore.fetchVectors(collection, [trace.id], {});
           if (isCanceledOrDeleted()) return;
@@ -3245,7 +3264,6 @@ export class MemoryStore {
       docs: readonly RetrievedVectorDocument[],
       scope: MemoryScope,
       scopeId: string,
-      hydratedWithoutVector: Map<string, MemoryTrace>,
     ): void => {
       for (const doc of docs) {
         if (!remaining.has(doc.id)) continue;
@@ -3281,12 +3299,12 @@ export class MemoryStore {
         const live = served(doc.id);
         if (live) {
           traces.set(doc.id, live);
-          if (live === hydrated && !this.embeddingCache.has(doc.id)) {
-            if (isUsableEmbedding(doc.embedding)) {
-              this.embeddingCache.set(doc.id, [...doc.embedding]);
-            } else {
-              hydratedWithoutVector.set(doc.id, hydrated);
-            }
+          if (
+            live === hydrated &&
+            !this.embeddingCache.has(doc.id) &&
+            isUsableEmbedding(doc.embedding)
+          ) {
+            this.embeddingCache.set(doc.id, [...doc.embedding]);
           }
         }
         remaining.delete(doc.id);
@@ -3309,46 +3327,12 @@ export class MemoryStore {
       if (exists === false) continue;
 
       try {
-        const hydratedWithoutVector = new Map<string, MemoryTrace>();
         if (typeof vectorStore.fetchByIds === 'function') {
           const docs = await vectorStore.fetchByIds(collection, [...remaining], {
             includeMetadata: true,
             includeTextContent: true,
           });
-          ingestVectorDocs(docs, scope, scopeId, hydratedWithoutVector);
-          if (hydratedWithoutVector.size > 0 && typeof vectorStore.fetchVectors === 'function') {
-            try {
-              const storedVectors = await vectorStore.fetchVectors(
-                collection,
-                [...hydratedWithoutVector.keys()],
-                {},
-              );
-              for (const entry of storedVectors) {
-                const expectedTrace = hydratedWithoutVector.get(entry.id);
-                const meta = isJsonObject(entry.metadata) ? entry.metadata : undefined;
-                const versionMatches =
-                  (!meta ||
-                    ((meta.createdAt === undefined ||
-                      Number(meta.createdAt) === expectedTrace?.createdAt) &&
-                      (meta.type === undefined || meta.type === expectedTrace?.type)));
-                if (
-                  expectedTrace &&
-                  versionMatches &&
-                  this.traceCache.get(entry.id) === expectedTrace &&
-                  expectedTrace.isActive &&
-                  !this.embeddingCache.has(entry.id) &&
-                  isUsableEmbedding(entry.embedding) &&
-                  !this.tombstonedTraceIds.has(entry.id) &&
-                  !isTraceDeletePending(namespace, entry.id) &&
-                  !hasDeletedTrace(namespace, entry.id)
-                ) {
-                  this.embeddingCache.set(entry.id, [...entry.embedding]);
-                }
-              }
-            } catch {
-              // Best-effort cold vector hydration.
-            }
-          }
+          ingestVectorDocs(docs, scope, scopeId);
         } else if (typeof vectorStore.scanByMetadata === 'function') {
           const cursors = new Set<string>();
           let cursor: string | undefined;
@@ -3360,7 +3344,7 @@ export class MemoryStore {
               includeTextContent: true,
               ...(cursor !== undefined ? { cursor } : {}),
             });
-            ingestVectorDocs(scanned.documents, scope, scopeId, hydratedWithoutVector);
+            ingestVectorDocs(scanned.documents, scope, scopeId);
             if (
               scanned.nextCursor === undefined ||
               scanned.documents.length === 0 ||
@@ -3378,7 +3362,7 @@ export class MemoryStore {
             includeMetadata: true,
             includeTextContent: true,
           });
-          ingestVectorDocs(queried.documents, scope, scopeId, hydratedWithoutVector);
+          ingestVectorDocs(queried.documents, scope, scopeId);
         }
       } catch {
         if (exists === true) {

@@ -2151,6 +2151,98 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       )?.exchange?.nextTraceId,
     ).toBe('cold-next-2');
 
+    // Cold `loadTracesForRecall` via `fetchByIds` never calls `fetchVectors` unlocked, and `refreshVectorMetadataBestEffort` re-embeds when stored vector text diverged
+    const fetchVectorsSpy = vi.spyOn(coldVecVs, 'fetchVectors');
+    const coldReader3 = new MemoryStore({
+      vectorStore: coldVecVs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'coldlink',
+    });
+    await coldReader3.loadTracesForRecall(['cold-prev-1'], {
+      scopes: [{ scope: 'user', scopeId: 'u-cold' }],
+    });
+    expect(fetchVectorsSpy).not.toHaveBeenCalled();
+
+    // Simulate an uncached direct vector replacement with new text + new vector, then link on coldReader3's cached trace:
+    await coldVecVs.upsert('coldlink_user_u-cold', [
+      {
+        id: 'cold-prev-1',
+        textContent: 'Diverged replacement words from partial write.',
+        embedding: [0, 1, 0, 0],
+        metadata: { type: 'episodic', scope: 'user', scopeId: 'u-cold', createdAt: 14_000, isActive: 1 },
+      },
+    ]);
+    await coldReader3.linkNextExchangeTrace('cold-prev-1', 'cold-next-3', {
+      scope: 'user',
+      scopeId: 'u-cold',
+      turnUserId: null,
+      episodeGroupId: 'ep-cold',
+      filingSubject: null,
+    });
+    expect(fetchVectorsSpy).not.toHaveBeenCalled();
+    const afterDivergedDocs = await coldVecVs.fetchByIds('coldlink_user_u-cold', ['cold-prev-1'], {
+      includeMetadata: true,
+      includeTextContent: true,
+    });
+    expect(afterDivergedDocs[0]?.textContent).toBe('Cold vector turn 1.');
+    fetchVectorsSpy.mockRestore();
+
+    // `scrubDeletedSupersessionLocally` reconciles both SQL-scrubbed cached survivors (written via sibling store) and uncached cold Brain survivors
+    const scrubLoser = mkScoredTrace('lnorm-scrub-loser', 0.7, 'Deprecated secret token alpha.', {
+      type: 'semantic',
+      scope: 'user',
+      scopeId: 'u-scrub',
+      createdAt: 15_000,
+      updatedAt: 15_000,
+    });
+    const scrubCachedWinner = mkScoredTrace('lnorm-scrub-cached-win', 0.86, 'Active rotated token beta.', {
+      type: 'semantic',
+      scope: 'user',
+      scopeId: 'u-scrub',
+      createdAt: 15_100,
+      updatedAt: 15_100,
+    });
+    const scrubColdWinner = mkScoredTrace('lnorm-scrub-cold-win', 0.88, 'Active backup token gamma.', {
+      type: 'semantic',
+      scope: 'user',
+      scopeId: 'u-scrub',
+      createdAt: 15_200,
+      updatedAt: 15_200,
+    });
+    await store.store(scrubLoser);
+    await store.store(scrubCachedWinner);
+    // `secondStore` writes `scrubColdWinner` (uncached in `store`) and applies supersession on both winners in SQL:
+    await secondStore.hydrateScope('user', 'u-scrub');
+    await secondStore.store(scrubColdWinner);
+    await secondStore.applySupersession(scrubCachedWinner.id, scrubLoser.id, {
+      traceId: scrubLoser.id,
+      factKey: 'auth:primary_token',
+      previousValue: 'Deprecated secret token alpha.',
+      currentValue: 'Active rotated token beta.',
+      previousTimestamp: scrubLoser.createdAt,
+      supersededAt: 15_300,
+    });
+    await secondStore.applySupersession(scrubColdWinner.id, scrubLoser.id, {
+      traceId: scrubLoser.id,
+      factKey: 'auth:backup_token',
+      previousValue: 'Deprecated secret token alpha.',
+      currentValue: 'Active backup token gamma.',
+      previousTimestamp: scrubLoser.createdAt,
+      supersededAt: 15_350,
+    });
+    expect(store.getTrace(scrubColdWinner.id)).toBeUndefined();
+    await store.softDelete(scrubLoser.id);
+    const scrubbedDocs = await vs.fetchByIds(
+      'lnorm_user_u-scrub',
+      [scrubCachedWinner.id, scrubColdWinner.id],
+      { includeMetadata: true, includeTextContent: true },
+    );
+    expect(scrubbedDocs).toHaveLength(2);
+    for (const doc of scrubbedDocs) {
+      expect(JSON.stringify(doc.metadata ?? {})).not.toContain('Deprecated secret token alpha.');
+    }
+
     // Post-`completeSideEffects` liveness recheck drops trace soft-deleted while `recordCoActivation` awaited
     recallMode = 'dense';
     deleteDuringCoActivation = true;
