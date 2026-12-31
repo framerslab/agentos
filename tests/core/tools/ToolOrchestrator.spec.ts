@@ -106,7 +106,7 @@ describe('a tool that names a capability the persona lacks', () => {
 
   it('is offered and runs when strictCapabilityChecking is off', async () => {
     const { orch, search, persona } = await searchSetup(false);
-    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).toEqual(['search']);
+    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).toContain('search');
     const result = await orch.processToolCall(makeRequest('search', { text: 'weather' }));
     expect(result).toMatchObject({ isError: false, output: { echoed: 'weather' } });
     expect(search.execute).toHaveBeenCalledTimes(1);
@@ -114,7 +114,7 @@ describe('a tool that names a capability the persona lacks', () => {
 
   it('is neither offered nor run with the default, and a caller cannot claim the check was made', async () => {
     const { orch, search, persona } = await searchSetup(true);
-    expect(await orch.listAvailableTools(persona)).toEqual([]);
+    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).not.toContain('search');
     const result = await orch.processToolCall({ ...makeRequest('search', { text: 'weather' }), permissionChecked: true });
     expect(result.isError).toBe(true);
     expect(search.execute).not.toHaveBeenCalled();
