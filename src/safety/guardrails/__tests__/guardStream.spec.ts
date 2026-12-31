@@ -310,6 +310,19 @@ describe.each([
     await expect(guard(source).next()).rejects.toThrow('source failed');
   });
 
+  it('ends when the source fires the signal itself and then waits', async () => {
+    const caller = new AbortController();
+    const source: AsyncIterable<string> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          caller.abort(new Error('stopped by the source'));
+          return new Promise<never>(() => undefined);
+        },
+      }),
+    };
+    await expect(guard(source, { signal: caller.signal }).next()).rejects.toThrow('stopped by the source');
+  });
+
   it('ends a web read that waits when the signal fires, and cancels the stream', async () => {
     const caller = new AbortController();
     let cancelled: unknown;

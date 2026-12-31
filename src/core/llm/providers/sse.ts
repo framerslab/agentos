@@ -156,8 +156,11 @@ export async function* readSse(
     return take();
   }
 
-  /** Take a line in, and give the payloads that end with it. A proxy may have indented it. */
-  function endOf(line: string, ending: string): string[] {
+  /**
+   * Take a line in, and give the payloads that end with it. A proxy may have indented it.
+   * @param blankFollows Whether the blank line behind it has come too: the event is given there, unread until then.
+   */
+  function endOf(line: string, ending: string, blankFollows = false): string[] {
     const field = line.trimStart();
     let value: string | undefined;
     if (field === 'data') value = '';
@@ -172,7 +175,8 @@ export async function* readSse(
     tail.length = 0;
     if (value.trim() === '[DONE]') return [...take(), value];
     // An object after a line that cannot be going on into it stands alone, for example after one a gateway cut short.
-    if (!expectsObject && isWholeObject(value)) return [...take(), value];
+    const alone = blankFollows && data.length === 0;
+    if (!alone && !expectsObject && isWholeObject(value)) return [...take(), value];
     data.push(value);
     if (value.trim()) expectsObject = /[[,:]$/.test(value.trimEnd());
     return [];
@@ -199,7 +203,8 @@ export async function* readSse(
         const part = text.slice(start, end);
         const line = pieces.length ? pieces.join('') + part : part;
         pieces.length = 0;
-        for (const payload of line ? endOf(line, text.slice(end, i + 1)) : endEvent()) {
+        const blankFollows = text[i + 1] === '\n' || text[i + 1] === '\r';
+        for (const payload of line ? endOf(line, text.slice(end, i + 1), blankFollows) : endEvent()) {
           yield payload;
           if (options.signal?.aborted) return;
         }
