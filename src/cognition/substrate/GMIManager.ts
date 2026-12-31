@@ -464,6 +464,11 @@ export class GMIManager {
                 return identifiers;
               }),
             );
+            // The runtime lists tools by name. Their registered definitions also carry the IDs.
+            for (const { name } of availableTools) {
+              const id = (await this.toolOrchestrator.getTool(name))?.id;
+              if (id) knownToolIds.add(id);
+            }
           } catch (toolListError) {
             console.warn(
               `GMIManager (ID: ${this.managerId}): Failed to enumerate registered tools for persona validation.`,

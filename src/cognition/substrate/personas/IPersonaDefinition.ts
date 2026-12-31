@@ -438,7 +438,11 @@ export interface IPersonaDefinition {
   /** Partial overrides merged onto global PromptEngine configuration for persona specialization. */
   promptEngineConfigOverrides?: Partial<PromptEngineConfig>;
 
-  /** Referenced tool identifiers persona is permitted to invoke. */
+  /**
+   * In the full runtime, a non-empty list limits the tools offered to this persona and the tools
+   * it may call, by ID or name. Include any runtime tools it needs. Listing `forge_tool` also
+   * permits forged tools. An empty or absent list imposes no limit. Other permissions still apply.
+   */
   toolIds?: string[];
   /** Abstract capability flags enabling conditional UI / workflow features (e.g., 'web_search'). */
   allowedCapabilities?: string[];

@@ -80,6 +80,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * @type {Readonly<Required<ToolPermissionManagerConfig>>}
    */
   private config!: Readonly<Required<ToolPermissionManagerConfig>>;
+  private readonly warnedPersonas = new Set<string>();
 
   /**
    * Optional authentication service instance. This service can be used for more complex
@@ -174,7 +175,8 @@ export class ToolPermissionManager implements IToolPermissionManager {
       strictCapabilityChecking: config.strictCapabilityChecking ?? true,
       toolToSubscriptionFeatures: config.toolToSubscriptionFeatures || {},
       logToolCalls: config.logToolCalls ?? false, // Default for logToolCalls
-      ...config, // Spread last to allow overrides from config object
+      ...config,
+      personaToolIds: config.personaToolIds ?? (() => undefined),
     });
 
     this.authService = authService;
@@ -380,6 +382,21 @@ export class ToolPermissionManager implements IToolPermissionManager {
     const { tool, personaId, personaCapabilities, userContext, gmiId } = context;
 
     const logPreamble = `ToolPermissionManager (ID: ${this.managerId}, GMI: ${gmiId || 'N/A'}, Persona: ${personaId}, User: ${userContext.userId}, Tool: ${tool.name} [ID: ${tool.id}])`;
+
+    const toolIds = this.config.personaToolIds(personaId);
+    if (
+      toolIds?.length &&
+      !toolIds.includes(tool.id) &&
+      !toolIds.includes(tool.name) &&
+      !('emergentMode' in tool && toolIds.includes('forge_tool'))
+    ) {
+      const reason = `Permission Denied: persona '${personaId}' may use only the tools its toolIds name, and '${tool.name}' is not among them.`;
+      if (!this.warnedPersonas.has(personaId)) {
+        this.warnedPersonas.add(personaId);
+        console.warn(`ToolPermissionManager (ID: ${this.managerId}): ${reason}`);
+      }
+      return { isAllowed: false, reason, details: { checkType: 'personaToolIds' } };
+    }
 
     if (this.config.strictCapabilityChecking) {
       if (!this.hasRequiredCapabilities(personaCapabilities, tool.requiredCapabilities)) {

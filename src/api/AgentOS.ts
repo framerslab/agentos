@@ -1340,7 +1340,11 @@ export class AgentOS implements IAgentOS {
       // Initialize Tool Permission Manager
       this.toolPermissionManager = new ToolPermissionManager();
       await this.toolPermissionManager.initialize(
-        this.config.toolPermissionManagerConfig,
+        {
+          ...this.config.toolPermissionManagerConfig,
+          personaToolIds: this.config.toolPermissionManagerConfig.personaToolIds ??
+            ((id) => this.gmiManager?.getPersonaDefinition(id)?.toolIds),
+        },
         this.authService,
         this.subscriptionService
       );
