@@ -169,7 +169,7 @@ guardrailNode(['pii-redaction', 'content-safety'], {
 
 ### subgraphNode
 
-Embeds a previously compiled [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts) as a single node. `inputMapping` keys are paths in the parent's `scratch` and its values are paths in the child's input; `outputMapping` keys are paths in the child's artifacts and its values are paths in the parent's `scratch`. Without `inputMapping` the child's input is `{}`. The child's artifacts are also the node's output.
+Embeds a previously compiled [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts) as a single node. `inputMapping` keys are paths in the parent's `scratch` and its values are paths in the child's input; `outputMapping` keys are paths in the child's artifacts and its values are paths in the parent's `scratch`. Without `inputMapping` the child's input is `{}`. A path reads own fields only, and the node fails when a path writes through a segment named `__proto__`, `prototype` or `constructor`. The child's artifacts are also the node's output.
 
 The node records the child graph's id. At run time the executor looks the child up with `deps.subgraphResolver(graphId)` and runs it on a runtime from `deps.createSubgraphRuntime`; without both, the node succeeds with the output `'subgraph-placeholder'`.
 

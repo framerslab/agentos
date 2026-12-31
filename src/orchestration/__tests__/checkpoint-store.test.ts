@@ -221,7 +221,7 @@ describe('InMemoryCheckpointStore', () => {
 
     const newRunId = await store.fork('cp-patch', {
       input: { prompt: 'patched' } as unknown,
-      scratch: { step: 99 } as unknown,
+      scratch: { step: 99, ['__proto__']: { label: 'literal' } } as unknown,
     } as never);
 
     const forked = await store.latest(newRunId);
@@ -230,8 +230,10 @@ describe('InMemoryCheckpointStore', () => {
     // Patched fields are updated.
     expect((forked!.state.input as Record<string, unknown>)['prompt']).toBe('patched');
     expect((forked!.state.scratch as Record<string, unknown>)['step']).toBe(99);
+    expect(Object.getOwnPropertyDescriptor(forked!.state.scratch, '__proto__')?.value).toEqual({ label: 'literal' });
+    expect((forked!.state.scratch as Record<string, unknown>).label).toBeUndefined();
 
-    // Unpatched sibling fields are preserved by Object.assign merge.
+    // Unpatched sibling fields are preserved by the merge.
     expect((forked!.state.input as Record<string, unknown>)['lang']).toBe('en');
     expect((forked!.state.scratch as Record<string, unknown>)['count']).toBe(5);
 

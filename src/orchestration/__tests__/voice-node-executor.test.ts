@@ -164,6 +164,8 @@ describe('VoiceNodeExecutor', () => {
     const executor = new VoiceNodeExecutor(vi.fn());
     const node = createVoiceNode({ maxTurns: 1 });
     const state = createState();
+    // Only a checkpoint stored directly on scratch can supply the starting turn.
+    Object.setPrototypeOf(state.scratch as object, { [node.id]: { turnIndex: 5 } });
     const session = ((state.scratch as any).voiceTransport)._voiceSession;
     setTimeout(() => session.emit('turn_complete', { transcript: 'Hi', reason: 'silence' }), 10);
 

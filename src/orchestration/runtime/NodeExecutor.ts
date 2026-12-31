@@ -15,6 +15,7 @@
 
 import type { GraphNode, GraphState, GraphCondition, CompiledExecutionGraph, JudgeNodeConfig } from '../ir/types.js';
 import { resolveJudgeLlm } from '../../core/llm/providers/judge-config.js';
+import { ownValue, resolvePathValue, setPathValue } from '../../core/utils/propertyPath.js';
 import type {
   GraphEvent,
   MissionExpansionTrigger,
@@ -827,10 +828,11 @@ export class NodeExecutor {
     try {
       // Build child input from parent scratch via inputMapping.
       const childInput: Record<string, unknown> = {};
-      if (config.inputMapping && state.scratch) {
+      const scratch = ownValue(state, 'scratch');
+      if (config.inputMapping && scratch) {
         for (const [parentPath, childPath] of Object.entries(config.inputMapping)) {
-          const val = this.resolvePathValue(state.scratch, parentPath);
-          this.setPathValue(childInput, childPath, val);
+          const val = resolvePathValue(scratch, parentPath.split('.'));
+          setPathValue(childInput, childPath.split('.'), val);
         }
       }
 
@@ -842,8 +844,8 @@ export class NodeExecutor {
       if (config.outputMapping && childOutput && typeof childOutput === 'object') {
         scratchUpdate = {};
         for (const [childPath, parentPath] of Object.entries(config.outputMapping)) {
-          const val = this.resolvePathValue(childOutput, childPath);
-          this.setPathValue(scratchUpdate, parentPath, val);
+          const val = resolvePathValue(childOutput, childPath.split('.'));
+          setPathValue(scratchUpdate, parentPath.split('.'), val);
         }
       }
 
@@ -909,40 +911,6 @@ export class NodeExecutor {
    */
   private evaluateExpression(expr: string, state: Partial<GraphState>): string {
     return safeEvaluateExpression(expr, state);
-  }
-
-  /**
-   * Resolves a dot-separated path against an object, returning the nested value.
-   *
-   * @param obj  - Root object to traverse.
-   * @param path - Dot-separated field path (e.g. `'foo.bar.baz'`).
-   * @returns The resolved value, or `undefined` if any segment is missing.
-   */
-  private resolvePathValue(obj: unknown, path: string): unknown {
-    let val: unknown = obj;
-    for (const key of path.split('.')) {
-      val = (val as Record<string, unknown> | undefined)?.[key];
-    }
-    return val;
-  }
-
-  /**
-   * Sets a value at a dot-separated path on an object, creating intermediate objects as needed.
-   *
-   * @param obj   - Root object to mutate.
-   * @param path  - Dot-separated field path (e.g. `'foo.bar'`).
-   * @param value - Value to set at the terminal key.
-   */
-  private setPathValue(obj: Record<string, unknown>, path: string, value: unknown): void {
-    const keys = path.split('.');
-    let current: Record<string, unknown> = obj;
-    for (let i = 0; i < keys.length - 1; i++) {
-      if (!(keys[i] in current) || typeof current[keys[i]] !== 'object') {
-        current[keys[i]] = {};
-      }
-      current = current[keys[i]] as Record<string, unknown>;
-    }
-    current[keys[keys.length - 1]] = value;
   }
 
   /**

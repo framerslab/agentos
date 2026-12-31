@@ -18,28 +18,13 @@
  */
 
 import type { GraphState } from '../ir/types.js';
+import { resolvePathValue } from '../../core/utils/propertyPath.js';
 
 /** Allowed partitions that can be referenced in expressions. */
 const ALLOWED_PARTITIONS = new Set(['scratch', 'input', 'artifacts', 'memory', 'diagnostics']);
 
 /** Pattern matching `partition.path.to.value` references. */
 const PARTITION_REF_PATTERN = /\b(scratch|input|artifacts|memory|diagnostics)(?:\.(\w+(?:\.\w+)*))?/g;
-
-/**
- * Resolve a dot-separated path against a nested object.
- *
- * @param root - The root object to traverse.
- * @param path - Dot-separated field path (e.g. `'foo.bar.baz'`).
- * @returns The resolved value, or `undefined` if any segment is missing.
- */
-function resolvePath(root: unknown, path: string): unknown {
-  let current = root;
-  for (const key of path.split('.')) {
-    if (current == null || typeof current !== 'object') return undefined;
-    current = (current as Record<string, unknown>)[key];
-  }
-  return current;
-}
 
 /**
  * Resolve all partition references in an expression to their actual values.
@@ -54,11 +39,9 @@ function resolveAllRefs(expr: string, state: Partial<GraphState>): Map<string, u
   const pattern = new RegExp(PARTITION_REF_PATTERN.source, 'g');
 
   while ((match = pattern.exec(expr)) !== null) {
-    const [fullMatch, partition, path] = match;
+    const [fullMatch, partition] = match;
     if (!ALLOWED_PARTITIONS.has(partition)) continue;
-    const partitionObj = (state as Record<string, unknown>)[partition];
-    const value = path ? resolvePath(partitionObj, path) : partitionObj;
-    refs.set(fullMatch, value);
+    refs.set(fullMatch, resolvePathValue(state, fullMatch.split('.')));
   }
 
   return refs;

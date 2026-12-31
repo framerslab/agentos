@@ -13,6 +13,8 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { NodeExecutor } from '../runtime/NodeExecutor.js';
+import { subgraphNode } from '../builders/nodes.js';
+import { safeEvaluateExpression } from '../runtime/safeExpressionEvaluator.js';
 import type { GraphNode, GraphState } from '../ir/types.js';
 
 // ---------------------------------------------------------------------------
@@ -254,7 +256,7 @@ describe('NodeExecutor', () => {
   // Test 8 — Subgraph node with mock resolver invokes recursively
   // -------------------------------------------------------------------------
 
-  it('executes a subgraph node by delegating to a child runtime', async () => {
+  describe('subgraph mappings', () => {
     const childGraph = {
       id: 'child-graph',
       name: 'child',
@@ -266,36 +268,85 @@ describe('NodeExecutor', () => {
       memoryConsistency: 'live' as const,
     };
 
-    const mockRuntime = {
-      invoke: vi.fn().mockResolvedValue({ answer: 42 }),
-    };
+    function childReturning(output: unknown) {
+      const invoke = vi.fn(async (_graph: unknown, _input: unknown) => output);
+      const executor = new NodeExecutor({
+        subgraphResolver: (id) => id === childGraph.id ? childGraph : undefined,
+        createSubgraphRuntime: () => ({ invoke }),
+      });
+      return { executor, invoke };
+    }
 
-    const executor = new NodeExecutor({
-      subgraphResolver: (id: string) => id === 'child-graph' ? childGraph : undefined,
-      createSubgraphRuntime: () => mockRuntime,
+    it('maps parent and child fields in both directions', async () => {
+      const { executor, invoke } = childReturning({ answer: 42, info: { title: 'Ready' } });
+      const node = subgraphNode(childGraph, {
+        inputMapping: { query: 'q', 'profile.names.0': 'user.name' },
+        outputMapping: { answer: 'result', 'info.title': 'status.text' },
+      });
+      const result = await executor.execute(node, { scratch: { query: 'hello', profile: { names: ['Sam'] } } });
+      expect(result.success).toBe(true);
+      expect(result.output).toEqual({ answer: 42, info: { title: 'Ready' } });
+      expect(result.scratchUpdate).toEqual({ result: 42, status: { text: 'Ready' } });
+      expect(invoke).toHaveBeenCalledWith(childGraph, { q: 'hello', user: { name: 'Sam' } });
     });
 
-    const node: GraphNode = {
-      id: 'node-subgraph',
-      type: 'subgraph',
-      executorConfig: {
-        type: 'subgraph',
-        graphId: 'child-graph',
-        inputMapping: { 'query': 'q' },
-        outputMapping: { 'answer': 'result' },
-      },
-      executionMode: 'single_turn',
-      effectClass: 'pure',
-      checkpoint: 'none',
-    };
+    it('can update the length of a mapped array', async () => {
+      const { executor, invoke } = childReturning({});
+      const node = subgraphNode(childGraph, { inputMapping: { items: 'list', count: 'list.length' } });
+      const result = await executor.execute(node, { scratch: { items: [1, 2], count: 1 } });
+      expect(result.success).toBe(true);
+      expect(invoke).toHaveBeenCalledWith(childGraph, { list: [1] });
+    });
 
-    const state: Partial<GraphState> = { scratch: { query: 'hello' } } as any;
-    const result = await executor.execute(node, state);
+    it.each(['__proto__', 'prototype', 'constructor'])('reads through %s as undefined', async (key) => {
+      const data = { nested: { [key]: { value: 42 } } };
+      const path = `nested.${key}.value`;
+      const { executor, invoke } = childReturning(data);
+      const node = subgraphNode(childGraph, {
+        inputMapping: { [path]: 'q' },
+        outputMapping: { [path]: 'answer' },
+      });
+      const result = await executor.execute(node, { scratch: data });
+      expect(invoke.mock.calls[0][1]).toStrictEqual({ q: undefined });
+      expect(result.scratchUpdate).toStrictEqual({ answer: undefined });
+      expect(safeEvaluateExpression(`scratch.${path} === undefined`, { scratch: data })).toBe('true');
+    });
 
-    expect(result.success).toBe(true);
-    expect(result.output).toEqual({ answer: 42 });
-    expect(result.scratchUpdate).toEqual({ result: 42 });
-    expect(mockRuntime.invoke).toHaveBeenCalledWith(childGraph, { q: 'hello' });
+    it.each(['__proto__', 'prototype', 'constructor'])('refuses %s before changing a mapped object', async (key) => {
+      const { executor, invoke } = childReturning({ answer: 42, data: { [key]: {} } });
+      const target = {};
+      const input = subgraphNode(childGraph, {
+        inputMapping: { target: 'copy', query: `copy.new.${key}` },
+      });
+      const result = await executor.execute(input, { scratch: { target, query: 'hello' } });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain(key);
+      expect(target).toEqual({});
+      expect(invoke).not.toHaveBeenCalled();
+
+      const output = subgraphNode(childGraph, {
+        outputMapping: { data: 'result', answer: `result.${key}.value` },
+      });
+      const returned = await executor.execute(output, {});
+      expect(returned.success).toBe(false);
+      expect(returned.error).toContain(key);
+      expect(returned.scratchUpdate).toBeUndefined();
+    });
+
+    it('ignores inherited values and writes own fields without calling inherited setters', async () => {
+      const inherited = { branch: { text: 'original' }, set label(_value: string) { throw new Error('inherited setter'); } };
+      const target = Object.create(inherited);
+      const { executor, invoke } = childReturning({});
+      const node = subgraphNode(childGraph, {
+        inputMapping: { 'target.branch.text': 'prior', target: 'copy', query: 'copy.branch.text', label: 'copy.label' },
+      });
+      const scratch = { target, query: 'new', label: 'local' };
+      expect(safeEvaluateExpression('scratch.target.branch.text === undefined', { scratch })).toBe('true');
+      const result = await executor.execute(node, { scratch });
+      expect(result.success).toBe(true);
+      expect(invoke.mock.calls[0][1]).toEqual({ prior: undefined, copy: { branch: { text: 'new' }, label: 'local' } });
+      expect(inherited.branch.text).toBe('original');
+    });
   });
 
   // -------------------------------------------------------------------------

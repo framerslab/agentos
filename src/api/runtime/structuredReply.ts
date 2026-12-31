@@ -8,6 +8,7 @@
 import type { ZodError, ZodType } from 'zod';
 import { SchemaChecks, type SchemaCheck } from '../../core/utils/schemaChecks.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
+import { resolvePathValue, setOwn, setPathValue } from '../../core/utils/propertyPath.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 
 // ---------------------------------------------------------------------------
@@ -363,17 +364,7 @@ export function repairStringEncodedContainers(
   let repaired = false;
   for (const issue of targets) {
     const path = issue.path ?? [];
-    // Resolve the offending node and its parent inside the clone.
-    let parent: Record<PropertyKey, unknown> | null = null;
-    let node: unknown = root;
-    for (const key of path) {
-      if (node === null || typeof node !== 'object') {
-        node = undefined;
-        break;
-      }
-      parent = node as Record<PropertyKey, unknown>;
-      node = parent[key];
-    }
+    const node = resolvePathValue(root, path);
     if (typeof node !== 'string') continue;
     const trimmed = node.trim();
     const expectsArray = issue.expected === 'array';
@@ -393,8 +384,8 @@ export function repairStringEncodedContainers(
       repaired = true;
       continue;
     }
-    if (parent) {
-      parent[path[path.length - 1] as PropertyKey] = inner;
+    if (root !== null && typeof root === 'object') {
+      setPathValue(root, path, inner);
       repaired = true;
     }
   }
@@ -442,14 +433,7 @@ export function repairEnumCasing(
     const allowed = allowedValues(issue);
     if (!allowed) return { value, repaired: false };
     const path = issue.path ?? [];
-    let node: unknown = value;
-    for (const key of path) {
-      if (node === null || typeof node !== 'object') {
-        node = undefined;
-        break;
-      }
-      node = (node as Record<PropertyKey, unknown>)[key];
-    }
+    const node = resolvePathValue(value, path);
     if (typeof node !== 'string') return { value, repaired: false };
     const lowered = node.toLowerCase();
     const matches = allowed.filter(
@@ -469,12 +453,8 @@ export function repairEnumCasing(
       root = fix.to;
       continue;
     }
-    let parent: unknown = root;
-    for (const key of fix.path.slice(0, -1)) {
-      parent = parent === null || typeof parent !== 'object' ? undefined : (parent as Record<PropertyKey, unknown>)[key];
-    }
-    if (parent && typeof parent === 'object') {
-      (parent as Record<PropertyKey, unknown>)[fix.path[fix.path.length - 1]] = fix.to;
+    if (root !== null && typeof root === 'object') {
+      setPathValue(root, fix.path, fix.to);
     }
   }
   return { value: root, repaired: true };
@@ -606,11 +586,6 @@ function dropNullsAt(value: unknown, schema: ZodType, depth: number): unknown {
     default:
       return value;
   }
-}
-
-/** Sets an own data property, so a `__proto__` key from `JSON.parse` stays a key and never reaches the prototype. */
-function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** The array itself when `map` returns every item unchanged, else a copy with the changed items. */

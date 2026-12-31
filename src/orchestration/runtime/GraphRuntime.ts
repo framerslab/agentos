@@ -35,6 +35,7 @@ import {
   type DefaultNodeExecutorOptions,
 } from './DefaultNodeExecutor.js';
 import { safeEvaluateExpression } from './safeExpressionEvaluator.js';
+import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -374,7 +375,7 @@ export class GraphRuntime {
             // no result, so a resume executes it again.
             const failed = !result.success && !result.interrupt;
             if (!failed) {
-              nodeResults[nodeId] = recordedResult(node, result, durationMs);
+              setOwn(nodeResults, nodeId, recordedResult(node, result, durationMs));
             }
 
             const scratchWrite = failed ? undefined : result.scratchUpdate;
@@ -736,7 +737,7 @@ export class GraphRuntime {
         // node again, whatever its effect class.
         const failed = !result.success && !result.interrupt;
         if (!failed) {
-          nodeResults[nodeId] = recordedResult(node, result, durationMs);
+          setOwn(nodeResults, nodeId, recordedResult(node, result, durationMs));
         }
         // The state the node ran on, for the checkpoint saved before an expansion.
         const stateBeforeWrites = state;
@@ -1063,7 +1064,7 @@ export class GraphRuntime {
 
         // Nodes with side-effects that were recorded are replayed from stored output
         // to prevent duplicate writes/calls.
-        const recorded = checkpoint.nodeResults[nodeId];
+        const recorded = ownValue(checkpoint.nodeResults, nodeId);
         if (recorded && REPLAYED_EFFECT_CLASSES.has(recorded.effectClass)) {
           yield { type: 'node_end', nodeId, output: recorded.output, durationMs: recorded.durationMs };
 
@@ -1144,7 +1145,7 @@ export class GraphRuntime {
         // result, so a later resume executes it again.
         const failed = !result.success && !result.interrupt;
         if (!failed) {
-          nodeResults[nodeId] = recordedResult(node, result, durationMs);
+          setOwn(nodeResults, nodeId, recordedResult(node, result, durationMs));
         }
         // The state the node ran on, for the checkpoint saved before an expansion.
         const stateBeforeWrites = state;

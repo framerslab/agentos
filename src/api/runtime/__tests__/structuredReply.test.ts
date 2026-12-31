@@ -10,6 +10,7 @@ import {
   extractJson,
   recheckStructuredReply,
   repairEnumCasing,
+  repairStringEncodedContainers,
   resolveStructuredReply,
   resolveStructuredReplySpec,
   StructuredReplyConfigError,
@@ -94,6 +95,17 @@ describe('checkStructuredReply', () => {
     const broken = recheckStructuredReply('[the reply was replaced]', previous, resolved);
     expect(broken.meta).toMatchObject({ valid: false, stage: 'post_guardrail' });
     expect(broken.meta.issues?.[0]).toMatch(/not JSON/);
+  });
+});
+
+describe('repair paths', () => {
+  it.each(['__proto__', 'prototype', 'constructor'])('leaves a reply unchanged through %s', (key) => {
+    const value = { [key]: { items: '[]', answer: 'YES' } };
+    const containers = z.object({ [key]: z.object({ items: z.array(z.string()) }) }).safeParse(value);
+    const enums = z.object({ [key]: z.object({ answer: z.enum(['yes', 'no']) }) }).safeParse(value);
+    if (containers.success || enums.success) throw new Error('expected validation errors');
+    expect(repairStringEncodedContainers(value, containers.error)).toEqual({ value, repaired: false });
+    expect(repairEnumCasing(value, enums.error)).toEqual({ value, repaired: false });
   });
 });
 
