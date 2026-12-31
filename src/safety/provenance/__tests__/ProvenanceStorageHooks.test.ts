@@ -150,15 +150,38 @@ describe('ProvenanceStorageHooks', () => {
   });
 
   describe('revisioned mode', () => {
-    it('captures the first protected write after a write to another table', async () => {
-      const revisions = { captureRevision: vi.fn() };
+    const managed = (protectedTables: string[]) => {
       const config = profiles.revisionedVerified();
-      config.storagePolicy.protectedTables = ['Conversations'];
-      const hooks = createProvenanceHooks(config, undefined, revisions as any);
-      const ctx = makeContext(`WITH edits AS (DELETE FROM drafts RETURNING id)
-        UPDATE ONLY public."conversations" SET title = 'new' WHERE id = 1`);
+      config.storagePolicy.protectedTables = protectedTables;
+      const captureRevision = vi.fn();
+      const createTombstone = vi.fn();
+      const hooks = createProvenanceHooks(config, undefined, { captureRevision } as any, { createTombstone } as any);
+      return { hooks, captureRevision, createTombstone };
+    };
+
+    it.each<[string, unknown[], unknown[][]]>([
+      ['UPDATE archive.conversations SET title = ? WHERE id = ?', ['new', 1], [['archive.conversations', 'id = ?', [1]]]],
+      ['UPDATE ONLY public . "Conversations" SET title = ? WHERE id = ?', ['new', 1], [['public."Conversations"', 'id = ?', [1]]]],
+      [`WITH edits AS (DELETE FROM drafts WHERE id = ? RETURNING id)
+        UPDATE conversations SET title = ? WHERE id = ?`, [7, 'new', 1], [['conversations', 'id = ?', [1]]]],
+      [`WITH closed AS (UPDATE conversations SET open = $2 WHERE id = $1 RETURNING id)
+        SELECT * FROM closed WHERE id > $3`, [1, false, 0], [['conversations', 'id = $1', [1]]]],
+      [`WITH closed AS (UPDATE conversations SET open = ? WHERE id = ? RETURNING id)
+        UPDATE messages SET open = ? WHERE thread = ?`, [0, 1, 0, 2], [['conversations', 'id = ?', [1]], ['messages', 'thread = ?', [2]]]],
+    ])('keeps the rows of each update in %s', async (statement, parameters, captured) => {
+      const { hooks, captureRevision } = managed(['conversations', 'messages']);
+      const ctx = { ...makeContext(statement), parameters };
       await expect(hooks.onBeforeWrite!(ctx)).resolves.toBe(ctx);
-      expect(revisions.captureRevision).toHaveBeenCalledWith('conversations', 'id = 1', []);
+      expect(captureRevision.mock.calls).toEqual(captured);
+    });
+
+    it('stops a statement that deletes in a WITH, and marks the rows it names', async () => {
+      const { hooks, captureRevision, createTombstone } = managed(['conversations', 'messages']);
+      const ctx = makeContext(`WITH gone AS (DELETE FROM conversations WHERE id = ? RETURNING id)
+        UPDATE messages SET thread = NULL WHERE thread = ?`);
+      await expect(hooks.onBeforeWrite!({ ...ctx, parameters: [1, 2] })).resolves.toBeUndefined();
+      expect(createTombstone.mock.calls).toEqual([['conversations', 'id = ?', [1]]]);
+      expect(captureRevision).not.toHaveBeenCalled();
     });
 
     it('should allow INSERT operations', async () => {

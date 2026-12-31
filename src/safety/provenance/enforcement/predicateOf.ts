@@ -60,14 +60,27 @@ function endOfQuoted(statement: string, opener: string, from: number, nested: bo
 /** The operation used by the storage policy and ledger. */
 export type SqlOperation = 'INSERT' | 'UPDATE' | 'DELETE';
 
-type Write = { operation: SqlOperation; table: string; overwrites: boolean };
+/** One write of a statement. */
+export interface StatementWrite {
+  operation: SqlOperation;
+  /** The table's own name, without quotes or schema, as a policy lists it. */
+  table: string;
+  /** The table as the statement writes it, which is how a query of its rows names it. */
+  source: string;
+  /** Whether an insert changes or replaces rows that exist. */
+  overwrites: boolean;
+  /** Where the write starts and ends in the statement: a WITH can hold several. */
+  from: number;
+  to: number;
+}
 
 /** Read the writes in statement order, including each part of a leading WITH. */
-export function writesOf(statement: string, adapterKind?: string): Write[] {
+export function writesOf(statement: string, adapterKind?: string): StatementWrite[] {
   const nested = /postgres|supabase|^pg/i.test(adapterKind ?? '');
   // Keep dots between name parts and commas between WITH clauses.
   const token = new RegExp(`[.,]|${TOKENS.source}`, TOKENS.flags);
   const words: string[] = [];
+  const starts: number[] = [];
   for (let found = token.exec(statement); found; found = token.exec(statement)) {
     const word = found[0];
     if (word === ';') break;
@@ -84,9 +97,10 @@ export function writesOf(statement: string, adapterKind?: string): Write[] {
     } else {
       words.push(word);
     }
+    starts.push(found.index);
   }
 
-  const writes: Write[] = [];
+  const writes: StatementWrite[] = [];
   const key = (at: number) => words[at]?.toUpperCase();
   let i = 0;
   function readPart(): void {
@@ -103,6 +117,7 @@ export function writesOf(statement: string, adapterKind?: string): Write[] {
     }
 
     const verb = key(i);
+    const from = starts[i];
     let at = i + 1;
     let overwrites = verb === 'REPLACE';
     // Stop at the end of this part so a conflict clause belongs to its own insert.
@@ -132,6 +147,7 @@ export function writesOf(statement: string, adapterKind?: string): Write[] {
       operation = verb === 'UPDATE' ? 'UPDATE' : 'DELETE';
     } else return;
 
+    const first = at;
     while (words[at + 1] === '.') at += 2;
     if (at >= i) return;
     const name = words[at];
@@ -139,7 +155,7 @@ export function writesOf(statement: string, adapterKind?: string): Write[] {
     let table = name;
     if (quote === '[') table = name.slice(1, -1);
     if (/["'`]/.test(quote)) table = name.slice(1, -1).replaceAll(quote + quote, quote);
-    writes.push({ operation, table, overwrites });
+    writes.push({ operation, table, source: words.slice(first, at + 1).join(''), overwrites, from, to: starts[i] ?? statement.length });
   }
   readPart();
   return writes;
@@ -155,11 +171,13 @@ export function writesOf(statement: string, adapterKind?: string): Write[] {
  *
  * @param adapterKind The kind of store the statement runs on, as its write hook names it: a comment inside a comment
  *   is PostgreSQL's alone.
+ * @param write The write of the statement to read, one of {@link writesOf}'s; the whole statement when left out.
  */
 export function predicateOf(
   statement: string,
   parameters?: unknown,
   adapterKind?: string,
+  write: Pick<StatementWrite, 'from' | 'to'> = { from: 0, to: statement.length },
 ): { clause: string; params: StatementParameters } | null {
   const nested = /postgres|supabase|^pg/i.test(adapterKind ?? '');
   const placeholders: { at: number; text: string }[] = [];
@@ -178,6 +196,9 @@ export function predicateOf(
       token.lastIndex = after;
     } else if (word === '?' || /^[?$]\d/.test(word)) {
       placeholders.push({ at: found.index, text: word });
+    } else if (found.index < write.from || found.index >= write.to) {
+      // Only the placeholders of the statement's other parts count: they number this one's.
+      continue;
     } else if (word === '(') {
       depth++;
     } else if (word === ')') {
@@ -196,7 +217,7 @@ export function predicateOf(
     }
   }
   if (start < 0) return null;
-  if (end < 0) end = statement.length;
+  if (end < 0) end = write.to;
 
   const values = Array.isArray(parameters) ? parameters : [];
   const numbered = placeholders.some(({ text }) => text.length > 1);

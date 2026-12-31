@@ -11,7 +11,7 @@ import { ProvenanceViolationError } from '../types.js';
 import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
 import type { RevisionManager } from './RevisionManager.js';
 import type { TombstoneManager } from './TombstoneManager.js';
-import { predicateOf, writesOf, type SqlOperation } from './predicateOf.js';
+import { predicateOf, writesOf, type SqlOperation, type StatementWrite } from './predicateOf.js';
 
 // =============================================================================
 // Hook Context Types (mirrors sql-storage-adapter WriteContext shape)
@@ -102,7 +102,7 @@ export function createProvenanceHooks(
   /** The writes a statement makes, those on provenance's own tables aside. A table the caller names goes before the one read. */
   function writesIn({ statement, adapterKind, affectedTables }: WriteContext) {
     return writesOf(statement, adapterKind)
-      .map((write, i) => ({ ...write, table: affectedTables?.[i] ?? write.table }))
+      .map((write, i) => ({ ...write, table: affectedTables?.[i] ?? write.table, source: affectedTables?.[i] ?? write.source }))
       .filter(({ table }) => table && !isOwnTable(table));
   }
 
@@ -124,19 +124,25 @@ export function createProvenanceHooks(
         }
 
         case 'revisioned': {
-          const { operation, table } = writes[0];
-          if (operation === 'UPDATE' && revisionManager) {
-            // Capture snapshot before the update
-            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
-            if (rows) await revisionManager.captureRevision(table, rows.clause, rows.params);
+          const rowsOf = (write: StatementWrite) =>
+            predicateOf(context.statement, context.parameters, context.adapterKind, write);
+
+          if (tombstoneManager) {
+            const deletes = writes.filter(({ operation }) => operation === 'DELETE');
+            for (const write of deletes) {
+              const rows = rowsOf(write);
+              if (rows) await tombstoneManager.createTombstone(write.source, rows.clause, rows.params);
+            }
+            // Return undefined to abort the statement: the rows stay
+            if (deletes.length) return undefined;
           }
 
-          if (operation === 'DELETE' && tombstoneManager) {
-            // Create tombstone and abort the actual DELETE
-            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
-            if (rows) await tombstoneManager.createTombstone(table, rows.clause, rows.params);
-            // Return undefined to abort the DELETE
-            return undefined;
+          if (revisionManager) {
+            // Capture the rows as they are before the statement runs
+            for (const write of writes) {
+              const rows = write.operation === 'UPDATE' ? rowsOf(write) : null;
+              if (rows) await revisionManager.captureRevision(write.source, rows.clause, rows.params);
+            }
           }
           break;
         }
@@ -159,14 +165,14 @@ export function createProvenanceHooks(
       const writes = writesIn(context);
       const write = writes.find(({ table }) => isTableProtected(table, config.storagePolicy)) ?? writes[0];
       if (!write) return;
-      const { operation, table } = write;
+      const { operation, source } = write;
 
       // Map SQL operation to event type
-      const eventType = mapOperationToEventType(operation, table.toLowerCase());
+      const eventType = mapOperationToEventType(operation, source.toLowerCase());
       if (!eventType) return;
 
       await ledger.appendEvent(eventType, {
-        table,
+        table: source,
         operation,
         changes: result.changes,
         operationId: context.operationId,
