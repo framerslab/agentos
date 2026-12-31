@@ -447,9 +447,6 @@ export async function expandExchangeNeighbors(
   }
 
   const protectedIds = new Set<string>(eligibility.protectedIds ?? []);
-  for (const { seed } of seeds) {
-    protectedIds.add(seed.id);
-  }
   if (eligibility.excludeSeedIds) {
     for (const id of eligibility.excludeSeedIds) protectedIds.add(id);
   }
@@ -458,8 +455,27 @@ export async function expandExchangeNeighbors(
 
   for (const { seed, exchange, neighborIds } of seeds) {
     if (insertedNeighborIds.length >= maxNeighborSlots) break;
-    // Ensure the seed is still present in `working`.
+    // Ensure the seed is still present in `working`, then protect it and all of its eligible
+    // in-window adjacent neighbors before inserting any missing neighbor of this seed.
     if (!working.some((t) => t.id === seed.id)) continue;
+    protectedIds.add(seed.id);
+    for (const neighborId of neighborIds) {
+      const existingRaw = rawById.get(neighborId);
+      if (
+        working.some((t) => t.id === neighborId) &&
+        existingRaw &&
+        isEligibleNeighborForSeed(
+          existingRaw,
+          seed,
+          exchange,
+          storeAccess,
+          store,
+          eligibility,
+        )
+      ) {
+        protectedIds.add(neighborId);
+      }
+    }
 
     for (const neighborId of neighborIds) {
       if (insertedNeighborIds.length >= maxNeighborSlots) break;
