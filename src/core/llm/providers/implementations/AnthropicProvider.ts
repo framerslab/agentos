@@ -1308,7 +1308,7 @@ export class AnthropicProvider implements IProvider {
    * @param tally Receives this stream's partial usage once if the body ends early.
    * @param schemaToolName The forced schema tool's name when the request sent
    *   the schema as that tool; a cut call of any other name still throws.
-   * @param abortSignal Ends a pending body read without logging a transport failure.
+   * @param abortSignal The caller's signal: a read it cut is no failure to log.
    * @throws {AnthropicProviderError} `STREAM_ERROR_EVENT` on an SSE error
    *   event, `NETWORK_ERROR` when the stream ends before a `message_delta`
    *   names a stop reason, `STREAM_INCOMPLETE` when a completed turn has
@@ -1432,6 +1432,8 @@ export class AnthropicProvider implements IProvider {
       return null;
     };
 
+    // The signal ends the request itself. It is no stop for this reader: an answer that came whole in the read the stop
+    // arrived with is billed, and counts as it reports itself.
     const events = readSse(stream, this.sseOptions(() => !!stopReason, abortSignal));
     try {
       // The answer is whole at its stop reason: a later read must not undo it or hide a refusal.
@@ -1724,7 +1726,7 @@ export class AnthropicProvider implements IProvider {
     const reading: { failure?: Error } = {};
 
     try {
-      const events = readSse(stream, this.sseOptions(() => finalUsageReported, abortSignal));
+      const events = readSse(stream, { ...this.sseOptions(() => finalUsageReported, abortSignal), signal: abortSignal });
       for await (const data of untilReadFails(events, reading)) {
         const rawEvent = data.trim();
         // Some gateways end the answer with the marker chat streams use.
@@ -4542,12 +4544,11 @@ export class AnthropicProvider implements IProvider {
     });
   }
 
-  /** The connection timeout ends at headers. Bound each read up to the stop reason. */
-  private sseOptions(answerComplete: () => boolean, signal?: AbortSignal): SseOptions {
+  /** The connection timeout ends at headers. Bound each read up to the stop reason. A read the caller's signal cut is not logged. */
+  private sseOptions(answerComplete: () => boolean, abortSignal?: AbortSignal): SseOptions {
     const ms = this.config.streamIdleTimeoutMs ?? this.config.requestTimeout ?? 90_000;
     return {
       answerComplete,
-      signal,
       idle: {
         ms,
         error: () => new AnthropicProviderError(
@@ -4558,7 +4559,7 @@ export class AnthropicProvider implements IProvider {
       onReadError(error) {
         if (error instanceof AnthropicProviderError) throw error;
         const message = error instanceof Error ? error.message : 'SSE stream parsing error';
-        console.error('AnthropicProvider: Error reading SSE stream:', message);
+        if (!abortSignal?.aborted) console.error('AnthropicProvider: Error reading SSE stream:', message);
         throw new AnthropicProviderError(message, 'STREAM_PARSING_ERROR');
       },
     };
