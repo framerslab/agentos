@@ -1,6 +1,6 @@
 /**
  * @file predicateOf.ts
- * The rows an UPDATE or a DELETE names, read from its text, for the snapshots and tombstones of `revisioned` mode.
+ * The writes a statement makes and the rows an UPDATE or a DELETE names.
  *
  * @module AgentOS/Provenance/Enforcement
  */
@@ -55,6 +55,94 @@ function endOfQuoted(statement: string, opener: string, from: number, nested: bo
     return -1;
   }
   return first(opener);
+}
+
+/** The operation used by the storage policy and ledger. */
+export type SqlOperation = 'INSERT' | 'UPDATE' | 'DELETE';
+
+type Write = { operation: SqlOperation; table: string; overwrites: boolean };
+
+/** Read the writes in statement order, including each part of a leading WITH. */
+export function writesOf(statement: string, adapterKind?: string): Write[] {
+  const nested = /postgres|supabase|^pg/i.test(adapterKind ?? '');
+  // Keep dots between name parts and commas between WITH clauses.
+  const token = new RegExp(`[.,]|${TOKENS.source}`, TOKENS.flags);
+  const words: string[] = [];
+  for (let found = token.exec(statement); found; found = token.exec(statement)) {
+    const word = found[0];
+    if (word === ';') break;
+    if (found[1] !== undefined) {
+      let after = endOfQuoted(statement, word, token.lastIndex, nested);
+      // Keep a doubled quote inside the same name.
+      while (after >= 0 && word.length === 1 && statement[after] === word) {
+        after = endOfQuoted(statement, word, after + 1, nested);
+      }
+      if (after < 0) break;
+      token.lastIndex = after;
+      if (word === '--' || word === '/*') continue;
+      words.push(statement.slice(found.index, after));
+    } else {
+      words.push(word);
+    }
+  }
+
+  const writes: Write[] = [];
+  const key = (at: number) => words[at]?.toUpperCase();
+  let i = 0;
+  function readPart(): void {
+    if (key(i) === 'WITH') {
+      do {
+        // Skip the name, optional column list and materialization choice.
+        while (i < words.length && key(i) !== 'AS') i++;
+        while (i < words.length && words[i] !== '(') i++;
+        if (i === words.length) return;
+        i++;
+        readPart();
+        i++;
+      } while (words[i] === ',');
+    }
+
+    const verb = key(i);
+    let at = i + 1;
+    let overwrites = verb === 'REPLACE';
+    // Stop at the end of this part so a conflict clause belongs to its own insert.
+    let depth = 0;
+    let conflict = false;
+    for (; i < words.length; i++) {
+      if (words[i] === ')' && depth === 0) break;
+      if (words[i] === '(') depth++;
+      if (words[i] === ')') depth--;
+      if (depth || verb !== 'INSERT') continue;
+      if (key(i) === 'ON' && key(i + 1) === 'CONFLICT') conflict = true;
+      if (conflict && key(i) === 'DO' && key(i + 1) === 'UPDATE') overwrites = true;
+    }
+
+    if ((verb === 'INSERT' || verb === 'UPDATE') && key(at) === 'OR') {
+      if (verb === 'INSERT' && key(at + 1) === 'REPLACE') overwrites = true;
+      at += 2;
+    }
+    let operation: SqlOperation;
+    if (verb === 'INSERT' || verb === 'REPLACE' || verb === 'MERGE') {
+      if (key(at++) !== 'INTO') return;
+      operation = verb === 'MERGE' ? 'UPDATE' : 'INSERT';
+    } else if (verb === 'UPDATE' || verb === 'DELETE' || verb === 'TRUNCATE') {
+      if (verb === 'DELETE' && key(at++) !== 'FROM') return;
+      if (verb === 'TRUNCATE' && key(at) === 'TABLE') at++;
+      if (key(at) === 'ONLY') at++;
+      operation = verb === 'UPDATE' ? 'UPDATE' : 'DELETE';
+    } else return;
+
+    while (words[at + 1] === '.') at += 2;
+    if (at >= i) return;
+    const name = words[at];
+    const quote = name[0];
+    let table = name;
+    if (quote === '[') table = name.slice(1, -1);
+    if (/["'`]/.test(quote)) table = name.slice(1, -1).replaceAll(quote + quote, quote);
+    writes.push({ operation, table, overwrites });
+  }
+  readPart();
+  return writes;
 }
 
 /**
