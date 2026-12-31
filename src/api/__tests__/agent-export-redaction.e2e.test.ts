@@ -270,10 +270,23 @@ describe('import restores what export redacted', () => {
     expect((restored.export!(undefined, { redactSecrets: false }) as Record<string, any>).config.router).toBe(router);
   });
 
-  it('a values pointer through __proto__ is refused', () => {
+  it.each(['__proto__', 'prototype', 'constructor'])('a values pointer through %s is refused', (key) => {
     const a = agent({ provider: 'openai', model: 'gpt-4.1', apiKey: KEY });
-    expect(() => importAgent(exportAgentConfig(a), { values: { '/__proto__/polluted': true } })).toThrow(/not allowed/);
+    const pointer = `/${key}/polluted`;
+    expect(() => importAgent(exportAgentConfig(a), { values: { [pointer]: true } }))
+      .toThrow(`Invalid JSON Pointer "${pointer}": the segment "${key}" is not allowed`);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('keeps a literal seat name through export and import', () => {
+    const team = agency({
+      provider: 'openai', model: 'gpt-4.1',
+      agents: { ['__proto__']: { instructions: 'Check the draft' }, writer: { instructions: 'Write a draft' } },
+    });
+    const doc = exportAgentConfig(team);
+    expect(Object.keys(doc.agents!)).toContain('__proto__');
+    const restored = exportAgentConfig(importAgent(doc));
+    expect(Object.entries(restored.agents!)).toContainEqual(['__proto__', { instructions: 'Check the draft' }]);
   });
 
   it('an entry with no value restores nothing: an unset secret, an undefined value and a null pre-built seat are listed or named', () => {

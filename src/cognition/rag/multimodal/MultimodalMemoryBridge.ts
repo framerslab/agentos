@@ -55,7 +55,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { exec as execCb } from 'node:child_process';
+import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
 import { writeFile, unlink, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -66,7 +66,7 @@ import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManage
 import type { PADState } from '../../memory/core/config.js';
 import type { MemoryTrace, MemoryType } from '../../memory/core/types.js';
 
-const exec = promisify(execCb);
+const execFile = promisify(execFileCb);
 
 // ---------------------------------------------------------------------------
 // Types
@@ -186,16 +186,10 @@ export interface MultimodalBridgeOptions {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Detect whether a given command-line tool is available on the system PATH.
- * Used to check for ffprobe/ffmpeg availability before attempting video processing.
- *
- * @param cmd - Command to test (e.g. 'ffprobe -version')
- * @returns true if the command exits with code 0
- */
-async function isCommandAvailable(cmd: string): Promise<boolean> {
+/** Check that ffprobe is available before attempting video processing. */
+async function isFfprobeAvailable(): Promise<boolean> {
   try {
-    await exec(cmd);
+    await execFile('ffprobe', ['-version']);
     return true;
   } catch {
     return false;
@@ -603,7 +597,7 @@ export class MultimodalMemoryBridge {
     let frameCount = 0;
 
     // Check ffmpeg/ffprobe availability — required for proper video processing
-    const hasFfmpeg = await isCommandAvailable('ffprobe -version');
+    const hasFfmpeg = await isFfprobeAvailable();
 
     if (!hasFfmpeg) {
       // Degrade gracefully: log warning, skip frame extraction, attempt
@@ -1064,8 +1058,9 @@ export class MultimodalMemoryBridge {
       // -vn: skip video stream, -acodec pcm_s16le: 16-bit PCM WAV output
       // -ar 16000: 16kHz sample rate (standard for STT)
       // -ac 1: mono channel (most STT models expect mono)
-      await exec(
-        `ffmpeg -i "${videoPath}" -vn -acodec pcm_s16le -ar 16000 -ac 1 "${audioPath}" -y`,
+      await execFile(
+        'ffmpeg',
+        ['-i', videoPath, '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1', audioPath, '-y'],
         { timeout: 60_000 },
       );
 
@@ -1105,8 +1100,9 @@ export class MultimodalMemoryBridge {
       // -vf fps=1/N: extract one frame every N seconds
       // -f image2: output as individual image files
       // -q:v 2: JPEG quality (2 = high quality, smaller = higher quality)
-      await exec(
-        `ffmpeg -i "${videoPath}" -vf "fps=1/${intervalSec}" -f image2 -q:v 2 "${join(tmpDir, 'frame-%04d.jpg')}" -y`,
+      await execFile(
+        'ffmpeg',
+        ['-i', videoPath, '-vf', `fps=1/${intervalSec}`, '-f', 'image2', '-q:v', '2', join(tmpDir, 'frame-%04d.jpg'), '-y'],
         { timeout: 120_000 },
       );
 

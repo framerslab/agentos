@@ -66,6 +66,19 @@ describe('aggregateCalibration: rolls up samples', () => {
     const agg = aggregateCalibration([]);
     expect(Object.keys(agg)).toHaveLength(0);
   });
+
+  it('keeps category and backend names from JSON as own keys', () => {
+    const samples: CalibrationSample[] = JSON.parse(`[
+      {"category":"__proto__","backend":"constructor","costUsd":1,"correct":1},
+      {"category":"__proto__","backend":"constructor","costUsd":3,"correct":0},
+      {"category":"constructor","backend":"__proto__","costUsd":5,"correct":1}
+    ]`);
+    const agg = aggregateCalibration(samples);
+    expect(Object.entries(agg)).toEqual([
+      ['__proto__', { constructor: { n: 2, meanCost: 2, meanAccuracy: 0.5 } }],
+      ['constructor', { ['__proto__']: { n: 1, meanCost: 5, meanAccuracy: 1 } }],
+    ]);
+  });
 });
 
 describe('selectByPreset: minimize-cost', () => {

@@ -13,6 +13,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { NodeExecutor } from '../runtime/NodeExecutor.js';
+import { subgraphNode } from '../builders/nodes.js';
 import type { GraphNode, GraphState } from '../ir/types.js';
 
 // ---------------------------------------------------------------------------
@@ -254,7 +255,7 @@ describe('NodeExecutor', () => {
   // Test 8 — Subgraph node with mock resolver invokes recursively
   // -------------------------------------------------------------------------
 
-  it('executes a subgraph node by delegating to a child runtime', async () => {
+  describe('subgraph mappings', () => {
     const childGraph = {
       id: 'child-graph',
       name: 'child',
@@ -266,36 +267,73 @@ describe('NodeExecutor', () => {
       memoryConsistency: 'live' as const,
     };
 
-    const mockRuntime = {
-      invoke: vi.fn().mockResolvedValue({ answer: 42 }),
-    };
+    function childReturning(output: unknown) {
+      const invoke = vi.fn(async (_graph: unknown, _input: unknown) => output);
+      const executor = new NodeExecutor({
+        subgraphResolver: (id) => id === childGraph.id ? childGraph : undefined,
+        createSubgraphRuntime: () => ({ invoke }),
+      });
+      return { executor, invoke };
+    }
 
-    const executor = new NodeExecutor({
-      subgraphResolver: (id: string) => id === 'child-graph' ? childGraph : undefined,
-      createSubgraphRuntime: () => mockRuntime,
+    it('maps parent and child fields in both directions', async () => {
+      const { executor, invoke } = childReturning({ answer: 42, info: { title: 'Ready' } });
+      const node = subgraphNode(childGraph, {
+        inputMapping: { query: 'q', 'profile.names.0': 'user.name' },
+        outputMapping: { answer: 'result', 'info.title': 'status.text' },
+      });
+      const result = await executor.execute(node, { scratch: { query: 'hello', profile: { names: ['Sam'] } } });
+      expect(result.success).toBe(true);
+      expect(result.output).toEqual({ answer: 42, info: { title: 'Ready' } });
+      expect(result.scratchUpdate).toEqual({ result: 42, status: { text: 'Ready' } });
+      expect(invoke).toHaveBeenCalledWith(childGraph, { q: 'hello', user: { name: 'Sam' } });
     });
 
-    const node: GraphNode = {
-      id: 'node-subgraph',
-      type: 'subgraph',
-      executorConfig: {
-        type: 'subgraph',
-        graphId: 'child-graph',
-        inputMapping: { 'query': 'q' },
-        outputMapping: { 'answer': 'result' },
-      },
-      executionMode: 'single_turn',
-      effectClass: 'pure',
-      checkpoint: 'none',
-    };
+    it('can update the length of a mapped array', async () => {
+      const { executor, invoke } = childReturning({});
+      const node = subgraphNode(childGraph, { inputMapping: { items: 'list', count: 'list.length' } });
+      const result = await executor.execute(node, { scratch: { items: [1, 2], count: 1 } });
+      expect(result.success).toBe(true);
+      expect(invoke).toHaveBeenCalledWith(childGraph, { list: [1] });
+    });
 
-    const state: Partial<GraphState> = { scratch: { query: 'hello' } } as any;
-    const result = await executor.execute(node, state);
+    it.each(['__proto__', 'prototype', 'constructor'])('maps a field named %s like any other', async (key) => {
+      const { executor, invoke } = childReturning({ [key]: { answer: 42 } });
+      const node = subgraphNode(childGraph, {
+        inputMapping: { [`spec.${key}.id`]: `copy.${key}.id` },
+        outputMapping: { [`${key}.answer`]: `result.${key}.answer` },
+      });
+      const result = await executor.execute(node, { scratch: { spec: { [key]: { id: 'p-1' } } } });
+      expect(result.success).toBe(true);
+      expect(Object.entries((invoke.mock.calls[0][1] as { copy: object }).copy)).toEqual([[key, { id: 'p-1' }]]);
+      expect(Object.entries((result.scratchUpdate as { result: object }).result)).toEqual([[key, { answer: 42 }]]);
+      // Nothing was written into what every object inherits.
+      expect(({} as Record<string, unknown>).id).toBeUndefined();
+      expect(({} as Record<string, unknown>).answer).toBeUndefined();
+    });
 
-    expect(result.success).toBe(true);
-    expect(result.output).toEqual({ answer: 42 });
-    expect(result.scratchUpdate).toEqual({ result: 42 });
-    expect(mockRuntime.invoke).toHaveBeenCalledWith(childGraph, { q: 'hello' });
+    it('reads what an object inherits, and writes only to the object itself', async () => {
+      class Upload { get size() { return 3; } }
+      const shared = { branch: { text: 'original' } };
+      const { executor, invoke } = childReturning({});
+      const node = subgraphNode(childGraph, {
+        inputMapping: { 'file.size': 'size', 'target.branch.text': 'prior', target: 'copy', query: 'copy.branch.text' },
+      });
+      const result = await executor.execute(node, { scratch: { file: new Upload(), target: Object.create(shared), query: 'new' } });
+      expect(result.success).toBe(true);
+      expect(invoke.mock.calls[0][1]).toEqual({ size: 3, prior: 'original', copy: { branch: { text: 'new' } } });
+      expect(shared.branch.text).toBe('original');
+    });
+
+    it('writes through a setter of the object itself', async () => {
+      let limit = 0;
+      const target = { get limit() { return limit; }, set limit(value: number) { limit = Math.min(value, 10); } };
+      const { executor } = childReturning({});
+      const node = subgraphNode(childGraph, { inputMapping: { target: 'copy', wanted: 'copy.limit' } });
+      const result = await executor.execute(node, { scratch: { target, wanted: 50 } });
+      expect(result.success).toBe(true);
+      expect(target.limit).toBe(10);
+    });
   });
 
   // -------------------------------------------------------------------------

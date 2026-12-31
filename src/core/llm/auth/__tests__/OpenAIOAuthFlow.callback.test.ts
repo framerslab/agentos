@@ -3,10 +3,8 @@ import { createServer, type Server } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // The login opens the system browser through this; here nothing opens.
-vi.mock('node:child_process', async (original) => ({
-  ...(await original<typeof import('node:child_process')>()),
-  exec: (_command: string, done: () => void) => { done(); },
-}));
+const execFile = vi.hoisted(() => vi.fn((_file: string, _args: string[], _options: object, done: () => void) => done()));
+vi.mock('node:child_process', () => ({ execFile }));
 
 import { OpenAIOAuthFlow } from '../OpenAIOAuthFlow.js';
 
@@ -27,14 +25,19 @@ describe('the OpenAI login callback server', () => {
 
   it('prints an error from the address as text', async () => {
     let page = '';
+    let address = '';
     const flow = new OpenAIOAuthFlow({
       tokenStore: store as never,
-      onBrowserOpen: () => {
+      onBrowserOpen: (url) => {
+        address = url;
         void fetch(`http://127.0.0.1:${PORT}/auth/callback?error=denied&error_description=${encodeURIComponent('<script>alert(1)</script>')}`)
           .then(async (response) => { page = await response.text(); });
       },
     });
     await expect(flow.authenticate()).rejects.toThrow(/OAuth error: denied/);
+    expect(execFile).toHaveBeenCalledWith(
+      expect.any(String), expect.arrayContaining([address]), { timeout: 0 }, expect.any(Function),
+    );
     await vi.waitFor(() => expect(page).toContain('Authentication Failed'));
     expect(page).not.toContain('<script>');
     expect(page).toContain('&#60;script&#62;');

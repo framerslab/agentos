@@ -30,6 +30,12 @@ describe('canUseStrictJsonSchema', () => {
 });
 
 describe('makeStrictJsonSchema', () => {
+  it('preserves a declared __proto__ field when lowering and formatting a schema', () => {
+    const schema = lowerZodToJsonSchema(z.object({ ['__proto__']: z.string() }));
+    const strict = makeStrictJsonSchema(schema) as Record<string, unknown>;
+    expect(Object.entries(strict.properties as object)).toEqual([['__proto__', { type: 'string' }]]);
+  });
+
   it('adds additionalProperties: false to every object', () => {
     const out = makeStrictJsonSchema({
       type: 'object',

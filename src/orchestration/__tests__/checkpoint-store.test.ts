@@ -194,6 +194,24 @@ describe('InMemoryCheckpointStore', () => {
   });
 
   // -------------------------------------------------------------------------
+  it.each([
+    ['a text input', 'hello', 'goodbye', 'goodbye'],
+    ['a text input by fields', 'hello', { a: 1 }, { a: 1 }],
+    ['no input', undefined, { a: 1 }, { a: 1 }],
+    ['an input it does not name', 'hello', undefined, 'hello'],
+  ])('fork gives a run with %s the input of its patch', async (_name, input, patch, expected) => {
+    const original = makeCheckpoint({ id: 'cp-text', runId: 'run-text' });
+    original.state = { ...original.state, input: input as never };
+    await store.save(original);
+
+    const newRunId = await store.fork('cp-text', { input: patch, scratch: { note: 'x' } } as never);
+
+    const forked = await store.latest(newRunId);
+    expect(forked!.state.input).toEqual(expected);
+    expect(forked!.state.scratch).toEqual({ note: 'x' });
+  });
+
+  // -------------------------------------------------------------------------
   it('fork with patchState applies patches and preserves unpatched fields', async () => {
     const original = makeCheckpoint({
       id: 'cp-patch',
@@ -221,7 +239,7 @@ describe('InMemoryCheckpointStore', () => {
 
     const newRunId = await store.fork('cp-patch', {
       input: { prompt: 'patched' } as unknown,
-      scratch: { step: 99 } as unknown,
+      scratch: { step: 99, ['__proto__']: { label: 'literal' } } as unknown,
     } as never);
 
     const forked = await store.latest(newRunId);
@@ -230,8 +248,10 @@ describe('InMemoryCheckpointStore', () => {
     // Patched fields are updated.
     expect((forked!.state.input as Record<string, unknown>)['prompt']).toBe('patched');
     expect((forked!.state.scratch as Record<string, unknown>)['step']).toBe(99);
+    expect(Object.getOwnPropertyDescriptor(forked!.state.scratch, '__proto__')?.value).toEqual({ label: 'literal' });
+    expect((forked!.state.scratch as Record<string, unknown>).label).toBeUndefined();
 
-    // Unpatched sibling fields are preserved by Object.assign merge.
+    // Unpatched sibling fields are preserved by the merge.
     expect((forked!.state.input as Record<string, unknown>)['lang']).toBe('en');
     expect((forked!.state.scratch as Record<string, unknown>)['count']).toBe(5);
 

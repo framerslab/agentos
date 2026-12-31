@@ -7,6 +7,7 @@
  * normalise the `tools` option before handing them to a provider.
  */
 import { toJSONSchema, type $ZodType } from 'zod/v4/core';
+import { setOwn } from '../../core/utils/propertyPath.js';
 import type {
   ITool,
   ToolExecutionResult,
@@ -371,13 +372,7 @@ export function adaptTools(tools: AdaptableToolInput | undefined): ITool[] {
  * @returns A name-keyed tool map. Returns `{}` when no tools are supplied.
  */
 export function adaptToolsToMap(tools: AdaptableToolInput | undefined): ToolDefinitionMap {
-  if (!tools) return {};
-
-  const map: ToolDefinitionMap = {};
-  for (const tool of adaptTools(tools)) {
-    map[tool.name] = tool;
-  }
-  return map;
+  return mergeAdaptableTools(tools) ?? {};
 }
 
 /**
@@ -396,7 +391,7 @@ export function mergeAdaptableTools(
   const merged: ToolDefinitionMap = {};
 
   for (const input of inputs) {
-    Object.assign(merged, adaptToolsToMap(input));
+    for (const tool of adaptTools(input)) setOwn(merged, tool.name, tool);
   }
 
   return Object.keys(merged).length > 0 ? merged : undefined;

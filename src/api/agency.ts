@@ -65,6 +65,7 @@
  */
 
 import { compileStrategy, isAgent } from './runtime/strategies/index.js';
+import { setOwn } from '../core/utils/propertyPath.js';
 import { noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
 import { callAgencyCallback } from './runtime/agencyLog.js';
 import { validatePoolOptions, hasPoolSurface } from './runtime/pool/validate.js';
@@ -1241,12 +1242,8 @@ export function agency(opts: AgencyOptions): AgencyInstance {
   // Needed by the export system to distinguish agency from single agent.
   const agencySubAgentConfigs: Record<string, BaseAgentConfig | { prebuilt: true }> = {};
   for (const [name, agentOrConfig] of Object.entries(opts.agents)) {
-    if (isAgent(agentOrConfig)) {
-      // A pre-built agent carries no exportable config; import refuses the marker.
-      agencySubAgentConfigs[name] = { prebuilt: true };
-    } else {
-      agencySubAgentConfigs[name] = agentOrConfig as BaseAgentConfig;
-    }
+    // A pre-built agent carries no exportable config; import refuses the marker.
+    setOwn(agencySubAgentConfigs, name, isAgent(agentOrConfig) ? { prebuilt: true } : agentOrConfig);
   }
   Object.defineProperty(agentObj, '__agencyConfig', {
     value: {

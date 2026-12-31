@@ -22,7 +22,7 @@ import type {
   OAuthTokenSet,
 } from './types.js';
 import { FileTokenStore } from './FileTokenStore.js';
-import { sameStoredGrant } from './utils.js';
+import { launchBrowser, sameStoredGrant } from './utils.js';
 
 /** OpenAI's public Codex CLI client ID. */
 const OPENAI_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
@@ -91,7 +91,7 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
       this.onBrowserOpen(authUrl);
 
       // Open the system browser
-      await openBrowser(authUrl);
+      await launchBrowser(authUrl, 0);
 
       // Step 4: Wait for the callback with auth code (with cancellable timeout)
       let timeoutTimer: ReturnType<typeof setTimeout>;
@@ -370,22 +370,5 @@ function startCallbackServer(expectedState: string): { promise: Promise<string>;
   });
 
   return { promise, server, listening };
-}
-
-// ── Browser opener ──────────────────────────────────────────────────────────
-
-async function openBrowser(url: string): Promise<void> {
-  const { exec } = await import('node:child_process');
-  const { platform } = await import('node:os');
-
-  const cmd = platform() === 'darwin'
-    ? `open "${url}"`
-    : platform() === 'win32'
-      ? `start "" "${url}"`
-      : `xdg-open "${url}"`;
-
-  return new Promise((resolve) => {
-    exec(cmd, () => resolve());
-  });
 }
 

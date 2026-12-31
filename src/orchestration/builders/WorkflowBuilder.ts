@@ -41,6 +41,7 @@ import type {
   ReducerFn,
 } from '../ir/types.js';
 import { START, END } from '../ir/types.js';
+import { setOwn } from '../../core/utils/propertyPath.js';
 import type { VoiceTransportConfig } from '../runtime/VoiceTransportAdapter.js';
 import { gmiNode, toolNode, humanNode } from './nodes.js';
 import type { ICheckpointStore } from '../checkpoint/ICheckpointStore.js';
@@ -505,7 +506,7 @@ export class WorkflowBuilder {
 
         // Register field-level merge reducers from the join config.
         for (const [field, reducer] of Object.entries(internalStep.join.merge)) {
-          reducers[field] = reducer;
+          setOwn(reducers, field, reducer);
         }
 
         // All parallel branches become the new tail.
