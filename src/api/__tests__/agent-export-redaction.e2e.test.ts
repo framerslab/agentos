@@ -12,6 +12,7 @@ vi.stubGlobal('fetch', fetchMock);
 
 import { agent } from '../agent.js';
 import { agency } from '../agency.js';
+import { InMemoryCheckpointStore } from '../../orchestration/checkpoint/InMemoryCheckpointStore.js';
 import { exportAgentConfig, exportAgentConfigJSON, exportAgentConfigYAML, importAgent, importAgentFromJSON } from '../agentExport.js';
 import { REDACTED, INSTANCE_MARKER_KEY } from '../agentExportRedact.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
@@ -88,6 +89,35 @@ beforeEach(() => { fetchMock.mockReset(); globalLLMProviderHealth.reset(); });
 afterEach(() => { vi.unstubAllEnvs(); });
 
 describe('export redacts by default', () => {
+  it('marks a plain checkpoint store in every form and takes it back through values', async () => {
+    routeOpenAI();
+    const memory = new InMemoryCheckpointStore();
+    const checkpointStore = {
+      rows: ['private stored text'], save: memory.save.bind(memory), get: memory.get.bind(memory),
+      latest: memory.latest.bind(memory), load: memory.load.bind(memory), list: memory.list.bind(memory),
+      delete: memory.delete.bind(memory), fork: memory.fork.bind(memory),
+    };
+    const team = agency({ name: 'saved', provider: 'openai', model: 'gpt-4.1', checkpointStore, agents: { a: {} } });
+    const doc = exportAgentConfig(team);
+    const unredacted = exportAgentConfig(team, undefined, { redactSecrets: false });
+    for (const form of [doc, unredacted, JSON.parse(exportAgentConfigJSON(team)), YAML.parse(exportAgentConfigYAML(team))]) {
+      expect(form.config.checkpointStore).toEqual({ [INSTANCE_MARKER_KEY]: 'Object' });
+      expect(JSON.stringify(form)).not.toContain('private stored text');
+    }
+    expect(() => importAgent(doc)).toThrow(/\/config\/checkpointStore/);
+    const fresh = importAgent(doc, { values: { '/config/checkpointStore': checkpointStore } });
+    await fresh.generate('Read.', { apiKey: KEY });
+    expect((await memory.list('saved')).map(cp => cp.nodeId)).toEqual(['__END__', 'a']);
+  });
+
+  it('keeps pool, seat and tool argument names that happen to be checkpointStore', () => {
+    const modelPool = { checkpointStore: { provider: 'openai', model: 'gpt-4.1' } };
+    const agents = { checkpointStore: { instructions: 'Read.' } };
+    const tools = { read: { parameters: { type: 'object', properties: { checkpointStore: { type: 'string' } } } } };
+    const team = agency({ modelPool, agents, tools });
+    expect(exportAgentConfig(team)).toMatchObject({ config: { modelPool, tools }, agents });
+  });
+
   it('redacts every credential of a Feishu channel, the encrypt key included', () => {
     const secrets = { appSecret: 'feishu-app-secret-1', verificationToken: 'feishu-vtoken-1', encryptKey: 'feishu-encrypt-key-1' };
     const team = agency({

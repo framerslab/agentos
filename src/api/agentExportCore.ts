@@ -6,9 +6,9 @@
  * code and optional channel adapters.
  */
 
-import type { BaseAgentConfig, AgencyStrategy, Agent } from './types.js';
+import type { BaseAgentConfig, AgencyOptions, AgencyStrategy, Agent } from './types.js';
 import { FOLDER_PRESET_EXPORT, markConfigRoster, markMemoryProtections, markSeatMemoryProtections } from './agentExportMemory.js';
-import { copyExportTree, isSecretName, isWebhookUrlName } from './agentExportRedact.js';
+import { copyExportTree, INSTANCE_MARKER_KEY, isSecretName, isWebhookUrlName } from './agentExportRedact.js';
 import { redactUrlForExport } from '../core/llm/providers/url-secrets.js';
 
 /** Written in the roster for a pre-built `Agent` placed in `agents`, whose config the agency cannot see. */
@@ -141,12 +141,17 @@ export function buildExportDocument(
   const markedRoster = roster ? markSeatMemoryProtections(roster) : undefined;
   const config = markMemoryProtections(extractConfig(agentInstance));
   const markedConfig = markedRoster ? markConfigRoster(config, markedRoster) : config;
+  // A store implemented as a plain object can carry every saved prompt and answer.
+  const store = roster && (markedConfig as AgencyOptions).checkpointStore;
+  const portable = store
+    ? { ...markedConfig, checkpointStore: { [INSTANCE_MARKER_KEY]: Object.getPrototypeOf(store)?.constructor?.name || 'Object' } }
+    : markedConfig;
 
   const exportConfig: AgentExportConfig = {
     version: '1.0.0',
     exportedAt: new Date().toISOString(),
     type: roster ? 'agency' : 'agent',
-    config: copy(markedConfig) as BaseAgentConfig,
+    config: copy(portable) as BaseAgentConfig,
   };
 
   if (Object.prototype.hasOwnProperty.call(agentInstance, FOLDER_PRESET_EXPORT)) {
