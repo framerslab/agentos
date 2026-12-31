@@ -46,8 +46,8 @@ function endOfQuoted(statement: string, opener: string, from: number, nested: bo
   }
   if (opener === '/*') return first('*/');
   if (opener.length === 2 && opener[1] === "'") {
-    // A backslash takes the character after it along.
-    const mark = /\\[\s\S]|'/g;
+    // A backslash takes the character after it along, and a doubled quote is one quote.
+    const mark = /\\[\s\S]|''|'/g;
     mark.lastIndex = from;
     for (let found = mark.exec(statement); found; found = mark.exec(statement)) {
       if (found[0] === "'") return mark.lastIndex;

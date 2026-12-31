@@ -105,6 +105,7 @@ describe('the predicate of a statement', () => {
     ['DELETE FROM t WHERE flag$limit = 1 AND a$returning = 2', undefined, { clause: 'flag$limit = 1 AND a$returning = 2', params: [] }],
     ["UPDATE t SET a = $$don't$$, b = $q$ $$ it's where$q$ WHERE id = $1", [1], { clause: 'id = $1', params: [1] }],
     ["UPDATE t SET a = E'it\\'s where' WHERE id = 1", undefined, { clause: 'id = 1', params: [] }],
+    ["UPDATE t SET a = E'a''b\\'c where' WHERE id = 1", undefined, { clause: 'id = 1', params: [] }],
     ['UPDATE t SET a = 1 /* SQLite /* ends it here */ WHERE id = 1', undefined, { clause: 'id = 1', params: [] }],
     ["UPDATE t SET a = 1 /* outer /* inner */\nWHERE id = 1 AND '*/' <> ''", undefined, { clause: "id = 1 AND '*/' <> ''", params: [] }],
     ['DELETE FROM notes WHERE notes.returning = 1 AND notes . limit = 2', undefined, { clause: 'notes.returning = 1 AND notes . limit = 2', params: [] }],
