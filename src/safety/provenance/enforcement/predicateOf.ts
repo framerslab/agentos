@@ -12,26 +12,29 @@ export type StatementParameters = unknown[] | Record<string, unknown>;
  * What the scan reads of a statement, in turn: what opens a comment or quoted text (the one group: PostgreSQL's
  * `E'it\'s'` and `$tag$it's$tag$` beside the usual quotes), a name in SQLite's square brackets (`[limit]`; a list such
  * as `ARRAY [$1, $2]` is read item by item), a placeholder, PostgreSQL's operators on JSON (`??`, `?|`, `?&`), a whole
- * word (`flag$limit` is one) or named placeholder (`@returning`), and a bracket or semicolon.
+ * word (`flag$limit` is one), named placeholder (`@returning`) or name after a dot (`notes.returning`), and a bracket
+ * or semicolon.
  */
 const TOKENS = new RegExp(
   '(--|/\\*|e\'|\\$(?:[a-z_\\u0080-\\uffff][\\w\\u0080-\\uffff]*)?\\$|[\'"`])' +
     '|\\[[^\\][?$,\'"]*\\]' +
     '|[?$]\\d+|\\?(?:\\?|\\|(?!\\|)|&(?!&))?' +
-    '|[@:$]?[a-z_\\u0080-\\uffff][\\w$\\u0080-\\uffff]*' +
+    '|(?:[@:$]|\\.\\s*)?[a-z_\\u0080-\\uffff][\\w$\\u0080-\\uffff]*' +
     '|[();]',
   'gi',
 );
 
-/** Where the comment or quoted text ends that opened with `opener` before `from`; -1 when nothing closes it. */
-function endOfQuoted(statement: string, opener: string, from: number): number {
+/**
+ * Where the comment or quoted text ends that opened with `opener` before `from`; -1 when nothing closes it.
+ * @param nested Whether a comment inside a comment has to close too, as in PostgreSQL. SQLite's end at the first closer.
+ */
+function endOfQuoted(statement: string, opener: string, from: number, nested: boolean): number {
   const first = (closer: string): number => {
     const at = statement.indexOf(closer, from);
     return at < 0 ? -1 : at + closer.length;
   };
   if (opener === '--') return first('\n');
-  if (opener === '/*') {
-    // PostgreSQL's comments nest. SQLite's end at the first closer, which the count then finds no end for.
+  if (opener === '/*' && nested) {
     const mark = /\/\*|\*\//g;
     mark.lastIndex = from;
     let open = 1;
@@ -39,8 +42,9 @@ function endOfQuoted(statement: string, opener: string, from: number): number {
       open += found[0] === '/*' ? 1 : -1;
       if (open === 0) return mark.lastIndex;
     }
-    return first('*/');
+    return -1;
   }
+  if (opener === '/*') return first('*/');
   if (opener.length === 2 && opener[1] === "'") {
     // A backslash takes the character after it along.
     const mark = /\\[\s\S]|'/g;
@@ -60,8 +64,16 @@ function endOfQuoted(statement: string, opener: string, from: number): number {
  *
  * Numbered placeholders (`$2`, `?2`) are counted anew, since the query the predicate goes into binds no others. Named
  * ones (`@id`) come with the whole record.
+ *
+ * @param adapterKind The kind of store the statement runs on, as its write hook names it: a comment inside a comment
+ *   is PostgreSQL's alone.
  */
-export function predicateOf(statement: string, parameters?: unknown): { clause: string; params: StatementParameters } | null {
+export function predicateOf(
+  statement: string,
+  parameters?: unknown,
+  adapterKind?: string,
+): { clause: string; params: StatementParameters } | null {
+  const nested = /postgres|^pg/i.test(adapterKind ?? '');
   const placeholders: { at: number; text: string }[] = [];
   let start = -1;
   let returning = -1;
@@ -73,7 +85,7 @@ export function predicateOf(statement: string, parameters?: unknown): { clause: 
   for (let found = token.exec(statement); found; found = token.exec(statement)) {
     const word = found[0].toLowerCase();
     if (found[1] !== undefined) {
-      const after = endOfQuoted(statement, found[0], token.lastIndex);
+      const after = endOfQuoted(statement, found[0], token.lastIndex, nested);
       if (after < 0) break;
       token.lastIndex = after;
     } else if (word === '?' || /^[?$]\d/.test(word)) {

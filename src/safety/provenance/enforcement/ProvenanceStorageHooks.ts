@@ -188,13 +188,13 @@ export function createProvenanceHooks(
         case 'revisioned':
           if (operation === 'UPDATE' && revisionManager) {
             // Capture snapshot before the update
-            const rows = predicateOf(context.statement, context.parameters);
+            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
             if (rows) await revisionManager.captureRevision(table, rows.clause, rows.params);
           }
 
           if (operation === 'DELETE' && tombstoneManager) {
             // Create tombstone and abort the actual DELETE
-            const rows = predicateOf(context.statement, context.parameters);
+            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
             if (rows) await tombstoneManager.createTombstone(table, rows.clause, rows.params);
             // Return undefined to abort the DELETE
             return undefined;
