@@ -446,16 +446,15 @@ A reservation still reserved is never deleted, and neither is a period meter's p
 
 ### Pricing a call before it is sent
 
-A meter that holds an allowance in money reserves each provider call's largest cost before the call and settles to what it cost after. `estimateMaxCallCostUSD(providerId, modelId, request)` gives that largest cost, an upper bound in US dollars, or `undefined` for a call it cannot bound, which the host refuses:
+A meter that holds an allowance in money reserves each call's largest cost before the call. `maxCallMicro(providerId, modelId, request)` rounds the dollar bound from `estimateMaxCallCostUSD` up to whole micro-dollars. This host refuses a call with no bound and settles a finished call with `settledCallMicro`.
 
 ```typescript
-import { costOfUsageUSD } from '@framers/agentos';
-import { estimateMaxCallCostUSD, registerModelPricing } from '@framers/agentos/safety/runtime';
+import { costOfUsageUSD, maxCallMicro, registerModelPricing, settledCallMicro } from '@framers/agentos/safety/runtime';
 
 // OpenRouter's models, refreshed from its models endpoint each day; OpenAI's and Anthropic's tables are built in.
 registerModelPricing('openrouter', (modelId) => openRouterPrices.get(modelId));
 
-const max = estimateMaxCallCostUSD('anthropic', body.model, {
+const max = maxCallMicro('anthropic', body.model, {
   messages: body.messages,
   system: body.system,
   tools: body.tools,
@@ -463,13 +462,19 @@ const max = estimateMaxCallCostUSD('anthropic', body.model, {
   cacheMarkers: body.cache_control !== undefined, // a request-level marker its messages do not show
 });
 if (max === undefined) return refuse(400, 'not_priced');
-const held = await meter.reserve({ accountId, operationId, units: Math.ceil(max * 1_000_000), requireFence: true });
+const held = await meter.reserve({ accountId, operationId, units: max, requireFence: true });
 if (held.status !== 'reserved') return refuse(402, held.reason); // the account's allowance cannot hold the call
-// Only now is the call sent. Once it has finished, it settles at what it cost and the rest of the hold is free;
-// a cost the table cannot give leaves `units` out, which consumes the whole hold.
-const actual = costOfUsageUSD('anthropic', body.model, usage);
-await meter.settle({ operationId, outcome: 'consumed', units: actual === undefined ? undefined : Math.ceil(actual * 1_000_000) });
+// Send the call now. Here the provider returns complete usage.
+const units = settledCallMicro('anthropic', body.model, usage, held.units);
+await meter.settle({
+  operationId,
+  outcome: 'consumed',
+  units,
+  usage: { totalCostUSD: costOfUsageUSD('anthropic', body.model, usage) },
+});
 ```
+
+`settledCallMicro` rounds the cost up to whole micro-dollars and caps it at the amount held. Without a model price and whole counts for both prompt and completion tokens, only a finite, nonnegative `costUSD` can settle the call for less. The meter can also record the unrounded dollar cost separately, as in the example.
 
 The bound:
 

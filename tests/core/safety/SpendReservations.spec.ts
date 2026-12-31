@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { CostCapExceededError } from '../../../src/safety/runtime/CostGuard.js';
+import { costOfUsageUSD, maxCallMicro, settledCallMicro, type UsageForCost } from '../../../src/safety/runtime/index.js';
 import {
   InMemorySpendDayStore,
   minutesMicro,
@@ -72,6 +73,63 @@ describe('the arithmetic', () => {
       expect(openAITranscriptionPricing(name)).toBeUndefined();
       expect(openAIModelPricing(name)).toBeUndefined();
     }
+  });
+});
+
+describe('the price of a reserved call', () => {
+  const astra = 'gpt-6.3-astra';
+  const haiku = 'claude-haiku-5-5';
+  const plain = { promptTokens: 100_000, completionTokens: 2_000 };
+  const prices: [string, string, string, UsageForCost, number][] = [
+    ['openai', astra, 'plain input', plain, 880_000],
+    ['openai', astra, 'a cache read', { ...plain, cacheReadInputTokens: 100_000 }, 120_000],
+    ['openai', astra, 'a cache write', { ...plain, cacheCreationInputTokens: 100_000 }, 1_080_000],
+    ['openai', astra, 'a long prompt', { ...plain, promptTokens: 300_000 }, 4_920_000],
+    ['anthropic', haiku, 'plain input', { promptTokens: 1_001, completionTokens: 1_000 }, 601],
+    ['anthropic', haiku, 'a long cached prompt', { promptTokens: 0, completionTokens: 1_000, cacheReadInputTokens: 100_001 }, 7_501],
+    ['anthropic', haiku, 'both cache lifetimes', { promptTokens: 0, completionTokens: 1_000, cacheCreationTokens: 2_001, cacheCreationExtendedTokens: 1_000 }, 826],
+    ['anthropic', haiku, 'a long prompt', { promptTokens: 300_001, completionTokens: 1_000 }, 152_501],
+  ];
+
+  it.each(prices)('settles %s calls to %s with %s at the budget price rounded up', (provider, model, _kind, usage, expected) => {
+    const settled = settledCallMicro(provider, model, usage, LIMIT);
+    expect(settled).toBe(Math.ceil(costOfUsageUSD(provider, model, usage)! * 1_000_000));
+    expect(settled).toBe(expected);
+  });
+
+  it('keeps the whole reservation when the model has no price or the usage is incomplete', () => {
+    expect(settledCallMicro('openai', 'no-such-model', plain, LIMIT)).toBe(LIMIT);
+    for (const usage of [
+      undefined,
+      { promptTokens: 1 },
+      { completionTokens: 1 },
+      { ...plain, promptTokens: 1.5 },
+      { ...plain, completionTokens: -1 },
+      { costUSD: Number.NaN },
+      { costUSD: -1 },
+    ]) {
+      expect(settledCallMicro('openai', astra, usage, LIMIT)).toBe(LIMIT);
+    }
+  });
+
+  it('uses a reported cost without token counts and never settles above the reservation', () => {
+    expect(settledCallMicro('openai', 'no-such-model', { costUSD: 0.0000012 }, LIMIT)).toBe(2);
+    expect(settledCallMicro('openai', astra, { costUSD: 0 }, LIMIT)).toBe(0);
+    expect(settledCallMicro('openai', astra, { ...plain, costUSD: 0.25 }, LIMIT)).toBe(250_000);
+    expect(settledCallMicro('openai', astra, plain, 100_000)).toBe(100_000);
+  });
+
+  it("reserves the call's bound and leaves only its cost in the day's total", async () => {
+    const store = new InMemorySpendDayStore();
+    const messages = 'x'.repeat(1_024);
+    expect(maxCallMicro('anthropic', haiku, { messages })).toBeUndefined();
+    const micro = maxCallMicro('anthropic', haiku, { messages, maxOutputTokens: 20 })!;
+    expect(micro).toBe(114);
+    const id = await reserveSpend(store, { kind: 'call', micro, at: AT, expires: LATER, capMicro: LIMIT });
+    expect(await store.lockDay(utcDay(AT))).toBe(micro);
+    const usage = { promptTokens: 6, cacheReadInputTokens: 1_000, completionTokens: 3 };
+    await releaseSpend(store, id, settledCallMicro('anthropic', haiku, usage, micro), AT);
+    expect(await store.lockDay(utcDay(AT))).toBe(13);
   });
 });
 
