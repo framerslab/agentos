@@ -716,14 +716,17 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     };
     if (source && typeof (source as ReadableStream<string>).getReader === 'function') {
       const reader = (source as ReadableStream<string>).getReader();
+      let exhausted = false;
       try {
         while (true) {
           if (signal?.aborted) {
-            await reader.cancel(signal.reason).catch(() => undefined);
             throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
           }
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            exhausted = true;
+            break;
+          }
           if (typeof value === 'string') {
             chunksIn += 1;
             charsIn += value.length;
@@ -734,6 +737,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
           }
         }
       } finally {
+        if (!exhausted) void reader.cancel(signal?.reason).catch(() => undefined);
         reader.releaseLock();
       }
     } else {

@@ -774,18 +774,11 @@ function abortError(signal: AbortSignal): Error {
 function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
-  onAbort?: () => void,
 ): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) {
-    onAbort?.();
-    return Promise.reject(abortError(signal));
-  }
+  if (signal.aborted) return Promise.reject(abortError(signal));
   return new Promise<T>((resolve, reject) => {
-    const handleAbort = (): void => {
-      onAbort?.();
-      reject(abortError(signal));
-    };
+    const handleAbort = (): void => reject(abortError(signal));
     signal.addEventListener('abort', handleAbort, { once: true });
     promise.then(
       (val) => {
@@ -823,46 +816,46 @@ export async function* guardStream(
     throw abortError(signal);
   }
 
+  let exhausted = false;
   if (isReadableStream(source)) {
     const reader = source.getReader();
     try {
       while (true) {
-        if (signal?.aborted) {
-          await reader.cancel(signal.reason).catch(() => undefined);
-          throw abortError(signal);
+        if (signal?.aborted) throw abortError(signal);
+        const { done, value } = await raceWithAbort(reader.read(), signal);
+        if (done) {
+          exhausted = true;
+          break;
         }
-        const { done, value } = await raceWithAbort(reader.read(), signal, () => {
-          void reader.cancel(signal?.reason).catch(() => undefined);
-        });
-        if (done) break;
         if (typeof value === 'string') {
           const out = redactor.push(value);
           if (out.length > 0) yield out;
         }
       }
     } finally {
+      if (!exhausted) void reader.cancel(signal?.reason).catch(() => undefined);
       reader.releaseLock();
     }
   } else {
     const iter = source[Symbol.asyncIterator]();
     try {
       while (true) {
-        if (signal?.aborted) {
-          await iter.return?.().catch(() => undefined);
-          throw abortError(signal);
+        if (signal?.aborted) throw abortError(signal);
+        const { done, value } = await raceWithAbort(iter.next(), signal);
+        if (done) {
+          exhausted = true;
+          break;
         }
-        const { done, value } = await raceWithAbort(iter.next(), signal, () => {
-          void iter.return?.().catch(() => undefined);
-        });
-        if (done) break;
         if (typeof value === 'string') {
           const out = redactor.push(value);
           if (out.length > 0) yield out;
         }
       }
     } finally {
-      if (signal?.aborted) {
-        await iter.return?.().catch(() => undefined);
+      if (!exhausted) {
+        const closing = iter.return?.().catch(() => undefined);
+        // On abort, return() can be queued behind a stalled next().
+        if (!signal?.aborted) await closing;
       }
     }
   }

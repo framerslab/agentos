@@ -14,28 +14,77 @@ export interface SseOptions {
   signal?: AbortSignal;
   /** Bound each web read, including the first one after the headers. */
   idle?: { ms: number; error: () => Error };
-  /** By default release the web reader's lock. Node bodies are always destroyed or closed. */
-  close?: (reader: WebReader) => void | Promise<void>;
+  /** On early exit, has the provider already seen the payload that ends the answer? */
+  answerComplete?: () => boolean;
+  /** Total time to read past that payload for connection reuse, in milliseconds. */
+  drainTimeoutMs?: number;
   /** Throw a provider error, or return to end a deliberately interrupted read quietly. */
   onReadError?: (error: unknown) => void;
   /** Told what the body ends on when that is no event: text with no data line, for example an error page. */
   onUnframedTail?: (tail: string) => void;
 }
 
-async function* webChunks(reader: WebReader, { idle, signal }: SseOptions) {
-  while (!signal?.aborted) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = reader.read();
-    const result = idle
-      ? await Promise.race([
-          read,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(idle.error()), idle.ms);
-          }),
-        ]).finally(() => clearTimeout(timer))
-      : await read;
-    if (result.done || signal?.aborted) return;
-    yield result.value;
+function cancel(reader: WebReader): void {
+  void reader.cancel().catch(() => undefined);
+}
+
+/** Consume only bytes after the answer. Neither a stall nor a failed read can change it. */
+async function drain(reader: WebReader, ms = 3000): Promise<void> {
+  const timer = setTimeout(() => cancel(reader), ms);
+  timer.unref?.();
+  try {
+    while (!(await reader.read()).done) {
+      // Discard the tail without decoding more events.
+    }
+    reader.releaseLock();
+  } catch {
+    // The connection is gone.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function* webChunks(reader: WebReader, { idle, signal, answerComplete, drainTimeoutMs }: SseOptions) {
+  const abort = () => {
+    cancel(reader);
+    reader.releaseLock();
+  };
+  if (signal?.aborted) {
+    abort();
+    return;
+  }
+  signal?.addEventListener('abort', abort, { once: true });
+  let open = true;
+  try {
+    while (!signal?.aborted) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // A rejected read has already lost the connection. An idle timeout leaves the read outstanding.
+      const read = reader.read().catch((error) => {
+        open = false;
+        throw error;
+      });
+      const result = idle
+        ? await Promise.race([
+            read,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(idle.error()), idle.ms);
+            }),
+          ]).finally(() => clearTimeout(timer))
+        : await read;
+      if (signal?.aborted) return;
+      if (result.done) {
+        open = false;
+        reader.releaseLock();
+        return;
+      }
+      yield result.value;
+    }
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    if (open && !signal?.aborted) {
+      if (answerComplete?.()) void drain(reader, drainTimeoutMs);
+      else abort();
+    }
   }
 }
 
@@ -117,8 +166,6 @@ export async function* readSse(
     return [];
   }
 
-  const cancel = () => { void reader?.cancel().catch(() => undefined); };
-  options.signal?.addEventListener('abort', cancel, { once: true });
   try {
     for await (const chunk of chunks) {
       const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
@@ -158,11 +205,7 @@ export async function* readSse(
     if (!options.onReadError) throw error;
     options.onReadError(error);
   } finally {
-    options.signal?.removeEventListener('abort', cancel);
-    if (reader) {
-      if (options.close) await options.close(reader);
-      else reader.releaseLock();
-    } else {
+    if (!reader) {
       const stream = body as NodeBody;
       if (typeof stream.destroy === 'function') stream.destroy();
       else stream.close?.();

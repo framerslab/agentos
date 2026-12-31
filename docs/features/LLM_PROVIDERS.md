@@ -242,6 +242,9 @@ call as text that came). After some text the stream ends with an `error`
 part and `finishReason: 'error'`, and `text` keeps what came. An answer that
 has finished keeps its ending, whatever the connection does after it.
 
+Leaving a `streamText().textStream` loop early with `break` or an exception
+cancels the unfinished request to the provider.
+
 Anthropic's answer ends when a `message_delta` names a stop reason. If the
 stream is cut before then on every attempt, or no response headers come in
 time, `generateText()` discards the partial answer and moves on to the next

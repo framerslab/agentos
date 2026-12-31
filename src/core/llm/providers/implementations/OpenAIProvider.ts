@@ -1795,7 +1795,8 @@ export class OpenAIProvider implements IProvider {
       isFinal: true,
     });
 
-    for await (const payload of untilReadFails(readSse(stream, this.sseOptions(abortSignal)), reading)) {
+    const events = readSse(stream, this.sseOptions(() => done, abortSignal));
+    for await (const payload of untilReadFails(events, reading)) {
       if (abortSignal?.aborted) break;
       const data = payload.trim();
       if (!data) continue;
@@ -2042,7 +2043,9 @@ export class OpenAIProvider implements IProvider {
       return call;
     };
 
-    for await (const payload of untilReadFails(readSse(stream, this.sseOptions(abortSignal)), reading)) {
+    let terminal = false;
+    const events = readSse(stream, this.sseOptions(() => terminal, abortSignal));
+    for await (const payload of untilReadFails(events, reading)) {
       if (abortSignal?.aborted) break;
       const data = payload.trim();
       if (!data) continue;
@@ -2112,6 +2115,7 @@ export class OpenAIProvider implements IProvider {
 
         case 'response.completed':
         case 'response.incomplete': {
+          terminal = true;
           const response = event.response;
           noteResponse(response);
           const output = response?.output ?? [];
@@ -2212,6 +2216,7 @@ export class OpenAIProvider implements IProvider {
         }
 
         case 'response.failed': {
+          terminal = true;
           const response = event.response;
           noteResponse(response);
           const message = response?.error?.message ?? 'OpenAI /responses reported the response as failed';
@@ -2235,6 +2240,7 @@ export class OpenAIProvider implements IProvider {
         }
 
         case 'error': {
+          terminal = true;
           const failure: { type?: string; code?: string | null; message?: string } = event.error ?? event;
           const message = failure.message ?? 'OpenAI /responses stream error';
           if (!deliveredOutput()) {
@@ -3785,8 +3791,9 @@ export class OpenAIProvider implements IProvider {
   }
 
   /** How both Chat Completions and Responses read their body. */
-  private sseOptions(signal?: AbortSignal): SseOptions {
+  private sseOptions(answerComplete: () => boolean, signal?: AbortSignal): SseOptions {
     return {
+      answerComplete,
       signal,
       onUnframedTail: (tail) => {
         if (tail.trim()) log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(tail).byteLength, reason: 'framing' });
@@ -3795,12 +3802,6 @@ export class OpenAIProvider implements IProvider {
         const message = error instanceof Error ? error.message : 'Stream parsing error';
         log.error('llm.stream_failed', { provider: this.eventProvider, ...listedErrorFields(error) });
         throw new OpenAIProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, undefined, error);
-      },
-      close: async (reader) => {
-        // A web reader has a closed promise. Only an abort cancels it.
-        if (!reader.closed) {
-          await reader.cancel().catch(err => log.warn('llm.stream_cancel_failed', { provider: this.eventProvider, ...listedErrorFields(err) }));
-        }
       },
     };
   }
