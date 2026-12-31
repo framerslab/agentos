@@ -212,7 +212,7 @@ const writer = agent({
 ## Fallback Behavior
 
 AgentOS supports automatic fallback when a provider request fails on a
-retryable error: HTTP 401, 402, 403, 429, 500, 502, 503, 504 or 529, a
+retryable error: HTTP 401, 402, 403, 408, 409, 429 or 500 and above, a
 network failure or request timeout, a primary provider that cannot initialize
 (for example a revoked key that its model listing rejects), a request larger
 than the model's context window, or a content-policy refusal
@@ -945,7 +945,7 @@ await anthropic.initialize({
 });
 ```
 
-- The provider makes the id, a UUID, once before a call's first attempt, unless the call names its own in the `operationId` option. Every retry of that call sends the same value: a retry after a 429, a 5xx or a network failure, an Anthropic stream that ended before its last event, and a hop to another key of the pool.
+- The provider makes the id, a UUID, once before a call's first attempt, unless the call names its own in the `operationId` option. Every [retry of the same request](../getting-started/HIGH_LEVEL_API.md#attempts) sends the same value, including a retry after an Anthropic stream ends early and a hop to another key of the pool.
 - The next call gets a new id. So does a request sent again with a changed body: the request `generateObject` sends again with a raised token budget after a truncated answer, and OpenRouter's schema request sent again without its schema, which keeps a call's own `operationId` when it names one.
 - On a `SpendBudget` with a spend meter, the generation helpers and a launched team's seats pass each provider call the operation id its reservation is under, so the header carries the id the meter holds the call by ([Cost Optimization](../safety/COST_OPTIMIZATION.md#a-spend-budget-for-a-run-of-calls)). `embedText()` sends its requests itself and puts that id on each of them, in the header `AGENTOS_OPERATION_ID_HEADER` names.
 - Streamed calls, embeddings (OpenAI, OpenRouter), the key probe's requests and OpenRouter's health check carry the header too; each probe request has an id of its own. An embeddings call that names an `operationId` sends it in place of the id the provider makes.

@@ -71,10 +71,11 @@ import {
   type AnthropicUsageForCost,
 } from './anthropicCatalog.js';
 import { resolveAnthropicEffort } from '../model-effort.js';
-import { computeRetryBackoffMs, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
+import { computeRetryBackoffMs, isResendableStatus, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
 import { recordCacheUsage } from './cacheLeakDetector.js';
 import { resolveCacheCapabilities } from '../model-cache-capabilities.js';
+import { inBodyErrorOf } from '../in-body-error.js';
 import { redactUrlSecrets } from '../url-secrets';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
@@ -219,6 +220,7 @@ export interface AnthropicProviderConfig {
 function keyFailureOfStreamError(type: string | undefined, message: string): KeyFailureKind | null {
   if (type === 'authentication_error' || type === 'permission_error') return 'auth';
   if (type === 'rate_limit_error') return 'quota';
+  if (type === 'billing_error') return 'billing';
   if (type === 'invalid_request_error' && message.toLowerCase().startsWith('your credit balance is too low')) return 'billing';
   return null;
 }
@@ -1089,7 +1091,7 @@ export class AnthropicProvider implements IProvider {
   /**
    * Runs a `/v1/messages` request over the SSE transport and accumulates the
    * event stream into a complete {@link AnthropicMessagesResponse}, retrying
-   * retryable failures (idle stalls, 429s, 5xx, network errors) up to the
+   * retryable failures ({@link isRetryableStreamError}) up to the
    * call's `maxAttempts`, or `config.maxRetries` when it names none, with
    * exponential backoff. Once a `message_delta` names a stop reason the
    * answer is complete, even if the connection then drops.
@@ -1210,19 +1212,17 @@ export class AnthropicProvider implements IProvider {
             throw this.allKeysFailedError(lastError.message, lastError.httpStatus, lastError.anthropicErrorType);
           }
         }
+        const status = lastError.httpStatus;
         if (!this.isRetryableStreamError(lastError) || attempt === attempts - 1) {
           throw this.completionRequestError(lastError, attemptInfo.timedOut);
         }
-        // Honor the server's Retry-After when the failed attempt carried one
-        // (429s from makeStreamRequest stash it on error.details) — parity
-        // with the non-stream retry path. Fall back to jittered backoff. The
-        // caller's abort ends the wait, and the loop's check then reports it.
-        const retryAfterSec = (lastError.details as { retryAfterSec?: number } | undefined)
-          ?.retryAfterSec;
+        // A timeout or conflict uses the usual backoff. Other HTTP retries keep the server's delay.
+        const retryAfterSec = status === 408 || status === 409 ? undefined : keyDetails?.retryAfterSec;
         const sleepMs =
           typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0
             ? retryAfterSec * 1000
             : computeRetryBackoffMs(attempt);
+        log.warn('llm.retry', { provider: 'anthropic', status: status ?? 0, attempt: attempt + 1, waitMs: sleepMs });
         await waitForRetry(sleepMs, abortSignal);
       }
     }
@@ -1255,27 +1255,20 @@ export class AnthropicProvider implements IProvider {
 
   /**
    * Whether a streaming-completion failure is worth another attempt.
-   * Client errors (4xx except 429) and their Anthropic error types are
-   * terminal — the request itself is wrong. Everything else (idle stalls,
-   * truncated streams, 429s, 5xx, network failures) is transport-level
-   * and may succeed on retry.
+   * The HTTP status decides when present. An error event inside an open
+   * stream has no status, so its Anthropic error type decides instead.
    * @private
    */
   private isRetryableStreamError(error: AnthropicProviderError): boolean {
     if (error.code === 'ALL_KEYS_FAILED') return false;
-    if (
-      typeof error.httpStatus === 'number' &&
-      error.httpStatus >= 400 &&
-      error.httpStatus < 500 &&
-      error.httpStatus !== 429
-    ) {
-      return false;
-    }
+    if (error.httpStatus !== undefined) return isResendableStatus(error.httpStatus);
     const terminalTypes = new Set([
       'invalid_request_error',
       'authentication_error',
+      'billing_error',
       'permission_error',
       'not_found_error',
+      'request_too_large',
     ]);
     if (error.anthropicErrorType && terminalTypes.has(error.anthropicErrorType)) {
       return false;
@@ -3607,6 +3600,29 @@ export class AnthropicProvider implements IProvider {
   // -------------------------------------------------------------------------
 
   /**
+   * The usage of a whole answer in IProvider form, priced as `modelId`.
+   * @private
+   */
+  private mapUsage(usage: AnthropicMessagesResponse['usage'], modelId: string): ModelUsage {
+    const cacheWritten = cacheWriteTotal(usage.cache_creation_input_tokens, usage.cache_creation);
+    return {
+      promptTokens: usage.input_tokens,
+      completionTokens: usage.output_tokens,
+      totalTokens: usage.input_tokens + usage.output_tokens,
+      costUSD: estimateAnthropicCostUSD(modelId, usage),
+      cacheCreationInputTokens: cacheWritten,
+      // The 1-hour share of the writes, which bill at 2x input where the
+      // 5-minute ones bill at 1.25x: a cost counted from the tokens needs it.
+      ...oneHourCacheWrites(usage.cache_creation),
+      cacheReadInputTokens: usage.cache_read_input_tokens,
+      // Anthropic's input_tokens EXCLUDES cache reads/writes; the
+      // provider-independent inclusive input total adds them back
+      // (OpenAI/OpenRouter report prompt_tokens already inclusive).
+      inclusiveInputTokens: usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (cacheWritten ?? 0),
+    };
+  }
+
+  /**
    * Maps a non-streaming Anthropic Messages response to IProvider format.
    *
    * Extracts text content, tool_use blocks, and usage metrics, then normalizes
@@ -3635,31 +3651,23 @@ export class AnthropicProvider implements IProvider {
   ): ModelCompletionResponse {
     const pricedModelId = apiResponse.model || requestedModelId || '';
 
+    // A 200 can hold an error in place of a message, as an event of a stream can. The error carries the tokens the
+    // body reports.
+    const failure = apiResponse.content?.length ? undefined : inBodyErrorOf(apiResponse);
+    if (failure) {
+      throw new AnthropicProviderError(failure.message, 'API_REQUEST_FAILED', failure.status, failure.type, {
+        error: failure.raw,
+        ...(apiResponse.usage ? { usage: this.mapUsage(apiResponse.usage, pricedModelId) } : {}),
+      });
+    }
+
     // Collect text content
     const textParts = apiResponse.content
       .filter(block => block.type === 'text' && block.text)
       .map(block => block.text!);
     let fullText = textParts.join('');
 
-    const cacheWritten = cacheWriteTotal(apiResponse.usage.cache_creation_input_tokens, apiResponse.usage.cache_creation);
-    const usage: ModelUsage = {
-      promptTokens: apiResponse.usage.input_tokens,
-      completionTokens: apiResponse.usage.output_tokens,
-      totalTokens: apiResponse.usage.input_tokens + apiResponse.usage.output_tokens,
-      costUSD: estimateAnthropicCostUSD(pricedModelId, apiResponse.usage),
-      cacheCreationInputTokens: cacheWritten,
-      // The 1-hour share of the writes, which bill at 2x input where the
-      // 5-minute ones bill at 1.25x: a cost counted from the tokens needs it.
-      ...oneHourCacheWrites(apiResponse.usage.cache_creation),
-      cacheReadInputTokens: apiResponse.usage.cache_read_input_tokens,
-      // Anthropic's input_tokens EXCLUDES cache reads/writes; the
-      // provider-independent inclusive input total adds them back
-      // (OpenAI/OpenRouter report prompt_tokens already inclusive).
-      inclusiveInputTokens:
-        apiResponse.usage.input_tokens
-        + (apiResponse.usage.cache_read_input_tokens ?? 0)
-        + (cacheWritten ?? 0),
-    };
+    const usage = this.mapUsage(apiResponse.usage, pricedModelId);
 
     // A refused turn is discarded whole, even when the model wrote text or
     // tool_use blocks before refusing, so it never reaches tool-call mapping
@@ -4061,14 +4069,14 @@ export class AnthropicProvider implements IProvider {
         ? requestTimeoutOverride
         : this.config.requestTimeout!;
 
-    let lastError: Error = new AnthropicProviderError(
+    let lastError = new AnthropicProviderError(
       'Request failed after all retries.',
       'MAX_RETRIES_REACHED',
     );
 
     // Key hops this request has made: a key-scoped failure moves to the next
     // usable key at once (at most one hop per key) without spending a transient
-    // attempt; the attempt counter bounds the 429, 5xx and network retries.
+    // attempt. The attempt counter bounds retries of the same request.
     let keyHops = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (abortSignal?.aborted) {
@@ -4087,6 +4095,7 @@ export class AnthropicProvider implements IProvider {
       const headers = this.buildHeaders(apiKey);
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), effRequestTimeout);
+      let retryAfter: number | null = null;
 
       try {
         // Hard JS timeout race over the abort-signal fetch: undici can leave a
@@ -4117,7 +4126,7 @@ export class AnthropicProvider implements IProvider {
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-          const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
+          const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<AnthropicAPIError>;
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           this.logStrictSchemaRejection(body, response.status, errorMessage);
@@ -4148,28 +4157,14 @@ export class AnthropicProvider implements IProvider {
             throw new AnthropicProviderError(errorMessage, 'API_CLIENT_ERROR', response.status, errorType, errorData);
           }
 
-          // Rate limit: the key rests (quota cooldown) so the next attempt
-          // draws another when one is usable, then respect Retry-After.
           if (response.status === 429) {
-            lastError = new AnthropicProviderError(errorMessage, 'RATE_LIMIT_EXCEEDED', 429, errorType, errorData);
             if (!(this.keyPool && this.keyPool.size > 1)) this.keyPool?.markExhausted(apiKey);
-            // Retry-After is authoritative when present; otherwise jittered backoff. No wait after the last attempt.
-            // The caller's abort ends the wait, and the loop's check then reports it.
-            if (attempt < attempts - 1) {
-              const waitMs = serverRetryAfterMs ?? computeRetryBackoffMs(attempt);
-              await waitForRetry(waitMs, abortSignal);
-            }
-            continue;
+            retryAfter = serverRetryAfterMs;
+            throw new AnthropicProviderError(errorMessage, 'RATE_LIMIT_EXCEEDED', 429, errorType, errorData);
           }
 
-          // Retryable server errors (5xx)
-          if (response.status >= 500) {
-            lastError = new AnthropicProviderError(errorMessage, 'API_SERVER_ERROR', response.status, errorType, errorData);
-            if (attempt < attempts - 1) await waitForRetry(computeRetryBackoffMs(attempt), abortSignal);
-            continue;
-          }
-
-          throw new AnthropicProviderError(errorMessage, 'API_REQUEST_FAILED', response.status, errorType, errorData);
+          const code = response.status >= 500 ? 'API_SERVER_ERROR' : 'API_REQUEST_FAILED';
+          throw new AnthropicProviderError(errorMessage, code, response.status, errorType, errorData);
         }
 
         this.keyPool?.markSuccess(apiKey, attemptStartedAt);
@@ -4209,7 +4204,7 @@ export class AnthropicProvider implements IProvider {
           throw new AnthropicProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
         }
         if (error instanceof AnthropicProviderError) {
-          if (error.code === 'API_CLIENT_ERROR' || error.code === 'ALL_KEYS_FAILED') throw error;
+          if (error.code === 'ALL_KEYS_FAILED') throw error;
           lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new AnthropicProviderError(
@@ -4229,10 +4224,11 @@ export class AnthropicProvider implements IProvider {
           );
         }
 
-        if (attempt === attempts - 1) break;
-        const delay = computeRetryBackoffMs(attempt);
-        console.warn(`[AnthropicProvider] Retry ${attempt + 1}/${attempts - 1} in ${(delay / 1000).toFixed(1)}s`);
-        await waitForRetry(delay, abortSignal);
+        const status = lastError.httpStatus;
+        if (attempt === attempts - 1 || (status !== undefined && !isResendableStatus(status))) break;
+        const waitMs = retryAfter ?? computeRetryBackoffMs(attempt);
+        log.warn('llm.retry', { provider: 'anthropic', status: status ?? 0, attempt: attempt + 1, waitMs: Math.round(waitMs) });
+        await waitForRetry(waitMs, abortSignal);
       }
     }
     throw lastError;
@@ -4320,7 +4316,7 @@ export class AnthropicProvider implements IProvider {
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
+        const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<AnthropicAPIError>;
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         this.logStrictSchemaRejection(body, response.status, errorMessage);
         // A key-scoped failure takes this key out so the next stream or

@@ -53,7 +53,7 @@ import {
 import { toOpenAiResponseFormat, toOpenAiResponsesTextFormat } from './openai-response-format-guard';
 import { clampMaxOutputTokens } from '../model-output-limits.js';
 import { mapEffortToOpenAiReasoningEffortForModel, mapEffortToOpenAiResponsesEffort } from '../model-effort.js';
-import { computeRetryBackoffMs, waitForRetry } from './retry-backoff.js';
+import { computeRetryBackoffMs, isResendableStatus, waitForRetry } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader, setOperationIdHeaders } from './operation-id.js';
 import { redactUrlSecrets } from '../url-secrets.js';
 import {
@@ -76,7 +76,6 @@ import {
 import { retiredOpenAIModel, retiredOpenAIModelMessage } from './openaiRetirements.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
 import { listedErrorFields, type PROVIDERS } from '../../../logging/events.js';
-import { AttemptBudgetExhaustedError, CountingAttemptBudget } from '../../../../safety/runtime/ModelAttemptBudget.js';
 
 /** This module's events, under its fixed diagnostic origin; no runtime name enters telemetry. */
 const log = moduleLogger('llm', 'openai_provider');
@@ -3423,10 +3422,9 @@ export class OpenAIProvider implements IProvider {
    * @param {AbortSignal} [abortSignal] - Caller's signal. It aborts the fetch in flight, and once
    *   it has fired no further attempt is sent.
    * @param [attempts] - The call's attempt count (`max`, the configured `maxRetries` when left out) and its
-   *   report (`onAttempt`, called once for each attempt sent, with the answer of its last send). A
-   *   {@link CountingAttemptBudget} authorizes each attempt before it is sent, so one past the count is refused
-   *   first; a key hop re-sends inside its attempt and is not counted. `operationId`, the call's own id, goes in
-   *   the operation id header in place of one this request makes.
+   *   report (`onAttempt`, called once for each attempt sent, with the answer of its last send). A key hop
+   *   re-sends inside its attempt and is not counted. `operationId`, the call's own id, goes in the operation id
+   *   header in place of one this request makes.
    * @returns {Promise<T | ReadableStream<Uint8Array>>} The API response or stream.
    * @throws {OpenAIProviderError} If the request fails after retries or for non-retryable errors;
    *   `REQUEST_ABORTED` when the caller's signal ends it.
@@ -3491,14 +3489,12 @@ export class OpenAIProvider implements IProvider {
     // it into one field.
     setOperationIdHeaders(headers, operationIdHeaders(this.config.operationIdHeader, attempts?.operationId));
 
-    let lastError: Error = new OpenAIProviderError('Request failed after all retries.', 'MAX_RETRIES_REACHED');
+    let lastError = new OpenAIProviderError('Request failed after all retries.', 'MAX_RETRIES_REACHED');
 
     // The requests this call may send, a first and its retries together: the call's own count, or the
-    // configured one. The attempt authorizer the voice platform calls before each of its requests counts
-    // them here too, so an attempt past the count is refused before anything is sent.
+    // configured one.
     const allowed = attempts?.max ?? this.config.maxRetries!;
     if (!Number.isInteger(allowed) || allowed < 1) throw new RangeError('maxAttempts is a whole number, 1 or more');
-    const budget = new CountingAttemptBudget({ maxAttempts: allowed, perAttempt: {} });
     // Each attempt sent is reported once, with the status of its last send's answer, or with none when no answer came,
     // and an error status with the tokens its body reported, which a later attempt's error would otherwise replace.
     let reported = -1;
@@ -3520,14 +3516,6 @@ export class OpenAIProvider implements IProvider {
       if (abortSignal?.aborted) {
         throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
       }
-      try {
-        await budget.authorize({ purpose: attempt === 0 ? 'initial' : 'retry' });
-      } catch (refused) {
-        if (refused instanceof AttemptBudgetExhaustedError) break;
-        throw refused;
-      }
-      // The signal can fire while authorization is pending, before the listener below.
-      if (abortSignal?.aborted) throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
       const last = attempt === allowed - 1;
       const controller = new AbortController();
       // CR8: honor a per-call requestTimeout override (e.g. long codegen) over
@@ -3545,6 +3533,7 @@ export class OpenAIProvider implements IProvider {
       // Set once the fetch has begun, so a request that got no answer is reported as sent, and one whose
       // body would not serialize is not.
       let sent = false;
+      let retryAfter: number | null = null;
       let attemptStartedAt = Date.now();
       // A stop while an error body is read: the attempt is reported with the status that came, and nothing more is sent.
       const endUnread = (status: number, usage?: unknown): void => {
@@ -3572,7 +3561,7 @@ export class OpenAIProvider implements IProvider {
         let keyErrorData: OpenAIAPITypes.APIErrorResponse | undefined;
         let keyHops = 0;
         while (!response.ok && fromPool && this.keyPool && this.keyPool.size > 1 && this.keyPool.has(currentKey)) {
-          keyErrorData = await response.json().catch(() => ({}));
+          keyErrorData = ((await response.json().catch(() => null)) ?? {}) as OpenAIAPITypes.APIErrorResponse;
           const kind = classifyKeyFailure(response.status, JSON.stringify(keyErrorData));
           if (!kind) break;
           const serverRetryAfterMs = retryAfterMs(response.headers.get('retry-after'), undefined, this.config.keyPool?.maxRetryAfterMs);
@@ -3607,46 +3596,22 @@ export class OpenAIProvider implements IProvider {
         if (response.ok) report(attempt, response.status, true);
 
         if (!response.ok) {
-          const errorData: OpenAIAPITypes.APIErrorResponse = keyErrorData ?? (await response.json().catch(() => ({})));
-          endUnread(response.status, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);
-          // Reported once its body is read, so the attempt carries the tokens the body says it billed; a body that
-          // parsed to null is still reported with its status.
-          report(attempt, response.status, false, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);
+          const errorData = keyErrorData ?? (((await response.json().catch(() => null)) ?? {}) as OpenAIAPITypes.APIErrorResponse);
+          endUnread(response.status, errorData.usage);
+          // Reported once its body is read, so the attempt carries the tokens the body says it billed.
+          report(attempt, response.status, false, errorData.usage);
           const errorMessage = errorData.error?.message || `HTTP error ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           const errorCode = errorData.error?.code;
-          
-          // Non-retryable errors
+
           if (response.status === 401 || response.status === 403 || response.status === 400 || response.status === 404) {
             throw new OpenAIProviderError(errorMessage, 'API_CLIENT_ERROR', errorCode || undefined, errorType, response.status, errorData);
           }
-          // For other server errors or rate limits, prepare for retry
-          lastError = new OpenAIProviderError(errorMessage, 'API_SERVER_ERROR', errorCode || undefined, errorType, response.status, errorData);
           if (response.status === 429) {
-            lastError = new OpenAIProviderError(errorMessage, 'RATE_LIMIT_EXCEEDED', errorCode || undefined, errorType, response.status, errorData);
-            // On the last attempt the loop goes on to the budget's refusal, which ends it with lastError.
-            if (!last) {
-              // Retry-After is authoritative when present, as delay-seconds or an HTTP-date, bounded the way the
-              // pool bounds a key's rest (maxRetryAfterMs, one hour); otherwise jittered backoff. The caller's
-              // abort ends the wait, and the loop's check then reports it. The event carries the scheduled wait.
-              const waitMs =
-                retryAfterMs(response.headers.get('retry-after'), undefined, this.config.keyPool?.maxRetryAfterMs) ??
-                computeRetryBackoffMs(attempt);
-              log.warn('llm.retry', { provider: this.eventProvider, status: response.status, attempt: attempt + 1,
-                waitMs: Number.isFinite(waitMs) ? Math.round(waitMs) : 0 });
-              await waitForRetry(waitMs, abortSignal);
-            }
-            continue; // Retry
+            if (!last) retryAfter = retryAfterMs(response.headers.get('retry-after'), undefined, this.config.keyPool?.maxRetryAfterMs);
+            throw new OpenAIProviderError(errorMessage, 'RATE_LIMIT_EXCEEDED', errorCode || undefined, errorType, response.status, errorData);
           }
-          if (response.status >= 500) {
-            if (!last) {
-              const waitMs = computeRetryBackoffMs(attempt); // jittered exponential backoff
-              log.warn('llm.retry', { provider: this.eventProvider, status: response.status, attempt: attempt + 1, waitMs });
-              await waitForRetry(waitMs, abortSignal);
-            }
-            continue; // Retry
-          }
-          throw lastError; // If not explicitly handled for retry, throw
+          throw new OpenAIProviderError(errorMessage, 'API_SERVER_ERROR', errorCode || undefined, errorType, response.status, errorData);
         }
 
         if (expectStream) {
@@ -3723,9 +3688,9 @@ export class OpenAIProvider implements IProvider {
         if (abortSignal?.aborted) {
           throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
         }
-        if (error instanceof OpenAIProviderError) { // If already our custom error, re-throw if not retryable
-             if (error.code === 'API_CLIENT_ERROR' || error.code === 'ALL_KEYS_FAILED') throw ending(error);
-             lastError = error;
+        if (error instanceof OpenAIProviderError) {
+          if (error.code === 'ALL_KEYS_FAILED') throw ending(error);
+          lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new OpenAIProviderError(`Request timed out after ${effectiveTimeout}ms.`, 'REQUEST_TIMEOUT', undefined, undefined, undefined, error);
         } else {
@@ -3737,14 +3702,13 @@ export class OpenAIProvider implements IProvider {
             'NETWORK_ERROR',
           );
         }
-        
-        if (last) {
-          break; // Last attempt failed, break to throw lastError
-        }
-        // Equal-jitter exponential backoff for retries not handled by 429
-        const delay = computeRetryBackoffMs(attempt);
-        log.warn('llm.retry', { provider: this.eventProvider, status: 0, attempt: attempt + 1, waitMs: delay });
-        await waitForRetry(delay, abortSignal);
+
+        const status = lastError.httpStatus;
+        if (last || (status !== undefined && !isResendableStatus(status))) break;
+        const waitMs = retryAfter ?? computeRetryBackoffMs(attempt);
+        log.warn('llm.retry', { provider: this.eventProvider, status: status ?? 0, attempt: attempt + 1,
+          waitMs: Number.isFinite(waitMs) ? Math.round(waitMs) : 0 });
+        await waitForRetry(waitMs, abortSignal);
       } finally {
         abortSignal?.removeEventListener('abort', abortAttempt);
       }

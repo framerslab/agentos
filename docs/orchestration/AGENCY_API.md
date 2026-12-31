@@ -313,7 +313,7 @@ chair. A `model` or `provider` passed there replaces every seat's own setting,
 so configure models on the roster, not per call.
 
 Each seat keeps the default provider failover. When a seat's call fails with a
-retryable error (HTTP 401, 402, 403, 429, 500, 502, 503, 504 or 529, a network
+retryable error (HTTP 401, 402, 403, 408, 409, 429 or 500 and above, a network
 error or a timeout), the call is retried on the providers whose keys are in the
 environment. With no `policyTier` set, the order and models are: OpenAI
 `gpt-6.3-astra`, Anthropic `claude-sonnet-5-5` (effort `low`), OpenRouter `openai/gpt-6.3-astra`,

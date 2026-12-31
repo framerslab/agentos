@@ -232,7 +232,7 @@ The two routes differ in what they can send:
 
 ### Errors
 
-`generateText()` throws these. `streamText()` puts them in an `error` part instead, with the code `STREAM_CONNECTION_FAILED` in place of `API_REQUEST_FAILED`.
+`generateText()` throws these. `streamText()` puts them in an `error` part instead, with the code `STREAM_CONNECTION_FAILED` in place of `API_REQUEST_FAILED`. If Ollama returns a 404 before the stream opens, the message names the missing model when Ollama includes it in the error body.
 
 | Error | Cause | What clears it |
 |---|---|---|
@@ -465,7 +465,7 @@ The hosted leg reads `OPENROUTER_API_KEY`, or an `apiKey` on the entry. What mov
 | What happens locally | Result |
 |---|---|
 | The server is not running, or its machine cannot be reached | The call moves to the fallback |
-| Ollama answers 401, 402, 403, 429, 500, 502, 503, 504 or 529 | The call moves to the fallback |
+| Ollama answers 401, 402, 403, 408, 409, 429 or 500 and above | The call moves to the fallback |
 | Five failures in a row without an HTTP status or with a 5xx one | The local provider is skipped for 60 seconds, and calls in that window go to the fallback |
 | The model is not pulled, and Ollama answers 404 | The error is thrown |
 | The request runs past its timeout on the `ollama` provider | The error is thrown. The walk reads timeout codes from other providers, and the Ollama provider raises none ([`isRetryableError()`](https://github.com/framerslab/agentos/blob/master/src/api/generateText.ts)) |
