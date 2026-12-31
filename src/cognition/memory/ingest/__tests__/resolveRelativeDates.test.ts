@@ -268,4 +268,86 @@ describe('resolveRelativeDates deterministic calendar resolution', () => {
     expect(utcOut.annotations[0]?.startIso).toBe('2023-08-08');
     expect(pacificOut.annotations[0]?.startIso).toBe('2023-08-08');
   });
+
+  it('hardens compound counts, decimals, pre-1900 centuries, weekday abbreviations, discourse phrases, weekday "next weekend", literal "just yesterday", and zoned RFC-2822 anchors', () => {
+    // 1. Compound number words ("twenty-five".."ninety-nine"), rejected decimals ("1.5"), and century floor (year >= 100 via setUTCFullYear)
+    const compound = resolveRelativeDates(
+      'My parents met twenty-five years ago and moved thirty-two days ago.',
+      '2023-08-09',
+    );
+    expect(compound.annotations.map((a) => ({ phrase: a.phrase, iso: a.startIso }))).toEqual([
+      { phrase: 'twenty-five years ago', iso: '1998-08-09' },
+      { phrase: 'thirty-two days ago', iso: '2023-07-08' },
+    ]);
+
+    expect(resolveRelativeDates('I interned there 1.5 years ago for 2.5 months.', '2024-03-01').annotations).toEqual(
+      [],
+    );
+    expect(resolveRelativeDates('Built 500 years ago.', '2023-08-09').annotations[0]?.startIso).toBe(
+      '1523-08-09',
+    );
+    expect(resolveRelativeDates('Built 1900 years ago.', '2023-08-09').annotations[0]?.startIso).toBe(
+      '0123-08-09',
+    );
+    // 2023 - 2000 = year 23 (< 100): must be dropped rather than mapped to 1923 via Date.UTC!
+    expect(resolveRelativeDates('Built 2000 years ago.', '2023-08-09').annotations).toEqual([]);
+
+    // 2. Lowercase / all-caps weekday collisions ("sat", "sun", "wed") never match prose; capitalized abbreviations & full names work
+    for (const ordinaryProse of [
+      'This sat on my desk for months.',
+      'THIS SAT ON MY DESK FOR MONTHS.',
+      'We watched the last sun set over the bay.',
+      'They said this wed them to the project.',
+    ]) {
+      expect(resolveRelativeDates(ordinaryProse, '2023-08-09').annotations, ordinaryProse).toEqual([]);
+    }
+    const validWeekdays = resolveRelativeDates(
+      'See you this Sat or next monday.',
+      '2023-08-09',
+    );
+    expect(validWeekdays.annotations.map((a) => a.startIso)).toEqual(['2023-08-12', '2023-08-14']);
+
+    // 3. Discourse-relative "N <units> later", "the next/previous/following <unit>", and "<det> last/next <unit> of <noun>" skipped
+    for (const discourse of [
+      'I finished school in 2010 and two years later moved to Seattle.',
+      'In 2019 I ran a 5K and the next year a marathon.',
+      'She started in May and the previous month signed the lease.',
+      'They met at camp and the following week went hiking.',
+      "I'm in my last year of college.",
+      'During her next month of residency she rotated to pediatrics.',
+    ]) {
+      expect(resolveRelativeDates(discourse, '2023-08-09').annotations, discourse).toEqual([]);
+    }
+
+    // 4. "this weekend" vs "next weekend" on a weekday (Wednesday 9 August 2023) resolve to distinct consecutive weekends
+    const weekdayWknd = resolveRelativeDates(
+      'Are you free this weekend or next weekend?',
+      '2023-08-09',
+    );
+    expect(weekdayWknd.annotations.map((a) => ({ phrase: a.phrase, text: a.resolvedText }))).toEqual([
+      { phrase: 'this weekend', text: '12\u201313 August 2023' },
+      { phrase: 'next weekend', text: '19\u201320 August 2023' },
+    ]);
+
+    // 5. Literal "just yesterday" resolves while copula/simile "was just yesterday" / "feels just yesterday" stays suppressed
+    const literalJust = resolveRelativeDates('I signed the lease just yesterday.', '2023-08-09');
+    expect(literalJust.annotations[0]?.startIso).toBe('2023-08-08');
+    const leadingJust = resolveRelativeDates('Just yesterday we finalized the paint color.', '2023-08-09');
+    expect(leadingJust.annotations[0]?.startIso).toBe('2023-08-08');
+    expect(resolveRelativeDates('It was just yesterday that we started.', '2023-08-09').annotations).toEqual([]);
+
+    // 6. Explicitly zoned RFC-2822 / English timestamp converts into options.timeZone BEFORE literal English day extraction
+    // Fri, 01 Mar 2024 00:30:00 GMT is Thursday 29 Feb 2024 16:30 PST -> "yesterday" is 28 Feb 2024!
+    expect(
+      parseAnchorCalendarDate('Fri, 01 Mar 2024 00:30:00 GMT', {
+        timeZone: 'America/Los_Angeles',
+      }),
+    ).toEqual({ year: 2024, month: 2, day: 29 });
+    const zonedRfc = resolveRelativeDates(
+      'We arrived yesterday.',
+      'Fri, 01 Mar 2024 00:30:00 GMT',
+      { timeZone: 'America/Los_Angeles' },
+    );
+    expect(zonedRfc.annotations[0]?.startIso).toBe('2024-02-28');
+  });
 });

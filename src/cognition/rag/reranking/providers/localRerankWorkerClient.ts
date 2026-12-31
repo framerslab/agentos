@@ -8,6 +8,8 @@ import type { LocalCrossEncoderConfig } from './LocalCrossEncoderReranker.js';
 
 /** Maximum delay before another call may start a replacement for a failed worker. @internal */
 export const LOCAL_RERANK_BACKOFF_MS = 60_000;
+/** Default per-slot worker startup / model initialization deadline (ms). @internal */
+export const LOCAL_RERANK_STARTUP_TIMEOUT_MS = 60_000;
 /** Minimum hard kill timeout after a caller abandons an in-flight worker request. @internal */
 export const LOCAL_RERANK_MIN_WEDGED_KILL_MS = 5_000;
 const WORKER_SHUTDOWN_GRACE_MS = 1_000;
@@ -129,6 +131,7 @@ export function acquireLocalRerankWorker(options: LocalRerankWorkerOptions): Loc
 /** Maintains a bounded FIFO queue and 1..N forked worker slots on the caller's thread. @internal */
 export class LocalRerankWorkerClient {
   private readonly poolSize: number;
+  private readonly startupTimeoutMs: number;
   private readonly slots: WorkerSlot[];
   private users = 0;
   private nextId = 0;
@@ -149,6 +152,13 @@ export class LocalRerankWorkerClient {
       typeof rawPool === 'number' && Number.isFinite(rawPool) && rawPool >= 1
         ? Math.min(32, Math.floor(rawPool))
         : 1;
+    const rawStartupTimeout = options.config.startupTimeoutMs;
+    this.startupTimeoutMs =
+      typeof rawStartupTimeout === 'number' &&
+      Number.isFinite(rawStartupTimeout) &&
+      rawStartupTimeout >= 1
+        ? Math.min(2_147_483_647, Math.floor(rawStartupTimeout))
+        : LOCAL_RERANK_STARTUP_TIMEOUT_MS;
     this.slots = Array.from({ length: this.poolSize }, (_, index) => ({
       index,
       warm: false,
@@ -324,6 +334,10 @@ export class LocalRerankWorkerClient {
     return count;
   }
 
+  private hasUnsettledActiveSlot(): boolean {
+    return this.slots.some((s) => Boolean(s.active && !s.active.request.settled));
+  }
+
   private earliestBackoffError(): LocalRerankWorkerError | undefined {
     let chosen: WorkerSlot | undefined;
     for (const s of this.slots) {
@@ -335,10 +349,59 @@ export class LocalRerankWorkerClient {
   }
 
   private unrefSlot(slot: WorkerSlot): void {
-    if (slot.active) return;
+    if (slot.active && !slot.active.request.settled) return;
     slot.worker?.unref();
     slot.worker?.channel?.unref();
     (slot.worker?.stderr as Socket | null)?.unref?.();
+  }
+
+  private terminateWorkerProcess(worker: ChildProcess | undefined): Promise<void> {
+    if (!worker?.pid || worker.exitCode !== null || worker.signalCode !== null) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let finished = false;
+      const done = (): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(grace);
+        resolve();
+      };
+      const grace = setTimeout(() => {
+        try {
+          worker.kill('SIGKILL');
+        } catch {
+          // Already exited.
+        }
+        done();
+      }, WORKER_SHUTDOWN_GRACE_MS);
+      grace.unref?.();
+      worker.once('exit', done);
+      if (worker.exitCode !== null || worker.signalCode !== null) {
+        done();
+        return;
+      }
+      if (worker.connected) {
+        worker.send('dispose', (error) => {
+          if (error) {
+            try {
+              worker.kill();
+            } catch {
+              // Already exited.
+            }
+          }
+        });
+      } else {
+        try {
+          worker.kill('SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+      worker.unref?.();
+      worker.channel?.unref?.();
+      (worker.stderr as Socket | null)?.unref?.();
+    });
   }
 
   private clearSlotWedgedTimer(slot: WorkerSlot): void {
@@ -478,7 +541,7 @@ export class LocalRerankWorkerClient {
     for (const slot of this.slots) {
       if (slot.worker || slot.startup) continue;
       if (checkNow >= slot.backoffUntil) {
-        if (startingCount < this.waiting.length || !this.hasAnyWarmSlot()) {
+        if (startingCount < this.waiting.length) {
           startingCount += 1;
           void this.ensureSlotStarted(slot).catch(() => undefined);
         }
@@ -487,9 +550,15 @@ export class LocalRerankWorkerClient {
       }
     }
 
-    // If zero slots are warm and zero slots are starting (every slot is currently in backoff),
-    // reject queued requests immediately with the backoff error rather than hanging until caller timeout.
-    if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
+    // If zero slots are warm and zero slots are starting, keep queued requests waiting across
+    // recoverable per-slot respawn backoff (subject to each caller's own timeout/AbortSignal)
+    // whenever a slot respawn window (`earliestRetryAt`) is scheduled; reject immediately only
+    // when no recoverable slot exists.
+    if (
+      !this.hasAnyWarmSlot() &&
+      !this.hasAnyStartingSlot() &&
+      !Number.isFinite(earliestRetryAt)
+    ) {
       const err =
         this.failure?.error ??
         this.earliestBackoffError() ??
@@ -499,8 +568,7 @@ export class LocalRerankWorkerClient {
       return;
     }
 
-    // At least one sibling is warm (busy) or starting, while another crashed slot is cooling down:
-    // schedule a non-blocking wakeup when its backoff expires in case work is still waiting.
+    // Schedule a non-blocking wakeup when the earliest recovering slot's backoff expires.
     if (Number.isFinite(earliestRetryAt) && !this.backoffTimer) {
       const waitMs = Math.max(1, earliestRetryAt - checkNow);
       this.backoffTimer = setTimeout(() => {
@@ -646,8 +714,31 @@ export class LocalRerankWorkerClient {
       let settledStartup = false;
       let diagnostic: string | undefined;
       let stderrTail = '';
+      let startupTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const clearStartupDeadline = (): void => {
+        if (startupTimer) {
+          clearTimeout(startupTimer);
+          startupTimer = undefined;
+        }
+      };
+
+      startupTimer = setTimeout(() => {
+        startupTimer = undefined;
+        if (ready || slot.worker !== worker) return;
+        slot.worker = undefined;
+        slot.warm = false;
+        void this.terminateWorkerProcess(worker);
+        if (!settledStartup) {
+          settledStartup = true;
+          slot.cancelStartup = undefined;
+          reject(new LocalRerankWorkerError('load_failed'));
+        }
+      }, this.startupTimeoutMs);
+      startupTimer.unref?.();
 
       slot.cancelStartup = (error: LocalRerankWorkerError) => {
+        clearStartupDeadline();
         if (!settledStartup) {
           settledStartup = true;
           slot.cancelStartup = undefined;
@@ -676,6 +767,7 @@ export class LocalRerankWorkerClient {
 
       const died = (): void => {
         if (slot.worker !== worker) return;
+        clearStartupDeadline();
         if (ready) {
           this.handleWarmSlotExit(slot, worker);
           return;
@@ -698,6 +790,7 @@ export class LocalRerankWorkerClient {
       worker.on('message', (message: LocalRerankWorkerMessage) => {
         if (slot.worker !== worker) return;
         if (message.kind === 'ready') {
+          clearStartupDeadline();
           ready = true;
           settledStartup = true;
           slot.cancelStartup = undefined;
@@ -715,8 +808,10 @@ export class LocalRerankWorkerClient {
           return;
         }
         if (message.kind === 'load_failed') {
+          clearStartupDeadline();
           slot.worker = undefined;
           slot.warm = false;
+          void this.terminateWorkerProcess(worker);
           if (!settledStartup) {
             settledStartup = true;
             slot.cancelStartup = undefined;
@@ -810,22 +905,28 @@ export class LocalRerankWorkerClient {
   }
 
   private checkIdle(): void {
-    if (this.activeSlotCount() > 0) return;
+    if (this.hasUnsettledActiveSlot()) return;
     for (const slot of this.slots) {
-      if (slot.warm && slot.worker && !slot.active) {
+      if (slot.worker && (!slot.active || slot.active.request.settled)) {
         this.unrefSlot(slot);
       }
     }
-    if (this.hasAnyStartingSlot() && !this.hasAnyWarmSlot()) return;
-    // A replacement may still be importing the backend and acquiring its share.
-    if (this.users !== 0 || this.idleTimer) return;
+    if (this.users !== 0) return;
+    // If all providers have released the pool and any remaining `slot.active` belongs to an
+    // abandoned timed-out pass, shut down immediately so `release()` returns `this.closing`
+    // and reaps wedged/sibling workers without pinning the event loop open.
+    if (this.activeSlotCount() > 0) {
+      this.close();
+      return;
+    }
+    if (this.idleTimer) return;
     if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
       this.close();
       return;
     }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      if (this.users === 0 && this.activeSlotCount() === 0) {
+      if (this.users === 0 && !this.hasUnsettledActiveSlot()) {
         this.close();
       }
     }, WORKER_IDLE_GRACE_MS);
@@ -833,8 +934,6 @@ export class LocalRerankWorkerClient {
   }
 
   private close(): void {
-    // Pending cold startup must settle before disposing its process unless a systemic failure fired.
-    if (!this.hasAnyWarmSlot() && this.hasAnyStartingSlot() && !this.failure) return;
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
@@ -849,6 +948,10 @@ export class LocalRerankWorkerClient {
     const exitPromises: Array<Promise<void>> = [];
     for (const slot of this.slots) {
       this.clearSlotWedgedTimer(slot);
+      if (slot.active) {
+        slot.active.request.onAbandoned = undefined;
+        slot.active = undefined;
+      }
       if (slot.cancelStartup) {
         pendingCancels.push(slot.cancelStartup);
         slot.cancelStartup = undefined;
@@ -858,34 +961,7 @@ export class LocalRerankWorkerClient {
       slot.worker = undefined;
       slot.startup = undefined;
       if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
-        exitPromises.push(
-          new Promise<void>((resolve) => {
-            const grace = setTimeout(() => {
-              try {
-                worker.kill('SIGKILL');
-              } catch {
-                // Already exited.
-              }
-            }, WORKER_SHUTDOWN_GRACE_MS);
-            worker.once('exit', () => {
-              clearTimeout(grace);
-              resolve();
-            });
-            worker.ref();
-            worker.channel?.ref();
-            if (worker.connected) {
-              worker.send('dispose', (error) => {
-                if (error) {
-                  try {
-                    worker.kill();
-                  } catch {
-                    // Already exited.
-                  }
-                }
-              });
-            }
-          }),
-        );
+        exitPromises.push(this.terminateWorkerProcess(worker));
       }
     }
 

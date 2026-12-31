@@ -687,6 +687,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       reserveFired: boolean;
       reservedIds: string[];
       suppliedIds: string[];
+      relevanceTraces?: ScoredMemoryTrace[];
+      seedRelevanceTraces?: ScoredMemoryTrace[];
       graphRagContext?: string[];
       graphRagContextItems?: GraphRagContextItem[];
       graphRagEligibility?: GraphRagContextEligibilityQuery;
@@ -1270,6 +1272,51 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // Store in long-term memory
     await this.store.store(trace);
 
+    // When encoding sequential live turns with `exchange.prevTraceId`, back-link `nextTraceId`
+    // onto the preceding same-scope, same-episode trace so forward neighbor expansion works out-of-the-box.
+    if (cleanExchange?.prevTraceId && cleanExchange.prevTraceId !== trace.id) {
+      const prevTrace = this.store.getTrace(cleanExchange.prevTraceId);
+      const prevExchange =
+        prevTrace && typeof prevTrace.structuredData?.exchange === 'object'
+          ? (prevTrace.structuredData.exchange as Record<string, unknown>)
+          : undefined;
+      if (
+        prevTrace &&
+        prevTrace.isActive &&
+        !this.store.isDeleted(prevTrace.id) &&
+        prevTrace.scope === trace.scope &&
+        prevTrace.scopeId === trace.scopeId &&
+        (prevTrace.turnUserId ?? null) === (trace.turnUserId ?? null) &&
+        prevExchange &&
+        prevExchange.episodeGroupId === cleanExchange.episodeGroupId &&
+        !prevExchange.nextTraceId
+      ) {
+        const sameSubject =
+          !prevTrace.filing && !trace.filing
+            ? true
+            : Boolean(
+                prevTrace.filing &&
+                  trace.filing &&
+                  prevTrace.filing.subject.kind === trace.filing.subject.kind &&
+                  prevTrace.filing.subject.id === trace.filing.subject.id,
+              );
+        if (sameSubject) {
+          prevTrace.structuredData = {
+            ...(prevTrace.structuredData ?? {}),
+            exchange: {
+              ...(prevTrace.structuredData?.exchange as MemoryExchangeMetadata),
+              nextTraceId: trace.id,
+            },
+          };
+          try {
+            await this.store.persistTraceMetadata(prevTrace.id);
+          } catch {
+            // Best-effort forward neighbor back-link; never fail the current turn's encode.
+          }
+        }
+      }
+    }
+
     // Add to working memory
     await workingMemory.focus(trace.id, encoding.initialStrength);
 
@@ -1764,10 +1811,14 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           ...(run.suppliedRejected ? { suppliedRejected: { ...run.suppliedRejected } } : {}),
         }
       : undefined;
+    const relevanceBase = run.relevanceScored ?? scored;
+    const seedRelevanceBase = run.seedRelevanceScored ?? relevanceBase;
     const selection = {
       reserveFired: run.reserve.fired,
       reservedIds: run.reserve.ids,
       suppliedIds: run.suppliedIds,
+      relevanceTraces: relevanceBase,
+      seedRelevanceTraces: seedRelevanceBase,
       ...(run.graphRagContext && run.graphRagContext.length > 0 ? { graphRagContext: run.graphRagContext } : {}),
       ...(run.graphRagContextItems && run.graphRagContextItems.length > 0 ? { graphRagContextItems: run.graphRagContextItems } : {}),
       ...(run.graphRagEligibility ? { graphRagEligibility: run.graphRagEligibility } : {}),
@@ -1775,15 +1826,18 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // A supplied candidate is the caller's data: never recorded as accessed, focused or used to seed the graph.
     const suppliedIds = new Set(run.suppliedIds);
 
-    // The confidence policy, spaced-repetition access recording, and working-memory focus read the relevance-ordered
-    // recalled memories preserved before any chronological output sort so changing `orderOutput` never alters which
-    // traces are reinforced or whether weak-hit suppression triggers.
-    const relevanceBase = run.relevanceScored ?? scored;
+    // The confidence policy, spaced-repetition access recording, typed-memory scope selection, and working-memory
+    // focus read the unexpanded seed relevance ranking preserved before neighbor insertion and chronological output
+    // sorting so weak inserted neighbors and chronological reordering never displace top relevance winners.
     const recalledByRelevance =
       suppliedIds.size > 0
         ? relevanceBase.filter((t) => !suppliedIds.has(t.id))
         : relevanceBase;
-    const confidence = evaluateRetrievalConfidence(recalledByRelevance, {
+    const seedRecalledByRelevance =
+      suppliedIds.size > 0
+        ? seedRelevanceBase.filter((t) => !suppliedIds.has(t.id))
+        : seedRelevanceBase;
+    const confidence = evaluateRetrievalConfidence(seedRecalledByRelevance, {
       adaptive: resolvedPolicy?.adaptive ?? false,
       minScore: resolvedPolicy?.minScore ?? 0,
     });
@@ -1832,10 +1886,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     let retrievedTypedTraces: ScoredMemoryTrace[] | undefined;
     if (this.typedNetworkRetriever) {
       try {
-        // Use the scope from the first scored trace as the typed-fact scope.
-        // Falls back to ('user', agentId) when no traces scored (so the typed
-        // facts still get a reasonable scope tag).
-        const scopeRef = scored[0] ?? null;
+        // Use the scope from the top relevance-ranked trace (never an oldest chronological trace) as the typed-fact scope.
+        // Falls back to ('user', agentId) when no traces scored.
+        const scopeRef =
+          seedRecalledByRelevance[0] ?? recalledByRelevance[0] ?? scored[0] ?? null;
         const typedScope = scopeRef
           ? { scope: scopeRef.scope, scopeId: scopeRef.scopeId }
           : { scope: 'user' as const, scopeId: this.config.agentId };
@@ -1857,7 +1911,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       options.skipReconsolidation === true || at !== undefined
         ? { ...(options.skipReconsolidation === true ? { reconsolidate: false } : {}), ...(at !== undefined ? { at } : {}) }
         : undefined;
-    for (const trace of recalledByRelevance.slice(0, 5)) {
+    for (const trace of seedRecalledByRelevance.slice(0, 5)) {
       await this.store.recordAccess(trace.id, accessOptions);
       await workingMemory.focus(trace.id, trace.retrievalScore);
     }
@@ -2010,7 +2064,21 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // The reserve and the supplied candidates of this recall; none for a result another retrieve returned.
     const selection = this.recallSelections.get(result);
     const suppliedIds = new Set(selection?.suppliedIds ?? []);
-    const reservedIds = hybrid ? (selection?.reservedIds ?? []).filter((id) => result.retrieved.some((trace) => trace.id === id)) : [];
+    // Pack prompt token budgets in relevance order first (keeping each seed adjacent to its expanded neighbor and
+    // reserved exact-words candidates at the tail), then sort only the surviving lines chronologically at render time.
+    const relevancePackTraces =
+      selection?.relevanceTraces ??
+      (effectiveOptions.orderOutput === 'chronological'
+        ? [...result.retrieved].sort((a, b) => b.retrievalScore - a.retrievalScore)
+        : result.retrieved);
+    const seedRelevanceTraces =
+      selection?.seedRelevanceTraces ??
+      relevancePackTraces.filter((trace) => !trace.expandedFrom);
+    const reservedIds = hybrid
+      ? (selection?.reservedIds ?? []).filter((id) =>
+          relevancePackTraces.some((trace) => trace.id === id),
+        )
+      : [];
     const textTraces = captureMode === 'metadata+text'
       ? new Map<string, MemoryTrace>(result.retrieved.map((trace) => [trace.id, trace]))
       : undefined;
@@ -2019,7 +2087,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const graphContext: Array<string | MemoryGraphAssociation> = [];
     const associationContents = new Map<string, string>();
     // A supplied candidate seeds no walk: it is the caller's data, not a memory the graph holds.
-    const seeds = result.retrieved.filter((trace) => !suppliedIds.has(trace.id));
+    // Select graph seeds from unexpanded true relevance winners rather than weak neighbors or oldest chronological items.
+    const graphSeedCandidates =
+      seedRelevanceTraces.length > 0 ? seedRelevanceTraces : relevancePackTraces;
+    const seeds = graphSeedCandidates.filter((trace) => !suppliedIds.has(trace.id));
     if (this.graph && seeds.length > 0) {
       const seedIds = seeds.slice(0, 3).map((t) => t.id);
       try {
@@ -2100,9 +2171,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       allocation: this.config.tokenBudget,
       traits: this.config.traits,
       persistentMemoryText,
-      retrievedTraces: result.retrieved,
-      ...(hybrid ? { recallTraces: result.retrieved } : {}),
+      retrievedTraces: relevancePackTraces,
+      ...(hybrid ? { recallTraces: relevancePackTraces } : {}),
       ...(reservedIds.length > 0 ? { reservedIds } : {}),
+      ...(effectiveOptions.orderOutput ? { orderOutput: effectiveOptions.orderOutput } : {}),
       prospectiveAlerts,
       graphContext,
       observationNotes: [], // Filled externally by the GMI turn loop

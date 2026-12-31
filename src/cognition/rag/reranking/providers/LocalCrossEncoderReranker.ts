@@ -16,6 +16,7 @@ import { createLogger } from '../../../../core/logging/loggerFactory.js';
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import {
   acquireLocalRerankWorker,
+  LOCAL_RERANK_STARTUP_TIMEOUT_MS,
   localRerankTimeout,
   LocalRerankWorkerError,
   type LocalRerankCacheSettings,
@@ -90,6 +91,11 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * Default: 1.
    */
   workerPoolSize?: number;
+  /**
+   * Per-slot startup / model initialization deadline in milliseconds for forked Node workers.
+   * Default: 60_000.
+   */
+  startupTimeoutMs?: number;
   /**
    * Folder Transformers.js caches downloaded model files in, passed to each
    * load as `cache_dir`.
@@ -1177,22 +1183,27 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       await this.ensureHostModelReady();
       return;
     }
+    await this.drainPendingChanges();
     if (!this.current) {
       await this.initialize();
       return;
     }
-    await this.changes;
     const current = this.current;
-    if (!current || current.host) return;
-    const session = await current.session;
-    if (session) {
-      await session.ready().catch((error: unknown) => {
-        if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') {
-          throw error;
-        }
-        return this.initializeInHost(current, true).then(() => undefined);
-      });
+    if (current.host) {
+      await this.initializeInHost(current);
+      return;
     }
+    const session = await current.session;
+    if (!session) {
+      await this.initializeInHost(current);
+      return;
+    }
+    await session.ready().catch((error: unknown) => {
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') {
+        throw error;
+      }
+      return this.initializeInHost(current, true).then(() => undefined);
+    });
   }
 
   /** Resolves once every worker in the configured worker pool has settled startup. */
@@ -1201,21 +1212,35 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       await this.ready();
       return;
     }
+    await this.drainPendingChanges();
     if (!this.current) {
       await this.initialize();
-    } else {
-      await this.changes;
     }
     const current = this.current;
-    if (!current || current.host) return;
+    if (!current) return;
+    if (current.host) {
+      await this.initializeInHost(current);
+      return;
+    }
     const session = await current.session;
-    if (session) {
-      await session.allReady().catch((error: unknown) => {
-        if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') {
-          throw error;
-        }
-        return this.initializeInHost(current, true).then(() => undefined);
-      });
+    if (!session) {
+      await this.initializeInHost(current);
+      return;
+    }
+    await session.allReady().catch((error: unknown) => {
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') {
+        throw error;
+      }
+      return this.initializeInHost(current, true).then(() => undefined);
+    });
+  }
+
+  private async drainPendingChanges(): Promise<void> {
+    let snapshot = this.changes;
+    await snapshot;
+    while (this.changes !== snapshot) {
+      snapshot = this.changes;
+      await snapshot;
     }
   }
 
@@ -1346,7 +1371,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
     const {
       revision, device, cacheDir, localFilesOnly,
-      intraOpNumThreads, interOpNumThreads, workerPoolSize,
+      intraOpNumThreads, interOpNumThreads, workerPoolSize, startupTimeoutMs,
     } = this.config;
     // Keep the host's Transformers.js cache and offline settings. The model
     // itself is loaded by the worker, which has its own module globals.
@@ -1377,6 +1402,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     );
     const { modelFileName: resolvedModelFileName, dtype: resolvedDtype } =
       this.weightsFor(modelId);
+    const resolvedStartupTimeoutMs = positiveInteger(startupTimeoutMs);
     return acquireLocalRerankWorker({
       modelId,
       config: {
@@ -1392,6 +1418,10 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
           : {}),
         ...(interOpNumThreads !== undefined ? { interOpNumThreads } : {}),
         workerPoolSize: effectiveWorkers,
+        ...(resolvedStartupTimeoutMs !== undefined &&
+        resolvedStartupTimeoutMs !== LOCAL_RERANK_STARTUP_TIMEOUT_MS
+          ? { startupTimeoutMs: resolvedStartupTimeoutMs }
+          : {}),
       },
       cacheSettings,
     });

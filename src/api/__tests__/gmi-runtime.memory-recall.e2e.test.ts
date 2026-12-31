@@ -496,6 +496,78 @@ describe.each(ENGINES)("agent({ runtime: 'gmi' }) memory.recall over a durable s
       await b.close();
     }
   });
+
+  it('links live sequential session turns automatically so neighborExpansion pulls in the adjacent reply across a restart', async () => {
+    const db = await open();
+    try {
+      ids.next = 0;
+      const k = key();
+      const emb = key();
+      const turnStatements = [
+        'Can you check who holds harbor locker tag HX9941?',
+        ...FILLER.slice(0, 10),
+      ];
+      const s = script('openai', k, {
+        replies: [
+          reply.text('Locker tag belong-record: Samantha Chen on Pier 7.'),
+          ...FILLER.slice(0, 10).map(() => reply.text('Noted.')),
+          reply.text('Samantha Chen on Pier 7.'),
+        ],
+      });
+      script('openai', emb, { replies: [] });
+      vi.stubEnv('OPENAI_API_KEY', emb);
+
+      const recall: MemoryRecallConfig = {
+        retrieval: 'hybrid',
+        maxTraces: 4,
+        neighborExpansion: { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
+        capture: 'metadata',
+      };
+      const build = async () => {
+        const memory: MemoryConfig = {
+          embedding: { provider: 'openai' },
+          store: await db.store(),
+          recall,
+        };
+        return agent({
+          runtime: 'gmi',
+          name: 'HarborShed',
+          provider: 'openai',
+          model: 'stub-model',
+          apiKey: k,
+          fallbackProviders: [],
+          cognition: { memory, mechanisms: false },
+          learning: {
+            agentKey: 'recall-live-neighbors-e2e',
+            mode: 'off',
+            ...(db.namespace ? { namespace: db.namespace } : {}),
+          },
+        } as unknown as AgentOptions);
+      };
+
+      const writer = await build();
+      try {
+        const sess = writer.session('user-live-1');
+        for (const msg of turnStatements) await sess.send(msg);
+      } finally {
+        await writer.close();
+      }
+
+      const reader = await build();
+      try {
+        const answer = await reader.session('user-live-1').send('Who holds HX9941?');
+        expect(answer.text).toBe('Samantha Chen on Pier 7.');
+        const block = memoryBlockOf(s, turnStatements.length);
+        // The user question turn held 'HX9941', while ONLY the adjacent assistant reply held 'Samantha Chen on Pier 7.'!
+        expect(block).toContain('HX9941');
+        expect(block).toContain('Samantha Chen on Pier 7.');
+      } finally {
+        await reader.close();
+      }
+    } finally {
+      await db.close();
+    }
+  });
 });
 
 it('the public recall option holds exactly the documented fields', () => {

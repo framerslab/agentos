@@ -2144,7 +2144,7 @@ export class MemoryStore {
     trace: MemoryTrace,
     row: MemoryTraceRow | undefined,
   ): void {
-    if (row && Number(row.deleted ?? 0) === 0) {
+    if (row && Number(row.deleted ?? 0) === 0 && sameRowFields(rowFieldsOf(row), trace)) {
       const rowMeta = parseTraceMetadata(row.metadata);
       const existingSd = isJsonObject(trace.structuredData) ? trace.structuredData : undefined;
       const existingMechanism = existingSd?.mechanismMetadata;
@@ -2776,7 +2776,10 @@ export class MemoryStore {
    * @param traceIds - The ids, in any order; repeats are read once.
    * @returns The traces found, by id, and how many ids a failed read left out.
    */
-  async loadTracesForRecall(traceIds: readonly string[]): Promise<{ traces: Map<string, MemoryTrace>; unread: number }> {
+  async loadTracesForRecall(
+    traceIds: readonly string[],
+    options?: { scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }> },
+  ): Promise<{ traces: Map<string, MemoryTrace>; unread: number }> {
     this.beginOperation();
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
@@ -2790,11 +2793,31 @@ export class MemoryStore {
       return trace?.isActive ? trace : undefined;
     };
     if (!brain) {
+      const missingIds: string[] = [];
       for (const id of ids) {
         const trace = served(id);
-        if (trace) traces.set(id, trace);
+        if (trace) {
+          traces.set(id, trace);
+        } else if (
+          !this.traceCache.has(id) &&
+          !this.tombstonedTraceIds.has(id) &&
+          !isTraceDeletePending(namespace, id) &&
+          !hasDeletedTrace(namespace, id)
+        ) {
+          missingIds.push(id);
+        }
       }
-      return { traces, unread: 0 };
+      if (missingIds.length === 0) {
+        return { traces, unread: 0 };
+      }
+      const unread = await this.loadColdVectorTracesById(
+        missingIds,
+        options?.scopes,
+        namespace,
+        served,
+        traces,
+      );
+      return { traces, unread };
     }
     if (ids.length === 0) return { traces, unread: 0 };
 
@@ -2855,6 +2878,9 @@ export class MemoryStore {
               recordTrace(current, this.rowToTrace(current), true, beforeGetRefiles);
               return;
             }
+            // A durable tag or premiseGuard quarantine added since this episode was cached rules out the stale
+            // unmarked cache entry for this recall load; scope reconciliation updates the cached copy later.
+            if (missingHold(current, trace)) return;
             const statement = rowStatementOf(current);
             // The row replaces the old policy. A hold still restricts even a row with no policy.
             if (statement.policy) trace.policy = { ...statement.policy };
@@ -2958,6 +2984,146 @@ export class MemoryStore {
       }
     }
     return { traces, unread };
+  }
+
+  /**
+   * Hydrates missing trace IDs directly from scoped vector collections when no Brain is attached
+   * (e.g. cold vector-only neighbor expansion after a restart).
+   */
+  private async loadColdVectorTracesById(
+    missingIds: readonly string[],
+    hintedScopes: ReadonlyArray<{ scope: MemoryScope; scopeId: string }> | undefined,
+    namespace: object,
+    served: (id: string) => MemoryTrace | undefined,
+    traces: Map<string, MemoryTrace>,
+  ): Promise<number> {
+    const candidateScopes: Array<{ scope: MemoryScope; scopeId: string }> = [];
+    const seenScopeKeys = new Set<string>();
+    for (const s of [...(hintedScopes ?? []), ...this.getKnownScopes()]) {
+      if (!s.scope || !s.scopeId) continue;
+      const key = scopeKey(s.scope, s.scopeId);
+      if (!seenScopeKeys.has(key)) {
+        seenScopeKeys.add(key);
+        candidateScopes.push({ scope: s.scope, scopeId: s.scopeId });
+      }
+    }
+    if (candidateScopes.length === 0) return 0;
+
+    const vectorStore = this.config.vectorStore;
+    const remaining = new Set<string>(missingIds);
+    let unread = 0;
+
+    const ingestVectorDocs = (
+      docs: readonly RetrievedVectorDocument[],
+      scope: MemoryScope,
+      scopeId: string,
+    ): void => {
+      for (const doc of docs) {
+        if (!remaining.has(doc.id)) continue;
+        if (
+          this.tombstonedTraceIds.has(doc.id) ||
+          isTraceDeletePending(namespace, doc.id) ||
+          hasDeletedTrace(namespace, doc.id)
+        ) {
+          remaining.delete(doc.id);
+          continue;
+        }
+        if (
+          !doc.metadata ||
+          !this.readsDocument(undefined, undefined, doc.metadata as Record<string, unknown>)
+        ) {
+          continue;
+        }
+        const hydrated: MemoryTrace = {
+          ...this.traceFromVectorDocument(doc),
+          scope,
+          scopeId,
+        };
+        this.applyDurableQuarantine(hydrated);
+        if (!hydrated.isActive || filedElsewhere(hydrated, scope, scopeId)) {
+          remaining.delete(doc.id);
+          continue;
+        }
+        if (!this.traceCache.has(doc.id)) {
+          syncedDecayStates.set(hydrated, decayStateOf(hydrated));
+          this.cacheTrace(hydrated);
+          this.registerScope(scope, scopeId);
+        }
+        const live = served(doc.id);
+        if (live) traces.set(doc.id, live);
+        remaining.delete(doc.id);
+      }
+    };
+
+    for (const { scope, scopeId } of candidateScopes) {
+      if (remaining.size === 0) break;
+      const collection = collectionName(this.config.collectionPrefix, scope, scopeId);
+      let exists: boolean | undefined;
+      try {
+        exists =
+          typeof vectorStore.collectionExists === 'function'
+            ? await vectorStore.collectionExists(collection)
+            : undefined;
+      } catch {
+        unread += remaining.size;
+        break;
+      }
+      if (exists === false) continue;
+
+      try {
+        if (typeof vectorStore.fetchByIds === 'function') {
+          const docs = await vectorStore.fetchByIds(collection, [...remaining], {
+            includeMetadata: true,
+            includeTextContent: true,
+          });
+          ingestVectorDocs(docs, scope, scopeId);
+        } else if (typeof vectorStore.scanByMetadata === 'function') {
+          const cursors = new Set<string>();
+          let cursor: string | undefined;
+          for (let page = 0; page < 20 && remaining.size > 0; page++) {
+            const scanned = await vectorStore.scanByMetadata(collection, {
+              limit: SCOPE_DELETE_PAGE_SIZE,
+              includeMetadata: true,
+              includeTextContent: true,
+              ...(cursor !== undefined ? { cursor } : {}),
+            });
+            ingestVectorDocs(scanned.documents, scope, scopeId);
+            if (
+              scanned.nextCursor === undefined ||
+              scanned.documents.length === 0 ||
+              cursors.has(scanned.nextCursor)
+            ) {
+              break;
+            }
+            cursor = scanned.nextCursor;
+            cursors.add(cursor);
+          }
+        } else {
+          const queried = await vectorStore.query(collection, await this.zeroQueryVector(), {
+            topK: SCOPE_DELETE_PAGE_SIZE,
+            includeMetadata: true,
+            includeTextContent: true,
+          });
+          ingestVectorDocs(queried.documents, scope, scopeId);
+        }
+      } catch {
+        if (exists === true) {
+          unread += remaining.size;
+          break;
+        }
+      }
+    }
+
+    for (const id of [...traces.keys()]) {
+      if (
+        this.tombstonedTraceIds.has(id) ||
+        isTraceDeletePending(namespace, id) ||
+        hasDeletedTrace(namespace, id)
+      ) {
+        traces.delete(id);
+      }
+    }
+    return unread;
   }
 
   /**
@@ -4388,6 +4554,7 @@ export class MemoryStore {
           topK: topK * 2, // over-fetch for re-ranking
           filter: metadataFilter as MetadataFilter,
           includeMetadata: true,
+          includeTextContent: true,
         });
 
         const durable = await this.reconcileDurableTraceStates(
@@ -4443,26 +4610,38 @@ export class MemoryStore {
               }
             }
 
-            const trace: MemoryTrace =
-              cached ??
-              ({
-                id: result.id,
-                content: result.textContent ?? '',
-                structuredData: undefined,
-                associatedTraceIds: [],
-                reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
-                updatedAt: Date.now(),
-                ...tracePartial,
-                // A document of this collection is a trace of its scope.
-                scope,
-                scopeId,
-              } as MemoryTrace);
+            const liveRow = row && Number(row.deleted ?? 0) === 0 ? row : undefined;
+            const vectorCandidate: MemoryTrace | undefined = cached
+              ? undefined
+              : ({
+                  id: result.id,
+                  content: result.textContent ?? '',
+                  structuredData: undefined,
+                  associatedTraceIds: [],
+                  reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
+                  updatedAt: Date.now(),
+                  ...tracePartial,
+                  // A document of this collection is a trace of its scope.
+                  scope,
+                  scopeId,
+                } as MemoryTrace);
+            const builtFromAuthoritativeRow =
+              !cached &&
+              liveRow !== undefined &&
+              vectorCandidate !== undefined &&
+              !sameRowFields(rowFieldsOf(liveRow), vectorCandidate);
 
-            if (!cached && row && Number(row.deleted ?? 0) === 0) {
-              this.applyDurableStructuredData(trace, row);
+            const trace: MemoryTrace = cached
+              ? cached
+              : builtFromAuthoritativeRow
+                ? Object.assign(this.rowToTrace(liveRow!), { scope, scopeId })
+                : vectorCandidate!;
+
+            if (!cached && liveRow && !builtFromAuthoritativeRow) {
+              this.applyDurableStructuredData(trace, liveRow);
               applySupersessionFieldsToTrace(
                 trace,
-                parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
+                parseSupersessionMetadata(parseTraceMetadata(liveRow.metadata)),
               );
             }
 
@@ -4474,17 +4653,19 @@ export class MemoryStore {
             }
 
             if (!cached) {
-              syncedDecayStates.set(trace, decayStateOf(trace));
-              if (row && Number(row.deleted ?? 0) === 0) {
-                this.rowSeen.set(
-                  trace,
-                  seenRowOf(
-                    rowFieldsOf(row),
-                    rowStatementOf(row),
-                    supersessionDigestOfTrace(trace),
-                    structuredDataDigestOfTrace(trace),
-                  ),
-                );
+              if (!builtFromAuthoritativeRow) {
+                syncedDecayStates.set(trace, decayStateOf(trace));
+                if (liveRow) {
+                  this.rowSeen.set(
+                    trace,
+                    seenRowOf(
+                      rowFieldsOf(liveRow),
+                      rowStatementOf(liveRow),
+                      supersessionDigestOfTrace(trace),
+                      structuredDataDigestOfTrace(trace),
+                    ),
+                  );
+                }
               }
               this.cacheTrace(trace);
             }
@@ -4545,6 +4726,7 @@ export class MemoryStore {
               topK: refillLimit,
               filter: metadataFilter as MetadataFilter,
               includeMetadata: true,
+              includeTextContent: true,
             });
             const unseenDocs = refillResults.documents.filter((doc) => !seenDocIds.has(doc.id));
             if (unseenDocs.length > 0) {
@@ -5011,26 +5193,39 @@ export class MemoryStore {
             }
           } else {
             // A document of this collection is a trace of its scope.
-            const trace: MemoryTrace = { ...this.traceFromVectorDocument(doc), scope, scopeId };
-            if (row && Number(row.deleted ?? 0) === 0) {
-              this.applyDurableStructuredData(trace, row);
+            const liveRow = row && Number(row.deleted ?? 0) === 0 ? row : undefined;
+            const vectorCandidate: MemoryTrace = {
+              ...this.traceFromVectorDocument(doc),
+              scope,
+              scopeId,
+            };
+            const builtFromAuthoritativeRow =
+              liveRow !== undefined &&
+              !sameRowFields(rowFieldsOf(liveRow), vectorCandidate);
+            const trace: MemoryTrace = builtFromAuthoritativeRow
+              ? Object.assign(this.rowToTrace(liveRow!), { scope, scopeId })
+              : vectorCandidate;
+            if (liveRow && !builtFromAuthoritativeRow) {
+              this.applyDurableStructuredData(trace, liveRow);
               applySupersessionFieldsToTrace(
                 trace,
-                parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
+                parseSupersessionMetadata(parseTraceMetadata(liveRow.metadata)),
               );
             }
             if (!trace.isActive) continue;
-            syncedDecayStates.set(trace, decayStateOf(trace));
-            if (row && Number(row.deleted ?? 0) === 0) {
-              this.rowSeen.set(
-                trace,
-                seenRowOf(
-                  rowFieldsOf(row),
-                  rowStatementOf(row),
-                  supersessionDigestOfTrace(trace),
-                  structuredDataDigestOfTrace(trace),
-                ),
-              );
+            if (!builtFromAuthoritativeRow) {
+              syncedDecayStates.set(trace, decayStateOf(trace));
+              if (liveRow) {
+                this.rowSeen.set(
+                  trace,
+                  seenRowOf(
+                    rowFieldsOf(liveRow),
+                    rowStatementOf(liveRow),
+                    supersessionDigestOfTrace(trace),
+                    structuredDataDigestOfTrace(trace),
+                  ),
+                );
+              }
             }
             this.cacheTrace(trace);
             results.push(trace);
@@ -5765,6 +5960,37 @@ export class MemoryStore {
         }
 
         writeSupersessionFieldsToMetadata(nextMeta, effectiveSupersession);
+        const seenSdDigest = prevSeen?.structuredDataDigest ?? '';
+        const traceSdDigest = structuredDataDigestOfTrace(trace);
+        if (
+          traceSdDigest !== seenSdDigest &&
+          sameRowFields(rowFieldsOf(row), prevSeen ?? trace)
+        ) {
+          const existingRowSd = isJsonObject(nextMeta.structuredData)
+            ? nextMeta.structuredData
+            : {};
+          const traceSd = isJsonObject(trace.structuredData) ? trace.structuredData : {};
+          const mergedSd: Record<string, unknown> = {
+            ...existingRowSd,
+            ...traceSd,
+          };
+          // Preserve durable premiseGuard quarantine from the row if present.
+          if (
+            isQuarantinedFromSemanticPromotion({ metadata: row.metadata, tags: null }) &&
+            isJsonObject(existingRowSd.premiseGuard)
+          ) {
+            mergedSd.premiseGuard = {
+              ...(isJsonObject(traceSd.premiseGuard) ? traceSd.premiseGuard : {}),
+              ...existingRowSd.premiseGuard,
+            };
+          }
+          delete mergedSd.mechanismMetadata;
+          if (Object.keys(mergedSd).length > 0) {
+            nextMeta.structuredData = mergedSd;
+          } else {
+            delete nextMeta.structuredData;
+          }
+        }
         const nextMetaJson = JSON.stringify(nextMeta);
         await tx.run(
           `UPDATE ${brain.tables.memory_traces}
@@ -7211,25 +7437,39 @@ export class MemoryStore {
           this.reconcileCachedState(cached, row);
         }
 
-        const trace: MemoryTrace =
-          cached ??
-          ({
-            id: doc.id,
-            content: doc.textContent ?? '',
-            structuredData: undefined,
-            associatedTraceIds: [],
-            reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
-            updatedAt: Date.now(),
-            ...metadataToTracePartial(doc.metadata ?? {}, this.persistsAccessState),
-            scope,
-            scopeId,
-          } as MemoryTrace);
+        const liveRow = row && Number(row.deleted ?? 0) === 0 ? row : undefined;
+        const vectorCandidate: MemoryTrace | undefined = cached
+          ? undefined
+          : ({
+              id: doc.id,
+              content: doc.textContent ?? '',
+              structuredData: undefined,
+              associatedTraceIds: [],
+              reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
+              updatedAt: Date.now(),
+              ...metadataToTracePartial(doc.metadata ?? {}, this.persistsAccessState),
+              scope,
+              scopeId,
+            } as MemoryTrace);
+        const builtFromAuthoritativeRow =
+          !cached &&
+          liveRow !== undefined &&
+          vectorCandidate !== undefined &&
+          !sameRowFields(rowFieldsOf(liveRow), vectorCandidate);
 
-        if (!cached) this.applyDurableStructuredData(trace, row);
-        if (!cached && row && Number(row.deleted ?? 0) === 0) {
+        const trace: MemoryTrace = cached
+          ? cached
+          : builtFromAuthoritativeRow
+            ? Object.assign(this.rowToTrace(liveRow!), { scope, scopeId })
+            : vectorCandidate!;
+
+        if (!cached && !builtFromAuthoritativeRow) {
+          this.applyDurableStructuredData(trace, liveRow);
+        }
+        if (!cached && liveRow && !builtFromAuthoritativeRow) {
           applySupersessionFieldsToTrace(
             trace,
-            parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
+            parseSupersessionMetadata(parseTraceMetadata(liveRow.metadata)),
           );
         }
 

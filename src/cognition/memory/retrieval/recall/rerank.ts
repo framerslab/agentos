@@ -117,6 +117,8 @@ export interface RerankOutcome {
   record: MemoryRecallReranker;
   /** The rerank score of each candidate scored, by id; empty when the order stands. */
   scores: Map<string, number>;
+  /** Optional provider/worker stage telemetry (`queueMs`, `tokenizeMs`, `inferenceMs`, `ipcMs`, `forwardPasses`, `workerRssBytes`). */
+  providerMetrics?: Record<string, unknown>;
 }
 
 /** A provider the memory reranker can drive: the local cross-encoder's `initialize`, `allReady`, and `dispose` are optional. */
@@ -369,7 +371,11 @@ export class RecallReranker {
    * @param documents - The candidates, each with the score it holds.
    * @returns The record and the scores; with the reason and no score when the order stands.
    */
-  async rerank(query: string, documents: ReadonlyArray<{ id: string; content: string; score: number }>): Promise<RerankOutcome> {
+  async rerank(
+    query: string,
+    documents: ReadonlyArray<{ id: string; content: string; score: number }>,
+    options?: { timeoutMs?: number },
+  ): Promise<RerankOutcome> {
     const kept = (reason: RerankSkipReason): RerankOutcome => ({ record: { provider: 'none', reason }, scores: new Map() });
     const skipped = (reason: 'loading' | 'timeout' | 'error'): RerankOutcome => {
       recallLog.info('memory.recall.rerank_skipped', { provider: this.kind, reason });
@@ -394,6 +400,23 @@ export class RecallReranker {
     });
     if (documents.length === 0) return { record: answered(0, 0), scores: new Map() };
 
+    const configuredTimeoutMs =
+      this.setting.timeoutMs ??
+      (this.kind === 'local' ? RERANK_DEFAULTS.localTimeoutMs : RERANK_DEFAULTS.llmTimeoutMs);
+    if (options?.timeoutMs !== undefined) {
+      if (
+        typeof options.timeoutMs !== 'number' ||
+        !Number.isFinite(options.timeoutMs) ||
+        options.timeoutMs <= 0
+      ) {
+        return skipped('timeout');
+      }
+    }
+    const timeoutMs =
+      options?.timeoutMs !== undefined
+        ? Math.min(configuredTimeoutMs, Math.max(1, Math.floor(options.timeoutMs)))
+        : configuredTimeoutMs;
+
     const failed = (reason: 'timeout' | 'error' | 'unavailable'): RerankOutcome => {
       this.failures += 1;
       const outcome = reason === 'unavailable' ? kept(reason) : skipped(reason);
@@ -406,7 +429,6 @@ export class RecallReranker {
     };
 
     const batch = documents.slice(0, this.setting.maxCandidates ?? RERANK_DEFAULTS.maxCandidates);
-    const timeoutMs = this.setting.timeoutMs ?? (this.kind === 'local' ? RERANK_DEFAULTS.localTimeoutMs : RERANK_DEFAULTS.llmTimeoutMs);
     const started = performance.now();
     // Aborted at the deadline, or when the reranker is stopped, so the judge starts no further model call for a
     // rerank nobody waits for.
@@ -472,7 +494,14 @@ export class RecallReranker {
       }
       if (scores.size !== sent.size) return failed('error');
       this.failures = 0;
-      return { record: answered(batch.length, Math.round(performance.now() - started)), scores };
+      const rawProviderMetrics = output.diagnostics?.providerMetrics;
+      return {
+        record: answered(batch.length, Math.round(performance.now() - started)),
+        scores,
+        ...(rawProviderMetrics && typeof rawProviderMetrics === 'object'
+          ? { providerMetrics: { ...rawProviderMetrics } }
+          : {}),
+      };
     } catch (error) {
       if (this.disposed) return kept('unavailable');
       if (error instanceof LocalRerankWorkerError && error.reason === 'load_failed') {

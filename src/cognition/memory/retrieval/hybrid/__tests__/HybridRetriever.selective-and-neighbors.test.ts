@@ -857,4 +857,571 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     expect(expanded.diagnostics.insertedCount).toBe(0);
     expect(expanded.traces.map((t) => t.id)).toEqual(['seed-live']);
   });
+
+  it('calibrates single-slot and top-10 sparse reserves, probes reservedSparseIds in selective mode, forwards shortened tail budgets, runs split refinement on accepted probes, honors normalizeUnrerankedScores:false, and surfaces localRerank telemetry', async () => {
+    // 1. Single-slot (recallTopK: 1): dual-leg rank-1 winner MUST NOT be displaced by a BM25-only reserve hit
+    const dualWinner = mkScoredTrace('dual-1', 0.91, 'harbor beacon calibration code');
+    const bm25Only2 = mkScoredTrace('bm25-only-2', 0.35, 'calibration code backup note');
+    const singleSlotStore = new MockCatalogMemoryStore([dualWinner], [bm25Only2]);
+    const singleSlotRetriever = new HybridRetriever({
+      memoryStore: singleSlotStore as unknown as MemoryStore,
+    });
+    singleSlotRetriever.bm25.addDocument(dualWinner.id, dualWinner.content);
+    singleSlotRetriever.bm25.addDocument(bm25Only2.id, bm25Only2.content);
+
+    const k1Res = await singleSlotRetriever.retrieve('calibration code', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 1,
+      normalizeUnrerankedScores: true,
+    });
+    expect(k1Res.retrieved.map((t) => t.id)).toEqual(['dual-1']);
+
+    // 2. recallTopK: 10 on timed-out / unreranked path retains all 5 reserved sparse-only hits behind top-5 dense winners,
+    // and normalizes bestRrf against the highest retained candidate when merged[0] is an unhydrated cold BM25 hit!
+    const dense15 = Array.from({ length: 15 }, (_, i) =>
+      mkScoredTrace(`d-top10-${i}`, 0.88 - i * 0.01, `semantic memory item ${i}`),
+    );
+    const sparse5 = Array.from({ length: 5 }, (_, i) =>
+      mkScoredTrace(`s-res-${i}`, 0.2, `exacttoken7788 match record ${i}`),
+    );
+    const top10Store = new MockCatalogMemoryStore(dense15, sparse5);
+    const timeoutRetriever = HybridRetriever.createTiered({
+      memoryStore: top10Store as unknown as MemoryStore,
+      escalation: { mode: 'never', localRerankTimeoutMs: 25, maxRerankCandidates: 20 },
+      localRerankDeps: {
+        createProvider: () => createTrackingLocalProvider({}, { stall: true }),
+      },
+    });
+    await timeoutRetriever.ready();
+    // Unhydrated cold BM25 rank-1 hit that misses `loadTracesForRecall`: must not deflate `bestRrf`!
+    timeoutRetriever.bm25.addDocument(
+      'cold-rejected-bm25-head',
+      'exacttoken7788 exacttoken7788 exacttoken7788 exacttoken7788',
+    );
+    for (const s of sparse5) timeoutRetriever.bm25.addDocument(s.id, s.content);
+
+    const top10TimeoutRes = await timeoutRetriever.retrieve('exacttoken7788', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 10,
+      denseWeight: 0.25,
+      sparseWeight: 0.75,
+      normalizeUnrerankedScores: true,
+    });
+    expect(top10TimeoutRes.diagnostics.escalation?.localRerankStatus).toBe('timeout');
+    expect(top10TimeoutRes.retrieved).toHaveLength(10);
+    expect(top10TimeoutRes.retrieved[0].retrievalScore).toBeCloseTo(1.0, 6);
+    for (const s of sparse5) {
+      expect(top10TimeoutRes.retrieved.map((t) => t.id)).toContain(s.id);
+    }
+    await timeoutRetriever.dispose();
+
+    // 3. Stage-1 selective probe includes `reservedSparseIds` alongside `probeTopN` before early stop!
+    const probeBatches: string[][] = [];
+    const selectiveSparseRetriever = HybridRetriever.createTiered({
+      memoryStore: top10Store as unknown as MemoryStore,
+      localRerankMode: 'selective',
+      selectiveRerank: { probeTopN: 6, probeHighConfidence: 0.92, probeMinMargin: 0.1 },
+      escalation: { mode: 'never', maxRerankCandidates: 20 },
+      rerankWeight: 0.7,
+      localRerankDeps: {
+        createProvider: () => ({
+          providerId: 'local',
+          isAvailable: async () => true,
+          initialize: async () => undefined,
+          rerank: async (input) => {
+            probeBatches.push(input.documents.map((d) => d.id));
+            return {
+              results: input.documents.map((d) => ({
+                id: d.id,
+                content: d.content,
+                relevanceScore:
+                  d.id === 's-res-2' ? 0.99 : d.id === 'd-top10-0' ? 0.35 : 0.1,
+              })),
+              diagnostics: {
+                modelId: 'mock-local',
+                providerId: 'local',
+                latencyMs: 5,
+                documentsProcessed: input.documents.length,
+                providerMetrics: {
+                  forwardPasses: 1,
+                  pairsScored: input.documents.length,
+                  queueMs: 0.5,
+                  tokenizeMs: 1.2,
+                  inferenceMs: 3.1,
+                  ipcMs: 0.2,
+                  workerRssBytes: 98_765_432,
+                },
+              },
+            };
+          },
+        }),
+      },
+    });
+    await selectiveSparseRetriever.ready();
+    for (const s of sparse5) selectiveSparseRetriever.bm25.addDocument(s.id, s.content);
+
+    const selectiveSparseRes = await selectiveSparseRetriever.retrieve(
+      'exacttoken7788 record',
+      NEUTRAL_MOOD,
+      USER_SCOPE,
+      { recallTopK: 10 },
+    );
+    // Stage-1 probe batch included top-6 dense PLUS all 5 reserved sparse hits (11 total) and accepted early!
+    expect(probeBatches).toHaveLength(1);
+    expect(probeBatches[0]).toContain('s-res-2');
+    expect(selectiveSparseRes.retrieved[0].id).toBe('s-res-2');
+    expect(selectiveSparseRes.diagnostics.localRerank).toMatchObject({
+      status: 'applied',
+      mode: 'selective',
+      candidatesScored: 11,
+      probeScored: 11,
+      forwardPasses: 1,
+      tokenizeMs: 1.2,
+      inferenceMs: 3.1,
+      workerRssBytes: 98_765_432,
+    });
+    await selectiveSparseRetriever.dispose();
+
+    // 4. Shortened tail budget is forwarded into `RecallReranker.rerank()` (aborting abandoned tail pass on time)
+    const seenTimeouts: Array<number | undefined> = [];
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    const tailBudgetRetriever = HybridRetriever.createTiered({
+      memoryStore: new MockCatalogMemoryStore(dense15) as unknown as MemoryStore,
+      localRerankMode: 'selective',
+      selectiveRerank: { probeTopN: 4, probeHighConfidence: 0.95 },
+      escalation: { mode: 'never', localRerankTimeoutMs: 120, maxRerankCandidates: 12 },
+      localRerankDeps: {
+        createProvider: () => ({
+          providerId: 'local',
+          isAvailable: async () => true,
+          initialize: async () => undefined,
+          rerank: async (input, cfg) => {
+            seenTimeouts.push(cfg.timeoutMs);
+            const sig = (cfg.params?.signal as AbortSignal | undefined) ?? cfg.signal;
+            seenSignals.push(sig);
+            if (seenTimeouts.length === 1) {
+              await new Promise((r) => setTimeout(r, 65));
+              return {
+                results: input.documents.map((d) => ({
+                  id: d.id,
+                  content: d.content,
+                  relevanceScore: 0.4,
+                })),
+              };
+            }
+            // Stage-2 tail stalls until inner RecallReranker deadline aborts its signal
+            return new Promise((_resolve, reject) => {
+              sig?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
+                once: true,
+              });
+            });
+          },
+        }),
+      },
+    });
+    await tailBudgetRetriever.ready();
+    const tailBudgetOut = await tailBudgetRetriever.retrieve('query', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 6,
+    });
+    expect(tailBudgetOut.diagnostics.escalation?.localRerankStatus).toBe('timeout');
+    expect(seenTimeouts).toHaveLength(2);
+    expect(seenTimeouts[0]).toBe(120);
+    expect(seenTimeouts[1]!).toBeLessThan(80);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(seenSignals[1]?.aborted).toBe(true);
+    await tailBudgetRetriever.dispose();
+
+    // 5. Split refinement runs on accepted selective probe under `escalation.mode: 'always'` when no LLM replaces local scores
+    const splitTraces = Array.from({ length: 10 }, (_, i) =>
+      mkScoredTrace(
+        `sp-${i}`,
+        0.66 - i * 0.005,
+        i === 3
+          ? 'Irrelevant opening sentence about weather and clouds. Exact answer sentence naming Orion Studio!'
+          : `Filler entry ${i} about general schedules.`,
+      ),
+    );
+    const splitRetriever = new HybridRetriever({
+      memoryStore: new MockCatalogMemoryStore(splitTraces) as unknown as MemoryStore,
+      localRerank: DEFAULT_LOCAL_RERANK_SETTING,
+      localRerankMode: 'selective',
+      selectiveRerank: { probeTopN: 4, probeHighConfidence: 0.9 },
+      splitAmbiguousThreshold: 0.5,
+      escalation: { mode: 'always', maxRerankCandidates: 10 },
+      localRerankDeps: {
+        createProvider: () => ({
+          providerId: 'local',
+          isAvailable: async () => true,
+          initialize: async () => undefined,
+          rerank: async (input) => ({
+            results: input.documents.map((d) => ({
+              id: d.id,
+              content: d.content,
+              relevanceScore: d.content.includes('Orion Studio!')
+                ? d.content.includes('Irrelevant opening')
+                  ? 0.25
+                  : 0.92
+                : d.id === 'sp-0'
+                  ? 0.96
+                  : 0.3,
+            })),
+          }),
+        }),
+      },
+    });
+    splitRetriever.start();
+    await splitRetriever.ready();
+    const splitRes = await splitRetriever.retrieve('Orion Studio', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 6,
+    });
+    expect(splitRes.diagnostics.escalation).toMatchObject({
+      localRerankStatus: 'applied',
+      localRerankProbeAccepted: true,
+      splitFired: true,
+    });
+    await splitRetriever.dispose();
+
+    // 6. `normalizeUnrerankedScores: false` explicitly preserves raw retrievalScore on selective bypass,
+    // and invalid `localRerankMode` values are rejected with RecallOptionError
+    const singleRaw = mkScoredTrace('raw-only', 0.23, 'single trace score check');
+    const rawBypassRetriever = HybridRetriever.createTiered({
+      memoryStore: new MockCatalogMemoryStore([singleRaw]) as unknown as MemoryStore,
+      localRerankMode: 'selective',
+      localRerankDeps: {
+        createProvider: () => createTrackingLocalProvider({}),
+      },
+    });
+    await rawBypassRetriever.ready();
+    const rawPreserved = await rawBypassRetriever.retrieve('single trace', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 5,
+      normalizeUnrerankedScores: false,
+    });
+    expect(rawPreserved.diagnostics.escalation?.localRerankStatus).toBe('skipped-selective');
+    expect(rawPreserved.retrieved[0].retrievalScore).toBeCloseTo(0.23, 6);
+
+    await expect(
+      rawBypassRetriever.retrieve('single trace', NEUTRAL_MOOD, USER_SCOPE, {
+        localRerankMode: 'off' as 'always',
+      }),
+    ).rejects.toBeInstanceOf(RecallOptionError);
+    await rawBypassRetriever.dispose();
+  });
+
+  it('reconciles warm cached neighbors against durable Brain supersession, hydrates cold vector-only neighbors by ID without a Brain, and preserves row/vector version consistency', async () => {
+    // 1. Warm cached neighbor superseded by another process/store sharing the same SQLite Brain
+    const sqlitePath = createTempSqlitePath();
+    const brainA = await Brain.openSqlite(sqlitePath);
+    const brainB = await Brain.openSqlite(sqlitePath);
+    cleanups.push(async () => {
+      await brainB.close();
+      await brainA.close();
+    });
+
+    const vsA = new InMemoryVectorStore();
+    await vsA.initialize({ id: 'vs-a', type: 'in_memory' } as VectorStoreProviderConfig);
+    const kgA = new KnowledgeGraph();
+    await kgA.initialize();
+    const storeA = new MemoryStore({
+      vectorStore: vsA,
+      embeddingManager: makeEmbedder(),
+      knowledgeGraph: kgA,
+      collectionPrefix: 'cogmem',
+    });
+    storeA.setBrain(brainA);
+
+    const vsB = new InMemoryVectorStore();
+    await vsB.initialize({ id: 'vs-b', type: 'in_memory' } as VectorStoreProviderConfig);
+    const kgB = new KnowledgeGraph();
+    await kgB.initialize();
+    const storeB = new MemoryStore({
+      vectorStore: vsB,
+      embeddingManager: makeEmbedder(),
+      knowledgeGraph: kgB,
+      collectionPrefix: 'cogmem',
+    });
+    storeB.setBrain(brainB);
+
+    const t1 = mkScoredTrace('warm-seed-1', 0.9, 'Ticket ALPHA9910 opened on Tuesday.', {
+      structuredData: {
+        exchange: { episodeGroupId: 'ep-shared', chunkIndex: 0, nextTraceId: 'warm-neighbor-2' },
+      },
+    });
+    const t2 = mkScoredTrace('warm-neighbor-2', 0.6, 'Old assigned owner was Bob.', {
+      structuredData: {
+        exchange: { episodeGroupId: 'ep-shared', chunkIndex: 1, prevTraceId: 'warm-seed-1' },
+      },
+    });
+    const tReplacement = mkScoredTrace('warm-winner-3', 0.85, 'Assigned owner updated to Clara.');
+    await storeA.store(t1);
+    await storeA.store(t2);
+    await storeB.store(t2);
+    await storeB.store(tReplacement);
+
+    // Confirm T2 is warm and unsuperseded in storeA's local cache before storeB supersedes it in SQLite
+    expect(storeA.getTrace('warm-neighbor-2')?.supersededBy).toBeUndefined();
+    await storeB.applySupersession('warm-winner-3', 'warm-neighbor-2', {
+      traceId: 'warm-neighbor-2',
+      previousValue: t2.content,
+      previousTimestamp: t2.createdAt,
+      supersededAt: Date.now(),
+    });
+
+    const warmCheckRetriever = new HybridRetriever({
+      memoryStore: storeA,
+      neighborExpansion: { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
+    });
+    warmCheckRetriever.bm25.addDocument(t1.id, t1.content, { scope: t1.scope, scopeId: t1.scopeId });
+    const warmRes = await warmCheckRetriever.retrieve('ALPHA9910', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 4,
+    });
+    expect(warmRes.retrieved.map((t) => t.id)).not.toContain('warm-neighbor-2');
+
+    // 2. Row/vector version consistency: if a vector document holds newer text from a failed write while
+    // the durable row holds older text + exchange links, uncached `query` and `getByScope` keep the consistent row version!
+    await vsA.upsert('cogmem_user_u-main', [
+      {
+        id: 'warm-seed-1',
+        textContent: 'Mismatched newer dialogue from partial vector write',
+        embedding: deterministicEmbedding('ALPHA9910'),
+        metadata: {
+          type: 'episodic',
+          scope: 'user',
+          scopeId: 'u-main',
+          createdAt: t1.createdAt + 99_000,
+          isActive: 1,
+          encodingStrength: 0.7,
+          stability: 3_600_000,
+          retrievalCount: 0,
+          lastAccessedAt: t1.createdAt,
+          accessCount: 0,
+          emotionalValence: 0,
+          emotionalArousal: 0,
+          emotionalIntensity: 0,
+          confidence: 0.9,
+          sourceType: 'user_statement',
+          tags: '',
+          entities: '',
+        },
+      },
+    ]);
+    const coldConsistentKg = new KnowledgeGraph();
+    await coldConsistentKg.initialize();
+    const coldConsistentStore = new MemoryStore({
+      vectorStore: vsA,
+      embeddingManager: makeEmbedder(),
+      knowledgeGraph: coldConsistentKg,
+      collectionPrefix: 'cogmem',
+      hydration: 'scopes',
+    });
+    coldConsistentStore.setBrain(brainA);
+    const consistentQuery = await coldConsistentStore.query('ALPHA9910', NEUTRAL_MOOD, {
+      scopes: [USER_SCOPE],
+      topK: 4,
+    });
+    const hydratedSeed = consistentQuery.scored.find((t) => t.id === 'warm-seed-1');
+    expect(hydratedSeed?.content).toBe('Ticket ALPHA9910 opened on Tuesday.');
+    expect(hydratedSeed?.createdAt).toBe(t1.createdAt);
+
+    // 3. Cold vector-only neighbor hydration WITHOUT a Brain when neighbor lies outside `topK * 2`!
+    const sharedVecOnly = new InMemoryVectorStore();
+    await sharedVecOnly.initialize({ id: 'vec-only', type: 'in_memory' } as VectorStoreProviderConfig);
+    const writerKg = new KnowledgeGraph();
+    await writerKg.initialize();
+    const vecWriter = new MemoryStore({
+      vectorStore: sharedVecOnly,
+      embeddingManager: makeEmbedder(),
+      knowledgeGraph: writerKg,
+      collectionPrefix: 'veconly',
+    });
+    const vSeed = mkScoredTrace('vo-seed', 0.9, 'locker badge ZETA4412 found near dock', {
+      structuredData: {
+        exchange: { episodeGroupId: 'ep-veconly', chunkIndex: 0, nextTraceId: 'vo-neighbor' },
+      },
+    });
+    const vNeighbor = mkScoredTrace('vo-neighbor', 0.4, 'Badge belongs to Dr. Evelyn Park.', {
+      structuredData: {
+        exchange: { episodeGroupId: 'ep-veconly', chunkIndex: 1, prevTraceId: 'vo-seed' },
+      },
+    });
+    await vecWriter.store(vSeed);
+    await vecWriter.store(vNeighbor);
+    for (let i = 0; i < 12; i++) {
+      await vecWriter.store(
+        mkScoredTrace(`vo-filler-${i}`, 0.8, `locker badge ZETA4412 duplicate report ${i}`),
+      );
+    }
+
+    const coldVecKg = new KnowledgeGraph();
+    await coldVecKg.initialize();
+    const coldVecReader = new MemoryStore({
+      vectorStore: sharedVecOnly,
+      embeddingManager: makeEmbedder(),
+      knowledgeGraph: coldVecKg,
+      collectionPrefix: 'veconly',
+    });
+    expect(coldVecReader.getTrace('vo-neighbor')).toBeUndefined();
+    const vecOnlyHybrid = new HybridRetriever({
+      memoryStore: coldVecReader,
+      neighborExpansion: { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
+    });
+    vecOnlyHybrid.bm25.addDocument(vSeed.id, vSeed.content, { scope: 'user', scopeId: 'u-main' });
+    const vecOnlyOut = await vecOnlyHybrid.retrieve('ZETA4412 dock', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 2,
+      overFetchMultiplier: 1,
+    });
+    const loadedVecNeighbor = vecOnlyOut.retrieved.find((t) => t.id === 'vo-neighbor');
+    expect(loadedVecNeighbor).toBeDefined();
+    expect(loadedVecNeighbor?.content).toContain('Dr. Evelyn Park');
+    expect(loadedVecNeighbor?.expandedFrom).toBe('vo-seed');
+  });
+
+  it('packs chronological prompts in relevance order first, keeps top-5 reinforcement & graph seeds on unexpanded winners, excludes near-duplicate neighbors, defers dense co-activation, and validates per-call neighborExpansion', async () => {
+    const sqlitePath = createTempSqlitePath();
+    const brain = await Brain.openSqlite(sqlitePath);
+    const vs = new InMemoryVectorStore();
+    await vs.initialize({ id: 'vs-mgr-chron', type: 'in_memory' } as VectorStoreProviderConfig);
+    const kg = new KnowledgeGraph();
+    await kg.initialize();
+    const wm = new InMemoryWorkingMemory();
+    await wm.initialize({ workingMemoryId: 'wm-chron', maxSlots: 12 });
+
+    const manager = new CognitiveMemoryManager();
+    await manager.initialize({
+      vectorStore: vs,
+      workingMemory: wm,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      agentId: 'agent-chron',
+      traits: {},
+      collectionPrefix: 'cogmem',
+      brain,
+      graph: { enabled: true },
+      recall: {
+        retrieval: 'hybrid',
+        neighborExpansion: { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
+      },
+    });
+    cleanups.push(async () => {
+      await manager.shutdown();
+      await brain.close();
+    });
+
+    // Per-call invalid neighborExpansion `{ window: 2 }` must throw RecallOptionError on manager.retrieve()
+    await expect(
+      manager.retrieve('anything', NEUTRAL_MOOD, {
+        scopes: [USER_SCOPE],
+        neighborExpansion: { window: 2 as 1 },
+      }),
+    ).rejects.toBeInstanceOf(RecallOptionError);
+
+    const base = Date.UTC(2026, 5, 1, 12, 0, 0);
+    // Encode 8 older low-relevance filler notes (long enough that 10 traces exceed a tight 420-token budget)
+    for (let i = 0; i < 8; i++) {
+      await manager.encode(
+        `Historical archive entry ${i}: general harbor maintenance notes on ropes, buoys, and routine dock painting across pier sections.`,
+        NEUTRAL_MOOD,
+        'neutral',
+        {
+          scope: 'user',
+          scopeId: 'u-main',
+          at: base + i * 60_000,
+        },
+      );
+    }
+    // Encode newest high-relevance target exchange + near-duplicate neighbor test
+    const newestSeed = await manager.encode(
+      'CRITICAL KEYWORD9988: Emergency vault combination updated to 7319-DELTA at Sunset Harbor.',
+      NEUTRAL_MOOD,
+      'neutral',
+      {
+        scope: 'user',
+        scopeId: 'u-main',
+        at: base + 50 * 60_000,
+        exchange: { episodeGroupId: 'ep-chron', chunkIndex: 0 },
+      },
+    );
+    const newestFollowup = await manager.encode(
+      'Authorized vault custodian is Captain Miriam Vale.',
+      NEUTRAL_MOOD,
+      'neutral',
+      {
+        scope: 'user',
+        scopeId: 'u-main',
+        at: base + 51 * 60_000,
+        exchange: { episodeGroupId: 'ep-chron', chunkIndex: 1, prevTraceId: newestSeed.id },
+      },
+    );
+
+    // Tight prompt budget (~380 tokens): chronological mode MUST pack relevance winners first (keeping newestSeed + newestFollowup!)
+    // rather than filling the budget with the 2026-06-01 oldest archive entries and truncating the newest answer!
+    const assembled = await manager.assembleForPrompt(
+      'What is the KEYWORD9988 vault combination?',
+      380,
+      NEUTRAL_MOOD,
+      {
+        scopes: [USER_SCOPE],
+        topK: 10,
+        orderOutput: 'chronological',
+        at: base + 60 * 60_000,
+      },
+    );
+    expect(assembled.contextText).toContain('7319-DELTA');
+    expect(assembled.contextText).toContain('Captain Miriam Vale');
+    expect(assembled.contextText).toContain('chronological order');
+    expect(assembled.contextText).not.toContain('most relevant first');
+    // Verify chronological render order inside contextText: seed (50m) appears before follow-up (51m)
+    expect(assembled.contextText.indexOf('7319-DELTA')).toBeLessThan(
+      assembled.contextText.indexOf('Captain Miriam Vale'),
+    );
+
+    // Shrinking budget via reassembleForBudget preserves relevance-first packing + chronological order
+    const tighter = await manager.reassembleForBudget(assembled, 320);
+    expect(tighter.contextText).toContain('7319-DELTA');
+    expect(tighter.contextText).not.toContain('most relevant first');
+
+    // Near-duplicate neighbor exclusion: if an adjacent turn repeats the seed's exact words, expansion must NOT
+    // re-admit the duplicate or evict an unrelated valid result!
+    const dupSeed = await manager.encode(
+      'DUPCHECK4411 quarterly budget approved for marine sensor array.',
+      NEUTRAL_MOOD,
+      'neutral',
+      {
+        scope: 'user',
+        scopeId: 'u-dup',
+        at: base + 70 * 60_000,
+        exchange: { episodeGroupId: 'ep-dup', chunkIndex: 0 },
+      },
+    );
+    const dupClone = await manager.encode(
+      'DUPCHECK4411 quarterly budget approved for marine sensor array.',
+      NEUTRAL_MOOD,
+      'neutral',
+      {
+        scope: 'user',
+        scopeId: 'u-dup',
+        at: base + 71 * 60_000,
+        exchange: { episodeGroupId: 'ep-dup', chunkIndex: 1, prevTraceId: dupSeed.id },
+      },
+    );
+    const unrelatedSecond = await manager.encode(
+      'DUPCHECK4411 secondary calibration schedule confirmed for autumn.',
+      NEUTRAL_MOOD,
+      'neutral',
+      {
+        scope: 'user',
+        scopeId: 'u-dup',
+        at: base + 72 * 60_000,
+      },
+    );
+
+    const dupOut = await manager.retrieve('DUPCHECK4411', NEUTRAL_MOOD, {
+      scopes: [{ scope: 'user', scopeId: 'u-dup' }],
+      topK: 2,
+      neighborExpansion: { window: 1, maxSeedHits: 1, maxNeighborSlots: 1 },
+    });
+    expect(dupOut.retrieved.map((t) => t.id)).toContain(unrelatedSecond.id);
+    // Only ONE of dupSeed/dupClone may appear (never both!)
+    const dupCount = dupOut.retrieved.filter(
+      (t) => t.id === dupSeed.id || t.id === dupClone.id,
+    ).length;
+    expect(dupCount).toBe(1);
+  });
 });

@@ -649,4 +649,225 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
     expect(loadedHostModels).toEqual(['fixture/custom-host-model']);
     await hostReranker.dispose();
   });
+
+  it('terminates load_failed and startup-timed-out children without orphaning, forks on cold demand 1-by-1, and reaps wedged/cold pools on dispose()', async () => {
+    vi.useFakeTimers();
+    const children: MockChild[] = [];
+    fork.mockImplementation(() => {
+      const c = makeMockChild(6000 + children.length);
+      children.push(c);
+      return c;
+    });
+
+    const { LocalCrossEncoderReranker } = await import(
+      '../providers/LocalCrossEncoderReranker.js'
+    );
+
+    // 1. Orphaned `load_failed` child that stays alive after reporting failure MUST receive 'dispose' + 1s SIGKILL
+    const failedLoadProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/load-failed-orphan',
+      workerPoolSize: 1,
+    });
+    const initFail = expect(failedLoadProvider.initialize()).rejects.toMatchObject({
+      reason: 'load_failed',
+    });
+    await vi.waitFor(() => expect(children).toHaveLength(1));
+    const orphanCandidate = children[0];
+    orphanCandidate.emit('message', { kind: 'load_failed' });
+    await initFail;
+    expect(orphanCandidate.send).toHaveBeenCalledWith('dispose', expect.any(Function));
+    expect(orphanCandidate.unref).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_050);
+    expect(orphanCandidate.kill).toHaveBeenCalledWith('SIGKILL');
+    await failedLoadProvider.dispose();
+
+    // 2. Bounded `startupTimeoutMs` rejects hung cold startups and kills the stalled child
+    const hungStartupProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/hung-startup-timeout',
+      startupTimeoutMs: 250,
+    });
+    const hungInit = expect(hungStartupProvider.ready()).rejects.toMatchObject({
+      reason: 'load_failed',
+    });
+    await vi.waitFor(() => expect(children).toHaveLength(2));
+    const hungChild = children[1];
+    await vi.advanceTimersByTimeAsync(260);
+    await hungInit;
+    expect(hungChild.send).toHaveBeenCalledWith('dispose', expect.any(Function));
+    await vi.advanceTimersByTimeAsync(1_050);
+    expect(hungChild.kill).toHaveBeenCalledWith('SIGKILL');
+    await hungStartupProvider.dispose();
+
+    // 3. Cold-demand dispatch forks 1 worker per queued request (not all `workerPoolSize` slots)
+    // and disposing an all-cold starting pool reaps starting children after the idle grace
+    const coldDemandProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/cold-demand-3',
+      workerPoolSize: 3,
+    });
+    const coldReq1 = coldDemandProvider.rerank(input, { ...reqConfig, timeoutMs: 80 });
+    const coldReq1Timeout = expect(coldReq1).rejects.toHaveProperty('name', 'TimeoutError');
+    await vi.waitFor(() => expect(children).toHaveLength(3)); // only 1 new child (children[2]) forked!
+    await vi.advanceTimersByTimeAsync(90);
+    await coldReq1Timeout;
+
+    const coldDispose = coldDemandProvider.dispose();
+    await vi.advanceTimersByTimeAsync(1_050); // idle grace triggers close() on all-cold starting slot
+    expect(children[2].send).toHaveBeenCalledWith('dispose', expect.any(Function));
+    await vi.advanceTimersByTimeAsync(1_050); // SIGKILL grace completes exitPromise
+    expect(children[2].kill).toHaveBeenCalledWith('SIGKILL');
+    await coldDispose;
+
+    // 4. Abandoned timed-out active pass when `users === 0` immediately closes & kills wedged worker on dispose()
+    const wedgedDisposeProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/wedged-dispose',
+      workerPoolSize: 2,
+    });
+    const warmUp = wedgedDisposeProvider.allReady();
+    await vi.waitFor(() => expect(children).toHaveLength(5));
+    children[3].emit('message', { kind: 'ready' });
+    children[4].emit('message', { kind: 'ready' });
+    await warmUp;
+
+    const abandonedCall = wedgedDisposeProvider.rerank(input, { ...reqConfig, timeoutMs: 60 });
+    const abandonedTimeout = expect(abandonedCall).rejects.toHaveProperty('name', 'TimeoutError');
+    await vi.advanceTimersByTimeAsync(70);
+    await abandonedTimeout;
+
+    // Disposing now sets users = 0 while slot 0 holds only the settled abandoned pass -> immediate close()!
+    const releasePromise = wedgedDisposeProvider.dispose();
+    await vi.waitFor(() =>
+      expect(children[3].send).toHaveBeenCalledWith('dispose', expect.any(Function)),
+    );
+    expect(children[4].send).toHaveBeenCalledWith('dispose', expect.any(Function));
+    await vi.advanceTimersByTimeAsync(1_050);
+    expect(children[3].kill).toHaveBeenCalledWith('SIGKILL');
+    await releasePromise;
+  });
+
+  it('preserves queued requests across single-worker crash respawn backoff, serializes allReady() behind initialize("custom"), and awaits fallback host loading', async () => {
+    vi.useFakeTimers();
+    const children: MockChild[] = [];
+    fork.mockImplementation(() => {
+      const c = makeMockChild(7000 + children.length);
+      children.push(c);
+      return c;
+    });
+
+    const { LocalCrossEncoderReranker } = await import(
+      '../providers/LocalCrossEncoderReranker.js'
+    );
+
+    // 1. Concurrent `initialize('fixture/custom-worker')` followed synchronously by `allReady()` must NOT overwrite custom with default!
+    const customRaceProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/default-should-not-load',
+      workerPoolSize: 1,
+    });
+    const initCustom = customRaceProvider.initialize('fixture/custom-worker');
+    const allReadyCustom = customRaceProvider.allReady();
+    await vi.waitFor(() => expect(children).toHaveLength(1));
+    expect(children[0].send.mock.calls[0][0]).toMatchObject({
+      modelId: 'fixture/custom-worker',
+    });
+    children[0].emit('message', { kind: 'ready' });
+    await Promise.all([initCustom, allReadyCustom]);
+    expect(children).toHaveLength(1);
+
+    // 2. Single-worker crash with Request A active and Request B queued (10s timeout):
+    // Request A fails with `worker_exit`, while Request B survives the 1s respawn backoff and succeeds on replacement child!
+    const dispatchedOnChild0: number[] = [];
+    children[0].send.mockImplementation((msg: unknown, cb?: (e: Error | null) => void) => {
+      cb?.(null);
+      if (typeof msg === 'object' && msg !== null && 'id' in msg) {
+        dispatchedOnChild0.push((msg as { id: number }).id);
+      }
+      return true;
+    });
+
+    const reqA = customRaceProvider.rerank(input, { ...reqConfig, timeoutMs: 10_000 });
+    const reqB = customRaceProvider.rerank(input, { ...reqConfig, timeoutMs: 10_000 });
+    await vi.waitFor(() => expect(dispatchedOnChild0).toHaveLength(1));
+
+    const reqAFail = expect(reqA).rejects.toMatchObject({ reason: 'worker_exit' });
+    children[0].exitCode = 1;
+    children[0].emit('exit', 1, null);
+    await reqAFail;
+
+    // Advance past 1s respawn backoff -> replacement child[1] forks and serves queued reqB!
+    await vi.advanceTimersByTimeAsync(1_050);
+    await vi.waitFor(() => expect(children).toHaveLength(2));
+    children[1].send.mockImplementation((msg: unknown, cb?: (e: Error | null) => void) => {
+      cb?.(null);
+      if (typeof msg === 'object' && msg !== null && 'id' in msg) {
+        queueMicrotask(() =>
+          children[1].emit('message', {
+            kind: 'result',
+            id: (msg as { id: number }).id,
+            value: {
+              scores: [
+                { index: 1, relevanceScore: 0.96 },
+                { index: 0, relevanceScore: 0.08 },
+              ],
+            },
+          }),
+        );
+      }
+      return true;
+    });
+    children[1].emit('message', { kind: 'ready' });
+    const resB = await reqB;
+    expect(resB.results[0].id).toBe('d1');
+
+    children[1].exitCode = 0;
+    children[1].emit('exit', 0, null);
+    await customRaceProvider.dispose();
+
+    // 3. Fallback host initialization (`env.useCustomCache = true`): `ready()` and `allReady()` wait until host model finishes loading!
+    env.useCustomCache = true;
+    let hostModelLoaded = false;
+    let finishHostLoad!: () => void;
+    loadModel.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishHostLoad = () => {
+            hostModelLoaded = true;
+            resolve(async (inputs: { __docs: string[] }) => ({
+              logits: {
+                dims: [inputs.__docs.length, 1],
+                data: Float32Array.from(inputs.__docs.map((_, i) => (i === 1 ? 4 : -2))),
+              },
+            }));
+          };
+        }),
+    );
+
+    const customCacheProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/custom-cache-host',
+    });
+    const lazyRerank = customCacheProvider.rerank(input, reqConfig);
+    await vi.waitFor(() => expect(loadModel).toHaveBeenCalledOnce());
+
+    let readyResolvedEarly = false;
+    let allReadyResolvedEarly = false;
+    const readyWait = customCacheProvider.ready().then(() => {
+      readyResolvedEarly = !hostModelLoaded;
+    });
+    const allReadyWait = customCacheProvider.allReady().then(() => {
+      allReadyResolvedEarly = !hostModelLoaded;
+    });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(hostModelLoaded).toBe(false);
+
+    finishHostLoad();
+    const [lazyOut] = await Promise.all([lazyRerank, readyWait, allReadyWait]);
+    expect(readyResolvedEarly).toBe(false);
+    expect(allReadyResolvedEarly).toBe(false);
+    expect(lazyOut.results[0].id).toBe('d1');
+    await customCacheProvider.dispose();
+  });
 });

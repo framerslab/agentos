@@ -26,9 +26,10 @@ import {
 
 /** Minimal store lookup and scoring surface consumed by {@link expandExchangeNeighbors}. */
 export interface NeighborStoreLookupAccess {
-  /** Batch-loads trace records by ID (including cold durable rows absent from the warm trace cache). */
+  /** Batch-loads trace records by ID (including cold durable rows or vector-only records absent from the warm cache). */
   loadTracesForRecall?: (
     ids: readonly string[],
+    options?: { scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }> },
   ) => Promise<{ traces: Map<string, MemoryTrace>; unread: number }>;
   /** Synchronous warm-cache lookup for an individual trace ID. */
   getTrace?: (id: string) => MemoryTrace | undefined;
@@ -63,6 +64,11 @@ export interface ExpandNeighborEligibility {
   excludeSeedIds?: ReadonlySet<string>;
   /** Additional IDs protected from tail eviction (e.g. reserved exact-words hits). */
   protectedIds?: ReadonlySet<string>;
+  /** Optional duplicate/near-duplicate check run before admitting a neighbor or evicting a tail item. */
+  isDuplicateOrExcluded?: (
+    neighbor: MemoryTrace,
+    currentWorking: readonly ScoredMemoryTrace[],
+  ) => boolean;
 }
 
 /** Summary telemetry describing how many seeds were inspected and which adjacent neighbor traces were inserted. */
@@ -321,34 +327,52 @@ export async function expandExchangeNeighbors(
   const idsToLoadFromStore: string[] = [];
   for (const id of requestedIds) {
     if (hasIsDeleted && storeAccess.isDeleted!.call(store, id)) continue;
-    // Always consult `store.getTrace(id)` when available so a neighbor in `knownCandidatesById`
-    // that was superseded, deactivated, edited, or refiled while reranking ran is checked
-    // against its latest store state rather than a pre-rerank snapshot.
-    const liveWarm = hasGetTrace ? storeAccess.getTrace!.call(store, id) : undefined;
-    if (liveWarm !== undefined) {
-      rawById.set(id, liveWarm);
-      continue;
-    }
-    const known = knownCandidatesById?.get(id);
-    if (known && !hasLoadTraces) {
-      rawById.set(id, known);
-    } else {
-      idsToLoadFromStore.push(id);
+    idsToLoadFromStore.push(id);
+  }
+
+  const lookupScopes: Array<{ scope: MemoryScope; scopeId: string }> = [...eligibility.scopes];
+  for (const { seed } of seeds) {
+    if (
+      seed.scope &&
+      seed.scopeId &&
+      !lookupScopes.some((s) => s.scope === seed.scope && s.scopeId === seed.scopeId)
+    ) {
+      lookupScopes.push({ scope: seed.scope, scopeId: seed.scopeId });
     }
   }
 
   if (idsToLoadFromStore.length > 0) {
+    // Always route candidate neighbor IDs (including warm cache hits) through `loadTracesForRecall`
+    // when available so cross-process durable deletions, supersessions, scope moves, and quarantines
+    // are reconciled before admission, and cold vector-only stores hydrate missing neighbors by ID.
     if (hasLoadTraces) {
+      let loadThrew = false;
       try {
         const { traces } = await storeAccess.loadTracesForRecall!.call(
           store,
           idsToLoadFromStore,
+          { scopes: lookupScopes },
         );
         for (const [id, loaded] of traces) {
-          rawById.set(id, loaded);
+          if (!(hasIsDeleted && storeAccess.isDeleted!.call(store, id))) {
+            rawById.set(id, loaded);
+          }
         }
       } catch {
-        // Non-critical: fall back to any known candidate snapshot on storage error.
+        loadThrew = true;
+      }
+      if (loadThrew) {
+        const hasDurableBrain =
+          typeof (store as { getBrain?: () => unknown }).getBrain === 'function' &&
+          Boolean((store as { getBrain: () => unknown }).getBrain());
+        if (!hasDurableBrain) {
+          for (const id of idsToLoadFromStore) {
+            if (hasIsDeleted && storeAccess.isDeleted!.call(store, id)) continue;
+            const liveWarm = hasGetTrace ? storeAccess.getTrace!.call(store, id) : undefined;
+            if (liveWarm) rawById.set(id, liveWarm);
+            else if (knownCandidatesById?.has(id)) rawById.set(id, knownCandidatesById.get(id)!);
+          }
+        }
       }
     } else if (hasGetTrace) {
       for (const id of idsToLoadFromStore) {
@@ -356,13 +380,11 @@ export async function expandExchangeNeighbors(
         const loaded = storeAccess.getTrace!.call(store, id);
         if (loaded) rawById.set(id, loaded);
       }
-    }
-    for (const id of idsToLoadFromStore) {
-      if (!rawById.has(id) && !(hasIsDeleted && storeAccess.isDeleted!.call(store, id))) {
+    } else {
+      for (const id of idsToLoadFromStore) {
+        if (hasIsDeleted && storeAccess.isDeleted!.call(store, id)) continue;
         const known = knownCandidatesById?.get(id);
-        if (known && !hasGetTrace) {
-          rawById.set(id, known);
-        }
+        if (known) rawById.set(id, known);
       }
     }
   }
@@ -445,6 +467,9 @@ export async function expandExchangeNeighbors(
           eligibility,
         )
       ) {
+        continue;
+      }
+      if (eligibility.isDuplicateOrExcluded?.(rawNeighbor, working)) {
         continue;
       }
 

@@ -294,6 +294,7 @@ export type {
   HybridLocalRerankStatus,
   HybridSelectiveRerankConfig,
   HybridEscalationDiagnostics,
+  HybridLocalRerankDiagnostics,
   HybridRetrievalDiagnostics,
   HybridRetrievalResult,
 } from './retrieval/hybrid/HybridRetriever.js';

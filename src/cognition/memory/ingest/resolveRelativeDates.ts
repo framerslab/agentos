@@ -57,25 +57,40 @@ const MONTH_LOOKUP = new Map<string, number>([
   ['dec', 12],
 ]);
 
-const WEEKDAY_LOOKUP = new Map<string, number>([
+const FULL_WEEKDAY_LOOKUP = new Map<string, number>([
   ['sunday', 0],
-  ['sun', 0],
   ['monday', 1],
-  ['mon', 1],
   ['tuesday', 2],
+  ['wednesday', 3],
+  ['thursday', 4],
+  ['friday', 5],
+  ['saturday', 6],
+]);
+
+const ABBREV_WEEKDAY_LOOKUP = new Map<string, number>([
+  ['sun', 0],
+  ['mon', 1],
   ['tue', 2],
   ['tues', 2],
-  ['wednesday', 3],
   ['wed', 3],
   ['weds', 3],
-  ['thursday', 4],
   ['thu', 4],
   ['thur', 4],
   ['thurs', 4],
-  ['friday', 5],
   ['fri', 5],
-  ['saturday', 6],
   ['sat', 6],
+]);
+
+const ONES_1_TO_9 = new Map<string, number>([
+  ['one', 1],
+  ['two', 2],
+  ['three', 3],
+  ['four', 4],
+  ['five', 5],
+  ['six', 6],
+  ['seven', 7],
+  ['eight', 8],
+  ['nine', 9],
 ]);
 
 const NUMBER_WORDS = new Map<string, number>([
@@ -93,6 +108,70 @@ const NUMBER_WORDS = new Map<string, number>([
   ['ten', 10],
   ['eleven', 11],
   ['twelve', 12],
+  ['thirteen', 13],
+  ['fourteen', 14],
+  ['fifteen', 15],
+  ['sixteen', 16],
+  ['seventeen', 17],
+  ['eighteen', 18],
+  ['nineteen', 19],
+]);
+
+const TENS_WORDS = new Map<string, number>([
+  ['twenty', 20],
+  ['thirty', 30],
+  ['forty', 40],
+  ['fifty', 50],
+  ['sixty', 60],
+  ['seventy', 70],
+  ['eighty', 80],
+  ['ninety', 90],
+]);
+
+const NUMBER_BOUNDARY_WORDS = new Set<string>([
+  'zero',
+  ...NUMBER_WORDS.keys(),
+  ...TENS_WORDS.keys(),
+  'hundred',
+  'hundreds',
+  'thousand',
+  'thousands',
+  'million',
+  'millions',
+  'billion',
+  'billions',
+  'point',
+]);
+// Exclude indefinite articles 'a' and 'an' from blocking an adjacent number word ("about a five day trip" / "an eight week course").
+NUMBER_BOUNDARY_WORDS.delete('a');
+NUMBER_BOUNDARY_WORDS.delete('an');
+
+const IDIOMATIC_JUST_YESTERDAY_CUES = new Set([
+  'was',
+  'were',
+  'is',
+  'be',
+  'like',
+  'feels',
+  'felt',
+  'seems',
+  'seemed',
+  'looks',
+  'looked',
+]);
+
+const POSSESSIVE_OR_DETERMINER_BEFORE_MOD = new Set([
+  'my',
+  'your',
+  'his',
+  'her',
+  'its',
+  'our',
+  'their',
+  'a',
+  'an',
+  'each',
+  'every',
 ]);
 
 const DURATION_PREPOSITIONS = new Set([
@@ -105,7 +184,7 @@ const DURATION_PREPOSITIONS = new Set([
 ]);
 
 const PAST_MODIFIERS = new Set(['last', 'past', 'previous']);
-const FUTURE_MODIFIERS = new Set(['next', 'coming', 'upcoming']);
+const FUTURE_MODIFIERS = new Set(['next', 'coming', 'upcoming', 'following']);
 
 type CalendarUnit = 'day' | 'week' | 'month' | 'year';
 
@@ -185,19 +264,29 @@ function pad4(n: number): string {
   return `000${n}`;
 }
 
+function utcMidnightDate(year: number, month: number, day: number): Date {
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(0, 0, 0, 0);
+  return d;
+}
+
 function daysInMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const d = new Date(0);
+  d.setUTCFullYear(year, month, 0);
+  d.setUTCHours(0, 0, 0, 0);
+  return d.getUTCDate();
 }
 
 function isValidYmd(year: number, month: number, day: number): boolean {
-  if (!Number.isInteger(year) || year < 1000 || year > 9999) return false;
+  if (!Number.isInteger(year) || year < 100 || year > 9999) return false;
   if (!Number.isInteger(month) || month < 1 || month > 12) return false;
   if (!Number.isInteger(day) || day < 1 || day > daysInMonth(year, month)) return false;
   return true;
 }
 
 function ymdToUtcMs(ymd: CalendarYmd): number {
-  return Date.UTC(ymd.year, ymd.month - 1, ymd.day);
+  return utcMidnightDate(ymd.year, ymd.month, ymd.day).getTime();
 }
 
 function utcMsToYmd(ms: number): CalendarYmd {
@@ -398,8 +487,9 @@ function parseEnglishDateTokens(trimmed: string): CalendarYmd | null {
     // Form 1: "<day> <Month>[,] <year>" (e.g. "9 August 2023" or "1:56 pm on 8 May, 2023")
     if (i >= 1 && i + 1 < parts.length && !isClockAdjacent(parts[i - 1])) {
       const day = parsePositiveIntStrict(parts[i - 1].lower, 31);
-      const year = parsePositiveIntStrict(parts[i + 1].lower, 9999);
-      if (day !== undefined && year !== undefined && isValidYmd(year, month, day)) {
+      const year =
+        parts[i + 1].lower.length === 4 ? parsePositiveIntStrict(parts[i + 1].lower, 9999) : undefined;
+      if (day !== undefined && year !== undefined && year >= 1000 && isValidYmd(year, month, day)) {
         return { year, month, day };
       }
     }
@@ -407,8 +497,9 @@ function parseEnglishDateTokens(trimmed: string): CalendarYmd | null {
     // Form 2: "<Month> <day>[,] <year>" (e.g. "August 9, 2023")
     if (i + 2 < parts.length && !isClockAdjacent(parts[i + 1])) {
       const day = parsePositiveIntStrict(parts[i + 1].lower, 31);
-      const year = parsePositiveIntStrict(parts[i + 2].lower, 9999);
-      if (day !== undefined && year !== undefined && isValidYmd(year, month, day)) {
+      const year =
+        parts[i + 2].lower.length === 4 ? parsePositiveIntStrict(parts[i + 2].lower, 9999) : undefined;
+      if (day !== undefined && year !== undefined && year >= 1000 && isValidYmd(year, month, day)) {
         return { year, month, day };
       }
     }
@@ -445,14 +536,14 @@ export function parseAnchorCalendarDate(
       }
       return isoLead.ymd;
     }
-    const english = parseEnglishDateTokens(trimmed);
-    if (english) return english;
     if (options?.timeZone && hasExplicitTimezoneDesignator(trimmed)) {
       const parsedMs = Date.parse(trimmed);
       if (Number.isFinite(parsedMs)) {
         return instantToYmd(parsedMs, options.timeZone);
       }
     }
+    const english = parseEnglishDateTokens(trimmed);
+    if (english) return english;
   }
   return null;
 }
@@ -576,42 +667,129 @@ function isSpaceLinked(tokens: readonly ScanToken[], idx: number): boolean {
 }
 
 /**
- * True when `tokens[endIdx]` is immediately followed by `"of <Month>"`, `"of <YYYY>"`,
- * or `"of the <month|year|Month>"` (e.g. `"last week of June"`, `"first weekend of August"`).
+ * True when `tokens[endIdx]` is immediately followed by `"of <noun>"` (e.g. `"last week of June"`,
+ * `"first weekend of August"`, `"in my last year of college"`, `"last day of school"`).
  */
-function isFollowedByAnchoredOf(tokens: readonly ScanToken[], endIdx: number): boolean {
-  if (!isSpaceLinked(tokens, endIdx + 1) || tokens[endIdx + 1].lower !== 'of') {
-    return false;
+function isFollowedByOfPhrase(tokens: readonly ScanToken[], endIdx: number): boolean {
+  return (
+    isSpaceLinked(tokens, endIdx + 1) &&
+    tokens[endIdx + 1].lower === 'of' &&
+    isSpaceLinked(tokens, endIdx + 2)
+  );
+}
+
+function isAllAsciiDigits(token: string): boolean {
+  if (token.length === 0) return false;
+  for (let i = 0; i < token.length; i++) {
+    if (!isAsciiDigit(token.charCodeAt(i))) return false;
   }
-  if (!isSpaceLinked(tokens, endIdx + 2)) return false;
-  const target = tokens[endIdx + 2].lower;
-  if (MONTH_LOOKUP.has(target)) return true;
-  const yr = parsePositiveIntStrict(target, 2200);
-  if (yr !== undefined && yr >= 1900) return true;
-  if (target === 'the' && isSpaceLinked(tokens, endIdx + 3)) {
-    const afterThe = tokens[endIdx + 3].lower;
-    if (
-      afterThe === 'month' ||
-      afterThe === 'year' ||
-      MONTH_LOOKUP.has(afterThe)
-    ) {
-      return true;
-    }
+  return true;
+}
+
+function isNumberBoundaryToken(lower: string): boolean {
+  return NUMBER_BOUNDARY_WORDS.has(lower) || isAllAsciiDigits(lower);
+}
+
+function isSingleHyphenBetween(text: string, prevEnd: number, nextStart: number): boolean {
+  return nextStart === prevEnd + 1 && text.charCodeAt(prevEnd) === 45; // '-'
+}
+
+function hasAdjacentDecimalPoint(text: string, start: number, end: number): boolean {
+  if (start >= 2 && text.charCodeAt(start - 1) === 46 && isAsciiDigit(text.charCodeAt(start - 2))) {
+    return true;
+  }
+  if (end + 1 < text.length && text.charCodeAt(end) === 46 && isAsciiDigit(text.charCodeAt(end + 1))) {
+    return true;
   }
   return false;
 }
 
-function parseCountToken(lower: string): number | undefined {
-  const fromWord = NUMBER_WORDS.get(lower);
-  if (fromWord !== undefined) return fromWord;
-  return parsePositiveIntStrict(lower, 3650);
+function isCapitalizedAbbrev(raw: string): boolean {
+  if (raw.length < 2) return false;
+  const first = raw.charCodeAt(0);
+  const second = raw.charCodeAt(1);
+  return first >= 65 && first <= 90 && second >= 97 && second <= 122;
+}
+
+function resolveWeekdayToken(tok: ScanToken): number | undefined {
+  const full = FULL_WEEKDAY_LOOKUP.get(tok.lower);
+  if (full !== undefined) return full;
+  if (isCapitalizedAbbrev(tok.raw)) {
+    return ABBREV_WEEKDAY_LOOKUP.get(tok.lower);
+  }
+  return undefined;
+}
+
+/**
+ * Parses an integer or English count (`1..3650`, including compound `"twenty-one"`..`"ninety-nine"`)
+ * starting at `tokens[idx]`, rejecting fractional decimals (`"1.5"`) and suffixes of larger numbers.
+ */
+function parseCompoundCountAt(
+  tokens: readonly ScanToken[],
+  text: string,
+  idx: number,
+): { count: number; nextIdx: number } | undefined {
+  if (idx < 0 || idx >= tokens.length) return undefined;
+  const tok = tokens[idx];
+  if (hasAdjacentDecimalPoint(text, tok.start, tok.end)) return undefined;
+
+  if (
+    idx > 0 &&
+    (isSpaceLinked(tokens, idx) || isSingleHyphenBetween(text, tokens[idx - 1].end, tok.start)) &&
+    isNumberBoundaryToken(tokens[idx - 1].lower)
+  ) {
+    return undefined;
+  }
+
+  const tens = TENS_WORDS.get(tok.lower);
+  if (tens !== undefined) {
+    if (
+      idx + 1 < tokens.length &&
+      (isSpaceLinked(tokens, idx + 1) ||
+        isSingleHyphenBetween(text, tok.end, tokens[idx + 1].start))
+    ) {
+      const nextTok = tokens[idx + 1];
+      const ones = ONES_1_TO_9.get(nextTok.lower);
+      if (ones !== undefined) {
+        if (hasAdjacentDecimalPoint(text, nextTok.start, nextTok.end)) return undefined;
+        if (
+          idx + 2 < tokens.length &&
+          (isSpaceLinked(tokens, idx + 2) ||
+            isSingleHyphenBetween(text, nextTok.end, tokens[idx + 2].start)) &&
+          isNumberBoundaryToken(tokens[idx + 2].lower)
+        ) {
+          return undefined;
+        }
+        return { count: tens + ones, nextIdx: idx + 2 };
+      }
+      if (isNumberBoundaryToken(nextTok.lower)) return undefined;
+    }
+    return { count: tens, nextIdx: idx + 1 };
+  }
+
+  const single =
+    NUMBER_WORDS.get(tok.lower) ?? parsePositiveIntStrict(tok.lower, 3650);
+  if (single === undefined) return undefined;
+  if (
+    idx + 1 < tokens.length &&
+    (isSpaceLinked(tokens, idx + 1) ||
+      isSingleHyphenBetween(text, tok.end, tokens[idx + 1].start)) &&
+    isNumberBoundaryToken(tokens[idx + 1].lower)
+  ) {
+    return undefined;
+  }
+  return { count: single, nextIdx: idx + 1 };
 }
 
 function isIdiomaticYesterday(tokens: readonly ScanToken[], idx: number): boolean {
   if (!isSpaceLinked(tokens, idx)) return false;
   const prev1 = tokens[idx - 1].lower;
-  // "just yesterday", "feels like just yesterday", "like it was just yesterday"
-  if (prev1 === 'just') return true;
+  // Suppress simile/copula "like just yesterday", "was just yesterday", "feels just yesterday",
+  // while preserving literal "I signed the lease just yesterday" / "Just yesterday we spoke".
+  if (prev1 === 'just') {
+    if (!isSpaceLinked(tokens, idx - 1)) return false;
+    return IDIOMATIC_JUST_YESTERDAY_CUES.has(tokens[idx - 2].lower);
+  }
   // "feels like yesterday", "seems like yesterday", "looks like yesterday"
   if (prev1 === 'like') return true;
   // "born yesterday"
@@ -638,8 +816,10 @@ function makeSingleDayAnnotation(
   startOffset: number,
   endOffset: number,
   dayMs: number,
-): RelativeDateAnnotation {
+): RelativeDateAnnotation | null {
+  if (!Number.isFinite(dayMs)) return null;
   const ymd = utcMsToYmd(dayMs);
+  if (!isValidYmd(ymd.year, ymd.month, ymd.day)) return null;
   return {
     phrase: text.slice(startOffset, endOffset),
     resolvedText: formatSingleDay(ymd),
@@ -655,9 +835,13 @@ function makeRangeAnnotation(
   endOffset: number,
   startMs: number,
   endMs: number,
-): RelativeDateAnnotation {
+): RelativeDateAnnotation | null {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
   const sYmd = utcMsToYmd(startMs);
   const eYmd = utcMsToYmd(endMs);
+  if (!isValidYmd(sYmd.year, sYmd.month, sYmd.day) || !isValidYmd(eYmd.year, eYmd.month, eYmd.day)) {
+    return null;
+  }
   const sIso = ymdToIso(sYmd);
   const eIso = ymdToIso(eYmd);
   return {
@@ -676,7 +860,8 @@ function makeMonthAnnotation(
   endOffset: number,
   year: number,
   month: number,
-): RelativeDateAnnotation {
+): RelativeDateAnnotation | null {
+  if (!isValidYmd(year, month, 1)) return null;
   const lastDay = daysInMonth(year, month);
   return {
     phrase: text.slice(startOffset, endOffset),
@@ -693,7 +878,8 @@ function makeYearAnnotation(
   startOffset: number,
   endOffset: number,
   year: number,
-): RelativeDateAnnotation {
+): RelativeDateAnnotation | null {
+  if (!isValidYmd(year, 1, 1)) return null;
   return {
     phrase: text.slice(startOffset, endOffset),
     resolvedText: String(year),
@@ -702,6 +888,13 @@ function makeYearAnnotation(
     startOffset,
     endOffset,
   };
+}
+
+function pushIfValid(
+  annotations: RelativeDateAnnotation[],
+  ann: RelativeDateAnnotation | null,
+): void {
+  if (ann !== null) annotations.push(ann);
 }
 
 function shiftByCalendarUnit(
@@ -758,14 +951,16 @@ export function resolveRelativeDates(
       const prep = tokens[i + 2].lower;
       const target = tokens[i + 3].lower;
       if (prep === 'before' && target === 'yesterday') {
-        annotations.push(
+        pushIfValid(
+          annotations,
           makeSingleDayAnnotation(text, tok.start, tokens[i + 3].end, anchorMs - 2 * DAY_MS),
         );
         i += 4;
         continue;
       }
       if (prep === 'after' && target === 'tomorrow') {
-        annotations.push(
+        pushIfValid(
+          annotations,
           makeSingleDayAnnotation(text, tok.start, tokens[i + 3].end, anchorMs + 2 * DAY_MS),
         );
         i += 4;
@@ -780,14 +975,16 @@ export function resolveRelativeDates(
       const prep = tokens[i + 1].lower;
       const target = tokens[i + 2].lower;
       if (prep === 'before' && target === 'yesterday') {
-        annotations.push(
+        pushIfValid(
+          annotations,
           makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, anchorMs - 2 * DAY_MS),
         );
         i += 3;
         continue;
       }
       if (prep === 'after' && target === 'tomorrow') {
-        annotations.push(
+        pushIfValid(
+          annotations,
           makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, anchorMs + 2 * DAY_MS),
         );
         i += 3;
@@ -810,26 +1007,29 @@ export function resolveRelativeDates(
         singleUnit !== undefined &&
         (afterMod === 'day' || afterMod === 'week' || afterMod === 'month' || afterMod === 'year')
       ) {
-        if (!isFollowedByAnchoredOf(tokens, i + 3)) {
+        if (!isFollowedByOfPhrase(tokens, i + 3)) {
           const startMs = shiftByCalendarUnit(anchorYmd, anchorMs, 1, singleUnit, -1);
-          annotations.push(
+          pushIfValid(
+            annotations,
             makeRangeAnnotation(text, tok.start, tokens[i + 3].end, startMs, anchorMs),
           );
         }
         i += 4;
         continue;
       }
-      const count = parseCountToken(afterMod);
-      if (count !== undefined && isSpaceLinked(tokens, i + 4)) {
-        const pluralUnit = UNIT_LOOKUP.get(tokens[i + 4].lower);
+      const parsedCount = parseCompoundCountAt(tokens, text, i + 3);
+      if (parsedCount !== undefined && isSpaceLinked(tokens, parsedCount.nextIdx)) {
+        const unitIdx = parsedCount.nextIdx;
+        const pluralUnit = UNIT_LOOKUP.get(tokens[unitIdx].lower);
         if (pluralUnit !== undefined) {
-          if (!isFollowedByAnchoredOf(tokens, i + 4)) {
-            const startMs = shiftByCalendarUnit(anchorYmd, anchorMs, count, pluralUnit, -1);
-            annotations.push(
-              makeRangeAnnotation(text, tok.start, tokens[i + 4].end, startMs, anchorMs),
+          if (!isFollowedByOfPhrase(tokens, unitIdx)) {
+            const startMs = shiftByCalendarUnit(anchorYmd, anchorMs, parsedCount.count, pluralUnit, -1);
+            pushIfValid(
+              annotations,
+              makeRangeAnnotation(text, tok.start, tokens[unitIdx].end, startMs, anchorMs),
             );
           }
-          i += 5;
+          i = unitIdx + 1;
           continue;
         }
       }
@@ -838,14 +1038,20 @@ export function resolveRelativeDates(
     // 3. Standalone "yesterday" / "tomorrow" (excluding idioms)
     if (w === 'yesterday') {
       if (!isIdiomaticYesterday(tokens, i)) {
-        annotations.push(makeSingleDayAnnotation(text, tok.start, tok.end, anchorMs - DAY_MS));
+        pushIfValid(
+          annotations,
+          makeSingleDayAnnotation(text, tok.start, tok.end, anchorMs - DAY_MS),
+        );
       }
       i += 1;
       continue;
     }
     if (w === 'tomorrow') {
       if (!isIdiomaticTomorrow(tokens, i)) {
-        annotations.push(makeSingleDayAnnotation(text, tok.start, tok.end, anchorMs + DAY_MS));
+        pushIfValid(
+          annotations,
+          makeSingleDayAnnotation(text, tok.start, tok.end, anchorMs + DAY_MS),
+        );
       }
       i += 1;
       continue;
@@ -854,6 +1060,7 @@ export function resolveRelativeDates(
     // 4. Modifier + closed calendar noun ("last weekend", "this past weekend", "next month", "last Fri", "last Tues", etc.)
     let modKind: 'past' | 'future' | 'this' | null = null;
     let nounIdx = -1;
+    let isExplicitNext = false;
     if (
       w === 'this' &&
       isSpaceLinked(tokens, i + 1) &&
@@ -868,6 +1075,7 @@ export function resolveRelativeDates(
     } else if (FUTURE_MODIFIERS.has(w) && isSpaceLinked(tokens, i + 1)) {
       modKind = 'future';
       nounIdx = i + 1;
+      isExplicitNext = w === 'next';
     } else if (w === 'this' && isSpaceLinked(tokens, i + 1)) {
       modKind = 'this';
       nounIdx = i + 1;
@@ -876,16 +1084,29 @@ export function resolveRelativeDates(
     if (modKind !== null && nounIdx !== -1) {
       const nounTok = tokens[nounIdx];
       const noun = nounTok.lower;
+      const targetDow = resolveWeekdayToken(nounTok);
       const isClosedNoun =
         noun === 'weekend' ||
         noun === 'week' ||
         noun === 'month' ||
         noun === 'year' ||
-        WEEKDAY_LOOKUP.has(noun);
+        targetDow !== undefined;
 
       if (isClosedNoun) {
-        if (isFollowedByAnchoredOf(tokens, nounIdx)) {
-          // Already anchored (e.g. "last week of June", "last weekend of August") -> skip whole phrase.
+        // Discourse-relative "the next/previous/following <unit>" (e.g. "in 2019 ... and the next year")
+        // and determiner/possessive phrases ("my last year", "a next week") are not anchored to `anchorDate`.
+        const prevWord = i > 0 && isSpaceLinked(tokens, i) ? tokens[i - 1].lower : undefined;
+        if (
+          (prevWord === 'the' &&
+            (w === 'next' || w === 'previous' || w === 'following')) ||
+          w === 'following' ||
+          (prevWord !== undefined && POSSESSIVE_OR_DETERMINER_BEFORE_MOD.has(prevWord))
+        ) {
+          i = nounIdx + 1;
+          continue;
+        }
+        if (isFollowedByOfPhrase(tokens, nounIdx)) {
+          // Partitive or already-anchored "of <X>" ("last week of June", "last year of college") -> skip.
           i = nounIdx + 3;
           continue;
         }
@@ -897,12 +1118,16 @@ export function resolveRelativeDates(
             satOffset = anchorDow === 6 ? -7 : anchorDow === 0 ? -8 : -(anchorDow + 1);
           } else if (modKind === 'this') {
             satOffset = anchorDow === 6 ? 0 : anchorDow === 0 ? -1 : 6 - anchorDow;
+          } else if (isExplicitNext) {
+            // On Mon-Fri, "this weekend" is the upcoming Sat-Sun (6 - anchorDow), while "next weekend"
+            // advances to the following weekend (+7 days) so the two resolve to distinct weekends.
+            satOffset = anchorDow === 6 ? 7 : anchorDow === 0 ? 6 : 13 - anchorDow;
           } else {
             satOffset = anchorDow === 6 ? 7 : anchorDow === 0 ? 6 : 6 - anchorDow;
           }
           const satMs = anchorMs + satOffset * DAY_MS;
           const sunMs = satMs + DAY_MS;
-          annotations.push(makeRangeAnnotation(text, tok.start, nounTok.end, satMs, sunMs));
+          pushIfValid(annotations, makeRangeAnnotation(text, tok.start, nounTok.end, satMs, sunMs));
           i = nounIdx + 1;
           continue;
         }
@@ -913,7 +1138,10 @@ export function resolveRelativeDates(
           const weekShift = modKind === 'past' ? -7 : modKind === 'future' ? 7 : 0;
           const startMs = currentWeekStartMs + weekShift * DAY_MS;
           const endMs = startMs + 6 * DAY_MS;
-          annotations.push(makeRangeAnnotation(text, tok.start, nounTok.end, startMs, endMs));
+          pushIfValid(
+            annotations,
+            makeRangeAnnotation(text, tok.start, nounTok.end, startMs, endMs),
+          );
           i = nounIdx + 1;
           continue;
         }
@@ -921,7 +1149,8 @@ export function resolveRelativeDates(
         if (noun === 'month') {
           const monthDelta = modKind === 'past' ? -1 : modKind === 'future' ? 1 : 0;
           const shifted = addMonthsClamped({ year: anchorYmd.year, month: anchorYmd.month, day: 1 }, monthDelta);
-          annotations.push(
+          pushIfValid(
+            annotations,
             makeMonthAnnotation(text, tok.start, nounTok.end, shifted.year, shifted.month),
           );
           i = nounIdx + 1;
@@ -935,12 +1164,11 @@ export function resolveRelativeDates(
               : modKind === 'future'
                 ? anchorYmd.year + 1
                 : anchorYmd.year;
-          annotations.push(makeYearAnnotation(text, tok.start, nounTok.end, targetYear));
+          pushIfValid(annotations, makeYearAnnotation(text, tok.start, nounTok.end, targetYear));
           i = nounIdx + 1;
           continue;
         }
 
-        const targetDow = WEEKDAY_LOOKUP.get(noun);
         if (targetDow !== undefined) {
           let delta: number;
           if (modKind === 'past') {
@@ -950,7 +1178,8 @@ export function resolveRelativeDates(
           } else {
             delta = (targetDow - anchorDow + 7) % 7;
           }
-          annotations.push(
+          pushIfValid(
+            annotations,
             makeSingleDayAnnotation(text, tok.start, nounTok.end, anchorMs + delta * DAY_MS),
           );
           i = nounIdx + 1;
@@ -959,34 +1188,33 @@ export function resolveRelativeDates(
       }
     }
 
-    // 5. "<N> <days|weeks|months|years> ago | later | from now"
-    const countVal = parseCountToken(w);
-    if (countVal !== undefined && isSpaceLinked(tokens, i + 1)) {
-      const unit = UNIT_LOOKUP.get(tokens[i + 1].lower);
-      if (unit !== undefined && isSpaceLinked(tokens, i + 2)) {
-        const dirWord = tokens[i + 2].lower;
+    // 5. "<N> <days|weeks|months|years> ago | from now" (discourse-relative "later" intentionally omitted)
+    const countParsed = parseCompoundCountAt(tokens, text, i);
+    if (countParsed !== undefined && isSpaceLinked(tokens, countParsed.nextIdx)) {
+      const unitIdx = countParsed.nextIdx;
+      const unit = UNIT_LOOKUP.get(tokens[unitIdx].lower);
+      if (unit !== undefined && isSpaceLinked(tokens, unitIdx + 1)) {
+        const dirWord = tokens[unitIdx + 1].lower;
         if (dirWord === 'ago') {
-          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countVal, unit, -1);
-          annotations.push(
-            makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, resolvedMs),
+          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countParsed.count, unit, -1);
+          pushIfValid(
+            annotations,
+            makeSingleDayAnnotation(text, tok.start, tokens[unitIdx + 1].end, resolvedMs),
           );
-          i += 3;
+          i = unitIdx + 2;
           continue;
         }
-        if (dirWord === 'later') {
-          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countVal, unit, 1);
-          annotations.push(
-            makeSingleDayAnnotation(text, tok.start, tokens[i + 2].end, resolvedMs),
+        if (
+          dirWord === 'from' &&
+          isSpaceLinked(tokens, unitIdx + 2) &&
+          tokens[unitIdx + 2].lower === 'now'
+        ) {
+          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countParsed.count, unit, 1);
+          pushIfValid(
+            annotations,
+            makeSingleDayAnnotation(text, tok.start, tokens[unitIdx + 2].end, resolvedMs),
           );
-          i += 3;
-          continue;
-        }
-        if (dirWord === 'from' && isSpaceLinked(tokens, i + 3) && tokens[i + 3].lower === 'now') {
-          const resolvedMs = shiftByCalendarUnit(anchorYmd, anchorMs, countVal, unit, 1);
-          annotations.push(
-            makeSingleDayAnnotation(text, tok.start, tokens[i + 3].end, resolvedMs),
-          );
-          i += 4;
+          i = unitIdx + 3;
           continue;
         }
       }

@@ -18,6 +18,8 @@ async function serve(): Promise<void> {
     });
   };
   const model = new LocalCrossEncoderSession(options.config, options.cacheSettings);
+  let disposed = false;
+  let ready = false;
   const dispose = async (): Promise<void> => {
     try {
       await model.dispose();
@@ -27,19 +29,20 @@ async function serve(): Promise<void> {
       if (process.connected) process.disconnect?.();
     }
   };
-  try {
-    await model.initialize(options.modelId);
-  } catch {
-    reply({ kind: 'load_failed' });
-    await dispose();
-    return;
-  }
 
   process.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
     if (message === 'dispose') {
+      if (disposed) return;
+      disposed = true;
+      if (!ready) {
+        // Exit immediately via IPC disconnect listener without blocking behind a stalled model load.
+        if (process.connected) process.disconnect?.();
+        return;
+      }
       await dispose();
       return;
     }
+    if (!ready || disposed) return;
     const { id, query, texts, topN, maxSequenceLength, batchSize, pieceMaxChars, maxQueryTokens } = message;
     const passStarted = performance.now();
     try {
@@ -75,6 +78,23 @@ async function serve(): Promise<void> {
       reply({ kind: 'error', id });
     }
   });
+
+  try {
+    await model.initialize(options.modelId);
+  } catch {
+    if (!disposed) {
+      disposed = true;
+      reply({ kind: 'load_failed' });
+    }
+    await dispose();
+    return;
+  }
+
+  if (disposed) {
+    await dispose();
+    return;
+  }
+  ready = true;
   reply({ kind: 'ready' });
 }
 

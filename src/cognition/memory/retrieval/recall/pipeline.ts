@@ -11,7 +11,8 @@ import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { IMemoryGraph } from '../graph/IMemoryGraph.js';
 import { isQueryEmbeddingFailure, type MemoryStore } from '../store/MemoryStore.js';
 import type { MemoryRecallCapture, MemoryRecallReranker, RankedRecallCandidate } from './capture.js';
-import { dedupePool } from './dedupe.js';
+import { assertNeighborExpansionSetting, rejectRecallOption } from './budget.js';
+import { dedupePool, dedupeTokens, nearDuplicate } from './dedupe.js';
 import { isEligibleForRecall } from './eligibility.js';
 import { fuseLegs, RECALL_CONSTANTS, type PoolEntry, type RecallConstants } from './fuse.js';
 import { matchingUtterances, ScopedLexicalIndex } from './lexical.js';
@@ -66,6 +67,12 @@ export interface RecallRun {
    * spaced-repetition access recording, and working-memory focus always select the same top traces as relevance mode.
    */
   relevanceScored?: ScoredMemoryTrace[];
+  /**
+   * Unexpanded true relevance winners (non-neighbor seeds first in fused/reranked relevance order, followed by
+   * expanded neighbors by descending score) used for top-5 access reinforcement, typed-memory scope selection,
+   * and Layer 1 graph spreading-activation seeds.
+   */
+  seedRelevanceScored?: ScoredMemoryTrace[];
   /** Under `dense`: the ids of the dense leg's traces in its own order, before any rerank. */
   denseOrder?: string[];
   /** The reranker that scored the candidates, or `none` with the reason (`none_configured` with no `recall.rerank`). */
@@ -395,6 +402,20 @@ export class RecallPipeline {
    * @throws Under `'dense'`, what the dense leg throws.
    */
   async run(input: { denseQuery: string; query?: string; mood: PADState; options: CognitiveRetrievalOptions }): Promise<RecallRun> {
+    if (input.options.neighborExpansion !== undefined) {
+      assertNeighborExpansionSetting(input.options.neighborExpansion, 'RecallPipeline');
+    }
+    if (
+      input.options.orderOutput !== undefined &&
+      input.options.orderOutput !== 'relevance' &&
+      input.options.orderOutput !== 'chronological'
+    ) {
+      rejectRecallOption(
+        'orderOutput',
+        'invalid_value',
+        "RecallPipeline: orderOutput must be 'relevance' or 'chronological'.",
+      );
+    }
     const settings = this.deps.recall?.();
     if (settings?.retrieval === 'hybrid') return this.runHybrid(input, constantsOf(settings), settings);
     const store = this.deps.store();
@@ -454,8 +475,13 @@ export class RecallPipeline {
           )
       : Promise.resolve(null);
 
+    const effectiveNeighborCfg =
+      input.options.neighborExpansion !== undefined
+        ? input.options.neighborExpansion
+        : settings?.neighborExpansion;
     const denseOpts = denseOptionsFor(effectiveOptions, settings?.order);
     const denseWidened = denseFetchTopK > safeDenseTopK;
+    const deferDenseSideEffects = denseWidened || Boolean(effectiveNeighborCfg);
     const denseLegOpts =
       denseWidened || denseFetchTopK > denseTopK ? { ...denseOpts, topK: denseFetchTopK } : denseOpts;
     const [dense, graphRagRes] = await Promise.all([
@@ -464,7 +490,12 @@ export class RecallPipeline {
         input.denseQuery,
         input.mood,
         denseLegOpts,
-        denseWidened ? { baselineTopK: safeDenseTopK, deferSideEffects: true } : undefined,
+        deferDenseSideEffects
+          ? {
+              ...(denseWidened ? { baselineTopK: safeDenseTopK } : {}),
+              deferSideEffects: true,
+            }
+          : undefined,
       ),
       graphRagPromise,
     ]);
@@ -590,11 +621,6 @@ export class RecallPipeline {
       .filter(isCandidateValid)
       .slice(0, safeDenseTopK);
 
-    // Run deferred retrieval-time mechanisms (RIF/FOK) and Hebbian co-activation once on the final selected dense hits
-    // so unshown candidates from the widened rerank window never create graph links or escape forgetting.
-    const finalDenseSelected = finalScored.filter((trace) => !activeGraphRagOnlyIds.has(trace.id));
-    await dense.completeSideEffects?.(finalDenseSelected, !rerankApplied);
-
     // Dense leg's own order (never includes graph-only additions so recall capture denseRanks stay accurate).
     // On fallback from a widened query, report the baseline leg's order, counts, and partials.
     const denseLegForReport =
@@ -612,10 +638,6 @@ export class RecallPipeline {
             trace.supersededBy)),
     );
 
-    const effectiveNeighborCfg =
-      input.options.neighborExpansion !== undefined
-        ? input.options.neighborExpansion
-        : settings?.neighborExpansion;
     let expandedDense = liveFinalScored;
     if (effectiveNeighborCfg && safeDenseTopK > 0) {
       const knownDenseById = new Map(liveDense.map((t) => [t.id, t]));
@@ -649,6 +671,16 @@ export class RecallPipeline {
       );
       expandedDense = expandedDense.filter(postExpandVerify.isCandidateValid);
     }
+
+    // Run deferred retrieval-time mechanisms (RIF/FOK) and Hebbian co-activation once AFTER neighbor
+    // expansion/eviction and durable eligibility verification finish so evicted or invalidated traces
+    // never create graph co-activation links.
+    const finalDenseSelected = expandedDense.filter(
+      (trace) => !activeGraphRagOnlyIds.has(trace.id),
+    );
+    await dense.completeSideEffects?.(finalDenseSelected, !rerankApplied && denseWidened);
+
+    const seedRelevanceDense = buildSeedRelevanceOrder(expandedDense);
     const orderedOutputDense = applyRecallOutputOrdering(
       expandedDense,
       input.options.orderOutput,
@@ -657,6 +689,7 @@ export class RecallPipeline {
     return {
       scored: orderedOutputDense,
       relevanceScored: expandedDense,
+      seedRelevanceScored: seedRelevanceDense,
       denseOrder,
       partial: finalPartial,
       storeTimings: dense.storeTimings,
@@ -760,6 +793,9 @@ export class RecallPipeline {
     settings: ManagerRecallConfig,
   ): Promise<RecallRun> {
     const { options } = input;
+    if (options.neighborExpansion !== undefined) {
+      assertNeighborExpansionSetting(options.neighborExpansion, 'RecallPipeline');
+    }
     const store = this.deps.store();
     // The call's clock (`options.at`, which the manager checks): the legs' trust-policy check and the scores of what
     // only the other legs found, as the dense leg's store reads it.
@@ -1049,6 +1085,13 @@ export class RecallPipeline {
           relationshipSalience: options.relationshipSalience,
           excludeSeedIds: shownSupplied,
           protectedIds: shownReservedIds,
+          isDuplicateOrExcluded: (neighbor, currentWorking) => {
+            if (duplicateOf.has(neighbor.id)) return true;
+            const neighborTokens = dedupeTokens(neighbor.content);
+            return currentWorking.some((existing) =>
+              nearDuplicate(neighborTokens, dedupeTokens(existing.content), c.nearDuplicate),
+            );
+          },
         },
         knownPoolById,
       );
@@ -1088,6 +1131,7 @@ export class RecallPipeline {
       const postValidPool = pool.filter(postEntryValid);
       ranked = buildRankedPool(postValidPool, postShownCut, postShownReservedIds);
     }
+    const seedRelevanceHybrid = buildSeedRelevanceOrder(finalHybridScored);
     const orderedOutputHybrid = applyRecallOutputOrdering(
       finalHybridScored,
       options.orderOutput,
@@ -1096,6 +1140,7 @@ export class RecallPipeline {
     return {
       scored: orderedOutputHybrid,
       relevanceScored: finalHybridScored,
+      seedRelevanceScored: seedRelevanceHybrid,
       reranker: reranked.record,
       ...(reranked.scores.size > 0 ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
       rerankMs: reranked.ms,
@@ -1121,4 +1166,16 @@ export class RecallPipeline {
         : {}),
     };
   }
+}
+
+function buildSeedRelevanceOrder(expanded: readonly ScoredMemoryTrace[]): ScoredMemoryTrace[] {
+  const seeds: ScoredMemoryTrace[] = [];
+  const neighbors: ScoredMemoryTrace[] = [];
+  for (const trace of expanded) {
+    if (trace.expandedFrom) neighbors.push(trace);
+    else seeds.push(trace);
+  }
+  if (neighbors.length === 0) return [...expanded];
+  neighbors.sort((a, b) => b.retrievalScore - a.retrievalScore);
+  return [...seeds, ...neighbors];
 }
