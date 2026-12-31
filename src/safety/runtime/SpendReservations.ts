@@ -214,11 +214,12 @@ export function maxCallMicro(providerId: string, modelId: string, request: MaxCo
 
 /**
  * Rounds the budget price up to whole micro-dollars and caps it at the reservation.
- * A missing price or an invalid or missing token count consumes the whole reservation unless the call
- * reports a finite, nonnegative `costUSD`.
+ * A missing price, estimated completion usage (`completionTokensEstimated: true`, e.g. from an aborted or dropped
+ * stream), or an invalid or missing token count consumes the whole reservation unless exact usage reports a finite,
+ * nonnegative `costUSD`.
  */
 export function settledCallMicro(providerId: string, modelId: string, usage: UsageForCost | undefined, reservedMicro: number): number {
-  if (!usage) return reservedMicro;
+  if (!usage || usage.completionTokensEstimated === true) return reservedMicro;
   const cost = isWholeCount(usage.promptTokens) && isWholeCount(usage.completionTokens)
     ? costOfUsageUSD(providerId, modelId, usage)
     : usage.costUSD;

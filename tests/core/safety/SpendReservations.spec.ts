@@ -105,6 +105,9 @@ describe('the price of a reserved call', () => {
       { completionTokens: 1 },
       { ...plain, promptTokens: 1.5 },
       { ...plain, completionTokens: -1 },
+      { ...plain, completionTokensEstimated: true },
+      { ...plain, costUSD: 0.25, completionTokensEstimated: true },
+      { costUSD: 0.25, completionTokensEstimated: true },
       { costUSD: Number.NaN },
       { costUSD: -1 },
     ]) {
