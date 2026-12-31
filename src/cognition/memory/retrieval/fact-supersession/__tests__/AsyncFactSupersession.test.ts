@@ -415,7 +415,6 @@ describe('First-person fact replacement', () => {
     ['I live in Boston.', 'I live in Frankfurt am Main.', 'Frankfurt am Main'],
     ['I live in Boston.', 'I moved to Stoke on Trent on Monday.', 'Stoke on Trent'],
     ['I live in Boston [neutral]', 'I moved to Lisbon.', 'Lisbon'],
-    ['I work at Acme and my company is hiring.', 'I joined Initech.', 'Initech'],
   ])('updates "%s" after "%s"', async (before, after, value) => {
     const { manager } = await createInitializedManager();
     const earlier = await manager.encode(before, NEUTRAL_MOOD, 'neutral', { at: Date.now() - 1000 });
@@ -494,11 +493,17 @@ describe('First-person fact replacement', () => {
     expect(projectCurrentTraceContent(old)).toBe('I am allergic to peanuts');
   });
 
-  it('keeps what a sentence says beside a fact that changed', async () => {
-    const { old } = await sweepSavedPair('I live in Lisbon with my daughter Ana.', [], 'I moved to Oslo.', []);
+  it.each([
+    ['I live in Lisbon with my daughter Ana.', 'I moved to Oslo.', 'user:livesIn', 'I live in Lisbon with my daughter Ana. [superseded slot: user:livesIn]'],
+    ['I live in Boston. [My daughter is Ana]', 'I moved to Oslo.', 'user:livesIn', '[My daughter is Ana]'],
+    ['I work at Google. I joined the gym.', 'I work at Microsoft.', 'user:worksAt', 'I joined the gym'],
+    ['I work at Acme and my company is hiring.', 'I joined Initech.', 'user:worksAt', 'my company is hiring'],
+    ['My name is Alice. Call me tomorrow.', 'My name is Alicia.', 'user:isNamed', 'Call me tomorrow'],
+  ])('keeps what "%s" says beside the fact "%s" changes', async (before, after, slot, shown) => {
+    const { old } = await sweepSavedPair(before, [], after, []);
     expect(old.supersededBy).toBeUndefined();
-    expect(old.supersededSlots).toEqual(['user:livesIn']);
-    expect(projectCurrentTraceContent(old)).toBe('I live in Lisbon with my daughter Ana. [superseded slot: user:livesIn]');
+    expect(old.supersededSlots).toEqual([slot]);
+    expect(projectCurrentTraceContent(old)).toBe(shown);
   });
 
   it('still refuses a mistaken saved name after consolidation has added a mood to the words', async () => {

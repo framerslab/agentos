@@ -560,6 +560,8 @@ export interface ClauseSegment {
 export interface ExtractedClauseSlot {
   slot: TraceFactSlot;
   clauseIndex: number;
+  /** Set when the value is not written as a name. Only the search for a marked clause takes one. */
+  unnamed?: true;
 }
 
 export interface DeterministicExtractionAnalysis {
@@ -808,8 +810,8 @@ function analyzeClauses(
       mixedClauses: new Set(),
     };
   }
-  // Consolidation shortens old words and adds the mood in brackets.
-  const clauses = splitIntoClauses(content.replace(/ \[[^[\]]*\]$/, ''));
+  // Consolidation shortens old words and adds the mood, one word in brackets.
+  const clauses = splitIntoClauses(content.replace(/ \[[\w-]+\]$/, ''));
   let slots: TraceFactSlot[] = [];
   const rejected = saved?.length ? new Set<string>() : undefined;
   const clauseSlots: ExtractedClauseSlot[] = [];
@@ -827,10 +829,12 @@ function analyzeClauses(
   ): void => {
     if (!isValidPredicate(predicate)) return;
     let obj = cleanExtractedObject(rawObject);
+    let unnamed = false;
     if (EXCLUSIVE_PREDICATES.has(predicate)) {
       const { text } = clauses[clauseIndex]!;
       const read = text === text.toUpperCase() ? undefined : readName(rawObject, predicate, prefix);
       if (read?.more) mixedClauses.add(clauseIndex);
+      unnamed = read === undefined;
       // Earlier versions did not know these phrases, so no clause was marked by them: they need a name to find one, too.
       const newSpousePhrase = predicate === 'marriedTo' && prefix.endsWith(' name is ');
       if (checkNames || newSpousePhrase) {
@@ -848,7 +852,7 @@ function analyzeClauses(
       object: obj,
     };
     if (!mixedClauses.has(clauseIndex)) recognizedClauseIndices.add(clauseIndex);
-    clauseSlots.push({ slot, clauseIndex });
+    clauseSlots.push({ slot, clauseIndex, ...(unnamed ? { unnamed: true as const } : {}) });
     const dedupeKey = `${canonicalSubj}\0${predicate}\0${obj.toLowerCase()}`;
     if (!seen.has(dedupeKey)) {
       seen.add(dedupeKey);
@@ -985,14 +989,18 @@ export function projectActiveClauseContent(
   }
   const suppressed = new Set(supersededSlots);
   const analysis = analyzeClauses(content, false);
+  // An earlier version can have marked words that are no name ("i live in paris"). Beside a clause that gives the name,
+  // such words are something else: "I work at Google. I joined the gym."
+  const named = new Set(analysis.clauseSlots.filter(({ unnamed }) => !unnamed).map(({ slot }) => canonicalSlotKey(slot)));
+  const clauseSlots = analysis.clauseSlots.filter(({ slot, unnamed }) => !unnamed || !named.has(canonicalSlotKey(slot)));
   if (analysis.clauses.length === 0) {
     return { text: content, strippedAny: false, allStripped: false, missed: true };
   }
-  const stated = new Set(analysis.clauseSlots.map(({ slot }) => canonicalSlotKey(slot)));
+  const stated = new Set(clauseSlots.map(({ slot }) => canonicalSlotKey(slot)));
   let missed = supersededSlots.some((key) => !stated.has(key));
 
   const slotKeysByClause = new Map<number, string[]>();
-  for (const { slot, clauseIndex } of analysis.clauseSlots) {
+  for (const { slot, clauseIndex } of clauseSlots) {
     const key = canonicalSlotKey(slot);
     let list = slotKeysByClause.get(clauseIndex);
     if (!list) {
@@ -1770,12 +1778,10 @@ export class AsyncFactSupersession {
             // Codex P1 #1: ONLY mark `whole-trace` superseded when deterministic extraction accounted
             // for ALL clauses in `oldTrace.content` AND every extracted slot is now superseded.
             // Unrecognized sentences/clauses (e.g. "My dog is called Fido.") stay live via `slot-only`.
-            // A memory whose every clause would be left out of a prompt has nothing left to recall either.
             const allLoserSlotsSuperseded =
+              oldAnalysis.allClausesRecognized &&
               oldAllSlotsKeys.length > 0 &&
-              oldAllSlotsKeys.every((k) => nextOldSupersededSlots.has(k)) &&
-              (oldAnalysis.allClausesRecognized ||
-                projectActiveClauseContent(oldTrace.content, [...nextOldSupersededSlots]).allStripped);
+              oldAllSlotsKeys.every((k) => nextOldSupersededSlots.has(k));
             const mode = allLoserSlotsSuperseded ? 'whole-trace' : 'slot-only';
             const now = Date.now();
             const record: TraceSupersessionRecord = {
