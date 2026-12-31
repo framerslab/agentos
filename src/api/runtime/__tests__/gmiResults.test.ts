@@ -79,6 +79,20 @@ describe('GmiTurnFolder', () => {
     expect(f.toGenerateTextResult().finishReason).toBe('tool-calls');
   });
 
+  it('a run whose steps ran out ends as tool-calls also when the last step wrote text, and when its provider says stop', () => {
+    const f = new GmiTurnFolder();
+    // Gemini ends a step that calls a tool on STOP, as it ends an answer.
+    [c(GMIOutputChunkType.TEXT_DELTA, 'Checking'), c(GMIOutputChunkType.TOOL_CALL_REQUEST, [{ id: 'c1', name: 'lookup', arguments: {} }]), step(0, 'Checking', 'stop')].forEach((x) => f.push(x));
+    expect(f.finishReason()).toBe('tool-calls');
+  });
+
+  it('a refusal that cancelled the tools of the last step ends the run on its own reason', () => {
+    const f = new GmiTurnFolder();
+    f.push(c(GMIOutputChunkType.TOOL_CALL_REQUEST, [{ id: 'c1', name: 'lookup', arguments: {} }]));
+    f.push(step(0, 'I cannot', 'content_filter', undefined, { refused: true }));
+    expect(f.finishReason()).toBe('content_filter');
+  });
+
   it("a run whose last step ends by itself after a tool round reports that step's reason; tool-calls only when the step limit ran out", () => {
     const toolRound = [
       c(GMIOutputChunkType.TOOL_CALL_REQUEST, [{ id: 'c1', name: 'lookup', arguments: {} }]),
@@ -97,11 +111,14 @@ describe('GmiTurnFolder', () => {
     expect(exhausted.finishReason()).toBe('tool-calls');
   });
 
-  it('a structured step: text is the JSON string, the object is exposed, the turn ends with stop', () => {
+  it.each([
+    ['tool_use', 'stop'],
+    ['content_filter', 'content_filter'],
+  ])('a structured step keeps the object and reports %s as %s', (raw, expected) => {
     const f = new GmiTurnFolder();
     f.push(c(GMIOutputChunkType.TEXT_DELTA, 'Here you go.'));
-    f.push(step(0, 'Here you go.', 'tool_use', undefined, { structuredOutput: { city: 'Lyon' } }));
-    expect(f.toGenerateTextResult()).toMatchObject({ text: '{"city":"Lyon"}', finishReason: 'stop' });
+    f.push(step(0, 'Here you go.', raw, undefined, { structuredOutput: { city: 'Lyon' } }));
+    expect(f.toGenerateTextResult()).toMatchObject({ text: '{"city":"Lyon"}', finishReason: expected });
     expect(f.structuredOutput()).toEqual({ city: 'Lyon' });
   });
 

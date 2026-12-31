@@ -23,6 +23,7 @@ import {
 import { responseModel } from '../responseModel';
 import { RequestyProviderError } from '../errors/RequestyProviderError';
 import { failedAnswerOf, inBodyErrorOf, type InBodyError } from '../in-body-error.js';
+import { readSse } from '../sse.js';
 import { cutStreamError, doneChoice, untilReadFails } from '../stream-ending.js';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../providers/quotaErrors.js';
@@ -553,18 +554,26 @@ export class RequestyProvider implements IProvider {
         { apiKeyOverride: options.apiKeyOverride, signal: abortSignal }
       );
 
-      for await (const rawChunk of untilReadFails(this.parseSseStream(stream), reading)) {
+      const events = readSse(stream, {
+        onReadError: (error) => {
+          const message = error instanceof Error ? error.message : 'Requesty stream parsing/reading error';
+          console.error('RequestyProvider: Error reading or parsing SSE stream:', message);
+          if (error instanceof RequestyProviderError) throw error;
+          throw new RequestyProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, this.sanitizeUnderlyingError(error));
+        },
+      });
+      for await (const data of untilReadFails(events, reading)) {
         if (abortSignal?.aborted) {
           yield { id: `requesty-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted by caller', type: 'abort' }, ...(usageSoFar() ? { usage: usageSoFar() } : {}), isFinal: true };
           return;
         }
-        if (rawChunk.startsWith('data: ') && rawChunk.substring('data: '.length).trim() === '[DONE]') {
+        const jsonData = data.trimEnd();
+        if (jsonData.trimStart() === '[DONE]') {
           done = true;
           break;
         }
 
-        if (rawChunk.startsWith('data: ')) {
-          const jsonData = rawChunk.substring('data: '.length);
+        if (jsonData) {
           let apiChunk: RequestyChatCompletionAPIResponse;
           try {
             apiChunk = JSON.parse(jsonData) as RequestyChatCompletionAPIResponse;
@@ -1200,39 +1209,6 @@ export class RequestyProvider implements IProvider {
           errorType,
           { requestEndpoint: endpoint, requestBodyKeys: body ? Object.keys(body) : undefined, responseData: errorData, underlyingError: this.sanitizeUnderlyingError(error) }
         );
-      }
-    }
-  }
-
-  private async *parseSseStream(stream: NodeJS.ReadableStream): AsyncGenerator<string, void, undefined> {
-    let buffer = '';
-    const readableStream = stream as NodeJS.ReadableStream & { destroy?: () => void };
-
-    try {
-      for await (const chunk of readableStream) {
-        buffer += chunk.toString();
-        let eolIndex;
-        while ((eolIndex = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.substring(0, eolIndex).trim();
-          buffer = buffer.substring(eolIndex + 1);
-          if (line) {
-            yield line;
-          }
-        }
-      }
-      if (buffer.trim()) {
-        yield buffer.trim();
-      }
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : "Requesty stream parsing/reading error";
-      console.error("RequestyProvider: Error reading or parsing SSE stream:", message);
-      if (error instanceof RequestyProviderError) throw error;
-      throw new RequestyProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, this.sanitizeUnderlyingError(error));
-    } finally {
-      if (typeof readableStream.destroy === 'function') {
-        readableStream.destroy();
-      } else if (typeof (readableStream as any).close === 'function') {
-        (readableStream as any).close();
       }
     }
   }

@@ -286,6 +286,20 @@ describe('GraphRuntime', () => {
     expect(checkpoints.length).toBeGreaterThanOrEqual(2);
   });
 
+  it('keeps a node id named __proto__ as an own checkpoint result', async () => {
+    const store = new InMemoryCheckpointStore();
+    const runtime = new GraphRuntime({
+      checkpointStore: store,
+      nodeExecutor: { execute: async () => ({ success: true, output: 'done' }) },
+    });
+    const graph = makeLinearGraph('g-id', [makeNode('__proto__')], { checkpointPolicy: 'every_node' });
+    await runtime.invoke(graph, {});
+    const [saved] = await store.list(graph.id);
+    const checkpoint = await store.get(saved.id);
+    expect(Object.keys(checkpoint!.nodeResults)).toEqual(['__proto__']);
+    expect(checkpoint!.nodeResults['__proto__'].output).toBe('done');
+  });
+
   // ── 4. Conditional edges ───────────────────────────────────────────────────
 
   it('routes to node b when condition fn returns b based on scratch.goToB', async () => {

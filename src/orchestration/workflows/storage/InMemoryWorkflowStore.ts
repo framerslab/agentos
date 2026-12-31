@@ -3,6 +3,7 @@ import {
   WorkflowInstance,
   WorkflowProgressUpdate,
   WorkflowStatus,
+  type WorkflowTaskInstance,
   WorkflowTaskStatus,
 } from '../WorkflowTypes';
 import type {
@@ -11,6 +12,7 @@ import type {
   WorkflowQueryOptions,
   WorkflowTaskUpdate,
 } from './IWorkflowStore';
+import { ownValue, setOwn } from '../../../core/utils/propertyPath';
 
 function cloneInstance(instance: WorkflowInstance): WorkflowInstance {
   return JSON.parse(JSON.stringify(instance));
@@ -82,11 +84,11 @@ export class InMemoryWorkflowStore implements IWorkflowStore {
 
     const tasks = { ...existing.tasks };
     for (const update of updates) {
-      const prior = tasks[update.taskId] ?? {
+      const prior: WorkflowTaskInstance = ownValue(tasks, update.taskId) ?? {
         definitionId: update.taskId,
         status: WorkflowTaskStatus.PENDING,
       };
-      tasks[update.taskId] = {
+      setOwn(tasks, update.taskId, {
         ...prior,
         status: update.status ?? prior.status,
         assignedExecutorId: update.assignedExecutorId ?? prior.assignedExecutorId,
@@ -95,7 +97,7 @@ export class InMemoryWorkflowStore implements IWorkflowStore {
         output: update.output ?? prior.output,
         error: update.error ?? prior.error,
         metadata: update.metadata ?? prior.metadata,
-      };
+      });
     }
 
     const updatedInstance: WorkflowInstance = {

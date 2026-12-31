@@ -343,6 +343,7 @@ export { checkContextFit, type ContextFit, type ContextFitRequest } from './api/
 export type {
   GenerateTextOptions,
   GenerateTextResult,
+  FinishReason,
   FallbackProviderEntry,
   FallbackSignal,
   HostLLMPolicy,

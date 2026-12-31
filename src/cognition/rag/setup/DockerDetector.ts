@@ -7,7 +7,7 @@
  * Used by QdrantSetup and PostgresSetup for auto-provisioning.
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 
 export class DockerDetector {
   /**
@@ -18,7 +18,7 @@ export class DockerDetector {
    */
   static isDockerAvailable(): boolean {
     try {
-      execSync('docker info', { stdio: 'pipe', timeout: 5000 });
+      execFileSync('docker', ['info'], { stdio: 'pipe', timeout: 5000 });
       return true;
     } catch {
       return false;
@@ -34,8 +34,8 @@ export class DockerDetector {
    */
   static getContainerState(name: string): 'running' | 'stopped' | 'not_found' {
     try {
-      const output = execSync(
-        `docker inspect --format='{{.State.Running}}' "${name}"`,
+      const output = execFileSync(
+        'docker', ['inspect', '--format={{.State.Running}}', name],
         { stdio: 'pipe', timeout: 5000 },
       ).toString().trim();
       // docker inspect returns 'true' or 'false' for .State.Running
@@ -53,7 +53,7 @@ export class DockerDetector {
    * @throws If the container cannot be started.
    */
   static startContainer(name: string): void {
-    execSync(`docker start "${name}"`, { stdio: 'pipe', timeout: 15000 });
+    execFileSync('docker', ['start', name], { stdio: 'pipe', timeout: 15000 });
   }
 
   /**
@@ -73,25 +73,14 @@ export class DockerDetector {
     env?: Record<string, string>;
   }): void {
     // Pull the image first (allows progress output via pipe).
-    execSync(`docker pull "${opts.image}"`, { stdio: 'pipe', timeout: 120000 });
+    execFileSync('docker', ['pull', opts.image], { stdio: 'pipe', timeout: 120000 });
 
-    // Build the docker run command.
-    const portFlags = opts.ports.map(p => `-p ${p}`).join(' ');
-    const volFlags = opts.volumes.map(v => `-v ${v}`).join(' ');
-    const envFlags = opts.env
-      ? Object.entries(opts.env).map(([k, v]) => `-e "${k}=${v}"`).join(' ')
-      : '';
-
-    const cmd = [
-      'docker run -d',
-      `--name "${opts.name}"`,
-      portFlags,
-      volFlags,
-      envFlags,
-      `"${opts.image}"`,
-    ].filter(Boolean).join(' ');
-
-    execSync(cmd, { stdio: 'pipe', timeout: 30000 });
+    const args = ['run', '-d', '--name', opts.name];
+    for (const port of opts.ports) args.push('-p', port);
+    for (const volume of opts.volumes) args.push('-v', volume);
+    for (const [key, value] of Object.entries(opts.env ?? {})) args.push('-e', `${key}=${value}`);
+    args.push(opts.image);
+    execFileSync('docker', args, { stdio: 'pipe', timeout: 30000 });
   }
 
   /**
@@ -126,8 +115,8 @@ export class DockerDetector {
    */
   static getHostPort(name: string, internalPort: number): number | null {
     try {
-      const output = execSync(
-        `docker port "${name}" ${internalPort}`,
+      const output = execFileSync(
+        'docker', ['port', name, String(internalPort)],
         { stdio: 'pipe', timeout: 5000 },
       ).toString().trim();
       // Output format: "0.0.0.0:6333" or ":::6333"

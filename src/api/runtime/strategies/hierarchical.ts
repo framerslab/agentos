@@ -29,6 +29,7 @@
  */
 import { agent as createAgent } from '../agent.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
+import { ownValue, setOwn } from '../../../core/utils/propertyPath.js';
 import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
 import type {
   AgencyOptions,
@@ -358,7 +359,7 @@ export function buildHierarchicalTools(
           return refusal(say('spawn_specialist requires a non-empty justification when requireJustification is enabled.'));
         }
 
-        if (roster[args.role]) {
+        if (ownValue(roster, args.role)) {
           return refusal(say(`Cannot spawn: role "${args.role}" already exists in roster — call delegate_to_${args.role} instead.`));
         }
 
@@ -454,7 +455,7 @@ export function buildHierarchicalTools(
           }
         }
 
-        roster[args.role] = result.config;
+        setOwn(roster, args.role, result.config);
         tools[`delegate_to_${args.role}`] = buildDelegateTool(args.role, result.config);
         spawnedCount.value += 1;
 
@@ -552,7 +553,9 @@ export function compileHierarchical(
       // the table again, so a copy taken here would hide every spawned
       // specialist from the manager.
       const mergedTools = mergeAdaptableTools(agencyConfig.tools, agentTools);
-      if (mergedTools) Object.assign(agentTools, mergedTools);
+      if (mergedTools) {
+        for (const [name, tool] of Object.entries(mergedTools)) setOwn(agentTools, name, tool);
+      }
 
       // The manager orchestrates via `delegate_to_<name>` tools, so keep it on
       // mainstream / tool-capable routing unless the caller explicitly disables

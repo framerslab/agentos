@@ -251,6 +251,21 @@ const totals = await getRecordedAgentOSUsage({ enabled: true, sessionId: 'demo-s
 console.log(totals.totalTokens);
 ```
 
+### Finish reasons
+
+Read `result.finishReason` from `generateText()`. For `streamText()`, read the stream to the end and then await `result.finishReason`. Both use the same `FinishReason` in native and prompt tool mode. `StreamFinishReason` is an alias.
+
+| Reason | What happened |
+|---|---|
+| `stop` | The model finished, or the provider gave no known reason. |
+| `length` | A token limit cut the answer short. |
+| `tool-calls` | `maxSteps` ran out while the model was still calling tools. There is no final answer. |
+| `content_filter` | A provider filter stopped the answer. Any text may be incomplete. |
+| `other` | The provider stopped for another reason that leaves the answer unfinished, such as an invalid tool call. |
+| `error` | The call failed. Read `fullStream` for the error part on a stream. |
+
+Save the text as a finished answer on `stop` alone. If you switch over every reason, add cases for `content_filter` and `other`. Both functions and their usage events now report `tool_calls` as `tool-calls` and `max_tokens` as `length`. A filtered answer can arrive without a refusal message. Only `length` makes `generateObject()` raise the token budget on a retry.
+
 ### A refusal from the model
 
 ```ts
@@ -266,13 +281,17 @@ if (result.refusal !== undefined) {
 }
 ```
 
-When an OpenAI model refuses a request with a refusal message, `generateText()` returns the message in `refusal`, beside the `finishReason` and the empty `text` such an answer has always come back with: `'stop'`, or `'length'` when the output cap cut the message off. `refusal` is set only when the model refused, so `result.refusal !== undefined` tells a refusal from an empty answer. An explicit refusal with an empty message is a refusal too, its `refusal` the empty string, on both OpenAI endpoints, whole or streamed, and when the output cap cut it. On Chat Completions an empty refusal field beside text or tool calls holds no refusal: the answer is that text or those calls. The call does not throw, and nothing is sent to a fallback provider. `streamText()` sends no text part for it. Its `finishReason` and `refusal` promises settle as the stream is read, as `text` does: once `textStream` or `fullStream` has been read to its end, `await result.refusal` is the message, `await result.finishReason` is `'stop'` (`'length'` when the output cap cut the message off) and `await result.text` is the empty string, also when an earlier tool step streamed text of its own. When the model wrote text beside the refusal message in the same reply, `text` keeps that text on both functions, and `refusal` still says the model refused. A stream that ends inside a refusal message, an empty one included, before the answer's finish ends on an `error` part, with `finishReason` `'error'` and no `refusal`.
+OpenAI can send a refusal message with a whole or partial answer. Check `result.refusal !== undefined` because the message can be empty. On Chat Completions, an empty refusal field beside text or tool calls means the model answered. A refusal message alone triggers no fallback.
 
-A call with tools returns a refusal the same way, in prompt tool mode (`toolMode: 'prompt'`) too. When the model sends tool calls beside its refusal message, the call ends on the refusal with `finishReason` `'stop'`, and those tool calls are not run. A refusal the output cap cut off is a cut answer: `finishReason` is `'length'`, `refusal` holds the piece of the message that came and `text` is empty, in prompt tool mode as well. A result the model did not refuse has no `refusal`. `generateObject()` and an agent's `responseSchema` end on a refusal without asking for a repair: they throw [`ObjectGenerationError`](../orchestration/STRUCTURED_OUTPUT_API.md#errors) with the message in its `refusal`. The usage event of a refused call carries `refused: true` ([a refused call](../observability/OBSERVABILITY.md#a-refused-call)). A GMI session (`runtime: 'gmi'`) returns the refusal message in `refusal` and preserves any text the model wrote beside it in `text`. The refusal message can be empty. On GMI sessions and runtime agency seats, tool calls beside a refusal are skipped and the turn ends on `'stop'`. A structured turn on the full runtime (`processRequest()` with `structuredReply`) ends on a refusal without a repair request too ([structured reply](../features/STRUCTURED_REPLY.md#what-the-turn-does)). [OpenAI](../features/LLM_PROVIDERS.md#openai) describes what the provider reads. Claude's refusal arrives another way: the provider throws an error with code `content_filter` ([Anthropic](../features/LLM_PROVIDERS.md#anthropic)).
+`text` keeps only the text the model wrote beside the message in that reply. Otherwise it is empty, even after an earlier tool step wrote text. `streamText()` keeps the refusal out of the text stream. Read `textStream` or `fullStream` to the end, then await `result.refusal` and `result.finishReason`. GMI sessions return the message the same way.
 
-The finish reasons are the four they were (`'stop'`, `'length'`, `'tool-calls'`, `'error'`), so code that lists every one of them compiles and runs as it did. A caller that does not read `refusal` sees these differences from the releases before the field:
+A whole refusal gives `stop`. If a token cap or filter cut the message short, `refusal` holds the piece that arrived and `finishReason` is `length` or `content_filter`. The [usage event](../observability/OBSERVABILITY.md#a-refused-call) carries `refused: true`. A stream that breaks before the provider finishes the message ends on `error` and has no `refusal`.
 
-- **Tool calls beside a refusal are not run.** The call ends there with `'stop'`, in `generateText()`, `streamText()`, a GMI session and a runtime agency seat. Before, the tools ran and the loop went on, acting on a request the model had declined, and the refusal was lost.
+See [OpenAI](../features/LLM_PROVIDERS.md#openai) for the provider fields. [Anthropic](../features/LLM_PROVIDERS.md#anthropic) throws an error with code `content_filter` when the model refuses.
+
+These changes also affect callers that ignore `refusal`.
+
+- **The runtime skips tool calls beside a refusal.** This applies to both tool modes, GMI sessions and runtime agency seats. Before, the tools ran and the loop lost the refusal.
 - **`generateObject()` and an agent's `responseSchema` throw at once.** Before, the empty text of a refusal was sent back for repair, and the call threw after the last attempt or returned what a repair attempt wrote. A refusal is the model's answer, not JSON to repair.
 - **A structured turn on the full runtime ends on a refusal.** With `structuredReply`, the turn ends with `GMI_STRUCTURED_OUTPUT_INVALID` and `refused: true` under `onExhausted: 'error'`, or returns `value: null` with `meta.valid: false` under `return_invalid`, with no repair request. Before, the empty text was sent back for repair, and the turn ended as invalid after the last attempt or returned what a repair attempt wrote.
 - **A Chat Completions stream cut inside a refusal message is an error.** Before, a stream that ended inside a refusal, an empty one included, and before its finish chunk read as a finished, empty answer. It ends on the provider's `stream_truncated` error, which goes on to a fallback provider when one is set.

@@ -33,7 +33,7 @@ export interface ApprovalGateInfo {
   name: string;
   /** Arguments the tool will run with. */
   args: Record<string, unknown>;
-  /** Tool call ID from the model (`''` on the prompt-tool path). */
+  /** Tool call ID from the model; one made for the call in prompt tool mode. */
   id: string;
   /** Current step index of the tool loop. */
   step: number;

@@ -919,6 +919,12 @@ describe('10-12. vendors, shortfalls, truncation and pre-built seats', () => {
     route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiError(500, 'down')], [ANTHROPIC, anthropicError(500, 'down', 'api_error')], [GEMINI, geminiError(500, 'down')]]);
     await expect(panel({ quorum: { onShortfall: 'proceed' } }).generate('review')).rejects.toBeInstanceOf(AgencyQuorumError);
   });
+  it('a seat whose answer a filter cut is ok and truncated', async () => {
+    route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiText('cut off mid', 'content_filter')], [ANTHROPIC, [anthropicText('A view'), anthropicText('Merged')]], [GEMINI, geminiText('C view')]]);
+    const r = await panel().generate('review');
+    expect(r.seats.find((s) => s.entry === 'astra')).toMatchObject({ status: 'ok', truncated: true, finishReason: 'content_filter' });
+    expect(r.seats.find((s) => s.entry === 'opus')?.truncated).toBeUndefined();
+  });
   it('a truncated seat with text is ok and truncated; text under minChars is empty; a pre-built seat is prebuilt and counts', async () => {
     route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, [openaiText('cut off mid', 'length'), openaiText('prebuilt view')]], [ANTHROPIC, [anthropicText('ok'), anthropicText('Merged')]], [GEMINI, geminiText('C')]]);
     const pre = agent({ provider: 'openai', model: 'gpt-4.1', apiKey: K.oai, fallbackProviders: [] });
@@ -2378,11 +2384,11 @@ describe('24. a tool table that grows mid-call', () => {
     const r = await team.generate('go', { toolMode: 'prompt' });
     expect(r.text).toBe('manager done');
     const managerRequests = calls(OPENAI_CHAT, 'POST').filter(isManager);
-    // The spawned specialist's delegate tool is in the manager's next tool block, and its answer, not an "unknown
-    // tool", is the tool response the round after it carries.
+    // The spawned specialist's delegate tool is in the manager's next tool block, and its answer, not a "not found",
+    // is the tool response the round after it carries.
     expect(managerRequests.map((c) => shimToolNames(c).includes('delegate_to_helper'))).toEqual([false, true, true]);
     expect(JSON.stringify(managerRequests[2].body!.messages)).toContain('helped');
-    expect(JSON.stringify(managerRequests[2].body!.messages)).not.toContain('unknown tool');
+    expect(JSON.stringify(managerRequests[2].body!.messages)).not.toContain('not found');
     expect(r.agentCalls.map((c) => [c.agent, c.output])).toEqual([['helper', 'helped']]);
   });
 });

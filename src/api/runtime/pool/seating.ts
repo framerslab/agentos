@@ -9,6 +9,7 @@ import type { AgencyOptions, AgencySeatConfig, AgencyStrategy, Agent, ModelPoolE
 import { AgencySeatingError } from '../../types.js';
 import type { FallbackProviderEntry } from '../../generateText.js';
 import { baseUrlCredentials } from '../../../core/llm/providers/url-secrets.js';
+import { setOwn } from '../../../core/utils/propertyPath.js';
 import { isAgent } from '../strategies/shared.js';
 import { resolveSeatCredentials, availabilityOf, type ResolvedCredentials } from './resolve.js';
 import { vendorOf } from './vendor.js';
@@ -201,9 +202,10 @@ export function seatRoster(
   const availableByName = new Map<string, Candidate>(available.map((c) => [c.name, c]));
   const noEntryReason = (names: string[]): string => `no available entry (${names.map((c) => `${c}: ${skipReason.get(c) ?? 'unavailable'}`).join('; ')})`;
 
-  const seats: Record<string, SeatingSeatRecord> = {};
-  const roster: Record<string, SeatedConfig | Agent> = {};
-  const unseated: Record<string, string> = {};
+  // Keyed by the host's seat names, `constructor` among them if it likes: nothing may be found here that was not put here.
+  const seats: Record<string, SeatingSeatRecord> = Object.create(null);
+  const roster: Record<string, SeatedConfig | Agent> = Object.create(null);
+  const unseated: Record<string, string> = Object.create(null);
   const held = new Set<string>();        // distinct keys held
   const heldEntries = new Set<string>(); // entry names held
   const rng = state.seedUsed !== undefined ? callRng(state.seedUsed, state.call) : undefined;
@@ -370,9 +372,9 @@ export function seatRoster(
   const orderedSeats: Record<string, SeatingSeatRecord> = {};
   const orderedUnseated: Record<string, string> = {};
   for (const name of Object.keys(opts.agents)) {
-    if (Object.prototype.hasOwnProperty.call(roster, name)) orderedRoster[name] = roster[name];
-    if (Object.prototype.hasOwnProperty.call(unseated, name)) orderedUnseated[name] = unseated[name];
-    orderedSeats[name] = seats[name];
+    if (Object.prototype.hasOwnProperty.call(roster, name)) setOwn(orderedRoster, name, roster[name]);
+    if (Object.prototype.hasOwnProperty.call(unseated, name)) setOwn(orderedUnseated, name, unseated[name]);
+    setOwn(orderedSeats, name, seats[name]);
   }
 
   const record: SeatingRecord = {

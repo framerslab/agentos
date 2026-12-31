@@ -736,15 +736,15 @@ describe('CompletionGateway.stream', () => {
     expect(last?.choices[0]).toMatchObject({ message: { content: cut }, finishReason: 'length' });
   });
 
-  it('a JSON-output-format answer stopped at the output limit is not lifted even when its text parses: the final chunk keeps its text and its length finish', async () => {
+  it.each(['length', 'MAX_TOKENS'])('keeps parseable JSON as text with its original %s finish at the output limit', async (finishReason) => {
     const whole = '{"city":"Lyon"}';
     const res = resolutionWith(async function* () {
       yield { responseTextDelta: whole };
-      yield { isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: whole }, finishReason: 'length' }] };
+      yield { isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: whole }, finishReason }] };
     }, { providerId: 'anthropic', modelId: 'claude-sonnet-5-5', toolFormat: 'anthropic_tools' });
     const chunks = await drain(createCompletionGateway().stream(res, [], {}, z.object({ city: z.string() }), 'answer'));
     expect(chunks.some((c) => c.structuredOutput !== undefined)).toBe(false);
-    expect(chunks.at(-1)?.choices[0]).toMatchObject({ message: { content: whole }, finishReason: 'length' });
+    expect(chunks.at(-1)?.choices[0]).toMatchObject({ message: { content: whole }, finishReason });
   });
 
   it('a forced schema tool call on a chunk stopped at the output limit is no answer though its arguments parse ({} here): removed, its arguments the text, nothing lifted', async () => {

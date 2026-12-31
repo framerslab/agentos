@@ -180,6 +180,8 @@ const agentos = await AgentOS.create({
 const tool = await agentos.getToolOrchestrator().getTool('webSearch');
 ```
 
+Set `required: true` on a [pack entry](./TOOL_CALLING_AND_LOADING.md#pack-resolution-modes) if the runtime must stop at startup when that pack cannot load. By default the runtime logs the failure and continues.
+
 ## Testing
 
 Each pack keeps its own tests and runs them with `pnpm test` in its folder. The repository's CI builds every pack, runs each pack's tests, and runs the pack guard: it packs every package the next release would publish, installs the tarball into an empty project and imports it with network access refused, so a pack must construct with inert inputs and return its descriptors. An integration test loads the pack through `extensionManifest` as above and calls the tool through the tool orchestrator.

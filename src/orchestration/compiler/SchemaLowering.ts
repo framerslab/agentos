@@ -27,6 +27,7 @@
  */
 
 import type { ZodType } from 'zod';
+import { setOwn } from '../../core/utils/propertyPath.js';
 
 /** Options for {@link lowerZodToJsonSchema}. */
 export interface LowerZodOptions {
@@ -239,7 +240,7 @@ export function lowerZodToJsonSchema(
       const shape = def.shape as Record<string, ZodType>;
 
       for (const [key, fieldSchema] of Object.entries(shape)) {
-        properties[key] = lower(fieldSchema);
+        setOwn(properties, key, lower(fieldSchema));
 
         // A field is required unless its outermost wrapper is optional or has a default.
         const fieldType = ((fieldSchema as any)._def as Record<string, unknown> | undefined)?.type as string | undefined;

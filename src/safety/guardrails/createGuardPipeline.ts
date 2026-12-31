@@ -26,6 +26,7 @@ import {
   type StreamGuardOptions,
   type StreamGuardReceipt,
 } from './guardStream';
+import { readTextSource } from './textSource';
 import {
   createDefaultGuardsPolicy,
   parseGuardsPolicy,
@@ -708,48 +709,14 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     let chunksOut = 0;
     let charsIn = 0;
     let charsOut = 0;
-    const signal = streamOpts?.signal;
-    const emitChunk = (chunk: string): void => {
+    for await (const piece of readTextSource(source, streamOpts?.signal)) {
+      chunksIn += 1;
+      charsIn += piece.length;
+      if (piece.length === 0) continue;
       chunksOut += 1;
-      charsOut += chunk.length;
-      if (streamOpts?.onChunk) streamOpts.onChunk(chunk);
-    };
-    if (source && typeof (source as ReadableStream<string>).getReader === 'function') {
-      const reader = (source as ReadableStream<string>).getReader();
-      try {
-        while (true) {
-          if (signal?.aborted) {
-            await reader.cancel(signal.reason).catch(() => undefined);
-            throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (typeof value === 'string') {
-            chunksIn += 1;
-            charsIn += value.length;
-            if (value.length > 0) {
-              emitChunk(value);
-              yield value;
-            }
-          }
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    } else {
-      for await (const chunk of source as AsyncIterable<string>) {
-        if (signal?.aborted) {
-          throw signal.reason instanceof Error ? signal.reason : new Error('guardStream aborted');
-        }
-        if (typeof chunk === 'string') {
-          chunksIn += 1;
-          charsIn += chunk.length;
-          if (chunk.length > 0) {
-            emitChunk(chunk);
-            yield chunk;
-          }
-        }
-      }
+      charsOut += piece.length;
+      streamOpts?.onChunk?.(piece);
+      yield piece;
     }
     const receipt: StreamGuardReceipt = {
       chunksIn,

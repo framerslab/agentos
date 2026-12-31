@@ -23,6 +23,8 @@ import type {
   RetrievedVectorDocument,
 } from '../../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../../core/embeddings/IEmbeddingManager.js';
+import { safeWord } from '../../../../core/logging/events.js';
+import { isValidPredicate } from '../fact-graph/canonicalization.js';
 import type { IKnowledgeGraph } from '../graph/knowledge/IKnowledgeGraph.js';
 import type { LiveCoOccursNeighborsOptions, ScopedLiveNeighborsResult } from './SqlKnowledgeGraph.js';
 import { EntityGraphBatchInTransactionError } from '../graph/knowledge/EntityGraphBatchInTransactionError.js';
@@ -203,9 +205,9 @@ export interface ApplySupersessionOptions {
   mode?: 'whole-trace' | 'slot-only';
   /** Maximum provenance entries retained on `winner.supersedes` (oldest dropped first). @default 5 */
   maxProvenanceHistory?: number;
-  /** Extracted canonical fact slots for `winner` to persist alongside `supersedes`. */
+  /** Extracted canonical fact slots for `winner` to persist alongside `supersedes`, when it has none saved. */
   winnerFactSlots?: TraceFactSlot[];
-  /** Extracted canonical fact slots for `loser` to persist alongside `supersededBy` / `supersededSlots`. */
+  /** Extracted canonical fact slots for `loser` to persist alongside `supersededBy` / `supersededSlots`, when it has none saved. */
   loserFactSlots?: TraceFactSlot[];
   /**
    * Permit `winner.createdAt < loser.createdAt` (used only by explicit confidence-based
@@ -6063,6 +6065,7 @@ export class MemoryStore {
    * - Chronological order `winner.createdAt >= loser.createdAt` (unless `options.allowOlderWinner === true`)
    *
    * Cache, `rowSeen`, and best-effort vector metadata mutate strictly AFTER SQL commit.
+   * Each successful write logs the predicate (when known) and both trace ids.
    */
   async applySupersession(
     winnerId: string,
@@ -6093,7 +6096,16 @@ export class MemoryStore {
         ) {
           return { applied: false, reason: 'deleted_or_missing' };
         }
-        return this.applySupersessionLocked(winnerId, loserId, record, options);
+        const result = await this.applySupersessionLocked(winnerId, loserId, record, options);
+        if (result.applied) {
+          const predicate = record.factKey?.split(':').pop();
+          memoryLog.info('memory.fact_replaced', {
+            predicate: predicate && isValidPredicate(predicate) ? predicate : 'unknown',
+            winnerId: safeWord(winnerId),
+            loserId: safeWord(loserId),
+          });
+        }
+        return result;
       });
     });
   }
@@ -6159,6 +6171,13 @@ export class MemoryStore {
       return linksMap.size > 0 ? [...linksMap.values()] : undefined;
     };
 
+    // Saved facts stay as they are: another process may have added to them since the caller read the trace.
+    const factSlotsToSave = (
+      saved: ParsedSupersessionFields,
+      extracted: TraceFactSlot[] | undefined,
+    ): Pick<ParsedSupersessionFields, 'factSlots'> =>
+      !saved.factSlots?.length && extracted?.length ? { factSlots: extracted.map((slot) => ({ ...slot })) } : {};
+
     const computeUpdatedFields = (
       winnerParsed: ParsedSupersessionFields,
       loserParsed: ParsedSupersessionFields,
@@ -6174,9 +6193,7 @@ export class MemoryStore {
         ...winnerParsed,
         supersedes: mergedSupersedes,
         ...(mergedSlotLinks ? { supersededSlotLinks: mergedSlotLinks } : {}),
-        ...(options.winnerFactSlots && options.winnerFactSlots.length > 0
-          ? { factSlots: options.winnerFactSlots.map((s) => ({ ...s })) }
-          : {}),
+        ...factSlotsToSave(winnerParsed, options.winnerFactSlots),
       };
 
       const nextSlotsSet = new Set(loserParsed.supersededSlots ?? []);
@@ -6188,18 +6205,14 @@ export class MemoryStore {
           ? {
               ...loserParsed,
               ...(nextSlots ? { supersededSlots: nextSlots } : {}),
-              ...(options.loserFactSlots && options.loserFactSlots.length > 0
-                ? { factSlots: options.loserFactSlots.map((s) => ({ ...s })) }
-                : {}),
+              ...factSlotsToSave(loserParsed, options.loserFactSlots),
             }
           : {
               ...loserParsed,
               supersededBy: winnerId,
               supersededAt: Number.isFinite(record.supersededAt) ? record.supersededAt : Date.now(),
               ...(nextSlots ? { supersededSlots: nextSlots } : {}),
-              ...(options.loserFactSlots && options.loserFactSlots.length > 0
-                ? { factSlots: options.loserFactSlots.map((s) => ({ ...s })) }
-                : {}),
+              ...factSlotsToSave(loserParsed, options.loserFactSlots),
             };
       return { nextWinnerFields, nextLoserFields };
     };

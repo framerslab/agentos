@@ -5,6 +5,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WorkflowEngine } from '../../../src/orchestration/workflows/WorkflowEngine';
+import { InMemoryWorkflowStore } from '../../../src/orchestration/workflows/storage/InMemoryWorkflowStore';
 import type { IWorkflowStore, WorkflowTaskUpdate } from '../../../src/orchestration/workflows/storage/IWorkflowStore';
 import {
   WorkflowDefinition,
@@ -207,6 +208,24 @@ describe('WorkflowEngine', () => {
   });
 
   describe('startWorkflow', () => {
+    it('keeps a task named __proto__ through creation and updates', async () => {
+      const local = new WorkflowEngine();
+      await local.initialize({}, { store: new InMemoryWorkflowStore() });
+      const definition: WorkflowDefinition = {
+        id: 'review', displayName: 'Review',
+        tasks: [{ id: '__proto__', name: 'Read', executor: { type: 'human' } }],
+      };
+      await local.registerWorkflowDescriptor({ definition });
+      const instance = await local.startWorkflow({
+        definition, input: { userId: 'user1', sessionId: 'session1', textInput: null },
+      });
+      expect(Object.keys(instance.tasks)).toEqual(['__proto__']);
+      const updated = await local.applyTaskUpdates(instance.workflowId, [
+        { taskId: '__proto__', status: WorkflowTaskStatus.COMPLETED },
+      ]);
+      expect(updated?.tasks['__proto__'].status).toBe(WorkflowTaskStatus.COMPLETED);
+    });
+
     it('should start a workflow', async () => {
       const definition = createTestDefinition();
       await engine.registerWorkflowDescriptor({ definition });

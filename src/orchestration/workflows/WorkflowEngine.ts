@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
+import { setOwn } from '../../core/utils/propertyPath';
 import {
   WorkflowDefinition,
   WorkflowDescriptorPayload,
@@ -57,11 +58,11 @@ function buildInitialTasks(definition: WorkflowDefinition): Record<string, Workf
     const dependencies = dependencyMap.get(task.id);
     const initialStatus: WorkflowTaskStatus =
       !dependencies || dependencies.size === 0 ? WorkflowTaskStatus.READY : WorkflowTaskStatus.PENDING;
-    result[task.id] = {
+    setOwn(result, task.id, {
       definitionId: task.id,
       status: initialStatus,
       metadata: {},
-    };
+    });
   }
   return result;
 }

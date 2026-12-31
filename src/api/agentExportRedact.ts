@@ -1,6 +1,6 @@
 /**
  * @fileoverview The redaction rules `exportAgentConfig` applies to a config
- * tree. Pure: no imports, no I/O, so `agentExportCore.ts` (which the
+ * tree. Pure, with no I/O, so `agentExportCore.ts` (which the
  * lightweight `agent()` entry point loads) stays free of runtime code.
  *
  * A property is a secret when its value is a non-empty string and its name,
@@ -14,6 +14,8 @@
  * maps, which are names. A number is never a secret. Class instances become
  * a marker, since what they hold cannot be redacted by name.
  */
+
+import { setOwn } from '../core/utils/propertyPath.js';
 
 /** The placeholder written in place of a secret string. */
 export const REDACTED = '<<REDACTED>>';
@@ -231,7 +233,7 @@ function copyNode(
   for (const [key, item] of Object.entries(value)) {
     const copied = copyNode(item, key, name, inner, opts, seen, childrenAreNames);
     if (copied === undefined && typeof item === 'function') continue;
-    out[key] = copied;
+    setOwn(out, key, copied);
   }
   return out;
 }

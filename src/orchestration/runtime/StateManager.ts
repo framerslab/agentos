@@ -23,6 +23,7 @@ import type {
   DiagnosticsView,
   MemoryView,
 } from '../ir/types.js';
+import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
 
 /**
  * What one branch of a parallel batch wrote: the patches its node applied to
@@ -34,23 +35,6 @@ export interface ParallelBranchWrites {
   scratch?: Readonly<Record<string, unknown>>;
   /** The patch the branch applied to `artifacts`. */
   artifacts?: Readonly<Record<string, unknown>>;
-}
-
-/**
- * The value `target` holds under `key` as an own property, and `undefined` when
- * it only inherits one, as it inherits `__proto__` and `constructor`.
- */
-function ownValue(target: Record<string, unknown>, key: string): unknown {
-  return Object.prototype.hasOwnProperty.call(target, key) ? target[key] : undefined;
-}
-
-/**
- * Set `key` on `target` as an own, enumerable property. Assigning `__proto__`
- * would set the object's prototype instead, and the state would then hold, under
- * every key the new prototype has, a value no node wrote.
- */
-function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +112,7 @@ export class StateManager {
 
     for (const [key, value] of Object.entries(patch)) {
       const reducerKey = `scratch.${key}`;
-      const reducer = this.reducers[reducerKey];
+      const reducer = ownValue(this.reducers, reducerKey);
       const existing = ownValue(newScratch, key);
 
       if (reducer !== undefined && existing !== undefined) {
@@ -253,7 +237,7 @@ export class StateManager {
         : Object.keys(values).filter((key) => !Object.is(values[key], ownValue(base, key)));
 
       for (const key of written) {
-        const reducer = this.reducers[`${partition}.${key}`];
+        const reducer = ownValue(this.reducers, `${partition}.${key}`);
         const existing = ownValue(merged, key);
 
         if (reducer !== undefined && existing !== undefined) {

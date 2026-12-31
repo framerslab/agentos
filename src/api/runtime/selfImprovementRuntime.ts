@@ -1,5 +1,6 @@
 import type { CapabilityDescriptor, CapabilityDiscoveryResult } from '../../cognition/discovery/types.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
+import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
 
 export type SelfImprovementSkillDescriptor = {
   skillId: string;
@@ -52,7 +53,7 @@ export function getSelfImprovementRuntimeParam(
   param: string,
 ): unknown {
   const state = getSelfImprovementSessionRuntimeState(store, sessionKey, false);
-  return state.modelOptions[param] ?? state.userPreferences[param];
+  return ownValue(state.modelOptions as Record<string, unknown>, param) ?? ownValue(state.userPreferences, param);
 }
 
 export function setSelfImprovementRuntimeParam(
@@ -76,7 +77,7 @@ export function setSelfImprovementRuntimeParam(
     return;
   }
 
-  state.userPreferences[param] = value;
+  setOwn(state.userPreferences, param, value);
 }
 
 export function applySelfImprovementSessionOverrides(
