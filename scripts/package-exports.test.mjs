@@ -356,13 +356,14 @@ test('the claims subpaths verify signed evidence read back from a sealed bundle'
   assert.equal((await readBackBundle(store, 'evidence', digest)).ok, false);
 });
 
-test('pnpm security overrides keep transitive grpc-js, ws, mongoose, glob, and js-yaml above patched floors', () => {
+test('pnpm security overrides keep transitive grpc-js, ws, mongoose, mongodb, glob, and js-yaml above patched floors', () => {
   const overrides = pkg.pnpm?.overrides ?? {};
   assert.equal(overrides['@grpc/grpc-js'], '>=1.14.7');
-  assert.equal(overrides['glob@^14.0.0'], '14.0.9');
+  assert.equal(overrides['glob@^15.0.0'], '15.0.20');
   assert.equal(overrides['js-yaml@^3.0.0'], '3.15.3');
   assert.equal(overrides['js-yaml@^4.0.0'], '4.3.3');
   assert.equal(overrides.mongoose, '8.24.15');
+  assert.equal(overrides['mongodb@~6.20.0'], '6.22.0');
   assert.equal(overrides['ws@<5.2.10'], '5.2.10');
   assert.equal(overrides['ws@^7.0.0'], '7.5.16');
   assert.equal(overrides['ws@^8.0.0'], '8.23.4');
@@ -377,5 +378,17 @@ test('pnpm security overrides keep transitive grpc-js, ws, mongoose, glob, and j
       (major === 1 && minor > 14) ||
       (major === 1 && minor === 14 && patch >= 7);
     assert.ok(meetsFloor, `@grpc/grpc-js@${major}.${minor}.${patch} is below 1.14.7`);
+  }
+
+  const modernGlobVersions = [...lockfile.matchAll(/^  '?glob@(\d+)\.(\d+)\.(\d+)(?:[-+][^':\s]+)?(?:\([^)]*\))?'?:$/gm)]
+    .map(([, major, minor, patch]) => [Number(major), Number(minor), Number(patch)])
+    .filter(([major, minor]) => major > 9 || (major === 9 && minor >= 2));
+  assert.ok(modernGlobVersions.length > 0, 'pnpm-lock.yaml resolves modern glob');
+  for (const [major, minor, patch] of modernGlobVersions) {
+    const meetsGlobFloor =
+      major > 15 ||
+      (major === 15 && minor > 0) ||
+      (major === 15 && minor === 0 && patch >= 14);
+    assert.ok(meetsGlobFloor, `glob@${major}.${minor}.${patch} is in vulnerable >=9.2.0 <15.0.14 range`);
   }
 });
