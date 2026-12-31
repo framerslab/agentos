@@ -55,6 +55,7 @@ import {
   type NodeExecutionResult,
   type NodeExecutorDeps,
 } from './NodeExecutor.js';
+import { renderGraphPrompt, renderGraphText, renderValue } from './graphText.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
 import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
 import type { ToolExecutor } from '../../core/tools/ToolExecutor.js';
@@ -66,6 +67,8 @@ import {
 } from '../../safety/guardrails/IGuardrailService.js';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../api/types/AgentOSResponse.js';
 import type { ILogger } from '../../core/logging/ILogger.js';
+
+export { renderGraphPrompt };
 
 // ---------------------------------------------------------------------------
 // Options
@@ -188,61 +191,6 @@ export function pickDefaultNodeExecutorOptions(
   if (source.apiKey !== undefined) picked.apiKey = source.apiKey;
   if (source.baseUrl !== undefined) picked.baseUrl = source.baseUrl;
   return picked;
-}
-
-// ---------------------------------------------------------------------------
-// The text a gmi node receives and a guardrail node judges
-// ---------------------------------------------------------------------------
-
-/** Longest rendering of one state section; a longer one is cut and marked. */
-const SECTION_CAP = 16_000;
-
-function renderValue(value: unknown, cap: number = SECTION_CAP): string {
-  let text: string;
-  if (typeof value === 'string') {
-    text = value;
-  } else {
-    try {
-      text = JSON.stringify(value, null, 2) ?? String(value);
-    } catch {
-      text = String(value);
-    }
-  }
-  return text.length > cap ? `${text.slice(0, cap)}\n[truncated]` : text;
-}
-
-/** A state partition without its runtime keys (`_`-prefixed), or undefined when nothing is left. */
-function visiblePartition(partition: unknown): Record<string, unknown> | undefined {
-  if (!partition || typeof partition !== 'object' || Array.isArray(partition)) return undefined;
-  const entries = Object.entries(partition as Record<string, unknown>).filter(([key]) => !key.startsWith('_'));
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-/**
- * The user message a default `gmi` node sends: the run's input (a string as it
- * is, anything else as JSON), then its results so far (`artifacts`) and its
- * notes (`scratch`) as JSON when they hold anything. Keys starting with `_` are
- * left out, and each section is cut at 16,000 characters. A default `guardrail`
- * node judges the same text uncut.
- */
-export function renderGraphPrompt(state: Partial<GraphState>): string {
-  return renderGraphText(state, SECTION_CAP);
-}
-
-/** {@link renderGraphPrompt} with each section cut at `cap` characters (`Infinity`: uncut, as a guard judges it). */
-function renderGraphText(state: Partial<GraphState>, cap: number): string {
-  const sections: string[] = [];
-  const input = state.input;
-  if (typeof input === 'string') {
-    if (input.trim()) sections.push(renderValue(input, cap));
-  } else if (input !== undefined && input !== null) {
-    sections.push(`Input:\n${renderValue(input, cap)}`);
-  }
-  const results = visiblePartition(state.artifacts);
-  if (results) sections.push(`Results so far:\n${renderValue(results, cap)}`);
-  const notes = visiblePartition(state.scratch);
-  if (notes) sections.push(`Notes so far:\n${renderValue(notes, cap)}`);
-  return sections.length > 0 ? sections.join('\n\n') : 'Begin.';
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +527,7 @@ function createGuardrailEngine(guardrails: GraphGuardrails): NonNullable<NodeExe
       // A guardrail node passes its state. The human node's post-approval check passes none and
       // names its own ids (`pii-redaction`, `code-safety`): it runs those that are registered.
       const fromGuardrailNode = state !== undefined;
-      const text = fromGuardrailNode ? renderGraphText(state, Infinity) : renderValue(content, Infinity);
+      const text = fromGuardrailNode ? renderGraphText(state, Infinity) || 'Begin.' : renderValue(content, Infinity);
       const results: GraphGuardrailResult[] = [];
       let passed = true;
       for (const guardrailId of guardrailIds) {
