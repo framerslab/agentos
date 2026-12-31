@@ -46,7 +46,6 @@
  * ```
  */
 
-import type { JsonSchemaObject } from '../../runtime/structuredReply.js';
 import type { ILogger } from '../../../core/logging/ILogger';
 
 // ============================================================================
@@ -93,9 +92,10 @@ export type JSONSchemaStringFormat =
  * This interface supports the commonly used JSON Schema keywords
  * for defining structured LLM outputs. It's designed to be compatible
  * with OpenAI's structured output API and similar implementations.
- * @deprecated Use `JsonSchemaObject` with `generateObject()` or `streamObject()`.
+ * @deprecated Use `JsonSchemaObject` with `generateObject()` or `streamObject()`. A value of this type goes to them
+ *   as `schema as JsonSchemaObject`.
  */
-export interface JSONSchema extends JsonSchemaObject {
+export interface JSONSchema {
   /** The data type of the schema */
   type?: JSONSchemaType | JSONSchemaType[];
 

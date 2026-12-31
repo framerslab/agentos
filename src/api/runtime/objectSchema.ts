@@ -3,7 +3,7 @@ import type { ZodType } from 'zod';
 import type { SystemContentBlock } from '../generateText.js';
 import { referencedSchema } from './schemaTokenEstimate.js';
 import {
-  buildSchemaInstructionText, compileJsonSchema, isSchemaDocument, isZodSchema,
+  buildSchemaInstructionText, compileJsonSchema, isZodSchema, schemaDocumentOf,
   type CompiledJsonSchema, type JsonSchemaObject, type StructuredCheck,
 } from './structuredReply.js';
 
@@ -41,8 +41,12 @@ function holdsZod(document: JsonSchemaObject): boolean {
 /** Whether a schema describes an object and nothing else: by its type, by the fields it names, or in every branch of a union. */
 function describesObject(root: JsonSchemaObject, node: unknown, depth = 0): boolean {
   if (!node || typeof node !== 'object' || depth > 8) return false;
-  const { type, properties, required, anyOf, oneOf, allOf } = referencedSchema(root, node as JsonSchemaObject);
+  const schema = referencedSchema(root, node as JsonSchemaObject);
+  const { type, properties, required, anyOf, oneOf, allOf } = schema;
   if (type !== undefined) return type === 'object';
+  // A value the schema lists decides before the fields it names: `{ properties: {}, const: [1] }` takes a list alone.
+  const listed = 'const' in schema ? [schema.const] : Array.isArray(schema.enum) ? schema.enum : undefined;
+  if (listed) return listed.every((value) => Object.prototype.toString.call(value) === '[object Object]');
   if (properties !== undefined || required !== undefined) return true;
   const describes = (each: unknown) => describesObject(root, each, depth + 1);
   return [anyOf, oneOf].some((union) => Array.isArray(union) && union.length > 0 && union.every(describes))
@@ -68,9 +72,9 @@ export function storedSchemaOf(
   },
   caller: 'generateObject' | 'streamObject',
 ): StoredSchema | undefined {
-  const { schema } = opts;
-  if (isZodSchema(schema)) return undefined;
-  if (!isSchemaDocument(schema) || holdsZod(schema)) {
+  if (isZodSchema(opts.schema)) return undefined;
+  const schema = schemaDocumentOf(opts.schema);
+  if (!schema || holdsZod(schema)) {
     throw new TypeError(`${caller} requires a Zod 4 schema or a JSON Schema object.`);
   }
   const words = Object.keys(schema);

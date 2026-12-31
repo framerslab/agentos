@@ -156,6 +156,9 @@ describe('generateObject with a stored JSON Schema', () => {
     [{ $schema: draft, additionalItems: false }, /"additionalItems" would not be checked in a schema read as 2020-12/],
     [{ $schema: draft, properties: { n: { $dynamicRef: '#n' } }, $defs: { n: { $dynamicAnchor: 'n', type: 'integer' } } }, /"\$dynamicRef"/],
     [{ $schema: draft, type: 'array', contains: { type: 'integer' }, unevaluatedItems: false }, /"unevaluatedItems"/],
+    [{ $schema: draft, type: 'array', allOf: [{ contains: { type: 'integer' } }], unevaluatedItems: false }, /"unevaluatedItems"/],
+    // Reached by a reference alone, under a key no dialect knows.
+    [{ $ref: '#/x-rule', 'x-rule': { type: 'object', dependentRequired: { a: ['b'] } } }, /"dependentRequired"/],
     [{ name: z.string() }, /Zod 4 schema/],
     [{ user: { name: z.string() } }, /Zod 4 schema/],
     [{ type: 'object', properties: { name: z.string() } }, /Zod 4 schema/],
@@ -194,6 +197,23 @@ describe('generateObject with a stored JSON Schema', () => {
     const result = await generateObject({ ...call, schema });
     expect(result.object).toEqual(JSON.parse(text));
     expect(requests[0].messages[0].content).not.toContain('{"value": ...}');
+  });
+
+  it('takes a list rule and a rule on what no schema covered when they stand on different lists', async () => {
+    const schema = {
+      $schema: draft,
+      type: 'object',
+      properties: {
+        counts: { type: 'array', contains: { type: 'integer' } },
+        pair: { type: 'array', prefixItems: [{ type: 'string' }], unevaluatedItems: false },
+        kind: { const: { toString: 'x' } },
+      },
+      required: ['counts', 'pair', 'kind', 'a-field-nothing-describes'],
+    };
+    replies.push(answer('{"counts":[1],"pair":["a","b"],"kind":{"toString":"x"},"a-field-nothing-describes":1}'), answer('{"counts":[1],"pair":["a"],"kind":{"toString":"x"},"a-field-nothing-describes":1}'));
+    const result = await generateObject({ ...call, schema });
+    expect(result.object).toMatchObject({ pair: ['a'] });
+    expect(requests[1].messages.at(-1).content).toContain('/pair: must NOT have more than 1 item');
   });
 
   it('sends and checks an OpenAPI `nullable` as it is written', async () => {
@@ -336,10 +356,11 @@ describe('generateObject with a stored JSON Schema', () => {
     [{ anyOf: [{ type: 'string' }, { type: 'null' }] }, '{"value":"yes"}', 'yes'],
     [{ const: 42 }, '{"value":42}', 42],
     [{ $ref: '#name', definitions: { name: { $id: '#name', type: 'string' } } }, '{"value":"Sam"}', 'Sam'],
+    [{ properties: {}, const: [1] }, '{"value":[1]}', [1]],
   ])('asks for a root that is no object as the value of one (%j)', async (schema, text, expected) => {
     replies.push(answer(text));
     const result = await generateObject({ ...call, schema });
-    expect(result.object).toBe(expected);
+    expect(result.object).toEqual(expected);
     expect(requests[0].messages[0].content).toContain('{"value": ...}');
   });
 

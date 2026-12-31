@@ -88,11 +88,15 @@ export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
     const target = referencedSchema(root, node);
     let tokens = target === node ? 0 : estimate(target, depth, path);
     const others = [node.additionalProperties, ...Object.values(node.patternProperties ?? {})].filter((each) => each && typeof each === 'object');
-    if (node.type === 'object' || node.properties || others.length > 0) {
+    if (node.type === 'object' || node.properties || node.required || others.length > 0) {
       tokens += 64;
       for (const [key, field] of Object.entries(node.properties ?? {})) {
         tokens += key.length + 8 + child(field);
         if (tokens >= MAX_BUDGET) break;
+      }
+      // A field can be required without being described.
+      for (const key of Array.isArray(node.required) ? node.required : []) {
+        if (!Object.prototype.hasOwnProperty.call(node.properties ?? {}, key)) tokens += String(key).length + 8 + TOKENS_PER_LEAF;
       }
       for (const field of others) tokens += several(field, node.minProperties);
     }
@@ -109,10 +113,10 @@ export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
     if (Array.isArray(node.allOf)) tokens += node.allOf.reduce((sum: number, part) => sum + child(part), 0);
     const length = node.maxLength ?? node.minLength;
     if (typeof length === 'number') tokens = Math.max(tokens, Math.ceil(length / 4));
-    if (Array.isArray(node.enum)) {
-      for (const option of node.enum) tokens = Math.max(tokens, String(option).length + 4);
+    // A listed value is written out as it stands, an object or a list too.
+    for (const value of [...(Array.isArray(node.enum) ? node.enum : []), ...('const' in node ? [node.const] : [])]) {
+      tokens = Math.max(tokens, (JSON.stringify(value) ?? '').length + 4);
     }
-    if ('const' in node) tokens = Math.max(tokens, String(node.const).length + 4);
     seen[depth].set(node, tokens || TOKENS_PER_LEAF);
     return tokens || TOKENS_PER_LEAF;
   }

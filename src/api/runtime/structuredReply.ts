@@ -8,6 +8,7 @@
 import { bracedText, inlineFence } from '../../safety/validation/jsonText.js';
 import type { ZodError, ZodType } from 'zod';
 import { SCHEMAS_PER_INSTANCE, SchemaChecks, type JsonSchemaDialect, type SchemaCheck } from '../../core/utils/schemaChecks.js';
+import { referencedSchema } from './schemaTokenEstimate.js';
 import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
 import { setOwn } from '../../core/utils/propertyPath.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
@@ -86,18 +87,25 @@ export function isZodSchema(schema: unknown): schema is ZodType {
   return typeof schema === 'object' && schema !== null && typeof (schema as { safeParse?: unknown }).safeParse === 'function';
 }
 
-/** Whether a value can be a JSON Schema document: a plain object, or the namespace of a JSON module (`import * as schema`). */
-export function isSchemaDocument(value: unknown): value is JsonSchemaObject {
-  return ['[object Object]', '[object Module]'].includes(Object.prototype.toString.call(value));
+/**
+ * The JSON Schema document a value is: a plain object, or what a JSON module holds. Read whole (`import * as schema`),
+ * a JSON module is a namespace with the document as its `default`, and under some bundlers with the document's own
+ * keys beside it. Undefined for anything else.
+ */
+export function schemaDocumentOf(value: unknown): JsonSchemaObject | undefined {
+  const kind = (of: unknown): string => Object.prototype.toString.call(of);
+  if (kind(value) === '[object Object]') return value as JsonSchemaObject;
+  if (kind(value) !== '[object Module]') return undefined;
+  const { default: whole, ...named } = value as JsonSchemaObject;
+  return kind(whole) === '[object Object]' && Object.keys(named).length === 0 ? (whole as JsonSchemaObject) : named;
 }
 
 /** Resolves a `schemaRef` through the registry; a spec that names no schema the runtime can reach is refused here, before any turn. */
 export function resolveStructuredReplySpec(spec: StructuredReplySpec, registry?: IStructuredSchemaRegistry): StructuredReplySpec & { schema: ZodType | JsonSchemaObject } {
   if (spec.schema !== undefined) {
-    if (!isZodSchema(spec.schema) && !isSchemaDocument(spec.schema)) {
-      throw new StructuredReplyConfigError('structuredReply.schema must be a Zod schema or a JSON Schema object.');
-    }
-    return { ...spec, schema: spec.schema };
+    const schema = isZodSchema(spec.schema) ? spec.schema : schemaDocumentOf(spec.schema);
+    if (!schema) throw new StructuredReplyConfigError('structuredReply.schema must be a Zod schema or a JSON Schema object.');
+    return { ...spec, schema };
   }
   if (spec.schemaRef) {
     const found = registry?.get(spec.schemaRef);
@@ -151,24 +159,33 @@ const DIALECTS = [
   ]),
 ];
 
-/** The keywords that hold a schema or a list of them, and those that hold schemas by name. */
-const HOLD_SCHEMAS = new Set([
-  'additionalItems', 'additionalProperties', 'allOf', 'anyOf', 'contains', 'else', 'if', 'items', 'not', 'oneOf',
-  'prefixItems', 'propertyNames', 'then', 'unevaluatedItems', 'unevaluatedProperties',
-]);
+/** The keywords that hold schemas by name, and those that hold values a schema speaks of. */
 const HOLD_NAMED_SCHEMAS = new Set(['$defs', 'definitions', 'dependencies', 'dependentSchemas', 'patternProperties', 'properties']);
+const HOLD_VALUES = new Set(['const', 'default', 'enum', 'example', 'examples']);
 
-/** The keywords of a schema and of every schema inside it. A field that is named like a keyword is none. */
-function keywordsOf(schema: unknown, found = new Set<string>()): Set<string> {
-  if (Array.isArray(schema)) schema.forEach((each) => keywordsOf(each, found));
-  else if (schema && typeof schema === 'object') {
-    for (const [keyword, value] of Object.entries(schema)) {
-      found.add(keyword);
-      if (HOLD_SCHEMAS.has(keyword)) keywordsOf(value, found);
-      else if (HOLD_NAMED_SCHEMAS.has(keyword) && value) keywordsOf(Object.values(value), found);
+/**
+ * Every schema of a document, the document first. A key no dialect knows is read as holding one too, since a `$ref`
+ * can point into it. A field that is named like a keyword is none, and neither is a value a schema lists.
+ */
+function schemasOf(document: unknown, found: JsonSchemaObject[] = []): JsonSchemaObject[] {
+  if (Array.isArray(document)) document.forEach((each) => schemasOf(each, found));
+  else if (document && typeof document === 'object') {
+    found.push(document as JsonSchemaObject);
+    for (const [keyword, value] of Object.entries(document)) {
+      if (HOLD_VALUES.has(keyword) || !value || typeof value !== 'object') continue;
+      schemasOf(HOLD_NAMED_SCHEMAS.has(keyword) && !Array.isArray(value) ? Object.values(value) : value, found);
     }
   }
   return found;
+}
+
+/** Whether a schema, or one that applies to the same value with it, has a `contains`. */
+function appliesContains(root: JsonSchemaObject, schema: unknown, depth = 0): boolean {
+  if (!schema || typeof schema !== 'object' || depth > 8) return false;
+  const node = schema as JsonSchemaObject;
+  const target = referencedSchema(root, node);
+  const inPlace = [node.allOf, node.anyOf, node.oneOf, node.if, node.then, node.else, target === node ? undefined : target].flat();
+  return node.contains !== undefined || inPlace.some((each) => appliesContains(root, each, depth + 1));
 }
 
 /** Compiles a schema document of its own, which Ajv may write to. */
@@ -176,10 +193,10 @@ function checkFor(document: JsonSchemaObject): SchemaCheck {
   const named = document.$schema;
   const read = named === undefined ? DIALECTS[0] : DIALECTS.find(({ names }) => typeof named === 'string' && names.test(named));
   if (!read) throw new Error(`"$schema" is ${JSON.stringify(named)}, and the dialects read are draft-07 and 2020-12`);
-  const keywords = keywordsOf(document);
-  const unchecked = read.unchecked.find((keyword) => keywords.has(keyword))
-    // Ajv counts every item of a list as evaluated once `contains` has matched one.
-    ?? (keywords.has('contains') && keywords.has('unevaluatedItems') ? 'unevaluatedItems' : undefined);
+  const schemas = schemasOf(document);
+  const unchecked = read.unchecked.find((keyword) => schemas.some((schema) => Object.prototype.hasOwnProperty.call(schema, keyword)))
+    // Ajv counts every item of a list as evaluated once a `contains` on the same list has matched one.
+    ?? (schemas.some((schema) => schema.unevaluatedItems !== undefined && appliesContains(document, schema)) ? 'unevaluatedItems' : undefined);
   if (unchecked) throw new Error(`"${unchecked}" would not be checked in a schema read as ${read.name} ("$schema" names the dialect)`);
   return read.checks.check({ ...document, $schema: read.uri });
 }
