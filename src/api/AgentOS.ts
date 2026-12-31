@@ -189,6 +189,7 @@ import {
 import { adaptTools, adaptToolsToMap, type AdaptableToolInput } from './runtime/toolAdapter';
 import { createSchemaOnDemandPack } from '../extensions/packs/schema-on-demand-pack.js';
 import { WorkflowFacade } from './runtime/WorkflowFacade';
+import { gmiToolCallGateFor } from './runtime/toolCallGate';
 import { CapabilityDiscoveryInitializer } from './runtime/CapabilityDiscoveryInitializer';
 import {
   SelfImprovementSessionManager,
@@ -535,6 +536,8 @@ export interface AgentOSConfig {
    * units before any provider is called: a refusal or a meter that cannot answer ends the request with an error chunk
    * and no model call. The turn settles the reservation when it ends; a reply an output guardrail blocks is refunded.
    * The request's stream ends after that settle or refund has answered, so the meter read after it counts the turn.
+   * The meter does not count a workflow's model calls. To reserve units for a workflow started by a request,
+   * include them in `unitsOf(input)`, which can read `input.workflowRequest`.
    */
   spendMeter?: AgentOSSpendMeterConfig;
   /** The schemas a request's `structuredReply.schemaRef` is looked up in. A `Map<string, ZodType | JsonSchemaObject>` is one. */
@@ -1307,6 +1310,37 @@ export class AgentOS implements IAgentOS {
         logger: this.logger,
         workflowEngineConfig: this.config.workflowEngineConfig,
         workflowStore: this.config.workflowStore,
+        stepGuardrails: (context, gmiInstanceId, streamId) => {
+          const { personaId = 'unknown_persona', sessionId, conversationId = sessionId } = context;
+          const report = this.requiredGuardrailReport();
+          if (report && !report.ok) {
+            const error = this.requiredGuardrailMissingChunk(report, streamId, personaId);
+            throw new GMIError(error.message, error.code);
+          }
+          const services = this.getActiveGuardrailServices();
+          if (!services.length) return null;
+          return {
+            toolCallGate: gmiToolCallGateFor(createToolCallGate(services, context), streamId, gmiInstanceId, {
+              personaId, sessionId, conversationId,
+            }),
+            async judgeText(text: string) {
+              async function* response(): AsyncGenerator<AgentOSResponse, void, undefined> {
+                yield {
+                  type: AgentOSResponseChunkType.FINAL_RESPONSE,
+                  streamId, gmiInstanceId, personaId,
+                  isFinal: true,
+                  timestamp: new Date().toISOString(),
+                  finalResponseText: text,
+                };
+              }
+              for await (const chunk of wrapOutputGuardrails(services, context, response(), { streamId, personaId })) {
+                if (chunk.type === AgentOSResponseChunkType.ERROR) throw new GMIError(chunk.message, chunk.code);
+                if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) return chunk.finalResponseText ?? '';
+              }
+              throw new Error('The workflow step received no guardrail verdict.');
+            },
+          };
+        },
       });
       await this.workflowFacade.initialize(extensionLifecycleContext);
       // Initialize AI Model Provider Manager
@@ -1529,7 +1563,6 @@ export class AgentOS implements IAgentOS {
       if (this.workflowFacade) {
         this.workflowFacade.setRuntimeDependencies({
           gmiManager: this.gmiManager,
-          streamingManager: this.streamingManager,
           toolOrchestrator: this.toolOrchestrator,
         });
         await this.workflowFacade.startRuntime();
@@ -1560,7 +1593,6 @@ export class AgentOS implements IAgentOS {
       if (this.workflowFacade) {
         this.workflowFacade.setRuntimeDependencies({
           gmiManager: this.gmiManager,
-          streamingManager: this.streamingManager,
           toolOrchestrator: this.toolOrchestrator,
           orchestrator: this.agentOSOrchestrator,
         });

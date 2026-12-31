@@ -1,6 +1,6 @@
 import { uuidv4 } from '../../../core/utils/uuid';
 
-import type { WorkflowEngine } from '../WorkflowEngine';
+import { isTerminal, type WorkflowEngine } from '../WorkflowEngine';
 import type {
   WorkflowDefinition,
   WorkflowEvent,
@@ -9,30 +9,21 @@ import type {
 } from '../WorkflowTypes';
 import { WorkflowTaskStatus } from '../WorkflowTypes';
 import type { GMIManager, GMIAgencyContextOptions } from '../../../cognition/substrate/GMIManager';
-import type { StreamingManager } from '../../../core/streaming/StreamingManager';
+import { ownValue } from '../../../core/utils/propertyPath';
+import type { GuardrailContext } from '../../../safety/guardrails/IGuardrailService';
 import type { IToolOrchestrator } from '../../../core/tools/IToolOrchestrator';
 import type { ILogger } from '../../../core/logging/ILogger';
 import { AgencyRegistry } from '../../../agents/agency/AgencyRegistry';
 import type { AgencySeatState, AgencySession } from '../../../agents/agency/AgencyTypes';
-import {
-  AgentOSResponseChunkType,
-  type AgentOSAgencyUpdateChunk,
-} from '../../../api/types/AgentOSResponse';
-import {
-  GMIInteractionType,
-  type GMIOutputChunk,
-  GMIOutputChunkType,
-  type GMITurnInput,
-  type CostAggregator,
-} from '../../../cognition/substrate/IGMI';
+import type { AgentOSAgencyUpdateChunk } from '../../../api/types/AgentOSResponse';
+import { GMIInteractionType, type GMIToolCallGate, type GMITurnInput } from '../../../cognition/substrate/IGMI';
+import { readGmiTurn } from '../../../cognition/substrate/readTurn';
 import type { PersonaEvolutionContext } from '../../../cognition/substrate/persona_overlays/PersonaOverlayTypes';
 import type { ToolExecutionRequestDetails } from '../../../core/tools/ToolExecutor';
 import type { UserContext } from '../../../cognition/substrate/IGMI';
-import type { ToolCallResult } from '../../../cognition/substrate/IGMI';
 import {
   EXTENSION_KIND_WORKFLOW_EXECUTOR,
   type WorkflowExtensionExecutor,
-  type WorkflowExtensionExecutionResult,
 } from '../../../extensions/types';
 import type { ExtensionManager } from '../../../extensions';
 
@@ -42,19 +33,21 @@ import type { ExtensionManager } from '../../../extensions';
 export interface WorkflowRuntimeDependencies {
   workflowEngine: WorkflowEngine;
   gmiManager: GMIManager;
-  streamingManager: StreamingManager;
+  /** Sends the agency's progress to its conversation. */
+  onAgencyUpdate?: (agency: AgentOSAgencyUpdateChunk['agency']) => Promise<void>;
+  /** Supplies the tool and text checks for one GMI turn. */
+  stepGuardrails?: (
+    context: GuardrailContext,
+    gmiInstanceId: string,
+    streamId: string,
+  ) => { toolCallGate?: GMIToolCallGate; judgeText(text: string): Promise<string> } | null;
   toolOrchestrator: IToolOrchestrator;
   agencyRegistry?: AgencyRegistry;
   extensionManager: ExtensionManager;
   logger?: ILogger;
 }
 
-/**
- * Lightweight coordinator that listens for workflow engine events and schedules task execution.
- * @remarks
- * The current implementation sets up scaffolding for future multi-GMI orchestration. Execution handlers
- * will be fleshed out as persona overlays, tool dispatchers, and guardrail hooks are implemented.
- */
+/** Limits how many workflow steps can run at once. */
 class ConcurrencyQueue {
   private running = 0;
   private readonly queue: Array<() => void> = [];
@@ -123,13 +116,15 @@ class ConcurrencyQueue {
   }
 }
 
+/** Runs ready steps and releases their agency when the workflow ends. */
 export class WorkflowRuntime {
   private readonly queue = new ConcurrencyQueue(4);
   private readonly agencyRegistry: AgencyRegistry;
   private readonly extensionManager: ExtensionManager;
   private workflowListener?: (event: WorkflowEvent) => void | Promise<void>;
   private started = false;
-  private readonly definitionCache = new Map<string, WorkflowDefinition>();
+  private readonly running = new Map<string, Set<string>>();
+  private readonly controllers = new Map<string, AbortController>();
 
   constructor(private readonly deps: WorkflowRuntimeDependencies) {
     this.agencyRegistry = deps.agencyRegistry ?? new AgencyRegistry(deps.logger?.child?.({ component: 'AgencyRegistry' }));
@@ -153,7 +148,7 @@ export class WorkflowRuntime {
   }
 
   /**
-   * Stops the runtime, drains queued tasks, and detaches event listeners.
+   * Drops queued work and stops active steps before the managers shut down.
    */
   public async stop(): Promise<void> {
     if (!this.started) {
@@ -164,14 +159,14 @@ export class WorkflowRuntime {
       this.deps.workflowEngine.offEvent(this.workflowListener);
       this.workflowListener = undefined;
     }
+    this.queue.clear();
+    for (const controller of this.controllers.values()) controller.abort();
     await this.queue.onIdle();
+    for (const workflowId of this.controllers.keys()) this.releaseWorkflow(workflowId);
     this.deps.logger?.info?.('Workflow runtime stopped.');
   }
 
-  /**
-   * Handles workflow engine events. At this stage we only log structural changes; execution
-   * hooks will be connected as the multi-GMI runtime evolves.
-   */
+  /** Starts ready steps and stops work when a workflow ends. */
   private async handleWorkflowEvent(event: WorkflowEvent): Promise<void> {
     switch (event.type) {
       case 'workflow_created': {
@@ -181,13 +176,19 @@ export class WorkflowRuntime {
         });
         break;
       }
-      case 'task_status_changed': {
-        if (!event.taskId || !event.payload) {
-          return;
+      case 'workflow_status_changed': {
+        if (isTerminal(event.payload?.status)) {
+          this.controllers.get(event.workflowId)?.abort();
+          if (!this.running.has(event.workflowId)) this.releaseWorkflow(event.workflowId);
         }
-        const status = (event.payload as { status?: string }).status;
-        if (status === 'ready') {
-          this.queue.add(() => this.enqueueTaskExecution(event.workflowId, event.definitionId, event.taskId!));
+        break;
+      }
+      case 'task_status_changed': {
+        const { workflowId, definitionId, taskId } = event;
+        if (taskId !== undefined && event.payload?.status === WorkflowTaskStatus.READY) {
+          void this.queue.add(() => this.enqueueTaskExecution(workflowId, definitionId, taskId)).catch((error) => {
+            this.deps.logger?.error?.('WorkflowRuntime: could not finish task', { workflowId, taskId, error });
+          });
         }
         break;
       }
@@ -196,15 +197,49 @@ export class WorkflowRuntime {
     }
   }
 
-  /**
-   * Enqueues a single workflow task for execution.
-   * @param workflowId - Identifier of the workflow instance.
-   * @param definitionId - Identifier of the workflow definition.
-   * @param taskId - Identifier of the task ready for execution.
-   */
-   
+  private releaseWorkflow(workflowId: string): void {
+    this.controllers.delete(workflowId);
+    const agency = this.agencyRegistry.getAgencyByWorkflow(workflowId);
+    if (!agency) return;
+    for (const seat of Object.values(agency.seats)) {
+      this.deps.gmiManager.clearAgencyPersonaOverlay(agency.agencyId, seat.roleId);
+    }
+    this.agencyRegistry.removeAgency(agency.agencyId);
+  }
+
+  /** Claims the step before reading the store so a second ready event cannot start it twice. */
   private async enqueueTaskExecution(workflowId: string, definitionId: string, taskId: string): Promise<void> {
-    const definition = this.getWorkflowDefinition(definitionId);
+    const running = this.running.get(workflowId) ?? new Set<string>();
+    if (running.has(taskId)) return;
+    running.add(taskId);
+    this.running.set(workflowId, running);
+    const controller = this.controllers.get(workflowId) ?? new AbortController();
+    this.controllers.set(workflowId, controller);
+    try {
+      const instance = await this.deps.workflowEngine.getWorkflow(workflowId);
+      if (!instance || isTerminal(instance.status)) {
+        controller.abort();
+        return;
+      }
+      if (ownValue(instance.tasks, taskId)?.status !== WorkflowTaskStatus.READY) return;
+      await this.executeTask(instance, definitionId, taskId, controller.signal);
+    } finally {
+      running.delete(taskId);
+      if (!running.size) {
+        this.running.delete(workflowId);
+        if (controller.signal.aborted) this.releaseWorkflow(workflowId);
+      }
+    }
+  }
+
+  private async executeTask(
+    instance: WorkflowInstance,
+    definitionId: string,
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { workflowId } = instance;
+    const definition = this.deps.workflowEngine.definitionOf(workflowId, definitionId);
     if (!definition) {
       this.deps.logger?.error?.('WorkflowRuntime: definition not found', { workflowId, definitionId });
       return;
@@ -216,38 +251,26 @@ export class WorkflowRuntime {
       return;
     }
 
-    const instance = await this.deps.workflowEngine.getWorkflow(workflowId);
-    if (!instance) {
-      this.deps.logger?.warn?.('WorkflowRuntime: workflow instance not found', { workflowId });
-      return;
-    }
-
+    const metadata = { ...ownValue(instance.tasks, taskId)?.metadata };
     try {
+      signal.throwIfAborted();
       switch (taskDefinition.executor.type) {
         case 'gmi':
-          await this.executeGmiTask(definition, taskDefinition, instance);
+          await this.executeGmiTask(definition, taskDefinition, instance, metadata, signal);
           break;
         case 'tool':
-          await this.executeToolTask(definition, taskDefinition, instance);
+          await this.executeToolTask(definition, taskDefinition, instance, signal);
           break;
         case 'extension':
-          await this.executeExtensionTask(definition, taskDefinition, instance);
+          await this.executeExtensionTask(taskDefinition, instance, signal);
           break;
-        default:
-          this.deps.logger?.warn?.('WorkflowRuntime: executor type not yet supported', {
-            workflowId,
-            taskId,
-            executorType: taskDefinition.executor.type,
-          });
+        case 'human':
           await this.deps.workflowEngine.applyTaskUpdates(workflowId, [
-            {
-              taskId,
-              status: WorkflowTaskStatus.COMPLETED,
-              completedAt: new Date().toISOString(),
-              metadata: { note: 'Execution skipped (unsupported executor type).' },
-            },
+            { taskId, status: WorkflowTaskStatus.BLOCKED, startedAt: new Date().toISOString() },
           ]);
-          break;
+          return;
+        default:
+          throw new Error(`Workflow task '${taskId}' has an unknown executor type '${taskDefinition.executor.type}'.`);
       }
     } catch (error) {
       this.deps.logger?.error?.('WorkflowRuntime: task execution error', {
@@ -255,36 +278,27 @@ export class WorkflowRuntime {
         taskId,
         error,
       });
+      const code = (error as { code?: unknown } | null)?.code;
       await this.deps.workflowEngine.applyTaskUpdates(workflowId, [
         {
           taskId,
           status: WorkflowTaskStatus.FAILED,
+          metadata: taskDefinition.executor.type === 'gmi' ? metadata : undefined,
           completedAt: new Date().toISOString(),
           error: {
             message: error instanceof Error ? error.message : String(error),
+            ...(typeof code === 'string' ? { code } : {}),
           },
         },
       ]);
     }
   }
 
-  /**
-   * Helper used by future implementations to resolve a task definition from the workflow definition catalogue.
-   * Provided here to keep the scaffolding self-contained.
-   */
-  protected resolveTaskDefinition(definitionId: string, taskId: string): WorkflowTaskDefinition | undefined {
-    const definition = this.getWorkflowDefinition(definitionId);
-    return definition?.tasks.find((task) => task.id === taskId);
-  }
-
-  /**
-   * Emits an Agency update to downstream consumers. Placeholder implementation until the runtime
-   * fully manages stream identifiers per Agency seat.
-   */
+  /** Sends progress to the streams open in the workflow's conversation. */
   protected async emitAgencyUpdate(session: AgencySession): Promise<void> {
     const seats = Object.values(session.seats).map((seat) => {
       const latestHistory = seat.history?.[seat.history.length - 1];
-      const status = (latestHistory?.status ?? seat.metadata?.status ?? 'pending') as string;
+      const status = (seat.metadata?.status ?? latestHistory?.status ?? 'pending') as string;
       return {
         roleId: seat.roleId,
         gmiInstanceId: seat.gmiInstanceId,
@@ -298,31 +312,14 @@ export class WorkflowRuntime {
       };
     });
 
-    const isFinal =
-      seats.length > 0 &&
-      seats.every((seat) => {
-        const status = (seat.metadata?.status as string | undefined) ?? 'pending';
-        return status === 'completed' || status === 'failed';
-      });
-
-    const chunk: AgentOSAgencyUpdateChunk = {
-      type: AgentOSResponseChunkType.AGENCY_UPDATE,
-      streamId: session.conversationId,
-      gmiInstanceId: `agency:${session.agencyId}`,
-      personaId: `agency:${session.agencyId}`,
-      isFinal,
-      timestamp: new Date().toISOString(),
-      agency: {
+    try {
+      await this.deps.onAgencyUpdate?.({
         agencyId: session.agencyId,
         workflowId: session.workflowId,
         conversationId: session.conversationId,
         seats,
         metadata: session.metadata,
-      },
-    };
-
-    try {
-      await this.deps.streamingManager.pushChunk(session.conversationId, chunk);
+      });
     } catch (error) {
       this.deps.logger?.error?.('WorkflowRuntime: failed to emit agency update', {
         agencyId: session.agencyId,
@@ -331,22 +328,12 @@ export class WorkflowRuntime {
     }
   }
 
-  private getWorkflowDefinition(definitionId: string): WorkflowDefinition | undefined {
-    let definition = this.definitionCache.get(definitionId);
-    if (!definition) {
-      const allDefinitions = this.deps.workflowEngine.listWorkflowDefinitions();
-      definition = allDefinitions.find((def) => def.id === definitionId);
-      if (definition) {
-        this.definitionCache.set(definitionId, definition);
-      }
-    }
-    return definition;
-  }
-
   private async executeGmiTask(
     workflowDefinition: WorkflowDefinition,
     taskDefinition: WorkflowTaskDefinition,
     instance: WorkflowInstance,
+    metadata: Record<string, unknown>,
+    signal: AbortSignal,
   ): Promise<void> {
     const { workflowId } = instance;
     const taskId = taskDefinition.id;
@@ -364,7 +351,9 @@ export class WorkflowRuntime {
       { taskId, status: WorkflowTaskStatus.IN_PROGRESS, startedAt },
     ]);
 
-    const conversationId = instance.conversationId ?? instance.workflowId;
+    signal.throwIfAborted();
+    const conversationId = instance.conversationId ?? '';
+    const stepSession = `workflow:${workflowId}:${taskId}`;
     const userId = instance.createdByUserId ?? 'system';
 
     const agencySession = this.agencyRegistry.upsertAgency({ workflowId, conversationId });
@@ -380,55 +369,81 @@ export class WorkflowRuntime {
 
     const { gmi, conversationContext } = await this.deps.gmiManager.getOrCreateGMIForSession(
       userId,
-      conversationId,
+      stepSession,
       personaId,
-      conversationId,
+      stepSession,
       undefined,
       undefined,
       undefined,
       agencyOptions,
     );
 
-    this.agencyRegistry.registerSeat({
-      agencyId: agencySession.agencyId,
-      roleId,
-      gmiInstanceId: gmi.gmiId,
-      personaId,
-      metadata: roleDefinition?.metadata,
-    });
-    this.agencyRegistry.mergeSeatMetadata(agencySession.agencyId, roleId, {
-      status: 'running',
-      lastTaskId: taskId,
-      lastUpdatedAt: new Date().toISOString(),
-    });
-
-    const runningSession = this.agencyRegistry.getAgency(agencySession.agencyId);
-    if (runningSession) {
-      await this.emitAgencyUpdate(runningSession);
-      await this.syncWorkflowAgencyState(runningSession, workflowId);
-    }
-
-    const instructions =
-      taskDefinition.executor.instructions ??
-      `Complete workflow task '${taskDefinition.name}' for workflow '${workflowDefinition.displayName}'.`;
-
-    const turnInput: GMITurnInput = {
-      interactionId: `${workflowId}-${taskId}-${uuidv4()}`,
-      userId,
-      sessionId: conversationId,
-      type: GMIInteractionType.TEXT,
-      content: instructions,
-      metadata: {
-        workflowId,
-        taskId,
+    try {
+      this.agencyRegistry.registerSeat({
         agencyId: agencySession.agencyId,
         roleId,
-      },
-      timestamp: new Date(),
-    };
+        gmiInstanceId: gmi.gmiId,
+        personaId,
+        metadata: roleDefinition?.metadata,
+      });
+      this.agencyRegistry.mergeSeatMetadata(agencySession.agencyId, roleId, {
+        status: 'running',
+        lastTaskId: taskId,
+        lastUpdatedAt: new Date().toISOString(),
+      });
 
-    try {
-      const { text: taskOutputText } = await this.collectGmiResponse(gmi.processTurnStream(turnInput));
+      const runningSession = this.agencyRegistry.getAgency(agencySession.agencyId);
+      if (runningSession) {
+        await this.emitAgencyUpdate(runningSession);
+        await this.syncWorkflowAgencyState(runningSession, workflowId);
+      }
+
+      const instructions =
+        taskDefinition.executor.instructions ??
+        `Complete workflow task '${taskDefinition.name}' for workflow '${workflowDefinition.displayName}'.`;
+
+      const content = [instructions];
+      if (instance.context !== undefined) {
+        content.push(`Workflow context:\n${JSON.stringify(instance.context)}`);
+      }
+      for (const id of taskDefinition.dependsOn ?? []) {
+        const output = ownValue(instance.tasks, id)?.output;
+        if (output === undefined) continue;
+        const name = workflowDefinition.tasks.find((task) => task.id === id)?.name ?? id;
+        const text = output && typeof output === 'object' && 'text' in output ? output.text : undefined;
+        content.push(`Result of ${JSON.stringify(name)}:\n${typeof text === 'string' ? text : JSON.stringify(output)}`);
+      }
+
+      signal.throwIfAborted();
+      const interactionId = `${workflowId}-${taskId}-${uuidv4()}`;
+      const guardrails = this.deps.stepGuardrails?.(
+        { userId, personaId, sessionId: stepSession, conversationId: stepSession },
+        gmi.gmiId,
+        interactionId,
+      );
+      const turnInput: GMITurnInput = {
+        interactionId,
+        userId,
+        sessionId: stepSession,
+        type: GMIInteractionType.TEXT,
+        content: content.join('\n\n'),
+        metadata: {
+          options: { abortSignal: signal },
+          workflowId,
+          taskId,
+          agencyId: agencySession.agencyId,
+          roleId,
+          conversationId: stepSession,
+          toolCallGate: guardrails?.toolCallGate,
+        },
+        timestamp: new Date(),
+      };
+
+      const { text, output, failure } = await readGmiTurn(gmi.processTurnStream(turnInput));
+      if (output?.usage) metadata.usage = output.usage;
+      if (failure) throw failure;
+      const taskOutputText = guardrails ? await guardrails.judgeText(text) : text;
+      signal.throwIfAborted();
       conversationContext.setMetadata?.('latestTaskOutput', taskOutputText);
 
       const outputPreview = this.buildOutputPreview(taskOutputText);
@@ -458,6 +473,7 @@ export class WorkflowRuntime {
           status: WorkflowTaskStatus.COMPLETED,
           completedAt: new Date().toISOString(),
           output: { text: taskOutputText },
+          metadata,
         },
       ]);
     } catch (error) {
@@ -483,6 +499,14 @@ export class WorkflowRuntime {
       }
 
       throw error;
+    } finally {
+      try {
+        if (!(await this.deps.gmiManager.deactivateGMIForSession(stepSession))) {
+          this.deps.logger?.warn?.('WorkflowRuntime: step session was already inactive', { workflowId, taskId });
+        }
+      } catch (error) {
+        this.deps.logger?.warn?.('WorkflowRuntime: failed to deactivate step session', { workflowId, taskId, error });
+      }
     }
   }
 
@@ -495,6 +519,7 @@ export class WorkflowRuntime {
     workflowDefinition: WorkflowDefinition,
     taskDefinition: WorkflowTaskDefinition,
     instance: WorkflowInstance,
+    signal: AbortSignal,
   ): Promise<void> {
     const workflowId = instance.workflowId;
     const taskId = taskDefinition.id;
@@ -515,7 +540,9 @@ export class WorkflowRuntime {
     const toolArgs = (taskDefinition.metadata?.toolArgs ?? {}) as Record<string, unknown>;
     const userId = instance.createdByUserId ?? 'system';
 
+    signal.throwIfAborted();
     const requestDetails: ToolExecutionRequestDetails = {
+      signal,
       toolCallRequest: {
         id: `${workflowId}-${taskId}-tool-call`,
         name: toolName,
@@ -528,20 +555,8 @@ export class WorkflowRuntime {
       correlationId: `${workflowId}-${taskId}`,
     };
 
-    let toolResult: ToolCallResult | undefined;
-    try {
-      toolResult = await this.deps.toolOrchestrator.processToolCall(requestDetails);
-    } catch (error) {
-      await this.deps.workflowEngine.applyTaskUpdates(workflowId, [
-        {
-          taskId,
-          status: WorkflowTaskStatus.FAILED,
-          completedAt: new Date().toISOString(),
-          error: { message: error instanceof Error ? error.message : String(error) },
-        },
-      ]);
-      throw error;
-    }
+    const toolResult = await this.deps.toolOrchestrator.processToolCall(requestDetails);
+    signal.throwIfAborted();
 
     const success = !!toolResult && !toolResult.isError;
     await this.deps.workflowEngine.applyTaskUpdates(workflowId, [
@@ -562,9 +577,9 @@ export class WorkflowRuntime {
   }
 
   private async executeExtensionTask(
-    workflowDefinition: WorkflowDefinition,
     taskDefinition: WorkflowTaskDefinition,
     instance: WorkflowInstance,
+    signal: AbortSignal,
   ): Promise<void> {
     const workflowId = instance.workflowId;
     const taskId = taskDefinition.id;
@@ -585,23 +600,12 @@ export class WorkflowRuntime {
       { taskId, status: WorkflowTaskStatus.IN_PROGRESS, startedAt: new Date().toISOString() },
     ]);
 
-    let result: WorkflowExtensionExecutionResult | undefined;
-    try {
-      result = await activeDescriptor.payload({
-        workflow: instance,
-        task: taskDefinition,
-      });
-    } catch (error) {
-      await this.deps.workflowEngine.applyTaskUpdates(workflowId, [
-        {
-          taskId,
-          status: WorkflowTaskStatus.FAILED,
-          completedAt: new Date().toISOString(),
-          error: { message: error instanceof Error ? error.message : String(error) },
-        },
-      ]);
-      throw error;
-    }
+    signal.throwIfAborted();
+    const result = await activeDescriptor.payload({
+      workflow: instance,
+      task: taskDefinition,
+    });
+    signal.throwIfAborted();
 
     await this.deps.workflowEngine.applyTaskUpdates(workflowId, [
       {
@@ -612,37 +616,6 @@ export class WorkflowRuntime {
         metadata: result?.metadata,
       },
     ]);
-  }
-
-  private async collectGmiResponse(
-    stream: AsyncGenerator<GMIOutputChunk, unknown, undefined>,
-  ): Promise<{ text: string; usage?: CostAggregator }> {
-    let aggregated = '';
-    let usage: CostAggregator | undefined;
-
-    for await (const chunk of stream) {
-      switch (chunk.type) {
-        case GMIOutputChunkType.TEXT_DELTA:
-          if (typeof chunk.content === 'string') {
-            aggregated += chunk.content;
-          }
-          break;
-        case GMIOutputChunkType.FINAL_RESPONSE_MARKER:
-          if (typeof chunk.content === 'string') {
-            aggregated += chunk.content;
-          } else if (chunk.content && (chunk.content as any).finalResponseText) {
-            aggregated += String((chunk.content as any).finalResponseText);
-          }
-          if (chunk.content && typeof chunk.content === 'object' && (chunk.content as any).usage) {
-            usage = (chunk.content as any).usage as CostAggregator;
-          }
-          break;
-        default:
-          break;
-      }
-    }
-
-    return { text: aggregated, usage };
   }
 
   private buildOutputPreview(text: string, maxLength = 600): string {

@@ -3,7 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
-import { setOwn } from '../../core/utils/propertyPath';
+import { ownValue, setOwn } from '../../core/utils/propertyPath';
 import {
   WorkflowDefinition,
   WorkflowDescriptorPayload,
@@ -33,14 +33,21 @@ interface RegisteredWorkflow {
   metadata?: Record<string, unknown>;
 }
 
-const TERMINAL_STATUSES: WorkflowStatus[] = [
-  WorkflowStatus.COMPLETED,
-  WorkflowStatus.CANCELLED,
-  WorkflowStatus.ERRORED,
-];
+/** Returns whether a workflow has ended. */
+export function isTerminal(status: unknown): boolean {
+  return status === WorkflowStatus.COMPLETED || status === WorkflowStatus.CANCELLED || status === WorkflowStatus.ERRORED;
+}
 
-function isTerminal(status: WorkflowStatus): boolean {
-  return TERMINAL_STATUSES.includes(status);
+function taskStatusEvent(instance: WorkflowInstance, update: WorkflowTaskUpdate, timestamp: string): WorkflowEvent {
+  return {
+    eventId: uuidv4(),
+    workflowId: instance.workflowId,
+    definitionId: instance.definitionId,
+    taskId: update.taskId,
+    timestamp,
+    type: 'task_status_changed',
+    payload: { status: update.status, assignedExecutorId: update.assignedExecutorId },
+  };
 }
 
 function cloneInstance(instance: WorkflowInstance): WorkflowInstance {
@@ -141,7 +148,8 @@ export class WorkflowEngine implements IWorkflowEngine {
   private readonly definitions = new Map<string, RegisteredWorkflow>();
   private readonly emitter = new EventEmitter();
   private logger: ILogger = createLogger('WorkflowEngine');
-  private activeWorkflowCount = 0;
+  private readonly active = new Map<string, WorkflowDefinition>();
+  private readonly writes = new Map<string, Promise<unknown>>();
 
   public async initialize(
     config: WorkflowEngineConfig,
@@ -180,33 +188,63 @@ export class WorkflowEngine implements IWorkflowEngine {
     return Array.from(this.definitions.values()).map(({ definition }) => ({ ...definition }));
   }
 
+  /** Returns the definition this run started with, or the registered definition for an inactive run. */
+  public definitionOf(workflowId: string, definitionId: string): WorkflowDefinition | undefined {
+    return this.active.get(workflowId) ?? this.definitions.get(definitionId)?.definition;
+  }
+
+  /** Serializes changes to the same workflow, including the steps each change makes ready. */
+  private async serialize<T>(workflowId: string, write: () => Promise<T>): Promise<T> {
+    const previous = this.writes.get(workflowId) ?? Promise.resolve();
+    const next = previous.then(write, write);
+    this.writes.set(workflowId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.writes.get(workflowId) === next) this.writes.delete(workflowId);
+    }
+  }
+
   public async startWorkflow(options: StartWorkflowOptions): Promise<WorkflowInstance> {
     this.ensureInitialized();
-    if (
-      this.config.maxConcurrentWorkflows !== Number.POSITIVE_INFINITY &&
-      this.activeWorkflowCount >= this.config.maxConcurrentWorkflows
-    ) {
-      throw new Error('WorkflowEngine capacity exceeded.');
-    }
-
-    const { definition } = options;
-    const registered = this.definitions.get(definition.id);
-    if (!registered) {
-      throw new Error(`Workflow definition '${definition.id}' is not registered.`);
-    }
-
     const workflowId = options.workflowId ?? uuidv4();
+    return this.serialize(workflowId, async () => {
+      if (this.active.has(workflowId) || (await this.store.getInstance(workflowId))) {
+        throw new Error(`Workflow '${workflowId}' already exists.`);
+      }
+      if (this.active.size >= this.config.maxConcurrentWorkflows) {
+        throw new Error('WorkflowEngine capacity exceeded.');
+      }
+      const registered = this.definitions.get(options.definition.id);
+      if (!registered) {
+        throw new Error(`Workflow definition '${options.definition.id}' is not registered.`);
+      }
+      this.active.set(workflowId, registered.definition);
+      try {
+        return await this.createWorkflow(workflowId, registered.definition, options);
+      } catch (error) {
+        this.active.delete(workflowId);
+        throw error;
+      }
+    });
+  }
+
+  private async createWorkflow(
+    workflowId: string,
+    definition: WorkflowDefinition,
+    options: StartWorkflowOptions,
+  ): Promise<WorkflowInstance> {
     const nowIso = new Date().toISOString();
     const conversationId =
       options.conversationId ?? options.input.conversationId ?? options.input.sessionId;
     const createdByUserId = options.createdByUserId ?? options.input.userId;
-    const tasks = buildInitialTasks(registered.definition);
+    const tasks = buildInitialTasks(definition);
 
     const instance = await this.store.createInstance(
       {
         workflowId,
-        definitionId: registered.definition.id,
-        definitionVersion: registered.definition.version,
+        definitionId: definition.id,
+        definitionVersion: definition.version,
         createdAt: nowIso,
         createdByUserId,
         conversationId,
@@ -240,10 +278,21 @@ export class WorkflowEngine implements IWorkflowEngine {
       },
     };
 
-    await this.recordEvents([createdEvent]);
-    this.activeWorkflowCount += 1;
-    this.logger.info('Workflow started', { workflowId: runningInstance.workflowId });
-    return cloneInstance(runningInstance);
+    const started = cloneInstance(runningInstance);
+    const events = [createdEvent];
+    for (const [taskId, task] of Object.entries(started.tasks)) {
+      if (task.status === WorkflowTaskStatus.READY) {
+        events.push(taskStatusEvent(started, { taskId, status: task.status }, nowIso));
+      }
+    }
+    await this.recordEvents(events);
+    this.logger.info('Workflow started', { workflowId });
+    if (!definition.tasks.length) {
+      const completed = await this.writeStatus(workflowId, WorkflowStatus.COMPLETED);
+      if (!completed) throw new Error(`Workflow '${workflowId}' was not found.`);
+      return completed;
+    }
+    return started;
   }
 
   public async getWorkflow(workflowId: string): Promise<WorkflowInstance | null> {
@@ -257,6 +306,10 @@ export class WorkflowEngine implements IWorkflowEngine {
     status: WorkflowStatus,
   ): Promise<WorkflowInstance | null> {
     this.ensureInitialized();
+    return this.serialize(workflowId, () => this.writeStatus(workflowId, status));
+  }
+
+  private async writeStatus(workflowId: string, status: WorkflowStatus): Promise<WorkflowInstance | null> {
     const nowIso = new Date().toISOString();
     const updated = await this.store.updateInstance(workflowId, {
       status,
@@ -267,7 +320,10 @@ export class WorkflowEngine implements IWorkflowEngine {
     }
 
     if (isTerminal(status)) {
-      this.activeWorkflowCount = Math.max(0, this.activeWorkflowCount - 1);
+      this.active.delete(workflowId);
+    } else {
+      const definition = this.definitionOf(workflowId, updated.definitionId);
+      if (definition) this.active.set(workflowId, definition);
     }
 
     const event: WorkflowEvent = {
@@ -288,10 +344,18 @@ export class WorkflowEngine implements IWorkflowEngine {
     updates: WorkflowTaskUpdate[],
   ): Promise<WorkflowInstance | null> {
     this.ensureInitialized();
-    if (updates.length === 0) {
-      return this.getWorkflow(workflowId);
-    }
+    return this.serialize(workflowId, async () => {
+      const updated = updates.length
+        ? await this.writeTaskUpdates(workflowId, updates)
+        : await this.getWorkflow(workflowId);
+      return updated ? this.advance(updated) : null;
+    });
+  }
 
+  private async writeTaskUpdates(
+    workflowId: string,
+    updates: WorkflowTaskUpdate[],
+  ): Promise<WorkflowInstance | null> {
     const nowIso = new Date().toISOString();
     const updated = await this.store.updateTasks(workflowId, updates);
     if (!updated) {
@@ -300,20 +364,7 @@ export class WorkflowEngine implements IWorkflowEngine {
 
     const events: WorkflowEvent[] = [];
     for (const update of updates) {
-      if (update.status) {
-        events.push({
-          eventId: uuidv4(),
-          workflowId,
-          definitionId: updated.definitionId,
-          taskId: update.taskId,
-          timestamp: nowIso,
-          type: 'task_status_changed',
-          payload: {
-            status: update.status,
-            assignedExecutorId: update.assignedExecutorId,
-          },
-        });
-      }
+      if (update.status) events.push(taskStatusEvent(updated, update, nowIso));
       if (update.output !== undefined) {
         events.push({
           eventId: uuidv4(),
@@ -343,6 +394,69 @@ export class WorkflowEngine implements IWorkflowEngine {
     }
     this.logger.debug?.('Workflow tasks updated', { workflowId, updatesCount: updates.length });
     return cloneInstance(updated);
+  }
+
+  /** Propagates failures and makes steps ready before deciding whether the workflow can still run. */
+  private async advance(instance: WorkflowInstance): Promise<WorkflowInstance | null> {
+    if (isTerminal(instance.status)) return instance;
+    const { workflowId, definitionId } = instance;
+    const definition = this.definitionOf(workflowId, definitionId);
+    if (!definition) return instance;
+
+    const tasks = instance.tasks;
+    const changes: WorkflowTaskUpdate[] = [];
+    let previousCount: number;
+    do {
+      previousCount = changes.length;
+      for (const { id, dependsOn } of definition.tasks) {
+        const task = ownValue(tasks, id);
+        if (task?.status !== WorkflowTaskStatus.PENDING) continue;
+        let ready = true;
+        let skippedBecause: string | undefined;
+        for (const dependencyId of dependsOn ?? []) {
+          const dependency = ownValue(tasks, dependencyId);
+          if (dependency?.status === WorkflowTaskStatus.FAILED) {
+            skippedBecause = dependencyId;
+            break;
+          }
+          if (dependency?.status === WorkflowTaskStatus.SKIPPED) {
+            const cause = dependency.metadata?.skippedBecause;
+            if (typeof cause === 'string') {
+              skippedBecause = cause;
+              break;
+            }
+          } else if (dependency?.status !== WorkflowTaskStatus.COMPLETED) {
+            ready = false;
+          }
+        }
+        if (skippedBecause !== undefined) {
+          task.status = WorkflowTaskStatus.SKIPPED;
+          task.completedAt = new Date().toISOString();
+          task.metadata = { ...task.metadata, skippedBecause };
+          changes.push({ taskId: id, status: task.status, completedAt: task.completedAt, metadata: task.metadata });
+        } else if (ready) {
+          task.status = WorkflowTaskStatus.READY;
+          changes.push({ taskId: id, status: task.status });
+        }
+      }
+    } while (changes.length !== previousCount);
+
+    const current = changes.length ? await this.writeTaskUpdates(workflowId, changes) : instance;
+    if (!current) return null;
+    const statuses = Object.values(current.tasks).map((task) => task.status);
+    let status = WorkflowStatus.RUNNING;
+    if (statuses.every((value) =>
+      value === WorkflowTaskStatus.COMPLETED || value === WorkflowTaskStatus.SKIPPED || value === WorkflowTaskStatus.FAILED
+    )) {
+      status = statuses.includes(WorkflowTaskStatus.FAILED) ? WorkflowStatus.ERRORED : WorkflowStatus.COMPLETED;
+    } else if (
+      statuses.includes(WorkflowTaskStatus.BLOCKED) &&
+      !statuses.includes(WorkflowTaskStatus.READY) &&
+      !statuses.includes(WorkflowTaskStatus.IN_PROGRESS)
+    ) {
+      status = WorkflowStatus.AWAITING_INPUT;
+    }
+    return status === current.status ? current : this.writeStatus(workflowId, status);
   }
 
   public async updateWorkflowAgencyState(

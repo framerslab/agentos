@@ -406,15 +406,17 @@ The result of an external tool call, emitted when the host returns it (`handleTo
 | `ERROR`            | Yes (`isFinal: true`) when the turn yields it. Not evaluated: the `ERROR` a guardrail's own BLOCK produces, the `ERROR` that `processRequest()` yields when an exception reaches its own `catch`, and `SYS_GUARDRAIL_REQUIRED_MISSING`. |
 | `METADATA_UPDATE`  | No (`isFinal: false`). Lifecycle and task-outcome metadata, and the turn's RAG sources, which the dispatcher passes to later evaluations as `ragSources`.           |
 | `WORKFLOW_UPDATE`  | No (`isFinal: false`). Workflow progress.                                                                                                                           |
-| `AGENCY_UPDATE`    | Only the update that carries `isFinal: true`, once every seat of the agency has completed or failed.                                                                |
+| `AGENCY_UPDATE`    | No (`isFinal: false`). Seat progress never ends the chat turn.                                                                                                      |
 | `PROVENANCE_EVENT` | Defined in `AgentOSResponseChunkType`; the runtime does not emit it.                                                                                                |
+
+The runtime checks each GMI workflow step's text as a `FINAL_RESPONSE` before it saves the step's output or sends a preview. A guardrail error marks the step `failed`. The progress updates themselves never reach `evaluateOutput`.
 
 ### The isFinal flag
 
 Every chunk has an `isFinal: boolean` field. The flag describes its own chunk; `isFinal: false` does not mean another chunk follows.
 
-- **`isFinal: false`** -- every `TEXT_DELTA` of a GMI turn carries it, and so does every `TOOL_CALL_REQUEST`. When the request is actionable (`executionMode: 'external'` and `requiresExternalToolResult: true`), `processRequest()` returns right after it: the turn waits for the host's tool results, and the rest of it comes from `handleToolResult()`, `handleToolResults()` or `resumeExternalToolRequest()`.
-- **`isFinal: true`** -- `FINAL_RESPONSE` and `ERROR` chunks carry it, and so does an `AGENCY_UPDATE` once every seat of the agency has completed or failed. A GMI turn that fails on a `processRequest()` stream yields its `ERROR` and then the turn's `FINAL_RESPONSE`, which carries the error, so an `ERROR` is not always the stream's last chunk.
+- **`isFinal: false`** -- every `TEXT_DELTA`, `TOOL_CALL_REQUEST`, `WORKFLOW_UPDATE` and `AGENCY_UPDATE` carries it. When a tool request is actionable (`executionMode: 'external'` and `requiresExternalToolResult: true`), `processRequest()` returns right after it. The turn waits for the host's tool results, and the rest of it comes from `handleToolResult()`, `handleToolResults()` or `resumeExternalToolRequest()`.
+- **`isFinal: true`** -- `FINAL_RESPONSE` and `ERROR` chunks carry it. A GMI turn that fails on a `processRequest()` stream yields its `ERROR` and then the turn's `FINAL_RESPONSE`, which carries the error, so an `ERROR` is not always the stream's last chunk.
 
 `evaluateOutput` receives every chunk with `isFinal: true` on a guarded stream, whatever `evaluateStreamingChunks` is set to. If your guardrail buffers streaming text, use `isFinal: true` as the signal to **flush your buffer** and perform a final evaluation. A turn that stops for an external tool ends its `processRequest()` stream with that `TOOL_CALL_REQUEST`, which has no `isFinal: true`; the continuation stream that `handleToolResult()`, `handleToolResults()` or `resumeExternalToolRequest()` returns passes through the same output guardrails, which evaluate that stream's own chunks. Outside hold mode, text your guardrail buffered before the tool request gets no final evaluation of its own from the runtime. In hold mode the runtime evaluates that text as a `FINAL_RESPONSE` chunk it builds before the tool request goes out, and drops the text when a guardrail blocks it.
 

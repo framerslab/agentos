@@ -766,7 +766,7 @@ The agency system enables multi-agent coordination across seven strategies (defi
 
 ### Workflow DAG
 
-The orchestration engine compiles workflow definitions into directed acyclic graphs for parallel execution:
+`startWorkflow()` starts the steps with no dependencies and returns the initial snapshot. Independent steps can run together. In this example, analysis waits for both research and data collection. The engine rejects definitions with cycles.
 
 ```mermaid
 graph TD
@@ -775,10 +775,17 @@ graph TD
     A --> C[Task C: Analysis]
     B --> C
     C --> D[Task D: Report]
-    D --> Review{HITL Review}
+    D --> Review{Human review}
     Review -->|Approved| End[End]
-    Review -->|Rejected| C
 ```
+
+Each GMI step runs in its own session. A human step stays `blocked` until the host answers with `applyWorkflowTaskUpdates()`. The host supplies the task ID, the status (`completed` or `failed`) and the person's output or error.
+
+The runtime starts a waiting step when all its dependencies have completed or the host has skipped them. A GMI step receives the workflow's `context` and its direct dependencies' outputs after its instructions. If a step fails, the engine skips every step that depends on it, directly or indirectly. Each skipped step names the failed step in `metadata.skippedBecause`. Independent steps continue.
+
+When only blocked steps and their dependents remain, the workflow is `awaiting_input`. Once all steps have ended, the workflow is `errored` if any step failed and `completed` otherwise. A workflow with no steps completes immediately.
+
+Open streams for the conversation receive `WORKFLOW_UPDATE` chunks until the chat reply ends. Read later progress with `getWorkflow(workflowId)` or `getWorkflowProgress(workflowId)`.
 
 Workflow definitions live in `orchestration/workflows/` with these key types:
 - [`WorkflowDefinition`](https://github.com/framerslab/agentos/blob/master/src/orchestration/workflows/WorkflowTypes.ts) -- The declarative task graph

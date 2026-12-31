@@ -12,6 +12,7 @@ import type { ILogger } from '../../core/logging/ILogger';
 
 export interface WorkflowEngineConfig {
   maxConcurrentWorkflows?: number;
+  /** The runtime does not read it. */
   defaultWorkflowTimeoutSeconds?: number;
 }
 

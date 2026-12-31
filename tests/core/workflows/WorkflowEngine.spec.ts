@@ -535,3 +535,74 @@ describe('WorkflowEngine', () => {
   });
 });
 
+describe('Workflow progress in the in-memory store', () => {
+  const input = { userId: 'ana', sessionId: 'report', textInput: null };
+  const definition: WorkflowDefinition = {
+    id: 'report', displayName: 'Report',
+    tasks: [
+      { id: 'read', name: 'Read', executor: { type: 'human' } },
+      { id: 'check', name: 'Check', executor: { type: 'human' } },
+      { id: 'write', name: 'Write', executor: { type: 'human' }, dependsOn: ['read', 'check'] },
+    ],
+  };
+
+  async function startEngine() {
+    const engine = new WorkflowEngine();
+    await engine.initialize({}, { store: new InMemoryWorkflowStore() });
+    await engine.registerWorkflowDescriptor({ definition });
+    return engine;
+  }
+
+  it('announces a waiting step once when both dependencies finish together', async () => {
+    const engine = await startEngine();
+    const ready: string[] = [];
+    engine.onEvent((event) => {
+      if (event.type === 'task_status_changed' && event.payload?.status === 'ready') ready.push(event.taskId!);
+    });
+    const { workflowId } = await engine.startWorkflow({ definition, input });
+    expect(ready).toEqual(['read', 'check']);
+    await Promise.all(['read', 'check'].map((taskId) =>
+      engine.applyTaskUpdates(workflowId, [{ taskId, status: WorkflowTaskStatus.COMPLETED }])
+    ));
+    expect(ready).toEqual(['read', 'check', 'write']);
+  });
+
+  it('leaves the first workflow intact when its id is reused during or after the run', async () => {
+    const engine = await startEngine();
+    const options = { definition, input, workflowId: 'weekly' };
+    const started = await engine.startWorkflow(options);
+    await expect(engine.startWorkflow(options)).rejects.toThrow("Workflow 'weekly' already exists.");
+    expect(await engine.getWorkflow('weekly')).toEqual(started);
+    const ended = await engine.updateWorkflowStatus('weekly', WorkflowStatus.CANCELLED);
+    await expect(engine.startWorkflow(options)).rejects.toThrow("Workflow 'weekly' already exists.");
+    expect(await engine.getWorkflow('weekly')).toEqual(ended);
+  });
+
+  it('names the original failure through skipped steps and lets independent work finish', async () => {
+    const engine = await startEngine();
+    const report: WorkflowDefinition = {
+      ...definition,
+      tasks: [
+        { id: 'send', name: 'Send', executor: { type: 'human' }, dependsOn: ['write'] },
+        ...definition.tasks,
+      ],
+    };
+    await engine.registerWorkflowDescriptor({ definition: report });
+    const { workflowId } = await engine.startWorkflow({ definition: report, input });
+    await engine.registerWorkflowDescriptor({ definition });
+    const running = await engine.applyTaskUpdates(workflowId, [
+      { taskId: 'send', metadata: { recipient: 'editor' } },
+      { taskId: 'read', status: WorkflowTaskStatus.FAILED },
+    ]);
+    expect(running).toMatchObject({
+      status: 'running',
+      tasks: {
+        check: { status: 'ready' },
+        write: { status: 'skipped', metadata: { skippedBecause: 'read' } },
+        send: { status: 'skipped', completedAt: expect.any(String), metadata: { recipient: 'editor', skippedBecause: 'read' } },
+      },
+    });
+    const ended = await engine.applyTaskUpdates(workflowId, [{ taskId: 'check', status: WorkflowTaskStatus.COMPLETED }]);
+    expect(ended?.status).toBe(WorkflowStatus.ERRORED);
+  });
+});

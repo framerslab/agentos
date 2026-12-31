@@ -11,7 +11,7 @@
  * The class owns the `WorkflowEngine`, `WorkflowRuntime`, `IWorkflowStore`,
  * and `AgencyRegistry` instances. It receives its remaining dependencies
  * (extension manager, tool orchestrator, orchestrator for broadcasting,
- * streaming/GMI managers, logger) via constructor injection.
+ * GMI manager, logger) via constructor injection.
  *
  * AgentOS retains thin public delegates that forward to this facade, so the
  * external API surface remains unchanged.
@@ -29,7 +29,6 @@ import { EXTENSION_KIND_WORKFLOW } from '../extensions';
 import type { WorkflowDescriptor } from '../../extensions/types';
 import type { AgentOSOrchestrator } from './AgentOSOrchestrator';
 import type { GMIManager } from '../../cognition/substrate/GMIManager';
-import type { StreamingManager } from '../../core/streaming/StreamingManager';
 
 import { WorkflowEngine } from '../../orchestration/workflows/WorkflowEngine';
 import type {
@@ -50,7 +49,7 @@ import type {
   WorkflowTaskUpdate,
 } from '../../orchestration/workflows/storage/IWorkflowStore';
 import { InMemoryWorkflowStore } from '../../orchestration/workflows/storage/InMemoryWorkflowStore';
-import { WorkflowRuntime } from '../../orchestration/workflows/runtime/WorkflowRuntime';
+import { WorkflowRuntime, type WorkflowRuntimeDependencies } from '../../orchestration/workflows/runtime/WorkflowRuntime';
 import { AgencyRegistry } from '../../agents/agency/AgencyRegistry';
 
 import type { AgentOSInput } from '../types/AgentOSInput';
@@ -70,6 +69,8 @@ export interface WorkflowFacadeDependencies {
   workflowEngineConfig?: WorkflowEngineConfig;
   /** Optional caller-supplied workflow store; defaults to in-memory. */
   workflowStore?: IWorkflowStore;
+  /** Supplies the guardrails active when each GMI step starts. */
+  stepGuardrails?: WorkflowRuntimeDependencies['stepGuardrails'];
 }
 
 /**
@@ -80,7 +81,6 @@ export interface WorkflowFacadeDependencies {
  */
 export interface WorkflowFacadeRuntimeDependencies {
   gmiManager: GMIManager;
-  streamingManager: StreamingManager;
   toolOrchestrator: IToolOrchestrator;
   /** The orchestrator used for broadcasting workflow progress updates. */
   orchestrator?: AgentOSOrchestrator;
@@ -199,8 +199,8 @@ export class WorkflowFacade {
       );
       return;
     }
-    const { gmiManager, streamingManager, toolOrchestrator } = this.runtimeDeps;
-    if (!gmiManager || !streamingManager || !toolOrchestrator) {
+    const { gmiManager, toolOrchestrator } = this.runtimeDeps;
+    if (!gmiManager || !toolOrchestrator) {
       this.deps.logger.warn(
         'Workflow runtime start skipped because core dependencies are not ready.',
       );
@@ -218,7 +218,10 @@ export class WorkflowFacade {
     this.workflowRuntime = new WorkflowRuntime({
       workflowEngine: this.workflowEngine,
       gmiManager,
-      streamingManager,
+      stepGuardrails: this.deps.stepGuardrails,
+      onAgencyUpdate: async (agency) => {
+        await this.runtimeDeps?.orchestrator?.broadcastAgencyUpdate(agency);
+      },
       toolOrchestrator,
       extensionManager: this.deps.extensionManager,
       agencyRegistry: this.agencyRegistry,

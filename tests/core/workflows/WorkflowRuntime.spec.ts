@@ -22,21 +22,11 @@ import type {
   WorkflowInstance,
   WorkflowTaskDefinition,
 } from '../../../src/orchestration/workflows/WorkflowTypes';
-import { WorkflowTaskStatus } from '../../../src/orchestration/workflows/WorkflowTypes';
+import { WorkflowStatus, WorkflowTaskStatus } from '../../../src/orchestration/workflows/WorkflowTypes';
 import type { WorkflowEngine } from '../../../src/orchestration/workflows/WorkflowEngine';
 import type { GMIManager } from '../../../src/cognition/substrate/GMIManager.js';
-import type { StreamingManager } from '../../../src/core/streaming/StreamingManager';
 import type { IToolOrchestrator } from '../../../src/core/tools/IToolOrchestrator';
 import type { ToolExecutionRequestDetails } from '../../../src/core/tools/ToolExecutor';
-import { AgencyRegistry } from '../../../src/agents/agency/AgencyRegistry';
-import {
-  GMIInteractionType,
-  GMIOutputChunkType,
-  type GMIOutputChunk,
-  type GMITurnInput,
-} from '../../../src/cognition/substrate/IGMI.js';
-import type { IGMI } from '../../../src/cognition/substrate/IGMI.js';
-import { AgentOSResponseChunkType } from '../../../src/api/types/AgentOSResponse';
 import { ExtensionManager } from '../../../src/extensions';
 import {
   EXTENSION_KIND_WORKFLOW_EXECUTOR,
@@ -54,42 +44,18 @@ const baseWorkflowDefinition: WorkflowDefinition = {
   id: 'definition-1',
   displayName: 'Test Workflow',
   description: 'Testing',
-  tasks: [
-    {
-      id: 'task-1',
-      name: 'Research',
-      executor: {
-        type: 'gmi',
-        roleId: 'researcher',
-        instructions: 'Gather the latest findings.',
-      },
-    } as WorkflowTaskDefinition,
-  ],
-  roles: [
-    {
-      roleId: 'researcher',
-      displayName: 'Researcher',
-      personaId: 'persona-1',
-      evolutionRules: [{ id: 'focus', trigger: 'always', patch: { mood: 'focused' } }],
-      personaCapabilityRequirements: ['research'],
-    },
-  ],
+  tasks: [],
 };
 
 const baseWorkflowInstance: WorkflowInstance = {
   workflowId: 'workflow-1',
   definitionId: baseWorkflowDefinition.id,
-  status: WorkflowTaskStatus.RUNNING,
+  status: WorkflowStatus.RUNNING,
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
   conversationId: 'conversation-1',
   createdByUserId: 'user-1',
-  tasks: {
-    'task-1': {
-      definitionId: 'task-1',
-      status: WorkflowTaskStatus.READY,
-    },
-  },
+  tasks: {},
   metadata: {},
 };
 
@@ -100,61 +66,13 @@ const buildRuntime = (options: RuntimeOptions = {}) => {
   const applyTaskUpdatesMock = vi.fn().mockResolvedValue(instance);
   const updateWorkflowAgencyState = vi.fn().mockResolvedValue(instance);
   const workflowEngine = {
-    listWorkflowDefinitions: vi.fn().mockReturnValue([definition]),
+    definitionOf: vi.fn().mockReturnValue(definition),
     getWorkflow: vi.fn().mockResolvedValue(instance),
     applyTaskUpdates: applyTaskUpdatesMock,
     updateWorkflowAgencyState,
     onEvent: vi.fn(),
     offEvent: vi.fn(),
   } as unknown as WorkflowEngine;
-
-  const streamingManager = {
-    pushChunk: vi.fn().mockResolvedValue(undefined),
-  } as unknown as StreamingManager;
-
-  const agencyRegistry = new AgencyRegistry();
-
-  const gmi: IGMI = {
-    gmiId: 'gmi-1',
-    getPersona: () => ({ id: 'persona-1' } as any),
-    processTurnStream: (_input: GMITurnInput) =>
-      (async function* () {
-        const chunk1: GMIOutputChunk = {
-          type: GMIOutputChunkType.TEXT_DELTA,
-          content: 'Hello ',
-          metadata: {},
-        } as unknown as GMIOutputChunk;
-        const chunk2: GMIOutputChunk = {
-          type: GMIOutputChunkType.FINAL_RESPONSE,
-          content: { finalResponseText: 'World' },
-          metadata: {},
-        } as unknown as GMIOutputChunk;
-        yield chunk1;
-        yield chunk2;
-        return undefined;
-      })(),
-    handleToolResult: vi.fn(),
-    getReasoningTrace: () => ({ entries: [] } as any),
-    shutdown: vi.fn(),
-    onMemoryLifecycleEvent: vi.fn(),
-    analyzeAndReportMemoryHealth: vi.fn(),
-    getOverallHealth: vi.fn(),
-  } as unknown as IGMI;
-
-  const conversationMetadata = new Map<string, unknown>();
-  const conversationContext = {
-    setMetadata: (key: string, value: unknown) => conversationMetadata.set(key, value),
-    getMetadata: (key: string) => conversationMetadata.get(key),
-  } as any;
-
-  const getOrCreateGMIForSession = vi.fn().mockResolvedValue({
-    gmi,
-    conversationContext,
-  });
-
-  const gmiManager = {
-    getOrCreateGMIForSession,
-  } as unknown as GMIManager;
 
   const toolResult = options.toolResult ?? { success: true, output: { data: 'ok' } };
   const toolOrchestrator = {
@@ -180,8 +98,7 @@ const buildRuntime = (options: RuntimeOptions = {}) => {
   const loggerWarn = vi.fn();
   const runtime = new WorkflowRuntime({
     workflowEngine,
-    gmiManager,
-    streamingManager,
+    gmiManager: {} as GMIManager,
     toolOrchestrator,
     extensionManager,
     logger: {
@@ -198,54 +115,17 @@ const buildRuntime = (options: RuntimeOptions = {}) => {
     },
   });
 
-  (runtime as any).definitionCache.set(definition.id, definition);
-
   return {
     runtime,
     workflowEngine,
-    streamingManager,
     applyTaskUpdatesMock,
     updateWorkflowAgencyState,
-    getOrCreateGMIForSession,
     toolOrchestrator,
     loggerError,
   };
 };
 
 describe('WorkflowRuntime', () => {
-  it('executes GMI tasks using Agency overlays and streams updates', async () => {
-    const {
-      runtime,
-      applyTaskUpdatesMock,
-      streamingManager, loggerError,
-      updateWorkflowAgencyState,
-    } = buildRuntime();
-
-    await (runtime as any).enqueueTaskExecution(
-      baseWorkflowInstance.workflowId,
-      baseWorkflowDefinition.id,
-      'task-1',
-    );
-
-
-
-
-    const statuses = applyTaskUpdatesMock.mock.calls.map(([, updates]) =>
-      updates.map((update: any) => update.status),
-    );
-    console.log('updates', JSON.stringify(applyTaskUpdatesMock.mock.calls)); console.log('loggerError', JSON.stringify(loggerError.mock.calls)); expect(statuses.flat()).toEqual(
-      expect.arrayContaining([WorkflowTaskStatus.IN_PROGRESS, WorkflowTaskStatus.COMPLETED]),
-    );
-
-    expect(loggerError).not.toHaveBeenCalled();
-
-    expect(streamingManager.pushChunk).toHaveBeenCalled();
-    const chunk = streamingManager.pushChunk.mock.calls[0][1];
-    expect(chunk.type).toBe(AgentOSResponseChunkType.AGENCY_UPDATE);
-
-    expect(updateWorkflowAgencyState).toHaveBeenCalled();
-  });
-
   it('executes tool tasks via the tool orchestrator', async () => {
     const toolTaskDefinition: WorkflowTaskDefinition = {
       id: 'tool-task',

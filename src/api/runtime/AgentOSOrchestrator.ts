@@ -24,6 +24,7 @@ import { StreamChunkEmitter } from './StreamChunkEmitter';
 // conversation-history) now used by TurnExecutionPipeline
 import {
   AgentOSResponseChunkType,
+  type AgentOSAgencyUpdateChunk,
 } from '../types/AgentOSResponse';
 import type {
   AgentOSPendingExternalToolRequest,
@@ -476,48 +477,37 @@ export class AgentOSOrchestrator {
   // pushChunkToStream, pushErrorChunk, emitExecutionLifecycleUpdate
   // delegated to this.chunks (StreamChunkEmitter)
 
+  /** Sends workflow progress to the open streams of its conversation. */
   public async broadcastWorkflowUpdate(update: WorkflowProgressUpdate): Promise<void> {
+    const { workflowId, definitionId, conversationId, status } = update.workflow;
+    await this.broadcastToConversation(conversationId, AgentOSResponseChunkType.WORKFLOW_UPDATE, {
+      workflow: update,
+      metadata: { workflowId, definitionId, conversationId, status },
+    });
+  }
+
+  /** Sends seat progress without ending the chat turn. */
+  public async broadcastAgencyUpdate(agency: AgentOSAgencyUpdateChunk['agency']): Promise<void> {
+    await this.broadcastToConversation(agency.conversationId, AgentOSResponseChunkType.AGENCY_UPDATE, { agency });
+  }
+
+  private async broadcastToConversation(
+    conversationId: string | undefined,
+    type: AgentOSResponseChunkType.WORKFLOW_UPDATE | AgentOSResponseChunkType.AGENCY_UPDATE,
+    data: { workflow: WorkflowProgressUpdate; metadata: Record<string, unknown> } | { agency: AgentOSAgencyUpdateChunk['agency'] }
+  ): Promise<void> {
     this.ensureInitialized();
+    if (!conversationId) return;
     const targets: Array<{ streamId: StreamId; context: ActiveStreamContext }> = [];
-
     for (const [streamId, context] of this.activeStreamContexts.entries()) {
-      if (
-        update.workflow.conversationId &&
-        context.conversationId !== update.workflow.conversationId
-      ) {
-        continue;
-      }
-      targets.push({ streamId, context });
-    }
-
-    if (targets.length === 0) {
-      console.debug('AgentOSOrchestrator: No active streams for workflow update', {
-        workflowId: update.workflow.workflowId,
-        conversationId: update.workflow.conversationId,
-      });
-      return;
+      if (context.conversationId === conversationId) targets.push({ streamId, context });
     }
 
     await Promise.allSettled(
       targets.map(async ({ streamId, context }) => {
-        const gmiId = context.gmi.getGMIId();
-        const metadata = {
-          workflowId: update.workflow.workflowId,
-          definitionId: update.workflow.definitionId,
-          conversationId: update.workflow.conversationId,
-          status: update.workflow.status,
-        };
-        await this.chunks.pushChunk(
-          streamId,
-          AgentOSResponseChunkType.WORKFLOW_UPDATE,
-          gmiId,
-          context.personaId,
-          false,
-          {
-            workflow: update,
-            metadata,
-          }
-        );
+        // Each stream can add its own language to the update's metadata.
+        const payload = 'metadata' in data ? { ...data, metadata: { ...data.metadata } } : data;
+        await this.chunks.pushChunk(streamId, type, context.gmi.getGMIId(), context.personaId, false, payload);
       })
     );
   }
