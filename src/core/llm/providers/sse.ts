@@ -18,7 +18,7 @@ export interface SseOptions {
   close?: (reader: WebReader) => void | Promise<void>;
   /** Throw a provider error, or return to end a deliberately interrupted read quietly. */
   onReadError?: (error: unknown) => void;
-  /** Told what the body ends on when that is no event: text with no data field, for example an error page. */
+  /** Told what the body ends on when that is no event: text with no data line, for example an error page. */
   onUnframedTail?: (tail: string) => void;
 }
 
@@ -39,10 +39,16 @@ async function* webChunks(reader: WebReader, { idle, signal }: SseOptions) {
   }
 }
 
-/** Whether a line holds a whole payload by itself: a JSON object, or the marker a chat stream ends on. */
-function isWholePayload(line: string): boolean {
+/** Whether a line is a whole JSON object. A piece of a longer one can start and end in braces too, so it is parsed. */
+function isWholeObject(line: string): boolean {
   const text = line.trim();
-  return text === '[DONE]' || (text.startsWith('{') && text.endsWith('}'));
+  if (!text.startsWith('{') || !text.endsWith('}')) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -50,11 +56,11 @@ function isWholePayload(line: string): boolean {
  * LF. A blank line ends an event, and so does a clean end of the body, for
  * servers that omit the last blank line.
  *
- * A data line that is a whole JSON object is given as soon as the line ends.
- * Every provider writes its events so. The answer's last piece is then not
- * lost when the connection drops before the blank line, a server that writes
- * one object a line and no blank line at all is still read, and a line of
- * something else beside an object does not spoil it.
+ * A data line that is a whole JSON object, or the `[DONE]` marker, is given as
+ * soon as the line ends. Every provider writes its events so. The answer's last
+ * piece is then not lost when the connection drops before the blank line, a
+ * server that writes one object a line and no blank line at all is still read,
+ * and a line cut short does not take the lines after it along.
  *
  * Only newly decoded text is scanned. Keep pieces of a split line until its
  * terminator so a large tool argument is assembled once, regardless of how
@@ -71,15 +77,21 @@ export async function* readSse(
   const pieces: string[] = [];
   const data: string[] = [];
   const tail: string[] = [];
+  /** Whether the current event has had a data line. */
+  let framed = false;
   let first = true;
   let afterCR = false;
 
   /** The data collected so far, as one payload. */
   function take(): string[] {
-    const payload = data.length > 0 ? [data.join('\n')] : [];
-    data.length = 0;
+    return data.length > 0 ? [data.splice(0).join('\n')] : [];
+  }
+
+  /** What a blank line ends. */
+  function endEvent(): string[] {
+    framed = false;
     tail.length = 0;
-    return payload;
+    return take();
   }
 
   /** Take a line in, and give the payloads that end with it. A proxy may have indented it. */
@@ -91,12 +103,16 @@ export async function* readSse(
     // Some servers write the end marker with no field name.
     else if (line.trim() === '[DONE]') value = '[DONE]';
     if (value === undefined) {
-      if (options.onUnframedTail && data.length === 0) tail.push(line, ending);
+      if (options.onUnframedTail && !framed) tail.push(line, ending);
       return [];
     }
-    // Inside an object written over several lines, a line that looks whole is a part of it.
-    const inside = data.length > 0 && /^\s*[[{]/.test(data[0]!);
-    if (!inside && isWholePayload(value)) return [...take(), value];
+    framed = true;
+    tail.length = 0;
+    if (value.trim() === '[DONE]') return [...take(), value];
+    // JSON lets an object follow another line of its own payload only after one of these. Any other line before it
+    // stands alone, for example one a gateway cut short.
+    const inside = data.length > 0 && /[[,:]$/.test(data[data.length - 1]!.trimEnd());
+    if (!inside && isWholeObject(value)) return [...take(), value];
     data.push(value);
     return [];
   }
@@ -124,7 +140,7 @@ export async function* readSse(
         const part = text.slice(start, end);
         const line = pieces.length ? pieces.join('') + part : part;
         pieces.length = 0;
-        for (const payload of line ? endOf(line, text.slice(end, i + 1)) : take()) {
+        for (const payload of line ? endOf(line, text.slice(end, i + 1)) : endEvent()) {
           yield payload;
           if (options.signal?.aborted) return;
         }
@@ -135,7 +151,7 @@ export async function* readSse(
     if (options.signal?.aborted) return;
     const last = pieces.join('') + decoder.decode();
     if (last) yield* endOf(last, '');
-    if (tail.length > 0 && data.length === 0) options.onUnframedTail?.(tail.join(''));
+    if (tail.length > 0) options.onUnframedTail?.(tail.join(''));
     yield* take();
   } catch (error: unknown) {
     if (options.signal?.aborted) return;

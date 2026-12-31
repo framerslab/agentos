@@ -23,6 +23,10 @@ const cases: [string, (string | Uint8Array)[], string[]][] = [
   ['EOF after one line ending', ['data: last\r\n'], ['last']],
   ['one JSON object a line and no blank line', ['data: {"a":1}\ndata: {"b":2}\n', 'data: [DONE]\n'], ['{"a":1}', '{"b":2}', '[DONE]']],
   ['the same, cut by EOF', ['data:{"a":1}\r\ndata:{"b":2}'], ['{"a":1}', '{"b":2}']],
+  ['a line cut short before an error', ['data: {"text":"hel\ndata: {"error":1}\n\n'], ['{"text":"hel', '{"error":1}']],
+  ['a line cut short before the end marker', ['data: {"text":"hel\ndata: [DONE]\n'], ['{"text":"hel', '[DONE]']],
+  ['a piece of an object that ends in a brace', ['data: {"a":[{"b":1}\ndata: ]}\n\n'], ['{"a":[{"b":1}\n]}']],
+  ['whole objects inside a list', ['data: {"a":[\ndata: {"b":1},\ndata: {"c":2}\ndata: ]}\n\n'], ['{"a":[\n{"b":1},\n{"c":2}\n]}']],
   ['one JSON object over several lines', ['data: {\ndata: "a":\ndata: {"b": 1}\ndata: }\n\n'], ['{\n"a":\n{"b": 1}\n}']],
   ['empty body', [], []],
   ['split four-byte character', ['data: ', symbol.subarray(0, 2), symbol.subarray(2), '\n\n'], ['🌊']],
@@ -67,19 +71,25 @@ describe('server-sent event data', () => {
     expect(given).toEqual(['{"a":1}']);
   });
 
-  it('tells what a body with no events ends on', async () => {
+  it.each([
+    ['a body with no events', '<html>\nBad gateway\n', [], ['<html>\nBad gateway\n']],
+    ['an event with a comment after its data', 'data: {"a":1}\n: ping\n', ['{"a":1}'], []],
+  ])('tells the unframed end of %s', async (_name, body, expected, expectedTails) => {
     const tails: string[] = [];
     const given: string[] = [];
-    for await (const data of readSse(webBody([bytes('<html>\nBad gateway\n')]), { onUnframedTail: (tail) => tails.push(tail) })) given.push(data);
-    expect(given).toEqual([]);
-    expect(tails).toEqual(['<html>\nBad gateway\n']);
+    for await (const data of readSse(webBody([bytes(body)]), { onUnframedTail: (tail) => tails.push(tail) })) given.push(data);
+    expect(given).toEqual(expected);
+    expect(tails).toEqual(expectedTails);
   });
 
-  it('assembles a two-megabyte line from small reads', async () => {
-    const piece = 'x'.repeat(128);
-    const count = 16_384;
+  it('assembles a four-megabyte line from small reads without scanning it again at each', async () => {
+    const piece = 'x'.repeat(64);
+    const count = 65_536;
     const chunks = [bytes('data: '), ...Array<Uint8Array>(count).fill(bytes(piece)), bytes('\n\n')];
+    const started = performance.now();
     expect(await collect(webBody(chunks))).toEqual([piece.repeat(count)]);
+    // A reader that scans the whole line at every read needs well over ten seconds.
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 
   it('accepts a Node stream that already supplies text', async () => {

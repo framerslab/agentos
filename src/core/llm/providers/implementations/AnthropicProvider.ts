@@ -1726,7 +1726,8 @@ export class AnthropicProvider implements IProvider {
     try {
       for await (const data of untilReadFails(readSse(stream, this.sseOptions()), reading)) {
         const rawEvent = data.trim();
-        if (!rawEvent) continue;
+        // Some gateways end the answer with the marker chat streams use.
+        if (!rawEvent || rawEvent === '[DONE]') continue;
         if (abortSignal?.aborted) {
           yield abortChunk();
           return;
