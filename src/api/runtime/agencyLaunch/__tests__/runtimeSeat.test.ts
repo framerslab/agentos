@@ -37,6 +37,6 @@ describe("a runtime seat's finish reason", () => {
     ['a tool round and then an answer', [call, step('tool_calls'), step('stop')], 'stop'],
     ['a last step that called a tool, which Gemini ends on STOP', [call, step('stop')], 'tool-calls'],
   ])('of %s', async (_name, chunks, expected) => {
-    expect((await seatOf(chunks, 'Read.').generate('Read it.')).finishReason).toBe(expected);
+    expect(await seatOf(chunks, 'Read.').generate('Read it.')).toMatchObject({ finishReason: expected });
   });
 });
