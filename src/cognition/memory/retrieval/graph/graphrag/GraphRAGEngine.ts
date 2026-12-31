@@ -15,6 +15,7 @@
  * @version 1.0.0
  */
 
+import { bracedText } from '../../../../../safety/validation/jsonText.js';
 import { v4 as uuidv4 } from 'uuid';
 import { contentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
 
@@ -1322,12 +1323,12 @@ ${content.slice(0, 8000)}`;
       });
 
       // Parse JSON from response
-      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      const jsonMatch = bracedText(response);
       if (!jsonMatch) {
         return this.patternExtract(documentId, content);
       }
 
-      const parsed = JSON.parse(jsonMatch[0]);
+      const parsed = JSON.parse(jsonMatch);
       const now = new Date().toISOString();
 
       const entities: GraphEntity[] = (parsed.entities ?? [])

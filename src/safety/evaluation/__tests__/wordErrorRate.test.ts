@@ -42,3 +42,19 @@ describe('the word_error_rate scorer', () => {
     await expect(evaluator.score('word_error_rate', 'anything', undefined)).resolves.toBe(0);
   });
 });
+
+it.each([
+  '', 'plain', 'a [mark] b', '[1][2] café', '[outer[inner]tail]', 'a[open', " 'don't' \r\n[音] 'yes'' ", '[]',
+])('removes marks and outer apostrophes in %j', (text) => {
+  const words = text.normalize('NFC').toLowerCase().replace(/\[[^\]]*\]/g, ' ')
+    .replace(/(?:[^\p{L}\p{M}\p{N}']\p{M}*)+/gu, ' ').split(' ')
+    .map((word) => word.replace(/^'+|'+$/g, '')).filter(Boolean);
+  expect(normalizeTranscript(text)).toEqual(words);
+});
+
+it('keeps the word following unmatched opening brackets', () => {
+  const text = '['.repeat(200_000) + 'word';
+  const start = performance.now();
+  expect(normalizeTranscript(text)).toEqual(['word']);
+  expect(performance.now() - start).toBeLessThan(1000);
+});

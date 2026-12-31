@@ -14,6 +14,7 @@
  * @see {@link generateText} for the text generation primitive.
  * @see {@link resolveModelOption} for model resolution with `TaskType = 'embedding'`.
  */
+import { trimEnd } from '../core/utils/trimCharacters.js';
 import { resolveModelOption, resolveProvider } from './model.js';
 import { openAIEndpointKeyPool, type OpenAIKeyPool } from '../core/providers/OpenAIKeyPool.js';
 import { getKeyPoolDefaults } from './keyPoolDefaults.js';
@@ -317,7 +318,7 @@ async function callOpenAIEmbedding(
     body[dimensionsField] = dimensions;
   }
 
-  const url = `${baseUrl.replace(/\/+$/, '')}/embeddings`;
+  const url = `${trimEnd(baseUrl, '/')}/embeddings`;
 
   const serializedBody = JSON.stringify(body);
   const send = async (key: string): Promise<Response> => {
@@ -436,7 +437,7 @@ async function callOllamaEmbed(
   abortSignal?: AbortSignal,
   operationHeaders: Record<string, string> = {},
 ): Promise<OllamaEmbedResponse> {
-  const url = `${baseUrl.replace(/\/+$/, '')}/api/embed`;
+  const url = `${trimEnd(baseUrl, '/')}/api/embed`;
 
   let response: Response;
   try {

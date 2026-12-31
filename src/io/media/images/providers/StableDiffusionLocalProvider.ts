@@ -14,6 +14,7 @@
  *
  * Usage cost is always reported as `0` because generation is local.
  */
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import {
   getImageProviderOptions,
   parseImageSize,
@@ -163,7 +164,7 @@ export class StableDiffusionLocalProvider implements IImageProvider {
       );
     }
 
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.baseUrl = trimEnd(baseUrl, '/');
     this.defaultModelId =
       typeof config.defaultModelId === 'string' && config.defaultModelId.trim()
         ? config.defaultModelId.trim()

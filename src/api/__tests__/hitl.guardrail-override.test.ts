@@ -262,3 +262,25 @@ describe('code-safety: a statement at the end of a text', () => {
     expect(unconditional.passed).toBe(false);
   });
 });
+
+it.each([
+  '', 'plain', 'dd if=a of=/dev/x', 'dd if=a dd if=b OF=/DEV/x', 'dd if=(dd if=é) of=/dev',
+  'dd if=open', '  DD\tIF=字  of=/dev ', 'dd if=a\r\nof=/dev', 'dd\r\nif=a of=/dev',
+  'dd if=a dd\nif=b of=/dev', 'dd if=é\u2028of=/dev', 'of=/dev dd if=x',
+])('checks the output device on the input line in %j', async (text) => {
+  const pattern = /dd\s+if=.*of=\/dev/i;
+  for (const [name, args] of [[text, {}], ['run', { text }]] as const) {
+    const payload = `Tool: ${name}\nArguments: ${JSON.stringify(args, null, 2)}`;
+    const result = await runPostApprovalGuardrails(name, args, ['code-safety']);
+    expect(result.passed).toBe(!pattern.test(payload));
+    if (!result.passed) expect(result.reason).toBe(`detected destructive pattern: ${pattern.source}`);
+  }
+});
+
+it('reads repeated input file arguments without an output device', async () => {
+  const text = 'dd if=x '.repeat(25_000);
+  const start = performance.now();
+  const result = await runPostApprovalGuardrails('run', { text }, ['code-safety']);
+  expect(result.passed).toBe(true);
+  expect(performance.now() - start).toBeLessThan(1000);
+});

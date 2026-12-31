@@ -23,9 +23,12 @@
  * @module memory-router/__tests__/classifier.test
  */
 
+import { normalizeReadIntentClassifierOutput } from '../../read/classifier.js';
+import { normalizeIngestClassifierOutput } from '../../ingest/classifier.js';
 import { describe, it, expect, vi } from 'vitest';
 import {
   LLMMemoryClassifier,
+  normalizeClassifierOutput,
   CLASSIFIER_SYSTEM_PROMPT,
   CLASSIFIER_SYSTEM_PROMPT_FEWSHOT,
   type IMemoryClassifierLLM,
@@ -164,4 +167,21 @@ describe('LLMMemoryClassifier: all six categories round-trip', () => {
     const result = await classifier.classify('test question');
     expect(result.category).toBe(category);
   });
+});
+
+it.each([
+  '', 'plain', '"label"', '``"a?!."``', "'a'b'...", '`open', ' "é"\r\nignored', '\r\n 字!!? ', 'word!!??more',
+])('removes quotes before trailing punctuation in %j', (text) => {
+  const line = text.trim().split('\n')[0].trim().toLowerCase();
+  const expected = line.replace(/^["'`]+|["'`]+$/g, '').replace(/[.,;!?]+$/g, '').trim();
+  expect(normalizeClassifierOutput(text)).toBe(expected);
+  expect(normalizeReadIntentClassifierOutput(text)).toBe(expected);
+  expect(normalizeIngestClassifierOutput(text)).toBe(expected);
+});
+
+it('keeps long runs inside a label', () => {
+  const text = 'a' + '"'.repeat(200_000) + '!'.repeat(200_000) + 'b';
+  const start = performance.now();
+  expect(normalizeClassifierOutput(text)).toBe(text);
+  expect(performance.now() - start).toBeLessThan(1000);
 });

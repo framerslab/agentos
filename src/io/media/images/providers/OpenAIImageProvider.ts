@@ -1,3 +1,4 @@
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import {
   type GeneratedImage,
   getImageProviderOptions,
@@ -344,7 +345,7 @@ export class OpenAIImageProvider implements IImageProvider {
   /** Whether the provider's base URL is not OpenAI's own. */
   private hasCustomEndpoint(): boolean {
     const baseURL = this.config?.baseURL;
-    return typeof baseURL === 'string' && baseURL.replace(/\/+$/, '') !== OPENAI_BASE_URL;
+    return typeof baseURL === 'string' && trimEnd(baseURL, '/') !== OPENAI_BASE_URL;
   }
 
   /**

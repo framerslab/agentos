@@ -6,6 +6,7 @@
  * and returns 512-dimensional face embedding vectors for drift detection.
  */
 
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import {
   cosineSimilarity,
   type FaceComparisonResult,
@@ -72,7 +73,7 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
       throw new Error('ReplicateFaceEmbeddingService requires an apiKey.');
     }
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl?.replace(/\/+$/, '') ?? DEFAULT_BASE_URL;
+    this.baseUrl = config.baseUrl == null ? DEFAULT_BASE_URL : trimEnd(config.baseUrl, '/');
     this.modelId = config.modelId?.trim();
     this.sendReturnEmbedding = config.sendReturnEmbedding ?? true;
   }

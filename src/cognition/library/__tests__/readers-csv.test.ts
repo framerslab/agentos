@@ -138,3 +138,18 @@ describe('readCsv', () => {
     expect(() => readCsv('a', { separator: '|' as unknown as ',' })).toThrow(RangeError);
   });
 });
+
+it.each([
+  '', 'plain', 'a\nb', 'a \t\n \t\r b', '((a \rb))', '\nopen', '  é \r\n \t中文 ', 'a  b', 'a\t \n\t \n   b',
+])('reads line breaks and adjacent spaces in %j', (cell) => {
+  const expected = cell.replace(/[ \t]*(?:\r\n|\r|\n)[ \t]*/g, ' ').trim();
+  const read = (value: string) => readCsv('key,"' + value + '"', { separator: ',' }).markdown;
+  expect(read(cell)).toBe(read(expected));
+});
+
+it('keeps a long space between words on one line', () => {
+  const cell = 'a' + ' '.repeat(200_000) + 'b';
+  const start = performance.now();
+  expect(readCsv(cell).markdown).toContain(cell);
+  expect(performance.now() - start).toBeLessThan(1000);
+});

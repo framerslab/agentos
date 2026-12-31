@@ -9,6 +9,7 @@
  * @module @framers/agentos/ingest-router/classifier
  */
 
+import { trimBoth, trimEnd } from '../../../core/utils/trimCharacters.js';
 import {
   INGEST_CONTENT_KINDS,
   type IngestContentKind,
@@ -122,8 +123,8 @@ export function normalizeIngestClassifierOutput(raw: string): string {
   }
   let cleaned = firstLine.trim().toLowerCase();
   cleaned = cleaned.replace(/^(kind|category|type|answer|label|class)\s*[:\-=]\s*/, '');
-  cleaned = cleaned.replace(/^["'`]+|["'`]+$/g, '');
-  cleaned = cleaned.replace(/[.,;!?]+$/g, '');
+  cleaned = trimBoth(cleaned, '"\'`');
+  cleaned = trimEnd(cleaned, '.,;!?');
   return cleaned.trim();
 }
 

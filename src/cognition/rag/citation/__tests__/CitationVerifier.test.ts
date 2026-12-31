@@ -17,6 +17,13 @@ function mockEmbedFn(texts: string[]): Promise<number[][]> {
 describe('CitationVerifier', () => {
   const verifier = new CitationVerifier({ embedFn: mockEmbedFn });
 
+  it.each([
+    '', 'plain', '```one```', '```one``` and ```two```', '``````nested``````', '```open', ' ```\r\n中文\r\n``` ',
+  ])('omits complete code blocks from a claim in %j', async (part) => {
+    const text = 'A sentence long enough to keep ' + part + ' ends here.';
+    expect(await verifier.extractClaims(text)).toEqual([text.replace(/```[\s\S]*?```/g, '')]);
+  });
+
   it('verifies claims against matching sources', async () => {
     const result = await verifier.verify(
       'The sky appears blue during daytime. Water molecules are fundamentally wet in nature.',

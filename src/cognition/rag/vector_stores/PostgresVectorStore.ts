@@ -22,6 +22,7 @@
  * @see ../../IVectorStore.ts for the interface definition.
  */
 
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import type {
   IVectorStore,
@@ -325,7 +326,7 @@ function quotedLexeme(word: string): string {
 
 /** A numeric's text without the zeros that end its fraction: `75.7500` is `75.75` and `100.0` is `100`. */
 function trimmedDecimal(text: string): string {
-  return text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
+  return text.includes('.') ? trimEnd(text, '0').replace(/\.$/, '') : text;
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@
  *
  * @module agentos/cognition/nlp/language/providers/OpenAITranslationProvider
  */
+import { trimEnd } from '../../../../core/utils/trimCharacters';
 import { generateText } from '../../../../api/generateText';
 import { OPENAI_SMALL_TEXT_MODEL } from '../../../../core/llm/providers/implementations/openaiModelFamilies';
 import { ITranslationProvider, TranslationOptions, TranslationResult, TranslationProviderError } from '../interfaces';
@@ -65,7 +66,7 @@ export class OpenAITranslationProvider implements ITranslationProvider {
     if (!ABSOLUTE_HTTP_URL.test(fromEndpoint)) {
       throw new Error('OpenAITranslationProvider: endpoint must be a full Chat Completions URL with an http(s) host, such as https://host/v1/chat/completions; pass baseUrl instead');
     }
-    if (baseUrl !== undefined && baseUrl.replace(/\/+$/, '') !== fromEndpoint) {
+    if (baseUrl !== undefined && trimEnd(baseUrl, '/') !== fromEndpoint) {
       throw new Error('OpenAITranslationProvider: endpoint and baseUrl name different base URLs; pass baseUrl alone');
     }
     return fromEndpoint;

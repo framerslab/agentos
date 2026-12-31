@@ -29,6 +29,9 @@ import { MultimodalMemoryBridge } from '../MultimodalMemoryBridge.js';
 import type { MultimodalIndexer } from '../MultimodalIndexer.js';
 import type { ICognitiveMemoryManager } from '../../../memory/CognitiveMemoryManager.js';
 
+// Exercise the byte reader even when the optional PDF parser is installed.
+vi.mock('pdf-parse', () => ({ default: async () => ({ text: '', numpages: 1 }) }));
+
 const { execFile, directory } = vi.hoisted(() => ({
   execFile: vi.fn(),
   directory: '/tmp/video "clips"',
@@ -321,7 +324,34 @@ describe('MultimodalMemoryBridge', () => {
   // PDF ingestion
   // -------------------------------------------------------------------------
 
-  it('should extract text from PDF via regex fallback', async () => {
+  it.each([
+    ['', ''],
+    ['(outside)', ''],
+    ['BT (one)ET', 'one'],
+    ['BT (a)(b)ET BT (c)ET', 'a b c'],
+    ['BT (a(b)c) BT (d)ET ET', 'a(b d'],
+    ['BT (open', ''],
+    ['BT (unclosed ET', ''],
+    [' BT\r\n (café) \r\n ET ', 'café'],
+    ['BT(a)ET', ''],
+    ['BT () (a\\nb) ET', 'a b'],
+    ['BT (a\\tb\\(c) ET', 'a b(c'],
+    ['BT (C:\\\\new) ET', 'C:\\new'],
+  ])('reads text objects and literals from %j', async (raw, expected) => {
+    const result = bridge.ingestPDF(Buffer.from(raw, 'latin1'));
+    if (expected) expect((await result).extractedText).toBe(expected);
+    else await expect(result).rejects.toThrow('could not extract any text');
+  });
+
+  it('stops on unfinished text objects and literals', async () => {
+    const raw = 'BT (one)' + '('.repeat(200_000) + 'ET' + 'BT  '.repeat(50_000);
+    const buffer = Buffer.from(raw);
+    const start = performance.now();
+    expect((await bridge.ingestPDF(buffer)).extractedText).toBe('one');
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it('should extract text from PDF via the fallback reader', async () => {
     // Create a minimal PDF-like buffer with text objects
     // Real PDFs have BT/ET text blocks with parenthesized strings
     const pdfContent = '%PDF-1.4\n' +

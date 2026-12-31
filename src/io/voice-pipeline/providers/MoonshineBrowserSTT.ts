@@ -43,6 +43,7 @@
  * - a transcription failure → `'error'` (when a listener exists), then `'close'`
  */
 
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import { VoiceEventEmitter } from '../VoiceEventEmitter.js';
 import type {
   AudioFrame,
@@ -753,7 +754,7 @@ export class MoonshineBrowserSTT implements IStreamingSTT, HealthyProvider {
     if (thread === 'worker') {
       // The worker resolves moonshine.wasm with new URL(file, wasmBaseUrl),
       // which drops a last segment that has no trailing slash.
-      const wasmBaseUrl = this.config.wasmBaseUrl ? `${this.config.wasmBaseUrl.replace(/\/+$/, '')}/` : undefined;
+      const wasmBaseUrl = this.config.wasmBaseUrl ? `${trimEnd(this.config.wasmBaseUrl, '/')}/` : undefined;
       const host = new moonshine.SttWorkerHost(wasmBaseUrl);
       if (onProgress) {
         const report = onProgress;
@@ -782,7 +783,7 @@ export class MoonshineBrowserSTT implements IStreamingSTT, HealthyProvider {
   private modelSource(model: MoonshineModelSize): MoonshineModelSource {
     const base = this.config.modelBaseUrl;
     if (!base) return { kind: 'catalog', language: this.language };
-    const folder = `${base.replace(/\/+$/, '')}/${SIZE_FOLDER[model]}-streaming-${this.language}`;
+    const folder = `${trimEnd(base, '/')}/${SIZE_FOLDER[model]}-streaming-${this.language}`;
     const files: Record<string, string> = {};
     for (const name of this.config.modelFileNames ?? MOONSHINE_STREAMING_MODEL_FILES) {
       files[name] = `${folder}/${name}`;

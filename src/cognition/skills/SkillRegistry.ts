@@ -7,6 +7,7 @@
  * skill snapshots for agent context.
  */
 
+import { trimBoth, trimEnd } from '../../core/utils/trimCharacters.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -431,7 +432,7 @@ function sanitizeCommandName(raw: string): string {
   let name = raw.toLowerCase().replace(/[^a-z0-9-]/g, '-');
 
   // Remove leading/trailing hyphens
-  name = name.replace(/^-+|-+$/g, '');
+  name = trimBoth(name, '-');
 
   // Collapse multiple hyphens
   name = name.replace(/-+/g, '-');
@@ -440,7 +441,7 @@ function sanitizeCommandName(raw: string): string {
   if (name.length > COMMAND_MAX_LENGTH) {
     name = name.slice(0, COMMAND_MAX_LENGTH);
     // Clean up trailing hyphen
-    name = name.replace(/-+$/, '');
+    name = trimEnd(name, '-');
   }
 
   return name || COMMAND_FALLBACK;

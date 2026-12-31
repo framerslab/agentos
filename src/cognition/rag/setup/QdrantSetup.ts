@@ -9,6 +9,7 @@
  * 4. Poll /healthz until ready
  */
 
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import { DockerDetector } from './DockerDetector.js';
 import type { BackendStatus, SetupConfig } from './types.js';
 
@@ -40,7 +41,7 @@ export class QdrantSetup {
     const url = config?.url ?? process.env.QDRANT_URL;
     if (url) {
       try {
-        const res = await fetch(`${url.replace(/\/+$/, '')}/healthz`);
+        const res = await fetch(`${trimEnd(url, '/')}/healthz`);
         if (res.ok) {
           // Determine if this is a cloud instance based on URL.
           const isCloud = url.includes('cloud.qdrant.io') || !!config?.apiKey;

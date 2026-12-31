@@ -6,6 +6,8 @@
  * autonomy/guardrail gating, and emits mission events when a patch is approved.
  */
 
+import { trimBoth } from '../../core/utils/trimCharacters.js';
+import { bracedText } from '../../safety/validation/jsonText.js';
 import type {
   CompiledExecutionGraph,
   GraphEdge,
@@ -34,17 +36,13 @@ function fillPrompt(template: string, vars: Record<string, string>): string {
 }
 
 function extractJson<T>(text: string): T {
-  const match = text.match(/\{[\s\S]*\}/);
+  const match = bracedText(text);
   if (!match) throw new Error(`No JSON found in LLM response: ${text.slice(0, 200)}`);
-  return JSON.parse(match[0]) as T;
+  return JSON.parse(match) as T;
 }
 
 function slugify(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48) || 'agent';
+  return trimBoth(value.toLowerCase().replace(/[^a-z0-9]+/g, '_'), '_').slice(0, 48) || 'agent';
 }
 
 function estimateComplexity(node: GraphNode): number {

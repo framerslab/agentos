@@ -146,3 +146,19 @@ describe('WikiPageCodec', () => {
     expect(operatorIndexText([], '# Memory Index\n\nWritten by hand.\n')).toBe('# Memory Index');
   });
 });
+
+it.each([
+  '', 'plain', '[[one]]', '[[a]] [[b]] [[a]]', '[[outer[[inner]]tail]]', '[[broken] [[ok]]',
+  '[[open', ' \t[[ \r\n中文 \t]] ', '[[]] [[  ]]', '[[[x]]]', '[[a]b]]',
+])('keeps the first occurrence of each link in %j', (body) => {
+  const matches = body.matchAll(/\[\[\s*([^\]]+?)\s*\]\]/g);
+  const targets = Array.from(matches, (m) => m[1].trim()).filter(Boolean);
+  expect(extractWikiLinks(body)).toEqual([...new Set(targets)]);
+});
+
+it('stops when links have no closing bracket', () => {
+  const text = '['.repeat(200_000);
+  const start = performance.now();
+  expect(extractWikiLinks(text)).toEqual([]);
+  expect(performance.now() - start).toBeLessThan(1000);
+});

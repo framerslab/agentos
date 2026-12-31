@@ -51,6 +51,20 @@ describe('LLMUtilityAI', () => {
     await llmUtility.initialize(defaultConfig);
   });
 
+  it.each([
+    '', 'no stop', 'One.', 'One. Two?! tail', '((One?))!', '...?!', '  é.\r\n中文? ', '! x?  !', 'a!unfinished',
+  ])('keeps punctuated sentences in %j', async (text) => {
+    const expected = text.match(/[^.!?]+[.!?]+/g)?.map((s) => s.trim()).filter(Boolean) || [text.trim()].filter(Boolean);
+    expect(await llmUtility.tokenize(text, { type: 'sentence', toLowerCase: false })).toEqual(expected);
+  });
+
+  it('keeps one long sentence without punctuation', async () => {
+    const text = 'a'.repeat(200_000);
+    const start = performance.now();
+    expect(await llmUtility.tokenize(text, { type: 'sentence' })).toEqual([text]);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it('should be defined and initialize without errors', () => {
     expect(llmUtility).toBeDefined();
     expect(llmUtility.utilityId).toContain('llm-utility');

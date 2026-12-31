@@ -605,8 +605,14 @@ Respond with ONLY a JSON object with one key, "languages", whose value is an arr
 
 
     if (options?.type === 'sentence') {
-      // Basic sentence splitting. More robust splitting needs advanced rules or libraries.
-      return processedText.match(/[^.!?]+[.!?]+/g)?.map(s => s.trim()).filter(Boolean) || [processedText.trim()].filter(Boolean);
+      const sentences: string[] = [];
+      let start = 0;
+      for (const marks of processedText.matchAll(/[.!?]+/g)) {
+        const end = marks.index! + marks[0].length;
+        if (marks.index! > start) sentences.push(processedText.slice(start, end).trim());
+        start = end;
+      }
+      return sentences.length ? sentences : [processedText.trim()].filter(Boolean);
     }
     // Default to word tokenization
     return processedText.split(/\s+/).map(s => s.trim()).filter(Boolean);

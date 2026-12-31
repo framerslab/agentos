@@ -51,6 +51,7 @@
  * @module @framers/agentos/cognition/substrate/personas/SoulLoader
  */
 
+import { trimBoth } from '../../../core/utils/trimCharacters.js';
 import * as fs from 'node:fs/promises';
 import { readdirSync, statSync } from 'node:fs';
 import * as path from 'node:path';
@@ -761,8 +762,5 @@ function expandHome(p: string): string {
  * Helper: convert a name to a kebab-case identifier.
  */
 function slugify(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  return trimBoth(name.toLowerCase().replace(/[^a-z0-9]+/g, '-'), '-');
 }

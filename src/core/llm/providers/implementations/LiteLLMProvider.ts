@@ -14,6 +14,7 @@
  * @implements {IProvider}
  */
 
+import { trimEnd } from '../../../utils/trimCharacters.js';
 import {
   IProvider,
   ChatMessage,
@@ -189,7 +190,7 @@ export class LiteLLMProvider implements IProvider {
   public async listAvailableModels(
     filter?: { capability?: string },
   ): Promise<ModelInfo[]> {
-    const url = this.proxyBaseURL.replace(/\/+$/, '') + '/models';
+    const url = trimEnd(this.proxyBaseURL, '/') + '/models';
     for (const key of this.proxyKeys()) {
       let models: ModelInfo[] | undefined;
       try {
