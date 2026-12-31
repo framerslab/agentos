@@ -309,10 +309,22 @@ export class LocalRerankWorkerClient {
       };
       const cancel = (reason: unknown): void => {
         const index = this.waiting.indexOf(request);
-        if (index !== -1) this.waiting.splice(index, 1);
+        const wasWaiting = index !== -1;
+        if (wasWaiting) this.waiting.splice(index, 1);
         // An already posted pass still owns its slot until its matching reply arrives or the wedged timer fires.
         request.finish(reason);
         request.onAbandoned?.();
+        if (wasWaiting) {
+          if (this.users > 0 || this.waiting.length > 0) {
+            this.dispatch();
+          } else {
+            if (this.backoffTimer) {
+              clearTimeout(this.backoffTimer);
+              this.backoffTimer = undefined;
+            }
+            this.checkIdle();
+          }
+        }
       };
       const abort = (): void => cancel(signal?.reason);
       signal?.addEventListener('abort', abort, { once: true });

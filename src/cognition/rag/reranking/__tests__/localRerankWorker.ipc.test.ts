@@ -190,6 +190,9 @@ describe('local rerank worker IPC entry', () => {
     await closed;
     expect(worker.exit).toHaveBeenCalledOnce();
     releaseInit();
+    // Flush microtasks so serve()'s post-initialize cleanup finishes while the stubbed process is still active.
+    await Promise.resolve();
+    await Promise.resolve();
   });
 });
 

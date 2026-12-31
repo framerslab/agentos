@@ -357,5 +357,51 @@ describe('resolveRelativeDates deterministic calendar resolution', () => {
       { timeZone: 'America/Los_Angeles' },
     );
     expect(zonedRfc.annotations[0]?.startIso).toBe('2024-02-28');
+
+    // 7. Comma-grouped numbers ("1,500 years ago", "12,000 days ago") never annotate their trailing 3-digit fragment
+    expect(resolveRelativeDates('Built 1,500 years ago.', '2023-08-09').annotations).toEqual([]);
+    expect(resolveRelativeDates('Excavated 12,000 days ago.', '2023-08-09').annotations).toEqual([]);
+
+    // 8. Additional anchor encodings, cross-year ranges, bare day-before/after, "this past/coming weekend", and tens counts
+    expect(resolveRelativeDates('', '2023-08-09')).toEqual({ annotations: [], contextSummary: '' });
+    expect(resolveRelativeDates('We met yesterday.', 'not-a-valid-date')).toEqual({
+      annotations: [],
+      contextSummary: '',
+    });
+    expect(resolveRelativeDates('We met yesterday.', '   ')).toEqual({
+      annotations: [],
+      contextSummary: '',
+    });
+    expect(
+      parseAnchorCalendarDate(Date.UTC(2023, 7, 9), { timeZone: 'Invalid/NoSuchZone' }),
+    ).toBeNull();
+    expect(parseAnchorCalendarDate(Date.UTC(2023, 7, 9))).toEqual({
+      year: 2023,
+      month: 8,
+      day: 9,
+    });
+    expect(
+      parseAnchorCalendarDate('2024-03-01T01:15:00+02', { timeZone: 'UTC' }),
+    ).toEqual({ year: 2024, month: 2, day: 29 });
+    expect(
+      parseAnchorCalendarDate('2024-03-01T01:15:00+0530', { timeZone: 'UTC' }),
+    ).toEqual({ year: 2024, month: 2, day: 29 });
+    expect(
+      parseAnchorCalendarDate('2024-02-29T23:30:00-07:00', { timeZone: 'UTC' }),
+    ).toEqual({ year: 2024, month: 3, day: 1 });
+
+    // Cross-year range formatting + bare "day before yesterday" / "day after tomorrow" + "this past/coming weekend" + tens count
+    const crossYear = resolveRelativeDates(
+      'Shipped in the last month, checked day before yesterday, deploying day after tomorrow, met this past weekend, camping this coming weekend, started twenty days ago, ignored twenty hundred days ago.',
+      '2024-01-05',
+    );
+    expect(crossYear.annotations.map((a) => ({ p: a.phrase, r: a.resolvedText }))).toEqual([
+      { p: 'in the last month', r: '5 December 2023\u20135 January 2024' },
+      { p: 'day before yesterday', r: '3 January 2024' },
+      { p: 'day after tomorrow', r: '7 January 2024' },
+      { p: 'this past weekend', r: '30\u201331 December 2023' },
+      { p: 'this coming weekend', r: '6\u20137 January 2024' },
+      { p: 'twenty days ago', r: '16 December 2023' },
+    ]);
   });
 });

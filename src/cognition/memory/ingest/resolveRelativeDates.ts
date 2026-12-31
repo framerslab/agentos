@@ -723,6 +723,34 @@ function hasAdjacentDecimalPoint(text: string, start: number, end: number): bool
   return false;
 }
 
+function hasAdjacentThousandsComma(text: string, start: number, end: number): boolean {
+  // Trailing 3-digit grouped fragment after `digits,` (e.g. `500` in `1,500 years ago`).
+  if (
+    end - start === 3 &&
+    start >= 2 &&
+    text.charCodeAt(start - 1) === 44 &&
+    isAsciiDigit(text.charCodeAt(start - 2)) &&
+    isAsciiDigit(text.charCodeAt(start)) &&
+    isAsciiDigit(text.charCodeAt(start + 1)) &&
+    isAsciiDigit(text.charCodeAt(start + 2))
+  ) {
+    return true;
+  }
+  // Leading grouped prefix before `,DDD` (e.g. `1` in `1,500 years ago`).
+  if (
+    end + 4 <= text.length &&
+    isAsciiDigit(text.charCodeAt(end - 1)) &&
+    text.charCodeAt(end) === 44 &&
+    isAsciiDigit(text.charCodeAt(end + 1)) &&
+    isAsciiDigit(text.charCodeAt(end + 2)) &&
+    isAsciiDigit(text.charCodeAt(end + 3)) &&
+    (end + 4 === text.length || !isAsciiDigit(text.charCodeAt(end + 4)))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isCapitalizedAbbrev(raw: string): boolean {
   if (raw.length < 2) return false;
   const first = raw.charCodeAt(0);
@@ -750,7 +778,12 @@ function parseCompoundCountAt(
 ): { count: number; nextIdx: number } | undefined {
   if (idx < 0 || idx >= tokens.length) return undefined;
   const tok = tokens[idx];
-  if (hasAdjacentDecimalPoint(text, tok.start, tok.end)) return undefined;
+  if (
+    hasAdjacentDecimalPoint(text, tok.start, tok.end) ||
+    hasAdjacentThousandsComma(text, tok.start, tok.end)
+  ) {
+    return undefined;
+  }
 
   if (
     idx > 0 &&

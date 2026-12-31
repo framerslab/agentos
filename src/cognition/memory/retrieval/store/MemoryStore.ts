@@ -2145,8 +2145,9 @@ export class MemoryStore {
   private applyDurableStructuredData(
     trace: MemoryTrace,
     row: MemoryTraceRow | undefined,
+    basis: RowFields = trace,
   ): void {
-    if (row && Number(row.deleted ?? 0) === 0 && sameRowFields(rowFieldsOf(row), trace)) {
+    if (row && Number(row.deleted ?? 0) === 0 && sameRowFields(rowFieldsOf(row), basis)) {
       const rowMeta = parseTraceMetadata(row.metadata);
       const existingSd = isJsonObject(trace.structuredData) ? trace.structuredData : undefined;
       const existingMechanism = existingSd?.mechanismMetadata;
@@ -2189,7 +2190,7 @@ export class MemoryStore {
 
     const meta = parseTraceMetadata(row.metadata);
     if (rowSdDigest !== cachedSdDigest) {
-      this.applyDurableStructuredData(trace, row);
+      this.applyDurableStructuredData(trace, row, seen ?? trace);
     }
     if (rowDigest !== cachedDigest) {
       const fields = parseSupersessionMetadata(meta);
@@ -2289,7 +2290,7 @@ export class MemoryStore {
               prevSeen,
               { policy: prevSeen.policy, provenance: prevSeen.provenance },
               supersessionDigestOfTrace(trace),
-              structuredDataDigestOfTrace(trace),
+              prevSeen.structuredDataDigest,
             ),
           );
         }
@@ -6454,7 +6455,9 @@ export class MemoryStore {
             keptFields,
             keptStmt,
             supersessionDigestOfTrace(winnerCached),
-            structuredDataDigestOfTrace(winnerCached),
+            prevWinnerSeen
+              ? prevWinnerSeen.structuredDataDigest
+              : structuredDataDigestOfRow(txResult.winnerRowInfo),
           ),
         );
       }
@@ -6493,7 +6496,9 @@ export class MemoryStore {
             keptFields,
             keptStmt,
             supersessionDigestOfTrace(loserCached),
-            structuredDataDigestOfTrace(loserCached),
+            prevLoserSeen
+              ? prevLoserSeen.structuredDataDigest
+              : structuredDataDigestOfRow(txResult.loserRowInfo),
           ),
         );
       }

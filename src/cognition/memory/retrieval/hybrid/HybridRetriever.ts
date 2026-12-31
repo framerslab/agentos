@@ -1693,49 +1693,10 @@ export class HybridRetriever {
         orderedAll = [...rerankWindow, ...unrerankedTail];
         stageIds.reranked = orderedAll.map((t) => t.id);
       }
-    } else if (reservedSparseIds.size > 0 || localRerankStatus === 'skipped-selective') {
-      // Preserve reserved sparse-only BM25 hits inside `rerankWindow` on any skip/timeout/unreranked fallback.
-      // Normalize `'skipped-selective'` scores to `[0, 1]` for scale parity with selective-applied queries unless
-      // the caller explicitly passed `normalizeUnrerankedScores: false` to preserve raw cognitive scores.
-      const stampNormalizedScores =
-        options.normalizeUnrerankedScores === true ||
-        (localRerankStatus === 'skipped-selective' &&
-          options.normalizeUnrerankedScores !== false);
-      const orderedWindow = this.orderWindowByCalibratedBase(
-        rerankWindow,
-        factGraphIds,
-        reservedSparseIds,
-        merged,
-        rrfById,
-        sparseRankById,
-        bestRrf,
-        rrfK,
-        wSparse,
-        recallTopK,
-        stampNormalizedScores,
-      );
-      const effectiveTail = stampNormalizedScores
-        ? this.stampNormalizedTailScores(
-            unrerankedTail,
-            factGraphIds,
-            rrfById,
-            bestRrf,
-            orderedWindow.length > 0
-              ? orderedWindow[orderedWindow.length - 1].retrievalScore
-              : 1,
-          )
-        : unrerankedTail;
-      orderedAll = [...orderedWindow, ...effectiveTail];
-    } else {
-      orderedAll = this.buildUnrerankedOrder(
-        factGraphTraces,
-        merged,
-        candidateById,
-        options.normalizeUnrerankedScores === true,
-      );
     }
 
-    // Step 7: Post-rerank deletion & liveness recheck, optional adjacent exchange expansion, and output ordering.
+    // Post-rerank deletion & liveness check predicate (evaluated before fallback RRF normalization
+    // so a candidate deleted during reranking never deflates the highest-ranked surviving RRF hit).
     const storeCheck = this.memoryStore as unknown as StoreLookupAccess;
     const hasStoreIsDeleted = typeof storeCheck.isDeleted === 'function';
     const hasStoreGetTrace = typeof storeCheck.getTrace === 'function';
@@ -1756,7 +1717,60 @@ export class HybridRetriever {
       return true;
     };
 
-    const liveOrderedAll = orderedAll.filter(isStillLive);
+    if (!(activeNeuralScores && activeNeuralScores.size > 0)) {
+      const liveBestRrf =
+        merged.find((m) => {
+          if (factGraphSeedIdSet.has(m.id)) return false;
+          const cand = candidateById.get(m.id);
+          return cand !== undefined && isStillLive(cand);
+        })?.score ?? 0;
+
+      if (reservedSparseIds.size > 0 || localRerankStatus === 'skipped-selective') {
+        // Preserve reserved sparse-only BM25 hits inside `rerankWindow` on any skip/timeout/unreranked fallback.
+        // Normalize `'skipped-selective'` scores to `[0, 1]` for scale parity with selective-applied queries unless
+        // the caller explicitly passed `normalizeUnrerankedScores: false` to preserve raw cognitive scores.
+        const stampNormalizedScores =
+          options.normalizeUnrerankedScores === true ||
+          (localRerankStatus === 'skipped-selective' &&
+            options.normalizeUnrerankedScores !== false);
+        const orderedWindow = this.orderWindowByCalibratedBase(
+          rerankWindow,
+          factGraphIds,
+          reservedSparseIds,
+          merged,
+          rrfById,
+          sparseRankById,
+          liveBestRrf,
+          rrfK,
+          wSparse,
+          recallTopK,
+          stampNormalizedScores,
+        );
+        const effectiveTail = stampNormalizedScores
+          ? this.stampNormalizedTailScores(
+              unrerankedTail,
+              factGraphIds,
+              rrfById,
+              liveBestRrf,
+              orderedWindow.length > 0
+                ? orderedWindow[orderedWindow.length - 1].retrievalScore
+                : 1,
+            )
+          : unrerankedTail;
+        orderedAll = [...orderedWindow, ...effectiveTail];
+      } else {
+        orderedAll = this.buildUnrerankedOrder(
+          factGraphTraces,
+          merged,
+          candidateById,
+          options.normalizeUnrerankedScores === true,
+          isStillLive,
+        );
+      }
+    }
+
+    // Step 7: Apply liveness filter, optional adjacent exchange expansion, and output ordering.
+    const liveOrderedAll = orderedAll!.filter(isStillLive);
     let truncated = liveOrderedAll.slice(0, recallTopK);
     let neighborDiagnostics: NeighborExpansionDiagnostics | undefined;
 
@@ -2176,6 +2190,7 @@ export class HybridRetriever {
     merged: ReadonlyArray<{ id: string; score: number }>,
     candidateById: ReadonlyMap<string, ScoredMemoryTrace>,
     normalizeScores = false,
+    isLivePredicate?: (trace: ScoredMemoryTrace) => boolean,
   ): ScoredMemoryTrace[] {
     const seen = new Set<string>();
     const out: ScoredMemoryTrace[] = [];
@@ -2192,11 +2207,15 @@ export class HybridRetriever {
       }
     }
     // Derive the normalization denominator from the first `merged` entry that actually
-    // exists in `candidateById` (and was not already emitted as a synthetic fact-graph
-    // trace), so unhydrated or ineligible head entries in `merged` never understate the
-    // best returned candidate below 1.0.
+    // exists in `candidateById` and passes `isLivePredicate` (and was not already emitted as a
+    // synthetic fact-graph trace), so unhydrated, ineligible, or concurrently deleted head entries
+    // in `merged` never understate the best returned candidate below 1.0.
     const bestRrf =
-      merged.find((m) => !seen.has(m.id) && candidateById.has(m.id))?.score ?? 0;
+      merged.find((m) => {
+        if (seen.has(m.id)) return false;
+        const cand = candidateById.get(m.id);
+        return cand !== undefined && (!isLivePredicate || isLivePredicate(cand));
+      })?.score ?? 0;
 
     for (const m of merged) {
       if (seen.has(m.id)) continue;

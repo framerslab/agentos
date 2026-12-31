@@ -7,14 +7,15 @@ import type {
 } from './localRerankWorkerClient.js';
 
 async function serve(): Promise<void> {
-  const send = process.send?.bind(process);
+  const proc = process;
+  const send = proc.send?.bind(proc);
   if (!send) return;
   // An idle parent may exit without explicitly disposing the provider.
-  process.once('disconnect', () => process.exit());
-  const options = await new Promise<LocalRerankWorkerOptions>((resolve) => process.once('message', resolve));
+  proc.once('disconnect', () => proc.exit());
+  const options = await new Promise<LocalRerankWorkerOptions>((resolve) => proc.once('message', resolve));
   const reply = (message: LocalRerankWorkerMessage): void => {
-    if (process.connected) send(message, (error) => {
-      if (error && process.connected) process.disconnect?.();
+    if (proc.connected) send(message, (error) => {
+      if (error && proc.connected) proc.disconnect?.();
     });
   };
   const model = new LocalCrossEncoderSession(options.config, options.cacheSettings);
@@ -26,17 +27,17 @@ async function serve(): Promise<void> {
     } catch {
       // This worker is closing even if the backend could not dispose its session.
     } finally {
-      if (process.connected) process.disconnect?.();
+      if (proc.connected) proc.disconnect?.();
     }
   };
 
-  process.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
+  proc.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
     if (message === 'dispose') {
       if (disposed) return;
       disposed = true;
       if (!ready) {
         // Exit immediately via IPC disconnect listener without blocking behind a stalled model load.
-        if (process.connected) process.disconnect?.();
+        if (proc.connected) proc.disconnect?.();
         return;
       }
       await dispose();
@@ -58,7 +59,7 @@ async function serve(): Promise<void> {
       );
       const workerElapsedMs = Math.max(0, performance.now() - passStarted);
       const workerRssBytes =
-        typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : undefined;
+        typeof proc.memoryUsage === 'function' ? proc.memoryUsage().rss : undefined;
       reply({
         kind: 'result',
         id,

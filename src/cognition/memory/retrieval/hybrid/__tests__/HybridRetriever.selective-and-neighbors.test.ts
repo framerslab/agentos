@@ -1426,4 +1426,353 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     ).length;
     expect(dupCount).toBe(1);
   });
+
+  it('normalizes fallback RRF against surviving live candidates after mid-rerank deletion, merges cold selective Stage-1/Stage-2 RecallReranker metrics, checks neighbor eligibility filters, and reconciles gisted/superseded structuredData', async () => {
+    const sqlitePath = createTempSqlitePath();
+    const brain = await Brain.openSqlite(sqlitePath);
+    const vs = new InMemoryVectorStore();
+    await vs.initialize({ id: 'vs-live-norm', type: 'in_memory' } as VectorStoreProviderConfig);
+    const kg = new KnowledgeGraph();
+    await kg.initialize();
+    const store = new MemoryStore({
+      vectorStore: vs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'lnorm',
+      brain,
+    });
+    cleanups.push(async () => {
+      await brain.close();
+    });
+
+    const t1 = await store.store({
+      type: 'episodic',
+      scope: 'user',
+      scopeId: 'u-main',
+      content: 'ALPHA7711 primary dock manifest entry one.',
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 1_000,
+        confidence: 0.9,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      isActive: true,
+    });
+    const t2 = await store.store({
+      type: 'episodic',
+      scope: 'user',
+      scopeId: 'u-main',
+      content: 'ALPHA7711 secondary dock manifest entry two.',
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 2_000,
+        confidence: 0.9,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      isActive: true,
+    });
+
+    // 1. Mid-rerank deletion during failed rerank: surviving candidate t2 MUST normalize to 1.0 (not 61/62)!
+    const failingDeleteReranker = {
+      rerank: async () => {
+        await store.softDelete(t1.id);
+        throw new Error('simulated reranker outage after concurrent delete');
+      },
+    } as unknown as RerankerService;
+    const normHybrid = new HybridRetriever({
+      memoryStore: store,
+      rerankerService: failingDeleteReranker,
+      rerankBlendBase: 'rrf-normalized',
+    });
+    normHybrid.bm25.addDocument(t1.id, t1.content, { scope: 'user', scopeId: 'u-main' });
+    normHybrid.bm25.addDocument(t2.id, t2.content, { scope: 'user', scopeId: 'u-main' });
+
+    const normOut = await normHybrid.retrieve('ALPHA7711 dock manifest', NEUTRAL_MOOD, USER_SCOPE, {
+      recallTopK: 2,
+      normalizeUnrerankedScores: true,
+    });
+    expect(normOut.retrieved.map((r) => r.id)).toEqual([t2.id]);
+    expect(normOut.retrieved[0].retrievalScore).toBe(1);
+
+    // 2. Cold/loading selective RecallReranker (`!canAttemptRerank()` initially) running 2-stage state probe + rest pass and merging `providerMetrics` (including `workerRssBytes`)
+    const t3 = await store.store({
+      type: 'episodic',
+      scope: 'user',
+      scopeId: 'u-main',
+      content: 'ALPHA7711 tertiary dock manifest entry three with winning answer.',
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 3_000,
+        confidence: 0.9,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      isActive: true,
+    });
+    let probeCalls = 0;
+    const coldProvider: RecallRerankProvider = {
+      initialize: async () => {
+        // Resolve after tick so `canAttemptRerank()` starts false ('loading') before first retrieve
+        await new Promise((r) => setTimeout(r, 15));
+      },
+      rerank: async (input) => {
+        probeCalls += 1;
+        return {
+          results: input.documents.map((d) => ({
+            id: d.id,
+            content: d.content,
+            relevanceScore: d.id === t3.id ? 0.97 : 0.25,
+          })),
+          diagnostics: {
+            providerId: 'local',
+            modelId: 'mock-minilm',
+            latencyMs: 3,
+            documentsProcessed: input.documents.length,
+            providerMetrics: {
+              forwardPasses: 1,
+              pairsScored: input.documents.length,
+              tokenizeMs: 1.2,
+              inferenceMs: 2.4,
+              workerRssBytes: probeCalls === 1 ? 40_000_000 : 52_000_000,
+            },
+          },
+        };
+      },
+    };
+    const coldRecallReranker = new RecallReranker(
+      { ...DEFAULT_LOCAL_RERANK_SETTING, maxCandidates: 10, timeoutMs: 5_000 },
+      () => coldProvider,
+    );
+    coldRecallReranker.start();
+    cleanups.push(async () => {
+      await coldRecallReranker.close();
+    });
+
+    const tieredCold = HybridRetriever.createTiered({
+      memoryStore: store,
+      localRerank: coldRecallReranker,
+      localRerankMode: 'selective',
+      escalation: { mode: 'never', maxRerankCandidates: 10, localRerankTimeoutMs: 5_000 },
+      rerankBlendBase: 'rrf-normalized',
+    });
+    tieredCold.bm25.addDocument(t2.id, t2.content, { scope: 'user', scopeId: 'u-main' });
+    tieredCold.bm25.addDocument(t3.id, t3.content, { scope: 'user', scopeId: 'u-main' });
+
+    // Wait until coldRecallReranker settles ready so `rerank()` returns scores, while flexing fake `canAttemptRerank` -> false branch
+    await coldRecallReranker.ready();
+    const origCanAttempt = coldRecallReranker.canAttemptRerank.bind(coldRecallReranker);
+    let firstCheck = true;
+    coldRecallReranker.canAttemptRerank = () => {
+      if (firstCheck) {
+        firstCheck = false;
+        return false;
+      }
+      return origCanAttempt();
+    };
+    const coldTieredOut = await tieredCold.retrieve(
+      'ALPHA7711 dock manifest',
+      NEUTRAL_MOOD,
+      USER_SCOPE,
+      { recallTopK: 2 },
+    );
+    expect(coldTieredOut.retrieved[0].id).toBe(t3.id);
+    expect(coldTieredOut.diagnostics.escalation?.localRerankProviderMetrics).toMatchObject({
+      forwardPasses: 2,
+      pairsScored: 2,
+      workerRssBytes: 52_000_000,
+    });
+
+    // 3. Direct `expandExchangeNeighbors` eligibility guards (filing mismatch, minConfidence, after, types, and loadTracesForRecall throw fallback)
+    const makeNeighborCandidate = (
+      id: string,
+      overrides: Partial<MemoryTrace> = {},
+    ): MemoryTrace => ({
+      id,
+      type: 'episodic',
+      scope: 'user',
+      scopeId: 'u-main',
+      content: `Distinct neighbor exchange body for ${id}`,
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 5_000,
+        confidence: 0.4,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      strength: 1,
+      stability: 1_000,
+      retrievalCount: 0,
+      lastAccessedAt: 5_000,
+      accessCount: 0,
+      reinforcementInterval: 3_600_000,
+      createdAt: 5_000,
+      updatedAt: 5_000,
+      isActive: true,
+      structuredData: { exchange: { episodeGroupId: 'ep-elig', chunkIndex: 1 } },
+      ...overrides,
+    });
+
+    const seedTrace: ScoredMemoryTrace = {
+      ...(makeNeighborCandidate('seed-elig', {
+        content: 'Primary seed turn asking about warehouse cold room.',
+        structuredData: {
+          exchange: { episodeGroupId: 'ep-elig', chunkIndex: 0, nextTraceId: 'nb-low-conf' },
+        },
+        provenance: {
+          sourceType: 'user_statement',
+          sourceTimestamp: 4_000,
+          confidence: 0.95,
+          verificationCount: 0,
+        },
+      }) as ScoredMemoryTrace),
+      retrievalScore: 0.9,
+      scoreBreakdown: {
+        strengthScore: 1,
+        similarityScore: 0.9,
+        recencyScore: 1,
+        emotionalCongruenceScore: 0,
+        graphActivationScore: 0,
+        importanceScore: 0.5,
+      },
+    };
+    const lowConfNeighbor = makeNeighborCandidate('nb-low-conf');
+    const throwingInMemStore = {
+      loadTracesForRecall: async () => {
+        throw new Error('simulated transient load error');
+      },
+      getTrace: (id: string) => (id === 'nb-low-conf' ? lowConfNeighbor : undefined),
+      isDeleted: () => false,
+    };
+
+    // Rejected by minConfidence (0.4 < 0.8)
+    const rejConf = await expandExchangeNeighbors([seedTrace], 2, throwingInMemStore, {
+      window: 1,
+      eligibility: {
+        scopes: [USER_SCOPE],
+        includeSuperseded: false,
+        minConfidence: 0.8,
+      },
+    });
+    expect(rejConf.traces).toHaveLength(1);
+
+    // Accepted when minConfidence is 0.3 (exercising the in-memory fallback when loadTracesForRecall throws!)
+    const accFallback = await expandExchangeNeighbors([seedTrace], 2, throwingInMemStore, {
+      window: 1,
+      eligibility: {
+        scopes: [USER_SCOPE],
+        includeSuperseded: false,
+        minConfidence: 0.3,
+        after: 4_500,
+        types: ['episodic'],
+      },
+    });
+    expect(accFallback.traces.map((t) => t.id)).toEqual(['seed-elig', 'nb-low-conf']);
+
+    // 4. Gisted cached trace still reconciles durable `exchange.nextTraceId`, and `applySupersession` preserves unpersisted `structuredData` baseline for `persistTraceMetadata()`
+    const gistTrace = await store.store({
+      type: 'episodic',
+      scope: 'user',
+      scopeId: 'u-gist',
+      content: 'Original verbatim harbour crane inspection transcript before gisting.',
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 6_000,
+        confidence: 0.9,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      isActive: true,
+      structuredData: { exchange: { episodeGroupId: 'ep-gist', chunkIndex: 0 } },
+    });
+    // Simulate TemporalGist mutating cached `trace.content` in memory while SQLite row keeps verbatim content
+    gistTrace.content = '[Gist] Harbour crane inspection summary.';
+    // Another writer updates SQLite durable metadata with `nextTraceId: 'mt_next_99'`
+    const secondStore = new MemoryStore({
+      vectorStore: vs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'lnorm',
+      brain,
+    });
+    await secondStore.hydrateScope('user', 'u-gist');
+    const remoteCopy = secondStore.getTrace(gistTrace.id)!;
+    remoteCopy.structuredData = {
+      exchange: { episodeGroupId: 'ep-gist', chunkIndex: 0, nextTraceId: 'mt_next_99' },
+    };
+    await secondStore.persistTraceMetadata(remoteCopy);
+
+    const reconciledList = await store.loadTracesForRecall([gistTrace.id]);
+    const reconciledGist = reconciledList.find((t) => t.id === gistTrace.id);
+    expect(
+      (reconciledGist?.structuredData as { exchange?: { nextTraceId?: string } })?.exchange
+        ?.nextTraceId,
+    ).toBe('mt_next_99');
+
+    // Supersession baseline preservation: mutate `winner.structuredData` in memory BEFORE `applySupersession`, then call `persistTraceMetadata`
+    const loser = await store.store({
+      type: 'semantic',
+      scope: 'user',
+      scopeId: 'u-sup',
+      content: 'Old webhook limit is 100 rpm.',
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 7_000,
+        confidence: 0.9,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      isActive: true,
+    });
+    const winner = await store.store({
+      type: 'semantic',
+      scope: 'user',
+      scopeId: 'u-sup',
+      content: 'New webhook limit is 250 rpm.',
+      entities: [],
+      tags: [],
+      provenance: {
+        sourceType: 'user_statement',
+        sourceTimestamp: 8_000,
+        confidence: 0.95,
+        verificationCount: 0,
+      },
+      emotionalContext: { valence: 0, arousal: 0, dominance: 0, intensity: 0, gmiMood: 'neutral' },
+      isActive: true,
+      structuredData: { exchange: { episodeGroupId: 'ep-sup', chunkIndex: 1 } },
+    });
+    winner.structuredData = {
+      exchange: { episodeGroupId: 'ep-sup', chunkIndex: 1, nextTraceId: 'mt_after_sup' },
+    };
+    const supRes = await store.applySupersession(winner.id, loser.id, {
+      traceId: loser.id,
+      factKey: 'workspace:webhook_limit',
+      previousValue: '100 rpm',
+      currentValue: '250 rpm',
+      previousTimestamp: loser.createdAt,
+      supersededAt: 8_500,
+    });
+    expect(supRes.applied).toBe(true);
+    await store.persistTraceMetadata(winner);
+
+    await secondStore.hydrateScope('user', 'u-sup');
+    const reloadedWinner = secondStore.getTrace(winner.id);
+    expect(
+      (reloadedWinner?.structuredData as { exchange?: { nextTraceId?: string } })?.exchange
+        ?.nextTraceId,
+    ).toBe('mt_after_sup');
+  });
 });

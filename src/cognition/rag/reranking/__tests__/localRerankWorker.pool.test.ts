@@ -874,4 +874,66 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
     expect(lazyOut.results[0].id).toBe('d1');
     await customCacheProvider.dispose();
   });
+
+  it('clears the crash-backoff recovery timer when the last surviving queued request cancels, and covers cold allReady() + secondary slot load failure', async () => {
+    vi.useFakeTimers();
+    const children: MockChild[] = [];
+    fork.mockImplementation(() => {
+      const c = makeMockChild(8000 + children.length);
+      children.push(c);
+      return c;
+    });
+
+    const { LocalCrossEncoderReranker } = await import(
+      '../providers/LocalCrossEncoderReranker.js'
+    );
+
+    // 1. Cold allReady() starts all slots on demand, and a secondary slot load_failed backs off cleanly while slot 0 stays warm
+    const coldPool = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/cold-all-ready-and-secondary-fail',
+      workerPoolSize: 2,
+    });
+    const coldAllReady = coldPool.allReady();
+    await vi.waitFor(() => expect(children).toHaveLength(2));
+    children[0].emit('message', { kind: 'ready' });
+    children[1].emit('message', { kind: 'load_failed' });
+    children[1].exitCode = 0;
+    children[1].emit('exit', 0, null);
+    await coldAllReady;
+    await coldPool.dispose();
+    await vi.advanceTimersByTimeAsync(1_100);
+    children[0].exitCode = 0;
+    children[0].emit('exit', 0, null);
+
+    // 2. Single-slot crash with a queued bystander request -> cancelling the bystander clears backoffTimer immediately
+    children.length = 0;
+    const singlePool = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/cancel-clears-backoff-timer',
+      workerPoolSize: 1,
+    });
+    const initP = singlePool.initialize();
+    await vi.waitFor(() => expect(children).toHaveLength(1));
+    children[0].emit('message', { kind: 'ready' });
+    await initP;
+
+    const ac = new AbortController();
+    const p1 = singlePool.rerank(input, reqConfig);
+    const p2 = singlePool.rerank(input, { ...reqConfig, signal: ac.signal });
+    await vi.waitFor(() => expect(children[0].send).toHaveBeenCalledTimes(2));
+
+    // Crash active worker while p2 is waiting in queue (`p2` becomes a `surviveBackoff` survivor with `backoffTimer` armed)
+    children[0].exitCode = 1;
+    children[0].emit('exit', 1, null);
+    await expect(p1).rejects.toMatchObject({ reason: 'worker_exit' });
+
+    // Abort p2 before the 1s respawn backoff expires: cancel() must clear backoffTimer so no respawn fork runs after release!
+    const abortReason = new DOMException('bystander cancelled', 'AbortError');
+    ac.abort(abortReason);
+    await expect(p2).rejects.toBe(abortReason);
+    await singlePool.dispose();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(children).toHaveLength(1);
+  });
 });
