@@ -15,6 +15,7 @@ import * as path from 'node:path';
 import { sha256Hex } from '../../core/utils/sha256.js';
 import { retryLostCreate } from '../../cognition/memory/retrieval/store/migrations/lost-create.js';
 import { UsageLedger } from '../../core/utils/usage/UsageLedger.js';
+import type { ImageProviderUsage } from '../../io/media/images/IImageProvider.js';
 
 export interface AgentOSUsageLedgerOptions {
   /** Shared SQL usage ledger. */
@@ -31,6 +32,10 @@ export interface AgentOSUsageLedgerOptions {
   source?: string;
 }
 
+/** How many images, videos and audio clips a call returned: whole numbers, zero or more. */
+export type AgentOSUsageMediaCounts = { images?: number; videos?: number; audioClips?: number };
+type MediaCounts = AgentOSUsageMediaCounts;
+
 export interface AgentOSUsageEvent {
   recordedAt: string;
   sessionId: string;
@@ -44,6 +49,8 @@ export interface AgentOSUsageEvent {
   completionTokens: number;
   totalTokens: number;
   costUSD?: number;
+  /** Media returned by this call. */
+  media?: MediaCounts;
 }
 
 export interface AgentOSUsageAggregate {
@@ -54,6 +61,8 @@ export interface AgentOSUsageAggregate {
   totalTokens: number;
   costUSD: number;
   calls: number;
+  /** Media totals for the calls that recorded counts. */
+  media?: MediaCounts;
 }
 
 export interface AgentOSUsageRecordInput {
@@ -66,6 +75,8 @@ export interface AgentOSUsageRecordInput {
     completionTokens?: number;
     totalTokens?: number;
     costUSD?: number;
+    /** Media returned by this call. */
+    media?: MediaCounts;
   };
   options?: AgentOSUsageLedgerOptions;
 }
@@ -116,7 +127,8 @@ export class SqlUsageLedger {
     await this.open();
     const predicates: string[] = [];
     const params: string[] = [];
-    if (scope.sessionId) {
+    // An empty id is a session of its own, never every session.
+    if (scope.sessionId !== undefined) {
       predicates.push('session_id = ?');
       params.push(scope.sessionId);
     }
@@ -142,9 +154,33 @@ export class SqlUsageLedger {
 /** The optional fields of a usage event that hold text: present, each is a string. */
 const OPTIONAL_TEXT_FIELDS = ['personaId', 'providerId', 'modelId', 'userId', 'tenantId', 'source'] as const;
 
+const MEDIA_KINDS = ['images', 'videos', 'audioClips'] as const;
+
 /**
- * Decodes one stored usage event: its session and time as strings, its token counts and any cost as finite numbers,
- * and each optional text field absent or a string. Anything else is not a usage event and answers undefined.
+ * The counts of a `media` value that are whole numbers, zero or more, or undefined when it holds none. Anything else
+ * in it is left out, so a bad count never costs a row its tokens and cost.
+ */
+function mediaCounts(media: unknown): MediaCounts | undefined {
+  if (media === null || typeof media !== 'object' || Array.isArray(media)) return undefined;
+  const counts: MediaCounts = {};
+  for (const kind of MEDIA_KINDS) {
+    const count = (media as Record<string, unknown>)[kind];
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) counts[kind] = count;
+  }
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
+
+/** `event` with its media counts checked: a `media` that holds no count is left off. */
+function withCheckedMedia(event: AgentOSUsageEvent): AgentOSUsageEvent {
+  if (event.media === undefined) return event;
+  const { media: _unchecked, ...rest } = event;
+  const media = mediaCounts(event.media);
+  return media ? { ...rest, media } : rest;
+}
+
+/**
+ * Decodes one stored usage event. Token counts and any cost must be finite numbers. The session, time and any
+ * optional text fields must be strings. Media counts that are not whole numbers, zero or more, are left off.
  */
 function readUsageEvent(line: string): AgentOSUsageEvent | undefined {
   try {
@@ -153,7 +189,7 @@ function readUsageEvent(line: string): AgentOSUsageEvent | undefined {
     if (OPTIONAL_TEXT_FIELDS.some((field) => event[field] !== undefined && typeof event[field] !== 'string')) return undefined;
     if (![event.promptTokens, event.completionTokens, event.totalTokens].every(Number.isFinite)) return undefined;
     if (event.costUSD !== undefined && !Number.isFinite(event.costUSD)) return undefined;
-    return event;
+    return withCheckedMedia(event);
   } catch {
     return undefined;
   }
@@ -199,6 +235,17 @@ export function getDefaultAgentOSUsageLedgerPath(): string {
   return path.join(os.homedir(), DEFAULT_LEDGER_DIR, DEFAULT_LEDGER_FILE);
 }
 
+/** Pairs the returned image count with any tokens and cost the provider reported. */
+export function imageUsageForLedger(images: number, usage?: ImageProviderUsage): AgentOSUsageRecordInput['usage'] {
+  return {
+    media: { images },
+    promptTokens: usage?.promptTokens,
+    completionTokens: usage?.completionTokens,
+    totalTokens: usage?.totalTokens,
+    costUSD: usage?.totalCostUSD,
+  };
+}
+
 function hasMeaningfulUsage(usage?: AgentOSUsageRecordInput['usage']): boolean {
   if (!usage) return false;
   return [
@@ -206,12 +253,21 @@ function hasMeaningfulUsage(usage?: AgentOSUsageRecordInput['usage']): boolean {
     usage.completionTokens,
     usage.totalTokens,
     usage.costUSD,
+    ...Object.values(mediaCounts(usage.media) ?? {}),
   ].some((value) => typeof value === 'number' && Number.isFinite(value) && value > 0);
 }
 
 function toAggregate(events: AgentOSUsageEvent[], requestedSessionId?: string, requestedPersonaId?: string): AgentOSUsageAggregate {
   const ledger = new UsageLedger();
+  let media: MediaCounts | undefined;
   for (const event of events) {
+    if (event.media) {
+      media ??= {};
+      for (const kind of MEDIA_KINDS) {
+        const count = event.media[kind];
+        if (count !== undefined) media[kind] = (media[kind] ?? 0) + count;
+      }
+    }
     ledger.ingestUsage(
       {
         sessionId: event.sessionId,
@@ -234,7 +290,7 @@ function toAggregate(events: AgentOSUsageEvent[], requestedSessionId?: string, r
     ? ledger.getSummariesBySession(requestedSessionId)
     : ledger.listAllSummaries();
 
-  return summaries.reduce<AgentOSUsageAggregate>(
+  const aggregate = summaries.reduce<AgentOSUsageAggregate>(
     (aggregate, summary) => ({
       sessionId: requestedSessionId,
       personaId: requestedPersonaId,
@@ -254,6 +310,8 @@ function toAggregate(events: AgentOSUsageEvent[], requestedSessionId?: string, r
       calls: 0,
     },
   );
+  if (media) aggregate.media = media;
+  return aggregate;
 }
 
 export function resolveAgentOSUsageLedgerPath(options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path'>): string | undefined {
@@ -272,6 +330,11 @@ export function resolveAgentOSUsageLedgerPath(options?: Pick<AgentOSUsageLedgerO
   }
 
   return undefined;
+}
+
+/** Returns whether calls use a SQL ledger or a file ledger, including one set by the environment. */
+export function usageLedgerInEffect(options?: Pick<AgentOSUsageLedgerOptions, 'ledger' | 'enabled' | 'path'>): boolean {
+  return Boolean(options?.ledger || resolveAgentOSUsageLedgerPath(options));
 }
 
 export async function readRecordedAgentOSUsageEvents(options?: ReadAgentOSUsageOptions): Promise<AgentOSUsageEvent[]> {
@@ -295,7 +358,8 @@ export async function readRecordedAgentOSUsageEvents(options?: ReadAgentOSUsageO
     .filter(Boolean)
     .map((line) => {
       try {
-        return JSON.parse(line) as AgentOSUsageEvent;
+        const event = JSON.parse(line) as AgentOSUsageEvent | null;
+        return event && typeof event === 'object' ? withCheckedMedia(event) : undefined;
       } catch {
         return undefined;
       }
@@ -323,6 +387,7 @@ export async function recordAgentOSUsage(input: AgentOSUsageRecordInput): Promis
     completionTokens: input.usage?.completionTokens ?? 0,
     totalTokens: input.usage?.totalTokens ?? 0,
     costUSD: input.usage?.costUSD,
+    media: mediaCounts(input.usage?.media),
   };
 
   if (ledger) return ledger.append(event);
@@ -339,7 +404,7 @@ export async function getRecordedAgentOSUsage(options?: ReadAgentOSUsageOptions)
   }
   const events = await readRecordedAgentOSUsageEvents(options);
   const filtered = events.filter((event) => {
-    if (options?.sessionId && event.sessionId !== options.sessionId) return false;
+    if (options?.sessionId !== undefined && event.sessionId !== options.sessionId) return false;
     if (options?.personaId && event.personaId !== options.personaId) return false;
     return true;
   });
