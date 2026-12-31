@@ -7,6 +7,7 @@ import {
   parseDataUrl,
   type ImageGenerationRequest,
   type ImageGenerationResult,
+  type ImageProviderUsage,
   type ImageEditRequest,
   type ImageStyleTransferRequest,
   type ImageVariateRequest,
@@ -91,7 +92,27 @@ type OpenAIImageResponse = {
     b64_json?: string;
     revised_prompt?: string;
   }>;
+  /**
+   * What the GPT Image models report: `ImagesResponse.Usage` in OpenAI's own client
+   * (https://github.com/openai/openai-node/blob/master/src/resources/images.ts, read 2026-12-31). The DALL-E
+   * models report none.
+   */
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+  };
 };
+
+/** Keeps the image count and each token count the response reports. */
+function imageUsage(totalImages: number, reported: OpenAIImageResponse['usage']): ImageProviderUsage {
+  const usage: ImageProviderUsage = { totalImages };
+  if (!reported) return usage;
+  if (Number.isFinite(reported.input_tokens)) usage.promptTokens = reported.input_tokens;
+  if (Number.isFinite(reported.output_tokens)) usage.completionTokens = reported.output_tokens;
+  if (Number.isFinite(reported.total_tokens)) usage.totalTokens = reported.total_tokens;
+  return usage;
+}
 
 export class OpenAIImageProvider implements IImageProvider {
   public readonly providerId = 'openai';
@@ -213,7 +234,7 @@ export class OpenAIImageProvider implements IImageProvider {
       modelId: String(body.model),
       providerId: this.providerId,
       images,
-      usage: { totalImages: images.length },
+      usage: imageUsage(images.length, json.usage),
     };
   }
 
@@ -263,7 +284,7 @@ export class OpenAIImageProvider implements IImageProvider {
     const result = await this.postEdit(formData, model, 'OpenAI image edit');
     const images = result.images.filter((image) => image.base64 || image.url);
     if (images.length === 0) throw new Error('OpenAI image edit returned no image.');
-    return { ...result, images, usage: { totalImages: images.length } };
+    return { ...result, images, usage: { ...result.usage, totalImages: images.length } };
   }
 
   /**
@@ -339,7 +360,7 @@ export class OpenAIImageProvider implements IImageProvider {
     const result = await this.postEdit(formData, model, 'OpenAI style transfer');
     const images = result.images.filter((image) => image.base64 || image.url);
     if (images.length === 0) throw new Error('OpenAI style transfer returned no image.');
-    return { ...result, images, usage: { totalImages: images.length } };
+    return { ...result, images, usage: { ...result.usage, totalImages: images.length } };
   }
 
   /** Whether the provider's base URL is not OpenAI's own. */
@@ -391,7 +412,7 @@ export class OpenAIImageProvider implements IImageProvider {
       modelId: model,
       providerId: this.providerId,
       images,
-      usage: { totalImages: images.length },
+      usage: imageUsage(images.length, json.usage),
     };
   }
 

@@ -1,15 +1,12 @@
 /**
  * @file usageAccumulator.ts
  * @description In-memory usage tally helpers used by the lightweight
- * `agent()` factory. The persisted JSONL ledger is opt-in
- * (`AgentOSUsageLedgerOptions.enabled`); these helpers let `agent.usage()`
- * and `session.usage()` return real numbers in the default case where no
- * ledger is configured.
+ * `agent()` factory. When no ledger is configured, `agent.usage()` and
+ * `session.usage()` return a copy of the corresponding tally.
  *
  * The accumulator is intentionally side-effecting: callers fold each
  * `result.usage` into a running aggregate held by closure scope so reads
- * are O(1). The public read paths in `agent.ts` merge the in-memory tally
- * with the persisted ledger so cross-process history rolls up correctly.
+ * are O(1).
  */
 import type { AgentOSUsageAggregate } from './usageLedger.js';
 
@@ -50,21 +47,4 @@ export function accumulateUsage(
   }
   if (typeof usage.costUSD === 'number') target.costUSD = (target.costUSD ?? 0) + usage.costUSD;
   target.calls += 1;
-}
-
-/**
- * Merge two aggregates field-wise into a fresh object. Used at read time to
- * combine the in-memory tally with the persisted ledger total so callers see
- * one coherent number that includes both this process and prior process runs.
- */
-export function mergeAggregates(a: AgentOSUsageAggregate, b: AgentOSUsageAggregate): AgentOSUsageAggregate {
-  return {
-    sessionId: a.sessionId ?? b.sessionId,
-    personaId: a.personaId ?? b.personaId,
-    promptTokens: a.promptTokens + b.promptTokens,
-    completionTokens: a.completionTokens + b.completionTokens,
-    totalTokens: a.totalTokens + b.totalTokens,
-    costUSD: (a.costUSD ?? 0) + (b.costUSD ?? 0),
-    calls: a.calls + b.calls,
-  };
 }

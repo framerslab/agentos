@@ -378,7 +378,7 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
         providerOptions: opts.providerOptions,
       });
 
-      metricUsage = result.usage;
+      metricUsage = result.usage ?? { totalAudioClips: result.audio.length };
       metricModelId = result.modelId;
       span?.setAttribute('agentos.api.audio_clips_count', result.audio.length);
 
@@ -409,9 +409,9 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
       await recordAgentOSUsage({
         providerId: metricProviderId,
         modelId: metricModelId,
-        usage: metricUsage
+        usage: metricStatus === 'ok' && metricUsage
           ? {
-              totalTokens: metricUsage.totalAudioClips,
+              media: { audioClips: metricUsage.totalAudioClips },
               costUSD: metricUsage.totalCostUSD,
             }
           : undefined,

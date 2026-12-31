@@ -379,7 +379,7 @@ export async function generateSFX(opts: GenerateSFXOptions): Promise<GenerateSFX
         providerOptions: opts.providerOptions,
       });
 
-      metricUsage = result.usage;
+      metricUsage = result.usage ?? { totalAudioClips: result.audio.length };
       metricModelId = result.modelId;
       span?.setAttribute('agentos.api.audio_clips_count', result.audio.length);
 
@@ -410,9 +410,9 @@ export async function generateSFX(opts: GenerateSFXOptions): Promise<GenerateSFX
       await recordAgentOSUsage({
         providerId: metricProviderId,
         modelId: metricModelId,
-        usage: metricUsage
+        usage: metricStatus === 'ok' && metricUsage
           ? {
-              totalTokens: metricUsage.totalAudioClips,
+              media: { audioClips: metricUsage.totalAudioClips },
               costUSD: metricUsage.totalCostUSD,
             }
           : undefined,
