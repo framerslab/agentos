@@ -138,11 +138,21 @@ describe('createAgentOSConfig provider defaults', () => {
     for (const name of ['OPENAI_API_KEY', 'OPENROUTER_API_KEY']) vi.stubEnv(name, '');
     vi.stubEnv(keyVar, 'test-key');
     vi.stubEnv(urlVar, url);
+    if (providerId === 'requesty') {
+      vi.mocked(fetch).mockImplementation(async () => Response.json({ data: [] }));
+    }
 
     const config = await createAgentOSConfig();
     await manager.initialize(config.modelProviderManagerConfig);
 
     expect(manager.getProvider(providerId)?.isInitialized).toBe(true);
+    if (providerId === 'requesty') {
+      expect(fetch).toHaveBeenCalledWith(`${sentTo}/models`, expect.objectContaining({
+        method: 'GET', headers: expect.objectContaining({ Authorization: 'Bearer test-key' }),
+      }));
+      expect(vi.mocked(fetch).mock.calls.every(([input]) => input === `${sentTo}/models`)).toBe(true);
+      return;
+    }
     // Ollama, which the factory always configures, is asked on localhost beside it.
     const asked = requests.map((request) => axios.getUri(request)).filter((url) => !url.startsWith('http://localhost:11434'));
     expect(asked.length).toBeGreaterThan(0);

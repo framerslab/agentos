@@ -305,6 +305,41 @@ it('masks a key split by the Requesty stream error body limit', async () => {
   }
 });
 
+it.each([false, true])('adds the charges of Requesty sends before success with stream=%s', async stream => {
+  const provider = new RequestyProvider();
+  const route = 'POST /chat/completions';
+  const usage = { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4, cost: 0.02 };
+  stub.queue(route, { status: 429, json: { error: { message: 'busy' }, usage: { cost: 0.01 } } });
+  if (stream) {
+    // The first send hops, the next one retries and the stream corrects its own price.
+    stub.queue(route,
+      { status: 503, json: { error: { message: 'unavailable' }, usage: { cost: 0.03 } } },
+      { sse: [...chatWire.stream.sse.slice(0, -1), { choices: [], usage: { ...usage, cost: 0 } },
+        { error: { message: 'late' }, usage }, '[DONE]'] },
+    );
+  } else {
+    stub.queue(route, { json: { ...chatWire.whole.json, usage } });
+  }
+  try {
+    const apiKey = stream ? 'fixture-a,fixture-b' : 'fixture-a';
+    await provider.initialize({ baseURL: stub.origin, apiKey, keyPool: { strategy: 'ordered' } });
+    const onAttempt = vi.fn();
+    const options = { maxAttempts: 2, onAttempt };
+    if (stream) {
+      const chunks = [];
+      for await (const chunk of provider.generateCompletionStream(model, messages, options)) chunks.push(chunk);
+      expect(chunks.at(-1)?.usage?.costUSD).toBeCloseTo(0.06, 8);
+    } else {
+      const answer = await provider.generateCompletion(model, messages, options);
+      expect(answer.usage?.costUSD).toBeCloseTo(0.03, 8);
+    }
+    expect(onAttempt.mock.calls.map(([outcome]) => outcome.status)).toEqual([stream ? 503 : 429, 200]);
+    expect(onAttempt.mock.calls[0][0].usage).toEqual({ cost: stream ? 0.03 : 0.01 });
+  } finally {
+    await provider.shutdown();
+  }
+});
+
 it('keeps Requesty headers and the operation id across a retry, and sends only standard tool calls', async () => {
   vi.stubEnv('AGENTOS_OPERATION_ID_HEADER', 'X-Operation-Id');
   const provider = new RequestyProvider();

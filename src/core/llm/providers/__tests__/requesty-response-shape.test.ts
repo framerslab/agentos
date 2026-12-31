@@ -13,6 +13,9 @@
  * flags (https://docs.requesty.ai/api-reference/endpoint/models-list).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import pino from 'pino';
+import { isTimeoutError } from '../../../../api/generateText.js';
+import { resetLoggerFactory, setLogger } from '../../../logging/loggerFactory.js';
 import type { ModelCompletionOptions } from '../IProvider.js';
 import { customModelParamsAsSent } from '../openrouter-only-params.js';
 import { RequestyProvider } from '../implementations/RequestyProvider.js';
@@ -20,7 +23,23 @@ import { RequestyProvider } from '../implementations/RequestyProvider.js';
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  resetLoggerFactory();
 });
+
+/** Fetch has received headers. Its signal ends the body while the reader waits for more bytes. */
+function stalledBody(signal: AbortSignal, status: number): Response {
+  return new Response(new ReadableStream<Uint8Array>({
+    /** A fetch abort also stops a pending body read. */
+    start(controller) {
+      signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+    },
+  }), { status });
+}
+
+/** The events a gateway sends before the end marker. */
+function streamAnswer(...events: unknown[]): Response {
+  return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
+}
 
 async function mountProvider(models: Record<string, unknown>[]) {
   const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: models }));
@@ -162,13 +181,65 @@ describe('RequestyProvider requests', () => {
     await failure;
   });
 
+  it.each([
+    { listing: true, status: 200, apiKeyOverride: undefined },
+    { listing: false, status: 200, apiKeyOverride: undefined },
+    { listing: false, status: 503, apiKeyOverride: undefined },
+    { listing: false, status: 503, apiKeyOverride: 'test-override' },
+  ])('bounds a stalled $status body for listing=$listing and override=$apiKeyOverride', async ({ listing, status, apiKeyOverride }) => {
+    vi.useFakeTimers();
+    const provider = new RequestyProvider();
+    const request = vi.fn<typeof fetch>(async (_url, init) => stalledBody(init!.signal!, status));
+    vi.stubGlobal('fetch', request);
+    if (!listing) request.mockResolvedValueOnce(Response.json({ data: [CHAT_MODEL] }));
+    const ready = provider.initialize({ apiKey: 'sk-test', requestTimeout: 123 });
+    const call = listing ? ready : ready.then(() => provider.generateCompletion(CHAT_MODEL.id, MESSAGES, {
+      maxAttempts: 1, requestTimeout: 45, apiKeyOverride,
+    }));
+    const result = call.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(listing ? 4000 : 45);
+    expect(request.mock.calls.at(-1)![1]?.signal?.aborted).toBe(true);
+    expect(await result).toMatchObject({ code: 'REQUEST_TIMEOUT' });
+  });
+
+  it.each([false, true])('reports an idle stream as a timeout with earlier text=%s', async afterText => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const logged: Record<string, unknown>[] = [];
+    setLogger(pino({ level: 'warn', base: undefined }, {
+      /** Keep the structured event so the test can check its level and error code. */
+      write(line: string) { logged.push(JSON.parse(line)); },
+    }));
+    vi.useFakeTimers();
+    request.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+      /** Leave the stream open while the provider waits for the next event. */
+      start(controller) {
+        if (afterText) controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+      },
+    })));
+    const stream = provider.generateCompletionStream(CHAT_MODEL.id, MESSAGES, { requestTimeout: 37 });
+    if (afterText) expect((await stream.next()).value).toMatchObject({ responseTextDelta: 'hi' });
+    const result = stream.next().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(37);
+    const end = await result;
+    if (afterText) expect(end).toMatchObject({ done: false, value: { isFinal: true } });
+    const failure = afterText ? (end as { value: { error: unknown } }).value.error : end;
+    expect(failure).toMatchObject({ code: 'REQUEST_TIMEOUT' });
+    expect(isTimeoutError(failure)).toBe(true);
+    expect(logged.filter(line => line.event === 'llm.stream_failed')).toEqual([
+      expect.objectContaining({ provider: 'requesty', code: 'REQUEST_TIMEOUT', level: 40 }),
+    ]);
+  });
+
   it('reports a lost connection and sends the request again', async () => {
     const { provider, request } = await mountProvider([CHAT_MODEL]);
+    vi.useFakeTimers();
     const onAttempt = vi.fn();
     request.mockRejectedValueOnce(new TypeError('fetch failed')).mockResolvedValueOnce(Response.json({
       choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
     }));
-    const answer = await provider.generateCompletion(CHAT_MODEL.id, MESSAGES, { maxAttempts: 2, onAttempt });
+    const pending = provider.generateCompletion(CHAT_MODEL.id, MESSAGES, { maxAttempts: 2, onAttempt });
+    await vi.advanceTimersByTimeAsync(1000);
+    const answer = await pending;
     expect(answer).toMatchObject({ modelId: CHAT_MODEL.id, modelIdSource: 'requested' });
     expect(onAttempt.mock.calls).toEqual([
       [{ attempt: 1, status: null, ok: false }], [{ attempt: 2, status: 200, ok: true }],
@@ -241,13 +312,62 @@ describe('RequestyProvider requests', () => {
     expect(params.provider.order).toEqual(['Groq']);
   });
 
-  it('applies the chat rules to the final model, tools and format without changing the reserved cap', async () => {
-    expect(await bodyOf(CHAT_MODEL.id, { ...CONTROLS, effort: 'low', customModelParams: {
-      model: 'openai/gpt-6.2-sol', max_completion_tokens: 99, temperature: 0.7, tools: [TOOL],
-      reasoning_effort: 'high', response_format: { type: 'json_schema' },
-    } }, true)).toEqual({
+  it('keeps custom effort, schema and completion tokens over the typed options', async () => {
+    const custom = {
+      max_completion_tokens: 99, reasoning_effort: 'none',
+      response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: { type: 'object' } } },
+    };
+    expect(await bodyOf(CHAT_MODEL.id, {
+      ...CONTROLS, effort: 'low', responseFormat: { type: 'json_object' },
+      customModelParams: { model: 'openai/gpt-6.2-sol', temperature: 0.7, tools: [TOOL], ...custom },
+    }, true)).toEqual({
       model: 'openai/gpt-6.2-sol', messages: MESSAGES, stream: true,
-      stream_options: { include_usage: true }, max_tokens: 4096, tools: [TOOL],
+      stream_options: { include_usage: true }, max_tokens: 4096, tools: [TOOL], ...custom,
+    });
+    expect(await bodyOf('anthropic/claude-haiku-5-5', { customModelParams: { reasoning_effort: 'high' } }, false))
+      .toHaveProperty('reasoning_effort', 'high');
+    expect(customModelParamsAsSent('requesty', custom)).toEqual({ params: custom, atRoot: true });
+  });
+
+  it.each([false, true])('uses the finish message once with earlier text=%s', async afterText => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const first = { choices: [{ index: 0, delta: afterText ? { content: 'answer' } : { role: 'assistant' } }] };
+    const end = { choices: [{ index: 0, message: { content: 'answer' }, finish_reason: 'stop' }] };
+    request.mockResolvedValueOnce(streamAnswer(first, end));
+    const chunks = [];
+    for await (const chunk of provider.generateCompletionStream(CHAT_MODEL.id, MESSAGES, {})) chunks.push(chunk);
+    expect(chunks.map(chunk => chunk.responseTextDelta).join('')).toBe('answer');
+    expect(chunks.at(-1)?.choices[0].message.content).toBe(afterText ? null : 'answer');
+  });
+
+  it('keeps an empty argument string on the assembled tool call', async () => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const call = { id: 'c', type: 'function', function: { name: 'look_up', arguments: '' } };
+    request.mockResolvedValueOnce(streamAnswer(
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] } }] },
+      { choices: [{ index: 0, finish_reason: 'tool_calls' }] },
+    ));
+    const chunks = [];
+    for await (const chunk of provider.generateCompletionStream(CHAT_MODEL.id, MESSAGES, { tools: [TOOL] })) chunks.push(chunk);
+    expect(chunks.at(-1)?.choices[0].message.tool_calls).toEqual([call]);
+  });
+
+  it.each([false, true])('keeps the finished answer and the latest cost on a trailing error=%s', async error => {
+    const { provider, request } = await mountProvider([CHAT_MODEL]);
+    const finish = { choices: [{ index: 0, delta: { content: 'yes' }, finish_reason: 'stop' }] };
+    const usage = { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 };
+    request.mockResolvedValueOnce(streamAnswer(
+      { ...finish, usage },
+      { choices: [], usage: { ...usage, cost: 0.01 } },
+      { ...(error ? { error: { message: 'late' } } : { choices: [] }), usage: { cost: 0.02 } },
+    ));
+    const chunks = [];
+    for await (const chunk of provider.generateCompletionStream(CHAT_MODEL.id, MESSAGES, {})) chunks.push(chunk);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].error).toBeUndefined();
+    expect(chunks[0]).toMatchObject({
+      isFinal: true, responseTextDelta: 'yes', choices: [{ finishReason: 'stop' }],
+      usage: { totalTokens: 5, costUSD: 0.02 },
     });
   });
 

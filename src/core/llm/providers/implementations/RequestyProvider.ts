@@ -27,7 +27,7 @@ import { isOpenAIReasoningModel, openAIReasoningRoom, requestHasFunctionTools } 
 import { operationIdHeaderNamed, resolveOperationIdHeader } from './operation-id.js';
 import { cheapestPricedChatModel } from './billing-probe-model.js';
 import { maskCutSecretTail, parseErrorBody, readErrorStream } from '../stream-error-body.js';
-import { baseUrlCredentials, maskStrings, redactUrlSecrets } from '../url-secrets.js';
+import { maskStrings } from '../url-secrets.js';
 
 /** Requesty's default endpoint for Chat Completions, models and embeddings. */
 export const REQUESTY_DEFAULT_BASE_URL = 'https://router.requesty.ai/v1';
@@ -138,6 +138,8 @@ export class RequestyProvider extends OpenAIProvider {
   protected override readonly chatCompletionsOnly = true;
   protected override readonly costInUsage = true;
   protected override readonly trackConfiguredKeys = true;
+  // The first catalog request already needs the separate whole-body deadline.
+  protected override streamRequestTimeout = 180_000;
 
   /** Use Requesty's endpoint, application headers and pool strategy. */
   public override async initialize(config: RequestyProviderConfig): Promise<void> {
@@ -216,7 +218,7 @@ export class RequestyProvider extends OpenAIProvider {
     };
   }
 
-  /** Requesty accepts max_tokens on every model and only supports JSON object mode. */
+  /** The typed options send max_tokens and JSON object mode. A host can supply a model's own format. */
   protected override buildChatCompletionPayload(
     modelId: string,
     messages: ChatMessage[],
@@ -232,14 +234,13 @@ export class RequestyProvider extends OpenAIProvider {
     if (options.topP !== undefined) payload.top_p = options.topP;
     if (options.presencePenalty !== undefined) payload.presence_penalty = options.presencePenalty;
     if (options.frequencyPenalty !== undefined) payload.frequency_penalty = options.frequencyPenalty;
-    if (isEffortLevel(effort)) payload.reasoning_effort = effort;
+    const family = this.modelFamilyId(modelId);
+    const reasoning = isOpenAIReasoningModel(family);
+    if (reasoning && isEffortLevel(effort) && !requestHasFunctionTools(tools)) payload.reasoning_effort = effort;
     Object.assign(payload, customModelParamsAsSent(this.providerId, customModelParams).params);
     if (typeof payload.max_tokens !== 'number') payload.max_tokens = options.maxTokens;
 
-    // Check the final tools and model, including overrides. Requesty accepts the named effort as given.
-    const family = this.modelFamilyId(modelId);
-    const reasoning = isOpenAIReasoningModel(family);
-    if (!reasoning || requestHasFunctionTools(payload.tools)) delete payload.reasoning_effort;
+    // The model's sampling limits depend on the effort that will actually be sent.
     if (openAiRejectsStop(family)) {
       for (const key of ['temperature', 'top_p', 'stop', 'presence_penalty', 'frequency_penalty']) delete payload[key];
     } else if (reasoning && payload.reasoning_effort !== undefined && payload.reasoning_effort !== 'none') {
@@ -252,9 +253,7 @@ export class RequestyProvider extends OpenAIProvider {
   /** Keep malformed gateway answers out of the mappers and mask credentials echoed in an HTTP error. */
   protected override async readJsonResponse(response: Response, endpoint: string, apiKey: string, streamed = false): Promise<unknown> {
     if (!response.ok) {
-      const { baseURL, apiKey: configured } = this.config;
-      const keys = [apiKey, configured, ...configured.split(',').map(key => key.trim()), baseUrlCredentials(baseURL) ?? ''];
-      const mask = (text: string) => redactUrlSecrets(text, baseURL, keys);
+      const { keys, mask } = this.errorMask(apiKey);
       const { text, complete } = streamed && response.body
         ? await readErrorStream(response.body)
         : { text: await response.text(), complete: true };
@@ -322,9 +321,14 @@ export class RequestyProvider extends OpenAIProvider {
           yield chunk;
           continue;
         }
-        usage = chunk.usage ?? usage;
+        // A late bill can correct just the cost without repeating the token counts.
+        if (chunk.usage) {
+          const costUSD: number | undefined = chunk.usage.costUSD ?? usage?.costUSD;
+          const counts: ModelUsage = usage && chunk.usage.totalTokens === undefined ? usage : chunk.usage;
+          usage = costUSD === undefined ? counts : { ...counts, costUSD };
+        }
         if (chunk.error || chunk.choices.length || !final) final = chunk;
-        if (chunk.error || (final.choices.length && !chunk.choices.length)) break;
+        if (chunk.error) break;
       }
     } catch (error) {
       // Before the first chunk streamText can fall back on a thrown error. Once a chunk has gone out,

@@ -13,6 +13,7 @@ import { RequestyProvider } from '../implementations/RequestyProvider.js';
 import { OpenAIProviderError } from '../errors/OpenAIProviderError.js';
 import { InMemoryKeyPoolStateStore } from '../../../providers/KeyPoolStateStore.js';
 import { keyFingerprint } from '../../../providers/ApiKeyPool.js';
+import { LLMProviderHealthRegistry, classifyErrorStatus } from '../../../safety/LLMProviderHealthRegistry.js';
 
 const request = vi.fn<typeof fetch>();
 
@@ -82,6 +83,72 @@ describe('RequestyProvider key failover', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('checks health once within ten seconds without changing the standing of any key', async () => {
+    vi.useFakeTimers();
+    const { provider } = await mountProvider('key_alpha_0001,key_beta_0002');
+    const pool = (provider as unknown as { keyPool: PoolView }).keyPool;
+    const before = pool.snapshot();
+    request.mockResolvedValueOnce(fetchAnswer(403, badToken)).mockResolvedValue(fetchAnswer(200, { data: [] }));
+    expect((await provider.checkHealth()).isHealthy).toBe(false);
+    expect(bearers()).toEqual(['Bearer key_alpha_0001']);
+    expect(pool.snapshot()).toEqual(before);
+
+    request.mockImplementationOnce((_url, init) => new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true });
+    }));
+    const health = provider.checkHealth();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(request.mock.calls[1][1]?.signal?.aborted).toBe(true);
+    expect(await health).toMatchObject({ isHealthy: false, details: { error: { code: 'REQUEST_TIMEOUT' } } });
+    expect(request).toHaveBeenCalledTimes(2);
+    await provider.shutdown();
+
+    const single = (await mountProvider('key_alpha_0001')).provider;
+    request.mockResolvedValueOnce(fetchAnswer(402, balanceExhausted));
+    await expect(ask(single)).rejects.toMatchObject({ httpStatus: 402 });
+    request.mockResolvedValueOnce(fetchAnswer(200, { data: [] }));
+    expect((await single.checkHealth()).isHealthy).toBe(true);
+    expect((single as unknown as { keyPool: PoolView }).keyPool.snapshot()[0]).toMatchObject({
+      status: 'failed', kind: 'billing',
+    });
+    await single.shutdown();
+  });
+
+  it('uses the HTTP status for provider health when the message names a different status', async () => {
+    const { provider } = await mountProvider('key_alpha_0001');
+    request.mockResolvedValueOnce(fetchAnswer(400, { error: { message: '[401] upstream rejected model' } }));
+    const failure = await ask(provider).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'API_CLIENT_ERROR', httpStatus: 400 });
+    expect(classifyErrorStatus(failure)).toBe(400);
+    const health = new LLMProviderHealthRegistry();
+    health.recordFailure('requesty', failure);
+    expect(health.isOpen('requesty')).toBe(false);
+  });
+
+  it.each([false, true])('masks credentials in an error event with earlier text=%s', async afterText => {
+    const { provider } = await mountProvider('key_alpha_0001,key_beta_0002');
+    request.mockImplementationOnce(async (_url, init) => {
+      const authorization = new Headers(init?.headers).get('Authorization');
+      const event = { error: { message: 'Failed for key_beta_0002', metadata: { authorization } } };
+      const first = afterText ? `data: ${JSON.stringify(contentChunk)}\n\n` : '';
+      return new Response(`${first}data: ${JSON.stringify(event)}\n\n`);
+    });
+    const stream = provider.generateCompletionStream(CHAT_MODEL.id, [{ role: 'user', content: 'hi' }], {
+      apiKeyOverride: 'test-override',
+    });
+    const masked = { message: 'Failed for [redacted]', metadata: { authorization: 'Bearer [redacted]' } };
+    if (afterText) {
+      expect((await stream.next()).value).toMatchObject({ responseTextDelta: 'hello' });
+      expect((await stream.next()).value).toMatchObject({
+        isFinal: true, error: { message: masked.message, details: masked },
+      });
+    } else {
+      await expect(stream.next()).rejects.toMatchObject({ message: masked.message, details: { error: masked } });
+    }
+    await provider.shutdown();
   });
 
   it('moves from a rejected key to the next usable one inside the request, and records the success', async () => {
