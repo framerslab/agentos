@@ -26,6 +26,23 @@ function visiblePartition(partition: unknown): Record<string, unknown> | undefin
 }
 
 /**
+ * The run as one JSON object for an approval judge: `input`, `results` and `notes`, each left out when it holds
+ * nothing. Inside one object a text input cannot pass for a results section. An empty run gives an empty string. A
+ * value JSON cannot write (a BigInt, a cycle) throws, so a judge never decides on a run it was not shown.
+ */
+export function renderRunForJudge(state: Partial<GraphState>): string {
+  const { input } = state;
+  const results = visiblePartition(state.artifacts);
+  const notes = visiblePartition(state.scratch);
+  const run = {
+    ...(input === undefined || input === null || (typeof input === 'string' && !input.trim()) ? {} : { input }),
+    ...(results ? { results } : {}),
+    ...(notes ? { notes } : {}),
+  };
+  return Object.keys(run).length > 0 ? JSON.stringify(run, null, 2) : '';
+}
+
+/**
  * A default `gmi` node receives the input, results and notes with each section
  * cut at 16,000 characters. When all three are empty it receives `Begin.`.
  */

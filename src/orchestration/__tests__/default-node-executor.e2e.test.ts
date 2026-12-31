@@ -312,11 +312,16 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     const prompt = textOf(openai.seen[1].messages, 'user');
     expect(prompt).toContain('Approve the draft (yes/no).\n\nWhat the run holds so far:');
     expect(prompt).toContain('"topic": "Service updates"');
+    expect(JSON.parse(prompt.split('What the run holds so far:\n')[1]).input).toEqual({ topic: 'Service updates' });
     expect(prompt).toContain(marker);
     expect(artifacts).toMatchObject({ review: { ...decision, decidedBy: 'llm-judge' } });
   });
 
   it('interrupts for a person when the judge fails', async () => {
+    // No other provider's key, so the call has nowhere else to go.
+    for (const name of ['ANTHROPIC', 'OPENROUTER', 'GEMINI', 'GOOGLE', 'GROQ', 'MISTRAL', 'TOGETHER', 'XAI']) {
+      vi.stubEnv(`${name}_API_KEY`, '');
+    }
     const openai = script('openai', oneProviderKey(), {
       whole: true,
       replies: [reply.text('A draft.'), new Error('503 Service unavailable')],

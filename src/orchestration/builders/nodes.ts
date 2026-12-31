@@ -93,8 +93,8 @@ export function humanNode(config: {
   /** Auto-reject without human input. */
   autoReject?: boolean | string;
   /**
-   * Sends the question and the run's full input, results and notes to the judge's provider.
-   * Results and notes omit top-level keys starting with `_`. If the judge cannot decide,
+   * Sends the question and the run's full input, results and notes to the judge's provider, or to
+   * a fallback provider when that one fails. Results and notes omit top-level keys starting with `_`. If the judge cannot decide,
    * the node suspends for a person.
    */
   judge?: JudgeNodeConfig;

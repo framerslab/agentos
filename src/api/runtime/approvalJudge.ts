@@ -9,13 +9,15 @@ type JudgeRequest = {
   threshold: number;
 } & Pick<GenerateTextOptions, 'apiKey' | 'baseUrl'>;
 
+/** A judge's answer as it wrote it: every field is kept, so a check after the approval reads the whole of it. */
+type JudgeDecision = { approved: boolean; confidence: number; reasoning?: unknown; [field: string]: unknown };
+
 /**
  * Asks the selected judge and returns null if the call fails or its answer is not a decision at the required
- * confidence: a boolean `approved` and a number `confidence`. `reasoning` is kept when the judge gave it as text.
+ * confidence: a boolean `approved` and a number `confidence` that is at least `threshold`. A threshold that is not a
+ * number passes nothing.
  */
-export async function askApprovalJudge(
-  request: JudgeRequest,
-): Promise<{ approved: boolean; confidence: number; reasoning?: string } | null> {
+export async function askApprovalJudge(request: JudgeRequest): Promise<JudgeDecision | null> {
   try {
     const { judge, system, prompt, threshold, ...route } = request;
     const { generateText } = await import('../generateText.js');
@@ -32,11 +34,8 @@ export async function askApprovalJudge(
     const json = bracedText(result.text);
     if (!json) return null;
     const decision = JSON.parse(json);
-    if (typeof decision.approved !== 'boolean' || typeof decision.confidence !== 'number' || decision.confidence < threshold) {
-      return null;
-    }
-    const { approved, confidence, reasoning } = decision;
-    return { approved, confidence, ...(typeof reasoning === 'string' ? { reasoning } : {}) };
+    const decided = typeof decision?.approved === 'boolean' && typeof decision.confidence === 'number';
+    return decided && decision.confidence >= threshold ? decision : null;
   } catch {
     return null;
   }

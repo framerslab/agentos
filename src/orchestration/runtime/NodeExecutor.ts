@@ -24,7 +24,7 @@ import type {
 } from '../events/GraphEvent.js';
 import type { LoopController, LoopChunk, LoopOutput } from './LoopController.js';
 import type { VoiceNodeExecutor } from './VoiceNodeExecutor.js';
-import { renderGraphText } from './graphText.js';
+import { renderRunForJudge } from './graphText.js';
 import { safeEvaluateExpression } from './safeExpressionEvaluator.js';
 
 // ---------------------------------------------------------------------------
@@ -594,7 +594,7 @@ export class NodeExecutor {
             config.prompt,
             '',
             'What the run holds so far:',
-            renderGraphText(state, Infinity) || 'The run holds no input, results or notes.',
+            renderRunForJudge(state) || 'The run holds no input, results or notes.',
           ].join('\n'),
           threshold: config.judge.confidenceThreshold ?? 0.7,
         });
@@ -610,7 +610,7 @@ export class NodeExecutor {
           };
         }
       } catch {
-        // Ask a person if rendering the run or checking the approval failed.
+        // A run that JSON cannot write, or an approval check that throws, goes to a person.
       }
     }
 

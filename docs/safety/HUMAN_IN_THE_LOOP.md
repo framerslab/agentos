@@ -216,7 +216,7 @@ The approver is asked before the evidence is checked: the gate runs before the t
 
 A human node suspends a graph run until the host resumes it. `workflow()` lowers `step('id', { human: { prompt } })` to `humanNode({ prompt, timeout })`: the step takes a prompt and the step's `timeout`, and nothing else, so it always suspends. The resolution modes below are options of [`humanNode()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/nodes.ts), which an [`AgentGraph`](../architecture/AGENT_GRAPH.md) takes as a node.
 
-If a judge takes longer than `timeout` milliseconds, `onTimeout` decides whether to accept, reject or fail the step (the default). A step that needs a person suspends at once. Neither `timeout` nor `onTimeout` applies while the run is suspended.
+If the step takes longer than `timeout` milliseconds, the judge's call and the check after an approval together, `onTimeout` decides whether to accept, reject or fail the step (the default). A step that needs a person suspends at once. Neither `timeout` nor `onTimeout` applies while the run is suspended.
 
 ```typescript
 import { humanNode } from '@framers/agentos/orchestration';
@@ -237,10 +237,10 @@ Resolution modes, checked in this order:
 |---|---|
 | `autoAccept: true` | Resolve at once as approved. Use in tests. |
 | `autoReject: true` or `'reason string'` | Resolve at once as rejected. Use for dry-run pipelines. For a dry run of the actions a tool takes, a governed tool's own `mode: 'dryRun'` runs nothing and answers the model with its configured `dryRunOutput`, not the tool's own response. |
-| `judge: { model?, provider?, criteria?, confidenceThreshold? }` | The provider selected by `judge` receives the question, criteria and the run's full input, results (`artifacts`) and notes (`scratch`). Results and notes omit top-level keys starting with `_`. The node uses the judge's `{ approved, confidence, reasoning }` at or above `confidenceThreshold` (default `0.7`). A lower score, an incomplete reply or a failed call suspends the run for a person. |
+| `judge: { model?, provider?, criteria?, confidenceThreshold? }` | The provider selected by `judge` receives the question, criteria and the run's full input, results (`artifacts`) and notes (`scratch`), as one JSON object. Results and notes omit top-level keys starting with `_`. The node uses the judge's `{ approved, confidence }`, with its `reasoning` when it gives one, at or above `confidenceThreshold` (default `0.7`). A lower score, a reply without a boolean `approved` and a number `confidence`, a failed call, or a run that JSON cannot write suspends the run for a person. |
 | (none of the above) | Suspend: the runtime saves a checkpoint and emits an `interrupt` event. |
 
-The judge's provider can differ from the one that wrote the draft. The node sends each section uncut, so long runs can cost more. If the provider refuses a request because it exceeds the model's context window, the run suspends for a person.
+The judge's provider can differ from the one that wrote the draft. The node sends each section uncut, so long runs can cost more. The call takes the route of any other model call: when the judge's provider fails or refuses the request, for a run longer than its context window too, the host's fallback providers receive the run and one of them can decide. The run suspends for a person when the whole call fails.
 
 After an automatic approval (`autoAccept`, the judge or `onTimeout: 'accept'`), the node asks the graph's `deps.guardrailEngine`, when present, to run `pii-redaction` and `code-safety`. This check reads only the question and the decision. A block turns the approval into `approved: false`. Setting `guardrailOverride: false` turns off the post-approval check. To check the run's content, put a [`guardrailNode`](../architecture/AGENT_GRAPH.md#guardrailnode) before the human node.
 

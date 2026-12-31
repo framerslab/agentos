@@ -349,7 +349,9 @@ export const hitl = {
         if (decision) {
           return {
             approved: decision.approved,
-            reason: decision.reasoning ?? (decision.approved ? 'Approved by LLM judge' : 'Rejected by LLM judge'),
+            reason: typeof decision.reasoning === 'string'
+              ? decision.reasoning
+              : decision.approved ? 'Approved by LLM judge' : 'Rejected by LLM judge',
           };
         }
       } catch {
