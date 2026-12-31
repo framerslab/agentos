@@ -55,6 +55,7 @@ export interface ExpandNeighborEligibility {
   types?: readonly MemoryType[];
   minConfidence?: number;
   after?: number;
+  before?: number;
   usableFor?: readonly TrustCapability[];
   now?: number;
   neutralMood?: boolean;
@@ -219,6 +220,9 @@ function isEligibleNeighborForSeed(
     return false;
   }
   if (eligibility.after != null && !(neighbor.createdAt >= eligibility.after)) {
+    return false;
+  }
+  if (eligibility.before != null && !(neighbor.createdAt <= eligibility.before)) {
     return false;
   }
   if (

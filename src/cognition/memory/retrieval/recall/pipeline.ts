@@ -447,6 +447,7 @@ export class RecallPipeline {
       types: effectiveOptions.types,
       minConfidence: effectiveOptions.minConfidence,
       after: effectiveOptions.timeRange?.after,
+      before: effectiveOptions.timeRange?.before,
       // Over-fetch so 1-hop GraphRAG discoveries are not crowded out by direct hits already found by denseLeg.
       limit: Math.max(denseFetchTopK, safeDenseTopK * RECALL_CONSTANTS.overFetch),
       now: denseNow,
@@ -594,6 +595,7 @@ export class RecallPipeline {
       types: denseGraphRagQuery.types,
       minConfidence: denseGraphRagQuery.minConfidence,
       after: denseGraphRagQuery.after,
+      before: denseGraphRagQuery.before,
       now: denseGraphRagQuery.now,
       usableFor: denseGraphRagQuery.usableFor,
       includeSuperseded,
@@ -653,6 +655,7 @@ export class RecallPipeline {
           types: denseGraphRagQuery.types,
           minConfidence: denseGraphRagQuery.minConfidence,
           after: denseGraphRagQuery.after,
+          before: denseGraphRagQuery.before,
           usableFor: denseGraphRagQuery.usableFor,
           now: denseNow,
           neutralMood: denseOpts.neutralMood,
@@ -679,6 +682,13 @@ export class RecallPipeline {
       (trace) => !activeGraphRagOnlyIds.has(trace.id),
     );
     await dense.completeSideEffects?.(finalDenseSelected, !rerankApplied && denseWidened);
+    expandedDense = expandedDense.filter(
+      (trace) =>
+        isLive(store, trace.id) &&
+        (includeSuperseded ||
+          !((typeof store.getTrace === 'function' ? store.getTrace(trace.id)?.supersededBy : undefined) ??
+            trace.supersededBy)),
+    );
 
     const seedRelevanceDense = buildSeedRelevanceOrder(expandedDense);
     const orderedOutputDense = applyRecallOutputOrdering(
@@ -818,6 +828,7 @@ export class RecallPipeline {
       types: effectiveOptions.types,
       minConfidence: effectiveOptions.minConfidence,
       after: effectiveOptions.timeRange?.after,
+      before: effectiveOptions.timeRange?.before,
       limit: fetch,
       now,
       includeSuperseded,
@@ -981,6 +992,7 @@ export class RecallPipeline {
       types: legQuery.types,
       minConfidence: legQuery.minConfidence,
       after: legQuery.after,
+      before: legQuery.before,
       now: legQuery.now,
       usableFor: legQuery.usableFor,
       includeSuperseded,
@@ -1078,6 +1090,7 @@ export class RecallPipeline {
           types: legQuery.types,
           minConfidence: legQuery.minConfidence,
           after: legQuery.after,
+          before: legQuery.before,
           usableFor: legQuery.usableFor,
           now,
           neutralMood: options.neutralMood,

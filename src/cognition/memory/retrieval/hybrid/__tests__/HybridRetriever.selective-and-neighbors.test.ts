@@ -20,6 +20,10 @@ import {
 } from '../../../index.js';
 import type { VectorStoreProviderConfig } from '../../../../../core/vector-store/IVectorStore.js';
 import { RecallReranker, type RecallRerankProvider } from '../../recall/rerank.js';
+import { RecallPipeline } from '../../recall/pipeline.js';
+import { isEligibleForRecall } from '../../recall/eligibility.js';
+import { scopeAndFilterSql } from '../../recall/legs/exactWords.js';
+import { admitSupplied } from '../../recall/supplied.js';
 import { KnowledgeGraph } from '../../graph/knowledge/KnowledgeGraph.js';
 import type { IEmbeddingManager } from '../../../../../core/embeddings/IEmbeddingManager.js';
 import { InMemoryVectorStore } from '../../../../rag/vector_stores/InMemoryVectorStore.js';
@@ -1721,5 +1725,250 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       (reloadedWinner?.structuredData as { exchange?: { nextTraceId?: string } })?.exchange
         ?.nextTraceId,
     ).toBe('mt_after_sup');
+
+    // 5. Three-way structuredData reconciliation preserves pending local edits while adopting concurrent durable keys, and recall enforces `timeRange.before` across seeds and neighbor expansion
+    const mergeTrace = mkScoredTrace('lnorm-3way', 0.82, 'Harbour crane maintenance schedule.', {
+      scope: 'user',
+      scopeId: 'u-3way',
+      createdAt: 9_000,
+      updatedAt: 9_000,
+      structuredData: { exchange: { episodeGroupId: 'ep-3way', chunkIndex: 0 } },
+    });
+    await store.store(mergeTrace);
+    const localCopy = store.getTrace(mergeTrace.id)!;
+    localCopy.structuredData = {
+      exchange: { episodeGroupId: 'ep-3way', chunkIndex: 0, nextTraceId: 'mt_pending_local' },
+    };
+
+    await secondStore.hydrateScope('user', 'u-3way');
+    const siblingCopy = secondStore.getTrace(mergeTrace.id)!;
+    siblingCopy.structuredData = {
+      exchange: { episodeGroupId: 'ep-3way', chunkIndex: 0 },
+      temporalAnnotations: [
+        {
+          phrase: 'yesterday',
+          startOffset: 0,
+          endOffset: 9,
+          startIso: '2026-12-29',
+          endIso: '2026-12-29',
+          resolvedText: '29 December 2026',
+        },
+      ],
+    };
+    await secondStore.persistTraceMetadata(siblingCopy.id);
+
+    // Reconcile via both query() and loadTracesForRecall() BEFORE local store persists its edit
+    await store.query('harbour crane', NEUTRAL_MOOD, {
+      scopes: [{ scope: 'user', scopeId: 'u-3way' }],
+      topK: 5,
+    });
+    await store.loadTracesForRecall([mergeTrace.id]);
+
+    expect(
+      (localCopy.structuredData as { exchange?: { nextTraceId?: string } })?.exchange?.nextTraceId,
+    ).toBe('mt_pending_local');
+    expect(
+      (localCopy.structuredData as { temporalAnnotations?: unknown[] })?.temporalAnnotations,
+    ).toHaveLength(1);
+
+    await store.persistTraceMetadata(mergeTrace.id);
+    const verifyStore = new MemoryStore({
+      vectorStore: vs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'lnorm',
+      hydration: 'scopes',
+    });
+    verifyStore.setBrain(brain);
+    await verifyStore.hydrateScope('user', 'u-3way');
+    const persistedBoth = verifyStore.getTrace(mergeTrace.id);
+    expect(
+      (persistedBoth?.structuredData as { exchange?: { nextTraceId?: string } })?.exchange
+        ?.nextTraceId,
+    ).toBe('mt_pending_local');
+    expect(
+      (persistedBoth?.structuredData as { temporalAnnotations?: unknown[] })?.temporalAnnotations,
+    ).toHaveLength(1);
+
+    // `timeRange.before` bounds both store query results and `expandExchangeNeighbors` admission
+    const earlySeed = mkScoredTrace('lnorm-before-0', 0.9, 'Harbour crane log entry early.', {
+      scope: 'user',
+      scopeId: 'u-before',
+      createdAt: 10_000,
+      updatedAt: 10_000,
+      structuredData: {
+        exchange: {
+          episodeGroupId: 'ep-before',
+          chunkIndex: 0,
+          nextTraceId: 'lnorm-before-1',
+        },
+      },
+    });
+    const lateNeighbor = mkScoredTrace('lnorm-before-1', 0.7, 'Harbour crane log entry late.', {
+      scope: 'user',
+      scopeId: 'u-before',
+      createdAt: 20_000,
+      updatedAt: 20_000,
+      structuredData: {
+        exchange: {
+          episodeGroupId: 'ep-before',
+          chunkIndex: 1,
+          prevTraceId: 'lnorm-before-0',
+        },
+      },
+    });
+    await store.store(earlySeed);
+    await store.store(lateNeighbor);
+
+    const boundedQuery = await store.query('harbour crane log', NEUTRAL_MOOD, {
+      scopes: [{ scope: 'user', scopeId: 'u-before' }],
+      timeRange: { after: 9_500, before: 15_000 },
+      topK: 5,
+    });
+    expect(boundedQuery.scored.map((t) => t.id)).toEqual(['lnorm-before-0']);
+
+    const boundedExpand = await expandExchangeNeighbors(
+      boundedQuery.scored,
+      4,
+      { window: 1 },
+      store,
+      NEUTRAL_MOOD,
+      {
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        includeSuperseded: false,
+        after: 9_500,
+        before: 15_000,
+      },
+    );
+    expect(boundedExpand.traces.map((t) => t.id)).toEqual(['lnorm-before-0']);
+
+    // Sub-key 3-way merge when both local and durable edit distinct sub-keys of `exchange`
+    const localSubCopy = store.getTrace(mergeTrace.id)!;
+    localSubCopy.structuredData = {
+      ...(localSubCopy.structuredData ?? {}),
+      exchange: {
+        episodeGroupId: 'ep-3way',
+        chunkIndex: 0,
+        prevTraceId: 'mt_prev_local',
+        nextTraceId: 'mt_pending_local',
+      },
+    };
+    const siblingSubCopy = verifyStore.getTrace(mergeTrace.id)!;
+    siblingSubCopy.structuredData = {
+      ...(siblingSubCopy.structuredData ?? {}),
+      exchange: {
+        episodeGroupId: 'ep-3way',
+        chunkIndex: 0,
+        nextTraceId: 'mt_next_durable',
+      },
+    };
+    await verifyStore.persistTraceMetadata(mergeTrace.id);
+    await store.loadTracesForRecall([mergeTrace.id]);
+    expect(
+      (localSubCopy.structuredData as { exchange?: Record<string, unknown> })?.exchange,
+    ).toMatchObject({
+      prevTraceId: 'mt_prev_local',
+      nextTraceId: 'mt_next_durable',
+    });
+
+    // Direct eligibility, SQL filter, supplied admission, and RecallPipeline dense/hybrid `timeRange.before` + post-side-effect deletion
+    expect(
+      scopeAndFilterSql({
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        after: 9_500,
+        before: 15_000,
+      }),
+    ).toMatchObject({
+      sql: expect.stringContaining('mt.created_at <= ?'),
+      params: ['user', 'u-before', 9_500, 15_000],
+    });
+    expect(
+      isEligibleForRecall(lateNeighbor, {
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        after: 9_500,
+        before: 15_000,
+        now: 25_000,
+        includeSuperseded: false,
+      }),
+    ).toBe(false);
+    const suppliedBefore = admitSupplied(
+      {
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        timeRange: { before: 15_000 },
+        supplied: [
+          {
+            id: 'sup-ok',
+            text: 'Early supplied fact.',
+            scope: { scope: 'user', scopeId: 'u-before' },
+            createdAt: 12_000,
+          },
+          {
+            id: 'sup-late',
+            text: 'Late supplied fact.',
+            scope: { scope: 'user', scopeId: 'u-before' },
+            createdAt: 18_000,
+          },
+        ],
+      },
+      25_000,
+    );
+    expect(suppliedBefore.kept.map((k) => k.trace.id)).toEqual(['sup-ok']);
+    expect(suppliedBefore.ineligible).toBe(1);
+
+    let deleteDuringCoActivation = false;
+    const mockGraph = {
+      recordCoActivation: async () => {
+        if (deleteDuringCoActivation) {
+          await store.softDelete(earlySeed.id);
+        }
+      },
+      spreadingActivation: async () => [],
+    };
+    let recallMode: 'dense' | 'hybrid' = 'dense';
+    const pipeline = new RecallPipeline({
+      store: () => store,
+      graph: () => mockGraph as never,
+      graphConfig: () => undefined,
+      recall: () => ({
+        retrieval: recallMode,
+        neighborExpansion: { window: 1 },
+      }),
+    });
+    const denseBounded = await pipeline.run({
+      denseQuery: 'harbour crane log',
+      mood: NEUTRAL_MOOD,
+      options: {
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        timeRange: { after: 9_500, before: 15_000 },
+        topK: 4,
+      },
+    });
+    expect(denseBounded.scored.map((t) => t.id)).toEqual(['lnorm-before-0']);
+
+    recallMode = 'hybrid';
+    const hybridBounded = await pipeline.run({
+      denseQuery: 'harbour crane log',
+      mood: NEUTRAL_MOOD,
+      options: {
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        timeRange: { after: 9_500, before: 15_000 },
+        topK: 4,
+      },
+    });
+    expect(hybridBounded.scored.map((t) => t.id)).toEqual(['lnorm-before-0']);
+
+    // Post-`completeSideEffects` liveness recheck drops trace soft-deleted while `recordCoActivation` awaited
+    recallMode = 'dense';
+    deleteDuringCoActivation = true;
+    const denseDeletedMidAwait = await pipeline.run({
+      denseQuery: 'harbour crane log',
+      mood: NEUTRAL_MOOD,
+      options: {
+        scopes: [{ scope: 'user', scopeId: 'u-before' }],
+        timeRange: { after: 9_500, before: 15_000 },
+        topK: 4,
+      },
+    });
+    expect(denseDeletedMidAwait.scored).toEqual([]);
   });
 });

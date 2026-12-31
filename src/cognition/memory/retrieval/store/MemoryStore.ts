@@ -2140,12 +2140,13 @@ export class MemoryStore {
   /**
    * Reconciles durable `structuredData` (such as `exchange` neighbor pointers, `temporalAnnotations`,
    * and `premiseGuard`) from a Brain row onto a hydrated or cached trace while preserving any
-   * in-memory `mechanismMetadata` fields.
+   * in-memory `mechanismMetadata` fields and any unpersisted local edits relative to `seenStructuredDataDigest`.
    */
   private applyDurableStructuredData(
     trace: MemoryTrace,
     row: MemoryTraceRow | undefined,
     basis: RowFields = trace,
+    seenStructuredDataDigest?: string,
   ): void {
     if (row && Number(row.deleted ?? 0) === 0 && sameRowFields(rowFieldsOf(row), basis)) {
       const rowMeta = parseTraceMetadata(row.metadata);
@@ -2156,7 +2157,65 @@ export class MemoryStore {
           ? existingSd.premiseGuard
           : undefined;
 
-      if (isJsonObject(rowMeta.structuredData)) {
+      if (seenStructuredDataDigest !== undefined) {
+        const seenSd = seenStructuredDataDigest
+          ? parseTraceMetadata(seenStructuredDataDigest)
+          : {};
+        const rowSd = isJsonObject(rowMeta.structuredData) ? rowMeta.structuredData : {};
+        const localSd = existingSd ?? {};
+        const merged: Record<string, unknown> = { ...localSd };
+        delete merged.mechanismMetadata;
+        const candidateKeys = new Set<string>([
+          ...Object.keys(seenSd),
+          ...Object.keys(rowSd),
+          ...Object.keys(localSd),
+        ]);
+        for (const key of candidateKeys) {
+          if (key === 'mechanismMetadata') continue;
+          const seenValJson =
+            seenSd[key] !== undefined ? JSON.stringify(seenSd[key]) : undefined;
+          const rowValJson =
+            rowSd[key] !== undefined ? JSON.stringify(rowSd[key]) : undefined;
+          const localValJson =
+            localSd[key] !== undefined ? JSON.stringify(localSd[key]) : undefined;
+          if (rowValJson !== seenValJson) {
+            if (
+              localValJson !== seenValJson &&
+              isJsonObject(rowSd[key]) &&
+              isJsonObject(localSd[key])
+            ) {
+              const seenSub = isJsonObject(seenSd[key]) ? seenSd[key] : {};
+              const rowSub = rowSd[key];
+              const subMerged: Record<string, unknown> = { ...localSd[key] };
+              for (const subKey of new Set([
+                ...Object.keys(seenSub),
+                ...Object.keys(rowSub),
+              ])) {
+                const prevSub =
+                  seenSub[subKey] !== undefined ? JSON.stringify(seenSub[subKey]) : undefined;
+                const nextSub =
+                  rowSub[subKey] !== undefined ? JSON.stringify(rowSub[subKey]) : undefined;
+                if (nextSub !== prevSub) {
+                  if (rowSub[subKey] === undefined) delete subMerged[subKey];
+                  else subMerged[subKey] = rowSub[subKey];
+                }
+              }
+              merged[key] = subMerged;
+            } else if (rowSd[key] === undefined) {
+              delete merged[key];
+            } else {
+              merged[key] = rowSd[key];
+            }
+          }
+        }
+        if (preservePremiseGuard !== undefined && merged.premiseGuard === undefined) {
+          merged.premiseGuard = preservePremiseGuard;
+        }
+        if (existingMechanism !== undefined && merged.mechanismMetadata === undefined) {
+          merged.mechanismMetadata = existingMechanism;
+        }
+        trace.structuredData = Object.keys(merged).length > 0 ? merged : undefined;
+      } else if (isJsonObject(rowMeta.structuredData)) {
         trace.structuredData = {
           ...rowMeta.structuredData,
           ...(preservePremiseGuard !== undefined &&
@@ -2190,7 +2249,12 @@ export class MemoryStore {
 
     const meta = parseTraceMetadata(row.metadata);
     if (rowSdDigest !== cachedSdDigest) {
-      this.applyDurableStructuredData(trace, row, seen ?? trace);
+      this.applyDurableStructuredData(
+        trace,
+        row,
+        seen ?? trace,
+        seen?.structuredDataDigest,
+      );
     }
     if (rowDigest !== cachedDigest) {
       const fields = parseSupersessionMetadata(meta);
@@ -2884,11 +2948,17 @@ export class MemoryStore {
             // A durable tag or premiseGuard quarantine added since this episode was cached rules out the stale
             // unmarked cache entry for this recall load; scope reconciliation updates the cached copy later.
             if (missingHold(current, trace)) return;
+            const prevSeen = this.rowSeen.get(trace);
             const statement = rowStatementOf(current);
             // The row replaces the old policy. A hold still restricts even a row with no policy.
             if (statement.policy) trace.policy = { ...statement.policy };
             else delete trace.policy;
-            this.applyDurableStructuredData(trace, current);
+            this.applyDurableStructuredData(
+              trace,
+              current,
+              prevSeen ?? trace,
+              prevSeen?.structuredDataDigest,
+            );
             if (statement.provenance) trace.provenance = { ...statement.provenance };
             const currentMeta = parseTraceMetadata(current.metadata);
             applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(currentMeta));
@@ -2898,8 +2968,8 @@ export class MemoryStore {
               seenRowOf(
                 rowFieldsOf(current),
                 statement,
-                supersessionDigestOfTrace(trace),
-                structuredDataDigestOfTrace(trace),
+                supersessionDigestOfRow(current),
+                structuredDataDigestOfRow(current),
               ),
             );
             recordTrace(current, trace, false, beforeGetRefiles);
@@ -4247,8 +4317,11 @@ export class MemoryStore {
     if (options.minConfidence != null) {
       metadataFilter.confidence = { $gte: options.minConfidence };
     }
-    if (options.timeRange?.after) {
-      metadataFilter.createdAt = { $gte: options.timeRange.after };
+    if (options.timeRange?.after != null || options.timeRange?.before != null) {
+      metadataFilter.createdAt = {
+        ...(options.timeRange?.after != null ? { $gte: options.timeRange.after } : {}),
+        ...(options.timeRange?.before != null ? { $lte: options.timeRange.before } : {}),
+      };
     }
 
     // Step 13: compute graph activation for this query per recalled scope.
@@ -4654,6 +4727,18 @@ export class MemoryStore {
             if (!trace.isActive) {
               continue;
             }
+            if (
+              options.timeRange?.after != null &&
+              trace.createdAt < options.timeRange.after
+            ) {
+              continue;
+            }
+            if (
+              options.timeRange?.before != null &&
+              trace.createdAt > options.timeRange.before
+            ) {
+              continue;
+            }
             if (builtFromAuthoritativeRow) {
               if (options.types?.length && !options.types.includes(trace.type)) {
                 continue;
@@ -4661,12 +4746,6 @@ export class MemoryStore {
               if (
                 options.minConfidence != null &&
                 (trace.provenance?.confidence ?? 0) < options.minConfidence
-              ) {
-                continue;
-              }
-              if (
-                options.timeRange?.after != null &&
-                trace.createdAt < options.timeRange.after
               ) {
                 continue;
               }

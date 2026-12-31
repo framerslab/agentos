@@ -2137,6 +2137,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           types: effectiveOptions.types,
           minConfidence: effectiveOptions.minConfidence,
           after: effectiveOptions.timeRange?.after,
+          before: effectiveOptions.timeRange?.before,
           now: frozenNow,
           includeSuperseded,
           usableFor:

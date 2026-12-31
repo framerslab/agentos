@@ -284,6 +284,11 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
       children[0].emit('message', { kind: 'ready' });
       await allReadyPromise;
       expect(allReadySettled).toBe(true);
+      for (const c of children) {
+        c.unref.mockClear();
+        c.channel.unref.mockClear();
+        c.stderr.unref.mockClear();
+      }
 
       // Hold both workers on in-flight requests to verify true parallel dispatch & admission capacity (2 active + 1 queued = 3 max)
       const pendingReplies: Array<{ childIdx: number; id: number }> = [];

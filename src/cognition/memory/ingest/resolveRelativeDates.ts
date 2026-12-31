@@ -128,10 +128,7 @@ const TENS_WORDS = new Map<string, number>([
   ['ninety', 90],
 ]);
 
-const NUMBER_BOUNDARY_WORDS = new Set<string>([
-  'zero',
-  ...NUMBER_WORDS.keys(),
-  ...TENS_WORDS.keys(),
+const COMPOUND_AND_SCALE_WORDS = new Set<string>([
   'hundred',
   'hundreds',
   'thousand',
@@ -140,6 +137,13 @@ const NUMBER_BOUNDARY_WORDS = new Set<string>([
   'millions',
   'billion',
   'billions',
+]);
+
+const NUMBER_BOUNDARY_WORDS = new Set<string>([
+  'zero',
+  ...NUMBER_WORDS.keys(),
+  ...TENS_WORDS.keys(),
+  ...COMPOUND_AND_SCALE_WORDS,
   'point',
 ]);
 // Exclude indefinite articles 'a' and 'an' from blocking an adjacent number word ("about a five day trip" / "an eight week course").
@@ -526,6 +530,37 @@ function parseEnglishDateTokens(trimmed: string): CalendarYmd | null {
   return null;
 }
 
+function normalizeIsoOffsetForDateParse(s: string): string {
+  const colonIdx = s.indexOf(':');
+  if (colonIdx === -1) return s;
+  const len = s.length;
+  // Normalize trailing hour-only `+HH` / `-HH` to `+HH:00` / `-HH:00`.
+  if (len >= colonIdx + 4) {
+    const sign3 = s.charCodeAt(len - 3);
+    if (
+      (sign3 === 43 || sign3 === 45) &&
+      isAsciiDigit(s.charCodeAt(len - 2)) &&
+      isAsciiDigit(s.charCodeAt(len - 1))
+    ) {
+      return `${s}:00`;
+    }
+  }
+  // Normalize trailing compact `+HHMM` / `-HHMM` to `+HH:MM` / `-HH:MM`.
+  if (len >= colonIdx + 6) {
+    const sign5 = s.charCodeAt(len - 5);
+    if (
+      (sign5 === 43 || sign5 === 45) &&
+      isAsciiDigit(s.charCodeAt(len - 4)) &&
+      isAsciiDigit(s.charCodeAt(len - 3)) &&
+      isAsciiDigit(s.charCodeAt(len - 2)) &&
+      isAsciiDigit(s.charCodeAt(len - 1))
+    ) {
+      return `${s.slice(0, len - 2)}:${s.slice(len - 2)}`;
+    }
+  }
+  return s;
+}
+
 /**
  * Deterministic host-`TZ`-invariant parser converting `anchorDate` into `{ year, month, day }`.
  */
@@ -545,10 +580,10 @@ export function parseAnchorCalendarDate(
     const isoLead = parseLeadingIsoPrefix(trimmed);
     if (isoLead) {
       // Only convert through `Date.parse` when the anchor string carries an explicit UTC/offset
-      // designator (`Z`, `GMT`, `UTC`, `+HH:MM`, `-HH:MM`); offset-free wall-clock ISO strings
-      // (`2023-08-09T23:30:00`) keep their literal calendar date across all host `TZ` settings.
+      // designator (`Z`, `GMT`, `UTC`, `+HH:MM`, `-HH:MM`, `+HHMM`, `+HH`); offset-free wall-clock
+      // ISO strings (`2023-08-09T23:30:00`) keep their literal calendar date across all host `TZ` settings.
       if (options?.timeZone && isoLead.hasTimePart && isoLead.hasExplicitTz) {
-        const parsedMs = Date.parse(trimmed);
+        const parsedMs = Date.parse(normalizeIsoOffsetForDateParse(trimmed));
         if (Number.isFinite(parsedMs)) {
           return instantToYmd(parsedMs, options.timeZone);
         }
@@ -556,7 +591,10 @@ export function parseAnchorCalendarDate(
       return isoLead.ymd;
     }
     if (options?.timeZone && hasExplicitTimezoneDesignator(trimmed)) {
-      const parsedMs = Date.parse(trimmed);
+      const directMs = Date.parse(trimmed);
+      const parsedMs = Number.isFinite(directMs)
+        ? directMs
+        : Date.parse(normalizeIsoOffsetForDateParse(trimmed));
       if (Number.isFinite(parsedMs)) {
         return instantToYmd(parsedMs, options.timeZone);
       }
@@ -788,7 +826,11 @@ function parseCompoundCountAt(
   if (
     idx > 0 &&
     (isSpaceLinked(tokens, idx) || isSingleHyphenBetween(text, tokens[idx - 1].end, tok.start)) &&
-    isNumberBoundaryToken(tokens[idx - 1].lower)
+    (isNumberBoundaryToken(tokens[idx - 1].lower) ||
+      (tokens[idx - 1].lower === 'and' &&
+        idx >= 2 &&
+        isSpaceLinked(tokens, idx - 1) &&
+        COMPOUND_AND_SCALE_WORDS.has(tokens[idx - 2].lower)))
   ) {
     return undefined;
   }
