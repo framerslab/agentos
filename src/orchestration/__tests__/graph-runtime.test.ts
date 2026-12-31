@@ -1527,6 +1527,21 @@ function runIdOf(events: GraphEvent[]): string {
 }
 
 describe('GraphRuntime: the checkpoint a halted run resumes from', () => {
+  it('clears the one-day timer as soon as the node interrupts for a person', async () => {
+    const runtime = new GraphRuntime({ checkpointStore: new InMemoryCheckpointStore() });
+    const node = humanNode({ prompt: 'Publish these notes?', timeout: 86_400_000 });
+    const graph = makeLinearGraph('g-human-timeout', [node]);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const events = await readUntil(runtime.stream(graph, {}), 'interrupt');
+      expect(events).toContainEqual({ type: 'interrupt', nodeId: node.id, reason: 'human_approval' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('is saved before stream() yields interrupt, and a resume from it finishes the run', async () => {
     const store = new InMemoryCheckpointStore();
     const model = scriptedModel({ [DRAFT]: 'Draft: v2 ships the importer.', [PUBLISH]: 'Published.' });
