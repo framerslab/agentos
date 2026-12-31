@@ -814,7 +814,9 @@ describe('compositions and workflows: one gate, one rule', () => {
       sessionId: 'sess-1',
     });
 
-    expect(String(withoutCaller.error ?? '')).not.toContain('caller_context_required');
+    expect(withoutCaller.error).toBeUndefined();
+    expect(withoutCaller.success).toBe(true);
+    expect(host.judge).toHaveBeenCalled();
   });
 
   it("a composed step that is another agent's tool is refused as the caller", async () => {

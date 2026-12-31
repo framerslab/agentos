@@ -94,7 +94,7 @@ const makeRequest = (
 
 describe('a tool that names a capability the persona lacks', () => {
   /** The real permission manager, executor and orchestrator, with one tool that needs `capability:web_search`. */
-  async function searchSetup(strictCapabilityChecking: boolean) {
+  async function searchSetup(strictCapabilityChecking: boolean | undefined) {
     const permissions = new ToolPermissionManager();
     await permissions.initialize({ strictCapabilityChecking, logToolCalls: false, toolToSubscriptionFeatures: {} });
     const search = buildEchoTool({ id: 'search-tool', name: 'search', requiredCapabilities: ['capability:web_search'] });
@@ -112,8 +112,8 @@ describe('a tool that names a capability the persona lacks', () => {
     expect(search.execute).toHaveBeenCalledTimes(1);
   });
 
-  it('is neither offered nor run with the default, and a caller cannot claim the check was made', async () => {
-    const { orch, search, persona } = await searchSetup(true);
+  it.each([true, undefined])('is neither offered nor run with strictCapabilityChecking %s, and a caller cannot claim the check was made', async (setting) => {
+    const { orch, search, persona } = await searchSetup(setting);
     expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).not.toContain('search');
     const result = await orch.processToolCall({ ...makeRequest('search', { text: 'weather' }), permissionChecked: true });
     expect(result.isError).toBe(true);
