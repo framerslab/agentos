@@ -2419,6 +2419,7 @@ export class MemoryStore {
             if (
               blockedByDelete ||
               isDeletePending() ||
+              this.traceCache.has(survivorId) ||
               this.tombstonedTraceIds.has(survivorId) ||
               hasDeletedTrace(this.coordinationNamespace, survivorId)
             ) {
@@ -2433,6 +2434,7 @@ export class MemoryStore {
                 !row ||
                 (this.mindRowsOnly && !isMindRow(row)) ||
                 isDeletePending() ||
+                this.traceCache.has(survivorId) ||
                 this.tombstonedTraceIds.has(survivorId) ||
                 hasDeletedTrace(this.coordinationNamespace, survivorId)
               ) {
@@ -2475,6 +2477,7 @@ export class MemoryStore {
   ): Promise<void> {
     const isCanceledOrDeleted = (): boolean =>
       !trace.isActive ||
+      this.traceCache.get(trace.id) !== trace ||
       this.tombstonedTraceIds.has(trace.id) ||
       isTraceDeletePending(this.coordinationNamespace, trace.id) ||
       hasDeletedTrace(this.coordinationNamespace, trace.id) ||
@@ -3224,7 +3227,7 @@ export class MemoryStore {
       docs: readonly RetrievedVectorDocument[],
       scope: MemoryScope,
       scopeId: string,
-      hydratedWithoutVector: string[],
+      hydratedWithoutVector: Map<string, MemoryTrace>,
     ): void => {
       for (const doc of docs) {
         if (!remaining.has(doc.id)) continue;
@@ -3252,20 +3255,22 @@ export class MemoryStore {
           remaining.delete(doc.id);
           continue;
         }
-        if (!this.embeddingCache.has(doc.id)) {
-          if (isUsableEmbedding(doc.embedding)) {
-            this.embeddingCache.set(doc.id, [...doc.embedding]);
-          } else {
-            hydratedWithoutVector.push(doc.id);
-          }
-        }
         if (!this.traceCache.has(doc.id)) {
           syncedDecayStates.set(hydrated, decayStateOf(hydrated));
           this.cacheTrace(hydrated);
           this.registerScope(scope, scopeId);
         }
         const live = served(doc.id);
-        if (live) traces.set(doc.id, live);
+        if (live) {
+          traces.set(doc.id, live);
+          if (!this.embeddingCache.has(doc.id)) {
+            if (isUsableEmbedding(doc.embedding)) {
+              this.embeddingCache.set(doc.id, [...doc.embedding]);
+            } else {
+              hydratedWithoutVector.set(doc.id, live);
+            }
+          }
+        }
         remaining.delete(doc.id);
       }
     };
@@ -3286,22 +3291,32 @@ export class MemoryStore {
       if (exists === false) continue;
 
       try {
-        const hydratedWithoutVector: string[] = [];
+        const hydratedWithoutVector = new Map<string, MemoryTrace>();
         if (typeof vectorStore.fetchByIds === 'function') {
           const docs = await vectorStore.fetchByIds(collection, [...remaining], {
             includeMetadata: true,
             includeTextContent: true,
           });
           ingestVectorDocs(docs, scope, scopeId, hydratedWithoutVector);
-          if (hydratedWithoutVector.length > 0 && typeof vectorStore.fetchVectors === 'function') {
+          if (hydratedWithoutVector.size > 0 && typeof vectorStore.fetchVectors === 'function') {
             try {
               const storedVectors = await vectorStore.fetchVectors(
                 collection,
-                hydratedWithoutVector,
+                [...hydratedWithoutVector.keys()],
                 {},
               );
               for (const entry of storedVectors) {
-                if (!this.embeddingCache.has(entry.id) && isUsableEmbedding(entry.embedding)) {
+                const expectedTrace = hydratedWithoutVector.get(entry.id);
+                if (
+                  expectedTrace &&
+                  this.traceCache.get(entry.id) === expectedTrace &&
+                  expectedTrace.isActive &&
+                  !this.embeddingCache.has(entry.id) &&
+                  isUsableEmbedding(entry.embedding) &&
+                  !this.tombstonedTraceIds.has(entry.id) &&
+                  !isTraceDeletePending(namespace, entry.id) &&
+                  !hasDeletedTrace(namespace, entry.id)
+                ) {
                   this.embeddingCache.set(entry.id, [...entry.embedding]);
                 }
               }
@@ -6195,7 +6210,7 @@ export class MemoryStore {
             const cachedMatchesRowVersion = cached
               ? sameRowFields(rowFieldsOf(row), prevSeenForRow ?? cached)
               : false;
-            if ((!cached || cachedMatchesRowVersion) && !this.embeddingCache.has(prevTraceId)) {
+            if (cached && cachedMatchesRowVersion && !this.embeddingCache.has(prevTraceId)) {
               const decoded = blobToEmbedding(row.embedding);
               if (decoded && isUsableEmbedding(decoded)) {
                 this.embeddingCache.set(prevTraceId, decoded);
