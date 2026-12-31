@@ -59,6 +59,7 @@ describe('the provider rows', () => {
       openrouter: ['OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL', 'openai/gpt-6-luna', 'openai/gpt-6-luna', undefined],
       requesty: ['REQUESTY_API_KEY', 'REQUESTY_BASE_URL', 'openai/gpt-6.2-sol', 'openai/gpt-6-luna', undefined],
       opper: ['OPPER_API_KEY', 'OPPER_BASE_URL', 'gpt-6.2-sol', 'gpt-6-luna', undefined],
+      voight: ['VOIGHT_API_KEY', undefined, 'z-ai/glm-5.4', 'qwen/qwen4-35b-a3b', undefined],
       gemini: ['GEMINI_API_KEY', undefined, 'gemini-3.8-flash', 'gemini-3.5-flash-lite', undefined],
       'claude-code-cli': [undefined, undefined, 'claude-sonnet-5-5', 'claude-haiku-5-5', undefined],
       'gemini-cli': [undefined, undefined, 'gemini-3.5-flash', 'gemini-3.5-flash-lite', undefined],

@@ -81,6 +81,7 @@ describe('autoDetectProvider', () => {
       'REPLICATE_API_TOKEN',
       'MINIMAX_API_KEY',
       'OPPER_API_KEY',
+      'VOIGHT_API_KEY',
     ]) {
       if (origEnv[key] !== undefined) {
         process.env[key] = origEnv[key];
@@ -219,6 +220,27 @@ describe('autoDetectProvider', () => {
     for (const key of otherKeys) {
       process.env[key] = 'other-test';
       expect(autoDetectProvider('text'), key).not.toBe('opper');
+      delete process.env[key];
+    }
+  });
+
+  it('detects voight from VOIGHT_API_KEY after every other API key, ahead of the CLIs and Ollama', () => {
+    const otherKeys = [...API_KEYS_BEFORE_MINIMAX, 'MINIMAX_API_KEY', 'OPPER_API_KEY'];
+    for (const key of otherKeys) delete process.env[key];
+    process.env.VOIGHT_API_KEY = 'voight-test';
+    process.env.OLLAMA_BASE_URL = 'http://localhost:11434';
+    // Both CLI binaries are on PATH.
+    hoisted.spawnSync.mockReturnValue({ status: 0 });
+
+    expect(autoDetectProvider('text')).toBe('voight');
+    expect(resolveModelOption({}, 'text')).toEqual({ providerId: 'voight', modelId: 'z-ai/glm-5.4' });
+    // Voight serves no embeddings, so they stay where they were.
+    expect(autoDetectProvider('embedding')).toBe('ollama');
+
+    // Any other API key still comes first.
+    for (const key of otherKeys) {
+      process.env[key] = 'other-test';
+      expect(autoDetectProvider('text'), key).not.toBe('voight');
       delete process.env[key];
     }
   });

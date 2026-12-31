@@ -1,7 +1,7 @@
 /**
  * @fileoverview `store` is OpenAI's field. The providers that send through the
  * OpenAI transport to their own OpenAI-compatible endpoint (Groq, xAI,
- * Together, Mistral, LiteLLM, MiniMax, Opper) leave it out of the request body, as
+ * Together, Mistral, LiteLLM, MiniMax, Opper, Voight) leave it out of the request body, as
  * every other non-OpenAI provider does, so a call that sets `store` reaches an
  * endpoint that rejects fields outside its schema.
  *
@@ -34,6 +34,7 @@ import { LiteLLMProvider } from '../implementations/LiteLLMProvider';
 import { MiniMaxProvider } from '../implementations/MiniMaxProvider';
 import { MistralProvider } from '../implementations/MistralProvider';
 import { OpperProvider } from '../implementations/OpperProvider';
+import { VoightProvider } from '../implementations/VoightProvider';
 import { TogetherProvider } from '../implementations/TogetherProvider';
 import { VeniceProvider } from '../implementations/VeniceProvider';
 import { BF16Provider } from '../implementations/BF16Provider';
@@ -92,7 +93,8 @@ beforeAll(async () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       received.push({ method: req.method ?? '', path: url.pathname, body });
-      if (req.method === 'GET' && url.pathname.endsWith('/v1/models')) {
+      // Voight's key check is GET /key; the others list the models.
+      if (req.method === 'GET' && (url.pathname.endsWith('/v1/models') || url.pathname.endsWith('/v1/key'))) {
         sendJson(res, 200, { object: 'list', data: [] });
         return;
       }
@@ -191,6 +193,7 @@ const GATEWAYS: Gateway[] = [
   { name: 'litellm', model: 'gpt-4o-mini', make: () => new LiteLLMProvider() },
   { name: 'minimax', model: 'MiniMax-M3', make: () => new MiniMaxProvider() },
   { name: 'opper', model: 'gpt-4o-mini', make: () => new OpperProvider() },
+  { name: 'voight', model: 'z-ai/glm-5.4', make: () => new VoightProvider() },
 ];
 
 async function gateway(g: Gateway, root = g.name): Promise<IProvider> {

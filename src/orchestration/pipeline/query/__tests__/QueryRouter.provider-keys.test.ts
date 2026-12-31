@@ -60,6 +60,7 @@ const PROVIDER_VARIABLES = [
   'OPENROUTER_API_KEY',
   'REQUESTY_API_KEY',
   'OPPER_API_KEY',
+  'VOIGHT_API_KEY',
   'MINIMAX_API_KEY',
   'MINIMAX_BASE_URL',
   'OLLAMA_BASE_URL',
@@ -191,6 +192,7 @@ describe('QueryRouter credentials per route', () => {
   it.each([
     ['requesty', 'REQUESTY_API_KEY', 'openai/gpt-6-luna', undefined],
     ['opper', 'OPPER_API_KEY', 'gpt-6-luna', { providerId: 'opper', apiKey: 'test-only-key' }],
+    ['voight', 'VOIGHT_API_KEY', 'qwen/qwen4-35b-a3b', undefined],
   ])('defaults the classifier and the generator to %s when its key is the only one set', async (provider, variable, model, embedding) => {
     vi.stubEnv(variable, 'test-only-key');
     const { QueryRouter, mockGenerateText } = await loadRouter();
@@ -200,13 +202,14 @@ describe('QueryRouter credentials per route', () => {
     const calls = callsOf(mockGenerateText);
     expect(calls).toHaveLength(2);
     for (const call of calls) expect(call).toMatchObject({ provider, model, apiKey: 'test-only-key' });
-    // Requesty names its models by maker, so it is asked for no embedding by the router's plain model id.
+    // Requesty names its models by maker, so it is asked for no embedding by the router's plain model id. Voight serves none.
     expect(embeddingProviders).toEqual(embedding ? [embedding] : []);
   });
 
   it.each([
     ['REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'minimax'],
     ['OPPER_API_KEY', 'MINIMAX_API_KEY', 'minimax'],
+    ['VOIGHT_API_KEY', 'MINIMAX_API_KEY', 'minimax'],
     ['REQUESTY_API_KEY', 'OPENROUTER_API_KEY', 'openrouter'],
   ])('keeps the provider an environment ran on when %s is set beside %s', async (added, before, provider) => {
     vi.stubEnv(added, 'test-added-key');

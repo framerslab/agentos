@@ -131,7 +131,7 @@ beforeEach(() => {
   // The probe reads the key it is given and nothing from the environment.
   for (const name of [
     'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'GROQ_API_KEY',
-    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY', 'LITELLM_API_KEY',
+    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY', 'VOIGHT_API_KEY', 'LITELLM_API_KEY',
   ]) vi.stubEnv(name, '');
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -634,6 +634,7 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     ['bf16', 'deepseek/deepseek-v4.1-flash-uncensored', 'https://api.bf16.ai/v1/chat/completions'],
     ['minimax', 'MiniMax-M3.1-Flash', 'https://api.minimax.io/v1/chat/completions'],
     ['opper', 'gpt-6.2-sol', 'https://api.opper.ai/v3/compat/chat/completions'],
+    ['voight', 'z-ai/glm-5.4', 'https://gateway.voight.xyz/v1/chat/completions'],
   ] as const;
 
   it.each(PROVIDERS)('sends %s the smallest completion to its default text model with the key as a bearer token', async (provider, model) => {

@@ -194,8 +194,8 @@ export function stripParamsForGemini(
  *    fields, last, so a passthrough `tools` replaces the tools it built and a
  *    passthrough `response_format` replaces its structured-output field.
  *    OpenAI and the providers that send through its request builder (MiniMax,
- *    Groq, Mistral, Together, xAI, Venice, BF16, Opper, LiteLLM), OpenRouter, Requesty, Anthropic
- *    and Gemini do (Anthropic and Gemini strip `response_format` first, and
+ *    Groq, Mistral, Together, xAI, Venice, BF16, Opper, Voight, LiteLLM), OpenRouter, Requesty,
+ *    Anthropic and Gemini do (Anthropic and Gemini strip `response_format` first, and
  *    still send their own structured output); Ollama writes them into its
  *    `options` bag, where they replace nothing of that kind.
  *
@@ -218,6 +218,7 @@ export function customModelParamsAsSent(
     case 'xai':
     case 'bf16':
     case 'opper':
+    case 'voight':
     case 'litellm':
       return { params: stripParamsForOpenAI(params), atRoot: true };
     case 'venice':

@@ -20,6 +20,7 @@ describe('vendorOf', () => {
     ['bf16', 'bf16/deepseek/deepseek-v4.1-flash-uncensored', 'deepseek'],
     ['bf16', 'bf16/zai-org/glm-5.3-flash-uncensored', 'zai'],
     ['bf16', 'bf16/moonshotai/kimi-k3.1-pro-uncensored', 'moonshot'],
+    ['voight', 'z-ai/glm-5.4', 'zai'], ['voight', 'qwen/qwen4-35b-a3b', 'qwen'], ['voight', 'mistralai/mistral-5-nano', 'mistral'],
   ])('%s %s is %s', (provider, model, vendor) => {
     expect(vendorOf(provider, model)).toBe(vendor);
   });

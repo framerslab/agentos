@@ -810,11 +810,11 @@ export const DEFAULT_STRATEGY_CONFIG: Required<Omit<QueryRouterStrategyConfig, '
  * source of 401s — the provider would be `openrouter` while the resolved api
  * key was the OpenAI one).
  *
- * A provider this list learns goes to its end (Requesty and Opper were the
+ * A provider this list learns goes to its end (Requesty, Opper and Voight were the
  * last), so a setup with any key read before keeps the provider it detected.
  */
 const DETECTION_ORDER: readonly ProviderId[] = [
-  'openai', 'anthropic', 'gemini', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'openrouter', 'minimax', 'requesty', 'opper',
+  'openai', 'anthropic', 'gemini', 'groq', 'together', 'mistral', 'xai', 'venice', 'bf16', 'openrouter', 'minimax', 'requesty', 'opper', 'voight',
 ];
 
 /**
@@ -840,7 +840,7 @@ function resolveDefaultProvider(): string {
 /**
  * Resolve the default embedding provider: {@link resolveDefaultProvider}'s
  * choice, except a provider that publishes no embedding model and refuses the
- * request (MiniMax, Venice, bf16.ai), and Requesty, which lists models by
+ * request (MiniMax, Venice, bf16.ai, Voight), and Requesty, which lists models by
  * maker (`openai/...`), so the router's `text-embedding-3-small` is not one of
  * its ids. Such a key alone leaves embeddings on `openai`, where the router
  * finds no embedding key and stays on keyword retrieval.

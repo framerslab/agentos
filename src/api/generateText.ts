@@ -608,7 +608,7 @@ export interface GenerateTextOptions {
    * `/v1/responses` alike. Left out, a chat completion sends no `store` key
    * and a Responses request sends `store: false`, as before. Other providers
    * ignore it, those built on the OpenAI provider (Groq, xAI, Together,
-   * Mistral, LiteLLM, MiniMax, Opper) included, which leave it out of the request to
+   * Mistral, LiteLLM, MiniMax, Opper, Voight) included, which leave it out of the request to
    * their own endpoint; `customModelParams: { store }` reaches such an
    * endpoint when it takes the field.
    *
@@ -1993,6 +1993,7 @@ const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; capabilities: reado
   { provider: 'requesty', capabilities: [] },
   { provider: 'minimax', capabilities: ['chat', 'tool_use', 'vision_input'] },
   { provider: 'opper', capabilities: ['chat', 'json_mode', 'tool_use', 'vision_input'] },
+  { provider: 'voight', capabilities: ['chat', 'tool_use', 'json_mode', 'vision_input'] },
 ];
 
 /**
@@ -2021,8 +2022,8 @@ export function keyedFallbackLegCapabilities(provider: string | undefined, model
  *    1024 tokens of output headroom)
  * 5. Groq (`GROQ_API_KEY`), 6. Together (`TOGETHER_API_KEY`), 7. Mistral
  *    (`MISTRAL_API_KEY`), 8. xAI (`XAI_API_KEY`), 9. Venice (`VENICE_API_KEY`),
- *    10. bf16 (`BF16_API_KEY`), 11. Requesty (`REQUESTY_API_KEY`), 12. MiniMax (`MINIMAX_API_KEY`) and
- *    13. Opper (`OPPER_API_KEY`), each on its provider's default text model in {@link PROVIDER_DEFAULTS}
+ *    10. bf16 (`BF16_API_KEY`), 11. Requesty (`REQUESTY_API_KEY`), 12. MiniMax (`MINIMAX_API_KEY`),
+ *    13. Opper (`OPPER_API_KEY`) and 14. Voight (`VOIGHT_API_KEY`), each on its provider's default text model in {@link PROVIDER_DEFAULTS}
  *
  * The providers configured by a base URL or a binary on `PATH` (Ollama,
  * LiteLLM, the Claude Code and Gemini CLI bridges) are not keyed and are left
@@ -2399,7 +2400,7 @@ function fallbackEntryRoute(
 }
 
 /** Gateways that name a vendor's model `vendor/model`, as OpenRouter names Claude `anthropic/claude-sonnet-4-6`. */
-const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty', 'bf16']);
+const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty', 'bf16', 'voight']);
 
 /** A snapshot's release-date suffix (Anthropic's `-20251001`), which OpenRouter's slugs drop. */
 const RELEASE_DATE_SUFFIX = /-\d{8}$/;

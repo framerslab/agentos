@@ -23,6 +23,7 @@ import { OpenAIProvider, OpenAIProviderConfig } from './implementations/OpenAIPr
 import { OpenRouterProvider, OpenRouterProviderConfig } from './implementations/OpenRouterProvider';
 import { RequestyProvider, RequestyProviderConfig } from './implementations/RequestyProvider';
 import { OpperProvider, OpperProviderConfig } from './implementations/OpperProvider';
+import { VoightProvider, VoightProviderConfig } from './implementations/VoightProvider';
 import { OllamaProvider, OllamaProviderConfig } from './implementations/OllamaProvider';
 import { AnthropicProvider, AnthropicProviderConfig } from './implementations/AnthropicProvider';
 import { GroqProvider, GroqProviderConfig } from './implementations/GroqProvider';
@@ -52,7 +53,7 @@ const log = moduleLogger('llm.manager', 'provider_manager');
 export interface ProviderConfigEntry {
   providerId: string;
   enabled: boolean;
-  config: Partial<OpenAIProviderConfig | OpenRouterProviderConfig | RequestyProviderConfig | OpperProviderConfig | OllamaProviderConfig | AnthropicProviderConfig | GroqProviderConfig | TogetherProviderConfig | MistralProviderConfig | XAIProviderConfig | VeniceProviderConfig | BF16ProviderConfig | GeminiProviderConfig | ClaudeCodeProviderConfig | GeminiCLIProviderConfig | MiniMaxProviderConfig | Record<string, any>>;
+  config: Partial<OpenAIProviderConfig | OpenRouterProviderConfig | RequestyProviderConfig | OpperProviderConfig | VoightProviderConfig | OllamaProviderConfig | AnthropicProviderConfig | GroqProviderConfig | TogetherProviderConfig | MistralProviderConfig | XAIProviderConfig | VeniceProviderConfig | BF16ProviderConfig | GeminiProviderConfig | ClaudeCodeProviderConfig | GeminiCLIProviderConfig | MiniMaxProviderConfig | Record<string, any>>;
   isDefault?: boolean;
 }
 
@@ -165,6 +166,9 @@ export class AIModelProviderManager {
             break;
           case 'opper':
             providerInstance = new OpperProvider();
+            break;
+          case 'voight':
+            providerInstance = new VoightProvider();
             break;
           case 'ollama':
             providerInstance = new OllamaProvider();
