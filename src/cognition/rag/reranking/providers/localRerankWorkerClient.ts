@@ -88,6 +88,7 @@ interface QueuedRequest {
   timeoutMs?: number;
   finish: (error?: unknown, scores?: LocalRerankWorkerScores) => void;
   settled: boolean;
+  surviveBackoff?: boolean;
   onAbandoned?: () => void;
 }
 
@@ -434,10 +435,20 @@ export class LocalRerankWorkerClient {
     const abandoned = slot.active?.request;
     slot.active = undefined;
     abandoned?.finish(localRerankTimeout());
-    const delayMs = Math.min(
-      LOCAL_RERANK_BACKOFF_MS,
-      BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
-    );
+    let hasQueuedBystander = false;
+    for (const req of this.waiting) {
+      if (!req.settled) {
+        req.surviveBackoff = true;
+        hasQueuedBystander = true;
+      }
+    }
+    const delayMs =
+      hasQueuedBystander || this.poolSize > 1
+        ? Math.min(
+            LOCAL_RERANK_BACKOFF_MS,
+            BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
+          )
+        : LOCAL_RERANK_BACKOFF_MS;
     slot.failures += 1;
     slot.backoffUntil = Date.now() + delayMs;
     slot.lastError = new LocalRerankWorkerError('worker_exit');
@@ -550,14 +561,15 @@ export class LocalRerankWorkerClient {
       }
     }
 
-    // If zero slots are warm and zero slots are starting, keep queued requests waiting across
-    // recoverable per-slot respawn backoff (subject to each caller's own timeout/AbortSignal)
-    // whenever a slot respawn window (`earliestRetryAt`) is scheduled; reject immediately only
-    // when no recoverable slot exists.
+    // If zero slots are warm and zero slots are starting, preserve bystander requests that were
+    // already queued when an unrelated pass crashed (or while a recovery timer is already armed),
+    // subject to each caller's own deadline; fail fast for new calls arriving while all slots are down.
+    const keepWaitingForRecovery =
+      Boolean(this.backoffTimer) || this.waiting.some((r) => !r.settled && r.surviveBackoff);
     if (
       !this.hasAnyWarmSlot() &&
       !this.hasAnyStartingSlot() &&
-      !Number.isFinite(earliestRetryAt)
+      (!Number.isFinite(earliestRetryAt) || !keepWaitingForRecovery)
     ) {
       const err =
         this.failure?.error ??
@@ -866,10 +878,20 @@ export class LocalRerankWorkerClient {
     slot.warm = false;
 
     const error = new LocalRerankWorkerError('worker_exit');
-    const delayMs = Math.min(
-      LOCAL_RERANK_BACKOFF_MS,
-      BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
-    );
+    let hasQueuedBystander = false;
+    for (const req of this.waiting) {
+      if (!req.settled) {
+        req.surviveBackoff = true;
+        hasQueuedBystander = true;
+      }
+    }
+    const delayMs =
+      hasQueuedBystander || this.poolSize > 1
+        ? Math.min(
+            LOCAL_RERANK_BACKOFF_MS,
+            BASE_SLOT_RESPAWN_DELAY_MS * Math.pow(2, slot.failures),
+          )
+        : LOCAL_RERANK_BACKOFF_MS;
     slot.failures += 1;
     slot.backoffUntil = Date.now() + delayMs;
     slot.lastError = error;
