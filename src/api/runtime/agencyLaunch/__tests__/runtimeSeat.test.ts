@@ -26,7 +26,7 @@ function seatOf(chunks: Array<{ type: GMIOutputChunkType; content: unknown }>, t
   } as unknown as RuntimeSeatOptions);
 }
 
-const step = (finishReason: string) => ({ type: GMIOutputChunkType.STEP_FINISHED, content: { stepIndex: 0, finishReason } });
+const step = (finishReason: string, refused?: true) => ({ type: GMIOutputChunkType.STEP_FINISHED, content: { stepIndex: 0, finishReason, refused } });
 const call = { type: GMIOutputChunkType.TOOL_CALL_REQUEST, content: [{ id: 'c1', name: 'lookup', arguments: {} }] };
 
 describe("a runtime seat's finish reason", () => {
@@ -36,6 +36,8 @@ describe("a runtime seat's finish reason", () => {
     ['an answer a filter cut', [step('content_filter')], 'content_filter'],
     ['a tool round and then an answer', [call, step('tool_calls'), step('stop')], 'stop'],
     ['a last step that called a tool, which Gemini ends on STOP', [call, step('stop')], 'tool-calls'],
+    ['a refusal that cancelled the tools of its step', [call, step('content_filter', true)], 'content_filter'],
+    ['a turn Anthropic paused', [step('pause_turn')], 'other'],
   ])('of %s', async (_name, chunks, expected) => {
     expect(await seatOf(chunks, 'Read.').generate('Read it.')).toMatchObject({ finishReason: expected });
   });

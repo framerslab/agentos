@@ -4,10 +4,16 @@
  * - `length`: a token limit cut the answer short.
  * - `tool-calls`: the last step asked for tools, and no round was left to answer in.
  * - `content_filter`: a provider's filter stopped the answer.
- * - `other`: the provider stopped for another reason that leaves the answer unfinished, such as an invalid tool call.
+ * - `other`: the provider stopped for another reason that leaves the answer unfinished, such as an invalid tool call or a
+ *   turn it paused.
  * - `error`: the call failed.
  */
 export type FinishReason = 'stop' | 'length' | 'tool-calls' | 'content_filter' | 'other' | 'error';
+
+/** Whether a call ended with an answer the model had not finished. */
+export function leftUnfinished(reason: string | undefined): boolean {
+  return reason === 'length' || reason === 'tool-calls' || reason === 'content_filter' || reason === 'other';
+}
 
 /** Gemini candidate reasons that mean a filter stopped the answer (https://ai.google.dev/api/generate-content, `FinishReason`). */
 export const GEMINI_FILTER_REASONS: ReadonlySet<string> = new Set([
@@ -61,6 +67,8 @@ export function normalizeFinishReason(raw: string | null | undefined, askedForTo
     case 'content_filter':
     case 'refusal':
       return 'content_filter';
+    case 'pause_turn':
+      return 'other';
     case 'error':
       return 'error';
     default: {

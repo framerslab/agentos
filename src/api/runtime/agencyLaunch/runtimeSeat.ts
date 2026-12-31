@@ -24,7 +24,7 @@ import {
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { composeReceivedGate, type ApprovalGateFn } from '../approval-gate.js';
 import { TurnLock } from '../gmiSession.js';
-import { gmiStepFinishReason } from '../gmiResults.js';
+import { gmiTurnFinishReason } from '../gmiResults.js';
 import type { SeatHandle } from './sessionSeat.js';
 import { SEAT_SUMMARY_CHARS, type AgencyLaunchFrame, type LaunchSeatRecord } from './types.js';
 
@@ -259,7 +259,7 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
       usage,
       toolCalls: [...calls.values()],
       // A seat whose last step still called tools ran out of steps, as a session's turn does.
-      finishReason: lastStepCalledTools ? 'tool-calls' : gmiStepFinishReason(lastStep),
+      finishReason: gmiTurnFinishReason(lastStep, lastStepCalledTools),
     };
   };
 

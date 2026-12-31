@@ -54,6 +54,15 @@ export function gmiStepFinishReason(step: StepFinishedChunkPayload | undefined, 
   return asked && reason === 'stop' ? 'tool-calls' : reason;
 }
 
+/**
+ * Why a GMI's turn ended: out of steps when its last one asked for tools that nobody answers any more, whatever the
+ * provider said of it, and otherwise for that step's own reason. A refusal cancels the tools its step had asked for.
+ */
+export function gmiTurnFinishReason(last: StepFinishedChunkPayload | undefined, calledTools: boolean): FinishReason {
+  const open = calledTools && last?.structuredOutput === undefined && !last?.refused;
+  return open ? 'tool-calls' : gmiStepFinishReason(last);
+}
+
 function emptyUsage(): TokenUsage {
   return { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 }
@@ -402,9 +411,7 @@ export class GmiTurnFolder {
    */
   finishReason(options: { ignoreFailure?: boolean } = {}): GenerateTextResult['finishReason'] {
     if (this.failure && !options.ignoreFailure) return 'error';
-    const last = this.steps.at(-1);
-    if (last?.structuredOutput === undefined && this.lastStepCalledTools) return 'tool-calls';
-    return gmiStepFinishReason(last);
+    return gmiTurnFinishReason(this.steps.at(-1), this.lastStepCalledTools);
   }
 
   /** The error the turn ended with, as a GMIError keeping the GMI's code. */

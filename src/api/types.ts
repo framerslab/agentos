@@ -2224,7 +2224,7 @@ export interface PanelSeatRecord {
   /** Who trained the model that answered, when known. */
   vendor?: string;
   finishReason?: string;
-  /** Set on an `ok` seat whose `finishReason` is `'length'` or `'tool-calls'`. */
+  /** Set on an `ok` seat whose answer was cut off: `finishReason` is `'length'`, `'tool-calls'`, `'content_filter'` or `'other'`. */
   truncated?: boolean;
   text: string;
   usage?: AgentCallRecord['usage'];

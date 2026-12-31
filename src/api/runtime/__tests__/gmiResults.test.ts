@@ -86,6 +86,13 @@ describe('GmiTurnFolder', () => {
     expect(f.finishReason()).toBe('tool-calls');
   });
 
+  it('a refusal that cancelled the tools of the last step ends the run on its own reason', () => {
+    const f = new GmiTurnFolder();
+    f.push(c(GMIOutputChunkType.TOOL_CALL_REQUEST, [{ id: 'c1', name: 'lookup', arguments: {} }]));
+    f.push(step(0, 'I cannot', 'content_filter', undefined, { refused: true }));
+    expect(f.finishReason()).toBe('content_filter');
+  });
+
   it("a run whose last step ends by itself after a tool round reports that step's reason; tool-calls only when the step limit ran out", () => {
     const toolRound = [
       c(GMIOutputChunkType.TOOL_CALL_REQUEST, [{ id: 'c1', name: 'lookup', arguments: {} }]),
