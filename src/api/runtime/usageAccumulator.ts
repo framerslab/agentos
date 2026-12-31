@@ -1,15 +1,12 @@
 /**
  * @file usageAccumulator.ts
  * @description In-memory usage tally helpers used by the lightweight
- * `agent()` factory. The persisted JSONL ledger is opt-in
- * (`AgentOSUsageLedgerOptions.enabled`); these helpers let `agent.usage()`
- * and `session.usage()` return real numbers in the default case where no
- * ledger is configured.
+ * `agent()` factory. When no ledger is configured, `agent.usage()` and
+ * `session.usage()` return a copy of the corresponding tally.
  *
  * The accumulator is intentionally side-effecting: callers fold each
  * `result.usage` into a running aggregate held by closure scope so reads
- * are O(1). The public read paths in `agent.ts` merge the in-memory tally
- * with the persisted ledger so cross-process history rolls up correctly.
+ * are O(1).
  */
 import type { AgentOSUsageAggregate } from './usageLedger.js';
 
@@ -53,11 +50,15 @@ export function accumulateUsage(
 }
 
 /**
- * Merge two aggregates field-wise into a fresh object. Used at read time to
- * combine the in-memory tally with the persisted ledger total so callers see
- * one coherent number that includes both this process and prior process runs.
+ * Adds two aggregates field by field.
+ * @deprecated `usage()` no longer adds its tally to a ledger's totals. Kept for hosts that import it.
  */
 export function mergeAggregates(a: AgentOSUsageAggregate, b: AgentOSUsageAggregate): AgentOSUsageAggregate {
+  const media: NonNullable<AgentOSUsageAggregate['media']> = {};
+  for (const kind of ['images', 'videos', 'audioClips'] as const) {
+    const count = (a.media?.[kind] ?? 0) + (b.media?.[kind] ?? 0);
+    if (a.media?.[kind] !== undefined || b.media?.[kind] !== undefined) media[kind] = count;
+  }
   return {
     sessionId: a.sessionId ?? b.sessionId,
     personaId: a.personaId ?? b.personaId,
@@ -66,5 +67,6 @@ export function mergeAggregates(a: AgentOSUsageAggregate, b: AgentOSUsageAggrega
     totalTokens: a.totalTokens + b.totalTokens,
     costUSD: (a.costUSD ?? 0) + (b.costUSD ?? 0),
     calls: a.calls + b.calls,
+    ...(Object.keys(media).length > 0 ? { media } : {}),
   };
 }

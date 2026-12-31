@@ -292,6 +292,7 @@ export async function generateSFX(opts: GenerateSFXOptions): Promise<GenerateSFX
   const startedAt = Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: AudioResult['usage'];
+  let audioClips = 0;
   let metricProviderId: string | undefined;
   let metricModelId: string | undefined;
 
@@ -380,6 +381,9 @@ export async function generateSFX(opts: GenerateSFXOptions): Promise<GenerateSFX
       });
 
       metricUsage = result.usage;
+      audioClips = result.audio.length;
+      // The provider that answered, which a fallback can make another than the first asked.
+      metricProviderId = result.providerId ?? metricProviderId;
       metricModelId = result.modelId;
       span?.setAttribute('agentos.api.audio_clips_count', result.audio.length);
 
@@ -410,10 +414,10 @@ export async function generateSFX(opts: GenerateSFXOptions): Promise<GenerateSFX
       await recordAgentOSUsage({
         providerId: metricProviderId,
         modelId: metricModelId,
-        usage: metricUsage
+        usage: metricStatus === 'ok'
           ? {
-              totalTokens: metricUsage.totalAudioClips,
-              costUSD: metricUsage.totalCostUSD,
+              media: { audioClips },
+              costUSD: metricUsage?.totalCostUSD,
             }
           : undefined,
         options: {

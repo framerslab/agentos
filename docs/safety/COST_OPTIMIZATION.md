@@ -55,7 +55,11 @@ const assistant = agent({
 });
 ```
 
-`generateText()` and `streamText()` take the same `usageLedger` option. Setting `AGENTOS_USAGE_LEDGER_PATH` makes every helper call write to that file without a code change. With `enabled: true`, `usage()` returns the ledger's totals instead of the in-memory tally: a session's total covers the events recorded under its session id, and the agent's total covers every event in the file. Set `enabled: true` whenever a ledger path is in effect, by option or by environment variable, so the in-memory tally and the ledger are not added together.
+`generateText()` and `streamText()` take the same `usageLedger` option. When you set `ledger`, `path` or `enabled: true` on the agent's `usageLedger`, or set `AGENTOS_USAGE_LEDGER_PATH` or `WUNDERLAND_USAGE_LEDGER_PATH`, `usage()` returns the ledger's totals. `session.usage()` counts events for that session id. The agent's `usage()` without a session id covers every event in the ledger. Without a ledger, `usage()` returns the in-memory tally.
+
+When a call returns media, the ledger tracks `media.images`, `media.videos` and `media.audioClips` separately from token totals. The counts are whole numbers; a stored `media` that holds anything else is left off and its row keeps its tokens and cost. Rows written before this version hold no media counts, and their video and audio calls still count one token each.
+
+A ledger reports what it holds. A call it could not write (a file the process cannot append to) and a reply that reported no tokens, no cost and no media are not in its totals.
 
 Pass an explicit ledger to `getRecordedAgentOSUsage({ ledger })` to read its totals outside an agent, including totals for a ledger selected on an individual call. The reader also accepts a JSONL path. `readRecordedAgentOSUsageEvents()` returns the individual events, each with its provider, model, source and session id.
 
