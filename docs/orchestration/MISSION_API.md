@@ -1,26 +1,32 @@
 # mission() API
 
-> Source: [`examples/mission-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/mission-api.mjs).
+> [Template example in `examples/mission-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/mission-api.mjs).
 
-`mission()` builds an execution graph from a goal. You declare the goal, the input and return schemas and the planner settings; the compiler turns them into a linear graph of steps from a plan template, with any anchor nodes you add spliced in. `.toWorkflow()` exports the graph so you can inspect it or run it as a subgraph. Use [`workflow()`](./WORKFLOW_DSL.md) or [`AgentGraph`](../architecture/AGENT_GRAPH.md) when you want to write the graph yourself.
+`mission()` builds a linear graph from a goal. Choose a template, supply steps yourself or ask a model to write them. All three use the same compiler, anchors and runtime. Use [`workflow()`](./WORKFLOW_DSL.md) or [`AgentGraph`](../architecture/AGENT_GRAPH.md) to write the graph yourself.
 
 ## Quick Start
+
+The trip planner needs a reusable set of steps for any city. Preview them once, then run the mission with a city as input.
 
 ```typescript
 import { mission } from '@framers/agentos/orchestration';
 import { z } from 'zod';
 
-const research = mission('deep-research')
-  .input(z.object({ topic: z.string() }))
-  .goal('Research quantum computing and produce a structured report with sources')
-  .returns(z.object({ report: z.string(), sources: z.array(z.string()) }))
-  .planner({ strategy: 'linear', maxSteps: 8 })
-  .compile({ deps: { loopController, providerCall, toolOrchestrator } });
+const trip = () => mission('trip')
+  .input(z.object({ city: z.string() }))
+  .goal('Plan a rainy weekend for two in the city of the input')
+  .returns(z.object({ plan: z.string() }));
 
-const artifacts = await research.invoke({ topic: 'quantum computing' });
+const m = trip()
+  .planner({ style: 'llm', maxSteps: 5 })
+  .compile({ provider: 'openai' });
+
+const { steps, plan, planning } = await m.explain({ city: 'Lisbon' });
+console.log(steps.map(step => step.id), planning?.usage);
+const artifacts = await m.invoke({ city: 'Lisbon' });
 ```
 
-`loopController`, `providerCall` and `toolOrchestrator` are your runtime's executors (see [Compilation](#compilation)). Without them the mission runs on the default node executor: its reasoning nodes call `generateText()` on the provider whose key is set and its tool nodes run the tools passed to `compile()` in `tools`; a reasoning node succeeds with the output `'gmi-placeholder'` only when no provider is configured.
+Here `explain()` makes the planning call. Both this run and a later one for a different city use those steps. Each run still makes its own execution calls. To use a template without a planning call, replace the planner setting with `.planner({})`.
 
 ## Factory Function
 
@@ -36,34 +42,43 @@ All methods return `this` for chaining. `.compile()` throws if `input`, `goal`, 
 
 ### .input(schema) and .returns(schema)
 
-Declare the input and output schemas, as Zod schemas or plain JSON Schema objects. The compiler stores them as the graph's state schema; the runtime does not validate input or output against them.
+Declare the input and output schemas, as Zod schemas or plain JSON Schema objects. Model planning sees both as JSON Schema. The runtime does not validate input or output against them.
 
 ### .goal(template)
 
-Sets the goal text. The compiler wraps it in `<mission_goal>` tags (removing any such tags from the text) and puts it at the start of every reasoning step's instructions. It does not fill `{{variable}}` placeholders from the input: the instructions reach your `providerCall` as written, with the graph state beside them.
+The planning prompt and each generated step include the goal as data inside `<mission_goal>` tags. The compiler strips embedded goal tags and leaves `{{variable}}` placeholders as written. The runtime sends the actual input to the steps separately. A plan you supply keeps its own descriptions.
 
 ### .planner(config)
 
-```typescript
-.planner({
-  strategy: 'linear',        // required; not read by the compiler
-  maxSteps: 8,               // required; not read by the compiler
-  style: 'research',         // 'research' | 'qa' | 'creative'; default: classified from the goal
-  maxIterationsPerNode: 4,   // cap on each reasoning node's internal iterations
-  parallelTools: true,       // passed to each reasoning node
-  plan,                      // optional pre-built SimplePlan; replaces the template
-})
-```
+Call `.planner()` with a configuration object. All its fields are optional. The first applicable row determines where the steps come from.
 
-The plan comes from `plan` when it is set (validated: at least one step, unique ids, known actions and phases), otherwise from the template `style` names:
-
-| Style | Steps (phase) |
+| Setting | Steps |
 |---|---|
-| `research` | `gather-info` (gather, 8 iterations), `process-info` (process), `deliver-result` (deliver), `refine-output` (deliver) |
-| `qa` | `research-quick` (gather, 5 iterations), `answer` (deliver) |
-| `creative` | `brainstorm` (gather), `develop-concept` (process), `produce-artifact` (deliver), `polish` (deliver) |
+| `plan` | A finished `SimplePlan`. It takes precedence over every style, including `'llm'`. The compiler checks for at least one step, unique ids, known actions and phases, and a tool name on tool calls. |
+| `style: 'llm'` | A model writes the steps once for this compiled mission. |
+| `style: 'research'` | `gather-info` (gather, 8 iterations), `process-info` (process), `deliver-result` (deliver), `refine-output` (deliver) |
+| `style: 'qa'` | `research-quick` (gather, 5 iterations), `answer` (deliver) |
+| `style: 'creative'` | `brainstorm` (gather), `develop-concept` (process), `produce-artifact` (deliver), `polish` (deliver) |
+| Neither `plan` nor `style` | `MissionCompiler.classifyGoal()` picks a template. Question openings such as `what is` and `explain` give `qa`. Creative openings such as `write a` and `design a` give `creative`. Remaining questions of up to 120 characters ending in `?` give `qa`. Other goals give `research`. |
 
-Without `style`, `MissionCompiler.classifyGoal()` picks one from the goal's wording: question openings (`what is`, `how do`, `explain`, `is ...`) give `qa`; artifact verbs (`write a`, `compose`, `draft a`, `design a`) give `creative`; a question of 120 characters or fewer ending in `?` gives `qa`; anything else gives `research`. Each template step is a reasoning (`gmi`) node whose instructions say which tools to use (the research template asks for several `web_search` calls, `image_search` and `web_scrape`). `maxIterationsPerNode` caps a step's iterations; it never raises them.
+- `maxSteps` limits model-generated steps, excluding anchors. It defaults to 8. For model planning, `compile()` rejects anything except an integer of at least 1. Templates and supplied plans ignore the limit.
+- Each template step is a reasoning (`gmi`) node whose instructions say which tools to use: the research template asks for several `web_search` calls, `image_search` and `web_scrape`.
+- `maxIterationsPerNode` caps a reasoning node's iterations and never raises them. A step can request a lower limit. The compiler forwards `parallelTools` to each reasoning node.
+- `strategy` is accepted for compatibility and has no effect.
+
+#### Model planning
+
+The first `explain()`, `invoke()` or iteration of `stream()` asks [`generateObject()`](./STRUCTURED_OUTPUT_API.md) for one list of steps. The prompt includes the goal, both schemas, the step limit and the names and descriptions of the tools passed to `compile()`. A run's input values stay out of the planning prompt. Concurrent callers share the attempt. Leaving a stream does not cancel planning for other callers.
+
+The model writes an `id`, a `phase` and `instructions` for each step. Every step becomes a reasoning node (`gmi`) with the goal before its instructions. The runtime follows the phases `gather`, `process`, `validate`, `deliver`, preserving list order within each phase. The default executor gives each step the input, previous results and access to the mission's tools. The planner is told that the last step writes the result; nothing checks that it does. The runtime still returns artifacts keyed by node id. An anchor's `after` can name a generated step only once you know its id, so place anchors of a planned mission by `phase`.
+
+The schema requires a nonempty list within the limit and nonblank instructions. Ids are unique slugs of up to 64 lowercase letters and digits with single hyphens between words. Anchor ids and the graph's start and end ids are reserved. An invalid reply gets up to two correction attempts. If planning fails, the call rejects or the stream throws `Mission planning failed for "<name>": <reason>` with the original error in `cause`. No template runs and no other provider is tried in place of the planning model. The next call tries planning again.
+
+#### Models and cost
+
+Planning uses the `provider`, `model`, `apiKey` and `baseUrl` passed to `compile()`, with the usual provider defaults. A host executor in `deps` only replaces step execution. Use `.plannerModel('anthropic:claude-opus-5-5')` to override the planning model alone. Use `.executionModel('gpt-4o-mini')` to set the model of the generated steps; the plan records it on each step (`llm`), and anchors keep their own. A bare model id stays on the mission's provider, a default from `setDefaultProvider()` included. A `provider:` prefix switches provider and leaves the mission's key and base URL behind. A mission on Ollama reads a colon id as an Ollama tag, so it cannot switch provider this way. Without an execution override, the steps use the same defaults as template steps.
+
+`explain()` returns the resolved planning provider, model and usage in `planning`. The usage includes correction attempts. `planning.usage.costUSD` is the reported planning cost, when available. A later call on the same compiled mission reports the original usage. Count it once: a stream after `explain()` carries 0 as its `estimatedCost`. The separate [`MissionPlanner`](./MISSION_PLANNER.md) class explores candidate graphs. `mission()` never calls it.
 
 ### .policy(config)
 
@@ -74,7 +89,9 @@ Without `style`, `MissionCompiler.classifyGoal()` picks one from the goal's word
 })
 ```
 
-`guardrails` becomes an output guardrail policy with `onViolation: 'warn'` on every node that has none. The graph runtime does not read a node's guardrail policy, so it is recorded and not enforced; after an auto-accept, a judge's approval or a timeout accept (`onTimeout: 'accept'`), a human node runs `pii-redaction` and `code-safety` through `deps.guardrailEngine` when one is wired, whatever its policy lists, unless its `guardrailOverride` is `false`. `memory.consistency` sets the graph's memory consistency mode (default `'snapshot'`), which the runtime does not read; `discovery` and `personality` are accepted and not read.
+`guardrails` sets an output guardrail policy with `onViolation: 'warn'` on every node that has none. The runtime does not enforce that policy. A human node with a guardrail engine runs `pii-redaction` and `code-safety` after an auto-accept, a judge's approval or a timeout accept (`onTimeout: 'accept'`), unless `guardrailOverride` is `false`.
+
+`memory.consistency` sets the graph's memory consistency mode (default `'snapshot'`). The runtime ignores this setting, `discovery` and `personality`.
 
 ### .anchor(id, node, constraints)
 
@@ -86,10 +103,12 @@ import { toolNode, humanNode } from '@framers/agentos/orchestration';
 mission('research')
   // ...
   .anchor('source-verify', toolNode('citation_checker', {}, { effectClass: 'read' }), {
+    required: true,
     phase: 'gather',
     after: 'gather-info',
   })
   .anchor('human-review', humanNode({ prompt: 'Review the draft before publishing.' }), {
+    required: true,
     phase: 'deliver',
   });
 ```
@@ -99,69 +118,89 @@ mission('research')
 | `phase` | `gather`, `process`, `validate` or `deliver`; the anchor joins that phase, after the phase's plan steps |
 | `after` | The id of a node already placed; the anchor goes right after it. An id not placed yet puts the anchor at the phase's end |
 | `before` | Accepted and not read |
+| `required` | Required by the type; not read |
 
 An anchor without a phase goes at the end of the graph. The compiled node takes the anchor's `id`. The graph is a straight chain from the first step to the last.
 
 ### Other builder methods
 
-`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()`, `branches()`, `plannerModel()` and `executionModel()` store values in the mission config. The compiler does not read them.
+`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` store settings that `mission()` does not use. In particular, `costCap()` enforces no spending limit.
 
 ## Compilation
 
 ```typescript
-const compiled = mission('...')
-  // ...
-  .compile({
-    checkpointStore: new InMemoryCheckpointStore(), // default: a new in-memory store
-    deps: { loopController, providerCall, toolOrchestrator },
-  });
+import { InMemoryCheckpointStore } from '@framers/agentos/orchestration';
+
+const compiled = trip().planner({ style: 'qa' }).compile({
+  provider: 'openai',
+  checkpointStore: new InMemoryCheckpointStore(), // the default
+});
 ```
 
-`compile()` checks the required fields and returns a [`CompiledMission`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/MissionBuilder.ts). Each `invoke()`, `stream()`, `resume()`, `explain()` and `toWorkflow()` call compiles the graph again from the builder's config.
+`compile()` checks the required fields and returns a [`CompiledMission`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/MissionBuilder.ts). It is synchronous and makes no model call. A model-generated graph is reused for the life of that instance. Templates and supplied plans compile afresh on each call.
 
-`compile()` takes the tools, guards and model the default node executor runs the mission's nodes with (`tools`, `guardrails`, `provider`, `model`, `apiKey`, `baseUrl`), and `deps`, host executors that replace the default for their node type (`WorkflowRuntimeDeps`):
+The default node executor takes `tools`, `guardrails`, `provider`, `model`, `apiKey` and `baseUrl` from `compile()`. Use `deps` to replace an executor for a node type ([executor options](./ORCHESTRATION.md#executors-the-default-or-the-hosts)).
 
-- A reasoning node calls `generateText()` on the provider whose key is set, or on `provider` and `model`, and may call the tools in `tools`, each call's arguments checked against the tool's `inputSchema` before the tool runs. A node the planner assigns a provider (its `llm`) calls that provider; `apiKey` and `baseUrl` go only to the provider they were passed with (`provider`, else the provider `model` resolves to), so a node assigned another provider uses that provider's own key. With no provider configured (no `provider` or `model`, no `setDefaultProvider()` default naming a provider and no provider key in the environment) it succeeds with the output `'gmi-placeholder'` and logs a warning; a `model` whose provider cannot be resolved fails the node. `deps.loopController` and `deps.providerCall(instructions, state)` together, or `deps.gmiExecutor`, replace that call; only one of the pair, without `deps.gmiExecutor`, keeps the `'gmi-placeholder'` output.
-- A tool node runs the tool of its name from `tools`, and fails when it is not there; `deps.toolOrchestrator` replaces that lookup.
+- A reasoning node calls `generateText()` with its own `llm` assignment or the mission defaults. It can call the tools in `tools`. The executor checks each call's arguments against the tool's `inputSchema`.
+- With no provider configured, a default reasoning node logs a warning and returns `'gmi-placeholder'`. A model whose provider cannot be resolved fails the node. Model planning requires a working provider even if you supply your own step executor.
+- `deps.loopController` and `deps.providerCall(instructions, state)` together, or `deps.gmiExecutor`, replace the reasoning call. Supplying only one of the pair without `deps.gmiExecutor` keeps the placeholder output.
+- A tool node runs the named tool from `tools` and fails if it is missing. `deps.toolOrchestrator` replaces that lookup.
 
 ## Execution
 
-```typescript
-const artifacts = await compiled.invoke({ topic: 'quantum computing' });
+`invoke(input)` resolves to the run's artifacts. Each node writes under its id unless an executor returns its own artifact update. `stream(input)` yields runtime events from `run_start` through `run_end`. Model planning adds two events before `run_start`, including on a run that reuses a plan.
 
-for await (const event of compiled.stream({ topic: 'quantum computing' })) {
-  console.log(event.type); // run_start, node_start, node_end, ..., run_end
+1. `mission:planning_start` carries the goal.
+2. `mission:graph_compiled` carries the node and edge counts and `estimatedCost`: the planning call's reported cost in USD on the stream that first shows the plan, and 0 when it is unknown, the plan is reused or `explain()` has already returned it.
+
+## Resuming a run
+
+The runtime checkpoints after every node. Call `resume(runId)` or `resume(checkpointId)` on the same compiled mission to continue. The optional second argument, `patch`, is ignored. `inspect()` returns `{}`.
+
+For a restart, use a [durable checkpoint store](./CHECKPOINTING.md) from the first run and save the `plan` from `explain()` alongside the run id. A new mission with `style: 'llm'` rejects `resume()` of a run it did not start, whether it has planned or not: a new plan could name other steps. A mission given a plan rejects a run that visited a step the plan does not have. Restore the original steps with `.planner({ plan })`.
+
+The following code uses the `trip` factory above. Both instances use the same store. In a different process, load the saved plan and run id and reconnect to that store.
+
+```typescript
+const options = { provider: 'openai', checkpointStore };
+const first = trip().planner({ style: 'llm', maxSteps: 5 }).compile(options);
+const input = { city: 'Lisbon' };
+const { plan: savedPlan } = await first.explain(input);
+if (!savedPlan) throw new Error('Expected a generated plan');
+
+for await (const event of first.stream(input)) {
+  if (event.type === 'run_start') await savePlan(event.runId, savedPlan);
+  if (event.type === 'checkpoint_saved') break;
 }
 
-const resumed = await compiled.resume(checkpointId);
+const saved = await loadRun();
+const restored = trip().planner({ plan: saved.plan }).compile(options);
+const result = await restored.resume(saved.runId);
 ```
 
-`invoke()` resolves to the run's artifacts: each node's output under its node id (`gather-info`, `process-info`, `deliver-result`, `refine-output` for the research template), unless an executor returns its own artifact update. The graph checkpoints after every node. `resume(checkpointId, patch)` continues from a checkpoint and ignores `patch`. `inspect()` returns `{}`.
+`savePlan` and `loadRun` are host functions. A `SimplePlan` contains the steps and their descriptions, including the goal. It also holds the model each step runs on when you used `.executionModel()`. Restore the same anchors, policies, iteration settings, tools and `compile()` options separately.
 
 ## Introspection
 
-`explain(input)` compiles the graph and returns its nodes without running anything:
+`explain(input)` returns `steps` (each node's id, type and executor config) and `ir` without executing nodes. With model planning it also returns `plan` and `planning`. The node list shows the supplied or generated order followed by anchors. Follow `ir.edges` for execution order.
 
-```typescript
-const { steps, ir } = await compiled.explain({ topic: 'quantum computing' });
-console.log(steps.map((s) => `${s.type}:${s.id}`));
-// [ 'gmi:gather-info', 'tool:source-verify', 'gmi:process-info', 'gmi:deliver-result', 'gmi:refine-output', 'human:human-review' ]
-```
+Both graph exports are synchronous, and for a planned mission each call returns a copy, as `explain()` does. Before a model-generated graph is ready they throw an error asking you to await `explain(input)` first.
 
-`toWorkflow()` and `toIR()` return the [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts), which can run as a subgraph:
+`toWorkflow()` and `toIR()` return the [`CompiledExecutionGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/ir/types.ts). The example below uses the graph from the quick start as a subgraph. The host supplies [subgraph resolution and runtime creation](./ORCHESTRATION.md) in `deps`. A subgraph reads its input from the outer graph's `scratch` through `inputMapping`, so a node before it has to write the city there.
 
 ```typescript
 import { AgentGraph, subgraphNode, START, END } from '@framers/agentos/orchestration';
 
-const outer = new AgentGraph({ input: z.object({ topic: z.string() }), scratch: z.object({}), artifacts: z.object({}) })
-  .addNode('research', subgraphNode(compiled.toWorkflow()))
-  .addEdge(START, 'research')
-  .addEdge('research', END)
+const outer = new AgentGraph({ input: z.object({ city: z.string() }), scratch: z.object({ city: z.string() }), artifacts: z.object({}) })
+  .addNode('trip', subgraphNode(m.toWorkflow(), { inputMapping: { city: 'city' } }))
+  .addEdge(START, 'trip')
+  .addEdge('trip', END)
   .compile({ deps });
 ```
 
 ## See Also
 
+- [MissionPlanner](./MISSION_PLANNER.md) — a standalone planner for candidate graphs
 - [AgentGraph](../architecture/AGENT_GRAPH.md) — explicit graph control
 - [workflow() DSL](./WORKFLOW_DSL.md) — deterministic DAG pipelines
 - [Checkpointing](./CHECKPOINTING.md) — `ICheckpointStore` and resume semantics
@@ -178,4 +217,5 @@ const outer = new AgentGraph({ input: z.object({ topic: z.string() }), scratch: 
 
 - [`src/orchestration/builders/MissionBuilder.ts`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/MissionBuilder.ts) — the `mission()` factory and builder
 - [`src/orchestration/compiler/MissionCompiler.ts`](https://github.com/framerslab/agentos/blob/master/src/orchestration/compiler/MissionCompiler.ts) — templates, goal classification, anchor placement
+- [`src/orchestration/compiler/generateMissionPlan.ts`](https://github.com/framerslab/agentos/blob/master/src/orchestration/compiler/generateMissionPlan.ts) — prompt, schema and plan generation
 - [`src/orchestration/runtime/NodeExecutor.ts`](https://github.com/framerslab/agentos/blob/master/src/orchestration/runtime/NodeExecutor.ts) — what each node type needs from `deps`

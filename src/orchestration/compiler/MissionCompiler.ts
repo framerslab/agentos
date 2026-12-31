@@ -1,10 +1,9 @@
 /**
  * @file MissionCompiler.ts
- * @description Compiles `mission()` builder configuration to a
- * `CompiledExecutionGraph` IR using the current stub planning pipeline.
+ * @description Compiles `mission()` builder configuration to a linear execution graph.
  *
  * Compilation pipeline:
- *   1. Generate the current stub `SimplePlan`
+ *   1. Read a supplied `SimplePlan` or select a template
  *   2. Map plan steps to `GraphNode` objects via `stepToNode()`
  *   3. Splice declared anchors into the phase-ordered node sequence
  *   4. Build a linear edge chain (START → … → END)
@@ -17,6 +16,7 @@ import type {
   GraphEdge,
   CompiledExecutionGraph,
   MemoryConsistencyMode,
+  NodeLlmConfig,
 } from '../ir/types.js';
 import { START, END } from '../ir/types.js';
 import { gmiNode, toolNode, humanNode, guardrailNode } from '../builders/nodes.js';
@@ -36,19 +36,20 @@ export interface MissionConfig {
   name: string;
   /** Zod schema (or plain JSON-Schema object) describing the mission's input payload. */
   inputSchema: any;
-  /**
-   * Goal prompt template. Supports `{{variable}}` placeholders (e.g. `{{topic}}`).
-   * The current stub compiler passes it through to generated reasoning nodes.
-   */
+  /** Objective included verbatim in the goal block, apart from embedded goal tags. */
   goalTemplate: string;
   /** Zod schema (or plain JSON-Schema object) describing the mission's output artifacts. */
   returnsSchema: any;
+  /** Optional model override for generating the plan. */
+  plannerModel?: string;
+  /** Optional model override for the generated reasoning steps. */
+  executionModel?: string;
   /** Planner configuration controlling step generation and execution budgets. */
   plannerConfig: {
-    /** Routing/planning strategy identifier (e.g. `'linear'`, `'react'`, `'tree-of-thought'`). */
-    strategy: string;
-    /** Hard cap on the total number of plan steps the planner may emit. */
-    maxSteps: number;
+    /** Accepted for compatibility. The compiler and planner do not read this setting. */
+    strategy?: string;
+    /** Maximum generated steps for style 'llm'. A positive integer, default 8. */
+    maxSteps?: number;
     /**
      * Maximum LLM iterations a single `gmi` node may consume per invocation.
      * Forwarded to `gmiNode` as `maxInternalIterations`.
@@ -60,30 +61,11 @@ export interface MissionConfig {
      */
     parallelTools?: boolean;
     /**
-     * Optional plan-template selector. Picks which fixed stub template the
-     * compiler emits. Defaults to `'research'` (gather → process → deliver →
-     * refine) which matches the prior behaviour. Other values:
-     * - `'qa'`       — short Q&A plan (research-quick → answer)
-     * - `'creative'` — brainstorm → develop-concept → produce-artifact → polish
-     *
-     * The real `PlanningEngine` (Task 16+) will deprecate this in favour of
-     * goal-driven plan generation; until then `style` lets users opt into a
-     * less research-shaped graph for non-research goals.
+     * Select a template or ask the model for steps on first use (`'llm'`).
+     * Omit to select a template from the goal's wording.
      */
-    style?: 'research' | 'qa' | 'creative';
-    /**
-     * Pre-generated plan that bypasses both `style` template selection and
-     * the goal classifier. When set, the compiler validates the plan shape
-     * (non-empty, unique step ids, known actions, valid phases) and uses
-     * the steps directly to build the graph. Intended for callers that
-     * generate plans externally — e.g. wunderland's opt-in
-     * `planner.style: 'llm'` mode that asks an LLM to decompose the goal
-     * into steps at YAML compile time.
-     *
-     * Validation is intentionally strict: invalid plans throw at compile
-     * time rather than producing a partially-correct graph that fails
-     * mid-execution.
-     */
+    style?: 'research' | 'qa' | 'creative' | 'llm';
+    /** A finished plan takes precedence over style and goal classification. */
     plan?: SimplePlan;
   };
   /**
@@ -136,8 +118,7 @@ export interface MissionConfig {
 // ---------------------------------------------------------------------------
 
 /**
- * Minimal plan structure produced by the current stub planner. Each step maps
- * 1-to-1 to a `GraphNode` in the compiled IR.
+ * A list of steps from a template, a model or the host. Each becomes one graph node.
  */
 export interface SimplePlan {
   steps: Array<{
@@ -165,7 +146,23 @@ export interface SimplePlan {
      * plan. Falls back to `plannerConfig.maxIterationsPerNode` when unset.
      */
     maxIterations?: number;
+    /**
+     * The provider and model a `'reasoning'` step runs on, in place of the mission's own. A plan the model wrote
+     * carries `.executionModel()` here, so the plan alone runs the same way in another process.
+     */
+    llm?: NodeLlmConfig;
   }>;
+}
+
+/** Delimit the objective as data, stripping nested goal tags in both planning and execution. */
+export function buildGoalBlock(config: MissionConfig): string {
+  // Until none is left: taking a tag out can join the text around it into another one.
+  let sanitized = String(config.goalTemplate ?? '');
+  for (let before = ''; before !== sanitized;) {
+    before = sanitized;
+    sanitized = sanitized.replace(/<\/?\s*mission_goal\b[^>]*>/gi, '');
+  }
+  return `<mission_goal>\n${sanitized}\n</mission_goal>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -185,7 +182,7 @@ export interface SimplePlan {
  *   inputSchema: z.object({ topic: z.string() }),
  *   goalTemplate: 'Research {{topic}} and produce a summary',
  *   returnsSchema: z.object({ summary: z.string() }),
- *   plannerConfig: { strategy: 'linear', maxSteps: 5 },
+ *   plannerConfig: { style: 'research' },
  *   anchors: [],
  * });
  * ```
@@ -198,17 +195,16 @@ export class MissionCompiler {
   /**
    * Compile a mission config into a `CompiledExecutionGraph`.
    *
-   * Uses the current stub planner that generates a simple phase-ordered plan based
-   * on the mission goal template. Planner-backed decomposition is not wired into
-   * this compiler yet.
+   * For style `'llm'`, the compiled mission supplies the generated plan here
+   * once the asynchronous planning call has finished.
    *
    * @param config - Fully-populated `MissionConfig` object produced by `MissionBuilder`.
    * @returns A validated `CompiledExecutionGraph` ready for `GraphRuntime`.
    * @throws {Error} When `GraphValidator.validate()` reports structural errors.
    */
   static compile(config: MissionConfig): CompiledExecutionGraph {
-    // 1. Generate the current phase-ordered stub plan
-    const plan = this.generateStubPlan(config);
+    // 1. Select a finished plan or a template
+    const plan = this.selectPlan(config);
 
     // 2. Map plan steps to GraphNode objects
     const nodes = new Map<string, GraphNode>();
@@ -318,36 +314,22 @@ export class MissionCompiler {
   // Private helpers
   // -------------------------------------------------------------------------
 
-  /**
-   * Stub planner: emits a fixed plan from one of a small set of templates.
-   *
-   * The real `PlanningEngine` (Task 16+) will replace these stubs with real
-   * goal-driven plan generation. Until then `plannerConfig.style` lets users
-   * pick a template that's roughly shaped for their goal:
-   *
-   *   - `'research'` (default) — gather → process → deliver → refine
-   *   - `'qa'`                  — research-quick → answer (2 steps)
-   *   - `'creative'`            — brainstorm → develop-concept → produce-artifact → polish
-   *
-   * Each template injects the goal into every step's description and gives
-   * tool-heavy phases more iteration budget than reasoning-only phases.
-   */
-  private static generateStubPlan(config: MissionConfig): SimplePlan {
-    // A pre-generated plan (e.g. from wunderland's LLM-driven planner)
-    // takes precedence over both `style` and the goal classifier. Validate
-    // strictly so a malformed plan fails at compile time rather than
-    // mid-execution.
+  /** A supplied plan wins over the template and goal classifier. */
+  private static selectPlan(config: MissionConfig): SimplePlan {
     if (config.plannerConfig.plan) {
       MissionCompiler.validateInjectedPlan(config.plannerConfig.plan);
       return config.plannerConfig.plan;
     }
     const style = config.plannerConfig.style ?? MissionCompiler.classifyGoal(config.goalTemplate);
+    if (style === 'llm') {
+      throw new Error("For style 'llm', supply plannerConfig.plan from the compiled mission's explain() result.");
+    }
     if (style !== 'research' && style !== 'qa' && style !== 'creative') {
       throw new Error(
-        `Unknown plannerConfig.style "${style}". Supported values: 'research', 'qa', 'creative'.`,
+        `Unknown plannerConfig.style "${style}". Supported values: 'research', 'qa', 'creative', 'llm'.`,
       );
     }
-    const goalBlock = MissionCompiler.buildGoalBlock(config);
+    const goalBlock = buildGoalBlock(config);
     if (style === 'qa') return MissionCompiler.generateQaPlan(goalBlock);
     if (style === 'creative') return MissionCompiler.generateCreativePlan(goalBlock);
     return MissionCompiler.generateResearchPlan(goalBlock);
@@ -355,14 +337,14 @@ export class MissionCompiler {
 
   /**
    * Validate a pre-generated `SimplePlan` against the same shape rules the
-   * built-in stub templates respect:
+   * built-in templates respect:
    *   - at least one step
    *   - unique step ids
    *   - known actions (`reasoning`, `tool_call`, `human_input`, `validation`)
    *   - valid phases (`gather`, `process`, `validate`, `deliver`)
    *
    * Throws an Error with a human-readable reason on the first violation;
-   * the caller (`generateStubPlan`) propagates that to the user.
+   * the caller (`selectPlan`) propagates that to the user.
    */
   private static validateInjectedPlan(plan: SimplePlan): void {
     if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) {
@@ -476,20 +458,6 @@ export class MissionCompiler {
     if (lower.endsWith('?') && lower.length <= 120) return 'qa';
 
     return 'research';
-  }
-
-  /**
-   * Wrap the goal in a delimiter block so the executing LLM treats interpolated
-   * user input (substituted into the goal template via the YAML compiler) as
-   * data rather than instructions. Stripping any embedded closing tags
-   * prevents user input from breaking out of the wrapper.
-   */
-  private static buildGoalBlock(config: MissionConfig): string {
-    // Strip both opening and closing tags from the user-supplied goal so
-    // crafted input can't inject a nested `<mission_goal>` block that would
-    // confuse the LLM about which content is the real objective.
-    const sanitized = String(config.goalTemplate ?? '').replace(/<\/?mission_goal>/gi, '');
-    return `<mission_goal>\n${sanitized}\n</mission_goal>`;
   }
 
   /**
@@ -742,6 +710,7 @@ export class MissionCompiler {
             parallelTools: config.plannerConfig.parallelTools,
           }),
           id: step.id,
+          ...(step.llm ? { llm: step.llm } : {}),
         };
       }
     }

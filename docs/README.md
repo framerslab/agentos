@@ -38,7 +38,8 @@
 - [**Unified Orchestration Layer**](./orchestration/UNIFIED_ORCHESTRATION.md) — One runtime, three authoring APIs ([`AgentGraph`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/AgentGraph.ts), `workflow()`, `mission()`)
 - [**AgentGraph**](./architecture/AGENT_GRAPH.md) — Full graph builder with typed nodes, conditional edges, and subgraphs
 - [**workflow() DSL**](./orchestration/WORKFLOW_DSL.md) — Deterministic DAG pipelines with branching and parallel joins
-- [**mission() API**](./orchestration/MISSION_API.md) — Goal-first orchestration, compiled from a plan template or from a plan you pass
+- [**mission() API**](./orchestration/MISSION_API.md) — Run a template, your own steps or a plan generated from the goal
+- [**MissionPlanner**](./orchestration/MISSION_PLANNER.md) — Compare candidate graphs and assign providers before execution
 - [**Checkpointing**](./orchestration/CHECKPOINTING.md) — Resume, fork, replay, and memory consistency semantics
 - [**Planning Engine**](./orchestration/PLANNING_ENGINE.md) — Multi-step task planning and execution (deprecated)
 - [**Human-in-the-Loop**](./safety/HUMAN_IN_THE_LOOP.md) — Approval workflows and human oversight
