@@ -64,7 +64,10 @@ export async function generateMissionPlan(
   }
   const tools = adaptTools(defaults.tools).map(({ name, description }) => ({ name, description }));
 
-  const resolved = resolveModelOption({ provider: defaults.provider, model: defaults.model });
+  // Resolved with the key and base URL beside them, so options that would carry a key to another provider than the
+  // one it was given for are refused here as a model step refuses them.
+  const { provider: named, model: modelId, apiKey, baseUrl } = defaults;
+  const resolved = resolveModelOption({ provider: named, model: modelId, apiKey, baseUrl } as Parameters<typeof resolveModelOption>[0]);
   const own: NodeLlmConfig = { providerId: resolved.providerId, model: resolved.modelId };
   const planner = modelOf(own, config.plannerModel);
   const execution = config.executionModel ? modelOf(own, config.executionModel) : undefined;
@@ -74,8 +77,8 @@ export async function generateMissionPlan(
     // mission's provider, and no other provider is tried in its place: a plan that fails is an error.
     provider: planner.providerId,
     model: planner.model,
-    ...(planner.providerId === own.providerId && defaults.apiKey !== undefined ? { apiKey: defaults.apiKey } : {}),
-    ...(planner.providerId === own.providerId && defaults.baseUrl !== undefined ? { baseUrl: defaults.baseUrl } : {}),
+    ...(planner.providerId === own.providerId && apiKey !== undefined ? { apiKey } : {}),
+    ...(planner.providerId === own.providerId && baseUrl !== undefined ? { baseUrl } : {}),
     fallbackProviders: [],
     maxTokens: Math.min(16_000, 600 + 500 * maxSteps),
     schema: planSchema(maxSteps, taken),
@@ -97,7 +100,7 @@ export async function generateMissionPlan(
   const plan: SimplePlan = {
     steps: object.steps.map(({ id, phase, instructions }) => ({
       id, phase, action: 'reasoning', description: `${goal}\n\n${GOAL_IS_DATA}\n\n${instructions}`,
-      ...(execution ? { llm: execution } : {}),
+      ...(execution ? { llm: { ...execution } } : {}),
     })),
   };
   const ir = MissionCompiler.compile({ ...config, plannerConfig: { ...config.plannerConfig, plan } });

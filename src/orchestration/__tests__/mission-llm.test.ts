@@ -197,6 +197,12 @@ describe("mission().planner({ style: 'llm' })", () => {
     expect(execution).toMatchObject(defaults);
   });
 
+  it('refuses options that would carry the key to another provider, before any call', async () => {
+    const m = trip().compile({ provider: 'openai', model: 'anthropic:claude-opus-5-5', apiKey: defaults.apiKey });
+    await expect(m.explain(input)).rejects.toThrow(/Mission planning failed for "trip": Model 'anthropic:claude-opus-5-5' names provider 'anthropic', not 'openai'/);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
   it('keeps a prefixed mission provider for a bare planner model and sends plain schemas as JSON', async () => {
     generate.mockResolvedValueOnce(plan(deliver));
     const schema = { type: 'object', properties: { city: { type: 'string' } } };

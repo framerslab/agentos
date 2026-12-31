@@ -426,7 +426,11 @@ export class CompiledMission {
     if (this.planLimit === undefined) return ir;
     return {
       ...ir,
-      nodes: ir.nodes.map(node => ({ ...node, executorConfig: { ...node.executorConfig } })),
+      nodes: ir.nodes.map(node => ({
+        ...node,
+        executorConfig: { ...node.executorConfig },
+        ...(node.llm ? { llm: { ...node.llm } } : {}),
+      })),
       edges: ir.edges.map(edge => ({ ...edge })),
     };
   }
@@ -540,7 +544,7 @@ export class CompiledMission {
   }> {
     const ir = this.exported(await this.prepareIR());
     return {
-      ...(this.planned && { plan: structuredClone(this.planned.plan), planning: this.planned.planning }),
+      ...(this.planned && { plan: structuredClone(this.planned.plan), planning: structuredClone(this.planned.planning) }),
       steps: ir.nodes.map(n => ({
         id: n.id,
         type: n.type,
