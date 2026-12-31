@@ -485,6 +485,8 @@ await pending.catch((error) => console.log(error.name)); // 'AbortError'
 
 ## Attempts
 
+When attempts remain, the OpenAI, Anthropic, Gemini and OpenRouter retry loops send the same request again after HTTP 408, 409, 429 or any status of 500 or higher, or when no answer arrives.
+
 ```ts
 import { generateText, type AttemptOutcome } from '@framers/agentos';
 

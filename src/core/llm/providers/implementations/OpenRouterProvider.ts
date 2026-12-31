@@ -46,7 +46,7 @@ import { moduleLogger } from '../../../logging/loggerFactory.js';
 import { listedErrorFields, safePath, safeWord } from '../../../logging/events.js';
 import { isSchemaGrammarTooLarge, rememberSchemaFormatRefusal, schemaFormatRefused } from '../schema-format-refusals.js';
 import { cheapestPricedChatModel } from './billing-probe-model.js';
-import { resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
+import { isResendableStatus, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
 import { isReadableStream, maskCutSecretTail, parseErrorBody, readErrorStream, STREAM_ERROR_BODY_TIMEOUT_MS } from '../stream-error-body.js';
 /** This module's events, under its fixed diagnostic origin; no runtime name enters telemetry. */
@@ -1890,9 +1890,8 @@ export class OpenRouterProvider implements IProvider {
    *    (weighted round-robin, skips keys in cooldown);
    *  - a 402/429 marks the CURRENT key exhausted so the next attempt (and
    *    the next request) fails over to a different key;
-   *  - 408/429/5xx and transport-level failures (no HTTP response) retry
-   *    with the response's Retry-After when present (capped), else
-   *    jittered exponential backoff; 4xx request errors throw immediately.
+   *  - Requests with no answer or a status accepted by {@link isResendableStatus}
+   *    wait for Retry-After when present (capped), else jittered exponential backoff.
    *
    * The caller's `signal` rides on each attempt (axios's `signal` option), so
    * an abort ends the request in flight at once, whether it waits for its
@@ -2062,11 +2061,7 @@ export class OpenRouterProvider implements IProvider {
           }
         );
 
-        const retryable =
-          transportFailure ||
-          statusCode === 408 ||
-          statusCode === 429 ||
-          (typeof statusCode === 'number' && statusCode >= 500 && statusCode < 600);
+        const retryable = transportFailure || (statusCode !== undefined && isResendableStatus(statusCode));
         if (!retryable || attempt === attempts - 1) {
           throw lastError;
         }

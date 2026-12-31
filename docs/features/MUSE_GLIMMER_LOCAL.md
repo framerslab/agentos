@@ -232,7 +232,7 @@ The two routes differ in what they can send:
 
 ### Errors
 
-`generateText()` throws these. `streamText()` puts them in an `error` part instead, with the code `STREAM_CONNECTION_FAILED` in place of `API_REQUEST_FAILED`.
+`generateText()` throws these. `streamText()` puts them in an `error` part instead, with the code `STREAM_CONNECTION_FAILED` in place of `API_REQUEST_FAILED`. If Ollama returns a 404 before the stream opens, the message names the missing model when Ollama includes it in the error body.
 
 | Error | Cause | What clears it |
 |---|---|---|

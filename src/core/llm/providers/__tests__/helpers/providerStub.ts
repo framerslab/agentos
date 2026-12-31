@@ -91,7 +91,7 @@ export async function startProviderStub(defaults: Record<string, StubRoute> = {}
         return;
       }
       res.writeHead(answer.status ?? 200, { 'content-type': 'application/json', ...(answer.headers ?? {}) });
-      res.end(JSON.stringify(answer.json ?? {}));
+      res.end(JSON.stringify(answer.json === undefined ? {} : answer.json));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
