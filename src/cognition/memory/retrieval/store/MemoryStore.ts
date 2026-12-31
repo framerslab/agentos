@@ -2399,8 +2399,8 @@ export class MemoryStore {
       );
     }
 
-    // Refresh cold uncached Brain survivors whose SQL metadata was scrubbed so vector metadata
-    // never retains deleted literals even when `hydration: 'scopes'` left the winner uncached.
+    // Reconcile and refresh Brain survivors scrubbed in SQL that were either uncached or cached
+    // without the scrubbed supersession references so vector metadata never retains deleted literals.
     if (this.brain && scrubbedColdSurvivorIds && scrubbedColdSurvivorIds.size > 0) {
       const brain = this.brain;
       for (const survivorId of scrubbedColdSurvivorIds) {
@@ -2419,7 +2419,6 @@ export class MemoryStore {
             if (
               blockedByDelete ||
               isDeletePending() ||
-              this.traceCache.has(survivorId) ||
               this.tombstonedTraceIds.has(survivorId) ||
               hasDeletedTrace(this.coordinationNamespace, survivorId)
             ) {
@@ -2434,15 +2433,34 @@ export class MemoryStore {
                 !row ||
                 (this.mindRowsOnly && !isMindRow(row)) ||
                 isDeletePending() ||
-                this.traceCache.has(survivorId) ||
                 this.tombstonedTraceIds.has(survivorId) ||
                 hasDeletedTrace(this.coordinationNamespace, survivorId)
               ) {
                 return;
               }
+              const cachedSurvivor = this.traceCache.get(survivorId);
+              if (
+                cachedSurvivor &&
+                cachedSurvivor.isActive &&
+                sameRowFields(
+                  rowFieldsOf(row),
+                  this.rowSeen.get(cachedSurvivor) ?? cachedSurvivor,
+                )
+              ) {
+                this.reconcileCachedState(cachedSurvivor, row);
+                await this.refreshVectorMetadataBestEffort(cachedSurvivor, isDeletePending);
+                return;
+              }
               const coldTrace = this.rowToTrace(row);
               const decoded = blobToEmbedding(row.embedding);
-              if (coldTrace.isActive && decoded && isUsableEmbedding(decoded)) {
+              if (
+                coldTrace.isActive &&
+                decoded &&
+                isUsableEmbedding(decoded) &&
+                !isDeletePending() &&
+                !this.tombstonedTraceIds.has(survivorId) &&
+                !hasDeletedTrace(this.coordinationNamespace, survivorId)
+              ) {
                 const collection = collectionName(
                   this.config.collectionPrefix,
                   coldTrace.scope,
@@ -3263,11 +3281,11 @@ export class MemoryStore {
         const live = served(doc.id);
         if (live) {
           traces.set(doc.id, live);
-          if (!this.embeddingCache.has(doc.id)) {
+          if (live === hydrated && !this.embeddingCache.has(doc.id)) {
             if (isUsableEmbedding(doc.embedding)) {
               this.embeddingCache.set(doc.id, [...doc.embedding]);
             } else {
-              hydratedWithoutVector.set(doc.id, live);
+              hydratedWithoutVector.set(doc.id, hydrated);
             }
           }
         }
@@ -3307,8 +3325,15 @@ export class MemoryStore {
               );
               for (const entry of storedVectors) {
                 const expectedTrace = hydratedWithoutVector.get(entry.id);
+                const meta = isJsonObject(entry.metadata) ? entry.metadata : undefined;
+                const versionMatches =
+                  (!meta ||
+                    ((meta.createdAt === undefined ||
+                      Number(meta.createdAt) === expectedTrace?.createdAt) &&
+                      (meta.type === undefined || meta.type === expectedTrace?.type)));
                 if (
                   expectedTrace &&
+                  versionMatches &&
                   this.traceCache.get(entry.id) === expectedTrace &&
                   expectedTrace.isActive &&
                   !this.embeddingCache.has(entry.id) &&
