@@ -232,7 +232,15 @@ export function createStepGate(options: StepGateOptions): StepGate {
             requestedAt: new Date(),
             timeoutMs: hitl.approvalTimeoutMs,
           });
-          if (!decision.approved) {
+          const approved = decision?.approved;
+          if (typeof approved !== 'boolean') {
+            return {
+              success: false,
+              error: 'the approval manager returned a malformed decision: approved must be a boolean',
+              details: { code: 'approval_failed' },
+            };
+          }
+          if (!approved) {
             return {
               success: false,
               error: decision.rejectionReason || `step tool "${step}" was rejected`,

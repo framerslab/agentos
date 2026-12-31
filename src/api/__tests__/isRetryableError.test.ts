@@ -13,6 +13,15 @@ describe('isRetryableError', () => {
     expect(isRetryableError(new Error('HTTP 503: Service Unavailable'))).toBe(true);
   });
 
+  it.each([408, 409, 522])('matches HTTP %i, which the providers send again themselves', (httpStatus) => {
+    expect(isRetryableError(Object.assign(new Error('no answer in time'), { httpStatus }))).toBe(true);
+  });
+
+  it.each([404, 413, 422])('reads HTTP %i from the status, not from digits in the text', (httpStatus) => {
+    const err = Object.assign(new Error("model 'checkpoint-500' not found"), { httpStatus });
+    expect(isRetryableError(err)).toBe(false);
+  });
+
   it('matches network-level failures', () => {
     expect(isRetryableError(new Error('fetch failed'))).toBe(true);
     expect(isRetryableError(new Error('connect ECONNREFUSED 127.0.0.1:443'))).toBe(true);

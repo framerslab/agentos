@@ -7,7 +7,7 @@ import type { IWorkingMemory } from '../../substrate/memory/IWorkingMemory.js';
 import type { IKnowledgeGraph } from '../retrieval/graph/knowledge/IKnowledgeGraph.js';
 import type { IVectorStore } from '../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../core/embeddings/IEmbeddingManager.js';
-import type { MemoryBudgetAllocation } from './types.js';
+import type { MemoryBudgetAllocation, NeighborExpansionConfig } from './types.js';
 import type { RecallCaptureMode } from '../retrieval/recall/capture.js';
 import type { RecallConstants } from '../retrieval/recall/fuse.js';
 import type { InfiniteContextConfig } from '../pipeline/context/types.js';
@@ -654,6 +654,15 @@ export interface MemoryRecallConfig {
    */
   order?: 'cognitive' | 'relevance';
   /**
+   * Optional post-rerank adjacent exchange neighbor expansion (`prevTraceId` / `nextTraceId`).
+   * Off when omitted or `false`. When configured, expands the top `maxSeedHits` (default `4`)
+   * recalled conversational exchanges with up to `maxNeighborSlots` (default `4`) eligible
+   * same-session, same-scope, same-user neighbor traces without exceeding `maxTraces` / `topK`.
+   *
+   * @default undefined
+   */
+  neighborExpansion?: false | NeighborExpansionConfig;
+  /**
    * Reranks the recalled memories before they are shown. `'none'`: no
    * reranker. `{ kind: 'local' }`: a cross-encoder that scores on the host, named by `model` (a Hugging Face model id) and a pinned
    * `revision`, a whole commit id of the model's repository in lower case
@@ -706,6 +715,10 @@ export interface MemoryRecallConfig {
         intraOpNumThreads?: number;
         /** ONNX parallel operator thread count on Node. Unset lets the runtime choose. */
         interOpNumThreads?: number;
+        /** Number of forked Node worker processes for concurrent local rerank passes (`1..32`). Default: `1`. */
+        workerPoolSize?: number;
+        /** ONNX weights file name inside the model repository's `onnx/` folder (for example `'model_qint8_arm64'`). */
+        modelFileName?: string;
         /** Selects the model file suffix. Omit to use the model's default file. */
         dtype?: LocalCrossEncoderDtype;
       }

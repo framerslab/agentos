@@ -32,6 +32,8 @@ import {
 } from '../IProvider';
 import { requestedModel, responseModel } from '../responseModel';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
+import { isReadableStream, maskCutSecretTail, parseErrorBody, readErrorStream } from '../stream-error-body.js';
+import { baseUrlCredentials, maskStrings, redactUrlSecrets } from '../url-secrets.js';
 import { stripForeignVendorParams } from '../openrouter-only-params';
 import { OllamaProviderError } from '../errors/OllamaProviderError';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
@@ -129,6 +131,16 @@ const extractErrorMessage = (data: unknown): string | undefined => {
   const candidate = (data as { error?: unknown }).error;
   return typeof candidate === 'string' ? candidate : undefined;
 };
+
+/**
+ * What a failed answer's body says. Ollama gives a string; a proxy in front of it can put the message inside an error
+ * object, or answer with an HTML page, which says nothing the status does not.
+ */
+function errorMessageOf(data: unknown): string | undefined {
+  if (typeof data === 'string') return /^\s*(<|$)/.test(data) ? undefined : data;
+  const nested = (data as { error?: { message?: unknown } } | undefined)?.error?.message;
+  return typeof nested === 'string' ? nested : extractErrorMessage(data);
+}
 
 /**
  * Represents the request structure for Ollama's /api/embeddings endpoint.
@@ -295,22 +307,32 @@ export class OllamaProvider implements IProvider {
       // We use the raw baseURL (not /api) since /api/ returns 404.
       await axios.get(normalizedBaseURL);
       this.isInitialized = true;
-      console.log(`OllamaProvider initialized successfully. Base URL: ${this.client.defaults.baseURL}. Default model: ${this.defaultModelId || 'Not set'}`);
+      console.log('OllamaProvider initialized successfully.');
     } catch (error: unknown) {
       this.isInitialized = false;
       const axiosError = error as AxiosError;
       const _details = {
-        baseURL: this.client.defaults.baseURL,
+        baseURL: this.redact(this.client.defaults.baseURL ?? normalizedBaseURL),
         status: axiosError.response?.status,
-        data: axiosError.response?.data,
+        data: this.redactResponseData(axiosError.response?.data),
       };
       throw new OllamaProviderError(
-        `OllamaProvider initialization failed: Could not connect to Ollama at ${this.client.defaults.baseURL}. Ensure Ollama is running and accessible. Error: ${axiosError.message}`,
+        `OllamaProvider initialization failed: Could not connect to Ollama at ${_details.baseURL}. Ensure Ollama is running and accessible. Error: ${this.redact(axiosError.message)}`,
         'INITIALIZATION_FAILED',
         axiosError.response?.status,
         _details
       );
     }
+  }
+
+  /** A proxy can echo the credentials in its URL or its optional bearer token. */
+  private redact(text: string): string {
+    return redactUrlSecrets(text, this.config.baseURL, [this.config.apiKey]);
+  }
+
+  /** A failed answer's body as an error keeps it: masked. */
+  private redactResponseData(data: unknown): unknown {
+    return maskStrings(data, (text) => this.redact(text));
   }
 
   /**
@@ -446,7 +468,7 @@ export class OllamaProvider implements IProvider {
 
       if (data.error) {
         throw new OllamaProviderError(
-            `Ollama API error for model ${modelId}: ${data.error}`,
+            `Ollama API error for model ${modelId}: ${errorMessageOf(data) ?? 'no message'}`,
             'API_ERROR',
             response.status,
             data
@@ -490,12 +512,14 @@ export class OllamaProvider implements IProvider {
       const axiosError = error as AxiosError;
       const status = axiosError.response?.status;
       const errorData = axiosError.response?.data;
-      const message = extractErrorMessage(errorData) || axiosError.message || 'Unknown Ollama API error';
+      const message = errorMessageOf(errorData) || axiosError.message || 'Unknown Ollama API error';
+      // The details name the request and never hold it: an error is logged and passed on, and the request is the
+      // whole conversation.
       throw new OllamaProviderError(
-        message,
+        this.redact(message),
         'API_REQUEST_FAILED',
         status,
-        { requestPayload: payload, responseData: errorData }
+        { requestEndpoint: '/chat', modelId, responseData: this.redactResponseData(errorData) }
       );
     }
   }
@@ -545,19 +569,25 @@ export class OllamaProvider implements IProvider {
         ...(abortSignal ? { signal: abortSignal } : {}),
       });
     } catch (error: unknown) {
+      const axiosError = error as AxiosError;
+      let errorData = axiosError.response?.data;
+      // Axios returns the live response here. Release it even when the caller stops the read.
+      if (isReadableStream(errorData)) {
+        const { text, complete } = await readErrorStream(errorData, abortSignal);
+        const secrets = [this.config.apiKey ?? '', baseUrlCredentials(this.config.baseURL) ?? ''];
+        errorData = parseErrorBody(complete ? text : maskCutSecretTail(this.redact(text), secrets));
+      }
       if (abortSignal?.aborted) {
         yield { id: `ollama-abort-${Date.now()}`, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), modelId, choices: [], error: { message: 'Stream aborted prior to first chunk', type: 'abort' }, isFinal: true };
         return;
       }
-      const axiosError = error as AxiosError;
       const status = axiosError.response?.status;
-      const errorData = axiosError.response?.data as (OllamaChatResponseChunk | undefined);
-      const message = extractErrorMessage(errorData) || axiosError.message || 'Failed to connect to Ollama stream.';
+      const message = errorMessageOf(errorData) || axiosError.message || 'Failed to connect to Ollama stream.';
       throw new OllamaProviderError(
-        message,
+        this.redact(message),
         'STREAM_CONNECTION_FAILED',
         status,
-        { requestPayload: payload, responseData: errorData }
+        { requestEndpoint: '/chat', modelId, responseData: this.redactResponseData(errorData) }
       );
     }
 
@@ -615,7 +645,7 @@ export class OllamaProvider implements IProvider {
               yield {
                   id: responseId, object: 'chat.completion.chunk', created: new Date(parsedChunk.created_at).getTime()/1000,
                   ...responseModel(parsedChunk.model, modelId), choices: [], isFinal: true,
-                  error: { message: parsedChunk.error, type: 'ollama_api_error' }
+                  error: { message: this.redact(errorMessageOf(parsedChunk) || 'Unknown Ollama API error'), type: 'ollama_api_error' }
               };
               return; // Terminate stream on error
           }
@@ -738,14 +768,14 @@ export class OllamaProvider implements IProvider {
         }
         const axiosError = error as AxiosError;
         const status = axiosError.response?.status;
-        const errorData = axiosError.response?.data as Record<string, unknown> | undefined;
+        const errorData = axiosError.response?.data;
         const message =
-          extractErrorMessage(errorData) || axiosError.message || `Failed to generate embedding for text index ${i}`;
+          errorMessageOf(errorData) || axiosError.message || `Failed to generate embedding for text index ${i}`;
         throw new OllamaProviderError(
-          message,
+          this.redact(message),
           'EMBEDDING_FAILED',
           status,
-          { requestPayload: payload, textIndex: i, responseData: errorData }
+          { requestEndpoint: '/embeddings', modelId, textIndex: i, responseData: this.redactResponseData(errorData) }
         );
       }
     }

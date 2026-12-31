@@ -40,13 +40,13 @@ import { isEffortLevel, type EffortLevel } from '../model-effort.js';
 import { GPT_6_3_ASTRA_MODELS, isOpenAIReasoningModel, openAIReasoningRoom, openAiReasoningContextWindow } from './openaiModelFamilies.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../errors/errorCodes.js';
 import { stripGeminiOnlyParams } from '../openrouter-only-params';
-import { baseUrlCredentials, redactUrlSecrets } from '../url-secrets.js';
+import { baseUrlCredentials, maskStrings, redactUrlSecrets } from '../url-secrets.js';
 import { buildSchemaInstructionText, SCHEMA_INSTRUCTION_LEAD } from '../../../../api/runtime/structuredReply.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
 import { listedErrorFields, safePath, safeWord } from '../../../logging/events.js';
 import { isSchemaGrammarTooLarge, rememberSchemaFormatRefusal, schemaFormatRefused } from '../schema-format-refusals.js';
 import { cheapestPricedChatModel } from './billing-probe-model.js';
-import { resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
+import { isResendableStatus, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
 import { isReadableStream, maskCutSecretTail, parseErrorBody, readErrorStream, STREAM_ERROR_BODY_TIMEOUT_MS } from '../stream-error-body.js';
 /** This module's events, under its fixed diagnostic origin; no runtime name enters telemetry. */
@@ -1890,9 +1890,8 @@ export class OpenRouterProvider implements IProvider {
    *    (weighted round-robin, skips keys in cooldown);
    *  - a 402/429 marks the CURRENT key exhausted so the next attempt (and
    *    the next request) fails over to a different key;
-   *  - 408/429/5xx and transport-level failures (no HTTP response) retry
-   *    with the response's Retry-After when present (capped), else
-   *    jittered exponential backoff; 4xx request errors throw immediately.
+   *  - Requests with no answer or a status accepted by {@link isResendableStatus}
+   *    wait for Retry-After when present (capped), else jittered exponential backoff.
    *
    * The caller's `signal` rides on each attempt (axios's `signal` option), so
    * an abort ends the request in flight at once, whether it waits for its
@@ -2062,11 +2061,7 @@ export class OpenRouterProvider implements IProvider {
           }
         );
 
-        const retryable =
-          transportFailure ||
-          statusCode === 408 ||
-          statusCode === 429 ||
-          (typeof statusCode === 'number' && statusCode >= 500 && statusCode < 600);
+        const retryable = transportFailure || (statusCode !== undefined && isResendableStatus(statusCode));
         if (!retryable || attempt === attempts - 1) {
           throw lastError;
         }
@@ -2353,23 +2348,16 @@ export class OpenRouterProvider implements IProvider {
 
   /**
    * A response body as kept in error details, with the configured keys
-   * masked: text directly, JSON values through their serialized form.
-   * Anything that does not serialize, such as a live stream whose `req`
-   * holds the Authorization header, is replaced by a placeholder.
+   * masked in every string of it. Anything that does not serialize, such as
+   * a live stream whose `req` holds the Authorization header, is replaced by
+   * a placeholder.
    *
    * @param data - The response body as axios returned it.
    * @returns A plain value that is safe to log or serialize.
    */
   private redactResponseData(data: unknown): unknown {
-    if (data === undefined || data === null) return data;
-    if (typeof data === 'string') return this.redactSecrets(data);
     if (isReadableStream(data)) return '[stream body not read]';
-    try {
-      const json = JSON.stringify(data);
-      return json === undefined ? undefined : JSON.parse(this.redactSecrets(json));
-    } catch {
-      return '[unserializable response body]';
-    }
+    return maskStrings(data, (text) => this.redactSecrets(text));
   }
 
   /**

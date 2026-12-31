@@ -73,8 +73,23 @@ describe('an update of a protected table', () => {
     expect(await revisions.getRevisions('notes', 'n1')).toHaveLength(1);
   });
 
-  it('does not run when its rows cannot be looked up', async () => {
-    await expect(db.run('UPDATE notes AS n SET body = ? WHERE n.id = ?', ['new', 'n1'])).rejects.toThrow();
+  it.each<[string, string, StorageParameters]>([
+    ['under an alias', 'UPDATE notes AS n SET body = ? WHERE n.id = ?', ['new', 'n1']],
+    ['from its WITH', `WITH picked AS (SELECT id FROM notes WHERE box = ?)
+       UPDATE notes SET body = ? WHERE id IN (SELECT id FROM picked)`, ['a', 'new']],
+  ])('does not run when its clause names rows %s, which the lookup cannot read', async (_name, statement, parameters) => {
+    await expect(db.run(statement, parameters)).rejects.toThrow();
+    expect(await bodies()).toEqual(['one', 'two', 'three']);
+  });
+
+  it('keeps the row of the schema the statement names', async () => {
+    await db.exec("ATTACH DATABASE ':memory:' AS archive");
+    await db.exec('CREATE TABLE archive.notes (id TEXT PRIMARY KEY, box TEXT, body TEXT)');
+    await db.exec("INSERT INTO archive.notes (id, box, body) VALUES ('n1', 'a', 'old')");
+    await db.run('UPDATE archive.notes SET body = ? WHERE id = ?', ['new', 'n1']);
+
+    const kept = await revisions.getRevisions('archive.notes', 'n1');
+    expect(kept.map((revision) => JSON.parse(String(revision.snapshot)))).toEqual([{ id: 'n1', box: 'a', body: 'old' }]);
     expect(await bodies()).toEqual(['one', 'two', 'three']);
   });
 });

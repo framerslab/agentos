@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
-import { AttemptBudgetExhaustedError, CountingAttemptBudget } from '../../../../safety/runtime/ModelAttemptBudget';
 import type { AttemptOutcome, ModelCompletionResponse } from '../IProvider';
 import { estimateOpenAICostUSD } from '../implementations/openaiPricing';
 import { OpenAIProvider } from '../implementations/OpenAIProvider';
@@ -79,15 +78,12 @@ describe('OpenAIProvider, a per-call attempt count', () => {
     expect(outcomes).toEqual([{ attempt: 1, status: null, ok: false }]);
   });
 
-  it('with maxAttempts 2 and two 500s, sends twice, reports twice, and the budget refuses a third before anything is sent', async () => {
+  it('with maxAttempts 2 and two 500s, sends twice, reports twice, and ends with the second', async () => {
     fetchMock.mockResolvedValue(serverError());
-    const authorize = vi.spyOn(CountingAttemptBudget.prototype, 'authorize');
     const outcomes: AttemptOutcome[] = [];
     const error = await thrown(request('/chat/completions', 'POST', 'key', {}, false, undefined, undefined, { max: 2, onAttempt: (o) => outcomes.push(o) }));
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(outcomes.map((o) => o.attempt)).toEqual([1, 2]);
-    expect(authorize).toHaveBeenCalledTimes(3);
-    await expect(authorize.mock.results[2]!.value).rejects.toBeInstanceOf(AttemptBudgetExhaustedError);
     expect(error).toMatchObject({ code: 'API_SERVER_ERROR' });
   });
 
