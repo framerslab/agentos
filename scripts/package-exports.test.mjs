@@ -368,6 +368,14 @@ test('pnpm security overrides keep transitive grpc-js, ws, mongoose, glob, and j
   assert.equal(overrides['ws@^8.0.0'], '8.23.4');
 
   const lockfile = readFileSync(resolve(pkgRoot, 'pnpm-lock.yaml'), 'utf8');
-  assert.doesNotMatch(lockfile, /'@grpc\/grpc-js@1\.14\.[0-5]'/);
-  assert.match(lockfile, /'@grpc\/grpc-js@1\.14\.7'/);
+  const grpcVersions = [...lockfile.matchAll(/^  '@grpc\/grpc-js@(\d+)\.(\d+)\.(\d+)(?:[-+][^':\s]+)?(?:\([^)]*\))?':$/gm)]
+    .map(([, major, minor, patch]) => [Number(major), Number(minor), Number(patch)]);
+  assert.ok(grpcVersions.length > 0, 'pnpm-lock.yaml resolves @grpc/grpc-js');
+  for (const [major, minor, patch] of grpcVersions) {
+    const meetsFloor =
+      major > 1 ||
+      (major === 1 && minor > 14) ||
+      (major === 1 && minor === 14 && patch >= 7);
+    assert.ok(meetsFloor, `@grpc/grpc-js@${major}.${minor}.${patch} is below 1.14.7`);
+  }
 });
