@@ -3522,6 +3522,8 @@ export class OpenAIProvider implements IProvider {
         if (refused instanceof AttemptBudgetExhaustedError) break;
         throw refused;
       }
+      // The signal can fire while authorization is pending, before the listener below.
+      if (abortSignal?.aborted) throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
       const last = attempt === allowed - 1;
       const controller = new AbortController();
       // CR8: honor a per-call requestTimeout override (e.g. long codegen) over
@@ -3561,6 +3563,7 @@ export class OpenAIProvider implements IProvider {
         let keyHops = 0;
         while (!response.ok && fromPool && this.keyPool && this.keyPool.size > 1 && this.keyPool.has(currentKey)) {
           keyErrorData = await response.json().catch(() => ({}));
+          abortSignal?.throwIfAborted();
           const kind = classifyKeyFailure(response.status, JSON.stringify(keyErrorData));
           if (!kind) break;
           const serverRetryAfterMs = retryAfterMs(response.headers.get('retry-after'), undefined, this.config.keyPool?.maxRetryAfterMs);
@@ -3595,6 +3598,7 @@ export class OpenAIProvider implements IProvider {
 
         if (!response.ok) {
           const errorData: OpenAIAPITypes.APIErrorResponse = keyErrorData ?? (await response.json().catch(() => ({})));
+          abortSignal?.throwIfAborted();
           // Reported once its body is read, so the attempt carries the tokens the body says it billed; a body that
           // parsed to null is still reported with its status.
           report(attempt, response.status, false, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);

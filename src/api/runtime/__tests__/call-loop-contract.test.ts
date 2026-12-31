@@ -128,7 +128,10 @@ const SENT: Options = {
   abortSignal: signal,
 };
 
-/** The options of the one request `generateText()` sent for a call, and of the one `streamText()` sent. */
+/**
+ * The options of the one request `generateText()` sent for a call, and of the one `streamText()` sent. A stream sends a
+ * signal of its own, which its reader fires by leaving; the comparison holds the caller's in its place.
+ */
 async function bothOf(call: GenerateTextOptions): Promise<{ whole: Options; streamed: Options; streams: boolean[] }> {
   hoisted.sent.length = 0;
   expect((await generateText(call)).text).toBe('Answered.');
@@ -136,7 +139,13 @@ async function bothOf(call: GenerateTextOptions): Promise<{ whole: Options; stre
   for await (const piece of streamText(call).textStream) text += piece;
   expect(text).toBe('Answered.');
   expect(hoisted.sent).toHaveLength(2);
-  return { whole: hoisted.sent[0].options, streamed: hoisted.sent[1].options, streams: hoisted.sent.map((request) => request.stream) };
+  const { abortSignal, ...streamed } = hoisted.sent[1].options;
+  expect(abortSignal).toBeInstanceOf(AbortSignal);
+  return {
+    whole: hoisted.sent[0].options,
+    streamed: call.abortSignal ? { ...streamed, abortSignal: call.abortSignal } : streamed,
+    streams: hoisted.sent.map((request) => request.stream),
+  };
 }
 
 beforeEach(() => {

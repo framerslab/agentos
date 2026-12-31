@@ -27,6 +27,7 @@ import {
   type StreamGuardReceipt,
 } from './guardStream';
 import { readTextSource } from './textSource';
+import { interruptibleStream, streamStop } from '../../utils/interruptibleStream.js';
 import {
   createDefaultGuardsPolicy,
   parseGuardsPolicy,
@@ -703,13 +704,15 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
 
   async function* passthroughStream(
     source: AsyncIterable<string> | ReadableStream<string>,
+    stop: ReturnType<typeof streamStop>,
     streamOpts?: Omit<StreamGuardOptions, 'pii'>,
   ): AsyncGenerator<string, StreamGuardReceipt, void> {
     let chunksIn = 0;
     let chunksOut = 0;
     let charsIn = 0;
     let charsOut = 0;
-    for await (const piece of readTextSource(source, streamOpts?.signal)) {
+    for await (const piece of readTextSource(source, stop.signal)) {
+      if (stop.left) break;
       chunksIn += 1;
       charsIn += piece.length;
       if (piece.length === 0) continue;
@@ -731,7 +734,7 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
       processingMs: 0,
       mode: streamOpts?.mode ?? mode,
     };
-    if (streamOpts?.onReceipt) streamOpts.onReceipt(receipt);
+    if (!stop.left) streamOpts?.onReceipt?.(receipt);
     return receipt;
   }
 
@@ -740,7 +743,8 @@ export function createGuardPipeline(options: GuardPipelineOptions = {}): GuardPi
     streamOpts?: Omit<StreamGuardOptions, 'pii'>,
   ): AsyncGenerator<string, StreamGuardReceipt, void> => {
     if (!pii || policy.boundaries.streamOutput === 'off') {
-      return passthroughStream(source, streamOpts);
+      const stop = streamStop(streamOpts?.signal);
+      return interruptibleStream(passthroughStream(source, stop, streamOpts), stop.interrupt);
     }
     const effectiveMode =
       policy.boundaries.streamOutput === 'flag'

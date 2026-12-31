@@ -13,6 +13,7 @@
  */
 
 import { v4 as secureUuidV4 } from 'uuid';
+import { StreamReaderClosed } from '../../utils/interruptibleStream.js';
 import { uuidv4 } from '../../core/utils/uuid';
 import {
   IGMI,
@@ -3998,7 +3999,9 @@ export class GMI implements IGMI {
       lastErrorForOutput = { code: gmiError.code, message: gmiError.message, details: gmiError.details };
       // The trace and the log line never carry the request's messages, which a provider's error details can hold.
       this.addTraceEntry(ReasoningEntryType.ERROR, `GMI processing error: ${gmiError.message}`, withoutMessageText(gmiError.toPlainObject()) as Record<string, unknown>);
-      turnLog.error('gmi.turn_failed', { code: String(gmiError.code) });
+      if (!(callerSignal?.reason instanceof StreamReaderClosed)) {
+        turnLog.error('gmi.turn_failed', { code: String(gmiError.code) });
+      }
       yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.ERROR, gmiError.message, { errorDetails: gmiError.toPlainObject() });
       
       // Still need to return a GMIOutput for the generator contract

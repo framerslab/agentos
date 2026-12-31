@@ -242,11 +242,12 @@ call as text that came). After some text the stream ends with an `error`
 part and `finishReason: 'error'`, and `text` keeps what came. An answer that
 has finished keeps its ending, whatever the connection does after it.
 
-Leaving a `streamText().textStream` loop early with `break` or an exception
-cancels the unfinished request to the provider. While the loop is waiting for
-the next piece, only `abortSignal` ends the request at once: closing the
-iterator from outside, as a web stream does when its reader goes away, takes
-effect at the next piece. Pass a signal and fire it when a user closes the chat.
+Leaving a `streamText()` loop early cancels the unfinished provider request.
+Calling `return()` or `throw()` on a `textStream` or `fullStream` iterator also
+cancels it at once, even during a pending read, as does canceling a web reader
+created with `ReadableStream.from(textStream)`. The result keeps the partial
+answer as it does on `break`, while a caller's `abortSignal` that fires first
+ends the stream with its reason and `finishReason: 'error'`.
 
 Anthropic's answer ends when a `message_delta` names a stop reason. If the
 stream is cut before then on every attempt, or no response headers come in

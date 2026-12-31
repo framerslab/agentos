@@ -1158,7 +1158,7 @@ export class AnthropicProvider implements IProvider {
           attemptInfo,
           operationHeaders,
         );
-        const accumulated = await this.accumulateMessagesStream(stream, String(payload.model ?? ''), tally, schemaToolName);
+        const accumulated = await this.accumulateMessagesStream(stream, String(payload.model ?? ''), tally, schemaToolName, abortSignal);
         if (abortSignal?.aborted) {
           // The answer came whole and is billed, though the caller no longer wants it.
           const { usage } = accumulated;
@@ -1308,6 +1308,7 @@ export class AnthropicProvider implements IProvider {
    * @param tally Receives this stream's partial usage once if the body ends early.
    * @param schemaToolName The forced schema tool's name when the request sent
    *   the schema as that tool; a cut call of any other name still throws.
+   * @param abortSignal Ends a pending body read without logging a transport failure.
    * @throws {AnthropicProviderError} `STREAM_ERROR_EVENT` on an SSE error
    *   event, `NETWORK_ERROR` when the stream ends before a `message_delta`
    *   names a stop reason, `STREAM_INCOMPLETE` when a completed turn has
@@ -1321,6 +1322,7 @@ export class AnthropicProvider implements IProvider {
     requestedModelId: string,
     tally: StreamAttemptTally,
     schemaToolName?: string,
+    abortSignal?: AbortSignal,
   ): Promise<AnthropicMessagesResponse> {
     type AccumBlock = {
       type: 'text' | 'tool_use' | 'thinking' | 'redacted_thinking';
@@ -1430,7 +1432,7 @@ export class AnthropicProvider implements IProvider {
       return null;
     };
 
-    const events = readSse(stream, this.sseOptions(() => !!stopReason));
+    const events = readSse(stream, this.sseOptions(() => !!stopReason, abortSignal));
     try {
       // The answer is whole at its stop reason: a later read must not undo it or hide a refusal.
       for await (const event of events) {
@@ -1721,11 +1723,8 @@ export class AnthropicProvider implements IProvider {
     // that ends there does.
     const reading: { failure?: Error } = {};
 
-    const abortHandler = () => { /* consumer checks abortSignal each iteration */ };
-    abortSignal?.addEventListener('abort', abortHandler, { once: true });
-
     try {
-      const events = readSse(stream, this.sseOptions(() => finalUsageReported));
+      const events = readSse(stream, this.sseOptions(() => finalUsageReported, abortSignal));
       for await (const data of untilReadFails(events, reading)) {
         const rawEvent = data.trim();
         // Some gateways end the answer with the marker chat streams use.
@@ -2047,8 +2046,6 @@ export class AnthropicProvider implements IProvider {
         isFinal: true,
         error: { message, type: 'STREAM_PROCESSING_ERROR' },
       };
-    } finally {
-      abortSignal?.removeEventListener('abort', abortHandler);
     }
   }
 
@@ -4119,6 +4116,7 @@ export class AnthropicProvider implements IProvider {
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
+          abortSignal?.throwIfAborted();
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           this.logStrictSchemaRejection(body, response.status, errorMessage);
@@ -4322,6 +4320,7 @@ export class AnthropicProvider implements IProvider {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
+        abortSignal?.throwIfAborted();
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         this.logStrictSchemaRejection(body, response.status, errorMessage);
         // A key-scoped failure takes this key out so the next stream or
@@ -4545,10 +4544,11 @@ export class AnthropicProvider implements IProvider {
   }
 
   /** The connection timeout ends at headers. Bound each read up to the stop reason. */
-  private sseOptions(answerComplete: () => boolean): SseOptions {
+  private sseOptions(answerComplete: () => boolean, signal?: AbortSignal): SseOptions {
     const ms = this.config.streamIdleTimeoutMs ?? this.config.requestTimeout ?? 90_000;
     return {
       answerComplete,
+      signal,
       idle: {
         ms,
         error: () => new AnthropicProviderError(

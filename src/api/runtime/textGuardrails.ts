@@ -7,6 +7,7 @@
  * the verdicts and the stop error carry codes and ids and none of the text.
  */
 import { randomUUID } from 'node:crypto';
+import { interruptibleStream, StreamReaderClosed, streamStop } from '../../utils/interruptibleStream.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import {
   AgentOSResponseChunkType,
@@ -978,8 +979,8 @@ class GuardRun implements TextGuardRun {
           }
         }
 
-        // an empty reply is not judged
-        if (original.length > 0) {
+        // A reader leaving the source ends it without a final reply to judge.
+        if (original.length > 0 && !(evidence?.abortSignal?.reason instanceof StreamReaderClosed)) {
           const evChunk = maybeAnnounceEvidence();
           if (evChunk) yield evChunk;
           yield { ...base, type: AgentOSResponseChunkType.FINAL_RESPONSE, isFinal: true, timestamp: new Date().toISOString(), finalResponseText: original } as AgentOSResponse;
@@ -1503,6 +1504,8 @@ export async function guardedGenerateText(opts: GenerateTextOptions, inner: (opt
  * nothing else.
  */
 export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: GenerateTextOptions) => StreamTextResult): StreamTextResult {
+  const stop = streamStop(opts.abortSignal);
+  opts = { ...opts, abortSignal: stop.signal };
   const guards = opts.guards as TextGuardrailOptions;
   const hold = guards.output !== 'stream';
   const text = deferred<string>();
@@ -1597,6 +1600,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         // nothing is held and nothing is changed; the whole reply is judged once it has been delivered
         let whole = '';
         for await (const part of source.fullStream) {
+          if (stop.left) return;
           if (part.type === 'text') {
             whole += part.text;
             delivered += part.text;
@@ -1604,6 +1608,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
           if (part.type === 'error') finish = 'error';
           yield part;
         }
+        if (stop.left) return;
         if (finish !== 'error') {
           const dryEvidence = currentOutputEvidence();
           await run.judgeReply(whole, dryEvidence);
@@ -1624,6 +1629,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
       guardOut = out;
       let inText = false;
       for await (const part of out.parts) {
+        if (stop.left) return;
         // held text goes out only once the guards judged it: a caller's abort while they judged ends the stream before
         // the first piece, and is not checked again while the reader takes the rest
         if (hold && part.type === 'text' && !inText) opts.abortSignal?.throwIfAborted();
@@ -1631,6 +1637,9 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         if (part.type === 'text') delivered += part.text;
         yield part;
       }
+      // The source can end quietly while the guards still hold some text.
+      // Only the text already released belongs to the reader.
+      if (stop.left) return;
       const end = out.end();
       // a caller's abort while the guards judged a reply they refused, or could not judge, ends the stream with the
       // reason, as generateText() rejects with it
@@ -1668,6 +1677,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         }
       }
     } catch (error) {
+      if (stop.left) return;
       // a configuration error (a mode or a context field the guards cannot take), or a fault of the pipe itself
       finish = 'error';
       yield { type: 'error', error: error instanceof Error ? error : new Error(String(error)) };
@@ -1690,7 +1700,7 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
     }
   }
 
-  const fullStream = runGuarded();
+  const fullStream = interruptibleStream(runGuarded(), stop.interrupt);
   const textStream: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {
       const all = fullStream[Symbol.asyncIterator]();
@@ -1705,6 +1715,10 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         async return() {
           await all.return?.(undefined);
           return { value: undefined, done: true as const };
+        },
+        async throw(error?: unknown) {
+          await all.return?.(undefined);
+          throw error;
         },
       };
     },

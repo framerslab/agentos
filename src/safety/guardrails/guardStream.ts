@@ -26,6 +26,7 @@ import {
   type StandaloneRedactionStyle,
 } from './standalonePiiGuard';
 import { readTextSource } from './textSource';
+import { interruptibleStream, streamStop } from '../../utils/interruptibleStream.js';
 
 /** Non-sensitive summary emitted when a guarded stream completes. */
 export interface StreamGuardReceipt {
@@ -767,19 +768,26 @@ export class StreamingPiiRedactor {
  * Works directly with OpenAI SDK streams, Anthropic SDK streams, Vercel AI SDK `textStream`,
  * LangGraph stream events, MCP streaming responses, and Cloudflare Workers.
  */
-export async function* guardStream(
+export function guardStream(
   source: AsyncIterable<string> | ReadableStream<string>,
   options: StreamGuardOptions = {},
 ): AsyncGenerator<string, StreamGuardReceipt, void> {
-  const redactor = new StreamingPiiRedactor(options);
-  for await (const piece of readTextSource(source, options.signal)) {
-    const out = redactor.push(piece);
-    if (out.length > 0) yield out;
-  }
+  const stop = streamStop(options.signal);
+  async function* run(): AsyncGenerator<string, StreamGuardReceipt, void> {
+    const redactor = new StreamingPiiRedactor(options);
+    for await (const piece of readTextSource(source, stop.signal)) {
+      if (stop.left) return redactor.getReceipt();
+      const out = redactor.push(piece);
+      if (out.length > 0) yield out;
+    }
 
-  const tail = redactor.flush();
-  if (tail.length > 0) yield tail;
-  return redactor.getReceipt();
+    if (!stop.left) {
+      const tail = redactor.flush();
+      if (tail.length > 0) yield tail;
+    }
+    return redactor.getReceipt();
+  }
+  return interruptibleStream(run(), stop.interrupt);
 }
 
 /**
