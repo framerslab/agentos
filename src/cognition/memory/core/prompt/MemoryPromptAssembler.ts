@@ -62,8 +62,10 @@ import type {
   AssembledMemoryContext,
   MemoryBlockPerson,
   MemoryTrace,
+  RecallOutputOrdering,
   ScoredMemoryTrace,
 } from '../types.js';
+import { readTraceExchangeMetadata } from '../../retrieval/expandNeighborTraces.js';
 import type { HexacoTraits } from '../config.js';
 import { DEFAULT_BUDGET_ALLOCATION } from '../config.js';
 import {
@@ -271,6 +273,13 @@ export interface MemoryAssemblerInput {
   allTraces?: import('../types.js').MemoryTrace[];
   /** Include traces stamped with `supersededBy` in involuntary recall pool (B1). @default false */
   includeSuperseded?: boolean;
+  /**
+   * Optional presentation order applied to surviving recall lines AFTER relevance-ordered budget packing.
+   * `'chronological'` packs the token budget in relevance order first so top-ranked and newest memories are never
+   * evicted by old filler traces, then sorts the selected recall lines ascending by `(createdAt, chunkIndex)`.
+   * @default 'relevance'
+   */
+  orderOutput?: RecallOutputOrdering;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +333,7 @@ const HEADERS: Record<SectionKey, string> = {
 
 /** The header of the one recall section a hybrid block shows in place of Relevant Memories and Recent Experiences. */
 const RECALL_HEADER = '## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)';
+const RECALL_HEADER_CHRONOLOGICAL = '## Relevant Memories (facts and past events, chronological order — for context; answer when they ask)';
 
 const PERSISTENT_TRUNCATED_MARKER = '\n<!-- truncated -->';
 const INVOLUNTARY_HEADER = '## Something This Reminds Me Of';
@@ -331,6 +341,7 @@ const INVOLUNTARY_PREFIX = '[spontaneous memory] ';
 const MEMORY_BLOCK_HEADERS = new Set([
   ...Object.values(HEADERS).map((header) => header.trimEnd()),
   RECALL_HEADER,
+  RECALL_HEADER_CHRONOLOGICAL,
   INVOLUNTARY_HEADER,
   '## How To Use Your Memories',
 ]);
@@ -352,6 +363,10 @@ function sectionChars(header: string, lines: readonly string[]): number {
 interface Candidate {
   /** The id of the trace the line shows: a retrieved trace, or the trace a graph association leads to. */
   id?: string;
+  /** Trace timestamp used when rendering surviving recall lines in chronological order. */
+  createdAt?: number;
+  /** Exchange chunk index used for deterministic within-timestamp chronological tie-breaking. */
+  chunkIndex?: number;
   /** The length of the whole line. */
   length: number;
   /** The whole line. */
@@ -411,10 +426,44 @@ function shownTokens(section: Section): number {
   return Math.ceil(shownChars(section) / 4);
 }
 
-/** The trace ids of the lines `section` shows, in order. */
-function shownIds(section: Section): string[] {
-  return section.candidates.flatMap((candidate, index) =>
-    section.shown[index] && candidate.id !== undefined ? [candidate.id] : [],
+interface OrderedShownEntry {
+  index: number;
+  candidate: Candidate;
+  line: ShownLine;
+}
+
+function orderedShownEntries(
+  section: Section,
+  chronological = false,
+): OrderedShownEntry[] {
+  const entries: OrderedShownEntry[] = [];
+  for (let index = 0; index < section.candidates.length; index++) {
+    const line = section.shown[index];
+    if (line) {
+      entries.push({ index, candidate: section.candidates[index], line });
+    }
+  }
+  if (!chronological || entries.length <= 1) return entries;
+  return [...entries].sort((a, b) => {
+    const aTime = a.candidate.createdAt ?? 0;
+    const bTime = b.candidate.createdAt ?? 0;
+    if (aTime !== bTime) return aTime - bTime;
+    const aHasChunk = a.candidate.chunkIndex !== undefined ? 0 : 1;
+    const bHasChunk = b.candidate.chunkIndex !== undefined ? 0 : 1;
+    if (aHasChunk !== bHasChunk) return aHasChunk - bHasChunk;
+    if (a.candidate.chunkIndex !== undefined && b.candidate.chunkIndex !== undefined) {
+      if (a.candidate.chunkIndex !== b.candidate.chunkIndex) {
+        return a.candidate.chunkIndex - b.candidate.chunkIndex;
+      }
+    }
+    return a.index - b.index;
+  });
+}
+
+/** The trace ids of the lines `section` shows, in rendered order. */
+function shownIds(section: Section, chronological = false): string[] {
+  return orderedShownEntries(section, chronological).flatMap(({ candidate }) =>
+    candidate.id !== undefined ? [candidate.id] : [],
   );
 }
 
@@ -426,9 +475,9 @@ function lineTokens(chars: number): number {
   return Math.ceil((1 + chars) / 4);
 }
 
-/** The section's text: its header, then the lines it shows in rank order; `''` when it shows none. */
-function sectionText(section: Section): string {
-  const lines = section.shown.flatMap((line) => (line ? [line.text] : []));
+/** The section's text: its header, then the lines it shows in rendered order; `''` when it shows none. */
+function sectionText(section: Section, chronological = false): string {
+  const lines = orderedShownEntries(section, chronological).map(({ line }) => line.text);
   return lines.length === 0 ? '' : `${section.header}\n${lines.join('\n')}`;
 }
 
@@ -761,11 +810,16 @@ export function memoryPreambleTokens(traits: HexacoTraits, budget: number): numb
 /** The block for `input`: the first pass, then, with `secondPass`, the second pass and a late involuntary memory. */
 function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMemoryContext {
   const pooled = input.recallTraces ?? null;
+  const chronologicalOutput = input.orderOutput === 'chronological';
   const { alloc, effective } = memoryBudgetShares(input.allocation, Boolean(pooled));
   /** A section the caller turned off by setting its share to exactly 0. */
   const off = (key: SectionKey): boolean => alloc[key] === 0;
   /** Semantic Recall's header, or the one recall section's in a hybrid block. */
-  const semanticHeader = pooled ? RECALL_HEADER : HEADERS.semanticRecall;
+  const semanticHeader = pooled
+    ? chronologicalOutput
+      ? RECALL_HEADER_CHRONOLOGICAL
+      : RECALL_HEADER
+    : HEADERS.semanticRecall;
 
   const budget = Number.isFinite(input.totalTokenBudget) ? Math.max(0, Math.floor(input.totalTokenBudget)) : 0;
   const style = selectFormattingStyle(input.traits);
@@ -832,11 +886,19 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   for (const key of BLOCK_ORDER) if (off(key)) demand[key] = 0;
 
   /** A retrieved trace's line in `style`, shown whole or not at all. */
-  const traceLine = (trace: ScoredMemoryTrace): Candidate => ({
-    id: trace.id,
-    length: memoryTraceLineLength(trace, style, lineOptions),
-    whole: () => formatMemoryTrace(trace, style, lineOptions),
-  });
+  const traceLine = (trace: ScoredMemoryTrace): Candidate => {
+    const ex = readTraceExchangeMetadata(trace);
+    return {
+      id: trace.id,
+      createdAt:
+        typeof trace.createdAt === 'number' && Number.isFinite(trace.createdAt)
+          ? trace.createdAt
+          : 0,
+      ...(ex?.chunkIndex !== undefined ? { chunkIndex: ex.chunkIndex } : {}),
+      length: memoryTraceLineLength(trace, style, lineOptions),
+      whole: () => formatMemoryTrace(trace, style, lineOptions),
+    };
+  };
   const sections: Record<SectionKey, Section> = {
     persistentMemory: createSection(HEADERS.persistentMemory, pmText ? [persistentLine(pmText)] : []),
     workingMemory: createSection(HEADERS.workingMemory, wmLines.map(wholeLine), true),
@@ -961,16 +1023,21 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   const staticPrefixText = [staticMemoryPreambleText, persistentMemoryPrefixText].filter(Boolean).join('\n\n');
   totalTokens += shownTokens(sections.persistentMemory);
   const staticPrefixTokens = totalTokens;
+  const isChronologicalSection = (key: SectionKey): boolean =>
+    chronologicalOutput && (key === 'semanticRecall' || key === 'recentEpisodic');
   const blocks: string[] = [];
   for (const key of BLOCK_ORDER) {
     if (key === 'persistentMemory') continue;
-    const text = sectionText(sections[key]);
+    const text = sectionText(sections[key], isChronologicalSection(key));
     if (!text) continue;
     blocks.push(text);
     totalTokens += shownTokens(sections[key]);
   }
   // Ids in the order the sections that hold them appear.
-  const includedIds = [...shownIds(sections.semanticRecall), ...shownIds(sections.recentEpisodic)];
+  const includedIds = [
+    ...shownIds(sections.semanticRecall, chronologicalOutput),
+    ...shownIds(sections.recentEpisodic, chronologicalOutput),
+  ];
   if (involuntary) {
     blocks.push(involuntary.text);
     totalTokens += involuntary.tokens;
@@ -979,9 +1046,11 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
 
   const renderedRecallSections: AssembledMemoryContext['renderedRecallSections'] = input.captureRecallEntries
     ? MEMORY_LINE_SECTIONS.flatMap((key) => {
-        const { header, shown, candidates } = sections[key];
-        const entries = shown.flatMap((line, index) => line ? [{ id: candidates[index].id, text: line.text }] : []);
-        return entries.length > 0 ? [{ header, entries }] : [];
+        const section = sections[key];
+        const entries = orderedShownEntries(section, isChronologicalSection(key)).map(
+          ({ candidate, line }) => ({ id: candidate.id, text: line.text }),
+        );
+        return entries.length > 0 ? [{ header: section.header, entries }] : [];
       })
     : undefined;
   if (renderedRecallSections && involuntary) {

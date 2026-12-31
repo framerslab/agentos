@@ -651,7 +651,7 @@ A trace leaves out a provider's reasoning items, the judge's prompt and raw repl
 | `permission_check_failed` | failed | orchestrator | The permission check threw. |
 | `human_denied` | refused | orchestrator | The approval manager's decision was not an approval, and `system` did not make it. `reason` is the decision's rejection reason when it gave one. |
 | `approval_timed_out` | refused | orchestrator | The decision was not an approval and `system` made it: `HumanInteractionManager` decides so when nobody answers in time under `autoRejectOnTimeout`. A host's own approval manager that denies with `decidedBy: 'system'` reads as this stage too. `reason` is the decision's rejection reason. |
-| `approval_failed` | failed | orchestrator | The approval request threw. With `autoRejectOnTimeout` off, `HumanInteractionManager`'s default, a request nobody answers in time throws, so its forge reads as this stage and not as `approval_timed_out`. |
+| `approval_failed` | failed | orchestrator | The approval request threw, or its decision had no boolean `approved`. With `autoRejectOnTimeout` off, `HumanInteractionManager`'s default, a request nobody answers in time throws, so its forge reads as this stage and not as `approval_timed_out`. |
 | `self_change_refused` | refused | forge_tool | The learning layer's refusal, inside `execute`. |
 | `name_refused` | refused | forge_tool, engine | The name breaks the forge's name rule. |
 | `description_missing` | refused | forge_tool | The arguments hold no description. |

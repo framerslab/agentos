@@ -8,9 +8,8 @@
  * `req` holds the request head with the Authorization header, and the
  * response and its request refer to each other, so serializing the stream
  * throws and keeping it keeps the credential. These helpers read a bounded
- * prefix of the body as text, release the stream, and parse what was read;
- * OpenRouter's and Requesty's streamed requests share them. This module has
- * no imports, so any provider can use it without a cycle.
+ * prefix of the body as text, release the stream, and parse what was read.
+ * This module has no imports, so any provider can use it without a cycle.
  */
 
 /** Longest streamed error body read into an error, in bytes. */

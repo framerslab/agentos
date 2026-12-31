@@ -1,6 +1,6 @@
 # Unified Orchestration Layer
 
-Three authoring APIs. One compiled intermediate representation. A single runtime that executes every graph, streams its events and checkpoints its state; the model calls, tools, guardrails and extensions a graph runs come from executors the host supplies.
+Three authoring APIs. One compiled intermediate representation. A single runtime that executes every graph, streams its events and checkpoints its state; the model calls, tools and guardrails a graph runs go through the default node executor or executors the host supplies, and extensions through the host's executor.
 
 ## Architecture
 

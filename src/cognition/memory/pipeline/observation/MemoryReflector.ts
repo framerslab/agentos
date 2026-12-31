@@ -136,11 +136,11 @@ Rules:
 4. ${conflictStrategy}
 5. ${memoryStyle}
 6. Target 5-40x compression: many notes → few high-quality traces
-7. PRESERVE LITERAL TOKENS. When a note contains specific values — names ("Alice", "Wells Fargo"), dates ("March 15, 2024"), numeric amounts ("$350,000", "3 days"), addresses, phone numbers, product or model names ("iPhone 15 Pro"), organization names, URLs — copy them VERBATIM into the consolidated trace's \`content\` field. Do NOT paraphrase, generalize, round, or abbreviate. Example:
+7. PRESERVE LITERAL TOKENS. When a note contains specific values — names ("Alice", "Northgate Insurance"), dates ("March 15, 2024"), numeric amounts ("$1,840", "3 days"), addresses, phone numbers, product or model names ("iPhone 15 Pro"), organization names, URLs — copy them VERBATIM into the consolidated trace's \`content\` field. Do NOT paraphrase, generalize, round, or abbreviate. Example:
    ❌ "The user mentioned a recent residence change."
    ✓ "User moved to Berlin on March 15, 2024."
-   ❌ "User was pre-approved for a mortgage."
-   ✓ "User pre-approved by Wells Fargo for $350,000 mortgage."${relationalBlock}
+   ❌ "User had an insurance claim approved."
+   ✓ "Northgate Insurance approved user's claim for $1,840."${relationalBlock}
 
 After your <thinking> block, output JSON objects, one per line:
 {

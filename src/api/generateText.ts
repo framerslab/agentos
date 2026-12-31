@@ -40,6 +40,7 @@ import { listedErrorFields, providerName, safePath } from '../core/logging/event
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 import type { ModelCompletionOptions } from '../core/llm/providers/IProvider.js';
 import { OPENAI_DEFAULT_TEXT_MODEL, openAILowEffort, openAIReasoningRoom } from '../core/llm/providers/implementations/openaiModelFamilies.js';
+import { isResendableStatus } from '../core/llm/providers/implementations/retry-backoff.js';
 import type { AgentCallRecord, AgencyTraceEvent } from './types.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
@@ -1585,10 +1586,8 @@ function formatPlanForPrompt(plan: Plan): string {
  * Matched status codes:
  * - `401` / `403`: authentication / authorization failure (key expired or wrong provider).
  * - `402`: payment required (quota exhausted).
- * - `429`: rate limit exceeded.
- * - `500` / `502` / `503` / `504`: server-side errors.
- * - `529`: provider overloaded (Anthropic's `overloaded_error`). The request
- *   is fine; this provider has no capacity right now, so another may serve it.
+ * - Every status a provider's own loop sends again ({@link isResendableStatus}): `408`, `409`, `429` and `500` or
+ *   more, Anthropic's `529` (overloaded) among them. The request is fine, so another provider may serve it.
  *
  * Matched network errors:
  * - `fetch failed`: generic fetch rejection (DNS, TLS, etc.).
@@ -1600,7 +1599,7 @@ function formatPlanForPrompt(plan: Plan): string {
  *
  * @internal
  */
-const RETRYABLE_HTTP_STATUSES = new Set([401, 402, 403, 429, 500, 502, 503, 504, 529]);
+const RETRYABLE_HTTP_STATUSES = new Set([401, 402, 403]);
 
 /** Native tool rounds a generateText attempt completed before it failed. */
 interface CompletedToolRounds {
@@ -1837,7 +1836,7 @@ export function isTimeoutError(error: unknown): boolean {
  * as `type` on a stream error chunk and as `anthropicErrorType` on the
  * AnthropicProviderError the provider throws for an SSE `error` event.
  */
-const RETRYABLE_PROVIDER_ERROR_TYPES = new Set(['api_error', 'overloaded_error']);
+const RETRYABLE_PROVIDER_ERROR_TYPES = new Set(['api_error', 'overloaded_error', 'billing_error']);
 
 /**
  * Detect content-policy refusals across providers so the fallback chain
@@ -1925,7 +1924,8 @@ export function isRetryableError(error: unknown): boolean {
   // over message-grepping, since providers often substitute the body description
   // (e.g. "This request requires more credits...") for the status code.
   const status = (error as { httpStatus?: unknown }).httpStatus;
-  if (typeof status === 'number' && RETRYABLE_HTTP_STATUSES.has(status)) return true;
+  const answered = typeof status === 'number' && status >= 400;
+  if (answered && (RETRYABLE_HTTP_STATUSES.has(status) || isResendableStatus(status))) return true;
 
   // Typed provider errors name request-level network failures and timeouts
   // by code; their messages vary by provider (OpenAIProvider rewrites an
@@ -1938,8 +1938,9 @@ export function isRetryableError(error: unknown): boolean {
 
   const msg = error.message;
   // HTTP status codes that warrant a provider switch (string-grepped fallback
-  // when the error type is not a typed provider error).
-  if (/\b(402|429|500|502|503|504|529|401|403)\b/.test(msg)) return true;
+  // when the error type is not a typed provider error). An answer's own status
+  // outranks digits in its text: a 404 can name a model `checkpoint-500`.
+  if (!answered && /\b(402|429|500|502|503|504|529|401|403)\b/.test(msg)) return true;
   // Network-level failures
   if (/fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|network error/i.test(msg)) return true;
   // Provider-specific phrases that always imply a retryable condition.

@@ -131,7 +131,7 @@ beforeEach(() => {
   // The probe reads the key it is given and nothing from the environment.
   for (const name of [
     'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'GROQ_API_KEY',
-    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'MINIMAX_API_KEY', 'LITELLM_API_KEY',
+    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'BF16_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY', 'LITELLM_API_KEY',
   ]) vi.stubEnv(name, '');
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -633,16 +633,19 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     ['venice', 'z-ai-glm-5-3-flash', 'https://api.venice.ai/api/v1/chat/completions'],
     ['bf16', 'deepseek/deepseek-v4.1-flash-uncensored', 'https://api.bf16.ai/v1/chat/completions'],
     ['minimax', 'MiniMax-M3.1-Flash', 'https://api.minimax.io/v1/chat/completions'],
+    ['opper', 'gpt-6.2-sol', 'https://api.opper.ai/v3/compat/chat/completions'],
   ] as const;
 
-  it.each(PROVIDERS)('sends %s a one-token completion to its default text model with the key as a bearer token', async (provider, model) => {
+  it.each(PROVIDERS)('sends %s the smallest completion to its default text model with the key as a bearer token', async (provider, model) => {
     routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', object: 'chat.completion', choices: [] });
 
     const result = await api.probeProviderKey({ provider, apiKey: KEY, baseUrl: `${origin}/v1` });
 
     expect(received).toHaveLength(1);
     expect(received[0].headers.authorization).toBe(`Bearer ${KEY}`);
-    expect(jsonOf(received[0])).toEqual({ model, max_tokens: 1, messages: PING });
+    // Opper's default is an OpenAI reasoning model, which takes its limit under the other name.
+    const limit = provider === 'opper' ? { max_completion_tokens: 16 } : { max_tokens: 1 };
+    expect(jsonOf(received[0])).toEqual({ model, ...limit, messages: PING });
     expect(result).toMatchObject({ state: 'ok', provider, httpStatus: 200, model });
   });
 
@@ -663,6 +666,27 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     expect(outside).toEqual([endpoint]);
     outside.length = 0;
     expect(result.state).toBe('unknown');
+  });
+
+  it.each([
+    ['openai/gpt-5-mini', { max_completion_tokens: 16 }],
+    ['anthropic/claude-haiku-5-5', { max_tokens: 1 }],
+  ])('probes an Opper key on the pinned model %s as on the model after the pin', async (model, limit) => {
+    routes['POST /v3/compat/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'opper', apiKey: KEY, baseUrl: `${origin}/v3/compat`, model });
+
+    expect(jsonOf(received[0])).toEqual({ model, ...limit, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider: 'opper', model });
+  });
+
+  it('refuses an Opper base URL that would carry the key unencrypted, before any request', async () => {
+    const refusal = await rejectionOf(api.probeProviderKey({ provider: 'opper', apiKey: KEY, baseUrl: 'http://gateway.example/v3/compat' }));
+
+    expect(refusal.message).toMatch(/must use https/);
+    expect(refusal.message).not.toContain(KEY);
+    expect(received).toHaveLength(0);
+    expect(outside).toEqual([]);
   });
 
   it("probes a LiteLLM proxy with the first chat model it lists, at the proxy's address", async () => {

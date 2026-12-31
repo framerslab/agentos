@@ -672,7 +672,7 @@ export class PlanningEngine implements IPlanningEngine {
             suggestedAction: 'approve',
             timeoutMs: 30000,
           });
-          if (!approved) {
+          if (approved !== true) {
             state.failedSteps.push(nextStep.stepId);
             continue;
           }

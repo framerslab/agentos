@@ -1066,7 +1066,11 @@ export class ToolOrchestrator implements IToolOrchestrator {
 
         try {
           const decision = await this.hitlManager.requestApproval(pending);
-          if (!decision.approved) {
+          const approved = decision?.approved;
+          if (typeof approved !== 'boolean') {
+            throw new Error('the approval manager returned a malformed decision: approved must be a boolean');
+          }
+          if (!approved) {
             const rejectedWords = `Human rejected tool '${toolName}'.`;
             const errorMsg = decision.rejectionReason || rejectedWords;
             console.warn(`${logPrefix} ${quietForge ? rejectedWords : errorMsg}`);

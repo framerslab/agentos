@@ -109,7 +109,7 @@ export interface SessionSummarizerOptions {
   /**
    * Template version. Bump whenever the summarization prompt changes so
    * disk caches from prior versions are invalidated.
-   * Current: `'v1-2026-04-19'`.
+   * Current: `'v2-2026-12-31'`.
    */
   templateVersion?: string;
   /** Optional cost-tracker hook. Called after every uncached call. */
@@ -135,12 +135,12 @@ const DEFAULT_SYSTEM_PROMPT = [
   'Target length: 50–100 tokens. No preamble, no sign-off — emit only the summary.',
   'Structure the summary as dense prose:',
   '  1. The topic or theme of the session (one short clause).',
-  '  2. The specific facts the user stated — names, numbers, dates, preferences, decisions, named items (e.g. "Wells Fargo mortgage", "turbinado sugar", "mid-century dresser").',
+  '  2. The specific facts the user stated — names, numbers, dates, preferences, decisions, named items (e.g. "Northgate Insurance claim", "rye starter", "cedar bookcase").',
   '  3. The specific facts the assistant stated, suggested, or provided (numbers, recommendations, named entities).',
   'Be concrete. Use exact nouns and numbers from the conversation. Do not generalize. Do not editorialize.',
 ].join(' ');
 
-const DEFAULT_TEMPLATE_VERSION = 'v1-2026-04-19';
+const DEFAULT_TEMPLATE_VERSION = 'v2-2026-12-31';
 
 /**
  * LLM-backed session summarizer with a persistent on-disk cache.

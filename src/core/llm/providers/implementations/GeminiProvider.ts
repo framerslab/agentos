@@ -37,7 +37,8 @@ import { GEMINI_FILTER_REASONS } from '../finish-reason.js';
 import { readSse } from '../sse.js';
 import { cutStreamError, untilReadFails } from '../stream-ending.js';
 import { stripParamsForGemini } from '../openrouter-only-params';
-import { redactUrlSecrets } from '../url-secrets';
+import { inBodyErrorOf } from '../in-body-error.js';
+import { maskStrings, redactUrlSecrets } from '../url-secrets';
 import { GeminiProviderError } from '../errors/GeminiProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../providers/quotaErrors.js';
@@ -48,13 +49,15 @@ import {
   type KeyProbeAnswer,
   type KeyProbeOptions,
 } from '../../../providers/keyProbe.js';
-import { computeRetryBackoffMs, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
+import { computeRetryBackoffMs, isResendableStatus, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
 import { sanitizeGeminiResponseSchema } from './geminiResponseSchema.js';
 import { operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
+import { moduleLogger } from '../../../logging/loggerFactory.js';
 
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('gemini_provider');
+const log = moduleLogger('llm', 'gemini_provider');
 
 /** What a key-scoped stream connection failure carries on its details, for the stream's hop loop. */
 interface StreamKeyFailureDetails {
@@ -1408,13 +1411,15 @@ export class GeminiProvider implements IProvider {
   public async checkHealth(): Promise<{ isHealthy: boolean; details?: unknown }> {
     try {
       const model = this.defaultModelId || GEMINI_BILLING_PROBE_MODEL;
-      await this.makeApiRequest<GeminiResponse>(
+      const answer = await this.makeApiRequest<GeminiResponse>(
         `/models/${model}:generateContent`,
         {
           contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
           generationConfig: { maxOutputTokens: 1 },
         },
       );
+      const failed = this.errorInAnswer(answer);
+      if (failed) throw failed;
       return { isHealthy: true };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Health check failed';
@@ -1838,7 +1843,8 @@ export class GeminiProvider implements IProvider {
         candidate?.finishReason ?? null,
         apiResponse.usageMetadata ? usage : undefined,
       );
-      if (blocked) throw blocked;
+      const failed = blocked ?? this.errorInAnswer(apiResponse, apiResponse.usageMetadata ? usage : undefined);
+      if (failed) throw failed;
     }
 
     const choice: ModelCompletionChoice = {
@@ -1860,6 +1866,21 @@ export class GeminiProvider implements IProvider {
       choices: [choice],
       usage,
     };
+  }
+
+  /**
+   * The error a 200 without an answer reports in its body, as an event of a stream can; undefined when it reports
+   * none. The usage Gemini reported goes on `details.usage`, as on {@link contentFilterBlock}'s error.
+   */
+  private errorInAnswer(apiResponse: GeminiResponse, usage?: ModelUsage): GeminiProviderError | undefined {
+    const failure = inBodyErrorOf(apiResponse);
+    if (!failure) return undefined;
+    const keys = [this.config.apiKey, ...this.config.apiKey.split(',').map((key) => key.trim())];
+    const mask = (text: string): string => redactUrlSecrets(text, this.config.baseURL, keys);
+    return new GeminiProviderError(mask(failure.message), 'API_REQUEST_FAILED', failure.status, apiResponse.error?.status, {
+      error: maskStrings(failure.raw, mask),
+      ...(usage ? { usage } : {}),
+    });
   }
 
   /**
@@ -2150,7 +2171,7 @@ export class GeminiProvider implements IProvider {
     const url = `${this.config.baseURL}${endpoint}`;
     const attempts = resolveAttemptCount(maxAttempts, this.config.maxRetries!);
 
-    let lastError: Error = new GeminiProviderError(
+    let lastError = new GeminiProviderError(
       'Request failed after all retries.',
       'MAX_RETRIES_REACHED',
     );
@@ -2178,6 +2199,7 @@ export class GeminiProvider implements IProvider {
       const attemptStartedAt = Date.now();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
+      let retryAfter: number | null = null;
       // A key hop re-sends within the same attempt, so the count stays.
       if (tally) tally.sent = attempt + 1;
 
@@ -2192,7 +2214,7 @@ export class GeminiProvider implements IProvider {
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-          const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
+          const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<GeminiAPIError>;
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorStatus = errorData.error?.status;
 
@@ -2228,42 +2250,16 @@ export class GeminiProvider implements IProvider {
             );
           }
 
-          // Rate limit: the key rests, then respect Retry-After
           if (response.status === 429) {
-            lastError = new GeminiProviderError(
-              errorMessage,
-              'RATE_LIMIT_EXCEEDED',
-              429,
-              errorStatus,
-              errorData,
-            );
             // A single key rests here; a pool of several was marked above.
             if (!(this.keyPool && this.keyPool.size > 1)) this.keyPool?.markExhausted(apiKey);
-            // Retry-After is authoritative when present; otherwise jittered backoff. No wait after the last attempt.
-            // The caller's abort ends the wait, and the loop's check then reports it.
-            if (attempt < attempts - 1) {
-              const waitMs = serverRetryAfterMs ?? computeRetryBackoffMs(attempt);
-              await waitForRetry(waitMs, abortSignal);
-            }
-            continue;
-          }
-
-          // Retryable server errors (5xx)
-          if (response.status >= 500) {
-            lastError = new GeminiProviderError(
-              errorMessage,
-              'API_SERVER_ERROR',
-              response.status,
-              errorStatus,
-              errorData,
-            );
-            if (attempt < attempts - 1) await waitForRetry(computeRetryBackoffMs(attempt), abortSignal);
-            continue;
+            retryAfter = serverRetryAfterMs;
+            throw new GeminiProviderError(errorMessage, 'RATE_LIMIT_EXCEEDED', 429, errorStatus, errorData);
           }
 
           throw new GeminiProviderError(
             errorMessage,
-            'API_REQUEST_FAILED',
+            response.status >= 500 ? 'API_SERVER_ERROR' : 'API_REQUEST_FAILED',
             response.status,
             errorStatus,
             errorData,
@@ -2279,7 +2275,7 @@ export class GeminiProvider implements IProvider {
           throw new GeminiProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
         }
         if (error instanceof GeminiProviderError) {
-          if (error.code === 'API_CLIENT_ERROR' || error.code === 'ALL_KEYS_FAILED') throw error;
+          if (error.code === 'ALL_KEYS_FAILED') throw error;
           lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new GeminiProviderError(
@@ -2295,10 +2291,11 @@ export class GeminiProvider implements IProvider {
           );
         }
 
-        if (attempt === attempts - 1) break;
-        const delay = computeRetryBackoffMs(attempt);
-        console.warn(`[GeminiProvider] Retry ${attempt + 1}/${attempts - 1} in ${(delay / 1000).toFixed(1)}s`);
-        await waitForRetry(delay, abortSignal);
+        const status = lastError.httpStatus;
+        if (attempt === attempts - 1 || (status !== undefined && !isResendableStatus(status))) break;
+        const waitMs = retryAfter ?? computeRetryBackoffMs(attempt);
+        log.warn('llm.retry', { provider: 'gemini', status: status ?? 0, attempt: attempt + 1, waitMs: Math.round(waitMs) });
+        await waitForRetry(waitMs, abortSignal);
       }
     }
     throw lastError;
@@ -2355,7 +2352,7 @@ export class GeminiProvider implements IProvider {
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
+        const errorData = ((await response.json().catch(() => null)) ?? {}) as Partial<GeminiAPIError>;
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         // A key-scoped failure takes the key out; the stream's hop loop reads the kind and what is left of the pool
         // on the error's details to move to the next usable key before any event reaches the caller.

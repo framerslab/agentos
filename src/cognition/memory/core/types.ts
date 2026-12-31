@@ -351,6 +351,40 @@ export interface TraceFactSlot {
   object: string;
 }
 
+/** Conversational exchange provenance and doubly-linked adjacent trace IDs. */
+export interface MemoryExchangeMetadata {
+  episodeGroupId: string;
+  chunkIndex: number;
+  turnRange?: [number, number];
+  turnIds?: string[];
+  participants?: string[];
+  prevTraceId?: string;
+  nextTraceId?: string;
+}
+
+/** Options for expanding top-ranked conversational exchange hits with adjacent `prevTraceId` / `nextTraceId` traces. */
+export interface NeighborExpansionConfig {
+  /** Adjacent exchange hops per direction (`1` in `0.27.2`). @default 1 */
+  window?: 1;
+  /** Number of top-ranked traces eligible to pull in adjacent exchanges. @default 4 */
+  maxSeedHits?: number;
+  /** Maximum neighbor traces inserted into the final `topK` window. @default 4 */
+  maxNeighborSlots?: number;
+}
+
+/** Output ordering applied to the final `topK` retrieved traces. */
+export type RecallOutputOrdering = 'relevance' | 'chronological';
+
+/** Deterministic calendar resolution for a relative date phrase in a trace or exchange chunk. */
+export interface RelativeDateAnnotation {
+  phrase: string;
+  resolvedText: string;
+  startIso: string;
+  endIso?: string;
+  startOffset: number;
+  endOffset: number;
+}
+
 export interface MemoryTrace {
   id: string;
   type: MemoryType;
@@ -599,6 +633,17 @@ export interface CognitiveRetrievalOptions {
   person?: MemoryBlockPerson;
   /** Include traces stamped with `supersededBy` (for historical-prior queries / audits). @default false */
   includeSuperseded?: boolean;
+  /**
+   * Optional post-rerank adjacent exchange neighbor expansion (`prevTraceId` / `nextTraceId`).
+   * Overrides manager-level `recall.neighborExpansion` for this call (`false` disables expansion).
+   */
+  neighborExpansion?: false | NeighborExpansionConfig;
+  /**
+   * Ordering applied to the final `topK` returned traces (`'relevance'` keeps score rank;
+   * `'chronological'` sorts ascending by `(createdAt, chunkIndex)` and marks `isMostRecentInSet` on the latest trace).
+   * @default 'relevance'
+   */
+  orderOutput?: RecallOutputOrdering;
   /** Forwarded to `MemoryPromptAssembler` for strict-prefix spill isolation. */
   isolateStaticPrefix?: boolean;
   /** Pinned deterministic ceiling for `persistentMemory` under `isolateStaticPrefix: true`. */
@@ -627,6 +672,10 @@ export interface ScoredMemoryTrace extends MemoryTrace {
   retrievalScore: number;
   /** Optional normalized [0, 1] Reciprocal Rank Fusion score populated by hybrid retrieval paths. */
   rrfScore?: number;
+  /** When inserted via neighbor expansion, ID of the ranked seed trace that pulled in this adjacent exchange. */
+  expandedFrom?: string;
+  /** Populated under `orderOutput: 'chronological'` on the latest-dated trace in the returned `topK` set. */
+  isMostRecentInSet?: boolean;
   /** Individual score components for debugging. */
   scoreBreakdown: {
     strengthScore: number;

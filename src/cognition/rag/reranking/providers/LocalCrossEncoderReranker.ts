@@ -16,6 +16,7 @@ import { createLogger } from '../../../../core/logging/loggerFactory.js';
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import {
   acquireLocalRerankWorker,
+  LOCAL_RERANK_STARTUP_TIMEOUT_MS,
   localRerankTimeout,
   LocalRerankWorkerError,
   type LocalRerankCacheSettings,
@@ -77,11 +78,24 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    */
   batchSize?: number;
   /**
-   * Maximum rerank requests waiting behind the active request in Node. A full
+   * Maximum rerank requests waiting behind the active request(s) in Node. A full
    * queue refuses new requests with a timeout. Zero allows only the active
-   * request. Default: 4.
+   * worker slot(s). Default: 4.
    */
   maxQueuedPasses?: number;
+  /**
+   * Number of forked Node worker processes sharing this local cross-encoder configuration.
+   * Clamped to `1..32`; values below `1` or omitted run a single worker process (`1`).
+   * When greater than `1` and `intraOpNumThreads` is unset, `intraOpNumThreads` is
+   * partitioned across available CPU cores (`max(1, floor(max(1, cpus - 1) / effectiveWorkers))`).
+   * Default: 1.
+   */
+  workerPoolSize?: number;
+  /**
+   * Per-slot startup / model initialization deadline in milliseconds for forked Node workers.
+   * Default: 60_000.
+   */
+  startupTimeoutMs?: number;
   /**
    * Folder Transformers.js caches downloaded model files in, passed to each
    * load as `cache_dir`.
@@ -246,6 +260,35 @@ const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
 /** `value` rounded down when it is a finite number of at least 1, else `undefined`. */
 const positiveInteger = (value: number | undefined): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined;
+
+const roundMetricMs = (ms: number): number => Math.max(0, Math.round(ms * 100) / 100);
+
+/**
+ * Resolves effective worker pool size and per-worker ONNX `intraOpNumThreads` from the host's CPU budget.
+ * Leaves `effectiveIntraOpThreads` `undefined` when `requestedPoolSize` is `1` (or unset) and no explicit
+ * `intraOpNumThreads` was supplied so single-worker ONNX sessions keep their default behavior.
+ */
+export function resolveLocalRerankPoolBudget(
+  requestedPoolSize: number | undefined,
+  explicitIntraOpThreads: number | undefined,
+  detectedCpus?: number,
+): { effectiveWorkers: number; effectiveIntraOpThreads: number | undefined } {
+  const rawPool = positiveInteger(requestedPoolSize);
+  const requested = rawPool !== undefined ? Math.min(32, rawPool) : 1;
+  const explicitIntra = positiveInteger(explicitIntraOpThreads);
+  if (requested <= 1) {
+    return { effectiveWorkers: 1, effectiveIntraOpThreads: explicitIntra };
+  }
+  const cpus =
+    typeof detectedCpus === 'number' && Number.isFinite(detectedCpus) && detectedCpus >= 1
+      ? Math.floor(detectedCpus)
+      : 2;
+  const budget = Math.max(1, cpus - 1);
+  const effectiveWorkers = Math.max(1, Math.min(requested, Math.max(2, cpus)));
+  const effectiveIntraOpThreads =
+    explicitIntra ?? Math.max(1, Math.floor(budget / effectiveWorkers));
+  return { effectiveWorkers, effectiveIntraOpThreads };
+}
 
 /** A weights file name as Transformers.js takes it: no leading `onnx/` folder and no `.onnx` extension. */
 const bareWeightsName = (name: string): string => name.replace(/^(?:\.\/)?onnx\//, '').replace(/\.onnx$/i, '');
@@ -463,6 +506,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
   private lateModelCleanup: Promise<void> | null = null;
 
   constructor(config: LocalCrossEncoderConfig, private readonly cacheSettings?: LocalRerankCacheSettings) {
+    const rawPoolSize = positiveInteger(config.workerPoolSize);
     this.config = {
       ...config,
       defaultModelId: config.defaultModelId ?? 'cross-encoder/ms-marco-MiniLM-L6-v2',
@@ -474,6 +518,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       intraOpNumThreads: positiveInteger(config.intraOpNumThreads),
       interOpNumThreads: positiveInteger(config.interOpNumThreads),
       pieceMaxChars: positiveInteger(config.pieceMaxChars),
+      workerPoolSize: rawPoolSize !== undefined ? Math.min(32, rawPoolSize) : undefined,
     };
   }
 
@@ -510,6 +555,16 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       if (this.loaded?.modelId === target) return;
       await this._doInitialize(target);
     });
+  }
+
+  /** Wait for an already-loaded (or loading) host model, loading `defaultModelId` only if none is present. */
+  protected async ensureHostModelReady(): Promise<void> {
+    if (this.loadQueue) {
+      await this.loadQueue;
+    }
+    if (!this.loaded) {
+      await this.initialize();
+    }
   }
 
   /**
@@ -549,7 +604,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
   }
 
   /** The weights file and dtype for `modelId`: the config's, else the model's default. */
-  private weightsFor(modelId: string): { modelFileName: string; dtype: LocalCrossEncoderDtype } {
+  protected weightsFor(modelId: string): { modelFileName: string; dtype: LocalCrossEncoderDtype } {
     if (this.config.modelFileName !== undefined || this.config.dtype !== undefined) {
       return {
         modelFileName: bareWeightsName(this.config.modelFileName ?? 'model'),
@@ -711,10 +766,27 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     query: string,
     texts: string[],
     maxSequenceLength: number,
-  ): number[][] {
+  ): { groups: number[][]; tokenizeMs: number } {
     const indices = texts.map((_, index) => index);
     // An injected tokenizer can supply only the callable interface used for scoring.
-    if (texts.length < 2 || typeof loaded.tokenizer.encode !== 'function') return [indices];
+    if (texts.length < 2 || typeof loaded.tokenizer.encode !== 'function') {
+      return { groups: [indices], tokenizeMs: 0 };
+    }
+    // Skip redundant pre-tokenization on small uniform batches (such as a 6-item selective probe)
+    // when pair character lengths cannot span a >=2x padded token-length cliff.
+    if (texts.length <= 8) {
+      let minChars = Number.POSITIVE_INFINITY;
+      let maxChars = 0;
+      for (let i = 0; i < texts.length; i++) {
+        const len = query.length + texts[i].length;
+        if (len < minChars) minChars = len;
+        if (len > maxChars) maxChars = len;
+      }
+      if (maxChars <= 256 || maxChars < 4 * Math.max(16, minChars)) {
+        return { groups: [indices], tokenizeMs: 0 };
+      }
+    }
+    const tokStart = performance.now();
     const inputIds: unknown = loaded.tokenizer(new Array(texts.length).fill(query), {
       text_pair: texts,
       padding: false,
@@ -722,7 +794,10 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       max_length: maxSequenceLength,
       return_tensor: false,
     })?.input_ids;
-    if (!Array.isArray(inputIds) || inputIds.length !== texts.length || !inputIds.every(Array.isArray)) return [indices];
+    const tokenizeMs = Math.max(0, performance.now() - tokStart);
+    if (!Array.isArray(inputIds) || inputIds.length !== texts.length || !inputIds.every(Array.isArray)) {
+      return { groups: [indices], tokenizeMs };
+    }
 
     const lengths = inputIds.map((ids) => ids.length);
     indices.sort((a, b) => lengths[a] - lengths[b]);
@@ -737,7 +812,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       group.push(index);
     }
     groups.push(group);
-    return groups;
+    return { groups, tokenizeMs };
   }
 
   /** Scores for one batch of documents: one forward pass over the (query, document) pairs. */
@@ -746,15 +821,19 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     query: string,
     documents: string[],
     maxSequenceLength: number,
-  ): Promise<number[]> {
+  ): Promise<{ scores: number[]; tokenizeMs: number; inferenceMs: number }> {
     // Transformers.js takes the second text of each pair as the `text_pair` option.
+    const tokStart = performance.now();
     const inputs = loaded.tokenizer(new Array(documents.length).fill(query), {
       text_pair: documents,
       padding: true,
       truncation: true,
       max_length: maxSequenceLength,
     });
+    const tokenizeMs = Math.max(0, performance.now() - tokStart);
+    const infStart = performance.now();
     const output = await loaded.model(inputs);
+    const inferenceMs = Math.max(0, performance.now() - infStart);
     const logits = output?.logits;
     const data: ArrayLike<number> | undefined = logits?.data;
     const dims: number[] = Array.isArray(logits?.dims) ? logits.dims : [];
@@ -789,7 +868,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
       const positive = loaded.positiveIndex < classes ? loaded.positiveIndex : classes - 1;
       scores.push(exps[positive] / sum);
     }
-    return scores;
+    return { scores, tokenizeMs, inferenceMs };
   }
 
   /**
@@ -892,10 +971,16 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
         ? positiveInteger(passOptions.pieceMaxChars)
         : this.config.pieceMaxChars;
     const maxQueryTokens = positiveInteger(passOptions?.maxQueryTokens);
+    let totalTokenizeMs = 0;
+    let totalInferenceMs = 0;
+    const queryBoundStart = performance.now();
     const effectiveQuery =
       maxQueryTokens !== undefined
         ? this.boundQueryToTokens(loaded, input.query, maxQueryTokens)
         : input.query;
+    if (maxQueryTokens !== undefined) {
+      totalTokenizeMs += Math.max(0, performance.now() - queryBoundStart);
+    }
     // A document's score is the best of its pairs' scores; every document has at least one pair.
     const scores: number[] = new Array(input.documents.length).fill(Number.NEGATIVE_INFINITY);
     let forwardPasses = 0;
@@ -905,14 +990,18 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     let texts: string[] = [];
     let owners: number[] = [];
     const scorePending = async (): Promise<void> => {
-      for (const group of this.groupByTokenLength(loaded, effectiveQuery, texts, maxSequenceLength)) {
-        const batchScores = await this.scoreBatch(
+      const grouped = this.groupByTokenLength(loaded, effectiveQuery, texts, maxSequenceLength);
+      totalTokenizeMs += grouped.tokenizeMs;
+      for (const group of grouped.groups) {
+        const batchOut = await this.scoreBatch(
           loaded,
           effectiveQuery,
           group.map((index) => texts[index]),
           maxSequenceLength,
         );
-        batchScores.forEach((score, j) => {
+        totalTokenizeMs += batchOut.tokenizeMs;
+        totalInferenceMs += batchOut.inferenceMs;
+        batchOut.scores.forEach((score, j) => {
           const owner = owners[group[j]];
           if (score > scores[owner]) scores[owner] = score;
         });
@@ -952,6 +1041,10 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
 
     // Apply topN if specified
     const results = config.topN ? scoredDocs.slice(0, config.topN) : scoredDocs;
+    const workerRssBytes =
+      typeof process !== 'undefined' && typeof process?.memoryUsage === 'function'
+        ? process.memoryUsage().rss
+        : undefined;
 
     return {
       results,
@@ -964,6 +1057,11 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
           batchSize,
           forwardPasses,
           pairsScored,
+          queueMs: 0,
+          tokenizeMs: roundMetricMs(totalTokenizeMs),
+          inferenceMs: roundMetricMs(totalInferenceMs),
+          ipcMs: 0,
+          ...(workerRssBytes !== undefined ? { workerRssBytes } : {}),
           ...(pieceMaxChars ? { pieceMaxChars } : {}),
           modelFile: loaded.modelFile,
           device: this.config.device,
@@ -1039,6 +1137,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly maxQueuedPasses: number;
   private current?: LocalRerankLease;
   private changes: Promise<void> = Promise.resolve();
+  private pendingDisposals = 0;
 
   constructor(config: LocalCrossEncoderConfig) {
     super(config);
@@ -1076,6 +1175,71 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
         previous.superseded = true;
         void this.release(previous);
       }
+    });
+  }
+
+  /** Resolves as soon as at least one worker in the pool (or the host session) is ready. */
+  public async ready(): Promise<void> {
+    if (!this.runInWorker) {
+      await this.ensureHostModelReady();
+      return;
+    }
+    const leaseAtCall = this.current;
+    const disposingBeforeCall = this.pendingDisposals > 0;
+    const changesAtCall = this.changes;
+    await changesAtCall;
+    const current = this.current ?? (!disposingBeforeCall ? leaseAtCall : undefined);
+    if (!current) {
+      await this.initialize();
+      return;
+    }
+    if (current.host) {
+      await this.initializeInHost(current);
+      return;
+    }
+    const session = await current.session;
+    if (!session) {
+      await this.initializeInHost(current);
+      return;
+    }
+    await session.ready().catch((error: unknown) => {
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') {
+        throw error;
+      }
+      return this.initializeInHost(current, true).then(() => undefined);
+    });
+  }
+
+  /** Resolves once every worker in the configured worker pool has settled startup. */
+  public async allReady(): Promise<void> {
+    if (!this.runInWorker) {
+      await this.ready();
+      return;
+    }
+    const leaseAtCall = this.current;
+    const disposingBeforeCall = this.pendingDisposals > 0;
+    const changesAtCall = this.changes;
+    await changesAtCall;
+    let current = this.current ?? (!disposingBeforeCall ? leaseAtCall : undefined);
+    if (!current) {
+      await this.initialize();
+      current = this.current;
+    }
+    if (!current) return;
+    if (current.host) {
+      await this.initializeInHost(current);
+      return;
+    }
+    const session = await current.session;
+    if (!session) {
+      await this.initializeInHost(current);
+      return;
+    }
+    await session.allReady().catch((error: unknown) => {
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') {
+        throw error;
+      }
+      return this.initializeInHost(current, true).then(() => undefined);
     });
   }
 
@@ -1159,11 +1323,16 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   /** Release this provider's share of the model. In-flight work can finish before the last worker closes. */
   public override async dispose(): Promise<void> {
     if (!this.runInWorker) return super.dispose();
-    return this.change(async () => {
-      const current = this.current;
-      this.current = undefined;
-      if (current) await this.release(current);
-    });
+    this.pendingDisposals += 1;
+    try {
+      return await this.change(async () => {
+        const current = this.current;
+        this.current = undefined;
+        if (current) await this.release(current);
+      });
+    } finally {
+      this.pendingDisposals -= 1;
+    }
   }
 
   private change(task: () => Promise<void>): Promise<void> {
@@ -1205,8 +1374,8 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
 
   private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
     const {
-      providerId, revision, device, cacheDir, localFilesOnly,
-      modelFileName, dtype, intraOpNumThreads, interOpNumThreads,
+      revision, device, cacheDir, localFilesOnly,
+      intraOpNumThreads, interOpNumThreads, workerPoolSize, startupTimeoutMs,
     } = this.config;
     // Keep the host's Transformers.js cache and offline settings. The model
     // itself is loaded by the worker, which has its own module globals.
@@ -1220,11 +1389,43 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       const value: unknown = transformers?.env?.[setting];
       if (typeof value === 'string' || typeof value === 'boolean') cacheSettings[setting] = value;
     }
+    let detectedCpus: number | undefined;
+    if ((positiveInteger(workerPoolSize) ?? 1) > 1) {
+      const osMod = await importOptional<typeof import('node:os')>('node:os').catch(
+        () => undefined,
+      );
+      detectedCpus =
+        typeof osMod?.availableParallelism === 'function'
+          ? osMod.availableParallelism()
+          : osMod?.cpus?.()?.length;
+    }
+    const { effectiveWorkers, effectiveIntraOpThreads } = resolveLocalRerankPoolBudget(
+      workerPoolSize,
+      intraOpNumThreads,
+      detectedCpus,
+    );
+    const { modelFileName: resolvedModelFileName, dtype: resolvedDtype } =
+      this.weightsFor(modelId);
+    const resolvedStartupTimeoutMs = positiveInteger(startupTimeoutMs);
     return acquireLocalRerankWorker({
       modelId,
       config: {
-        providerId, revision, device, cacheDir, localFilesOnly,
-        modelFileName, dtype, intraOpNumThreads, interOpNumThreads,
+        providerId: 'local',
+        ...(revision ? { revision } : {}),
+        device: device ?? 'cpu',
+        ...(cacheDir ? { cacheDir } : {}),
+        localFilesOnly: Boolean(localFilesOnly),
+        modelFileName: resolvedModelFileName,
+        dtype: resolvedDtype,
+        ...(effectiveIntraOpThreads !== undefined
+          ? { intraOpNumThreads: effectiveIntraOpThreads }
+          : {}),
+        ...(interOpNumThreads !== undefined ? { interOpNumThreads } : {}),
+        workerPoolSize: effectiveWorkers,
+        ...(resolvedStartupTimeoutMs !== undefined &&
+        resolvedStartupTimeoutMs !== LOCAL_RERANK_STARTUP_TIMEOUT_MS
+          ? { startupTimeoutMs: resolvedStartupTimeoutMs }
+          : {}),
       },
       cacheSettings,
     });

@@ -509,6 +509,10 @@ Cross-agent guardrails let one agent (supervisor) monitor and intervene in other
 - Quality gates across an agency
 - Organization-wide policy enforcement
 
+Set `config.timeoutMs` to a positive number to limit how many milliseconds the wrapper waits for each check. At the deadline it aborts the guard's `deadlineSignal`. By default the wrapper logs a check that throws or times out and skips it. With `config.failClosed: true`, the same failure produces a `BLOCK` with code `GUARDRAIL_ERROR`. A guard that fails closed must return `null` for chunk types it does not judge. An answer whose `action` the wrapper does not know lets the chunk through, under `failClosed` too.
+
+Only a guard with `canInterruptOthers: true` can end the stream. For that guard, `SANITIZE` on a `TOOL_CALL_REQUEST` ends it too, because the wrapper cannot rewrite tool calls. That keeps back a call the host would run (`executionMode: 'external'`), though the agent's runtime still holds the turn it paused for it. It does not stop a call the runtime runs itself, which the chunk only reports: give the agent an ordinary guard with `evaluateToolCalls: true`, which judges a call before it runs. Without `canInterruptOthers`, both a failed check under `failClosed` and a request to rewrite a tool call leave the chunk intact and record a `FLAG` in `metadata.crossAgentGuardrail`.
+
 ### Supervisor Pattern
 
 ```typescript

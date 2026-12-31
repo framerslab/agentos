@@ -13,6 +13,7 @@
  * of its bound, and the row settles once, at its recorded figure, when its time is up and no run holds a live lease.
  * Money is whole micro-dollars (millionths of a US dollar).
  */
+import { costOfUsageUSD, estimateMaxCallCostUSD, type MaxCostRequest, type UsageForCost } from '../../api/runtime/modelPricing.js';
 import { CostCapExceededError } from './CostGuard.js';
 import type { SpendExpiryDecision, SpendFenceEvidence } from './SpendMeter.js';
 
@@ -197,7 +198,40 @@ export function minutesMicro(seconds: number, microPerMinute: number): number {
   return Math.ceil((seconds * microPerMinute) / 60);
 }
 
-/** Prompt and output tokens at a price row in US dollars per 1K tokens, each part rounded up to the micro-dollar. */
+/**
+ * Rounds a call's cost up to whole micro-dollars so a budget can reserve the bound it checked.
+ * @internal
+ */
+export function ceilMicro(usd: number): number {
+  return Math.ceil(usd * 1_000_000);
+}
+
+/** The most a call can cost, rounded up to whole micro-dollars, or undefined when the request has no bound. */
+export function maxCallMicro(providerId: string, modelId: string, request: MaxCostRequest): number | undefined {
+  const max = estimateMaxCallCostUSD(providerId, modelId, request);
+  return max === undefined ? undefined : ceilMicro(max);
+}
+
+/**
+ * Rounds the budget price up to whole micro-dollars and caps it at the reservation.
+ * A missing price, estimated completion usage (`completionTokensEstimated: true`, e.g. from an aborted or dropped
+ * stream), or an invalid or missing token count consumes the whole reservation unless exact usage reports a finite,
+ * nonnegative `costUSD`.
+ */
+export function settledCallMicro(providerId: string, modelId: string, usage: UsageForCost | undefined, reservedMicro: number): number {
+  if (!usage || usage.completionTokensEstimated === true) return reservedMicro;
+  const cost = isWholeCount(usage.promptTokens) && isWholeCount(usage.completionTokens)
+    ? costOfUsageUSD(providerId, modelId, usage)
+    : usage.costUSD;
+  if (cost === undefined || !Number.isFinite(cost) || cost < 0) return reservedMicro;
+  return Math.min(reservedMicro, ceilMicro(cost));
+}
+
+/**
+ * Prices prompt and output tokens in US dollars per 1K tokens, rounding each part up to the micro-dollar.
+ * @deprecated Use {@link maxCallMicro} and {@link settledCallMicro} for model prices.
+ * This helper takes two fixed rates and prices all prompt tokens alike.
+ */
 export function tokensMicro(promptTokens: number, outputTokens: number, price: { input: number; output: number }): number {
   // Micro-dollars per million tokens, rounded to the whole number every listed rate gives, so a floating-point error
   // in the multiplication cannot reach the sums below.
@@ -205,7 +239,11 @@ export function tokensMicro(promptTokens: number, outputTokens: number, price: {
   return Math.ceil((promptTokens * perMillion(price.input)) / 1_000_000) + Math.ceil((outputTokens * perMillion(price.output)) / 1_000_000);
 }
 
-/** A finished call's settled cost: its reported tokens at the price, never above the reservation; the whole reservation when a count is missing or is not a whole number. */
+/**
+ * Settles at the price of the reported tokens up to the reservation, or at the whole reservation if either count is missing or invalid.
+ * @deprecated Use {@link maxCallMicro} and {@link settledCallMicro} for model prices.
+ * This helper takes two fixed rates and prices all prompt tokens alike.
+ */
 export function settledTokensMicro(promptTokens: unknown, completionTokens: unknown, reservedMicro: number, price: { input: number; output: number }): number {
   if (!isWholeCount(promptTokens) || !isWholeCount(completionTokens)) return reservedMicro;
   return Math.min(reservedMicro, tokensMicro(promptTokens, completionTokens, price));
