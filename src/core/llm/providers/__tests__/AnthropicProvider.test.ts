@@ -69,6 +69,18 @@ function createSseStream(events: string[]): ReadableStream<Uint8Array> {
   });
 }
 
+/** Deliver one chunk, then fail the next read. */
+function droppedSseResponse(events: string[]): Response {
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(events.join('\n\n') + '\n\n'));
+    },
+    pull(controller) {
+      controller.error(new TypeError('terminated'));
+    },
+  }));
+}
+
 /** `data:` line for one SSE event object. */
 const d = (o: unknown) => `data: ${JSON.stringify(o)}`;
 
@@ -1062,6 +1074,17 @@ describe('AnthropicProvider', () => {
   // -------------------------------------------------------------------------
 
   describe('streaming SSE parsing', () => {
+    it('reads a final data line without a space or trailing blank line', async () => {
+      fetchMock.mockResolvedValueOnce(new Response('data:{"type":"error","error":{"type":"invalid_request_error","message":"bad field"}}'));
+      const chunks = [];
+      for await (const chunk of provider.generateCompletionStream(
+        'claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {},
+      )) {
+        chunks.push(chunk);
+      }
+      expect(chunks).toMatchObject([{ isFinal: true, error: { type: 'invalid_request_error', message: 'bad field' } }]);
+    });
+
     it('parses content_block_delta text events into responseTextDelta chunks', async () => {
       const sseEvents = [
         'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_s1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-20250514","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}',
@@ -1365,6 +1388,16 @@ describe('AnthropicProvider', () => {
   // -------------------------------------------------------------------------
 
   describe('streaming completion transport', () => {
+    it('keeps the selected transport when custom parameters request JSON', async () => {
+      const customModelParams = { stream: false, metadata: { user_id: 'test-user' } };
+      fetchMock.mockResolvedValueOnce(mockSseResponse(makeAnthropicResponse()));
+
+      await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { customModelParams });
+
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ stream: true, metadata: customModelParams.metadata });
+      expect(customModelParams.stream).toBe(false);
+    });
+
     it('streams by default: sends stream:true and maps the final message', async () => {
       fetchMock.mockResolvedValueOnce(mockSseResponse(makeAnthropicResponse()));
 
@@ -1590,7 +1623,7 @@ describe('AnthropicProvider', () => {
       // A caller's own tool is not the answer: its cut input is still an incomplete response.
       const single = new AnthropicProvider();
       await single.initialize({ apiKey: 'test-anthropic-key', maxRetries: 1 });
-      fetchMock.mockResolvedValueOnce(sseOf(cutEvents('lookup')));
+      fetchMock.mockResolvedValueOnce(droppedSseResponse(cutEvents('lookup').slice(0, -1)));
       await expect(
         single.generateCompletion('claude-sonnet-4-6', [{ role: 'user', content: 'Look up a.' }], {}),
       ).rejects.toMatchObject({ code: 'STREAM_INCOMPLETE' });
@@ -2810,7 +2843,167 @@ describe('AnthropicProvider', () => {
       }
     });
 
-    it('aborts a mid-body stall after streamIdleTimeoutMs instead of hanging', async () => {
+    it('rejects a count without a stop reason and reports the partial usage, including cache writes by lifetime', async () => {
+      const events = sseEventsFromMessage(makeAnthropicResponse({
+        content: [{ type: 'text', text: 'Half an answer' }],
+        usage: {
+          input_tokens: 12, output_tokens: 1, cache_read_input_tokens: 20,
+          cache_creation: { ephemeral_5m_input_tokens: 3, ephemeral_1h_input_tokens: 5 },
+        },
+      })).slice(0, -2);
+      events.push(d({ type: 'message_delta', delta: { stop_reason: null }, usage: { output_tokens: 7 } }));
+      fetchMock.mockResolvedValueOnce(new Response(createSseStream(events)));
+
+      await expect(provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { maxAttempts: 1 }))
+        .rejects.toMatchObject({
+          code: 'NETWORK_ERROR',
+          details: {
+            streamCode: 'STREAM_INCOMPLETE',
+            usage: {
+              promptTokens: 12, completionTokens: 7, totalTokens: 19, completionTokensEstimated: true,
+              cacheReadInputTokens: 20, cacheCreationInputTokens: 8, cacheCreationExtendedInputTokens: 5,
+              inclusiveInputTokens: 40, costUSD: expect.any(Number),
+            },
+          },
+        });
+    });
+
+    it.each(['drop', 'stall', 'malformed event'])('keeps the answer and final count after end_turn followed by a %s', async (failure) => {
+      const retryProvider = new AnthropicProvider();
+      await retryProvider.initialize({ apiKey: 'k', maxRetries: 2, streamIdleTimeoutMs: 40 });
+      const events = sseEventsFromMessage(makeAnthropicResponse({ usage: { input_tokens: 10, output_tokens: 1 } })).slice(0, -2);
+      events.push(
+        d({ type: 'message_delta', delta: { stop_reason: null }, usage: { output_tokens: 2 } }),
+        d({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } }),
+      );
+      if (failure === 'drop') fetchMock.mockResolvedValueOnce(droppedSseResponse(events));
+      if (failure === 'stall') fetchMock.mockResolvedValueOnce(stallingSseResponse(events));
+      if (failure === 'malformed event') {
+        fetchMock.mockResolvedValueOnce(new Response(createSseStream([...events, d({ type: 'content_block_start' })])));
+      }
+
+      const result = await retryProvider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+
+      expect(result.choices[0]).toMatchObject({ message: { content: 'Hello from Anthropic!' }, finishReason: 'stop' });
+      expect(result.usage).toMatchObject({ promptTokens: 10, completionTokens: 5, totalTokens: 15 });
+      expect(result.usage).not.toHaveProperty('completionTokensEstimated');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads the rest of the body behind the answer instead of dropping it, so the connection can serve the next request', async () => {
+      const events = sseEventsFromMessage(makeAnthropicResponse());
+      const send = (controller: ReadableStreamDefaultController<Uint8Array>, list: string[]) =>
+        controller.enqueue(new TextEncoder().encode(list.join('\n\n') + '\n\n'));
+      const cancel = vi.fn();
+      let finished = false;
+      fetchMock.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start: (controller) => send(controller, events.slice(0, -1)),
+        pull(controller) {
+          send(controller, events.slice(-1));
+          controller.close();
+          finished = true;
+        },
+        cancel,
+      })));
+
+      const result = await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+
+      expect(result.choices[0].message.content).toBe('Hello from Anthropic!');
+      await vi.waitFor(() => expect(finished).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(cancel).not.toHaveBeenCalled();
+    });
+
+    it('keeps a refusal when the connection drops after the stop reason', async () => {
+      const events = sseEventsFromMessage(makeAnthropicResponse({ stop_reason: 'refusal' })).slice(0, -1);
+      fetchMock.mockResolvedValueOnce(droppedSseResponse(events));
+
+      await expect(provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { maxAttempts: 1 }))
+        .rejects.toMatchObject({ code: 'content_filter', details: { usage: { totalTokens: 15 } } });
+    });
+
+    it('counts a cut attempt before a refusal, and before a request that is refused, each once', async () => {
+      const retrying = new AnthropicProvider();
+      await retrying.initialize({ apiKey: 'k', maxRetries: 2 });
+      const cut = () => new Response(createSseStream(sseEventsFromMessage(makeAnthropicResponse({ usage: { input_tokens: 100, output_tokens: 1 } })).slice(0, 1)));
+      const refusal = makeAnthropicResponse({ stop_reason: 'refusal', usage: { input_tokens: 10, output_tokens: 5 } });
+      fetchMock.mockResolvedValueOnce(cut()).mockResolvedValueOnce(mockSseResponse(refusal));
+      await expect(retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {}))
+        .rejects.toMatchObject({ code: 'content_filter', details: { usage: { promptTokens: 110, completionTokens: 6, totalTokens: 116, completionTokensEstimated: true } } });
+
+      fetchMock.mockResolvedValueOnce(cut()).mockResolvedValueOnce(new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'bad field' } }), { status: 400 }));
+      await expect(retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {}))
+        .rejects.toMatchObject({ httpStatus: 400, details: { usage: { promptTokens: 100, completionTokens: 1, totalTokens: 101 } } });
+    }, 10_000);
+
+    it('adds the costs of a cut attempt and of the answer after it', async () => {
+      const retrying = new AnthropicProvider();
+      await retrying.initialize({ apiKey: 'k', maxRetries: 2 });
+      const answer = makeAnthropicResponse({ usage: { input_tokens: 10, output_tokens: 5 } });
+      fetchMock.mockResolvedValueOnce(mockSseResponse(answer));
+      const alone = await retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+      fetchMock
+        .mockResolvedValueOnce(new Response(createSseStream(sseEventsFromMessage(answer).slice(0, 1))))
+        .mockResolvedValueOnce(mockSseResponse(answer));
+      const both = await retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+
+      expect(alone.usage?.costUSD).toBeGreaterThan(0);
+      expect(both.usage?.costUSD).toBeCloseTo(2 * alone.usage!.costUSD!, 10);
+    }, 10_000);
+
+    it('counts a finished turn whose tool input cannot be read at its own counts, not at an estimate', async () => {
+      const events = sseEventsFromMessage(makeAnthropicResponse({
+        content: [{ type: 'tool_use', id: 'call', name: 'lookup', input: { x: 1 } }], stop_reason: 'max_tokens', usage: { input_tokens: 10, output_tokens: 7 },
+      })).map((event) => event.replace('{\\"x\\":1}', '{\\"x\\":'));
+      fetchMock.mockResolvedValueOnce(new Response(createSseStream(events)));
+
+      const error = await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { maxAttempts: 1 }).catch((e: unknown) => e);
+
+      expect(error).toMatchObject({ code: 'STREAM_INCOMPLETE', details: { usage: { promptTokens: 10, completionTokens: 7, totalTokens: 17 } } });
+      expect(error).not.toHaveProperty('details.usage.completionTokensEstimated');
+    });
+
+    it('reports a request timeout when no response headers come in time', async () => {
+      const slow = new AnthropicProvider();
+      await slow.initialize({ apiKey: 'k', maxRetries: 1 });
+      fetchMock.mockImplementationOnce((_url: unknown, init: RequestInit) => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new DOMException('This operation was aborted', 'AbortError')));
+      }));
+
+      await expect(slow.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { requestTimeout: 30 }))
+        .rejects.toMatchObject({ code: 'REQUEST_TIMEOUT', details: { streamCode: 'STREAM_CONNECTION_FAILED' } });
+    });
+
+    it('logs nothing when the connection drops behind an answer that has ended', async () => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      fetchMock.mockResolvedValueOnce(droppedSseResponse(sseEventsFromMessage(makeAnthropicResponse()).slice(0, -1)));
+
+      await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      expect(logged).not.toHaveBeenCalled();
+      logged.mockRestore();
+    });
+
+    it('honours a caller abort while reading the last chunk', async () => {
+      const caller = new AbortController();
+      const events = sseEventsFromMessage(makeAnthropicResponse());
+      fetchMock.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(events.join('\n\n') + '\n\n'));
+        },
+        pull(controller) {
+          caller.abort();
+          controller.close();
+        },
+      })));
+
+      await expect(provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal }))
+        .rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a request timeout when the body stalls for streamIdleTimeoutMs', async () => {
       const idleProvider = new AnthropicProvider();
       await idleProvider.initialize({ apiKey: 'k', streamIdleTimeoutMs: 40, maxRetries: 1 });
       fetchMock.mockResolvedValueOnce(stallingSseResponse([
@@ -2825,7 +3018,11 @@ describe('AnthropicProvider', () => {
           // is the 25-min codegen stall this transport exists to prevent.
           { requestTimeout: 1_500_000 },
         ),
-      ).rejects.toThrow(/Stream idle/);
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/Stream idle/),
+        code: 'REQUEST_TIMEOUT',
+        details: { streamCode: 'STREAM_IDLE_TIMEOUT', usage: { promptTokens: 10, completionTokens: 5, completionTokensEstimated: true } },
+      });
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
@@ -2845,6 +3042,7 @@ describe('AnthropicProvider', () => {
       );
 
       expect(result.choices[0].message.content).toBe('Hello from Anthropic!');
+      expect(result.usage).toMatchObject({ promptTokens: 20, completionTokens: 10, totalTokens: 30, completionTokensEstimated: true });
       expect(fetchMock).toHaveBeenCalledTimes(2);
     }, 10_000);
 
@@ -2866,26 +3064,70 @@ describe('AnthropicProvider', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
-    it('throws on a stream that ends without message_delta (incomplete)', async () => {
-      // Single attempt: the retry-era default would re-read the one-shot mock
-      // Response on retry and mask the incomplete-stream error.
-      const singleShot = new AnthropicProvider();
-      await singleShot.initialize({ apiKey: 'k', maxRetries: 1 });
-      fetchMock.mockResolvedValueOnce({
-        ok: true, status: 200, statusText: 'OK', headers: new Headers(),
-        json: () => Promise.reject(new Error('SSE body, not JSON')),
-        body: createSseStream([
-          d({ type: 'message_start', message: { ...makeAnthropicResponse(), content: [], stop_reason: null } }),
-        ]),
-      } as unknown as Response);
+    it('reports a network error when every attempt ends before message_delta', async () => {
+      const retryProvider = new AnthropicProvider();
+      await retryProvider.initialize({ apiKey: 'k', maxRetries: 2 });
+      // One start count of 1, then 14 characters (4 estimated tokens) on the second send.
+      const events = sseEventsFromMessage(makeAnthropicResponse({
+        content: [{ type: 'text', text: 'Half an answer' }],
+        usage: { input_tokens: 10, output_tokens: 1 },
+      })).slice(0, -2);
+      fetchMock.mockResolvedValueOnce(new Response(createSseStream(events.slice(0, 1))))
+        .mockResolvedValueOnce(new Response(createSseStream(events)));
 
       await expect(
-        singleShot.generateCompletion(
+        retryProvider.generateCompletion(
           'claude-sonnet-4-20250514',
           [{ role: 'user', content: 'Hi' }],
           {},
         ),
-      ).rejects.toThrow(/incomplete/i);
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/ended before message_delta/),
+        code: 'NETWORK_ERROR',
+        details: {
+          streamCode: 'STREAM_INCOMPLETE',
+          usage: { promptTokens: 20, completionTokens: 5, totalTokens: 25, completionTokensEstimated: true },
+        },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['STREAM_PARSING_ERROR', 'STREAM_PROCESSING_ERROR'])('counts thinking and tool input, excluding the signature, on %s', async (streamCode) => {
+      const events = sseEventsFromMessage(makeAnthropicResponse({
+        content: [
+          { type: 'thinking', thinking: 'plan', signature: 'not billed as output' },
+          { type: 'tool_use', id: 'call', name: 'lookup', input: { x: 1 } },
+        ],
+        usage: { input_tokens: 10, output_tokens: 1 },
+      })).slice(0, -2);
+      fetchMock.mockResolvedValueOnce(streamCode === 'STREAM_PARSING_ERROR'
+        ? droppedSseResponse(events)
+        : new Response(createSseStream([...events, d({ type: 'content_block_start', index: 2 })])));
+
+      await expect(provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { maxAttempts: 1 }))
+        .rejects.toMatchObject({
+          code: 'NETWORK_ERROR',
+          details: { streamCode, usage: { promptTokens: 10, completionTokens: 3, completionTokensEstimated: true } },
+        });
+    });
+
+    it('reports a network error when reading the response body fails', async () => {
+      const singleShot = new AnthropicProvider();
+      await singleShot.initialize({ apiKey: 'k', maxRetries: 1 });
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.error(new Error('Body read failed'));
+        },
+      });
+      fetchMock.mockResolvedValueOnce(new Response(body));
+
+      await expect(
+        singleShot.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {}),
+      ).rejects.toMatchObject({
+        message: 'Body read failed',
+        code: 'NETWORK_ERROR',
+        details: { streamCode: 'STREAM_PARSING_ERROR' },
+      });
     });
 
     it('throws the API error from an SSE error event', async () => {
@@ -2906,7 +3148,11 @@ describe('AnthropicProvider', () => {
           [{ role: 'user', content: 'Hi' }],
           {},
         ),
-      ).rejects.toThrow(/Overloaded/);
+      ).rejects.toMatchObject({
+        message: 'Overloaded',
+        code: 'STREAM_ERROR_EVENT',
+        anthropicErrorType: 'overloaded_error',
+      });
     });
 
     it('falls back to the single-shot JSON transport when streamCompletions: false', async () => {
@@ -2917,7 +3163,7 @@ describe('AnthropicProvider', () => {
       const result = await legacyProvider.generateCompletion(
         'claude-sonnet-4-20250514',
         [{ role: 'user', content: 'Hi' }],
-        {},
+        { customModelParams: { stream: true } },
       );
 
       const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body);

@@ -87,8 +87,7 @@ const console = createContentSafeConsole('anthropic_provider');
 const log = moduleLogger('llm', 'anthropic_provider');
 
 /**
- * Characters a token is taken to hold when a stream's output count has to be estimated: an abort before
- * `message_delta`, the only event that carries Anthropic's output count, leaves the characters streamed so far.
+ * Characters per token when a cut or abort leaves the stream without a final output count.
  * The library's ratio wherever it counts tokens from characters (`tokensOfChars` in the spend budget).
  */
 const ESTIMATED_CHARS_PER_TOKEN = 4;
@@ -729,6 +728,29 @@ function cacheWriteTotal(
   return count(split.ephemeral_5m_input_tokens) + count(split.ephemeral_1h_input_tokens);
 }
 
+/** The sends of one whole-answer call, and the usage of those that gave no answer to keep. */
+interface StreamAttemptTally extends AttemptTally {
+  cutUsage?: ModelUsage;
+}
+
+/** Add a cut stream's usage to another attempt's. Each request is priced at its own context length. */
+function addCutUsage(cut: ModelUsage, other?: ModelUsage): ModelUsage {
+  if (!other) return cut;
+  const sum: ModelUsage = {
+    ...other,
+    totalTokens: cut.totalTokens + other.totalTokens,
+    ...(cut.completionTokensEstimated ? { completionTokensEstimated: true as const } : {}),
+    costUSD: cut.costUSD !== undefined && other.costUSD !== undefined ? cut.costUSD + other.costUSD : undefined,
+  };
+  for (const key of [
+    'promptTokens', 'completionTokens', 'inclusiveInputTokens',
+    'cacheReadInputTokens', 'cacheCreationInputTokens', 'cacheCreationExtendedInputTokens',
+  ] as const) {
+    if (cut[key] !== undefined) sum[key] = cut[key] + (other[key] ?? 0);
+  }
+  return sum;
+}
+
 /** Anthropic's API base, the `baseURL` a provider without one sends to. */
 export const ANTHROPIC_DEFAULT_BASE_URL = 'https://api.anthropic.com';
 
@@ -880,10 +902,12 @@ export class AnthropicProvider implements IProvider {
    * @param {ModelCompletionOptions} options - Completion options. `maxTokens` is strongly
    *   recommended; defaults to {@link AnthropicProviderConfig.defaultMaxTokens} if omitted.
    * @returns {Promise<ModelCompletionResponse>} A normalized completion response.
+   *   Usage includes any earlier cut streams that reported a message start.
    * @throws {AnthropicProviderError} On authentication, validation, or network
    *   errors, and with code `content_filter` when the model refuses
    *   (`stop_reason: 'refusal'`); partial output from a refused turn is
-   *   discarded.
+   *   discarded. A cut stream's usage is reported in `details.usage` if
+   *   the call fails.
    */
   public async generateCompletion(
     modelId: string,
@@ -943,24 +967,34 @@ export class AnthropicProvider implements IProvider {
     // streamIdleTimeoutMs means the connection is dead — fail fast and
     // let the caller (or the retry loop below) recover in seconds.
     const attempts = resolveAttemptCount(options.maxAttempts, Math.max(1, this.config.maxRetries ?? 1));
-    const send = async (payload: Record<string, unknown>, maxAttempts: number | undefined, tally?: AttemptTally): Promise<ModelCompletionResponse> => {
+    const tally: StreamAttemptTally = { sent: 0 };
+    const send = async (payload: Record<string, unknown>, maxAttempts: number | undefined): Promise<ModelCompletionResponse> => {
       const structuredOutputName = forcedSchemaToolName(payload, options);
-      const apiResponse = await this.streamMessagesToResponse(
-        payload,
-        options.requestTimeout,
-        options.abortSignal,
-        structuredOutputName,
-        maxAttempts,
-        options.operationId,
-        tally,
-      );
-      this.recordCacheLeakSample(modelId, payload, apiResponse, options.cache === false);
-      return withSchemaRoute(this.mapResponseToCompletion(apiResponse, structuredOutputName, modelId, forcedToolChoiceName(payload)), payload);
+      try {
+        const apiResponse = await this.streamMessagesToResponse(
+          payload,
+          tally,
+          options.requestTimeout,
+          options.abortSignal,
+          structuredOutputName,
+          maxAttempts,
+          options.operationId,
+        );
+        this.recordCacheLeakSample(modelId, payload, apiResponse, options.cache === false);
+        const completion = this.mapResponseToCompletion(apiResponse, structuredOutputName, modelId, forcedToolChoiceName(payload));
+        if (tally.cutUsage) completion.usage = addCutUsage(tally.cutUsage, completion.usage);
+        return withSchemaRoute(completion, payload);
+      } catch (error: unknown) {
+        if (!tally.cutUsage || !(error instanceof AnthropicProviderError)) throw error;
+        // Only the error leaving the call is metered. A refusal already carries its own usage.
+        const details = error.details as { usage?: ModelUsage } | undefined;
+        const usage = addCutUsage(tally.cutUsage, error.code === 'content_filter' ? details?.usage : undefined);
+        throw new AnthropicProviderError(error.message, error.code, error.httpStatus, error.anthropicErrorType, { ...details, usage });
+      }
     };
     const payload = this.buildRequestPayload(modelId, messages, options, true);
-    const tally: AttemptTally = { sent: 0 };
     try {
-      return await send(payload, options.maxAttempts, tally);
+      return await send(payload, options.maxAttempts);
     } catch (error: unknown) {
       const remaining = attempts - tally.sent;
       if (!this.schemaGrammarRefusedBy(payload, options, error) || remaining < 1) throw error;
@@ -1056,9 +1090,12 @@ export class AnthropicProvider implements IProvider {
    * event stream into a complete {@link AnthropicMessagesResponse}, retrying
    * retryable failures (idle stalls, 429s, 5xx, network errors) up to the
    * call's `maxAttempts`, or `config.maxRetries` when it names none, with
-   * exponential backoff.
+   * exponential backoff. Once a `message_delta` names a stop reason the
+   * answer is complete, even if the connection then drops.
    *
    * @param payload Request body (must include `stream: true`).
+   * @param tally Counts sends for a schema re-send and keeps the usage of
+   *   each cut stream for the call's eventual answer or error.
    * @param requestTimeoutOverride Per-call override for the CONNECTION
    *   timeout (headers phase only). The mid-body idle bound stays at
    *   `streamIdleTimeoutMs` regardless — a generous total budget must not
@@ -1072,22 +1109,24 @@ export class AnthropicProvider implements IProvider {
    *   together; key hops are not counted.
    * @param operationId The call's own operation id, sent in the operation id
    *   header in place of one this request makes.
-   * @param tally Filled in with the attempts sent, so a re-send on another
-   *   route gets only what is left of the call's count.
    * @throws {AnthropicProviderError} `REQUEST_ABORTED` when the caller's signal
-   *   ends the request.
+   *   ends the request. After the last attempt, a stream that ends early or
+   *   fails during reading or processing raises `NETWORK_ERROR`, and an idle
+   *   stream raises `REQUEST_TIMEOUT`. Both keep the original stream code in
+   *   `details.streamCode`. Truncated JSON for a caller's tool on a completed
+   *   turn still raises `STREAM_INCOMPLETE`.
    * @throws {RangeError} When `maxAttempts` is not a whole number of 1 or more,
    *   or the operation id header's name is refused (`operationIdHeader`).
    * @private
    */
   private async streamMessagesToResponse(
     payload: Record<string, unknown>,
+    tally: StreamAttemptTally,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
     schemaToolName?: string,
     maxAttempts?: number,
     operationId?: string,
-    tally?: AttemptTally,
   ): Promise<AnthropicMessagesResponse> {
     let lastError: AnthropicProviderError = new AnthropicProviderError(
       'Streaming completion failed after all retries.',
@@ -1107,8 +1146,8 @@ export class AnthropicProvider implements IProvider {
         throw new AnthropicProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
       }
       // A key hop re-sends within the same attempt, so the count stays.
-      if (tally) tally.sent = attempt + 1;
-      const attemptInfo: { apiKey?: string; startedAt?: number } = {};
+      tally.sent = attempt + 1;
+      const attemptInfo: { apiKey?: string; startedAt?: number; timedOut?: boolean } = {};
       try {
         const stream = await this.makeStreamRequest(
           '/v1/messages',
@@ -1118,7 +1157,8 @@ export class AnthropicProvider implements IProvider {
           attemptInfo,
           operationHeaders,
         );
-        const accumulated = await this.accumulateMessagesStream(stream, schemaToolName);
+        const accumulated = await this.accumulateMessagesStream(stream, String(payload.model ?? ''), tally, schemaToolName);
+        abortSignal?.throwIfAborted();
         if (attemptInfo.apiKey) this.keyPool?.markSuccess(attemptInfo.apiKey, attemptInfo.startedAt);
         return accumulated;
       } catch (error: unknown) {
@@ -1159,7 +1199,7 @@ export class AnthropicProvider implements IProvider {
           }
         }
         if (!this.isRetryableStreamError(lastError) || attempt === attempts - 1) {
-          throw lastError;
+          throw this.completionRequestError(lastError, attemptInfo.timedOut);
         }
         // Honor the server's Retry-After when the failed attempt carried one
         // (429s from makeStreamRequest stash it on error.details) — parity
@@ -1174,7 +1214,31 @@ export class AnthropicProvider implements IProvider {
         await waitForRetry(sleepMs, abortSignal);
       }
     }
-    throw lastError;
+    throw this.completionRequestError(lastError);
+  }
+
+  /**
+   * Nothing from this answer has reached the caller, so a failed transport
+   * can be retried on another provider. The accumulator reports an early
+   * end itself, leaving `STREAM_INCOMPLETE` for a completed turn's bad tool JSON.
+   * @param noHeadersInTime Whether the request timed out before its response headers came.
+   * @private
+   */
+  private completionRequestError(error: AnthropicProviderError, noHeadersInTime = false): AnthropicProviderError {
+    if (error.httpStatus !== undefined) return error;
+    const streamCode = error.code;
+    const details = error.details as Record<string, unknown> | undefined;
+    const timedOut = noHeadersInTime || streamCode === 'STREAM_IDLE_TIMEOUT';
+    const failed = ['STREAM_PARSING_ERROR', 'STREAM_PROCESSING_ERROR', 'STREAM_CONNECTION_FAILED', 'STREAM_BODY_NULL'];
+    if (!timedOut && !failed.includes(streamCode)) return error;
+
+    return new AnthropicProviderError(
+      error.message,
+      timedOut ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
+      undefined,
+      error.anthropicErrorType,
+      { ...details, streamCode },
+    );
   }
 
   /**
@@ -1228,17 +1292,22 @@ export class AnthropicProvider implements IProvider {
    * stopped before any of its input arrived parses as `{}` here, which
    * {@link mapResponseToCompletion} reports as no text.
    *
+   * @param requestedModelId Model to price a cut stream by when the response gives none.
+   * @param tally Receives this stream's partial usage once if the body ends early.
    * @param schemaToolName The forced schema tool's name when the request sent
    *   the schema as that tool; a cut call of any other name still throws.
    * @throws {AnthropicProviderError} `STREAM_ERROR_EVENT` on an SSE error
-   *   event, `STREAM_INCOMPLETE` when the stream ends before `message_delta`
-   *   or a tool_use input JSON is truncated (other than the schema call's at
+   *   event, `NETWORK_ERROR` when the stream ends before a `message_delta`
+   *   names a stop reason, `STREAM_INCOMPLETE` when a completed turn has
+   *   truncated tool_use input JSON (other than the schema call's at
    *   an output limit), plus whatever {@link parseSseStream} throws
    *   (`STREAM_IDLE_TIMEOUT`, parse errors).
    * @private
    */
   private async accumulateMessagesStream(
     stream: ReadableStream<Uint8Array>,
+    requestedModelId: string,
+    tally: StreamAttemptTally,
     schemaToolName?: string,
   ): Promise<AnthropicMessagesResponse> {
     type AccumBlock = {
@@ -1258,14 +1327,14 @@ export class AnthropicProvider implements IProvider {
     let stopDetails: AnthropicStopDetails | null | undefined;
     let inputTokens = 0;
     let outputTokens = 0;
+    let startOutputTokens: number | undefined;
     let cacheCreationTokens: number | undefined;
     let cacheReadTokens: number | undefined;
     let cacheCreationSplit: AnthropicCacheCreationBreakdown | null | undefined;
     let diagnostics: AnthropicMessagesResponse['diagnostics'];
-    let sawMessageDelta = false;
     const blocks = new Map<number, AccumBlock>();
 
-    for await (const rawEvent of this.parseSseStream(stream)) {
+    const collect = (rawEvent: string): AnthropicMessagesResponse['stop_reason'] => {
       let event: AnthropicStreamEvent;
       try {
         event = JSON.parse(rawEvent) as AnthropicStreamEvent;
@@ -1274,7 +1343,7 @@ export class AnthropicProvider implements IProvider {
           eventBytes: new TextEncoder().encode(rawEvent).byteLength,
           error: 'Invalid stream JSON.',
         });
-        continue;
+        return null;
       }
 
       switch (event.type) {
@@ -1282,6 +1351,7 @@ export class AnthropicProvider implements IProvider {
           id = event.message.id ?? id;
           model = event.message.model ?? model;
           inputTokens = event.message.usage?.input_tokens ?? 0;
+          startOutputTokens = event.message.usage?.output_tokens ?? 0;
           cacheCreationTokens = event.message.usage?.cache_creation_input_tokens;
           cacheReadTokens = event.message.usage?.cache_read_input_tokens;
           // The 5m/1h split of the cache writes prices the 1h share at 2x.
@@ -1327,12 +1397,11 @@ export class AnthropicProvider implements IProvider {
           break;
         }
         case 'message_delta': {
-          sawMessageDelta = true;
-          stopReason = (event.delta.stop_reason ?? null) as AnthropicMessagesResponse['stop_reason'];
-          stopDetails = event.delta.stop_details ?? stopDetails;
           // Anthropic reports the cumulative output total here — latest wins.
           outputTokens = event.usage?.output_tokens ?? outputTokens;
-          break;
+          if (!event.delta?.stop_reason) break;
+          stopDetails = event.delta.stop_details;
+          return event.delta.stop_reason as AnthropicMessagesResponse['stop_reason'];
         }
         case 'error': {
           throw new AnthropicProviderError(
@@ -1346,14 +1415,52 @@ export class AnthropicProvider implements IProvider {
         default:
           break;
       }
-    }
+      return null;
+    };
 
-    if (!sawMessageDelta) {
-      throw new AnthropicProviderError(
-        'Stream ended before message_delta — response incomplete (connection dropped mid-message).',
-        'STREAM_INCOMPLETE',
-      );
+    // Once the answer has ended, a failure of the connection is no error of this call.
+    let ended = false;
+    const events = this.parseSseStream(stream, () => ended);
+    try {
+      // The answer is whole at its stop reason: a later read must not undo it or hide a refusal.
+      for (let event = await events.next(); !event.done; event = await events.next()) {
+        stopReason = collect(event.value);
+        if (stopReason) break;
+      }
+      if (!stopReason) {
+        throw new AnthropicProviderError(
+          'Stream ended before message_delta with a stop reason — response incomplete (connection dropped mid-message).',
+          'NETWORK_ERROR',
+          undefined,
+          undefined,
+          { streamCode: 'STREAM_INCOMPLETE' },
+        );
+      }
+    } catch (error: unknown) {
+      await events.return().catch(() => undefined);
+      if (startOutputTokens !== undefined) {
+        // Count the buffered output only when no answer came of it. A running count is a floor, never an increment.
+        let chars = 0;
+        for (const block of blocks.values()) {
+          chars += (block.text?.length ?? 0) + (block.argsJson?.length ?? 0) + (block.thinking?.length ?? 0);
+        }
+        const usage = this.partialStreamUsage(model || requestedModelId, {
+          inputTokens,
+          outputTokens: Math.max(startOutputTokens, outputTokens, Math.ceil(chars / ESTIMATED_CHARS_PER_TOKEN)),
+          cacheCreationTokens: cacheWriteTotal(cacheCreationTokens, cacheCreationSplit),
+          cacheReadTokens,
+          cacheCreationSplit,
+        });
+        tally.cutUsage = addCutUsage(usage, tally.cutUsage);
+      }
+      throw error;
     }
+    // What is left of the body (`message_stop`) is read behind the answer: a body that is dropped half read closes its
+    // connection, and the next request would open a new one. Nothing that goes wrong there concerns the answer.
+    ended = true;
+    void (async () => {
+      while (!(await events.next()).done);
+    })().catch(() => undefined);
 
     const content: AnthropicContentBlock[] = Array.from(blocks.entries())
       // A refusal can cut a tool input off mid-JSON. The refused turn is
@@ -1376,6 +1483,12 @@ export class AnthropicProvider implements IProvider {
               // The raw input is the answer's text, reported with the stop.
               return { type: 'text', text: block.argsJson ?? '' };
             }
+            // The turn finished, so its counts are Anthropic's own. It is sent again, or given up: count it.
+            const usage = this.partialStreamUsage(model || requestedModelId, {
+              inputTokens, outputTokens, cacheCreationTokens: cacheWriteTotal(cacheCreationTokens, cacheCreationSplit), cacheReadTokens, cacheCreationSplit,
+            });
+            delete usage.completionTokensEstimated;
+            tally.cutUsage = addCutUsage(usage, tally.cutUsage);
             throw new AnthropicProviderError(
               `Tool input JSON for "${block.name}" truncated mid-stream — response incomplete.`,
               'STREAM_INCOMPLETE',
@@ -1424,8 +1537,8 @@ export class AnthropicProvider implements IProvider {
    * - `content_block_start` — beginning of a text or tool_use block
    * - `content_block_delta` — incremental text or tool argument JSON
    * - `content_block_stop` — end of a block
-   * - `message_delta` — final stop_reason and output token count
-   * - `message_stop` — terminal event
+   * - `message_delta` — cumulative output count, final when it names a stop reason
+   * - `message_stop` — follows the completed answer
    *
    * This method normalizes all of the above into the IProvider streaming
    * contract with `responseTextDelta`, `toolCallsDeltas`, and `isFinal`.
@@ -3770,7 +3883,7 @@ export class AnthropicProvider implements IProvider {
   }
 
   /**
-   * The usage of a stream the caller aborted after message_start and before message_delta: the input and cache counts
+   * The usage of a stream cut or aborted after message_start and before a stop reason: the input and cache counts
    * message_start reported, and an output count estimated from the characters streamed, marked
    * {@link ModelUsage.completionTokensEstimated}. Priced like the final chunk's usage.
    *
@@ -4139,7 +4252,7 @@ export class AnthropicProvider implements IProvider {
     body: Record<string, unknown>,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
-    attemptOut?: { apiKey?: string; startedAt?: number },
+    attemptOut?: { apiKey?: string; startedAt?: number; timedOut?: boolean },
     operationHeaders: Record<string, string> = {},
   ): Promise<ReadableStream<Uint8Array>> {
     const url = `${this.config.baseURL}${endpoint}`;
@@ -4243,6 +4356,8 @@ export class AnthropicProvider implements IProvider {
       if (abortSignal?.aborted) {
         throw new AnthropicProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
       }
+      // The timer alone aborts this controller, and it is off once the headers are here.
+      if (attemptOut && controller.signal.aborted) attemptOut.timedOut = true;
       if (error instanceof AnthropicProviderError) throw error;
       // Masked like makeApiRequest's network failures: fetch's rejection
       // can name a credential-bearing base URL or quote the key header.
@@ -4434,15 +4549,17 @@ export class AnthropicProvider implements IProvider {
    * data: <json_payload>
    * ```
    *
-   * This parser extracts the `data:` line content for each event and yields
-   * the raw JSON strings for the caller to parse and dispatch.
+   * This parser extracts the `data:` line content with or without a space
+   * after the colon and yields the JSON strings for the caller to parse.
    *
    * @param {ReadableStream<Uint8Array>} stream - The raw SSE byte stream.
+   * @param quiet - Asked when a read fails: true when nobody is waiting for the rest, and the failure is not logged.
    * @returns {AsyncGenerator<string>} Yields JSON string payloads.
    * @private
    */
   private async *parseSseStream(
     stream: ReadableStream<Uint8Array>,
+    quiet?: () => boolean,
   ): AsyncGenerator<string, void, undefined> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -4493,8 +4610,8 @@ export class AnthropicProvider implements IProvider {
           // Extract data: lines from the event block
           const lines = messageBlock.split('\n');
           for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const dataContent = line.substring('data: '.length).trim();
+            if (line.startsWith('data:')) {
+              const dataContent = line.substring('data:'.length).trim();
               if (dataContent) yield dataContent;
             }
           }
@@ -4505,8 +4622,8 @@ export class AnthropicProvider implements IProvider {
       if (buffer.trim()) {
         const lines = buffer.split('\n');
         for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataContent = line.substring('data: '.length).trim();
+          if (line.startsWith('data:')) {
+            const dataContent = line.substring('data:'.length).trim();
             if (dataContent) yield dataContent;
           }
         }
@@ -4517,7 +4634,7 @@ export class AnthropicProvider implements IProvider {
       // and decide whether to retry, instead of mislabeling it.
       if (error instanceof AnthropicProviderError) throw error;
       const message = error instanceof Error ? error.message : 'SSE stream parsing error';
-      console.error('AnthropicProvider: Error reading SSE stream:', message);
+      if (!quiet?.()) console.error('AnthropicProvider: Error reading SSE stream:', message);
       throw new AnthropicProviderError(message, 'STREAM_PARSING_ERROR');
     } finally {
       // Ensure the reader is released
