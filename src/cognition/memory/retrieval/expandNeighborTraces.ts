@@ -166,16 +166,24 @@ function isEligibleNeighborForSeed(
   ) {
     return false;
   }
-  // Never cross scope or scopeId boundaries between seed and neighbor.
-  if (neighbor.scope !== seed.scope || neighbor.scopeId !== seed.scopeId) {
+  // Never cross scope kinds, and only allow distinct `scopeId`s within the same scope kind
+  // when the caller explicitly authorized both `(scope, scopeId)` pairs in `eligibility.scopes`
+  // (for example `CognitiveMemoryBridge` filing a turn's user message under `userId` and its
+  // reply under `sessionId` within the same `episodeGroupId` and `turnUserId`).
+  if (neighbor.scope !== seed.scope) {
     return false;
   }
-  if (
-    eligibility.scopes.length > 0 &&
-    !eligibility.scopes.some(
+  if (eligibility.scopes.length > 0) {
+    const seedAuthorized = eligibility.scopes.some(
+      (s) => s.scope === seed.scope && s.scopeId === seed.scopeId,
+    );
+    const neighborAuthorized = eligibility.scopes.some(
       (s) => s.scope === neighbor.scope && s.scopeId === neighbor.scopeId,
-    )
-  ) {
+    );
+    if (!seedAuthorized || !neighborAuthorized) {
+      return false;
+    }
+  } else if (neighbor.scopeId !== seed.scopeId) {
     return false;
   }
   if (!eligibility.includeSuperseded && isSupersededTrace(neighbor)) {

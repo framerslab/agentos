@@ -4653,6 +4653,23 @@ export class MemoryStore {
             if (!trace.isActive) {
               continue;
             }
+            if (builtFromAuthoritativeRow) {
+              if (options.types?.length && !options.types.includes(trace.type)) {
+                continue;
+              }
+              if (
+                options.minConfidence != null &&
+                (trace.provenance?.confidence ?? 0) < options.minConfidence
+              ) {
+                continue;
+              }
+              if (
+                options.timeRange?.after != null &&
+                trace.createdAt < options.timeRange.after
+              ) {
+                continue;
+              }
+            }
 
             if (!cached) {
               if (!builtFromAuthoritativeRow) {
@@ -5215,6 +5232,9 @@ export class MemoryStore {
               );
             }
             if (!trace.isActive) continue;
+            if (builtFromAuthoritativeRow && type && trace.type !== type) {
+              continue;
+            }
             if (!builtFromAuthoritativeRow) {
               syncedDecayStates.set(trace, decayStateOf(trace));
               if (liveRow) {
@@ -5971,18 +5991,38 @@ export class MemoryStore {
           const existingRowSd = isJsonObject(nextMeta.structuredData)
             ? nextMeta.structuredData
             : {};
+          const seenSd = seenSdDigest ? parseTraceMetadata(seenSdDigest) : {};
           const traceSd = isJsonObject(trace.structuredData) ? trace.structuredData : {};
+          // Three-way merge against previously observed structuredData (`seenSd`) so unchanged
+          // cached fields never overwrite concurrent durable updates (e.g. `nextTraceId` added by another writer).
           const mergedSd: Record<string, unknown> = {
             ...existingRowSd,
-            ...traceSd,
           };
+          const candidateKeys = new Set<string>([
+            ...Object.keys(seenSd),
+            ...Object.keys(traceSd),
+          ]);
+          for (const key of candidateKeys) {
+            if (key === 'mechanismMetadata') continue;
+            const prevValJson =
+              seenSd[key] !== undefined ? JSON.stringify(seenSd[key]) : undefined;
+            const nextValJson =
+              traceSd[key] !== undefined ? JSON.stringify(traceSd[key]) : undefined;
+            if (nextValJson !== prevValJson) {
+              if (traceSd[key] === undefined) {
+                delete mergedSd[key];
+              } else {
+                mergedSd[key] = traceSd[key];
+              }
+            }
+          }
           // Preserve durable premiseGuard quarantine from the row if present.
           if (
             isQuarantinedFromSemanticPromotion({ metadata: row.metadata, tags: null }) &&
             isJsonObject(existingRowSd.premiseGuard)
           ) {
             mergedSd.premiseGuard = {
-              ...(isJsonObject(traceSd.premiseGuard) ? traceSd.premiseGuard : {}),
+              ...(isJsonObject(mergedSd.premiseGuard) ? mergedSd.premiseGuard : {}),
               ...existingRowSd.premiseGuard,
             };
           }

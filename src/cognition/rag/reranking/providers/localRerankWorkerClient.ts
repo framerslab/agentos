@@ -576,33 +576,47 @@ export class LocalRerankWorkerClient {
       }
     }
 
-    // If zero slots are warm and zero slots are starting, preserve bystander requests that were
-    // already queued when an unrelated pass crashed (or while a recovery timer is already armed),
-    // subject to each caller's own deadline; fail fast for new calls arriving while all slots are down.
-    const keepWaitingForRecovery =
-      Boolean(this.backoffTimer) || this.waiting.some((r) => !r.settled && r.surviveBackoff);
-    if (
-      !this.hasAnyWarmSlot() &&
-      !this.hasAnyStartingSlot() &&
-      (!Number.isFinite(earliestRetryAt) || !keepWaitingForRecovery)
-    ) {
+    // If zero slots are warm and zero slots are starting, decide per request: preserve only
+    // bystander requests that were already queued when an unrelated pass crashed (`surviveBackoff`),
+    // subject to each caller's own deadline, and fail fast on new requests arriving during crash backoff.
+    if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
       const err =
         this.failure?.error ??
         this.earliestBackoffError() ??
         new LocalRerankWorkerError('worker_exit');
-      for (const req of this.waiting.splice(0)) req.finish(err);
-      this.checkIdle();
-      return;
+      if (!Number.isFinite(earliestRetryAt)) {
+        for (const req of this.waiting.splice(0)) req.finish(err);
+        this.checkIdle();
+        return;
+      }
+      const survivors: QueuedRequest[] = [];
+      for (const req of this.waiting.splice(0)) {
+        if (!req.settled && req.surviveBackoff) {
+          survivors.push(req);
+        } else {
+          req.finish(err);
+        }
+      }
+      this.waiting.push(...survivors);
+      if (this.waiting.length === 0) {
+        if (this.backoffTimer) {
+          clearTimeout(this.backoffTimer);
+          this.backoffTimer = undefined;
+        }
+        this.checkIdle();
+        return;
+      }
     }
 
-    // Schedule a non-blocking wakeup when the earliest recovering slot's backoff expires.
-    if (Number.isFinite(earliestRetryAt) && !this.backoffTimer) {
+    // Schedule a wakeup when the earliest recovering slot's backoff expires.
+    // Keep the timer referenced while surviving requests remain queued so standalone
+    // scripts without `timeoutMs` stay alive until worker recovery settles them.
+    if (Number.isFinite(earliestRetryAt) && this.waiting.length > 0 && !this.backoffTimer) {
       const waitMs = Math.max(1, earliestRetryAt - checkNow);
       this.backoffTimer = setTimeout(() => {
         this.backoffTimer = undefined;
         this.dispatch();
       }, waitMs);
-      this.backoffTimer.unref?.();
     }
   }
 

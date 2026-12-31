@@ -273,6 +273,13 @@ export interface CognitiveMemoryEncodeOptions {
    * @internal
    */
   episodeGroupId?: string;
+  /**
+   * Common authorized chain key owner across a turn's paired user and assistant writes when
+   * `learning` is absent and `userCtx.userId` differs from `turnInput.sessionId`.
+   *
+   * @internal
+   */
+  episodeChainScopeId?: string;
 }
 
 
@@ -1042,8 +1049,11 @@ export class CognitiveMemoryBridge {
     const filingOptions = this.filingOptions(options);
     const episodeGroupId = nonBlank(options.episodeGroupId);
     const turnUserKey = learning?.turnUserId ?? '';
+    const chainScopeId = learning
+      ? scopeId
+      : (nonBlank(options.episodeChainScopeId) ?? scopeId);
     const chainKey = episodeGroupId
-      ? `user\0${scopeId}\0${turnUserKey}\0\0${episodeGroupId}`
+      ? `user\0${chainScopeId}\0${turnUserKey}\0\0${episodeGroupId}`
       : undefined;
     let linkedPrevId: string | undefined;
     const observe = async (): Promise<void> => {
@@ -1159,8 +1169,13 @@ export class CognitiveMemoryBridge {
       nonBlank(turnInput.sessionId) ??
       nonBlank(userCtx.userId) ??
       this.getGmiId();
+    const episodeChainScopeId =
+      nonBlank(userCtx.userId) ??
+      nonBlank(turnInput.sessionId) ??
+      this.getGmiId();
     const dated = {
       ...(episodeGroupId ? { episodeGroupId } : {}),
+      ...(episodeChainScopeId ? { episodeChainScopeId } : {}),
       ...(premiseGuard ? { premiseGuard } : {}),
       ...(turnTime !== undefined ? { at: turnTime } : {}),
       ...(turnRelUserId !== undefined ? { relationshipUserId: turnRelUserId } : {}),

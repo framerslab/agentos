@@ -1291,6 +1291,8 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       embeddingManager: makeEmbedder(),
       agentId: 'agent-chron',
       traits: {},
+      moodProvider: () => NEUTRAL_MOOD,
+      featureDetectionStrategy: 'keyword',
       collectionPrefix: 'cogmem',
       brain,
       graph: { disabled: false },

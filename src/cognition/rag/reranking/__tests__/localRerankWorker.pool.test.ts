@@ -611,8 +611,8 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
     );
 
     const disposePromise = poolProvider.dispose();
-    // Once all providers release the pool (users === 0), starting Slot 1 is unref'd during the idle grace.
-    expect(children[1].unref).toHaveBeenCalled();
+    // dispose() schedules pool release on the change chain; wait for the idle-grace unref.
+    await vi.waitFor(() => expect(children[1].unref).toHaveBeenCalled());
     await vi.advanceTimersByTimeAsync(1_050);
     for (const c of children) {
       c.exitCode = 0;
