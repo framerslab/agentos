@@ -146,9 +146,7 @@ afterEach(() => {
 });
 
 describe('a failed call is retried on the other providers whose keys are in the environment', () => {
-  // Requesty sends its completions through axios, not fetch, so its leg is pinned by the chain order below; the
-  // other five send through an OpenAI-compatible client whose requests the fetch stub answers.
-  it.each(TAIL.filter(([provider]) => provider !== 'requesty'))('retries an OpenAI call that answers 503 on %s when only its key is set beside OpenAI\'s', async (_provider, variable, model, host) => {
+  it.each(TAIL)('retries an OpenAI call that answers 503 on %s when only its key is set beside OpenAI\'s', async (_provider, variable, model, host) => {
     vi.stubEnv(variable, `test-${variable.toLowerCase()}`);
     route();
 

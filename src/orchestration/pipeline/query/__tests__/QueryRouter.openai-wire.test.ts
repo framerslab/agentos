@@ -1,5 +1,5 @@
 /**
- * @fileoverview QueryRouter on its OpenAI defaults, on the wire. With only
+ * @fileoverview QueryRouter through OpenAI and Requesty. With only
  * `OPENAI_API_KEY` set, a routed question goes through the real classifier,
  * the real generator, the real `generateText` and the real OpenAIProvider,
  * with only `fetch` stubbed, and the test reads each request body the provider
@@ -8,6 +8,7 @@
  * `max_completion_tokens`, so an answer capped at 512 or 1024 tokens asks for
  * low effort and gets room for the reasoning on top, and both refuse
  * `max_tokens` and `temperature` with a 400, so no request carries either.
+ * Through Requesty the same models take `max_tokens` on the chat route.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,6 +43,7 @@ const PROVIDER_VARIABLES = [
   'BF16_API_KEY',
   'OPENROUTER_API_KEY',
   'REQUESTY_API_KEY',
+  'REQUESTY_BASE_URL',
   'MINIMAX_API_KEY',
   'OLLAMA_BASE_URL',
 ];
@@ -76,18 +78,17 @@ function classification(tier: number, strategy: string): string {
 }
 
 /**
- * Lists one model for OpenAI's `GET /models` and answers each Chat Completions
- * request with the next of `texts`; any other request fails, so a call that
- * leaves OpenAI's Chat Completions is seen.
+ * List one model and answer each Chat Completions request in order.
+ * A request to any other endpoint fails.
  */
-function answerInOrder(texts: string[]): void {
+function answerInOrder(texts: string[], baseURL = 'https://api.openai.com/v1', model = 'gpt-6-luna'): void {
   const queue = [...texts];
   fetchMock.mockImplementation(async (url: unknown, init?: { method?: string; body?: unknown }) => {
     const target = String(url);
-    if ((init?.method ?? 'GET') === 'GET' && target.startsWith('https://api.openai.com/v1/models')) {
-      return jsonResponse({ object: 'list', data: [{ id: 'gpt-6-luna', object: 'model', created: 1, owned_by: 'openai' }] });
+    if ((init?.method ?? 'GET') === 'GET' && target.startsWith(`${baseURL}/models`)) {
+      return jsonResponse({ object: 'list', data: [{ id: model, object: 'model', created: 1, owned_by: 'openai' }] });
     }
-    if (target !== 'https://api.openai.com/v1/chat/completions') throw new Error(`unexpected request to ${target}`);
+    if (target !== `${baseURL}/chat/completions`) throw new Error(`unexpected request to ${target}`);
     const body = JSON.parse(String(init?.body)) as Json;
     const text = queue.shift();
     if (text === undefined) throw new Error(`unexpected request for model ${String(body.model)}`);
@@ -128,7 +129,7 @@ async function routeOnce(query: string) {
   return router.route(query);
 }
 
-describe("QueryRouter on OpenAI's key alone, on the wire", () => {
+describe('QueryRouter through Chat Completions', () => {
   beforeEach(() => {
     fetchMock.mockReset();
     for (const name of PROVIDER_VARIABLES) vi.stubEnv(name, '');
@@ -137,6 +138,25 @@ describe("QueryRouter on OpenAI's key alone, on the wire", () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it('classifies and answers through Requesty with a vendor pin and max_tokens', async () => {
+    vi.stubEnv('OPENAI_API_KEY', '');
+    vi.stubEnv('REQUESTY_API_KEY', 'test-requesty-key');
+    const model = 'openai/gpt-6-luna';
+    const text = 'The Starter plan costs $19/month.';
+    answerInOrder([classification(0, 'none'), text], 'https://router.requesty.ai/v1', model);
+
+    expect((await routeOnce('How much does it cost?')).answer).toBe(text);
+    const bodies = posted();
+    expect(bodies).toMatchObject([
+      { model, reasoning_effort: 'low', max_tokens: 8192 },
+      { model, reasoning_effort: 'low', max_tokens: 512 + 1024 },
+    ]);
+    for (const body of bodies) {
+      expect(body).not.toHaveProperty('max_completion_tokens');
+      expect(body).not.toHaveProperty('temperature');
+    }
   });
 
   it('classifies and answers a plain question on gpt-6-luna, the 512-token answer at low effort with room to reason', async () => {

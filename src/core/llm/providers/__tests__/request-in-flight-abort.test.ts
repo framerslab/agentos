@@ -9,7 +9,7 @@
  *
  * The real OpenRouter, Requesty, Ollama and OpenAI providers are initialized
  * against a local HTTP server, over their real HTTP clients (axios for
- * OpenRouter, Requesty and Ollama, fetch for OpenAI). The server answers every
+ * OpenRouter and Ollama, fetch for Requesty and OpenAI). The server answers every
  * GET (the model listings the providers read at start) and holds every POST
  * open without answering, so only a request that carries the caller's signal
  * ends at the abort; a test can also hold the GETs, so the model-list refresh
@@ -459,6 +459,21 @@ describe("a request already sent ends when the caller's signal aborts", () => {
       const p = await requesty();
       await expectAbortEndsTheRequest(upstream, (signal) =>
         p.generateCompletion('openai/gpt-4o-mini', messages, { abortSignal: signal }),
+      );
+    });
+
+    it('ends a stream with one abort chunk while waiting for headers', async () => {
+      const p = await requesty();
+      await expectAbortEndsTheStreamBeforeHeaders(upstream, (signal) =>
+        p.generateCompletionStream('openai/gpt-4o-mini', messages, { abortSignal: signal }),
+      );
+    });
+
+    it('ends a stalled stream with one abort chunk after the first text', async () => {
+      upstream.firstEvent = { contentType: 'text/event-stream', body: OPENROUTER_FIRST_EVENT };
+      const p = await requesty();
+      await expectAbortEndsAStalledBody(upstream, (signal) =>
+        p.generateCompletionStream('anthropic/claude-sonnet-5.5', messages, { abortSignal: signal }),
       );
     });
 

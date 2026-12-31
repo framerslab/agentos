@@ -5,7 +5,7 @@
  * carries the code of a failed connection, so the call goes on to another provider. An answer that had ended keeps its
  * ending, whatever the connection does after it.
  *
- * The real providers run against a local HTTP server, over their real HTTP clients (axios for OpenRouter, Requesty and
+ * The real providers run against a local HTTP server, over their real HTTP clients (axios for OpenRouter and
  * Ollama, fetch for the others). Nothing leaves the machine.
  */
 import { createServer, type Server } from 'node:http';
