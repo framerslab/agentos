@@ -56,6 +56,7 @@ import type {
   ISubscriptionTier,
 } from '../../types/auth';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../utils/errors.js';
+import { ownValue } from '../../utils/propertyPath.js';
 import { uuidv4 } from '../../utils/uuid.js';
 
 /**
@@ -184,7 +185,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
       !this.subscriptionService
     ) {
       console.warn(
-        `ToolPermissionManager (ID: ${this.managerId}): WARNING - 'toolToSubscriptionFeatures' are configured, but no ISubscriptionService instance was provided. Subscription-based tool access checks will default to denial for tools requiring features. This might be a deployment or configuration oversight.`
+        `ToolPermissionManager (ID: ${this.managerId}): 'toolToSubscriptionFeatures' is configured, but no ISubscriptionService was provided: these gates are not applied and the tools are open to every user.`
       );
     }
 
@@ -277,7 +278,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
    */
   public getRequiredFeaturesForTool(toolIdOrName: string): FeatureFlag[] | undefined {
     this.ensureInitialized();
-    return this.config.toolToSubscriptionFeatures?.[toolIdOrName];
+    return ownValue(this.config.toolToSubscriptionFeatures, toolIdOrName);
   }
 
   /**
@@ -292,7 +293,8 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * This identifier is used to look up any feature flag prerequisites from the manager's configuration.
    * @returns {Promise<{isAllowed: boolean, missingFeatures?: FeatureFlag[], reason?: string}>}
    * An object detailing the outcome of the subscription check.
-   * @throws {GMIError} If critical services are misconfigured or if interaction with `ISubscriptionService` fails.
+   * Access is allowed when no subscription service is configured.
+   * @throws {GMIError} If the subscription service fails.
    */
   public async checkToolSubscriptionAccess(
     userId: string,
@@ -409,8 +411,12 @@ export class ToolPermissionManager implements IToolPermissionManager {
       }
     }
 
-    const toolIdentifierForFeatureLookup = tool.id || tool.name;
-    const requiredFeatures = this.getRequiredFeaturesForTool(toolIdentifierForFeatureLookup);
+    let toolIdentifierForFeatureLookup = tool.id;
+    let requiredFeatures = this.getRequiredFeaturesForTool(toolIdentifierForFeatureLookup);
+    if (!requiredFeatures?.length) {
+      toolIdentifierForFeatureLookup = tool.name;
+      requiredFeatures = this.getRequiredFeaturesForTool(toolIdentifierForFeatureLookup);
+    }
 
     if (requiredFeatures && requiredFeatures.length > 0) {
       const subscriptionAccessResult = await this.checkToolSubscriptionAccess(
