@@ -132,9 +132,12 @@ const extractErrorMessage = (data: unknown): string | undefined => {
   return typeof candidate === 'string' ? candidate : undefined;
 };
 
-/** What a failed answer's body says. Ollama gives a string; a proxy can put the message inside an error object. */
+/**
+ * What a failed answer's body says. Ollama gives a string; a proxy in front of it can put the message inside an error
+ * object, or answer with an HTML page, which says nothing the status does not.
+ */
 function errorMessageOf(data: unknown): string | undefined {
-  if (typeof data === 'string') return data.trim() ? data : undefined;
+  if (typeof data === 'string') return /^\s*(<|$)/.test(data) ? undefined : data;
   const nested = (data as { error?: { message?: unknown } } | undefined)?.error?.message;
   return typeof nested === 'string' ? nested : extractErrorMessage(data);
 }

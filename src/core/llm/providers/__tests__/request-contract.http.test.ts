@@ -372,11 +372,11 @@ describe('a Gemini 200 without an answer', () => {
   });
 });
 
-describe('an Anthropic error event', () => {
+describe('an Anthropic error inside a 200', () => {
   const event = (type: string): StubAnswer => ({ sse: [{ type: 'error', error: { type, message: reason } }] });
-  const start = async (apiKey: string): Promise<AnthropicProvider> => {
+  const start = async (apiKey: string, streamCompletions = true): Promise<AnthropicProvider> => {
     const provider = new AnthropicProvider();
-    await provider.initialize({ baseURL: stub.origin, apiKey, keyPool: { strategy: 'ordered' } });
+    await provider.initialize({ baseURL: stub.origin, apiKey, streamCompletions, keyPool: { strategy: 'ordered' } });
     return provider;
   };
 
@@ -385,6 +385,15 @@ describe('an Anthropic error event', () => {
     stub.queue('POST /v1/messages', event(type), anthropicStream);
     await expect(provider.generateCompletion(model, messages, {})).rejects.toMatchObject({ anthropicErrorType: type });
     expect(stub.sent('POST /v1/messages')).toHaveLength(1);
+    await provider.shutdown();
+  });
+
+  it('in a whole answer beside empty content is the error, with what the request billed', async () => {
+    const provider = await start('fixture-a', false);
+    stub.queue('POST /v1/messages', { json: { ...anthropic, content: [], error: { type: 'overloaded_error', message: reason } } });
+    await expect(provider.generateCompletion(model, messages, {})).rejects.toMatchObject({
+      httpStatus: 529, message: reason, details: { error: { type: 'overloaded_error' }, usage: { promptTokens: 3, completionTokens: 1 } },
+    });
     await provider.shutdown();
   });
 
@@ -422,7 +431,7 @@ it('keeps the usage of a failed Responses result when a 422 ends the call', asyn
   }
 });
 
-describe('Ollama streamed HTTP errors', () => {
+describe('Ollama HTTP errors', () => {
   let provider: OllamaProvider;
   beforeEach(async () => {
     provider = new OllamaProvider();
@@ -442,6 +451,14 @@ describe('Ollama streamed HTTP errors', () => {
     });
     expect(JSON.stringify(error)).not.toMatch(/fixture-pass|fixture-key/);
     expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('fixture-pass');
+  });
+
+  it("does not take a proxy's HTML page for the message", async () => {
+    const page: StubAnswer = { status: 502, html: '<html><body>502 Bad Gateway</body></html>' };
+    stub.queue('POST /api/chat', page, page);
+    const expected = { httpStatus: 502, message: 'Request failed with status code 502' };
+    await expect(provider.generateCompletion(model, messages, {})).rejects.toMatchObject(expected);
+    await expect(provider.generateCompletionStream(model, messages, {}).next()).rejects.toMatchObject(expected);
   });
 
   it('names the request in its details and never holds the conversation', async () => {

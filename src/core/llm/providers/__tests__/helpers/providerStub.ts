@@ -20,13 +20,14 @@ export interface StubRequest {
   json: Record<string, unknown>;
 }
 
-/** One answer. `json` is sent as `application/json`; `sse` as `text/event-stream`, one `data:` line per event. */
+/** One answer. `json` is sent as `application/json`; `sse` as `text/event-stream`, one `data:` line per event; `html` as it is. */
 export interface StubAnswer {
   status?: number;
   headers?: Record<string, string>;
   json?: unknown;
   /** Events sent in order; a string goes out as it is (`[DONE]`), anything else as its JSON. */
   sse?: unknown[];
+  html?: string;
 }
 
 /** An answer, or a function of the request that returns one. */
@@ -90,8 +91,9 @@ export async function startProviderStub(defaults: Record<string, StubRoute> = {}
         res.end(answer.sse.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join(''));
         return;
       }
-      res.writeHead(answer.status ?? 200, { 'content-type': 'application/json', ...(answer.headers ?? {}) });
-      res.end(JSON.stringify(answer.json === undefined ? {} : answer.json));
+      const type = answer.html === undefined ? 'application/json' : 'text/html';
+      res.writeHead(answer.status ?? 200, { 'content-type': type, ...(answer.headers ?? {}) });
+      res.end(answer.html ?? JSON.stringify(answer.json === undefined ? {} : answer.json));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

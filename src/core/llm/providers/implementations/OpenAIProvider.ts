@@ -76,7 +76,6 @@ import {
 import { retiredOpenAIModel, retiredOpenAIModelMessage } from './openaiRetirements.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
 import { listedErrorFields, type PROVIDERS } from '../../../logging/events.js';
-import { AttemptBudgetExhaustedError, CountingAttemptBudget } from '../../../../safety/runtime/ModelAttemptBudget.js';
 
 /** This module's events, under its fixed diagnostic origin; no runtime name enters telemetry. */
 const log = moduleLogger('llm', 'openai_provider');
@@ -3419,10 +3418,9 @@ export class OpenAIProvider implements IProvider {
    * @param {AbortSignal} [abortSignal] - Caller's signal. It aborts the fetch in flight, and once
    *   it has fired no further attempt is sent.
    * @param [attempts] - The call's attempt count (`max`, the configured `maxRetries` when left out) and its
-   *   report (`onAttempt`, called once for each attempt sent, with the answer of its last send). A
-   *   {@link CountingAttemptBudget} authorizes each attempt before it is sent, so one past the count is refused
-   *   first; a key hop re-sends inside its attempt and is not counted. `operationId`, the call's own id, goes in
-   *   the operation id header in place of one this request makes.
+   *   report (`onAttempt`, called once for each attempt sent, with the answer of its last send). A key hop
+   *   re-sends inside its attempt and is not counted. `operationId`, the call's own id, goes in the operation id
+   *   header in place of one this request makes.
    * @returns {Promise<T | ReadableStream<Uint8Array>>} The API response or stream.
    * @throws {OpenAIProviderError} If the request fails after retries or for non-retryable errors;
    *   `REQUEST_ABORTED` when the caller's signal ends it.
@@ -3490,11 +3488,9 @@ export class OpenAIProvider implements IProvider {
     let lastError = new OpenAIProviderError('Request failed after all retries.', 'MAX_RETRIES_REACHED');
 
     // The requests this call may send, a first and its retries together: the call's own count, or the
-    // configured one. The attempt authorizer the voice platform calls before each of its requests counts
-    // them here too, so an attempt past the count is refused before anything is sent.
+    // configured one.
     const allowed = attempts?.max ?? this.config.maxRetries!;
     if (!Number.isInteger(allowed) || allowed < 1) throw new RangeError('maxAttempts is a whole number, 1 or more');
-    const budget = new CountingAttemptBudget({ maxAttempts: allowed, perAttempt: {} });
     // Each attempt sent is reported once, with the status of its last send's answer, or with none when no answer came,
     // and an error status with the tokens its body reported, which a later attempt's error would otherwise replace.
     let reported = -1;
@@ -3516,14 +3512,6 @@ export class OpenAIProvider implements IProvider {
       if (abortSignal?.aborted) {
         throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
       }
-      try {
-        await budget.authorize({ purpose: attempt === 0 ? 'initial' : 'retry' });
-      } catch (refused) {
-        if (refused instanceof AttemptBudgetExhaustedError) break;
-        throw refused;
-      }
-      // The signal can fire while authorization is pending, before the listener below.
-      if (abortSignal?.aborted) throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
       const last = attempt === allowed - 1;
       const controller = new AbortController();
       // CR8: honor a per-call requestTimeout override (e.g. long codegen) over

@@ -3600,6 +3600,29 @@ export class AnthropicProvider implements IProvider {
   // -------------------------------------------------------------------------
 
   /**
+   * The usage of a whole answer in IProvider form, priced as `modelId`.
+   * @private
+   */
+  private mapUsage(usage: AnthropicMessagesResponse['usage'], modelId: string): ModelUsage {
+    const cacheWritten = cacheWriteTotal(usage.cache_creation_input_tokens, usage.cache_creation);
+    return {
+      promptTokens: usage.input_tokens,
+      completionTokens: usage.output_tokens,
+      totalTokens: usage.input_tokens + usage.output_tokens,
+      costUSD: estimateAnthropicCostUSD(modelId, usage),
+      cacheCreationInputTokens: cacheWritten,
+      // The 1-hour share of the writes, which bill at 2x input where the
+      // 5-minute ones bill at 1.25x: a cost counted from the tokens needs it.
+      ...oneHourCacheWrites(usage.cache_creation),
+      cacheReadInputTokens: usage.cache_read_input_tokens,
+      // Anthropic's input_tokens EXCLUDES cache reads/writes; the
+      // provider-independent inclusive input total adds them back
+      // (OpenAI/OpenRouter report prompt_tokens already inclusive).
+      inclusiveInputTokens: usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (cacheWritten ?? 0),
+    };
+  }
+
+  /**
    * Maps a non-streaming Anthropic Messages response to IProvider format.
    *
    * Extracts text content, tool_use blocks, and usage metrics, then normalizes
@@ -3628,10 +3651,14 @@ export class AnthropicProvider implements IProvider {
   ): ModelCompletionResponse {
     const pricedModelId = apiResponse.model || requestedModelId || '';
 
-    // A 200 can hold an error in place of a message, as an event of a stream can.
-    const failure = Array.isArray(apiResponse.content) ? undefined : inBodyErrorOf(apiResponse);
+    // A 200 can hold an error in place of a message, as an event of a stream can. The error carries the tokens the
+    // body reports.
+    const failure = apiResponse.content?.length ? undefined : inBodyErrorOf(apiResponse);
     if (failure) {
-      throw new AnthropicProviderError(failure.message, 'API_REQUEST_FAILED', failure.status, failure.type, { error: failure.raw });
+      throw new AnthropicProviderError(failure.message, 'API_REQUEST_FAILED', failure.status, failure.type, {
+        error: failure.raw,
+        ...(apiResponse.usage ? { usage: this.mapUsage(apiResponse.usage, pricedModelId) } : {}),
+      });
     }
 
     // Collect text content
@@ -3640,25 +3667,7 @@ export class AnthropicProvider implements IProvider {
       .map(block => block.text!);
     let fullText = textParts.join('');
 
-    const cacheWritten = cacheWriteTotal(apiResponse.usage.cache_creation_input_tokens, apiResponse.usage.cache_creation);
-    const usage: ModelUsage = {
-      promptTokens: apiResponse.usage.input_tokens,
-      completionTokens: apiResponse.usage.output_tokens,
-      totalTokens: apiResponse.usage.input_tokens + apiResponse.usage.output_tokens,
-      costUSD: estimateAnthropicCostUSD(pricedModelId, apiResponse.usage),
-      cacheCreationInputTokens: cacheWritten,
-      // The 1-hour share of the writes, which bill at 2x input where the
-      // 5-minute ones bill at 1.25x: a cost counted from the tokens needs it.
-      ...oneHourCacheWrites(apiResponse.usage.cache_creation),
-      cacheReadInputTokens: apiResponse.usage.cache_read_input_tokens,
-      // Anthropic's input_tokens EXCLUDES cache reads/writes; the
-      // provider-independent inclusive input total adds them back
-      // (OpenAI/OpenRouter report prompt_tokens already inclusive).
-      inclusiveInputTokens:
-        apiResponse.usage.input_tokens
-        + (apiResponse.usage.cache_read_input_tokens ?? 0)
-        + (cacheWritten ?? 0),
-    };
+    const usage = this.mapUsage(apiResponse.usage, pricedModelId);
 
     // A refused turn is discarded whole, even when the model wrote text or
     // tool_use blocks before refusing, so it never reaches tool-call mapping
