@@ -2922,6 +2922,69 @@ describe('AnthropicProvider', () => {
         .rejects.toMatchObject({ code: 'content_filter', details: { usage: { totalTokens: 15 } } });
     });
 
+    it('counts a cut attempt before a refusal, and before a request that is refused, each once', async () => {
+      const retrying = new AnthropicProvider();
+      await retrying.initialize({ apiKey: 'k', maxRetries: 2 });
+      const cut = () => new Response(createSseStream(sseEventsFromMessage(makeAnthropicResponse({ usage: { input_tokens: 100, output_tokens: 1 } })).slice(0, 1)));
+      const refusal = makeAnthropicResponse({ stop_reason: 'refusal', usage: { input_tokens: 10, output_tokens: 5 } });
+      fetchMock.mockResolvedValueOnce(cut()).mockResolvedValueOnce(mockSseResponse(refusal));
+      await expect(retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {}))
+        .rejects.toMatchObject({ code: 'content_filter', details: { usage: { promptTokens: 110, completionTokens: 6, totalTokens: 116, completionTokensEstimated: true } } });
+
+      fetchMock.mockResolvedValueOnce(cut()).mockResolvedValueOnce(new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'bad field' } }), { status: 400 }));
+      await expect(retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {}))
+        .rejects.toMatchObject({ httpStatus: 400, details: { usage: { promptTokens: 100, completionTokens: 1, totalTokens: 101 } } });
+    }, 10_000);
+
+    it('adds the costs of a cut attempt and of the answer after it', async () => {
+      const retrying = new AnthropicProvider();
+      await retrying.initialize({ apiKey: 'k', maxRetries: 2 });
+      const answer = makeAnthropicResponse({ usage: { input_tokens: 10, output_tokens: 5 } });
+      fetchMock.mockResolvedValueOnce(mockSseResponse(answer));
+      const alone = await retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+      fetchMock
+        .mockResolvedValueOnce(new Response(createSseStream(sseEventsFromMessage(answer).slice(0, 1))))
+        .mockResolvedValueOnce(mockSseResponse(answer));
+      const both = await retrying.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+
+      expect(alone.usage?.costUSD).toBeGreaterThan(0);
+      expect(both.usage?.costUSD).toBeCloseTo(2 * alone.usage!.costUSD!, 10);
+    }, 10_000);
+
+    it('counts a finished turn whose tool input cannot be read at its own counts, not at an estimate', async () => {
+      const events = sseEventsFromMessage(makeAnthropicResponse({
+        content: [{ type: 'tool_use', id: 'call', name: 'lookup', input: { x: 1 } }], stop_reason: 'max_tokens', usage: { input_tokens: 10, output_tokens: 7 },
+      })).map((event) => event.replace('{\\"x\\":1}', '{\\"x\\":'));
+      fetchMock.mockResolvedValueOnce(new Response(createSseStream(events)));
+
+      const error = await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { maxAttempts: 1 }).catch((e: unknown) => e);
+
+      expect(error).toMatchObject({ code: 'STREAM_INCOMPLETE', details: { usage: { promptTokens: 10, completionTokens: 7, totalTokens: 17 } } });
+      expect(error).not.toHaveProperty('details.usage.completionTokensEstimated');
+    });
+
+    it('reports a request timeout when no response headers come in time', async () => {
+      const slow = new AnthropicProvider();
+      await slow.initialize({ apiKey: 'k', maxRetries: 1 });
+      fetchMock.mockImplementationOnce((_url: unknown, init: RequestInit) => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new DOMException('This operation was aborted', 'AbortError')));
+      }));
+
+      await expect(slow.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { requestTimeout: 30 }))
+        .rejects.toMatchObject({ code: 'REQUEST_TIMEOUT', details: { streamCode: 'STREAM_CONNECTION_FAILED' } });
+    });
+
+    it('logs nothing when the connection drops behind an answer that has ended', async () => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      fetchMock.mockResolvedValueOnce(droppedSseResponse(sseEventsFromMessage(makeAnthropicResponse()).slice(0, -1)));
+
+      await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], {});
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      expect(logged).not.toHaveBeenCalled();
+      logged.mockRestore();
+    });
+
     it('honours a caller abort while reading the last chunk', async () => {
       const caller = new AbortController();
       const events = sseEventsFromMessage(makeAnthropicResponse());

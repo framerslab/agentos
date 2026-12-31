@@ -161,7 +161,7 @@ describe('a provider that fails after its 200', () => {
     expect(result.text).toBe('Served by OpenAI.');
     expect(result.provider).toBe('openai');
     expect(events).toMatchObject([
-      { provider: 'anthropic', finishReason: 'error', usage: { promptTokens: 12, completionTokens: 1, totalTokens: 13, completionTokensEstimated: true } },
+      { provider: 'anthropic', finishReason: 'error', usageEstimated: true, usage: { promptTokens: 12, completionTokens: 1, totalTokens: 13, completionTokensEstimated: true } },
       { provider: 'openai', finishReason: 'stop', usage: { totalTokens: 8 } },
     ]);
     expect(result.usage).toMatchObject({ promptTokens: 17, completionTokens: 4, totalTokens: 21, completionTokensEstimated: true });

@@ -728,7 +728,7 @@ function cacheWriteTotal(
   return count(split.ephemeral_5m_input_tokens) + count(split.ephemeral_1h_input_tokens);
 }
 
-/** The sends and the usage of cut streams within one whole-answer call. */
+/** The sends of one whole-answer call, and the usage of those that gave no answer to keep. */
 interface StreamAttemptTally extends AttemptTally {
   cutUsage?: ModelUsage;
 }
@@ -739,7 +739,7 @@ function addCutUsage(cut: ModelUsage, other?: ModelUsage): ModelUsage {
   const sum: ModelUsage = {
     ...other,
     totalTokens: cut.totalTokens + other.totalTokens,
-    completionTokensEstimated: true,
+    ...(cut.completionTokensEstimated ? { completionTokensEstimated: true as const } : {}),
     costUSD: cut.costUSD !== undefined && other.costUSD !== undefined ? cut.costUSD + other.costUSD : undefined,
   };
   for (const key of [
@@ -1147,7 +1147,7 @@ export class AnthropicProvider implements IProvider {
       }
       // A key hop re-sends within the same attempt, so the count stays.
       tally.sent = attempt + 1;
-      const attemptInfo: { apiKey?: string; startedAt?: number } = {};
+      const attemptInfo: { apiKey?: string; startedAt?: number; timedOut?: boolean } = {};
       try {
         const stream = await this.makeStreamRequest(
           '/v1/messages',
@@ -1199,7 +1199,7 @@ export class AnthropicProvider implements IProvider {
           }
         }
         if (!this.isRetryableStreamError(lastError) || attempt === attempts - 1) {
-          throw this.completionRequestError(lastError);
+          throw this.completionRequestError(lastError, attemptInfo.timedOut);
         }
         // Honor the server's Retry-After when the failed attempt carried one
         // (429s from makeStreamRequest stash it on error.details) — parity
@@ -1221,18 +1221,20 @@ export class AnthropicProvider implements IProvider {
    * Nothing from this answer has reached the caller, so a failed transport
    * can be retried on another provider. The accumulator reports an early
    * end itself, leaving `STREAM_INCOMPLETE` for a completed turn's bad tool JSON.
+   * @param noHeadersInTime Whether the request timed out before its response headers came.
    * @private
    */
-  private completionRequestError(error: AnthropicProviderError): AnthropicProviderError {
+  private completionRequestError(error: AnthropicProviderError, noHeadersInTime = false): AnthropicProviderError {
     if (error.httpStatus !== undefined) return error;
     const streamCode = error.code;
     const details = error.details as Record<string, unknown> | undefined;
-    const networkFailure = streamCode === 'STREAM_PARSING_ERROR' || streamCode === 'STREAM_PROCESSING_ERROR';
-    if (!networkFailure && streamCode !== 'STREAM_IDLE_TIMEOUT') return error;
+    const timedOut = noHeadersInTime || streamCode === 'STREAM_IDLE_TIMEOUT';
+    const failed = ['STREAM_PARSING_ERROR', 'STREAM_PROCESSING_ERROR', 'STREAM_CONNECTION_FAILED', 'STREAM_BODY_NULL'];
+    if (!timedOut && !failed.includes(streamCode)) return error;
 
     return new AnthropicProviderError(
       error.message,
-      networkFailure ? 'NETWORK_ERROR' : 'REQUEST_TIMEOUT',
+      timedOut ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
       undefined,
       error.anthropicErrorType,
       { ...details, streamCode },
@@ -1416,7 +1418,9 @@ export class AnthropicProvider implements IProvider {
       return null;
     };
 
-    const events = this.parseSseStream(stream);
+    // Once the answer has ended, a failure of the connection is no error of this call.
+    let ended = false;
+    const events = this.parseSseStream(stream, () => ended);
     try {
       // The answer is whole at its stop reason: a later read must not undo it or hide a refusal.
       for (let event = await events.next(); !event.done; event = await events.next()) {
@@ -1434,10 +1438,8 @@ export class AnthropicProvider implements IProvider {
       }
     } catch (error: unknown) {
       await events.return().catch(() => undefined);
-      // An explicit error event has its own retry and key handling.
-      if (error instanceof AnthropicProviderError && error.code === 'STREAM_ERROR_EVENT') throw error;
       if (startOutputTokens !== undefined) {
-        // Count the buffered output only on a cut. A running count is a floor, never an increment.
+        // Count the buffered output only when no answer came of it. A running count is a floor, never an increment.
         let chars = 0;
         for (const block of blocks.values()) {
           chars += (block.text?.length ?? 0) + (block.argsJson?.length ?? 0) + (block.thinking?.length ?? 0);
@@ -1455,6 +1457,7 @@ export class AnthropicProvider implements IProvider {
     }
     // What is left of the body (`message_stop`) is read behind the answer: a body that is dropped half read closes its
     // connection, and the next request would open a new one. Nothing that goes wrong there concerns the answer.
+    ended = true;
     void (async () => {
       while (!(await events.next()).done);
     })().catch(() => undefined);
@@ -1480,6 +1483,12 @@ export class AnthropicProvider implements IProvider {
               // The raw input is the answer's text, reported with the stop.
               return { type: 'text', text: block.argsJson ?? '' };
             }
+            // The turn finished, so its counts are Anthropic's own. It is sent again, or given up: count it.
+            const usage = this.partialStreamUsage(model || requestedModelId, {
+              inputTokens, outputTokens, cacheCreationTokens: cacheWriteTotal(cacheCreationTokens, cacheCreationSplit), cacheReadTokens, cacheCreationSplit,
+            });
+            delete usage.completionTokensEstimated;
+            tally.cutUsage = addCutUsage(usage, tally.cutUsage);
             throw new AnthropicProviderError(
               `Tool input JSON for "${block.name}" truncated mid-stream — response incomplete.`,
               'STREAM_INCOMPLETE',
@@ -4243,7 +4252,7 @@ export class AnthropicProvider implements IProvider {
     body: Record<string, unknown>,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
-    attemptOut?: { apiKey?: string; startedAt?: number },
+    attemptOut?: { apiKey?: string; startedAt?: number; timedOut?: boolean },
     operationHeaders: Record<string, string> = {},
   ): Promise<ReadableStream<Uint8Array>> {
     const url = `${this.config.baseURL}${endpoint}`;
@@ -4347,6 +4356,8 @@ export class AnthropicProvider implements IProvider {
       if (abortSignal?.aborted) {
         throw new AnthropicProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
       }
+      // The timer alone aborts this controller, and it is off once the headers are here.
+      if (attemptOut && controller.signal.aborted) attemptOut.timedOut = true;
       if (error instanceof AnthropicProviderError) throw error;
       // Masked like makeApiRequest's network failures: fetch's rejection
       // can name a credential-bearing base URL or quote the key header.
@@ -4542,11 +4553,13 @@ export class AnthropicProvider implements IProvider {
    * after the colon and yields the JSON strings for the caller to parse.
    *
    * @param {ReadableStream<Uint8Array>} stream - The raw SSE byte stream.
+   * @param quiet - Asked when a read fails: true when nobody is waiting for the rest, and the failure is not logged.
    * @returns {AsyncGenerator<string>} Yields JSON string payloads.
    * @private
    */
   private async *parseSseStream(
     stream: ReadableStream<Uint8Array>,
+    quiet?: () => boolean,
   ): AsyncGenerator<string, void, undefined> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -4621,7 +4634,7 @@ export class AnthropicProvider implements IProvider {
       // and decide whether to retry, instead of mislabeling it.
       if (error instanceof AnthropicProviderError) throw error;
       const message = error instanceof Error ? error.message : 'SSE stream parsing error';
-      console.error('AnthropicProvider: Error reading SSE stream:', message);
+      if (!quiet?.()) console.error('AnthropicProvider: Error reading SSE stream:', message);
       throw new AnthropicProviderError(message, 'STREAM_PARSING_ERROR');
     } finally {
       // Ensure the reader is released

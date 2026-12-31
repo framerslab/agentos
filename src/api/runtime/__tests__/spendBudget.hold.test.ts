@@ -262,6 +262,20 @@ describe('how a held seat call settles', () => {
     expect(figures.reserved).toBeGreaterThan(0);
   });
 
+  it('keeps a call held whose error only guesses what a cut answer cost', async () => {
+    fx = await openMeter();
+    const provider = seat(metered(), async () => {
+      throw Object.assign(new Error('cut'), {
+        code: 'NETWORK_ERROR',
+        details: { usage: { promptTokens: 10, completionTokens: 1, totalTokens: 11, completionTokensEstimated: true } },
+      });
+    });
+    await expect(provider.generateCompletion(MODEL, MESSAGES, { maxTokens: MAX_TOKENS })).rejects.toThrow('cut');
+    const figures = await fx.figures();
+    expect(figures.used).toBe(0);
+    expect(figures.reserved).toBeGreaterThan(0);
+  });
+
   it('settles at its usage when the earlier attempts were refused before any output', async () => {
     fx = await openMeter();
     const provider = seat(metered(), async (options) => {
