@@ -92,16 +92,19 @@ async function* webChunks(reader: WebReader, { idle, signal, answerComplete, dra
   }
 }
 
-/** Whether a line is a whole JSON object. A piece of a longer one can start and end in braces too, so it is parsed. */
-function isWholeObject(line: string): boolean {
-  const text = line.trim();
-  if (!text.startsWith('{') || !text.endsWith('}')) return false;
+function isJson(text: string): boolean {
   try {
     JSON.parse(text);
     return true;
   } catch {
     return false;
   }
+}
+
+/** Whether a line is a whole JSON object. A piece of a longer one can start and end in braces too, so it is parsed. */
+function isWholeObject(line: string): boolean {
+  const text = line.trim();
+  return text.startsWith('{') && text.endsWith('}') && isJson(text);
 }
 
 /**
@@ -132,12 +135,18 @@ export async function* readSse(
   const tail: string[] = [];
   /** Whether the current event has had a data line. */
   let framed = false;
+  /** Whether the data collected so far ends where JSON lets an object follow: after `[`, `,` or `:`. */
+  let expectsObject = false;
   let first = true;
   let afterCR = false;
 
-  /** The data collected so far, as one payload. */
+  /** The data collected so far: one payload, or line by line when a line cut short stands before a whole object. */
   function take(): string[] {
-    return data.length > 0 ? [data.splice(0).join('\n')] : [];
+    expectsObject = false;
+    const lines = data.splice(0);
+    if (lines.length < 2) return lines;
+    const payload = lines.join('\n');
+    return lines.some(isWholeObject) && !isJson(payload) ? lines : [payload];
   }
 
   /** What a blank line ends. */
@@ -162,11 +171,10 @@ export async function* readSse(
     framed = true;
     tail.length = 0;
     if (value.trim() === '[DONE]') return [...take(), value];
-    // JSON lets an object follow another line of its own payload only after one of these. Any other line before it
-    // stands alone, for example one a gateway cut short.
-    const inside = data.length > 0 && /[[,:]$/.test(data[data.length - 1]!.trimEnd());
-    if (!inside && isWholeObject(value)) return [...take(), value];
+    // An object after a line that cannot be going on into it stands alone, for example after one a gateway cut short.
+    if (!expectsObject && isWholeObject(value)) return [...take(), value];
     data.push(value);
+    if (value.trim()) expectsObject = /[[,:]$/.test(value.trimEnd());
     return [];
   }
 

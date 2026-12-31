@@ -25,6 +25,7 @@ import {
   type StandalonePiiMatch,
   type StandaloneRedactionStyle,
 } from './standalonePiiGuard';
+import { readTextSource } from './textSource';
 
 /** Non-sensitive summary emitted when a guarded stream completes. */
 export interface StreamGuardReceipt {
