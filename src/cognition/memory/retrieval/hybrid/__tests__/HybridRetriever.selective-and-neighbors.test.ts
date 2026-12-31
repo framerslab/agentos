@@ -2152,6 +2152,15 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     ).toBe('cold-next-2');
 
     // Cold `loadTracesForRecall` via `fetchByIds` never calls `fetchVectors` unlocked, and `refreshVectorMetadataBestEffort` re-embeds when stored vector text diverged
+    await coldWriter.store(
+      mkScoredTrace('cold-prev-fresh', 0.85, 'Cold vector fresh turn.', {
+        scope: 'user',
+        scopeId: 'u-cold',
+        createdAt: 14_500,
+        updatedAt: 14_500,
+        structuredData: { exchange: { episodeGroupId: 'ep-cold-fresh', chunkIndex: 0 } },
+      }),
+    );
     const fetchVectorsSpy = vi.spyOn(coldVecVs, 'fetchVectors');
     const coldReader3 = new MemoryStore({
       vectorStore: coldVecVs,
@@ -2159,7 +2168,7 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       embeddingManager: makeEmbedder(),
       collectionPrefix: 'coldlink',
     });
-    await coldReader3.loadTracesForRecall(['cold-prev-1'], {
+    await coldReader3.loadTracesForRecall(['cold-prev-fresh'], {
       scopes: [{ scope: 'user', scopeId: 'u-cold' }],
     });
     expect(fetchVectorsSpy).not.toHaveBeenCalled();
@@ -2167,26 +2176,27 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     // Simulate an uncached direct vector replacement with new text + new vector, then link on coldReader3's cached trace:
     const divergedSeed = await coldVecVs.upsert('coldlink_user_u-cold', [
       {
-        id: 'cold-prev-1',
+        id: 'cold-prev-fresh',
         textContent: 'Diverged replacement words from partial write.',
         embedding: deterministicEmbedding('Diverged replacement words from partial write.'),
-        metadata: { type: 'episodic', scope: 'user', scopeId: 'u-cold', createdAt: 14_000, isActive: 1 },
+        metadata: { type: 'episodic', scope: 'user', scopeId: 'u-cold', createdAt: 14_500, isActive: 1 },
       },
     ]);
     expect(divergedSeed.failedCount).toBe(0);
-    await coldReader3.linkNextExchangeTrace('cold-prev-1', 'cold-next-3', {
+    const divergedLinked = await coldReader3.linkNextExchangeTrace('cold-prev-fresh', 'cold-next-3', {
       scope: 'user',
       scopeId: 'u-cold',
       turnUserId: null,
-      episodeGroupId: 'ep-cold',
+      episodeGroupId: 'ep-cold-fresh',
       filingSubject: null,
     });
+    expect(divergedLinked).toBe(true);
     expect(fetchVectorsSpy).not.toHaveBeenCalled();
-    const afterDivergedDocs = await coldVecVs.fetchByIds('coldlink_user_u-cold', ['cold-prev-1'], {
+    const afterDivergedDocs = await coldVecVs.fetchByIds('coldlink_user_u-cold', ['cold-prev-fresh'], {
       includeMetadata: true,
       includeTextContent: true,
     });
-    expect(afterDivergedDocs[0]?.textContent).toBe('Cold vector turn 1.');
+    expect(afterDivergedDocs[0]?.textContent).toBe('Cold vector fresh turn.');
     fetchVectorsSpy.mockRestore();
 
     // `scrubDeletedSupersessionLocally` reconciles both SQL-scrubbed cached survivors (written via sibling store) and uncached cold Brain survivors
