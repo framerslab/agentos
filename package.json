@@ -1,7 +1,7 @@
 {
   "name": "@framers/agentos",
   "version": "0.13.150",
-  "description": "AgentOS: open-source TypeScript AI agent framework. Agents with long-term cognitive memory, multi-agent orchestration, runtime tool forging, RAG, guardrails and voice, across 14 LLM providers through one API.",
+  "description": "AgentOS: open-source TypeScript AI agent framework. Agents with long-term cognitive memory, multi-agent orchestration, runtime tool forging, RAG, guardrails and voice, across 17 LLM providers through one API.",
   "homepage": "https://agentos.sh",
   "repository": {
     "type": "git",
