@@ -1457,10 +1457,12 @@ export class OpenAIProvider implements IProvider {
    * `options.baseURL`, else the configured one, else OpenAI's own. The key
    * pool's probe of a failed key is this method's verdict.
    *
+   * @param vendorPinnedModelIds Whether a model id may carry a `vendor/` pin, for a probe sent before `initialize()`
+   *   for a provider whose API takes one. Default: what this instance is served as.
    * @throws {RangeError} When the operation id header's name is refused (`operationIdHeader`, else
    *   `AGENTOS_OPERATION_ID_HEADER`), before anything is sent: the name is the host's error, not the key's.
    */
-  public async probeApiKey(apiKey: string, options: KeyProbeOptions = {}): Promise<KeyProbeAnswer> {
+  public async probeApiKey(apiKey: string, options: KeyProbeOptions = {}, vendorPinnedModelIds?: boolean): Promise<KeyProbeAnswer> {
     // Resolved before the deadline starts and outside the catch below, which turns a failed request into an answer.
     const operationHeader = resolveOperationIdHeader(this.config?.operationIdHeader);
     const deadline = startKeyProbeDeadline(options);
@@ -1486,7 +1488,8 @@ export class OpenAIProvider implements IProvider {
       }
       // A Responses-only model has no Chat Completions route: its probe goes to /responses, which takes a plain
       // string as input (https://developers.openai.com/api/reference/resources/responses/methods/create).
-      const response = isOpenAIResponsesOnlyModel(model)
+      const family = this.modelFamilyId(model, vendorPinnedModelIds);
+      const response = isOpenAIResponsesOnlyModel(family)
         ? await fetch(`${baseURL}/responses`, {
             method: 'POST',
             headers: headers(),
@@ -1498,7 +1501,7 @@ export class OpenAIProvider implements IProvider {
             headers: headers(),
             body: JSON.stringify({
               model,
-              ...(modelRequiresMaxCompletionTokens(model) ? { max_completion_tokens: 16 } : { max_tokens: 1 }),
+              ...(modelRequiresMaxCompletionTokens(family) ? { max_completion_tokens: 16 } : { max_tokens: 1 }),
               messages: [{ role: 'user', content: 'ping' }],
             }),
             signal: deadline.signal,
@@ -1548,10 +1551,11 @@ export class OpenAIProvider implements IProvider {
    * name after the `vendor/` prefix. The request body names `modelId` whole either way.
    *
    * @param modelId The model id the request names.
+   * @param vendorPinned Whether the id may carry such a pin.
    * @returns The model name to classify.
    */
-  private modelFamilyId(modelId: string): string {
-    if (!this.servedAs?.vendorPinnedModelIds) return modelId;
+  private modelFamilyId(modelId: string, vendorPinned = this.servedAs?.vendorPinnedModelIds): string {
+    if (!vendorPinned) return modelId;
     const slash = modelId.indexOf('/');
     return slash > 0 && slash < modelId.length - 1 ? modelId.slice(slash + 1) : modelId;
   }
