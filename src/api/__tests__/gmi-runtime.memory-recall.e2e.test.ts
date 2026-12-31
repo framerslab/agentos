@@ -502,9 +502,9 @@ it('the public recall option holds exactly the documented fields', () => {
   // Required<> makes a missing field a compile error, and the object literal an unknown one.
   const recall: Required<MemoryRecallConfig> = {
     budget: { totalTokens: 1600 }, maxTraces: 20, retrieval: 'dense', order: 'cognitive',
-    rerank: 'none', capture: 'metadata', speakerLabelStyle: 'provenance',
+    rerank: 'none', neighborExpansion: false, capture: 'metadata', speakerLabelStyle: 'provenance',
   };
   expect(Object.keys(recall).sort()).toEqual([
-    'budget', 'capture', 'maxTraces', 'order', 'rerank', 'retrieval', 'speakerLabelStyle',
+    'budget', 'capture', 'maxTraces', 'neighborExpansion', 'order', 'rerank', 'retrieval', 'speakerLabelStyle',
   ]);
 });

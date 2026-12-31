@@ -24,12 +24,17 @@ import {
   type TrustCapability,
 } from '../core/types.js';
 
+/** Minimal store lookup and scoring surface consumed by {@link expandExchangeNeighbors}. */
 export interface NeighborStoreLookupAccess {
+  /** Batch-loads trace records by ID (including cold durable rows absent from the warm trace cache). */
   loadTracesForRecall?: (
     ids: readonly string[],
   ) => Promise<{ traces: Map<string, MemoryTrace>; unread: number }>;
+  /** Synchronous warm-cache lookup for an individual trace ID. */
   getTrace?: (id: string) => MemoryTrace | undefined;
+  /** Checks whether a trace ID has been soft-deleted or tombstoned. */
   isDeleted?: (id: string) => boolean;
+  /** Scores raw loaded neighbor traces on the store's active cognitive/relevance priority curve. */
   scoreForRecall?: (
     traces: readonly MemoryTrace[],
     currentMood: PADState,
@@ -42,6 +47,7 @@ export interface NeighborStoreLookupAccess {
   ) => ScoredMemoryTrace[];
 }
 
+/** Scope, supersession, policy, and eviction-protection constraints enforced during neighbor expansion. */
 export interface ExpandNeighborEligibility {
   scopes: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>;
   includeSuperseded: boolean;
@@ -59,12 +65,17 @@ export interface ExpandNeighborEligibility {
   protectedIds?: ReadonlySet<string>;
 }
 
+/** Summary telemetry describing how many seeds were inspected and which adjacent neighbor traces were inserted. */
 export interface NeighborExpansionDiagnostics {
+  /** Number of top ranked seed traces carrying valid `prevTraceId` / `nextTraceId` links. */
   seedCount: number;
+  /** Number of distinct eligible neighbor traces inserted into the final `topK` list. */
   insertedCount: number;
+  /** Ordered IDs of inserted neighbor traces (`expandedFrom` stamped on each). */
   neighborIds: string[];
 }
 
+/** Expanded `topK` trace list paired with non-PII neighbor-expansion diagnostics. */
 export interface ExpandNeighborResult {
   traces: ScoredMemoryTrace[];
   diagnostics: NeighborExpansionDiagnostics;
@@ -310,8 +321,16 @@ export async function expandExchangeNeighbors(
   const idsToLoadFromStore: string[] = [];
   for (const id of requestedIds) {
     if (hasIsDeleted && storeAccess.isDeleted!.call(store, id)) continue;
+    // Always consult `store.getTrace(id)` when available so a neighbor in `knownCandidatesById`
+    // that was superseded, deactivated, edited, or refiled while reranking ran is checked
+    // against its latest store state rather than a pre-rerank snapshot.
+    const liveWarm = hasGetTrace ? storeAccess.getTrace!.call(store, id) : undefined;
+    if (liveWarm !== undefined) {
+      rawById.set(id, liveWarm);
+      continue;
+    }
     const known = knownCandidatesById?.get(id);
-    if (known) {
+    if (known && !hasLoadTraces) {
       rawById.set(id, known);
     } else {
       idsToLoadFromStore.push(id);
@@ -329,13 +348,21 @@ export async function expandExchangeNeighbors(
           rawById.set(id, loaded);
         }
       } catch {
-        // Non-critical: skip unhydrated neighbors on storage error.
+        // Non-critical: fall back to any known candidate snapshot on storage error.
       }
     } else if (hasGetTrace) {
       for (const id of idsToLoadFromStore) {
         if (hasIsDeleted && storeAccess.isDeleted!.call(store, id)) continue;
         const loaded = storeAccess.getTrace!.call(store, id);
         if (loaded) rawById.set(id, loaded);
+      }
+    }
+    for (const id of idsToLoadFromStore) {
+      if (!rawById.has(id) && !(hasIsDeleted && storeAccess.isDeleted!.call(store, id))) {
+        const known = knownCandidatesById?.get(id);
+        if (known && !hasGetTrace) {
+          rawById.set(id, known);
+        }
       }
     }
   }
@@ -347,13 +374,18 @@ export async function expandExchangeNeighbors(
     };
   }
 
-  // Score any raw (unscored) loaded neighbor traces once.
+  // Score any raw (unscored or content-updated) loaded neighbor traces once.
   const scoredNeighborById = new Map<string, ScoredMemoryTrace>();
   const needsScoring: MemoryTrace[] = [];
   for (const [id, raw] of rawById) {
     const knownScored = knownCandidatesById?.get(id);
-    if (knownScored) {
-      scoredNeighborById.set(id, knownScored);
+    if (knownScored && knownScored.content === raw.content) {
+      scoredNeighborById.set(id, {
+        ...raw,
+        retrievalScore: knownScored.retrievalScore,
+        ...(knownScored.rrfScore !== undefined ? { rrfScore: knownScored.rrfScore } : {}),
+        scoreBreakdown: { ...knownScored.scoreBreakdown },
+      });
     } else {
       needsScoring.push(raw);
     }
@@ -488,6 +520,11 @@ export function applyRecallOutputOrdering(
   decorated.sort((a, b) => {
     if (a.createdAt !== b.createdAt) {
       return a.createdAt - b.createdAt;
+    }
+    const aHasChunk = a.chunkIndex !== undefined;
+    const bHasChunk = b.chunkIndex !== undefined;
+    if (aHasChunk !== bHasChunk) {
+      return aHasChunk ? -1 : 1;
     }
     if (a.chunkIndex !== undefined && b.chunkIndex !== undefined && a.chunkIndex !== b.chunkIndex) {
       return a.chunkIndex - b.chunkIndex;

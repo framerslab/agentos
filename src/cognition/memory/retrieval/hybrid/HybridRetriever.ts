@@ -1230,21 +1230,35 @@ export class HybridRetriever {
       if (effectiveLocalMode === 'selective') {
         if (!this.localReranker.canAttemptRerank()) {
           // Truthfully report loading / unavailable / backoff state without claiming a selective skip.
+          const stateStarted = Date.now();
           const stateOutcome = await this.runBoundedLocalRerank(query, windowDocs.slice(0, 1));
           localRerankStatus = stateOutcome.status;
           if (stateOutcome.scores.size > 0) {
+            localRerankCandidatesScored = 1;
             if (windowDocs.length === 1) {
               activeNeuralScores = stateOutcome.scores;
               activeRerankerKind = 'local';
               topLocalScore = Math.max(...stateOutcome.scores.values());
-              localRerankCandidatesScored = 1;
             } else {
-              const restOutcome = await this.runBoundedLocalRerank(query, windowDocs);
+              const elapsedStateMs = Math.max(0, Date.now() - stateStarted);
+              const remainingStateMs = Math.max(
+                1,
+                this.escalation.localRerankTimeoutMs - elapsedStateMs,
+              );
+              const restOutcome = await this.runBoundedLocalRerank(
+                query,
+                windowDocs.slice(1),
+                remainingStateMs,
+              );
               localRerankStatus = restOutcome.status;
-              if (restOutcome.scores.size > 0) {
-                activeNeuralScores = restOutcome.scores;
+              if (restOutcome.status === 'applied' && restOutcome.scores.size > 0) {
+                const mergedStateScores = new Map<string, number>(stateOutcome.scores);
+                for (const [id, score] of restOutcome.scores) {
+                  mergedStateScores.set(id, score);
+                }
+                activeNeuralScores = mergedStateScores;
                 activeRerankerKind = 'local';
-                topLocalScore = Math.max(...restOutcome.scores.values());
+                topLocalScore = Math.max(...mergedStateScores.values());
                 localRerankCandidatesScored = windowDocs.length;
               }
             }
@@ -1294,6 +1308,7 @@ export class HybridRetriever {
               if (probeOutcome.status !== 'applied' || probeOutcome.scores.size === 0) {
                 localRerankStatus = probeOutcome.status;
               } else {
+                localRerankCandidatesScored = probeDocs.length;
                 let maxProbeScore = Number.NEGATIVE_INFINITY;
                 let secondBestProbeScore = Number.NEGATIVE_INFINITY;
                 let winnerIdx = -1;
@@ -1432,6 +1447,8 @@ export class HybridRetriever {
         }
         probedHead.sort((a, b) => b.retrievalScore - a.retrievalScore);
 
+        const headFloorScore =
+          probedHead.length > 0 ? probedHead[probedHead.length - 1].retrievalScore : 1;
         const unprobedSlice = this.orderWindowByCalibratedBase(
           rerankWindow.slice(localProbedCount),
           factGraphIds,
@@ -1442,10 +1459,20 @@ export class HybridRetriever {
           bestRrf,
           rrfK,
           wSparse,
-          recallTopK,
+          Math.max(1, recallTopK - probedHead.length),
           true,
+          headFloorScore,
         );
-        orderedAll = [...probedHead, ...unprobedSlice, ...unrerankedTail];
+        const stampedTail = this.stampNormalizedTailScores(
+          unrerankedTail,
+          factGraphIds,
+          rrfById,
+          bestRrf,
+          unprobedSlice.length > 0
+            ? unprobedSlice[unprobedSlice.length - 1].retrievalScore
+            : headFloorScore,
+        );
+        orderedAll = [...probedHead, ...unprobedSlice, ...stampedTail];
         stageIds.reranked = orderedAll.map((t) => t.id);
       } else {
         for (const trace of rerankWindow) {
@@ -1512,7 +1539,18 @@ export class HybridRetriever {
         recallTopK,
         stampNormalizedScores,
       );
-      orderedAll = [...orderedWindow, ...unrerankedTail];
+      const effectiveTail = stampNormalizedScores
+        ? this.stampNormalizedTailScores(
+            unrerankedTail,
+            factGraphIds,
+            rrfById,
+            bestRrf,
+            orderedWindow.length > 0
+              ? orderedWindow[orderedWindow.length - 1].retrievalScore
+              : 1,
+          )
+        : unrerankedTail;
+      orderedAll = [...orderedWindow, ...effectiveTail];
     } else {
       orderedAll = this.buildUnrerankedOrder(
         factGraphTraces,
@@ -1738,6 +1776,38 @@ export class HybridRetriever {
    * sparse-only BM25 hits (`reservedSparseIds`) stay inside `recallTopK` instead of falling behind
    * dense rank 30..80 when reranking is skipped or times out.
    */
+  private stampNormalizedTailScores(
+    tailSlice: readonly ScoredMemoryTrace[],
+    factGraphIds: ReadonlySet<string>,
+    rrfById: ReadonlyMap<string, number>,
+    bestRrf: number,
+    initialPrevScore = 1,
+  ): ScoredMemoryTrace[] {
+    if (tailSlice.length === 0) return [];
+    let prevScore = Math.max(0, Math.min(1, initialPrevScore));
+    return tailSlice.map((trace) => {
+      const cloned = cloneScoredTrace(trace);
+      if (factGraphIds.has(cloned.id)) {
+        cloned.retrievalScore = Math.min(
+          prevScore,
+          Math.max(0, Math.min(1, cloned.retrievalScore ?? 1)),
+        );
+        prevScore = cloned.retrievalScore;
+      } else {
+        const normRrf =
+          bestRrf > 0 ? Math.max(0, Math.min(1, (rrfById.get(cloned.id) ?? 0) / bestRrf)) : 0;
+        cloned.rrfScore = normRrf;
+        const rawScore =
+          this.rerankBlendBase === 'rrf-normalized'
+            ? normRrf
+            : Math.max(cloned.retrievalScore ?? 0, normRrf);
+        cloned.retrievalScore = Math.min(prevScore, Math.max(0, Math.min(1, rawScore)));
+        prevScore = cloned.retrievalScore;
+      }
+      return cloned;
+    });
+  }
+
   private orderWindowByCalibratedBase(
     windowSlice: readonly ScoredMemoryTrace[],
     factGraphIds: ReadonlySet<string>,
@@ -1750,6 +1820,7 @@ export class HybridRetriever {
     wSparse: number,
     recallTopK: number,
     stampNormalizedScores: boolean,
+    initialPrevScore = 1,
   ): ScoredMemoryTrace[] {
     if (windowSlice.length === 0) return [];
     const mergedOrderById = new Map<string, number>();
@@ -1759,21 +1830,64 @@ export class HybridRetriever {
       }
     }
 
+    let factCount = 0;
     let topDenseNormRrf = 0;
+    const denseNorms: number[] = [];
+    const reservedInSlice: string[] = [];
     for (const trace of windowSlice) {
-      if (factGraphIds.has(trace.id) || reservedSparseIds.has(trace.id)) continue;
-      const norm = bestRrf > 0 ? Math.min(1, (rrfById.get(trace.id) ?? 0) / bestRrf) : 0;
+      if (factGraphIds.has(trace.id)) {
+        factCount += 1;
+        continue;
+      }
+      if (reservedSparseIds.has(trace.id)) {
+        reservedInSlice.push(trace.id);
+        continue;
+      }
+      const norm = bestRrf > 0 ? Math.max(0, Math.min(1, (rrfById.get(trace.id) ?? 0) / bestRrf)) : 0;
+      denseNorms.push(norm);
       if (norm > topDenseNormRrf) topDenseNormRrf = norm;
     }
     if (topDenseNormRrf <= 0 && bestRrf > 0) topDenseNormRrf = 1;
+    denseNorms.sort((a, b) => b - a);
 
     const safeTopK = Math.max(1, recallTopK);
-    const topKReserve = Math.min(
-      reservedSparseIds.size,
-      Math.max(1, Math.floor(safeTopK * 0.25)),
+    const nonFactSlots = Math.max(0, safeTopK - factCount);
+    const guaranteedCount =
+      wSparse > 0 && nonFactSlots > 0 && reservedInSlice.length > 0
+        ? Math.min(
+            reservedInSlice.length,
+            Math.min(5, Math.max(1, Math.floor(nonFactSlots * 0.25))),
+            nonFactSlots,
+          )
+        : 0;
+    const orderedReservedIds = [...reservedInSlice].sort(
+      (a, b) =>
+        (sparseRankById.get(a) ?? Number.MAX_SAFE_INTEGER) -
+        (sparseRankById.get(b) ?? Number.MAX_SAFE_INTEGER),
     );
-    const anchorRank = Math.max(2, safeTopK - topKReserve + 1);
-    const reserveAnchorFactor = Math.max(0.85, (rrfK + 1) / (rrfK + anchorRank));
+    const guaranteedBandFloorById = new Map<string, number>();
+    const guaranteedOrderById = new Map<string, number>();
+    if (guaranteedCount > 0 && topDenseNormRrf > 0) {
+      const denseSlotsAbove = Math.max(0, nonFactSlots - guaranteedCount);
+      const lowerBound =
+        denseNorms.length > denseSlotsAbove ? denseNorms[denseSlotsAbove] : 0;
+      const rawUpper =
+        denseSlotsAbove > 0 && denseNorms.length >= denseSlotsAbove
+          ? denseNorms[denseSlotsAbove - 1]
+          : topDenseNormRrf;
+      const upperBound =
+        rawUpper > lowerBound ? rawUpper : Math.min(1, lowerBound + 1e-4);
+      for (let k = 0; k < guaranteedCount; k++) {
+        const id = orderedReservedIds[k];
+        guaranteedOrderById.set(id, k);
+        if (lowerBound > 0) {
+          const bandFloor =
+            lowerBound +
+            ((upperBound - lowerBound) * (guaranteedCount - k)) / (guaranteedCount + 1);
+          guaranteedBandFloorById.set(id, Math.min(1, bandFloor));
+        }
+      }
+    }
 
     const entries = windowSlice.map((trace, windowIdx) => {
       const cloned = cloneScoredTrace(trace);
@@ -1785,8 +1899,9 @@ export class HybridRetriever {
         if (wSparse > 0 && reservedSparseIds.has(cloned.id) && topDenseNormRrf > 0) {
           const sRank = sparseRankById.get(cloned.id) ?? 1;
           const sparseLegNorm = (rrfK + 1) / (rrfK + sRank);
-          const floor = Math.min(1, reserveAnchorFactor * topDenseNormRrf * sparseLegNorm);
-          calibratedRrf = Math.max(rawNorm, floor);
+          const naturalFloor = Math.min(1, 0.85 * topDenseNormRrf * sparseLegNorm);
+          const bandFloor = guaranteedBandFloorById.get(cloned.id) ?? 0;
+          calibratedRrf = Math.max(rawNorm, naturalFloor, bandFloor);
         } else {
           calibratedRrf = rawNorm;
         }
@@ -1794,10 +1909,12 @@ export class HybridRetriever {
       }
       const mergedIdx = mergedOrderById.get(cloned.id) ?? Number.MAX_SAFE_INTEGER;
       const isFactGraph = factGraphIds.has(cloned.id);
+      const guaranteedOrder = guaranteedOrderById.get(cloned.id);
       return {
         trace: cloned,
         isFactGraph,
         calibratedRrf,
+        guaranteedOrder,
         mergedIdx,
         windowIdx,
       };
@@ -1806,16 +1923,29 @@ export class HybridRetriever {
     entries.sort((a, b) => {
       if (a.isFactGraph !== b.isFactGraph) return a.isFactGraph ? -1 : 1;
       if (b.calibratedRrf !== a.calibratedRrf) return b.calibratedRrf - a.calibratedRrf;
+      if ((a.guaranteedOrder !== undefined) !== (b.guaranteedOrder !== undefined)) {
+        return a.guaranteedOrder !== undefined ? -1 : 1;
+      }
+      if (
+        a.guaranteedOrder !== undefined &&
+        b.guaranteedOrder !== undefined &&
+        a.guaranteedOrder !== b.guaranteedOrder
+      ) {
+        return a.guaranteedOrder - b.guaranteedOrder;
+      }
       if (a.mergedIdx !== b.mergedIdx) return a.mergedIdx - b.mergedIdx;
       return a.windowIdx - b.windowIdx;
     });
 
     if (stampNormalizedScores) {
-      let prevScore = 1;
+      let prevScore = Math.max(0, Math.min(1, initialPrevScore));
       for (const entry of entries) {
         if (entry.isFactGraph) {
-          entry.trace.retrievalScore = Math.max(0, Math.min(1, entry.trace.retrievalScore ?? 1));
-          prevScore = Math.min(prevScore, entry.trace.retrievalScore);
+          entry.trace.retrievalScore = Math.min(
+            prevScore,
+            Math.max(0, Math.min(1, entry.trace.retrievalScore ?? 1)),
+          );
+          prevScore = entry.trace.retrievalScore;
         } else {
           const rawScore =
             this.rerankBlendBase === 'rrf-normalized'

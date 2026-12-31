@@ -132,8 +132,11 @@ export interface ResolveRelativeDatesOptions {
   weekStartsOn?: 0 | 1;
 }
 
+/** Structured output returned by {@link resolveRelativeDates}. */
 export interface ResolveRelativeDatesResult {
+  /** Ordered non-overlapping relative-date annotations resolved against `anchorDate`. */
   annotations: RelativeDateAnnotation[];
+  /** Concise human- and BM25-readable summary line using full English month names (empty when `annotations` is empty). */
   contextSummary: string;
 }
 
@@ -279,7 +282,57 @@ function instantToYmd(ms: number, timeZone?: string): CalendarYmd | null {
   return isValidYmd(ymd.year, ymd.month, ymd.day) ? ymd : null;
 }
 
-function parseLeadingIsoPrefix(trimmed: string): { ymd: CalendarYmd; hasTimePart: boolean } | null {
+function hasExplicitTimezoneDesignator(rest: string): boolean {
+  const s = rest.trim();
+  if (s.length === 0) return false;
+  const upper = s.toUpperCase();
+  if (
+    upper.endsWith('Z') ||
+    upper.endsWith('GMT') ||
+    upper.endsWith('UTC')
+  ) {
+    return true;
+  }
+  // Check for trailing numeric UTC offset (+HH:MM, -HH:MM, +HHMM, -HHMM, +HH, -HH) after a time separator.
+  const colonIdx = s.indexOf(':');
+  if (colonIdx === -1) return false;
+  for (let i = colonIdx + 1; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === 43 || ch === 45) {
+      // '+' or '-'
+      const tail = s.slice(i + 1).trim();
+      if (tail.length === 2 && isAsciiDigit(tail.charCodeAt(0)) && isAsciiDigit(tail.charCodeAt(1))) {
+        return true;
+      }
+      if (
+        tail.length === 4 &&
+        isAsciiDigit(tail.charCodeAt(0)) &&
+        isAsciiDigit(tail.charCodeAt(1)) &&
+        isAsciiDigit(tail.charCodeAt(2)) &&
+        isAsciiDigit(tail.charCodeAt(3))
+      ) {
+        return true;
+      }
+      if (
+        tail.length === 5 &&
+        isAsciiDigit(tail.charCodeAt(0)) &&
+        isAsciiDigit(tail.charCodeAt(1)) &&
+        tail.charCodeAt(2) === 58 &&
+        isAsciiDigit(tail.charCodeAt(3)) &&
+        isAsciiDigit(tail.charCodeAt(4))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function parseLeadingIsoPrefix(trimmed: string): {
+  ymd: CalendarYmd;
+  hasTimePart: boolean;
+  hasExplicitTz: boolean;
+} | null {
   if (trimmed.length < 8) return null;
   for (let i = 0; i < 4; i++) {
     if (!isAsciiDigit(trimmed.charCodeAt(i))) return null;
@@ -312,7 +365,8 @@ function parseLeadingIsoPrefix(trimmed: string): { ymd: CalendarYmd; hasTimePart
   if (!isValidYmd(year, month, day)) return null;
   const rest = trimmed.slice(pos).trim();
   const hasTimePart = rest.length > 0 && (trimmed[pos] === 'T' || trimmed[pos] === 't' || rest.includes(':'));
-  return { ymd: { year, month, day }, hasTimePart };
+  const hasExplicitTz = hasTimePart && hasExplicitTimezoneDesignator(rest);
+  return { ymd: { year, month, day }, hasTimePart, hasExplicitTz };
 }
 
 function parseEnglishDateTokens(trimmed: string): CalendarYmd | null {
@@ -380,7 +434,10 @@ export function parseAnchorCalendarDate(
     if (trimmed.length === 0) return null;
     const isoLead = parseLeadingIsoPrefix(trimmed);
     if (isoLead) {
-      if (options?.timeZone && isoLead.hasTimePart) {
+      // Only convert through `Date.parse` when the anchor string carries an explicit UTC/offset
+      // designator (`Z`, `GMT`, `UTC`, `+HH:MM`, `-HH:MM`); offset-free wall-clock ISO strings
+      // (`2023-08-09T23:30:00`) keep their literal calendar date across all host `TZ` settings.
+      if (options?.timeZone && isoLead.hasTimePart && isoLead.hasExplicitTz) {
         const parsedMs = Date.parse(trimmed);
         if (Number.isFinite(parsedMs)) {
           return instantToYmd(parsedMs, options.timeZone);
@@ -390,7 +447,7 @@ export function parseAnchorCalendarDate(
     }
     const english = parseEnglishDateTokens(trimmed);
     if (english) return english;
-    if (options?.timeZone) {
+    if (options?.timeZone && hasExplicitTimezoneDesignator(trimmed)) {
       const parsedMs = Date.parse(trimmed);
       if (Number.isFinite(parsedMs)) {
         return instantToYmd(parsedMs, options.timeZone);

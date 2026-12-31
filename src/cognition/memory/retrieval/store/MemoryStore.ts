@@ -2146,18 +2146,30 @@ export class MemoryStore {
   ): void {
     if (row && Number(row.deleted ?? 0) === 0) {
       const rowMeta = parseTraceMetadata(row.metadata);
-      if (isJsonObject(rowMeta.structuredData)) {
-        const existingMechanism = isJsonObject(trace.structuredData)
-          ? trace.structuredData.mechanismMetadata
+      const existingSd = isJsonObject(trace.structuredData) ? trace.structuredData : undefined;
+      const existingMechanism = existingSd?.mechanismMetadata;
+      const preservePremiseGuard =
+        isQuarantinedFromSemanticPromotion(row) && isJsonObject(existingSd?.premiseGuard)
+          ? existingSd.premiseGuard
           : undefined;
+
+      if (isJsonObject(rowMeta.structuredData)) {
         trace.structuredData = {
-          ...(isJsonObject(trace.structuredData) ? trace.structuredData : {}),
           ...rowMeta.structuredData,
+          ...(preservePremiseGuard !== undefined &&
+          rowMeta.structuredData.premiseGuard === undefined
+            ? { premiseGuard: preservePremiseGuard }
+            : {}),
           ...(existingMechanism !== undefined &&
           rowMeta.structuredData.mechanismMetadata === undefined
             ? { mechanismMetadata: existingMechanism }
             : {}),
         };
+      } else {
+        const retained: Record<string, unknown> = {};
+        if (preservePremiseGuard !== undefined) retained.premiseGuard = preservePremiseGuard;
+        if (existingMechanism !== undefined) retained.mechanismMetadata = existingMechanism;
+        trace.structuredData = Object.keys(retained).length > 0 ? retained : undefined;
       }
     }
     this.applyDurableQuarantine(trace, row);

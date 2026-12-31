@@ -98,6 +98,7 @@ interface WorkerSlot {
   readonly index: number;
   worker?: ChildProcess;
   startup?: Promise<ChildProcess>;
+  cancelStartup?: (error: LocalRerankWorkerError) => void;
   warm: boolean;
   active?: ActiveSlotRequest;
   wedgedTimer?: ReturnType<typeof setTimeout>;
@@ -133,6 +134,7 @@ export class LocalRerankWorkerClient {
   private nextId = 0;
   private entryPromise?: Promise<URL>;
   private closing?: Promise<unknown>;
+  private closeEpoch = 0;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private backoffTimer?: ReturnType<typeof setTimeout>;
   private failure?: { error: LocalRerankWorkerError; until: number };
@@ -530,7 +532,8 @@ export class LocalRerankWorkerClient {
     if (slot.warm && slot.worker) return Promise.resolve(slot.worker);
 
     this.failure = undefined;
-    const startup = this.startSlotWorker(slot)
+    const epoch = this.closeEpoch;
+    const startup = this.startSlotWorker(slot, epoch)
       .then((worker) => {
         if (slot.startup === startup) {
           slot.startup = undefined;
@@ -545,6 +548,12 @@ export class LocalRerankWorkerClient {
           error instanceof LocalRerankWorkerError
             ? error
             : new LocalRerankWorkerError('load_failed');
+
+        // If `close()` explicitly shut down the pool while this slot was starting, settle
+        // awaiting callers without poisoning future startups with backoff.
+        if (this.closeEpoch !== epoch) {
+          throw failure;
+        }
 
         if (!this.hasAnyWarmSlot() && !this.hasAnyStartingSlot()) {
           this.failPool(failure);
@@ -593,8 +602,11 @@ export class LocalRerankWorkerClient {
     return promise;
   }
 
-  private async startSlotWorker(slot: WorkerSlot): Promise<ChildProcess> {
+  private async startSlotWorker(slot: WorkerSlot, epoch: number): Promise<ChildProcess> {
     await this.closing;
+    if (this.closeEpoch !== epoch) {
+      throw new LocalRerankWorkerError('worker_exit');
+    }
     if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
       throw this.failure.error;
     }
@@ -602,12 +614,18 @@ export class LocalRerankWorkerClient {
     let worker: ChildProcess;
     try {
       const entry = await this.getWorkerEntry();
+      if (this.closeEpoch !== epoch) {
+        throw new LocalRerankWorkerError('worker_exit');
+      }
       if (this.failure && Date.now() < this.failure.until && !this.hasAnyWarmSlot()) {
         throw this.failure.error;
       }
       const { fork } = await importOptional<typeof import('node:child_process')>(
         'node:child_process',
       );
+      if (this.closeEpoch !== epoch) {
+        throw new LocalRerankWorkerError('worker_exit');
+      }
       // A separate process isolates native libraries already loaded by the host.
       worker = fork(entry, [], {
         execArgv: [],
@@ -619,9 +637,6 @@ export class LocalRerankWorkerClient {
         err instanceof LocalRerankWorkerError
           ? err
           : new LocalRerankWorkerError('worker_unavailable');
-      if (!this.hasAnyWarmSlot()) {
-        this.failure = { error: unavailable, until: Date.now() + LOCAL_RERANK_BACKOFF_MS };
-      }
       throw unavailable;
     }
 
@@ -631,6 +646,14 @@ export class LocalRerankWorkerClient {
       let settledStartup = false;
       let diagnostic: string | undefined;
       let stderrTail = '';
+
+      slot.cancelStartup = (error: LocalRerankWorkerError) => {
+        if (!settledStartup) {
+          settledStartup = true;
+          slot.cancelStartup = undefined;
+          reject(error);
+        }
+      };
 
       worker.stderr?.on('data', (chunk: Buffer) => {
         if (ready || diagnostic) return;
@@ -664,6 +687,7 @@ export class LocalRerankWorkerClient {
           : new LocalRerankWorkerError('load_failed');
         if (!settledStartup) {
           settledStartup = true;
+          slot.cancelStartup = undefined;
           reject(error);
         }
       };
@@ -676,6 +700,7 @@ export class LocalRerankWorkerClient {
         if (message.kind === 'ready') {
           ready = true;
           settledStartup = true;
+          slot.cancelStartup = undefined;
           slot.warm = true;
           slot.backoffUntil = 0;
           slot.lastError = undefined;
@@ -694,6 +719,7 @@ export class LocalRerankWorkerClient {
           slot.warm = false;
           if (!settledStartup) {
             settledStartup = true;
+            slot.cancelStartup = undefined;
             reject(new LocalRerankWorkerError('load_failed'));
           }
           return;
@@ -818,9 +844,15 @@ export class LocalRerankWorkerClient {
       this.backoffTimer = undefined;
     }
 
+    this.closeEpoch += 1;
+    const pendingCancels: Array<(error: LocalRerankWorkerError) => void> = [];
     const exitPromises: Array<Promise<void>> = [];
     for (const slot of this.slots) {
       this.clearSlotWedgedTimer(slot);
+      if (slot.cancelStartup) {
+        pendingCancels.push(slot.cancelStartup);
+        slot.cancelStartup = undefined;
+      }
       const worker = slot.worker;
       slot.warm = false;
       slot.worker = undefined;
@@ -866,6 +898,13 @@ export class LocalRerankWorkerClient {
       this.closing = closing;
     } else if (this.users === 0 && !this.closing) {
       this.remove();
+    }
+
+    if (pendingCancels.length > 0) {
+      const cancelError = new LocalRerankWorkerError('worker_exit');
+      for (const cancel of pendingCancels) {
+        cancel(cancelError);
+      }
     }
   }
 }

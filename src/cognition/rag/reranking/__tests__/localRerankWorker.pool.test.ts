@@ -577,4 +577,76 @@ describe('LocalCrossEncoderReranker multi-worker pool & core partitioning', () =
     });
     await session.dispose();
   });
+
+  it('settles pending allReady() deterministically when the pool closes while a secondary worker is still starting, and preserves host custom models on ready()', async () => {
+    vi.useFakeTimers();
+    const children: MockChild[] = [];
+    fork.mockImplementation(() => {
+      const c = makeMockChild(5000 + children.length);
+      children.push(c);
+      return c;
+    });
+
+    const { LocalCrossEncoderReranker } = await import(
+      '../providers/LocalCrossEncoderReranker.js'
+    );
+    const poolProvider = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/pool-close-during-startup',
+      workerPoolSize: 2,
+    });
+
+    // Slot 0 becomes ready while Slot 1 stays cold/loading; releasing the provider triggers idle close.
+    const init = poolProvider.initialize();
+    await vi.waitFor(() => expect(children).toHaveLength(2));
+    children[0].emit('message', { kind: 'ready' });
+    await init;
+
+    const allReadyPromise = poolProvider.allReady();
+    const allReadyOutcome = allReadyPromise.then(
+      () => 'resolved',
+      (err: { reason?: string }) => err?.reason ?? 'rejected',
+    );
+
+    const disposePromise = poolProvider.dispose();
+    await vi.advanceTimersByTimeAsync(1_050);
+    for (const c of children) {
+      c.exitCode = 0;
+      c.emit('exit', 0, null);
+    }
+    await disposePromise;
+    expect(await allReadyOutcome).toBe('worker_exit');
+
+    // Host-mode ready() / allReady() preserves an already-initialized custom model instead of loading defaultModelId:
+    const loadedHostModels: string[] = [];
+    const hostReranker = new LocalCrossEncoderReranker({
+      providerId: 'local',
+      defaultModelId: 'fixture/default-host-model',
+      providerOptions: {
+        transformers: {
+          env: { version: '4.4.0' },
+          AutoTokenizer: {
+            from_pretrained: async () => {
+              const fn: any = (_q: string[], o: { text_pair: string[] }) => o.text_pair;
+              fn.encode = (t: string) => t.split(/\s+/);
+              return fn;
+            },
+          },
+          AutoModelForSequenceClassification: {
+            from_pretrained: async (id: string) => {
+              loadedHostModels.push(id);
+              return async (docs: string[]) => ({
+                logits: { dims: [docs.length, 1], data: Float32Array.from(docs.map(() => 1)) },
+              });
+            },
+          },
+        },
+      },
+    });
+    await hostReranker.initialize('fixture/custom-host-model');
+    await hostReranker.ready();
+    await hostReranker.allReady();
+    expect(loadedHostModels).toEqual(['fixture/custom-host-model']);
+    await hostReranker.dispose();
+  });
 });

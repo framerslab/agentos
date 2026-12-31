@@ -257,4 +257,15 @@ describe('resolveRelativeDates deterministic calendar resolution', () => {
       ].join('\n'),
     );
   });
+
+  it('keeps offset-free ISO datetime anchors host-TZ-invariant even when options.timeZone is set', () => {
+    const utcOut = resolveRelativeDates('We met yesterday.', '2023-08-09T23:30:00', {
+      timeZone: 'UTC',
+    });
+    const pacificOut = resolveRelativeDates('We met yesterday.', '2023-08-09T23:30:00', {
+      timeZone: 'America/Los_Angeles',
+    });
+    expect(utcOut.annotations[0]?.startIso).toBe('2023-08-08');
+    expect(pacificOut.annotations[0]?.startIso).toBe('2023-08-08');
+  });
 });

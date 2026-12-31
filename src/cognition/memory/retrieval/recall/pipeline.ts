@@ -56,10 +56,16 @@ export interface RecallPipelineDeps {
 /** What one recall run returns. */
 export interface RecallRun {
   /**
-   * The recalled traces, best first: under `hybrid`, the deduped pool cut at `topK`, then the candidates a memory
-   * question reserved room for (`reserve.ids`). A rerank that answered has reordered the candidates it scored.
+   * The recalled traces, best first (or ordered chronologically when `orderOutput: 'chronological'` was requested):
+   * under `hybrid`, the deduped pool cut at `topK`, then the candidates a memory question reserved room for (`reserve.ids`).
+   * A rerank that answered has reordered the candidates it scored.
    */
   scored: ScoredMemoryTrace[];
+  /**
+   * Relevance-ordered traces preserved before any `orderOutput: 'chronological'` sort so confidence checks,
+   * spaced-repetition access recording, and working-memory focus always select the same top traces as relevance mode.
+   */
+  relevanceScored?: ScoredMemoryTrace[];
   /** Under `dense`: the ids of the dense leg's traces in its own order, before any rerank. */
   denseOrder?: string[];
   /** The reranker that scored the candidates, or `none` with the reason (`none_configured` with no `recall.rerank`). */
@@ -632,7 +638,16 @@ export class RecallPipeline {
         },
         knownDenseById,
       );
-      expandedDense = expanded.traces.filter((trace) => isLive(store, trace.id));
+      expandedDense = expanded.traces;
+      const postExpandVerify = await verifyRecallOutputs(
+        store,
+        undefined,
+        expandedDense.map((trace) => trace.id),
+        activeGraphRagOnlyIds,
+        undefined,
+        denseEligibility,
+      );
+      expandedDense = expandedDense.filter(postExpandVerify.isCandidateValid);
     }
     const orderedOutputDense = applyRecallOutputOrdering(
       expandedDense,
@@ -641,6 +656,7 @@ export class RecallPipeline {
 
     return {
       scored: orderedOutputDense,
+      relevanceScored: expandedDense,
       denseOrder,
       partial: finalPartial,
       storeTimings: dense.storeTimings,
@@ -964,37 +980,42 @@ export class RecallPipeline {
     const shownReserved = reserved.filter((entry) => entryValid(entry) && !shownCutIds.has(entry.id));
     const shownReservedIds = new Set(shownReserved.map((entry) => entry.id));
     const validPool = pool.filter(entryValid);
-    const validPoolIds = new Set(validPool.map((entry) => entry.id));
-    // The whole pool by fused score, a kept candidate with the score it holds; equal scores keep the pool's order.
-    // Reconcile `duplicateOf` so a surviving candidate never references a dedupe winner dropped by validation.
-    const byFused: RankedRecallCandidate[] = validPool
-      .map(({ id, ranks, fusedScore }) => {
-        const dupTarget = duplicateOf.get(id);
-        return {
-          id,
-          ranks,
-          fusedScore: keptScore.get(id) ?? fusedScore,
-          ...(reranked.scores.has(id) ? { rerankScore: reranked.scores.get(id)! } : {}),
-          ...(dupTarget !== undefined && validPoolIds.has(dupTarget) ? { duplicateOf: dupTarget } : {}),
-          ...(shownReservedIds.has(id) ? { reserve: true } : {}),
-        };
-      })
-      .sort((a, b) => b.fusedScore - a.fusedScore);
-    // A rerank that answered reordered the cut: its candidates hold the leading non-duplicate places in the list, in
-    // the order the rerank gave them, so the record lists them as the block shows them. The rest keep their fused
-    // order.
-    let ranked = byFused;
-    if (reranked.scores.size > 0) {
+    const buildRankedPool = (
+      activePool: readonly PoolEntry[],
+      activeShownCut: readonly PoolEntry[],
+      activeShownReservedIds: ReadonlySet<string>,
+    ): RankedRecallCandidate[] => {
+      const activePoolIds = new Set(activePool.map((entry) => entry.id));
+      const activeShownCutIds = new Set(activeShownCut.map((entry) => entry.id));
+      const activeByFused: RankedRecallCandidate[] = activePool
+        .map(({ id, ranks, fusedScore }) => {
+          const dupTarget = duplicateOf.get(id);
+          return {
+            id,
+            ranks,
+            fusedScore: keptScore.get(id) ?? fusedScore,
+            ...(reranked.scores.has(id) ? { rerankScore: reranked.scores.get(id)! } : {}),
+            ...(dupTarget !== undefined && activePoolIds.has(dupTarget) ? { duplicateOf: dupTarget } : {}),
+            ...(activeShownReservedIds.has(id) ? { reserve: true } : {}),
+          };
+        })
+        .sort((a, b) => b.fusedScore - a.fusedScore);
+      if (reranked.scores.size === 0) {
+        return activeByFused;
+      }
       const keptIds = new Set(kept.map((entry) => entry.id));
-      const entryOf = new Map(byFused.map((candidate) => [candidate.id, candidate]));
-      const order = shownCut
+      const entryOf = new Map(activeByFused.map((candidate) => [candidate.id, candidate]));
+      const order = activeShownCut
         .map((entry) => entryOf.get(entry.id))
         .filter((candidate): candidate is RankedRecallCandidate => candidate !== undefined);
-      const restKept = byFused.filter((candidate) => keptIds.has(candidate.id) && !shownCutIds.has(candidate.id));
+      const restKept = activeByFused.filter((candidate) => keptIds.has(candidate.id) && !activeShownCutIds.has(candidate.id));
       const orderedKept = [...order, ...restKept];
       let next = 0;
-      ranked = byFused.map((candidate) => (keptIds.has(candidate.id) && next < orderedKept.length ? orderedKept[next++] : candidate));
-    }
+      return activeByFused.map((candidate) => (keptIds.has(candidate.id) && next < orderedKept.length ? orderedKept[next++] : candidate));
+    };
+
+    let activeShownReserved = shownReserved;
+    let ranked = buildRankedPool(validPool, shownCut, shownReservedIds);
 
     let finalHybridScored = [...shownCut, ...shownReserved].map((entry) => entry.trace);
     const effectiveNeighborCfg =
@@ -1031,9 +1052,41 @@ export class RecallPipeline {
         },
         knownPoolById,
       );
-      finalHybridScored = expanded.traces.filter(
-        (trace) => shownSupplied.has(trace.id) || isLive(store, trace.id),
+
+      // Revalidate retained store-backed seeds, expanded neighbors, ranked pool, duplicateOf, and reserve IDs
+      // after neighbor loading completes so concurrent deletions, edits, supersessions, or scope moves never leak.
+      const postExpandIds = new Set<string>(storedPoolIds);
+      for (const trace of expanded.traces) {
+        if (!shownSupplied.has(trace.id)) {
+          postExpandIds.add(trace.id);
+        }
+      }
+      const postVerify = await verifyRecallOutputs(
+        store,
+        undefined,
+        [...postExpandIds],
+        hybridGraphRagOnlyIds,
+        undefined,
+        hybridEligibility,
       );
+      const postEntryValid = (entry: { id: string; trace: MemoryTrace }): boolean =>
+        shownSupplied.has(entry.id) || postVerify.isCandidateValid(entry.trace);
+
+      finalHybridScored = expanded.traces.filter(
+        (trace) => shownSupplied.has(trace.id) || postVerify.isCandidateValid(trace),
+      );
+      const finalHybridIds = new Set(finalHybridScored.map((trace) => trace.id));
+      const postShownCut = shownCut.filter(postEntryValid);
+      const postShownCutIds = new Set(postShownCut.map((entry) => entry.id));
+      activeShownReserved = shownReserved.filter(
+        (entry) =>
+          postEntryValid(entry) &&
+          !postShownCutIds.has(entry.id) &&
+          finalHybridIds.has(entry.id),
+      );
+      const postShownReservedIds = new Set(activeShownReserved.map((entry) => entry.id));
+      const postValidPool = pool.filter(postEntryValid);
+      ranked = buildRankedPool(postValidPool, postShownCut, postShownReservedIds);
     }
     const orderedOutputHybrid = applyRecallOutputOrdering(
       finalHybridScored,
@@ -1042,6 +1095,7 @@ export class RecallPipeline {
 
     return {
       scored: orderedOutputHybrid,
+      relevanceScored: finalHybridScored,
       reranker: reranked.record,
       ...(reranked.scores.size > 0 ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
       rerankMs: reranked.ms,
@@ -1058,7 +1112,7 @@ export class RecallPipeline {
       ranked,
       lexicalBackend: words.ran ? lexicalBackendOf(store, lexical) : 'none',
       timings: { legsMs, fuseMs, dedupeMs },
-      reserve: { fired: asked, ids: shownReserved.map((entry) => entry.id) },
+      reserve: { fired: asked, ids: activeShownReserved.map((entry) => entry.id) },
       // The supplied candidates the call shows or may show: those the dedupe kept.
       suppliedIds: kept.filter((entry) => shownSupplied.has(entry.id)).map((entry) => entry.id),
       ...(rejected ? { suppliedRejected: rejected } : {}),

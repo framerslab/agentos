@@ -435,6 +435,13 @@ export interface ICognitiveMemoryManager {
   recallReady?(): Promise<void>;
 
   /**
+   * Resolves once every worker in a configured multi-worker local reranker pool
+   * has settled startup; at once with no `recall.rerank` or with `{ kind: 'llm' }`.
+   * Never rejects.
+   */
+  recallAllReady?(): Promise<void>;
+
+  /**
    * Replaces recall settings on a built manager, field by field over the
    * ones it holds: for a host or a bench that is handed a manager it did
    * not construct. The values are checked as at construction. A `rerank`
@@ -1768,14 +1775,14 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // A supplied candidate is the caller's data: never recorded as accessed, focused or used to seed the graph.
     const suppliedIds = new Set(run.suppliedIds);
 
-    // The confidence policy reads the recalled memories alone: a supplied score is on the caller's scale, so it neither
-    // lifts weak hits past the policy nor is suppressed with them. Under chronological output ordering, evaluate
-    // confidence on relevance-descending order so an older trace placed first chronologically never trips score checks.
-    const recalledOnly = suppliedIds.size > 0 ? scored.filter((t) => !suppliedIds.has(t.id)) : scored;
+    // The confidence policy, spaced-repetition access recording, and working-memory focus read the relevance-ordered
+    // recalled memories preserved before any chronological output sort so changing `orderOutput` never alters which
+    // traces are reinforced or whether weak-hit suppression triggers.
+    const relevanceBase = run.relevanceScored ?? scored;
     const recalledByRelevance =
-      options.orderOutput === 'chronological'
-        ? [...recalledOnly].sort((a, b) => b.retrievalScore - a.retrievalScore)
-        : recalledOnly;
+      suppliedIds.size > 0
+        ? relevanceBase.filter((t) => !suppliedIds.has(t.id))
+        : relevanceBase;
     const confidence = evaluateRetrievalConfidence(recalledByRelevance, {
       adaptive: resolvedPolicy?.adaptive ?? false,
       minScore: resolvedPolicy?.minScore ?? 0,

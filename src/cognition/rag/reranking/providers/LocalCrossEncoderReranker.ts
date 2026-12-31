@@ -551,6 +551,16 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     });
   }
 
+  /** Wait for an already-loaded (or loading) host model, loading `defaultModelId` only if none is present. */
+  protected async ensureHostModelReady(): Promise<void> {
+    if (this.loadQueue) {
+      await this.loadQueue;
+    }
+    if (!this.loaded) {
+      await this.initialize();
+    }
+  }
+
   /**
    * Run `task` after every load or unload queued before it; a failed task does not stop the next. The caller
    * gets the task's own outcome at once, but the next task waits, too, for the disposal of any model the
@@ -1164,7 +1174,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   /** Resolves as soon as at least one worker in the pool (or the host session) is ready. */
   public async ready(): Promise<void> {
     if (!this.runInWorker) {
-      await this.initialize();
+      await this.ensureHostModelReady();
       return;
     }
     if (!this.current) {

@@ -9,13 +9,16 @@ import {
   HybridRetriever,
   MemoryStore,
   RecallOptionError,
+  applyRecallOutputOrdering,
   chunkConversationExchanges,
+  expandExchangeNeighbors,
   type CognitiveRetrievalOptions,
   type MemoryScope,
   type MemoryTrace,
   type PADState,
   type ScoredMemoryTrace,
 } from '../../../index.js';
+import type { VectorStoreProviderConfig } from '../../../../../core/vector-store/IVectorStore.js';
 import { RecallReranker, type RecallRerankProvider } from '../../recall/rerank.js';
 import { KnowledgeGraph } from '../../graph/knowledge/KnowledgeGraph.js';
 import type { IEmbeddingManager } from '../../../../../core/embeddings/IEmbeddingManager.js';
@@ -334,21 +337,14 @@ describe('HybridRetriever calibration fixes, two-stage selective reranking & con
   });
 
   it('runs two-stage selective probeTopN=6: stops after 6 pairs on a clear rank-1 neural winner, and scores remaining tail without double-scoring when rank-1 is a distractor', async () => {
-    // Flat similarities (0.68 .. 0.62) -> similarity drop is small (< 0.28), so zero-ONNX gate does NOT bypass -> runs Stage-1 6-pair probe!
+    // Flat similarities (0.68 .. 0.642) -> similarity drop is small (< 0.28), so zero-ONNX gate does NOT bypass -> runs Stage-1 6-pair probe!
+    // Uniform 4-token lexical text keeps fused RRF order deterministic as c0..c19 across both scenarios.
     const traces = Array.from({ length: 20 }, (_, i) =>
-      mkScoredTrace(
-        `c${i}`,
-        0.68 - i * 0.002,
-        i === 0
-          ? 'Calvin owns an octopus-sticker acoustic guitar'
-          : i === 14
-            ? 'Dave plays a vintage sunburst Fender Stratocaster guitar'
-            : `band rehearsal filler note ${i}`,
-      ),
+      mkScoredTrace(`c${i}`, 0.68 - i * 0.002, `music studio entry ${10 + i}`),
     );
     const store = new MockCatalogMemoryStore(traces);
 
-    // Scenario A: Clear neural winner at fused rank 0 (c0 = 0.96, others = 0.12 -> margin 0.84 >= 0.15)
+    // Scenario A: Clear neural winner at fused rank 0 (c0 = 0.96, c2 = 0.45, others = 0.12 -> margin 0.51 >= 0.15)
     const batchesA: string[][] = [];
     const retrieverA = HybridRetriever.createTiered({
       memoryStore: store as unknown as MemoryStore,
@@ -366,7 +362,7 @@ describe('HybridRetriever calibration fixes, two-stage selective reranking & con
     await retrieverA.ready();
     for (const t of traces) retrieverA.bm25.addDocument(t.id, t.content);
 
-    const resA = await retrieverA.retrieve('Calvin guitar', NEUTRAL_MOOD, USER_SCOPE, {
+    const resA = await retrieverA.retrieve('who owns the octopus guitar', NEUTRAL_MOOD, USER_SCOPE, {
       recallTopK: 10,
     });
     expect(batchesA).toEqual([['c0', 'c1', 'c2', 'c3', 'c4', 'c5']]);
@@ -388,8 +384,8 @@ describe('HybridRetriever calibration fixes, two-stage selective reranking & con
     ]);
     await retrieverA.dispose();
 
-    // Scenario B: Lexical distractor at rank 0 (question asks about Dave's guitar; c0 Calvin scores 0.14 in probe!)
-    // Stage-1 probe scores c0..c5 (max < 0.92) -> Stage-2 scores ONLY c6..c19 (14 items, ZERO double-scoring of c0..c5!) and promotes c14 to #1!
+    // Scenario B: Distractor at rank 0 (c0 scores 0.14 in probe < 0.92) ->
+    // Stage-1 probe scores c0..c5 -> Stage-2 scores ONLY c6..c19 (14 items, ZERO double-scoring of c0..c5!) and promotes c14 (0.98) to #1!
     const batchesB: string[][] = [];
     const retrieverB = HybridRetriever.createTiered({
       memoryStore: store as unknown as MemoryStore,
@@ -407,7 +403,7 @@ describe('HybridRetriever calibration fixes, two-stage selective reranking & con
     await retrieverB.ready();
     for (const t of traces) retrieverB.bm25.addDocument(t.id, t.content);
 
-    const resB = await retrieverB.retrieve('What guitar does Dave play?', NEUTRAL_MOOD, USER_SCOPE, {
+    const resB = await retrieverB.retrieve('who plays the sunburst Stratocaster', NEUTRAL_MOOD, USER_SCOPE, {
       recallTopK: 10,
     });
     expect(batchesB).toHaveLength(2);
@@ -507,7 +503,7 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       type: 'in_memory',
       similarityMetric: 'cosine',
       defaultEmbeddingDimension: 16,
-    });
+    } as VectorStoreProviderConfig);
     const kg = new KnowledgeGraph();
     await kg.initialize();
     const wm = new InMemoryWorkingMemory();
@@ -625,9 +621,9 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       embeddingManager: makeEmbedder(),
       knowledgeGraph: coldKg,
       collectionPrefix: 'cogmem',
-      brain,
       hydration: 'scopes',
     });
+    coldStore.setBrain(brain);
     expect(coldStore.getTrace(encoded[0].id)).toBeUndefined();
 
     const hybrid = new HybridRetriever({
@@ -707,7 +703,12 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       scope: 'user',
       scopeId: 'u-main',
     });
-    await manager.getStore().applySupersession(winnerTrace.id, supersededNeighbor.id);
+    await manager.getStore().applySupersession(winnerTrace.id, supersededNeighbor.id, {
+      traceId: supersededNeighbor.id,
+      previousValue: supersededNeighbor.content,
+      previousTimestamp: supersededNeighbor.createdAt,
+      supersededAt: Date.now(),
+    });
 
     const deletedNeighbor = await manager.encode('Deleted neighbor text', NEUTRAL_MOOD, 'neutral', {
       scope: 'user',
@@ -801,5 +802,59 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     expect(returnedLeakIds.has(supersededNeighbor.id)).toBe(false);
     expect(returnedLeakIds.has(deletedNeighbor.id)).toBe(false);
     expect(leakCheck.diagnostics.neighborExpansion?.insertedCount).toBe(0);
+  });
+
+  it('defines a transitive total chronological order on equal-timestamp mixed traces and revalidates mid-rerank neighbor supersession', async () => {
+    const tChunk2 = mkScoredTrace('chunk-2', 0.9, 'exchange chunk 2', {
+      createdAt: 1_700_000_000_000,
+      structuredData: { exchange: { episodeGroupId: 'ep-1', chunkIndex: 2 } },
+    });
+    const tPlain = mkScoredTrace('plain', 0.85, 'unindexed plain note', {
+      createdAt: 1_700_000_000_000,
+    });
+    const tChunk1 = mkScoredTrace('chunk-1', 0.8, 'exchange chunk 1', {
+      createdAt: 1_700_000_000_000,
+      structuredData: { exchange: { episodeGroupId: 'ep-1', chunkIndex: 1 } },
+    });
+
+    const ordered = applyRecallOutputOrdering([tChunk2, tPlain, tChunk1], 'chronological');
+    expect(ordered.map((t) => t.id)).toEqual(['chunk-1', 'chunk-2', 'plain']);
+    expect(ordered[2].isMostRecentInSet).toBe(true);
+    expect(ordered[0].isMostRecentInSet).toBeUndefined();
+
+    // Known pre-rerank snapshot of neighbor is fresh, while live store state marks it superseded mid-flight:
+    const seed = mkScoredTrace('seed-live', 0.92, 'seed hit', {
+      structuredData: {
+        exchange: { episodeGroupId: 'ep-mid', chunkIndex: 0, nextTraceId: 'neighbor-stale' },
+      },
+    });
+    const stalePreRerankNeighbor = mkScoredTrace('neighbor-stale', 0.6, 'old un-superseded snapshot', {
+      structuredData: {
+        exchange: { episodeGroupId: 'ep-mid', chunkIndex: 1, prevTraceId: 'seed-live' },
+      },
+    });
+    const liveSupersededNeighbor: ScoredMemoryTrace = {
+      ...stalePreRerankNeighbor,
+      supersededBy: 'winner-new',
+    };
+    const mockStore = {
+      getTrace: (id: string) => (id === 'neighbor-stale' ? liveSupersededNeighbor : seed),
+      isDeleted: () => false,
+    } as unknown as MemoryStore;
+
+    const knownCandidatesById = new Map<string, ScoredMemoryTrace>([
+      ['neighbor-stale', stalePreRerankNeighbor],
+    ]);
+    const expanded = await expandExchangeNeighbors(
+      [seed],
+      4,
+      { window: 1, maxSeedHits: 2, maxNeighborSlots: 2 },
+      mockStore,
+      NEUTRAL_MOOD,
+      { scopes: [USER_SCOPE], includeSuperseded: false },
+      knownCandidatesById,
+    );
+    expect(expanded.diagnostics.insertedCount).toBe(0);
+    expect(expanded.traces.map((t) => t.id)).toEqual(['seed-live']);
   });
 });
