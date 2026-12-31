@@ -10,6 +10,7 @@ import type {
 import type { WorkflowTaskUpdate } from '../storage/IWorkflowStore';
 import { WorkflowTaskStatus } from '../WorkflowTypes';
 import type { GMIManager, GMIAgencyContextOptions } from '../../../cognition/substrate/GMIManager';
+import { GMIError } from '../../../core/utils/errors';
 import { ownValue } from '../../../core/utils/propertyPath';
 import type { GuardrailContext } from '../../../safety/guardrails/IGuardrailService';
 import type { IToolOrchestrator } from '../../../core/tools/IToolOrchestrator';
@@ -128,6 +129,7 @@ export class WorkflowRuntime {
   private workflowListener?: (event: WorkflowEvent) => void | Promise<void>;
   private started = false;
   private readonly running = new Map<string, Map<string, AbortController>>();
+  private readonly retries = new WeakMap<AbortController, WorkflowEvent>();
 
   constructor(private readonly deps: WorkflowRuntimeDependencies) {
     this.agencyRegistry = deps.agencyRegistry ?? new AgencyRegistry(deps.logger?.child?.({ component: 'AgencyRegistry' }));
@@ -206,6 +208,12 @@ export class WorkflowRuntime {
           }
           this.running.get(workflowId)?.get(taskId)?.abort();
         } else if (status === WorkflowTaskStatus.READY) {
+          // A host can request a retry while the failed call is still releasing its seat.
+          const call = this.running.get(workflowId)?.get(taskId);
+          if (call?.signal.aborted) {
+            this.retries.set(call, event);
+            break;
+          }
           void this.queue.add(() => this.enqueueTaskExecution(workflowId, definitionId, taskId)).catch((error) => {
             this.deps.logger?.error?.('WorkflowRuntime: could not finish task', { workflowId, taskId, ...listedErrorFields(error) });
           });
@@ -242,6 +250,8 @@ export class WorkflowRuntime {
     } finally {
       running.delete(taskId);
       if (!running.size && !this.agencyRegistry.getAgencyByWorkflow(workflowId)) this.running.delete(workflowId);
+      const retry = this.retries.get(controller);
+      if (retry && this.started) await this.handleWorkflowEvent(retry);
     }
   }
 
@@ -281,14 +291,16 @@ export class WorkflowRuntime {
           break;
         case 'extension': {
           const answer = await this.executeExtensionTask(task, instance, signal);
-          if (answer?.status === WorkflowTaskStatus.FAILED) throw new Error('Workflow step failed.');
           result.status = answer?.status ?? WorkflowTaskStatus.COMPLETED;
           result.output = answer?.output;
           result.metadata = answer?.metadata;
+          if (result.status === WorkflowTaskStatus.FAILED) {
+            throw new GMIError('Workflow extension failed.', 'WORKFLOW_EXTENSION_FAILED');
+          }
           break;
         }
         default:
-          throw new Error('Missing or unknown workflow executor.');
+          throw new GMIError('Missing or unknown workflow executor.', 'WORKFLOW_EXECUTOR_MISSING');
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -308,10 +320,11 @@ export class WorkflowRuntime {
 
   /** Sends progress to the streams open in the workflow's conversation. */
   protected async emitAgencyUpdate(session: AgencySession, userId?: string): Promise<void> {
-    const seats = Object.values(session.seats).map((seat) => {
+    const seats = Object.entries(session.seats).map(([taskId, seat]) => {
       const latestHistory = seat.history?.[seat.history.length - 1];
       const status = (seat.metadata?.status ?? latestHistory?.status ?? 'pending') as string;
       return {
+        taskId,
         roleId: seat.roleId,
         gmiInstanceId: seat.gmiInstanceId,
         personaId: seat.personaId,
@@ -355,13 +368,12 @@ export class WorkflowRuntime {
       taskDefinition.executor.personaId ??
       workflowDefinition.roles?.find((role) => role.roleId === roleId)?.personaId;
 
-    if (!roleId || !personaId) {
-      throw new Error(`Missing role or persona configuration for task '${taskId}'.`);
-    }
+    if (!roleId) throw new GMIError('Workflow role is missing.', 'WORKFLOW_ROLE_MISSING');
+    if (!personaId) throw new GMIError('Workflow persona is missing.', 'WORKFLOW_PERSONA_MISSING');
 
     signal.throwIfAborted();
     const conversationId = instance.conversationId ?? '';
-    const stepSession = `workflow:${workflowId}:${taskId}`;
+    const stepSession = `workflow:${encodeURIComponent(workflowId)}:${encodeURIComponent(taskId)}`;
     const userId = instance.createdByUserId ?? 'system';
 
     const agencySession = this.agencyRegistry.upsertAgency({ workflowId, conversationId });
@@ -493,7 +505,7 @@ export class WorkflowRuntime {
       taskDefinition.executor.extensionId ??
       (taskDefinition.metadata?.toolName as string | undefined);
     if (!toolName) {
-      throw new Error(`Tool task '${taskId}' is missing executor.extensionId or metadata.toolName`);
+      throw new GMIError('Workflow tool name is missing.', 'WORKFLOW_TOOL_NAME_MISSING');
     }
 
     const roleId = taskDefinition.executor.roleId;
@@ -529,10 +541,9 @@ export class WorkflowRuntime {
     instance: WorkflowInstance,
     signal: AbortSignal,
   ) {
-    const taskId = taskDefinition.id;
     const executorId = taskDefinition.executor.extensionId;
     if (!executorId) {
-      throw new Error(`Extension task '${taskId}' is missing executor.extensionId.`);
+      throw new GMIError('Workflow extension ID is missing.', 'WORKFLOW_EXTENSION_ID_MISSING');
     }
 
     const registry = this.extensionManager.getRegistry<WorkflowExtensionExecutor>(
@@ -540,7 +551,7 @@ export class WorkflowRuntime {
     );
     const activeDescriptor = registry.getActive(executorId);
     if (!activeDescriptor) {
-      throw new Error(`No workflow executor extension registered with id '${executorId}'.`);
+      throw new GMIError('Workflow extension was not found.', 'WORKFLOW_EXTENSION_NOT_FOUND');
     }
 
     signal.throwIfAborted();

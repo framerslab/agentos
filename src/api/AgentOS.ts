@@ -1337,8 +1337,8 @@ export class AgentOS implements IAgentOS {
                 };
               }
               for await (const chunk of wrapOutputGuardrails(services, context, response(), { streamId, personaId, ragSources })) {
-                if (chunk.type === AgentOSResponseChunkType.ERROR) throw new GMIError(chunk.message, chunk.code);
                 if (isOutputGuardrailBlock(chunk)) throw new GMIError('Workflow step blocked.', 'GUARDRAIL_BLOCKED');
+                if (chunk.type === AgentOSResponseChunkType.ERROR) throw new GMIError(chunk.message, chunk.code);
                 if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) return chunk.finalResponseText ?? '';
               }
               throw new Error('The workflow step received no guardrail verdict.');
@@ -2010,7 +2010,8 @@ export class AgentOS implements IAgentOS {
       return null;
     } catch (error) {
       const denied = error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED;
-      if (denied) this.logger.warn('A request on a session or conversation of another user was refused');
+      if (denied && sessionId?.startsWith('workflow:')) this.logger.warn('A request on a session reserved for workflow steps was refused');
+      else if (denied) this.logger.warn('A request on a session or conversation of another user was refused');
       else this.logger.error("The owner of a request's conversation could not be read; the request was not run", { error: error instanceof Error ? error.message : String(error) });
       return {
         type: AgentOSResponseChunkType.ERROR,

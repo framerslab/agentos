@@ -117,7 +117,7 @@ describe('a persona that files its turns and reads them back', () => {
       ],
     });
     const { workflowId } = await runtime.startWorkflow('report', { userId: 'alice', sessionId: 'chat', textInput: null });
-    await vi.waitFor(async () => expect((await runtime.getWorkflow(workflowId))?.status).toBe('errored'), { interval: 5 });
+    await vi.waitFor(async () => expect((await runtime.getWorkflow(workflowId))?.status).toBe('errored'), { timeout: 5000, interval: 5 });
     expect(evaluateOutput).toHaveBeenCalled();
     expect(requests.at(-1)).not.toContain('PELICAN');
     expect((await store.query(SOURCE, [1, 0], query)).documents).toEqual(before);

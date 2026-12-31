@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
+import { GMIError, GMIErrorCode } from '../../core/utils/errors';
 import { ownValue, setOwn } from '../../core/utils/propertyPath';
 import {
   WorkflowDefinition,
@@ -199,9 +200,18 @@ export class WorkflowEngine implements IWorkflowEngine {
     /** Publish the steps and the status they led to as one change. */
     const run = async (): Promise<T> => {
       const events: WorkflowEvent[] = [];
-      const result = await write(events);
-      if (events.length) await this.recordEvents(events);
-      return result;
+      try {
+        return await write(events);
+      } catch (error) {
+        // A later seat or status write can fail after the store accepted a task change.
+        if (events.some((event) => event.type === 'task_status_changed')) {
+          const stored = await this.getWorkflow(workflowId);
+          if (stored) await this.advance(stored, events);
+        }
+        throw error;
+      } finally {
+        if (events.length) await this.recordEvents(events);
+      }
     };
     const next = previous.then(run, run);
     this.writes.set(workflowId, next);
@@ -217,10 +227,10 @@ export class WorkflowEngine implements IWorkflowEngine {
     const workflowId = options.workflowId ?? uuidv4();
     return this.serialize(workflowId, async () => {
       if (this.active.has(workflowId) || (await this.store.getInstance(workflowId))) {
-        throw new Error(`Workflow '${workflowId}' already exists.`);
+        throw new GMIError(`Workflow '${workflowId}' already exists.`, GMIErrorCode.ALREADY_EXISTS);
       }
       if (this.active.size >= this.config.maxConcurrentWorkflows) {
-        throw new Error('WorkflowEngine capacity exceeded.');
+        throw new GMIError('WorkflowEngine capacity exceeded.', 'WORKFLOW_CAPACITY_EXCEEDED');
       }
       const registered = this.definitions.get(options.definition.id);
       if (!registered) {
@@ -365,7 +375,12 @@ export class WorkflowEngine implements IWorkflowEngine {
       const accepted: WorkflowTaskUpdate[] = [];
       for (const update of updates) {
         const task = ownValue(current.tasks, update.taskId);
-        if (update.status === WorkflowTaskStatus.READY && task?.status !== WorkflowTaskStatus.PENDING) continue;
+        if (
+          update.status === WorkflowTaskStatus.READY &&
+          task?.status !== WorkflowTaskStatus.PENDING &&
+          task?.status !== WorkflowTaskStatus.READY &&
+          task?.status !== WorkflowTaskStatus.FAILED
+        ) continue;
         if (task && update.status) task.status = update.status;
         accepted.push(update);
       }

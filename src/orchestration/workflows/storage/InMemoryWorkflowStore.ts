@@ -88,14 +88,17 @@ export class InMemoryWorkflowStore implements IWorkflowStore {
         definitionId: update.taskId,
         status: WorkflowTaskStatus.PENDING,
       };
+      // A retry keeps the task's metadata. The failed attempt's result remains in its events.
+      const attempt = prior.status === WorkflowTaskStatus.FAILED && update.status === WorkflowTaskStatus.READY
+        ? undefined : prior;
       setOwn(tasks, update.taskId, {
         ...prior,
         status: update.status ?? prior.status,
         assignedExecutorId: update.assignedExecutorId ?? prior.assignedExecutorId,
-        startedAt: update.startedAt ?? prior.startedAt,
-        completedAt: update.completedAt ?? prior.completedAt,
-        output: update.output ?? prior.output,
-        error: update.error ?? prior.error,
+        startedAt: update.startedAt ?? attempt?.startedAt,
+        completedAt: update.completedAt ?? attempt?.completedAt,
+        output: update.output !== undefined ? update.output : attempt?.output,
+        error: update.error ?? attempt?.error,
         metadata: update.metadata ?? prior.metadata,
       });
     }
