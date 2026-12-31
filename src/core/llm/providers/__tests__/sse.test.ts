@@ -69,6 +69,21 @@ describe('server-sent event data', () => {
       for await (const data of readSse(web)) given.push(data);
     })()).rejects.toThrow('terminated');
     expect(given).toEqual(['{"a":1}']);
+    expect(web.locked).toBe(false);
+  });
+
+  it('stops taking in a body that never stops coming after the end of the answer', async () => {
+    let stopped: (at: number) => void;
+    const end = new Promise<number>((resolve) => { stopped = resolve; });
+    const web = new ReadableStream<Uint8Array>({
+      pull(controller) { controller.enqueue(bytes('data: [DONE]\n')); },
+      cancel() { stopped(performance.now()); },
+    });
+    const events = readSse(web, { answerComplete: () => true, drainTimeoutMs: 50 });
+    expect((await events.next()).value).toBe('[DONE]');
+    const left = performance.now();
+    await events.return();
+    expect(await end - left).toBeGreaterThanOrEqual(45);
   });
 
   it.each([

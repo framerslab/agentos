@@ -1795,7 +1795,8 @@ export class OpenAIProvider implements IProvider {
       isFinal: true,
     });
 
-    const events = readSse(stream, this.sseOptions(() => done, abortSignal));
+    // The answer is whole at its finish reason: a caller may leave there, before the usage and the end marker.
+    const events = readSse(stream, this.sseOptions(() => finished || done, abortSignal));
     for await (const payload of untilReadFails(events, reading)) {
       if (abortSignal?.aborted) break;
       const data = payload.trim();

@@ -240,7 +240,11 @@ const endings: [string, () => IProvider, string, string, string, boolean][] = [
 ];
 
 describe.each(endings)('%s', (_name, create, model, answer, tail, whole) => {
-  it.each([false, true])('serves two complete answers on one socket (delayed body end %s)', async (delayed) => {
+  it.each([
+    ['at once', false, false],
+    ['late', true, false],
+    ['at once, and the caller leaves at the final chunk', false, true],
+  ])('serves one complete answer after another on one socket: the body ends %s', async (_when, delayed, leaves) => {
     reply = (res) => {
       res.write(answer);
       if (!delayed) res.end(tail);
@@ -248,14 +252,17 @@ describe.each(endings)('%s', (_name, create, model, answer, tail, whole) => {
     const provider = create();
     await provider.initialize({ apiKey: 'test-key', baseURL: url });
     try {
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < 3; i++) {
         const options = { abortSignal: AbortSignal.timeout(3000) };
         if (whole) {
           const result = await provider.generateCompletion(model, messages, options);
           expect(result.choices[0].message.content).toBe('Hello world');
         } else {
           const chunks: ModelCompletionResponse[] = [];
-          for await (const chunk of provider.generateCompletionStream(model, messages, options)) chunks.push(chunk);
+          for await (const chunk of provider.generateCompletionStream(model, messages, options)) {
+            chunks.push(chunk);
+            if (leaves && chunk.isFinal) break;
+          }
           expect(chunks.map((chunk) => chunk.responseTextDelta).join('')).toBe('Hello world');
           expect(chunks.at(-1)).toMatchObject({ isFinal: true, choices: [{ finishReason: 'stop' }] });
         }
@@ -268,8 +275,9 @@ describe.each(endings)('%s', (_name, create, model, answer, tail, whole) => {
         // Let fetch receive EOF and put the idle socket back in its pool.
         await delay(100);
       }
-      expect(sockets).toHaveLength(2);
-      expect(new Set(sockets).size).toBe(1);
+      expect(sockets).toHaveLength(3);
+      // The first answer may still have found the connection of the model listing closing, and opened one of its own.
+      expect(sockets[2] === sockets[1]).toBe(true);
     } finally {
       await provider.shutdown();
     }
@@ -279,7 +287,7 @@ describe.each(endings)('%s', (_name, create, model, answer, tail, whole) => {
 it.each(['silent', 'sending pings'])('returns at the marker and bounds the whole drain with the server %s', async (mode) => {
   const closed = keepWriting(sse('Hello', '[DONE]'), mode === 'silent' ? undefined : ': ping\n\n');
   const response = await fetch(url, { method: 'POST' });
-  const drainTimeoutMs = 250;
+  const drainTimeoutMs = 500;
   let leftAt = 0;
   const events = readSse(response.body!, { answerComplete: () => leftAt !== 0, drainTimeoutMs });
   const seen: string[] = [];

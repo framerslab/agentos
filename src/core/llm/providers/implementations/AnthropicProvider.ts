@@ -1159,7 +1159,18 @@ export class AnthropicProvider implements IProvider {
           operationHeaders,
         );
         const accumulated = await this.accumulateMessagesStream(stream, String(payload.model ?? ''), tally, schemaToolName);
-        abortSignal?.throwIfAborted();
+        if (abortSignal?.aborted) {
+          // The answer came whole and is billed, though the caller no longer wants it.
+          const { usage } = accumulated;
+          tally.cutUsage = addCutUsage(this.partialStreamUsage(accumulated.model || String(payload.model ?? ''), {
+            inputTokens: usage.input_tokens,
+            outputTokens: usage.output_tokens,
+            cacheCreationTokens: cacheWriteTotal(usage.cache_creation_input_tokens, usage.cache_creation),
+            cacheReadTokens: usage.cache_read_input_tokens,
+            cacheCreationSplit: usage.cache_creation,
+          }, false), tally.cutUsage);
+          abortSignal.throwIfAborted();
+        }
         if (attemptInfo.apiKey) this.keyPool?.markSuccess(attemptInfo.apiKey, attemptInfo.startedAt);
         return accumulated;
       } catch (error: unknown) {
@@ -1480,8 +1491,7 @@ export class AnthropicProvider implements IProvider {
             // The turn finished, so its counts are Anthropic's own. It is sent again, or given up: count it.
             const usage = this.partialStreamUsage(model || requestedModelId, {
               inputTokens, outputTokens, cacheCreationTokens: cacheWriteTotal(cacheCreationTokens, cacheCreationSplit), cacheReadTokens, cacheCreationSplit,
-            });
-            delete usage.completionTokensEstimated;
+            }, false);
             tally.cutUsage = addCutUsage(usage, tally.cutUsage);
             throw new AnthropicProviderError(
               `Tool input JSON for "${block.name}" truncated mid-stream — response incomplete.`,
@@ -3882,6 +3892,8 @@ export class AnthropicProvider implements IProvider {
    * message_start reported, and an output count estimated from the characters streamed, marked
    * {@link ModelUsage.completionTokensEstimated}. Priced like the final chunk's usage.
    *
+   * @param estimated Pass false for an answer that came whole and that the call does not give: its counts are
+   *   Anthropic's own.
    * @private
    */
   private partialStreamUsage(
@@ -3893,6 +3905,7 @@ export class AnthropicProvider implements IProvider {
       cacheReadTokens: number | undefined;
       cacheCreationSplit: AnthropicCacheCreationBreakdown | null | undefined;
     },
+    estimated = true,
   ): ModelUsage {
     const { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens, cacheCreationSplit } = counts;
     return {
@@ -3910,7 +3923,7 @@ export class AnthropicProvider implements IProvider {
       ...oneHourCacheWrites(cacheCreationSplit),
       ...(cacheReadTokens !== undefined && { cacheReadInputTokens: cacheReadTokens }),
       inclusiveInputTokens: inputTokens + (cacheReadTokens ?? 0) + (cacheCreationTokens ?? 0),
-      completionTokensEstimated: true,
+      ...(estimated && { completionTokensEstimated: true }),
     };
   }
 

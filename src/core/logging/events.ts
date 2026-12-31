@@ -93,6 +93,7 @@ export const AGENTOS_EVENTS = {
   'llm.retry': { provider, status: 'int', attempt: 'int', waitMs: 'int' },
   'llm.stream_invalid': { provider, bytes: 'int', reason: { enum: ['json', 'shape', 'framing', 'mapping'] } },
   'llm.stream_failed': { provider, type: 'word', code: 'word' },
+  'llm.stream_cancel_failed': { provider, type: 'word', code: 'word' },
   'llm.models_refresh': { provider },
   'llm.models_failed': { provider, type: 'word', code: 'word' },
   'llm.models_empty': { provider },

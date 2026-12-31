@@ -243,7 +243,10 @@ part and `finishReason: 'error'`, and `text` keeps what came. An answer that
 has finished keeps its ending, whatever the connection does after it.
 
 Leaving a `streamText().textStream` loop early with `break` or an exception
-cancels the unfinished request to the provider.
+cancels the unfinished request to the provider. While the loop is waiting for
+the next piece, only `abortSignal` ends the request at once: closing the
+iterator from outside, as a web stream does when its reader goes away, takes
+effect at the next piece. Pass a signal and fire it when a user closes the chat.
 
 Anthropic's answer ends when a `message_delta` names a stop reason. If the
 stream is cut before then on every attempt, or no response headers come in

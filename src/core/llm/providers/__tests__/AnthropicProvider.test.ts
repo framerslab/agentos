@@ -2998,9 +2998,28 @@ describe('AnthropicProvider', () => {
         },
       })));
 
-      await expect(provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal }))
-        .rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+      const error = await provider.generateCompletion('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal })
+        .catch((e: unknown) => e);
+      // The answer had come whole, so it is billed: the error carries what it used.
+      expect(error).toMatchObject({ code: 'REQUEST_ABORTED', details: { usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } } });
+      expect(error).not.toHaveProperty('details.usage.completionTokensEstimated');
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('adds nothing to a streamed answer that has ended when the caller aborts after it', async () => {
+      const caller = new AbortController();
+      fetchMock.mockResolvedValueOnce(new Response(createSseStream(sseEventsFromMessage(makeAnthropicResponse()))));
+
+      const finals = [];
+      for await (const chunk of provider.generateCompletionStream('claude-sonnet-4-20250514', [{ role: 'user', content: 'Hi' }], { abortSignal: caller.signal })) {
+        if (!chunk.isFinal) continue;
+        finals.push(chunk);
+        caller.abort();
+      }
+
+      expect(finals).toHaveLength(1);
+      expect(finals[0]).toMatchObject({ choices: [{ finishReason: 'stop' }], usage: { promptTokens: 10, completionTokens: 5 } });
+      expect(finals[0].error).toBeUndefined();
     });
 
     it('reports a request timeout when the body stalls for streamIdleTimeoutMs', async () => {

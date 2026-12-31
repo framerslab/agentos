@@ -28,19 +28,23 @@ function cancel(reader: WebReader): void {
   void reader.cancel().catch(() => undefined);
 }
 
-/** Consume only bytes after the answer. Neither a stall nor a failed read can change it. */
+/**
+ * Take in what follows the answer, for `ms` at most, so that the connection can carry the next request. Neither a
+ * stall nor a failed read there concerns the answer.
+ */
 async function drain(reader: WebReader, ms = 3000): Promise<void> {
+  const deadline = performance.now() + ms;
+  // The timer ends a read that waits, the clock a body that never stops coming.
   const timer = setTimeout(() => cancel(reader), ms);
   timer.unref?.();
   try {
-    while (!(await reader.read()).done) {
-      // Discard the tail without decoding more events.
-    }
-    reader.releaseLock();
+    while (!(await reader.read()).done && performance.now() < deadline);
   } catch {
     // The connection is gone.
   } finally {
     clearTimeout(timer);
+    cancel(reader);
+    reader.releaseLock();
   }
 }
 
@@ -74,14 +78,14 @@ async function* webChunks(reader: WebReader, { idle, signal, answerComplete, dra
       if (signal?.aborted) return;
       if (result.done) {
         open = false;
-        reader.releaseLock();
         return;
       }
       yield result.value;
     }
   } finally {
     signal?.removeEventListener('abort', abort);
-    if (open && !signal?.aborted) {
+    if (!open) reader.releaseLock();
+    else if (!signal?.aborted) {
       if (answerComplete?.()) void drain(reader, drainTimeoutMs);
       else abort();
     }
