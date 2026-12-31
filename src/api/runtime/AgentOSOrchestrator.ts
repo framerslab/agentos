@@ -41,7 +41,7 @@ import {
 } from '../../cognition/substrate/IGMI';
 import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
 import { ConversationContext } from '../../core/conversation/ConversationContext';
-import { conversationFor } from '../../core/conversation/conversationOwner.js';
+import { conversationFor, namedUser } from '../../core/conversation/conversationOwner.js';
 // IToolOrchestrator — referenced via AgentOSOrchestratorDependencies
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
@@ -480,27 +480,29 @@ export class AgentOSOrchestrator {
   /** Sends workflow progress to the open streams of its conversation. */
   public async broadcastWorkflowUpdate(update: WorkflowProgressUpdate): Promise<void> {
     const { workflowId, definitionId, conversationId, status } = update.workflow;
-    await this.broadcastToConversation(conversationId, AgentOSResponseChunkType.WORKFLOW_UPDATE, {
+    await this.broadcastToConversation(conversationId, update.workflow.createdByUserId, AgentOSResponseChunkType.WORKFLOW_UPDATE, {
       workflow: update,
       metadata: { workflowId, definitionId, conversationId, status },
     });
   }
 
   /** Sends seat progress without ending the chat turn. */
-  public async broadcastAgencyUpdate(agency: AgentOSAgencyUpdateChunk['agency']): Promise<void> {
-    await this.broadcastToConversation(agency.conversationId, AgentOSResponseChunkType.AGENCY_UPDATE, { agency });
+  public async broadcastAgencyUpdate(agency: AgentOSAgencyUpdateChunk['agency'], userId?: string): Promise<void> {
+    await this.broadcastToConversation(agency.conversationId, userId, AgentOSResponseChunkType.AGENCY_UPDATE, { agency });
   }
 
+  /** Only the named owner can receive progress, even when several people share a chat. */
   private async broadcastToConversation(
     conversationId: string | undefined,
+    userId: string | undefined,
     type: AgentOSResponseChunkType.WORKFLOW_UPDATE | AgentOSResponseChunkType.AGENCY_UPDATE,
     data: { workflow: WorkflowProgressUpdate; metadata: Record<string, unknown> } | { agency: AgentOSAgencyUpdateChunk['agency'] }
   ): Promise<void> {
     this.ensureInitialized();
-    if (!conversationId) return;
+    if (!conversationId || !namedUser(userId)) return;
     const targets: Array<{ streamId: StreamId; context: ActiveStreamContext }> = [];
     for (const [streamId, context] of this.activeStreamContexts.entries()) {
-      if (context.conversationId === conversationId) targets.push({ streamId, context });
+      if (context.conversationId === conversationId && context.userId === userId) targets.push({ streamId, context });
     }
 
     await Promise.allSettled(
@@ -554,10 +556,15 @@ export class AgentOSOrchestrator {
    * @public
    * @async
    * @param {AgentOSInput} input - The comprehensive input for the current turn.
+   * @param onPrepared - Starts any workflow requested with this turn after preparation succeeds.
    * @returns {Promise<StreamId>} The ID of the stream to which responses will be pushed.
    * @throws {GMIError} If critical initialization or setup fails.
    */
-  public async orchestrateTurn(input: AgentOSInput, guards: AgentOSOrchestratorGuards = {}): Promise<StreamId> {
+  public async orchestrateTurn(
+    input: AgentOSInput,
+    guards: AgentOSOrchestratorGuards = {},
+    onPrepared?: () => Promise<void>,
+  ): Promise<StreamId> {
     this.ensureInitialized();
     const agentOSStreamId = await this.dependencies.streamingManager.createStream();
     try {
@@ -590,6 +597,7 @@ export class AgentOSOrchestrator {
       guards.spendAttempt,
       guards.emitGuardrailMemory,
       guards.premiseCoordinator,
+      onPrepared,
     );
 
     const promise = rootSpan ? runWithSpanContext(rootSpan, run) : run();
@@ -850,6 +858,7 @@ export class AgentOSOrchestrator {
     spendAttempt?: number,
     emitGuardrailMemory?: boolean,
     premiseCoordinator?: PremiseTurnCoordinator,
+    onPrepared?: () => Promise<void>,
   ): Promise<void> {
     const turnStartedAt = Date.now();
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
@@ -947,6 +956,8 @@ export class AgentOSOrchestrator {
         };
       }
 
+      // Preparation registers the stream and checks the tenant and the turn plan.
+      if (onPrepared) await onPrepared();
       let currentToolCallIteration = 0;
       let continueProcessing = true;
       let lastGMIOutput: GMIOutput | undefined; // To store the result from handleToolResult or final processTurnStream result

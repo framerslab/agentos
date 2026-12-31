@@ -13,7 +13,7 @@
  * A seat represents a role filled by a specific GMI instance.
  */
 export interface AgencySeatState {
-  /** Unique role identifier within the agency */
+  /** Role this seat serves */
   roleId: string;
   /** GMI instance currently filling this seat */
   gmiInstanceId: string;
@@ -151,7 +151,7 @@ export interface AgencySession {
   createdAt: string;
   /** ISO timestamp of last update */
   updatedAt: string;
-  /** GMI seats keyed by role ID */
+  /** GMI seats keyed by task ID for workflows and role ID for launched teams */
   seats: Record<string, AgencySeatState>;
   /** Custom metadata */
   metadata?: Record<string, unknown>;

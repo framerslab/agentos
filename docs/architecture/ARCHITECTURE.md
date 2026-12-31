@@ -779,13 +779,17 @@ graph TD
     Review -->|Approved| End[End]
 ```
 
-Each GMI step runs in its own session. A human step stays `blocked` until the host answers with `applyWorkflowTaskUpdates()`. The host supplies the task ID, the status (`completed` or `failed`) and the person's output or error.
+The engine marks steps `ready` automatically. Hosts no longer send `ready` updates. A human step stays `blocked` until the host answers with `applyWorkflowTaskUpdates()`. The host supplies the task ID, the status (`completed` or `failed`) and the person's output or error. If the host ends a running step, the runtime stops that call and keeps the host's result.
+
+Each GMI step gets a temporary session under the reserved `workflow:` prefix. It neither reads nor writes the conversation's history or memory. It can search shared documents, and the output guards see those sources. The workflow records the reply only after the guards accept it. Workflow agency seats use task IDs as keys, so two steps can share a role and keep separate previews.
 
 The runtime starts a waiting step when all its dependencies have completed or the host has skipped them. A GMI step receives the workflow's `context` and its direct dependencies' outputs after its instructions. If a step fails, the engine skips every step that depends on it, directly or indirectly. Each skipped step names the failed step in `metadata.skippedBecause`. Independent steps continue.
 
 When only blocked steps and their dependents remain, the workflow is `awaiting_input`. Once all steps have ended, the workflow is `errored` if any step failed and `completed` otherwise. A workflow with no steps completes immediately.
 
-Open streams for the conversation receive `WORKFLOW_UPDATE` chunks until the chat reply ends. Read later progress with `getWorkflow(workflowId)` or `getWorkflowProgress(workflowId)`.
+A request's `workflowRequest` starts once the chat turn passes validation and its stream is registered. Only open streams for the workflow's named user and conversation receive `WORKFLOW_UPDATE` and `AGENCY_UPDATE` chunks. Each batch of changes sends one workflow snapshot. Read progress after the chat reply with `getWorkflow(workflowId)` or `getWorkflowProgress(workflowId)`.
+
+Shutdown returns interrupted steps to `ready` alongside queued steps. A persistent workflow store keeps the workflow `running`. Restarting the runtime does not resume it automatically.
 
 Workflow definitions live in `orchestration/workflows/` with these key types:
 - [`WorkflowDefinition`](https://github.com/framerslab/agentos/blob/master/src/orchestration/workflows/WorkflowTypes.ts) -- The declarative task graph

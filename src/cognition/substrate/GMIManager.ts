@@ -823,6 +823,9 @@ export class GMIManager {
    * @throws {GMIError} `PERMISSION_DENIED`, naming neither user.
    */
   public async assertSessionAccess(userId: string, sessionId: string, conversationId?: string): Promise<void> {
+    if (sessionId?.startsWith('workflow:')) {
+      throw new GMIManagerError('Workflow sessions are reserved for steps.', GMIErrorCode.PERMISSION_DENIED);
+    }
     this.assertGMIServes(this.liveGMIOf(sessionId), userId);
     await this.conversationManager.assertSessionOwner(sessionId, userId);
     // Session ids and conversation ids are not compared with each other: a host may number each on its own.
@@ -1129,6 +1132,21 @@ export class GMIManager {
    * @throws {GMIError} `GMI_INITIALIZATION_ERROR` when the GMI does not initialize.
    */
   public async createAgencySeat(spec: AgencySeatSpec): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
+    return this.createSeat(spec);
+  }
+
+  /** The same bound applies to the workflow calls that own a seat. */
+  public get shutdownTimeoutMs(): number {
+    return this.config.shutdownTimeoutMs;
+  }
+
+  /** A step owns its GMI until release. It never opens a chat or claims its session in storage. */
+  public createWorkflowSeat(userId: string, seatSessionId: string, personaId: string, agency: GMIAgencyContextOptions) {
+    return this.createSeat({ userId, seatSessionId, persona: { personaId }, toolView: (base) => base }, agency);
+  }
+
+  /** Tracks both kinds of seat through initialization so shutdown waits for their builds. */
+  private async createSeat(spec: AgencySeatSpec, workflow?: GMIAgencyContextOptions) {
     this.ensureInitialized();
     // shutdown() waits for this build to settle, as it waits for a session's; a GMI the build makes once shutdown has
     // begun is shut down instead of registered.
@@ -1138,20 +1156,45 @@ export class GMIManager {
     });
     this.creationsInFlight.add(inFlight);
     try {
-      return await this.buildAgencySeat(spec);
+      return await this.buildAgencySeat(spec, workflow);
     } finally {
       this.creationsInFlight.delete(inFlight);
       settle();
     }
   }
 
-  /** The work of {@link GMIManager.createAgencySeat}. */
-  private async buildAgencySeat(spec: AgencySeatSpec): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
+  /** A step can search shared sources. A search without a user excludes filed conversation turns. */
+  private workflowSources(base: IRetrievalAugmentor): IRetrievalAugmentor {
+    /** Only the host manages the source and its documents. */
+    const readOnly = async (): Promise<never> => {
+      throw new GMIManagerError('Workflow sources are read-only.', GMIErrorCode.METHOD_NOT_SUPPORTED);
+    };
+    return {
+      augmenterId: base.augmenterId,
+      retrieveContext: (query, options) => base.retrieveContext(query, { ...options, forUserId: undefined }),
+      checkHealth: () => base.checkHealth(),
+      embedTexts: (texts) => base.embedTexts(texts),
+      initialize: readOnly,
+      shutdown: readOnly,
+      ingestDocuments: readOnly,
+      deleteDocuments: readOnly,
+      updateDocuments: readOnly,
+    };
+  }
+
+  /** Builds a seat with private working memory and registers it only after initialization succeeds. */
+  private async buildAgencySeat(spec: AgencySeatSpec, workflow?: GMIAgencyContextOptions): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
     const taken = (): GMIManagerError =>
       new GMIManagerError(`Session '${spec.seatSessionId}' already has a GMI; a seat runs in a session of its own.`, GMIErrorCode.INVALID_STATE, { sessionId: spec.seatSessionId });
     if (this.gmiSessionMap.has(spec.seatSessionId)) throw taken();
-    const persona = await this.agencySeatPersona(spec);
-    const promptEngine = await this.agencySeatPromptEngine();
+    const registryPersona = await this.agencySeatPersona(spec);
+    let { persona } = this.resolvePersonaWithAgencyOverlay(registryPersona, workflow);
+    const memory = persona.memoryConfig;
+    if (workflow && memory?.ragConfig) {
+      // Disable turn filing on the step's copy before the GMI can summarize an unjudged reply.
+      persona = { ...persona, memoryConfig: { ...memory, ragConfig: { ...memory.ragConfig, ingestionTriggers: undefined } } };
+    }
+    const promptEngine = workflow ? this.promptEngine : await this.agencySeatPromptEngine();
     const gmiInstanceId = `gmi-instance-${uuidv4()}`;
     const utilityAI = new StatisticalUtilityAI(`agency-seat-utility-${gmiInstanceId}`);
     await utilityAI.initialize({ utilityId: `agency-seat-utility-${gmiInstanceId}` });
@@ -1161,6 +1204,7 @@ export class GMIManager {
       llmProviderManager: spec.providerManager ? spec.providerManager(this.llmProviderManager) : this.llmProviderManager,
       utilityAI,
       toolOrchestrator: spec.toolView(this.toolOrchestrator),
+      ...(workflow && this.retrievalAugmentor ? { retrievalAugmentor: this.workflowSources(this.retrievalAugmentor) } : {}),
       // The runtime's model and provider as one pair: the GMI reads the persona's own pair above them, and a persona
       // that names a provider and no model runs on that provider's default model, never on this pair's model.
       defaultLlmProviderId: this.config.defaultGMIBaseConfigDefaults?.defaultLlmProviderId,
@@ -1172,7 +1216,7 @@ export class GMIManager {
       shutdownTimeoutMs: this.config.shutdownTimeoutMs,
       ...(spec.maxToolLoopIterations !== undefined ? { maxToolLoopIterations: spec.maxToolLoopIterations } : {}),
       // A workflow seat's source: with a learning layer, the seat's turns have no learner.
-      ...(await this.assembleLearning(persona, { gmiInstanceId, sessionId: spec.seatSessionId, userId: spec.userId }, { registryPersona: persona, workflowSeat: true })),
+      ...(await this.assembleLearning(persona, { gmiInstanceId, sessionId: spec.seatSessionId, userId: spec.userId }, { registryPersona, workflowSeat: true })),
     };
     const gmi = new GMI(gmiInstanceId);
     try {

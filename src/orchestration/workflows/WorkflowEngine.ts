@@ -194,9 +194,16 @@ export class WorkflowEngine implements IWorkflowEngine {
   }
 
   /** Serializes changes to the same workflow, including the steps each change makes ready. */
-  private async serialize<T>(workflowId: string, write: () => Promise<T>): Promise<T> {
+  private async serialize<T>(workflowId: string, write: (events: WorkflowEvent[]) => Promise<T>): Promise<T> {
     const previous = this.writes.get(workflowId) ?? Promise.resolve();
-    const next = previous.then(write, write);
+    /** Publish the steps and the status they led to as one change. */
+    const run = async (): Promise<T> => {
+      const events: WorkflowEvent[] = [];
+      const result = await write(events);
+      if (events.length) await this.recordEvents(events);
+      return result;
+    };
+    const next = previous.then(run, run);
     this.writes.set(workflowId, next);
     try {
       return await next;
@@ -221,7 +228,10 @@ export class WorkflowEngine implements IWorkflowEngine {
       }
       this.active.set(workflowId, registered.definition);
       try {
-        return await this.createWorkflow(workflowId, registered.definition, options);
+        const events: WorkflowEvent[] = [];
+        const started = await this.createWorkflow(workflowId, registered.definition, options, events);
+        await this.recordEvents(events);
+        return started;
       } catch (error) {
         this.active.delete(workflowId);
         throw error;
@@ -233,6 +243,7 @@ export class WorkflowEngine implements IWorkflowEngine {
     workflowId: string,
     definition: WorkflowDefinition,
     options: StartWorkflowOptions,
+    events: WorkflowEvent[],
   ): Promise<WorkflowInstance> {
     const nowIso = new Date().toISOString();
     const conversationId =
@@ -279,16 +290,15 @@ export class WorkflowEngine implements IWorkflowEngine {
     };
 
     const started = cloneInstance(runningInstance);
-    const events = [createdEvent];
+    events.push(createdEvent);
     for (const [taskId, task] of Object.entries(started.tasks)) {
       if (task.status === WorkflowTaskStatus.READY) {
         events.push(taskStatusEvent(started, { taskId, status: task.status }, nowIso));
       }
     }
-    await this.recordEvents(events);
     this.logger.info('Workflow started', { workflowId });
     if (!definition.tasks.length) {
-      const completed = await this.writeStatus(workflowId, WorkflowStatus.COMPLETED);
+      const completed = await this.writeStatus(workflowId, WorkflowStatus.COMPLETED, events);
       if (!completed) throw new Error(`Workflow '${workflowId}' was not found.`);
       return completed;
     }
@@ -306,10 +316,14 @@ export class WorkflowEngine implements IWorkflowEngine {
     status: WorkflowStatus,
   ): Promise<WorkflowInstance | null> {
     this.ensureInitialized();
-    return this.serialize(workflowId, () => this.writeStatus(workflowId, status));
+    return this.serialize(workflowId, async (events) => {
+      const current = await this.getWorkflow(workflowId);
+      if (!current || isTerminal(current.status)) return current;
+      return this.writeStatus(workflowId, status, events);
+    });
   }
 
-  private async writeStatus(workflowId: string, status: WorkflowStatus): Promise<WorkflowInstance | null> {
+  private async writeStatus(workflowId: string, status: WorkflowStatus, events: WorkflowEvent[]): Promise<WorkflowInstance | null> {
     const nowIso = new Date().toISOString();
     const updated = await this.store.updateInstance(workflowId, {
       status,
@@ -334,7 +348,7 @@ export class WorkflowEngine implements IWorkflowEngine {
       type: 'workflow_status_changed',
       payload: { status },
     };
-    await this.recordEvents([event]);
+    events.push(event);
     this.logger.debug?.('Workflow status updated', { workflowId, status });
     return cloneInstance(updated);
   }
@@ -344,17 +358,88 @@ export class WorkflowEngine implements IWorkflowEngine {
     updates: WorkflowTaskUpdate[],
   ): Promise<WorkflowInstance | null> {
     this.ensureInitialized();
-    return this.serialize(workflowId, async () => {
-      const updated = updates.length
-        ? await this.writeTaskUpdates(workflowId, updates)
-        : await this.getWorkflow(workflowId);
-      return updated ? this.advance(updated) : null;
+    return this.serialize(workflowId, async (events) => {
+      const current = await this.getWorkflow(workflowId);
+      if (!current || isTerminal(current.status)) return current;
+      // A host can send several changes to one task in the same batch.
+      const accepted: WorkflowTaskUpdate[] = [];
+      for (const update of updates) {
+        const task = ownValue(current.tasks, update.taskId);
+        if (update.status === WorkflowTaskStatus.READY && task?.status !== WorkflowTaskStatus.PENDING) continue;
+        if (task && update.status) task.status = update.status;
+        accepted.push(update);
+      }
+      if (updates.length && !accepted.length) return current;
+      const updated = accepted.length ? await this.writeHostUpdates(workflowId, accepted, events) : current;
+      return updated ? this.advance(updated, events) : null;
     });
+  }
+
+  /**
+   * A runner claims a ready step, then reports only while it still owns the call.
+   * Check inside the write queue so a host that ended it first keeps its answer and seat.
+   * @internal
+   */
+  public async applyExecutorUpdate(
+    workflowId: string,
+    update: WorkflowTaskUpdate,
+    expected: WorkflowTaskStatus.READY | WorkflowTaskStatus.IN_PROGRESS,
+    signal: AbortSignal,
+    seat?: () => WorkflowInstance['agencyState'],
+  ): Promise<WorkflowInstance | null> {
+    this.ensureInitialized();
+    return this.serialize(workflowId, async (events) => {
+      const current = await this.getWorkflow(workflowId);
+      if (!current || isTerminal(current.status) || signal.aborted) return null;
+      const task = ownValue(current.tasks, update.taskId);
+      if (task?.status !== expected || update.status === WorkflowTaskStatus.READY) return null;
+      const change = update.metadata ? { ...update, metadata: { ...task.metadata, ...update.metadata } } : update;
+      let updated = change.status ? await this.writeTaskUpdates(workflowId, [change], events) : current;
+      if (!updated) return null;
+      const agency = seat?.();
+      if (agency) updated = await this.writeAgencyState(workflowId, agency);
+      return updated && change.status ? this.advance(updated, events) : updated;
+    });
+  }
+
+  /**
+   * Return only calls still in flight at shutdown. No new work is scheduled.
+   * @internal
+   */
+  public async interruptTasks(workflowId: string, ids: string[]): Promise<void> {
+    await this.serialize(workflowId, async (events) => {
+      const current = await this.getWorkflow(workflowId);
+      if (!current || isTerminal(current.status)) return;
+      const interrupted = ids.filter((id) => ownValue(current.tasks, id)?.status === WorkflowTaskStatus.IN_PROGRESS);
+      if (interrupted.length) {
+        await this.writeHostUpdates(workflowId, interrupted.map((taskId) => ({ taskId, status: WorkflowTaskStatus.READY })), events);
+      }
+    });
+  }
+
+  /** A call ended by the host or shutdown will never supply another seat snapshot. */
+  private async writeHostUpdates(
+    workflowId: string,
+    updates: WorkflowTaskUpdate[],
+    events: WorkflowEvent[],
+  ): Promise<WorkflowInstance | null> {
+    const updated = await this.writeTaskUpdates(workflowId, updates, events);
+    const agency = updated?.agencyState;
+    if (!agency) return updated;
+    let changed = false;
+    for (const { taskId, status } of updates) {
+      const seat = ownValue(agency.seats, taskId);
+      if (seat?.metadata?.status !== 'running' || !status || status === WorkflowTaskStatus.IN_PROGRESS) continue;
+      seat.metadata.status = status;
+      changed = true;
+    }
+    return changed ? this.writeAgencyState(workflowId, agency) : updated;
   }
 
   private async writeTaskUpdates(
     workflowId: string,
     updates: WorkflowTaskUpdate[],
+    events: WorkflowEvent[],
   ): Promise<WorkflowInstance | null> {
     const nowIso = new Date().toISOString();
     const updated = await this.store.updateTasks(workflowId, updates);
@@ -362,7 +447,6 @@ export class WorkflowEngine implements IWorkflowEngine {
       return null;
     }
 
-    const events: WorkflowEvent[] = [];
     for (const update of updates) {
       if (update.status) events.push(taskStatusEvent(updated, update, nowIso));
       if (update.output !== undefined) {
@@ -389,15 +473,12 @@ export class WorkflowEngine implements IWorkflowEngine {
       }
     }
 
-    if (events.length > 0) {
-      await this.recordEvents(events);
-    }
     this.logger.debug?.('Workflow tasks updated', { workflowId, updatesCount: updates.length });
     return cloneInstance(updated);
   }
 
   /** Propagates failures and makes steps ready before deciding whether the workflow can still run. */
-  private async advance(instance: WorkflowInstance): Promise<WorkflowInstance | null> {
+  private async advance(instance: WorkflowInstance, events: WorkflowEvent[]): Promise<WorkflowInstance | null> {
     if (isTerminal(instance.status)) return instance;
     const { workflowId, definitionId } = instance;
     const definition = this.definitionOf(workflowId, definitionId);
@@ -441,7 +522,7 @@ export class WorkflowEngine implements IWorkflowEngine {
       }
     } while (changes.length !== previousCount);
 
-    const current = changes.length ? await this.writeTaskUpdates(workflowId, changes) : instance;
+    const current = changes.length ? await this.writeTaskUpdates(workflowId, changes, events) : instance;
     if (!current) return null;
     const statuses = Object.values(current.tasks).map((task) => task.status);
     let status = WorkflowStatus.RUNNING;
@@ -456,7 +537,7 @@ export class WorkflowEngine implements IWorkflowEngine {
     ) {
       status = WorkflowStatus.AWAITING_INPUT;
     }
-    return status === current.status ? current : this.writeStatus(workflowId, status);
+    return status === current.status ? current : this.writeStatus(workflowId, status, events);
   }
 
   public async updateWorkflowAgencyState(
@@ -464,6 +545,18 @@ export class WorkflowEngine implements IWorkflowEngine {
     agencyState: WorkflowInstance['agencyState'],
   ): Promise<WorkflowInstance | null> {
     this.ensureInitialized();
+    return this.serialize(workflowId, async () => {
+      const current = await this.getWorkflow(workflowId);
+      if (!current || isTerminal(current.status)) return current;
+      return this.writeAgencyState(workflowId, agencyState);
+    });
+  }
+
+  /** Saves the agency alongside the task change that owns it. */
+  private async writeAgencyState(
+    workflowId: string,
+    agencyState: WorkflowInstance['agencyState'],
+  ): Promise<WorkflowInstance | null> {
     const nowIso = new Date().toISOString();
     const updated = await this.store.updateInstance(workflowId, {
       agencyState,
@@ -486,6 +579,13 @@ export class WorkflowEngine implements IWorkflowEngine {
     for (const event of events) {
       this.emitter.emit('event', event);
     }
+    for (const id of new Set(events.map((event) => event.workflowId))) this.emitter.emit('progress', id);
+  }
+
+  /** Listens once per stored batch. Returns the function that stops listening. */
+  public onProgress(listener: (workflowId: string) => void): () => void {
+    this.emitter.on('progress', listener);
+    return () => this.emitter.off('progress', listener);
   }
 
   public async listWorkflows(options?: WorkflowQueryOptions): Promise<WorkflowInstance[]> {

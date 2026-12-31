@@ -409,7 +409,7 @@ The result of an external tool call, emitted when the host returns it (`handleTo
 | `AGENCY_UPDATE`    | No (`isFinal: false`). Seat progress never ends the chat turn.                                                                                                      |
 | `PROVENANCE_EVENT` | Defined in `AgentOSResponseChunkType`; the runtime does not emit it.                                                                                                |
 
-The runtime checks each GMI workflow step's text as a `FINAL_RESPONSE` before it saves the step's output or sends a preview. A guardrail error marks the step `failed`. The progress updates themselves never reach `evaluateOutput`.
+The runtime checks each GMI workflow step's text and retrieved sources as a `FINAL_RESPONSE` before it saves the step's output or sends a preview. A block always marks the step `failed`, even when the guard supplies replacement text. A guard that throws fails the step only when it fails closed (`failClosed: true`). The progress updates themselves never reach `evaluateOutput`.
 
 ### The isFinal flag
 

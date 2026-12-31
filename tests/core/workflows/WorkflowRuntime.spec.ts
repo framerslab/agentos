@@ -68,7 +68,7 @@ const buildRuntime = (options: RuntimeOptions = {}) => {
   const workflowEngine = {
     definitionOf: vi.fn().mockReturnValue(definition),
     getWorkflow: vi.fn().mockResolvedValue(instance),
-    applyTaskUpdates: applyTaskUpdatesMock,
+    applyExecutorUpdate: applyTaskUpdatesMock,
     updateWorkflowAgencyState,
     onEvent: vi.fn(),
     offEvent: vi.fn(),
@@ -164,9 +164,7 @@ describe('WorkflowRuntime', () => {
     expect(request.toolCallRequest.name).toBe('lookupTool');
     expect(request.toolCallRequest.arguments).toEqual({ query: 'hello' });
 
-    const statuses = applyTaskUpdatesMock.mock.calls.flatMap(([, updates]) =>
-      updates.map((update: any) => update.status),
-    );
+    const statuses = applyTaskUpdatesMock.mock.calls.map(([, update]) => update.status);
     expect(statuses).toContain(WorkflowTaskStatus.COMPLETED);
   });
 
@@ -210,9 +208,9 @@ describe('WorkflowRuntime', () => {
     );
 
     expect(executor).toHaveBeenCalled();
-    const updates = applyTaskUpdatesMock.mock.calls.at(-1)?.[1];
-    expect(updates?.[0]?.status).toBe(WorkflowTaskStatus.COMPLETED);
-    expect(updates?.[0]?.output).toEqual({ value: 'done' });
+    const update = applyTaskUpdatesMock.mock.calls.at(-1)?.[1];
+    expect(update?.status).toBe(WorkflowTaskStatus.COMPLETED);
+    expect(update?.output).toEqual({ value: 'done' });
   });
 });
 

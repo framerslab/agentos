@@ -546,15 +546,16 @@ describe('Workflow progress in the in-memory store', () => {
     ],
   };
 
-  async function startEngine() {
+  async function startEngine(store: IWorkflowStore = new InMemoryWorkflowStore()) {
     const engine = new WorkflowEngine();
-    await engine.initialize({}, { store: new InMemoryWorkflowStore() });
+    await engine.initialize({}, { store });
     await engine.registerWorkflowDescriptor({ definition });
     return engine;
   }
 
   it('announces a waiting step once when both dependencies finish together', async () => {
-    const engine = await startEngine();
+    // Both writes see the live task map until the engine takes its snapshot.
+    const engine = await startEngine(createMockStore());
     const ready: string[] = [];
     engine.onEvent((event) => {
       if (event.type === 'task_status_changed' && event.payload?.status === 'ready') ready.push(event.taskId!);
@@ -565,6 +566,30 @@ describe('Workflow progress in the in-memory store', () => {
       engine.applyTaskUpdates(workflowId, [{ taskId, status: WorkflowTaskStatus.COMPLETED }])
     ));
     expect(ready).toEqual(['read', 'check', 'write']);
+  });
+
+  it('ignores late results and leaves a closed workflow and its events intact', async () => {
+    const store = new InMemoryWorkflowStore();
+    const engine = await startEngine(store);
+    const { workflowId } = await engine.startWorkflow({ definition, input });
+    const complete = { taskId: 'read', status: WorkflowTaskStatus.COMPLETED, output: 'host' };
+    const host = await engine.applyTaskUpdates(workflowId, [
+      complete, { taskId: 'read', status: WorkflowTaskStatus.READY },
+    ]);
+    expect(host?.tasks.read).toMatchObject({ status: 'completed', output: 'host' });
+    const write = vi.spyOn(store, 'updateTasks');
+    const change = vi.spyOn(store, 'updateInstance');
+    const events = vi.spyOn(store, 'appendEvents');
+    await engine.applyExecutorUpdate(workflowId, { ...complete, output: 'late' }, WorkflowTaskStatus.IN_PROGRESS, new AbortController().signal);
+    expect(await engine.getWorkflow(workflowId)).toEqual(host);
+    const closed = await engine.updateWorkflowStatus(workflowId, WorkflowStatus.CANCELLED);
+    await engine.updateWorkflowStatus(workflowId, WorkflowStatus.RUNNING);
+    await engine.applyTaskUpdates(workflowId, [{ ...complete, output: 'later' }]);
+    await engine.updateWorkflowAgencyState(workflowId, { agencyId: 'later', seats: {} });
+    expect(await engine.getWorkflow(workflowId)).toEqual(closed);
+    expect(write).not.toHaveBeenCalled();
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(events).toHaveBeenCalledTimes(1);
   });
 
   it('leaves the first workflow intact when its id is reused during or after the run', async () => {

@@ -18,6 +18,7 @@
  */
 
 import type { ILogger } from '../../core/logging/ILogger';
+import { listedErrorFields } from '../../core/logging/events';
 import type { IToolOrchestrator } from '../../core/tools/IToolOrchestrator';
 import type {
   ExtensionManager,
@@ -31,14 +32,10 @@ import type { AgentOSOrchestrator } from './AgentOSOrchestrator';
 import type { GMIManager } from '../../cognition/substrate/GMIManager';
 
 import { WorkflowEngine } from '../../orchestration/workflows/WorkflowEngine';
-import type {
-  WorkflowEngineConfig,
-  WorkflowEngineEventListener,
-} from '../../orchestration/workflows/IWorkflowEngine';
+import type { WorkflowEngineConfig } from '../../orchestration/workflows/IWorkflowEngine';
 import type {
   WorkflowDefinition,
   WorkflowDescriptorPayload,
-  WorkflowEvent,
   WorkflowInstance,
   WorkflowProgressUpdate,
   WorkflowStatus,
@@ -98,7 +95,7 @@ export class WorkflowFacade {
   private workflowStore!: IWorkflowStore;
   private workflowRuntime?: WorkflowRuntime;
   private agencyRegistry?: AgencyRegistry;
-  private workflowEngineListener?: WorkflowEngineEventListener;
+  private stopProgress?: () => void;
   private workflowExtensionListener?: ExtensionEventListener;
 
   private runtimeDeps?: WorkflowFacadeRuntimeDependencies;
@@ -159,10 +156,7 @@ export class WorkflowFacade {
     };
     this.deps.extensionManager.on(this.workflowExtensionListener);
 
-    this.workflowEngineListener = async (event: WorkflowEvent) => {
-      await this.handleWorkflowEngineEvent(event);
-    };
-    this.workflowEngine.onEvent(this.workflowEngineListener);
+    this.stopProgress = this.workflowEngine.onProgress((id) => { void this.emitWorkflowUpdate(id); });
   }
 
   /**
@@ -219,8 +213,8 @@ export class WorkflowFacade {
       workflowEngine: this.workflowEngine,
       gmiManager,
       stepGuardrails: this.deps.stepGuardrails,
-      onAgencyUpdate: async (agency) => {
-        await this.runtimeDeps?.orchestrator?.broadcastAgencyUpdate(agency);
+      onAgencyUpdate: async (agency, userId) => {
+        await this.runtimeDeps?.orchestrator?.broadcastAgencyUpdate(agency, userId);
       },
       toolOrchestrator,
       extensionManager: this.deps.extensionManager,
@@ -239,10 +233,8 @@ export class WorkflowFacade {
    * engine, agency registry.
    */
   public async shutdown(): Promise<void> {
-    if (this.workflowEngineListener && this.workflowEngine) {
-      this.workflowEngine.offEvent(this.workflowEngineListener);
-      this.workflowEngineListener = undefined;
-    }
+    this.stopProgress?.();
+    this.stopProgress = undefined;
     if (this.workflowExtensionListener && this.deps.extensionManager) {
       this.deps.extensionManager.off(this.workflowExtensionListener);
       this.workflowExtensionListener = undefined;
@@ -436,21 +428,6 @@ export class WorkflowFacade {
   }
 
   /**
-   * Handle a workflow engine event by emitting a progress update.
-   */
-  private async handleWorkflowEngineEvent(event: WorkflowEvent): Promise<void> {
-    try {
-      await this.emitWorkflowUpdate(event.workflowId);
-    } catch (error) {
-      this.deps.logger.error('Failed to handle workflow engine event', {
-        workflowId: event.workflowId,
-        eventType: event.type,
-        error,
-      });
-    }
-  }
-
-  /**
    * Emit a workflow progress update via the orchestrator's broadcast channel.
    */
   private async emitWorkflowUpdate(workflowId: string): Promise<void> {
@@ -480,7 +457,7 @@ export class WorkflowFacade {
     } catch (error) {
       this.deps.logger.error('Failed to generate workflow progress update', {
         workflowId,
-        error,
+        ...listedErrorFields(error),
       });
     }
   }
