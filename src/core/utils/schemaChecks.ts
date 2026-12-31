@@ -14,6 +14,7 @@
  */
 import Ajv from 'ajv';
 import type { Options } from 'ajv';
+import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 
 /** One reason a value failed a schema, as Ajv reports it. */
@@ -51,15 +52,21 @@ export function checkValue(check: SchemaCheck, value: unknown): { valid: boolean
   return { valid, value: holder.value };
 }
 
+/** The JSON Schema dialects checked here. Ajv keeps each on a class of its own. */
+export type JsonSchemaDialect = 'draft-07' | '2020-12';
+
 /** Compiles JSON Schemas with Ajv instances of the options given, plus the standard formats of `ajv-formats`. */
 export class SchemaChecks {
-  private ajv: InstanceType<typeof Ajv> | undefined;
+  private ajv: Ajv | Ajv2020 | undefined;
   /** The schemas compiled on the current instance. */
   private compiles = 0;
   private readonly compiled = new WeakMap<Record<string, any>, SchemaCheck>();
 
-  /** @param options - Ajv's options. An instance is made on the first check, and again after every {@link SCHEMAS_PER_INSTANCE} compiles. */
-  constructor(private readonly options: Options) {}
+  /**
+   * @param options - Ajv's options. An instance is made on the first check, and again after every {@link SCHEMAS_PER_INSTANCE} compiles.
+   * @param dialect - The dialect every schema is read as.
+   */
+  constructor(private readonly options: Options, private readonly dialect: JsonSchemaDialect = 'draft-07') {}
 
   /**
    * The check for a schema: compiled on the schema object's first check, then the same check while that object
@@ -75,7 +82,7 @@ export class SchemaChecks {
     const known = isObject ? this.compiled.get(schema) : undefined;
     if (known) return known;
     if (!this.ajv || this.compiles >= SCHEMAS_PER_INSTANCE) {
-      this.ajv = new Ajv(this.options);
+      this.ajv = this.dialect === '2020-12' ? new Ajv2020(this.options) : new Ajv(this.options);
       addFormats(this.ajv);
       this.compiles = 0;
     }
@@ -106,7 +113,7 @@ export class SchemaChecks {
   }
 
   /** Whether Ajv holds a schema under an `$id`. A check lets go of every `$id` its compile registered, so these are Ajv's own. */
-  private static holdsId(ajv: InstanceType<typeof Ajv>, id: unknown): boolean {
+  private static holdsId(ajv: Ajv | Ajv2020, id: unknown): boolean {
     // An `$id` that is a fragment (`#name`) names a place in its schema, never a schema Ajv holds.
     if (typeof id !== 'string' || id === '' || id.startsWith('#')) return false;
     try {

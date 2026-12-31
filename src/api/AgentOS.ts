@@ -2450,7 +2450,9 @@ export class AgentOS implements IAgentOS {
       try {
         const spec: StructuredReplySpec = resolveStructuredReplySpec(orchestratorInput.options.structuredReply, this.config.structuredSchemas);
         structuredSpec = resolveStructuredReply(spec);
-        orchestratorInput.options = { ...orchestratorInput.options, structuredReply: spec };
+        // The turn resolves the spec again: it gets the schema as it read here, which the guardrails' check also uses.
+        const schema = structuredSpec?.zod ?? structuredSpec?.jsonSchema;
+        orchestratorInput.options = { ...orchestratorInput.options, structuredReply: { ...spec, schema } };
       } catch (error) {
         const message = error instanceof StructuredReplyConfigError ? error.message : `The structured reply could not be set up: ${error instanceof Error ? error.message : String(error)}`;
         yield {

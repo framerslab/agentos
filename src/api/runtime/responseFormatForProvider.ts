@@ -29,6 +29,13 @@ import { strictSchemasWithinLimits } from '../../core/llm/providers/model-strict
  */
 export const JSON_MODE_PROVIDERS = new Set(['openai', 'openrouter', 'opper', 'bf16']);
 
+/** The loose JSON mode of a provider that has one, for a schema that only the prompt carries. */
+export function jsonModeForProvider(providerId: string): Record<string, unknown> | undefined {
+  return JSON_MODE_PROVIDERS.has(providerId) || ['gemini', 'ollama', 'mistral', 'xai', 'venice'].includes(providerId)
+    ? { type: 'json_object' }
+    : undefined;
+}
+
 /** Inputs for {@link buildResponseFormatForProvider}. */
 export interface BuildResponseFormatForProviderInputs {
   /** Provider identifier (e.g. `"openai"`, `"anthropic"`, `"openrouter"`). */

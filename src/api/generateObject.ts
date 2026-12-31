@@ -1,8 +1,8 @@
 /**
  * @file generateObject.ts
- * Zod-validated structured output extraction for the AgentOS high-level API.
+ * Schema-validated structured output extraction for the AgentOS high-level API.
  *
- * Forces the LLM to produce JSON matching a caller-supplied Zod schema.  When
+ * Forces the LLM to produce JSON matching a Zod schema or JSON Schema.  When
  * the provider supports native JSON mode (`response_format: { type: 'json_object' }`),
  * it is enabled automatically.  On parse or validation failure, the call is
  * retried with error feedback appended to the conversation so the model can
@@ -18,14 +18,17 @@ import type { GenerateTextOptions, Message, SystemContentBlock, TokenUsage } fro
 import type { AttemptOutcome } from '../core/llm/providers/IProvider.js';
 import { resolveModelOption } from './model.js';
 import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
-import { estimateMaxTokensForZodSchema } from './runtime/schemaTokenEstimate.js';
-import { buildResponseFormatForProvider } from './runtime/responseFormatForProvider.js';
+import { buildSchemaSystemPrompt, storedSchemaOf } from './runtime/objectSchema.js';
+import { estimateMaxTokensForJsonSchema, estimateMaxTokensForZodSchema } from './runtime/schemaTokenEstimate.js';
+import { buildResponseFormatForProvider, jsonModeForProvider } from './runtime/responseFormatForProvider.js';
 import { buildResponseFormat } from '../core/llm/providers/structuredOutputFormat.js';
 import {
   buildSchemaInstructionText,
   dropNullsForOptionalFields,
   extractJson,
-  isZodSchema,
+  notJsonIssue,
+  structuredRepairMessage,
+  type JsonSchemaObject,
   repairEnumCasing,
   repairStringEncodedContainers,
   summarizeBadResponse,
@@ -68,7 +71,7 @@ function isTopLevelArraySchema(schema: ZodType): boolean {
 /**
  * Thrown when structured output generation exhausts its retries or the model refuses.
  *
- * Captures the raw LLM output and any Zod validation issues. Errors from
+ * Captures the raw LLM output and any schema validation issues. Errors from
  * {@link generateObject} also carry the usage accumulated across attempts.
  *
  * @example
@@ -93,6 +96,7 @@ export class ObjectGenerationError extends Error {
    * @param validationErrors - Zod validation issues from the final attempt.
    * @param refusal - The model's refusal message, when the model refused the request.
    * @param usage - Usage summed across the model replies received before the error.
+   * @param issues - What a stored JSON Schema refused in the final reply, one line a problem.
    */
   constructor(
     message: string,
@@ -109,6 +113,8 @@ export class ObjectGenerationError extends Error {
     public readonly refusal?: string,
     /** The combined token usage and any reported cost across attempts. */
     public readonly usage?: TokenUsage,
+    /** What a stored JSON Schema refused in the final reply, one line a problem with its path. */
+    public readonly issues?: string[],
   ) {
     super(message);
     Object.setPrototypeOf(this, ObjectGenerationError.prototype);
@@ -389,10 +395,10 @@ export interface GenerateObjectOptions<T extends ZodType> {
 /**
  * The completed result returned by {@link generateObject}.
  *
- * @typeParam T - The inferred type from the Zod schema, representing the validated object.
+ * @typeParam T - The type inferred from the Zod schema, or `unknown` for a stored JSON Schema.
  */
 export interface GenerateObjectResult<T> {
-  /** The parsed, Zod-validated object matching the provided schema. */
+  /** The parsed value checked against the provided schema. */
   object: T;
 
   /** The raw LLM output text before parsing. */
@@ -425,74 +431,6 @@ export interface GenerateObjectResult<T> {
    */
   fallback?: import('./generateText.js').FallbackSignal;
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-
-/**
- * Builds the system prompt passed to generateText.
- *
- * - String input: concatenates caller prompt with schema instructions and
- *   returns a single string (legacy behavior).
- * - `SystemContentBlock[]` input: preserves caller blocks and their
- *   `cacheBreakpoint` flags, then appends the schema instructions as a
- *   cached block. When `schemaCacheTtl` is omitted, the schema block is
- *   tagged with `_autoCacheFloor: true` so AnthropicProvider evaluates the
- *   conservative per-model prefix floor per leg (accounting for wire tools
- *   and fallback models) without stripping the marker prematurely.
- */
-function buildSchemaSystemPrompt(
-  userSystem: string | SystemContentBlock[] | undefined,
-  jsonSchema: Record<string, unknown>,
-  schemaName?: string,
-  schemaDescription?: string,
-  schemaCacheTtl?: '5m' | '1h',
-): string | SystemContentBlock[] {
-  const schemaText = buildSchemaInstructionText(jsonSchema, schemaName, schemaDescription);
-
-  if (Array.isArray(userSystem)) {
-    return [
-      ...userSystem,
-      {
-        text: schemaText,
-        cacheBreakpoint: true,
-        ...(schemaCacheTtl === undefined ? { _autoCacheFloor: true } : {}),
-        // Per-call-site TTL: schema bytes are stable per site, so sites whose
-        // calls gap past the 5m default (human-paced pipelines) pass '1h' to
-        // keep the entry alive between calls instead of re-writing it.
-        ...(schemaCacheTtl === '1h' ? { cacheTtl: '1h' as const } : {}),
-      },
-    ];
-  }
-
-  // A string (or omitted) system normally takes the legacy joined-string
-  // branch below, which carries no cache marker at all — a schemaCacheTtl
-  // there would be silently ignored. Honor ANY explicit value ('5m' rides
-  // the default-TTL marker; '1h' carries the ttl) by upgrading to the
-  // block emission — opt-in only: callers without schemaCacheTtl keep the
-  // exact legacy string shape.
-  if (schemaCacheTtl !== undefined) {
-    return [
-      ...(userSystem ? [{ text: userSystem }] : []),
-      {
-        text: schemaText,
-        cacheBreakpoint: true,
-        ...(schemaCacheTtl === '1h' ? { cacheTtl: '1h' as const } : {}),
-      },
-    ];
-  }
-
-  const parts: string[] = [];
-  if (userSystem) {
-    parts.push(userSystem);
-    parts.push('');
-  }
-  parts.push(schemaText);
-  return parts.join('\n');
-}
-
 
 // ---------------------------------------------------------------------------
 // Retry feedback truncation
@@ -531,9 +469,12 @@ function escalateForTruncation(current: number): number {
 // Main function
 // ---------------------------------------------------------------------------
 
+/** The options with a stored JSON Schema, or with a schema of either kind. */
+type AnySchemaOptions = Omit<GenerateObjectOptions<ZodType>, 'schema'> & { schema: ZodType | JsonSchemaObject };
+
 /**
  * Generates a structured object by forcing the LLM to produce JSON matching
- * a Zod schema.
+ * a Zod schema or a JSON Schema.
  *
  * Combines schema-aware prompt engineering with optional provider-native JSON
  * mode and automatic retry-with-feedback to reliably extract typed data from
@@ -542,14 +483,14 @@ function escalateForTruncation(current: number): number {
  * @typeParam T - The Zod schema type. The returned `object` field is inferred
  *   as `z.infer<T>`.
  *
- * @param opts - Generation options including the Zod schema, prompt/messages,
+ * @param opts - Generation options including the schema, prompt/messages,
  *   and optional provider/model overrides.
  * @returns A promise resolving to the validated object, raw text, usage, and metadata.
  *
- * @throws {TypeError} Before a provider request if the schema is missing, is not a
- *   Zod schema, or uses Zod 3.
+ * @throws {TypeError} Before a provider request if the schema is missing, is neither
+ *   a Zod 4 schema nor a JSON Schema that compiles, or uses Zod 3.
  * @throws {ObjectGenerationError} When the model refuses or all attempts fail
- *   to produce valid JSON that passes Zod validation.
+ *   to produce valid JSON that passes the schema.
  * @throws {Error} When provider resolution fails (missing API key, unknown provider, etc.).
  *
  * @example
@@ -573,96 +514,50 @@ function escalateForTruncation(current: number): number {
  */
 export async function generateObject<T extends ZodType>(
   opts: GenerateObjectOptions<T>,
-): Promise<GenerateObjectResult<z.infer<T>>> {
-  if (!isZodSchema(opts.schema)) {
-    throw new TypeError('generateObject requires a Zod 4 schema.');
-  }
+): Promise<GenerateObjectResult<z.infer<T>>>;
+/** With a stored JSON Schema, `object` has passed it and is typed `unknown`: narrow it before reading a field. */
+export async function generateObject(opts: AnySchemaOptions): Promise<GenerateObjectResult<unknown>>;
+export async function generateObject(opts: AnySchemaOptions): Promise<GenerateObjectResult<unknown>> {
+  const stored = storedSchemaOf(opts, 'generateObject');
+  const zod = stored ? undefined : (opts.schema as ZodType);
   const maxRetries = opts.maxRetries ?? 2;
 
-  // OpenAI's structured-output mode (both `json_schema` strict and
-  // looser `json_object`) REQUIRES the top-level response to be a JSON
-  // object — bare arrays are rejected at the API level. When the
-  // caller passes a `z.array(...)` schema directly, the model wraps
-  // the response in `{ "<schemaName>": [...] }` (using whatever
-  // `schemaName` we sent as the envelope key), Zod then rejects with
-  // "expected array, received object", retries exhaust, and
-  // ObjectGenerationError surfaces. Instead, transparently wrap the
-  // array in `z.object({ items: <ArraySchema> })` for the request +
-  // validation, then unwrap `result.items` before returning so the
-  // caller sees the array shape they asked for. This keeps the
-  // public API a thin abstraction over OpenAI's actual constraint.
-  const wrapArrayEnvelope = isTopLevelArraySchema(opts.schema);
-  const effectiveSchema = wrapArrayEnvelope
-    ? z.object({ items: opts.schema as unknown as z.ZodArray<z.ZodTypeAny> })
-    : opts.schema;
-  const effectiveSchemaName = wrapArrayEnvelope
-    ? `${opts.schemaName ?? 'response'}Envelope`
-    : opts.schemaName;
+  // JSON mode and OpenAI's strict format answer with an object, so an array is asked for as `{ "items": [...] }` and
+  // unwrapped before it is returned. A stored schema does the same in `storedSchemaOf()`.
+  const wrapArrayEnvelope = zod !== undefined && isTopLevelArraySchema(zod);
+  const effectiveSchema = wrapArrayEnvelope ? z.object({ items: zod }) : zod;
+  const effectiveSchemaName = wrapArrayEnvelope ? `${opts.schemaName ?? 'response'}Envelope` : opts.schemaName;
 
-  // Convert the Zod schema to JSON Schema. Two lowerings of the same schema:
-  // `jsonSchema` is the provider payload (tool input_schema, strict
-  // json_schema, responseSchema) and keeps the keyword set every provider's
-  // structured-output mode accepts; `promptJsonSchema` is the TEXT the model
-  // reads in the system prompt and carries the Zod size checks as well
-  // (`maxLength`, `maxItems`, `maximum`, ...). On the prompt-only path (the
-  // Anthropic models that reject a forced tool_choice) that text is the only
-  // place the model can learn a limit: without it a reply over any `.max()`
-  // failed validation on every attempt, and the caller saw only "Failed to
-  // generate valid structured output" (wilds codegen, 2026-10-03).
-  const jsonSchema = lowerZodToJsonSchema(effectiveSchema);
-  const promptJsonSchema = lowerZodToJsonSchema(effectiveSchema, { sizeConstraints: true });
-
-  const systemPrompt = buildSchemaSystemPrompt(
+  // Two lowerings of a Zod schema. The payload's keeps the keywords every provider's format accepts. The prompt's also
+  // carries the size checks (`maxLength`, `maxItems`, `maximum`): on a call with no format it is the only place the
+  // model can learn a limit from.
+  const jsonSchema = effectiveSchema && lowerZodToJsonSchema(effectiveSchema);
+  const systemPrompt = stored?.system ?? buildSchemaSystemPrompt(
     opts.system,
-    promptJsonSchema,
-    effectiveSchemaName,
-    opts.schemaDescription,
+    buildSchemaInstructionText(
+      lowerZodToJsonSchema(effectiveSchema!, { sizeConstraints: true }),
+      effectiveSchemaName,
+      opts.schemaDescription,
+    ),
     opts.schemaCacheTtl,
   );
 
-  // Provider-native structured-output payload for the PRIMARY provider —
-  // built by the same shared function the fallback legs use, so the
-  // (provider, model, schema) -> payload logic lives exactly once. See
-  // runtime/responseFormatForProvider.ts for the per-provider behavior
-  // (OpenAI strict json_schema gate; Anthropic's JSON output format, forced
-  // tool or prompt-only route; Gemini responseSchema, OpenRouter strict gate,
-  // json_object fallbacks).
   const { providerId, modelId } = resolveModelOption(opts, 'text');
-  let responseFormat = buildResponseFormatForProvider({
-    providerId,
-    modelId,
-    jsonSchema,
-    effectiveSchema,
-    schemaName: effectiveSchemaName,
-  });
-  if (providerId === 'gemini-cli') {
-    // gemini-cli primary: keep emitting the legacy Gemini marker so the
-    // primary path stays byte-stable this pass. GeminiCLIProvider never
-    // reads options.responseFormat (bridge options + text return only), so
-    // the marker is dead weight either way — the per-leg builder reports
-    // `undefined` honestly; remove this carve-out when the provider grows a
-    // responseFormat consumer.
+  // The format of each provider a call goes to, the primary and every fallback. A stored schema may hold keywords a
+  // strict format refuses, so it travels in the prompt alone.
+  const responseFormatBuilder = (providerId: string, modelId: string) =>
+    effectiveSchema && jsonSchema
+      ? buildResponseFormatForProvider({ providerId, modelId, jsonSchema, effectiveSchema, schemaName: effectiveSchemaName })
+      : jsonModeForProvider(providerId);
+  let responseFormat = responseFormatBuilder(providerId, modelId);
+  if (providerId === 'gemini-cli' && effectiveSchema) {
+    // Preserve the legacy marker on a Zod primary. The CLI does not consume it.
     responseFormat = buildResponseFormat({
       provider: providerId,
       schema: effectiveSchema,
       schemaName: effectiveSchemaName ?? 'response',
     });
   }
-  // Per-leg rebuild callback: a fallback hop onto a foreign provider gets a
-  // payload shaped for THAT provider instead of the primary's (which the
-  // leg provider's guard would silently drop, running the leg with zero
-  // provider-side enforcement — the 2026-07-07 gpt-4o-mini freestyle bug).
-  const responseFormatBuilder = (
-    legProviderId: string,
-    legModelId: string,
-  ): Record<string, unknown> | undefined =>
-    buildResponseFormatForProvider({
-      providerId: legProviderId,
-      modelId: legModelId,
-      jsonSchema,
-      effectiveSchema,
-      schemaName: effectiveSchemaName,
-    });
 
   // Build the messages array, accumulating retry feedback as needed.
   const messages: Message[] = [];
@@ -677,6 +572,7 @@ export async function generateObject<T extends ZodType>(
   let totalUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let lastRawText = '';
   let lastValidationError: ZodError | undefined;
+  let lastIssues: string[] | undefined;
 
   // Auto-size the output budget when the caller didn't specify one. Without
   // this, complex nested schemas reliably truncate at the provider default
@@ -690,7 +586,10 @@ export async function generateObject<T extends ZodType>(
   //
   // A GPT-6 model reasons inside the same budget, so the estimate gets room
   // for that on top.
-  let currentMaxTokens = opts.maxTokens ?? openAIReasoningRoom(modelId, estimateMaxTokensForZodSchema(opts.schema)).maxTokens;
+  let currentMaxTokens = opts.maxTokens ?? openAIReasoningRoom(
+    modelId,
+    stored ? estimateMaxTokensForJsonSchema(stored.jsonSchema) : estimateMaxTokensForZodSchema(zod),
+  ).maxTokens;
 
   // Accumulate the provider-fallback signal across every attempt so a fallback
   // that fired on a failed attempt is still reported even when a later attempt
@@ -804,6 +703,8 @@ export async function generateObject<T extends ZodType>(
         if (result.finishReason === 'length') {
           currentMaxTokens = escalateForTruncation(currentMaxTokens);
           messages.push({ role: 'user', content: TRUNCATION_RETRY_FEEDBACK });
+        } else if (stored) {
+          messages.push({ role: 'user', content: structuredRepairMessage([notJsonIssue(parseErr)], stored, result.text) });
         } else {
           messages.push({
             role: 'user',
@@ -822,71 +723,13 @@ export async function generateObject<T extends ZodType>(
         undefined,
         undefined,
         totalUsage,
+        stored ? [notJsonIssue(parseErr)] : undefined,
       );
     }
 
-    // Step 2: Validate against the Zod schema
-    // A strict json_schema payload (OpenAI, OpenRouter: the primary or any
-    // fallback leg) makes every optional property nullable, since strict mode
-    // takes no optional property; the model writes `null` for one it leaves
-    // out, and that `null` means absent. Drop it before the schema reads it.
-    parsed = dropNullsForOptionalFields(parsed, effectiveSchema);
-    // Use safeParse to capture structured validation errors for retry feedback
-    let validation = effectiveSchema.safeParse(parsed) as
-      | { success: true; data: { items: z.infer<T> } | z.infer<T> }
-      | { success: false; error: ZodError };
-
-    if (!validation.success) {
-      // Models on the tool-use / structured-output path intermittently
-      // DOUBLE-ENCODE a nested container — `{"verdicts": "[{...}]"}` instead
-      // of `{"verdicts": [{...}]}` — most often on long, deeply nested
-      // payloads. The JSON extracts fine, so only validation sees it, and a
-      // retry re-rolls the same dice with the same prompt: the 2026-07-10..16
-      // outage where every wilds visual-judge call exhausted its retries was
-      // exactly this. Repair the string-encoded containers the validation
-      // issues point at and re-validate once before spending a retry.
-      const repair = repairStringEncodedContainers(parsed, validation.error);
-      if (repair.repaired) {
-        const revalidation = effectiveSchema.safeParse(
-          dropNullsForOptionalFields(repair.value, effectiveSchema),
-        ) as typeof validation;
-        // Adopt the repaired candidate even when it STILL fails validation:
-        // the unwrap succeeded, so the real defect lives inside the container
-        // (a bad enum, a missing field, out-of-range value). Keeping the
-        // pre-repair error here fed the model — and the terminal
-        // ObjectGenerationError — the misleading "expected array, received
-        // string" issue instead of the true one, so retries fixed the wrong
-        // thing and the failure log masked the actual cause.
-        parsed = dropNullsForOptionalFields(repair.value, effectiveSchema);
-        validation = revalidation;
-      }
-    }
-
-    if (!validation.success) {
-      // Anthropic's JSON output format does not guarantee the capitalization
-      // of enum and const values. When the only defects are enum or literal
-      // values that differ from the schema's by case, repair them to the
-      // schema's spelling and re-validate once before a retry is spent.
-      const casing = repairEnumCasing(parsed, validation.error);
-      if (casing.repaired) {
-        // Adopt the repaired candidate and its revalidation even when that still
-        // fails, as the container repair above does: with the casing right, the
-        // issues left (a refinement, a bound, a missing field) are the ones the
-        // retry's feedback and the terminal error should name, not the casing
-        // the model would be asked to fix again.
-        parsed = casing.value;
-        validation = effectiveSchema.safeParse(casing.value) as typeof validation;
-      }
-    }
-
-    if (validation.success) {
-      // Unwrap the synthetic envelope when we wrapped a top-level
-      // array. Caller's contract is `z.infer<T>` so they receive the
-      // raw array, not the `{ items: [...] }` envelope used on the
-      // wire.
-      const object = wrapArrayEnvelope
-        ? (validation.data as { items: z.infer<T> }).items
-        : (validation.data as z.infer<T>);
+    const validation = stored ? stored.check(parsed) : validateZodReply(parsed, effectiveSchema!);
+    if (validation.ok) {
+      const object = wrapArrayEnvelope ? (validation.value as { items: unknown }).items : validation.value;
       return {
         object,
         text: result.text,
@@ -906,7 +749,8 @@ export async function generateObject<T extends ZodType>(
     }
 
     // Validation failed — record the error and maybe retry
-    lastValidationError = validation.error;
+    lastValidationError = 'error' in validation ? validation.error : undefined;
+    lastIssues = 'issues' in validation ? validation.issues : undefined;
 
     if (attempt < maxRetries) {
       // Append truncated feedback to avoid prompt-token bloat on retries
@@ -917,13 +761,15 @@ export async function generateObject<T extends ZodType>(
         // ask the model to "fix" a schema mismatch it didn't cause.
         currentMaxTokens = escalateForTruncation(currentMaxTokens);
         messages.push({ role: 'user', content: TRUNCATION_RETRY_FEEDBACK });
-      } else {
+      } else if (stored && lastIssues) {
+        messages.push({ role: 'user', content: structuredRepairMessage(lastIssues, stored, result.text) });
+      } else if (lastValidationError) {
         // When a container came back as a quoted string whose CONTENTS did
         // not parse (the repair above declines those), the generic schema
         // feedback tends to re-roll the exact same shape — name the mistake
         // so the retry emits the container inline (observed: the visual
         // judge's residual ~1-in-5 failed rounds after the repair shipped).
-        const stringContainerPaths = validation.error.issues
+        const stringContainerPaths = lastValidationError.issues
           .filter(issue => {
             if (issue.code !== 'invalid_type') return false;
             const expected = (issue as { expected?: string }).expected;
@@ -935,7 +781,7 @@ export async function generateObject<T extends ZodType>(
           : '';
         messages.push({
           role: 'user',
-          content: `The JSON you produced does not match the required schema. Validation errors:\n${summarizeZodErrors(validation.error)}${stringContainerNote}\n\nPlease fix the JSON and respond with ONLY a valid JSON object.`,
+          content: `The JSON you produced does not match the required schema. Validation errors:\n${summarizeZodErrors(lastValidationError)}${stringContainerNote}\n\nPlease fix the JSON and respond with ONLY a valid JSON object.`,
         });
       }
       continue;
@@ -949,6 +795,30 @@ export async function generateObject<T extends ZodType>(
     lastValidationError,
     undefined,
     totalUsage,
+    lastIssues,
   );
 }
 
+/**
+ * Validates a reply against a Zod schema, after the repairs that need no second call. The error is the one of the
+ * repaired value also when that still fails, so the retry's feedback names what is left to fix.
+ */
+function validateZodReply(value: unknown, schema: ZodType): { ok: true; value: unknown } | { ok: false; error: ZodError } {
+  // A strict format makes every optional property nullable, and the model writes `null` for one it leaves out.
+  let candidate = dropNullsForOptionalFields(value, schema);
+  let parsed = schema.safeParse(candidate);
+  if (!parsed.success) {
+    // Models write a nested list as a string now and then: `{"verdicts": "[{...}]"}`.
+    const repair = repairStringEncodedContainers(candidate, parsed.error);
+    if (repair.repaired) {
+      candidate = dropNullsForOptionalFields(repair.value, schema);
+      parsed = schema.safeParse(candidate);
+    }
+  }
+  if (!parsed.success) {
+    // Anthropic's JSON output format does not hold a model to the capitalization of an enum.
+    const casing = repairEnumCasing(candidate, parsed.error);
+    if (casing.repaired) parsed = schema.safeParse(casing.value);
+  }
+  return parsed.success ? { ok: true, value: parsed.data } : { ok: false, error: parsed.error };
+}

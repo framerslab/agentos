@@ -584,6 +584,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       preparing = false;
       const route = await awaitWithAbort(Promise.resolve(routeCall(opts)), opts.abortSignal);
       const { resolved, healthId } = route;
+      // A fallback leg runs this again for its own provider.
+      const responseFormat = opts._responseFormatBuilder?.(resolved.providerId, resolved.modelId);
       const effectiveCustomModelParams = route.customModelParams;
       recordedProviderId = resolved.providerId;
       recordedModelId = resolved.modelId;
@@ -904,7 +906,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             held: streamHold.providerOptions,
             customModelParams: effectiveCustomModelParams,
             autoCacheFloorSystemBlockIndices,
-            native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId },
+            native: { tools: toolSchemas, toolsTakenOff: route.omitTools, previousMessageId: lastProviderMessageId, responseFormat },
           })
         ));
 

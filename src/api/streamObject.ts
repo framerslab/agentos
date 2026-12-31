@@ -5,22 +5,24 @@
  * Wraps {@link streamText} with incremental JSON parsing so callers can
  * observe partial objects as the LLM produces tokens, and each completed
  * element of one array field of the schema, then receive a final
- * Zod-validated result once the stream completes.
+ * schema-validated result once the stream completes.
  *
  * @see {@link generateObject} for the non-streaming counterpart.
  * @see {@link streamText} for the underlying streaming text primitive.
  */
-import { bracedText, inlineFence } from '../safety/validation/jsonText.js';
-import type { ZodType, ZodError } from 'zod';
+import type { z, ZodType } from 'zod';
 
 import { streamText } from './streamText.js';
 import type { StreamPart, StreamTextResult } from './streamText.js';
 import type { GenerateTextOptions, Message, TokenUsage } from './generateText.js';
 import type { AttemptOutcome } from '../core/llm/providers/IProvider.js';
+import { leftUnfinished } from '../core/llm/providers/finish-reason.js';
 import { resolveModelOption } from './model.js';
 import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
 import { ObjectGenerationError } from './generateObject.js';
-import { withDistinctKeys } from './runtime/structuredReply.js';
+import { buildSchemaInstructionText, extractJson, notJsonIssue, type JsonSchemaObject } from './runtime/structuredReply.js';
+import { buildSchemaSystemPrompt, storedSchemaOf } from './runtime/objectSchema.js';
+import { jsonModeForProvider } from './runtime/responseFormatForProvider.js';
 import { interruptibleStream } from '../utils/interruptibleStream.js';
 
 // ---------------------------------------------------------------------------
@@ -231,7 +233,7 @@ export interface StreamObjectOptions<T extends ZodType, K extends string = strin
  * promises settle when the stream ends, or when every iterable that was read
  * stopped before the end.
  *
- * @typeParam T - The inferred type from the Zod schema.
+ * @typeParam T - The type inferred from the Zod schema, or `unknown` for a stored JSON Schema.
  * @typeParam E - The type of one element `elementStream` yields
  *   ({@link StreamObjectElement}).
  */
@@ -288,7 +290,7 @@ export interface StreamObjectResult<T, E = unknown> {
   elementStream: AsyncIterable<E>;
 
   /**
-   * Resolves to the final Zod-validated object when the stream completes.
+   * Resolves to the final value checked against the supplied schema when the stream completes.
    * A rejection that nothing awaits is not reported as an unhandled one.
    *
    * @throws {ObjectGenerationError} When the final JSON fails to parse or
@@ -327,49 +329,6 @@ export interface StreamObjectResult<T, E = unknown> {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Builds the same schema-aware system prompt used by {@link generateObject}.
- *
- * Duplicated here to keep the streaming module self-contained without
- * exporting the helper from generateObject.
- *
- * @param userSystem - Optional user-supplied system prompt to prepend.
- * @param jsonSchema - JSON Schema representation of the Zod schema.
- * @param schemaName - Optional name for the schema.
- * @param schemaDescription - Optional description.
- * @returns The assembled system prompt.
- */
-function buildSchemaSystemPrompt(
-  userSystem: string | undefined,
-  jsonSchema: Record<string, unknown>,
-  schemaName?: string,
-  schemaDescription?: string
-): string {
-  const parts: string[] = [];
-
-  if (userSystem) {
-    parts.push(userSystem);
-    parts.push('');
-  }
-
-  parts.push(
-    'You MUST respond with ONLY a valid JSON object — no markdown, no code fences, no explanation.'
-  );
-
-  if (schemaName) {
-    parts.push(`The JSON object should be a "${schemaName}".`);
-  }
-  if (schemaDescription) {
-    parts.push(schemaDescription);
-  }
-
-  parts.push('');
-  parts.push('The JSON MUST conform to this JSON Schema:');
-  parts.push(JSON.stringify(jsonSchema, null, 2));
-
-  return parts.join('\n');
-}
 
 /**
  * Attempts to parse a partial JSON string by speculatively adding closing
@@ -565,34 +524,6 @@ function arrayFieldState(text: string, field: string): ArrayFieldState {
   return { closed, between: inArray && open.length === 2 && last === ',', appearances };
 }
 
-/**
- * Extracts a JSON object from raw text, handling code fences and brace extraction.
- *
- * @param text - The complete raw text to parse.
- * @returns The parsed value.
- * @throws {SyntaxError} When no valid JSON can be extracted, or when the JSON
- *   found holds an object that repeats a key ({@link withDistinctKeys}).
- */
-function extractJson(text: string): unknown {
-  const trimmed = text.trim();
-
-  let direct: { value: unknown } | undefined;
-  try {
-    direct = { value: JSON.parse(trimmed) };
-  } catch {
-    // Fall through
-  }
-  if (direct) return withDistinctKeys(trimmed, direct.value);
-
-  const fenced = inlineFence(trimmed);
-  if (fenced) return withDistinctKeys(fenced, JSON.parse(fenced));
-
-  const braced = bracedText(trimmed);
-  if (braced) return withDistinctKeys(braced, JSON.parse(braced));
-
-  throw new SyntaxError(`No valid JSON found in streamed response: ${trimmed.slice(0, 200)}`);
-}
-
 /** A Zod v4 node's `_def`, read defensively, as {@link lowerZodToJsonSchema} reads it. */
 function zodDef(schema: unknown): Record<string, unknown> | undefined {
   if (typeof schema !== 'object' || schema === null) return undefined;
@@ -673,6 +604,10 @@ type ReaderState = 'unread' | 'reading' | 'stopped';
 /** What `Stream interrupted: ` names when every reader stopped before the stream ended. */
 const STOPPED_READING = 'reading stopped before the stream ended';
 
+/** The options with a stored JSON Schema, or with a schema of either kind. Only a Zod schema can name `elements`. */
+type AnySchemaOptions = Omit<StreamObjectOptions<ZodType>, 'schema' | 'elements'> &
+  ({ schema: ZodType; elements?: string } | { schema: ZodType | JsonSchemaObject; elements?: never });
+
 /**
  * Streams a structured object by incrementally parsing JSON as the LLM
  * produces tokens, then validates the final result against a Zod schema.
@@ -704,8 +639,9 @@ const STOPPED_READING = 'reading stopped before the stream ended';
  * @returns A {@link StreamObjectResult} with `partialObjectStream`,
  *   `elementStream`, `object`, `text`, `usage`, `reportedUsage` and
  *   `skipped` properties.
- * @throws {TypeError} When `elements` names no array field of the schema,
- *   at the call, before any request is sent.
+ * @throws {TypeError} At the call, before any request is sent: when `elements`
+ *   names no array field of the schema or comes with a JSON Schema, and for a
+ *   schema that is neither Zod's nor a JSON Schema that compiles.
  *
  * @example
  * ```ts
@@ -747,24 +683,27 @@ const STOPPED_READING = 'reading stopped before the stream ended';
  */
 export function streamObject<T extends ZodType, K extends string = never>(
   opts: StreamObjectOptions<T, K>
-): StreamObjectResult<z.infer<T>, StreamObjectElement<z.infer<T>, K>> {
-  type Output = z.infer<T>;
-  type Item = StreamObjectElement<Output, K>;
-
-  // A name that is no array field of the schema is the caller's mistake, so it
-  // throws here, before anything is set up or sent.
+): StreamObjectResult<z.infer<T>, StreamObjectElement<z.infer<T>, K>>;
+/** With a stored JSON Schema, the partial values are unchecked and the finished one has passed it. Both are `unknown`. */
+export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown>;
+export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown> {
+  const stored = storedSchemaOf(opts, 'streamObject');
+  const zod = stored ? undefined : (opts.schema as ZodType);
   const elementField: string | undefined = opts.elements;
-  const elementSchema = elementField === undefined ? undefined : arrayElementSchema(opts.schema, elementField);
+  if (stored && elementField !== undefined) {
+    throw new TypeError('streamObject(): `elements` requires a Zod 4 schema.');
+  }
+  const elementSchema = zod && elementField !== undefined ? arrayElementSchema(zod, elementField) : undefined;
 
   // Deferred promise resolvers — settled when the stream ends
-  let resolveObject!: (v: Output) => void;
+  let resolveObject!: (v: unknown) => void;
   let rejectObject!: (e: unknown) => void;
   let resolveText!: (v: string) => void;
   let resolveUsage!: (v: TokenUsage) => void;
   let resolveReportedUsage!: (v: TokenUsage | undefined) => void;
   let resolveSkipped!: (v: number) => void;
 
-  const objectPromise = new Promise<Output>((res, rej) => {
+  const objectPromise = new Promise<unknown>((res, rej) => {
     resolveObject = res;
     rejectObject = rej;
   });
@@ -785,16 +724,10 @@ export function streamObject<T extends ZodType, K extends string = never>(
     resolveSkipped = res;
   });
 
-  // Convert the Zod schema to JSON Schema for the system prompt. Streaming
-  // has no provider-side structured-output payload: this text is the only
-  // schema the model ever sees, so it carries the Zod size checks too.
-  const jsonSchema = lowerZodToJsonSchema(opts.schema, { sizeConstraints: true });
-
-  const systemPrompt = buildSchemaSystemPrompt(
+  // The prompt is the only place the model reads the schema, so a Zod one goes in with its size checks.
+  const systemPrompt = stored?.system ?? buildSchemaSystemPrompt(
     opts.system,
-    jsonSchema,
-    opts.schemaName,
-    opts.schemaDescription
+    buildSchemaInstructionText(lowerZodToJsonSchema(zod!, { sizeConstraints: true }), opts.schemaName, opts.schemaDescription),
   );
 
   // The stream is read once, through streamText's fullStream, for both
@@ -817,14 +750,14 @@ export function streamObject<T extends ZodType, K extends string = never>(
   let buffer = '';
   // The last partial object, serialized, so a parse that did not change yields nothing.
   let lastPartialJson = '';
-  let latestPartial: DeepPartial<Output> | undefined;
+  let latestPartial: unknown;
   // How many elements of the array field were yielded or skipped.
   let examined = 0;
   let skippedCount = 0;
   // The partial object the partial reader has yet to take: at most one waits, the latest.
-  let pendingPartial: DeepPartial<Output> | undefined;
+  let pendingPartial: unknown;
   // The elements the element reader has yet to take, from `elementsAt` on: each is taken in constant time.
-  const elements: Item[] = [];
+  const elements: unknown[] = [];
   let elementsAt = 0;
   let partialReader: ReaderState = 'unread';
   let elementReader: ReaderState = 'unread';
@@ -837,6 +770,7 @@ export function streamObject<T extends ZodType, K extends string = never>(
           provider: opts.provider,
           model: opts.model,
           system: systemPrompt,
+          _responseFormatBuilder: stored ? jsonModeForProvider : undefined,
           messages: opts.messages,
           prompt: opts.prompt,
           temperature: opts.temperature,
@@ -879,7 +813,7 @@ export function streamObject<T extends ZodType, K extends string = never>(
     try {
       if (next.done) {
         partsOpen = false;
-        onEnd();
+        await onEnd();
       } else {
         onPart(next.value);
       }
@@ -914,7 +848,8 @@ export function streamObject<T extends ZodType, K extends string = never>(
     buffer += part.text;
 
     // Attempt incremental parse on each token arrival
-    const partial = tryParsePartialJson(buffer);
+    const parsed = tryParsePartialJson(buffer);
+    const partial = stored ? stored.unwrap(parsed) : parsed;
     if (partial === undefined || typeof partial !== 'object' || partial === null) {
       // The text ends inside a member that cannot be closed yet, such as the
       // first key of the next element: the elements before it are complete,
@@ -931,7 +866,7 @@ export function streamObject<T extends ZodType, K extends string = never>(
     const serialized = JSON.stringify(partial);
     if (serialized !== lastPartialJson) {
       lastPartialJson = serialized;
-      latestPartial = partial as DeepPartial<Output>;
+      latestPartial = partial;
       // A reader that has not taken the last one is handed this one instead: it holds the ones before it.
       if (partialReader === 'reading') pendingPartial = latestPartial;
     }
@@ -942,20 +877,36 @@ export function streamObject<T extends ZodType, K extends string = never>(
   }
 
   /** Acts on the end of the stream: the whole text is parsed, and every element is complete when it parses. */
-  function onEnd(): void {
+  async function onEnd(): Promise<void> {
     // The caller's signal ended the call: the object rejects with the signal's
     // reason rather than with a parse error of the cut-off text.
     if (opts.abortSignal?.aborted) {
       void finish({ kind: 'aborted' });
       return;
     }
+    if (stored && stream) {
+      const refusal = await stream.refusal;
+      const reason = await stream.finishReason;
+      // JSON that was cut can still read whole: a list whose last items never came.
+      if (refusal !== undefined || leftUnfinished(reason)) {
+        const message = refusal !== undefined
+          ? 'The model refused the request instead of writing the object'
+          : `The model stopped before the JSON was finished (${reason})`;
+        const error = new ObjectGenerationError(message, buffer, undefined, refusal);
+        void finish({ kind: 'done', parsed: { ok: false, error } });
+        return;
+      }
+    }
     let parsed: FinalParse;
     try {
-      parsed = { ok: true, value: extractJson(buffer) };
+      parsed = { ok: true, value: extractJson(buffer, 'streamed response') };
     } catch (error) {
       parsed = {
         ok: false,
-        error: new ObjectGenerationError(`Failed to parse streamed JSON: ${asError(error).message}`, buffer),
+        error: new ObjectGenerationError(
+          `Failed to parse streamed JSON: ${asError(error).message}`,
+          buffer, undefined, undefined, undefined, stored ? [notJsonIssue(error)] : undefined,
+        ),
       };
     }
     if (parsed.ok) collectElements(parsed.value);
@@ -993,7 +944,7 @@ export function streamObject<T extends ZodType, K extends string = never>(
     for (; examined < complete; examined += 1) {
       const checked = elementSchema.safeParse(list[examined]);
       if (!checked.success) skippedCount += 1;
-      else if (elementReader !== 'stopped') elements.push(checked.data as Item);
+      else if (elementReader !== 'stopped') elements.push(checked.data);
     }
   }
 
@@ -1052,10 +1003,17 @@ export function streamObject<T extends ZodType, K extends string = never>(
       rejectObject(parsed.error);
       return;
     }
-    const validation = opts.schema.safeParse(parsed.value) as
-      | { success: true; data: Output }
-      | { success: false; error: ZodError };
+    if (stored) {
+      const checked = stored.check(parsed.value);
+      if (checked.ok) resolveObject(checked.value);
+      else rejectObject(new ObjectGenerationError(
+        `Streamed JSON does not match schema: ${checked.issues.join('\n')}`,
+        buffer, undefined, undefined, undefined, checked.issues,
+      ));
+      return;
+    }
 
+    const validation = zod!.safeParse(parsed.value);
     if (validation.success) {
       resolveObject(validation.data);
     } else {
@@ -1112,7 +1070,7 @@ export function streamObject<T extends ZodType, K extends string = never>(
   }
 
   /** The partial objects, taken from the shared stream. */
-  async function* readPartials(more: () => Promise<boolean>): AsyncGenerator<DeepPartial<Output>> {
+  async function* readPartials(more: () => Promise<boolean>): AsyncGenerator<unknown> {
     partialReader = 'reading';
     // A reader that starts once the stream is under way begins with the latest partial object.
     if (latestPartial !== undefined) pendingPartial = latestPartial;
@@ -1137,7 +1095,7 @@ export function streamObject<T extends ZodType, K extends string = never>(
   }
 
   /** The completed elements of the array field, taken from the shared stream. */
-  async function* readElements(more: () => Promise<boolean>): AsyncGenerator<Item> {
+  async function* readElements(more: () => Promise<boolean>): AsyncGenerator<unknown> {
     elementReader = 'reading';
     let ended = false;
     try {
@@ -1189,6 +1147,3 @@ export function streamObject<T extends ZodType, K extends string = never>(
     skipped: skippedPromise,
   };
 }
-
-// Re-export the z namespace type for downstream inference
-import type { z } from 'zod';

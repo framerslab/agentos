@@ -1,17 +1,18 @@
 /**
  * @file schemaTokenEstimate.ts
  * @description Estimate the output-token budget needed to produce a complete
- * JSON object matching a given Zod schema.
+ * JSON value matching a Zod schema or a stored JSON Schema.
  *
  * Used by `generateObject()` to auto-size `maxTokens` when the caller doesn't
  * pass an explicit value. Without this, complex nested-array schemas (e.g.
  * `z.array(z.object({...}))`) reliably truncate at the provider default of
  * ~256–512 tokens and the resulting JSON fails to parse.
  *
- * Walks the Zod schema directly (not a lowered JSON Schema) so it works on
+ * Walks Zod schemas directly (without lowering them) so it works on
  * both Zod v3 (`_def.typeName`) and Zod v4 (`_def.type`) without a runtime
  * Zod dependency on a specific version.
  */
+import type { JsonSchemaObject } from './structuredReply.js';
 
 const TOKENS_PER_LEAF = 30;       // average tokens per primitive field
 const TOKENS_PER_ARRAY_ITEM = 60; // assumed per-element budget for typical strings
@@ -35,10 +36,116 @@ const MAX_DEPTH = 8;              // recursion safety on cyclic-ish schemas
  * @returns A token budget suitable for the provider's `max_tokens`/`max_output_tokens` field.
  */
 export function estimateMaxTokensForZodSchema(schema: unknown): number {
-  const estimate = Math.ceil(walk(schema, 0) * HEADROOM);
+  return budget(walk(schema, 0));
+}
+
+function budget(tokens: number): number {
+  const estimate = Math.ceil(tokens * HEADROOM);
   if (estimate < MIN_BUDGET) return MIN_BUDGET;
   if (estimate > MAX_BUDGET) return MAX_BUDGET;
   return estimate;
+}
+
+/** The places a document names: `$anchor: 'rule'`, and draft-07's `$id: '#rule'`. */
+const anchors = new WeakMap<JsonSchemaObject, Map<string, JsonSchemaObject>>();
+function anchorsOf(root: JsonSchemaObject): Map<string, JsonSchemaObject> {
+  let named = anchors.get(root);
+  if (!named) {
+    named = new Map();
+    const read = (value: unknown, depth: number): void => {
+      if (!value || typeof value !== 'object' || depth > 64) return;
+      const { $anchor, $id } = value as JsonSchemaObject;
+      if (typeof $anchor === 'string') named!.set(`#${$anchor}`, value as JsonSchemaObject);
+      if (typeof $id === 'string' && $id.startsWith('#')) named!.set($id, value as JsonSchemaObject);
+      for (const inner of Object.values(value)) read(inner, depth + 1);
+    };
+    read(root, 0);
+    anchors.set(root, named);
+  }
+  return named;
+}
+
+/** The schema a node stands for: the end of its references inside the document. The checker has resolved every reference by then. */
+export function referencedSchema(root: JsonSchemaObject, node: JsonSchemaObject): JsonSchemaObject {
+  for (let depth = 0; depth < MAX_DEPTH; depth++) {
+    const ref = node.$ref;
+    if (ref === '#') return root;
+    if (typeof ref !== 'string' || !ref.startsWith('#')) break;
+    if (!ref.startsWith('#/')) {
+      const named = anchorsOf(root).get(ref);
+      if (!named) break;
+      node = named;
+      continue;
+    }
+    let target: unknown = root;
+    for (const part of ref.slice(2).split('/')) {
+      const key = decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~');
+      if (!target || typeof target !== 'object' || !Object.prototype.hasOwnProperty.call(target, key)) return node;
+      target = (target as JsonSchemaObject)[key];
+    }
+    if (!target || typeof target !== 'object') break;
+    node = target as JsonSchemaObject;
+  }
+  return node;
+}
+
+/** {@link estimateMaxTokensForZodSchema} for a JSON Schema that has compiled, by the same rules. */
+export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
+  // A definition many fields share is sized once at each depth.
+  const seen = Array.from({ length: MAX_DEPTH + 1 }, () => new Map<JsonSchemaObject, number>());
+  function estimate(value: unknown, depth: number, above: readonly unknown[]): number {
+    if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return TOKENS_PER_LEAF;
+    const node = value as JsonSchemaObject;
+    const known = seen[depth].get(node);
+    if (known !== undefined) return known;
+    // A definition that refers to itself, a tree's node, is sized two levels deep.
+    if (above.filter((each) => each === node).length > 1) return TOKENS_PER_LEAF;
+    const path = [...above, node];
+    const child = (entry: unknown) => estimate(entry, depth + 1, path);
+    /** What stands in a list, or in a map under names of its own: some, and never fewer than the schema asks for. */
+    const several = (item: unknown, atLeast: unknown, counted = 0): number => {
+      const own = item && typeof item === 'object' ? referencedSchema(root, item as JsonSchemaObject) : undefined;
+      const usual = counted > 0 ? 0 : own?.type === 'object' || own?.properties ? 6 : 8;
+      return Math.max(usual, Number(atLeast ?? 0) - counted) * Math.max(child(item), TOKENS_PER_ARRAY_ITEM);
+    };
+
+    // What stands beside a reference applies as well.
+    const target = referencedSchema(root, node);
+    let tokens = target === node ? 0 : estimate(target, depth, path);
+    const others = [node.additionalProperties, ...Object.values(node.patternProperties ?? {})].filter((each) => each && typeof each === 'object');
+    if (node.type === 'object' || node.properties || node.required || others.length > 0) {
+      tokens += 64;
+      for (const [key, field] of Object.entries(node.properties ?? {})) {
+        tokens += key.length + 8 + child(field);
+        if (tokens >= MAX_BUDGET) break;
+      }
+      // A field can be required without being described.
+      for (const key of Array.isArray(node.required) ? node.required : []) {
+        if (!Object.prototype.hasOwnProperty.call(node.properties ?? {}, key)) tokens += String(key).length + 8 + TOKENS_PER_LEAF;
+      }
+      for (const field of others) tokens += several(field, node.minProperties);
+    }
+    if (node.type === 'array' || node.items !== undefined || node.prefixItems !== undefined) {
+      // The items that have a schema of their own by position, and the one for those after them.
+      const first = [node.prefixItems, node.items].find(Array.isArray) ?? [];
+      tokens += 24 + first.reduce((sum: number, own) => sum + child(own), 0)
+        + several(Array.isArray(node.items) ? node.additionalItems : node.items, node.minItems, first.length);
+    }
+    // The fields of a branch come beside the node's own: one branch of a union, every branch of an intersection.
+    for (const union of [node.anyOf, node.oneOf]) {
+      if (Array.isArray(union)) tokens += Math.max(0, ...union.map(child));
+    }
+    if (Array.isArray(node.allOf)) tokens += node.allOf.reduce((sum: number, part) => sum + child(part), 0);
+    const length = node.maxLength ?? node.minLength;
+    if (typeof length === 'number') tokens = Math.max(tokens, Math.ceil(length / 4));
+    // A listed value is written out as it stands, an object or a list too.
+    for (const value of [...(Array.isArray(node.enum) ? node.enum : []), ...('const' in node ? [node.const] : [])]) {
+      tokens = Math.max(tokens, (JSON.stringify(value) ?? '').length + 4);
+    }
+    seen[depth].set(node, tokens || TOKENS_PER_LEAF);
+    return tokens || TOKENS_PER_LEAF;
+  }
+  return budget(estimate(root, 0, []));
 }
 
 /**

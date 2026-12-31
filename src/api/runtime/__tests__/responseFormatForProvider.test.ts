@@ -10,6 +10,7 @@ import { z } from 'zod';
 import {
   buildResponseFormatForProvider,
   describeResponseFormatShape,
+  jsonModeForProvider,
   responseFormatCarriesSchema,
 } from '../responseFormatForProvider.js';
 import { lowerZodToJsonSchema } from '../../../orchestration/compiler/SchemaLowering.js';
@@ -189,6 +190,15 @@ describe('buildResponseFormatForProvider', () => {
       expect(() => buildResponseFormatForProvider(inputs(p, m, envelope))).not.toThrow();
     }
   });
+});
+
+it.each([
+  ['openai', true], ['bf16', true], ['openrouter', true], ['opper', true], ['gemini', true], ['ollama', true],
+  ['mistral', true], ['xai', true], ['venice', true],
+  // No JSON mode, or one that depends on the vendor behind a gateway.
+  ['anthropic', false], ['requesty', false], ['groq', false], ['together', false], ['minimax', false], ['gemini-cli', false],
+])('a schema only the prompt carries turns JSON mode on for %s: %s', (provider, on) => {
+  expect(jsonModeForProvider(provider)).toEqual(on ? { type: 'json_object' } : undefined);
 });
 
 describe('describeResponseFormatShape', () => {

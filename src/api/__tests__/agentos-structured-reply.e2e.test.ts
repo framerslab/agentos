@@ -316,12 +316,14 @@ describe('a structured reply on processRequest', () => {
     booted = await boot();
     const items = { type: 'array', items: { type: 'object', properties: { date: { type: 'string' }, title: { type: 'string' }, heavy: { type: 'boolean' } }, required: ['date', 'title', 'heavy'] } };
     // Each schema with the words its refusal carries: 'nonsense' is no JSON Schema type; an $async schema's check
-    // answers a promise; the draft-07 meta-schema's own $id is Ajv's; 2020-12 is a draft other than draft-07.
+    // answers a promise; the draft-07 meta-schema's own $id is Ajv's; 2019-09 is a dialect that is not read; and
+    // nothing would check a 2020-12 keyword in a draft-07 schema.
     const uncompiled: Array<[Record<string, unknown>, string]> = [
       [{ type: 'object', properties: { items: { type: 'nonsense' } } }, 'schema is invalid'],
       [{ $async: true, type: 'object', properties: { items }, required: ['items'] }, 'marked $async'],
       [{ $id: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { items }, required: ['items'] }, 'already exists'],
-      [{ $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: { items }, required: ['items'] }, 'no schema with key or ref'],
+      [{ $schema: 'https://json-schema.org/draft/2019-09/schema', type: 'object', properties: { items }, required: ['items'] }, '2019-09'],
+      [{ type: 'object', properties: { items }, dependentRequired: { items: ['week'] } }, '"dependentRequired" would not be checked'],
     ];
     for (const [index, [schema, fault]] of uncompiled.entries()) {
       const refused = errorOf(await collect(booted, { structuredReply: { schema, name: 'week' } }, `s-uncompiled-${index}`));
@@ -338,5 +340,19 @@ describe('a structured reply on processRequest', () => {
     expect(provider.calls).toHaveLength(2);
     expect(String(provider.calls[1].filter((m) => m.role === 'user').at(-1)?.content)).toContain("must have required property 'heavy'");
     expect(finalOf(chunks)?.structured).toMatchObject({ value: JSON.parse(GOOD), meta: { valid: true, attempts: 2 } });
+  });
+
+  it('checks 2020-12 dependencies before accepting a structured reply', async () => {
+    booted = await boot();
+    const schema = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      dependentRequired: { date: ['title'] },
+    };
+    provider.replies.push(reply('{"date":"Monday"}'), reply('{"date":"Monday","title":"Review"}'));
+    const chunks = await collect(booted, { structuredReply: { schema } }, 's-draft-2020');
+    expect(finalOf(chunks)?.structured).toMatchObject({
+      value: { date: 'Monday', title: 'Review' }, meta: { valid: true, attempts: 2 },
+    });
   });
 });

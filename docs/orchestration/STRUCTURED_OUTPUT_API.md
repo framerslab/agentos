@@ -4,17 +4,17 @@ Three functions exported from `@framers/agentos` turn a model call into data:
 
 | Function | Returns |
 |-----|---------|
-| [`generateObject()`](https://github.com/framerslab/agentos/blob/master/src/api/generateObject.ts) | An object validated against a Zod schema, retrying with the validation errors when a reply does not fit |
-| [`streamObject()`](https://github.com/framerslab/agentos/blob/master/src/api/streamObject.ts) | Partial objects, and each completed element of one array field, while the reply streams, and the validated object when it ends |
+| [`generateObject()`](https://github.com/framerslab/agentos/blob/master/src/api/generateObject.ts) | A value checked against Zod 4 or a JSON Schema, with retries on errors |
+| [`streamObject()`](https://github.com/framerslab/agentos/blob/master/src/api/streamObject.ts) | Unchecked partial values and a checked final value. Zod also supports streaming individual array elements |
 | [`embedText()`](https://github.com/framerslab/agentos/blob/master/src/api/embedText.ts) | One embedding vector per input text |
 
-[`StructuredOutputManager`](./STRUCTURED_OUTPUT.md) is the lower-level class that works with JSON Schema, and a [structured reply](../features/STRUCTURED_REPLY.md) asks for a schema answer inside an agent session.
+For a schema inside a session, see [structured replies](../features/STRUCTURED_REPLY.md). Existing [`StructuredOutputManager`](./STRUCTURED_OUTPUT.md) imports still work and are deprecated.
 
 ---
 
 ## generateObject()
 
-Build the schema and its nested fields with Zod 4. If a shared package still exports a Zod 3 schema, rebuild it with Zod 4 in that package. `generateObject()` raises a `TypeError` before contacting the provider when it encounters a Zod 3 schema.
+Pass a [stored JSON Schema](#stored-json-schema) or build a schema with Zod 4 for an inferred result type. If a shared package still exports a Zod 3 schema, rebuild it with Zod 4 in that package. `generateObject()` raises a `TypeError` before contacting the provider when it encounters a Zod 3 schema.
 
 ```typescript
 import { generateObject } from '@framers/agentos';
@@ -44,7 +44,33 @@ result.finishReason; // of the attempt that validated
 result.fallback;     // { fired, finalProvider, finalModel, hops }
 ```
 
-### What a call does
+### Stored JSON Schema
+
+An application can load a schema from a file or database. The returned value has passed that schema. TypeScript sees `unknown`, so narrow the fields you use. Declare the schema as `JsonSchemaObject`: one typed `any`, as `JSON.parse()` gives it, makes the object `any` too.
+
+```typescript
+import { readFile } from 'node:fs/promises';
+import { generateObject, type JsonSchemaObject } from '@framers/agentos';
+
+const storedSchema: JsonSchemaObject = JSON.parse(await readFile('review.schema.json', 'utf8'));
+const { object } = await generateObject({
+  provider: 'openai',
+  schema: storedSchema,
+  prompt: 'Summarize this review in one sentence. The package arrived a day early.',
+});
+
+if (object && typeof object === 'object' && 'summary' in object && typeof object.summary === 'string') {
+  console.log(object.summary);
+}
+```
+
+Both functions check it as a [structured reply](../features/STRUCTURED_REPLY.md#json-schema-dialects) is checked: draft-07, or 2020-12 when `$schema` is `https://json-schema.org/draft/2020-12/schema`, as in the output of `z.toJSONSchema()`. A schema that does not compile throws a `TypeError` before anything is sent: another dialect, a malformed schema, a reference that leads nowhere, `$async`, or a keyword that would not be checked (`prefixItems` and `dependentRequired` need 2020-12).
+
+The model reads the schema in the system prompt, with JSON mode on [the providers that have one](../features/LLM_PROVIDERS.md#tool-calling-support); each fallback decides that anew. A stored schema is never sent as a strict `json_schema` or as a forced tool. JSON mode answers with an object, so a list is asked for as `{"items": [...]}`, and anything else that need not be an object as `{"value": ...}`; `object` is the list or the value itself, checked against the schema as you gave it, and `text` is what the model wrote. `generateObject()` sizes the output budget from the schema (its fields, lists, maps, string lengths and references) unless `maxTokens` sets it; `streamObject()` sets none.
+
+`generateObject()` rejects repeated keys and sends the validation problems back to the model for correction. It keeps explicit nulls, enum spelling and string-encoded containers as written. A field that allows omission still needs to allow `null` explicitly to accept it. After the last failed check, `ObjectGenerationError.issues` lists the problems. Usage includes every attempt.
+
+### What a Zod call does
 
 1. The Zod schema is converted to JSON Schema ([`lowerZodToJsonSchema`](https://github.com/framerslab/agentos/blob/master/src/orchestration/compiler/SchemaLowering.ts)), which handles strings, numbers, booleans, null, objects, arrays, enums, literals, records, tuples, unions and discriminated unions, and the optional, default and nullable wrappers. Any other Zod type, `z.lazy()` included, becomes `{}`, an untyped field. The text of `.describe()` is not carried over.
 2. The JSON Schema goes into the system prompt after `system`, with an instruction to answer with JSON only, the `schemaName` and the `schemaDescription`. The prompt's copy keeps the size checks (`.min()`, `.max()`, `.length()`), which the provider payload leaves out.
@@ -59,7 +85,7 @@ When the reply does not parse or does not validate, the reply (shortened) and a 
 
 | Option | Description |
 |---|---|
-| `schema` | The Zod 4 schema (required) |
+| `schema` | A Zod 4 schema or a JSON Schema object (required) |
 | `prompt`, `messages` | The user prompt, and earlier turns to send before it |
 | `provider`, `model` | As on `generateText()`; with neither, the global default or the environment picks them |
 | `system` | A string, or `SystemContentBlock[]` whose `cacheBreakpoint` flags are kept; the schema instructions come after it |
@@ -85,7 +111,9 @@ When the reply does not parse or does not validate, the reply (shortened) and a 
 
 ## streamObject()
 
-`streamObject()` returns at once with two async iterables, of partial objects and of the completed elements of one array field ([Elements of an array field](#elements-of-an-array-field)), and five promises:
+With a [stored JSON Schema](#stored-json-schema), read `partialObjectStream` to the end before awaiting `object`. Both partials and the final result have type `unknown`. Partials are previews, of an object or a list; a single value comes with `object` alone. Only the finished value is checked, once. A cut stream or failed check rejects `object` without a repair request. Supplying `elements` with a stored schema throws a `TypeError` before the request.
+
+With Zod, the stream also supports [elements of an array field](#elements-of-an-array-field).
 
 ```typescript
 import { streamObject } from '@framers/agentos';
@@ -117,11 +145,11 @@ console.log(await usage);
 - When the stream ends, the whole text is parsed (as in `generateObject()`: whole text, fenced block, first `{` to last `}`) and validated. `object` rejects with `ObjectGenerationError` when the text does not parse or does not validate; there is no retry, and `maxRetries` is accepted and not read. A rejection of `object` that nothing awaits is not reported as an unhandled rejection.
 - `streamObject()` reads the `fullStream` of `streamText()`, so a failed stream ends at its `error` part: `partialObjectStream` ends without throwing, `elementStream` throws the stream's error, and `object` rejects with `ObjectGenerationError` (`Stream interrupted: <message>`, the provider's message). When `abortSignal` aborts, the provider's stream stops, both iterations end, and `object` rejects with the signal's reason.
 - `usage` resolves to the token usage `streamText()` summed, in which usage the provider never reported counts as zero. `reportedUsage` resolves to that usage when the stream ended on its own and the provider reported usage, a report of zero tokens included, and to `undefined` when the stream failed, was aborted or was not read to its end, or no usage was reported, so a cut stream never reads as costing nothing.
-- The schema reaches the model only in the system prompt: `streamObject()` sends no provider-side format. Its options are `schema`, `schemaName` and `schemaDescription` (written into the system prompt), `elements` (below), `maxRetries` (not read), and `provider`, `model`, `prompt`, `messages`, `system` (a string), `temperature`, `maxTokens`, `effort`, `thinking`, `apiKey`, `baseUrl`, `abortSignal`, `requestTimeout` (the per-call request timeout in milliseconds), `maxAttempts`, `onAttempt`, `serviceTier` (OpenAI's `service_tier`) and `customModelParams` (provider-specific request fields), which go to `streamText()` ([Attempts](../getting-started/HIGH_LEVEL_API.md#attempts)). It takes no fallback, policy-tier or cache option, so `streamText()` runs its default fallback chain (built from the keys in the environment) when the first provider fails with a retryable error before any text arrives.
+- The schema goes in the system prompt. A stored JSON Schema also enables JSON mode where available. With Zod the stream uses the prompt alone. Its options are `schema`, `schemaName` and `schemaDescription` (written into the system prompt), `elements` (below), `maxRetries` (not read), and `provider`, `model`, `prompt`, `messages`, `system` (a string), `temperature`, `maxTokens`, `effort`, `thinking`, `apiKey`, `baseUrl`, `abortSignal`, `requestTimeout` (the per-call request timeout in milliseconds), `maxAttempts`, `onAttempt`, `serviceTier` (OpenAI's `service_tier`) and `customModelParams` (provider-specific request fields), which go to `streamText()` ([Attempts](../getting-started/HIGH_LEVEL_API.md#attempts)). It takes no fallback, policy-tier or cache option, so `streamText()` runs its default fallback chain (built from the keys in the environment) when the first provider fails with a retryable error before any text arrives.
 
 ### Elements of an array field
 
-With `elements` naming one array field of the schema, `elementStream` yields each element of that array as soon as it is complete, so a caller can use the first item of an answer while the rest is still streaming:
+With `elements` naming one array field of the Zod schema, `elementStream` yields each element of that array as soon as it is complete, so a caller can use the first item of an answer while the rest is still streaming:
 
 ```typescript
 import { streamObject } from '@framers/agentos';
@@ -243,6 +271,7 @@ try {
   if (error instanceof ObjectGenerationError) {
     console.log(error.message);          // names the number of attempts
     console.log(error.rawText);          // the last reply
+    console.log(error.issues);           // JSON Schema problems from the last check
     console.log(error.validationErrors); // the ZodError of the last attempt, when it parsed but did not validate
     console.log(error.refusal);          // the model's refusal message, when it refused the request
     console.log(error.usage?.costUSD);   // total reported cost across attempts, when available
@@ -262,11 +291,11 @@ Errors created by `generateObject()` include `usage` with the token counts and a
 
 | | `generateObject()` / `streamObject()` | [`StructuredOutputManager`](./STRUCTURED_OUTPUT.md) |
 |---|---|---|
-| **Schema** | Zod | JSON Schema |
-| **Result type** | Inferred from the schema | The type argument you pass |
+| **Schema** | Zod 4 or JSON Schema | JSON Schema |
+| **Result type** | Inferred for Zod, `unknown` for JSON Schema | The type argument you pass |
 | **Streaming** | `streamObject()` | None |
 | **Calls** | Functions; provider and model per call | A class built with an `AIModelProviderManager` |
-| **Function calls** | None (use `generateText()` with tools) | `generateFunctionCalls()`, handlers run one after another |
+| **Function calls** | Use `generateText({ tools })` and [check arguments in the handler](./STRUCTURED_OUTPUT.md#checking-tool-arguments) | `generateFunctionCalls()`, handlers run one after another |
 | **Entity extraction** | `generateObject()` with an array schema | `extractEntities()` |
 
 ---
