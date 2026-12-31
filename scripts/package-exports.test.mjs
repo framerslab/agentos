@@ -355,3 +355,27 @@ test('the claims subpaths verify signed evidence read back from a sealed bundle'
   store.tamper(evidenceKeys.blob('evidence', entry.sha256), Buffer.from('{"passed":false}'));
   assert.equal((await readBackBundle(store, 'evidence', digest)).ok, false);
 });
+
+test('pnpm security overrides keep transitive grpc-js, ws, mongoose, glob, and js-yaml above patched floors', () => {
+  const overrides = pkg.pnpm?.overrides ?? {};
+  assert.equal(overrides['@grpc/grpc-js'], '>=1.14.7');
+  assert.equal(overrides['glob@^14.0.0'], '14.0.9');
+  assert.equal(overrides['js-yaml@^3.0.0'], '3.15.3');
+  assert.equal(overrides['js-yaml@^4.0.0'], '4.3.3');
+  assert.equal(overrides.mongoose, '8.24.15');
+  assert.equal(overrides['ws@<5.2.10'], '5.2.10');
+  assert.equal(overrides['ws@^7.0.0'], '7.5.16');
+  assert.equal(overrides['ws@^8.0.0'], '8.23.4');
+
+  const lockfile = readFileSync(resolve(pkgRoot, 'pnpm-lock.yaml'), 'utf8');
+  const grpcVersions = [...lockfile.matchAll(/^  '@grpc\/grpc-js@(\d+)\.(\d+)\.(\d+)(?:[-+][^':\s]+)?(?:\([^)]*\))?':$/gm)]
+    .map(([, major, minor, patch]) => [Number(major), Number(minor), Number(patch)]);
+  assert.ok(grpcVersions.length > 0, 'pnpm-lock.yaml resolves @grpc/grpc-js');
+  for (const [major, minor, patch] of grpcVersions) {
+    const meetsFloor =
+      major > 1 ||
+      (major === 1 && minor > 14) ||
+      (major === 1 && minor === 14 && patch >= 7);
+    assert.ok(meetsFloor, `@grpc/grpc-js@${major}.${minor}.${patch} is below 1.14.7`);
+  }
+});
