@@ -255,7 +255,7 @@ A failed attempt that used tokens can have its own event. Add usage across attem
 
 When the model sends a [refusal message](../getting-started/HIGH_LEVEL_API.md#a-refusal-from-the-model), the event for `generateText()`, `streamText()` or a GMI session's step carries `refused: true`. A whole message gives `stop`. A token cap gives `length` and a filter gives `content_filter`. A filter alone leaves `refused` unset. The root span of `generateText()` or `streamText()` records `agentos.api.finish_reason` and sets `agentos.api.refused` for a refusal.
 
-For those two functions, output guards judge the refusal message before the event fires. A GMI step's event fires before its guards judge the message. If the guards block it, `generateText()` rejects and `streamText()` ends with an error part. The event keeps `refused: true`, reports `finishReason: 'error'` and the root span sets `agentos.api.guard_blocked`. A stream failure or an abort during that check omits `refused`. A caller abort also sets `aborted: true` on a stream. For other replies, the event reports the model's finish reason regardless of the guard decision.
+For those two functions, output guards judge the refusal message before the event fires. If they block it, `generateText()` rejects and `streamText()` ends with an error part. Their event keeps `refused: true`, reports `finishReason: 'error'` and the root span sets `agentos.api.guard_blocked`. A GMI step's event fires before its guards judge the message, so a block changes nothing in it. A stream failure or an abort during that check omits `refused`. A caller abort also sets `aborted: true` on a stream. For other replies, the event reports the model's finish reason regardless of the guard decision.
 
 ### An aborted call
 

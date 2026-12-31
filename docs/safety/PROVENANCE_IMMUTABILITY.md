@@ -26,11 +26,11 @@ Use this for development or agents that humans/programs are expected to edit fre
 
 ### 2) `revisioned`
 
-An `UPDATE` runs after the rows its `WHERE` clause matches are saved. A `DELETE` does not run: the row stays, and a tombstone marks it as deleted. The system records:
+On a table the policy protects, an `UPDATE` runs after the rows its `WHERE` clause matches are saved, and a `DELETE` does not run: the row stays, and a tombstone marks it as deleted. The system records:
 
 - **revisions** for updates
 - **tombstones** for deletes
-- **signed ledger events** for each write that changes rows
+- a **ledger event** for each write that changes rows, signed as it is written under `signatureMode: 'every-event'`
 
 A statement with no `WHERE` clause leaves no revision or tombstone ([Provenance](./PROVENANCE.md#revisioned)).
 
