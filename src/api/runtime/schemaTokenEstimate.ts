@@ -66,29 +66,41 @@ export function referencedSchema(root: JsonSchemaObject, node: JsonSchemaObject)
 
 /** {@link estimateMaxTokensForZodSchema} for a JSON Schema that has compiled, by the same rules. */
 export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
-  // A definition that refers to itself comes up again at every depth, and is sized once at each.
+  // A definition many fields share is sized once at each depth.
   const seen = Array.from({ length: MAX_DEPTH + 1 }, () => new Map<JsonSchemaObject, number>());
-  function estimate(value: unknown, depth: number): number {
+  function estimate(value: unknown, depth: number, above: readonly unknown[]): number {
     if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return TOKENS_PER_LEAF;
-    const node = referencedSchema(root, value as JsonSchemaObject);
-    const cached = seen[depth].get(node);
-    if (cached !== undefined) return cached;
-    const child = (entry: unknown) => estimate(entry, depth + 1);
-    let tokens = 0;
-    if (node.type === 'object' || node.properties) {
-      tokens = 64;
+    const node = value as JsonSchemaObject;
+    const known = seen[depth].get(node);
+    if (known !== undefined) return known;
+    // A definition that refers to itself, a tree's node, is sized two levels deep.
+    if (above.filter((each) => each === node).length > 1) return TOKENS_PER_LEAF;
+    const path = [...above, node];
+    const child = (entry: unknown) => estimate(entry, depth + 1, path);
+    /** What stands in a list, or in a map under names of its own: some, and never fewer than the schema asks for. */
+    const several = (item: unknown, atLeast: unknown, counted = 0): number => {
+      const own = item && typeof item === 'object' ? referencedSchema(root, item as JsonSchemaObject) : undefined;
+      const usual = counted > 0 ? 0 : own?.type === 'object' || own?.properties ? 6 : 8;
+      return Math.max(usual, Number(atLeast ?? 0) - counted) * Math.max(child(item), TOKENS_PER_ARRAY_ITEM);
+    };
+
+    // What stands beside a reference applies as well.
+    const target = referencedSchema(root, node);
+    let tokens = target === node ? 0 : estimate(target, depth, path);
+    const others = [node.additionalProperties, ...Object.values(node.patternProperties ?? {})].filter((each) => each && typeof each === 'object');
+    if (node.type === 'object' || node.properties || others.length > 0) {
+      tokens += 64;
       for (const [key, field] of Object.entries(node.properties ?? {})) {
         tokens += key.length + 8 + child(field);
         if (tokens >= MAX_BUDGET) break;
       }
+      for (const field of others) tokens += several(field, node.minProperties);
     }
-    const tuple = node.prefixItems ?? node.items;
-    if (Array.isArray(tuple)) {
-      tokens = Math.max(tokens, 24 + tuple.reduce((sum, item) => sum + child(item), 0));
-    } else if (node.type === 'array' || node.items !== undefined) {
-      const item = node.items && typeof node.items === 'object' ? referencedSchema(root, node.items as JsonSchemaObject) : undefined;
-      const count = Math.max(item?.type === 'object' || item?.properties ? 6 : 8, Number(node.minItems ?? 0));
-      tokens = Math.max(tokens, 24 + count * Math.max(child(item), TOKENS_PER_ARRAY_ITEM));
+    if (node.type === 'array' || node.items !== undefined || node.prefixItems !== undefined) {
+      // The items that have a schema of their own by position, and the one for those after them.
+      const first = [node.prefixItems, node.items].find(Array.isArray) ?? [];
+      tokens += 24 + first.reduce((sum: number, own) => sum + child(own), 0)
+        + several(Array.isArray(node.items) ? node.additionalItems : node.items, node.minItems, first.length);
     }
     // The fields of a branch come beside the node's own: one branch of a union, every branch of an intersection.
     for (const union of [node.anyOf, node.oneOf]) {
@@ -101,11 +113,10 @@ export function estimateMaxTokensForJsonSchema(root: JsonSchemaObject): number {
       for (const option of node.enum) tokens = Math.max(tokens, String(option).length + 4);
     }
     if ('const' in node) tokens = Math.max(tokens, String(node.const).length + 4);
-    const result = tokens || TOKENS_PER_LEAF;
-    seen[depth].set(node, result);
-    return result;
+    seen[depth].set(node, tokens || TOKENS_PER_LEAF);
+    return tokens || TOKENS_PER_LEAF;
   }
-  return budget(estimate(root, 0));
+  return budget(estimate(root, 0, []));
 }
 
 /**

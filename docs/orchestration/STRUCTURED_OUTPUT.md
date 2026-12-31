@@ -10,6 +10,7 @@ The manager checks arguments before calling a handler. When moving to `generateT
 import { generateText } from '@framers/agentos';
 import { z } from 'zod';
 
+const orders = new Map([['123', { state: 'paid' }]]);
 const parameters = z.object({ id: z.string().min(1) });
 await generateText({
   provider: 'openai',
@@ -20,7 +21,7 @@ await generateText({
       parameters,
       execute: async (args: unknown) => {
         const { id } = parameters.parse(args);
-        return lookupOrder(id);
+        return orders.get(id) ?? 'No such order.';
       },
     },
   },

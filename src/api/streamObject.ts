@@ -16,14 +16,13 @@ import { streamText } from './streamText.js';
 import type { StreamPart, StreamTextResult } from './streamText.js';
 import type { GenerateTextOptions, Message, TokenUsage } from './generateText.js';
 import type { AttemptOutcome } from '../core/llm/providers/IProvider.js';
+import { leftUnfinished } from '../core/llm/providers/finish-reason.js';
 import { resolveModelOption } from './model.js';
 import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
 import { ObjectGenerationError } from './generateObject.js';
 import { buildSchemaInstructionText, extractJson, notJsonIssue, type JsonSchemaObject } from './runtime/structuredReply.js';
 import { buildSchemaSystemPrompt, storedSchemaOf } from './runtime/objectSchema.js';
 import { jsonModeForProvider } from './runtime/responseFormatForProvider.js';
-import { estimateMaxTokensForJsonSchema } from './runtime/schemaTokenEstimate.js';
-import { openAIReasoningRoom } from '../core/llm/providers/implementations/openaiModelFamilies.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -604,11 +603,9 @@ type ReaderState = 'unread' | 'reading' | 'stopped';
 /** What `Stream interrupted: ` names when every reader stopped before the stream ended. */
 const STOPPED_READING = 'reading stopped before the stream ended';
 
-/** The options with a stored JSON Schema, or with a schema of either kind and no `elements`. */
-type AnySchemaOptions = Omit<StreamObjectOptions<ZodType>, 'schema' | 'elements'> & {
-  schema: ZodType | JsonSchemaObject;
-  elements?: never;
-};
+/** The options with a stored JSON Schema, or with a schema of either kind. Only a Zod schema can name `elements`. */
+type AnySchemaOptions = Omit<StreamObjectOptions<ZodType>, 'schema' | 'elements'> &
+  ({ schema: ZodType; elements?: string } | { schema: ZodType | JsonSchemaObject; elements?: never });
 
 /**
  * Streams a structured object by incrementally parsing JSON as the LLM
@@ -687,13 +684,11 @@ export function streamObject<T extends ZodType, K extends string = never>(
   opts: StreamObjectOptions<T, K>
 ): StreamObjectResult<z.infer<T>, StreamObjectElement<z.infer<T>, K>>;
 /** With a stored JSON Schema, the partial values are unchecked and the finished one has passed it. Both are `unknown`. */
-export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown, never>;
-export function streamObject(
-  opts: Omit<AnySchemaOptions, 'elements'> & { elements?: string },
-): StreamObjectResult<unknown> {
+export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown>;
+export function streamObject(opts: AnySchemaOptions): StreamObjectResult<unknown> {
   const stored = storedSchemaOf(opts, 'streamObject');
   const zod = stored ? undefined : (opts.schema as ZodType);
-  const elementField = opts.elements;
+  const elementField: string | undefined = opts.elements;
   if (stored && elementField !== undefined) {
     throw new TypeError('streamObject(): `elements` requires a Zod 4 schema.');
   }
@@ -778,9 +773,7 @@ export function streamObject(
           messages: opts.messages,
           prompt: opts.prompt,
           temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? (stored
-            ? openAIReasoningRoom(resolveModelOption(opts, 'text').modelId, estimateMaxTokensForJsonSchema(stored.jsonSchema)).maxTokens
-            : undefined),
+          maxTokens: opts.maxTokens,
           effort: opts.effort,
           thinking: opts.thinking,
           apiKey: opts.apiKey,
@@ -892,10 +885,12 @@ export function streamObject(
     }
     if (stored && stream) {
       const refusal = await stream.refusal;
-      if (refusal !== undefined || (await stream.finishReason) === 'length') {
+      const reason = await stream.finishReason;
+      // JSON that was cut can still read whole: a list whose last items never came.
+      if (refusal !== undefined || leftUnfinished(reason)) {
         const message = refusal !== undefined
           ? 'The model refused the request instead of writing the object'
-          : 'Streamed JSON was truncated at the token limit';
+          : `The model stopped before the JSON was finished (${reason})`;
         const error = new ObjectGenerationError(message, buffer, undefined, refusal);
         void finish({ kind: 'done', parsed: { ok: false, error } });
         return;
@@ -903,8 +898,7 @@ export function streamObject(
     }
     let parsed: FinalParse;
     try {
-      const value = extractJson(buffer, 'streamed response');
-      parsed = { ok: true, value: stored ? stored.unwrap(value) : value };
+      parsed = { ok: true, value: extractJson(buffer, 'streamed response') };
     } catch (error) {
       parsed = {
         ok: false,
@@ -1009,7 +1003,7 @@ export function streamObject(
       return;
     }
     if (stored) {
-      const checked = stored.checkValue(parsed.value);
+      const checked = stored.check(parsed.value);
       if (checked.ok) resolveObject(checked.value);
       else rejectObject(new ObjectGenerationError(
         `Streamed JSON does not match schema: ${checked.issues.join('\n')}`,

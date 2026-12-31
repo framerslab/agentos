@@ -46,7 +46,7 @@ result.fallback;     // { fired, finalProvider, finalModel, hops }
 
 ### Stored JSON Schema
 
-An application can load a schema from a file or database. The returned value has passed that schema. TypeScript sees `unknown`, so narrow the fields you use.
+An application can load a schema from a file or database. The returned value has passed that schema. TypeScript sees `unknown`, so narrow the fields you use. Declare the schema as `JsonSchemaObject`: one typed `any`, as `JSON.parse()` gives it, makes the object `any` too.
 
 ```typescript
 import { readFile } from 'node:fs/promises';
@@ -64,9 +64,9 @@ if (object && typeof object === 'object' && 'summary' in object && typeof object
 }
 ```
 
-Both functions check it as a [structured reply](../features/STRUCTURED_REPLY.md#json-schema-dialects) is checked: draft-07, or 2020-12 when `$schema` is `https://json-schema.org/draft/2020-12/schema`, as in the output of `z.toJSONSchema()`. A schema that does not compile throws a `TypeError` before anything is sent: another dialect, a malformed schema, a reference that leads nowhere, `$async`, or a keyword its dialect does not check (`prefixItems` and `dependentRequired` need 2020-12).
+Both functions check it as a [structured reply](../features/STRUCTURED_REPLY.md#json-schema-dialects) is checked: draft-07, or 2020-12 when `$schema` is `https://json-schema.org/draft/2020-12/schema`, as in the output of `z.toJSONSchema()`. A schema that does not compile throws a `TypeError` before anything is sent: another dialect, a malformed schema, a reference that leads nowhere, `$async`, or a keyword that would not be checked (`prefixItems` and `dependentRequired` need 2020-12).
 
-The model reads the schema in the system prompt, and the provider's JSON mode is on where it has one; each fallback decides that anew. A stored schema is never sent as a strict `json_schema` or as a forced tool. JSON mode answers with an object, so a list is asked for as `{"items": [...]}`, and a string, number or other single value as `{"value": ...}`; `object` is the list or the value itself, checked against the schema as you gave it, and `text` is what the model wrote. The output budget is sized from the schema (its fields, lists, string lengths and references) unless `maxTokens` sets it.
+The model reads the schema in the system prompt, with JSON mode on [the providers that have one](../features/LLM_PROVIDERS.md#tool-calling-support); each fallback decides that anew. A stored schema is never sent as a strict `json_schema` or as a forced tool. JSON mode answers with an object, so a list is asked for as `{"items": [...]}`, and anything else that need not be an object as `{"value": ...}`; `object` is the list or the value itself, checked against the schema as you gave it, and `text` is what the model wrote. `generateObject()` sizes the output budget from the schema (its fields, lists, maps, string lengths and references) unless `maxTokens` sets it; `streamObject()` sets none.
 
 `generateObject()` rejects repeated keys and sends the validation problems back to the model for correction. It keeps explicit nulls, enum spelling and string-encoded containers as written. A field that allows omission still needs to allow `null` explicitly to accept it. After the last failed check, `ObjectGenerationError.issues` lists the problems. Usage includes every attempt.
 
@@ -111,7 +111,7 @@ When the reply does not parse or does not validate, the reply (shortened) and a 
 
 ## streamObject()
 
-With a [stored JSON Schema](#stored-json-schema), read `partialObjectStream` to the end before awaiting `object`. Both partials and the final result have type `unknown`. Partials are previews. Only the finished value is checked, once. A cut stream or failed check rejects `object` without a repair request. Supplying `elements` with a stored schema throws a `TypeError` before the request.
+With a [stored JSON Schema](#stored-json-schema), read `partialObjectStream` to the end before awaiting `object`. Both partials and the final result have type `unknown`. Partials are previews, of an object or a list; a single value comes with `object` alone. Only the finished value is checked, once. A cut stream or failed check rejects `object` without a repair request. Supplying `elements` with a stored schema throws a `TypeError` before the request.
 
 With Zod, the stream also supports [elements of an array field](#elements-of-an-array-field).
 

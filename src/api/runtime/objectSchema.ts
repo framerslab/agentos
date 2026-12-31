@@ -2,25 +2,61 @@
 import type { ZodType } from 'zod';
 import type { SystemContentBlock } from '../generateText.js';
 import { referencedSchema } from './schemaTokenEstimate.js';
-import { buildSchemaInstructionText, compileJsonSchema, isZodSchema, type CompiledJsonSchema, type JsonSchemaObject } from './structuredReply.js';
+import {
+  buildSchemaInstructionText, compileJsonSchema, isSchemaDocument, isZodSchema,
+  type CompiledJsonSchema, type JsonSchemaObject, type StructuredCheck,
+} from './structuredReply.js';
 
 /** A stored JSON Schema, as an object call sends it and checks the answer. */
-export interface StoredSchema extends CompiledJsonSchema {
+export interface StoredSchema {
   name: string;
+  jsonSchema: JsonSchemaObject;
   /** The caller's system prompt and the schema. */
   system: string | SystemContentBlock[];
   /** The value in an answer, or in as much of one as has come. */
   unwrap(answer: unknown): unknown;
+  /** Checks the value in a whole answer. */
+  check(answer: unknown): StructuredCheck;
+}
+
+/** The words of a JSON Schema that say what a value is. A root with none of them is most likely an example, or a map of fields. */
+const DESCRIBING = new Set([
+  '$dynamicRef', '$ref', '$schema', 'additionalItems', 'additionalProperties', 'allOf', 'anyOf', 'const', 'contains',
+  'dependencies', 'dependentRequired', 'dependentSchemas', 'enum', 'exclusiveMaximum', 'exclusiveMinimum', 'format', 'if',
+  'items', 'maxItems', 'maxLength', 'maxProperties', 'maximum', 'minItems', 'minLength', 'minProperties', 'minimum',
+  'multipleOf', 'not', 'oneOf', 'pattern', 'patternProperties', 'prefixItems', 'properties', 'propertyNames', 'required',
+  'type', 'unevaluatedItems', 'unevaluatedProperties', 'uniqueItems',
+]);
+
+/** Whether a Zod schema stands anywhere in an object. */
+function holdsZod(document: JsonSchemaObject): boolean {
+  let found = false;
+  JSON.stringify(document, (_key, value: unknown) => {
+    found ||= isZodSchema(value);
+    return found ? undefined : value;
+  });
+  return found;
+}
+
+/** Whether a schema describes an object and nothing else: by its type, by the fields it names, or in every branch of a union. */
+function describesObject(root: JsonSchemaObject, node: unknown, depth = 0): boolean {
+  if (!node || typeof node !== 'object' || depth > 8) return false;
+  const { type, properties, required, anyOf, oneOf, allOf } = referencedSchema(root, node as JsonSchemaObject);
+  if (type !== undefined) return type === 'object';
+  if (properties !== undefined || required !== undefined) return true;
+  const describes = (each: unknown) => describesObject(root, each, depth + 1);
+  return [anyOf, oneOf].some((union) => Array.isArray(union) && union.length > 0 && union.every(describes))
+    || (Array.isArray(allOf) && allOf.some(describes));
 }
 
 /**
  * The stored JSON Schema of an object call, compiled before anything is sent, or undefined when its schema is Zod's.
  *
- * JSON mode answers with an object. A schema for anything else is asked for as the one field of an object, whose value
- * is then checked. The schema stands beside that object in the prompt and not inside a schema of it, where its
+ * JSON mode answers with an object. A schema that does not describe one is asked for as the one field of an object,
+ * whose value is then checked. The schema stands beside that object in the prompt and not inside a schema of it, where its
  * references to itself (`#/definitions/...`) would point elsewhere.
  *
- * @throws {TypeError} For a schema that is neither kind, holds Zod schemas as an object's fields, or does not compile.
+ * @throws {TypeError} For a schema that is neither kind, holds Zod schemas, says nothing about a value, or does not compile.
  */
 export function storedSchemaOf(
   opts: {
@@ -34,8 +70,12 @@ export function storedSchemaOf(
 ): StoredSchema | undefined {
   const { schema } = opts;
   if (isZodSchema(schema)) return undefined;
-  if (Object.prototype.toString.call(schema) !== '[object Object]' || Object.values(schema).some(isZodSchema)) {
+  if (!isSchemaDocument(schema) || holdsZod(schema)) {
     throw new TypeError(`${caller} requires a Zod 4 schema or a JSON Schema object.`);
+  }
+  const words = Object.keys(schema);
+  if (words.length > 0 && !words.some((word) => DESCRIBING.has(word))) {
+    throw new TypeError(`${caller}: the schema has no JSON Schema keyword that describes a value (${words.slice(0, 5).join(', ')}). Any value passes \`{}\`.`);
   }
   let compiled: CompiledJsonSchema;
   try {
@@ -45,9 +85,9 @@ export function storedSchemaOf(
   }
   const { jsonSchema } = compiled;
   const name = opts.schemaName ?? 'response';
-  const root = referencedSchema(jsonSchema, jsonSchema);
-  const types = root.type === undefined && Array.isArray(root.enum) ? root.enum.map((value) => typeof value) : [root.type].flat();
-  const field = types[0] === undefined || types.includes('object') ? undefined : root.type === 'array' ? 'items' : 'value';
+  const field = describesObject(jsonSchema, jsonSchema)
+    ? undefined
+    : referencedSchema(jsonSchema, jsonSchema).type === 'array' ? 'items' : 'value';
   const instruction = field === undefined
     ? buildSchemaInstructionText(jsonSchema, name, opts.schemaDescription)
     : [
@@ -58,15 +98,23 @@ export function storedSchemaOf(
         `The value of "${field}" MUST conform to this JSON Schema:`,
         JSON.stringify(jsonSchema, null, 2),
       ].join('\n');
+  const isObject = (answer: unknown): answer is JsonSchemaObject => answer !== null && typeof answer === 'object' && !Array.isArray(answer);
+  // An answer without the field is taken as it is, and the check decides.
+  const unwrap = (answer: unknown): unknown =>
+    field !== undefined && isObject(answer) && Object.prototype.hasOwnProperty.call(answer, field) ? answer[field] : answer;
   return {
-    ...compiled,
     name,
+    jsonSchema,
     system: buildSchemaSystemPrompt(opts.system, instruction, opts.schemaCacheTtl),
-    // An answer that came without the object is taken as it is: no object fits such a schema.
-    unwrap: (answer) =>
-      field !== undefined && answer !== null && typeof answer === 'object' && !Array.isArray(answer)
-        ? (answer as JsonSchemaObject)[field]
-        : answer,
+    unwrap,
+    check: (answer) => {
+      const value = unwrap(answer);
+      const checked = compiled.checkValue(value);
+      // An object with another key: "must be array" would tell the model to break the form it was asked for.
+      return !checked.ok && field !== undefined && value === answer && isObject(answer)
+        ? { ...checked, issues: [`- <root>: the answer must be {"${field}": ...}`] }
+        : checked;
+    },
   };
 }
 

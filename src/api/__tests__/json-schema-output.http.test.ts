@@ -151,10 +151,16 @@ describe('generateObject with a stored JSON Schema', () => {
     [{ $async: true }, /\$async/],
     [{ $schema: 'https://json-schema.org/draft/2019-09/schema' }, /2019-09/],
     [{ $ref: '#/definitions/missing' }, /missing/],
-    [{ properties: { tag: { prefixItems: [{ type: 'string' }] } } }, /"prefixItems" is not checked in JSON Schema draft-07/],
-    [{ dependentRequired: { a: ['b'] } }, /"dependentRequired" is not checked/],
-    [{ $schema: draft, additionalItems: false }, /"additionalItems" is not checked in JSON Schema 2020-12/],
+    [{ properties: { tag: { prefixItems: [{ type: 'string' }] } } }, /"prefixItems" would not be checked in a schema read as draft-07/],
+    [{ anyOf: [{}, { dependentRequired: { a: ['b'] } }] }, /"dependentRequired" would not be checked/],
+    [{ $schema: draft, additionalItems: false }, /"additionalItems" would not be checked in a schema read as 2020-12/],
+    [{ $schema: draft, properties: { n: { $dynamicRef: '#n' } }, $defs: { n: { $dynamicAnchor: 'n', type: 'integer' } } }, /"\$dynamicRef"/],
+    [{ $schema: draft, type: 'array', contains: { type: 'integer' }, unevaluatedItems: false }, /"unevaluatedItems"/],
     [{ name: z.string() }, /Zod 4 schema/],
+    [{ user: { name: z.string() } }, /Zod 4 schema/],
+    [{ type: 'object', properties: { name: z.string() } }, /Zod 4 schema/],
+    // An example of the answer, which would check nothing.
+    [{ city: 'string', title: 'string' }, /no JSON Schema keyword that describes a value \(city, title\)/],
   ] as const)('rejects %j before contacting either provider', async (schema, message) => {
     const opts = { ...call, schema: schema as unknown as JsonSchemaObject };
     const refused = await generateObject(opts).catch((error: unknown) => error);
@@ -178,6 +184,58 @@ describe('generateObject with a stored JSON Schema', () => {
     const result = await generateObject({ ...call, schema });
     expect(result.object).toEqual({ kind: 'note', body: '# Hi' });
     expect(requests).toHaveLength(1);
+  });
+
+  it.each([
+    [{ oneOf: [{ $ref: '#/definitions/a' }, { type: 'object', required: ['b'] }], definitions: { a: { type: 'object', required: ['a'] } } }, '{"a":1}'],
+    [{ allOf: [{ type: 'object' }, { required: ['value'] }] }, '{"value":1}'],
+  ])('asks for an object that is a choice or a sum of objects as it is (%j)', async (schema, text) => {
+    replies.push(answer(text));
+    const result = await generateObject({ ...call, schema });
+    expect(result.object).toEqual(JSON.parse(text));
+    expect(requests[0].messages[0].content).not.toContain('{"value": ...}');
+  });
+
+  it('sends and checks an OpenAPI `nullable` as it is written', async () => {
+    const schema = { type: 'object', properties: { note: { type: ['string'], nullable: true } }, required: ['note'] };
+    replies.push(answer('{"note":null}'));
+    const result = await generateObject({ ...call, schema });
+    expect(result.object).toEqual({ note: null });
+    expect(requests[0].messages[0].content).toContain(JSON.stringify(schema, null, 2));
+  });
+
+  it('leaves room for every item a list has to hold after its fixed beginning', async () => {
+    const schema = { $schema: draft, type: 'array', prefixItems: [{ type: 'string' }], items: { type: 'integer' }, minItems: 100 };
+    replies.push(answer(JSON.stringify({ items: ['total', ...Array(99).fill(1)] })));
+    await generateObject({ ...call, schema });
+    expect(requests[0].max_tokens).toBeGreaterThan(5000);
+  });
+
+  it('tells the model which form a list has to come in, and how many problems it is not shown', async () => {
+    const schema = { type: 'array', items: { type: 'integer' } };
+    replies.push(answer('{"orders":[1]}'), answer('{"items":["a","b","c","d","e","f","g"]}'), answer('{"items":[1]}'));
+    const result = await generateObject({ ...call, schema });
+    expect(result.object).toEqual([1]);
+    const [, second, third] = requests.map((body) => body.messages.at(-1).content);
+    expect(second).toContain('- <root>: the answer must be {"items": ...}');
+    expect(second).not.toContain('must be array');
+    expect(third).toContain('- /4: must be integer');
+    expect(third).toContain('(2 more issues omitted)');
+  });
+
+  it('reads the dialect of a schema that names the newest one as draft-07', async () => {
+    const schema = { $schema: 'http://json-schema.org/schema#', type: 'object', required: ['name'] };
+    replies.push(answer('{"name":"Sam"}'));
+    expect((await generateObject({ ...call, schema })).object).toEqual({ name: 'Sam' });
+  });
+
+  it.each([
+    ['a map', { type: 'object', additionalProperties: { type: 'string' } }, 700],
+    ['what stands beside a reference', { $schema: draft, $ref: '#/$defs/base', $defs: { base: { type: 'object' } }, properties: { report: { type: 'string', maxLength: 12000 } } }, 4000],
+  ])('leaves room for %s', async (_what, schema, tokens) => {
+    replies.push(answer('{}'));
+    await generateObject({ ...call, schema });
+    expect(requests[0].max_tokens).toBeGreaterThan(tokens);
   });
 
   it('uses a fresh snapshot if the caller changes a stored schema between calls', async () => {
@@ -234,7 +292,7 @@ describe('generateObject with a stored JSON Schema', () => {
     const result = await generateObject({ ...call, schema });
     expect(result.object).toEqual({ children: [{}] });
     expect(requests[0].max_tokens).toBeGreaterThan(512);
-    expect(requests[0].max_tokens).toBeLessThanOrEqual(32000);
+    expect(requests[0].max_tokens).toBeLessThan(10000);
   });
 
   it('checks a 2020-12 schema emitted by Zod without lowering it to provider keywords', async () => {
@@ -275,6 +333,9 @@ describe('generateObject with a stored JSON Schema', () => {
     [{ type: 'string', maxLength: 4 }, '{"value":"spam"}', 'spam'],
     [{ enum: ['spam', 'ham'] }, '{"value":"ham"}', 'ham'],
     [{ type: ['integer', 'null'] }, '{"value":null}', null],
+    [{ anyOf: [{ type: 'string' }, { type: 'null' }] }, '{"value":"yes"}', 'yes'],
+    [{ const: 42 }, '{"value":42}', 42],
+    [{ $ref: '#name', definitions: { name: { $id: '#name', type: 'string' } } }, '{"value":"Sam"}', 'Sam'],
   ])('asks for a root that is no object as the value of one (%j)', async (schema, text, expected) => {
     replies.push(answer(text));
     const result = await generateObject({ ...call, schema });
@@ -318,7 +379,8 @@ describe('streamObject with a stored JSON Schema', () => {
     expect(requests).toHaveLength(1);
     expect(requests[0].response_format).toEqual({ type: 'json_object' });
     expect(requests[0].messages[0].content).toContain('uniqueItems');
-    expect(requests[0].max_tokens).toBeGreaterThan(3600);
+    // One attempt cannot grow a cap that was too small, so there is none.
+    expect(requests[0].max_tokens).toBeUndefined();
   });
 
   it('unwraps array partials and the checked result', async () => {
@@ -330,13 +392,39 @@ describe('streamObject with a stored JSON Schema', () => {
     await expect(result.object).resolves.toEqual([1, 2]);
   });
 
-  it('keeps a cut stream from passing as a finished value', async () => {
-    replies.push(streamed(['{"orders":['], 'length'));
+  it.each([
+    ['length', '{"orders":['],
+    // The JSON reads whole, and the answer was still cut.
+    ['length', '{"orders":[]}'],
+    ['content_filter', '{"orders":[]}'],
+  ])('keeps a stream that ended on %s after %s from passing as a finished value', async (reason, text) => {
+    replies.push(streamed([text], reason));
     const result = streamObject({ ...call, schema: orders });
     for await (const partial of result.partialObjectStream) expect(partial).toEqual({ orders: [] });
     await expect(result.object).rejects.toBeInstanceOf(ObjectGenerationError);
-    expect(await result.text).toBe('{"orders":[');
+    await expect(result.object).rejects.toThrow(reason);
+    expect(await result.text).toBe(text);
     expect(requests).toHaveLength(1);
+  });
+
+  it('keeps the options read off the function for a host that streams the elements of a Zod schema', () => {
+    const opts: Parameters<typeof streamObject>[0] = { ...call, schema: z.object({ orders: z.array(z.number()) }), elements: 'orders' };
+    const result: ReturnType<typeof streamObject> = streamObject(opts);
+    expectTypeOf(result.elementStream).toEqualTypeOf<AsyncIterable<unknown>>();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects with the message of a model that refuses in the middle of the JSON', async () => {
+    const chunk = { id: 'c1', object: 'chat.completion.chunk', created: 1, model: openai.model };
+    replies.push(events([
+      { ...chunk, choices: [{ index: 0, delta: { content: good }, finish_reason: null }] },
+      { ...chunk, choices: [{ index: 0, delta: { refusal: 'Declined' }, finish_reason: null }] },
+      { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      { ...chunk, choices: [], usage },
+    ]));
+    const result = streamObject({ ...call, schema: orders });
+    for await (const partial of result.partialObjectStream) void partial;
+    await expect(result.object).rejects.toMatchObject({ refusal: 'Declined' });
   });
 
   it('rejects a disconnected stream even when the last preview looks complete', async () => {

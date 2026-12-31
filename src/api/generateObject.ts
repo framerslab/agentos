@@ -727,9 +727,7 @@ export async function generateObject(opts: AnySchemaOptions): Promise<GenerateOb
       );
     }
 
-    const validation = stored
-      ? stored.checkValue(stored.unwrap(parsed))
-      : validateZodReply(parsed, effectiveSchema!);
+    const validation = stored ? stored.check(parsed) : validateZodReply(parsed, effectiveSchema!);
     if (validation.ok) {
       const object = wrapArrayEnvelope ? (validation.value as { items: unknown }).items : validation.value;
       return {

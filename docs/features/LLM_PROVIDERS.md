@@ -1175,6 +1175,10 @@ provider that honors a forced tool keeps calling it until `maxSteps`. It is not
 sent in prompt tool mode, which has no field to force a tool with, nor on a call
 whose tools the model router took off.
 
+The Structured Output column is about a Zod schema. A stored JSON Schema is never sent as a strict format or a forced
+tool: `generateObject()` and `streamObject()` write it into the prompt, with JSON-object mode on OpenAI, OpenRouter,
+Opper, bf16.ai, Gemini, Mistral, xAI, Venice and Ollama.
+
 | Provider | Structured Output | Tool Choice |
 |----------|-------------------|-------------|
 | OpenAI | `json_schema` with `strict: true` when the schema fits OpenAI's strict rules, otherwise JSON-object mode. Strict mode takes no optional property, so every property is required and each optional one accepts `null`. Before validation the reply readers drop a `null` only where the caller's schema takes the field's absence and refuses `null`; a `.nullable()` field keeps it | Sent as `tool_choice` |

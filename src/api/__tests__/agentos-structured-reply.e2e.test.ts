@@ -323,7 +323,7 @@ describe('a structured reply on processRequest', () => {
       [{ $async: true, type: 'object', properties: { items }, required: ['items'] }, 'marked $async'],
       [{ $id: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { items }, required: ['items'] }, 'already exists'],
       [{ $schema: 'https://json-schema.org/draft/2019-09/schema', type: 'object', properties: { items }, required: ['items'] }, '2019-09'],
-      [{ type: 'object', properties: { items }, dependentRequired: { items: ['week'] } }, '"dependentRequired" is not checked'],
+      [{ type: 'object', properties: { items }, dependentRequired: { items: ['week'] } }, '"dependentRequired" would not be checked'],
     ];
     for (const [index, [schema, fault]] of uncompiled.entries()) {
       const refused = errorOf(await collect(booted, { structuredReply: { schema, name: 'week' } }, `s-uncompiled-${index}`));

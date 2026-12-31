@@ -42,10 +42,10 @@ A session, `generateObject()` and `streamObject()` read a JSON Schema in the dia
 
 | `$schema` | Dialect |
 |---|---|
-| none, or `http://json-schema.org/draft-07/schema#` | draft-07 |
+| none, `http://json-schema.org/draft-07/schema#` or `http://json-schema.org/schema#` | draft-07 |
 | `https://json-schema.org/draft/2020-12/schema` | 2020-12, which `z.toJSONSchema()` writes |
 
-Any other dialect is refused before the model is called. So is a keyword that constrains a value in another dialect and nothing in the schema's own, such as `prefixItems` or `dependentRequired` in a schema that names no `$schema`: the error names the keyword, which nothing would have checked. A keyword JSON Schema does not know (`x-order`, `example`, `discriminator`) and a format outside `ajv-formats` are passed over. References must resolve inside the document. The prompt and the check use the schema as it read when the turn began.
+Any other dialect is refused before the model is called. So is a keyword that would not be checked, and the error names it: `prefixItems` or `dependentRequired` in a schema that names no `$schema`, `$dynamicRef` in either dialect, and `unevaluatedItems` beside `contains`. A keyword JSON Schema does not know (`x-order`, `example`, `discriminator`) and a format outside `ajv-formats` are passed over. OpenAPI's `nullable: true` allows `null` beside a `type` and is refused without one, and so is draft-04's `id`. References must resolve inside the document. The prompt and the check use the schema as it read when the turn began.
 
 ## What the turn does
 
