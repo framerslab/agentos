@@ -2193,7 +2193,6 @@ export class GeminiProvider implements IProvider {
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
-          abortSignal?.throwIfAborted();
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorStatus = errorData.error?.status;
 
@@ -2217,6 +2216,7 @@ export class GeminiProvider implements IProvider {
               throw this.allKeysFailedError(errorMessage, response.status, errorStatus);
             }
           }
+          abortSignal?.throwIfAborted();
 
           // Non-retryable client errors (auth, bad request, not found)
           if (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 404) {
@@ -2357,7 +2357,6 @@ export class GeminiProvider implements IProvider {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({})) as Partial<GeminiAPIError>;
-        abortSignal?.throwIfAborted();
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         // A key-scoped failure takes the key out; the stream's hop loop reads the kind and what is left of the pool
         // on the error's details to move to the next usable key before any event reaches the caller.

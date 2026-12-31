@@ -9,14 +9,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { agent } from '../../../../api/agent';
+import { AgentOSResponseChunkType } from '../../../../api/types/AgentOSResponse';
 import { shutdownProviderManagers } from '../../../../api/model';
 import { MEMORY_TURN_CHECK } from '../../../../api/runtime/memoryProviderHooks';
 import { streamObject } from '../../../../api/streamObject';
-import { streamText } from '../../../../api/streamText';
+import { setGlobalLlmObserver, type LlmUsageEvent } from '../../../../api/observers';
+import { streamText, type StreamPart } from '../../../../api/streamText';
 import { resetLoggerFactory, setLoggerFactory } from '../../../logging/loggerFactory';
 import { globalLLMProviderHealth } from '../../../safety/LLMProviderHealthRegistry';
 import { createGuardPipeline } from '../../../../safety/guardrails/createGuardPipeline';
 import { guardStream } from '../../../../safety/guardrails/guardStream';
+import type { IGuardrailService } from '../../../../safety/guardrails/IGuardrailService';
 import { ApiKeyPool } from '../../../providers/ApiKeyPool';
 import type { ChatMessage, IProvider, ModelCompletionResponse } from '../IProvider';
 import { readSse } from '../sse';
@@ -234,13 +237,27 @@ const sessionOptions = () => ({
   provider: 'openai', model: 'gpt-4o', apiKey: 'test-key', baseUrl: url, fallbackProviders: [],
 });
 
+/** Resolves once an adapter has the headers of an answer with `status` and asks for its body. */
+function bodyAskedFor(status: number): Promise<void> {
+  const json = Response.prototype.json;
+  return new Promise((resolve) => {
+    vi.spyOn(Response.prototype, 'json').mockImplementation(function (this: Response) {
+      if (this.status === status) resolve();
+      return json.call(this);
+    });
+  });
+}
+
 describe('closing an outstanding pull from outside', () => {
   const call = () => ({ ...sessionOptions(), prompt: 'Hi' });
   const zero = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   const unhandled = vi.fn();
   const logError = vi.fn();
+  /** What the case's keys failed of. */
+  let keyFailures: string[];
 
   beforeEach(() => {
+    keyFailures = [];
     unhandled.mockClear();
     logError.mockClear();
     setLoggerFactory(() => ({ info: vi.fn(), warn: vi.fn(), error: logError }));
@@ -257,7 +274,7 @@ describe('closing an outstanding pull from outside', () => {
     try {
       expect(unhandled).not.toHaveBeenCalled();
       expect(globalLLMProviderHealth.recordFailure).not.toHaveBeenCalled();
-      expect(ApiKeyPool.prototype.markFailed).not.toHaveBeenCalled();
+      expect(vi.mocked(ApiKeyPool.prototype.markFailed).mock.calls.map(([, kind]) => kind)).toEqual(keyFailures);
       expect(console.error).not.toHaveBeenCalled();
       expect(logError).not.toHaveBeenCalled();
       expect(sockets).toHaveLength(1);
@@ -277,16 +294,6 @@ describe('closing an outstanding pull from outside', () => {
     { provider: 'openai', model: 'gpt-4o', first: chatAnswer.first, responseModel: 'm-1' },
     { provider: 'anthropic', model: 'claude-sonnet-5-5', first: anthropicAnswer.first, responseModel: 'claude-sonnet-5-5' },
   ])('$provider', ({ provider, model, first, responseModel }) => {
-    it('does not mark a key or retry when closed during an unfinished error body', async () => {
-      const closed = keepWriting('', undefined, 429);
-      const result = streamText({ ...call(), provider, model, maxAttempts: 2 });
-      const reader = result.fullStream[Symbol.asyncIterator]();
-      const pull = reader.next();
-      await waiting();
-      await closePending(reader, pull, closed);
-      expect(await result.finishReason).toBe('stop');
-    });
-
     it.each([
       ['textStream', false], ['textStream', true], ['fullStream', false], ['fullStream', true],
     ] as const)('returns %s during a read (already received text %s)', async (view, received) => {
@@ -321,6 +328,41 @@ describe('closing an outstanding pull from outside', () => {
       expect(onFallback).not.toHaveBeenCalled();
       expect(onAfterGeneration).not.toHaveBeenCalled();
     });
+  });
+
+  it.each([
+    ['openai', 'gpt-4o'],
+    ['anthropic', 'claude-sonnet-5-5'],
+    ['gemini', 'gemini-3.8-flash'],
+  ])('rests the %s key a status names, and sends nothing with the next, when closed before the body of the error', async (provider, model) => {
+    keyFailures = ['quota'];
+    const asked = bodyAskedFor(429);
+    const closed = keepWriting('', undefined, 429);
+    const onAttempt = vi.fn();
+    const result = streamText({ ...call(), apiKey: 'key-1,key-2', provider, model, maxAttempts: 2, onAttempt });
+    const reader = result.fullStream[Symbol.asyncIterator]();
+    const pull = reader.next();
+    await asked;
+    await closePending(reader, pull, closed);
+    expect(await result.finishReason).toBe('stop');
+    if (provider === 'openai') expect(onAttempt.mock.calls.map(([outcome]) => outcome.status)).toEqual([429]);
+  });
+
+  it('counts a reader that leaves between two reads as the first stop', async () => {
+    const closed = keepWriting(sse(...anthropicAnswer.first));
+    const controller = new AbortController();
+    const result = streamText({
+      ...call(), provider: 'anthropic', model: 'claude-sonnet-5-5', abortSignal: controller.signal,
+    });
+    const reader = result.fullStream[Symbol.asyncIterator]();
+    expect((await reader.next()).value).toEqual({ type: 'text', text: 'Hello' });
+    const leftAt = performance.now();
+    const closing = reader.return!();
+    controller.abort(new Error('caller stopped'));
+    await closed(leftAt);
+    await closing;
+    expect(await result.finishReason).toBe('stop');
+    expect(await result.text).toBe('Hello');
   });
 
   it('leaves the reservation for reconciliation as on break, without charging an abort estimate', async () => {
@@ -543,7 +585,9 @@ it('ends every read an object reader had waiting when it left, while the other r
   await expect(result.object).rejects.toThrow('reading stopped');
 });
 
-it('leaves a call whose route is never decided', async () => {
+it('leaves a call whose route is never decided, with no usage event', async () => {
+  const events: LlmUsageEvent[] = [];
+  setGlobalLlmObserver((event) => { events.push(event); });
   const result = streamText({
     ...sessionOptions(), prompt: 'Hi', router: { selectModel: () => new Promise<never>(() => undefined) } as never,
   });
@@ -555,28 +599,81 @@ it('leaves a call whose route is never decided', async () => {
   expect(await result.text).toBe('');
   expect(await result.finishReason).toBe('stop');
   expect(sockets).toHaveLength(0);
+  setGlobalLlmObserver(null);
+  expect(events).toEqual([]);
 });
 
-it.each([
-  ['openai', 'gpt-4o'],
-  ['gemini', 'gemini-3.8-flash'],
-])('reports the status %s answered with when the stop cuts its body off, and marks no key', async (provider, model) => {
-  const marked = vi.spyOn(ApiKeyPool.prototype, 'markFailed');
+it('reports no failure and no block for a guard that the leaving reader cut short', async () => {
+  reply = (res) => res.end(sse(chat('Hello'), chat('', 'stop'), '[DONE]'));
+  const warn = vi.fn();
+  setLoggerFactory(() => ({ info: vi.fn(), warn, error: vi.fn() }));
+  let judging!: () => void;
+  const started = new Promise<void>((resolve) => { judging = resolve; });
+  const slow: IGuardrailService = {
+    id: 'slow',
+    config: { failClosed: true },
+    evaluateOutput: ({ chunk, deadlineSignal }) => new Promise((resolve, reject) => {
+      if (chunk.type !== AgentOSResponseChunkType.FINAL_RESPONSE) return resolve(null);
+      deadlineSignal!.addEventListener('abort', () => reject(new Error('request aborted')), { once: true });
+      judging();
+    }),
+  };
+  const onVerdict = vi.fn();
   try {
-    const closed = keepWriting('', undefined, 429);
-    const onAttempt = vi.fn();
-    const result = streamText({ ...sessionOptions(), provider, model, prompt: 'Hi', maxAttempts: 2, onAttempt });
+    const result = streamText({
+      ...sessionOptions(), prompt: 'Hi', guards: { services: [slow], context: { userId: 'u1', sessionId: 's1' }, onVerdict },
+    });
     const reader = result.textStream[Symbol.asyncIterator]();
     const pull = reader.next();
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
-    // Time for the headers to reach the adapter, which then waits for the body.
-    await delay(50);
-    await closePending(reader, pull, closed);
-    // Gemini reports no attempts.
-    if (provider === 'openai') expect(onAttempt.mock.calls.map(([outcome]) => outcome.status)).toEqual([429]);
-    expect(marked).not.toHaveBeenCalled();
+    await started;
+    await reader.return!();
+    expect(await pull).toMatchObject({ done: true });
+    expect(await result.text).toBe('');
+    expect((await result.guardReport)?.output).toEqual([]);
+    expect(onVerdict).not.toHaveBeenCalled();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('guardrail.failed');
   } finally {
-    marked.mockRestore();
+    resetLoggerFactory();
+  }
+});
+
+it.each([true, false])('keeps a closed session turn when some of its answer was read (read %s)', async (read) => {
+  const closed = keepWriting(read ? sse(...chatAnswer.first) : '');
+  const memoryProvider = { observe: vi.fn() };
+  const a = agent({ ...sessionOptions(), memoryProvider });
+  try {
+    const session = a.session('chat');
+    const result = session.stream('Hi');
+    const reader = result.textStream[Symbol.asyncIterator]();
+    if (read) expect((await reader.next()).value).toBe('Hello');
+    const pull = reader.next();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await closePending(reader, pull, closed);
+    expect(await result.finishReason).toBe('stop');
+    expect(await result.text).toBe(read ? 'Hello' : '');
+    expect(session.messages().map(({ role, content }) => [role, content])).toEqual(read ? [['user', 'Hi'], ['assistant', 'Hello']] : []);
+    expect(memoryProvider.observe).toHaveBeenCalledTimes(read ? 2 : 0);
+  } finally {
+    await a.close();
+  }
+});
+
+it('ends the session stream of a reader that stays on an error when the other one cut the turn', async () => {
+  const closed = keepWriting(sse(...chatAnswer.first));
+  const a = agent({ ...sessionOptions(), runtime: 'gmi', memory: false });
+  try {
+    const result = a.session('chat').stream('Hi');
+    const parts: StreamPart[] = [];
+    const staying = (async () => { for await (const part of result.fullStream) parts.push(part); })();
+    const leaving = result.textStream[Symbol.asyncIterator]();
+    expect((await leaving.next()).value).toBe('Hello');
+    const leftAt = performance.now();
+    await leaving.return!();
+    await closed(leftAt);
+    await staying;
+    expect(parts.map((part) => part.type)).toEqual(['text', 'error']);
+  } finally {
+    await a.close();
   }
 });
 
@@ -616,6 +713,7 @@ it('settles a session closed during its history check without starting a request
     expect(await pull).toMatchObject({ done: true });
     expect(await result.finishReason).toBe('stop');
     expect(await result.text).toBe('');
+    expect(memoryProvider.observe).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(0);
   } finally {
     release('keep');
@@ -623,8 +721,8 @@ it('settles a session closed during its history check without starting a request
   }
 });
 
-it('closes the active fallback without starting another one or recording another failure', async () => {
-  const closed = keepWriting(sse(...anthropicAnswer.first));
+it.each([true, false])('closes the active fallback without starting another one or recording another failure (read %s)', async (read) => {
+  const closed = keepWriting(read ? sse(...anthropicAnswer.first) : '');
   const stall = reply;
   reply = (res) => {
     if (sockets.length > 1) return stall(res);
@@ -642,10 +740,13 @@ it('closes the active fallback without starting another one or recording another
       ],
     });
     const reader = result.textStream[Symbol.asyncIterator]();
-    expect((await reader.next()).value).toBe('Hello');
-    await closePending(reader, reader.next(), closed);
-    expect(await result.text).toBe('Hello');
+    if (read) expect((await reader.next()).value).toBe('Hello');
+    const pull = reader.next();
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    await closePending(reader, pull, closed);
+    expect(await result.text).toBe(read ? 'Hello' : '');
     expect(await result.provider).toBe('anthropic');
+    expect(await result.model).toBe('claude-sonnet-5-5');
     expect(await result.finishReason).toBe('stop');
     expect(await result.fallback).toMatchObject({ fired: true, finalProvider: 'anthropic' });
     expect(sockets).toHaveLength(2);

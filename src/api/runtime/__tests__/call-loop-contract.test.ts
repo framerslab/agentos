@@ -162,6 +162,15 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+it.each(['native', 'prompt'] as const)("sends a stream's request in %s tool mode with a signal that follows the caller's", async (toolMode) => {
+  const caller = new AbortController();
+  for await (const part of streamText({ ...CALL, toolMode, abortSignal: caller.signal }).fullStream) void part;
+  const sent = hoisted.sent.at(-1)!.options.abortSignal as AbortSignal;
+  expect(sent.aborted).toBe(false);
+  caller.abort(new Error('stopped'));
+  expect(sent.reason).toBe(caller.signal.reason);
+});
+
 describe.each(['native', 'prompt'] as const)('finish reasons in %s tool mode', (toolMode) => {
   it.each([
     // No call came with it: the answer is what the model wrote.

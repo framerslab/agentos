@@ -1,61 +1,82 @@
-/** Identifies a reader's stop across layers that receive only the signal. */
-export class StreamReaderClosed extends DOMException {
+/** Why a stream's own signal fires when its reader leaves it. */
+class StreamReaderClosed extends DOMException {
   constructor() {
     super('Stream reader closed', 'AbortError');
   }
 }
 
+/** Whether a stream's signal fired because its reader left, and not by its caller or a deadline. */
+export function readerLeft(signal: AbortSignal | undefined): boolean {
+  return signal?.reason instanceof StreamReaderClosed;
+}
+
+/** `instanceof` as a plain boolean: a polyfill's signal, or another realm's, is a signal and no instance of this one. */
+const isOwnRealm = (signal: unknown): boolean => signal instanceof AbortSignal;
+
 /**
- * The first stop wins. A nested stream (a fallback or a guarded source)
- * recognizes its parent's close by the reason carried down to it. Closing
- * just that source never aborts its parent or the caller's signal.
+ * A signal for the work a stream starts, which fires with the caller's or when the stream's reader leaves. The first
+ * of the two wins. A nested stream (a fallback, a guarded source) reads its parent's reader leaving off the reason it
+ * inherits. Leaving a stream never fires the signal of its parent or of the caller.
  */
 export function streamStop(caller?: AbortSignal) {
   const reader = new AbortController();
-  const signal = caller ? AbortSignal.any([caller, reader.signal]) : reader.signal;
+  let signal = reader.signal;
+  if (caller && isOwnRealm(caller)) {
+    signal = AbortSignal.any([caller, reader.signal]);
+  } else if (caller?.aborted) {
+    reader.abort(caller.reason);
+  } else {
+    caller?.addEventListener('abort', () => reader.abort(caller.reason), { once: true });
+  }
   return {
     signal,
-    interrupt() {
-      if (!signal.aborted) reader.abort(new StreamReaderClosed());
-      return reader.signal.aborted;
+    /** The reader leaves. Answers false when the caller stopped the stream first. */
+    interrupt(): boolean {
+      if (!signal.aborted && !caller?.aborted) reader.abort(new StreamReaderClosed());
+      return readerLeft(signal);
     },
-    get left() {
-      return signal.reason instanceof StreamReaderClosed;
+    get left(): boolean {
+      return readerLeft(signal);
     },
   };
 }
 
 /**
- * Let a reader interrupt work a generator is awaiting. The generator itself
- * queues return and throw behind next, so tell the work to stop first. At a
- * yield (ordinary break), or after completion, let normal cleanup take over.
- * Only wrap a fresh generator owned by this stream.
+ * Tells a stream's work at once that its reader leaves. A generator queues `return` and `throw` behind a `next` that is
+ * waiting, so `leave` runs before them. It is told whether anything had reached the reader, and it does not run for a
+ * stream that was never read or has ended. Only wrap a fresh generator owned by this stream.
  */
 export function interruptibleStream<T, R, N>(
   stream: AsyncGenerator<T, R, N>,
-  interrupt: () => void,
+  leave: (received: boolean) => void,
 ): AsyncGenerator<T, R, N> {
   const next = stream.next.bind(stream);
   const close = stream.return.bind(stream);
   const fail = stream.throw.bind(stream);
-  let pending = 0;
+  let started = false;
   let ended = false;
+  let received = false;
+  const leaving = (): void => {
+    if (started && !ended) leave(received);
+  };
   stream.next = async (...args) => {
-    pending++;
+    started = true;
     try {
       const result = await next(...args);
       if (result.done) ended = true;
+      else received = true;
       return result;
-    } finally {
-      pending--;
+    } catch (error) {
+      ended = true;
+      throw error;
     }
   };
   stream.return = (value) => {
-    if (pending && !ended) interrupt();
+    leaving();
     return close(value);
   };
   stream.throw = (error) => {
-    if (pending && !ended) interrupt();
+    leaving();
     return fail(error);
   };
   return stream;

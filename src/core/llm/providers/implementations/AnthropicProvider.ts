@@ -4116,7 +4116,6 @@ export class AnthropicProvider implements IProvider {
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
-          abortSignal?.throwIfAborted();
           const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           this.logStrictSchemaRejection(body, response.status, errorMessage);
@@ -4141,6 +4140,7 @@ export class AnthropicProvider implements IProvider {
               throw this.allKeysFailedError(errorMessage, response.status, errorType);
             }
           }
+          abortSignal?.throwIfAborted();
 
           // Non-retryable client errors
           if (response.status === 401 || response.status === 403 || response.status === 400 || response.status === 404) {
@@ -4320,7 +4320,6 @@ export class AnthropicProvider implements IProvider {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({})) as Partial<AnthropicAPIError>;
-        abortSignal?.throwIfAborted();
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
         this.logStrictSchemaRejection(body, response.status, errorMessage);
         // A key-scoped failure takes this key out so the next stream or

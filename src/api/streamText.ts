@@ -1214,8 +1214,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // earlier final chunks already reported is left out.
       const billed = usageOfError(err);
       // What an abort guesses an unfinished answer to have cost is left out for a reader that left, as on a break.
-      const unreported = stop.left && billed?.completionTokensEstimated ? undefined : usageBeyond(billed, stepUsage);
-      if (unreported) {
+      const unreported = usageBeyond(billed, stepUsage);
+      if (unreported && !(stop.left && unreported.completionTokensEstimated)) {
         opts.__onUsageReport?.();
         addTokenUsage(usage, unreported);
         // The spend budget is charged it too: the step's stream charged only
@@ -1445,7 +1445,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
                 provider: legSignal?.finalProvider || legProvider,
                 model: legSignal?.finalModel || (await fallbackResult.model) || (legSentAs.model ?? ''),
               };
-              if (legDelivered) {
+              // So is the leg a reader left while it was starting.
+              if (legDelivered || stop.left) {
                 answeredBy = legAnswer;
                 // A consumer that stops reading here reads the leg's reason, as it reads its text and usage.
                 lastStepFinishReason = await fallbackResult.finishReason;
@@ -1639,10 +1640,12 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // before the caller reads it, and a block ends the call on an error. The
       // verdict is the one the guards' wrapper delivers, judged once, so the
       // span and the usage event say how the call ended.
-      const guardEnd =
+      const judged =
         settledAtTerminal && metricStatus !== 'error'
           ? await refusalGuardEnd(opts.__guardRun, finalRefusal, opts.abortSignal)
           : undefined;
+      // A reader that left while they judged it aborted nothing: the call had ended.
+      const guardEnd = judged === 'aborted' && stop.left ? undefined : judged;
       const endedOnError = metricStatus === 'error' || guardEnd !== undefined;
       // Whether the model refused: the answer that ended the stream held a refusal message, and nothing ended the call
       // on an error but the guards' block of that message.
@@ -1704,7 +1707,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       //   left real spend unmetered; zero-usage failures stay silent.
       const accruedBillableUsage = hasBillableUsage(usage);
       // The caller's signal ended the call: its event says so, and says when an output count in it is an estimate.
-      const endedByAbort = (metricStatus === 'error' || guardEnd === 'aborted') && opts.abortSignal?.aborted === true;
+      const endedByAbort = (metricStatus === 'error' || guardEnd === 'aborted') && opts.abortSignal?.aborted === true && !stop.left;
+      // A reader that left before the call was routed: no provider was asked for anything.
+      const neverRouted = stop.left && recordedProviderId === undefined;
       if (fallbackLegRan && attemptUsage && hasBillableUsage(attemptUsage)) {
         fireLlmUsageObserver({
           provider: recordedProviderId ?? '',
@@ -1718,7 +1723,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           durationMs: endedAt - rootStartedAt,
         }, usageAccount);
       }
-      if (!fallbackLegRan && (metricStatus !== 'error' || accruedBillableUsage)) {
+      if (!fallbackLegRan && !neverRouted && (metricStatus !== 'error' || accruedBillableUsage)) {
         fireLlmUsageObserver({
           provider: recordedProviderId ?? '',
           model: recordedModelId ?? '',
@@ -1758,7 +1763,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     }
   }
 
-  const fullStreamIterable = interruptibleStream(runStreamTimed(), stop.interrupt);
+  const fullStreamIterable = interruptibleStream(runStreamTimed(), (received) => {
+    if (stop.interrupt() && !received) opts.__onLeftUnread?.();
+  });
 
   const textStreamIterable: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {

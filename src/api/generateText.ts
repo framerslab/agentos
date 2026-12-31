@@ -1033,6 +1033,13 @@ export interface GenerateTextOptions {
    */
   __onUsageReport?: () => void;
   /**
+   * Internal — set by an agent's streams. Called when the stream's reader leaves before anything of the answer reached
+   * it, so the agent keeps nothing of the turn, as of one its caller stopped. `generateText()` does not read it.
+   *
+   * @internal
+   */
+  __onLeftUnread?: () => void;
+  /**
    * @internal Used by generateObject and AgentSession.send (with
    * responseSchema) to forward a provider-specific response_format
    * payload to the provider. Not part of the public API.

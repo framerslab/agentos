@@ -7,7 +7,7 @@
  * the verdicts and the stop error carry codes and ids and none of the text.
  */
 import { randomUUID } from 'node:crypto';
-import { interruptibleStream, StreamReaderClosed, streamStop } from '../../utils/interruptibleStream.js';
+import { interruptibleStream, readerLeft, streamStop } from '../../utils/interruptibleStream.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import {
   AgentOSResponseChunkType,
@@ -54,7 +54,7 @@ import {
   mergePremiseGuardOutcome,
   type TurnPremiseGuardOutcome,
 } from '../../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
-import { pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
+import { isGuardFailure, pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
 import { guardrailLog } from '../../safety/guardrails/log.js';
 import { AgentOptionUnsupportedError, GuardrailStopError } from '../errors.js';
 import type { FallbackSignal, GenerateTextOptions, GenerateTextResult, Message, MessageContent, MessageContentPart, TokenUsage, ToolCallRecord } from '../generateText.js';
@@ -980,7 +980,7 @@ class GuardRun implements TextGuardRun {
         }
 
         // A reader leaving the source ends it without a final reply to judge.
-        if (original.length > 0 && !(evidence?.abortSignal?.reason instanceof StreamReaderClosed)) {
+        if (original.length > 0 && !readerLeft(evidence?.abortSignal)) {
           const evChunk = maybeAnnounceEvidence();
           if (evChunk) yield evChunk;
           yield { ...base, type: AgentOSResponseChunkType.FINAL_RESPONSE, isFinal: true, timestamp: new Date().toISOString(), finalResponseText: original } as AgentOSResponse;
@@ -1015,12 +1015,16 @@ class GuardRun implements TextGuardRun {
         finished = true;
         const allEvals = blocked ? [...attached, ...phase] : (verdict?.evaluations ? [...verdict.evaluations] : attached);
         finalEvaluations = allEvals;
-        // what every guard answered: the evaluations carried by the chunks that went out, then the phase that decided a block
-        report.output.push(...(blocked ? [...attached, ...phase] : attached).map(toModerationEvaluation));
+        // what every guard answered: the evaluations carried by the chunks that went out, then the phase that decided a
+        // block. The stand-in of a closed guard that the leaving reader cut short keeps its text back and is no answer.
+        const cutShort = (evaluation: GuardrailEvaluationResult): boolean => readerLeft(evidence?.abortSignal) && isGuardFailure(evaluation);
+        report.output.push(...(blocked ? [...attached, ...phase] : attached).filter((e) => !cutShort(e)).map(toModerationEvaluation));
         const judged = verdict?.originalText ?? null;
         if (blocked) {
           const decided = decide(phase) as Decided;
-          await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null }, evidence?.abortSignal);
+          if (!cutShort(decided.evaluation)) {
+            await emit('output', blocked, GuardrailAction.BLOCK, decided.unavailable, { originalText: judged, finalText: replacement ?? null }, evidence?.abortSignal);
+          }
           end = replacement !== undefined ? { kind: 'replaced' } : { kind: 'stopped', decided };
         } else if (verdict?.action === GuardrailAction.SANITIZE) {
           const rewrite = attached.find((e) => e.action === GuardrailAction.SANITIZE);
@@ -1589,6 +1593,8 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
         onBeforeGeneration: wrappedOnBefore,
         guards: undefined,
         __guardRun: run,
+        // The guards read the inner stream; the call's own reader is this stream's.
+        __onLeftUnread: undefined,
       };
       source = inner(innerOpts);
       // the call's routing settles as the inner stream routes, so a reader can await it while the reply is still open
@@ -1700,7 +1706,9 @@ export function guardedStreamText(opts: GenerateTextOptions, inner: (opts: Gener
     }
   }
 
-  const fullStream = interruptibleStream(runGuarded(), stop.interrupt);
+  const fullStream = interruptibleStream(runGuarded(), (received) => {
+    if (stop.interrupt() && !received) opts.__onLeftUnread?.();
+  });
   const textStream: AsyncIterable<string> = {
     [Symbol.asyncIterator]() {
       const all = fullStream[Symbol.asyncIterator]();

@@ -18,7 +18,7 @@ import type { AttemptOutcome, ModelCompletionOptions, ModelCompletionResponse } 
 import { clampMaxOutputTokens } from '../../core/llm/providers/model-output-limits.js';
 import { OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, openAiRequiresResponsesApi } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import { generateUUID } from '../../core/utils/uuid.js';
-import { StreamReaderClosed } from '../../utils/interruptibleStream.js';
+import { readerLeft } from '../../utils/interruptibleStream.js';
 import { estimateMaxCallCostUSD, modelPricing, type MaxCostRequest, type ModelPriceTier } from './modelPricing.js';
 import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
 
@@ -1269,7 +1269,7 @@ class MeteredHold implements CallHold {
     let output = false;
     let failure: { error: unknown; afterOutput: boolean } | undefined;
     let ended = false;
-    const left = () => this.call.abortSignal?.reason instanceof StreamReaderClosed;
+    const left = () => readerLeft(this.call.abortSignal);
     try {
       for await (const chunk of this.reading(chunks)) {
         // A reader that broke out never saw the adapter's abort estimate.

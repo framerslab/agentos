@@ -529,8 +529,8 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
   const parts: StreamPart[] = [];
   let done = false;
   // A consumer that stops reading stops the turn. The abort that follows ends the
-  // turn with an error the consumer did not get; an error that arrived before
-  // the consumer stopped is the turn's own.
+  // turn with an error that consumer does not get, and one that reads the other
+  // stream does; an error that arrived before the consumer stopped is the turn's own.
   let abandoned = false;
   let waiters: Array<() => void> = [];
   const wake = (): void => {
@@ -588,7 +588,7 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
             break;
           }
           case GMIOutputChunkType.ERROR:
-            if (!abandoned) parts.push({ type: 'error', error: options.stoppedBy?.() ?? folder.toError() ?? new Error(String(chunk.content)) });
+            parts.push({ type: 'error', error: options.stoppedBy?.() ?? folder.toError() ?? new Error(String(chunk.content)) });
             break;
           default:
             break;
@@ -597,7 +597,7 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
       }
     } catch (error) {
       folder.fail(error);
-      if (!abandoned) parts.push({ type: 'error', error: options.stoppedBy?.() ?? (error instanceof Error ? error : new Error(String(error))) });
+      parts.push({ type: 'error', error: options.stoppedBy?.() ?? (error instanceof Error ? error : new Error(String(error))) });
     } finally {
       const last = folder.steps.at(-1);
       p.text.resolve(folder.error() && stepDelivered ? stepDelivered : folder.replyText());

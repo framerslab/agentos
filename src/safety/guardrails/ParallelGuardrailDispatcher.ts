@@ -72,6 +72,7 @@ import { sanitizedFinalResponse } from './sanitizedFinalResponse';
 import { listedErrorFields, safeWord } from '../../core/logging/events.js';
 import { carryGuardFailure, markGuardFailure } from './guardFailure';
 import { guardrailLog } from './log.js';
+import { readerLeft } from '../../utils/interruptibleStream.js';
 
 // ---------------------------------------------------------------------------
 // Severity map used by worstAction — SANITIZE is excluded because it is
@@ -127,12 +128,15 @@ function failed(svc: IGuardrailService, stage: GuardrailEventStage, cause: 'erro
  * @param fn    - The async function to execute
  * @param svc   - The guard whose evaluation it is
  * @param stage - The stage the guard judges at
+ * @param stop  - The stream's signal: an evaluation its leaving reader cut short is decided the same way, and is no
+ *   failure of the guard to report
  * @returns The evaluation result, a synthetic BLOCK, or `null`
  */
 async function callWithTimeout(
   fn: (deadlineSignal?: AbortSignal) => Promise<GuardrailEvaluationResult | null>,
   svc: IGuardrailService,
   stage: GuardrailEventStage,
+  stop?: AbortSignal,
 ): Promise<GuardrailEvaluationResult | null> {
   const timeoutMs = svc.config?.timeoutMs;
   const failClosed = svc.config?.failClosed;
@@ -162,7 +166,7 @@ async function callWithTimeout(
 
     return result;
   } catch (error) {
-    failed(svc, stage, 'error', error);
+    if (!readerLeft(stop)) failed(svc, stage, 'error', error);
     return failClosed ? guardrailErrorBlock('Guardrail evaluation threw an error', 'error', svc) : null;
   }
 }
@@ -431,6 +435,7 @@ async function evaluateToolCallGuards(
         ),
       svc,
       'tool_call',
+      callerAbortSignal,
     );
 
   // Screens first: a call one of them refuses reaches no other guard.
@@ -931,7 +936,7 @@ export class ParallelGuardrailDispatcher {
           }
           return validated.decision;
         } catch (error) {
-          failed(svc, 'output', 'error', error);
+          if (!readerLeft(options.abortSignal)) failed(svc, 'output', 'error', error);
           if (closed) {
             failureBlock = guardrailErrorBlock('Guardrail evaluation threw an error', 'error', svc);
             return 'hold';
@@ -1137,6 +1142,7 @@ export class ParallelGuardrailDispatcher {
                 invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle, evalState),
               svc,
               'output',
+              options.abortSignal,
             );
 
         if (!raw) {
@@ -1186,6 +1192,7 @@ export class ParallelGuardrailDispatcher {
                 invokeOutput(svc, workingChunk, deadlineSignal, true, pre.preflightHandle, evalState),
               svc,
               'output',
+              options.abortSignal,
             ).then((evaluation) => ({ evaluation, registrationIndex, svc }));
           });
         });
@@ -1514,6 +1521,7 @@ export class ParallelGuardrailDispatcher {
                 (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
                 svc,
                 'output',
+                options.abortSignal,
               );
 
               streamingEvaluationCounts.set(svcId, currentCount + 1);
@@ -1559,6 +1567,7 @@ export class ParallelGuardrailDispatcher {
                   (deadlineSignal) => invokeOutput(svc, workingChunk, deadlineSignal),
                   svc,
                   'output',
+                  options.abortSignal,
                 ).then((evaluation) => {
                   streamingEvaluationCounts.set(svcId, currentCount + 1);
                   return { evaluation, registrationIndex, svcId, svc };

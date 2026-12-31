@@ -2,7 +2,7 @@
  * @file textSource.ts
  * Reading the text a guard wraps, from a web stream or an async iterable, in one way for every guard.
  */
-import { StreamReaderClosed } from '../../utils/interruptibleStream.js';
+import { readerLeft } from '../../utils/interruptibleStream.js';
 
 function isReadableStream(source: unknown): source is ReadableStream<string> {
   return (
@@ -71,7 +71,7 @@ export async function* readTextSource(
       if (typeof value === 'string') yield value;
     }
   } catch (error) {
-    if (!(error instanceof StreamReaderClosed)) throw error;
+    if (!readerLeft(signal)) throw error;
   } finally {
     signal?.removeEventListener('abort', close);
     close();
