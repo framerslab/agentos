@@ -113,15 +113,16 @@ export interface ProbeProviderKeyResult {
 /**
  * A probe through a fresh OpenAI-compatible client, sent to `defaultBaseURL` unless the caller names a base, with the
  * provider's default text model unless the caller names a model (none for LiteLLM, whose models are the proxy's).
+ * With `vendorPinnedModelIds`, a model such as `openai/gpt-5-mini` is probed as `gpt-5-mini` is.
  */
-function openAICompatibleProbe(providerId: string, defaultBaseURL: string) {
+function openAICompatibleProbe(providerId: string, defaultBaseURL: string, vendorPinnedModelIds?: boolean) {
   return (apiKey: string, options: KeyProbeOptions): Promise<KeyProbeAnswer> => {
     const model = options.model ?? PROVIDER_DEFAULTS[providerId]?.text;
     return new OpenAIProvider().probeApiKey(apiKey, {
       ...options,
       baseURL: options.baseURL ?? defaultBaseURL,
       ...(model ? { model } : {}),
-    });
+    }, vendorPinnedModelIds);
   };
 }
 
@@ -183,7 +184,7 @@ async function liteLLMProbe(apiKey: string, options: KeyProbeOptions): Promise<K
 /** Opper's probe: the OpenAI-compatible one, once the base URL is one an Opper key may be sent to. */
 async function opperProbe(apiKey: string, options: KeyProbeOptions): Promise<KeyProbeAnswer> {
   if (options.baseURL) refuseInsecureOpperBaseUrl(options.baseURL);
-  return openAICompatibleProbe('opper', OPPER_DEFAULT_BASE_URL)(apiKey, options);
+  return openAICompatibleProbe('opper', OPPER_DEFAULT_BASE_URL, true)(apiKey, options);
 }
 
 /** One probe, by provider: a fresh provider instance, so no pool, configuration or environment key takes part. */

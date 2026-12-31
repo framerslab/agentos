@@ -668,6 +668,18 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     expect(result.state).toBe('unknown');
   });
 
+  it.each([
+    ['openai/gpt-5-mini', { max_completion_tokens: 16 }],
+    ['anthropic/claude-haiku-5-5', { max_tokens: 1 }],
+  ])('probes an Opper key on the pinned model %s as on the model after the pin', async (model, limit) => {
+    routes['POST /v3/compat/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'opper', apiKey: KEY, baseUrl: `${origin}/v3/compat`, model });
+
+    expect(jsonOf(received[0])).toEqual({ model, ...limit, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider: 'opper', model });
+  });
+
   it('refuses an Opper base URL that would carry the key unencrypted, before any request', async () => {
     const refusal = await rejectionOf(api.probeProviderKey({ provider: 'opper', apiKey: KEY, baseUrl: 'http://gateway.example/v3/compat' }));
 
