@@ -1991,6 +1991,166 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
       nextTraceId: 'mt_concurrent_next',
     });
 
+    // `linkNextExchangeTrace` preserves unpersisted local structuredData edits, skips mixing rewritten episodes, and persists cold vector-only links across restarts
+    const linkPreserveTrace = mkScoredTrace('lnorm-link-preserve', 0.84, 'Pier 9 fueling window.', {
+      scope: 'user',
+      scopeId: 'u-3way',
+      createdAt: 12_000,
+      updatedAt: 12_000,
+      structuredData: { exchange: { episodeGroupId: 'ep-link-preserve', chunkIndex: 0 } },
+    });
+    await store.store(linkPreserveTrace);
+    const localLinkCopy = store.getTrace(linkPreserveTrace.id)!;
+    localLinkCopy.structuredData = {
+      exchange: {
+        episodeGroupId: 'ep-link-preserve',
+        chunkIndex: 0,
+        participants: ['captain-mira'],
+      },
+      temporalAnnotations: [
+        {
+          phrase: 'tomorrow',
+          startOffset: 0,
+          endOffset: 8,
+          startIso: '2026-12-31',
+          endIso: '2026-12-31',
+          resolvedText: '31 December 2026',
+        },
+      ],
+    };
+    const linkedOk = await store.linkNextExchangeTrace(
+      linkPreserveTrace.id,
+      'lnorm-link-preserve-next',
+      {
+        scope: 'user',
+        scopeId: 'u-3way',
+        turnUserId: null,
+        episodeGroupId: 'ep-link-preserve',
+        filingSubject: null,
+      },
+    );
+    expect(linkedOk).toBe(true);
+    expect(localLinkCopy.structuredData).toMatchObject({
+      exchange: {
+        episodeGroupId: 'ep-link-preserve',
+        chunkIndex: 0,
+        participants: ['captain-mira'],
+        nextTraceId: 'lnorm-link-preserve-next',
+      },
+    });
+    expect(
+      (localLinkCopy.structuredData as { temporalAnnotations?: unknown[] })?.temporalAnnotations,
+    ).toHaveLength(1);
+    await store.persistTraceMetadata(linkPreserveTrace.id);
+    const reloadAfterLinkStore = new MemoryStore({
+      vectorStore: vs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'lnorm',
+      hydration: 'scopes',
+    });
+    reloadAfterLinkStore.setBrain(brain);
+    await reloadAfterLinkStore.hydrateScope('user', 'u-3way');
+    expect(reloadAfterLinkStore.getTrace(linkPreserveTrace.id)?.structuredData).toMatchObject({
+      exchange: {
+        episodeGroupId: 'ep-link-preserve',
+        participants: ['captain-mira'],
+        nextTraceId: 'lnorm-link-preserve-next',
+      },
+    });
+
+    // Rewritten episode row does not mix episode B's exchange onto cached episode A content
+    const episodeRewriteTrace = mkScoredTrace('lnorm-ep-rewrite', 0.8, 'Episode A original words.', {
+      scope: 'user',
+      scopeId: 'u-3way',
+      createdAt: 13_000,
+      updatedAt: 13_000,
+      structuredData: { exchange: { episodeGroupId: 'ep-A', chunkIndex: 0 } },
+    });
+    await store.store(episodeRewriteTrace);
+    const rewrittenInSecond: MemoryTrace = {
+      ...episodeRewriteTrace,
+      content: 'Episode B replacement words.',
+      createdAt: 13_500,
+      updatedAt: 13_500,
+      structuredData: { exchange: { episodeGroupId: 'ep-B', chunkIndex: 0 } },
+    };
+    await secondStore.store(rewrittenInSecond);
+    const linkedRewritten = await store.linkNextExchangeTrace(
+      episodeRewriteTrace.id,
+      'lnorm-ep-B-next',
+      {
+        scope: 'user',
+        scopeId: 'u-3way',
+        turnUserId: null,
+        episodeGroupId: 'ep-B',
+        filingSubject: null,
+      },
+    );
+    expect(linkedRewritten).toBe(true);
+    const cachedEpA = store.getTrace(episodeRewriteTrace.id)!;
+    expect(cachedEpA.content).toBe('Episode A original words.');
+    expect(
+      (cachedEpA.structuredData as { exchange?: { episodeGroupId?: string; nextTraceId?: string } })
+        ?.exchange?.episodeGroupId,
+    ).toBe('ep-A');
+    expect(
+      (cachedEpA.structuredData as { exchange?: { nextTraceId?: string } })?.exchange?.nextTraceId,
+    ).toBeUndefined();
+
+    // Cold vector-only (no Brain) hydration retains vector / patches metadata so `nextTraceId` survives a second cold restart
+    const coldVecVs = new InMemoryVectorStore();
+    await coldVecVs.initialize({ id: 'cold-vec-link', type: 'in_memory' });
+    const coldWriter = new MemoryStore({
+      vectorStore: coldVecVs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'coldlink',
+    });
+    await coldWriter.store(
+      mkScoredTrace('cold-prev-1', 0.85, 'Cold vector turn 1.', {
+        scope: 'user',
+        scopeId: 'u-cold',
+        createdAt: 14_000,
+        updatedAt: 14_000,
+        structuredData: { exchange: { episodeGroupId: 'ep-cold', chunkIndex: 0 } },
+      }),
+    );
+    const coldReader1 = new MemoryStore({
+      vectorStore: coldVecVs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'coldlink',
+    });
+    const coldLoaded1 = await coldReader1.loadTracesForRecall(['cold-prev-1'], {
+      scopes: [{ scope: 'user', scopeId: 'u-cold' }],
+    });
+    expect(coldLoaded1.traces.has('cold-prev-1')).toBe(true);
+    const coldLinked = await coldReader1.linkNextExchangeTrace('cold-prev-1', 'cold-next-2', {
+      scope: 'user',
+      scopeId: 'u-cold',
+      turnUserId: null,
+      episodeGroupId: 'ep-cold',
+      filingSubject: null,
+    });
+    expect(coldLinked).toBe(true);
+    const coldReader2 = new MemoryStore({
+      vectorStore: coldVecVs,
+      knowledgeGraph: kg,
+      embeddingManager: makeEmbedder(),
+      collectionPrefix: 'coldlink',
+    });
+    const coldLoaded2 = await coldReader2.loadTracesForRecall(['cold-prev-1'], {
+      scopes: [{ scope: 'user', scopeId: 'u-cold' }],
+    });
+    expect(
+      (
+        coldLoaded2.traces.get('cold-prev-1')?.structuredData as {
+          exchange?: { nextTraceId?: string };
+        }
+      )?.exchange?.nextTraceId,
+    ).toBe('cold-next-2');
+
     // Post-`completeSideEffects` liveness recheck drops trace soft-deleted while `recordCoActivation` awaited
     recallMode = 'dense';
     deleteDuringCoActivation = true;

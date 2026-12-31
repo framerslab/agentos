@@ -2432,9 +2432,11 @@ export class MemoryStore {
     }
   }
 
-  /** Refreshes a trace's vector-store document metadata without re-embedding (falling back to Brain BLOB when needed). */
+  /** Refreshes a trace's vector-store document metadata without re-embedding when possible. */
   private async refreshVectorMetadataBestEffort(trace: MemoryTrace): Promise<void> {
     if (!trace.isActive || this.tombstonedTraceIds.has(trace.id)) return;
+    const collection = collectionName(this.config.collectionPrefix, trace.scope, trace.scopeId);
+    const metadata = traceToMetadata(trace, this.persistsAccessState);
     let embedding = this.embeddingCache.get(trace.id);
     if (!embedding && this.brain) {
       try {
@@ -2445,20 +2447,55 @@ export class MemoryStore {
         const decoded = blobToEmbedding(row?.embedding);
         if (decoded && isUsableEmbedding(decoded)) {
           embedding = decoded;
+          this.embeddingCache.set(trace.id, decoded);
         }
       } catch {
         // Best-effort lookup.
       }
     }
+    if (!embedding && !this.brain) {
+      if (typeof this.config.vectorStore.patchPassages === 'function') {
+        try {
+          const patched = await this.config.vectorStore.patchPassages(collection, [
+            { id: trace.id, textContent: trace.content, metadata },
+          ]);
+          if (patched.updatedCount > 0) return;
+        } catch {
+          // Fall through to vector lookup / embed + upsert.
+        }
+      }
+      if (typeof this.config.vectorStore.fetchVectors === 'function') {
+        try {
+          const fetched = await this.config.vectorStore.fetchVectors(collection, [trace.id], {});
+          const vec = fetched.find((v) => v.id === trace.id)?.embedding;
+          if (vec && isUsableEmbedding(vec)) {
+            embedding = [...vec];
+            this.embeddingCache.set(trace.id, embedding);
+          }
+        } catch {
+          // Fall through to embedText.
+        }
+      }
+      if (!embedding) {
+        try {
+          const generated = await this.embedText(trace.content);
+          if (generated && isUsableEmbedding(generated)) {
+            embedding = generated;
+            this.embeddingCache.set(trace.id, generated);
+          }
+        } catch {
+          // Best-effort embedding recovery.
+        }
+      }
+    }
     if (!embedding || !isUsableEmbedding(embedding)) return;
-    const collection = collectionName(this.config.collectionPrefix, trace.scope, trace.scopeId);
     try {
       await this.config.vectorStore.upsert(collection, [
         {
           id: trace.id,
           textContent: trace.content,
           embedding,
-          metadata: traceToMetadata(trace, this.persistsAccessState),
+          metadata,
         },
       ]);
     } catch {
@@ -3134,6 +3171,7 @@ export class MemoryStore {
       docs: readonly RetrievedVectorDocument[],
       scope: MemoryScope,
       scopeId: string,
+      hydratedWithoutVector: string[],
     ): void => {
       for (const doc of docs) {
         if (!remaining.has(doc.id)) continue;
@@ -3160,6 +3198,13 @@ export class MemoryStore {
         if (!hydrated.isActive || filedElsewhere(hydrated, scope, scopeId)) {
           remaining.delete(doc.id);
           continue;
+        }
+        if (!this.embeddingCache.has(doc.id)) {
+          if (isUsableEmbedding(doc.embedding)) {
+            this.embeddingCache.set(doc.id, [...doc.embedding]);
+          } else {
+            hydratedWithoutVector.push(doc.id);
+          }
         }
         if (!this.traceCache.has(doc.id)) {
           syncedDecayStates.set(hydrated, decayStateOf(hydrated));
@@ -3188,23 +3233,41 @@ export class MemoryStore {
       if (exists === false) continue;
 
       try {
+        const hydratedWithoutVector: string[] = [];
         if (typeof vectorStore.fetchByIds === 'function') {
           const docs = await vectorStore.fetchByIds(collection, [...remaining], {
             includeMetadata: true,
             includeTextContent: true,
           });
-          ingestVectorDocs(docs, scope, scopeId);
+          ingestVectorDocs(docs, scope, scopeId, hydratedWithoutVector);
+          if (hydratedWithoutVector.length > 0 && typeof vectorStore.fetchVectors === 'function') {
+            try {
+              const storedVectors = await vectorStore.fetchVectors(
+                collection,
+                hydratedWithoutVector,
+                {},
+              );
+              for (const entry of storedVectors) {
+                if (!this.embeddingCache.has(entry.id) && isUsableEmbedding(entry.embedding)) {
+                  this.embeddingCache.set(entry.id, [...entry.embedding]);
+                }
+              }
+            } catch {
+              // Best-effort cold vector hydration.
+            }
+          }
         } else if (typeof vectorStore.scanByMetadata === 'function') {
           const cursors = new Set<string>();
           let cursor: string | undefined;
           for (let page = 0; page < 20 && remaining.size > 0; page++) {
             const scanned = await vectorStore.scanByMetadata(collection, {
               limit: SCOPE_DELETE_PAGE_SIZE,
+              includeEmbedding: true,
               includeMetadata: true,
               includeTextContent: true,
               ...(cursor !== undefined ? { cursor } : {}),
             });
-            ingestVectorDocs(scanned.documents, scope, scopeId);
+            ingestVectorDocs(scanned.documents, scope, scopeId, hydratedWithoutVector);
             if (
               scanned.nextCursor === undefined ||
               scanned.documents.length === 0 ||
@@ -3218,10 +3281,11 @@ export class MemoryStore {
         } else {
           const queried = await vectorStore.query(collection, await this.zeroQueryVector(), {
             topK: SCOPE_DELETE_PAGE_SIZE,
+            includeEmbedding: true,
             includeMetadata: true,
             includeTextContent: true,
           });
-          ingestVectorDocs(queried.documents, scope, scopeId);
+          ingestVectorDocs(queried.documents, scope, scopeId, hydratedWithoutVector);
         }
       } catch {
         if (exists === true) {
@@ -6039,22 +6103,22 @@ export class MemoryStore {
 
         const brain = this.brain;
         let linked = false;
+        let syncedCached = false;
         if (brain) {
           await this.runBrainTransaction(brain, async (tx) => {
-            const row = await tx.get<{
-              scope: string;
-              scope_id: string | null;
-              content: string;
-              type: string;
-              created_at: number;
-              metadata: string | null;
-            }>(
-              `SELECT scope, scope_id, content, type, created_at, metadata
+            const row = await tx.get<MemoryTraceRow>(
+              `SELECT *
                  FROM ${brain.tables.memory_traces}
                 WHERE brain_id = ? AND id = ? AND deleted = 0`,
               [brain.brainId, prevTraceId],
             );
             if (!row) return;
+            if (!this.embeddingCache.has(prevTraceId)) {
+              const decoded = blobToEmbedding(row.embedding);
+              if (decoded && isUsableEmbedding(decoded)) {
+                this.embeddingCache.set(prevTraceId, decoded);
+              }
+            }
             const nextMeta = parseTraceMetadata(row.metadata);
             const effectiveScopeId = rowScopeId(row);
             if (row.scope !== expected.scope || effectiveScopeId !== expected.scopeId) return;
@@ -6080,9 +6144,13 @@ export class MemoryStore {
             const existingRowSd = isJsonObject(nextMeta.structuredData)
               ? nextMeta.structuredData
               : {};
+            const prevSeenForRow = cached ? this.rowSeen.get(cached) : undefined;
+            const cachedMatchesRowVersion = cached
+              ? sameRowFields(rowFieldsOf(row), prevSeenForRow ?? cached)
+              : false;
             const rowEx = isJsonObject(existingRowSd.exchange)
               ? existingRowSd.exchange
-              : cached && isJsonObject(cached.structuredData?.exchange)
+              : cached && cachedMatchesRowVersion && isJsonObject(cached.structuredData?.exchange)
                 ? (cached.structuredData.exchange as Record<string, unknown>)
                 : undefined;
             if (!rowEx || rowEx.episodeGroupId !== expected.episodeGroupId) return;
@@ -6099,6 +6167,7 @@ export class MemoryStore {
               if (targetRow && Number(targetRow.deleted ?? 0) === 0) return;
             }
 
+            const baselineRowSdDigest = structuredDataDigestFromObject(existingRowSd);
             const updatedExchange: Record<string, unknown> = {
               ...rowEx,
               nextTraceId,
@@ -6119,38 +6188,39 @@ export class MemoryStore {
             linked = true;
 
             if (cached) {
-              const existingMechanism = isJsonObject(cached.structuredData)
-                ? cached.structuredData.mechanismMetadata
-                : undefined;
-              cached.structuredData = {
-                ...updatedSd,
-                ...(existingMechanism !== undefined ? { mechanismMetadata: existingMechanism } : {}),
-              };
-              const updatedRow = {
+              const updatedRow: MemoryTraceRow = {
+                ...row,
                 metadata: nextMetaJson,
-                content: row.content,
-                type: row.type,
                 created_at: Number(row.created_at),
               };
               const prevSeen = this.rowSeen.get(cached);
               const fieldsMatchCached = sameRowFields(rowFieldsOf(updatedRow), prevSeen ?? cached);
-              const keptFields = fieldsMatchCached ? rowFieldsOf(updatedRow) : (prevSeen ?? cached);
-              const keptStatement = fieldsMatchCached
-                ? rowStatementOf(updatedRow)
-                : prevSeen
+              if (fieldsMatchCached) {
+                const baselineSdDigest = prevSeen
+                  ? prevSeen.structuredDataDigest
+                  : baselineRowSdDigest;
+                this.applyDurableStructuredData(
+                  cached,
+                  updatedRow,
+                  prevSeen ?? cached,
+                  baselineSdDigest,
+                );
+                const keptStatement = prevSeen
                   ? { policy: prevSeen.policy, provenance: prevSeen.provenance }
                   : rowStatementOf(updatedRow);
-              this.rowSeen.set(
-                cached,
-                seenRowOf(
-                  keptFields,
-                  keptStatement,
-                  prevSeen?.supersessionDigest ?? supersessionDigestOfRow(updatedRow),
-                  structuredDataDigestOfRow(updatedRow),
-                ),
-              );
+                this.rowSeen.set(
+                  cached,
+                  seenRowOf(
+                    rowFieldsOf(updatedRow),
+                    keptStatement,
+                    prevSeen?.supersessionDigest ?? supersessionDigestOfRow(updatedRow),
+                    structuredDataDigestOfRow(updatedRow),
+                  ),
+                );
+                syncedCached = true;
+              }
             }
-            this.recordLocalTraceMutation(cached);
+            this.recordLocalTraceMutation(syncedCached ? cached : undefined);
           });
         } else {
           if (!cached || !cached.isActive) return false;
@@ -6185,9 +6255,10 @@ export class MemoryStore {
           };
           this.recordLocalTraceMutation(cached);
           linked = true;
+          syncedCached = true;
         }
 
-        if (linked && cached) {
+        if (linked && cached && syncedCached) {
           await this.refreshVectorMetadataBestEffort(cached);
           if (!isDeletePending()) this.notifyServing(cached);
         }
