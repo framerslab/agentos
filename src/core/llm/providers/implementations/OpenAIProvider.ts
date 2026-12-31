@@ -3589,7 +3589,10 @@ export class OpenAIProvider implements IProvider {
     const requestModel = typeof body?.model === 'string' ? body.model : '';
     let retriedUsage: ModelUsage | undefined;
     let refusedCost: number | undefined;
-    const ending = (error: Error): Error => this.withRetriedUsage(error, retriedUsage, requestModel);
+    const ending = (error: Error): Error => {
+      const ended = this.withRetriedUsage(error, retriedUsage, requestModel);
+      return this.costInUsage && refusedCost !== undefined ? this.withRefusedCost(ended, refusedCost, requestModel) : ended;
+    };
     for (let attempt = 0; ; attempt++) {
       if (abortSignal?.aborted) {
         throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
@@ -3856,6 +3859,30 @@ export class OpenAIProvider implements IProvider {
     );
     withUsage.stack = error.stack;
     return withUsage;
+  }
+
+  /**
+   * `error` with what every refused send of the call reported as its cost, the last one's included, in
+   * `details.usage.costUSD`: a gateway that bills in the body bills a refusal too, and a call that ends in an error
+   * would otherwise report its last send alone.
+   * @private
+   */
+  private withRefusedCost(error: Error, costUSD: number, model: string): Error {
+    if (!(error instanceof OpenAIProviderError)) return error;
+    const details = error.details;
+    const plain = details !== null && typeof details === 'object' && !(details instanceof Error) && !Array.isArray(details);
+    const own = plain ? this.usageOfErrorBody((details as { usage?: unknown }).usage, model) : undefined;
+    const usage: ModelUsage = { ...(own ?? { totalTokens: 0 }), costUSD };
+    const withCost = new OpenAIProviderError(
+      error.message,
+      error.code,
+      error.openaiErrorCode,
+      error.openaiErrorType,
+      error.httpStatus,
+      plain ? { ...(details as Record<string, unknown>), usage } : details === undefined ? { usage } : { cause: details, usage },
+    );
+    withCost.stack = error.stack;
+    return withCost;
   }
 
   /**

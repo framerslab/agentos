@@ -305,6 +305,24 @@ it('masks a key split by the Requesty stream error body limit', async () => {
   }
 });
 
+it('keeps the charges of every refused Requesty send on the error a call ends with', async () => {
+  const provider = new RequestyProvider();
+  const route = 'POST /chat/completions';
+  stub.queue(route,
+    { status: 503, json: { error: { message: 'unavailable' }, usage: { cost: 0.01 } } },
+    { status: 503, json: { error: { message: 'unavailable' }, usage: { cost: 0.02 } } },
+  );
+  try {
+    await provider.initialize({ baseURL: stub.origin, apiKey: 'fixture-a' });
+    const error = await provider.generateCompletion(model, messages, { maxAttempts: 2 }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ httpStatus: 503 });
+    expect((error as { details?: { usage?: { costUSD?: number } } }).details?.usage?.costUSD).toBeCloseTo(0.03, 8);
+    expect(stub.sent(route)).toHaveLength(2);
+  } finally {
+    await provider.shutdown();
+  }
+});
+
 it.each([false, true])('adds the charges of Requesty sends before success with stream=%s', async stream => {
   const provider = new RequestyProvider();
   const route = 'POST /chat/completions';

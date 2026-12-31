@@ -128,6 +128,13 @@ function withOutputCap(modelId: string, options: ModelCompletionOptions): ModelC
   return { ...options, maxTokens };
 }
 
+/** `url` without the slashes at its end, read character by character: a base URL comes from the host's configuration. */
+function withoutTrailingSlashes(url: string): string {
+  let end = url.length;
+  while (end > 0 && url[end - 1] === '/') end -= 1;
+  return url.slice(0, end);
+}
+
 /**
  * Requesty serves Chat Completions and embeddings through the OpenAI transport.
  * Its catalog supplies the model limits, capabilities and prices used by billing probes.
@@ -145,7 +152,7 @@ export class RequestyProvider extends OpenAIProvider {
   public override async initialize(config: RequestyProviderConfig): Promise<void> {
     await super.initialize({
       apiKey: config.apiKey,
-      baseURL: (config.baseURL || REQUESTY_DEFAULT_BASE_URL).replace(/\/+$/, ''),
+      baseURL: withoutTrailingSlashes(config.baseURL || REQUESTY_DEFAULT_BASE_URL),
       defaultModelId: config.defaultModelId,
       requestTimeout: config.requestTimeout || 60_000,
       keyPool: {
