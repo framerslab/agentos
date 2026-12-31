@@ -192,8 +192,11 @@ export class ToolExecutor {
     }
 
     if (this.directRegistrations.has(tool.name)) {
-      await this.toolRegistry.unregister(tool.name);
-      this.directRegistrations.delete(tool.name);
+      try {
+        await this.toolRegistry.unregister(tool.name);
+      } finally {
+        this.directRegistrations.delete(tool.name);
+      }
     }
 
     const descriptor = this.createDescriptorFromTool(tool);
@@ -241,7 +244,14 @@ export class ToolExecutor {
       return false;
     }
 
-    const removed = await this.toolRegistry.unregister(toolName);
+    let removed: boolean;
+    try {
+      removed = await this.toolRegistry.unregister(toolName);
+    } catch (error) {
+      // The tool has left the registry; what threw is the hook of a registration below it.
+      this.directRegistrations.delete(toolName);
+      throw error;
+    }
     if (removed) {
       this.directRegistrations.delete(toolName);
       console.log(`ToolExecutor: Tool '${toolName}' successfully unregistered.`);
