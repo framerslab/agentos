@@ -52,6 +52,7 @@ describe('an update of a protected table', () => {
     ['with no value in the clause', "UPDATE notes SET body = ? WHERE id = 'n1'", ['new'], ['n1']],
     ['with numbered values', `UPDATE notes SET body = $3
        WHERE box = $1 AND id = $2`, ['a', 'n2', 'new'], ['n2']],
+    ['with a value used twice and names in brackets', 'UPDATE notes SET body = ?2 WHERE [id] = ?1 OR [box] = ?1', ['n1', 'new'], ['n1']],
     ['with named values', 'UPDATE notes SET body = @body WHERE id = @id', { body: 'new', id: 'n3' }, ['n3']],
   ])('%s keeps the rows it changes as they were', async (_name, statement, parameters, changed) => {
     await db.run(statement, parameters);
@@ -103,6 +104,11 @@ describe('the predicate of a statement', () => {
     ["UPDATE t SET a = 'it''s where' /* where? */ WHERE b = 'x''y'", [], { clause: "b = 'x''y'", params: [] }],
     ['UPDATE t SET a = ? WHERE tags ?? ? AND tags ?| ? AND b = ?||?', [1, 2, 3, 4, 5], { clause: 'tags ?? ? AND tags ?| ? AND b = ?||?', params: [2, 3, 4, 5] }],
     ['UPDATE t SET a = $1 WHERE b = $3 AND c = $2 AND d = $3', [1, 2, 3], { clause: 'b = $1 AND c = $2 AND d = $3', params: [3, 2, 3] }],
+    ['UPDATE t SET a = ?2 WHERE id = ?1 OR up = ?1', [1, 2], { clause: 'id = ?1 OR up = ?2', params: [1, 1] }],
+    ['UPDATE t SET a = 1 WHERE [limit] = ? AND t.[where] = ?', [1, 2], { clause: '[limit] = ? AND t.[where] = ?', params: [1, 2] }],
+    ['UPDATE t SET a = 1 WHERE tags[1] = ? AND b = ANY(ARRAY[?, ?])', [1, 2, 3], { clause: 'tags[1] = ? AND b = ANY(ARRAY[?, ?])', params: [1, 2, 3] }],
+    ["UPDATE t SET a = $2 WHERE data ? 'k' AND id = $1", [1, 2], { clause: "data ? 'k' AND id = $1", params: [1] }],
+    ["DELETE FROM t WHERE tags ? 'urgent'", undefined, { clause: "tags ? 'urgent'", params: [] }],
     ['UPDATE t SET somewhere = ?', [1], null],
     ['UPDATE t SET a = (SELECT b FROM u WHERE id = ?)', [1], null],
     ['DELETE FROM t; DELETE FROM u WHERE id = 1', undefined, null],
