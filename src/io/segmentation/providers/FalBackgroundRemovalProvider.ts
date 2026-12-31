@@ -20,6 +20,7 @@
  * fal does not retry a synchronous request; a caller that wants a retry on a
  * 503 makes it.
  */
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { getImageProviderOptions, parseDataUrl } from '../../media/images/IImageProvider.js';
 import { SegmentationProviderError } from '../errors.js';
@@ -191,7 +192,7 @@ export class FalBackgroundRemovalProvider implements IBackgroundRemovalProvider 
     }
     this.keyPool = new ApiKeyPool(apiKey);
     this.baseURL =
-      typeof config.baseURL === 'string' && config.baseURL.trim() ? config.baseURL.trim().replace(/\/+$/, '') : FAL_RUN_URL;
+      typeof config.baseURL === 'string' && config.baseURL.trim() ? trimEnd(config.baseURL.trim(), '/') : FAL_RUN_URL;
     this.defaultModelId =
       typeof config.defaultModelId === 'string' && config.defaultModelId.trim()
         ? config.defaultModelId.trim()

@@ -18,6 +18,7 @@
  * @module memory/ingestion/guardedFetch
  */
 
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -305,7 +306,7 @@ function ruleHostOf(url: URL): string {
     const low = parseInt(carried[2] ?? '0', 16);
     return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
   }
-  return host.replace(/\.+$/, '');
+  return trimEnd(host, '.');
 }
 
 /** A caller's rule over the host, or `undefined` when every host may be read. */

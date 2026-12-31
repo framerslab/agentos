@@ -25,6 +25,7 @@
  * if (state === 'exhausted') console.warn(`key 2 is out of credit: ${detail}`);
  * ```
  */
+import { trimEnd } from '../core/utils/trimCharacters.js';
 import { AnthropicProvider } from '../core/llm/providers/implementations/AnthropicProvider.js';
 import { GeminiProvider } from '../core/llm/providers/implementations/GeminiProvider.js';
 import { OpenAIProvider } from '../core/llm/providers/implementations/OpenAIProvider.js';
@@ -278,7 +279,7 @@ export async function probeProviderKey(options: ProbeProviderKeyOptions): Promis
   if (options.signal?.aborted) {
     return { state: 'unknown', detail: 'aborted by the caller', provider, fingerprint };
   }
-  const baseURL = typeof options.baseUrl === 'string' && options.baseUrl.trim() ? options.baseUrl.trim().replace(/\/+$/, '') : undefined;
+  const baseURL = typeof options.baseUrl === 'string' && options.baseUrl.trim() ? trimEnd(options.baseUrl.trim(), '/') : undefined;
   const answer = await PROBES[provider](apiKey, {
     kind: 'billing',
     ...(baseURL ? { baseURL } : {}),

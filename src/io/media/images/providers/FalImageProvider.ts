@@ -31,6 +31,7 @@
  * @see {@link ReplicateImageProvider} for Flux via Replicate.
  */
 
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import {
   type IImageProvider,
   type ImageGenerationRequest,
@@ -656,7 +657,7 @@ export class FalImageProvider implements IImageProvider {
 
   /** Whether the provider's base URL is not Fal's queue. */
   private hasCustomEndpoint(): boolean {
-    return Boolean(this._config?.baseURL) && this._config.baseURL.replace(/\/+$/, '') !== FAL_QUEUE_URL;
+    return Boolean(this._config?.baseURL) && trimEnd(this._config.baseURL, '/') !== FAL_QUEUE_URL;
   }
 
   async listAvailableModels(): Promise<ImageModelInfo[]> {

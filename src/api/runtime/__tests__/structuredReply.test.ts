@@ -3,6 +3,7 @@
  * string-encoded container repair; a Zod and a JSON Schema check; the spec's resolution and defaults; the repair
  * message; the check after an output guardrail.
  */
+import { inlineFence } from '../../../safety/validation/jsonText';
 import { describe, expect, it } from 'vitest';
 import { z, type ZodError } from 'zod';
 import {
@@ -160,4 +161,19 @@ describe('repairEnumCasing', () => {
     if (result.success) throw new Error('expected a validation failure');
     expect(repairEnumCasing(value, result.error)).toEqual({ value, repaired: false });
   });
+});
+
+it.each([
+  '', 'plain', '```json 42```', '```1``` ```2```', '```a```nested```b```', '```json {',
+  ' \t```json\r\n "café" \r\n``` ', '```  ```', '```JSON 1```', '``````',
+])('accepts an inline or multiline reply fence in %j', (text) => {
+  const match = text.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
+  expect(inlineFence(text)).toBe(match?.[1].trim() ?? null);
+});
+
+it('stops at the end of an unfinished reply fence', () => {
+  const text = '```' + ' '.repeat(200_000) + 'x';
+  const start = performance.now();
+  expect(() => extractJson(text)).toThrow(SyntaxError);
+  expect(performance.now() - start).toBeLessThan(1000);
 });

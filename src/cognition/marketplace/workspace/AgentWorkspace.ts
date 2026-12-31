@@ -17,6 +17,7 @@
  * `InvalidAgentWorkspaceIdError`.
  */
 
+import { trimBoth } from '../../../core/utils/trimCharacters.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -93,13 +94,12 @@ export class InvalidAgentWorkspaceIdError extends Error {
  * @throws InvalidAgentWorkspaceIdError when the cleaned name breaks the rule.
  */
 export function sanitizeAgentWorkspaceId(raw: string): string {
-  const cleaned = String(raw || '')
+  const normalized = String(raw || '')
     .trim()
     .replace(/[\\/]/g, '-')
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80);
+    .replace(/-+/g, '-');
+  const cleaned = trimBoth(normalized, '-').slice(0, 80);
 
   const name = cleaned || 'agent';
   const problem = pathNameProblem(name);

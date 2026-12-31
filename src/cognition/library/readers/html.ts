@@ -3,10 +3,11 @@
  * Markdown in the line-based profile the library's readers write: headings of levels one to three (deeper ones as the
  * third), paragraphs, lists nested by indentation with checklists, quotes, fenced code, dividers and tables of pipe
  * lines, with bold, italic, struck words and inline code. Links keep their words and images are counted, never read.
- * It walks the nodes it is given and fetches nothing; it imports nothing outside the readers.
+ * It walks the nodes it is given and fetches nothing.
  * @module agentos/cognition/library/readers/html
  */
 
+import { trimEnd as trimTextEnd } from '../../../core/utils/trimCharacters.js';
 import { boundOf } from './bounds.js';
 import {
   CDATA_SECTION_NODE,
@@ -618,7 +619,7 @@ function trimEnd(line: MarkedRun[]): void {
   for (;;) {
     const last = line[line.length - 1];
     if (last === undefined) return;
-    const text = last.text.replace(/ +$/, '');
+    const text = trimTextEnd(last.text, ' ');
     if (text !== '') {
       last.text = text;
       return;

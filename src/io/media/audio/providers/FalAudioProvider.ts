@@ -47,6 +47,7 @@
  * @see {@link FalImageProvider} for the image counterpart.
  */
 
+import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import type { IAudioGenerator } from '../IAudioGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
 import type { MusicGenerateRequest, SFXGenerateRequest, AudioResult } from '../types.js';
@@ -480,7 +481,7 @@ export class FalAudioProvider implements IAudioGenerator {
     try {
       const target = new URL(url);
       if (target.origin === new URL(this._config.baseURL).origin) return url;
-      return `${this._config.baseURL.replace(/\/+$/, '')}${target.pathname}${target.search}`;
+      return `${trimEnd(this._config.baseURL, '/')}${target.pathname}${target.search}`;
     } catch {
       return undefined;
     }

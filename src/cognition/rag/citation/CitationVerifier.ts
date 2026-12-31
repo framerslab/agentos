@@ -12,6 +12,7 @@
  * @module agentos/rag/citation/CitationVerifier
  */
 
+import { replaceDelimited } from '../../../core/utils/delimitedText.js';
 import { cosineSimilarity } from './cosine.js';
 import type {
   CitationVerifierConfig,
@@ -191,8 +192,7 @@ export class CitationVerifier {
   }
 
   private sentenceSplit(text: string): string[] {
-    return text
-      .replace(/```[\s\S]*?```/g, '')
+    return replaceDelimited(text, '```', '```', () => '')
       .split(/(?<=[.!?])\s+/)
       .map(s => s.trim())
       .filter(s => s.length > 15)

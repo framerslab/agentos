@@ -2,6 +2,7 @@
  * @file textSource.ts
  * Reading the text a guard wraps, from a web stream or an async iterable, in one way for every guard.
  */
+import { readerLeft } from '../../utils/interruptibleStream.js';
 
 function isReadableStream(source: unknown): source is ReadableStream<string> {
   return (
@@ -39,6 +40,18 @@ export async function* readTextSource(
   const iterator = isReadableStream(source) ? undefined : source[Symbol.asyncIterator]();
   // A source that ended, or failed by itself, has nothing left to stop.
   let open = true;
+  // Forward the stop in this turn, before a later caller abort can reach
+  // the same source. A foreign iterator may throw or never answer.
+  const close = () => {
+    if (!open) return;
+    open = false;
+    try {
+      const closing = reader ? reader.cancel(signal?.reason) : iterator!.return?.();
+      void Promise.resolve(closing).catch(() => undefined);
+    } catch {
+      // Cleanup cannot replace the reason for leaving.
+    }
+  };
   const pull = async (): Promise<{ done?: boolean; value?: unknown }> => {
     try {
       const piece = await (reader ? reader.read() : iterator!.next());
@@ -49,6 +62,7 @@ export async function* readTextSource(
       throw error;
     }
   };
+  signal?.addEventListener('abort', close, { once: true });
   try {
     while (true) {
       if (signal?.aborted) throw abortError(signal);
@@ -56,12 +70,11 @@ export async function* readTextSource(
       if (done) return;
       if (typeof value === 'string') yield value;
     }
+  } catch (error) {
+    if (!readerLeft(signal)) throw error;
   } finally {
-    if (reader) {
-      if (open) void reader.cancel(signal?.reason).catch(() => undefined);
-      reader.releaseLock();
-    } else if (open) {
-      void Promise.resolve().then(() => iterator!.return?.()).catch(() => undefined);
-    }
+    signal?.removeEventListener('abort', close);
+    close();
+    reader?.releaseLock();
   }
 }

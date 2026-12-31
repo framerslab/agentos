@@ -13,6 +13,7 @@
  * after the `LoopController` and extension managers are available.
  */
 
+import { bracedText } from '../../safety/validation/jsonText.js';
 import type { GraphNode, GraphState, GraphCondition, CompiledExecutionGraph, JudgeNodeConfig } from '../ir/types.js';
 import { resolveJudgeLlm } from '../../core/llm/providers/judge-config.js';
 import { resolvePathValue, setPathValue } from '../../core/utils/propertyPath.js';
@@ -587,8 +588,8 @@ export class NodeExecutor {
           ...(judgeSel.effort !== undefined ? { effort: judgeSel.effort } : {}),
         });
 
-        const jsonMatch = result.text.match(/\{[\s\S]*\}/);
-        const decision = JSON.parse(jsonMatch?.[0] ?? '{}');
+        const jsonMatch = bracedText(result.text);
+        const decision = JSON.parse(jsonMatch ?? '{}');
         const threshold = config.judge.confidenceThreshold ?? 0.7;
 
         if (

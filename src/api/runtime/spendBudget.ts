@@ -18,6 +18,7 @@ import type { AttemptOutcome, ModelCompletionOptions, ModelCompletionResponse } 
 import { clampMaxOutputTokens } from '../../core/llm/providers/model-output-limits.js';
 import { OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, openAiRequiresResponsesApi } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import { generateUUID } from '../../core/utils/uuid.js';
+import { readerLeft } from '../../utils/interruptibleStream.js';
 import { estimateMaxCallCostUSD, modelPricing, type MaxCostRequest, type ModelPriceTier } from './modelPricing.js';
 import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
 
@@ -1031,8 +1032,8 @@ export type CallEnd =
   | { kind: 'completed'; usage?: unknown }
   /** It failed with `error`; `afterOutput` when some of its output came first; `usage` when a report came with it. */
   | { kind: 'failed'; error: unknown; afterOutput: boolean; usage?: unknown }
-  /** Its reader stopped reading after its request was sent. */
-  | { kind: 'left'; usage?: unknown };
+  /** Its reader stopped reading after its request was sent; `beforeOutput` when nothing of an answer had come. */
+  | { kind: 'left'; usage?: unknown; beforeOutput?: boolean };
 
 /**
  * What a held call hands its provider beside its own options: the attempt report, and on a budget with a spend meter
@@ -1268,19 +1269,30 @@ class MeteredHold implements CallHold {
     let output = false;
     let failure: { error: unknown; afterOutput: boolean } | undefined;
     let ended = false;
+    const left = () => readerLeft(this.call.abortSignal);
     try {
       for await (const chunk of this.reading(chunks)) {
+        // A reader that broke out never saw the adapter's abort estimate.
+        if (left()) return;
         if (chunk.usage) usage = chunk.usage;
         if (chunk.error) failure ??= { error: chunk.error, afterOutput: output };
         else output = true;
         yield chunk;
       }
-      ended = true;
+      ended = !left();
     } catch (error) {
+      if (left()) {
+        // What the provider says the cut request was billed is counted, here and by the stream's caller. What an abort
+        // guessed is not: the reader never saw it.
+        const billed = (error as { details?: { usage?: { completionTokensEstimated?: unknown } } } | null)?.details?.usage;
+        if (!billed || billed.completionTokensEstimated === true) return;
+        usage = billed;
+        throw error;
+      }
       failure = { error, afterOutput: output };
       throw error;
     } finally {
-      await this.settle(failure ? { kind: 'failed', ...failure, usage } : ended ? { kind: 'completed', usage } : { kind: 'left', usage });
+      await this.settle(failure ? { kind: 'failed', ...failure, usage } : ended ? { kind: 'completed', usage } : { kind: 'left', usage, beforeOutput: !output });
     }
   }
 
@@ -1379,6 +1391,8 @@ class MeteredHold implements CallHold {
       return { outcome: 'consumed', costUSD: end.kind === 'failed' ? this.costOf(reported, this.billed) : this.costOf(reported) };
     }
     if (end.kind === 'failed' && failedCallSettles(end.error, this.attempts, end.afterOutput) === 'released') return this.billedOnly();
+    // A reader that left while a retry was waiting: every request sent so far was refused before it cost anything.
+    if (end.kind === 'left' && end.beforeOutput && this.attempts.length > 0 && !this.attempts.some(mayHaveBilled)) return this.billedOnly();
     return 'deferred';
   }
 

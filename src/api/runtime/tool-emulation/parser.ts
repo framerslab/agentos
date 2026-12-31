@@ -1,3 +1,5 @@
+import { replaceDelimited } from '../../../core/utils/delimitedText.js';
+
 /** A tool call parsed out of the model's prompt-emulated text output. */
 export interface ParsedToolCall {
   name: string;
@@ -16,9 +18,6 @@ export interface ParsedToolOutput {
   parseErrors: ToolParseError[];
 }
 
-const TOOL_CALL_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
-const TOOL_RESPONSE_RE = /<tool_response>[\s\S]*?<\/tool_response>/g;
-
 /**
  * Extract every `<tool_call>{json}</tool_call>` block from model text.
  * Malformed blocks are collected in `parseErrors` rather than thrown, so the
@@ -29,31 +28,29 @@ export function parseToolCalls(text: string): ParsedToolOutput {
   const calls: ParsedToolCall[] = [];
   const parseErrors: ToolParseError[] = [];
 
-  for (const match of text.matchAll(TOOL_CALL_RE)) {
-    const raw = match[1] ?? '';
+  const withoutCalls = replaceDelimited(text, '<tool_call>', '</tool_call>', (body) => {
+    const raw = body.trim();
     let payload: unknown;
     try {
       payload = JSON.parse(raw);
     } catch {
       parseErrors.push({ raw, message: 'tool_call payload was not valid JSON' });
-      continue;
+      return '';
     }
     const obj = payload as { name?: unknown; arguments?: unknown };
     if (typeof obj.name !== 'string' || obj.name.length === 0) {
       parseErrors.push({ raw, message: 'tool_call missing string "name"' });
-      continue;
+      return '';
     }
     const args =
       obj.arguments && typeof obj.arguments === 'object'
         ? (obj.arguments as Record<string, unknown>)
         : {};
     calls.push({ name: obj.name, arguments: args });
-  }
+    return '';
+  });
 
-  const cleanedText = text
-    .replace(TOOL_CALL_RE, '')
-    .replace(TOOL_RESPONSE_RE, '')
-    .trim();
+  const cleanedText = replaceDelimited(withoutCalls, '<tool_response>', '</tool_response>', () => '').trim();
 
   return { calls, cleanedText, parseErrors };
 }

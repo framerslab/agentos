@@ -17,6 +17,13 @@ function candidate(url: string, snippet: string, ranks: Array<[provider: string,
 }
 
 describe('normalizeUrl', () => {
+  it.each([
+    '', 'plain', 'a/', 'a///', '/a//b///', '//open', ' \té/\r\n', '中文//',
+  ])('takes slashes off the path before the query and fragment in %j', (path) => {
+    const suffix = '?k=1/#part/';
+    expect(normalizeUrl(path + suffix)).toBe(path.replace(/\/+$/, '') + suffix);
+  });
+
   it('drops the scheme, a leading www., the tracking parameters and the slashes the path ends with', () => {
     expect(normalizeUrl('https://www.example.com/page/?utm_source=x')).toBe('example.com/page');
     expect(normalizeUrl('http://example.com/page')).toBe('example.com/page');

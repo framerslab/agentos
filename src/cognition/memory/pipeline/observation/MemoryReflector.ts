@@ -13,6 +13,7 @@
  * @module agentos/memory/observation/MemoryReflector
  */
 
+import { withoutThinking } from '../../../../safety/validation/jsonText.js';
 import { createHash } from 'node:crypto';
 import type { MemoryTrace, MemoryType, MemoryScope } from '../../core/types.js';
 import type { HexacoTraits, PADState, ReflectorConfig } from '../../core/config.js';
@@ -302,7 +303,7 @@ export class MemoryReflector {
     // Strip <thinking>...</thinking> blocks before parsing JSON lines.
     // The thinking block contains the reflector's chain-of-thought reasoning
     // which is useful for debugging but not part of the trace data.
-    const cleaned = llmResponse.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
+    const cleaned = withoutThinking(llmResponse);
     const lines = cleaned.split('\n').filter((l) => l.trim());
     const now = Date.now();
 

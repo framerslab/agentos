@@ -9,6 +9,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import type { TombstoneRecord } from '../types.js';
 import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
+import type { StatementParameters } from './predicateOf.js';
 
 // =============================================================================
 // Storage Adapter Interface (subset)
@@ -16,7 +17,7 @@ import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
 
 interface TombstoneStorageAdapter {
   run(statement: string, parameters?: unknown[]): Promise<{ changes: number }>;
-  all<T = unknown>(statement: string, parameters?: unknown[]): Promise<T[]>;
+  all<T = unknown>(statement: string, parameters?: StatementParameters): Promise<T[]>;
   get<T = unknown>(statement: string, parameters?: unknown[]): Promise<T | null>;
 }
 
@@ -52,7 +53,7 @@ export class TombstoneManager {
   async createTombstone(
     tableName: string,
     whereClause: string,
-    parameters: unknown[] = [],
+    parameters: StatementParameters = [],
     reason: string = 'deleted',
     initiator: string = 'system',
   ): Promise<TombstoneRecord[]> {

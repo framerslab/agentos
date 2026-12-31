@@ -1213,15 +1213,29 @@ function callerUserOf(context: MemoryHookContext): NonNullable<GenerateTextOptio
   };
 }
 
+/** An agent's stream, and whether its reader left before anything reached it. */
+interface AgentStream {
+  result: StreamTextResult;
+  unread: () => boolean;
+}
+
+/** Starts an agent's stream. */
+function startStream(options: GenerateTextOptions): AgentStream {
+  let unread = false;
+  const result = streamText({ ...options, __onLeftUnread: () => { unread = true; } });
+  return { result, unread: () => unread };
+}
+
 /**
  * Observes a stream's exchange once its text has settled, unless the stream ended in an error. The `text` of the
  * returned result settles after the observation has started, so a caller that awaits it finds the turn handed over.
  *
+ * @param unread - Whether the stream's reader left before anything reached it, which is not observed either.
  * @param receipt - True for a session's stream: the returned result then carries `memoryWrite`, which settles after
  *   the stream has ended and its writes have, with no entry for a stream that was not observed, and never rejects.
  */
 function observeStreamWhenDone(
-  result: StreamTextResult,
+  { result, unread }: AgentStream,
   provider: AgentMemoryProvider | undefined,
   turn: MemoryTurn,
   receipt = false,
@@ -1233,7 +1247,7 @@ function observeStreamWhenDone(
   });
   const text = Promise.all([result.text, result.finishReason, result.guardReport]).then(
     ([replyText, finishReason, report]) => {
-      const observed = finishReason !== 'error' && !guardTookInput(report) ? observeValidatedExchange(provider, turn, replyText) : undefined;
+      const observed = finishReason !== 'error' && !unread() && !guardTookInput(report) ? observeValidatedExchange(provider, turn, replyText) : undefined;
       settleWrite(observed ?? emptyMemoryWriteRecord());
       return replyText;
     },
@@ -1694,7 +1708,7 @@ export function agent(opts: AgentOptions): Agent {
       } else {
         streamOpts.messages = [...(streamOpts.messages ?? []), { role: 'user', content: prompt }];
       }
-      const result = observeStreamWhenDone(streamText(streamOpts as GenerateTextOptions), opts.memoryProvider, turn);
+      const result = observeStreamWhenDone(startStream(streamOpts as GenerateTextOptions), opts.memoryProvider, turn);
       void result.usage
         .then((usage) => accumulateUsage(agentUsageTally, usage))
         .catch(() => { /* stream errored; usage tally unchanged */ });
@@ -2137,8 +2151,9 @@ export function agent(opts: AgentOptions): Agent {
             memoryProviderOptions,
           );
 
+          const started = startStream(wrappedOpts as GenerateTextOptions);
           const rawStreamResult = observeStreamWhenDone(
-            streamText(wrappedOpts as GenerateTextOptions),
+            started,
             opts.memoryProvider,
             turn,
             true,
@@ -2156,7 +2171,7 @@ export function agent(opts: AgentOptions): Agent {
                   return;
                 }
                 streamRelDone = true;
-                if (finishReason === 'error' || guardTookInput(report)) return;
+                if (finishReason === 'error' || started.unread() || guardTookInput(report)) return;
                 const prep = streamRelPrepPromise ? await streamRelPrepPromise : undefined;
                 if (!prep) return;
                 try {
@@ -2211,8 +2226,9 @@ export function agent(opts: AgentOptions): Agent {
               // connection) is left out, as send() leaves out a call that
               // throws. An empty reply is not recorded as a turn: Anthropic
               // rejects a request whose history has an empty assistant
-              // message.
-              if (finishReason === 'error') return;
+              // message. A stream closed before anything of the answer
+              // reached its reader leaves no question behind either.
+              if (finishReason === 'error' || started.unread()) return;
               // The pair below is built from the input as it was given. A turn whose input a guard rewrote or
               // replaced is left out, as a turn that ended in an error is: the history never holds what a guard took out.
               if (guardTookInput(report)) return;

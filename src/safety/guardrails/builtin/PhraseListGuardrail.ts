@@ -11,6 +11,7 @@
  *
  * The guard fails closed: a judge that throws, answers nothing usable, or answers with too little confidence blocks.
  */
+import { bracedText } from '../../validation/jsonText.js';
 import type { ExtensionPack } from '../../../extensions/manifest';
 import { EXTENSION_KIND_GUARDRAIL } from '../../../extensions/types';
 import type { FallbackProviderEntry } from '../../../api/generateText';
@@ -295,7 +296,7 @@ export function createLlmPhraseJudge(
         ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
         fallbackProviders: opts.fallbackProviders ?? [],
       });
-      const json = result.text.match(/\{[\s\S]*\}/)?.[0];
+      const json = bracedText(result.text);
       const parsed = json ? (JSON.parse(json) as Partial<PhraseJudgeVerdict>) : {};
       return { block: parsed.block as boolean, confidence: parsed.confidence as number, reason: typeof parsed.reason === 'string' ? parsed.reason : undefined };
     },

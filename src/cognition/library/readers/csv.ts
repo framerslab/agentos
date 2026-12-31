@@ -58,8 +58,11 @@ export interface CsvRead {
 /** The separators the reader takes. */
 const SEPARATORS: readonly string[] = [',', ';', '\t'];
 
-/** A line break inside a field with the spaces and tabs beside it, made one space in a cell. */
-const BREAK = /[ \t]*(?:\r\n|\r|\n)[ \t]*/g;
+/**
+ * A field break and the spaces beside it. Try leading spaces only at the start of a run.
+ * Consecutive breaks each get a space, even when the previous match took the tabs between them.
+ */
+const BREAK = /(?:(?<![ \t])[ \t]+)?(?:\r\n?|\n)[ \t]*/g;
 
 /**
  * Excel's line naming a sheet's separator: `sep=` and one of the separators the reader takes, alone on the text's first

@@ -17,6 +17,7 @@
  * @see ../../IVectorStore.ts for the interface definition.
  */
 
+import { trimEnd } from '../../../core/utils/trimCharacters.js';
 import type {
   IVectorStore,
   VectorStoreProviderConfig,
@@ -519,7 +520,7 @@ export class PineconeVectorStore implements IVectorStore {
     path: string,
     init: { method: string; body?: string },
   ): Promise<Response> {
-    const url = `${this.config.indexHost.replace(/\/+$/, '')}${path}`;
+    const url = `${trimEnd(this.config.indexHost, '/')}${path}`;
     return fetch(url, {
       method: init.method,
       headers: {

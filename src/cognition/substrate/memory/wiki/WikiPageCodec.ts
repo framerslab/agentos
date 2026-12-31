@@ -3,14 +3,21 @@ import { readFrontMatter, writeFrontMatter } from '../../../../core/utils/frontM
 import { migratedBlockOf, withMigratedText, withoutMigratedEndMarker } from './wikiCatalogText.js';
 import { type WikiPage, type WikiPageOrigin, type WikiPageType, isWikiPageType } from './types.js';
 
-const WIKILINK_RE = /\[\[\s*([^\]]+?)\s*\]\]/g;
-
 /** Extract `[[wikilink]]` targets, trimmed and de-duplicated, order-preserving. */
 export function extractWikiLinks(body: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const m of body.matchAll(WIKILINK_RE)) {
-    const target = m[1].trim();
+  let cursor = 0;
+  while (cursor < body.length) {
+    const open = body.indexOf('[[', cursor);
+    if (open < 0) break;
+    // Even a single ] ends the candidate. No nested opener can pass it.
+    const close = body.indexOf(']', open + 2);
+    if (close < 0) break;
+    cursor = close + 1;
+    if (body[cursor] !== ']') continue;
+    cursor++;
+    const target = body.slice(open + 2, close).trim();
     if (target && !seen.has(target)) {
       seen.add(target);
       out.push(target);

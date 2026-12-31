@@ -11,6 +11,7 @@ import { ProvenanceViolationError } from '../types.js';
 import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
 import type { RevisionManager } from './RevisionManager.js';
 import type { TombstoneManager } from './TombstoneManager.js';
+import { predicateOf } from './predicateOf.js';
 
 // =============================================================================
 // Hook Context Types (mirrors sql-storage-adapter WriteContext shape)
@@ -70,9 +71,8 @@ function isUpsertLikeMutation(statement: string): boolean {
   if (/INSERT\s+OR\s+REPLACE\s+INTO\s+/i.test(statement)) return true;
 
   // `INSERT ... ON CONFLICT ... DO UPDATE` (SQLite/Postgres) mutates existing rows.
-  if (/ON\s+CONFLICT[\s\S]*DO\s+UPDATE/i.test(statement)) return true;
-
-  return false;
+  const conflict = /ON\s+CONFLICT/i.exec(statement);
+  return conflict !== null && /DO\s+UPDATE/i.test(statement.slice(conflict.index + conflict[0].length));
 }
 
 function extractTableFromStatement(statement: string): string | undefined {
@@ -95,27 +95,6 @@ function extractTableFromStatement(statement: string): string | undefined {
   if (deleteMatch) return deleteMatch[1];
 
   return undefined;
-}
-
-function extractWhereClause(statement: string): { clause: string; params: unknown[] } | null {
-  const whereMatch = statement.match(/WHERE\s+(.+?)(?:;|\s*$)/i);
-  if (!whereMatch) return null;
-  return { clause: whereMatch[1], params: [] };
-}
-
-function inferWhereParameters(whereClause: string, parameters?: unknown): unknown[] {
-  const positional = Array.isArray(parameters) ? parameters : [];
-  const placeholderCount = (whereClause.match(/\?/g) || []).length;
-
-  if (placeholderCount <= 0) {
-    return positional;
-  }
-
-  if (positional.length <= placeholderCount) {
-    return positional;
-  }
-
-  return positional.slice(positional.length - placeholderCount);
 }
 
 // =============================================================================
@@ -209,26 +188,14 @@ export function createProvenanceHooks(
         case 'revisioned':
           if (operation === 'UPDATE' && revisionManager) {
             // Capture snapshot before the update
-            const where = extractWhereClause(context.statement);
-            if (where) {
-              await revisionManager.captureRevision(
-                table,
-                where.clause,
-                inferWhereParameters(where.clause, context.parameters),
-              );
-            }
+            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
+            if (rows) await revisionManager.captureRevision(table, rows.clause, rows.params);
           }
 
           if (operation === 'DELETE' && tombstoneManager) {
             // Create tombstone and abort the actual DELETE
-            const where = extractWhereClause(context.statement);
-            if (where) {
-              await tombstoneManager.createTombstone(
-                table,
-                where.clause,
-                inferWhereParameters(where.clause, context.parameters),
-              );
-            }
+            const rows = predicateOf(context.statement, context.parameters, context.adapterKind);
+            if (rows) await tombstoneManager.createTombstone(table, rows.clause, rows.params);
             // Return undefined to abort the DELETE
             return undefined;
           }

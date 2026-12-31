@@ -9,6 +9,14 @@ import { DRAWING_AND_FORMULA, HTML_CASES } from './htmlCases.js';
 import { standInDocument } from './htmlStandIn.js';
 
 describe('readHtml over a stand-in of the DOM', () => {
+  it.each([
+    '', 'plain', 'word ', 'several    ', 'a  b   ', '  open', ' \té \r\n中文  ', 'a\u00a0 ',
+  ])('trims only ordinary spaces at the end of a line in %j', (text) => {
+    const words = text.replace(/[\t\n\f\r \u00a0]+/g, ' ').replace(/^ /, '');
+    const page = standInDocument('<p>' + text + '</p>');
+    expect(readHtml(page).markdown).toBe(words.replace(/ +$/, ''));
+  });
+
   for (const page of HTML_CASES) {
     it(page.name, () => {
       expect(readHtml(standInDocument(page.html), page.options)).toEqual({

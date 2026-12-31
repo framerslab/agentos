@@ -12,6 +12,8 @@
  * @module agentos/core/validation/extractJson
  */
 
+import { multilineFence, withoutThinking } from './jsonText.js';
+
 /**
  * Extract JSON from raw LLM output text.
  *
@@ -33,9 +35,13 @@
  * ```
  */
 export function extractJson(rawText: string): string | null {
-  if (!rawText || rawText.trim().length === 0) return null;
+  return extractCandidate(rawText, true);
+}
 
+function extractCandidate(rawText: string, stripThinking: boolean): string | null {
+  if (!rawText) return null;
   const trimmed = rawText.trim();
+  if (!trimmed) return null;
 
   // Strategy 1: Raw JSON — entire string is valid JSON
   if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
@@ -49,9 +55,8 @@ export function extractJson(rawText: string): string | null {
   }
 
   // Strategy 2: Markdown fenced blocks — ```json ... ``` or ``` ... ```
-  const fencedMatch = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/);
-  if (fencedMatch) {
-    const content = fencedMatch[1].trim();
+  const content = multilineFence(trimmed);
+  if (content !== null) {
     try {
       JSON.parse(content);
       return content;
@@ -62,10 +67,11 @@ export function extractJson(rawText: string): string | null {
 
   // Strategy 3: Strip <thinking>...</thinking> blocks, then retry.
   // Chain-of-thought reasoning often precedes the actual JSON output.
-  if (trimmed.includes('<thinking>')) {
-    const stripped = trimmed.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '').trim();
+  if (stripThinking && trimmed.includes('<thinking>')) {
+    const stripped = withoutThinking(trimmed).trim();
     if (stripped.length > 0 && stripped !== trimmed) {
-      const result = extractJson(stripped);
+      // Removing a block can join fragments into another tag. Retry only once.
+      const result = extractCandidate(stripped, false);
       if (result) return result;
     }
   }

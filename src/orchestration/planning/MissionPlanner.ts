@@ -10,6 +10,7 @@
  * Each phase uses a separate prompt template from `prompts.ts`.
  */
 
+import { bracedText } from '../../safety/validation/jsonText.js';
 import type {
   PlannerConfig,
   PlanResult,
@@ -33,9 +34,9 @@ function fillPrompt(template: string, vars: Record<string, string>): string {
 
 /** Extract first JSON object from LLM output that may be wrapped in prose. */
 function extractJson<T>(text: string): T {
-  const match = text.match(/\{[\s\S]*\}/);
+  const match = bracedText(text);
   if (!match) throw new Error(`No JSON found in LLM response: ${text.slice(0, 200)}`);
-  return JSON.parse(match[0]) as T;
+  return JSON.parse(match) as T;
 }
 
 const STRATEGIES = ['linear', 'parallel', 'hierarchical'] as const;

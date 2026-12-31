@@ -9,6 +9,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import type { RevisionRecord } from '../types.js';
 import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
+import type { StatementParameters } from './predicateOf.js';
 import { HashChain } from '../crypto/HashChain.js';
 
 // =============================================================================
@@ -17,7 +18,7 @@ import { HashChain } from '../crypto/HashChain.js';
 
 interface RevisionStorageAdapter {
   run(statement: string, parameters?: unknown[]): Promise<{ changes: number }>;
-  all<T = unknown>(statement: string, parameters?: unknown[]): Promise<T[]>;
+  all<T = unknown>(statement: string, parameters?: StatementParameters): Promise<T[]>;
   get<T = unknown>(statement: string, parameters?: unknown[]): Promise<T | null>;
 }
 
@@ -51,7 +52,7 @@ export class RevisionManager {
   async captureRevision(
     tableName: string,
     whereClause: string,
-    parameters: unknown[] = [],
+    parameters: StatementParameters = [],
   ): Promise<RevisionRecord[]> {
     // Fetch current rows that match the WHERE clause
     const rows = await this.storageAdapter.all<any>(

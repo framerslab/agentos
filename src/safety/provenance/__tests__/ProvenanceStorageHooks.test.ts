@@ -18,6 +18,27 @@ describe('ProvenanceStorageHooks', () => {
     startTime: Date.now(),
   });
 
+  it.each([
+    ['ON CONFLICT DO UPDATE SET text = ?', true],
+    ['on conflict (id)\r\n  do\tupdate set text = ?', true],
+    ['ON CONFLICT (id) DO NOTHING', false],
+    ['DO UPDATE ON CONFLICT', false],
+  ])('takes an insert with %j for an update: %s', async (tail, refused) => {
+    const hooks = createProvenanceHooks(profiles.sealedAutonomous());
+    const ctx = makeContext(`INSERT INTO messages VALUES (?) ${tail}`);
+    const write = hooks.onBeforeWrite!(ctx);
+    if (refused) await expect(write).rejects.toThrow(ProvenanceViolationError);
+    else await expect(write).resolves.toBe(ctx);
+  });
+
+  it('reads repeated conflict markers in one statement', async () => {
+    const hooks = createProvenanceHooks(profiles.sealedAutonomous());
+    const insert = makeContext('INSERT INTO messages VALUES (?) ' + 'ON CONFLICT '.repeat(17_000));
+    const start = performance.now();
+    await hooks.onBeforeWrite!(insert);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   describe('sealed mode', () => {
     let hooks: ReturnType<typeof createProvenanceHooks>;
 
