@@ -8,6 +8,8 @@
  */
 
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
+import { discoveryForCaller } from '../../api/runtime/selfImprovementRuntime.js';
+import type { IToolOrchestrator } from '../../core/tools/IToolOrchestrator';
 import type { ProcessingOptions } from '../../api/types/AgentOSInput';
 import type { IPersonaDefinition } from '../../cognition/substrate/personas/IPersonaDefinition';
 import type {
@@ -195,6 +197,7 @@ export class AgentOSTurnPlanner implements ITurnPlanner {
     config?: TurnPlannerConfig,
     private readonly discoveryEngine?: ICapabilityDiscoveryEngine,
     private readonly logger?: ILogger,
+    private readonly toolOrchestrator?: IToolOrchestrator,
   ) {
     this.config = {
       ...DEFAULT_TURN_PLANNER_CONFIG,
@@ -306,10 +309,15 @@ export class AgentOSTurnPlanner implements ITurnPlanner {
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         discoveryAttempts += 1;
         try {
-          const result = await this.discoveryEngine.discover(
+          const matches = await this.discoveryEngine.discover(
             capability.query,
             buildDiscoveryQueryOptions(capability, input.excludedCapabilityIds),
           );
+          const result = await discoveryForCaller(matches, this.toolOrchestrator, {
+            personaId: input.persona.id,
+            personaCapabilities: input.persona.allowedCapabilities ?? [],
+            userContext: { userId: input.userId, organizationId: input.organizationId },
+          });
           capability.result = result;
           capability.selectedToolNames = extractDiscoveredToolNames(result);
           if (this.config.discovery.includePromptContext) {

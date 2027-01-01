@@ -54,7 +54,8 @@ import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthR
 import { providerHealthKey } from '../../../api/runtime/providerHealthKey.js';
 import { GMIErrorCode } from '../../../core/utils/errors';
 import { GMIInteractionType, GMIOutputChunkType, type GMIOutputChunk } from '../IGMI';
-import { createScriptedGmi, runTurn, textTurn } from './helpers/scriptedGmi';
+import { createScriptedGmi, LOOKUP_TOOL, runTurn, textTurn } from './helpers/scriptedGmi';
+import type { IToolOrchestrator } from '../../../core/tools/IToolOrchestrator';
 
 let n = 0;
 const key = () => `k-gmi-gateway-${++n}`;
@@ -117,6 +118,21 @@ describe('GMI turn through the real completion gateway', () => {
       content: [{ type: 'text', text: 'Describe this photo' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${'QUJD'.repeat(16)}` } }],
     });
     expect(taskHints).toEqual(['Describe this photo']);
+  });
+
+  it("sends a limited persona's permitted tools through the gateway in place of raw ones", async () => {
+    const k = key(); const model = script('openai', k, { replies: [reply.text('Done.')] });
+    const customModelParams = { seed: 42, tools: [{ type: 'function', function: { name: 'other' } }], tool_choice: 'required' };
+    const toolOrchestrator = { hasPersonaToolList: () => true, listAvailableTools: async () => [LOOKUP_TOOL] } as unknown as IToolOrchestrator;
+    const { gmi } = await createScriptedGmi({
+      gateway: createCompletionGateway({ apiKey: k, fallbackProviders: [] }),
+      persona: { defaultModelCompletionOptions: { customModelParams } },
+      config: { toolOrchestrator },
+    });
+    await runTurn(gmi, textTurn('t1', 'Hello.'));
+    const { options } = model.seen[0];
+    expect(options.tools).toMatchObject([{ function: { name: 'lookup' } }]);
+    expect(options.customModelParams).toEqual({ seed: 42, tool_choice: 'required' });
   });
 
   it("a continuation that starts a route of its own is routed on the user's message, not on the continuation's internal text", async () => {

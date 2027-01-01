@@ -71,7 +71,8 @@ function withoutMemoryNulls(
 }
 
 /**
- * Two load-time steps:
+ * The loader normalizes these fields.
+ * - A `toolIds` value of `null` means the field was unset.
  * - `cognitiveMemoryConfig` loses the `null` values a persona read from JSON writes for an unset key (a field set to
  *   `null`, a key set to `null` inside a field, or the whole config set to `null`), so a loaded persona matches
  *   `CognitiveMemoryPersonaConfig`, which lists no `null`.
@@ -83,7 +84,7 @@ function withoutMemoryNulls(
  *   `invalid_sentiment_presets`).
  *
  * Returns the input object untouched when nothing applies, and a new object (the input is never mutated) when
- * either step does.
+ * any step does.
  */
 export function normalizePersonaDefinition(definition: IPersonaDefinition): IPersonaDefinition {
   const inheritedShape = replacedMetaPromptsShapes.get(definition);
@@ -100,6 +101,11 @@ export function normalizePersonaDefinition(definition: IPersonaDefinition): IPer
       if (memory === undefined) delete result.cognitiveMemoryConfig;
       else result.cognitiveMemoryConfig = memory;
     }
+  }
+
+  if (result.toolIds === null) {
+    if (result === definition) result = { ...definition };
+    delete result.toolIds;
   }
 
   const sentiment = result.sentimentTracking;
@@ -119,6 +125,16 @@ export function normalizePersonaDefinition(definition: IPersonaDefinition): IPer
   return marked({ ...result, metaPrompts: mergeMetapromptPresets(ownMetaPrompts, requestedIds) }, replacedShape);
 }
 
+/** Keep the permission list private while preserving the validation mark on a normalized persona. */
+export function copyPersonaToolIds(definition: IPersonaDefinition): IPersonaDefinition {
+  if (definition.toolIds === undefined) return definition;
+  const copy = { ...definition };
+  if (Array.isArray(definition.toolIds)) copy.toolIds = [...definition.toolIds];
+  const shape = replacedMetaPromptsShapes.get(definition);
+  if (shape !== undefined) replacedMetaPromptsShapes.set(copy, shape);
+  return copy;
+}
+
 /**
  * Returns a copy of a definition that shares nothing with the input (a replaced `metaPrompts` mark included):
  * `structuredClone` for the
@@ -132,6 +148,7 @@ export function clonePersonaDefinition(definition: IPersonaDefinition): IPersona
     copy = structuredClone(definition);
   } catch {
     copy = { ...definition };
+    if (Array.isArray(definition.toolIds)) copy.toolIds = [...definition.toolIds];
   }
   const shape = replacedMetaPromptsShapes.get(definition);
   if (shape !== undefined) replacedMetaPromptsShapes.set(copy, shape);

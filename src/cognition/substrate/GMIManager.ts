@@ -39,7 +39,7 @@ import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.j
 import { feedbackTraceMessage, normalizeUserFeedback } from './userFeedback';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
 import { normalizeHexacoTraits } from './personas/hexaco';
-import { normalizePersonaDefinition } from './personas/personaNormalization';
+import { copyPersonaToolIds, normalizePersonaDefinition } from './personas/personaNormalization';
 import { traitOverlayPatch } from './personas/personalityPrompt';
 import { deferLearnerSession } from '../learning/LearnerSession.js';
 import { releaseLearningMemory } from '../learning/LearningLayer.js';
@@ -202,6 +202,7 @@ export class GMIManager {
     Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>;
   private personaLoader: IPersonaLoader;
   private allPersonaDefinitions: Map<string, IPersonaDefinition>;
+  private readonly loadedToolIds = new Map<string, readonly string[] | undefined>();
   private allPersonaRecords: Map<string, LoadedPersonaRecord>;
   public activeGMIs: Map<string, IGMI>;
   public gmiSessionMap: Map<string, string>;
@@ -253,6 +254,7 @@ export class GMIManager {
     toolOrchestrator: IToolOrchestrator,
     retrievalAugmentor?: IRetrievalAugmentor,
     personaLoader?: IPersonaLoader,
+    private readonly externalToolNames: readonly string[] = [],
   ) {
     this.managerId = `gmi-manager-${uuidv4()}`;
     if (!config || !config.personaLoaderConfig) {
@@ -402,9 +404,9 @@ export class GMIManager {
   public async initialize(): Promise<void> {
     if (this.isInitialized) {
       console.warn(`GMIManager (ID: ${this.managerId}) already initialized. Re-initializing persona definitions.`);
-      this.allPersonaDefinitions.clear();
     }
     try {
+      // Keep the current permissions until loadAllPersonaDefinitions replaces the definitions.
       await this.personaLoader.initialize(this.config.personaLoaderConfig);
       await this.loadAllPersonaDefinitions();
     } catch (error: any) {
@@ -425,20 +427,23 @@ export class GMIManager {
     try {
       const loadedDefs = await this.personaLoader.loadAllPersonaDefinitions();
       this.allPersonaDefinitions.clear();
+      // A missing or unreadable persona can still be in a turn, so keep its last list.
       loadedDefs.forEach(persona => {
         if (persona && persona.id) {
           // Every loader's definitions are normalized here, a host's own IPersonaLoader included, so a stored
-          // persona matches the shipped loaders' output. A clean persona comes back as the same object. A
+          // persona matches the shipped loaders' output. A clean persona without a list keeps its identity. A
           // definition the normalizer cannot read is skipped, so it never takes the others, or their
           // validation, down.
           let normalized: IPersonaDefinition;
           try {
-            normalized = normalizePersonaDefinition(persona);
+            normalized = copyPersonaToolIds(normalizePersonaDefinition(persona));
           } catch (normalizeError: any) {
             console.warn(`GMIManager (ID: ${this.managerId}): Could not read persona '${persona.id}'; skipping it: ${normalizeError?.message ?? normalizeError}`);
             return;
           }
           this.allPersonaDefinitions.set(persona.id, normalized);
+          // A definition without a list can be shared with the host. Remember its absence too.
+          this.loadedToolIds.set(persona.id, Array.isArray(normalized.toolIds) ? [...normalized.toolIds] : normalized.toolIds);
         } else {
           console.warn(`GMIManager (ID: ${this.managerId}): Encountered an invalid persona definition (missing ID or null) during load. Skipping.`);
         }
@@ -464,6 +469,15 @@ export class GMIManager {
                 return identifiers;
               }),
             );
+            // Discovery needs an embedding provider, which may be absent on this runtime.
+            knownToolIds.add('discover_capabilities');
+            // The host declares external tools before a turn installs their proxies.
+            for (const name of this.externalToolNames) knownToolIds.add(name);
+            // The runtime lists tools by name. Their registered definitions also carry the IDs.
+            for (const { name } of availableTools) {
+              const id = (await this.toolOrchestrator.getTool(name))?.id;
+              if (id) knownToolIds.add(id);
+            }
           } catch (toolListError) {
             console.warn(
               `GMIManager (ID: ${this.managerId}): Failed to enumerate registered tools for persona validation.`,
@@ -530,7 +544,17 @@ export class GMIManager {
 
   public getPersonaDefinition(personaId: string): IPersonaDefinition | undefined {
     this.ensureInitialized();
-    return this.allPersonaDefinitions.get(personaId);
+    const persona = this.allPersonaDefinitions.get(personaId);
+    return persona && copyPersonaToolIds(persona);
+  }
+
+  /**
+   * The tools a loaded persona lists in `toolIds`, for the permission manager. It never throws: a manager that has
+   * loaded no persona yet knows no list, which is no limit.
+   */
+  public personaToolIds(personaId: string): readonly string[] | undefined {
+    const ids = this.loadedToolIds.get(personaId);
+    return Array.isArray(ids) ? [...ids] : ids;
   }
 
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {
@@ -573,7 +597,7 @@ export class GMIManager {
 
     const stripped: Partial<IPersonaDefinition> = {
       ...publicPersonaData,
-      toolIds: persona.toolIds,
+      toolIds: Array.isArray(persona.toolIds) ? [...persona.toolIds] : persona.toolIds,
       allowedCapabilities: persona.allowedCapabilities,
       memoryConfig: persona.memoryConfig ? {
         enabled: persona.memoryConfig.enabled,
@@ -1480,6 +1504,7 @@ export class GMIManager {
     this.gmiSessionMap.clear();
     this.agencySeatSessions.clear();
     this.allPersonaDefinitions.clear();
+    this.loadedToolIds.clear();
     console.log(`GMIManager (ID: ${this.managerId}): Shutdown complete.`);
   }
 

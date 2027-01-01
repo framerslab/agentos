@@ -39,6 +39,15 @@ describe('GMI cache eligibility', () => {
     const result = await request({ customModelParams: { [key]: [] } });
     expect(systems(result.received[0])).toEqual([{ role: 'system', content: 'Policy\n\nClock' }]);
     expect(markers(result.received[0])).toBe(0);
+    expect(result.options[0].customModelParams).toEqual({ [key]: [] });
+  });
+  it('keeps the system prompt whole even when the tool list removes the override', async () => {
+    const result = await request({ customModelParams: { tools: [], seed: 1 } }, {
+      config: { toolOrchestrator: { hasPersonaToolList: () => true, listAvailableTools: async () => [] } },
+    });
+    expect(systems(result.received[0])).toEqual([{ role: 'system', content: 'Policy\n\nClock' }]);
+    expect(markers(result.received[0])).toBe(0);
+    expect(result.options[0].customModelParams).toEqual({ seed: 1 });
   });
   it.each(['0', 'false'])('stands down when the auto-cache switch is %s', async (value) => {
     vi.stubEnv('AGENTOS_ANTHROPIC_AUTO_CACHE', value);
