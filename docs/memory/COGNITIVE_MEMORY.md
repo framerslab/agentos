@@ -496,6 +496,11 @@ Implements Anderson's ACT-R spreading activation model. Given seed nodes (top re
 | `activationThreshold` | 0.1 | Minimum activation to continue |
 | `maxResults` | 20 | Maximum activated nodes returned |
 
+**Upgrading `SqlMemoryGraph`.** Each hop now multiplies activation by `decayPerHop`.
+If you passed a custom value `x` to `spreadingActivation()`, pass `1 - x` to preserve the
+previous result. For example, change 0.2 to 0.8. The default 0.5 needs no change.
+`SqlMemoryGraph` still keeps the strongest path when several paths reach the same memory.
+
 ### Hebbian Learning
 
 After retrieval, `recordCoActivation()` strengthens the strongest association between each pair
