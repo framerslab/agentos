@@ -23,7 +23,7 @@ import {
 } from '../../cognition/substrate/IGMI.js';
 import { addModelUsage, type GenerateTextResult, type TokenUsage, type ToolCallRecord } from '../generateText.js';
 import type { StreamPart, StreamTextResult } from '../streamText.js';
-import { GMI_STREAM } from './streamBuffer.js';
+import { markStream } from './streamBuffer.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
 import type { PromptHistoryOmission } from '../../core/llm/IPromptEngine.js';
@@ -664,5 +664,5 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     ...(options.guarded ? { guardReport: p.guardReport.promise } : {}),
     ...(options.observed ? { memoryWrite: p.memoryWrite.promise } : {}),
   };
-  return Object.defineProperty(result, GMI_STREAM, { value: true });
+  return markStream(result);
 }

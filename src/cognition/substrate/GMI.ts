@@ -2916,7 +2916,7 @@ export class GMI implements IGMI {
         const completion = { ...pickCompletionOptions(personaOptions), ...pickCompletionOptions(turnOptions) };
         const choice = (turnOptions.toolChoice as ModelCompletionOptions['toolChoice'])
           ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? 'auto';
-        const restricted = !gateway && this.toolOrchestrator.hasPersonaToolList?.(this.activePersona.id);
+        const restricted = this.toolOrchestrator.hasPersonaToolList?.(this.activePersona.id);
         const forced = restricted ? [choice, completion.customModelParams?.tool_choice].flatMap(toolChoiceNames) : [];
         const plannedToolFailureMode =
           turnInput.metadata?.executionPolicy?.toolFailureMode === 'fail_closed'
@@ -3248,7 +3248,7 @@ export class GMI implements IGMI {
           stepMemoryContextText = hopMemoryText || undefined;
           // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
-          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, restricted ? completion : hopOptions);
+          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, restricted && !gateway ? completion : hopOptions);
           const hopComponents: PromptComponents = {
             ...hopBase,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),

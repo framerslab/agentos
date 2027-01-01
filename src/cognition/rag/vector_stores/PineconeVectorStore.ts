@@ -714,10 +714,7 @@ export class PineconeVectorStore implements IVectorStore {
           return value;
         });
       }
-      if (condition.$exists !== undefined) {
-        if (typeof condition.$exists !== 'boolean') throw unsupported('$exists');
-        fieldConditions.$exists = condition.$exists;
-      }
+      if (condition.$exists !== undefined) fieldConditions.$exists = condition.$exists;
       if (Object.keys(fieldConditions).length > 0) {
         conditions.push({ [field]: fieldConditions });
       }

@@ -33,6 +33,15 @@ describe('Tool subscription features', () => {
     expect(warnings).toHaveBeenCalledWith(expect.stringContaining('agency-0-reader'));
   });
 
+  it('permits a forged tool to the persona that forged it and not to another that lists the forge', async () => {
+    const permissions = new ToolPermissionManager();
+    await permissions.initialize({ personaToolIds: () => ['forge_tool'] });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const forged = { id: 'emergent-tool:1', name: 'add_numbers', emergentMode: 'sandbox', forgedBy: 'support' };
+    expect(permissions.checkPersonaToolList('support', forged).isAllowed).toBe(true);
+    expect(permissions.checkPersonaToolList('sales', forged)).toMatchObject({ isAllowed: false, details: { checkType: 'personaToolIds' } });
+  });
+
   it('matches an id and a second tool of the same name and checks subscriptions only with full context', async () => {
     const permissions = new ToolPermissionManager();
     const features: string[] = [];

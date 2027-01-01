@@ -385,7 +385,7 @@ describe('Workflow delivery and storage', () => {
     }
   });
 
-  it('releases the new GMI when saving its seat fails before the first call', async () => {
+  it('saves the seat again after a failed write and then calls the model', async () => {
     const workflowStore = new InMemoryWorkflowStore();
     const save = workflowStore.updateInstance.bind(workflowStore);
     let refused = false;
@@ -396,12 +396,30 @@ describe('Workflow delivery and storage', () => {
       }
       return save(id, patch);
     });
+    const { os, provider } = await boot([draft], [reply.text('Draft.')], { workflowStore });
+    const { workflowId } = await os.startWorkflow('report', input);
+    const workflow = await waitForWorkflow(os, workflowId, WorkflowStatus.COMPLETED);
+    expect(refused).toBe(true);
+    expect(workflow.tasks.draft.output).toEqual({ text: 'Draft.' });
+    expect(provider.seen).toHaveLength(1);
+  });
+
+  it('releases the new GMI when the workflow is cancelled before its seat is saved', async () => {
+    const workflowStore = new InMemoryWorkflowStore();
+    const save = workflowStore.updateInstance.bind(workflowStore);
+    let refused = 0;
+    vi.spyOn(workflowStore, 'updateInstance').mockImplementation(async (id, patch) => {
+      if (!patch.agencyState) return save(id, patch);
+      refused++;
+      throw new Error('Could not record the seat.');
+    });
     const { os, provider } = await boot([draft], [], { workflowStore });
     const { workflowId } = await os.startWorkflow('report', input);
-    await waitForWorkflow(os, workflowId, WorkflowStatus.ERRORED);
-    expect(refused).toBe(true);
+    await vi.waitFor(() => expect(refused).toBe(1), { timeout: 5000 });
+    expect(os.getGMIManager().activeGMIs.size).toBe(1);
+    await os.updateWorkflowStatus(workflowId, WorkflowStatus.CANCELLED);
+    await vi.waitFor(() => expect(os.getGMIManager().activeGMIs.size).toBe(0), { timeout: 5000 });
     expect(provider.seen).toHaveLength(0);
-    expect(os.getGMIManager().activeGMIs.size).toBe(0);
   });
 
   it('records the completed step and runs its dependent when saving the finished seat fails', async () => {

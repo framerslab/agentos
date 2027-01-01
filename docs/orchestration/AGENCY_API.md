@@ -230,8 +230,9 @@ with the agency's `tools`. Nothing else is inherited: `effort`, `thinking`,
 agency-level `effort`, `thinking` and `maxTokens` reach neither the seats nor
 the chair. Agency-level `instructions`
 go to the chair (parallel), the judge (debate) and the coordinator
-(hierarchical). `output` is read at the agency level only: its schema is
-applied to the final text, and a seat's own `output` has no effect. A
+(hierarchical). The agency applies its [output schema](#structured-output-with-zod)
+to the final text or, in a sequential or graph stream, to the last seat's
+answer. A seat's own `output` has no effect. A
 pre-built `agent()` in the roster runs as it is and inherits nothing. The
 agency's `hitl.approvals.beforeTool` list is not copied into any seat: it is
 enforced per call, on config seats and pre-built seats alike (see
@@ -864,9 +865,13 @@ available via:
 - `stream.finalTextStream`
 - `final-output` events on `stream.fullStream`
 
-Use `textStream` for low-latency token UX and `finalTextStream` when the client
-must only ever see the approved answer. See
-[Streaming Semantics](../architecture/STREAMING_SEMANTICS.md) for the exact contract.
+Use `textStream` to display tokens as they arrive and `finalTextStream` to
+show only the approved answer. In a [graph stream](../architecture/STREAMING_SEMANTICS.md#guarantees),
+a failed provider call from a built-in seat emits an `error` naming the seat
+and then its `agent-end` in `fullStream`. The graph keeps the record and
+continues with the text so far. If a seat throws or cannot be built, the
+stream ends after those parts. The outer stream does not repeat error
+parts from calls inside a nested team.
 
 ---
 
@@ -921,9 +926,10 @@ it. Knowing an id grants no permission.
 Pass the run id or its newest checkpoint id to `resume()`. It returns a result
 even for a run started with `stream()`. In that case the remaining seats stream
 and the result joins all the seats' text in order. For `generate()` it uses the
-last answer. A resume finishes one pass. If the text fails the current
-`output` schema, `parsed` is `undefined`. Only an initial call can retry the
-whole roster with a revised prompt.
+last answer. A saved stream keeps the last seat's answer separately when it
+differs from the recorded output. Older checkpoints use the recorded output.
+A resume applies the [current schema](#structured-output-with-zod) once.
+Only an initial call can retry the whole roster with a revised prompt.
 Before any callback runs, `resume()` rejects a record that lists a completed
 seat twice or has missing or nonnumeric usage counts.
 
@@ -1522,10 +1528,18 @@ for (const call of result.agentCalls) {
 }
 ```
 
-`agentStart` and `agentEnd` fire once per run for the agency itself, with
-`agent` set to the agency's `name` (`'__agency__'` when it has none); the
-per-member record is `result.agentCalls`, and on the sequential and graph
-strategies `stream()` emits `agent-start` and `agent-end` parts per member on
+The agency fires `agentStart` when the run starts and `agentEnd` each time
+it finalizes a result, including an attempt it retries. Both use the
+agency's `name` (`'__agency__'` when it has none).
+A panel also fires `agentStart` before calling each seat and the chair,
+and `agentEnd` when each succeeds.
+A seat that returns too little text to count still fires `agentEnd`.
+A failed call, a timeout or a tool approval error fires `on.error` and
+skips `agentEnd`. A chair that returns only whitespace or no text also
+skips `agentEnd`.
+
+The per-member record is `result.agentCalls`, and on the sequential and graph
+strategies `stream()` emits `agent-start` and `agent-end` parts per approved seat on
 `fullStream`. `handoff` and `toolCall` are declared on the callback type and
 never fired. A callback that throws, or an async one whose promise rejects,
 is written through the host's logger as `agency.callback_failed`, with its
@@ -1567,8 +1581,8 @@ events and anchoring are on the full runtime's provenance pack
 
 ## Structured Output with Zod
 
-Pass a Zod schema to `output` and the agency's final text is parsed and
-validated against it. The result's `parsed` field carries the typed value.
+Pass a Zod schema to `output` to validate the answer. The result's `parsed`
+field carries the typed value.
 
 A [resume](#saved-runs-and-resume) parses once and leaves `parsed` undefined on a mismatch.
 
@@ -1608,13 +1622,17 @@ a session's `stream()` finalize the one run they streamed and repeat nothing:
 a reply that does not match leaves `parsed` `undefined`. A member's own
 `output` is not read.
 
-The text parsed is the one the caller receives: the final text after the
-output guardrails and a `beforeReturn` approval. When the approval's
-`modifications.output` replaces the final text, `parsed` is read from the
-replacement. A replacement that does not match the schema is returned as it
-is, with `parsed` `undefined`, and `generate()` does not repeat the run: a
-retry would throw the approver's text away and ask for the approval again. A
-replacement equal to the strategy's text, an approver handing the text back
+The agency normally parses the final text. A `sequential` or `graph` stream
+joins every seat's text but parses the last seat's answer, including the
+final answer of a nested team. With output guardrails or `beforeReturn`
+approval, it parses the checked text instead if that text does not contain
+the whole answer. In every strategy, a change to the text in
+`modifications.output` takes precedence. If the replacement fails the
+schema, the agency returns it with `parsed` set to
+`undefined`. `generate()` skips the retry because it would discard the
+approver's text and ask for approval again.
+
+A replacement equal to the strategy's text, an approver handing the text back
 unedited, replaces nothing and counts as an approval without modifications:
 under `generate()` a text that does not match is retried, and the approval is
 asked for the new attempt; under `stream()` it is returned with `parsed`
@@ -1666,10 +1684,10 @@ const { text, agentCalls } = await publishingTeam.generate('Write about quantum 
 ```
 
 Nesting can go arbitrarily deep. The nested agency's usage is added to the
-outer totals; its `agentCalls` are not flattened, so it appears as one record
-whose `output` is its final text. `close()` propagates inward: the outer agency
-calls `close()` on every pre-built member of its roster, nested agencies
-included.
+outer totals. The team appears as one record in `agentCalls`. Its `output`
+holds the text the outer seat received, which can include several drafts
+when the inner team streams. Closing the outer agency calls `close()` on
+every pre-built member of its roster, including nested agencies.
 
 ---
 

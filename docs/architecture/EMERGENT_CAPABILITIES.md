@@ -61,7 +61,7 @@ const agentos = await AgentOS.create({
 });
 
 // A persona with a non-empty toolIds list needs forge_tool or its ID,
-// com.framers.emergent.forge-tool. Either entry also permits forged tools.
+// com.framers.emergent.forge-tool. Either entry also permits the tools it forged.
 // Providers come from the environment keys (OPENAI_API_KEY and the others).
 // When an agent meets a task with no matching tool, it can create one.
 ```

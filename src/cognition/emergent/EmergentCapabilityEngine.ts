@@ -246,6 +246,8 @@ export type EmergentExecutableTool = ITool<Record<string, unknown>, unknown> & {
    * step of a composition instead of at the composed call.
    */
   readonly emergentMode: 'compose' | 'sandbox';
+  /** The persona that forged the tool. A tool list that names the forge permits that persona's own tools. */
+  readonly forgedBy?: string;
   /**
    * A composition's step tools: the names its steps call, each once; a
    * code-forged tool has none. `launch_agency` reads them to refuse a seat
@@ -2680,6 +2682,7 @@ export class EmergentCapabilityEngine {
       outputSchema: tool.outputSchema,
       category: 'emergent',
       emergentMode: tool.implementation.mode,
+      forgedBy: tool.createdBy,
       ...(tool.implementation.mode === 'compose'
         ? { executionTimeoutMs: 0, stepTools: [...new Set(tool.implementation.steps.map((step) => step.tool))] }
         : {}),
