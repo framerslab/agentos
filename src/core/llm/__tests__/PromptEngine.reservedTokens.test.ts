@@ -292,7 +292,7 @@ describe("PromptEngine's history count of tool calls, by what the template sends
     { providerId: 'openai', writtenByProvider: true, signatureCounted: false },
     { providerId: 'openrouter', writtenByProvider: true, signatureCounted: false },
     { providerId: 'gemini', writtenByProvider: true, signatureCounted: true },
-    { providerId: 'requesty', writtenByProvider: true, signatureCounted: true },
+    { providerId: 'requesty', writtenByProvider: true, signatureCounted: false },
     { providerId: 'openai', writtenByProvider: undefined, signatureCounted: true },
   ])('a thought signature on a $providerId hop (request written by the provider: $writtenByProvider) is counted only where it may be sent', async ({ providerId, writtenByProvider, signatureCounted }) => {
     const model: ModelTargetInfo = { ...MODEL, providerId, ...(writtenByProvider === undefined ? {} : { requestWrittenByProvider: writtenByProvider }) };

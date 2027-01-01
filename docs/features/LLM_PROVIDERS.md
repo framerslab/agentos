@@ -771,6 +771,12 @@ function tools. The GPT-6 models refuse `temperature`, `topP`, `stopSequences`
 and the penalties, and an earlier reasoning model refuses `temperature` and
 `topP` once `effort` is set, so the provider leaves those out.
 
+Requesty allows 60 seconds per attempt for a whole answer, including the
+body, and 180 seconds to open a stream and for each wait for the next
+event. Set `requestTimeout` on a call to override its default. On a stream
+the same limit applies to each read, starting again when data arrives.
+An idle stream ends with `REQUEST_TIMEOUT`.
+
 ### Opper
 
 ```bash
@@ -927,7 +933,7 @@ const result = await myAgent.generate(
 
 ### Operation id across retries
 
-`OpenAIProvider`, `AnthropicProvider` and `OpenRouterProvider` can send each call's operation id in a header you name. A server in front of the provider, such as a proxy that meters spend, reads it to tell a retry of a call from a new call.
+`OpenAIProvider`, `AnthropicProvider`, `OpenRouterProvider` and `RequestyProvider` can send each call's operation id in a header you name. A server in front of the provider, such as a proxy that meters spend, reads it to tell a retry of a call from a new call.
 
 ```bash
 # Every request from these providers carries x-operation-id: <uuid>
@@ -948,9 +954,9 @@ await anthropic.initialize({
 - The provider makes the id, a UUID, once before a call's first attempt, unless the call names its own in the `operationId` option. Every [retry of the same request](../getting-started/HIGH_LEVEL_API.md#attempts) sends the same value, including a retry after an Anthropic stream ends early and a hop to another key of the pool.
 - The next call gets a new id. So does a request sent again with a changed body: the request `generateObject` sends again with a raised token budget after a truncated answer, and OpenRouter's schema request sent again without its schema, which keeps a call's own `operationId` when it names one.
 - On a `SpendBudget` with a spend meter, the generation helpers and a launched team's seats pass each provider call the operation id its reservation is under, so the header carries the id the meter holds the call by ([Cost Optimization](../safety/COST_OPTIMIZATION.md#a-spend-budget-for-a-run-of-calls)). `embedText()` sends its requests itself and puts that id on each of them, in the header `AGENTOS_OPERATION_ID_HEADER` names.
-- Streamed calls, embeddings (OpenAI, OpenRouter), the key probe's requests and OpenRouter's health check carry the header too; each probe request has an id of its own. An embeddings call that names an `operationId` sends it in place of the id the provider makes.
+- Streamed calls, embeddings (OpenAI, OpenRouter and Requesty), key probes and the OpenRouter and Requesty health checks carry the header too. Each probe request has an id of its own. An embeddings call that names an `operationId` sends it in place of the id the provider makes.
 - `GeminiProvider` sends the header on embeddings only, and only when the call names an `operationId`, which it sends on every batch and retry, under its `operationIdHeader` or else the name `AGENTOS_OPERATION_ID_HEADER` gives. Its completions send none.
-- `operationIdHeader` in the provider's config names the header; when it is unset the provider reads `AGENTOS_OPERATION_ID_HEADER` at each call. A blank value counts as unset. With neither, no header is sent.
+- Requesty reads `AGENTOS_OPERATION_ID_HEADER` at each call. The other providers let you override it with `operationIdHeader` in their config. A blank value counts as unset. With neither, no header is sent.
 - On OpenAI, the id replaces a `customHeaders` entry of the same name in any case (`X-Operation-Id` for `x-operation-id`), so each request carries one value. The other custom headers are sent as before.
 - A name that is not an HTTP header name, or one the provider sets itself (`Authorization`, `x-api-key`, `x-goog-api-key`, `Content-Type`, `anthropic-version`, `anthropic-beta`, `OpenAI-Organization`, `HTTP-Referer`, `X-Title`, `User-Agent`), is refused with a `RangeError` before anything is sent: by the provider's `initialize()`, by each call, and by `probeApiKey()` and so `probeProviderKey()`. A key probe answers for the key; a refused name is the host's error, so the probe rejects rather than answering `unknown`.
 

@@ -1,8 +1,7 @@
 /**
  * @file agency-panel-axios.e2e.test.ts
- * Seats on providers that send through axios (OpenRouter, Ollama, Requesty). axios is
- * replaced by a client that forwards to the stubbed global fetch, so the
- * same request capture works; the providers themselves are the real classes.
+ * OpenRouter and Ollama send through an axios stub that forwards to fetch.
+ * Requesty uses fetch directly. One stub records every seat's requests.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -108,6 +107,7 @@ describe('Requesty seats', () => {
   it("a Requesty entry is seated, and its call goes to Requesty with the entry's own key and model id", async () => {
     route([[RQLIST, () => json({ data: [{ id: 'openai/gpt-4o' }] })], [RQCHAT, orText('routed view')], [ANTHROPIC, () => anthropicText('Merged')]]);
     const r = await agency({ strategy: 'panel', modelPool: { router: { provider: 'requesty', model: 'openai/gpt-4o', apiKey: K.rq }, opus: { provider: 'anthropic', model: 'claude-opus-5-5', apiKey: K.ant } }, agents: { a: { instructions: 'x', from: ['router'] } }, chair: { from: ['opus'] }, quorum: { minAgents: 1 } } as never).generate('review');
+    expect(calls(RQLIST)[0].init.headers?.['User-Agent']).toContain('Requesty');
     const chat = calls(RQCHAT)[0];
     expect(chat.init.headers?.Authorization).toBe(`Bearer ${K.rq}`);
     expect(JSON.parse(chat.init.body!).model).toBe('openai/gpt-4o');

@@ -7,6 +7,7 @@ import {
   PermissionCheckResult,
 } from '../../../src/core/tools/permissions/IToolPermissionManager';
 import { ToolExecutor, ToolExecutionRequestDetails } from '../../../src/core/tools/ToolExecutor';
+import { ToolPermissionManager } from '../../../src/core/tools/permissions/ToolPermissionManager';
 import { GMIError, GMIErrorCode } from '@framers/agentos/core/utils/errors';
 import { UserContext } from '../../../src/cognition/substrate/IGMI.js';
 
@@ -89,6 +90,35 @@ const makeRequest = (
   personaId: 'persona-1',
   personaCapabilities: ['can_echo'],
   userContext,
+});
+
+describe('a tool that names a capability the persona lacks', () => {
+  /** The real permission manager, executor and orchestrator, with one tool that needs `capability:web_search`. */
+  async function searchSetup(strictCapabilityChecking: boolean | undefined) {
+    const permissions = new ToolPermissionManager();
+    await permissions.initialize({ strictCapabilityChecking, logToolCalls: false, toolToSubscriptionFeatures: {} });
+    const search = buildEchoTool({ id: 'search-tool', name: 'search', requiredCapabilities: ['capability:web_search'] });
+    const orch = new ToolOrchestrator();
+    await orch.initialize({ logToolCalls: false }, permissions, new ToolExecutor(), [search]);
+    const persona = { personaId: 'persona-1', personaCapabilities: ['can_echo'], userContext };
+    return { orch, search, persona };
+  }
+
+  it('is offered and runs when strictCapabilityChecking is off', async () => {
+    const { orch, search, persona } = await searchSetup(false);
+    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).toContain('search');
+    const result = await orch.processToolCall(makeRequest('search', { text: 'weather' }));
+    expect(result).toMatchObject({ isError: false, output: { echoed: 'weather' } });
+    expect(search.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, undefined])('is neither offered nor run with strictCapabilityChecking %s, and a caller cannot claim the check was made', async (setting) => {
+    const { orch, search, persona } = await searchSetup(setting);
+    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).not.toContain('search');
+    const result = await orch.processToolCall({ ...makeRequest('search', { text: 'weather' }), permissionChecked: true });
+    expect(result.isError).toBe(true);
+    expect(search.execute).not.toHaveBeenCalled();
+  });
 });
 
 describe('ToolOrchestrator', () => {

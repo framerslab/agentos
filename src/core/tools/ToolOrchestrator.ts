@@ -1182,7 +1182,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
     let coreExecutorResult: ToolExecutionResult;
     try {
       // the executor's console lines follow this orchestrator's setting for this call (another orchestrator may share the executor)
-      const executorRequest: ToolExecutionRequestDetails = { ...requestDetails, logToolCalls: this.config.logToolCalls === true };
+      // The permission manager allowed this call above, capabilities included, so the executor does not ask again.
+      const executorRequest: ToolExecutionRequestDetails = { ...requestDetails, logToolCalls: this.config.logToolCalls === true, permissionChecked: true };
       // An own forge call runs in its record's scope, so forge_tool takes the record this call started with. The
       // executor is still entered synchronously: forgeCallScope.run calls its function at once.
       coreExecutorResult = await (forgeRecord

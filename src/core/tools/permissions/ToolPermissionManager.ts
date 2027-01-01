@@ -174,10 +174,12 @@ export class ToolPermissionManager implements IToolPermissionManager {
     }
 
     this.config = Object.freeze({
+      ...config,
+      // The defaults go after the host's object: a key given as undefined is a key left out, so only an explicit
+      // `false` switches the capability check off.
       strictCapabilityChecking: config.strictCapabilityChecking ?? true,
       toolToSubscriptionFeatures: config.toolToSubscriptionFeatures || {},
-      logToolCalls: config.logToolCalls ?? false, // Default for logToolCalls
-      ...config,
+      logToolCalls: config.logToolCalls ?? false,
       personaToolIds: config.personaToolIds ?? (() => undefined),
     });
 
