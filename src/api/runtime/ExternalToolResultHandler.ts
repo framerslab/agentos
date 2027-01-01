@@ -317,7 +317,7 @@ export class ExternalToolResultHandler {
   private readonly blockedStreams = new Map<string, number>();
 
   /** Compiled output-schema validators for host-run tool results. */
-  private readonly outputSchemaChecks = new SchemaChecks();
+  private readonly outputSchemaChecks = new SchemaChecks({ allErrors: true, coerceTypes: true, useDefaults: true, strict: false });
 
   /**
    * Creates an ExternalToolResultHandler.
