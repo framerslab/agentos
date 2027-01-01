@@ -324,7 +324,7 @@ describe('Qdrant metadata filters over HTTP', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('sends every tag, both existence checks and date bounds on every path', async () => {
+  it('sends date bounds and positive existence checks only on searches', async () => {
     const filter = {
       sourceId: 's', tags: { $all: ['old', 'invoice'] },
       archived: { $exists: false }, owner: { $exists: true },
@@ -344,9 +344,58 @@ describe('Qdrant metadata filters over HTTP', () => {
     await store.hybridSearch('docs', [1, 0], 'invoice', { filter });
     await store.scanByMetadata('docs', { filter });
     await store.delete('docs', undefined, { filter });
-    expect(bodies.map((body) => body.filter)).toEqual([sent, sent, sent, sent]);
+    const scanned = { must: sent.must.slice(0, 4) };
+    expect(bodies.map((body) => body.filter)).toEqual([sent, sent, scanned, scanned]);
     expect(bodies[1].prefetch?.map((leg) => leg.filter)).toEqual([sent, sent]);
     expect(paths.slice(2)).toEqual(['/collections/docs/points/scroll', '/collections/docs/points/scroll']);
+  });
+
+  it('checks text searches, versions and dates without a zone on the returned rows', async () => {
+    const filters: MetadataFilter[] = [
+      { note: { $textSearch: 'draft' } },
+      { version: { $gte: '1.2' } },
+      { date: { $lt: '2026-01-01T00:00:00' } },
+    ];
+    for (const filter of filters) {
+      pages.push({ points: [
+        { id: 'one', payload: { note: 'First Draft', version: '1.3', date: '2025-12-31' } },
+        { id: 'two', payload: { note: 'Final', version: '1.1', date: '2026-01-02' } },
+      ] });
+      const result = await store.scanByMetadata('docs', { filter, includeMetadata: false });
+      expect(result.documents.map((doc) => doc.id)).toEqual(['one']);
+    }
+    expect(bodies.map((body) => body.filter)).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('leaves unsupported matches, substrings, list inequality and empty lists to the scan', async () => {
+    const filter = {
+      tenant: 'a', note: { $contains: 'aft' }, tags: { $ne: 'old' }, empty: { $exists: true },
+      ratio: 0.5, flag: { $in: [true] }, code: { $in: [1, 'two'] },
+    };
+    const payload = { tenant: 'a', note: 'draft', tags: ['old'], empty: [], ratio: 0.5, flag: true, code: 1 };
+    pages.push({ points: [
+      { id: 'match', payload },
+      { id: 'scalar', payload: { ...payload, tags: 'old' } },
+      { id: 'miss', payload: { ...payload, ratio: 1 } },
+    ] });
+    const result = await store.scanByMetadata('docs', { filter });
+    expect(result.documents.map((doc) => doc.id)).toEqual(['match']);
+    expect(bodies[0].filter).toEqual({ must: [{ key: 'tenant', match: { value: 'a' } }] });
+  });
+
+  it('keeps text candidates for numeric bounds and excludes numbers outside either bound', async () => {
+    const filter = { rank: { $gte: 1, $lt: 2 } };
+    pages.push({ points: [
+      { id: 'text', payload: { rank: '10' } },
+      { id: 'number', payload: { rank: 1 } },
+      { id: 'list', payload: { rank: [1] } },
+      { id: 'outside', payload: { rank: '3' } },
+    ] });
+    const result = await store.scanByMetadata('docs', { filter });
+    expect(result.documents.map((doc) => doc.id)).toEqual(['text', 'number']);
+    expect(bodies[0].filter).toEqual({ must_not: [
+      { is_empty: { key: 'rank' } }, { key: 'rank', range: { lt: 1 } }, { key: 'rank', range: { gte: 2 } },
+    ] });
   });
 
   it('keeps empty lists when deleting rows with a missing field', async () => {
@@ -357,7 +406,7 @@ describe('Qdrant metadata filters over HTTP', () => {
     const filter = { tags: { $exists: false } };
     await store.delete('docs', undefined, { filter });
     expect(paths).toEqual(['/collections/docs/points/scroll', '/collections/docs/points/delete?wait=true']);
-    expect(bodies[1]).toEqual({ points: ['missing'] });
+    expect(bodies[1]).toEqual({ filter: { must: [{ has_id: ['missing'] }, { is_empty: { key: 'tags' } }] } });
   });
 
   it('limits a checked delete to the requested ids that match', async () => {
@@ -367,7 +416,9 @@ describe('Qdrant metadata filters over HTTP', () => {
       { id: 'unrequested', payload: { tags: ['old'] } },
     ] });
     await store.delete('docs', ['match', 'scalar'], { filter: { tags: { $all: ['old'] } } });
-    expect(bodies.slice(1)).toEqual([{ points: ['match'] }]);
+    const tag = { key: 'tags', match: { value: 'old' } };
+    expect(bodies[0].filter).toEqual({ must: [{ has_id: ['match', 'scalar'] }, tag] });
+    expect(bodies[1]).toEqual({ filter: { must: [{ has_id: ['match'] }, tag] } });
   });
 
   it('keeps scalars and other tenants across pages of a delete with $all', async () => {
@@ -389,8 +440,41 @@ describe('Qdrant metadata filters over HTTP', () => {
       '/collections/docs/points/delete?wait=true', '/collections/docs/points/delete?wait=true',
     ]);
     expect(bodies[1]).toMatchObject({ offset: 'scalar' });
-    expect(bodies.slice(2)).toEqual([{ points: matches.map((point) => point.id) }, { points: ['last'] }]);
+    const batch = (ids: string[]) => ({ filter: { must: [
+      { has_id: ids }, { key: 'tenant', match: { value: 'a' } }, { key: 'tags', match: { value: 'old' } },
+    ] } });
+    expect(bodies.slice(2)).toEqual([batch(matches.map((point) => point.id)), batch(['last'])]);
     expect(result.deletedCount).toBe(1001);
+  });
+
+  it('checks negations on each row and keeps the tenant and exclusions on the delete', async () => {
+    const filter = { tenant: 'a', status: { $ne: 'archived', $nin: ['pending'] } };
+    pages.push({ points: [
+      { id: 'missing', payload: { tenant: 'a' } },
+      { id: 'excluded', payload: { tenant: 'a', status: 'pending' } },
+      { id: 'kept', payload: { tenant: 'a', status: 'archived' } },
+      { id: 'match', payload: { tenant: 'a', status: 'old' } },
+    ] });
+    const result = await store.delete('docs', undefined, { filter });
+    const tenant = { key: 'tenant', match: { value: 'a' } };
+    const must_not = [{ key: 'status', match: { any: ['pending'] } }];
+    expect(bodies[0].filter).toEqual({ must: [tenant], must_not });
+    expect(bodies[1]).toEqual({ filter: { must: [{ has_id: ['match'] }, tenant], must_not } });
+    expect(result.deletedCount).toBe(1);
+  });
+
+  it('checks equality, ranges and substrings even when each is the only delete condition', async () => {
+    const filters: MetadataFilter[] = [{ rank: { $eq: 2 } }, { rank: { $gte: 2 } }, { note: { $contains: 'aft' } }];
+    for (const filter of filters) {
+      bodies.length = 0;
+      pages.push({ points: [
+        { id: 'match', payload: { rank: 2, note: 'draft' } },
+        { id: 'list', payload: { rank: [2], note: ['draft'] } },
+      ] });
+      expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(1);
+      expect(bodies[1]).toMatchObject({ filter: { must: expect.arrayContaining([{ has_id: ['match'] }]) } });
+      expect(bodies[1]).not.toHaveProperty('points');
+    }
   });
 
   it('excludes missing fields from scans with negation, even for an empty exclusion list', async () => {
@@ -409,9 +493,30 @@ describe('Qdrant metadata filters over HTTP', () => {
 
   it('sends ordinary filtered deletes directly and skips a filter with no keys', async () => {
     expect((await store.delete('docs', undefined, { filter: {} })).deletedCount).toBe(0);
-    await store.delete('docs', undefined, { filter: { tenant: 'a' } });
+    expect((await store.delete('docs', undefined, { filter: { tenant: 'a' } })).deletedCount).toBe(0);
     expect(paths).toEqual(['/collections/docs/points/delete?wait=true']);
     expect(bodies).toEqual([{ filter: { must: [{ key: 'tenant', match: { value: 'a' } }] } }]);
+  });
+
+  it('sends ids and tenant membership as one delete selector', async () => {
+    const ids = ['one', 'two'];
+    const filter = { tenant: 'a', status: { $in: ['old', 'draft'] } };
+    const result = await store.delete('docs', ids, { filter });
+    expect(paths).toEqual(['/collections/docs/points/delete?wait=true']);
+    expect(bodies).toEqual([{ filter: { must: [
+      { has_id: ids }, { key: 'tenant', match: { value: 'a' } }, { key: 'status', match: { any: ['old', 'draft'] } },
+    ] } }]);
+    expect(result.deletedCount).toBe(2);
+  });
+
+  it('checks a literal dotted key locally instead of deleting by a nested path', async () => {
+    pages.push({ points: [
+      { id: 'literal', payload: { 'a.b': 'x' } },
+      { id: 'nested', payload: { a: { b: 'x' } } },
+    ] });
+    await store.delete('docs', undefined, { filter: { 'a.b': 'x' } });
+    expect(bodies[0]).not.toHaveProperty('filter');
+    expect(bodies[1]).toEqual({ filter: { must: [{ has_id: ['literal'] }] } });
   });
 
   it('returns no matches and sends no request for an empty inclusion list', async () => {
@@ -440,8 +545,18 @@ describe('Qdrant metadata filters over HTTP', () => {
     const filter = { sourceId: 's', tags: { $bad: 'old' } } as unknown as MetadataFilter;
     const error = "QdrantVectorStore: '$bad' on the metadata key 'tags' is not a filter operator.";
     await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(error);
+    await expect(store.scanByMetadata('docs', { filter })).rejects.toThrow(error);
     await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(error);
     expect(bodies).toEqual([]);
+  });
+
+  it('rejects an undefined key on searches and deletes and matches no rows in a local scan', async () => {
+    const filter = { tenant: undefined } as unknown as MetadataFilter;
+    await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(/cannot be sent/);
+    await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(/cannot be sent/);
+    expect(bodies).toEqual([]);
+    pages.push({ points: [{ id: 'one', payload: {} }, { id: 'two', payload: { tenant: 'a' } }] });
+    expect((await store.scanByMetadata('docs', { filter })).documents).toEqual([]);
   });
 
   it.each([

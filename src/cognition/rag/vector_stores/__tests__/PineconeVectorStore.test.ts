@@ -863,6 +863,28 @@ describe('Pinecone metadata filters over HTTP', () => {
     expect(bodies.map((body) => body.filter)).toEqual([sent, sent, sent, sent]);
   });
 
+  it('uses the stored text of list elements while preserving scalar filter types', async () => {
+    await store.initialize();
+    bodies.length = 0;
+    await store.upsert('docs', [{
+      id: 'one', embedding: [1, 0], metadata: { years: [2024], flags: [true, false], year: 2024, active: true },
+    }]);
+    expect(bodies[0]).toMatchObject({ vectors: [{ metadata: {
+      years: ['2024'], flags: ['true', 'false'], year: 2024, active: true,
+    } }] });
+    const filter = {
+      years: { $contains: 2024 }, flags: { $all: [true, false] },
+      year: 2024, active: { $eq: true }, count: { $in: [1], $nin: [2] },
+    };
+    const sent = { $and: [
+      { years: { $eq: '2024' } }, { flags: { $eq: 'true' } }, { flags: { $eq: 'false' } },
+      { year: { $eq: 2024 } }, { active: { $eq: true } }, { count: { $in: [1], $nin: [2] } },
+    ] };
+    await store.query('docs', [1, 0], { filter });
+    await store.delete('docs', undefined, { filter });
+    expect(bodies.slice(1).map(body => body.filter)).toEqual([sent, sent]);
+  });
+
   it('searches without a filter that asks for nothing, and deletes nothing by it', async () => {
     await store.initialize();
     const filters: MetadataFilter[] = [{}, { tags: { $all: [] } }, { tags: { $nin: [] } }];
@@ -925,7 +947,7 @@ describe('Pinecone metadata filters over HTTP', () => {
     expect(bodies).toEqual([]);
   });
 
-  it.each([{ tags: ['old'] }, { sourceId: 's', tags: { $bad: 'old' } }])('rejects an invalid filter %j before any request', async (input) => {
+  it.each([{ tags: undefined }, { tags: ['old'] }, { sourceId: 's', tags: { $bad: 'old' } }])('rejects an invalid filter %j before any request', async (input) => {
     const filter = input as unknown as MetadataFilter;
     await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(/PineconeVectorStore/);
     await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(/PineconeVectorStore/);

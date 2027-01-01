@@ -33,6 +33,8 @@ const cases: {
   { name: 'one group in common', metadata: { groups: ['a', 'b'] }, filter: { groups: { $in: ['b', 'c'] } }, expected: true },
   { name: 'no group in common', metadata: { groups: ['a'] }, filter: { groups: { $in: ['b'] } }, expected: false },
   { name: 'empty inclusion', metadata: { groups: ['a'] }, filter: { groups: { $in: [] } }, expected: false },
+  { name: 'no required values on a list', metadata: { groups: [] }, filter: { groups: { $all: [] } }, expected: true },
+  { name: 'no required values on a scalar', metadata: { groups: 'a' }, filter: { groups: { $all: [] } }, expected: false },
   { name: 'empty exclusion', metadata: { groups: [] }, filter: { groups: { $nin: [] } }, expected: true },
   { name: 'excluded group', metadata: { groups: ['a', 'b'] }, filter: { groups: { $nin: ['b'] } }, expected: false },
   // Native SQL compares a plain value with the entire field as text. Its scan checks membership.
@@ -42,6 +44,11 @@ const cases: {
   { name: 'all on a scalar', metadata: { tag: 'a' }, filter: { tag: { $all: ['a'] } }, expected: false },
   { name: 'range on a list', metadata: { tags: ['a'] }, filter: { tags: { $gt: 'z' } }, expected: false },
   { name: 'date range', metadata: { date: '2026-01-02' }, filter: { date: { $gte: '2026-01-01', $lt: '2026-01-03' } }, expected: true },
+  // Native SQL uses the database collation and the decimal text of a JSON number.
+  { name: 'text compares by code unit', metadata: { name: 'apple' }, filter: { name: { $gte: 'M' } }, expected: true, postgresSQL: false },
+  { name: 'plain exponent', metadata: { n: 1e-7 }, filter: { n: 1e-7 }, expected: true, postgresSQL: false },
+  { name: 'equal exponent', metadata: { n: 1e-7 }, filter: { n: { $eq: 1e-7 } }, expected: true, postgresSQL: false },
+  { name: 'exponent in a list', metadata: { n: 1e-7 }, filter: { n: { $in: [1, 1e-7] } }, expected: true, postgresSQL: false },
   { name: 'ten exceeds two', metadata: { rank: 10 }, filter: { rank: { $gt: 2 } }, expected: true },
   { name: 'two precedes ten', metadata: { rank: 2 }, filter: { rank: { $lte: 10 } }, expected: true },
   { name: 'text ten precedes text two', metadata: { rank: '10' }, filter: { rank: { $lt: 2 } }, expected: true, postgresSQL: false },
@@ -51,6 +58,7 @@ const cases: {
   { name: 'inherited condition alone', metadata: { tenant: 'a' }, filter: Object.create({ tenant: 'a' }), expected: true },
   { name: 'unknown inherited operator', metadata: {}, filter: Object.create({ tag: { $bad: 'a' } }), expected: /is not a filter operator/ },
   { name: 'absent field', metadata: {}, filter: { tag: { $exists: false } }, expected: true },
+  { name: 'undefined filter value', metadata: {}, filter: { tag: undefined } as unknown as MetadataFilter, expected: false },
   { name: 'negated absent field', metadata: {}, filter: { tag: { $ne: 'a' } }, expected: false, hnsw: true },
   { name: 'negation without metadata', metadata: undefined, filter: { tag: { $nin: ['a'] } }, expected: false },
   { name: 'percent in text', metadata: { note: '50% off' }, filter: { note: { $contains: '50%' } }, expected: true },
@@ -117,6 +125,14 @@ for (const kind of ['memory', 'sqlite', 'sql-postgres', 'postgres', 'hnsw'] as c
       expect((await store.scanByMetadata!('docs')).documents.map((doc) => doc.id)).toEqual(['one']);
     });
 
+    it('honours deleteAll with no ids and an empty filter', async () => {
+      for (const ids of [undefined, []]) {
+        await store.upsert('docs', [{ id: 'one', embedding }, { id: 'two', embedding }]);
+        expect((await store.delete('docs', ids, { filter: {}, deleteAll: true })).deletedCount).toBe(2);
+        expect((await store.scanByMetadata!('docs')).documents).toEqual([]);
+      }
+    });
+
     it('keeps other tenants when deleteAll accompanies a filter', async () => {
       await store.upsert('docs', [
         { id: 'one', embedding, metadata: { tenant: 'a' } },
@@ -149,6 +165,14 @@ for (const kind of ['memory', 'sqlite', 'sql-postgres', 'postgres', 'hnsw'] as c
       expect((await remove()).deletedCount).toBe(Number(inSearch));
       expect((await store.scanByMetadata!('docs')).documents).toHaveLength(inSearch ? 0 : 1);
     });
+
+    if (kind === 'sqlite' || kind === 'sql-postgres') {
+      it('compares a surrogate pair with a high text bound by code unit', async () => {
+        await store.upsert('docs', [{ id: 'one', embedding, metadata: { name: '\u{1f600}' } }]);
+        const filter = { name: { $lt: '\uE000' } };
+        expect((await store.query('docs', embedding, { filter })).documents.map((doc) => doc.id)).toEqual(['one']);
+      });
+    }
 
     if (kind === 'sqlite') {
       it('retrieves the passage only for a scope with a matching group', async () => {

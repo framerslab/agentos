@@ -302,14 +302,16 @@ The index asks the store's own filter for the scope and the narrowing, checks wh
 - `$all` on an array field, which keeps a passage whose field holds every value (`tags`);
 - `delete` by `DeleteOptions.filter`, answering how many passages went.
 
-`PostgresVectorStore`, `InMemoryVectorStore` and `SqlVectorStore` honour all these rules. The other stores have limits on search depth or delete counts.
+`PostgresVectorStore`, `InMemoryVectorStore` and `SqlVectorStore` honour these rules for the index's fields. Native Postgres searches and deletes compare a plain value with the whole field as text. Use `$in` for list membership. In string `$contains`, `_` and `%` are wildcards and can widen a delete.
+
+A filter value of `undefined` matches nothing locally. Pinecone rejects it, as do Qdrant searches and deletes. A delete by `{ tags: { $all: [] } }` alone removes every passage with a tag list, even an empty one. Qdrant and Pinecone remove none.
 
 | Store | Limit | Effect on the index |
 |---|---|---|
 | `HnswlibVectorStore` | It applies all the rules but checks only the nearest `3 * topK` candidates. | A filtered search can return fewer than `topK` passages. |
 | `Neo4jVectorStore` | It applies all the rules but checks only the nearest `3 * topK` candidates per dense search. In hybrid search it also checks the best `3 * lexicalTopK` full-text hits. | A filtered search can return fewer than `topK` passages. |
-| `PineconeVectorStore` | `$contains` and a single value in `$all` also match an equal scalar. An empty `$in` matches nothing. An empty `$nin` or `$all` adds no condition. A filter with no conditions deletes nothing. | Store tags as lists. `removeSource` and `removeTenant` return -1. |
-| `QdrantVectorStore` | Searches treat an empty list as absent for `$exists` and can match a scalar for a single value in `$all`. Deletes with either operator check each scanned row. Scans reject missing fields under `$ne` and `$nin`. | `removeSource` and `removeTenant` use direct filtered deletes and return 0 even when they remove passages. |
+| `PineconeVectorStore` | Lists hold text. `$contains` and a single value in `$all` also match an equal text field. An empty `$in` matches nothing. An empty `$nin` or `$all` adds no condition. | Store tags as lists. `removeSource` and `removeTenant` return -1. |
+| `QdrantVectorStore` | Searches let missing fields pass `$ne` and `$nin`, count empty lists as absent and can match a scalar for one required tag. Scans check rows locally. Only plain values and `$in` can delete directly. | `removeSource` and `removeTenant` return 0 even when they remove passages. [Other deletes](../memory/RAG_MEMORY_CONFIGURATION.md#qdrant-provider-remote-or-self-hosted) check ids and filter together. |
 
 For [datetime ranges](https://qdrant.tech/documentation/search/filtering/), Qdrant 1.8.0 or later compares instants. The local scan compares text. Write dates and bounds in UTC using the same format and precision.
 

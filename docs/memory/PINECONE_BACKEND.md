@@ -83,12 +83,12 @@ const results = await store.query('my-namespace', embedding, {
 | `$in` | In set | `{ type: { $in: ['a', 'b'] } }` |
 | `$nin` | Not in set | `{ type: { $nin: ['x'] } }` |
 | `$exists` | Field exists | `{ tags: { $exists: true } }` |
-| `$contains` | A list holds the value or a scalar equals it | `{ tags: { $contains: 'invoice' } }` |
-| `$all` | Each listed value must match | `{ tags: { $all: ['invoice', 'filed'] } }` |
+| `$contains` | A list contains the text or a text field equals it | `{ tags: { $contains: 'invoice' } }` |
+| `$all` | Each listed value must match as text | `{ tags: { $all: ['invoice', 'filed'] } }` |
 
-[Pinecone treats equality on a list as membership](https://docs.pinecone.io/guides/search/filter-by-metadata). The store sends `$contains` as one equality and `$all` as one equality per value. Both `{ tags: { $contains: 'invoice' } }` and `{ tags: { $all: ['invoice'] } }` match `tags: 'invoice'` as well as `tags: ['invoice']`. This applies to deletes too. Store tags consistently as lists.
+[Pinecone lists hold text and equality tests membership](https://docs.pinecone.io/guides/search/filter-by-metadata). Upsert converts each element to text. The store sends one text equality for `$contains` and one per value for `$all`. Both `{ years: { $contains: 2024 } }` and `{ years: { $all: [2024] } }` match `years: '2024'` as well as `years: ['2024']`, including on deletes. Plain values, `$eq`, `$in` and `$nin` keep their types.
 
-Use up to 10,000 strings or numbers in `$in` and `$nin`. The store rejects booleans and other types in either list before sending a request. It also rejects `$textSearch` and lists used as equality values.
+Use up to 10,000 strings or numbers in `$in` and `$nin`. The store rejects booleans and other types in either list before sending a request. It also rejects `$textSearch`, lists used as equality values and filter keys set to `undefined`.
 
 An empty `$in` returns no results or zero deletions without a request. An empty `$nin` or `$all` adds no condition. If no conditions remain, queries, hybrid searches and scans run without a filter and a filtered delete removes nothing.
 

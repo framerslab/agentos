@@ -47,8 +47,11 @@ export type MetadataValue = MetadataScalarValue | MetadataScalarValue[];
 /**
  * Defines conditions for filtering metadata fields during a query.
  * Every defined operator must match. A missing, undefined or null field matches only
- * `$exists: false` by default. HNSW and Neo4j also allow `$ne` and `$nin` on a missing
- * field. HNSW requires a metadata object for that exception.
+ * `$exists: false` by default. Neo4j and HNSW also allow `$ne` and `$nin` on a missing
+ * field. HNSW requires a metadata object for that exception. Qdrant searches allow
+ * both negations on missing fields, while scans and deletes require the field.
+ * Pinecone compares `$contains` and `$all` values as text. Native Postgres searches and
+ * deletes treat `_` and `%` as wildcards in string `$contains`, which can widen a delete.
  *
  * @interface MetadataFieldCondition
  * @example
@@ -76,8 +79,11 @@ export interface MetadataFieldCondition {
 
 /**
  * Defines a filter for document metadata. All top-level key-value pairs are implicitly ANDed.
- * A plain value matches a scalar by equality or a list by membership. Use a
- * `MetadataFieldCondition` for explicit comparisons.
+ * A plain value matches a scalar by equality or a list by membership. Native Postgres
+ * searches and deletes compare the whole field as text. Use `$in` for list membership.
+ * A filter value of `undefined` matches nothing locally. Pinecone rejects it, as do
+ * Qdrant searches and deletes. A delete by `{ tags: { $all: [] } }` alone removes
+ * every document with a tag list except on Qdrant and Pinecone, where it removes none.
  *
  * @typedef {Object.<string, MetadataScalarValue | MetadataFieldCondition>} MetadataFilter
  * @example
@@ -220,8 +226,8 @@ export interface UpsertResult {
  * @interface DeleteOptions
  * @property {MetadataFilter} [filter] - Optional: Delete documents matching this metadata filter.
  * A filter with no keys selects no documents for deletion.
- * If `ids` are also provided, the behavior (AND/OR) might be store-specific or could be an error.
- * Typically, deletion is by IDs OR by filter.
+ * When given both ids and a filter, Qdrant deletes only matching ids. Other stores may
+ * ignore the filter, combine it with ids or reject the combination.
  * @property {boolean} [deleteAll=false] - If true (and `ids` and `filter` are empty), attempt to delete all documents
  * in the specified collection. This is a destructive operation and should be used with extreme caution.
  * @property {Record<string, any>} [customParams] - Provider-specific parameters for the delete operation.
@@ -643,8 +649,7 @@ export interface IVectorStore {
    * @param {string} collectionName - The name of the collection to delete documents from.
    * @param {string[]} [ids] - An array of document IDs to delete.
    * @param {DeleteOptions} [options] - Optional parameters, including metadata filters or a deleteAll flag.
-   * If `ids` are provided, `options.filter` might be ignored or combined,
-   * depending on store behavior. Use with caution.
+   * See `DeleteOptions` for how stores combine ids and a filter.
    * @returns {Promise<DeleteResult>} A promise that resolves with the result of the delete operation.
    * @throws {Error} If the delete operation fails.
    */

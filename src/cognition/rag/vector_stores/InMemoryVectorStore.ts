@@ -397,7 +397,7 @@ export class InMemoryVectorStore implements IVectorStore {
     let deletedCount = 0;
     const errors: Array<{ id?: string; message: string; details?: any }> = [];
 
-    if (options?.deleteAll && !ids && !options.filter) {
+    if (options?.deleteAll && !ids?.length && !filter) {
       deletedCount = collection.documents.size;
       collection.documents.clear();
       console.warn(`InMemoryVectorStore (ID: ${this.providerId}): All documents deleted from collection '${collectionName}'.`);

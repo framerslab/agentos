@@ -246,7 +246,7 @@ export class SqlVectorStore implements IVectorStore {
   private lifetime = 0;
   /** True while `shutdown()` runs: no sidecar opens then. */
   private closing = false;
-  /** The last sidecar step of each collection's upserts; each step starts once the one before it has settled. */
+  /** Upserts and deletes update each collection's sidecar one at a time. */
   private sidecarSteps = new Map<string, Promise<void>>();
 
   /** Cached HNSW sidecar constructor when the dependency is available. */
@@ -1165,9 +1165,11 @@ export class SqlVectorStore implements IVectorStore {
     const collection = await this.getCollectionMetadata(collectionName);
     let deletedCount = 0;
     let deletedIds: string[] = [];
+    // One collection and up to two values per row fit in 999 SQLite parameters.
+    const batchSize = 499;
     const errors: Array<{ id?: string; message: string; details?: any }> = [];
 
-    if (options?.deleteAll && !ids && !options.filter) {
+    if (options?.deleteAll && !ids?.length && !filter) {
       // Delete all documents in collection
       const rows = await this.adapter.all<{ id: string }>(
         `SELECT id FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
@@ -1190,28 +1192,32 @@ export class SqlVectorStore implements IVectorStore {
       );
       deletedCount = result.changes;
     } else if (filter) {
-      // Delete by filter (fetch matching docs first, then delete)
-      const rows = await this.adapter.all<DocumentRow>(
+      const rows = await this.adapter.all<Pick<DocumentRow, 'id' | 'metadata_json'>>(
         `SELECT id, metadata_json FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
         [collectionName]
       );
 
-      const idsToDelete: string[] = [];
-      for (const row of rows) {
+      const matches = rows.filter(row => {
         const metadata = row.metadata_json ? JSON.parse(row.metadata_json) : undefined;
-        if (matchesMetadataFilter(metadata, filter)) {
-          idsToDelete.push(row.id);
-        }
-      }
+        return matchesMetadataFilter(metadata, filter);
+      });
 
-      if (idsToDelete.length > 0) {
-        deletedIds = idsToDelete;
-        const placeholders = idsToDelete.map(() => '?').join(',');
+      // Check the original text again in case an upsert replaced a row after the read.
+      for (let i = 0; i < matches.length; i += batchSize) {
+        const batch = matches.slice(i, i + batchSize);
+        const params = [collectionName];
+        const conditions = batch.map(row => {
+          params.push(row.id);
+          if (row.metadata_json === null) return '(id = ? AND metadata_json IS NULL)';
+          params.push(row.metadata_json);
+          return '(id = ? AND metadata_json = ?)';
+        });
         const result = await this.adapter.run(
-          `DELETE FROM ${this.tablePrefix}documents WHERE collection_name = ? AND id IN (${placeholders})`,
-          [collectionName, ...idsToDelete]
+          `DELETE FROM ${this.tablePrefix}documents WHERE collection_name = ? AND (${conditions.join(' OR ')})`,
+          params
         );
-        deletedCount = result.changes;
+        deletedCount += result.changes;
+        deletedIds.push(...batch.map(row => row.id));
       }
     }
 
@@ -1226,10 +1232,27 @@ export class SqlVectorStore implements IVectorStore {
       [countResult?.count ?? 0, now, collectionName]
     );
 
-    const sidecar = await this.getOrCreateSidecar(collection);
-    if (sidecar?.isActive() && deletedIds.length > 0) {
-      await sidecar.removeBatch(deletedIds);
-    }
+    await this.onSidecarStep(collectionName, async (lifetime) => {
+      const sidecar = await this.getOrCreateSidecar(collection);
+      if (lifetime !== this.lifetime || !sidecar?.isActive() || !deletedIds.length) return;
+      if (!filter || ids?.length) {
+        await sidecar.removeBatch(deletedIds);
+        return;
+      }
+      // A conditional delete can leave a replacement in the collection.
+      for (let i = 0; i < deletedIds.length; i += batchSize) {
+        const batch = deletedIds.slice(i, i + batchSize);
+        const placeholders = batch.map(() => '?').join(',');
+        const remaining = await this.adapter.all<{ id: string }>(
+          `SELECT id FROM ${this.tablePrefix}documents WHERE collection_name = ? AND id IN (${placeholders})`,
+          [collectionName, ...batch]
+        );
+        if (lifetime !== this.lifetime) return;
+        const present = new Set(remaining.map(row => row.id));
+        const gone = batch.filter(id => !present.has(id));
+        if (gone.length) await sidecar.removeBatch(gone);
+      }
+    });
 
     return {
       deletedCount,
@@ -1522,6 +1545,8 @@ export class SqlVectorStore implements IVectorStore {
     const conditions: string[] = [];
     const params: unknown[] = [];
     const postgres = this.features.dialect.name === 'postgres';
+    // JSONB prints exponent notation as a decimal, so text equality can lose a match.
+    const hasExponent = (value: unknown) => postgres && typeof value === 'number' && String(value).includes('e');
 
     for (const [field, condition] of Object.entries(filter)) {
       // A filter key names a literal field. Dots in a JSON path would traverse nested objects.
@@ -1530,6 +1555,7 @@ export class SqlVectorStore implements IVectorStore {
 
       // Let the exact check decide membership for any array.
       if (typeof condition !== 'object' || condition === null) {
+        if (condition === undefined || hasExponent(condition)) continue;
         conditions.push(`(${path} = ? OR ${path} LIKE '[%')`);
         params.push(condition);
         continue;
@@ -1537,7 +1563,7 @@ export class SqlVectorStore implements IVectorStore {
 
       const cond = condition as MetadataFieldCondition;
 
-      if (cond.$eq !== undefined) {
+      if (cond.$eq !== undefined && !hasExponent(cond.$eq)) {
         conditions.push(`${path} = ?`);
         params.push(cond.$eq);
       }
@@ -1545,13 +1571,16 @@ export class SqlVectorStore implements IVectorStore {
       for (const [op, sql] of [['$gt', '>'], ['$gte', '>='], ['$lt', '<'], ['$lte', '<=']] as const) {
         const bound = cond[op];
         if (bound === undefined || (postgres && typeof bound !== 'string')) continue;
+        // UTF-8 and UTF-16 can disagree on the order of text at and above U+D800.
+        if (typeof bound === 'string' && /[\uD800-\uFFFF]/.test(bound)) continue;
         // A stored string compares with the bound as text, even when the bound is a number.
+        const textPath = postgres ? `(${path}) COLLATE "C"` : path;
         conditions.push(typeof bound === 'number'
           ? `(${path} ${sql} ? OR typeof(${path}) = 'text')`
-          : `${path} ${sql} ?`);
+          : `${textPath} ${sql} ?`);
         params.push(bound);
       }
-      if (cond.$in !== undefined) {
+      if (cond.$in !== undefined && !cond.$in.some(hasExponent)) {
         const placeholders = cond.$in.map(() => '?').join(', ');
         conditions.push(placeholders ? `(${path} IN (${placeholders}) OR ${path} LIKE '[%')` : '1 = 0');
         params.push(...cond.$in);

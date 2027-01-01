@@ -102,7 +102,7 @@ describe('Neo4jVectorStore metadata filters', () => {
     });
 
     expect(read).toHaveBeenLastCalledWith(
-      expect.stringMatching(/ORDER BY score DESC\s+LIMIT/),
+      expect.stringMatching(/ORDER BY score DESC\s+LIMIT toInteger\(\$lexicalTopK\)/),
       expect.objectContaining({ lexicalTopK: 3 }),
     );
     expect(result.documents.map((doc) => doc.id)).toEqual(['best']);

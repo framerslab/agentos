@@ -214,7 +214,7 @@ export class Neo4jVectorStore implements IVectorStore {
       metadata_json: string;
       score: number;
     }>(
-      `CALL db.index.vector.queryNodes($idxName, $fetchK, $queryEmbedding)
+      `CALL db.index.vector.queryNodes($idxName, toInteger($fetchK), $queryEmbedding)
        YIELD node, score
        WHERE node.collectionName = $collectionName
        RETURN node.docId AS docId,
@@ -303,7 +303,7 @@ export class Neo4jVectorStore implements IVectorStore {
               node.metadata_json AS metadata_json,
               score
        ORDER BY score DESC
-       LIMIT $lexicalTopK`,
+       LIMIT toInteger($lexicalTopK)`,
       { ftName, queryText, collectionName, lexicalTopK: filter ? lexicalTopK * METADATA_OVER_FETCH_FACTOR : lexicalTopK },
     );
     if (filter) {

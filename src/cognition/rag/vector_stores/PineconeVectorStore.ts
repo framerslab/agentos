@@ -720,10 +720,11 @@ export class PineconeVectorStore implements IVectorStore {
       if (Object.keys(fieldConditions).length > 0) {
         conditions.push({ [field]: fieldConditions });
       }
+      // Upsert stores every list element as text.
       if (condition.$contains !== undefined) {
-        conditions.push({ [field]: { $eq: scalar('$contains', condition.$contains) } });
+        conditions.push({ [field]: { $eq: String(scalar('$contains', condition.$contains)) } });
       }
-      for (const value of condition.$all ?? []) conditions.push({ [field]: { $eq: scalar('$all', value) } });
+      for (const value of condition.$all ?? []) conditions.push({ [field]: { $eq: String(scalar('$all', value)) } });
     }
 
     if (emptyIn) return null;

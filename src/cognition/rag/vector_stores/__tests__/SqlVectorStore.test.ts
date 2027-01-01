@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { createPostgresAdapter, createStorageFeatures } from '@framers/sql-storage-adapter';
+import { createPostgresAdapter, createStorageFeatures, type StorageAdapter } from '@framers/sql-storage-adapter';
 
 type SidecarItem = { id: string; embedding: number[] };
 
@@ -226,6 +226,34 @@ describe('SqlVectorStore HNSW integration', () => {
     await store.delete('gamma', ['gamma-1']);
 
     expect(gammaSidecar.removeBatch).toHaveBeenCalledWith(['gamma-1']);
+  });
+
+  it('keeps a replacement in SQL and the sidecar during a batched filtered delete', async () => {
+    const sidecar = new MockHnswIndexSidecar();
+    const config: SqlVectorStoreConfig = {
+      id: 'filtered-delete', type: 'sql', hnswIndexPath: 'test-vectors', hnswThreshold: 1,
+      hnswSidecarFactory: (() => sidecar) as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
+    };
+    await store.initialize(config);
+    await store.createCollection('docs', 2);
+    const embedding = [1, 0];
+    const docs = Array.from({ length: 500 }, (_, i) => ({ id: String(i), embedding, metadata: { tenant: 'a' } }));
+    await store.upsert('docs', [...docs, { id: 'no-metadata', embedding }]);
+
+    // Replace one row after the candidates have been read, just before the first delete runs.
+    const adapter: StorageAdapter = (store as any).adapter;
+    const run = adapter.run.bind(adapter);
+    const writes = vi.spyOn(adapter, 'run').mockImplementationOnce(async (statement, params) => {
+      await store.upsert('docs', [{ id: '0', embedding, metadata: { tenant: 'b' } }]);
+      return run(statement, params);
+    });
+    const result = await store.delete('docs', undefined, { filter: { archived: { $exists: false } } });
+    const deletes = writes.mock.calls.filter(([sql]) => sql.startsWith('DELETE'));
+    expect(deletes.length).toBeGreaterThan(1);
+    for (const [, params] of deletes) expect((params as unknown[]).length).toBeLessThanOrEqual(999);
+    expect(result.deletedCount).toBe(500);
+    expect((await store.scanByMetadata('docs')).documents).toMatchObject([{ id: '0', metadata: { tenant: 'b' } }]);
+    expect(sidecar.ids).toEqual(['0']);
   });
 
   it('stores embeddings as portable base64 text and decodes them on query', async () => {
