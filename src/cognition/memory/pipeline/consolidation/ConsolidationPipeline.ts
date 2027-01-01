@@ -19,6 +19,8 @@ import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import { computeCurrentStrength, findPrunableTraces } from '../../core/decay/DecayModel.js';
 import type { IMemoryGraph, MemoryCluster } from '../../retrieval/graph/IMemoryGraph.js';
 import type { MemoryStore } from '../../retrieval/store/MemoryStore.js';
+import { traceOwnerOf } from '../../retrieval/store/tracePersistence.js';
+import { CONVERSATION_SCOPE } from '../../retrieval/store/conversationScopeKey.js';
 import { AsyncFactSupersession } from '../../retrieval/fact-supersession/AsyncFactSupersession.js';
 import { uuid } from '../../core/util/crossPlatformCrypto.js';
 
@@ -404,23 +406,65 @@ export class ConsolidationPipeline {
   // Step 3: Schema integration
   // =========================================================================
 
+  private isSchema(trace: MemoryTrace): boolean {
+    return trace.id?.startsWith('schema_') && trace.tags.includes('schema') && trace.tags.includes('consolidated');
+  }
+
+  private schemaSource(id: string): MemoryTrace | undefined {
+    const trace = this.config.store.getTrace(id);
+    if (!trace || trace.isActive === false || trace.scope === CONVERSATION_SCOPE ||
+        this.isSchema(trace) || isQuarantinedFromSemanticPromotion(trace)) return;
+    return trace;
+  }
+
+  private *schemaGroups(clusters: MemoryCluster[]) {
+    for (const cluster of clusters) {
+      const byOwner = new Map<string, string[]>();
+      for (const id of cluster.memberIds) {
+        const trace = this.schemaSource(id);
+        if (!trace) continue;
+        const { key } = traceOwnerOf(trace, this.config.agentId);
+        const ids = byOwner.get(key);
+        if (ids) ids.push(id);
+        else byOwner.set(key, [id]);
+      }
+      yield* byOwner.values();
+    }
+  }
+
+  private schemaSources(ids: string[]) {
+    const members: string[] = [];
+    const contents: string[] = [];
+    let owner: ReturnType<typeof traceOwnerOf> | undefined;
+    for (const id of ids) {
+      const trace = this.schemaSource(id);
+      if (!trace) continue;
+      const current = traceOwnerOf(trace, this.config.agentId);
+      if (owner && current.key !== owner.key) return;
+      owner = current;
+      members.push(id);
+      contents.push(trace.content);
+    }
+    if (owner && members.length >= this.consolidationConfig.minClusterSize) return { owner, members, contents };
+  }
+
   private async schemaIntegration(): Promise<number> {
     if (!this.config.graph || !this.config.llmInvoker) return 0;
 
     const clusters = await this.config.graph.detectClusters(this.consolidationConfig.minClusterSize);
     let schemasCreated = 0;
 
-    for (const cluster of clusters) {
-      // Gather content from cluster members
-      const contents: string[] = [];
-      const members: string[] = [];
-      for (const id of cluster.memberIds) {
-        const trace = this.config.store.getTrace(id);
-        if (!trace || isQuarantinedFromSemanticPromotion(trace)) continue;
-        members.push(id);
-        contents.push(trace.content);
-      }
-      if (contents.length < this.consolidationConfig.minClusterSize) continue;
+    // A summary can still cover a group even if the graph put it in another cluster.
+    const summaries = (this.config.store.listTraces?.({ activeOnly: true, type: 'semantic' }) ?? [])
+      .filter((trace) => this.isSchema(trace)).map((trace) => trace.id);
+    const summariesOf = (key: string) => summaries.map((id) => this.config.store.getTrace(id))
+      .filter((trace): trace is MemoryTrace => !!trace?.isActive && traceOwnerOf(trace, this.config.agentId).key === key);
+
+    for (const ids of this.schemaGroups(clusters)) {
+      const sources = this.schemaSources(ids);
+      if (!sources) continue;
+      const { members, contents } = sources;
+      if (summariesOf(sources.owner.key).some((trace) => members.every((id) => trace.associatedTraceIds.includes(id)))) continue;
 
       let summary: string;
       try {
@@ -434,14 +478,20 @@ export class ConsolidationPipeline {
       }
       if (!summary.trim()) continue;
 
+      const current = this.schemaSources(members);
+      if (!current || current.members.length !== members.length) continue;
+      const { scopeId, named, key } = current.owner;
+      const scope = current.owner.scope as MemoryScope;
+
       // Store as a new semantic trace. Failures here propagate so callers can
       // distinguish a durable-memory fault from an optional LLM miss.
       const now = Date.now();
       const schemaTrace: MemoryTrace = {
         id: `schema_${now}_${schemasCreated}_${uuid()}`,
         type: 'semantic',
-        scope: 'user',
-        scopeId: this.config.agentId,
+        scope,
+        scopeId,
+        ...named,
         content: summary.trim(),
         entities: [],
         tags: ['schema', 'consolidated'],
@@ -466,13 +516,20 @@ export class ConsolidationPipeline {
       };
 
       await this.config.store.store(schemaTrace);
+      const covered = new Set(members);
+      for (const older of summariesOf(key)) {
+        if (older.associatedTraceIds.length && older.associatedTraceIds.every((id) => covered.has(id))) {
+          await this.config.store.softDelete(older.id);
+        }
+      }
+      summaries.push(schemaTrace.id);
 
       // Add SCHEMA_INSTANCE edges from cluster members to schema
       if (this.config.graph) {
         await this.config.graph.addNode(schemaTrace.id, {
           type: 'semantic',
-          scope: 'user',
-          scopeId: this.config.agentId,
+          scope,
+          scopeId,
           strength: 0.7,
           createdAt: now,
         });

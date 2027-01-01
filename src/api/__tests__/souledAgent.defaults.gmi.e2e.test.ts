@@ -651,9 +651,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
 
         expect(error).toBeInstanceOf(TypeError);
         expect((error as Error).message).toMatch(/memory\.consolidation/);
-        // Why: a cycle can merge two people's traces, and each person is filed under a key of their own.
-        expect((error as Error).message).toMatch(/merge/);
-        expect((error as Error).message).toMatch(/key/);
+        expect((error as Error).message).toMatch(/conversation.*user scope/);
+        expect((error as Error).message).toMatch(/fact replacement.*after turns/i);
         expect(fs.existsSync(path.join(dir, 'memory', '.store'))).toBe(false);
       });
 

@@ -68,9 +68,11 @@ import {
   isTrustPolicy,
   parseTraceMetadata,
   readPersistedDecayFields,
+  rowScopeId,
   rowStatementOf,
   scrubSupersessionFromMetadataObject,
   traceNamesUser,
+  traceUsersOf,
   withPersistedDecayState,
   type DeleteTraceRowsScrubReport,
   type PersistedDecayState,
@@ -291,16 +293,6 @@ function filedElsewhere(trace: MemoryTrace, scope: MemoryScope, scopeId: string)
 }
 
 /**
- * The scope id a trace's Brain row is filed under: its `scope_id`, or, for a row that holds `''` there (a release
- * older than the column wrote it), its metadata's `scopeId`; `''` for a row that names none.
- */
-function rowScopeId(row: Pick<MemoryTraceRow, 'scope_id' | 'metadata'>): string {
-  if (row.scope_id) return row.scope_id;
-  const { scopeId } = parseTraceMetadata(row.metadata);
-  return typeof scopeId === 'string' ? scopeId : '';
-}
-
-/**
  * Whether a trace's Brain row is filed under another scope than the one a read reaches the trace under: a row a move
  * filed under another scope id (a Brain's re-file or `refileScope`, in this process or another) while this store holds
  * the trace, or its vector document sits, under the old one, or a trace stored again under another scope. The read
@@ -366,8 +358,9 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
     isActive: trace.isActive ? 1 : 0,
     tags: trace.tags.join(','),
     entities: trace.entities.join(','),
-    // With no Brain the index is the trace's only record, so `deleteScope` with `turnUserId` reads the user here.
-    ...(trace.turnUserId ? { turnUserId: trace.turnUserId } : {}),
+    // With no Brain the index is the only record of a summary's owner and sources.
+    ...traceUsersOf(trace),
+    ...(trace.associatedTraceIds?.length ? { associatedTraceIds: trace.associatedTraceIds } : {}),
     // A mind-filed trace's filing, as a JSON string for the reason the policy is one; read back with the trace.
     ...(isMindFiling(trace.filing) ? { filingJson: JSON.stringify(filingMetadataOf(trace)) } : {}),
     // B1 supersession state & canonical fact slots.
@@ -992,7 +985,8 @@ function metadataToTracePartial(metadata: Record<string, any>, accessState: bool
     tags: typeof metadata.tags === 'string' ? metadata.tags.split(',').filter(Boolean) : [],
     entities:
       typeof metadata.entities === 'string' ? metadata.entities.split(',').filter(Boolean) : [],
-    ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
+    ...traceUsersOf(metadata),
+    ...(Array.isArray(metadata.associatedTraceIds) ? { associatedTraceIds: metadata.associatedTraceIds } : {}),
     ...filingOfDocument(metadata.filingJson),
     ...parseSupersessionMetadata({
       supersededBy: metadata.supersededBy,
@@ -3614,7 +3608,7 @@ export class MemoryStore {
       isActive: true,
       importance: typeof meta.importance === 'number' ? meta.importance : undefined,
       structuredData: meta.structuredData,
-      ...(typeof meta.turnUserId === 'string' && meta.turnUserId ? { turnUserId: meta.turnUserId } : {}),
+      ...traceUsersOf(meta),
       ...(isTrustPolicy(meta.policy) ? { policy: meta.policy } : {}),
     } as MemoryTrace;
     const filing = filingInMetadata(meta);
@@ -3985,7 +3979,7 @@ export class MemoryStore {
                 importance: trace.importance,
                 associatedTraceIds: trace.associatedTraceIds,
                 structuredData: trace.structuredData,
-                turnUserId: trace.turnUserId,
+                ...traceUsersOf(trace),
                 policy: trace.policy,
                 ...filingMetadataOf(trace),
               };
@@ -4289,7 +4283,7 @@ export class MemoryStore {
           importance: trace.importance,
           associatedTraceIds: trace.associatedTraceIds,
           structuredData: trace.structuredData,
-          turnUserId: trace.turnUserId,
+          ...traceUsersOf(trace),
           // The trust policy, so a store that loads the row (a hydration, a recall leg's by-id read) still gates it.
           policy: trace.policy,
           // Who filed it, who spoke and whose it is, on a trace a souled agent's mind filed.
@@ -7441,7 +7435,7 @@ export class MemoryStore {
    * @param options.turnUserId - Deletes only the scope's traces that name this user: a trace a second user filed on
    *   another user's session ({@link MemoryTrace.turnUserId}), or a summary of their words, whose Brain row names them
    *   among its contributors (`traceNamesUser`); the scope's other traces and copies stay. A trace this store holds
-   *   with no Brain row is read by its `turnUserId`, since a cached trace carries no contributors.
+   *   with no Brain row names the same users in its vector metadata.
    * @param options.beforeDelete - Runs with the ids of each batch's traces before the batch is deleted (`deleteTraces`
    *   runs it). The memory manager removes what it keeps of each trace there, so a call that fails part way finds the
    *   same traces again.
@@ -7468,7 +7462,7 @@ export class MemoryStore {
     const deleteBatch = async (traceIds: string[]): Promise<number> =>
       traceIds.length === 0 ? 0 : this.deleteTraces(traceIds, { beforeDelete: options.beforeDelete });
     const filedByThem = (traceId: string): boolean =>
-      only === undefined || this.traceCache.get(traceId)?.turnUserId === only;
+      only === undefined || traceNamesUser(this.traceCache.get(traceId), only);
     let deleted = await deleteBatch(await this.scopeTraceIds(scope, scopeId, { turnUserId: only }));
     if (!this.brain) {
       await this.walkScopeCollection(
@@ -7502,7 +7496,7 @@ export class MemoryStore {
   /**
    * The ids of every trace of one scope this store holds, and of every Brain row filed under the scope
    * (`memory_traces.scope_id`), soft-deleted rows and another process's included; with `turnUserId`, only those
-   * that name that user (`traceNamesUser` on a Brain row, `turnUserId` on a trace this store holds). The rows of the brain that hold `scope_id` `''` while their metadata names a
+   * that name that user as speaker or contributor. The rows of the brain that hold `scope_id` `''` while their metadata names a
    * scope id are filed first (`fillScopeIds`): a release older than the column writes them to a brain this process
    * holds open, and the read by `scope_id` would miss them.
    *
@@ -7522,7 +7516,7 @@ export class MemoryStore {
     const { turnUserId } = options;
     const ids = new Set<string>();
     for (const trace of this.traceCache.values()) {
-      if (trace.scope === scope && trace.scopeId === scopeId && (turnUserId === undefined || trace.turnUserId === turnUserId)) {
+      if (trace.scope === scope && trace.scopeId === scopeId && (turnUserId === undefined || traceNamesUser(trace, turnUserId))) {
         ids.add(trace.id);
       }
     }

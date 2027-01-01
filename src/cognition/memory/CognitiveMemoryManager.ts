@@ -477,8 +477,8 @@ export interface ICognitiveMemoryManager {
    * the configured archive and the typed facts extracted from it, then the trace in the cache (every store over the
    * Brain in this process keeps none of its words), the vector index and the Brain, and the knowledge graph's
    * episodic copy (`MemoryStore.deleteScope`). With no Brain, the scope's documents in the vector index are found and
-   * deleted too, those another store filed before a restart included. With `turnUserId`, only the scope's traces that
-   * user filed as a second user on the session ({@link MemoryTrace.turnUserId}). Optional, so a host's own
+   * deleted too, those another store filed before a restart included. With `turnUserId`, only the scope's traces
+   * that name the user as a speaker or contributor. Optional, so a host's own
    * implementation keeps compiling.
    *
    * @throws TypeError when `scopeId` is empty, so a caller's missing id never deletes every trace filed under no scope
@@ -2902,8 +2902,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   /**
    * Delete every trace of one scope for good (`MemoryStore.deleteScope`), a batch at a time. What this manager keeps
    * of each trace in a batch goes before the batch's traces ({@link forgetTraces}), so a call that fails part way can
-   * be made again and finds the same traces. With `turnUserId`, only the scope's traces that user filed as a second
-   * user on the session.
+   * be made again and finds the same traces. With `turnUserId`, only the scope's traces that name the user
+   * as a speaker or contributor.
    *
    * @throws TypeError when `scopeId` is empty, or when `turnUserId` is given and is not a non-empty string.
    */

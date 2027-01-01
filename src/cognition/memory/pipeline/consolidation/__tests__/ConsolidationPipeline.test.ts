@@ -1,6 +1,13 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
+import { InMemoryVectorStore } from '../../../../rag/vector_stores/InMemoryVectorStore.js';
+import { InMemoryWorkingMemory } from '../../../../substrate/memory/InMemoryWorkingMemory.js';
+import { CognitiveMemoryManager } from '../../../CognitiveMemoryManager.js';
 import type { MemoryTrace } from '../../../core/types.js';
+import { KnowledgeGraph } from '../../../retrieval/graph/knowledge/KnowledgeGraph.js';
+import { KnowledgeGraphMemoryGraph } from '../../../retrieval/graph/KnowledgeGraphMemoryGraph.js';
+import { Brain } from '../../../retrieval/store/Brain.js';
+import { MemoryStore } from '../../../retrieval/store/MemoryStore.js';
 import { ConsolidationPipeline } from '../ConsolidationPipeline.js';
 
 function makeTrace(overrides: Partial<MemoryTrace> & Pick<MemoryTrace, 'id' | 'content'>): MemoryTrace {
@@ -33,6 +40,235 @@ function makeTrace(overrides: Partial<MemoryTrace> & Pick<MemoryTrace, 'id' | 'c
 }
 
 describe('ConsolidationPipeline', () => {
+  async function cluster(llmInvoker: (system: string, prompt: string) => Promise<string>, durable = true) {
+    const brain = await Brain.openSqlite(':memory:', { brainId: 'agent' });
+    const knowledgeGraph = new KnowledgeGraph();
+    const graph = new KnowledgeGraphMemoryGraph(knowledgeGraph);
+    await graph.initialize();
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({ id: 'cycle', type: 'in_memory' });
+    const openStore = () => {
+      const store = new MemoryStore({
+        vectorStore, knowledgeGraph, collectionPrefix: 'cycle',
+        embeddingManager: {
+          initialize: async () => {},
+          getEmbeddingDimension: async () => 2,
+          getEmbeddingModelInfo: async () => undefined,
+          checkHealth: async () => ({ isHealthy: true }),
+          generateEmbeddings: async ({ texts }) => ({
+            embeddings: [texts].flat().map(() => [1, 0]),
+            modelId: 'test', providerId: 'test', usage: { totalTokens: 0 },
+          }),
+        },
+      });
+      if (durable) store.setBrain(brain);
+      return store;
+    };
+    let store = openStore();
+    onTestFinished(async () => {
+      store.dispose();
+      await graph.shutdown();
+      await vectorStore.shutdown();
+      await brain.close();
+    });
+    const ids: string[] = [];
+    const add = async (scopeId: string, fields: Partial<MemoryTrace> = {}, count = 5) => {
+      const batch = Array.from({ length: count }, (_, i) => {
+        const id = `${scopeId}-${ids.length + i}`;
+        return makeTrace({ id, scopeId, content: id, createdAt: Date.now(), ...fields });
+      });
+      await store.storeBatch(batch);
+      for (const trace of batch) {
+        await graph.addNode(trace.id, {
+          scope: trace.scope, scopeId, type: trace.type, strength: 1, createdAt: trace.createdAt,
+        });
+        ids.push(trace.id);
+      }
+      await graph.recordCoActivation(ids);
+    };
+    const run = () => new ConsolidationPipeline({
+      agentId: 'agent', traits: {}, store, graph, llmInvoker, consolidation: { asyncSupersession: { enabled: false } },
+    }).run();
+    const summaries = () => store.listTraces({ activeOnly: true }).filter((trace) => trace.id.startsWith('schema_'));
+    return {
+      add, run, summaries, brain, get store() { return store; },
+      reopen: async () => {
+        store.dispose();
+        store = openStore();
+        if (durable) await store.hydrateScope('thread', 'room');
+        else await store.getByScope('thread', 'room');
+      },
+    };
+  }
+
+  it.each(['delete', 'split', 'encode'])('checks both groups after a pending call (%s)', async (change) => {
+    let entered!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const answer = new Promise<void>((resolve) => { resume = resolve; });
+    const invoke = vi.fn(async (_system: string, _prompt: string) => {
+      entered();
+      await answer;
+      return 'Summary';
+    });
+    const c = await cluster(invoke);
+    await c.add('team/a');
+    await c.add('b');
+    const pending = c.run();
+    await started;
+    try {
+      expect(invoke.mock.calls[0]![1]).toContain('team/a-0');
+      await c.store.deleteScope('user', 'b');
+      if (change === 'delete') await c.store.deleteScope('user', 'team/a');
+      if (change === 'split') await c.store.store({ ...c.store.getTrace('team/a-0')!, turnUserId: 'other' });
+      if (change === 'encode') await c.store.ensureEncodedScopeIds();
+    } finally {
+      resume();
+    }
+    await pending;
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(c.summaries().map((trace) => trace.scopeId)).toEqual(change === 'encode' ? ['team%2Fa'] : []);
+  });
+
+  it('skips a covered group and replaces the summary only when the group grows', async () => {
+    const invoke = vi.fn(async () => 'Summary');
+    const c = await cluster(invoke);
+    await c.add('a');
+    await c.run();
+    const first = c.summaries()[0]!;
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(c.summaries()).toHaveLength(1);
+    await c.add('a', {}, 1);
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(c.summaries()).toHaveLength(1);
+    expect(c.summaries()[0]!.associatedTraceIds).toHaveLength(6);
+    expect(c.store.getTrace(first.id)?.isActive).toBe(false);
+    expect(await c.brain.get('SELECT deleted FROM memory_traces WHERE id = ?', [first.id])).toMatchObject({ deleted: 1 });
+  });
+
+  it('never counts inactive notes or earlier summaries as sources', async () => {
+    const invoke = vi.fn(async () => 'Summary');
+    const c = await cluster(invoke);
+    await c.add('a');
+    await c.store.softDelete('a-0');
+    await c.add('schema_agent', { tags: ['schema', 'consolidated'] });
+    await c.run();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('keeps contributors and thread filers through a cycle and deletion (durable %s)', async (durable) => {
+    const c = await cluster(async () => 'Summary', durable);
+    for (const [threadFiler, contributorIds] of [
+      ['a', ['b', 'a', 'b']], ['a', ['c']], ['d', ['c']],
+    ] as const) {
+      await c.add('room', { scope: 'thread', threadFiler, contributorIds: [...contributorIds] });
+    }
+    await c.reopen();
+    expect((await c.run()).schemasCreated).toBe(3);
+    await c.reopen();
+    expect((await c.run()).schemasCreated).toBe(0);
+    const shared = c.summaries().find((trace) => trace.contributorIds?.includes('b'))!;
+    expect(shared).toMatchObject({ threadFiler: 'a', contributorIds: ['a', 'b'] });
+    expect(shared.associatedTraceIds).toHaveLength(5);
+    if (durable) {
+      const row = await c.brain.get<{ metadata: string }>('SELECT metadata FROM memory_traces WHERE id = ?', [shared.id]);
+      expect(JSON.parse(row!.metadata)).toMatchObject({ threadFiler: 'a', contributorIds: ['a', 'b'] });
+    }
+    expect(await c.store.deleteScope('thread', 'room', { turnUserId: 'b' })).toBe(6);
+    expect(c.summaries().map((trace) => trace.threadFiler).sort()).toEqual(['a', 'd']);
+  });
+
+  for (const scope of ['user', 'thread'] as const) {
+    it(`keeps each speaker's summary and sources together in the ${scope} scope`, async () => {
+      const brain = await Brain.openSqlite(':memory:', { brainId: 'agent' });
+      const manager = new CognitiveMemoryManager();
+      const knowledgeGraph = new KnowledgeGraph();
+      const vectorStore = new InMemoryVectorStore();
+      const mood = { valence: 0, arousal: 0, dominance: 0 };
+      const prompts: string[][] = [];
+      const owner = (user: string) => scope === 'user'
+        ? { scope, scopeId: user }
+        : { scope, scopeId: 'shared', turnUserId: user };
+      try {
+        await knowledgeGraph.initialize();
+        await vectorStore.initialize({ id: 'schemas', type: 'in_memory' });
+        await manager.initialize({
+          agentId: 'agent', traits: {}, moodProvider: () => mood, featureDetectionStrategy: 'keyword',
+          brain, knowledgeGraph, vectorStore, workingMemory: new InMemoryWorkingMemory(),
+          embeddingManager: {
+            initialize: async () => {},
+            getEmbeddingDimension: async () => 2,
+            getEmbeddingModelInfo: async () => undefined,
+            checkHealth: async () => ({ isHealthy: true }),
+            generateEmbeddings: async ({ texts }) => ({
+              embeddings: (Array.isArray(texts) ? texts : [texts]).map(() => [1, 0]),
+              modelId: 'test', providerId: 'test', usage: { totalTokens: 0 },
+            }),
+          },
+          consolidation: { enabled: false, asyncSupersession: { enabled: false } },
+          reflector: {
+            llmInvoker: async (_system, prompt) => {
+              prompts.push(prompt.split('\n---\n').sort());
+              return prompt.includes('alice') ? 'alice summary' : 'bob summary';
+            },
+          },
+        });
+        const ids: string[] = [];
+        const sources = new Map<string, string[]>();
+        const expected: string[][] = [];
+        for (const user of ['alice', 'bob', 'carol']) {
+          const words: string[] = [];
+          const members: string[] = [];
+          for (let i = 0; i < (user === 'carol' ? 2 : 5); i++) {
+            const text = `${user} note ${i}`;
+            const trace = await manager.encode(text, mood, 'neutral', owner(user));
+            words.push(text);
+            members.push(trace.id);
+          }
+          ids.push(...members);
+          sources.set(user, members);
+          if (user !== 'carol') expected.push(words);
+        }
+        if (scope === 'thread') {
+          for (let i = 0; i < 5; i++) {
+            const trace = await manager.encode(`private note ${i}`, mood, 'neutral', { scope: 'conversation', scopeId: 'room' });
+            ids.push(trace.id);
+          }
+        }
+        const graph = manager.getGraph()!;
+        await graph.recordCoActivation(ids);
+        expect((await manager.runConsolidation()).schemasCreated).toBe(2);
+        expect(prompts).toHaveLength(2);
+        expect(prompts).toEqual(expect.arrayContaining(expected));
+        const summaries = () => brain.all<{ id: string; scope_id: string; content: string }>(
+          "SELECT id, scope_id, content FROM memory_traces WHERE deleted = 0 AND type = 'semantic' ORDER BY content",
+        );
+        const rows = await summaries();
+        expect(rows.map((row) => row.content)).toEqual(['alice summary', 'bob summary']);
+        for (const row of rows) {
+          const user = row.content.split(' ')[0]!;
+          const members = sources.get(user)!;
+          expect(row.scope_id).toBe(owner(user).scopeId);
+          const summary = manager.getStore().getTrace(row.id)!;
+          expect(summary).toMatchObject({ ...owner(user), provenance: { verificationCount: 5 } });
+          expect([...summary.associatedTraceIds].sort()).toEqual([...members].sort());
+          expect((await knowledgeGraph.getEntity(row.id))!.properties).toMatchObject({ scope, scopeId: row.scope_id });
+          expect(graph.getEdges(row.id, 'SCHEMA_INSTANCE').map((edge) => edge.sourceId).sort()).toEqual([...members].sort());
+        }
+
+        if (scope === 'user') await manager.deleteScope('user', 'alice');
+        else await manager.deleteScope('thread', 'shared', { turnUserId: 'alice' });
+        expect((await summaries()).map((row) => row.content)).toEqual(['bob summary']);
+      } finally {
+        await manager.shutdown();
+        await vectorStore.shutdown();
+        await brain.close();
+      }
+    });
+  }
+
   it('excludes a disputed newer claim from schema sources and both directions of conflict resolution', async () => {
     const current = makeTrace({ id: 'known', content: 'I live in Kyoto', createdAt: Date.now() - 1000 });
     const disputed = makeTrace({

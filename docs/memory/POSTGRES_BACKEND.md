@@ -376,6 +376,8 @@ const forkBrain = await Brain.openPostgres(connStr, { brainId: 'alice-fork' });
 await forkBrain.importFromSqlite('/tmp/alice-snapshot.sqlite');
 ```
 
+An export keeps the row numbers of the consolidation log and retrieval feedback. An import assigns new numbers in the same order. A merge counts matching events and adds only the occurrences the receiving brain lacks. Importing the same file again adds no history. Feedback follows a page chunk whenever the brain holds its trace after the copy, including chunks it already had.
+
 When the import finishes, it rebuilds the full-text column (`_tsv`) of the importing brain's rows, so `memory_search` finds each imported trace by the words it holds, a trace the brain held before and the file rewrites included.
 
 ---

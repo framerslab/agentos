@@ -56,7 +56,7 @@ export interface ForgetMemoryReport {
    * the store holds memory from before per-user scope that nobody attributed, or open sessions kept what they hold of
    * the subject. The stores the call never reaches by design are named and do not count. The same call made again
    * resumes an incomplete deletion. The next open or tombstone replay retries when the soul store names the subject,
-   * the passed GMI store names the user in its learning tables or a trace's `turnUserId`, or the active learning store
+   * the passed GMI store names the user in its learning tables or as a speaker or contributor, or the active learning store
    * names the user in its namespace. Replay also deletes traces that are present again by their recorded trace ids.
    */
   complete: boolean;
@@ -381,7 +381,7 @@ async function deleteTracesThroughMind(
 
 /**
  * Deletes for good what a user said under scopes that are not theirs (the traces whose metadata names them as
- * `turnUserId`), with the document chunks those traces were filed from, and each page of another user's or session's
+ * speaker or contributor), with the document chunks those traces were filed from, and each page of another user's or session's
  * conversation compiled from such a trace. With a mind, each batch is deleted through it first
  * ({@link deleteTracesThroughMind}). A trace under a key of the user's that the mind failed to delete (`kept`) is left.
  *

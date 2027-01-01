@@ -50,6 +50,7 @@ import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './
 import {
   CONVERSATION_SCOPE_TABLES,
   LEGACY_OWNER_TABLE,
+  NUMBERED_TABLES,
   PORTABLE_TABLES,
   PORTABLE_TABLE_PRIMARY_KEYS,
   RELATIONSHIP_TABLES,
@@ -123,6 +124,12 @@ function scopeKeyOf(row: Record<string, unknown>): string {
 /** One page row's scope, scope id and page id as one key, for telling which pages a brain already holds. */
 function pageKeyOf(row: Record<string, unknown>): string {
   return JSON.stringify([String(row.scope), String(row.scope_id), String(row.page_id)]);
+}
+
+/** Compare history across brains and adapters, including those that return large integers as text. */
+function historyKeyOf(row: Record<string, unknown>): string {
+  const columns = Object.keys(row).filter((key) => key !== 'id' && key !== 'brain_id').sort();
+  return JSON.stringify(columns.map((key) => row[key] == null ? null : String(row[key])));
 }
 
 /** The ids of the chunk traces a page row lists; none when its list cannot be read. */
@@ -1595,15 +1602,16 @@ export class Brain {
             // The portable tables, then the registry of conversation scopes and each subject's wiki pages, so a
             // subject's pages and its compile watermark travel with its traces, and the owner of older memory.
             for (const table of BRAIN_COPY_TABLES) {
+              const order = NUMBERED_TABLES.has(table) ? ' ORDER BY id' : '';
               const rows = await source.all<Record<string, unknown>>(
-                `SELECT * FROM ${this.tables[table]} WHERE brain_id = ?`,
+                `SELECT * FROM ${this.tables[table]} WHERE brain_id = ?${order}`,
                 [this.#brainId],
               );
               if (rows.length === 0) continue;
 
               // Upsert so source rows override the brain_meta defaults
               // (schema_version, created_at) seeded during target initialisation.
-              await this._bulkCopy(target, table, rows, this.#brainId, { upsert: true });
+              await this._bulkCopy(target, table, rows, this.#brainId, { upsert: true, keepHistoryIds: true });
             }
             if ((await readScopeIdFormRecord(source, this.#brainId, this.tables)) !== encoded) {
               throw new ScopeIdFormChangedWhileCopied(
@@ -1757,7 +1765,7 @@ export class Brain {
    *
    * @param sourcePath - Source SQLite file path (typically produced by
    *   `Brain.exportToSqlite`).
-   * @param opts.strategy - `'merge'` (default) upserts on PK collision;
+   * @param opts.strategy - `'merge'` (default) upserts on key collisions and adds only new log and feedback entries.
    *   `'replace'` wipes all rows for the receiving `brainId` first.
    * @returns Counts of rows imported per table.
    * @throws When the source holds several brain ids, or when the scope-id
@@ -1972,25 +1980,59 @@ export class Brain {
     for (const table of PORTABLE_TABLES) {
       // Read every row in the source file regardless of its stored brainId
       // so we capture the full snapshot for re-insertion under our brainId.
+      const numbered = NUMBERED_TABLES.has(table);
       const rows =
         table === 'memory_traces'
           ? traceRows
           : table === 'knowledge_nodes'
             ? nodeRows
-            : await source.all<Record<string, unknown>>(`SELECT * FROM ${table}`);
+            : await source.all<Record<string, unknown>>(`SELECT * FROM ${table}${numbered ? ' ORDER BY id' : ''}`);
       tablesImported[table] = rows.length;
       if (rows.length === 0) continue;
 
-      // Always use upsert to gracefully handle the brain_meta rows seeded
-      // by `_seedMeta` during the receiving Brain's initialization (which
-      // would otherwise collide with the source's schema_version/created_at).
-      // The record is the handshake's to write, below.
-      const kept =
+      // Upsert the seeded brain_meta rows but leave the scope-id form record to the handshake below.
+      let kept =
         table === 'brain_meta'
           ? rows.filter((row) => row.key !== SCOPE_ID_FORM_KEY)
           : table === 'memory_traces' && chunksLeftOut.size > 0
             ? rows.filter((row) => !chunksLeftOut.has(String(row.id)))
             : rows;
+      if (numbered) {
+        if (table === 'retrieval_feedback') {
+          // A page kept on merge may still use the very same chunks as the source.
+          const ids = [...new Set(kept.map((row) => String(row.trace_id)))];
+          const present = new Set<string>();
+          for (let start = 0; start < ids.length; start += 400) {
+            const batch = ids.slice(start, start + 400);
+            const traces = await trx.all<{ id: string }>(
+              `SELECT id FROM ${this.tables.memory_traces} WHERE brain_id = ? AND id IN (${batch.map(() => '?').join(', ')})`,
+              [this.#brainId, ...batch],
+            );
+            for (const trace of traces) present.add(trace.id);
+          }
+          kept = kept.filter((row) => present.has(String(row.trace_id)));
+        }
+        if (strategy === 'merge' && kept.length > 0) {
+          const held = await trx.all<Record<string, unknown>>(
+            `SELECT * FROM ${this.tables[table]} WHERE brain_id = ?`,
+            [this.#brainId],
+          );
+          // Each event already here accounts for one matching occurrence in the file.
+          const counts = new Map<string, number>();
+          for (const row of held) {
+            const key = historyKeyOf(row);
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+          }
+          kept = kept.filter((row) => {
+            const key = historyKeyOf(row);
+            const count = counts.get(key) ?? 0;
+            if (!count) return true;
+            counts.set(key, count - 1);
+            return false;
+          });
+        }
+        tablesImported[table] = kept.length;
+      }
       const copied = decision.action === 'encode' ? encodedSourceRows(table, kept) : kept;
       await this._bulkCopy(this, table, copied, this.#brainId, { upsert: true, db: trx });
       if (table === 'memory_traces' && heldScopeIds.size > 0) {
@@ -2252,7 +2294,8 @@ export class Brain {
   /**
    * Internal helper: bulk-insert `rows` into `target.<table>`, rewriting
    * `brain_id` on each row to `targetBrainId`. When `opts.upsert` is true,
-   * uses `dialect.insertOrReplace` so PK collisions overwrite (idempotent).
+   * uses `dialect.insertOrReplace` for keys that travel with the row.
+   * Only a fresh export file keeps the source's history ids.
    * The rows go through `opts.db`, a transaction the caller holds on
    * `target`'s adapter, when it is given; otherwise through a transaction of
    * their own, one per table.
@@ -2262,7 +2305,7 @@ export class Brain {
     table: keyof BrainTableNames,
     rows: Record<string, unknown>[],
     targetBrainId: string,
-    opts: { upsert?: boolean; db?: StorageAdapter } = {},
+    opts: { upsert?: boolean; db?: StorageAdapter; keepHistoryIds?: boolean } = {},
   ): Promise<void> {
     if (rows.length === 0) return;
 
@@ -2272,12 +2315,13 @@ export class Brain {
     // the receiving Brain's own FTS index — so it must never cross backends. Copying it
     // verbatim fails with "table memory_traces has no column named _tsv" on a
     // Postgres -> SQLite export. Strip it from the portable column set in both directions.
-    const columns = Object.keys(rows[0]!).filter((c) => c !== '_tsv');
+    const numbered = NUMBERED_TABLES.has(table);
+    const columns = Object.keys(rows[0]!).filter((c) => c !== '_tsv' && !(numbered && !opts.keepHistoryIds && c === 'id'));
     const placeholders = columns.map(() => '?').join(', ');
     const colList = columns.join(', ');
 
     const targetTable = target.tables[table];
-    const stmt = opts.upsert
+    const stmt = opts.upsert && !numbered
       ? target._features.dialect.insertOrReplace(
           targetTable,
           columns,

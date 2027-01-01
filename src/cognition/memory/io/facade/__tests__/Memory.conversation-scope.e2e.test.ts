@@ -1752,18 +1752,20 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
       const { memory, brain } = await openWith({ selfImprove: true });
       await memory.remember('I like tea.', { scope: 'conversation', scopeId: A });
       await memory.remember('I like tea.', { scope: 'conversation', scopeId: B });
-      // Two traces of the same text outside the conversation scope are merged, as before.
+      // Each thread also keeps its own copy of the text.
       await memory.remember('I like tea.', { scope: 'thread', scopeId: 't1' });
       await memory.remember('I like tea.', { scope: 'thread', scopeId: 't2' });
 
       const result = await memory.consolidate();
 
-      expect(result.merged).toBe(1);
+      expect(result.merged).toBe(0);
       const live = await brain.all<{ scope: string; scope_id: string }>(
-        `SELECT scope, scope_id FROM memory_traces WHERE brain_id = ? AND deleted = 0 AND scope = 'conversation'`,
+        `SELECT scope, scope_id FROM memory_traces WHERE brain_id = ? AND deleted = 0`,
         [brain.brainId],
       );
-      expect(live.map((row) => row.scope_id).sort()).toEqual([A, B].sort());
+      const ids = (scope: string) => live.filter((row) => row.scope === scope).map((row) => row.scope_id).sort();
+      expect(ids('conversation')).toEqual([A, B].sort());
+      expect(ids('thread')).toEqual(['t1', 't2']);
     });
 
     /** A brain that holds alice's page, one message of hers and a compile watermark, exported to a SQLite file. */
@@ -1817,6 +1819,47 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
       expect(await contentsUnder(brain, A)).toEqual(['Alice drinks espresso.', 'Alice said she likes tea.']);
       // The brain keeps its own watermark for a scope it already holds.
       expect((await memory.listScopes()).map((row) => [row.scopeId, row.compiledAt])).toEqual([[A, null]]);
+    });
+
+    it('brings new feedback for an unchanged page chunk on the next merge', async () => {
+      const source = await openWith({ selfImprove: true });
+      await new UserWikiStore({ scopeId: A, pages: source.memory, chunk }).writePage(P('Alice likes tea.'));
+      const chunkId = (await chunkTraceIdsUnder(source.brain, A))[0]!;
+      const { brain } = await openWith({ selfImprove: false });
+      const first = path.join(source.dir, 'first.sqlite');
+      await source.memory.export(first, { format: 'sqlite' });
+      await brain.importFromSqlite(first);
+      expect(await chunkTraceIdsUnder(brain, A)).toEqual([chunkId]);
+
+      await source.memory.feedback(chunkId, 'used', 'tea');
+      const next = path.join(source.dir, 'next.sqlite');
+      await source.memory.export(next, { format: 'sqlite' });
+      for (const added of [1, 0]) {
+        const { tablesImported } = await brain.importFromSqlite(next, { strategy: 'merge' });
+        expect(tablesImported.retrieval_feedback).toBe(added);
+        expect(await brain.all('SELECT trace_id FROM retrieval_feedback')).toEqual([{ trace_id: chunkId }]);
+      }
+    });
+
+    it('a merge leaves out feedback on a page chunk it does not copy', async () => {
+      const source = await openWith({ selfImprove: true });
+      await new UserWikiStore({ scopeId: A, pages: source.memory, chunk }).writePage(P('Alice likes tea.'));
+      const chunkId = (await chunkTraceIdsUnder(source.brain, A))[0]!;
+      await source.memory.feedback(chunkId, 'used', 'tea');
+      expect(await source.brain.all<{ trace_id: string }>('SELECT trace_id FROM retrieval_feedback')).toEqual([{ trace_id: chunkId }]);
+      const file = path.join(source.dir, 'with-feedback.sqlite');
+      await source.memory.export(file, { format: 'sqlite' });
+
+      const { memory, brain } = await openWith({ selfImprove: false });
+      const pages = new UserWikiStore({ scopeId: A, pages: memory, chunk });
+      await pages.writePage(P('Alice drinks espresso.'));
+      const held = await chunkTraceIdsUnder(brain, A);
+      const { tablesImported } = await brain.importFromSqlite(file, { strategy: 'merge' });
+
+      expect(tablesImported.retrieval_feedback).toBe(0);
+      expect(await brain.all<{ trace_id: string }>('SELECT trace_id FROM retrieval_feedback')).toEqual([]);
+      expect(bodyOf(await pages.readPage('concepts/notes'))).toBe('Alice drinks espresso.');
+      expect(await chunkTraceIdsUnder(brain, A)).toEqual(held);
     });
 
     it('a replace import removes the pages and the registry rows the brain held', async () => {

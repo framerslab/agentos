@@ -1921,3 +1921,32 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     expect(hooksAfterForget).toBe(0);
   });
 });
+
+describe('a write whose person is checked again after it', () => {
+  it('keeps what the store holds of them when that check fails', async () => {
+    const store = new InMemoryRelationshipStore();
+    let failing = false;
+    const engine = new RelationshipEngine({
+      agentId: 'guide',
+      config: 'friendly',
+      store,
+      ledger: {
+        isForgotten: async () => {
+          if (failing) throw new Error('ledger unavailable');
+          return false;
+        },
+      },
+    });
+    const event = { source: 'operator' as const, deltas: { trust: 5 } };
+    await engine.recordRelationshipEvent('alice', { ...event, reasonCode: 'first' });
+    const apply = store.applyTransition.bind(store);
+    vi.spyOn(store, 'applyTransition').mockImplementationOnce(async (params) => {
+      const written = await apply(params);
+      failing = true;
+      return written;
+    });
+    await expect(engine.recordRelationshipEvent('alice', { ...event, reasonCode: 'second' })).rejects.toThrow('ledger unavailable');
+    failing = false;
+    expect(await engine.getRelationshipHistory('alice', { limit: 10 })).toHaveLength(2);
+  });
+});

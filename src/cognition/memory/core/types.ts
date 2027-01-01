@@ -393,9 +393,13 @@ export interface MemoryTrace {
   /**
    * The explicit user id of the turn that filed this trace when that turn had no learner: a second user speaking
    * on another user's session, whose trace is filed under the session's scope. Account deletion for that user
-   * (`LearningLayer.forgetUser`) finds the trace by it. Absent on every other trace.
+   * (`LearningLayer.forgetUser`) finds the trace by it. An insight or summary of those traces keeps the same id.
    */
   turnUserId?: string;
+  /** Users whose words this trace summarizes. */
+  contributorIds?: string[];
+  /** The user scope id of the turn that filed a shared thread note. */
+  threadFiler?: string;
   /**
    * Who filed this trace, set on a trace a souled agent's mind files for a turn: `filedBy: 'mind'`, the side of the
    * turn that said it (`speaker`) and the person or session whose memory it is (`subject`). A store with a Brain writes
