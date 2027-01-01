@@ -30,11 +30,11 @@
  * });
  *
  * const proxy = new FallbackAudioProxy(
- *   [sunoProvider, stableAudioProvider, elevenLabsProvider],
+ *   [replicateAudioProvider, stableAudioProvider],
  *   emitter,
  * );
  *
- * // If Suno fails, Stable Audio is tried, then ElevenLabs.
+ * // If Replicate fails, the proxy tries Stable Audio.
  * const result = await proxy.generateMusic(request);
  * ```
  */
@@ -126,7 +126,7 @@ export class FallbackAudioProxy implements IAudioGenerator {
    * @example
    * ```ts
    * const proxy = new FallbackAudioProxy(
-   *   [sunoProvider, stableAudioProvider],
+   *   [replicateAudioProvider, stableAudioProvider],
    *   new EventEmitter(),
    * );
    * ```

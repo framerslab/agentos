@@ -1,11 +1,8 @@
 /**
  * @module media/audio/providers/SunoProvider
  *
- * Music generation provider for the Suno AI model via Replicate.
- *
- * Suno is hosted on Replicate and accessed through the predictions API
- * using the submit-then-poll pattern. This provider is music-only; it
- * does not support sound effect generation.
+ * Sends `{ model, input }` to a predictions endpoint for music generation.
+ * Use a custom `baseURL` that accepts this request.
  *
  * ## API flow (Replicate submit-poll)
  *
@@ -43,6 +40,10 @@ import type { MusicGenerateRequest, SFXGenerateRequest, AudioResult } from '../t
  *   apiKey: process.env.SUNO_API_KEY ?? process.env.REPLICATE_API_TOKEN!,
  * };
  * ```
+ *
+ * @deprecated The default model was unavailable on Replicate when checked on
+ * 28 December 2026. `generateMusic()` uses this built-in only with `provider: 'suno'`.
+ * Use `replicate-audio` for automatic selection.
  */
 export interface SunoProviderConfig {
   /**
@@ -152,24 +153,12 @@ function extractAudioUrl(output: unknown): string | undefined {
 // ---------------------------------------------------------------------------
 
 /**
- * Music generation provider connecting to the Suno AI model on Replicate.
+ * Sends `{ model, input }` to a predictions endpoint for music generation.
+ * Use a custom `baseURL` that accepts this request.
  *
- * Follows the Replicate submit-then-poll pattern: create a prediction with
- * `Prefer: wait=60`, then poll if the model takes longer than the wait window.
- *
- * @implements {IAudioGenerator}
- *
- * @example
- * ```typescript
- * const provider = new SunoProvider();
- * await provider.initialize({ apiKey: process.env.REPLICATE_API_TOKEN! });
- *
- * const result = await provider.generateMusic({
- *   prompt: 'A jazzy lo-fi hip hop beat with warm piano chords',
- *   durationSec: 60,
- * });
- * console.log(result.audio[0].url);
- * ```
+ * @deprecated The default model was unavailable on Replicate when checked on
+ * 28 December 2026. `generateMusic()` uses this built-in only with `provider: 'suno'`.
+ * Use `replicate-audio` for automatic selection.
  */
 export class SunoProvider implements IAudioGenerator {
   /** @inheritdoc */
@@ -231,7 +220,7 @@ export class SunoProvider implements IAudioGenerator {
   // -------------------------------------------------------------------------
 
   /**
-   * Generate music from a text prompt using the Suno model on Replicate.
+   * Generate music from a text prompt at the configured endpoint.
    *
    * Creates a prediction, waits for synchronous completion (up to 60s), then
    * polls if still in progress.

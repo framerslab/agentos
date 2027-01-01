@@ -805,7 +805,7 @@ const music = await generateMusic({
   timeoutMs: 180_000,
   onProgress: (event) => console.log('music', event.status, event.message),
   providerPreferences: {
-    preferred: ['suno', 'udio'],
+    preferred: ['stable-audio', 'replicate-audio'],
   },
 });
 
@@ -829,6 +829,8 @@ console.log(sfx.audio[0]?.url);
 | `stable-audio`    | `POST https://api.stability.ai/v2beta/audio/stable-audio-2/text-to-audio` (multipart) | `stable-audio-2.5`       | `stable-audio-2.5`     | `STABILITY_API_KEY`   |
 | `replicate-audio` | `POST https://api.replicate.com/v1/predictions`, or `/v1/models/{owner}/{name}/predictions` for official models | `meta/musicgen` (version pinned) | `sepal/audiogen` (version pinned) | `REPLICATE_API_TOKEN` |
 | `fal-audio`       | `POST https://queue.fal.run/{model}` (queue)                             | `fal-ai/musicgen`        | `fal-ai/stable-audio`  | `FAL_API_KEY`         |
+
+With no `provider`, `generateMusic()` tries the configured keys in order, `STABILITY_API_KEY`, `REPLICATE_API_TOKEN`, then `FAL_API_KEY`, followed by local MusicGen. The built-in `suno` and `udio` providers run only when the call names them with `provider`.
 
 - `stable-audio` accepts `stable-audio-2.5` and `stable-audio-2`. `outputFormat` takes `mp3` (the default) or `wav`, and primitive `providerOptions` such as `steps` and `cfg_scale` become form fields.
 - `replicate-audio` takes `owner/name`, `owner/name:version` or a bare version id. Replicate runs community models only by version, so `meta/musicgen` and `sepal/audiogen` carry pinned versions, and the retired `meta/audiogen` id resolves to `sepal/audiogen`. Any other `owner/name`, such as `stability-ai/stable-audio-2.5`, runs on the official-model route. An `owner/name:version` or bare version id is reported in the result as given. `outputFormat` `wav` or `mp3` is sent as the model's own `output_format` value (`wav`/`mp3` for MusicGen and AudioGen, `wav_cd_quality`/`mp3_standard` for `elevenlabs/music`, nothing for `stability-ai/stable-audio-2.5`); `flac`, `ogg` and `aac` are left to the model's default. The result's MIME type is read from the output URL's extension, then from the format sent, and is `audio/mpeg` when neither names one. `durationSec` is sent as `duration`, or as `music_length_ms` in milliseconds for `elevenlabs/music`. `seed` is sent to every model except AudioGen and `elevenlabs/music`, which take none. `providerOptions` add model inputs (for example `{ model_version: 'stereo-large' }` for MusicGen) and never replace the prompt, duration, output format or seed.
