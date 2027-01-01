@@ -1,6 +1,6 @@
 ---
-title: GUARDS.md Standard
-sidebar_label: GUARDS.md Standard
+title: GUARDS.md in AgentOS
+sidebar_label: GUARDS.md
 sidebar_position: 0
 slug: /guards
 ---
