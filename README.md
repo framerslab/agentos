@@ -199,7 +199,7 @@ All evaluations run in [`framerslab/agentos-bench`](https://github.com/framersla
 | **ElizaOS** | 18/20 | 106.9 s | **$0.0127** |
 | **Mem0 OSS** | 13/20 | 480.0 s | $0.0626 |
 
-Mastra led by one answer on `gpt-4o-mini` (`28/30 = 93.3%` on AgentOS's 30-case `gpt-4o-mini` slice where `22.0 s` and `$0.0125` were timed; on `gpt-6.2-sol`, AgentOS Hybrid scored `19/20 = 95.0%` in `4.52 s` `p50` at `$0.0139`/case with `$0` local MiniLM-L6 ONNX reranking and `20/20` in `48.9 s` with Cohere rerank).
+Mastra led by one answer on `gpt-4o-mini` (`28/30 = 93.3%` on AgentOS's 30-case `gpt-4o-mini` slice where `22.0 s` and `$0.0125` were timed; on `gpt-6.2-sol`, AgentOS Hybrid scored `18/20 = 90.0%` under the `gpt-6.2-sol` judge and `19/20 = 95.0%` under `gpt-4o` in `4.52 s` `p50` at `$0.0139`/case with `$0` local MiniLM-L6 ONNX reranking, and `20/20` under `gpt-6.2-sol` in `48.9 s` with Cohere rerank).
 
 ### Additional Memory, Persona & GMI Suites
 
