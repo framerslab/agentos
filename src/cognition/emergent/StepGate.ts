@@ -19,6 +19,8 @@ import type {
 export interface StepGate {
   /** The tool a step names, as registered right now, or `undefined`. */
   resolve(name: string): ITool | undefined;
+  /** Whether requests share the name, each with a tool of its own: what one turn finds under it says nothing of the others. */
+  sharedByRequests?(name: string): boolean;
   /** Check the whole composition for the caller before forging or running it. */
   checkPermissions?(names: readonly string[], context: ToolExecutionContext): Promise<PermissionCheckResult>;
   /**
@@ -130,6 +132,8 @@ export function checkChainable(
 export interface StepGateOptions {
   /** The step's tool as registered right now. */
   resolve: (name: string) => ITool | undefined;
+  /** Whether requests share the name, each with a tool of its own. */
+  sharedByRequests?: (name: string) => boolean;
   /** Tools the host has switched off; a step naming one is refused. */
   isDisabled?: (tool: ITool) => boolean;
   /** When given, every step is checked with the caller's capabilities. */
@@ -201,6 +205,7 @@ function stepStopped(): ToolExecutionResult {
 export function createStepGate(options: StepGateOptions): StepGate {
   return {
     resolve: options.resolve,
+    sharedByRequests: options.sharedByRequests,
     checkPermissions: !options.permissionManager ? undefined : (names, context) => checkStepPermissions(options, names, {
       personaId: context.personaId,
       personaCapabilities: context.personaCapabilities ?? [],

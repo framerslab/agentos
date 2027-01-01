@@ -294,7 +294,7 @@ describe('per-request tools', () => {
     }
   });
 
-  it('runs a forged composition again once a request brings the step it was held for', async () => {
+  it.each([false, true])('runs a forged composition in the next request that brings its step, another one open meanwhile: %s', async (open) => {
     const args = composeArgs([{ name: 'say', tool: 'echo', inputMapping: { text: '$input.text' } }]);
     const say = (id: string) => reply.tools([{ id, name: 'say_text', args: { text: id } }]);
     const back = gate();
@@ -304,17 +304,22 @@ describe('per-request tools', () => {
       reply.hold([], back.held, say('again')), reply.text('Done.'),
     ], { emergent: true });
     model.whole = true;
+    const tools = runtime.getToolOrchestrator();
     const withEcho = () => read(processRequestWithRegisteredTools(runtime, input('one'), { externalTools: { echo: echoTool() } }));
     const results = () => model.seen.at(-1)!.messages;
     await withEcho();
+    const release = open ? await registerTemporaryExternalTools(tools, { echo: echoTool() }, {}) : async () => undefined;
     await read(runtime.processRequest(input('one')));
     expect(results().find((message) => message.tool_call_id === 'without')?.content).toContain('step_missing');
+    // A turn that brought no step holds the composition for everyone only when nobody else has one.
+    expect((await tools.getTool('say_text')) !== undefined).toBe(open);
     const again = withEcho();
     try {
-      await vi.waitFor(async () => { expect(await runtime.getToolOrchestrator().getTool('say_text')).toBeDefined(); });
+      await vi.waitFor(async () => { expect(await tools.getTool('say_text')).toBeDefined(); });
     } finally {
       back.open();
       await again;
+      await release();
     }
     expect(results()).toContainEqual(expect.objectContaining({ tool_call_id: 'again', content: JSON.stringify({ text: 'again' }) }));
   });

@@ -737,6 +737,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
   private buildStepGate(): StepGate {
     return {
       resolve: (name) => this.toolExecutor.getTool(name),
+      sharedByRequests: (name) => this.toolExecutor.cameWithRequest(name),
       checkPermissions: (names, context) => this.checkStepPermissions(names, {
         personaId: context.personaId,
         personaCapabilities: context.personaCapabilities ?? [],

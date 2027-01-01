@@ -157,6 +157,11 @@ export class ComposableToolBuilder {
     return this.gate?.resolve(stepTool);
   }
 
+  /** Whether requests share the name of a step, each with a tool of its own. */
+  sharedByRequests(stepTool: string): boolean {
+    return this.gate?.sharedByRequests?.(stepTool) ?? false;
+  }
+
   /** Check the entire pipeline before a caller commits to its first step. */
   async permissionRefusal(spec: ComposableToolSpec, caller: ToolExecutionContext): Promise<string | null> {
     const result = await this.gate?.checkPermissions?.(spec.steps.map((step) => step.tool), caller);
