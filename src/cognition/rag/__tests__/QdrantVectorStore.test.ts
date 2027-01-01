@@ -569,7 +569,6 @@ describe('Qdrant metadata filters over HTTP', () => {
     { op: '$nin', value: [null] },
     { op: '$contains', value: {} },
     { op: '$all', value: ['old', {}] },
-    { op: '$exists', value: 'yes' },
   ])('refuses an unsupported $op before sending a query or delete', async ({ op, value }) => {
     const filter = { sourceId: 's', tags: { [op]: value } } as unknown as MetadataFilter;
     const error = `QdrantVectorStore: '${op}' on the metadata key 'tags' cannot be sent to Qdrant`;

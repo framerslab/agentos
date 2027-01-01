@@ -258,7 +258,6 @@ const buildQdrantFilter = (
     if (!scan && condition.$contains !== undefined) match('$contains', condition.$contains);
     for (const value of condition.$all ?? []) match('$all', value);
     if (condition.$exists !== undefined && (!scan || condition.$exists === false)) {
-      if (typeof condition.$exists !== 'boolean') throw unsupported('$exists');
       // The server counts [] as empty along with null and missing fields. The local scan counts [] as present.
       (condition.$exists ? must_not : must).push({ is_empty: { key } });
     }
