@@ -47,6 +47,7 @@ import type {
   MemoryTypeStats,
   TrustCapability,
 } from './core/types.js';
+import { canUseFor } from './core/types.js';
 import type { PADState, CognitiveMemoryConfig } from './core/config.js';
 import type {
   ExtractionCallOptions,
@@ -257,6 +258,7 @@ export class AgentMemory {
             type: options?.type ?? 'episodic',
             scope: options?.scope ?? 'thread',
             scopeId: options?.scopeId,
+            sourceType: options?.sourceType,
             tags: options?.tags,
             entities: options?.entities,
             importance: options?.importance,
@@ -963,7 +965,10 @@ export class AgentMemory {
   private async recallFromStandalone(query: string, options?: SearchOptions): Promise<RecallResult> {
     const requestedLimit = options?.limit ?? 10;
     const requestedTypes = options?.types ?? [];
+    const usableFor = options?.usableFor;
+    const capabilities = usableFor === undefined ? [] : Array.isArray(usableFor) ? usableFor : [usableFor];
     const needsPostFilter =
+      capabilities.length > 0 ||
       requestedTypes.length > 1 ||
       (options?.tags?.length ?? 0) > 0 ||
       options?.minConfidence !== undefined;
@@ -993,7 +998,7 @@ export class AgentMemory {
       ) {
         return false;
       }
-      return true;
+      return capabilities.every((capability) => canUseFor(trace, capability));
     });
 
     return {

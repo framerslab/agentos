@@ -34,6 +34,8 @@ import { penalizeUnused, updateOnRetrieval } from '../../core/decay/DecayModel.j
 import {
   parseTraceMetadata,
   readPersistedDecayState,
+  traceOfRow,
+  type TraceRow,
   withPersistedDecayState,
 } from '../store/tracePersistence.js';
 
@@ -74,22 +76,6 @@ interface FeedbackRow {
   signal: string;
   query: string | null;
   created_at: number;
-}
-
-/** Raw row shape returned by SQLite queries on `memory_traces`. */
-interface TraceRow {
-  id: string;
-  type: string;
-  scope: string;
-  content: string;
-  strength: number;
-  created_at: number;
-  last_accessed: number | null;
-  retrieval_count: number;
-  tags: string;
-  emotions: string;
-  metadata: string;
-  deleted: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +176,7 @@ export class RetrievalFeedbackSignal {
 
         const row = await trx.get<TraceRow>(selectTraceSql, [brainId, trace.id]);
         if (row) {
-          const persistedTrace = this._buildTrace(row);
+          const persistedTrace = traceOfRow(row);
           if (signal === 'used') {
             const update = updateOnRetrieval(persistedTrace, now);
             const metadata = JSON.stringify(
@@ -328,73 +314,5 @@ export class RetrievalFeedbackSignal {
 
     // Return deduplicated list using a Set for uniqueness.
     return [...new Set(words)];
-  }
-
-  /**
-   * Convert a raw `memory_traces` row into a minimal `MemoryTrace` envelope
-   * suitable for reuse by the decay model.
-   */
-  private _buildTrace(row: TraceRow): MemoryTrace {
-    const metadata = parseTraceMetadata(row.metadata);
-    let tags: string[] = [];
-    let emotions: Record<string, unknown> = {};
-
-    try {
-      const parsed = JSON.parse(row.tags);
-      if (Array.isArray(parsed)) {
-        tags = parsed.filter((tag): tag is string => typeof tag === 'string');
-      }
-    } catch {
-      tags = [];
-    }
-
-    try {
-      emotions = JSON.parse(row.emotions) as Record<string, unknown>;
-    } catch {
-      emotions = {};
-    }
-
-    const scopeId = typeof metadata.scopeId === 'string' ? metadata.scopeId : '';
-    const entities = Array.isArray(metadata.entities)
-      ? metadata.entities.filter((entity): entity is string => typeof entity === 'string')
-      : [];
-    const decayState = readPersistedDecayState(metadata, row.retrieval_count);
-
-    return {
-      id: row.id,
-      type: row.type as MemoryTrace['type'],
-      scope: row.scope as MemoryTrace['scope'],
-      scopeId,
-      content: row.content,
-      entities,
-      tags,
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: row.created_at,
-        confidence: 1.0,
-        verificationCount: 0,
-      },
-      emotionalContext: {
-        valence: 0,
-        arousal: 0,
-        dominance: 0,
-        intensity: 0,
-        gmiMood: 'neutral',
-        ...emotions,
-      },
-      encodingStrength: row.strength,
-      stability: decayState.stability,
-      retrievalCount: row.retrieval_count,
-      lastAccessedAt: row.last_accessed ?? row.created_at,
-      accessCount: decayState.accessCount,
-      reinforcementInterval: decayState.reinforcementInterval,
-      ...(decayState.nextReinforcementAt !== undefined
-        ? { nextReinforcementAt: decayState.nextReinforcementAt }
-        : {}),
-      associatedTraceIds: [],
-      createdAt: row.created_at,
-      updatedAt: row.created_at,
-      isActive: row.deleted === 0,
-    };
   }
 }

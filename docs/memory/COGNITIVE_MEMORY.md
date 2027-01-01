@@ -988,6 +988,15 @@ The legacy runtime, `agent()`'s default, has no seat for the note. Its session's
 - `retrieve()`'s `diagnostics.recall` gains `retrieval`, and under `'hybrid'` the pool (`ranked`), the `lexicalBackend` and the fusion's `timings`. `MemoryStore` gains `scoreForRecall(traces, mood, options)`, and `@framers/agentos/cognition/memory` exports `fuseRankedLists` (reciprocal rank fusion over any number of lists; `reciprocalRankFusion` is unchanged) and `RECALL_CONSTANTS`.
 - A Brain row whose metadata names no `scopeId` loads under its `scope_id` column in a store's hydration and in a scope's hydration (`hydrateScope`), as the by-id load (`loadTracesForRecall`) reads it. Through 0.17.1 the two hydrations loaded it under `''`, so after a restart a recall of its scope did not return it, and a by-id load of it then answered nothing. Rows this store and the `Memory` facade write name both, and load as before.
 
+### Upgrading standalone memory
+
+`Memory.recall()` now reads the source, confidence and trust policy stored with each trace.
+When a row lacks a policy, the reader uses the source's default policy. A row with no source
+or policy counts as a user statement and allows personalization only. This applies to existing
+rows too. Standalone `AgentMemory.recall()` previously ignored `usableFor`. It now requires
+every requested use to pass, so a store of user statements alone returns no results for
+`authorization` or `factClaim`. Omitting `usableFor` keeps the same recall order.
+
 ### Upgrading from 0.17.0 or earlier
 
 - A trace's trust policy is written into its Brain row's metadata (`policy`) and read back when a store loads the row. Through 0.17.0 a trace loaded from the Brain (a fresh store's hydration) had no policy, so a `retrieve()` with `usableFor` let it through whatever policy it was stored with; a user statement, stored with `usableForAuthorization: false`, passed an `authorization` check after a restart. A row an earlier release wrote holds no policy and loads as before.

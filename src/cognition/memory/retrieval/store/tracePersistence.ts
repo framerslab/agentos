@@ -11,6 +11,7 @@
  * @module memory/store/tracePersistence
  */
 
+import { DEFAULT_TRUST_POLICY_BY_SOURCE, type MemorySourceType, type MemoryTrace, type MemoryTrustPolicy } from '../../core/types.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 
@@ -93,6 +94,120 @@ export function parseTraceMetadata(raw: string | null | undefined): Record<strin
   } catch {
     return {};
   }
+}
+
+/** Columns the standalone reader and retrieval feedback read from a trace row. */
+export interface TraceRow {
+  id: string;
+  type: string;
+  scope: string;
+  content: string;
+  strength: number;
+  created_at: number;
+  last_accessed: number | null;
+  retrieval_count: number;
+  tags: string;
+  emotions: string;
+  metadata: string;
+  deleted: number;
+}
+
+/** Whether a row's metadata holds a trust policy ({@link MemoryTrace.policy}) of the shape `store()` writes. */
+export function isTrustPolicy(value: unknown): value is NonNullable<MemoryTrace['policy']> {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.usableForAuthorization === 'boolean' &&
+    typeof value.usableForPersonalization === 'boolean' &&
+    typeof value.usableForFactClaim === 'boolean'
+  );
+}
+
+/** Whether a row's metadata holds a provenance ({@link MemoryTrace.provenance}) of the shape `store()` writes. */
+export function isStoredProvenance(value: unknown): value is MemoryTrace['provenance'] {
+  if (!isRecord(value)) return false;
+  return typeof value.sourceType === 'string' && typeof value.sourceTimestamp === 'number' && typeof value.confidence === 'number';
+}
+
+/** The trust policy and provenance a Brain row's metadata holds, each where it has the shape `store()` writes. */
+export interface RowStatement {
+  policy?: NonNullable<MemoryTrace['policy']>;
+  provenance?: MemoryTrace['provenance'];
+}
+
+/** Reads the policy and provenance independently so a missing field leaves the other intact. */
+export function rowStatementOf(
+  row: { metadata: string | null },
+  metadata = parseTraceMetadata(row.metadata),
+): RowStatement {
+  const { policy, provenance } = metadata;
+  return {
+    policy: isTrustPolicy(policy) ? policy : undefined,
+    provenance: isStoredProvenance(provenance) ? provenance : undefined,
+  };
+}
+
+/** Copies the source's policy. An unknown source gets the external policy. */
+export function defaultTracePolicy(source: MemorySourceType): MemoryTrustPolicy {
+  const policies = DEFAULT_TRUST_POLICY_BY_SOURCE;
+  return { ...(Object.prototype.hasOwnProperty.call(policies, source) ? policies[source] : policies.external) };
+}
+
+/**
+ * Convert a raw `memory_traces` row into a `MemoryTrace` object.
+ */
+export function traceOfRow(row: TraceRow, metadata = parseTraceMetadata(row.metadata)): MemoryTrace {
+  let tags: string[] = [];
+  try { tags = JSON.parse(row.tags); } catch { /* empty */ }
+
+  let emotions = {};
+  try { emotions = JSON.parse(row.emotions); } catch { /* empty */ }
+
+  const entities = Array.isArray(metadata.entities) ? metadata.entities as string[] : [];
+  const scopeId = typeof metadata.scopeId === 'string' ? metadata.scopeId : '';
+  const decayState = readPersistedDecayState(metadata, row.retrieval_count);
+  const statement = rowStatementOf(row, metadata);
+  const provenance: MemoryTrace['provenance'] = statement.provenance ?? {
+    sourceType: 'user_statement',
+    sourceTimestamp: row.created_at,
+    confidence: 1,
+    verificationCount: 0,
+  };
+
+  return {
+    id: row.id,
+    type: row.type as MemoryTrace['type'],
+    scope: row.scope as MemoryTrace['scope'],
+    scopeId,
+    ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
+    content: row.content,
+    ...(metadata.structuredData && typeof metadata.structuredData === 'object'
+      ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
+    entities,
+    tags,
+    provenance,
+    policy: statement.policy ?? defaultTracePolicy(provenance.sourceType),
+    emotionalContext: {
+      valence: 0,
+      arousal: 0,
+      dominance: 0,
+      intensity: 0,
+      gmiMood: 'neutral',
+      ...emotions,
+    },
+    encodingStrength: row.strength,
+    stability: decayState.stability,
+    retrievalCount: row.retrieval_count,
+    lastAccessedAt: row.last_accessed ?? row.created_at,
+    accessCount: decayState.accessCount,
+    reinforcementInterval: decayState.reinforcementInterval,
+    ...(decayState.nextReinforcementAt !== undefined
+      ? { nextReinforcementAt: decayState.nextReinforcementAt }
+      : {}),
+    associatedTraceIds: [],
+    createdAt: row.created_at,
+    updatedAt: row.created_at,
+    isActive: row.deleted === 0,
+  };
 }
 
 /**

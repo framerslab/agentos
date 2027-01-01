@@ -343,10 +343,8 @@ export interface MemoryConfig {
  */
 export interface RememberOptions extends ExtractionCallOptions {
   /**
-   * Reserved for the conversational extraction pipeline. It has no effect in
-   * this release: `remember()` does not read it.
-   *
-   * @internal
+   * `remember()` records this source and its trust policy on a new trace.
+   * A trace with no recorded source reads as a user statement.
    */
   sourceType?: MemorySourceType;
 

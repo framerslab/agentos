@@ -114,6 +114,12 @@ with `includeReflect: true`, and logs a warning saying so; consolidate with
 
 ## High-Level API: AgentMemory
 
+With `AgentMemory.sqlite()`, pass `sourceType` to `remember()` to record where a trace
+came from. Remembering the same words again keeps the first source. For example,
+`await memory.recall('membership', { usableFor: 'authorization' })` can return a
+`tool_result`. It excludes an `agent_inference` and a trace saved without a source.
+An array in `usableFor` requires the trace to permit every listed use.
+
 ```ts
 import { AgentMemory } from '@framers/agentos';
 

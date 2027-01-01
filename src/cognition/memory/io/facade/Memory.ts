@@ -94,6 +94,7 @@ import {
   bindingsFor,
   buildNaturalLanguageFtsQuery,
   buildInitialTraceMetadata,
+  defaultTracePolicy,
   parseTraceMetadata,
   readPersistedDecayState,
   withPersistedDecayState,
@@ -102,6 +103,8 @@ import {
   holdsEncodedScopeIdForm,
   readTraceSnapshot,
   traceNamesUser,
+  traceOfRow,
+  type TraceRow,
   type TraceSnapshot,
 } from '../../retrieval/store/tracePersistence.js';
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
@@ -489,23 +492,6 @@ export async function readStoredTraceRefs(
     }
   }
   return found;
-}
-
-/** Raw row shape from the `memory_traces` table. */
-interface TraceRow {
-  id: string;
-  type: string;
-  scope: string;
-  content: string;
-  embedding: Buffer | null;
-  strength: number;
-  created_at: number;
-  last_accessed: number | null;
-  retrieval_count: number;
-  tags: string;
-  emotions: string;
-  metadata: string;
-  deleted: number;
 }
 
 /** Shape returned by FTS5 ranked join query. */
@@ -1284,7 +1270,7 @@ export class Memory {
     if (existing) {
       // The text is stored already; its scope's registry row is written when it is missing.
       if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now(), this._brain.tables);
-      return this._buildTrace(existing);
+      return traceOfRow(existing);
     }
 
     const id = typeof options?.id === 'string' && (options.id !== '' || options.keepDuplicates)
@@ -1309,9 +1295,13 @@ export class Memory {
     const entities = options?.entities ?? [];
     const importance = options?.importance ?? 1.0;
     // The caller's keys go under the facade's own, which win.
-    const metadata = JSON.stringify(
-      buildInitialTraceMetadata({ ...(options?.metadata ?? {}) }, { contentHash, entities, scopeId }),
-    );
+    const fields = { ...options?.metadata };
+    const sourceType = options?.sourceType;
+    if (sourceType !== undefined) {
+      fields.provenance = { sourceType, sourceTimestamp: now, confidence: 1, verificationCount: 0 };
+      fields.policy = defaultTracePolicy(sourceType);
+    }
+    const metadata = JSON.stringify(buildInitialTraceMetadata(fields, { contentHash, entities, scopeId }));
 
     // Only a time this facade stamped is held as not yet stored: a named time can lie far below the clock (an import of
     // an old conversation), and the hold is the store's, so it would stop every other scope's compile reading at it.
@@ -1365,12 +1355,11 @@ export class Memory {
     await this._afterTraceInsert(newRow);
 
     // Build a MemoryTrace-shaped return value.
-    return this._buildTrace({
+    return traceOfRow({
       id,
       type,
       scope,
       content,
-      embedding: null,
       strength: importance,
       created_at: now,
       last_accessed: null,
@@ -1554,7 +1543,7 @@ export class Memory {
           const rrfMap = new Map(top.map(s => [s.id, s.rrfScore]));
 
           const results = updatedRows.map((row) => ({
-            trace: this._buildTrace(row),
+            trace: traceOfRow(row),
             score: rrfMap.get(row.id) ?? 0,
           })).sort((a, b) => b.score - a.score);
 
@@ -1607,7 +1596,7 @@ export class Memory {
     const updatedRows = await this._applyRecallAccessUpdates(rows, at);
 
     const results = updatedRows.map((row) => ({
-      trace: this._buildTrace(row),
+      trace: traceOfRow(row),
       score: row.strength * Math.abs(row.rank),
     }));
 
@@ -3454,7 +3443,7 @@ export class Memory {
        LIMIT ?`,
       params,
     );
-    return rows.map((row) => this._buildTrace(row));
+    return rows.map((row) => traceOfRow(row));
   }
 
   /**
@@ -4078,7 +4067,7 @@ export class Memory {
       if (!row) return;
 
       if (signal === 'used') {
-        const update = updateOnRetrieval(this._buildTrace(row), now);
+        const update = updateOnRetrieval(traceOfRow(row), now);
         const metadata = JSON.stringify(
           withPersistedDecayState(parseTraceMetadata(row.metadata), {
             stability: update.stability,
@@ -4103,7 +4092,7 @@ export class Memory {
         return;
       }
 
-      const penalty = penalizeUnused(this._buildTrace(row), now);
+      const penalty = penalizeUnused(traceOfRow(row), now);
       const existingDecay = readPersistedDecayState(parseTraceMetadata(row.metadata), row.retrieval_count);
       const metadata = JSON.stringify(
         withPersistedDecayState(parseTraceMetadata(row.metadata), {
@@ -4755,64 +4744,9 @@ export class Memory {
   /** Builds the compiler's trace with the stored speaker when the row names one. */
   private _buildCompileTrace(row: TraceRow): MemoryTrace & { speaker?: 'user' | 'assistant' } {
     const metadata = parseTraceMetadata(row.metadata);
-    const trace = this._buildTrace(row, metadata);
+    const trace = traceOfRow(row, metadata);
     const speaker = metadata.speaker;
     return speaker === 'user' || speaker === 'assistant' ? { ...trace, speaker } : trace;
-  }
-
-  /**
-   * Convert a raw `memory_traces` row into a `MemoryTrace` object.
-   */
-  private _buildTrace(row: TraceRow, metadata = parseTraceMetadata(row.metadata)): MemoryTrace {
-    let tags: string[] = [];
-    try { tags = JSON.parse(row.tags); } catch { /* empty */ }
-
-    let emotions = {};
-    try { emotions = JSON.parse(row.emotions); } catch { /* empty */ }
-
-    const entities = Array.isArray(metadata.entities) ? metadata.entities as string[] : [];
-    const scopeId = typeof metadata.scopeId === 'string' ? metadata.scopeId : '';
-    const decayState = readPersistedDecayState(metadata, row.retrieval_count);
-
-    return {
-      id: row.id,
-      type: row.type as MemoryTrace['type'],
-      scope: row.scope as MemoryTrace['scope'],
-      scopeId,
-      ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
-      content: row.content,
-      ...(metadata.structuredData && typeof metadata.structuredData === 'object'
-        ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
-      entities,
-      tags,
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: row.created_at,
-        confidence: 1.0,
-        verificationCount: 0,
-      },
-      emotionalContext: {
-        valence: 0,
-        arousal: 0,
-        dominance: 0,
-        intensity: 0,
-        gmiMood: 'neutral',
-        ...emotions,
-      },
-      encodingStrength: row.strength,
-      stability: decayState.stability,
-      retrievalCount: row.retrieval_count,
-      lastAccessedAt: row.last_accessed ?? row.created_at,
-      accessCount: decayState.accessCount,
-      reinforcementInterval: decayState.reinforcementInterval,
-      ...(decayState.nextReinforcementAt !== undefined
-        ? { nextReinforcementAt: decayState.nextReinforcementAt }
-        : {}),
-      associatedTraceIds: [],
-      createdAt: row.created_at,
-      updatedAt: row.created_at,
-      isActive: row.deleted === 0,
-    };
   }
 
   /**
@@ -5036,7 +4970,7 @@ export class Memory {
     const updated = await this._brain.transaction(async (trx) => {
       /** Records the access on `row` as it was read; `written` is false when the stored row no longer holds that state. */
       const record = async (row: FtsJoinRow): Promise<{ written: boolean; row: FtsJoinRow }> => {
-        const update = updateOnRetrieval(this._buildTrace(row), now);
+        const update = updateOnRetrieval(traceOfRow(row), now);
         const metadata = JSON.stringify(
           withPersistedDecayState(parseTraceMetadata(row.metadata), {
             stability: update.stability,
