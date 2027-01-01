@@ -2612,7 +2612,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
     // If notes were produced, feed them to the reflector (partitioned per verified note owner)
     if (notes && notes.length > 0 && this.reflector) {
-      const reflectionResult = await this.reflector.addNotes(notes, owner);
+      const reflectionResult = await this.reflector.addNotes(notes, owner ?? undefined);
 
       // If reflection produced traces, encode them and mark superseded traces via applySupersession
       if (reflectionResult) {

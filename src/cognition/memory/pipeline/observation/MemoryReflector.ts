@@ -214,7 +214,7 @@ export class MemoryReflector {
    */
   async addNotes(
     notes: ObservationNote[],
-    batchOwner?: ObservationNote['owner'],
+    batchOwner?: ObservationNote['owner'] | null,
   ): Promise<MemoryReflectionResult | null> {
     if (notes.length === 0) return null;
     const touchedKeys = new Set<string>();
