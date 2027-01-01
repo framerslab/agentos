@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SessionTurn, SessionTurns } from '../sessionTurns.js';
+import { asRequest, onBehalfOf, requestHere, SessionTurn, SessionTurns } from '../sessionTurns.js';
 
 /** The turn of a request that is let in. */
 async function entered(entry: Promise<SessionTurn | 'busy' | 'in_flight'>): Promise<SessionTurn> {
@@ -43,6 +43,54 @@ describe('the turns of a session', () => {
     expect(answer).toBeUndefined();
     await vi.advanceTimersByTimeAsync(20);
     expect(answer).toBeInstanceOf(SessionTurn);
+  });
+
+  it('wait 10 seconds for a caller whose reply ended in an error it never read past', async () => {
+    const turns = new SessionTurns();
+    const first = await entered(turns.enter('session'));
+    async function* failing(): AsyncGenerator<string> { throw new Error('The guard failed.'); }
+    first.follow(Promise.resolve(), true);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(first.read(failing()).next()).rejects.toThrow('The guard failed.');
+    let answer: unknown;
+    void turns.enter('session').then((turn) => { answer = turn; });
+    await vi.advanceTimersByTimeAsync(10_010);
+    expect(answer).toBeInstanceOf(SessionTurn);
+  });
+
+  it('refuse at once a request that would wait for its own turn through another session', async () => {
+    const turns = new SessionTurns();
+    const one = await entered(turns.enter('one'));
+    const other = await entered(turns.enter('other'));
+    const asked = one.drive(() => turns.enter('other'));
+    expect(await other.drive(() => turns.enter('one'))).toBe('busy');
+    other.close();
+    expect(await asked).toBeInstanceOf(SessionTurn);
+  });
+
+  it('let a request in once the wait that would have held its own turn was given up', async () => {
+    const turns = new SessionTurns();
+    const one = await entered(turns.enter('one'));
+    const other = await entered(turns.enter('other'));
+    const caller = new AbortController();
+    const asked = one.drive(() => turns.enter('other', caller.signal));
+    caller.abort();
+    const answer = other.drive(() => turns.enter('one'));
+    one.close();
+    expect(await asked).toBe('busy');
+    expect(await answer).toBeInstanceOf(SessionTurn);
+  });
+
+  it('know the request they answer, and a request that a function of its host makes as another one', async () => {
+    const turns = new SessionTurns();
+    const request = {};
+    const own = await asRequest(request, () => entered(turns.enter('one')));
+    expect(own.drive(requestHere)).toBe(request);
+    expect(onBehalfOf(request, requestHere)).toBe(request);
+    for (const made of [
+      onBehalfOf(request, () => entered(turns.enter('two'))),
+      own.drive(() => entered(turns.enter('three'))),
+    ]) expect((await made).drive(requestHere)).toBeUndefined();
   });
 
   it('start again after a shutdown, which refuses the line, and the end of an old turn leaves them alone', async () => {

@@ -50,10 +50,10 @@ function curated(name: string): CapabilityDescriptor {
   };
 }
 
-/** An initializer whose extension manager has loaded the GitHub pack and its search tool. */
-function initializer(): CapabilityDiscoveryInitializer {
+/** An initializer whose extension manager has loaded the GitHub pack and its search tool, and holds `more` beside it. */
+function initializer(...more: object[]): CapabilityDiscoveryInitializer {
   const extensionManager = {
-    getRegistry: (kind: string) => ({ listActive: () => (kind === EXTENSION_KIND_TOOL ? [{ payload: liveSearch }] : []) }),
+    getRegistry: (kind: string) => ({ listActive: () => (kind === EXTENSION_KIND_TOOL ? [liveSearch, ...more].map((payload) => ({ payload })) : []) }),
     listLoadedPacks: () => [{ key: 'github', name: '@framers/agentos-ext-github', version: '0.3.1' }],
   };
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
@@ -76,6 +76,11 @@ async function engineOver(sources: CapabilityIndexSources): Promise<CapabilityDi
 }
 
 describe('the curated registry beside the host', () => {
+  it('leaves out a tool that came with a request, which only its turn finds', () => {
+    const brought = { ...liveSearch, name: 'open_profile', forTurn: () => liveSearch };
+    expect(initializer(brought).buildCapabilityIndexSources().tools?.map((tool) => tool.name)).toEqual(['github_search']);
+  });
+
   it("keeps a loaded tool's own descriptor in the index and indexes each curated tool once", async () => {
     // The catalog lists one pack under several entries, so its manifest's tools arrive once per entry.
     const fromCatalog = [curated('github_search'), curated('github_issue_list'), curated('github_search'), curated('github_issue_list')];

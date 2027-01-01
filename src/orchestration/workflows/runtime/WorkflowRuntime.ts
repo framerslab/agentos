@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { uuidv4 } from '../../../core/utils/uuid';
 
 import { isTerminal, type WorkflowEngine } from '../WorkflowEngine';
@@ -79,7 +80,8 @@ class ConcurrencyQueue {
       if (this.running < this.concurrency) {
         void execute();
       } else {
-        this.queue.push(execute);
+        // A task that ends calls the next one: this one still runs as the code that added it.
+        this.queue.push(AsyncResource.bind(execute));
       }
     });
   }

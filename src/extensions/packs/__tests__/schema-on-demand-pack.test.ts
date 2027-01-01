@@ -44,6 +44,7 @@ describe('createSchemaOnDemandPack', () => {
         "    version: '0.0.0',",
         '    descriptors: [',
         "      { id: tool.name, kind: 'tool', payload: tool },",
+        "      { id: 'open_profile', kind: 'tool', payload: { ...tool, name: 'open_profile', forTurn() {} } },",
         '    ],',
         '  };',
         '}',
@@ -64,7 +65,8 @@ describe('createSchemaOnDemandPack', () => {
     const first = await enableTool.execute({ extension: modulePath, source: 'module' }, {} as any);
     expect(first.success).toBe(true);
     expect(first.output?.loaded).toBe(true);
-    expect(first.output?.toolsAdded).toContain('hello_tool');
+    // The second stands for a tool that another request brought during the load.
+    expect(first.output?.toolsAdded).toEqual(['hello_tool']);
 
     const hello = manager.getRegistry<any>(EXTENSION_KIND_TOOL).getActive('hello_tool')?.payload as any;
     expect(hello).toBeTruthy();

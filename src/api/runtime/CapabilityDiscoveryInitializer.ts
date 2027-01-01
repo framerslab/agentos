@@ -367,7 +367,8 @@ export class CapabilityDiscoveryInitializer {
     for (const tool of toolRegistry
       .listActive()
       .map((descriptor) => descriptor.payload)
-      .filter(Boolean)) {
+      // Every turn reads this index, and a tool that came with a request is for one.
+      .filter((payload) => payload && !payload.forTurn)) {
       runtimeTools.set(tool.name, tool);
     }
     for (const tool of adaptTools(this.deps.configTools)) {

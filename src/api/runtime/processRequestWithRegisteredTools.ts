@@ -18,6 +18,7 @@ import {
   type AgentOSExternalToolHandler,
   type AgentOSExternalToolHandlerContext,
 } from './processRequestWithExternalTools';
+import { onBehalfOf, readAs } from './sessionTurns';
 import type { AgentOSResponse } from '../types/AgentOSResponse';
 
 export interface RegisteredExternalToolExecutionOptions {
@@ -199,20 +200,21 @@ export async function* processRequestWithRegisteredTools(
   options: RegisteredExternalToolExecutionOptions = {}
 ): AsyncGenerator<AgentOSResponse, void, undefined> {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
+  const request = {};
   const cleanup = await registerTemporaryExternalTools(
     agentos.getToolOrchestrator(),
-    externalTools
+    externalTools,
+    request
   );
 
+  const handler = createRegisteredExternalToolHandler(agentos, input, { ...options, externalTools });
+
   try {
-    yield* processRequestWithExternalTools(
+    yield* readAs(request, processRequestWithExternalTools(
       agentos,
       input,
-      createRegisteredExternalToolHandler(agentos, input, {
-        ...options,
-        externalTools,
-      })
-    );
+      (context) => onBehalfOf(request, () => handler(context))
+    ));
   } finally {
     await cleanup();
   }

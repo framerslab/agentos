@@ -98,17 +98,20 @@ describe('feedback and unapplied fields on the full runtime', () => {
   it("ends a turn at the caller's stop while its feedback is still being stored", async () => {
     const { runtime, send } = await boot();
     await send('First question.');
+    const started = vi.spyOn(runtime, 'startWorkflow');
     const caller = new AbortController();
     vi.spyOn(runtime.getGMIManager(), 'processUserFeedback').mockImplementation(() => {
-      caller.abort(new Error('The person left.'));
+      caller.abort(new GMIError('The page was closed.', GMIErrorCode.TIMEOUT));
       return new Promise<void>(() => undefined);
     });
     const chunks: AgentOSResponse[] = [];
     for await (const chunk of runtime.processRequest({
       userId: 'user', sessionId: 'session', selectedPersonaId: 'assistant', textInput: 'Next question.',
       userFeedback: { rating: 'negative' }, options: { abortSignal: caller.signal },
+      workflowRequest: { definitionId: 'follow-up' },
     })) chunks.push(chunk);
-    expect(chunks.at(-1)).toMatchObject({ type: 'error', isFinal: true });
+    expect(chunks.at(-1)).toMatchObject({ type: 'error', code: 'SYS_TIMEOUT', isFinal: true });
+    expect(started).not.toHaveBeenCalled();
   });
 
   it('warns once about userApiKeys without logging the value', async () => {

@@ -10,6 +10,7 @@ import {
   type AgentOSActionableToolCallRequestChunk,
   type AgentOSResponse,
 } from '../../types/AgentOSResponse';
+import { requestHere, SessionTurns } from '../sessionTurns';
 import type { ToolExecutionContext, ITool } from '../../../core/tools/ITool';
 
 function createChunk(chunk: Record<string, unknown>): AgentOSResponse {
@@ -244,51 +245,45 @@ describe('processRequestWithRegisteredTools', () => {
     expect(chunks.map((chunk) => chunk.type)).toEqual([AgentOSResponseChunkType.FINAL_RESPONSE]);
   });
 
-  it('reference-counts prompt-aware externalTools across overlapping helper streams', async () => {
-    const registeredTools: string[] = [];
+  it('shares one registration across overlapping streams and runs the tool each user supplied', async () => {
+    const registeredTools = new Map<string, ITool>();
     const releaseTurns = createDeferred();
     const firstTurnStarted = createDeferred();
+    const secondTurnStarted = createDeferred();
     let processRequestCallCount = 0;
 
-    const getTool = vi.fn(async (toolName: string) =>
-      registeredTools.includes(toolName) ? ({ name: toolName } as any) : undefined
-    );
+    const getTool = vi.fn(async (toolName: string) => registeredTools.get(toolName));
     const registerTool = vi.fn(async (tool: ITool) => {
-      registeredTools.push(tool.name);
+      registeredTools.set(tool.name, tool);
     });
-    const unregisterTool = vi.fn(async (toolName: string) => {
-      const index = registeredTools.indexOf(toolName);
-      if (index >= 0) {
-        registeredTools.splice(index, 1);
-      }
-      return true;
-    });
+    const unregisterTool = vi.fn(async (toolName: string) => registeredTools.delete(toolName));
+    const orchestrator = { getTool, registerTool, unregisterTool };
 
     const agentos = {
-      processRequest: async function* () {
+      processRequest: async function* ({ userId }: { userId: string }) {
         processRequestCallCount += 1;
         if (processRequestCallCount === 1) {
           firstTurnStarted.resolve();
+        } else {
+          secondTurnStarted.resolve();
         }
         await releaseTurns.promise;
         yield createChunk({
-          type: AgentOSResponseChunkType.FINAL_RESPONSE,
-          streamId: 'stream-1',
+          type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
+          streamId: userId,
           gmiInstanceId: 'gmi-1',
           personaId: 'persona-1',
-          isFinal: true,
-          finalResponseText: 'Done.',
+          isFinal: false,
+          executionMode: 'external',
+          requiresExternalToolResult: true,
+          toolCalls: [{ id: userId, name: 'open_profile', arguments: { profileId: userId } }],
         });
       },
-      handleToolResult: vi.fn(),
-      getToolOrchestrator: () => ({
-        getTool,
-        registerTool,
-        unregisterTool,
-      }),
+      handleToolResult: vi.fn(async function* () {}),
+      getToolOrchestrator: () => orchestrator,
     };
 
-    const options = {
+    const options = (userId: string) => ({
       externalTools: {
         open_profile: {
           description: 'Load a user profile by ID.',
@@ -301,11 +296,11 @@ describe('processRequestWithRegisteredTools', () => {
           },
           execute: vi.fn(async () => ({
             success: true,
-            output: { profile: { id: 'profile-1' } },
+            output: { profile: { id: userId } },
           })),
         },
       },
-    };
+    });
 
     const firstStream = collectStream(
       processRequestWithRegisteredTools(
@@ -315,7 +310,7 @@ describe('processRequestWithRegisteredTools', () => {
           sessionId: 'session-live-1',
           textInput: 'Load my profile.',
         },
-        options
+        options('user-1')
       )
     );
     await firstTurnStarted.promise;
@@ -328,19 +323,49 @@ describe('processRequestWithRegisteredTools', () => {
           sessionId: 'session-live-2',
           textInput: 'Load my profile too.',
         },
-        options
+        options('user-2')
       )
     );
 
+    await secondTurnStarted.promise;
     expect(registerTool).toHaveBeenCalledTimes(1);
-    expect(registeredTools).toEqual(['open_profile']);
+    expect([...registeredTools.keys()]).toEqual(['open_profile']);
 
     releaseTurns.resolve();
     await Promise.all([firstStream, secondStream]);
 
+    for (const id of ['user-1', 'user-2']) {
+      expect(agentos.handleToolResult).toHaveBeenCalledWith(
+        id, id, 'open_profile', { profile: { id } }, true, undefined
+      );
+    }
     expect(unregisterTool).toHaveBeenCalledTimes(1);
     expect(unregisterTool).toHaveBeenCalledWith('open_profile');
-    expect(registeredTools).toEqual([]);
+    expect(registeredTools.size).toBe(0);
+  });
+
+  it("runs the host's function for its request, and a request that the function makes as another one", async () => {
+    const seen: unknown[] = [];
+    const agentos = {
+      processRequest: async function* () {
+        yield createChunk({
+          type: AgentOSResponseChunkType.TOOL_CALL_REQUEST, streamId: 'stream', gmiInstanceId: 'gmi-1', personaId: 'persona-1',
+          isFinal: false, executionMode: 'external', requiresExternalToolResult: true,
+          toolCalls: [{ id: 'call', name: 'ask', arguments: {} }],
+        });
+      },
+      handleToolResult: async function* () {},
+      getToolOrchestrator: () => ({ getTool: async () => undefined }),
+    };
+    const externalTools = { ask: async () => {
+      const made = await new SessionTurns().enter('other');
+      if (typeof made === 'string') throw new Error(made);
+      seen.push(requestHere(), made.drive(requestHere));
+      return { success: true };
+    } };
+    const input = { userId: 'user', sessionId: 'session', textInput: 'Ask.' };
+    await collectStream(processRequestWithRegisteredTools(agentos as any, input, { externalTools }));
+    expect(seen).toEqual([expect.any(Object), undefined]);
   });
 
   it('executes host-managed external tools from externalTools with live-turn context', async () => {

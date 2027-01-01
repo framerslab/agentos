@@ -11,6 +11,7 @@ import type {
 } from '../../core/tools/ITool';
 import { AgentOSServiceError } from '../errors';
 import type { AgentOSExternalToolHandlerResult } from './processRequestWithExternalTools';
+import { asRequest, requestHere } from './sessionTurns';
 
 export type ExternalToolExecutor<
   TArgs extends Record<string, any> = Record<string, any>,
@@ -79,16 +80,22 @@ export interface OpenAIFunctionToolSchema {
   };
 }
 
-type TemporaryExternalToolRefState = {
-  count: number;
-};
+type ToolRegistry = Pick<IToolOrchestrator, 'getTool' | 'registerTool' | 'unregisterTool'>;
 
-type TemporaryExternalToolRegistration = {
-  name: string;
-  managesLifecycle: boolean;
-};
+/** The tools each open request brought, by name. A request that nothing holds any more takes its tools with it. */
+const toolsOf = new WeakMap<object, Map<string, ITool>>();
 
-const temporaryExternalToolRefs = new WeakMap<object, Map<string, TemporaryExternalToolRefState>>();
+/** The names that requests have taken in one registry. */
+interface TakenNames {
+  /** Stands for a caller that names no request: its tools serve every turn. */
+  everyTurn: object;
+  /** How many hold each name, and what the registry gives for it. */
+  held: Map<string, { count: number; registered: ITool | undefined }>;
+  /** Changes of the names wait for each other. The turns do not. */
+  pending: Promise<void>;
+}
+
+const takenNames = new WeakMap<ToolRegistry, TakenNames>();
 
 export function normalizeOptionalString(value: unknown): string | undefined {
   if (typeof value !== 'string') {
@@ -362,91 +369,97 @@ export function createExternalToolProxyTool(
   };
 }
 
-export async function registerTemporaryExternalTools(
-  toolOrchestrator: Pick<IToolOrchestrator, 'getTool' | 'registerTool' | 'unregisterTool'>,
-  registry: ExternalToolRegistry | undefined
-): Promise<() => Promise<void>> {
-  const acquiredRegistrations: TemporaryExternalToolRegistration[] = [];
-  const orchestratorKey = toolOrchestrator as object;
-  let orchestratorRefs = temporaryExternalToolRefs.get(orchestratorKey);
-  if (!orchestratorRefs) {
-    orchestratorRefs = new Map<string, TemporaryExternalToolRefState>();
-    temporaryExternalToolRefs.set(orchestratorKey, orchestratorRefs);
-  }
-
-  try {
-    for (const promptAwareTool of listPromptAwareExternalTools(registry)) {
-      const existingTool = await toolOrchestrator.getTool(promptAwareTool.name);
-      const existingRef = orchestratorRefs.get(promptAwareTool.name);
-      if (existingRef) {
-        existingRef.count += 1;
-        acquiredRegistrations.push({
-          name: promptAwareTool.name,
-          managesLifecycle: true,
-        });
-        continue;
-      }
-      if (existingTool) {
-        acquiredRegistrations.push({
-          name: promptAwareTool.name,
-          managesLifecycle: false,
-        });
-        continue;
-      }
-
-      await toolOrchestrator.registerTool(createExternalToolProxyTool(promptAwareTool));
-      orchestratorRefs.set(promptAwareTool.name, { count: 1 });
-      acquiredRegistrations.push({
-        name: promptAwareTool.name,
-        managesLifecycle: true,
-      });
-    }
-  } catch (error) {
-    for (const registration of acquiredRegistrations.reverse()) {
-      if (!registration.managesLifecycle) {
-        continue;
-      }
-
-      const refState = orchestratorRefs.get(registration.name);
-      if (!refState) {
-        continue;
-      }
-
-      if (refState.count > 1) {
-        refState.count -= 1;
-        continue;
-      }
-
-      orchestratorRefs.delete(registration.name);
-      await toolOrchestrator.unregisterTool(registration.name).catch(() => false);
-    }
-    throw error;
-  }
-
-  return async () => {
-    for (const registration of acquiredRegistrations.reverse()) {
-      if (!registration.managesLifecycle) {
-        continue;
-      }
-
-      const refState = orchestratorRefs.get(registration.name);
-      if (!refState) {
-        continue;
-      }
-
-      if (refState.count > 1) {
-        refState.count -= 1;
-        continue;
-      }
-
-      orchestratorRefs.delete(registration.name);
-      await toolOrchestrator.unregisterTool(registration.name).catch(() => false);
-    }
-
-    if (orchestratorRefs.size === 0) {
-      temporaryExternalToolRefs.delete(orchestratorKey);
-    }
+/** What is registered under a name that requests bring tools for. A turn finds the tool of its own request. */
+function standIn(tool: ITool, everyTurn: object): ITool {
+  const { name } = tool;
+  const forTurn = (): ITool | undefined => {
+    const request = requestHere();
+    return (request && toolsOf.get(request)?.get(name)) ?? toolsOf.get(everyTurn)?.get(name);
   };
+  return {
+    ...tool,
+    forTurn,
+    async execute(args, context) {
+      const own = forTurn();
+      return own ? own.execute(args, context) : { success: false, error: `Tool '${name}' came with another request.` };
+    },
+  };
+}
+
+/**
+ * Registers the tools of `registry` that the model can be told about, until the returned function is called.
+ *
+ * @param request - The request that brought them, which its stream is read as (`readAs()`): only its turn finds them.
+ *   Without it every turn does.
+ */
+export async function registerTemporaryExternalTools(
+  toolOrchestrator: ToolRegistry,
+  registry: ExternalToolRegistry | undefined,
+  request?: object
+): Promise<() => Promise<void>> {
+  const tools = listPromptAwareExternalTools(registry);
+  if (!tools.length) return async () => {};
+  const names: TakenNames = takenNames.get(toolOrchestrator) ?? { everyTurn: {}, held: new Map(), pending: Promise.resolve() };
+  takenNames.set(toolOrchestrator, names);
+  const { everyTurn, held } = names;
+  const owner = request ?? everyTurn;
+  const own = toolsOf.get(owner) ?? new Map<string, ITool>();
+  toolsOf.set(owner, own);
+
+  function enqueue(change: () => Promise<void>): Promise<void> {
+    const next = names.pending.then(change);
+    names.pending = next.catch(() => {});
+    return next;
+  }
+
+  const acquired: string[] = [];
+  async function release(): Promise<void> {
+    for (const name of acquired.splice(0).reverse()) {
+      const holders = held.get(name)!;
+      holders.count -= 1;
+      if (request || !holders.count) own.delete(name);
+      if (holders.count) continue;
+
+      held.delete(name);
+      // A tool that the host or a pack registered under the name meanwhile stays.
+      const current = await toolOrchestrator.getTool(name).catch(() => undefined);
+      if (current?.execute && current !== holders.registered) continue;
+      await toolOrchestrator.unregisterTool(name).catch(() => false);
+    }
+  }
+
+  await enqueue(async () => {
+    try {
+      for (const brought of tools) {
+        const { name } = brought;
+        const holders = held.get(name);
+        if (!holders && (await toolOrchestrator.getTool(name))) continue;
+
+        const tool = createExternalToolProxyTool(brought);
+        if (!own.has(name)) own.set(name, tool);
+        if (holders) {
+          holders.count += 1;
+        } else {
+          try {
+            // As the request, so that what checks a new tool, such as a composition that waits for it, finds this one.
+            const registered = await asRequest(owner, async () => {
+              await toolOrchestrator.registerTool(standIn(tool, everyTurn));
+              return toolOrchestrator.getTool(name);
+            });
+            held.set(name, { count: 1, registered });
+          } catch (error) {
+            own.delete(name);
+            throw error;
+          }
+        }
+        acquired.push(name);
+      }
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  });
+  return () => enqueue(release);
 }
 
 export async function executeExternalToolFromRegistry(
