@@ -130,6 +130,33 @@ describe('the spend meter on processRequest', () => {
     expect(provider.calls).toBe(1);
   });
 
+  it('keeps the reservation of a turn that is silent for longer than the lease', async () => {
+    const meter = await sqlMeter(5);
+    const heartbeat = vi.spyOn(meter, 'heartbeat');
+    booted = await boot({ meter });
+    let open!: () => void;
+    const shut = new Promise<void>((resolve) => { open = resolve; });
+    const [first, last] = reply('Monday: chapter 2.');
+    provider.replies.push([first, shut, last]);
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      const turn = collect(booted, { operationId: 'op-long' });
+      await vi.waitFor(() => expect(provider.calls).toBe(1));
+      // The lease is 45 seconds.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all(heartbeat.mock.results.map((call) => call.value));
+      expect(await meter.reconcile()).toMatchObject({ consumed: 0, released: 0 });
+      open();
+      await turn;
+      expect(await meter.snapshot('person-1')).toMatchObject({ used: 1, reserved: 0 });
+      const renewed = heartbeat.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(heartbeat).toHaveBeenCalledTimes(renewed);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('charges a retry with the same operation id once', async () => {
     const meter = await sqlMeter(5);
     booted = await boot({ meter });

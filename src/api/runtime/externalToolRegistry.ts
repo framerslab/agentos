@@ -29,6 +29,7 @@ type ExternalToolPromptMetadata = Partial<
     | 'category'
     | 'version'
     | 'hasSideEffects'
+    | 'executionTimeoutMs'
   >
 >;
 
@@ -65,6 +66,8 @@ export type PromptAwareExternalToolRegistryEntry = {
   category?: string;
   version?: string;
   hasSideEffects?: boolean;
+  /** Execution limit in milliseconds. Zero disables the orchestrator's limit. */
+  executionTimeoutMs?: number;
 };
 
 export interface OpenAIFunctionToolSchema {
@@ -306,6 +309,7 @@ export function listPromptAwareExternalTools(
       category: entry.category,
       version: entry.version,
       hasSideEffects: entry.hasSideEffects,
+      executionTimeoutMs: entry.executionTimeoutMs,
     }));
 }
 
@@ -353,6 +357,7 @@ export function createExternalToolProxyTool(
     category: entry.category,
     version: entry.version ?? 'external-proxy',
     hasSideEffects: entry.hasSideEffects,
+    executionTimeoutMs: entry.executionTimeoutMs,
     execute: entry.execute,
   };
 }

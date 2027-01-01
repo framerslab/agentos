@@ -353,6 +353,7 @@ export function createGmiLaunchTool(o: GmiLaunchToolOptions): ITool<LaunchAgency
   return {
     id: `launch-agency-${agentScope}`,
     name: LAUNCH_AGENCY_TOOL_NAME,
+    executionTimeoutMs: 0,
     displayName: 'Launch agency',
     description: launchAgencyDescription(limits, memberForm),
     inputSchema: launchAgencyInputSchema(limits, memberForm),

@@ -134,6 +134,7 @@ export class StreamChunkEmitter {
         chunk = {
           ...baseChunk,
           finalResponseText: data.finalResponseText,
+          finishReason: data.finishReason,
           finalResponseTextPlain: data.finalResponseTextPlain,
           finalToolCalls: data.finalToolCalls,
           finalUiCommands: data.finalUiCommands,

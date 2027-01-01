@@ -52,6 +52,7 @@ export function renderPlainText(markdown: string): string {
 export type FinalResponseOutputFields = Pick<
   AgentOSFinalResponseChunk,
   | 'finalResponseText'
+  | 'finishReason'
   | 'finalResponseTextPlain'
   | 'finalToolCalls'
   | 'finalUiCommands'
@@ -76,6 +77,7 @@ export type FinalResponseOutputFields = Pick<
 export function finalResponseFieldsOf(output: GMIOutput): FinalResponseOutputFields {
   return {
     finalResponseText: output.responseText ?? null,
+    finishReason: output.finishReason,
     finalResponseTextPlain: typeof output.responseText === 'string' ? renderPlainText(output.responseText) : null,
     finalToolCalls: output.toolCalls,
     finalUiCommands: output.uiCommands,

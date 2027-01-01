@@ -5,6 +5,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { startRuntime } from '../../src/api/__tests__/helpers/runtimeLimits.js';
+import { reply } from '../../src/api/__tests__/helpers/stubProviders.js';
 import { AgentOSOrchestrator } from '../../src/api/AgentOSOrchestrator';
 import {
   AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY,
@@ -194,7 +196,8 @@ describe('AgentOSOrchestrator (API layer)', () => {
       expect(capturedGMIInput).not.toBeNull();
       expect(capturedGMIInput?.metadata).toBeDefined();
       // The fix changed 'processingOptions' to 'options' in metadata
-      expect(capturedGMIInput?.metadata?.options).toEqual(options);
+      expect(capturedGMIInput?.metadata?.options).toEqual({ ...options, abortSignal: expect.any(AbortSignal) });
+      expect(options).not.toHaveProperty('abortSignal');
     });
 
     it('includes modelSelectionOverrides from options', async () => {
@@ -238,9 +241,9 @@ describe('AgentOSOrchestrator (API layer)', () => {
       await orchestrator.orchestrateTurn(input);
       await new Promise((resolve) => setTimeout(resolve, 100));
 
-      // Should not throw, and options should be undefined in metadata
+      // With no request options, only the configured turn timer contributes an option.
       expect(capturedGMIInput).not.toBeNull();
-      expect(capturedGMIInput?.metadata?.options).toBeUndefined();
+      expect(capturedGMIInput?.metadata?.options).toEqual({ abortSignal: expect.any(AbortSignal) });
     });
 
     it('propagates userApiKeys in metadata', async () => {
@@ -963,6 +966,32 @@ describe('AgentOSOrchestrator (API layer)', () => {
       );
       const planningChunk = planningChunks[planningChunks.length - 1];
       expect(planningChunk?.updates?.turnPlanning?.adaptiveExecution?.applied).toBe(true);
+    });
+
+    it.each([
+      { scenario: 'short replies', failed: false, adaptiveExecution: {}, selection: 'discovered', failure: 'fail_closed' },
+      { scenario: 'reported failures', failed: true, adaptiveExecution: {}, selection: 'all', failure: 'fail_closed' },
+      { scenario: 'reported failures with opt-in', failed: true, adaptiveExecution: { forceFailOpenWhenDegraded: true }, selection: 'all', failure: 'fail_open' },
+    ])('applies the sixth turn policy after $scenario', async ({ failed, adaptiveExecution, selection, failure }) => {
+      const { turn } = await startRuntime(Array.from({ length: 6 }, () => reply.text('Yes.')), {
+        turnPlanning: {
+          enabled: true, defaultToolFailureMode: 'fail_closed',
+          discovery: { enabled: false, defaultToolSelectionMode: 'discovered' },
+        },
+        orchestratorConfig: { adaptiveExecution },
+      });
+      for (let i = 0; i < 5; i++) {
+        const chunks = await turn(failed ? { customFlags: { taskSuccess: false } } : {});
+        expect(chunks.find(c => c.type === 'final_response')).toMatchObject({ finalResponseText: 'Yes.' });
+        expect(chunks.find(c => c.type === 'metadata_update' && c.updates.taskOutcome)).toMatchObject({
+          updates: { taskOutcome: { status: failed ? 'failed' : 'success', score: failed ? 0 : 0.95 } },
+        });
+      }
+      const sixth = await turn();
+      expect(sixth.find(c => c.type === 'final_response')).toMatchObject({ finalResponseText: 'Yes.' });
+      expect(sixth.find(c => c.type === 'metadata_update' && c.updates.turnPlanning)).toMatchObject({
+        updates: { turnPlanning: { policy: { toolSelectionMode: selection, toolFailureMode: failure } } },
+      });
     });
 
     it('forces fail_open under degraded KPI when fail_closed was not explicitly requested', async () => {

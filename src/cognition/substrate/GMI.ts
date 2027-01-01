@@ -63,6 +63,8 @@ import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-onl
 import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, escapeCliText, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
+import { stepGap } from '../../api/runtime/stepText.js';
+import { gmiTurnFinishReason } from '../../api/runtime/gmiFinishReason.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
 import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
@@ -94,6 +96,8 @@ import { MetapromptExecutor } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { turnStepLimit } from './stepLimit';
+import { asAbortSignal, untilAborted } from '../../core/utils/untilAborted.js';
 import { FORGE_TRACE_HOOK_BOUND_MS } from '../emergent/ForgeTrace.js';
 import { turnContentText } from './turnContent';
 import { matchingUtterances } from '../memory/retrieval/recall/lexical.js';
@@ -367,13 +371,6 @@ function breaksLifetimeOrder(
     }
   }
   return false;
-}
-
-/** `value` when it is an abort signal: an object that takes abort listeners. */
-function asAbortSignal(value: unknown): AbortSignal | undefined {
-  return value && typeof value === 'object' && typeof (value as AbortSignal).addEventListener === 'function'
-    ? (value as AbortSignal)
-    : undefined;
 }
 
 /** `value` when it is a usage report as a provider gives one: an object with a numeric token count. */
@@ -699,6 +696,9 @@ export class GMI implements IGMI {
    * to the turn it continues, so it leaves this as it is.
    */
   private lastTurnInput: ChatMessage | undefined;
+
+  /** @inheritdoc */
+  public lastTurnEndedAt: number | undefined;
 
   /** The learner session the host passed (`GMIBaseConfig.learning`), when its learning option is on. */
   private learnerSession: ILearnerSession | undefined;
@@ -2635,7 +2635,9 @@ export class GMI implements IGMI {
       // break in sync with LoopController's maxIterations concept.
       // -------------------------------------------------------------------
       let safetyBreak = 0;
-      const maxToolLoopIterations = this.config.maxToolLoopIterations ?? 5;
+      const maxToolLoopIterations = turnStepLimit(this.config.maxToolLoopIterations, turnInput.metadata?.options?.maxToolCallIterations);
+      let lastStep: StepFinishedChunkPayload | undefined;
+      let lastStepCalledTools = false;
       const checkTurnReply = turnInput.metadata?.onTurnReply;
       let replyCheck: Awaited<ReturnType<NonNullable<typeof checkTurnReply>>> | undefined;
       let schemaRepairPrompt: string | undefined;
@@ -2668,6 +2670,7 @@ export class GMI implements IGMI {
       const pinnedStaticPrefixMaxTokens = strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
+        if (stop.signal.aborted) break;
         safetyBreak++;
         let augmentedContextFromRAG = turnRetrievedContext;
         const injectedLongTermMemoryContext =
@@ -2697,7 +2700,12 @@ export class GMI implements IGMI {
                   strategy: strategyMap[ragCfg.defaultRetrievalStrategy] ?? 'similarity',
                 }),
             };
-            const ragResult = await this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions);
+            // A stop ends the wait, not the retrieval, which takes no signal.
+            const ragResult = await untilAborted(
+              this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions), stop.signal,
+            ).catch((error: unknown) => {
+              throw stop.signal.aborted ? new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId }) : error;
+            });
             augmentedContextFromRAG = ragResult.augmentedContext;
             turnRetrievedContext = augmentedContextFromRAG ?? "";
             lastRagSources = ragResult.retrievedChunks;
@@ -3438,6 +3446,8 @@ export class GMI implements IGMI {
             if (!provider) {
                 throw new GMIError(`LLM Provider '${modelTargetInfo.providerId}' not found or not initialized.`, GMIErrorCode.LLM_PROVIDER_UNAVAILABLE);
             }
+            // Preparation can outlast the turn. A direct provider may send even with an aborted signal.
+            if (stop.signal.aborted) break main_processing_loop;
             attempt = provider.generateCompletionStream(modelTargetInfo.modelId, sendMessages, sendOptions);
           }
           this.addTraceEntry(ReasoningEntryType.LLM_CALL_START, `Streaming from ${modelTargetInfo.modelId}${resolution ? ` (hop ${resolution.hop})` : ''}. Tools: ${toolsForLLM.length}.`);
@@ -3503,7 +3513,6 @@ export class GMI implements IGMI {
 
               if (chunk.responseTextDelta) {
                 currentIterationTextResponse += chunk.responseTextDelta;
-                aggregatedResponseText += chunk.responseTextDelta; // Aggregate for final output
                 if (!structuredReply || structuredReply.streamDeltas) {
                   yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TEXT_DELTA, chunk.responseTextDelta, { usage: chunk.usage });
                 }
@@ -3552,7 +3561,6 @@ export class GMI implements IGMI {
               // A provider that sends no deltas: its final content is the step's text, emitted once.
               if (chunk.isFinal && !textDeltaEmitted && typeof choice?.message?.content === 'string' && choice.message.content.length > 0) {
                 currentIterationTextResponse = choice.message.content;
-                aggregatedResponseText += choice.message.content;
                 if (!structuredReply || structuredReply.streamDeltas) {
                   yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TEXT_DELTA, choice.message.content, { usage: chunk.usage });
                 }
@@ -3657,6 +3665,11 @@ export class GMI implements IGMI {
           stepCacheDiagnostics = { previousMessageId: typeof responseId === 'string' && responseId.length > 0 ? responseId : null };
         }
 
+        if (currentIterationTextResponse) {
+          if (!structuredReply) aggregatedResponseText += stepGap(aggregatedResponseText, currentIterationTextResponse);
+          aggregatedResponseText += currentIterationTextResponse;
+        }
+
         // The step boundary: the step's own text, finish reason, hop and usage.
         const stepPayload: StepFinishedChunkPayload = {
           stepIndex: safetyBreak - 1,
@@ -3679,6 +3692,8 @@ export class GMI implements IGMI {
           ...(stepMemoryContextText ? { memoryContext: stepMemoryContextText } : {}),
           ...(stepHasConfiguredFormat ? { responseFormat: stepResponseFormat } : {}),
         };
+        lastStep = stepPayload;
+        lastStepCalledTools = currentIterationToolCallRequests.length > 0;
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
           ...(stepFinishReason ? { finishReason: stepFinishReason } : {}),
           ...(stepUsage ? { usage: stepUsage } : {}),
@@ -3888,6 +3903,8 @@ export class GMI implements IGMI {
           aggregatedResponseText = replyCheck.text;
           if (currentIterationToolCallRequests.length === 0) assistantMessage.content = replyCheck.text || null;
         }
+        // A stopped turn leaves no reply for the next turn to read.
+        if (stop.signal.aborted) break main_processing_loop;
         if (currentIterationToolCallRequests.length === 0) {
           this.conversationHistoryManager.push(assistantMessage);
           turnMessages.push(assistantMessage);
@@ -4007,6 +4024,7 @@ export class GMI implements IGMI {
       const finalTurnOutput: GMIOutput = {
         isFinal: true,
         responseText: aggregatedResponseText || null,
+        finishReason: gmiTurnFinishReason(lastStep, lastStepCalledTools),
         toolCalls: aggregatedToolCalls.length > 0 ? aggregatedToolCalls : undefined,
         uiCommands: aggregatedUiCommands.length > 0 ? aggregatedUiCommands : undefined, // Assuming GMI can populate these
         usage: aggregatedUsage,
@@ -4024,14 +4042,15 @@ export class GMI implements IGMI {
       return finalTurnOutput; // Return the aggregated output
 
     } catch (error: any) {
-      // A GMIError keeps its code (an in-band provider error stays
-      // LLM_PROVIDER_ERROR); anything else is a processing error.
-      const gmiError = createGMIErrorFromError(
-        error,
-        error instanceof GMIError ? error.code : GMIErrorCode.GMI_PROCESSING_ERROR,
-        { turnId },
-        `Error in GMI turn '${turnId}'.`,
-      );
+      const reason = !committed && callerSignal?.aborted ? callerSignal.reason : undefined;
+      const gmiError = reason instanceof GMIError && reason.code === GMIErrorCode.TIMEOUT
+        ? reason
+        : createGMIErrorFromError(
+            error,
+            error instanceof GMIError ? error.code : GMIErrorCode.GMI_PROCESSING_ERROR,
+            { turnId },
+            `Error in GMI turn '${turnId}'.`,
+          );
       // A failed turn takes no sentiment result: the host may start its next turn while this stream waits at the
       // error chunk below, before the finally runs.
       if (!sentimentSettled) sentimentAbandoned = true;
@@ -4054,6 +4073,7 @@ export class GMI implements IGMI {
         ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
       };
     } finally {
+      this.lastTurnEndedAt = Date.now();
       // An analysis the turn did not wait for applies nothing once the turn ends.
       if (!sentimentSettled) sentimentAbandoned = true;
       // The turn's work is done: shutdown() stops waiting for it, and the

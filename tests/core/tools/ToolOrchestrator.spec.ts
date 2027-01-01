@@ -121,6 +121,60 @@ describe('a tool that names a capability the persona lacks', () => {
   });
 });
 
+it('allows a 31-second call with no configured timeout', async () => {
+  const executor = new ToolExecutor();
+  const execute = vi.spyOn(executor, 'executeTool');
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize(undefined, createPermissionManager(), executor, [
+    buildEchoTool({
+      execute: async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 31_000));
+        return { success: true, output: { echoed: 'hello' } };
+      },
+    }),
+  ]);
+  vi.useFakeTimers();
+  try {
+    const result = orchestrator.processToolCall(makeRequest());
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await result).toMatchObject({ isError: false, output: { echoed: 'hello' } });
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 0 }));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('stops waiting for an approval when the turn stops, and a later yes runs nothing', async () => {
+  let approve!: (decision: { approved: boolean }) => void;
+  const hitlManager = {
+    requestApproval: vi.fn(() => new Promise((resolve) => { approve = resolve; })),
+  } as unknown as HumanInteractionManager;
+  const tool = buildEchoTool({ hasSideEffects: true });
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize({ hitl: { enabled: true } }, createPermissionManager(), new ToolExecutor(), [tool], hitlManager);
+  const turn = new AbortController();
+  const result = orchestrator.processToolCall({ ...makeRequest(), signal: turn.signal });
+  await vi.waitFor(() => expect(hitlManager.requestApproval).toHaveBeenCalledTimes(1));
+  turn.abort();
+  expect(await result).toMatchObject({ isError: true, errorDetails: { code: 'STEP_ABORTED' } });
+  approve({ approved: true });
+  await Promise.resolve();
+  expect(tool.execute).not.toHaveBeenCalled();
+});
+
+it('lets a call run under a limit longer than a timer can hold', async () => {
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize({ defaultToolCallTimeoutMs: 3_000_000_000 }, createPermissionManager(), new ToolExecutor(), [
+    buildEchoTool({
+      execute: async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 20));
+        return { success: true, output: { echoed: 'hello' } };
+      },
+    }),
+  ]);
+  expect(await orchestrator.processToolCall(makeRequest())).toMatchObject({ isError: false, output: { echoed: 'hello' } });
+});
+
 describe('ToolOrchestrator', () => {
   let orchestrator: ToolOrchestrator;
   let permissionManager: IToolPermissionManager;

@@ -2683,6 +2683,8 @@ export class EmergentCapabilityEngine {
       category: 'emergent',
       emergentMode: tool.implementation.mode,
       forgedBy: tool.createdBy,
+      // A sandbox ends its own code (`sandboxTimeoutMs`), and each step of a composition is a call with a limit.
+      executionTimeoutMs: 0,
       ...(tool.implementation.mode === 'compose'
         ? { stepTools: [...new Set(tool.implementation.steps.map((step) => step.tool))] }
         : {}),

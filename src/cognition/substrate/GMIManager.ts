@@ -5,7 +5,7 @@
  */
 
 import { uuidv4 } from '../../core/utils/uuid';
-import { IGMI, GMIBaseConfig, ReasoningEntryType } from './IGMI';
+import { IGMI, GMIBaseConfig, GMIPrimeState, ReasoningEntryType } from './IGMI';
 import { GMI } from './GMI';
 import { IPersonaDefinition } from './personas/IPersonaDefinition';
 import { 
@@ -38,6 +38,7 @@ import type { PersonaEvolutionRule } from '../../orchestration/workflows/Workflo
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import { feedbackTraceMessage, normalizeUserFeedback } from './userFeedback';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { stepLimitOrUnset } from './stepLimit';
 import { normalizeHexacoTraits } from './personas/hexaco';
 import { copyPersonaToolIds, normalizePersonaDefinition } from './personas/personaNormalization';
 import { traitOverlayPatch } from './personas/personalityPrompt';
@@ -99,12 +100,20 @@ export class GMIManagerError extends GMIError {
   }
 }
 
+/** How long the idle cleanup passes over a running turn. A tool that never answers would keep its session for good. */
+const RUNNING_TURN_KEPT_MS = 24 * 3_600_000;
+
 /**
  * Configuration options for the GMIManager.
  */
 export interface GMIManagerConfig {
   personaLoaderConfig: PersonaLoaderConfig;
   defaultGMIInactivityCleanupMinutes?: number;
+  /**
+   * Maximum model steps per session turn. In `AgentOS`, `orchestratorConfig.maxToolCallIterations` comes before it. A
+   * value that is not a whole number of 1 or more counts as unset, which is five.
+   */
+  maxToolLoopIterations?: number;
   defaultWorkingMemoryType?: 'in_memory' | string;
   defaultGMIBaseConfigDefaults?: Partial<Pick<GMIBaseConfig, 'defaultLlmProviderId' | 'defaultLlmModelId' | 'customSettings' | 'defaultReasoningTraceMaxEntries' | 'defaultReasoningTraceMaxMessageLength'>>;
   /** Strict validation enforcement configuration (optional, defaults to permissive). */
@@ -198,14 +207,16 @@ export interface AgencySeatSpec {
  * Manages the lifecycle of Generalized Mind Instances (GMIs).
  */
 export class GMIManager {
-  private config!: Required<Omit<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>> &
-    Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>;
+  private config!: Required<Omit<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig' | 'maxToolLoopIterations'>> &
+    Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig' | 'maxToolLoopIterations'>;
   private personaLoader: IPersonaLoader;
   private allPersonaDefinitions: Map<string, IPersonaDefinition>;
   private readonly loadedToolIds = new Map<string, readonly string[] | undefined>();
   private allPersonaRecords: Map<string, LoadedPersonaRecord>;
   public activeGMIs: Map<string, IGMI>;
   public gmiSessionMap: Map<string, string>;
+  /** Time of the last acquisition for each session. Seats are released by their owner. */
+  private readonly lastAcquiredAt = new Map<string, number>();
   private readonly personaOverlayManager: PersonaOverlayManager;
   private readonly agencySeatOverlays: Map<string, PersonaStateOverlay>;
 
@@ -264,6 +275,7 @@ export class GMIManager {
     this.config = {
       personaLoaderConfig: config.personaLoaderConfig,
       defaultGMIInactivityCleanupMinutes: config.defaultGMIInactivityCleanupMinutes ?? 60,
+      maxToolLoopIterations: stepLimitOrUnset(config.maxToolLoopIterations),
       defaultWorkingMemoryType: config.defaultWorkingMemoryType ?? 'in_memory',
       defaultGMIBaseConfigDefaults: config.defaultGMIBaseConfigDefaults,
       personaValidationStrict: config.personaValidationStrict,
@@ -779,6 +791,7 @@ export class GMIManager {
       defaultReasoningTraceMaxEntries: this.config.defaultGMIBaseConfigDefaults?.defaultReasoningTraceMaxEntries,
       defaultReasoningTraceMaxMessageLength: this.config.defaultGMIBaseConfigDefaults?.defaultReasoningTraceMaxMessageLength,
       customSettings: persona.customFields,
+      maxToolLoopIterations: this.config.maxToolLoopIterations,
       // A GMI waits as long for the turns its shutdown stops as the manager waits for the GMI.
       shutdownTimeoutMs: this.config.shutdownTimeoutMs,
       ...(await this.assembleLearning(persona, runtimeContext, learningSource, cognitiveMemory)),
@@ -972,6 +985,7 @@ export class GMIManager {
     let currentConversationContext: ConversationContext;
 
     if (gmi && gmiInstanceId) {
+      this.lastAcquiredAt.set(sessionId, Date.now());
       console.log(`GMIManager (ID: ${this.managerId}): Reusing GMI instance ${gmiInstanceId} for session ${sessionId}.`);
       currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
         conversationIdInput || sessionId,
@@ -1040,6 +1054,7 @@ export class GMIManager {
 
       this.activeGMIs.set(newGmiInstanceId, gmi);
       this.gmiSessionMap.set(sessionId, newGmiInstanceId);
+      this.lastAcquiredAt.set(sessionId, Date.now());
       this.gmiUsers.set(gmi, userId);
 
       try {
@@ -1052,7 +1067,7 @@ export class GMIManager {
       } catch (error) {
         // Another user's turn opened the conversation first: this GMI must not hold the session it was built for.
         if (error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED) {
-          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.gmiSessionMap.delete(sessionId);
+          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.removeSessionBinding(sessionId);
           this.activeGMIs.delete(newGmiInstanceId);
           await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
         }
@@ -1166,7 +1181,9 @@ export class GMIManager {
 
   /** A step owns its GMI until release. It never opens a chat or claims its session in storage. */
   public createWorkflowSeat(userId: string, seatSessionId: string, personaId: string, agency: GMIAgencyContextOptions) {
-    return this.createSeat({ userId, seatSessionId, persona: { personaId }, toolView: (base) => base }, agency);
+    return this.createSeat({
+      userId, seatSessionId, persona: { personaId }, toolView: (base) => base, maxToolLoopIterations: this.config.maxToolLoopIterations,
+    }, agency);
   }
 
   /** Tracks both kinds of seat through initialization so shutdown waits for their builds. */
@@ -1322,6 +1339,11 @@ export class GMIManager {
     return deactivation;
   }
 
+  private removeSessionBinding(sessionId: string): void {
+    this.gmiSessionMap.delete(sessionId);
+    this.lastAcquiredAt.delete(sessionId);
+  }
+
   /** The work of {@link GMIManager.deactivateSession}, run once at a time for a session. */
   private async shutDownSessionGMI(sessionId: string): Promise<boolean> {
     const gmiInstanceId = this.gmiSessionMap.get(sessionId);
@@ -1337,13 +1359,13 @@ export class GMIManager {
         await this.shutDownGMI(gmi, gmiInstanceId, sessionId);
       } finally {
         this.activeGMIs.delete(gmiInstanceId);
-        this.gmiSessionMap.delete(sessionId);
+        this.removeSessionBinding(sessionId);
         console.log(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} (session ${sessionId}) maps removed.`);
       }
       return true;
     } else {
       console.warn(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} for session ${sessionId} was in session map but not active map. Cleaning map.`);
-      this.gmiSessionMap.delete(sessionId);
+      this.removeSessionBinding(sessionId);
       return false;
     }
   }
@@ -1437,30 +1459,16 @@ export class GMIManager {
 
       const gmi = this.activeGMIs.get(gmiInstanceId);
       if (!gmi) {
-        this.gmiSessionMap.delete(sessionId);
+        this.removeSessionBinding(sessionId);
         continue;
       }
 
       try {
-        const contextsSummary = await this.conversationManager.listContextsForSession(sessionId);
-        let lastActivityOverall = 0;
-
-        if (contextsSummary.length > 0) {
-          for (const ctxSummary of contextsSummary) {
-            if (!ctxSummary.sessionId) {
-              continue;
-            }
-            const lastActiveTimestamp = await this.conversationManager.getLastActiveTimeForConversation(ctxSummary.sessionId);
-            if (lastActiveTimestamp && lastActiveTimestamp > lastActivityOverall) {
-              lastActivityOverall = lastActiveTimestamp;
-            }
-          }
-        } else {
-          lastActivityOverall = gmi.creationTimestamp.getTime();
-        }
-        
-        if (lastActivityOverall > 0 && (now - lastActivityOverall > thresholdMs)) {
-          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastActivityOverall).toISOString()}. Deactivating.`);
+        const state = gmi.getCurrentState();
+        const running = state === GMIPrimeState.PROCESSING || state === GMIPrimeState.AWAITING_TOOL_RESULT;
+        const lastUsed = Math.max(this.lastAcquiredAt.get(sessionId) ?? now, gmi.lastTurnEndedAt ?? 0);
+        if (now - lastUsed > (running ? Math.max(thresholdMs, RUNNING_TURN_KEPT_MS) : thresholdMs)) {
+          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastUsed).toISOString()}. Deactivating.`);
           await this.deactivateGMIForSession(sessionId);
           cleanedUpCount++;
         }
@@ -1502,6 +1510,7 @@ export class GMIManager {
 
     this.activeGMIs.clear();
     this.gmiSessionMap.clear();
+    this.lastAcquiredAt.clear();
     this.agencySeatSessions.clear();
     this.allPersonaDefinitions.clear();
     this.loadedToolIds.clear();

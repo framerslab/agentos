@@ -41,6 +41,7 @@ import { ToolOrchestratorConfig } from '../config/ToolOrchestratorConfig';
 import { ToolCallResult, UserContext } from '../../cognition/substrate/IGMI';
 import type { GMIToolCallRefusal } from '../../cognition/substrate/IGMI';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../utils/errors.js';
+import { untilAborted } from '../utils/untilAborted.js';
 import type {
   ActionSeverity,
   IHumanInteractionManager,
@@ -149,7 +150,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
    */
   private static readonly DEFAULT_CONFIG: Required<ToolOrchestratorConfig> = {
     orchestratorId: '',
-    defaultToolCallTimeoutMs: 30000,
+    defaultToolCallTimeoutMs: 0,
     maxConcurrentToolCalls: 10,
     // tool arguments and outputs reach the console in development only; a host turns it on elsewhere by name
     logToolCalls: typeof process !== 'undefined' && process.env?.NODE_ENV === 'development',
@@ -1001,7 +1002,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
 
     // A call whose stop has already come (the next call of a turn that stopped, a step its composed call or workflow
     // reached after the stop) is refused here, after its checks and before its approval, so no one is asked about a
-    // call that cannot run; a stop that comes while the approval is pending refuses the call after it, below.
+    // call that cannot run; a stop that comes while the approval is pending ends the wait and refuses the call, below.
     if (signal?.aborted) {
       return ended(stopped(), 'orchestrator_refused');
     }
@@ -1105,7 +1106,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
         }
 
         try {
-          const decision = await this.hitlManager.requestApproval(pending);
+          const asked = this.hitlManager.requestApproval(pending);
+          const decision = await (signal ? untilAborted(asked, signal) : asked);
           const approved = decision?.approved;
           if (typeof approved !== 'boolean') {
             throw new Error('the approval manager returned a malformed decision: approved must be a boolean');
@@ -1133,6 +1135,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
             );
           }
         } catch (hitlError: any) {
+          // The turn stopped while the approval was pending. A yes that comes later runs nothing.
+          if (signal?.aborted) return ended(stopped(), 'orchestrator_refused');
           const errorMsg = `Approval request failed: ${hitlError?.message ?? String(hitlError)}`;
           console.warn(`${logPrefix} ${quietForge ? 'Approval request failed.' : errorMsg}`);
           return ended(
@@ -1189,7 +1193,12 @@ export class ToolOrchestrator implements IToolOrchestrator {
     try {
       // the executor's console lines follow this orchestrator's setting for this call (another orchestrator may share the executor)
       // The permission manager allowed this call above, capabilities included, so the executor does not ask again.
-      const executorRequest: ToolExecutionRequestDetails = { ...requestDetails, logToolCalls: this.config.logToolCalls === true, permissionChecked: true };
+      const executorRequest: ToolExecutionRequestDetails = {
+        ...requestDetails,
+        logToolCalls: this.config.logToolCalls === true,
+        timeoutMs: this.config.defaultToolCallTimeoutMs,
+        permissionChecked: true,
+      };
       // An own forge call runs in its record's scope, so forge_tool takes the record this call started with. The
       // executor is still entered synchronously: forgeCallScope.run calls its function at once.
       coreExecutorResult = await (forgeRecord
@@ -1250,6 +1259,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
             message:
               coreExecutorResult.error ||
               `Tool '${toolName}' reported failure without a specific error message.`,
+            ...(coreExecutorResult.details?.code === GMIErrorCode.TIMEOUT ? { code: GMIErrorCode.TIMEOUT } : {}),
             details: coreExecutorResult.details,
           }
         : undefined,

@@ -72,6 +72,25 @@ describe('executeRollingSummaryPhase', () => {
     vi.clearAllMocks();
   });
 
+  it('hands the turn\'s stop to the model call, and makes none once the turn has stopped', async () => {
+    const stop = new AbortController();
+    const modelProviderManager = createMockModelProviderManager();
+    const { generateCompletion } = modelProviderManager.getProvider();
+    (maybeCompactConversationMessages as any).mockImplementation(async ({ llmCaller }: any) => {
+      await llmCaller({ modelId: 'gpt-4o-mini', messages: [], options: { maxTokens: 10 } });
+      return { didCompact: false };
+    });
+    const input = makeBaseInput({ modelProviderManager, signal: stop.signal });
+    await executeRollingSummaryPhase(input);
+    expect(generateCompletion).toHaveBeenCalledWith('gpt-4o-mini', [], { maxTokens: 10, abortSignal: stop.signal });
+
+    stop.abort();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect((await executeRollingSummaryPhase(input)).result).toBeNull();
+    expect(generateCompletion).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
   it('returns disabled result when no compaction config is provided', async () => {
     const result = await executeRollingSummaryPhase(
       makeBaseInput({ rollingSummaryCompactionConfig: null }),

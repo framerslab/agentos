@@ -152,6 +152,12 @@ export const APPLICATION_NOTE_INPUT_FIELD = 'applicationNote' as const;
  */
 export interface ProcessingOptions {
   streamUICommands?: boolean;
+  /**
+   * Stops this turn before it commits. The model call is aborted, no further step starts and the
+   * stream ends with one error chunk. A tool already running may finish.
+   */
+  abortSignal?: AbortSignal;
+  /** A positive whole number can lower the host's step limit for this turn. */
   maxToolCallIterations?: number;
   /** The model for this turn's model calls, over the persona's `defaultModelId` and the config's default model. */
   preferredModelId?: string;

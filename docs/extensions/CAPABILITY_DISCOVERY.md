@@ -334,6 +334,15 @@ AgentOS also emits `taskOutcome` in metadata updates at the end of each turn:
 - `score`: normalized score in `[0, 1]`
 - `source`: `heuristic` or `request_override`
 
+Without a request override, the runtime scores the first matching row. A reply of any length counts if it contains more than whitespace.
+
+| Turn result | Status | Score | Score on fallback |
+|---|---|---:|---:|
+| Error, or step limit reached on a tool request with no reply text | `failed` | 0 | 0 |
+| Reply with text | `success` | 0.95 | 0.85 |
+| Tool calls without reply text | `partial` | 0.6 | 0.5 |
+| No reply text or tool calls | `failed` | 0.1 | 0.1 |
+
 When task outcome telemetry is enabled (default), AgentOS also emits `taskOutcomeKpi`
 as a rolling stream payload (windowed success stats):
 
@@ -342,10 +351,12 @@ as a rolling stream payload (windowed success stats):
 - `successRate`
 - `averageScore` / `weightedSuccessRate`
 
+A turn the host stopped through `options.abortSignal` is left out of the window, and its `taskOutcomeKpi` is `null`.
+
 `taskOutcome` can be overridden per request via `options.customFlags`:
 
 - `taskOutcome`: `success` | `partial` | `failed` | numeric `0..1`
-- `taskSuccess`: boolean
+- `taskSuccess` accepts a boolean when neither `taskOutcome` nor `task_outcome` is set.
 
 Task outcome telemetry can be configured under `orchestratorConfig.taskOutcomeTelemetry`:
 
@@ -391,12 +402,13 @@ Adaptive recovery can be configured under `orchestratorConfig.adaptiveExecution`
 - `minSamples` (default `5`)
 - `minWeightedSuccessRate` (default `0.7`)
 - `forceAllToolsWhenDegraded` (default `true`)
-- `forceFailOpenWhenDegraded` (default `true`)
+- `forceFailOpenWhenDegraded` (default `false`)
 
-When enabled, if rolling task KPI degrades below threshold, AgentOS can automatically
-switch turn policy from `toolSelectionMode=discovered` to `toolSelectionMode=all` to
-recover task success rate. It can also force `toolFailureMode=fail_open` unless the
-request explicitly pinned `toolFailureMode=fail_closed` via `options.customFlags`.
+By default, after at least five turns, an average score below 0.7 switches
+`toolSelectionMode` from `discovered` to `all`. The runtime keeps `fail_closed` unless
+the host sets `forceFailOpenWhenDegraded: true`. Even then, an explicit
+`options.customFlags.toolFailureMode` of `fail_closed` takes precedence.
+Saved windows keep their scores until new turns replace them.
 
 ---
 

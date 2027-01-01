@@ -191,6 +191,11 @@ export class ForgeToolMetaTool implements ITool<ForgeToolInput, ForgeResult> {
 
   /** @inheritdoc */
   readonly name = 'forge_tool';
+  /**
+   * No limit of the host's: a forge that was cut could still register its tool after the model read that it failed. The
+   * sandbox has a limit of its own (`sandboxTimeoutMs`), and the judge's call the provider's.
+   */
+  readonly executionTimeoutMs = 0;
 
   /** @inheritdoc */
   readonly displayName = 'Forge Tool';

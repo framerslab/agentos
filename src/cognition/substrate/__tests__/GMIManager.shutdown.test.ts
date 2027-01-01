@@ -6,7 +6,10 @@
  * drive a real GMIManager and real GMIs (persona loading, session creation)
  * with only the cognitive memory manager replaced by a recorder.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
+import { startRuntime } from '../../../api/__tests__/helpers/runtimeLimits.js';
+import { reply } from '../../../api/__tests__/helpers/stubProviders.js';
 import { GMI } from '../GMI';
 import { GMIManager } from '../GMIManager';
 import {
@@ -131,7 +134,6 @@ async function createHarness(options: HarnessOptions = {}) {
   };
   const conversationManager = {
     getOrCreateConversationContext: async () => new ConversationContext('conv-1'), assertConversationAccess: async () => undefined, assertSessionOwner: async () => undefined, claimSession: async () => undefined,
-    // No stored contexts, so the idle cleanup reads each GMI's creation time.
     listContextsForSession: async () => [],
   } as unknown as ConversationManager;
   const promptEngine = {
@@ -430,6 +432,103 @@ describe('GMIManager.shutdown', () => {
     expect(memoryShutdown).toHaveBeenCalledTimes(2);
     expect(manager.activeGMIs.size).toBe(0);
     expect(manager.gmiSessionMap.size).toBe(0);
+  });
+});
+
+describe('GMIManager idle cleanup', () => {
+  const minute = 60_000;
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('keeps a recently reused session with a separate conversation and closes an idle one', async () => {
+    const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3', 'sqljs'], quiet: true });
+    onTestFinished(async () => { await db.close(); });
+    const { runtime } = await startRuntime([reply.text('First.'), reply.text('Second.'), reply.text('Again.')], {
+      storageAdapter: db,
+      conversationManagerConfig: { persistenceEnabled: true },
+      orchestratorConfig: { enableConversationalPersistence: true },
+    });
+    async function send(sessionId: string, conversationId: string) {
+      const replies: string[] = [];
+      for await (const chunk of runtime.processRequest({
+        userId: 'user', sessionId, conversationId, selectedPersonaId: 'assistant', textInput: 'Check.',
+      })) {
+        if (chunk.type === 'final_response' && chunk.finalResponseText) replies.push(chunk.finalResponseText);
+      }
+      return replies;
+    }
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const manager = runtime.getGMIManager();
+    expect(await send('active', 'c-2')).toEqual(['First.']);
+    expect(await send('idle', 'c-3')).toEqual(['Second.']);
+    const [active, idle] = manager.activeGMIs.values();
+    vi.setSystemTime(Date.now() + 119 * minute);
+    expect(await send('active', 'c-2')).toEqual(['Again.']);
+    vi.setSystemTime(Date.now() + minute);
+
+    expect(await manager.cleanupInactiveGMIs(60)).toBe(1);
+    expect(manager.gmiSessionMap.get('active')).toBe(active.gmiId);
+    expect(active.getCurrentState()).toBe(GMIPrimeState.READY);
+    expect(manager.gmiSessionMap.has('idle')).toBe(false);
+    expect(idle.getCurrentState()).toBe(GMIPrimeState.SHUTDOWN);
+  });
+
+  it.each([GMIPrimeState.PROCESSING, GMIPrimeState.AWAITING_TOOL_RESULT])('closes a session whose turn has been %s for more than a day', async state => {
+    const { manager, gmis } = await createHarness();
+    vi.spyOn(gmis[0], 'getCurrentState').mockReturnValue(state);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 23 * 60 * minute);
+    expect(await manager.cleanupInactiveGMIs(60)).toBe(1);
+    expect([...manager.gmiSessionMap.keys()]).toEqual(['session-1']);
+    vi.setSystemTime(Date.now() + 2 * 60 * minute);
+    expect(await manager.cleanupInactiveGMIs(60)).toBe(1);
+    expect(manager.gmiSessionMap.size).toBe(0);
+  });
+
+  it('counts idle time from the end of a long turn', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const { model, turn, runtime } = await startRuntime([reply.hold([], held, reply.text('Done.'))], {});
+    const waiting = new Promise<void>(resolve => { model.onModelCall = resolve; });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const pending = turn();
+    await waiting;
+    vi.setSystemTime(Date.now() + 120 * minute);
+    release();
+    await pending;
+    vi.setSystemTime(Date.now() + 59 * minute);
+    expect(await runtime.getGMIManager().cleanupInactiveGMIs(60)).toBe(0);
+    vi.setSystemTime(Date.now() + 2 * minute);
+    expect(await runtime.getGMIManager().cleanupInactiveGMIs(60)).toBe(1);
+  });
+
+  it.each(['model', 'tool'])('leaves a turn waiting for its %s past the threshold', async waitingFor => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    const { model, turn, runtime } = await startRuntime(
+      waitingFor === 'model'
+        ? [reply.hold([], held, reply.text('Done.'))]
+        : [reply.tools([{ id: 'wait-1', name: 'wait', args: {} }]), reply.text('Done.')],
+      { tools: { wait: { description: 'Wait.', execute: async () => { started(); await held; return 'Ready.'; } } } },
+    );
+    if (waitingFor === 'model') model.onModelCall = started;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const pending = turn();
+    await waiting;
+    const manager = runtime.getGMIManager();
+    vi.setSystemTime(Date.now() + 120 * minute);
+    try {
+      expect(await manager.cleanupInactiveGMIs(60)).toBe(0);
+      expect(manager.gmiSessionMap.has('session')).toBe(true);
+    } finally {
+      release();
+    }
+    expect((await pending).find(c => c.type === 'final_response')).toMatchObject({ finalResponseText: 'Done.' });
   });
 });
 

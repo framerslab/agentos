@@ -251,6 +251,7 @@ export class TurnExecutionPipeline {
    *
    * @param agentOSStreamId - The stream ID allocated for this turn.
    * @param input - The AgentOS-level input for this turn.
+   * @param signal - The turn's stop, which aborts a model call of the preparation.
    * @returns A {@link PreparedTurnContext} containing everything the
    *   orchestrator needs to drive the GMI streaming loop.
    * @throws {GMIError} If validation fails, GMI acquisition fails, or
@@ -260,6 +261,7 @@ export class TurnExecutionPipeline {
     agentOSStreamId: StreamId,
     input: AgentOSInput,
     onPersonaRefresh?: () => void,
+    signal?: AbortSignal,
   ): Promise<PreparedTurnContext> {
     // -------------------------------------------------------------------
     // Phase 1: Validate input
@@ -546,6 +548,7 @@ export class TurnExecutionPipeline {
       rollingSummarySystemPrompt: this.config.rollingSummarySystemPrompt,
       rollingSummaryStateKey: this.config.rollingSummaryStateKey,
       modelProviderManager: this.dependencies.modelProviderManager,
+      signal,
     });
     const {
       result: rollingSummaryResult,
