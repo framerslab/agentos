@@ -58,7 +58,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'OpenAIProviderError', 'OpenRouterProviderError', 'PageRowChangedError', 'PromptEngineError', 'ProvenanceViolationError', 'ProviderError',
   'ProviderInitializationError', 'QuickJSUnavailableError', 'ReadRouterBudgetExceededError',
   'ReadRouterDispatcherMissingError', 'ReadRouterUnknownIntentError', 'ReaderRouterUnknownCategoryError',
-  'ReaderRouterUnknownPresetError', 'RecallOptionError', 'ReferenceHttpError', 'RelationshipConcurrencyError', 'RequestyProviderError',
+  'ReaderRouterUnknownPresetError', 'RecallOptionError', 'ReferenceHttpError', 'RelationshipConcurrencyError', 'RequestLimitError', 'RequestyProviderError',
   'SandboxError', 'ScannedDocumentError', 'SealedSecretError', 'SegmentationModeNotSupportedError',
   'SegmentationProviderError', 'SkillExportRefusedError', 'SoulLoadError', 'SpendMeterUnavailableError',
   'SpeechRequestError', 'StepExpiredError', 'StreamError', 'StreamGuardBlockedError', 'StructuredOutputError', 'StructuredReplyConfigError',
