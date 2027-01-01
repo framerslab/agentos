@@ -8,6 +8,7 @@
  * compiler uses a single implementation. This avoids subtle divergence in how
  * configs are merged or how HITL gates are evaluated across the sequential,
  * parallel, debate, review-loop, hierarchical, graph and panel strategies.
+ * The functions in seat.ts use these helpers to run and record each seat.
  *
  * @see {@link compileStrategy} -- the dispatcher that selects and invokes strategy compilers.
  */
@@ -186,6 +187,17 @@ export function accumulateExtraUsage(
   }
 }
 
+/** Add a call's token counts and any cost or cache usage it reports. @internal */
+export function addUsage(
+  total: AgentCallRecord['usage'],
+  call: Partial<AgentCallRecord['usage']> | undefined,
+): void {
+  total.promptTokens += call?.promptTokens ?? 0;
+  total.completionTokens += call?.completionTokens ?? 0;
+  total.totalTokens += call?.totalTokens ?? 0;
+  accumulateExtraUsage(total, call);
+}
+
 /**
  * Back-compat alias for {@link accumulateExtraUsage}.
  *
@@ -286,6 +298,28 @@ export function callRecordExtras(
  */
 export function ownAgentInternals(mask: ((error: unknown) => unknown) | undefined): Partial<SeatInternals> {
   return mask ? { __strictCredentials: true, __maskError: mask } : {};
+}
+
+/**
+ * Build a manager or synthesizer with the agency's routing and mask.
+ * Only the tools supplied for this call belong to the agent.
+ * @internal
+ */
+export function ownAgent(
+  agencyConfig: AgencyOptions,
+  mask: ((error: unknown) => unknown) | undefined,
+  own: Partial<BaseAgentConfig>,
+): Agent {
+  const { model, provider, apiKey, baseUrl, router, policyTier, hostPolicy, routerParams } = agencyConfig;
+  return createAgent({
+    model, provider, apiKey, baseUrl,
+    ...(router !== undefined ? { router } : {}),
+    ...(policyTier !== undefined ? { policyTier } : {}),
+    ...(hostPolicy !== undefined ? { hostPolicy } : {}),
+    ...(routerParams !== undefined ? { routerParams } : {}),
+    ...own,
+    ...ownAgentInternals(mask),
+  });
 }
 
 /**

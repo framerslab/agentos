@@ -20,14 +20,12 @@
  * ## Tool-based delegation
  *
  * Each sub-agent becomes a tool with a JSON Schema parameter (`task: string`).
- * The tool's `execute` function invokes the sub-agent's `generate()` and
- * returns the result text. This leverages the LLM's native tool-calling
- * capability for delegation, avoiding custom routing logic.
+ * The tool's `execute` function calls {@link runSeat} and returns the
+ * delegate's answer to the manager.
  *
  * @see {@link compileStrategy} -- the dispatcher that selects this compiler.
  * @see {@link compileAdaptiveWrapper} -- wraps other strategies with a hierarchical manager.
  */
-import { agent as createAgent } from '../agent.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
 import { ownValue, setOwn } from '../../../core/utils/propertyPath.js';
 import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
@@ -40,40 +38,10 @@ import type {
 } from '../types.js';
 import type { ToolDefinitionMap } from '../toolAdapter.js';
 import { AgencyConfigError } from '../types.js';
-import {
-  isAgent,
-  seatMetadataOf,
-  resolveAgent,
-  checkBeforeAgentInput,
-  checkBeforeEmergentSpawn,
-  accumulateExtraUsage,
-  buildAgentCallUsage,
-  callRecordExtras,
-  ownAgentInternals,
-  nestedRunUnanswered,
-} from './shared.js';
+import { newLedger, runSeat, wholeStream } from './seat.js';
+import { addUsage, checkBeforeEmergentSpawn, isAgent, ownAgent, ownAgentInternals, seatMetadataOf } from './shared.js';
 import { isCallMask } from '../pool/redact.js';
 import { agencyProviderOf, resolveSeatCredentials } from '../pool/resolve.js';
-
-type StrategyTotalUsage = {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
-
-type ResultUsageSnapshot = {
-  promptTokens?: number;
-  completionTokens?: number;
-  totalTokens?: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
 
 /**
  * Extracts a human-readable description from an agent config or instance.
@@ -154,7 +122,7 @@ export interface HierarchicalToolBundle {
   /** Per-sub-agent call records for the result envelope. */
   agentCalls: AgentCallRecord[];
   /** Accumulated usage across every sub-agent (manager usage merged later). */
-  subAgentUsage: StrategyTotalUsage;
+  subAgentUsage: AgentCallRecord['usage'];
   /** Live roster — initial agents plus any spawned specialists. */
   roster: Record<string, BaseAgentConfig | Agent>;
   /** Single-field object (counter ref) so spawn_specialist can mutate it. */
@@ -215,12 +183,8 @@ export function buildHierarchicalTools(
   const internals = ownAgentInternals(mask);
   const roster: Record<string, BaseAgentConfig | Agent> = { ...initialRoster };
   const tools: ToolDefinitionMap = {};
-  const agentCalls: AgentCallRecord[] = [];
-  const subAgentUsage: StrategyTotalUsage = {
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-  };
+  const ledger = newLedger();
+  const { agentCalls, usage: subAgentUsage } = ledger;
   const spawnedCount = { value: 0 };
 
   // Builds a delegate_to_<name> tool whose closure captures the current
@@ -239,65 +203,21 @@ export function buildHierarchicalTools(
         required: ['task' as const],
       },
       execute: async (args: { task: string }) => {
-        // The task carries the approver's instructions, if any, and the
-        // post-approval check read it, instructions included.
-        const gate = await checkBeforeAgentInput(name, args.task, agentCalls, agencyConfig);
-        if (gate.decision && !gate.decision.approved) {
+        const seat = await runSeat(ledger, agencyConfig, {
+          name,
+          agent: isAgent(agentOrConfig) ? agentOrConfig : { ...agentOrConfig, ...internals },
+          input: args.task,
+          opts,
+          maskText: answer,
+          maskError: mask,
+        });
+        if (seat.status === 'refused') {
           return refusal(`Agent "${name}" execution was rejected by HITL.`);
         }
-
-        // A roster config is seated already; a specialist the forge built is
-        // given the call's strict rule and mask here.
-        const a = resolveAgent(isAgent(agentOrConfig) ? agentOrConfig : { ...agentOrConfig, ...internals }, agencyConfig);
-
-        const effectiveTask = gate.input;
-
-        const start = Date.now();
-        let result: Record<string, unknown>;
-        try {
-          result = (await a.generate(effectiveTask, opts)) as Record<string, unknown>;
-        } catch (err) {
-          // A delegate's error becomes a tool result the manager's provider
-          // reads: masked for every delegate, a roster config (already masked
-          // by agent()), a pre-built agent and a spawned specialist.
-          throw mask ? mask(err) : err;
-        }
-        const durationMs = Date.now() - start;
-        // A nested agency that no seat of its own answered gave no answer, as a
-        // rejected delegate gives none: the manager is told so, and no record
-        // is kept.
-        if (nestedRunUnanswered(result)) {
+        if (seat.status === 'unanswered') {
           return refusal(`Agent "${name}" gave no answer: no seat of its own answered.`);
         }
-
-        // The answer the manager's provider is sent, and the call record keeps.
-        const resultText = answer((result.text as string) ?? '');
-        const resultUsage = (result.usage as ResultUsageSnapshot) ?? {};
-        const resultToolCalls =
-          (result.toolCalls as Array<{
-            name: string;
-            args: unknown;
-            result?: unknown;
-            error?: string;
-          }>) ?? [];
-
-        // The record holds the task as the delegate was sent it, the approver's instructions included.
-        agentCalls.push({
-          agent: name,
-          input: effectiveTask,
-          output: resultText,
-          toolCalls: resultToolCalls,
-          usage: buildAgentCallUsage(resultUsage),
-          durationMs,
-          ...callRecordExtras(result),
-        });
-
-        subAgentUsage.promptTokens += resultUsage.promptTokens ?? 0;
-        subAgentUsage.completionTokens += resultUsage.completionTokens ?? 0;
-        subAgentUsage.totalTokens += resultUsage.totalTokens ?? 0;
-        accumulateExtraUsage(subAgentUsage, resultUsage);
-
-        return { success: true, output: resultText };
+        return { success: true, output: seat.text };
       },
     };
   }
@@ -371,7 +291,7 @@ export function buildHierarchicalTools(
           args.role,
           args.instructions,
           args.justification,
-          agentCalls,
+          [...agentCalls],
           agencyConfig,
         );
         if (hitlDecision && !hitlDecision.approved) {
@@ -574,21 +494,13 @@ export function compileHierarchical(
             }
           : undefined;
 
-      const manager = createAgent({
-        model: agencyConfig.model,
-        provider: agencyConfig.provider,
-        apiKey: agencyConfig.apiKey,
-        baseUrl: agencyConfig.baseUrl,
-        ...(agencyConfig.router !== undefined ? { router: agencyConfig.router } : {}),
-        ...(agencyConfig.policyTier !== undefined ? { policyTier: agencyConfig.policyTier } : {}),
-        ...(agencyConfig.hostPolicy !== undefined ? { hostPolicy: agencyConfig.hostPolicy } : {}),
+      const manager = ownAgent(agencyConfig, mask, {
         ...(managerRouterParams !== undefined ? { routerParams: managerRouterParams } : {}),
         instructions: managerInstructions,
         tools: mergedTools ? agentTools : undefined,
         // Higher maxSteps than default because the manager needs room to
         // call multiple delegation tools before synthesizing.
         maxSteps: agencyConfig.maxSteps ?? 10,
-        ...ownAgentInternals(mask),
       });
 
       const callRouterParams = (opts as { routerParams?: AgencyOptions['routerParams'] } | undefined)?.routerParams;
@@ -607,43 +519,14 @@ export function compileHierarchical(
         };
       }
 
-      const result = (await manager.generate(prompt, managerGenerateOpts)) as unknown as Record<string, unknown>;
-
-      // Merge manager usage with the accumulated sub-agent usage so the
-      // returned `usage` reflects the entire run (manager + delegates).
-      const managerUsage = (result.usage as ResultUsageSnapshot) ?? {};
-      const totalUsage: StrategyTotalUsage = {
-        promptTokens: (managerUsage.promptTokens ?? 0) + subAgentUsage.promptTokens,
-        completionTokens: (managerUsage.completionTokens ?? 0) + subAgentUsage.completionTokens,
-        totalTokens: (managerUsage.totalTokens ?? 0) + subAgentUsage.totalTokens,
-      };
-      accumulateExtraUsage(totalUsage, managerUsage);
-      accumulateExtraUsage(totalUsage, subAgentUsage);
-
-      return { ...result, agentCalls, usage: totalUsage };
+      const own = newLedger();
+      const seat = await runSeat(own, agencyConfig, { agent: manager, input: prompt, opts: managerGenerateOpts });
+      addUsage(own.usage, subAgentUsage);
+      return { ...seat.result, agentCalls, usage: own.usage };
     },
 
     stream(prompt, opts) {
-      /**
-       * For v1: streaming delegates to execute() and wraps the resolved text
-       * as a single-chunk async iterable. A future version will stream the
-       * manager's output in real-time.
-       */
-      const resultPromise = this.execute(prompt, opts) as Promise<Record<string, unknown>>;
-      const textPromise = resultPromise.then((r) => (r.text as string) ?? '');
-
-      return {
-        textStream: (async function* () {
-          yield await textPromise;
-        })(),
-        fullStream: (async function* () {
-          const text = await textPromise;
-          yield { type: 'text' as const, text };
-        })(),
-        text: textPromise,
-        usage: resultPromise.then((r) => r.usage as StrategyTotalUsage),
-        agentCalls: resultPromise.then((r) => (r.agentCalls as AgentCallRecord[] | undefined) ?? []),
-      };
+      return wholeStream(this.execute(prompt, opts));
     },
   };
 }

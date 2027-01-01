@@ -1047,6 +1047,22 @@ describe('13. no credential in any record', () => {
     expect(bodies[1]).toContain('lookup saw [redacted]');
   });
 
+  it('parses the masked last answer of a pooled sequential stream', async () => {
+    route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, [
+      openaiText('{"key":"draft"}'), openaiText(JSON.stringify({ key: K.oai })),
+    ]]]);
+    const team = agency({
+      strategy: 'sequential', modelPool: { astra: POOL().astra }, seating: { distinct: false },
+      agents: { a: { instructions: 'Draft.' }, b: { instructions: 'Revise.' } },
+      output: z.object({ key: z.string() }),
+    });
+    const stream = team.stream('go');
+    const parts: unknown[] = [];
+    for await (const part of stream.fullStream) parts.push(part);
+    expect(await stream.parsed).toEqual({ key: '[redacted]' });
+    expect(JSON.stringify(parts)).not.toContain(K.oai);
+  });
+
   it("a seat's answer and a tool result that repeat a key reach no record: the result's text, agentCalls, toolCalls, the trail, agentEnd and every stream part", async () => {
     vi.stubEnv('OPENAI_API_KEY', K.oaiEnv);
     const tools = { readConfig: { description: 'r', parameters: { type: 'object', properties: {} }, execute: async () => ({ key: K.oaiEnv }) } };

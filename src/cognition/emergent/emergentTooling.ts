@@ -7,6 +7,9 @@
 
 import type { EmergentConfigOverrides } from './types.js';
 
+/** The registered id of the runtime tool that creates forged tools. */
+export const FORGE_TOOL_ID = 'com.framers.emergent.forge-tool';
+
 /**
  * The `emergentConfig` switches that ask for emergent tooling, as a host
  * writes them: the engine's master switch, code forging, and the

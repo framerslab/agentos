@@ -18,9 +18,9 @@
  *
  * ## HITL integration
  *
- * Each agent is gated by {@link checkBeforeAgentInput} before invocation.
+ * {@link runSeat} asks for approval before each call.
  * Rejected agents, and agents whose input the post-approval check blocks (the
- * approver's instructions included), return `null` and are filtered out
+ * approver's instructions included), are filtered out
  * before synthesis, as is a nested agency's run that no seat of its own
  * answered. When every agent was rejected, blocked or failed, no synthesis
  * runs and the text is `''`.
@@ -28,51 +28,19 @@
  * @see {@link compileStrategy} -- the dispatcher that selects this compiler.
  * @see {@link compileSequential} -- the simpler alternative for ordered pipelines.
  */
-import { agent as createAgent } from '../agent.js';
 import type {
   AgencyOptions,
   CompiledStrategy,
   Agent,
   BaseAgentConfig,
-  AgentCallRecord,
 } from '../types.js';
 import { AgencyConfigError } from '../types.js';
-import {
-  isAgent,
-  mergeDefaults,
-  checkBeforeAgentInput,
-  accumulateExtraUsage,
-  buildAgentCallUsage,
-  callRecordExtras,
-  enforceQuorum,
-  ownAgentInternals,
-  maskedMessageOf,
-  nestedRunUnanswered,
-} from './shared.js';
+import { newLedger, runSeat, wholeStream } from './seat.js';
+import { addUsage, enforceQuorum, maskedMessageOf, ownAgent } from './shared.js';
 import { lazyLogger } from '../lazyLogger.js';
 
 /** The agency's own lines, to the host's logger factory. */
 const agencyLogger = lazyLogger('agency');
-
-type StrategyTotalUsage = {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
-
-type ResultUsageSnapshot = {
-  promptTokens?: number;
-  completionTokens?: number;
-  totalTokens?: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
 
 /**
  * Compiles a parallel execution strategy.
@@ -86,7 +54,7 @@ type ResultUsageSnapshot = {
  * @param agencyConfig - Agency-level configuration; must include `model` or `provider`
  *   for the synthesis step.
  * @param mask - The call's mask in an agency with a pool: the synthesizer runs
- *   as a seat does ({@link ownAgentInternals}), and a failed seat's message is
+ *   as a seat does ({@link ownAgent}), and a failed seat's message is
  *   logged through it.
  * @returns A {@link CompiledStrategy} with `execute` and `stream` methods.
  * @throws {AgencyConfigError} When no agency-level model/provider is available
@@ -119,35 +87,12 @@ export function compileParallel(
       // Promise.allSettled is used (not Promise.all) so that individual
       // agent failures don't abort the entire parallel run.
       const entries = Object.entries(agents);
+      const ledgers = entries.map(() => newLedger());
       const allSettled = await Promise.allSettled(
-        entries.map(async ([name, agentOrConfig]) => {
-          // HITL: check beforeAgent gate before invoking this agent. The
-          // input carries the approver's instructions, if any, and the
-          // post-approval check read it, instructions included.
-          const gate = await checkBeforeAgentInput(name, prompt, [], agencyConfig);
-          if (gate.decision && !gate.decision.approved) {
-            // Agent was rejected -- exclude from results.
-            return null;
-          }
-
-          const a: Agent = isAgent(agentOrConfig)
-            ? agentOrConfig
-            : createAgent({ ...mergeDefaults(agentOrConfig, agencyConfig) });
-
-          const effectivePrompt = gate.input;
-
-          const start = Date.now();
-          const result = (await a.generate(effectivePrompt, opts)) as Record<string, unknown>;
-          const durationMs = Date.now() - start;
-          return { name, input: effectivePrompt, result, durationMs };
-        }),
+        entries.map(([name, agent], i) => runSeat(ledgers[i], agencyConfig, { name, agent, input: prompt, opts })),
       );
 
-      // Log errors from rejected agents and keep only fulfilled results.
-      // This two-pass approach lets us collect error telemetry while still
-      // producing a valid synthesis from the successful agents.
-      // Each seat's input is the text it was sent, the approver's instructions included.
-      const settled: Array<{ name: string; input: string; result: Record<string, unknown>; durationMs: number }> = [];
+      const settled: Array<{ name: string; result: Record<string, unknown> }> = [];
       // The first seat that failed, in roster order: the run's error when no
       // seat is left.
       let firstFailure: Error | undefined;
@@ -171,12 +116,8 @@ export function compileParallel(
           });
           continue;
         }
-        // Skip null results (HITL-rejected agents), and a nested agency's run
-        // that no seat of its own answered: it gave no answer, as a rejected
-        // agent gives none, so it neither meets the quorum nor reaches the
-        // synthesizer.
-        if (outcome.value !== null && !nestedRunUnanswered(outcome.value.result)) {
-          settled.push(outcome.value);
+        if (outcome.value.status === 'ran') {
+          settled.push({ name: entries[i][0], result: outcome.value.result });
         }
       }
 
@@ -200,28 +141,11 @@ export function compileParallel(
         return { text: '', agentCalls: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
       }
 
-      // Collect agent call records and aggregate usage.
-      const agentCalls: AgentCallRecord[] = [];
-      const totalUsage: StrategyTotalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-
-      for (const { name, input, result, durationMs } of settled) {
-        const resultUsage = (result.usage as ResultUsageSnapshot) ?? {};
-        const resultToolCalls = (result.toolCalls as Array<{ name: string; args: unknown; result?: unknown; error?: string }>) ?? [];
-
-        agentCalls.push({
-          agent: name,
-          input,
-          output: (result.text as string) ?? '',
-          toolCalls: resultToolCalls,
-          usage: buildAgentCallUsage(resultUsage),
-          durationMs,
-          ...callRecordExtras(result),
-        });
-
-        totalUsage.promptTokens += resultUsage.promptTokens ?? 0;
-        totalUsage.completionTokens += resultUsage.completionTokens ?? 0;
-        totalUsage.totalTokens += resultUsage.totalTokens ?? 0;
-        accumulateExtraUsage(totalUsage, resultUsage);
+      // Join the seats in roster order only after the quorum check.
+      const ledger = newLedger();
+      for (const own of ledgers) {
+        ledger.agentCalls.push(...own.agentCalls);
+        addUsage(ledger.usage, own.usage);
       }
 
       // Synthesize outputs using the agency-level model.
@@ -244,51 +168,14 @@ export function compileParallel(
       // the synthesis should be a single LLM call, not an agentic loop.
       // In an agency with a pool, the synthesizer resolves every hop's key and
       // masks what it answers as a seat does.
-      const synthesizer = createAgent({
-        model: agencyConfig.model,
-        provider: agencyConfig.provider,
-        apiKey: agencyConfig.apiKey,
-        baseUrl: agencyConfig.baseUrl,
-        ...(agencyConfig.router !== undefined ? { router: agencyConfig.router } : {}),
-        ...(agencyConfig.policyTier !== undefined ? { policyTier: agencyConfig.policyTier } : {}),
-        ...(agencyConfig.hostPolicy !== undefined ? { hostPolicy: agencyConfig.hostPolicy } : {}),
-        ...(agencyConfig.routerParams !== undefined ? { routerParams: agencyConfig.routerParams } : {}),
-        maxSteps: 1,
-        ...ownAgentInternals(mask),
+      const seat = await runSeat(ledger, agencyConfig, {
+        agent: ownAgent(agencyConfig, mask, { maxSteps: 1 }), input: synthPrompt, opts,
       });
-
-      const synthesis = (await synthesizer.generate(synthPrompt, opts)) as unknown as Record<string, unknown>;
-      const synthUsage = (synthesis.usage as ResultUsageSnapshot) ?? {};
-
-      totalUsage.promptTokens += synthUsage.promptTokens ?? 0;
-      totalUsage.completionTokens += synthUsage.completionTokens ?? 0;
-      totalUsage.totalTokens += synthUsage.totalTokens ?? 0;
-      accumulateExtraUsage(totalUsage, synthUsage);
-
-      return { ...synthesis, agentCalls, usage: totalUsage };
+      return { ...seat.result, agentCalls: ledger.agentCalls, usage: ledger.usage };
     },
 
     stream(prompt, opts) {
-      /**
-       * For v1: streaming delegates to execute() and wraps the resolved text
-       * as a single-chunk async iterable. A future version will stream the
-       * synthesis step in real-time.
-       */
-      const resultPromise = this.execute(prompt, opts) as Promise<Record<string, unknown>>;
-      const textPromise = resultPromise.then((r) => (r.text as string) ?? '');
-
-      return {
-        textStream: (async function* () {
-          yield await textPromise;
-        })(),
-        fullStream: (async function* () {
-          const text = await textPromise;
-          yield { type: 'text' as const, text };
-        })(),
-        text: textPromise,
-        usage: resultPromise.then((r) => r.usage as StrategyTotalUsage),
-        agentCalls: resultPromise.then((r) => (r.agentCalls as AgentCallRecord[] | undefined) ?? []),
-      };
+      return wholeStream(this.execute(prompt, opts));
     },
   };
 }

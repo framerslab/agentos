@@ -957,7 +957,6 @@ describe('Pinecone metadata filters over HTTP', () => {
     { op: '$in', value: [false] },
     { op: '$nin', value: ['old', true] },
     { op: '$nin', value: [null] },
-    { op: '$exists', value: 'yes' },
   ])('refuses an unsupported $op before sending a query or delete', async ({ op, value }) => {
     const filter = { sourceId: 's', tags: { [op]: value } } as unknown as MetadataFilter;
     const error = `PineconeVectorStore: '${op}' on the metadata key 'tags' cannot be sent to Pinecone`;

@@ -21,6 +21,7 @@ import type {
 } from '../../core/tools/ITool.js';
 import type { ForgeToolRequest, ForgeResult, ForgeTestResponse } from './types.js';
 import type { EmergentCapabilityEngine } from './EmergentCapabilityEngine.js';
+import { FORGE_TOOL_ID } from './emergentTooling.js';
 import { InvalidToolNameError, forgedToolNameProblem } from './ToolName.js';
 import { refusedSelfChange, selfChangeRefusal } from '../learning/toolContext.js';
 import {
@@ -186,7 +187,7 @@ function forgingAgentAuthor(
  */
 export class ForgeToolMetaTool implements ITool<ForgeToolInput, ForgeResult> {
   /** @inheritdoc */
-  readonly id = 'com.framers.emergent.forge-tool';
+  readonly id = FORGE_TOOL_ID;
 
   /** @inheritdoc */
   readonly name = 'forge_tool';

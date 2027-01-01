@@ -189,6 +189,7 @@ import {
 import { adaptTools, adaptToolsToMap, type AdaptableToolInput } from './runtime/toolAdapter';
 import { createSchemaOnDemandPack } from '../extensions/packs/schema-on-demand-pack.js';
 import { WorkflowFacade } from './runtime/WorkflowFacade';
+import { gmiToolCallGateFor } from './runtime/toolCallGate';
 import { CapabilityDiscoveryInitializer } from './runtime/CapabilityDiscoveryInitializer';
 import {
   SelfImprovementSessionManager,
@@ -535,6 +536,10 @@ export interface AgentOSConfig {
    * units before any provider is called: a refusal or a meter that cannot answer ends the request with an error chunk
    * and no model call. The turn settles the reservation when it ends; a reply an output guardrail blocks is refunded.
    * The request's stream ends after that settle or refund has answered, so the meter read after it counts the turn.
+   * The meter does not count a workflow's model calls. Extra units reserved in `unitsOf(input)` for
+   * `input.workflowRequest` follow the chat turn. A blocked reply or a turn that fails before sending text
+   * returns those units even while its workflow continues. A failure after partial output still counts.
+   * A failed workflow start alone does not return the units.
    */
   spendMeter?: AgentOSSpendMeterConfig;
   /** The schemas a request's `structuredReply.schemaRef` is looked up in. A `Map<string, ZodType | JsonSchemaObject>` is one. */
@@ -1307,6 +1312,40 @@ export class AgentOS implements IAgentOS {
         logger: this.logger,
         workflowEngineConfig: this.config.workflowEngineConfig,
         workflowStore: this.config.workflowStore,
+        tenantRouting: this.config.orchestratorConfig.tenantRouting,
+        stepGuardrails: (context, gmiInstanceId, streamId) => {
+          const { personaId = 'unknown_persona', sessionId, conversationId = sessionId } = context;
+          const report = this.requiredGuardrailReport();
+          if (report && !report.ok) {
+            const error = this.requiredGuardrailMissingChunk(report, streamId, personaId);
+            throw new GMIError(error.message, error.code);
+          }
+          const services = this.getActiveGuardrailServices();
+          if (!services.length) return null;
+          return {
+            toolCallGate: gmiToolCallGateFor(createToolCallGate(services, context), streamId, gmiInstanceId, {
+              personaId, sessionId, conversationId, organizationId: context.organizationId,
+            }),
+            async judgeText(text: string, ragSources?: AgentOSFinalResponseChunk['ragSources']) {
+              /** Give the output guards the same sources the step saw. */
+              async function* response(): AsyncGenerator<AgentOSResponse, void, undefined> {
+                yield {
+                  type: AgentOSResponseChunkType.FINAL_RESPONSE,
+                  streamId, gmiInstanceId, personaId,
+                  isFinal: true,
+                  timestamp: new Date().toISOString(),
+                  finalResponseText: text, ragSources,
+                };
+              }
+              for await (const chunk of wrapOutputGuardrails(services, context, response(), { streamId, personaId, ragSources })) {
+                if (isOutputGuardrailBlock(chunk)) throw new GMIError('Workflow step blocked.', 'GUARDRAIL_BLOCKED');
+                if (chunk.type === AgentOSResponseChunkType.ERROR) throw new GMIError(chunk.message, chunk.code);
+                if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) return chunk.finalResponseText ?? '';
+              }
+              throw new Error('The workflow step received no guardrail verdict.');
+            },
+          };
+        },
       });
       await this.workflowFacade.initialize(extensionLifecycleContext);
       // Initialize AI Model Provider Manager
@@ -1340,7 +1379,11 @@ export class AgentOS implements IAgentOS {
       // Initialize Tool Permission Manager
       this.toolPermissionManager = new ToolPermissionManager();
       await this.toolPermissionManager.initialize(
-        this.config.toolPermissionManagerConfig,
+        {
+          ...this.config.toolPermissionManagerConfig,
+          personaToolIds: this.config.toolPermissionManagerConfig.personaToolIds ??
+            ((id) => this.gmiManager?.personaToolIds(id)),
+        },
         this.authService,
         this.subscriptionService
       );
@@ -1522,7 +1565,8 @@ export class AgentOS implements IAgentOS {
         this.utilityAIService, // Pass the potentially dual-role utility service
         this.toolOrchestrator,
         this.ragMemoryInitializer.retrievalAugmentor,
-        personaSource.loader
+        personaSource.loader,
+        Array.from(normalizedExternalTools?.keys() ?? []),
       );
       await this.gmiManager.initialize();
       console.log('AgentOS: GMIManager initialized.');
@@ -1530,7 +1574,6 @@ export class AgentOS implements IAgentOS {
       if (this.workflowFacade) {
         this.workflowFacade.setRuntimeDependencies({
           gmiManager: this.gmiManager,
-          streamingManager: this.streamingManager,
           toolOrchestrator: this.toolOrchestrator,
         });
         await this.workflowFacade.startRuntime();
@@ -1561,7 +1604,6 @@ export class AgentOS implements IAgentOS {
       if (this.workflowFacade) {
         this.workflowFacade.setRuntimeDependencies({
           gmiManager: this.gmiManager,
-          streamingManager: this.streamingManager,
           toolOrchestrator: this.toolOrchestrator,
           orchestrator: this.agentOSOrchestrator,
         });
@@ -1974,7 +2016,8 @@ export class AgentOS implements IAgentOS {
       return null;
     } catch (error) {
       const denied = error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED;
-      if (denied) this.logger.warn('A request on a session or conversation of another user was refused');
+      if (denied && sessionId?.startsWith('workflow:')) this.logger.warn('A request on a session reserved for workflow steps was refused');
+      else if (denied) this.logger.warn('A request on a session or conversation of another user was refused');
       else this.logger.error("The owner of a request's conversation could not be read; the request was not run", { error: error instanceof Error ? error.message : String(error) });
       return {
         type: AgentOSResponseChunkType.ERROR,
@@ -2595,16 +2638,49 @@ export class AgentOS implements IAgentOS {
       });
       const toolCallGate = createToolCallGate(guardrailServices, guardrailContext);
       const spendAttempt = meteredOperationId ? meteredAttempt : undefined;
-      streamIdToListen = toolCallGate || spendAttempt !== undefined || emitGuardrailMemory || premiseCoordinator
+      const wfRequest = orchestratorInput.workflowRequest;
+      let registered: ((ok: boolean) => void) | undefined;
+      const listening = wfRequest && new Promise<boolean>((resolve) => { registered = resolve; });
+      /** The turn and its client start independently. Wait for both before the first progress update. */
+      const startRequested = wfRequest && (async (organizationId?: string) => {
+        if (!(await listening)) return;
+        try {
+          await this.startWorkflow(wfRequest.definitionId, orchestratorInput, {
+            workflowId: wfRequest.workflowId,
+            conversationId:
+              wfRequest.conversationId ??
+              orchestratorInput.conversationId ??
+              orchestratorInput.sessionId,
+            createdByUserId: orchestratorInput.userId,
+            organizationId,
+            context: wfRequest.context,
+            roleAssignments: wfRequest.roleAssignments,
+            metadata: wfRequest.metadata,
+          });
+        } catch (error) {
+          this.logger.error('Failed to start workflow from request payload', {
+            workflowDefinitionId: wfRequest.definitionId,
+            conversationId: wfRequest.conversationId ?? orchestratorInput.conversationId,
+            ...listedErrorFields(error),
+          });
+        }
+      });
+      streamIdToListen = toolCallGate || spendAttempt !== undefined || emitGuardrailMemory || premiseCoordinator || startRequested
         ? await this.agentOSOrchestrator.orchestrateTurn(turnInput, {
             ...(toolCallGate ? { toolCallGate } : {}),
             ...(spendAttempt !== undefined ? { spendAttempt } : {}),
             ...(emitGuardrailMemory ? { emitGuardrailMemory: true } : {}),
             ...(premiseCoordinator ? { premiseCoordinator } : {}),
-          })
+          }, startRequested)
         : await this.agentOSOrchestrator.orchestrateTurn(turnInput);
-      premiseCoordinator?.bindStreamId(streamIdToListen);
-      await this.streamingManager.registerClient(streamIdToListen, bridge);
+      let listeningStarted = false;
+      try {
+        premiseCoordinator?.bindStreamId(streamIdToListen);
+        await this.streamingManager.registerClient(streamIdToListen, bridge);
+        listeningStarted = true;
+      } finally {
+        registered?.(listeningStarted);
+      }
       this.logger.debug?.('Bridge registered', { bridgeId: bridge.id, streamId: streamIdToListen });
 
       const guardrailWrappedStream = wrapOutputGuardrails(
@@ -2622,29 +2698,6 @@ export class AgentOS implements IAgentOS {
           onVerdict: (verdict) => this.onOutputVerdict(conversationKey, verdict, premiseCoordinator),
         }
       );
-      if (orchestratorInput.workflowRequest) {
-        const wfRequest = orchestratorInput.workflowRequest;
-        try {
-          await this.startWorkflow(wfRequest.definitionId, orchestratorInput, {
-            workflowId: wfRequest.workflowId,
-            conversationId:
-              wfRequest.conversationId ??
-              orchestratorInput.conversationId ??
-              orchestratorInput.sessionId,
-            createdByUserId: orchestratorInput.userId,
-            context: wfRequest.context,
-            roleAssignments: wfRequest.roleAssignments,
-            metadata: wfRequest.metadata,
-          });
-        } catch (error) {
-          this.logger.error('Failed to start workflow from request payload', {
-            workflowDefinitionId: wfRequest.definitionId,
-            conversationId: wfRequest.conversationId ?? orchestratorInput.conversationId,
-            error,
-          });
-        }
-      }
-
       // Yield chunks from the guardrail-wrapped stream
       for await (const guarded of guardrailWrappedStream) {
         let chunk: AgentOSResponse = guarded;
@@ -3015,6 +3068,7 @@ export class AgentOS implements IAgentOS {
       workflowId?: string;
       conversationId?: string;
       createdByUserId?: string;
+      organizationId?: string;
       context?: Record<string, unknown>;
       roleAssignments?: Record<string, string>;
       metadata?: Record<string, unknown>;
