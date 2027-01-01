@@ -132,6 +132,8 @@ export interface ISegmentationProvider {
   readonly providerId: string;
   readonly isInitialized: boolean;
   readonly defaultModelId?: string;
+  /** Resolve a mode-specific default when the caller has not selected a model. */
+  resolveDefaultModelId?(mode: SegmentationMode, options?: SegmentationProviderOptionBag | Record<string, unknown>): string;
   initialize(config: Record<string, unknown>): Promise<void>;
   segment(request: SegmentationRequest): Promise<SegmentationResult>;
   /** Prompt modes this provider supports, for up-front validation. */

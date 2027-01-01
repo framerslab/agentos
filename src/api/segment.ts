@@ -33,7 +33,7 @@ export async function segment(opts: SegmentOptions): Promise<SegmentationResult>
   }
 
   const request: SegmentationRequest = {
-    modelId: opts.model ?? provider.defaultModelId ?? '',
+    modelId: opts.model ?? provider.resolveDefaultModelId?.(mode, opts.providerOptions) ?? provider.defaultModelId ?? '',
     image,
     mode,
     prompt: opts.prompt,

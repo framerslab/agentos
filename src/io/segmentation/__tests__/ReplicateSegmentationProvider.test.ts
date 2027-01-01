@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ReplicateSegmentationProvider } from '../providers/ReplicateSegmentationProvider.js';
+import { segment } from '../../../api/segment.js';
+import { registerSegmentationProvider, resetSegmentationProviders } from '../SegmentationProviderRegistry.js';
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
@@ -114,6 +116,60 @@ describe('ReplicateSegmentationProvider', () => {
       }),
     ).rejects.toMatchObject({ name: 'SegmentationModeNotSupportedError', mode: 'box' });
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('segment model selection', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    resetSegmentationProviders();
+    const provider = new ReplicateSegmentationProvider();
+    await provider.initialize({ apiKey: 'test-key', defaultModelId: 'custom/sam' });
+    registerSegmentationProvider('replicate', provider);
+  });
+
+  it('selects the text model through the public API while retaining the geometric default', async () => {
+    const image = await sourceImage();
+    mockFetch
+      .mockResolvedValueOnce(modelVersion('text-version'))
+      .mockResolvedValueOnce(ok({ status: 'succeeded', output: [] }))
+      .mockResolvedValueOnce(modelVersion('sam-version'))
+      .mockResolvedValueOnce(ok({ status: 'succeeded', output: [] }));
+
+    const text = await segment({ image, prompt: 'chair' });
+    const automatic = await segment({ image, automatic: true });
+    expect(text.modelId).toBe('schananas/grounded_sam');
+    expect(automatic.modelId).toBe('custom/sam');
+    expect(mockFetch.mock.calls[0][0]).toBe('https://api.replicate.com/v1/models/schananas/grounded_sam');
+    expect(mockFetch.mock.calls[2][0]).toBe('https://api.replicate.com/v1/models/custom/sam');
+  });
+
+  it('honors provider-specific defaults and gives an explicit model precedence', async () => {
+    const image = await sourceImage();
+    mockFetch
+      .mockResolvedValueOnce(modelVersion('override-version'))
+      .mockResolvedValueOnce(ok({ status: 'succeeded', output: [] }))
+      .mockResolvedValueOnce(ok({ status: 'succeeded', output: [] }));
+
+    const options = { replicate: { groundedSamModelId: 'custom/grounded' } };
+    expect((await segment({ image, prompt: 'chair', providerOptions: options })).modelId).toBe('custom/grounded');
+    expect((await segment({
+      image, prompt: 'chair', model: 'custom/explicit:version', providerOptions: options,
+    })).modelId).toBe('custom/explicit:version');
+    expect(mockFetch.mock.calls[0][0]).toBe('https://api.replicate.com/v1/models/custom/grounded');
+    expect(JSON.parse(mockFetch.mock.calls[2][1].body).version).toBe('version');
+  });
+
+  it.each(['jpeg', 'webp', 'png'] as const)('labels %s inputs with their actual media type', async (format) => {
+    const sharp = (await import('sharp')).default;
+    const image = await sharp(await sourceImage()).toFormat(format).toBuffer();
+    mockFetch
+      .mockResolvedValueOnce(modelVersion('version'))
+      .mockResolvedValueOnce(ok({ status: 'succeeded', output: [] }));
+
+    await segment({ image, automatic: true });
+    const input = JSON.parse(mockFetch.mock.calls[1][1].body).input;
+    expect(input.image).toBe(`data:image/${format};base64,${image.toString('base64')}`);
   });
 });
 

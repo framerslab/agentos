@@ -8,6 +8,7 @@ import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { REPLICATE_API_URL, runReplicatePrediction, type ReplicatePrediction } from '../../media/replicatePredictions.js';
 import { getImageProviderOptions } from '../../media/images/IImageProvider.js';
+import { imagePartType } from '../../media/images/blobPart.js';
 import { SegmentationProviderError, SegmentationModeNotSupportedError } from '../errors.js';
 import { computeMaskBbox } from '../maskGeometry.js';
 import type {
@@ -53,6 +54,15 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     return ['text', 'automatic'];
   }
 
+  resolveDefaultModelId(
+    mode: SegmentationMode, options?: SegmentationRequest['providerOptions'],
+  ): string {
+    const providerOptions = getImageProviderOptions<ReplicateSegmentationOptions>(this.providerId, options);
+    return mode === 'text'
+      ? (providerOptions?.groundedSamModelId ?? DEFAULT_GROUNDED_SAM_MODEL)
+      : (providerOptions?.samModelId ?? this.defaultModelId ?? DEFAULT_SAM_MODEL);
+  }
+
   async segment(request: SegmentationRequest): Promise<SegmentationResult> {
     if (!this.isInitialized) {
       throw new SegmentationProviderError('Replicate segmentation provider is not initialized.', 'provider_failed');
@@ -63,12 +73,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     const startedAt = Date.now();
     const providerOptions = getImageProviderOptions<ReplicateSegmentationOptions>(this.providerId, request.providerOptions);
 
-    const isText = request.mode === 'text';
-    const modelId =
-      request.modelId
-      || (isText
-        ? (providerOptions?.groundedSamModelId ?? DEFAULT_GROUNDED_SAM_MODEL)
-        : (providerOptions?.samModelId ?? this.defaultModelId ?? DEFAULT_SAM_MODEL));
+    const modelId = request.modelId || this.resolveDefaultModelId(request.mode, request.providerOptions);
 
     const input = this.buildInput(request, providerOptions);
 
@@ -133,7 +138,8 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
   private buildInput(
     request: SegmentationRequest, providerOptions?: ReplicateSegmentationOptions,
   ): Record<string, unknown> {
-    const imageDataUrl = `data:image/png;base64,${request.image.toString('base64')}`;
+    const mimeType = imagePartType(request.image)?.mimeType ?? 'image/png';
+    const imageDataUrl = `data:${mimeType};base64,${request.image.toString('base64')}`;
     const input: Record<string, unknown> = { image: imageDataUrl, ...(providerOptions?.input ?? {}) };
     if (request.mode === 'text') {
       // GroundedSAM uses `mask_prompt` for the open-vocabulary phrase.
