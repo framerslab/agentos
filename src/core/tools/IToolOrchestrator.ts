@@ -132,8 +132,8 @@ export interface IToolOrchestrator {
   /** Whether the permission manager applies a tool list to this persona. */
   hasPersonaToolList?(personaId: string): boolean;
 
-  /** The loaded persona's capabilities for callers that supply only its ID. */
-  getPersonaCapabilities?(personaId: string): string[] | undefined;
+  /** Check only the persona's list against the tool's ID and name. */
+  checkPersonaToolList?(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult;
 
   /** Check a tool and, for personas with a tool list, its composed steps. */
   checkToolPermission?(context: PermissionCheckContext): Promise<PermissionCheckResult>;

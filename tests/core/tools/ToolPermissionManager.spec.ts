@@ -33,21 +33,29 @@ describe('Tool subscription features', () => {
     expect(warnings).toHaveBeenCalledWith(expect.stringContaining('agency-0-reader'));
   });
 
-  it('matches an id and a second tool of the same name independently', async () => {
+  it('matches an id and a second tool of the same name and checks subscriptions only with full context', async () => {
     const permissions = new ToolPermissionManager();
     const features: string[] = [];
+    const getUserSubscription = vi.fn(async () => ({ name: 'test', level: 1, features }));
     await permissions.initialize({
       personaToolIds: () => ['search-v1'],
       toolToSubscriptionFeatures: { 'search-v1': pro },
     }, undefined, {
-      getUserSubscription: async () => ({ name: 'test', level: 1, features }),
+      getUserSubscription,
       validateAccess: async (_, feature) => features.includes(feature),
     });
     const definition = { parameters: { type: 'object' }, execute: async () => 'done' };
     const orchestrator = new ToolOrchestrator();
     const executor = new ToolExecutor(undefined, undefined, undefined, { builtInTools: false });
     await orchestrator.initialize(undefined, permissions, executor, adaptTools({ search: definition, 'search-v1': definition }));
-    const context = { personaId: 'support', userContext: { userId: 'user' }, personaCapabilities: [] };
+    const personaId = 'support';
+    const userContext = { userId: 'user' };
+    const personaCapabilities: string[] = [];
+    expect(await orchestrator.listAvailableTools({ personaId })).toHaveLength(2);
+    expect(await orchestrator.listAvailableTools({ personaId, userContext })).toHaveLength(2);
+    expect(await orchestrator.listAvailableTools({ personaId, personaCapabilities })).toHaveLength(2);
+    expect(getUserSubscription).not.toHaveBeenCalled();
+    const context = { personaId, userContext, personaCapabilities };
     expect(await orchestrator.listAvailableTools(context)).toEqual([]);
     features.push('PRO');
     expect((await orchestrator.listAvailableTools(context)).map((tool) => tool.name).sort()).toEqual(['search', 'search-v1']);

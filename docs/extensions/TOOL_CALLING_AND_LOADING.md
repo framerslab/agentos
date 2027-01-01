@@ -109,7 +109,7 @@ When enabled, AgentOS registers these meta tools:
 - `extensions_enable` — load an extension pack at runtime (side effects, HITL recommended)
 - `extensions_status` — show packs loaded in this process
 
-Because the GMI loop calls `ToolOrchestrator.listAvailableTools()` on every iteration, any tools added by `extensions_enable` appear in the **next** LLM call’s tool schemas automatically.
+The GMI loop calls `ToolOrchestrator.listAvailableTools()` on every iteration, so tools added by `extensions_enable` can appear in the next model call. A persona with a non-empty `toolIds` list sees a new tool only if the list names it by ID or name.
 
 ```mermaid
 sequenceDiagram

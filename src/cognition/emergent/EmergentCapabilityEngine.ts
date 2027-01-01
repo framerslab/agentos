@@ -2627,9 +2627,13 @@ export class EmergentCapabilityEngine {
               maxEvaluationsPerSession: selfConfig.selfEval.maxEvaluationsPerSession,
               evaluationModel: selfConfig.selfEval.evaluationModel,
             },
-            // A delegated adjustment runs as the caller through the same gate as a direct call.
+            // Approval for self_evaluate also covers its adjustment.
             adaptPersonality: gate && adapt ? {
-              execute: (args, context) => gate.run(adapt, args, context, context.signal),
+              execute: async (args, context) => {
+                const permission = await gate.checkPermissions?.([adapt.name], context);
+                if (permission?.isAllowed === false) return { success: false, error: permission.reason };
+                return adapt.execute(args, context);
+              },
             } : adapt,
             storeMemory: deps.storeMemory,
             getSessionParam: deps.getSessionParam,

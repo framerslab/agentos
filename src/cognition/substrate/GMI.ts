@@ -2982,9 +2982,12 @@ export class GMI implements IGMI {
         };
         // Only a restricted persona needs the runtime catalog to take precedence over the host's.
         const custom = completion.customModelParams;
-        if (restricted && custom && typeof custom === 'object' && 'tools' in custom) {
+        if (restricted && custom && typeof custom === 'object' && ('tools' in custom || 'tool_choice' in custom)) {
           const { tools: _tools, ...params } = custom;
-          if (!toolsForLLM.length) delete params.tool_choice;
+          const missingChoice = 'tools' in custom && toolChoiceNames(params.tool_choice).some(
+            (name) => !toolsForLLM.some((tool) => tool.name === name),
+          );
+          if (!toolsForLLM.length || missingChoice) delete params.tool_choice;
           llmOptions.customModelParams = params;
         }
         // A schema travels to the gateway, which lowers it per hop; it is not a provider option.

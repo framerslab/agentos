@@ -427,11 +427,11 @@ export class GMIManager {
     try {
       const loadedDefs = await this.personaLoader.loadAllPersonaDefinitions();
       this.allPersonaDefinitions.clear();
-      this.loadedToolIds.clear();
+      // A missing or unreadable persona can still be in a turn, so keep its last list.
       loadedDefs.forEach(persona => {
         if (persona && persona.id) {
           // Every loader's definitions are normalized here, a host's own IPersonaLoader included, so a stored
-          // persona matches the shipped loaders' output. A clean persona comes back as the same object. A
+          // persona matches the shipped loaders' output. A clean persona without a list keeps its identity. A
           // definition the normalizer cannot read is skipped, so it never takes the others, or their
           // validation, down.
           let normalized: IPersonaDefinition;
@@ -469,6 +469,8 @@ export class GMIManager {
                 return identifiers;
               }),
             );
+            // Discovery needs an embedding provider, which may be absent on this runtime.
+            knownToolIds.add('discover_capabilities');
             // The host declares external tools before a turn installs their proxies.
             for (const name of this.externalToolNames) knownToolIds.add(name);
             // The runtime lists tools by name. Their registered definitions also carry the IDs.
@@ -553,15 +555,6 @@ export class GMIManager {
   public personaToolIds(personaId: string): readonly string[] | undefined {
     const ids = this.loadedToolIds.get(personaId);
     return Array.isArray(ids) ? [...ids] : ids;
-  }
-
-  /**
-   * The capabilities a loaded persona is allowed, for a permission check that was given the persona's id alone. It
-   * never throws: a manager that has loaded no persona yet knows none.
-   */
-  public personaCapabilities(personaId: string): string[] | undefined {
-    const capabilities = this.allPersonaDefinitions.get(personaId)?.allowedCapabilities;
-    return capabilities && [...capabilities];
   }
 
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {

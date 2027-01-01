@@ -559,7 +559,9 @@ describe('compositions and workflows: one gate, one rule', () => {
     );
     const nested = await callTool(host.orchestrator, 'outer_echo', { text: 'x' });
     expect(nested.errorDetails?.message).toContain('base refused');
-    const names = await host.orchestrator.listAvailableTools({ personaId: 'persona-test' });
+    const names = await host.orchestrator.listAvailableTools({
+      personaId: 'persona-test', personaCapabilities: [], userContext: { userId: 'user-test' },
+    });
     expect(names.map((tool) => tool.name)).not.toContain('outer_echo');
 
     // The inner composition's own step tool goes away.

@@ -71,7 +71,8 @@ function withoutMemoryNulls(
 }
 
 /**
- * Two load-time steps:
+ * The loader normalizes these fields.
+ * - A `toolIds` value of `null` means the field was unset.
  * - `cognitiveMemoryConfig` loses the `null` values a persona read from JSON writes for an unset key (a field set to
  *   `null`, a key set to `null` inside a field, or the whole config set to `null`), so a loaded persona matches
  *   `CognitiveMemoryPersonaConfig`, which lists no `null`.
@@ -83,7 +84,7 @@ function withoutMemoryNulls(
  *   `invalid_sentiment_presets`).
  *
  * Returns the input object untouched when nothing applies, and a new object (the input is never mutated) when
- * either step does.
+ * any step does.
  */
 export function normalizePersonaDefinition(definition: IPersonaDefinition): IPersonaDefinition {
   const inheritedShape = replacedMetaPromptsShapes.get(definition);
@@ -100,6 +101,11 @@ export function normalizePersonaDefinition(definition: IPersonaDefinition): IPer
       if (memory === undefined) delete result.cognitiveMemoryConfig;
       else result.cognitiveMemoryConfig = memory;
     }
+  }
+
+  if (result.toolIds === null) {
+    if (result === definition) result = { ...definition };
+    delete result.toolIds;
   }
 
   const sentiment = result.sentimentTracking;

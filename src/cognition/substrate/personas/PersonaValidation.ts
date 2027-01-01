@@ -201,7 +201,7 @@ export async function validatePersona(persona: IPersonaDefinition, opts: Persona
   }
 
   // Tool IDs validation.
-  if (persona.toolIds !== undefined && !isToolIdList(persona.toolIds)) {
+  if (persona.toolIds != null && !isToolIdList(persona.toolIds)) {
     add('error', 'invalid_tool_ids', 'toolIds must be an array of strings.', 'toolIds');
   } else if (persona.toolIds) {
     const seen = new Set<string>();

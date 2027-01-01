@@ -118,9 +118,10 @@ export function createRegisteredExternalToolHandler(
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
 
   return async ({ agentos: runtime, streamId, requestChunk, toolCall }) => {
-    const tool = await agentos.getToolOrchestrator().getTool(toolCall.name);
+    const orchestrator = agentos.getToolOrchestrator();
+    const tool = await orchestrator.getTool(toolCall.name);
     const executionContext = buildRegisteredExternalToolExecutionContext(input, { requestChunk, toolCall }, options);
-    const refusal = await registeredToolRefusal(agentos, executionContext, toolCall.name, tool, externalTools);
+    const refusal = registeredToolRefusal(orchestrator, executionContext.personaId, toolCall.name, tool, externalTools);
     if (refusal) return refusal;
     if (!tool) {
       const registryExecution = await executeExternalToolFromRegistry(

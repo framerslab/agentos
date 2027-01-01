@@ -569,7 +569,9 @@ export class ToolOrchestrator implements IToolOrchestrator {
   }
 
   /** @inheritdoc */
-  public getPersonaCapabilities?(personaId: string): string[] | undefined;
+  public checkPersonaToolList(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult {
+    return this.permissionManager.checkPersonaToolList?.(personaId, tool) ?? { isAllowed: true };
+  }
 
   /** Check the exact registration the caller will use, including any nested steps. */
   public async checkToolPermission(context: PermissionCheckContext): Promise<PermissionCheckResult> {
@@ -606,8 +608,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
     this.ensureInitialized();
     const availableToolsLLM: ToolDefinitionForLLM[] = [];
     const activeTools = this.toolExecutor.listAvailableTools();
-    const capabilities = context?.personaCapabilities ??
-      (context?.personaId !== undefined ? this.getPersonaCapabilities?.(context.personaId) : undefined);
+    const { personaId, personaCapabilities, userContext } = context ?? {};
 
     for (const toolSummary of activeTools) {
       const tool = await this.getTool(toolSummary.name);
@@ -627,19 +628,15 @@ export class ToolOrchestrator implements IToolOrchestrator {
         continue;
       }
 
-      if (context?.personaId !== undefined) {
-        const permissionContext: PermissionCheckContext = {
-          tool,
-          personaId: context.personaId,
-          personaCapabilities: capabilities ?? [],
-          userContext: context.userContext ?? { userId: 'anonymous_user' },
-        };
+      if (personaId !== undefined) {
         try {
-          const permissionResult = await this.checkToolPermission(permissionContext);
+          const permissionResult = personaId && personaCapabilities && userContext
+            ? await this.checkToolPermission({ tool, personaId, personaCapabilities, userContext })
+            : this.checkPersonaToolList(personaId, tool);
           if (!permissionResult.isAllowed) {
             if (this.config.logToolCalls) {
               console.log(
-                `ToolOrchestrator (ID: ${this.orchestratorId}): Tool '${tool.name}' filtered out for persona '${context.personaId}' due to permission policy. Reason: ${permissionResult.reason || 'N/A'}.`
+                `ToolOrchestrator (ID: ${this.orchestratorId}): Tool '${tool.name}' filtered out for persona '${personaId}' due to permission policy. Reason: ${permissionResult.reason || 'N/A'}.`
               );
             }
             continue;
@@ -655,7 +652,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
 
       // Discovery tools have shorter descriptions that do not recommend another tool.
       const description = 'restrictedDescription' in tool && typeof tool.restrictedDescription === 'string' &&
-        context?.personaId !== undefined && this.hasPersonaToolList(context.personaId)
+        personaId !== undefined && this.hasPersonaToolList(personaId)
         ? tool.restrictedDescription : tool.description;
       availableToolsLLM.push({
         name: tool.name,

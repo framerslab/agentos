@@ -143,12 +143,13 @@ export async function executePendingExternalToolCall(
   options: PendingExternalToolExecutionOptions = {}
 ): Promise<AgentOSToolResultInput> {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
-  const tool = await agentos.getToolOrchestrator().getTool(toolCall.name);
+  const orchestrator = agentos.getToolOrchestrator();
+  const tool = await orchestrator.getTool(toolCall.name);
   const executionContext = buildPendingExternalToolExecutionContext(pendingRequest, {
     ...options,
     correlationId: options.correlationId ?? toolCall.id,
   });
-  const refusal = await registeredToolRefusal(agentos, executionContext, toolCall.name, tool, externalTools);
+  const refusal = registeredToolRefusal(orchestrator, executionContext.personaId, toolCall.name, tool, externalTools);
   if (refusal) return { toolCallId: toolCall.id, toolName: toolCall.name, ...refusal };
   if (!tool) {
     const registryExecution = await executeExternalToolFromRegistry(

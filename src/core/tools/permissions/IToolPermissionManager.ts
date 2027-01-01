@@ -96,10 +96,10 @@ export interface PermissionCheckResult {
  */
 export interface ToolPermissionManagerConfig {
   /**
-   * Replaces the definition's list entirely. An empty array or undefined imposes no limit.
+   * Replaces the definition's list entirely. An empty array, null or undefined imposes no limit.
    * A malformed answer permits no tools. Entries match a tool's ID first, then its name.
    */
-  personaToolIds?: (personaId: string) => readonly string[] | undefined;
+  personaToolIds?: (personaId: string) => readonly string[] | null | undefined;
   strictCapabilityChecking?: boolean;
   toolToSubscriptionFeatures?: Record<string, FeatureFlag[]>;
   logToolCalls?: boolean; // Added this line
@@ -116,6 +116,9 @@ export interface ToolPermissionManagerConfig {
 export interface IToolPermissionManager {
   /** Whether this persona's tool list restricts the catalog. */
   hasPersonaToolList?(personaId: string): boolean;
+
+  /** Check only the persona's list against the tool's ID and name. */
+  checkPersonaToolList?(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult;
 
   /**
    * Initializes the ToolPermissionManager with its specific configuration and any

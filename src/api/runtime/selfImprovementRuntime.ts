@@ -416,7 +416,7 @@ function buildTier0FromFilteredResults(
   )) {
     lines.push(`- ${capitalizeDiscoveryCategory(category)}: ${names.slice(0, 4).join(', ')} (${names.length})`);
   }
-  if (offered?.has('discover_capabilities')) lines.push('Use discover_capabilities tool to get details on any capability.');
+  if (!offered || offered.has('discover_capabilities')) lines.push('Use discover_capabilities tool to get details on any capability.');
   if (offered?.has('load_capability_extension')) lines.push('Use load_capability_extension to activate a loadable curated extension at runtime.');
   return lines.join('\n');
 }
