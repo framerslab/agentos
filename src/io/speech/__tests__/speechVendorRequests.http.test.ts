@@ -1,6 +1,6 @@
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DeepgramBatchSTTProvider } from '../../hearing/providers/DeepgramBatchSTTProvider.js';
 import { OpenAIWhisperSpeechToTextProvider } from '../../hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
 import { DeepgramAuraBatchTTS } from '../../voice-pipeline/providers/DeepgramAuraBatchTTS.js';
@@ -15,6 +15,11 @@ import { OpenAITextToSpeechProvider } from '../providers/OpenAITextToSpeechProvi
 const apiKey = 'fixture';
 const audio = Buffer.from('audio');
 type Call = (baseUrl: string) => Promise<unknown>;
+
+/** Route the default listen endpoint to the test server without changing the query or upload. */
+function localListen(baseUrl: string): typeof fetch {
+  return (input, init) => fetch(`${baseUrl}/listen${new URL(String(input)).search}`, init);
+}
 
 /** Read the upload before answering and close even the connections that never get an answer. */
 async function withServer(reply: RequestListener, run: (baseUrl: string) => Promise<void>): Promise<void> {
@@ -60,10 +65,7 @@ const refusals: Array<{ message: string; call: Call }> = [
   },
   {
     message: 'Deepgram transcription failed (400): no',
-    call: (baseUrl) => new DeepgramBatchSTTProvider({
-      apiKey,
-      fetchImpl: (_input, init) => fetch(`${baseUrl}/listen`, init),
-    }).transcribe({ data: audio }),
+    call: (baseUrl) => new DeepgramBatchSTTProvider({ apiKey, fetchImpl: localListen(baseUrl) }).transcribe({ data: audio }),
   },
   {
     message: 'deepgram_http_400: no',
@@ -120,6 +122,16 @@ const stalled: Array<{ provider: string; call: Call }> = [
   {
     provider: 'DeepgramTextToSpeechProvider',
     call: (baseUrl) => new DeepgramTextToSpeechProvider({ apiKey, baseUrl, timeoutMs }).synthesize('hello'),
+  },
+  {
+    provider: 'DeepgramBatchSTTProvider',
+    call: (baseUrl) => new DeepgramBatchSTTProvider({
+      apiKey, fetchImpl: localListen(baseUrl), timeoutMs,
+    }).transcribe({ data: audio }),
+  },
+  {
+    provider: 'OpenAIWhisperSpeechToTextProvider',
+    call: (baseUrl) => new OpenAIWhisperSpeechToTextProvider({ apiKey, baseUrl, timeoutMs }).transcribe({ data: audio }),
   },
 ];
 
@@ -194,5 +206,71 @@ describe('Deepgram speech', () => {
       expect(events).toEqual(['first request', 'first answer', 'second request']);
       expect(result.audioBuffer.toString()).toBe('onetwo');
     });
+  });
+});
+
+describe('Transcription requests', () => {
+  it('uses the full endpoint and rounds the timeout up for each key attempt', async () => {
+    const urls: string[] = [];
+    await withServer((req, res) => {
+      urls.push(req.url ?? '');
+      if (urls.length === 1) {
+        res.writeHead(401);
+        res.end('no');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('hi');
+    }, async (baseUrl) => {
+      const provider = new OpenAIWhisperSpeechToTextProvider({
+        apiKey: 'first,second',
+        baseUrl,
+        endpoint: `${baseUrl}/custom`,
+        timeoutMs: 5000.5,
+      });
+      const timeout = vi.spyOn(AbortSignal, 'timeout');
+      try {
+        await expect(provider.transcribe({ data: audio })).resolves.toMatchObject({ text: 'hi' });
+        expect(timeout.mock.calls).toEqual([[5001], [5001]]);
+      } finally {
+        timeout.mockRestore();
+      }
+    });
+    expect(urls).toEqual(['/custom', '/custom']);
+  });
+
+  it.each([
+    { bytes: 1_000_000, limit: 310_000 },
+    { bytes: 32_044, limit: 300_321 },
+  ])('allows $limit ms for $bytes bytes of audio by default', async ({ bytes, limit }) => {
+    await withServer((_req, res) => {
+      res.end('{}');
+    }, async (baseUrl) => {
+      const provider = new DeepgramBatchSTTProvider({ apiKey, fetchImpl: localListen(baseUrl) });
+      const timeout = vi.spyOn(AbortSignal, 'timeout');
+      try {
+        await provider.transcribe({ data: Buffer.alloc(bytes) });
+        expect(timeout).toHaveBeenCalledWith(limit);
+      } finally {
+        timeout.mockRestore();
+      }
+    });
+  });
+
+  it('keeps the query fields, order and escaping of each listen request', async () => {
+    const urls: string[] = [];
+    await withServer((req, res) => {
+      urls.push(req.url ?? '');
+      res.end(JSON.stringify({ results: { channels: [{ alternatives: [{ transcript: 'hi' }] }] } }));
+    }, async (baseUrl) => {
+      const config = { apiKey, model: 'a b~', language: 'en-US', mipOptOut: true };
+      await new DeepgramBatchSTTProvider({ ...config, fetchImpl: localListen(baseUrl) })
+        .transcribe({ data: audio }, { enableSpeakerDiarization: true });
+      await new DeepgramPreRecordedBatchSTT({ ...config, baseUrl: `${baseUrl}/custom` }).transcribe(audio);
+    });
+    expect(urls).toEqual([
+      '/listen?model=a%20b~&punctuate=true&diarize=true&language=en-US&mip_opt_out=true',
+      '/custom?model=a+b%7E&language=en-US&smart_format=true&mip_opt_out=true',
+    ]);
   });
 });

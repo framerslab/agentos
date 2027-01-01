@@ -7,6 +7,7 @@ import type {
 } from '../../speech/types.js';
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import { createDeepgramKeyPool, fetchWithDeepgramKey } from '../../voice-pipeline/providers/deepgramKeyPool.js';
+import { transcriptionLimitMs } from '../transcriptionLimit.js';
 
 /**
  * Configuration for the {@link DeepgramBatchSTTProvider}.
@@ -21,6 +22,10 @@ export interface DeepgramBatchSTTProviderConfig {
   apiKey: string;
   /** Options for this provider's Deepgram key pool, or an existing pool to share. */
   keyPool?: ApiKeyPoolConfig | ApiKeyPool;
+  /** Full listen endpoint. @default 'https://api.deepgram.com/v1/listen' */
+  baseUrl?: string;
+  /** Milliseconds per key attempt, including upload. Defaults to 300 seconds plus one second per 100 kB. */
+  timeoutMs?: number;
 
   /**
    * Deepgram model to use for transcription. `nova-3` is Deepgram's
@@ -89,8 +94,9 @@ interface DeepgramWord {
  * summaries, etc. depending on enabled features).
  *
  * @see https://developers.deepgram.com/reference/pre-recorded
+ * @internal
  */
-interface DeepgramResponse {
+export interface DeepgramListenAnswer {
   /** Transcription results organized by audio channels. */
   results?: {
     channels?: Array<{
@@ -204,6 +210,7 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
 
   /** Fetch implementation — injected for testability, defaults to global fetch. */
   private readonly fetchImpl: typeof fetch;
+  private readonly keyPool: ApiKeyPool;
 
   /**
    * Creates a new DeepgramBatchSTTProvider.
@@ -219,11 +226,13 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
    * });
    * ```
    */
-  private readonly keyPool: ApiKeyPool;
-
   constructor(private readonly config: DeepgramBatchSTTProviderConfig) {
-    this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { fetchImpl: config.fetchImpl });
+    this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, {
+      baseUrl: config.baseUrl,
+      endpoint: 'listen',
+      fetchImpl: config.fetchImpl,
+    });
   }
 
   /**
@@ -238,6 +247,35 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
    */
   getProviderName(): string {
     return this.displayName;
+  }
+
+  /**
+   * Sends the audio unchanged through the key pool. Each attempt gets the full upload and response time limit.
+   * @internal
+   */
+  async listen(audio: Buffer | Uint8Array, request: {
+    /** The runtime supplies its percent-encoded query. The pipeline uses URLSearchParams for its fields. */
+    query: Record<string, string> | string;
+    mimeType: string;
+    formatError: (status: number, body: string) => string;
+  }): Promise<DeepgramListenAnswer> {
+    const baseUrl = this.config.baseUrl ?? 'https://api.deepgram.com/v1/listen';
+    const params = typeof request.query === 'string' ? request.query : new URLSearchParams(request.query);
+    const url = `${baseUrl}?${params}`;
+    const response = await fetchWithDeepgramKey(
+      this.keyPool,
+      (key) => this.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${key}`,
+          'Content-Type': request.mimeType,
+        },
+        body: audio as unknown as BodyInit,
+        signal: AbortSignal.timeout(Math.ceil(this.config.timeoutMs ?? transcriptionLimitMs(audio.byteLength))),
+      }),
+      request.formatError,
+    );
+    return (await response.json()) as DeepgramListenAnswer;
   }
 
   /**
@@ -273,11 +311,8 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
     const lang = options.language ?? this.config.language ?? 'en-US';
     const diarize = options.enableSpeakerDiarization ?? false;
 
-    // Build the Deepgram REST API URL with query parameters.
-    // Punctuation is always enabled for better transcript readability.
-    const url =
-      `https://api.deepgram.com/v1/listen` +
-      `?model=${encodeURIComponent(model)}` +
+    const query =
+      `model=${encodeURIComponent(model)}` +
       `&punctuate=true` +
       `&diarize=${diarize}` +
       `&language=${encodeURIComponent(lang)}` +
@@ -287,20 +322,11 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
     // Deepgram supports wav, mp3, ogg, flac, webm, and many other formats.
     const contentType = audio.mimeType ?? 'audio/wav';
 
-    const response = await fetchWithDeepgramKey(
-      this.keyPool,
-      (key) => this.fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Token ${key}`,
-          'Content-Type': contentType,
-        },
-        body: audio.data as unknown as BodyInit,
-      }),
-      (status, body) => `Deepgram transcription failed (${status}): ${body}`,
-    );
-
-    const payload = (await response.json()) as DeepgramResponse;
+    const payload = await this.listen(audio.data, {
+      query,
+      mimeType: contentType,
+      formatError: (status, body) => `Deepgram transcription failed (${status}): ${body}`,
+    });
 
     // Extract the first channel's first alternative — Deepgram always returns
     // at least one channel with one alternative for valid audio input.

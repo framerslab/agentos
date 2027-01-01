@@ -136,7 +136,7 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 
 #### Request time limits
 
-Set `timeoutMs` in the provider's configuration to limit each request, including the upload. Each key attempt gets the full time limit. For `synthesize()` on `openai-tts`, `elevenlabs` and `deepgram-aura` and their batch voice pipeline providers, the default is 60 seconds per request. Each chunk of a long text gets its own request.
+Set `timeoutMs` in the provider's configuration to limit each request, including the upload. Each key attempt gets the full time limit. For `synthesize()` on `openai-tts`, `elevenlabs` and `deepgram-aura` and their batch voice pipeline providers, the default is 60 seconds per request. Each chunk of a long text gets its own request. For transcription, `DeepgramBatchSTTProvider` and `OpenAIWhisperSpeechToTextProvider` allow 300 seconds plus one second per 100 kB of audio, rounded up to the next millisecond. The voice pipeline defaults to 30 seconds for `DeepgramPreRecordedBatchSTT` and 60 seconds for `OpenAIWhisperBatchSTT`.
 
 #### OpenAI speech: which provider a host gets
 
