@@ -13,7 +13,7 @@
 import type { ITool, ToolExecutionResult, ToolExecutionContext, JSONSchemaObject } from '../../../../core/tools/ITool.js';
 import { memoryWriteRefusal } from '../../../learning/toolContext.js';
 import type { Brain } from '../../retrieval/store/Brain.js';
-import { parseTraceMetadata, sha256Hex, withSharedUses } from '../../retrieval/store/tracePersistence.js';
+import { sha256Hex, withSharedUses } from '../../retrieval/store/tracePersistence.js';
 import {
   reachTraces,
   recordToolWrite,
@@ -189,8 +189,8 @@ export class MemoryUpdateTool implements ITool<MemoryUpdateInput, MemoryUpdateOu
       if (turn) return await this.updateForTurn(turn, traceId, content, tags);
 
       const brainId = this.brain.brainId;
-      const current = await this.brain.get<{ content: string; tags: string; metadata: string }>(
-        `SELECT content, tags, metadata
+      const current = await this.brain.get<{ content: string; tags: string; metadata: string; created_at: number }>(
+        `SELECT content, tags, metadata, created_at
          FROM ${this.brain.tables.memory_traces}
          WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [brainId, traceId],
@@ -202,9 +202,7 @@ export class MemoryUpdateTool implements ITool<MemoryUpdateInput, MemoryUpdateOu
 
       const nextContent = content ?? current.content;
       const nextTags = tags !== undefined ? JSON.stringify(tags) : current.tags;
-      const nextMetadataObject = withSharedUses(parseTraceMetadata(current.metadata), current.tags, {
-        byAgent: nextContent !== current.content,
-      });
+      const nextMetadataObject = withSharedUses(current, { byAgent: nextContent !== current.content });
 
       if (content !== undefined) {
         nextMetadataObject.content_hash = await sha256Hex(nextContent);
@@ -259,7 +257,7 @@ export class MemoryUpdateTool implements ITool<MemoryUpdateInput, MemoryUpdateOu
 
     const nextContent = content ?? before.content;
     const nextTags = tags !== undefined ? JSON.stringify(tags) : before.tags;
-    const nextMetadata = withSharedUses(parseTraceMetadata(before.metadata), before.tags, { byAgent: nextContent !== before.content });
+    const nextMetadata = withSharedUses({ ...before, created_at: before.createdAt }, { byAgent: nextContent !== before.content });
     if (content !== undefined) {
       nextMetadata.content_hash = await sha256Hex(nextContent);
       delete nextMetadata.import_hash;

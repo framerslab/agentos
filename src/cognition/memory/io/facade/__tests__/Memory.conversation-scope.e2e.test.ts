@@ -28,6 +28,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ToolExecutionContext } from '../../../../../core/tools/ITool.js';
+import { MemoryUpdateTool } from '../../tools/MemoryUpdateTool.js';
 import { Memory } from '../Memory.js';
 import type { AttachedWiki } from '../Memory.js';
 import type { Brain } from '../../../retrieval/store/Brain.js';
@@ -46,6 +48,12 @@ type Store = 'sqlite' | 'postgres';
 const STORES: Store[] = POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite'];
 
 const brainOf = (memory: Memory): Brain => (memory as unknown as { _brain: Brain })._brain;
+
+const toolContext = {
+  gmiId: 'test-gmi',
+  personaId: 'test-persona',
+  userContext: { userId: 'test-user' },
+} as ToolExecutionContext;
 
 const dirs: string[] = [];
 const memories: Memory[] = [];
@@ -289,6 +297,63 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
       expect(access.reinforcementInterval).toBe(filed.reinforcementInterval * 4);
       expect(access.nextReinforcementAt).toBe(MAY_30 + filed.reinforcementInterval * 4);
     }
+  });
+
+  it('records an access on what a change made meanwhile left, and leaves out a trace it took the use from', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const { id } = await memory.remember('Membership confirmed', { ...here, sourceType: 'tool_result' });
+    /** A recall that read the trace before the agent gave it other words, and records its access after. */
+    const recallDuring = async (content: string, usableFor?: readonly ['authorization']) => {
+      const transaction = brain.transaction.bind(brain);
+      const spy = vi.spyOn(brain, 'transaction').mockImplementationOnce((async (work: never) => {
+        await new MemoryUpdateTool(brain).execute({ traceId: id, content }, toolContext);
+        return transaction(work);
+      }) as never);
+      try {
+        return await memory.recall('membership', { ...here, ...(usableFor ? { usableFor } : {}) });
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    const stored = async () => {
+      const row = await brain.get<{ content: string; retrieval_count: number | string; metadata: string }>(
+        'SELECT content, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+        [brain.brainId, id],
+      );
+      return { content: row!.content, retrievals: Number(row!.retrieval_count), policy: JSON.parse(row!.metadata).policy };
+    };
+    const denied = { usableForAuthorization: false, usableForFactClaim: false };
+
+    expect(await recallDuring('Membership of an administrator', ['authorization'])).toEqual([]);
+    expect(await stored()).toMatchObject({ content: 'Membership of an administrator', retrievals: 0, policy: denied });
+
+    const found = await recallDuring('Membership of an owner');
+    expect(found.map(({ trace }) => trace.content)).toEqual(['Membership of an owner']);
+    expect(await stored()).toMatchObject({ content: 'Membership of an owner', retrievals: 1, policy: denied });
+  });
+
+  it('files words anew when the trace that held them is given others before their source is named', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const words = 'Membership confirmed';
+    const first = await memory.remember(words, here);
+    const run = brain.run.bind(brain);
+    let changed = false;
+    const spy = vi.spyOn(brain, 'run').mockImplementation((async (sql: string, params?: never) => {
+      if (!changed && /SET metadata = \?/.test(sql)) {
+        changed = true;
+        await new MemoryUpdateTool(brain).execute({ traceId: first.id, content: 'Membership of an owner' }, toolContext);
+      }
+      return run(sql, params);
+    }) as never);
+    const again = await memory.remember(words, { ...here, sourceType: 'tool_result' });
+    spy.mockRestore();
+
+    expect(changed).toBe(true);
+    expect(again.id).not.toBe(first.id);
+    const found = await memory.recall('membership', { ...here, usableFor: ['authorization'] });
+    expect(found.map(({ trace }) => trace.content)).toEqual([words]);
   });
 
   it("deleteScope takes the scope's registry row and leaves the other scope whole", async () => {

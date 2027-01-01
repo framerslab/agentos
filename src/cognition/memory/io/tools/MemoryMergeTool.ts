@@ -23,7 +23,6 @@ import {
   parseTraceMetadata,
   readPersistedDecayState,
   sha256Hex,
-  tracePolicyOf,
   withPersistedDecayState,
   withSharedUses,
   type TraceSnapshot,
@@ -286,8 +285,8 @@ export class MemoryMergeTool implements ITool<MemoryMergeInput, MemoryMergeOutpu
         }
       }
       const finalTags = JSON.stringify([...allTags]);
-      const survivorMetadata = withSharedUses(parseTraceMetadata(survivor.metadata), survivor.tags, {
-        others: rows.map((row) => tracePolicyOf(parseTraceMetadata(row.metadata), row.tags)),
+      const survivorMetadata = withSharedUses(survivor, {
+        others: sorted.slice(1),
         byAgent: mergedContent !== undefined && mergedContent.trim().length > 0,
       });
       survivorMetadata.content_hash = await sha256Hex(finalContent);

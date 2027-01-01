@@ -1000,7 +1000,8 @@ every requested use to pass, so a store of user statements alone returns no resu
 A policy with a flag missing allows no more than its source does by default, and words held
 back as an unproven premise support neither use. When an agent rewrites a trace with
 `memory_update`, or merges traces in words of its own with `memory_merge`, the new words
-support neither. A merge that joins the old words keeps the uses that every source permits.
+support neither. A merge that joins the old words keeps the uses that every source permits, and
+lapses when the first of those sources does.
 
 ### Upgrading from 0.17.0 or earlier
 

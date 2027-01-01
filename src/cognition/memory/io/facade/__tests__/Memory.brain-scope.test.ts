@@ -652,6 +652,25 @@ describe('one brain with its HNSW index active', () => {
     expect(idsOf(await b.recall('combination', { after: Date.now() + 60_000 }))).toEqual([]);
     expect(idsOf(await b.recall('combination', { before: 1 }))).toEqual([]);
   });
+
+  it('reads on past sources that have lapsed among the vector candidates as among the full-text ones', async () => {
+    const { b } = await sqlitePair();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (let i = 0; i < 60; i++) await b.remember(`Ana has locker ${i}`, { sourceType: 'identity_provider' });
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      const paid = await b.remember('The locker is paid for', { sourceType: 'tool_result', importance: 0.01 });
+      await b.importFromString(JSON.stringify({ traces: [{ content: 'Bo moved the bike rack to the yard' }] }), 'json');
+      expect((await indexOf(b))?.size).toBe(61);
+
+      // "combination" is found by its vector alone, "locker" by both.
+      for (const query of ['combination', 'locker']) {
+        expect(idsOf(await b.recall(query, { usableFor: ['authorization'], limit: 1 }))).toEqual([paid.id]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

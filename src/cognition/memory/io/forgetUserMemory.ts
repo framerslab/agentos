@@ -254,7 +254,8 @@ async function deletePagesElsewhere(input: {
       onDeleted: () => { pages.deleted += 1; },
       onFailure: (page, error) => {
         pages.failed.push({ id: page.id, reason: messageOf(error) });
-        for (const id of page.sources) if (gone.has(id)) retry.add(id);
+        // All of them: a compile may have given the page another of these sources since it was read.
+        for (const id of ids) retry.add(id);
       },
     });
   }
@@ -1189,9 +1190,9 @@ async function reapplyDeletedTraces(
     else elsewhere.push(row.id);
   }
   /** Deletes the traces again; whether they went. */
-  const remove = async (ids: readonly string[]): Promise<boolean> => {
+  const remove = async (ids: readonly string[], documentChunks?: 'delete'): Promise<boolean> => {
     try {
-      done.traces += await deleteTracesForGood({ memory, mind, ids });
+      done.traces += await deleteTracesForGood({ memory, mind, ids, documentChunks });
       return true;
     } catch (error) {
       done.traces += (error as { deleted: number }).deleted;
@@ -1249,7 +1250,8 @@ async function reapplyDeletedTraces(
       });
     }
   }
-  if (elsewhere.length > 0) await remove(elsewhere);
+  // A learner's own scopes: the person's deletion that recorded these takes the documents they were filed from too.
+  if (elsewhere.length > 0) await remove(elsewhere, 'delete');
 
   // Pages under any key that list a recorded trace: one under another key than the trace's, which the key's own pass
   // does not read, and one a compile that read the trace before it went wrote afterwards, whose delete failed or ran

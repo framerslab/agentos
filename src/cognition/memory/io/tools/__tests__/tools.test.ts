@@ -22,7 +22,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { canUseFor } from '../../../core/types.js';
 import { Brain } from '../../../retrieval/store/Brain.js';
+import { traceOfRow, type TraceRow } from '../../../retrieval/store/tracePersistence.js';
 import { ConsolidationLoop } from '../../../pipeline/consolidation/ConsolidationLoop.js';
 
 import { MemoryAddTool } from '../MemoryAddTool.js';
@@ -499,9 +501,9 @@ describe('MemoryUpdateTool', () => {
 
 describe('what a trace may be used for after a tool rewrites it', () => {
   /** A trace filed from `sourceType`, and a reader of the policy its row holds after a change. */
-  async function filed(brain: Brain, content: string, sourceType: string): Promise<string> {
+  async function filed(brain: Brain, content: string, sourceType: string, sourceTimestamp = Date.now()): Promise<string> {
     const { output } = await new MemoryAddTool(brain).execute({ content }, testContext);
-    const provenance = { sourceType, sourceTimestamp: Date.now(), confidence: 1 };
+    const provenance = { sourceType, sourceTimestamp, confidence: 1 };
     await brain.run('UPDATE memory_traces SET metadata = ? WHERE id = ?', [JSON.stringify({ provenance }), output!.traceId]);
     return output!.traceId;
   }
@@ -521,7 +523,7 @@ describe('what a trace may be used for after a tool rewrites it', () => {
 
   it.each([
     { title: 'two tool results', second: 'tool_result', mergedContent: undefined, policy: undefined },
-    { title: 'a tool result and an inference', second: 'agent_inference', mergedContent: undefined, policy: agentWords },
+    { title: 'a tool result and an inference', second: 'agent_inference', mergedContent: undefined, policy: { ...agentWords, requiresReverificationAfterMs: 3_600_000 } },
     { title: 'two tool results in words of its own', second: 'tool_result', mergedContent: 'An administrator.', policy: agentWords },
   ])('keeps what every source permits when it merges $title', async ({ second, mergedContent, policy }) => {
     const brain = await openBrain();
@@ -530,6 +532,18 @@ describe('what a trace may be used for after a tool rewrites it', () => {
     const { output } = await new MemoryMergeTool(brain).execute({ traceIds: [first, other], mergedContent }, testContext);
     expect(output?.survivorId).toBe(first);
     expect(await policyOf(brain, first)).toEqual(policy);
+  });
+
+  it('lets merged words lapse when the first of their sources does', async () => {
+    const brain = await openBrain();
+    const now = Date.now();
+    const confirmed = await filed(brain, 'The account is an administrator.', 'tool_result', now);
+    const signedIn = await filed(brain, 'The account belongs to Ana.', 'identity_provider', now - 1_800_000);
+    await new MemoryMergeTool(brain).execute({ traceIds: [confirmed, signedIn] }, testContext);
+    const merged = traceOfRow((await brain.get<TraceRow>('SELECT * FROM memory_traces WHERE id = ?', [confirmed]))!);
+    expect(canUseFor(merged, 'authorization', now + 1_799_000)).toBe(true);
+    expect(canUseFor(merged, 'authorization', now + 1_801_000)).toBe(false);
+    expect(merged.provenance).toMatchObject({ sourceType: 'tool_result', sourceTimestamp: now });
   });
 });
 

@@ -515,6 +515,9 @@ interface FtsJoinRow extends TraceRow {
 // Constants & defaults
 // ---------------------------------------------------------------------------
 
+/** The most vector candidates a recall by use reads on to: they are looked up by id in one statement. */
+const MAX_VECTOR_CANDIDATES = 10_000;
+
 /**
  * Generate a globally unique, collision-free trace ID.
  * Previous implementation used a monotonic counter (`mt_{timestamp}_{counter}`)
@@ -1263,8 +1266,10 @@ export class Memory {
   /**
    * Writes the source of words that are stored already and filed again ({@link withSourceAgain}). The row is written
    * only while it holds the metadata it was read with, and read again when another write came between.
+   *
+   * @returns The row, or undefined when it was deleted or given other words meanwhile.
    */
-  private async _nameSourceAgain(row: TraceRow, sourceType: MemorySourceType): Promise<TraceRow> {
+  private async _nameSourceAgain(row: TraceRow, sourceType: MemorySourceType): Promise<TraceRow | undefined> {
     const { memory_traces: table } = this._brain.tables;
     let current = row;
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -1273,12 +1278,15 @@ export class Memory {
       if (next === held) return current;
       const metadata = JSON.stringify(next);
       const { changes } = await this._brain.run(
-        `UPDATE ${table} SET metadata = ? WHERE brain_id = ? AND id = ? AND metadata = ?`,
+        `UPDATE ${table} SET metadata = ? WHERE brain_id = ? AND id = ? AND metadata = ? AND deleted = 0`,
         [metadata, this._brain.brainId, current.id, current.metadata],
       );
       if (changes > 0) return { ...current, metadata };
-      const again = await this._brain.get<TraceRow>(`SELECT * FROM ${table} WHERE brain_id = ? AND id = ?`, [this._brain.brainId, row.id]);
-      if (!again) return current;
+      const again = await this._brain.get<TraceRow>(
+        `SELECT * FROM ${table} WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        [this._brain.brainId, row.id],
+      );
+      if (again?.content !== row.content) return undefined;
       current = again;
     }
     return current;
@@ -1300,13 +1308,15 @@ export class Memory {
     const contentHash = await sha256(content);
     const declaredUser = options?.metadata?.turnUserId;
     const turnUserId = typeof declaredUser === 'string' ? declaredUser : '';
-    const existing = options?.keepDuplicates
+    const sourceType = options?.sourceType;
+    let existing = options?.keepDuplicates
       ? undefined
       : await this._findExistingTraceByHash(contentHash, type, scope, scopeId, turnUserId, options);
+    if (existing && sourceType !== undefined) existing = await this._nameSourceAgain(existing, sourceType);
     if (existing) {
       // The text is stored already; its scope's registry row is written when it is missing.
       if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now(), this._brain.tables);
-      return traceOfRow(options?.sourceType === undefined ? existing : await this._nameSourceAgain(existing, options.sourceType));
+      return traceOfRow(existing);
     }
 
     const id = typeof options?.id === 'string' && (options.id !== '' || options.keepDuplicates)
@@ -1332,7 +1342,6 @@ export class Memory {
     const importance = options?.importance ?? 1.0;
     // The caller's keys go under the facade's own, which win.
     const fields = { ...options?.metadata };
-    const sourceType = options?.sourceType;
     if (sourceType !== undefined) {
       fields.provenance = { sourceType, sourceTimestamp: now, confidence: 1, verificationCount: 0 };
       fields.policy = defaultTracePolicy(sourceType);
@@ -1450,15 +1459,22 @@ export class Memory {
       : limit;
     const minStrength = options?.minStrength ?? 0;
     const uses = options?.usableFor ?? [];
-    // The condition below leaves out the rows that cannot permit a use. A few more can fail the whole check.
+    // The condition below leaves out the rows that cannot permit a use. A few more can fail the whole check: a source
+    // whose word has lapsed, words held back.
     const readLimit = uses.length > 0 ? Math.max(candidateLimit * 3, 50) : candidateLimit;
-    const permitted = (rows: FtsJoinRow[]): FtsJoinRow[] =>
-      uses.length === 0
-        ? rows
-        : rows.filter((row) => {
-            const trace = traceOfRow(row);
-            return uses.every((use) => canUseFor(trace, use));
-          });
+    const permitted = (row: TraceRow): boolean => {
+      if (uses.length === 0) return true;
+      const trace = traceOfRow(row);
+      return uses.every((use) => canUseFor(trace, use));
+    };
+    /** The permitted rows of `read`, which reads more until enough pass or it says that none is left. */
+    const readOn = async (read: (take: number) => Promise<{ rows: FtsJoinRow[]; more: boolean }>): Promise<FtsJoinRow[]> => {
+      for (let take = readLimit; ; take *= 4) {
+        const { rows, more } = await read(take);
+        const kept = rows.filter(permitted);
+        if (kept.length >= candidateLimit || !more || uses.length === 0) return kept;
+      }
+    };
 
     // Build WHERE clause fragments: this brain's live traces, then the
     // optional filters. A database can hold several brains and its full-text
@@ -1518,13 +1534,28 @@ export class Memory {
         // Embedding failed — fall through to FTS5-only path.
       }
 
-      // Get vector candidates from HNSW (3x over-fetch for fusion).
-      const hnswCandidates = queryEmbedding.length > 0
-        ? this._hnswSidecar.query(queryEmbedding, readLimit)
-        : [];
+      // The vector index holds the facade's own traces of this brain, whatever their type, scope, scope id, strength or
+      // age, so its candidates pass the recall's filters, this brain's id first, before they rank.
+      const sidecar = this._hnswSidecar;
+      let answered = false;
+      const vectorRows = queryEmbedding.length === 0 ? [] : await readOn(async (take) => {
+        const ids = sidecar.query(queryEmbedding, take).map((candidate) => candidate.id);
+        if (ids.length === 0) return { rows: [], more: false };
+        answered = true;
+        const found = await this._brain.all<FtsJoinRow>(
+          `SELECT t.*, 0.0 as rank FROM ${this._brain.tables.memory_traces} t
+           WHERE ${filters} AND t.id IN (${ids.map(() => '?').join(',')})`,
+          [...params, ...ids],
+        );
+        const byId = new Map(found.map((row) => [row.id, row]));
+        return {
+          rows: ids.flatMap((id) => byId.get(id) ?? []),
+          more: ids.length >= take && take * 4 <= MAX_VECTOR_CANDIDATES,
+        };
+      });
 
       // If HNSW returned candidates, merge with FTS5 via RRF.
-      if (hnswCandidates.length > 0) {
+      if (answered) {
         // Get FTS candidates. Every placeholder is `?`: the adapter sends a
         // statement that holds a `$n` as written, so a rank left on its
         // default `$1` would leave the other `?` unbound on Postgres. There
@@ -1545,36 +1576,30 @@ export class Memory {
         `;
         let ftsRows: FtsJoinRow[] = [];
         try {
-          ftsRows = await this._brain.all<FtsJoinRow>(
-            ftsSql,
-            [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, readLimit],
-          );
+          ftsRows = await readOn(async (take) => {
+            const rows = await this._brain.all<FtsJoinRow>(
+              ftsSql,
+              [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, take],
+            );
+            return { rows, more: rows.length >= take };
+          });
         } catch (error) {
           if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
             throw error;
           }
         }
 
-        // The vector index holds the facade's own traces of this brain, whatever
-        // their type, scope, scope id, strength or age, so the candidates of both
-        // halves pass the recall's filters, this brain's id first, before they rank.
-        const candidateIds = [...new Set([...hnswCandidates.map(c => c.id), ...ftsRows.map(r => r.id)])];
-        const candidateRows = await this._brain.all<FtsJoinRow>(
-          `SELECT t.*, 0.0 as rank FROM ${this._brain.tables.memory_traces} t
-           WHERE ${filters} AND t.id IN (${candidateIds.map(() => '?').join(',')})`,
-          [...params, ...candidateIds],
-        );
-        const rowById = new Map(permitted(candidateRows).map(r => [r.id, r]));
+        const rowById = new Map([...vectorRows, ...ftsRows].map(r => [r.id, r]));
+        const candidateIds = [...rowById.keys()];
 
         // Each half's ranks count the candidates that passed.
-        const hnswRank = new Map(hnswCandidates.filter(c => rowById.has(c.id)).map((c, i) => [c.id, i + 1]));
-        const ftsRank = new Map(ftsRows.filter(r => rowById.has(r.id)).map((r, i) => [r.id, i + 1]));
+        const hnswRank = new Map(vectorRows.map((r, i) => [r.id, i + 1]));
+        const ftsRank = new Map(ftsRows.map((r, i) => [r.id, i + 1]));
         const rrfK = 60; // Standard RRF constant.
 
         // Compute RRF score for each candidate that passed.
         const scored: { id: string; rrfScore: number }[] = [];
         for (const id of candidateIds) {
-          if (!rowById.has(id)) continue;
           const denseRank = hnswRank.get(id) ?? 10000;
           const lexRank = ftsRank.get(id) ?? 10000;
           const rrfScore = 1 / (rrfK + denseRank) + 1 / (rrfK + lexRank);
@@ -1590,7 +1615,7 @@ export class Memory {
           const topRows = top
             .map(s => rowById.get(s.id))
             .filter((row): row is FtsJoinRow => row !== undefined);
-          const updatedRows = await this._applyRecallAccessUpdates(topRows, at);
+          const updatedRows = await this._applyRecallAccessUpdates(topRows, permitted, at);
           const rrfMap = new Map(top.map(s => [s.id, s.rrfScore]));
 
           const results = updatedRows.map((row) => ({
@@ -1631,9 +1656,10 @@ export class Memory {
       LIMIT ?
     `;
 
-    const read = async (take: number): Promise<FtsJoinRow[]> => {
+    const kept = await readOn(async (take) => {
+      let rows: FtsJoinRow[];
       try {
-        return await this._brain.all<FtsJoinRow>(
+        rows = await this._brain.all<FtsJoinRow>(
           sql,
           [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, take],
         );
@@ -1641,20 +1667,12 @@ export class Memory {
         if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
           throw error;
         }
-        return this._recallWithoutFts(query, filters, params, take);
+        rows = await this._recallWithoutFts(query, filters, params, take);
       }
-    };
-    let rows = await read(readLimit);
-    let kept = permitted(rows);
-    // A row that passes the condition can still fail the whole check: a source whose word has lapsed, words held back.
-    // Read on until enough pass, or no match is left.
-    for (let take = readLimit; kept.length < candidateLimit && rows.length >= take; ) {
-      take *= 4;
-      rows = await read(take);
-      kept = permitted(rows);
-    }
+      return { rows, more: rows.length >= take };
+    });
 
-    const updatedRows = await this._applyRecallAccessUpdates(kept.slice(0, candidateLimit), at);
+    const updatedRows = await this._applyRecallAccessUpdates(kept.slice(0, candidateLimit), permitted, at);
 
     const results = updatedRows.map((row) => ({
       trace: traceOfRow(row),
@@ -5042,17 +5060,22 @@ export class Memory {
    * recall named, else now. A row whose last access is later keeps it.
    *
    * Each update is written only while the row still holds the access state
-   * this recall read: its retrieval count and its last access (every recorded
-   * access raises the count). A row another recall recorded an access to after
-   * this one read it, in this process or another, is read again inside the
-   * transaction and this access is recorded on what that recall stored. So two
+   * this recall read, its retrieval count and its last access (every recorded
+   * access raises the count), and the same metadata. A row another write
+   * changed after this recall read it, in this process or another, is read
+   * again inside the transaction and this access is recorded on what that
+   * write stored; one that `permitted` no longer passes is left out. So two
    * recalls of one trace made at once each count once, the later access time is
    * kept, and the decay state carries both. A row whose state changes under
    * each of ten writes keeps what the other recalls stored, is returned with
    * this access applied to the last read, and is counted in
    * `memory.recall_access_unrecorded`.
    */
-  private async _applyRecallAccessUpdates(rows: FtsJoinRow[], at?: number): Promise<FtsJoinRow[]> {
+  private async _applyRecallAccessUpdates(
+    rows: FtsJoinRow[],
+    permitted: (row: TraceRow) => boolean,
+    at?: number,
+  ): Promise<FtsJoinRow[]> {
     if (rows.length === 0) return rows;
 
     const now = at ?? Date.now();
@@ -5076,7 +5099,7 @@ export class Memory {
         const result = await trx.run(
           `UPDATE ${this._brain.tables.memory_traces}
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
-           WHERE brain_id = ? AND id = ? AND retrieval_count = ?
+           WHERE brain_id = ? AND id = ? AND retrieval_count = ? AND metadata = ?
              AND ${lastAccessedAsRead === null ? 'last_accessed IS NULL' : 'last_accessed = ?'}`,
           [
             update.encodingStrength,
@@ -5086,6 +5109,7 @@ export class Memory {
             brainId,
             row.id,
             Number(row.retrieval_count),
+            row.metadata,
             ...(lastAccessedAsRead === null ? [] : [lastAccessedAsRead]),
           ],
         );
@@ -5105,25 +5129,29 @@ export class Memory {
       for (const row of rows) {
         let recorded = await record(row);
         let gone = false;
+        let refused = false;
         for (let attempt = 1; !recorded.written && attempt < RECALL_ACCESS_ATTEMPTS; attempt += 1) {
-          // The stored row no longer holds what this recall read: another recall recorded an access to it meanwhile,
-          // or it is gone. The access is recorded again, on the row as the store holds it now.
-          const stored = await trx.get<Pick<TraceRow, 'strength' | 'last_accessed' | 'retrieval_count' | 'metadata'>>(
-            `SELECT strength, last_accessed, retrieval_count, metadata FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
+          // The stored row no longer holds what this recall read: another write changed it meanwhile, or it is gone.
+          // The access is recorded again, on the row as the store holds it now.
+          const stored = await trx.get<TraceRow>(
+            `SELECT * FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
             [brainId, row.id],
           );
           if (!stored) {
             gone = true;
             break;
           }
+          refused = !permitted(stored);
+          if (refused) break;
           recorded = await record({
-            ...row,
+            ...stored,
             strength: Number(stored.strength),
             last_accessed: stored.last_accessed === null ? null : Number(stored.last_accessed),
             retrieval_count: Number(stored.retrieval_count),
-            metadata: stored.metadata,
+            rank: row.rank,
           });
         }
+        if (refused) continue;
         if (!recorded.written && !gone) unrecorded += 1;
         results.push(recorded.row);
       }

@@ -732,6 +732,46 @@ describe('a page listing a trace under another key', () => {
     expect(long).toEqual(short);
   });
 
+  it('finds a page again by a source it was given before the delete that failed', async () => {
+    const { memory, wiki, store } = await sharedSource();
+    const other = await memory.remember('Kestrel', { scope: 'conversation', scopeId: aliceKey });
+    const lookup = memory.pagesCitingTraces.bind(memory);
+    vi.spyOn(memory, 'pagesCitingTraces').mockImplementationOnce(async (ids) => {
+      const found = await lookup(ids);
+      await store.writePage({ id: 'entities/birds', type: 'entity', summary: '', updated: '', links: [], sources: [other.id], body: 'Kestrel' });
+      return found;
+    });
+    vi.spyOn(store, 'deletePage').mockRejectedValueOnce(new Error('page busy'));
+    const report = await forgetUserMemory({ memory, wiki, subject: ALICE, agentId: AGENT });
+    expect(report.pages.failed.map((page) => page.id)).toEqual(['entities/birds']);
+    expect(await memory.storedTracesAmong([other.id])).toEqual([]);
+    expect(await store.readPage('entities/birds')).not.toBeNull();
+
+    await reapplyTombstones({ memory, wiki, agentId: AGENT });
+    expect((await store.listPages()).map((page) => page.id)).toEqual(['entities/wren']);
+  });
+
+  it("takes the document a learner's trace was filed from when the trace is deleted again", async () => {
+    const { adapter } = await sqlite();
+    const leased = await lease(adapter);
+    const memory = await facadeOn(leased);
+    const { brainId, tables } = leased.wikiBrain;
+    const trace = await memory.remember('Lark', { scope: 'user', scopeId: 'alice' });
+    await leased.wikiBrain.run(
+      `INSERT INTO ${tables.documents} (brain_id, id, path, format, content_hash, chunk_count, ingested_at) VALUES (?, 'doc', 'birds.md', 'md', 'h', 1, 1)`,
+      [brainId],
+    );
+    await leased.wikiBrain.run(
+      `INSERT INTO ${tables.document_chunks} (brain_id, id, document_id, trace_id, content, chunk_index) VALUES (?, 'chunk', 'doc', ?, 'Lark', 0)`,
+      [brainId, trace.id],
+    );
+    await memory.forgotten!.markTracesDeleted([trace.id]);
+
+    await reapplyTombstones({ memory, wiki: wikiFor(memory), agentId: AGENT });
+    expect(await memory.storedTracesAmong([trace.id])).toEqual([]);
+    expect(await leased.wikiBrain.all(`SELECT id FROM ${tables.document_chunks} WHERE brain_id = ?`, [brainId])).toEqual([]);
+  });
+
   it('leaves the rows of a forgotten person to their own deletion, which also takes the documents they name', async () => {
     const { adapter } = await sqlite();
     const memory = await facadeOn(await lease(adapter));

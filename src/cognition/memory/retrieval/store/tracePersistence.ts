@@ -190,25 +190,48 @@ export function tracePolicyOf(metadata: Record<string, unknown>, tags: unknown):
     : policy;
 }
 
+/** The columns that say where a row's words came from and what they may be used for. */
+type SourcedRow = Pick<TraceRow, 'metadata' | 'tags' | 'created_at'>;
+
+/** A row's provenance: the stored one, else what its source is taken to be, dated when the row was filed. */
+function provenanceOfRow(row: SourcedRow, metadata: Record<string, unknown>): MemoryTrace['provenance'] {
+  return isStoredProvenance(metadata.provenance)
+    ? metadata.provenance
+    : { sourceType: sourceOfRow(metadata), sourceTimestamp: row.created_at, confidence: 1, verificationCount: 0 };
+}
+
 /**
  * The metadata of a row whose words were rewritten: it keeps only the uses that its own policy and those of `others`,
- * the rows merged into it, all permit. With `byAgent` the agent chose the words, which then support no permission and
- * no claim of fact.
+ * the rows merged into it, all permit, and lapses when the first of them does. With `byAgent` the agent chose the
+ * words, which then support no permission and no claim of fact.
  */
 export function withSharedUses(
-  metadata: Record<string, unknown>,
-  tags: unknown,
-  { others = [], byAgent = false }: { others?: readonly MemoryTrustPolicy[]; byAgent?: boolean },
+  row: SourcedRow,
+  { others = [], byAgent = false }: { others?: readonly SourcedRow[]; byAgent?: boolean },
 ): Record<string, unknown> {
-  const own = tracePolicyOf(metadata, tags);
-  const all = [own, ...others];
+  const parts = [row, ...others].map((part) => {
+    const metadata = parseTraceMetadata(part.metadata);
+    const policy = tracePolicyOf(metadata, part.tags);
+    const provenance = provenanceOfRow(part, metadata);
+    const verifiedAt = provenance.lastVerifiedAt ?? provenance.sourceTimestamp;
+    return { metadata, policy, provenance, verifiedAt, lapsesAt: verifiedAt + (policy.requiresReverificationAfterMs ?? Infinity) };
+  });
+  const own = parts[0];
+  const first = parts.reduce((a, b) => (b.lapsesAt < a.lapsesAt ? b : a));
   const policy: MemoryTrustPolicy = {
-    ...own,
-    usableForAuthorization: !byAgent && all.every((each) => each.usableForAuthorization),
-    usableForPersonalization: all.every((each) => each.usableForPersonalization),
-    usableForFactClaim: !byAgent && all.every((each) => each.usableForFactClaim),
+    ...own.policy,
+    usableForAuthorization: !byAgent && parts.every((part) => part.policy.usableForAuthorization),
+    usableForPersonalization: parts.every((part) => part.policy.usableForPersonalization),
+    usableForFactClaim: !byAgent && parts.every((part) => part.policy.usableForFactClaim),
   };
-  return USES.every((use) => own[use] === policy[use]) ? metadata : { ...metadata, policy };
+  if (first !== own) {
+    return {
+      ...own.metadata,
+      policy: { ...policy, requiresReverificationAfterMs: first.policy.requiresReverificationAfterMs },
+      provenance: { ...own.provenance, lastVerifiedAt: first.verifiedAt },
+    };
+  }
+  return USES.every((use) => own.policy[use] === policy[use]) ? own.metadata : { ...own.metadata, policy };
 }
 
 /**
@@ -245,12 +268,7 @@ export function traceOfRow(row: TraceRow, metadata = parseTraceMetadata(row.meta
   const entities = Array.isArray(metadata.entities) ? metadata.entities as string[] : [];
   const scopeId = typeof metadata.scopeId === 'string' ? metadata.scopeId : '';
   const decayState = readPersistedDecayState(metadata, row.retrieval_count);
-  const provenance: MemoryTrace['provenance'] = rowStatementOf(row, metadata).provenance ?? {
-    sourceType: sourceOfRow(metadata),
-    sourceTimestamp: row.created_at,
-    confidence: 1,
-    verificationCount: 0,
-  };
+  const provenance = provenanceOfRow(row, metadata);
 
   return {
     id: row.id,
