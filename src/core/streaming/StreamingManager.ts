@@ -34,12 +34,7 @@ export interface StreamingManagerConfig {
    */
   maxConcurrentStreams?: number;
 
-  /**
-   * Default timeout in milliseconds for a stream if no activity is detected.
-   * If set to 0, streams do not time out automatically. (Conceptual, requires active tracking)
-   * @type {number}
-   * @default 300000 (5 minutes)
-   */
+  /** @deprecated no stream is closed on a timer. */
   defaultStreamInactivityTimeoutMs?: number;
 
   /**

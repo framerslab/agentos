@@ -23,6 +23,7 @@ export interface AgentOSPendingExternalToolRequest {
  * pause after the original AgentOS process is gone.
  */
 export interface AgentOSResumeExternalToolRequestOptions {
+  /** @deprecated the host's configured provider key serves the turn. */
   userApiKeys?: Record<string, string>;
   preferredModelId?: string;
   preferredProviderId?: string;

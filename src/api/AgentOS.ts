@@ -41,6 +41,7 @@
 
 import { IAgentOS } from './interfaces/IAgentOS';
 import { AgentOSInput, UserFeedbackPayload } from './types/AgentOSInput';
+import { inputFields, languageFields, processingFields, unappliedSettings } from './runtime/unappliedFields';
 import type {
   AgentOSPendingExternalToolRequest,
   AgentOSResumeExternalToolRequestOptions,
@@ -995,6 +996,7 @@ export class AgentOS implements IAgentOS {
 
   private subscriptionService?: ISubscriptionService;
   private warnedAboutMissingStorageAdapter = false;
+  private readonly warnedFields = new Set<string>();
   /** Where `AgentOS.create()` took the persistence setting from; unset on a direct `initialize()`. */
   private persistenceFrom?: 'host' | 'environment' | 'default';
 
@@ -1669,6 +1671,9 @@ export class AgentOS implements IAgentOS {
     }
 
     this.initialized = true;
+    for (const [name, reason, set] of unappliedSettings(config)) {
+      if (set) this.warnUnapplied(name, reason);
+    }
     runtimeLog.info('runtime.defaults', {
       promptProfile: this.config.orchestratorConfig.promptProfileConfig == null ? 'none' : 'host',
       persistence: this.conversationalPersistenceOn() ? 'on' : 'off',
@@ -1677,6 +1682,18 @@ export class AgentOS implements IAgentOS {
       dateTool: this.toolExecutor.getTool('getCurrentDateTime') ? 'on' : 'off',
     });
     this.logger.info('AgentOS initialization complete');
+  }
+
+  private warnUnapplied(name: string, reason: string): void {
+    if (this.warnedFields.has(name)) return;
+    this.warnedFields.add(name);
+    sinkCall(() => this.logger.warn(`AgentOS does not apply ${name} (${reason}).`));
+  }
+
+  private warnUnappliedFields<T extends object>(input: T, fields: Record<keyof T, string>, prefix = ''): void {
+    for (const key of Object.keys(fields) as Array<keyof T & string>) {
+      if (fields[key] !== 'read' && input[key] != null) this.warnUnapplied(prefix + key, fields[key]);
+    }
   }
 
   /**
@@ -2461,6 +2478,10 @@ export class AgentOS implements IAgentOS {
     input: AgentOSInput
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
+    sinkCall(() => {
+      this.warnUnappliedFields(input, this.config.languageConfig ? inputFields : { ...inputFields, ...languageFields });
+      if (input.options) this.warnUnappliedFields(input.options, processingFields, 'options.');
+    });
     // Authentication and detailed authorization would typically happen here or be delegated.
     // For example:
     // if (!await this.authService.isUserAuthenticated(input.sessionId, input.userId)) {
@@ -3323,6 +3344,7 @@ export class AgentOS implements IAgentOS {
     options: AgentOSResumeExternalToolRequestOptions = {}
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
+    if (options.userApiKeys != null) this.warnUnapplied('userApiKeys', inputFields.userApiKeys);
 
     let streamIdToListen: StreamId | undefined;
     let registeredBridge = false;

@@ -11,23 +11,16 @@
 /**
  * @interface ToolRegistrySettings
  * @description Defines settings specific to the tool registry behavior within the ToolOrchestrator.
- * These settings control how tools are managed, whether they can be added dynamically,
- * and conceptual aspects of persistence.
  *
  * @property {boolean} [allowDynamicRegistration=true] - If true (default), tools can be registered or
  * unregistered with the orchestrator after its initial initialization. If false, the set of
  * available tools is fixed once the orchestrator is initialized.
- * @property {boolean} [persistRegistry=false] - If true (default: false), this conceptually indicates that the tool
- * registry's state (e.g., list of dynamically registered tools, their versions) should be persisted
- * to a durable store (e.g., database, configuration file). The actual persistence mechanism
- * would be implemented within the ToolOrchestrator or a dedicated registry service.
- * (Note: The current ToolOrchestrator uses an in-memory map).
- * @property {string} [persistencePath] - Optional. If `persistRegistry` is true, this string could specify
- * the path, URI, or identifier for the persisted storage location or configuration. (Conceptual).
  */
 export interface ToolRegistrySettings {
   allowDynamicRegistration?: boolean;
+  /** @deprecated it has no effect. */
   persistRegistry?: boolean;
+  /** @deprecated it has no effect. */
   persistencePath?: string;
 }
 
@@ -71,9 +64,6 @@ export interface ToolOrchestratorHITLConfig {
  * @property {number} [defaultToolCallTimeoutMs=0] - Milliseconds to wait for a tool after validation and approval.
  * A positive finite limit signals the tool and returns a timeout error on expiry. The tool may still be running.
  * A tool's `executionTimeoutMs` takes precedence. Zero means no limit.
- * @property {number} [maxConcurrentToolCalls=10] - Maximum number of tool calls that the orchestrator, or more likely
- * the underlying `ToolExecutor`, will attempt to process concurrently. This helps in managing system resources
- * and preventing overload from too many simultaneous tool executions. (Conceptual for orchestrator, executor enforces).
  * @property {boolean} [logToolCalls] - When true, detailed information about tool calls (including requests,
  * arguments, results, and any errors) will be logged by the orchestrator, and the `ToolExecutor` it is initialized with
  * prints each tool's arguments, an output preview and failure details. Off, the executor's lines name the tool, the
@@ -93,6 +83,7 @@ export interface ToolOrchestratorHITLConfig {
 export interface ToolOrchestratorConfig {
   orchestratorId?: string;
   defaultToolCallTimeoutMs?: number;
+  /** @deprecated a GMI runs a step's calls one at a time. */
   maxConcurrentToolCalls?: number;
   logToolCalls?: boolean;
   globalDisabledTools?: string[];

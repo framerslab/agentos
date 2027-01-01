@@ -591,7 +591,6 @@ export async function createAgentOSConfig(
     const gmiManagerConfig: GMIManagerConfig = {
       personaLoaderConfig: createPersonaLoaderConfig(env),
       defaultGMIInactivityCleanupMinutes: 60,
-      defaultWorkingMemoryType: 'in_memory',
       defaultGMIBaseConfigDefaults,
     };
 
@@ -632,12 +631,10 @@ export async function createAgentOSConfig(
 
     const toolOrchestratorConfig: ToolOrchestratorConfig = {
       orchestratorId: 'default-tool-orchestrator',
-      maxConcurrentToolCalls: 10,
       logToolCalls: env.NODE_ENV === 'development',
       globalDisabledTools: [],
       toolRegistrySettings: {
         allowDynamicRegistration: true,
-        persistRegistry: false,
       },
     };
 
@@ -680,13 +677,11 @@ export async function createAgentOSConfig(
         messagesToKeepVerbatimHead: 2,
       },
       maxActiveConversationsInMemory: 1000,
-      inactivityTimeoutMs: 3600000,
       persistenceEnabled: env.ENABLE_PERSISTENCE === 'true',
     };
 
     const streamingManagerConfig: StreamingManagerConfig = {
       maxConcurrentStreams: parseInt(env.MAX_CONCURRENT_STREAMS || '1000'),
-      defaultStreamInactivityTimeoutMs: 300000, // 5 minutes
       maxClientsPerStream: 10,
       onClientSendErrorBehavior: 'log_and_continue',
     };

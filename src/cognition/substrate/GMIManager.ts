@@ -114,6 +114,7 @@ export interface GMIManagerConfig {
    * value that is not a whole number of 1 or more counts as unset, which is five.
    */
   maxToolLoopIterations?: number;
+  /** @deprecated it has no effect. */
   defaultWorkingMemoryType?: 'in_memory' | string;
   defaultGMIBaseConfigDefaults?: Partial<Pick<GMIBaseConfig, 'defaultLlmProviderId' | 'defaultLlmModelId' | 'customSettings' | 'defaultReasoningTraceMaxEntries' | 'defaultReasoningTraceMaxMessageLength'>>;
   /** Strict validation enforcement configuration (optional, defaults to permissive). */
