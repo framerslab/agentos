@@ -442,67 +442,99 @@ function findControlLabelEnd(beforeShows: string): number {
   return i;
 }
 
-function parseControlLine(line: string): ParsedControlLine {
-  const offersMatch = OFFERS_MARKER_RE.exec(line);
-  const beforeOffers = offersMatch ? line.slice(0, offersMatch.index) : line;
-  const offers = offersMatch ? line.slice(offersMatch.index) : '';
+function parseStateInner(
+  inner: string,
+): { hasValue: boolean; notes: string[] } | null {
+  if (!inner) return null;
+  const trailingNotes: string[] = [];
+  let rest = inner;
+  while (rest.length > 0) {
+    const commaIdx = rest.lastIndexOf(', ');
+    if (commaIdx < 0) break;
+    const tail = rest.slice(commaIdx + 2);
+    if (!isKnownStateNote(tail)) break;
+    trailingNotes.unshift(tail);
+    rest = rest.slice(0, commaIdx);
+  }
+  if (rest === 'empty' || rest.startsWith('= ')) {
+    return { hasValue: true, notes: trailingNotes };
+  }
+  if (isKnownStateNote(rest)) {
+    return { hasValue: false, notes: [rest, ...trailingNotes] };
+  }
+  return null;
+}
 
-  let beforeShows = beforeOffers;
+function splitTailShowsAndOffers(
+  tail: string,
+): { shows: string; offers: string } | null {
+  if (!tail) return { shows: '', offers: '' };
+  let rest = tail;
   let shows = '';
-  if (beforeOffers.endsWith('"')) {
-    const showsIdx = beforeOffers.lastIndexOf(' shows "');
-    if (showsIdx >= 0 && beforeOffers.indexOf('"', showsIdx + 8) === beforeOffers.length - 1) {
-      beforeShows = beforeOffers.slice(0, showsIdx);
-      shows = beforeOffers.slice(showsIdx);
-    }
+  if (rest.startsWith(' shows "')) {
+    const closeQuote = rest.indexOf('"', 8);
+    if (closeQuote < 0) return null;
+    shows = rest.slice(0, closeQuote + 1);
+    rest = rest.slice(closeQuote + 1);
   }
+  if (!rest) return { shows, offers: '' };
+  if (/^ has \d+ options?: /.test(rest)) {
+    return { shows, offers: rest };
+  }
+  return null;
+}
 
-  const labelEnd = findControlLabelEnd(beforeShows);
-  if (
-    labelEnd > 0 &&
-    beforeShows.length > labelEnd + 2 &&
-    beforeShows.startsWith(' (', labelEnd) &&
-    beforeShows.endsWith(')')
-  ) {
-    const inner = beforeShows.slice(labelEnd + 2, -1);
-    const trailingNotes: string[] = [];
-    let rest = inner;
-    while (rest.length > 0) {
-      const commaIdx = rest.lastIndexOf(', ');
-      if (commaIdx < 0) break;
-      const tail = rest.slice(commaIdx + 2);
-      if (!isKnownStateNote(tail)) break;
-      trailingNotes.unshift(tail);
-      rest = rest.slice(0, commaIdx);
-    }
-    if (rest === 'empty' || rest.startsWith('= ')) {
+function parseControlLine(line: string): ParsedControlLine {
+  const labelEnd = findControlLabelEnd(line);
+  if (labelEnd > 0) {
+    const prefix = line.slice(0, labelEnd);
+    const afterLabel = line.slice(labelEnd);
+
+    // First check whether a `shows` / `offers` tail follows directly with no state block.
+    const directTail = splitTailShowsAndOffers(afterLabel);
+    if (directTail) {
       return {
-        prefix: beforeShows.slice(0, labelEnd),
-        stateRaw: beforeShows.slice(labelEnd + 1),
-        hasValue: true,
-        notes: trailingNotes,
-        shows,
-        offers,
-      };
-    }
-    if (isKnownStateNote(rest)) {
-      return {
-        prefix: beforeShows.slice(0, labelEnd),
-        stateRaw: beforeShows.slice(labelEnd + 1),
+        prefix,
+        stateRaw: '',
         hasValue: false,
-        notes: [rest, ...trailingNotes],
-        shows,
-        offers,
+        notes: [],
+        shows: directTail.shows,
+        offers: directTail.offers,
       };
+    }
+
+    // Otherwise scan for the `)` that closes the state block and leaves a valid tail.
+    if (afterLabel.startsWith(' (')) {
+      for (
+        let closeIdx = afterLabel.indexOf(')', 2);
+        closeIdx >= 2;
+        closeIdx = afterLabel.indexOf(')', closeIdx + 1)
+      ) {
+        const tailParts = splitTailShowsAndOffers(afterLabel.slice(closeIdx + 1));
+        if (!tailParts) continue;
+        const parsedState = parseStateInner(afterLabel.slice(2, closeIdx));
+        if (!parsedState) continue;
+        return {
+          prefix,
+          stateRaw: afterLabel.slice(1, closeIdx + 1),
+          hasValue: parsedState.hasValue,
+          notes: parsedState.notes,
+          shows: tailParts.shows,
+          offers: tailParts.offers,
+        };
+      }
     }
   }
 
+  const offersIdx = line.search(OFFERS_MARKER_RE);
+  const beforeOffers = offersIdx >= 0 ? line.slice(0, offersIdx) : line;
+  const offers = offersIdx >= 0 ? line.slice(offersIdx) : '';
   return {
-    prefix: beforeShows,
+    prefix: beforeOffers,
     stateRaw: '',
     hasValue: false,
     notes: [],
-    shows,
+    shows: '',
     offers,
   };
 }

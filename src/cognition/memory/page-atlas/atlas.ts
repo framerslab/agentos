@@ -185,9 +185,25 @@ function defaultTokenizeWords(text: string): string[] {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => w.length >= 2);
 }
 
+const MULTI_LABEL_PUBLIC_SLDS = new Set([
+  'co',
+  'com',
+  'org',
+  'net',
+  'gov',
+  'edu',
+  'ac',
+  'mil',
+  'or',
+  'ne',
+  'go',
+  'gob',
+]);
+
 /**
  * Strips subdomain prefixes when a deep application path (`>= 4` segments)
- * identifies the same logical page across tenant or environment hostnames.
+ * identifies the same logical page across tenant or environment hostnames,
+ * preserving multi-label country-code registrable domains (e.g. `alpha.co.uk`).
  */
 export function place(kind?: string): string {
   const input = kind ?? '';
@@ -206,10 +222,14 @@ export function place(kind?: string): string {
     return input;
   }
   const labels = host.split('.');
-  if (labels.length < 3 || labels.some((label) => !label)) return input;
+  if (labels.some((label) => !label)) return input;
   const tld = labels[labels.length - 1];
-  if (!/^[a-z]+$/.test(tld)) return input;
-  return `${labels[labels.length - 2]}.${tld}${path}`;
+  if (!tld || !/^[a-z]+$/.test(tld)) return input;
+  const sld = labels.length >= 2 ? labels[labels.length - 2] : '';
+  const registrableLabelCount =
+    tld.length === 2 && MULTI_LABEL_PUBLIC_SLDS.has(sld) ? 3 : 2;
+  if (labels.length <= registrableLabelCount) return input;
+  return `${labels.slice(labels.length - registrableLabelCount).join('.')}${path}`;
 }
 
 interface CandidatePageName {
@@ -1183,8 +1203,8 @@ export class PageAtlas {
     }
 
     const stripOptionsSuffix = (ctrl: string): string => {
-      const hit = / has \d+ options?: /.exec(ctrl);
-      return hit ? ctrl.slice(0, hit.index) : ctrl;
+      const hitIdx = ctrl.search(/ has \d+ options?: /);
+      return hitIdx >= 0 ? ctrl.slice(0, hitIdx) : ctrl;
     };
 
     const turning = [...page.lines.values()]

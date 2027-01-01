@@ -100,7 +100,27 @@ function matchHeaderAfterPrefix(
     pos += 1;
   }
   if (pos >= stripped.length || stripped[pos] !== ':') return undefined;
-  return stripped.slice(pos + 1);
+  let afterColon = pos + 1;
+  if (
+    afterColon < stripped.length &&
+    (stripped[afterColon] === '*' || stripped[afterColon] === '_')
+  ) {
+    let closeEnd = afterColon;
+    while (
+      closeEnd < stripped.length &&
+      (stripped[closeEnd] === '*' || stripped[closeEnd] === '_')
+    ) {
+      closeEnd += 1;
+    }
+    if (
+      closeEnd === stripped.length ||
+      stripped[closeEnd] === ' ' ||
+      stripped[closeEnd] === '\t'
+    ) {
+      afterColon = closeEnd;
+    }
+  }
+  return stripped.slice(afterColon);
 }
 
 function hasUnresolvedHeaderLine(text: string): boolean {
@@ -262,7 +282,8 @@ function isAllDigits(value: string): boolean {
 
 function parseRecordIds(segment: string): string[] {
   const ids: string[] = [];
-  for (const token of segment.split(/[^A-Za-z0-9_./-]+/)) {
+  for (const rawToken of segment.split(/[^A-Za-z0-9_./-]+/)) {
+    const token = rawToken.replace(/^[./-]+/, '').replace(/[.-]+$/, '');
     if (!token) continue;
     const slash = token.indexOf('/');
     if (slash < 0) {

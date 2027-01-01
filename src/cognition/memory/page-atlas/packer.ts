@@ -213,8 +213,19 @@ export function packMemoryItemsByTokens(
       const end = findChunkBoundary(entryText, start, maxItemChars);
       const slice = entryText.slice(start, end);
       const sliceTokens = countTokens(slice);
+      const relabeledSlice =
+        start === 0 &&
+        end < entryText.length &&
+        downgradeHeaderPrefix &&
+        slice.startsWith(downgradeHeaderPrefix)
+          ? downgradeHeaderPrefix.replace(' (complete outline)', ' (excerpt)') +
+            slice.slice(downgradeHeaderPrefix.length)
+          : undefined;
+      const relabelReserve = relabeledSlice
+        ? Math.max(0, countTokens(relabeledSlice) - sliceTokens)
+        : 0;
 
-      if (sliceTokens <= maxChunkTokens) {
+      if (sliceTokens + relabelReserve <= maxChunkTokens) {
         items.push({ type: 'text', value: slice });
         remainingTokens -= sliceTokens + perItemOverhead;
         totalRawTokens += sliceTokens;

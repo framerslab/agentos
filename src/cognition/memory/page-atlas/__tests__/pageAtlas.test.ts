@@ -140,6 +140,10 @@ describe('page-atlas module', () => {
       );
 
       expect(withoutValue(parsed.lines[0])).toBe('textbox "Account Code" (read only)');
+      const valueWithOptionsText =
+        'textbox "Notes" (= Customer has 2 options: renew or cancel, required)';
+      expect(withoutValue(valueWithOptionsText)).toBe('textbox "Notes" (required)');
+      expect(controlOf(valueWithOptionsText)).toBe('textbox "Notes"');
       expect(controlOf(parsed.lines[0])).toBe('textbox "Account Code"');
       expect(stateIn(parsed.lines[0])).toBe('read only');
       expect(stateOf(parsed.lines[0])).toBe('(= ACC-000192, read only)');
@@ -185,6 +189,15 @@ describe('page-atlas module', () => {
       expect(Atlas).toBe(PageAtlas);
       expect(place('tenant1.corp.app.example/workspace/module/orders/edit')).toBe(
         'app.example/workspace/module/orders/edit',
+      );
+      expect(place('alpha.co.uk/workspace/module/orders/edit')).toBe(
+        'alpha.co.uk/workspace/module/orders/edit',
+      );
+      expect(place('beta.co.uk/workspace/module/orders/edit')).toBe(
+        'beta.co.uk/workspace/module/orders/edit',
+      );
+      expect(place('tenant1.alpha.co.uk/workspace/module/orders/edit')).toBe(
+        'alpha.co.uk/workspace/module/orders/edit',
       );
       expect(titleOf('Step 4 · Order Editor (https://app.example/orders/edit)')).toBe(
         'Order Editor',
@@ -693,6 +706,9 @@ describe('page-atlas module', () => {
       expect(isUnresolvedAnalysis(resolvedMcq)).toBe(false);
       expect(extractSupportedAnswer(resolvedMcq, true)).toBe('B');
       expect(extractSupportedAnswer(resolvedMcq, false)).toBe('B. 3 - Low');
+      expect(extractSupportedAnswer('**Supported answer:** B. 3 - Low', true)).toBe('B');
+      expect(isUnresolvedAnalysis('**Supported answer:** Unknown')).toBe(true);
+      expect(extractSupportedAnswer('**Supported answer:** Unknown')).toBe('');
 
       const unresolved = [
         '## Support Analysis',
@@ -731,11 +747,14 @@ describe('page-atlas module', () => {
       expect(cited.map((d) => d.id)).toEqual(['P1', 'P2']);
 
       const unbracketedOnly = extractCitedRecords(
-        'Priority P1 and Priority P2 appeared in notes.',
-        seen,
+        'Priority P1. Also see sess.v1/2. Priority P2 appeared in notes.',
+        new Map([
+          ['P1', p1],
+          ['sess.v1/2', { id: 'sess.v1/2', text: 'step slice' }],
+        ]),
         (id) => (id === 'P2' ? p2 : undefined),
       );
-      expect(unbracketedOnly.map((d) => d.id)).toEqual(['P1']);
+      expect(unbracketedOnly.map((d) => d.id)).toEqual(['P1', 'sess.v1/2']);
 
       const analysisWithFabrication = [
         '## Support Analysis',
@@ -761,15 +780,15 @@ describe('page-atlas module', () => {
     });
 
     it('covers secondary-state truncation completeness, truncated complete-record header downgrade, dense embedding-free exclusion, and linear-time pathological inputs', () => {
-      // 1. Secondary arrival state with > 18 extra arrival controls marks complete = false.
+      // 1. Secondary arrival state with > 6 extra arrival controls (at limit=1000) marks complete = false.
       const atlas = new PageAtlas();
       const kind = 'console.example/incident';
       const title = 'Incident Editor';
       const url = 'https://console.example/incident';
-      const baseLines: Array<[string, string | null]> = [
-        ['textbox "Summary"', null],
-        ['button "Save"', null],
-      ];
+      const baseLines: Array<[string, string | null]> = Array.from(
+        { length: 10 },
+        (_, idx) => [`textbox "Base Field ${idx + 1}"`, null],
+      );
       const extraArrivalLines: Array<[string, string | null]> = Array.from(
         { length: 22 },
         (_, idx) => [`textbox "Extra Field ${idx + 1}"`, null],
@@ -782,13 +801,15 @@ describe('page-atlas module', () => {
             kind: 'layout',
             step: 1,
             page: kind,
-            text: `Step 1 · ${title} (${url})\nPage layout, top to bottom:\ntextbox "Summary"\nbutton "Save"`,
+            text:
+              `Step 1 · ${title} (${url})\nPage layout, top to bottom:\n` +
+              baseLines.map(([line]) => line).join('\n'),
           },
         ]),
       });
       atlas.insert({
         id: 'alt-sess',
-        recorded: [{ kind, title, url, lines: [...baseLines, ...extraArrivalLines] }],
+        recorded: [{ kind, title, url, lines: extraArrivalLines }],
         outlines: outlinesOf([
           {
             kind: 'layout',
@@ -796,27 +817,27 @@ describe('page-atlas module', () => {
             page: kind,
             text:
               `Step 1 · ${title} (${url})\nPage layout, top to bottom:\n` +
-              [...baseLines, ...extraArrivalLines].map(([line]) => line).join('\n'),
+              extraArrivalLines.map(([line]) => line).join('\n'),
           },
         ]),
       });
-      // Give base-sess an outline dominance by inserting another recording of baseLines.
-      atlas.insert({
-        id: 'base-sess-2',
-        recorded: [{ kind, title, url, lines: baseLines }],
-        outlines: [],
-      });
-      atlas.insert({
-        id: 'base-sess-3',
-        recorded: [{ kind, title, url, lines: baseLines }],
-        outlines: [],
-      });
-      // With limit=1000 (`most = 6`), alt-sess has >6 extra arrival controls -> complete must be false.
+      // Base controls appear in 4 sessions (score 40 > 22) so base-sess is chosen as typical.
+      for (const extraSessId of ['base-sess-2', 'base-sess-3', 'base-sess-4']) {
+        atlas.insert({
+          id: extraSessId,
+          recorded: [{ kind, title, url, lines: baseLines }],
+          outlines: [],
+        });
+      }
       const [settledIncident] = atlas.finalize();
+      expect(atlas.typical(settledIncident)?.session.id).toBe('base-sess');
       const secondaryTruncated = atlas.recordWithMeta(settledIncident, { limit: 1000 });
       expect(secondaryTruncated.complete).toBe(false);
+      expect(secondaryTruncated.text).toContain('Another state of this page');
+      expect(secondaryTruncated.text).toContain('textbox "Extra Field 22"');
 
-      // 2. packMemoryItemsByTokens downgrades `(complete outline)` to `(excerpt)` when truncated.
+      // 2. packMemoryItemsByTokens downgrades `(complete outline)` to `(excerpt)` when truncated,
+      // including under a custom countTokens that charges `(excerpt)` more than `(complete outline)`.
       const completeDoc = {
         id: 'P1',
         kind: 'page record',
@@ -837,6 +858,24 @@ describe('page-atlas module', () => {
       expect(multiChunkCut.length).toBeGreaterThan(1);
       expect(multiChunkCut[0].value).toContain('[P1] page record (excerpt)');
       expect(multiChunkCut[0].value).not.toContain('(complete outline)');
+
+      const adversarialCount = (s: string): number =>
+        s.length + (s.includes('(excerpt)') ? 20 : 0);
+      for (const cap of [181, 195]) {
+        const tightMultiChunk = packMemoryItemsByTokens([completeDoc], undefined, cap, {
+          countTokens: adversarialCount,
+          safetyFactor: 1,
+          templateOverheadTokens: 0,
+          perItemOverheadTokens: 0,
+          maxItemChars: 205,
+        });
+        expect(tightMultiChunk.length).toBeGreaterThan(0);
+        expect(tightMultiChunk[0].value).toContain('[P1] page record (excerpt)');
+        expect(tightMultiChunk[0].value).not.toContain('(complete outline)');
+        expect(
+          tightMultiChunk.reduce((sum, item) => sum + adversarialCount(item.value), 0),
+        ).toBeLessThanOrEqual(cap);
+      }
 
       // 3. PackedHybridView.dense() excludes embedding-free sessions even against negative similarity.
       const wt = new WordTable();
