@@ -102,6 +102,14 @@ describe('Agent avatar bindings', () => {
     expect(angry.anger).toBeGreaterThan(0.7);
     expect(angry.activeMedia?.matchReason).toBe('exact_mood');
     expect(angry.activeMedia?.asset?.url).toBe('https://example.com/angry.mp4');
+
+    a.setAvatarBindingOverrides({
+      pad: { valence: -0.78, arousal: 0.82, dominance: 0.65 },
+    });
+    const angryViaValence = a.getAvatarBindings();
+    expect(angryViaValence.emotion).toBe('angry');
+    expect(angryViaValence.anger).toBeCloseTo(angry.anger, 5);
+    expect(angryViaValence.activeMedia?.asset?.url).toBe('https://example.com/angry.mp4');
     a.close();
   });
 });

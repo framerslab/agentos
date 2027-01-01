@@ -20,12 +20,23 @@ import type { PersonaAvatarConfig } from '../../cognition/substrate/personas/IPe
 /** Visual media asset category mapped to a character mood or PAD region. */
 export type MoodMediaKind = 'image' | 'video' | 'animated_emote' | 'sprite';
 
-/** Continuous Pleasure-Arousal-Dominance coordinate in `[-1, 1]`. */
+/** Continuous 3-axis affect coordinate in `[-1, 1]`. */
 export interface MoodPadPoint {
   readonly pleasure: number;
+  readonly valence?: number;
   readonly arousal: number;
   readonly dominance: number;
 }
+
+/** Input affect coordinate accepting either `valence` (matching `PADState`) or `pleasure`. */
+export type MoodPadInput =
+  | MoodPadPoint
+  | {
+      readonly valence: number;
+      readonly pleasure?: number;
+      readonly arousal: number;
+      readonly dominance: number;
+    };
 
 /** Availability status for a registered mood media asset. */
 export type MoodMediaAssetStatus = 'ready' | 'generating' | 'failed';
@@ -81,7 +92,7 @@ export interface MoodMediaManifest {
 /** Runtime mood query passed into {@link resolveMoodMedia}. */
 export interface MoodMediaQuery {
   readonly mood?: string;
-  readonly pad?: MoodPadPoint;
+  readonly pad?: MoodPadInput;
   readonly intensity?: number;
   readonly speaking?: boolean;
 }
@@ -274,10 +285,16 @@ function normalizeMoodKey(mood: string | undefined | null): string {
   return (mood ?? '').trim().toLowerCase();
 }
 
-/** Clamp a PAD coordinate cleanly into `[-1, 1]^3`. */
-export function clampPadPoint(pad: MoodPadPoint): MoodPadPoint {
+/** Clamp a 3-axis affect coordinate cleanly into `[-1, 1]^3`. */
+export function clampPadPoint(pad: MoodPadInput): MoodPadPoint {
+  const rawValence =
+    typeof pad.valence === 'number'
+      ? pad.valence
+      : typeof pad.pleasure === 'number'
+        ? pad.pleasure
+        : 0;
   return {
-    pleasure: clamp(pad.pleasure, -1, 1),
+    pleasure: clamp(rawValence, -1, 1),
     arousal: clamp(pad.arousal, -1, 1),
     dominance: clamp(pad.dominance, -1, 1),
   };
@@ -323,7 +340,7 @@ function padDistance(a: MoodPadPoint, b: MoodPadPoint): number {
  * Derive live avatar mood binding metrics (`emotion`, `intensity`, `stress`, `anger`)
  * from a continuous PAD vector in `[-1, 1]^3`.
  */
-export function padToAvatarMoodMetrics(rawPad: MoodPadPoint): DerivedAvatarMoodMetrics {
+export function padToAvatarMoodMetrics(rawPad: MoodPadInput): DerivedAvatarMoodMetrics {
   const pad = clampPadPoint(rawPad);
   const mag = Math.sqrt(
     pad.pleasure * pad.pleasure + pad.arousal * pad.arousal + pad.dominance * pad.dominance,

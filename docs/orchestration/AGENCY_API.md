@@ -43,7 +43,7 @@ A member whose config sets `runtime: 'gmi'` (or sets no `runtime` in an agency
 that does), or a pre-built `agent({ runtime: 'gmi' })`, is served by
 [GMIs](/architecture/gmi). The strategies call a member's `generate()` or
 `stream()`, and on the GMI path each call runs on a GMI built for it, on the
-`'light'` profile: a persona, a PAD mood and a reasoning trace, with no history
+`'light'` profile: a persona, an affective mood and a reasoning trace, with no history
 and no cognitive memory, whatever the member's `cognition` and `memory` options
 say. A member seated with `sessionSeat()` runs as itself instead, on its own
 profile, through one session of its own for the run ([GMI Seats](#gmi-seats)).
