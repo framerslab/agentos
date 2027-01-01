@@ -109,6 +109,8 @@ gmiNode(
 
 **Execution modes:** `executionMode` is `react_bounded` by default on a `gmiNode`, and `single_turn` on the other node factories and on `judgeNode`. The runtime does not read it: every `gmi` node runs the same bounded ReAct loop.
 
+`judgeNode({ rubric, schema, model })` sends the rubric and JSON schema to the named model. The next node must parse and validate the reply, which arrives as unchecked text.
+
 ### toolNode
 
 Invokes a registered [`ITool`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ITool.ts) by name. The tool name must match a key in the tool catalogue.

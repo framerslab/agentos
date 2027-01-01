@@ -27,6 +27,7 @@ import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.j
 import { MissionCompiler, type MissionConfig } from '../compiler/MissionCompiler.js';
 import type { GeneratedMission } from '../compiler/generateMissionPlan.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
+import { warn } from '../runtime/warn.js';
 import {
   createDefaultNodeExecutor,
   pickDefaultNodeExecutorOptions,
@@ -229,7 +230,7 @@ export class MissionBuilder {
   }
 
   /**
-   * Store a cost cap. The mission runtime does not enforce it.
+   * Store a cost cap. Compilation warns that the mission runtime does not enforce it.
    *
    * @param amount - Cost cap in USD.
    */
@@ -342,6 +343,11 @@ export class MissionBuilder {
       ...(this._executionModel && { executionModel: this._executionModel }),
     };
 
+    if (this._costCap !== undefined) {
+      warn('MissionBuilder', {
+        event: 'workflow.settings_not_applied', mission: this.name, settings: ['costCap'],
+      });
+    }
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
     return new CompiledMission(config, store, options?.deps, pickDefaultNodeExecutorOptions(options));
   }

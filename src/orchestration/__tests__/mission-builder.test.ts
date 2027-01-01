@@ -13,8 +13,9 @@
  * 8. explain() returns steps array and IR.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
+import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory.js';
 import { mission } from '../builders/MissionBuilder.js';
 import { toolNode } from '../builders/nodes.js';
 
@@ -37,6 +38,24 @@ const defaultPlanner = {
 // ---------------------------------------------------------------------------
 
 describe('mission() API', () => {
+  it('warns once per compile that a cost cap is not enforced, even for zero', async () => {
+    const warn = vi.fn();
+    setLogger({ debug: vi.fn(), info: vi.fn(), warn, error: vi.fn(), fatal: vi.fn(), child() { return this; } });
+    try {
+      const builder = mission('review').input(inputSchema).goal('Review {{topic}}').returns(outputSchema).planner(defaultPlanner);
+      builder.compile();
+      builder.costCap(0).compile();
+      builder.costCap(12).compile();
+      await vi.dynamicImportSettled();
+      const line = [{
+        component: 'MissionBuilder', event: 'workflow.settings_not_applied', mission: 'review', settings: ['costCap'],
+      }];
+      expect(warn.mock.calls).toEqual([line, line]);
+    } finally {
+      resetLoggerFactory();
+    }
+  });
+
   it('a step after a suspended review reads the patch passed to resume()', async () => {
     const compiled = mission('review')
       .input(inputSchema)

@@ -124,7 +124,7 @@ An anchor without a phase goes at the end of the graph. The compiled node takes 
 
 ### Other builder methods
 
-`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` store settings that `mission()` does not use. In particular, `costCap()` enforces no spending limit.
+`autonomy()`, `providerStrategy()`, `maxAgents()` and `branches()` store settings that `mission()` does not use. Calling `costCap()` makes `compile()` log a `workflow.settings_not_applied` warning. The mission enforces no spending limit.
 
 ## Compilation
 

@@ -66,7 +66,7 @@ import {
   type IGuardrailService,
 } from '../../safety/guardrails/IGuardrailService.js';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../api/types/AgentOSResponse.js';
-import type { ILogger } from '../../core/logging/ILogger.js';
+import { warn } from './warn.js';
 
 export { renderGraphPrompt };
 
@@ -191,20 +191,6 @@ export function pickDefaultNodeExecutorOptions(
   if (source.apiKey !== undefined) picked.apiKey = source.apiKey;
   if (source.baseUrl !== undefined) picked.baseUrl = source.baseUrl;
   return picked;
-}
-
-// ---------------------------------------------------------------------------
-// Logging
-// ---------------------------------------------------------------------------
-
-let loggerPromise: Promise<ILogger> | undefined;
-
-/** Writes one warning through the library's logger. Lines carry ids and counts, never run content. */
-function warn(message: string, meta: Record<string, unknown>): void {
-  loggerPromise ??= import('../../core/logging/loggerFactory.js').then(({ createLogger }) =>
-    createLogger('DefaultNodeExecutor'),
-  );
-  void loggerPromise.then((logger) => logger.warn(message, meta)).catch(() => undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -388,12 +374,22 @@ async function resolvedProvider(target: { provider?: string; model?: string }): 
  */
 async function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): Promise<GmiCallTarget> {
   const assignedProvider = nonEmpty(node?.llm?.providerId);
-  const assignedModel = nonEmpty(node?.llm?.model);
+  let assignedModel = nonEmpty(node?.llm?.model);
   const assigned = assignedProvider !== undefined || assignedModel !== undefined;
-  const provider = assignedProvider ?? options.provider;
+  let provider = assignedProvider ?? options.provider;
   let ownProvider = true;
   if (assigned) {
     const own = await executorProvider(options);
+    if (!assignedProvider && assignedModel?.includes(':')) {
+      if (own === 'ollama') {
+        provider = own;
+      } else {
+        const { knownProviderPrefixOf } = await import('../../api/model.js');
+        provider = knownProviderPrefixOf(assignedModel) ?? provider;
+        // The resolver keeps colons in model tags once this provider is explicit.
+        if (provider === 'ollama') assignedModel = assignedModel.slice(provider.length + 1);
+      }
+    }
     const reached = assignedModel !== undefined ? await resolvedProvider({ provider, model: assignedModel }) : provider;
     ownProvider = own !== undefined && reached === own;
   }
@@ -420,9 +416,11 @@ function createGmiExecutor(
       ]);
       // generateText() reads a setDefaultProvider() default only when it names a provider.
       if (!getDefaultProvider()?.provider && !autoDetectProvider('text')) {
-        warn('A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.', {
-          event: 'graph.gmi.no_provider',
-        });
+        warn(
+          'DefaultNodeExecutor',
+          { event: 'graph.gmi.no_provider' },
+          'A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.',
+        );
         return { success: true, output: 'gmi-placeholder' };
       }
     }

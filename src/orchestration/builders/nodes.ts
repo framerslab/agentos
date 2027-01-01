@@ -173,13 +173,14 @@ export function guardrailNode(guardrailIds: string[], config: {
 }
 
 /**
- * Creates an LLM-as-judge evaluation node with structured rubric output.
- * The judge is a gmiNode that enforces single_turn execution and structured JSON output.
+ * Ask the judge to score the content against a rubric and reply with JSON.
+ * The node returns text without checking it against the schema. The next node
+ * must parse and validate the reply before using the scores.
  *
  * @param config.rubric - Evaluation criteria description
  * @param config.schema - Zod schema for structured score output
  * @param config.threshold - Optional minimum passing score per dimension
- * @param config.model - Optional model override for the judge LLM
+ * @param config.model - Optional model id, which may include a provider prefix
  */
 export function judgeNode(config: {
   rubric: string;
@@ -187,11 +188,15 @@ export function judgeNode(config: {
   threshold?: number;
   model?: string;
 }, policies?: NodePolicies): GraphNode {
+  const outputSchema = lowerZodToJsonSchema(config.schema);
   const instructions = [
     'You are an evaluation judge. Your task is to score content against a rubric.',
     '',
     '## Rubric',
     config.rubric,
+    '',
+    '## Schema',
+    JSON.stringify(outputSchema),
     '',
     '## Instructions',
     '1. Read the content in the conversation carefully.',
@@ -208,7 +213,8 @@ export function judgeNode(config: {
   return {
     ...base,
     id: nextId('judge'),
-    outputSchema: lowerZodToJsonSchema(config.schema),
+    outputSchema,
+    ...(config.model ? { llm: { providerId: '', model: config.model } } : {}),
   };
 }
 
