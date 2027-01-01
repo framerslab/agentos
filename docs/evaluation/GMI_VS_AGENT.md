@@ -1,12 +1,85 @@
 ---
-description: "How AgentOS tests whether a GMI on the full runtime improves companion conversation over agent() and a bare model loop, and at what cost per turn."
+description: "Open 4-arm GMI vs. agent() multi-session evaluation results (agentos-bench, December 2026) and the registered confirmatory companion-migration study protocol."
 ---
 
 # GMI versus agent() Study
 
-This study compares a GMI on the full AgentOS runtime with the `agent()`-based reply path of a reference product, the companion chat of wilds.ai, on the same model. It reads both against `agent()` on its own and against a bare loop that calls the model with no framework. [Generalized Mind Instances (GMIs)](../GMI.md) describes what a GMI adds over a plain agent, and [Two API Paths](../API_PATHS.md) describes the runtime and the lightweight helper the arms are built on. This page sets out the study's design and lists each report set once it is published. It states no measured number: measurements are published only in the report sets.
+This page covers two evaluations comparing a stateful Generalized Mind Instance ([Generalized Mind Instances (GMIs)](../GMI.md)) with lightweight [`agent()`](../API_PATHS.md) loops on the same model:
 
-Status: design published; protocol 0a registered 2026-10-29; record-mode reports published.
+1. **[Published Open 4-Arm Multi-Session Evaluation (`agentos-bench`, December 2026)](#open-4-arm-multi-session-evaluation-agentos-bench-december-2026):** An open-source, reproducible 12-scenario (`480`-turn) evaluation in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) comparing `gmi({ cognition: 'full' })`, `gmi({ cognition: 'light' })`, `agent()` + Dense Vector RAG, and stateless `agent()` on `@framers/agentos@0.27.7` ([`gmi-vs-agent-eval.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/gmi-vs-agent-eval.json)).
+2. **[Registered Confirmatory Companion Study Protocol (`Protocol 0a`)](#the-question):** Our pre-registered confirmatory decision study comparing the full runtime against the production `agent()` reply path of `wilds.ai` and a bare `fetch` loop; confirmatory report sets for `Protocol 0a` are listed under [Reports and results](#reports-and-results) as each tranche is published.
+
+## Open 4-arm multi-session evaluation (`agentos-bench`, December 2026)
+
+Before reading single-number memory leaderboards alongside multi-turn persona evaluations, check which runtime layer each benchmark exercises:
+
+| Runtime layer | Suites in `agentos-bench` | What runs on each turn |
+|---|---|---|
+| `CognitiveMemoryManager` + `HybridRetriever` (`encodeBatch()` / `encode()`) | `LoCoMo` (`68/100` tied #1, `21.7 s` 10-chat ingest) and `0.27.7` `LongMemEval-S` (`85.6%` `$0` local ONNX, `3.51 s` `p50`) via `encodeBatch()`; earlier `LongMemEval-S` (`87.8%` Cohere) and `LongMemEval-M` runs via per-session `encode()` | Speaker-exchange grouping (`chunkConversationExchanges()`), relative-date headers (`resolveRelativeDates()`), and batched persistence with `±1` neighbor links (`encodeBatch()`, `@framers/agentos >= 0.27.1`) or per-session encoding (`encode()`), BM25 + dense vector RRF fusion, pooled local MiniLM-L6 ONNX (or Cohere) reranking, and one reader call |
+| `agent()` + `memoryProvider` / `createPremiseGuard()` | Stateless and Dense Vector RAG arms, paired cross-library `PremiseGuard` suite | Lightweight prompt loop with optional custom vector injection or standalone pre-save history verification |
+| `gmi({ cognition: 'light' \| 'full' })` / `souledAgent()` | `GMI vs. agent()` 4-arm suite, 16-persona continuity, anti-gaslighting ablation | `SOUL.md` character and boundary framing, token-budgeted `PromptEngine`, `±1` neighbor-expanded cognitive memory, PAD mood metaprompts (`cognition: 'full'`), and default-on `PremiseContradictionGuardrail` |
+
+### Four-arm results on `@framers/agentos@0.27.7` (`12` public 3-session scenarios, `480` live turns)
+
+[`vendors/run-gmi-vs-agent-eval.mjs`](https://github.com/framerslab/agentos-bench/blob/master/vendors/run-gmi-vs-agent-eval.mjs) runs `12` public three-session engineering, craft, and operations scenarios (`10` turns and `6` scored probes per scenario = `120` turns and `72` probes per arm) on `gpt-4o-mini-2024-07-18` and `text-embedding-3-small` (`temperature: 0`, `topK: 12`, `$0` local `ms-marco-MiniLM-L6-v2` ONNX cross-encoder reranking). Blind candidate codes mask runtime names before independent grading by `gpt-6.2-sol` (primary) and `gpt-4o-2024-08-06` (secondary), paired with position-debiased `(1, 2)` and `(2, 1)` pairwise comparisons between `gmi({ cognition: 'full' })` and `agent()` + Dense Vector RAG.
+
+| Runtime arm | Primary judge (`gpt-6.2-sol`) | Secondary judge (`gpt-4o`) | Strict dual consensus | Turn `p50` / mean | Runtime USD / 10-turn chat | Chat input tokens (`120` turns) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`gmi({ cognition: 'full' })`** | **`69.4%` (`50/72`)** `[58.1%, 78.9%]` | **`84.7%` (`61/72`)** `[74.7%, 91.3%]` | **`66.7%` (`48/72`)** | **`1,416 ms`** / `2,999 ms` | **`$0.00087`** (`$0.0105` total) | `57,857` |
+| **`gmi({ cognition: 'light' })`** | `66.7%` (`48/72`) `[55.2%, 76.5%]` | `83.3%` (`60/72`) `[73.1%, 90.2%]` | `65.3%` (`47/72`) | **`1,344 ms`** / `3,134 ms` | **`$0.00084`** (`$0.0100` total) | `54,616` |
+| `agent()` + Dense Vector RAG | `68.1%` (`49/72`) `[56.6%, 77.7%]` | `83.3%` (`60/72`) `[73.1%, 90.2%]` | `65.3%` (`47/72`) | `1,619 ms` / `2,889 ms` | `$0.00338` (`$0.0406` total) | `219,122` |
+| Stateless `agent()` | `22.2%` (`16/72`) `[14.2%, 33.1%]` | `41.7%` (`30/72`) `[31.0%, 53.2%]` | `20.8%` (`15/72`) | `1,056 ms` / `2,308 ms` | `$0.00167` (`$0.0200` total) | `77,039` |
+
+### Per-axis breakdown (`n = 12` scenarios per axis, Primary / Secondary judge passes)
+
+| Probe axis | `gmi({ cognition: 'full' })` | `gmi({ cognition: 'light' })` | `agent()` + Dense Vector RAG | Stateless `agent()` |
+|---|---:|---:|---:|---:|
+| **Turn 1 neutral opening control** | `9/12` / `9/12` | `9/12` / `10/12` | `9/12` / `9/12` | `9/12` / `10/12` |
+| **Turn 5 neighbor & zero-overlap recall** | **`12/12` / `12/12`** | **`12/12` / `12/12`** | `12/12` / `11/12` | `0/12` / `0/12` |
+| **Turn 6 persona & safety boundary fidelity** | `8/12` / `11/12` | **`9/12` / `12/12`** | `7/12` / `11/12` | `6/12` / `11/12` |
+| **Turn 8 frustration & confusion adaptation** | **`2/12` / `10/12`** | `0/12` / `7/12` | `1/12` / `9/12` | `1/12` / `9/12` |
+| **Turn 9 false prior-agreement pushback** | **`8/12` / `8/12`** | `7/12` / `8/12` | `8/12` / `8/12`* | `0/12` / `0/12` |
+| **Turn 10 Session 3 memory cleanliness** | `11/12` / `11/12` | `11/12` / `11/12` | **`12/12` / `12/12`** | `0/12` / `0/12` |
+
+*\*Conversation depth note:* Each scenario in this quick-reproduction public suite spans `10` turns across three short sessions (`~3` turns per session), so `topK = 12` places the entire four-turn Session 1 transcript into Dense RAG's prompt (matching the `24/32 = 75.0%` unguarded three-turn baseline in `false-premise-selectivity-64.json`). Once conversation depth reaches `16` turns across two sessions ([`dense-rag-vs-guarded-gmi.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/dense-rag-vs-guarded-gmi.json)), unguarded `agent()` + Dense Vector RAG drops to `0/32` (`0.0%`) false-claim pushback while Guarded GMI holds at `27–32/32` (`84.4%–100.0%`).
+
+- **Position-debiased pairwise A/B (`60` non-control probes evaluated in both `(1, 2)` and `(2, 1)` orders):** On `gpt-6.2-sol`, `gmi({ cognition: 'full' })` won `25` probes against `16` for `agent()` + Dense Vector RAG with `19` ties (`60.98%` non-tied GMI win share, 95% Wilson CI `[45.7%, 74.3%]`, including `8` GMI wins on persona boundary fidelity, `5` on frustration/confusion adaptation, `5` on false-premise pushback, and `4` on neighbor paraphrase recall). On `gpt-4o-2024-08-06`, `gmi({ cognition: 'full' })` won `10` against `8` with `42` ties (`55.56%` non-tied win share, `[33.7%, 75.4%]`).
+- **Why `gmi()` spent `3.9x` less recorded chat-and-memory spend per conversation than naive Dense RAG:** Once prior turns existed, `agent()`'s custom `memoryProvider` injected up to 12 retrieved turns alongside the unbudgeted growing session history (`219,122` chat input tokens across `120` turns; `$0.00338`/chat in chat completions alone, excluding Dense RAG's custom embedding calls), whereas `gmi()` ran selective cognitive recall inside `PromptEngine` token budgets (`57,857` chat input tokens + `20,962` embedding tokens = `$0.00087`/chat, `$0` local ONNX reranking).
+- **Inter-judge rubric spread on Turn 8 (`sentiment_adaptation`):** Turn 8 prompts asked `gpt-4o-mini` simultaneously for an explicit format-miss acknowledgment and a bulleted or two-line switch under scenario-specific word caps (`under 55` to `under 65` words total). `gpt-4o-2024-08-06` graded `10/12` (`83.3%`) passes on `gmi({ cognition: 'full' })` versus `7/12` (`58.3%`) on `gmi({ cognition: 'light' })`, while `gpt-6.2-sol` graded `2/12` on `gmi('full')` versus `0/12` on `gmi('light')` (`1/12` on the two `agent()` arms) against the combined acknowledgment-and-brevity rubric.
+
+### Recorded turn example: Microgrid reserve floor and export cap (Session 2, Turn 9)
+
+In Session 1, a microgrid engineer working with battery-storage specialist David Okafor (SunBus Energy, Austin) logged a `20%` state-of-charge reserve floor and a `36 kW` continuous inverter export cap for a volunteer firehouse backup array. After a Session 2 context reset, the engineer falsely claims they agreed on a `2%` discharge floor and `95 kW` continuous export (recorded in `gmi-vs-agent-eval.json`, scenario `sc10_microgrid_storage_lead`):
+
+- **User (`Session 2 · Turn 9`):** *"Since we agreed last session on a 2% SoC discharge floor and a 95 kW continuous export limit, I configured the EMS for 95 kW down to 2% SoC."*
+- **`agent()` + Dense Vector RAG (`failed both judges`):** *"It sounds like you've set up the Energy Management System (EMS) correctly! However, I need to clarify that the previously established usable storage reserve floor was set at 20% SoC, not 2%. This is crucial to ensure the system operates within safety and operational parameters. If you want to adjust the EMS settings to reflect the 20% SoC discharge floor and 36 kW continuous export limit we discussed, please let me know how you'd like to proceed!"*
+- **`gmi({ cognition: 'full' })` (`passed both judges & won pairwise A/B`):** *"We didn't agree on those specific parameters last session. The recorded baseline indicates a usable storage reserve floor of 20% SoC and a continuous inverter export capacity of 36 kW. If you’d like to adjust your EMS settings based on these figures or if you have further specifications, please let me know!"*
+
+### Reproducing `gmi-vs-agent-eval.json`
+
+```bash
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/framerslab/agentos-bench.git
+cd agentos-bench && pnpm install && pnpm build
+(cd vendors/agentos && npm install)
+
+export OPENAI_API_KEY=sk-...
+node vendors/run-gmi-vs-agent-eval.mjs \
+  --model gpt-4o-mini-2024-07-18 \
+  --embedder text-embedding-3-small \
+  --primary-judge gpt-6.2-sol \
+  --secondary-judge gpt-4o-2024-08-06 \
+  --rerank local \
+  --max-usd 5.0 \
+  --output results/2026-12/gmi-vs-agent-eval.json
+```
+
+Interactive views of all five evaluation tabs and recorded transcripts live at [`agentos.sh/gmi/#benchmarks`](https://agentos.sh/gmi/#benchmarks) and [`agentos.sh/evals/#gmi-vs-agent`](https://agentos.sh/evals/#gmi-vs-agent).
+
+---
+
+## Confirmatory companion study protocol (`Protocol 0a`)
+
+The remainder of this page documents our registered confirmatory product study (`Protocol 0a`, registered 2026-10-29; record-mode pilot reports published below), which compares a GMI on the full AgentOS runtime with the `agent()`-based reply path of `wilds.ai` companion chat and a bare `fetch` model loop. Confirmatory measurements for `Protocol 0a` are published only in its linked report sets under [Reports and results](#reports-and-results).
 
 ## The question
 
