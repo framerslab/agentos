@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { RetrievalAugmentor } from '../RetrievalAugmentor';
 import { VectorStoreManager } from '../VectorStoreManager';
-import { IRetrievalAugmentor, RagDocumentInput, RagRetrievalOptions } from '../IRetrievalAugmentor';
+import { IRetrievalAugmentor, RagDocumentInput, RagMemoryCategory, RagRetrievalOptions } from '../IRetrievalAugmentor';
 import { RetrievalAugmentorServiceConfig } from '../../../core/config/RetrievalAugmentorConfiguration.js';
 // Mock dependencies
 import { IEmbeddingManager } from '../IEmbeddingManager';
@@ -188,7 +188,20 @@ describe('RetrievalAugmentor with in-memory sources', () => {
       await manager.getProvider('memory').createCollection!(source, 3);
     }
     augmentor = new RetrievalAugmentor();
-    await augmentor.initialize(mockConfig, {
+    await augmentor.initialize({
+      ...mockConfig,
+      globalDefaultRetrievalOptions: { topK: 2 },
+      categoryBehaviors: [{
+        category: RagMemoryCategory.USER_EXPLICIT_MEMORY,
+        targetDataSourceIds: ['restricted'],
+        defaultRetrievalOptions: {
+          topK: 3,
+          strategy: 'mmr',
+          strategyParams: { mmrLambda: 0.2, custom: { minSimilarityScore: 0.1 } },
+          includeEmbeddings: true,
+        },
+      }],
+    }, {
       ...mockEmbeddingManager,
       generateEmbeddings: async ({ texts }) => ({
         embeddings: (Array.isArray(texts) ? texts : [texts]).map(() => [1, 0, 0]),
@@ -252,6 +265,52 @@ describe('RetrievalAugmentor with in-memory sources', () => {
     expect(result.failedCount).toBe(1);
     expect(result.errors).toMatchObject([{ documentId: 'a', message: expect.stringContaining('chunkSize') }]);
     expect(await scan('public')).toEqual([]);
+  });
+
+  it('uses the global count, category count and request override in turn', async () => {
+    await augmentor.ingestDocuments(documents.flatMap(doc =>
+      [1, 2, 3, 4].map(n => ({ ...doc, id: doc.id + n, content: doc.content + n })),
+    ));
+    const query = async (targetDataSourceIds: string[], topK?: number) =>
+      (await augmentor.retrieveContext('passage', { targetDataSourceIds, topK })).retrievedChunks;
+
+    expect(await query(['public'])).toHaveLength(2);
+    expect(await query(['restricted'])).toHaveLength(3);
+    expect(await query(['public', 'restricted'])).toHaveLength(3);
+    expect(await query(['restricted'], 1)).toHaveLength(1);
+  });
+
+  it('uses category MMR and its lambda before cutting to the requested count', async () => {
+    const passages = [
+      { id: 'a', content: 'First passage', embedding: [1, 0, 0] },
+      { id: 'b', content: 'First passage again', embedding: [1, 0.01, 0] },
+      { id: 'c', content: 'Another subject', embedding: [0.6, 0.8, 0] },
+      { id: 'd', content: 'Below threshold', embedding: [0, 0, 1] },
+    ];
+    await augmentor.ingestDocuments(passages.map(doc => ({
+      ...doc, dataSourceId: 'restricted', embeddingModelId: 'test-emb-model',
+    })));
+    const options = { targetDataSourceIds: ['restricted'], topK: 2 };
+    const similar = await augmentor.retrieveContext('passage', { ...options, strategy: 'similarity' });
+    expect(similar.retrievedChunks.map(c => c.originalDocumentId)).toEqual(['a', 'b']);
+    const diverse = await augmentor.retrieveContext('passage', options);
+    expect(diverse.diagnostics?.strategyUsed).toBe('mmr');
+    expect(diverse.retrievedChunks.map(c => c.originalDocumentId)).toEqual(['a', 'c']);
+    expect(diverse.retrievedChunks.map(c => c.embedding)).toEqual([[1, 0, 0], [0.6, 0.8, 0]]);
+  });
+
+  it('diversifies across all sources and returns embeddings only where requested', async () => {
+    await augmentor.ingestDocuments([
+      ...Array.from({ length: 10 }, (_, i) => ({ ...documents[0], id: `public-${i}` })),
+      { ...documents[1], embedding: [0.6, 0.8, 0], embeddingModelId: 'test-emb-model' },
+    ]);
+    const result = await augmentor.retrieveContext('passage', {
+      targetDataSourceIds: ['public', 'restricted'], topK: 2, strategy: 'mmr',
+      strategyParams: { mmrLambda: 0.2 },
+    });
+    expect(result.retrievedChunks.map(c => c.dataSourceId)).toEqual(['public', 'restricted']);
+    expect(result.retrievedChunks[0]).not.toHaveProperty('embedding');
+    expect(result.retrievedChunks[1].embedding).toEqual([0.6, 0.8, 0]);
   });
 });
 

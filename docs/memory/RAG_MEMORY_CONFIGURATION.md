@@ -479,6 +479,10 @@ const result = await rag.retrieveContext('How do GMIs work?', { topK: 5 });
 console.log(result.augmentedContext);
 ```
 
+`retrieveContext()` takes `topK` from the request, then the resolved policy, then the category's
+`defaultRetrievalOptions`, then `globalDefaultRetrievalOptions`. It falls back to 5. When sources
+have different limits, the largest limit sets the maximum number of results after merging.
+
 ## Vector Store Providers
 
 `VectorStoreManager` builds a store for each provider `type` in its config:
@@ -610,7 +614,7 @@ With `AGENTOS_RAG_VECTOR_PROVIDER=hnswlib`, the service builds an hnswlib store 
 
 Notes:
 - If a store does not implement `hybridSearch()`, AgentOS falls back to dense `query()`.
-- For `mmr`, embeddings are used internally even if `includeEmbeddings=false`; embeddings are stripped from the output unless explicitly requested.
+- For `mmr`, the augmentor uses embeddings internally. It returns them only when `includeEmbeddings` is true for that source, taking the request setting first, then the category default, then the global default.
 
 ## Reranking and the Reranker Chain {#reranker-chain}
 
