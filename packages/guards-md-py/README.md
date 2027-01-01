@@ -1,5 +1,7 @@
 # guards-md-py
 
+> This is the first copy of the Python version, from 27 December 2026. AgentOS's own tests still run it. To use it: `pip install guards-md`, [documentation](https://github.com/framerslab/guards.md/tree/master/packages/guards-md-py).
+
 Zero-dependency Python 3.9+ reference implementation of the `GUARDS.md` 1.0 open file format, monotonic directory policy inheritance, `deny_paths` glob matching, `GUARDRAILS.md` conversion, and bounded-lookahead streaming PII and secret redaction.
 
 ## Usage
