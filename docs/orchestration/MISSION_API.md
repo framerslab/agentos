@@ -124,7 +124,7 @@ An anchor without a phase goes at the end of the graph. The compiled node takes 
 
 ### Other builder methods
 
-`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` store settings that `mission()` does not use. In particular, `costCap()` enforces no spending limit.
+`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` store settings that `mission()` does not use, and `compile()` names the ones you set in a `workflow.settings_not_applied` warning. In particular, the mission enforces no spending limit.
 
 ## Compilation
 
@@ -155,7 +155,7 @@ The default node executor takes `tools`, `guardrails`, `provider`, `model`, `api
 
 ## Resuming a run
 
-The runtime checkpoints after every node. Call `resume(runId)` or `resume(checkpointId)` on the same compiled mission to continue. The optional second argument, `patch`, is ignored. `inspect()` returns `{}`.
+The runtime checkpoints after every node. Call `resume(runId)` or `resume(checkpointId)` on the same compiled mission to continue. Pass a [state patch](./CHECKPOINTING.md#resuming-a-run) as the second argument to give the remaining steps new data. `inspect()` returns `{}`.
 
 For a restart, use a [durable checkpoint store](./CHECKPOINTING.md) from the first run and save the `plan` from `explain()` alongside the run id. A new mission with `style: 'llm'` rejects `resume()` of a run it did not start, whether it has planned or not: a new plan could name other steps. A mission given a plan rejects a run that visited a step the plan does not have. Restore the original steps with `.planner({ plan })`.
 

@@ -250,7 +250,9 @@ The judge's provider can differ from the one that wrote the draft. The node send
 
 After an automatic approval (`autoAccept`, the judge or `onTimeout: 'accept'`), the node asks the graph's `deps.guardrailEngine`, when present, to run `pii-redaction` and `code-safety`. This check reads only the question and the decision. A block turns the approval into `approved: false`. Setting `guardrailOverride: false` turns off the post-approval check. To check the run's content, put a [`guardrailNode`](../architecture/AGENT_GRAPH.md#guardrailnode) before the human node.
 
-`resume(checkpointId)` marks a suspended human node complete with its recorded output (`{ prompt }`). A host that has the human's answer writes it into the state with the checkpoint store's `fork(checkpointId, patch)` and resumes the fork ([Checkpointing](../orchestration/CHECKPOINTING.md)). Every human node has the effect class `human`, so on resume a node whose output is recorded is not run again.
+When a person answers, [`resume(id, patch)`](../orchestration/CHECKPOINTING.md#resuming-a-run) on a compiled `AgentGraph` puts the answer in the state. It marks the suspended human node complete with its recorded output (`{ prompt }`) without asking again. A plain edge to the next step continues even after a refusal.
+
+To stop on a refusal, put a router after the human node that leads to the next step only on an explicit approval. [The `humanNode` section](../architecture/AGENT_GRAPH.md#humannode) has a whole graph, from the interrupt to the answer.
 
 ## Runtime [`HumanInteractionManager`](https://github.com/framerslab/agentos/blob/master/src/orchestration/hitl/HumanInteractionManager.ts)
 

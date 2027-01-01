@@ -47,7 +47,7 @@ function modelOf(own: NodeLlmConfig, override: string | undefined): NodeLlmConfi
     const named = resolveModelOption({ model: override });
     return { providerId: named.providerId, model: named.modelId };
   }
-  return { providerId: own.providerId, model: override };
+  return { providerId: own.providerId, model: own.providerId === 'ollama' ? override.replace(/^ollama:/, '') : override };
 }
 
 /** Ask for a reusable list of reasoning steps, then compile it as a supplied plan. */

@@ -49,6 +49,7 @@ import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.j
 import { GraphCompiler } from '../compiler/GraphCompiler.js';
 import { GraphValidator } from '../compiler/Validator.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
+import { warn } from '../runtime/warn.js';
 import type { NodeExecutorDeps } from '../runtime/NodeExecutor.js';
 import {
   createDefaultNodeExecutor,
@@ -104,13 +105,13 @@ export interface StepConfig {
   memory?: MemoryPolicy;
   /** Capability discovery policy applied before execution. */
   discovery?: DiscoveryPolicy;
-  /** Declarative guardrail policy applied to input and/or output. */
+  /** The runtime ignores this policy. Use a guardrail node in an AgentGraph or a host executor in `compile({ deps })`. */
   guardrails?: GuardrailPolicy;
-  /** When `true`, execution suspends and waits for human approval before proceeding. */
+  /** @deprecated Compilation refuses it on any step but a human one. Put a human step before the action and resume only on approval. */
   requiresApproval?: boolean;
-  /** What to do when the step fails. */
+  /** A failed step stops the run. Use `retryPolicy` to retry a tool step. */
   onFailure?: 'abort' | 'skip' | 'retry';
-  /** Automatic retry configuration. Only used when `onFailure` is `'retry'`. */
+  /** Retries a failed tool step regardless of `onFailure`. Other steps ignore this policy. */
   retryPolicy?: {
     maxAttempts: number;
     backoff: 'fixed' | 'linear' | 'exponential';
@@ -367,6 +368,7 @@ export class WorkflowBuilder {
    *
    * @param options - Optional compilation options.
    * @throws {Error} When `.input()` or `.returns()` was not called.
+   * @throws {Error} When a step that is no human step sets `requiresApproval`.
    * @throws {Error} When the compiled graph contains a cycle (should never happen via this API).
    */
   compile(options?: {
@@ -394,6 +396,7 @@ export class WorkflowBuilder {
     }
 
     const nodes = new Map<string, GraphNode>();
+    const ignored: string[] = [];
     const edges: GraphEdge[] = [];
     const reducers: StateReducers = {};
     let edgeCounter = 0;
@@ -408,7 +411,7 @@ export class WorkflowBuilder {
     for (const internalStep of this.steps) {
       if (internalStep.kind === 'step') {
         // ── Sequential step ────────────────────────────────────────────────
-        const node = this.configToNode(internalStep.id, internalStep.config);
+        const node = this.configToNode(internalStep.id, internalStep.config, ignored);
         nodes.set(internalStep.id, node);
 
         for (const tail of tailNodeIds) {
@@ -451,7 +454,7 @@ export class WorkflowBuilder {
         const branchTails: string[] = [];
         for (const [routeKey, config] of Object.entries(internalStep.routes)) {
           const branchId = `branch-${routeKey}-${++edgeCounter}`;
-          const branchNode = this.configToNode(branchId, config);
+          const branchNode = this.configToNode(branchId, config, ignored);
           nodes.set(branchId, branchNode);
 
           // Capture routeKey for the closure.
@@ -488,7 +491,7 @@ export class WorkflowBuilder {
 
         for (let i = 0; i < internalStep.steps.length; i++) {
           const pId = `parallel-${i}-${++edgeCounter}`;
-          const pNode = this.configToNode(pId, internalStep.steps[i]);
+          const pNode = this.configToNode(pId, internalStep.steps[i], ignored);
           nodes.set(pId, pNode);
 
           // Each parallel branch connects from all current tails.
@@ -545,6 +548,9 @@ export class WorkflowBuilder {
       throw new Error(`Workflow validation failed: ${result.errors.join('; ')}`);
     }
 
+    if (ignored.length) {
+      warn('WorkflowBuilder', { event: 'workflow.settings_not_applied', steps: ignored });
+    }
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
     return new CompiledWorkflow(ir, store, options?.deps, pickDefaultNodeExecutorOptions(options));
   }
@@ -564,9 +570,29 @@ export class WorkflowBuilder {
    *
    * @param id     - Node id to assign.
    * @param config - Caller-supplied step configuration.
+   * @param ignored - Collects the steps with settings that do nothing, each as `id: setting, setting`.
    * @returns A fully constructed `GraphNode` ready for the IR.
    */
-  private configToNode(id: string, config: StepConfig): GraphNode {
+  private configToNode(id: string, config: StepConfig, ignored: string[]): GraphNode {
+    const node = this.lowerStep(id, config);
+    // Read from the node: a step that names a tool beside a person runs the tool.
+    if (config.requiresApproval && node.type !== 'human') {
+      throw new Error(
+        `workflow(): step "${id}" sets requiresApproval, which adds no approval. Put a human step before it: .step('approve', { human: { prompt } })`,
+      );
+    }
+    const settings: string[] = [];
+    if (config.onFailure === 'skip' || (config.onFailure === 'retry' && (!config.tool || !config.retryPolicy))) {
+      settings.push('onFailure');
+    }
+    if (config.retryPolicy && !config.tool) settings.push('retryPolicy');
+    if (config.guardrails) settings.push('guardrails');
+    if (settings.length) ignored.push(`${id}: ${settings.join(', ')}`);
+    return node;
+  }
+
+  /** The node of a step: the first of `tool`, `gmi`, `human`, `extension`, `subgraph` and `voice` that it names. */
+  private lowerStep(id: string, config: StepConfig): GraphNode {
     // Attach `outputAs` to the node's metadata so the runtime knows which
     // artifact key to populate after a successful execution. The runtime
     // falls back to using `id` when `outputAs` is missing, which is what

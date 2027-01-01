@@ -27,6 +27,7 @@ import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.j
 import { MissionCompiler, type MissionConfig } from '../compiler/MissionCompiler.js';
 import type { GeneratedMission } from '../compiler/generateMissionPlan.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
+import { warn } from '../runtime/warn.js';
 import {
   createDefaultNodeExecutor,
   pickDefaultNodeExecutorOptions,
@@ -229,7 +230,7 @@ export class MissionBuilder {
   }
 
   /**
-   * Store a cost cap. The mission runtime does not enforce it.
+   * Store a cost cap. Compilation warns that the mission runtime does not enforce it.
    *
    * @param amount - Cost cap in USD.
    */
@@ -342,6 +343,18 @@ export class MissionBuilder {
       ...(this._executionModel && { executionModel: this._executionModel }),
     };
 
+    const unused = Object.entries({
+      costCap: this._costCap,
+      autonomy: this._autonomy,
+      providerStrategy: this._providerStrategy,
+      maxAgents: this._maxAgents,
+      branches: this._branchCount,
+    }).filter(([, value]) => value !== undefined);
+    if (unused.length) {
+      warn('MissionBuilder', {
+        event: 'workflow.settings_not_applied', mission: this.name, settings: unused.map(([setting]) => setting),
+      });
+    }
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
     return new CompiledMission(config, store, options?.deps, pickDefaultNodeExecutorOptions(options));
   }
@@ -486,13 +499,13 @@ export class CompiledMission {
   }
 
   /**
-   * Resume a previously interrupted run from its latest checkpoint.
+   * Resume the same run on its original steps. The next checkpoint saves the patched state.
    *
    * @param checkpointId - Either the original run id or an exact checkpoint id.
-   * @param _patch       - Optional partial `GraphState` to merge before resuming (reserved).
+   * @param patch        - Fields to merge into the saved input, scratch, artifacts and diagnostics.
    * @returns The final `GraphState.artifacts` value once execution completes.
    */
-  async resume(checkpointId: string, _patch?: Partial<GraphState>): Promise<unknown> {
+  async resume(checkpointId: string, patch?: Partial<GraphState>): Promise<unknown> {
     const savedPlan = `pass the plan the run was made with as planner({ plan })`;
     if (this.planLimit !== undefined && !this.planned) {
       throw new Error(`To resume mission "${this.config.name}", ${savedPlan}.`);
@@ -510,7 +523,8 @@ export class CompiledMission {
         throw new Error(`Run "${checkpoint.runId}" was not made with this mission's steps. To resume it, ${savedPlan}.`);
       }
     }
-    return this.createRuntime().resume(ir, checkpointId);
+    // The checkpoint that was checked: the run may have gone on meanwhile, and a patch answers this one.
+    return this.createRuntime().resume(ir, checkpoint?.id ?? checkpointId, patch);
   }
 
   /**

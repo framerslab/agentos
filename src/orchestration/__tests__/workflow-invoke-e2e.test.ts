@@ -18,9 +18,10 @@
  *     `outputAs`-renamed final key.
  */
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 
+import { resetLoggerFactory, setLoggerFactory } from '../../core/logging/loggerFactory.js';
 import { workflow } from '../builders/WorkflowBuilder.js';
 import type { WorkflowRuntimeDeps } from '../builders/WorkflowBuilder.js';
 
@@ -43,6 +44,86 @@ function fakeToolOrchestrator(
     },
   };
 }
+
+describe('workflow step settings', () => {
+  const build = () => workflow('release').input(z.object({})).returns(z.record(z.string(), z.unknown()));
+
+  it.each(['sequential', 'branch', 'parallel'])('rejects requiresApproval on a %s step before execution', async (kind) => {
+    const builder = build();
+    // a person named beside the tool is not asked: the step runs the tool
+    const wipe = { tool: 'delete_all', human: { prompt: 'Delete it all?' }, requiresApproval: true };
+    if (kind === 'sequential') builder.step('wipe', { tool: 'delete_all', requiresApproval: true });
+    if (kind === 'branch') builder.branch(() => 'wipe', { wipe });
+    if (kind === 'parallel') builder.parallel([wipe], { strategy: 'all', merge: {} });
+
+    const processToolCall = vi.fn(async () => ({ success: true, output: 'deleted' }));
+    const compile = () => builder.compile({ deps: { toolOrchestrator: { processToolCall } } });
+    const message = "Put a human step before it: .step('approve', { human: { prompt } })";
+    const run = async () => compile().invoke({});
+    await expect(run()).rejects.toThrow(message);
+    expect(compile).toThrow(/workflow\(\): step "(wipe|branch-wipe-\d+|parallel-0-\d+)" sets requiresApproval/);
+    expect(processToolCall).not.toHaveBeenCalled();
+  });
+
+  it('accepts requiresApproval on a human step, which waits for a person', () => {
+    const builder = build().step('approve', { human: { prompt: 'Delete it all?' }, requiresApproval: true });
+    expect(() => builder.compile()).not.toThrow();
+  });
+
+  function captureWarnings() {
+    const warn = vi.fn();
+    setLoggerFactory(() => ({ info: vi.fn(), warn, error: vi.fn() }));
+    return warn;
+  }
+
+  afterEach(() => resetLoggerFactory());
+
+  it('runs the steps and reports skip and guardrails together without logging their contents', async () => {
+    const warn = captureWarnings();
+    const compiled = build()
+      .step('draft', { tool: 'write', onFailure: 'skip' })
+      .step('check', { tool: 'read', guardrails: { output: ['private-rule'], onViolation: 'block' } })
+      .compile({ deps: { toolOrchestrator: fakeToolOrchestrator({ write: 'drafted', read: 'checked' }) } });
+
+    expect(await compiled.invoke({})).toEqual({ draft: 'drafted', check: 'checked' });
+    expect(warn.mock.calls).toEqual([['workflow.settings_not_applied', {
+      event: 'workflow.settings_not_applied',
+      steps: ['draft: onFailure', 'check: guardrails'],
+    }]]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private-rule');
+  });
+
+  it('writes its warning to the logger that is set when it compiles', () => {
+    const warn = captureWarnings();
+    build().step('draft', { tool: 'write', onFailure: 'skip' }).compile();
+    const later = captureWarnings();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  it('warns for retry without a tool policy and retries a tool with a policy silently', async () => {
+    const warn = captureWarnings();
+    const retryPolicy = { maxAttempts: 2, backoff: 'fixed', backoffMs: 0 } as const;
+    build()
+      .step('missing', { tool: 'read', onFailure: 'retry' })
+      .step('other', { gmi: { instructions: 'Read.' }, onFailure: 'retry', retryPolicy })
+      .compile();
+    expect(warn.mock.calls).toEqual([['workflow.settings_not_applied', {
+      event: 'workflow.settings_not_applied',
+      steps: ['missing: onFailure', 'other: onFailure, retryPolicy'],
+    }]]);
+    warn.mockClear();
+
+    const processToolCall = vi.fn(async () => ({ success: true, output: 'ready' }))
+      .mockResolvedValueOnce({ success: false, output: 'busy' });
+    const compiled = build()
+      .step('lookup', { tool: 'read', onFailure: 'retry', retryPolicy })
+      .compile({ deps: { toolOrchestrator: { processToolCall } } });
+    expect(await compiled.invoke({})).toEqual({ lookup: 'ready' });
+    expect(processToolCall).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
 
 describe('workflow().invoke() end-to-end', () => {
   it('returns step outputs in artifacts under the step id by default', async () => {

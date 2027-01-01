@@ -109,6 +109,8 @@ gmiNode(
 
 **Execution modes:** `executionMode` is `react_bounded` by default on a `gmiNode`, and `single_turn` on the other node factories and on `judgeNode`. The runtime does not read it: every `gmi` node runs the same bounded ReAct loop.
 
+`judgeNode({ rubric, schema, model })` asks a model to score against the rubric and shows it the JSON schema. Where the graph makes its own model calls (`compile({ provider, model })`), the judge runs on the named model: a bare id stays on the graph's provider, and a `provider:` prefix goes to that provider with that provider's own key. A graph that runs on Ollama stays there, since a colon is part of an Ollama tag. A host that makes the calls gets the name as `node.llm.model` from the third argument of its `deps.gmiExecutor`, with an empty `providerId`; `deps.providerCall` is not told it. The next node must parse and validate the reply, which arrives as unchecked text.
+
 ### toolNode
 
 Invokes a registered [`ITool`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ITool.ts) by name. The tool name must match a key in the tool catalogue.
@@ -132,13 +134,39 @@ toolNode(
 
 ### humanNode
 
-Suspends execution for a human decision. With `autoAccept`, `autoReject`, or a `judge` that decides with enough confidence, the node resolves at once. Otherwise it interrupts the run: the runtime saves a checkpoint and emits an `interrupt` event. `resume()` marks the human node complete with its recorded output (`{ prompt }`), so a host that has the human's answer puts it into the state with `fork(checkpointId, patch)` and resumes the fork ([Checkpointing](../orchestration/CHECKPOINTING.md)). After an auto-accept, a judge's approval or a timeout accept (`onTimeout: 'accept'`), the node runs the guardrails `pii-redaction` and `code-safety` through `deps.guardrailEngine` when one is wired, and a block turns the decision into `approved: false`; `guardrailOverride: false` turns that check off.
+Suspends execution for a human decision. With `autoAccept`, `autoReject`, or a `judge` that decides with enough confidence, the node resolves at once. Otherwise the runtime saves a checkpoint and emits an `interrupt` event. [`resume(id, patch)`](../orchestration/CHECKPOINTING.md#resuming-a-run) marks the human node complete with its recorded output (`{ prompt }`) and puts the answer in the state before routing.
+
+Here the reviewer decides whether to publish. A plain edge to `publish` would continue even after a refusal. The router takes that edge only on an explicit approval, and skips `publish` otherwise. A skip [goes no further than that one node](../orchestration/ORCHESTRATION.md#scheduling): a step after `publish` would still run. Put everything the approval is for into the node behind the router, several steps as a [`subgraphNode`](#subgraphnode).
 
 ```typescript
-import { humanNode } from '@framers/agentos/orchestration';
+import { AgentGraph, START, END, humanNode, routerNode, toolNode } from '@framers/agentos/orchestration';
+import { z } from 'zod';
 
-humanNode({ prompt: 'Does this summary look accurate? (yes/no)' })
+const review = new AgentGraph({
+  input: z.object({ summary: z.string() }),
+  scratch: z.object({}),
+  artifacts: z.object({ review: z.object({ approved: z.boolean() }).optional() }),
+})
+  .addNode('review', humanNode({ prompt: 'Publish this summary?' }))
+  .addNode('route', routerNode(state => state.artifacts.review?.approved === true ? 'publish' : END))
+  .addNode('publish', toolNode('publish'))
+  .addEdge(START, 'review')
+  .addEdge('review', 'route')
+  .addEdge('route', 'publish')
+  .addEdge('route', END)
+  .addEdge('publish', END)
+  .compile({ deps });
+
+let runId = '';
+for await (const event of review.stream({ summary: 'Ready to go.' })) {
+  if (event.type === 'run_start') runId = event.runId;
+}
+
+// Later, with the reviewer's answer:
+await review.resume(runId, { artifacts: { review: { approved: true } } });
 ```
+
+After an auto-accept, a judge's approval or a timeout accept (`onTimeout: 'accept'`), the node runs the guardrails `pii-redaction` and `code-safety` through `deps.guardrailEngine` when one is wired. A block turns the decision into `approved: false`. Setting `guardrailOverride: false` turns that check off.
 
 This step suspends at once. Neither `timeout` nor `onTimeout` sets a deadline for a person's answer. With a `judge`, `onTimeout` decides whether to accept, reject or fail the step (the default) if the step, its judge and the check after an approval together, takes longer than `timeout` milliseconds.
 

@@ -15,6 +15,9 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => (
 vi.mock('../../core/llm/providers/implementations/AnthropicProvider', async () => ({
   AnthropicProvider: (await import('../../api/__tests__/helpers/stubProviders')).stubProviderClass('anthropic'),
 }));
+vi.mock('../../core/llm/providers/implementations/OllamaProvider', async () => ({
+  OllamaProvider: (await import('../../api/__tests__/helpers/stubProviders')).stubProviderClass('ollama'),
+}));
 import { z } from 'zod';
 import { reply, script, systemTextOf } from '../../api/__tests__/helpers/stubProviders';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
@@ -30,7 +33,7 @@ import {
 } from '../../safety/guardrails/IGuardrailService';
 import { workflow } from '../builders/WorkflowBuilder';
 import { AgentGraph } from '../builders/AgentGraph';
-import { gmiNode, guardrailNode, humanNode, toolNode } from '../builders/nodes';
+import { gmiNode, guardrailNode, humanNode, judgeNode, toolNode } from '../builders/nodes';
 import { START, END } from '../ir/index';
 import { GraphRuntime } from '../runtime/GraphRuntime';
 import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore';
@@ -109,6 +112,16 @@ const singleGmiGraph = () =>
     .addNode('draft', gmiNode({ instructions: 'Check the service, then write one status line.' }))
     .addEdge(START, 'draft')
     .addEdge('draft', END);
+
+const scoringGraph = (model: string) =>
+  new AgentGraph({ input: z.object({ draft: z.string() }), scratch: z.object({}), artifacts: z.object({}) })
+    .addNode('score', judgeNode({
+      rubric: 'Rate the draft.',
+      schema: z.object({ factualAccuracy: z.number(), readingEase: z.number() }),
+      model,
+    }))
+    .addEdge(START, 'score')
+    .addEdge('score', END);
 
 const statusGraph = () =>
   new AgentGraph({
@@ -294,6 +307,69 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     expect(tool.sessions).toHaveLength(2);
     expect(tool.sessions[0]).toEqual(expect.any(String));
     expect(tool.sessions[0]).not.toBe(tool.sessions[1]);
+  });
+
+  it('judgeNode sends its model and the schema in the system prompt and returns the reply as text', async () => {
+    const provider = script('openai', oneProviderKey(), { whole: true, replies: [reply.text('Unscored.')] });
+    const graph = scoringGraph('judge-model').compile({ provider: 'openai', model: 'graph-model' });
+
+    expect(await graph.invoke({ draft: 'Ready.' })).toEqual({ score: 'Unscored.' });
+    expect(provider.seen.map(call => call.modelId)).toEqual(['judge-model']);
+    const prompt = systemTextOf(provider.seen[0].messages);
+    expect(prompt).toContain('## Schema');
+    expect(prompt).toContain('"factualAccuracy"');
+    expect(prompt).toContain('"readingEase"');
+  });
+
+  it("a judge model without a provider stays on the graph's own, with the graph's key", async () => {
+    oneProviderKey();
+    const graphKey = providerKey();
+    const judge = script('anthropic', graphKey, { whole: true, replies: [reply.text('Scored.')] });
+    const graph = scoringGraph('judge-model').compile({ model: 'anthropic:graph-model', apiKey: graphKey });
+
+    expect(await graph.invoke({ draft: 'Ready.' })).toEqual({ score: 'Scored.' });
+    expect(judge.seen.map(call => call.modelId)).toEqual(['judge-model']);
+  });
+
+  it.each(['judge-model', 'ollama:judge-model'])('a judge named %s stays on the graph\'s own local server', async (model) => {
+    oneProviderKey();
+    const judge = script('ollama', 'undefined', { whole: true, replies: [reply.text('Scored.')] });
+    // a server of its own for each case: the provider manager is cached by it
+    const graph = scoringGraph(model).compile({ model: 'ollama:graph-model', baseUrl: `http://localhost:${11434 + n}` });
+
+    expect(await graph.invoke({ draft: 'Ready.' })).toEqual({ score: 'Scored.' });
+    expect(judge.seen.map(call => call.modelId)).toEqual(['judge-model']);
+  });
+
+  it('a default key that names no provider does not follow a judge to another one', async () => {
+    const sharedKey = providerKey();
+    const judgeKey = providerKey();
+    vi.stubEnv('ANTHROPIC_API_KEY', judgeKey);
+    setDefaultProvider({ apiKey: sharedKey });
+    const leaked = script('anthropic', sharedKey, { whole: true, replies: [reply.text('Wrong key.')] });
+    const judge = script('anthropic', judgeKey, { whole: true, replies: [reply.text('Scored.')] });
+    const graph = scoringGraph('anthropic:judge-model').compile({ provider: 'openai', model: 'graph-model' });
+
+    expect(await graph.invoke({ draft: 'Ready.' })).toEqual({ score: 'Scored.' });
+    expect(judge.seen).toHaveLength(1);
+    expect(leaked.seen).toHaveLength(0);
+  });
+
+  it("a judge model with another provider's prefix uses that provider's key", async () => {
+    const graphKey = providerKey();
+    const judgeKey = providerKey();
+    vi.stubEnv('ANTHROPIC_API_KEY', judgeKey);
+    const original = script('openai', graphKey, { whole: true, replies: [reply.text('Wrong provider.')] });
+    const wrongKey = script('anthropic', graphKey, { whole: true, replies: [reply.text('Wrong key.')] });
+    const judge = script('anthropic', judgeKey, { whole: true, replies: [reply.text('Scored.')] });
+    const graph = scoringGraph('anthropic:judge-model').compile({
+      provider: 'openai', model: 'graph-model', apiKey: graphKey,
+    });
+
+    expect(await graph.invoke({ draft: 'Ready.' })).toEqual({ score: 'Scored.' });
+    expect(judge.seen.map(call => call.modelId)).toEqual(['judge-model']);
+    expect(original.seen).toHaveLength(0);
+    expect(wrongKey.seen).toHaveLength(0);
   });
 
   it('sends the judge the whole draft and records its rejection under review', async () => {
