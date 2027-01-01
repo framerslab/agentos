@@ -18,6 +18,7 @@
  */
 
 import { trimEnd } from '../../../core/utils/trimCharacters.js';
+import { checkMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import type {
   IVectorStore,
   VectorStoreProviderConfig,
@@ -33,7 +34,6 @@ import type {
   DeleteResult,
   CreateCollectionOptions,
   MetadataFilter,
-  MetadataFieldCondition,
   MetadataValue,
 } from '../IVectorStore.js';
 
@@ -222,7 +222,6 @@ export class PineconeVectorStore implements IVectorStore {
     queryEmbedding: number[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
-    await this._ensureInit();
     const ns = collectionName || this.config.namespace || '';
     const topK = options?.topK ?? 10;
 
@@ -234,11 +233,12 @@ export class PineconeVectorStore implements IVectorStore {
       includeValues: options?.includeEmbedding ?? false,
     };
 
-    // Translate MetadataFilter to Pinecone's filter format.
     if (options?.filter) {
-      body.filter = this._buildPineconeFilter(options.filter);
+      body.filter = this._buildPineconeFilter(checkMetadataFilter(options.filter, 'PineconeVectorStore'));
+      if (body.filter === null) return { documents: [] };
     }
 
+    await this._ensureInit();
     const res = await this._fetchWithRetry('/query', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -288,7 +288,6 @@ export class PineconeVectorStore implements IVectorStore {
     collectionName: string,
     options?: MetadataScanOptions,
   ): Promise<MetadataScanResult> {
-    await this._ensureInit();
     const ns = collectionName || this.config.namespace || '';
 
     const body: Record<string, unknown> = {
@@ -297,13 +296,15 @@ export class PineconeVectorStore implements IVectorStore {
     };
 
     if (options?.filter) {
-      body.filter = this._buildPineconeFilter(options.filter);
+      body.filter = this._buildPineconeFilter(checkMetadataFilter(options.filter, 'PineconeVectorStore'));
+      if (body.filter === null) return { documents: [] };
     }
 
     if (options?.cursor) {
       body.paginationToken = options.cursor;
     }
 
+    await this._ensureInit();
     const res = await this._fetchWithRetry('/vectors/fetch_by_metadata', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -365,8 +366,6 @@ export class PineconeVectorStore implements IVectorStore {
     _queryText: string,
     options?: QueryOptions & { alpha?: number },
   ): Promise<QueryResult> {
-    await this._ensureInit();
-
     const sparseVector = this._normalizeSparseVector(
       options?.customParams?.sparseVector ?? options?.customParams?.sparseValues,
     );
@@ -392,9 +391,11 @@ export class PineconeVectorStore implements IVectorStore {
     };
 
     if (options?.filter) {
-      body.filter = this._buildPineconeFilter(options.filter);
+      body.filter = this._buildPineconeFilter(checkMetadataFilter(options.filter, 'PineconeVectorStore'));
+      if (body.filter === null) return { documents: [] };
     }
 
+    await this._ensureInit();
     const res = await this._fetchWithRetry('/query', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -442,24 +443,27 @@ export class PineconeVectorStore implements IVectorStore {
   // Delete
   // =========================================================================
 
-  /** Delete vectors by ID or delete all in namespace. */
+  /** Delete by id, by filter or by namespace. */
   async delete(
     collectionName: string,
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
-    await this._ensureInit();
     const ns = collectionName || this.config.namespace || '';
     const hasIds = Boolean(ids && ids.length > 0);
-    const hasFilter = Boolean(options?.filter && Object.keys(options.filter).length > 0);
+    const supplied = checkMetadataFilter(options?.filter, 'PineconeVectorStore');
     const hasDeleteAll = options?.deleteAll === true;
 
-    if ((hasIds && hasFilter) || (hasDeleteAll && hasIds) || (hasDeleteAll && hasFilter)) {
+    if ((hasIds && supplied) || (hasDeleteAll && hasIds) || (hasDeleteAll && supplied)) {
       throw new Error(
         'Pinecone delete options are mutually exclusive: use exactly one of ids, filter, or deleteAll.',
       );
     }
 
+    const filter = this._buildPineconeFilter(supplied);
+    if (!hasIds && !hasDeleteAll && !filter) return { deletedCount: 0 };
+
+    await this._ensureInit();
     if (hasDeleteAll) {
       await this._fetchWithRetry('/vectors/delete', {
         method: 'POST',
@@ -483,12 +487,12 @@ export class PineconeVectorStore implements IVectorStore {
       return { deletedCount: deleted };
     }
 
-    if (hasFilter && options?.filter) {
+    if (filter) {
       const res = await this._fetchWithRetry('/vectors/delete', {
         method: 'POST',
         body: JSON.stringify({
           namespace: ns,
-          filter: this._buildPineconeFilter(options.filter),
+          filter,
         }),
       });
 
@@ -668,45 +672,67 @@ export class PineconeVectorStore implements IVectorStore {
   }
 
   /**
-   * Translate AgentOS MetadataFilter to Pinecone's filter format.
-   *
-   * Pinecone uses MongoDB-style operators:
-   * `{ "field": { "$eq": "value" } }`
-   *
-   * @see https://docs.pinecone.io/guides/data/filter-with-metadata
+   * Equality matches any element in a list. Each required element needs its own equality.
+   * Return null when no document can match and undefined when there is no condition to send.
+   * @see https://docs.pinecone.io/guides/search/filter-by-metadata
    */
   private _buildPineconeFilter(
-    filter: MetadataFilter,
-  ): Record<string, unknown> {
+    filter: MetadataFilter | undefined,
+  ): Record<string, unknown> | null | undefined {
+    if (!filter) return undefined;
     const conditions: Record<string, unknown>[] = [];
+    const presence: Record<string, unknown>[] = [];
+    let emptyIn = false;
 
     for (const [field, condition] of Object.entries(filter)) {
+      const unsupported = (op: string) =>
+        new Error(`PineconeVectorStore: '${op}' on the metadata key '${field}' cannot be sent to Pinecone`);
+      const scalar = (op: string, value: unknown) => {
+        if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) throw unsupported(op);
+        return value;
+      };
       // Direct scalar match (implicit $eq).
       if (typeof condition !== 'object' || condition === null) {
-        conditions.push({ [field]: { $eq: condition } });
+        conditions.push({ [field]: { $eq: scalar('$eq', condition) } });
         continue;
       }
 
-      const cond = condition as MetadataFieldCondition;
+      if (condition.$textSearch !== undefined) throw unsupported('$textSearch');
       const fieldConditions: Record<string, unknown> = {};
-
-      if (cond.$eq !== undefined) fieldConditions.$eq = cond.$eq;
-      if (cond.$ne !== undefined) fieldConditions.$ne = cond.$ne;
-      if (cond.$gt !== undefined) fieldConditions.$gt = cond.$gt;
-      if (cond.$gte !== undefined) fieldConditions.$gte = cond.$gte;
-      if (cond.$lt !== undefined) fieldConditions.$lt = cond.$lt;
-      if (cond.$lte !== undefined) fieldConditions.$lte = cond.$lte;
-      if (cond.$in !== undefined) fieldConditions.$in = cond.$in;
-      if (cond.$nin !== undefined) fieldConditions.$nin = cond.$nin;
-      if (cond.$exists !== undefined) fieldConditions.$exists = cond.$exists;
-
+      for (const op of ['$eq', '$ne', '$gt', '$gte', '$lt', '$lte'] as const) {
+        if (condition[op] !== undefined) fieldConditions[op] = scalar(op, condition[op]);
+      }
+      for (const op of ['$in', '$nin'] as const) {
+        const values = condition[op];
+        if (values === undefined) continue;
+        if (values.length === 0) {
+          if (op === '$in') emptyIn = true;
+          continue;
+        }
+        fieldConditions[op] = Array.from(values, (value) => {
+          if (typeof value !== 'string' && !Number.isFinite(value)) throw unsupported(op);
+          return value;
+        });
+      }
+      if (condition.$exists !== undefined) fieldConditions.$exists = condition.$exists;
       if (Object.keys(fieldConditions).length > 0) {
         conditions.push({ [field]: fieldConditions });
       }
+      // Upsert stores every list element as text.
+      if (condition.$contains !== undefined) {
+        conditions.push({ [field]: { $eq: String(scalar('$contains', condition.$contains)) } });
+      }
+      for (const value of condition.$all ?? []) conditions.push({ [field]: { $eq: String(scalar('$all', value)) } });
+      // With no values, $all and $nin ask only that the field is there.
+      if ((condition.$all?.length === 0 || condition.$nin?.length === 0) && condition.$exists !== true) {
+        presence.push({ [field]: { $exists: true } });
+      }
     }
 
-    // Pinecone requires $and for multiple conditions.
-    if (conditions.length === 1) return conditions[0];
-    return { $and: conditions };
+    if (emptyIn) return null;
+    // Alone they are left out, so a delete by an empty list removes nothing.
+    if (conditions.length > 0) conditions.push(...presence);
+    // Pinecone joins several conditions under $and.
+    return conditions.length > 1 ? { $and: conditions } : conditions[0];
   }
 }
