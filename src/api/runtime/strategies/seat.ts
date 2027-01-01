@@ -33,18 +33,26 @@ export function newLedger(saved: readonly AgentCallRecord[] = []): SeatLedger {
 
 /** A seat and the input, options and stopping rules for this call. @internal */
 export interface SeatCall {
-  name: string;
+  /** Omit the name for a manager or synthesizer. Only its usage counts. */
+  name?: string;
   agent: BaseAgentConfig | Agent;
   input: string;
   /** Check each source text separately after approval. */
   parts?: readonly string[];
-  opts?: Record<string, unknown>;
+  /** A panel checks its deadline and breaker before building the agent. */
+  opts?: Record<string, unknown> | ((input: string) => Record<string, unknown> | undefined);
+  /** Called after a successful build, immediately before the whole call. */
+  calling?: (input: string) => void;
   signal?: AbortSignal;
   pass?: SavedPass;
   /** Where to resume after saving this call. */
   next?: string | null;
   /** A thrown call ends a graph stream. */
   endsOnThrow?: boolean;
+  maskText?: (text: string) => string;
+  maskError?: (error: unknown) => unknown;
+  /** The panel records a missing result or an unanswered nested run as empty. */
+  unansweredIsEmpty?: boolean;
 }
 
 /** What the strategy needs to choose the next input and the run's result. @internal */
@@ -65,6 +73,7 @@ export interface SeatOutcome {
 async function approve(ledger: SeatLedger, agencyConfig: AgencyOptions, seat: SeatCall): Promise<string | SeatOutcome> {
   const { name, input, parts, pass } = seat;
   (seat.signal ?? pass?.signal)?.throwIfAborted();
+  if (name === undefined) return input;
   const gate = await checkBeforeAgentInput(name, input, [...ledger.agentCalls], agencyConfig, parts, pass);
   if (gate.decision && !gate.decision.approved) {
     return { status: 'refused', input: gate.input, text: '', answer: '', result: {}, reason: gate.decision.reason };
@@ -72,16 +81,28 @@ async function approve(ledger: SeatLedger, agencyConfig: AgencyOptions, seat: Se
   return gate.input;
 }
 
-function build(agencyConfig: AgencyOptions, seat: SeatCall) {
+function build(agencyConfig: AgencyOptions, seat: SeatCall, input: string) {
   (seat.signal ?? seat.pass?.signal)?.throwIfAborted();
-  return resolveAgent(seat.agent, agencyConfig);
+  const opts = typeof seat.opts === 'function' ? seat.opts(input) : seat.opts;
+  return { agent: resolveAgent(seat.agent, agencyConfig), opts };
 }
 
 /** A seat without a text stream uses the same whole call. */
-async function callAgent(agent: Agent, seat: SeatCall, input: string): Promise<Record<string, unknown>> {
-  const result = await agent.generate(input, seat.opts);
+async function callAgent(
+  agent: Agent,
+  seat: SeatCall,
+  input: string,
+  opts?: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  let result: unknown;
+  try {
+    result = await agent.generate(input, opts);
+  } catch (error) {
+    throw seat.maskError ? seat.maskError(error) : error;
+  }
   if (!result || typeof result !== 'object') {
-    throw new TypeError(`agency(): seat "${seat.name}" returned no result object`);
+    if (seat.unansweredIsEmpty) return {};
+    throw new TypeError(`agency(): seat "${seat.name ?? 'agency'}" returned no result object`);
   }
   return result as Record<string, unknown>;
 }
@@ -91,13 +112,16 @@ async function keep(
   ledger: SeatLedger,
   seat: SeatCall,
   input: string,
-  text: string,
+  raw: string,
   result: Record<string, unknown>,
   durationMs: number,
   answer?: string,
 ): Promise<SeatOutcome> {
+  const text = seat.maskText ? seat.maskText(raw) : raw;
   const usage = result.usage as Partial<AgentCallRecord['usage']> | undefined;
   addUsage(ledger.usage, usage);
+  const outcome: SeatOutcome = { status: 'ran', input, text, answer: answer ?? text, result };
+  if (seat.name === undefined) return outcome;
   const record: AgentCallRecord = {
     agent: seat.name,
     input,
@@ -108,19 +132,22 @@ async function keep(
     ...callRecordExtras(result),
   };
   ledger.agentCalls.push(record);
-  const ended = seat.pass && !await seat.pass.save(record, seat.next ?? null);
-  return { status: 'ran', input, text, answer: answer ?? text, result, ended };
+  if (seat.pass) outcome.ended = !await seat.pass.save(record, seat.next ?? null);
+  return outcome;
 }
 
 /** Run one seat to completion, skipping a nested run nobody answered. @internal */
 export async function runSeat(ledger: SeatLedger, agencyConfig: AgencyOptions, seat: SeatCall): Promise<SeatOutcome> {
   const input = await approve(ledger, agencyConfig, seat);
   if (typeof input !== 'string') return input;
-  const agent = build(agencyConfig, seat);
+  const { agent, opts } = build(agencyConfig, seat, input);
+  seat.calling?.(input);
   const start = Date.now();
-  const result = await callAgent(agent, seat, input);
+  const result = await callAgent(agent, seat, input, opts);
   const durationMs = Date.now() - start;
-  if (nestedRunUnanswered(result)) return { status: 'unanswered', input, text: '', answer: '', result };
+  if (seat.name !== undefined && !seat.unansweredIsEmpty && nestedRunUnanswered(result)) {
+    return { status: 'unanswered', input, text: '', answer: '', result };
+  }
   return keep(ledger, seat, input, (result.text as string) ?? '', result, durationMs);
 }
 
@@ -149,7 +176,7 @@ export async function* streamSeat(
 ): AsyncGenerator<AgencyStreamPart, SeatOutcome> {
   const input = await approve(ledger, agencyConfig, seat);
   if (typeof input !== 'string') return input;
-  const { name, pass, opts } = seat;
+  const { name, pass } = seat;
   const agentStart = Date.now();
   yield { type: 'agent-start', agent: name, input };
 
@@ -159,7 +186,7 @@ export async function* streamSeat(
   let seatError: Error | undefined;
   let outcome: SeatOutcome;
   try {
-    const a = build(agencyConfig, seat);
+    const { agent: a, opts } = build(agencyConfig, seat, input);
     built = true;
     let result: Record<string, unknown>;
     let unanswered: boolean;
@@ -252,7 +279,7 @@ export async function* streamSeat(
       };
       unanswered = await nestedStreamUnanswered(agentStream, agentText, usage, finishReason);
     } else {
-      result = await callAgent(a, seat, input);
+      result = await callAgent(a, seat, input, opts);
       agentText = (result.text as string) ?? '';
       if (agentText) yield { type: 'text', text: agentText, agent: name };
       unanswered = nestedRunUnanswered(result);
@@ -295,5 +322,24 @@ export function teamStream(
     usage: done.then(() => ({ ...ledger.usage })),
     agentCalls: done.then(() => [...ledger.agentCalls]),
     toolCalls: Promise.resolve([]),
+  };
+}
+
+/** A strategy that finishes before streaming yields its answer as one part. @internal */
+export function wholeStream(run: Promise<unknown>): CompiledStrategyStreamResult {
+  const resultPromise = run as Promise<Record<string, unknown>>;
+  const textPromise = resultPromise.then((r) => (r.text as string) ?? '');
+
+  return {
+    textStream: (async function* () {
+      yield await textPromise;
+    })(),
+    fullStream: (async function* () {
+      const text = await textPromise;
+      yield { type: 'text' as const, text };
+    })(),
+    text: textPromise,
+    usage: resultPromise.then((r) => r.usage as AgentCallRecord['usage']),
+    agentCalls: resultPromise.then((r) => (r.agentCalls as AgentCallRecord[] | undefined) ?? []),
   };
 }

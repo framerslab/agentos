@@ -1525,8 +1525,13 @@ for (const call of result.agentCalls) {
 ```
 
 `agentStart` and `agentEnd` fire once per run for the agency itself, with
-`agent` set to the agency's `name` (`'__agency__'` when it has none); the
-per-member record is `result.agentCalls`, and on the sequential and graph
+`agent` set to the agency's `name` (`'__agency__'` when it has none).
+A panel also fires `agentStart` before calling each seat and the chair,
+and `agentEnd` when the call returns successfully. A seat whose answer
+is too short to count still fires `agentEnd`. A seat whose call fails or
+times out fires `on.error` and no `agentEnd`.
+
+The per-member record is `result.agentCalls`, and on the sequential and graph
 strategies `stream()` emits `agent-start` and `agent-end` parts per member on
 `fullStream`. `handoff` and `toolCall` are declared on the callback type and
 never fired. A callback that throws, or an async one whose promise rejects,

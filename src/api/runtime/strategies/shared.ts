@@ -301,6 +301,28 @@ export function ownAgentInternals(mask: ((error: unknown) => unknown) | undefine
 }
 
 /**
+ * Build a manager or synthesizer with the agency's routing and mask.
+ * Only the tools supplied for this call belong to the agent.
+ * @internal
+ */
+export function ownAgent(
+  agencyConfig: AgencyOptions,
+  mask: ((error: unknown) => unknown) | undefined,
+  own: Partial<BaseAgentConfig>,
+): Agent {
+  const { model, provider, apiKey, baseUrl, router, policyTier, hostPolicy, routerParams } = agencyConfig;
+  return createAgent({
+    model, provider, apiKey, baseUrl,
+    ...(router !== undefined ? { router } : {}),
+    ...(policyTier !== undefined ? { policyTier } : {}),
+    ...(hostPolicy !== undefined ? { hostPolicy } : {}),
+    ...(routerParams !== undefined ? { routerParams } : {}),
+    ...own,
+    ...ownAgentInternals(mask),
+  });
+}
+
+/**
  * The message of what a seat threw, through the call's mask when there is one;
  * the error itself is not written.
  *

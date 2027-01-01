@@ -24,7 +24,7 @@
  *
  * ## HITL integration
  *
- * Each turn is gated by {@link checkBeforeAgentInput} over the input the
+ * {@link runSeat} asks for approval on each turn over the input the
  * agent receives, the transcript of the arguments so far included, and the
  * agent is sent the input the check read. The post-approval check also reads
  * the motion and each argument so far on its own. An agent the handler
@@ -36,44 +36,15 @@
  * @see {@link compileStrategy} -- the dispatcher that selects this compiler.
  * @see {@link compileReviewLoop} -- an alternative iterative strategy with explicit approval.
  */
-import { agent as createAgent } from '../agent.js';
 import type {
   AgencyOptions,
   CompiledStrategy,
   Agent,
   BaseAgentConfig,
-  AgentCallRecord,
 } from '../types.js';
 import { AgencyConfigError } from '../types.js';
-import {
-  resolveAgent,
-  checkBeforeAgentInput,
-  accumulateExtraUsage,
-  buildAgentCallUsage,
-  callRecordExtras,
-  ownAgentInternals,
-  nestedRunUnanswered,
-} from './shared.js';
-
-type StrategyTotalUsage = {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
-
-type ResultUsageSnapshot = {
-  promptTokens?: number;
-  completionTokens?: number;
-  totalTokens?: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
+import { newLedger, runSeat, wholeStream } from './seat.js';
+import { ownAgent } from './shared.js';
 
 /**
  * Compiles a debate execution strategy.
@@ -87,7 +58,7 @@ type ResultUsageSnapshot = {
  * @param agencyConfig - Agency-level configuration providing fallback model/provider/tools.
  *   Must include `model` or `provider` for the synthesis step.
  * @param mask - The call's mask in an agency with a pool: the synthesizer runs
- *   as a seat does ({@link ownAgentInternals}).
+ *   as a seat does ({@link ownAgent}).
  * @returns A {@link CompiledStrategy} with `execute` and `stream` methods.
  * @throws {AgencyConfigError} When no agency-level model/provider is available
  *   for the synthesis step.
@@ -118,9 +89,8 @@ export function compileDebate(
 
   return {
     async execute(prompt, opts) {
-      const agentCalls: AgentCallRecord[] = [];
+      const ledger = newLedger();
       const entries = Object.entries(agents);
-      const totalUsage: StrategyTotalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       const collectedArguments: string[] = [];
 
       for (let round = 0; round < maxRounds; round++) {
@@ -158,52 +128,11 @@ export function compileDebate(
                 `at most ~150 words. Do not produce a neutral summary.`,
               ].join('\n');
 
-          // HITL: check the beforeAgent gate over the input this agent
-          // receives, the transcript included, and over the motion and each
-          // argument so far on its own, since the input puts more text after
-          // each of them. The agent is sent the input the check read.
-          const gate = await checkBeforeAgentInput(name, debateContext, agentCalls, agencyConfig, [
-            prompt,
-            ...collectedArguments,
-          ]);
-          if (gate.decision && !gate.decision.approved) {
-            // Agent was rejected -- skip this agent in this round.
-            continue;
-          }
-
-          const a = resolveAgent(agentOrConfig, agencyConfig);
-
-          const start = Date.now();
-          const result = (await a.generate(gate.input, opts)) as Record<string, unknown>;
-          const durationMs = Date.now() - start;
-
-          // A nested agency's run that no seat of its own answered made no
-          // argument: the agent sits the turn out, as a rejected one does.
-          if (nestedRunUnanswered(result)) continue;
-
-          const resultText = (result.text as string) ?? '';
-          const resultUsage = (result.usage as ResultUsageSnapshot) ?? {};
-          const resultToolCalls = (result.toolCalls as Array<{ name: string; args: unknown; result?: unknown; error?: string }>) ?? [];
-
-          // Label each argument with the agent name and round for traceability
-          // in the synthesis prompt.
-          collectedArguments.push(`[${name}, round ${round + 1}]: ${resultText}`);
-
-          // The record holds the input the agent was sent, the approver's instructions included.
-          agentCalls.push({
-            agent: name,
-            input: gate.input,
-            output: resultText,
-            toolCalls: resultToolCalls,
-            usage: buildAgentCallUsage(resultUsage),
-            durationMs,
-            ...callRecordExtras(result),
+          const seat = await runSeat(ledger, agencyConfig, {
+            name, agent: agentOrConfig, input: debateContext, parts: [prompt, ...collectedArguments], opts,
           });
-
-          totalUsage.promptTokens += resultUsage.promptTokens ?? 0;
-          totalUsage.completionTokens += resultUsage.completionTokens ?? 0;
-          totalUsage.totalTokens += resultUsage.totalTokens ?? 0;
-          accumulateExtraUsage(totalUsage, resultUsage);
+          if (seat.status !== 'ran') continue;
+          collectedArguments.push(`[${name}, round ${round + 1}]: ${seat.text}`);
         }
       }
 
@@ -211,8 +140,8 @@ export function compileDebate(
       // nothing to rule on, and a judge sent an empty transcript would make a
       // verdict up. The run returns no text, no call record and no usage,
       // which the agency logs as a run no seat answered.
-      if (agentCalls.length === 0) {
-        return { text: '', agentCalls, usage: totalUsage };
+      if (ledger.agentCalls.length === 0) {
+        return { text: '', agentCalls: ledger.agentCalls, usage: ledger.usage };
       }
 
       // Synthesize all arguments into a JUDGE'S VERDICT, not a balanced
@@ -249,51 +178,14 @@ export function compileDebate(
 
       // In an agency with a pool, the synthesizer resolves every hop's key and
       // masks what it answers as a seat does.
-      const synthesizer = createAgent({
-        model: agencyConfig.model,
-        provider: agencyConfig.provider,
-        apiKey: agencyConfig.apiKey,
-        baseUrl: agencyConfig.baseUrl,
-        ...(agencyConfig.router !== undefined ? { router: agencyConfig.router } : {}),
-        ...(agencyConfig.policyTier !== undefined ? { policyTier: agencyConfig.policyTier } : {}),
-        ...(agencyConfig.hostPolicy !== undefined ? { hostPolicy: agencyConfig.hostPolicy } : {}),
-        ...(agencyConfig.routerParams !== undefined ? { routerParams: agencyConfig.routerParams } : {}),
-        maxSteps: 1,
-        ...ownAgentInternals(mask),
+      const seat = await runSeat(ledger, agencyConfig, {
+        agent: ownAgent(agencyConfig, mask, { maxSteps: 1 }), input: synthPrompt, opts,
       });
-
-      const synthesis = (await synthesizer.generate(synthPrompt, opts)) as unknown as Record<string, unknown>;
-      const synthUsage = (synthesis.usage as ResultUsageSnapshot) ?? {};
-
-      totalUsage.promptTokens += synthUsage.promptTokens ?? 0;
-      totalUsage.completionTokens += synthUsage.completionTokens ?? 0;
-      totalUsage.totalTokens += synthUsage.totalTokens ?? 0;
-      accumulateExtraUsage(totalUsage, synthUsage);
-
-      return { ...synthesis, agentCalls, usage: totalUsage };
+      return { ...seat.result, agentCalls: ledger.agentCalls, usage: ledger.usage };
     },
 
     stream(prompt, opts) {
-      /**
-       * For v1: streaming delegates to execute() and wraps the resolved text
-       * as a single-chunk async iterable. A future version will stream the
-       * synthesis step in real-time.
-       */
-      const resultPromise = this.execute(prompt, opts) as Promise<Record<string, unknown>>;
-      const textPromise = resultPromise.then((r) => (r.text as string) ?? '');
-
-      return {
-        textStream: (async function* () {
-          yield await textPromise;
-        })(),
-        fullStream: (async function* () {
-          const text = await textPromise;
-          yield { type: 'text' as const, text };
-        })(),
-        text: textPromise,
-        usage: resultPromise.then((r) => r.usage as StrategyTotalUsage),
-        agentCalls: resultPromise.then((r) => (r.agentCalls as AgentCallRecord[] | undefined) ?? []),
-      };
+      return wholeStream(this.execute(prompt, opts));
     },
   };
 }

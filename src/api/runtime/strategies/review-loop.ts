@@ -22,7 +22,7 @@
  *
  * ## HITL integration
  *
- * The producer and the reviewer are each gated by {@link checkBeforeAgentInput}
+ * {@link runSeat} asks for approval for the producer and the reviewer
  * over the input they receive: the producer's carries its previous draft and
  * the reviewer's feedback, the reviewer's carries the draft. The post-approval
  * check also reads the task, the draft and the feedback each on its own. Each
@@ -38,37 +38,10 @@ import type {
   CompiledStrategy,
   Agent,
   BaseAgentConfig,
-  AgentCallRecord,
 } from '../types.js';
 import { AgencyConfigError } from '../types.js';
-import {
-  resolveAgent,
-  checkBeforeAgentInput,
-  accumulateExtraUsage,
-  buildAgentCallUsage,
-  callRecordExtras,
-  nestedRunUnanswered,
-} from './shared.js';
-
-type StrategyTotalUsage = {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
-
-type ResultUsageSnapshot = {
-  promptTokens?: number;
-  completionTokens?: number;
-  totalTokens?: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
+import { newLedger, runSeat, wholeStream } from './seat.js';
+import { resolveAgent } from './shared.js';
 
 /**
  * Attempts to parse a reviewer response as JSON with an `approved` field.
@@ -149,8 +122,7 @@ export function compileReviewLoop(
 
   return {
     async execute(prompt, opts) {
-      const agentCalls: AgentCallRecord[] = [];
-      const totalUsage: StrategyTotalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      const ledger = newLedger();
 
       const producer = resolveAgent(producerConfig, agencyConfig);
       const reviewer = resolveAgent(reviewerConfig, agencyConfig);
@@ -167,51 +139,11 @@ export function compileReviewLoop(
             ? prompt
             : `${prompt}\n\nYour previous draft:\n${draft}\n\nReviewer feedback:\n${feedback}\n\nRevise your work.`;
 
-        // ---- HITL: check beforeAgent gate for the producer ----
-        // The gate reads the producer's input, the reviewer's feedback
-        // included, and the task, the draft and the feedback each on its
-        // own, since the input puts more text after each of them. The
-        // producer is sent the input the check read.
-        const prodGate = await checkBeforeAgentInput(producerName, prodPrompt, agentCalls, agencyConfig, [
-          prompt,
-          draft,
-          feedback,
-        ]);
-        if (prodGate.decision && !prodGate.decision.approved) {
-          // Producer rejected -- terminate the loop early.
-          // The current draft (empty or from a prior round) becomes the final output.
-          break;
-        }
-
-        const prodStart = Date.now();
-        const prodResult = (await producer.generate(prodGate.input, opts)) as Record<string, unknown>;
-        const prodDuration = Date.now() - prodStart;
-        // A nested agency that no seat of its own answered wrote no draft, as
-        // a rejected producer writes none: the loop ends on the current draft,
-        // and no reviewer is sent an empty one.
-        if (nestedRunUnanswered(prodResult)) break;
-
-        const prodText = (prodResult.text as string) ?? '';
-        const prodUsage = (prodResult.usage as ResultUsageSnapshot) ?? {};
-        const prodToolCalls = (prodResult.toolCalls as Array<{ name: string; args: unknown; result?: unknown; error?: string }>) ?? [];
-
-        draft = prodText;
-
-        // Each record holds the input its agent was sent, the approver's instructions included.
-        agentCalls.push({
-          agent: producerName,
-          input: prodGate.input,
-          output: prodText,
-          toolCalls: prodToolCalls,
-          usage: buildAgentCallUsage(prodUsage),
-          durationMs: prodDuration,
-          ...callRecordExtras(prodResult),
+        const produced = await runSeat(ledger, agencyConfig, {
+          name: producerName, agent: producer, input: prodPrompt, parts: [prompt, draft, feedback], opts,
         });
-
-        totalUsage.promptTokens += prodUsage.promptTokens ?? 0;
-        totalUsage.completionTokens += prodUsage.completionTokens ?? 0;
-        totalUsage.totalTokens += prodUsage.totalTokens ?? 0;
-        accumulateExtraUsage(totalUsage, prodUsage);
+        if (produced.status !== 'ran') break;
+        draft = produced.text;
 
         // ---- Reviewer evaluates ----
         const revPrompt =
@@ -219,76 +151,20 @@ export function compileReviewLoop(
           `Draft:\n${draft}\n\n` +
           `Respond with JSON: { "approved": true/false, "feedback": "..." }`;
 
-        // ---- HITL: check beforeAgent gate for the reviewer ----
-        // The gate reads the reviewer's input, the draft included, and the
-        // task and the draft each on its own. The reviewer is sent the input
-        // the check read.
-        const revGate = await checkBeforeAgentInput(reviewerName, revPrompt, agentCalls, agencyConfig, [
-          prompt,
-          draft,
-        ]);
-        if (revGate.decision && !revGate.decision.approved) {
-          // Reviewer rejected -- accept the current draft and break.
-          break;
-        }
-
-        const revStart = Date.now();
-        const revResult = (await reviewer.generate(revGate.input, opts)) as Record<string, unknown>;
-        const revDuration = Date.now() - revStart;
-        // A nested agency that no seat of its own answered gave no review, as a
-        // rejected reviewer gives none: the current draft stands.
-        if (nestedRunUnanswered(revResult)) break;
-
-        const revText = (revResult.text as string) ?? '';
-        const revUsage = (revResult.usage as ResultUsageSnapshot) ?? {};
-        const revToolCalls = (revResult.toolCalls as Array<{ name: string; args: unknown; result?: unknown; error?: string }>) ?? [];
-
-        agentCalls.push({
-          agent: reviewerName,
-          input: revGate.input,
-          output: revText,
-          toolCalls: revToolCalls,
-          usage: buildAgentCallUsage(revUsage),
-          durationMs: revDuration,
-          ...callRecordExtras(revResult),
+        const reviewed = await runSeat(ledger, agencyConfig, {
+          name: reviewerName, agent: reviewer, input: revPrompt, parts: [prompt, draft], opts,
         });
-
-        totalUsage.promptTokens += revUsage.promptTokens ?? 0;
-        totalUsage.completionTokens += revUsage.completionTokens ?? 0;
-        totalUsage.totalTokens += revUsage.totalTokens ?? 0;
-        accumulateExtraUsage(totalUsage, revUsage);
-
-        // Parse the review decision. If approved, exit the loop early.
-        // If not, capture feedback for the next producer revision.
-        const review = parseReview(revText);
+        if (reviewed.status !== 'ran') break;
+        const review = parseReview(reviewed.text);
         if (review.approved) break;
         feedback = review.feedback;
       }
 
-      return { text: draft, agentCalls, usage: totalUsage };
+      return { text: draft, agentCalls: ledger.agentCalls, usage: ledger.usage };
     },
 
     stream(prompt, opts) {
-      /**
-       * For v1: streaming delegates to execute() and wraps the resolved text
-       * as a single-chunk async iterable. A future version will stream the
-       * producer's output in real-time during the final round.
-       */
-      const resultPromise = this.execute(prompt, opts) as Promise<Record<string, unknown>>;
-      const textPromise = resultPromise.then((r) => (r.text as string) ?? '');
-
-      return {
-        textStream: (async function* () {
-          yield await textPromise;
-        })(),
-        fullStream: (async function* () {
-          const text = await textPromise;
-          yield { type: 'text' as const, text };
-        })(),
-        text: textPromise,
-        usage: resultPromise.then((r) => r.usage as StrategyTotalUsage),
-        agentCalls: resultPromise.then((r) => (r.agentCalls as AgentCallRecord[] | undefined) ?? []),
-      };
+      return wholeStream(this.execute(prompt, opts));
     },
   };
 }
