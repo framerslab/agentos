@@ -65,7 +65,7 @@ export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
     this.hearing = new DeepgramBatchSTTProvider({
       apiKey: config.apiKey,
       keyPool: config.keyPool,
-      baseUrl: config.baseUrl,
+      endpoint: config.baseUrl,
       timeoutMs: timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS),
       fetchImpl: config.fetchImpl as typeof fetch,
     });

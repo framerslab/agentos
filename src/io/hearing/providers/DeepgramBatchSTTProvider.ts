@@ -23,8 +23,8 @@ export interface DeepgramBatchSTTProviderConfig {
   apiKey: string;
   /** Options for this provider's Deepgram key pool, or an existing pool to share. */
   keyPool?: ApiKeyPoolConfig | ApiKeyPool;
-  /** Full listen endpoint. @default 'https://api.deepgram.com/v1/listen' */
-  baseUrl?: string;
+  /** Full URL that takes the audio. @default 'https://api.deepgram.com/v1/listen' */
+  endpoint?: string;
   /** Milliseconds per key attempt, including upload. Defaults to 300 seconds plus one second per 100 kB. */
   timeoutMs?: number;
 
@@ -230,7 +230,7 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
   constructor(private readonly config: DeepgramBatchSTTProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
     this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, {
-      baseUrl: config.baseUrl,
+      baseUrl: config.endpoint,
       endpoint: 'listen',
       fetchImpl: config.fetchImpl,
     });
@@ -261,7 +261,7 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
     formatError: (status: number, body: string) => string;
   }): Promise<DeepgramListenAnswer> {
     // A host's endpoint can have a query of its own, and a fragment never reaches the server.
-    const endpoint = (this.config.baseUrl ?? 'https://api.deepgram.com/v1/listen').split('#', 1)[0];
+    const endpoint = (this.config.endpoint ?? 'https://api.deepgram.com/v1/listen').split('#', 1)[0];
     const params = typeof request.query === 'string' ? request.query : new URLSearchParams(request.query);
     const url = `${endpoint}${endpoint.includes('?') ? '&' : '?'}${params}`;
     const response = await fetchWithDeepgramKey(

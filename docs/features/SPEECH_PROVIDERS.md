@@ -136,7 +136,7 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 
 #### Request time limits
 
-Set `timeoutMs` in a provider's configuration to limit each request, the upload included. Each key attempt gets the whole limit. A value that is not above 0 counts as unset.
+Set `timeoutMs` in a provider's configuration to limit each request, the upload included. Each key attempt gets the whole limit. At the limit the call rejects with an error named `TimeoutError`. A value that is not above 0 counts as unset.
 
 | Provider | Default limit |
 |---|---|

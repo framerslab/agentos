@@ -341,7 +341,7 @@ describe('Transcription requests', () => {
       res.end(JSON.stringify({ results: { channels: [{ alternatives: [{ transcript: 'hi' }] }] } }));
     }, async (baseUrl) => {
       const config = { apiKey, model: 'a b~', language: 'en-US', mipOptOut: true };
-      await new DeepgramBatchSTTProvider({ ...config, fetchImpl: localListen(baseUrl) })
+      await new DeepgramBatchSTTProvider({ ...config, endpoint: `${baseUrl}/listen` })
         .transcribe({ data: audio }, { enableSpeakerDiarization: true });
       await new DeepgramPreRecordedBatchSTT({ ...config, baseUrl: `${baseUrl}/custom` }).transcribe(audio);
     });
