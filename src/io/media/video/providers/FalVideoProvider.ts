@@ -77,6 +77,7 @@ import type {
   VideoResult,
 } from '../types.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 import {
   addProviderInputs,
   getVideoProviderOptions,
@@ -480,10 +481,11 @@ export class FalVideoProvider implements IVideoGenerator {
       }
     }
 
-    // Three-step flow: submit -> poll -> fetch
-    const urls = await this._submitTask(model, body);
-    await this._pollStatus(urls);
-    const result = await this._fetchResult(urls);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const urls = await this._submitTask(model, body, apiKey);
+    await this._pollStatus(urls, apiKey);
+    const result = await this._fetchResult(urls, apiKey);
 
     return this._buildResult(result, model, urls.requestId);
   }
@@ -498,13 +500,13 @@ export class FalVideoProvider implements IVideoGenerator {
    * @throws {Error} If the submission request fails.
    * @internal
    */
-  private async _submitTask(model: string, body: Record<string, unknown>): Promise<FalRequestUrls> {
+  private async _submitTask(model: string, body: Record<string, unknown>, apiKey: string): Promise<FalRequestUrls> {
     const url = `${this._config.baseURL}/${model}`;
 
     const response = await fetch(url, {
       method: 'POST',
       headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
+        Authorization: `Key ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
@@ -559,15 +561,14 @@ export class FalVideoProvider implements IVideoGenerator {
    * @throws {Error} If the generation fails or times out.
    * @internal
    */
-  private async _pollStatus(urls: FalRequestUrls): Promise<void> {
+  private async _pollStatus(urls: FalRequestUrls, apiKey: string): Promise<void> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < this._config.timeoutMs) {
-      const response = await fetch(urls.statusUrl, {
-        headers: {
-          Authorization: `Key ${this.keyPool.next()}`,
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(urls.statusUrl, { headers: { Authorization: `Key ${apiKey}` } }),
+        { deadline: startedAt + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -603,12 +604,11 @@ export class FalVideoProvider implements IVideoGenerator {
    * @throws {Error} If the result fetch fails.
    * @internal
    */
-  private async _fetchResult(urls: FalRequestUrls): Promise<FalVideoResultResponse> {
-    const response = await fetch(urls.responseUrl, {
-      headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
-      },
-    });
+  private async _fetchResult(urls: FalRequestUrls, apiKey: string): Promise<FalVideoResultResponse> {
+    const response = await pollOnSameKey(
+      () => fetch(urls.responseUrl, { headers: { Authorization: `Key ${apiKey}` } }),
+      { deadline: Date.now() + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+    );
 
     if (!response.ok) {
       const errorText = await response.text();

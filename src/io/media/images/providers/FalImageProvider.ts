@@ -50,6 +50,7 @@ import {
   styleTransferPrompt,
 } from '../styleTransfer.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 
 /** Fal's queue, the provider's base URL unless one is configured. */
 const FAL_QUEUE_URL = 'https://queue.fal.run';
@@ -429,14 +430,15 @@ export class FalImageProvider implements IImageProvider {
       }
     }
 
-    // Step 1: Submit to the queue
-    const { requestId, statusUrl, responseUrl } = await this._submitTask(resolvedModel, body);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const { requestId, statusUrl, responseUrl } = await this._submitTask(resolvedModel, body, apiKey);
 
     // Step 2: Poll until complete (use the URLs Fal returns, not reconstructed paths)
-    await this._pollStatus(resolvedModel, requestId, statusUrl, responseUrl);
+    await this._pollStatus(resolvedModel, requestId, apiKey, statusUrl, responseUrl);
 
     // Step 3: Fetch the result
-    const result = await this._fetchResult(resolvedModel, requestId, responseUrl);
+    const result = await this._fetchResult(resolvedModel, requestId, apiKey, responseUrl);
 
     if (!result.images || result.images.length === 0) {
       throw new Error('Fal.ai generation completed but returned no images.');
@@ -547,9 +549,11 @@ export class FalImageProvider implements IImageProvider {
     if (request.seed !== undefined) body.seed = request.seed;
     if (request.n) body.num_images = request.n;
 
-    const { requestId, statusUrl, responseUrl } = await this._submitTask(model, body);
-    await this._pollStatus(model, requestId, statusUrl, responseUrl);
-    const result = await this._fetchResult(model, requestId, responseUrl);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const { requestId, statusUrl, responseUrl } = await this._submitTask(model, body, apiKey);
+    await this._pollStatus(model, requestId, apiKey, statusUrl, responseUrl);
+    const result = await this._fetchResult(model, requestId, apiKey, responseUrl);
 
     const usable = (result.images ?? []).filter((img) => typeof img?.url === 'string' && img.url !== '');
     if (usable.length === 0) {
@@ -631,9 +635,11 @@ export class FalImageProvider implements IImageProvider {
     const seed = request.seed ?? providerOpts?.seed;
     if (seed !== undefined) body.seed = seed;
 
-    const { requestId, statusUrl, responseUrl } = await this._submitTask(model, body);
-    await this._pollStatus(model, requestId, statusUrl, responseUrl);
-    const result = await this._fetchResult(model, requestId, responseUrl);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const { requestId, statusUrl, responseUrl } = await this._submitTask(model, body, apiKey);
+    await this._pollStatus(model, requestId, apiKey, statusUrl, responseUrl);
+    const result = await this._fetchResult(model, requestId, apiKey, responseUrl);
 
     const images: GeneratedImage[] = (result.images ?? [])
       .filter((img) => typeof img?.url === 'string' && img.url !== '')
@@ -703,14 +709,15 @@ export class FalImageProvider implements IImageProvider {
    */
   private async _submitTask(
     model: string,
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    apiKey: string,
   ): Promise<{ requestId: string; statusUrl?: string; responseUrl?: string }> {
     const url = `${this._config.baseURL}/${model}`;
 
     const response = await fetch(url, {
       method: 'POST',
       headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
+        Authorization: `Key ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
@@ -738,17 +745,16 @@ export class FalImageProvider implements IImageProvider {
    * @throws {Error} If the generation fails or times out.
    * @internal
    */
-  private async _pollStatus(model: string, requestId: string, statusUrl?: string, responseUrl?: string): Promise<void> {
+  private async _pollStatus(model: string, requestId: string, apiKey: string, statusUrl?: string, responseUrl?: string): Promise<void> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < this._config.timeoutMs) {
       const url = statusUrl ?? `${this._config.baseURL}/${model}/requests/${requestId}/status`;
 
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Key ${this.keyPool.next()}`,
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(url, { headers: { Authorization: `Key ${apiKey}` } }),
+        { deadline: startedAt + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -781,7 +787,7 @@ export class FalImageProvider implements IImageProvider {
           // rebuilt path can answer 405 on a multi-segment endpoint (above).
           const resultUrl = responseUrl ?? `${this._config.baseURL}/${model}/requests/${requestId}`;
           const resultResponse = await fetch(resultUrl, {
-            headers: { Authorization: `Key ${this.keyPool.next()}` },
+            headers: { Authorization: `Key ${apiKey}` },
           });
           const bodyText = await resultResponse.text();
           if (bodyText) detail = `: ${bodyText.slice(0, 500)}`;
@@ -812,14 +818,13 @@ export class FalImageProvider implements IImageProvider {
    * @throws {Error} If the result fetch fails.
    * @internal
    */
-  private async _fetchResult(model: string, requestId: string, responseUrl?: string): Promise<FalResultResponse> {
+  private async _fetchResult(model: string, requestId: string, apiKey: string, responseUrl?: string): Promise<FalResultResponse> {
     const url = responseUrl ?? `${this._config.baseURL}/${model}/requests/${requestId}`;
 
-    const response = await fetch(url, {
-      headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
-      },
-    });
+    const response = await pollOnSameKey(
+      () => fetch(url, { headers: { Authorization: `Key ${apiKey}` } }),
+      { deadline: Date.now() + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+    );
 
     if (!response.ok) {
       const errorText = await response.text();

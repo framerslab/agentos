@@ -22,6 +22,7 @@ import {
   styleTransferPrompt,
 } from '../styleTransfer.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 
 /** Replicate's API, the provider's base URL unless one is configured. */
 const REPLICATE_BASE_URL = 'https://api.replicate.com/v1';
@@ -308,13 +309,15 @@ export class ReplicateImageProvider implements IImageProvider {
       );
     }
 
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
     if (hasVersionHash) {
       // Legacy endpoint: POST /predictions with { version, input }
       const body: Record<string, unknown> = { version: modelId, input };
       if (providerOptions?.webhook) body.webhook = providerOptions.webhook;
       if (providerOptions?.webhookEventsFilter) body.webhook_events_filter = providerOptions.webhookEventsFilter;
       if (providerOptions?.extraBody) Object.assign(body, providerOptions.extraBody);
-      prediction = await this.createPrediction(body, waitSeconds);
+      prediction = await this.createPrediction(body, waitSeconds, apiKey);
     } else if (generateExtraBodyVersion) {
       // Legacy endpoint with the out-of-band version pin. Merge the rest
       // of extraBody (minus version, already placed) so webhook overrides
@@ -324,16 +327,16 @@ export class ReplicateImageProvider implements IImageProvider {
       if (providerOptions?.webhookEventsFilter) body.webhook_events_filter = providerOptions.webhookEventsFilter;
       const { version: _v, ...restExtraBody } = (providerOptions?.extraBody ?? {}) as Record<string, unknown>;
       Object.assign(body, restExtraBody);
-      prediction = await this.createPrediction(body, waitSeconds);
+      prediction = await this.createPrediction(body, waitSeconds, apiKey);
     } else {
       // Modern endpoint: POST /models/{owner}/{name}/predictions with { input }
       const slashIndex = modelId.indexOf('/');
       const owner = modelId.substring(0, slashIndex);
       const name = modelId.substring(slashIndex + 1);
-      prediction = await this.createModelPrediction(owner, name, input, waitSeconds);
+      prediction = await this.createModelPrediction(owner, name, input, waitSeconds, apiKey);
     }
 
-    prediction = await this.finishedPrediction(prediction, 'image generation');
+    prediction = await this.finishedPrediction(prediction, 'image generation', apiKey);
 
     const images = normalizeReplicateOutput(prediction.output).filter((image) => image.url || image.base64);
     if (images.length === 0) {
@@ -679,12 +682,11 @@ export class ReplicateImageProvider implements IImageProvider {
    *
    * @param prediction - The prediction as created.
    * @param what - The operation's name, for the errors.
-   * @param apiKey - The key that created it, which then polls it; the pool's
-   *   next key when not given.
+   * @param apiKey - The key that created it, which then polls it.
    * @throws {Error} When it fails, is canceled, runs with no URL to poll, or
    *   ends without a status.
    */
-  private async finishedPrediction(prediction: ReplicatePrediction, what: string, apiKey?: string): Promise<ReplicatePrediction> {
+  private async finishedPrediction(prediction: ReplicatePrediction, what: string, apiKey: string): Promise<ReplicatePrediction> {
     let current = prediction;
     if (current.status && !['succeeded', 'failed', 'canceled'].includes(current.status)) {
       if (!current.urls?.get) {
@@ -856,7 +858,7 @@ export class ReplicateImageProvider implements IImageProvider {
     name: string,
     input: Record<string, unknown>,
     waitSeconds: number,
-    apiKey: string = this.keyPool.next(),
+    apiKey: string,
   ): Promise<ReplicatePrediction> {
     const response = await fetch(
       `${this.config.baseURL}/models/${owner}/${name}/predictions`,
@@ -884,7 +886,7 @@ export class ReplicateImageProvider implements IImageProvider {
   private async createPrediction(
     body: Record<string, unknown>,
     waitSeconds: number,
-    apiKey: string = this.keyPool.next(),
+    apiKey: string,
   ): Promise<ReplicatePrediction> {
     const response = await fetch(`${this.config.baseURL}/predictions`, {
       method: 'POST',
@@ -904,15 +906,14 @@ export class ReplicateImageProvider implements IImageProvider {
     return (await response.json()) as ReplicatePrediction;
   }
 
-  private async pollPrediction(url: string, timeoutMs: number, pollIntervalMs: number, apiKey?: string): Promise<ReplicatePrediction> {
+  private async pollPrediction(url: string, timeoutMs: number, pollIntervalMs: number, apiKey: string): Promise<ReplicatePrediction> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < timeoutMs) {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Token ${apiKey ?? this.keyPool.next()}`,
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(url, { headers: { Authorization: `Token ${apiKey}` } }),
+        { deadline: startedAt + timeoutMs, pauseMs: pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();

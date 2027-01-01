@@ -6,6 +6,7 @@
  * its own minimal predict/poll cycle (no dependency on the image provider).
  */
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../core/providers/jobPoll.js';
 import { getImageProviderOptions } from '../../media/images/IImageProvider.js';
 import { SegmentationProviderError, SegmentationModeNotSupportedError } from '../errors.js';
 import { computeMaskBbox } from '../maskGeometry.js';
@@ -84,9 +85,11 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
 
     const input = this.buildInput(request, providerOptions);
 
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
     let prediction: ReplicatePrediction;
     try {
-      prediction = await this.runPrediction(modelId, input, providerOptions);
+      prediction = await this.runPrediction(modelId, input, apiKey, providerOptions);
     } catch (err) {
       if (err instanceof SegmentationProviderError) throw err;
       throw new SegmentationProviderError(
@@ -104,7 +107,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     }
 
     const { width, height } = await this.imageDimensions(request.image);
-    let masks = await this.decodeMasks(prediction.output);
+    let masks = await this.decodeMasks(prediction.output, apiKey);
     if (typeof request.minScore === 'number') masks = masks.filter((m) => m.score >= request.minScore!);
     if (typeof request.maxMasks === 'number') masks = masks.slice(0, request.maxMasks);
     masks = masks.map((m, i) => ({
@@ -145,12 +148,12 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     return input;
   }
 
-  private headers(): Record<string, string> {
-    return { Authorization: `Token ${this.keyPool.next()}`, 'Content-Type': 'application/json' };
+  private headers(apiKey: string): Record<string, string> {
+    return { Authorization: `Token ${apiKey}`, 'Content-Type': 'application/json' };
   }
 
   private async runPrediction(
-    modelId: string, input: Record<string, unknown>, providerOptions?: ReplicateSegmentationOptions,
+    modelId: string, input: Record<string, unknown>, apiKey: string, providerOptions?: ReplicateSegmentationOptions,
   ): Promise<ReplicatePrediction> {
     const pollIntervalMs = providerOptions?.pollIntervalMs ?? 1000;
     const timeoutMs = providerOptions?.timeoutMs ?? 120_000;
@@ -158,9 +161,9 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     // Create the prediction through the version endpoint, which serves both
     // official and community models. The version-less /models/.../predictions
     // endpoint only serves official models and 404s for community ones.
-    const version = await this.resolveVersion(modelId);
+    const version = await this.resolveVersion(modelId, apiKey);
     const res = await fetch(`${REPLICATE_BASE}/predictions`, {
-      method: 'POST', headers: this.headers(), body: JSON.stringify({ version, input }),
+      method: 'POST', headers: this.headers(apiKey), body: JSON.stringify({ version, input }),
     });
     if (!res.ok) {
       throw new SegmentationProviderError(`Replicate returned ${res.status}: ${await res.text()}`, 'provider_failed');
@@ -177,7 +180,11 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
         throw new SegmentationProviderError('Replicate segmentation timed out.', 'timeout');
       }
       await sleep(pollIntervalMs);
-      const pollRes = await fetch(prediction.urls.get, { headers: this.headers() });
+      const url = prediction.urls.get;
+      const pollRes = await pollOnSameKey(
+        () => fetch(url, { headers: this.headers(apiKey) }),
+        { deadline, pauseMs: pollIntervalMs },
+      );
       if (!pollRes.ok) {
         throw new SegmentationProviderError(`Replicate poll returned ${pollRes.status}.`, 'provider_failed');
       }
@@ -191,7 +198,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
    * `owner/name:version` pin is used directly; a bare `owner/name` is looked up
    * via the model API for its latest version (cached per provider instance).
    */
-  private async resolveVersion(modelId: string): Promise<string> {
+  private async resolveVersion(modelId: string, apiKey: string): Promise<string> {
     const colon = modelId.indexOf(':');
     if (colon >= 0) return modelId.slice(colon + 1);
 
@@ -207,7 +214,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
         'invalid_request',
       );
     }
-    const res = await fetch(`${REPLICATE_BASE}/models/${modelId}`, { headers: this.headers() });
+    const res = await fetch(`${REPLICATE_BASE}/models/${modelId}`, { headers: this.headers(apiKey) });
     if (!res.ok) {
       throw new SegmentationProviderError(`Failed to resolve model "${modelId}": ${res.status}`, 'provider_failed');
     }
@@ -234,25 +241,25 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     return [];
   }
 
-  private async fetchMaskBytes(url: string): Promise<Buffer> {
+  private async fetchMaskBytes(url: string, apiKey: string): Promise<Buffer> {
     if (url.startsWith('data:')) {
       return Buffer.from(url.substring(url.indexOf(',') + 1), 'base64');
     }
-    const res = await fetch(url, { headers: this.headers() });
+    const res = await fetch(url, { headers: this.headers(apiKey) });
     if (!res.ok) {
       throw new SegmentationProviderError(`Failed to download mask: ${res.status}`, 'provider_failed');
     }
     return Buffer.from(await res.arrayBuffer());
   }
 
-  private async decodeMasks(output: unknown): Promise<SegmentMask[]> {
+  private async decodeMasks(output: unknown, apiKey: string): Promise<SegmentMask[]> {
     const refs = this.extractMaskRefs(output);
     const masks: SegmentMask[] = [];
     for (let i = 0; i < refs.length; i++) {
       const ref = refs[i];
       const url = typeof ref === 'string' ? ref : ref.mask;
       if (typeof url !== 'string') continue;
-      const png = await this.fetchMaskBytes(url);
+      const png = await this.fetchMaskBytes(url, apiKey);
       const bbox =
         typeof ref === 'object' && Array.isArray(ref.box) && ref.box.length === 4
           ? { x: ref.box[0], y: ref.box[1], width: ref.box[2] - ref.box[0], height: ref.box[3] - ref.box[1] }

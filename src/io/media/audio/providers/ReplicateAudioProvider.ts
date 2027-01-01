@@ -70,6 +70,7 @@
 
 import type { IAudioGenerator } from '../IAudioGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 import type { MusicGenerateRequest, SFXGenerateRequest, AudioResult } from '../types.js';
 
 // ---------------------------------------------------------------------------
@@ -537,7 +538,9 @@ export class ReplicateAudioProvider implements IAudioGenerator {
     route: ReplicateRoute,
     input: Record<string, unknown>,
   ): Promise<ReplicatePrediction> {
-    let prediction = await this._createPrediction(route, input);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    let prediction = await this._createPrediction(route, input, apiKey);
 
     // If the prediction hasn't reached a terminal state, poll for it.
     if (
@@ -545,7 +548,7 @@ export class ReplicateAudioProvider implements IAudioGenerator {
       && !['succeeded', 'failed', 'canceled'].includes(prediction.status)
       && prediction.urls?.get
     ) {
-      prediction = await this._pollPrediction(prediction.urls.get);
+      prediction = await this._pollPrediction(prediction.urls.get, apiKey);
     }
 
     if (prediction.status === 'failed') {
@@ -571,6 +574,7 @@ export class ReplicateAudioProvider implements IAudioGenerator {
   private async _createPrediction(
     route: ReplicateRoute,
     input: Record<string, unknown>,
+    apiKey: string,
   ): Promise<ReplicatePrediction> {
     const body: Record<string, unknown> = route.version
       ? { version: route.version, input }
@@ -579,7 +583,7 @@ export class ReplicateAudioProvider implements IAudioGenerator {
     const response = await fetch(`${this._config.baseURL}${route.path}`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${this.keyPool.next()}`,
+        Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
         Prefer: 'wait=60',
       },
@@ -603,15 +607,14 @@ export class ReplicateAudioProvider implements IAudioGenerator {
    * @throws {Error} If polling fails or times out.
    * @internal
    */
-  private async _pollPrediction(url: string): Promise<ReplicatePrediction> {
+  private async _pollPrediction(url: string, apiKey: string): Promise<ReplicatePrediction> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < this._config.timeoutMs) {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${this.keyPool.next()}`,
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(url, { headers: { Authorization: `Bearer ${apiKey}` } }),
+        { deadline: startedAt + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();

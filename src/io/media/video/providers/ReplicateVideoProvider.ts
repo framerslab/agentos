@@ -69,6 +69,7 @@
 
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 import {
   addProviderInputs,
   getVideoProviderOptions,
@@ -521,7 +522,9 @@ export class ReplicateVideoProvider implements IVideoGenerator {
     model: string,
     input: Record<string, unknown>,
   ): Promise<ReplicatePrediction> {
-    let prediction = await this._createPrediction(model, input);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    let prediction = await this._createPrediction(model, input, apiKey);
 
     // If the prediction hasn't reached a terminal state, poll for it.
     if (
@@ -529,7 +532,7 @@ export class ReplicateVideoProvider implements IVideoGenerator {
       && !['succeeded', 'failed', 'canceled'].includes(prediction.status)
       && prediction.urls?.get
     ) {
-      prediction = await this._pollPrediction(prediction.urls.get);
+      prediction = await this._pollPrediction(prediction.urls.get, apiKey);
     }
 
     if (prediction.status === 'failed') {
@@ -555,6 +558,7 @@ export class ReplicateVideoProvider implements IVideoGenerator {
   private async _createPrediction(
     model: string,
     input: Record<string, unknown>,
+    apiKey: string,
   ): Promise<ReplicatePrediction> {
     // predictions.create names the model in `version`: `owner/name` for an
     // official model, `owner/name:version`, or a bare version id.
@@ -566,7 +570,7 @@ export class ReplicateVideoProvider implements IVideoGenerator {
     const response = await fetch(`${this._config.baseURL}/predictions`, {
       method: 'POST',
       headers: {
-        Authorization: `Token ${this.keyPool.next()}`,
+        Authorization: `Token ${apiKey}`,
         'Content-Type': 'application/json',
         Prefer: 'wait=60',
       },
@@ -590,15 +594,14 @@ export class ReplicateVideoProvider implements IVideoGenerator {
    * @throws {Error} If polling fails or times out.
    * @internal
    */
-  private async _pollPrediction(url: string): Promise<ReplicatePrediction> {
+  private async _pollPrediction(url: string, apiKey: string): Promise<ReplicatePrediction> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < this._config.timeoutMs) {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Token ${this.keyPool.next()}`,
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(url, { headers: { Authorization: `Token ${apiKey}` } }),
+        { deadline: startedAt + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();
