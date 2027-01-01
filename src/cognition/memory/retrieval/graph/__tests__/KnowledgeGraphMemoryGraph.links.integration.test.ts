@@ -74,6 +74,7 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     await graph.addEdge({ ...edge, sourceId: 'a', targetId: 'b', weight: 0.4 });
     await graph.addEdge({ ...edge, sourceId: 'b', targetId: 'a', weight: 0.7 });
     await restart();
+    expect((await graph.spreadingActivation(['a']))[0].activation).toBeCloseTo(0.55);
     await graph.recordCoActivation(['a', 'b']);
     expect(await kg.getRelations('a', { direction: 'outgoing' })).toMatchObject([{ targetId: 'b', weight: 0.4 }]);
     const incoming = await kg.getRelations('a', { direction: 'incoming' });

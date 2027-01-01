@@ -3148,10 +3148,9 @@ Provide a comprehensive answer based on the information above.`,
       const { activeTransactionOf, runWithSavepoint } = await import('../../store/adapterTransactionLock.js');
       const active = activeTransactionOf((adapter.adapter ?? adapter) as StorageAdapter);
       if (active) {
-        // The caller can roll back. An older save finishing later must also leave this graph dirty.
+        // The caller can roll back, so the graph stays marked for the next save.
         this.markPersistenceDirty();
-        const snapshot = this.captureSnapshot();
-        return runWithSavepoint(active, trx => this.writeSnapshot(trx, snapshot, true));
+        return runWithSavepoint(active, trx => this.writeSnapshot(trx, true));
       }
     }
 
@@ -3198,32 +3197,30 @@ Provide a comprehensive answer based on the information above.`,
   }
 
   private async replaceSnapshot(adapter: PersistenceAdapter): Promise<void> {
-    const snapshot = this.captureSnapshot();
     const storage = adapter.adapter ?? adapter;
-    const write = (trx: PersistenceAdapter) => this.writeSnapshot(trx, snapshot, true);
-
     // Only these adapters keep unrelated statements out of a new transaction.
     const isolated = storage.kind === 'better-sqlite3' || storage.kind?.includes('postgres');
     const capabilities = adapter.capabilities ?? storage.capabilities;
     if (isolated && typeof adapter.transaction === 'function' && capabilities?.has('transactions') !== false) {
-      return adapter.transaction(write);
+      return adapter.transaction(trx => this.writeSnapshot(trx, true));
     }
-    return this.writeSnapshot(adapter, snapshot, false);
+    return this.writeSnapshot(adapter, false);
   }
 
-  private async writeSnapshot(
-    db: PersistenceAdapter,
-    snapshot: ReturnType<GraphRAGEngine['captureSnapshot']>,
-    inTransaction: boolean,
-  ): Promise<void> {
+  private async writeSnapshot(db: PersistenceAdapter, inTransaction: boolean): Promise<void> {
     // Without a transaction, a document must be unlisted until all its rows are in place.
     const deletes = [
       'ingested_documents', 'document_relationships', 'document_entities', 'communities', 'relationships', 'entities',
     ].map(table => `DELETE FROM ${this.tablePrefix}${table};`);
+    // The graph is read when this save's turn to write has come: a save that waited for another caller's transaction
+    // writes what that caller saved too. Without a transaction of its own, the first statement is what waits.
+    let snapshot: ReturnType<GraphRAGEngine['captureSnapshot']>;
     if (inTransaction) {
+      snapshot = this.captureSnapshot();
       for (const sql of deletes) await db.run(sql);
     } else {
       await db.exec(deletes.join('\n'));
+      snapshot = this.captureSnapshot();
     }
 
     // Persist entities.

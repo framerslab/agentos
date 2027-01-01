@@ -216,7 +216,9 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
             if (type === 'SUPERSEDES' || type === 'CONTRADICTS' || rel.type === 'opposite_of') continue;
             const id = rel.sourceId === nodeId ? rel.targetId : rel.sourceId;
             if (!this.nodeCache.has(id)) continue;
-            const key = isMemoryRelation(rel) ? `memory:${type}:${id}` : `host:${rel.id}`;
+            // The library's copies of one link count once. A link back is a link of its own unless its type has no direction.
+            const direction = isSymmetric(type) ? '' : rel.sourceId === nodeId ? 'out' : 'in';
+            const key = isMemoryRelation(rel) ? `memory:${type}:${direction}:${id}` : `host:${rel.id}`;
             const previous = strongest.get(key);
             if (!previous || previous.weight < rel.weight) strongest.set(key, { id, weight: rel.weight });
           }

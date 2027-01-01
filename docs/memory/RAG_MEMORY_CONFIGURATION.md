@@ -540,12 +540,13 @@ A persistent graph logs one warning per engine when it uses the generic `graphra
 Give each table prefix to one process. Each save replaces the whole graph, so if two processes
 share a prefix, the last save wins. A save or `clear()` inside a tracked transaction uses a
 savepoint without waiting for standalone saves. If you roll back after ingesting documents,
-the database undoes the write, but the engine keeps the documents in memory. An older
-standalone save waiting for the transaction can also finish last. In either case, the next
-save or `shutdown()` writes the whole graph again. Sending the same text again triggers
-that save.
+the database undoes the write, but the engine keeps the documents in memory. The next save
+or `shutdown()` writes the whole graph again, and sending the same text again triggers that
+save. A standalone save that waited for the transaction writes the graph as it is when its
+turn comes.
 
-- With `better-sqlite3` or a PostgreSQL adapter, the engine opens a transaction for a standalone
+- With a `better-sqlite3` or PostgreSQL adapter that offers transactions (a `transaction()` method,
+  and `transactions` among its capabilities when it lists any), the engine opens one for a standalone
   save or `clear()`. On `better-sqlite3`, other statements on the connection wait for it to finish.
 - On sql.js, a standalone save runs without a transaction. During a save inside a caller's
   transaction, other writes through the brain wait. A write sent straight to the shared adapter

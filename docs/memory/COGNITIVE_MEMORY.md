@@ -520,7 +520,8 @@ the top five memories. It strengthens the strongest link or creates a `CO_ACTIVA
 if none exists. The learning rate (default 0.1) sets the increase per recall, up to a weight
 of 1. For `CO_ACTIVATED`, `SHARED_ENTITY` and `SAME_TOPIC`, either order updates the same link.
 
-The walk counts only the strongest copy of each link type the library wrote. Each host
+The walk counts only the strongest copy of each link type the library wrote, in each direction
+for a directed type. Each host
 relation counts separately. The walk skips `SUPERSEDES` and `CONTRADICTS` links. If either
 connects the pair, recall leaves the pair unchanged, including any old duplicates.
 Otherwise, recall removes old duplicates only when it strengthens that type of link.

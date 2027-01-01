@@ -1933,8 +1933,8 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
           }
         });
         await Promise.all([inside, outside]);
-        expect(await brain.all(listed)).toEqual([{ document_id: first.id }]);
-        // An identical ingest must save the newer graph without another change or a forced shutdown.
+        // The save that waited writes last, and writes the newer document too.
+        expect(await brain.all(listed)).toEqual(both);
         await engine.ingestDocuments([second]);
       } finally {
         await brain.close();
