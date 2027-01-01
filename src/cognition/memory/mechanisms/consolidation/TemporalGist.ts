@@ -156,6 +156,7 @@ export async function applyTemporalGist(
     // Record in metadata
     meta.gisted = true;
     meta.originalContentHash = originalHash;
+    meta.gistHash = await sha256(gist);
 
     gistedCount++;
   }

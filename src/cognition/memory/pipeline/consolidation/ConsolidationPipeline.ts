@@ -18,15 +18,21 @@ import type { ConsolidationConfig, DecayConfig, HexacoTraits } from '../../core/
 import { DEFAULT_DECAY_CONFIG } from '../../core/config.js';
 import { computeCurrentStrength, findPrunableTraces } from '../../core/decay/DecayModel.js';
 import type { IMemoryGraph, MemoryCluster } from '../../retrieval/graph/IMemoryGraph.js';
+import type { MechanismMetadata } from '../../mechanisms/types.js';
 import type { MemoryStore } from '../../retrieval/store/MemoryStore.js';
 import { traceOwnerOf } from '../../retrieval/store/tracePersistence.js';
 import { CONVERSATION_SCOPE } from '../../retrieval/store/conversationScopeKey.js';
 import { AsyncFactSupersession } from '../../retrieval/fact-supersession/AsyncFactSupersession.js';
-import { uuid } from '../../core/util/crossPlatformCrypto.js';
+import { sha256, uuid } from '../../core/util/crossPlatformCrypto.js';
 import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
 
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('cognitive_memory');
+
+/** Begins a summary's tag that marks the words of its sources, in the order of its `associatedTraceIds`. */
+const SOURCE_MARKS = 'sources:';
+/** How much of a text's hash marks it: enough to see that the text has changed. */
+const MARK_LENGTH = 6;
 
 function truncateProvenanceValue(text: string): string {
   let collapsed = '';
@@ -437,8 +443,7 @@ export class ConsolidationPipeline {
   }
 
   private schemaSources(ids: string[]) {
-    const members: string[] = [];
-    const contents: string[] = [];
+    const notes: MemoryTrace[] = [];
     let owner: ReturnType<typeof traceOwnerOf> | undefined;
     for (const id of ids) {
       const trace = this.schemaSource(id);
@@ -446,10 +451,34 @@ export class ConsolidationPipeline {
       const current = traceOwnerOf(trace, this.config.agentId);
       if (owner && current.key !== owner.key) return;
       owner = current;
-      members.push(id);
-      contents.push(trace.content);
+      notes.push(trace);
     }
-    if (owner && members.length >= this.consolidationConfig.minClusterSize) return { owner, members, contents };
+    if (owner && notes.length >= this.consolidationConfig.minClusterSize) return { owner, notes };
+  }
+
+  /** A short mark of each note's words, one after the other. A note that time has shortened keeps its first mark. */
+  private async marksOf(notes: MemoryTrace[]): Promise<string> {
+    const hashes = await Promise.all(notes.map(async ({ content, structuredData }) => {
+      const hash = await sha256(content);
+      const gist = structuredData?.mechanismMetadata as MechanismMetadata | undefined;
+      return gist?.gistHash === hash && gist.originalContentHash ? gist.originalContentHash : hash;
+    }));
+    return hashes.map((hash) => hash.slice(0, MARK_LENGTH)).join('');
+  }
+
+  /**
+   * Whether a summary was made of the words its sources have now. A source that is gone, or that this process has not
+   * loaded, says nothing against it, and neither does a summary of an earlier release, which marks no words.
+   */
+  private async stands({ tags, associatedTraceIds }: MemoryTrace): Promise<boolean> {
+    const marks = tags.find((tag) => tag.startsWith(SOURCE_MARKS))?.slice(SOURCE_MARKS.length);
+    if (marks === undefined) return true;
+    for (const [index, id] of associatedTraceIds.entries()) {
+      const source = this.config.store.getTrace(id);
+      if (!source?.isActive) continue;
+      if ((await this.marksOf([source])) !== marks.slice(index * MARK_LENGTH, (index + 1) * MARK_LENGTH)) return false;
+    }
+    return true;
   }
 
   private async schemaIntegration(): Promise<number> {
@@ -458,23 +487,31 @@ export class ConsolidationPipeline {
     const clusters = await this.config.graph.detectClusters(this.consolidationConfig.minClusterSize);
     let schemasCreated = 0;
 
+    // Listed once, and again after each model call: another cycle can have written one meanwhile.
+    const listSummaries = () => (this.config.store.listTraces?.({ activeOnly: true, type: 'semantic' }) ?? [])
+      .filter((trace) => this.isSchema(trace));
+    let summaries = listSummaries();
+    const summariesOf = (key: string) => summaries.filter((trace) => traceOwnerOf(trace, this.config.agentId).key === key);
     // A summary can still cover a group even if the graph put it in another cluster.
-    const summaries = (this.config.store.listTraces?.({ activeOnly: true, type: 'semantic' }) ?? [])
-      .filter((trace) => this.isSchema(trace)).map((trace) => trace.id);
-    const summariesOf = (key: string) => summaries.map((id) => this.config.store.getTrace(id))
-      .filter((trace): trace is MemoryTrace => !!trace?.isActive && traceOwnerOf(trace, this.config.agentId).key === key);
+    const covered = async (key: string, members: string[]): Promise<boolean> => {
+      for (const summary of summariesOf(key)) {
+        if (members.every((id) => summary.associatedTraceIds.includes(id)) && (await this.stands(summary))) return true;
+      }
+      return false;
+    };
 
     for (const ids of this.schemaGroups(clusters)) {
       const sources = this.schemaSources(ids);
       if (!sources) continue;
-      const { members, contents } = sources;
-      if (summariesOf(sources.owner.key).some((trace) => members.every((id) => trace.associatedTraceIds.includes(id)))) continue;
+      const members = sources.notes.map((note) => note.id);
+      if (await covered(sources.owner.key, members)) continue;
+      const marks = await this.marksOf(sources.notes);
 
       let summary: string;
       try {
         summary = await this.config.llmInvoker(
           'Summarize the following related memories into a single semantic knowledge statement. Be concise (1-2 sentences). Output only the summary.',
-          contents.join('\n---\n'),
+          sources.notes.map((note) => note.content).join('\n---\n'),
         );
       } catch {
         // LLM synthesis is optional; persistence failures below are not.
@@ -482,9 +519,12 @@ export class ConsolidationPipeline {
       }
       if (!summary.trim()) continue;
 
+      // The answer holds for the notes as they were asked about.
       const current = this.schemaSources(members);
-      if (!current || current.members.length !== members.length) continue;
+      if (!current || current.notes.length !== members.length || (await this.marksOf(current.notes)) !== marks) continue;
       const { scopeId, named, key } = current.owner;
+      summaries = listSummaries();
+      if (await covered(key, members)) continue;
       const scope = current.owner.scope as MemoryScope;
 
       // Store as a new semantic trace. Failures here propagate so callers can
@@ -498,7 +538,7 @@ export class ConsolidationPipeline {
         ...named,
         content: summary.trim(),
         entities: [],
-        tags: ['schema', 'consolidated'],
+        tags: ['schema', 'consolidated', SOURCE_MARKS + marks],
         provenance: {
           sourceType: 'reflection',
           sourceTimestamp: now,
@@ -520,13 +560,16 @@ export class ConsolidationPipeline {
       };
 
       await this.config.store.store(schemaTrace);
-      const covered = new Set(members);
+      // The new summary stands for an older one of no other notes. One made of words a note no longer has also goes when
+      // its other notes are gone.
       for (const older of summariesOf(key)) {
-        if (older.associatedTraceIds.length && older.associatedTraceIds.every((id) => covered.has(id))) {
+        const ids = older.associatedTraceIds;
+        const stale = !(await this.stands(older));
+        if (ids.length && ids.every((id) => members.includes(id) || (stale && this.config.store.getTrace(id)?.isActive === false))) {
           await this.config.store.softDelete(older.id);
         }
       }
-      summaries.push(schemaTrace.id);
+      summaries = listSummaries();
 
       // Add SCHEMA_INSTANCE edges from cluster members to schema
       if (this.config.graph) {

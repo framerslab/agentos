@@ -168,6 +168,8 @@ export interface MechanismMetadata {
   gisted?: boolean;
   /** Temporal Gist: SHA-256 of original content before gisting. */
   originalContentHash?: string;
+  /** Temporal Gist: SHA-256 of the gist, which shows that nobody has edited the content since. */
+  gistHash?: string;
   /** Schema Encoding: trace matched an existing schema cluster. */
   schemaCongruent?: boolean;
   /** Schema Encoding: trace violated all existing schemas (novel). */
