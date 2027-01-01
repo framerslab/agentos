@@ -15,6 +15,7 @@
  */
 
 import type { IAudioGenerator } from './IAudioGenerator.js';
+import { allowUnnamed } from './namedOnlyProviders.js';
 import { AudioGenLocalProvider } from './providers/AudioGenLocalProvider.js';
 import { ElevenLabsSFXProvider } from './providers/ElevenLabsSFXProvider.js';
 import { FalAudioProvider } from './providers/FalAudioProvider.js';
@@ -71,6 +72,7 @@ export function registerAudioProviderFactory(
   factory: AudioProviderFactory,
 ): void {
   audioProviderFactories.set(providerId.toLowerCase(), factory);
+  allowUnnamed(providerId);
 }
 
 /**

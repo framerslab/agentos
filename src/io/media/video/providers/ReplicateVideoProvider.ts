@@ -69,6 +69,7 @@
 
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { REPLICATE_API_URL, runReplicatePrediction, type ReplicatePrediction } from '../../replicatePredictions.js';
 import {
   addProviderInputs,
   getVideoProviderOptions,
@@ -130,52 +131,8 @@ export interface ReplicateVideoProviderConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Replicate API response types
-// ---------------------------------------------------------------------------
-
-/**
- * Shape of a Replicate prediction object returned by the API.
- * @internal
- */
-interface ReplicatePrediction {
-  /** Prediction identifier. */
-  id?: string;
-
-  /** Current status: 'starting', 'processing', 'succeeded', 'failed', 'canceled'. */
-  status?: string;
-
-  /** Model version identifier. */
-  version?: string;
-
-  /** Generation output — typically a URL string or array of URLs. */
-  output?: unknown;
-
-  /** Error message on failure. */
-  error?: string;
-
-  /** Timing and billing metrics. */
-  metrics?: Record<string, unknown>;
-
-  /** Polling URLs. */
-  urls?: {
-    /** GET URL for polling this prediction's status. */
-    get?: string;
-  };
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Sleep for the specified number of milliseconds.
- * Used between poll requests to avoid rate-limiting.
- * @param ms - Duration in milliseconds.
- * @internal
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /**
  * The input name a model takes its source image under, from the model input
@@ -325,7 +282,7 @@ export class ReplicateVideoProvider implements IVideoGenerator {
       baseURL:
         typeof config.baseURL === 'string' && config.baseURL.trim()
           ? config.baseURL.trim()
-          : 'https://api.replicate.com/v1',
+          : REPLICATE_API_URL,
       defaultModelId:
         typeof config.defaultModelId === 'string' && config.defaultModelId.trim()
           ? config.defaultModelId.trim()
@@ -521,16 +478,20 @@ export class ReplicateVideoProvider implements IVideoGenerator {
     model: string,
     input: Record<string, unknown>,
   ): Promise<ReplicatePrediction> {
-    let prediction = await this._createPrediction(model, input);
-
-    // If the prediction hasn't reached a terminal state, poll for it.
-    if (
-      prediction.status
-      && !['succeeded', 'failed', 'canceled'].includes(prediction.status)
-      && prediction.urls?.get
-    ) {
-      prediction = await this._pollPrediction(prediction.urls.get);
-    }
+    const prediction = await runReplicatePrediction({
+      baseURL: this._config.baseURL,
+      path: '/predictions',
+      body: { version: model, input },
+      apiKey: this.keyPool.next(),
+      waitSeconds: 60,
+      pollIntervalMs: this._config.pollIntervalMs,
+      timeoutMs: this._config.timeoutMs,
+      errors: {
+        create: (status, text) => new Error(`Replicate video generation submission failed (${status}): ${text}`),
+        poll: (status, text) => new Error(`Replicate prediction polling failed (${status}): ${text}`),
+        timeout: (ms) => new Error(`Replicate video generation timed out after ${ms}ms.`),
+      },
+    });
 
     if (prediction.status === 'failed') {
       throw new Error(`Replicate video generation failed: ${prediction.error ?? 'unknown error'}`);
@@ -540,86 +501,6 @@ export class ReplicateVideoProvider implements IVideoGenerator {
     }
 
     return prediction;
-  }
-
-  /**
-   * Create a new prediction via `POST /predictions`.
-   *
-   * @param model - Model identifier.
-   * @param input - Model input parameters.
-   * @returns The prediction response (may or may not be completed).
-   *
-   * @throws {Error} If the HTTP request fails.
-   * @internal
-   */
-  private async _createPrediction(
-    model: string,
-    input: Record<string, unknown>,
-  ): Promise<ReplicatePrediction> {
-    // predictions.create names the model in `version`: `owner/name` for an
-    // official model, `owner/name:version`, or a bare version id.
-    const body: Record<string, unknown> = {
-      version: model,
-      input,
-    };
-
-    const response = await fetch(`${this._config.baseURL}/predictions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${this.keyPool.next()}`,
-        'Content-Type': 'application/json',
-        Prefer: 'wait=60',
-      },
-      body: JSON.stringify(body),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Replicate video generation submission failed (${response.status}): ${errorText}`);
-    }
-
-    return (await response.json()) as ReplicatePrediction;
-  }
-
-  /**
-   * Poll a prediction URL until it reaches a terminal state.
-   *
-   * @param url - The `prediction.urls.get` URL to poll.
-   * @returns The completed prediction object.
-   *
-   * @throws {Error} If polling fails or times out.
-   * @internal
-   */
-  private async _pollPrediction(url: string): Promise<ReplicatePrediction> {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < this._config.timeoutMs) {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Token ${this.keyPool.next()}`,
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Replicate prediction polling failed (${response.status}): ${errorText}`);
-      }
-
-      const prediction = (await response.json()) as ReplicatePrediction;
-
-      if (
-        !prediction.status
-        || ['succeeded', 'failed', 'canceled'].includes(prediction.status)
-      ) {
-        return prediction;
-      }
-
-      await sleep(this._config.pollIntervalMs);
-    }
-
-    throw new Error(
-      `Replicate video generation timed out after ${this._config.timeoutMs}ms.`,
-    );
   }
 
   /**

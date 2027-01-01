@@ -6,6 +6,7 @@ import type {
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { pauseUntil, retryTime } from '../../../core/providers/jobPoll.js';
 
 /**
  * Configuration for the {@link AssemblyAISTTProvider}.
@@ -287,6 +288,8 @@ export class AssemblyAISTTProvider implements SpeechToTextProvider {
     // Cast is safe because we document the expected type in the JSDoc.
     const signal = options.providerSpecificOptions?.signal as AbortSignal | undefined;
     const timeoutMs = DEFAULT_TIMEOUT_MS;
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
 
     // ── Step 1: Upload audio to AssemblyAI's CDN ──────────────────────────
     // The upload endpoint returns an `upload_url` that the transcript
@@ -294,7 +297,7 @@ export class AssemblyAISTTProvider implements SpeechToTextProvider {
     const uploadResponse = await this.fetchImpl(`${ASSEMBLYAI_BASE}/upload`, {
       method: 'POST',
       headers: {
-        Authorization: this.keyPool.next(),
+        Authorization: apiKey,
         'Content-Type': audio.mimeType ?? 'audio/wav',
       },
       body: audio.data as any,
@@ -320,7 +323,7 @@ export class AssemblyAISTTProvider implements SpeechToTextProvider {
     const submitResponse = await this.fetchImpl(`${ASSEMBLYAI_BASE}/transcript`, {
       method: 'POST',
       headers: {
-        Authorization: this.keyPool.next(),
+        Authorization: apiKey,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(submitPayload),
@@ -353,9 +356,17 @@ export class AssemblyAISTTProvider implements SpeechToTextProvider {
       }
 
       const pollResponse = await this.fetchImpl(`${ASSEMBLYAI_BASE}/transcript/${id}`, {
-        headers: { Authorization: this.keyPool.next() },
+        headers: { Authorization: apiKey },
         signal,
       });
+
+      // Throttled: ask again with the same key. An abort ends the wait, and the check at the top reports it.
+      const again = retryTime(pollResponse, POLL_INTERVAL_MS, deadline);
+      if (again !== undefined) {
+        await pollResponse.body?.cancel().catch(() => undefined);
+        await pauseUntil(again, signal).catch(() => undefined);
+        continue;
+      }
 
       if (!pollResponse.ok) {
         const msg = await pollResponse.text();

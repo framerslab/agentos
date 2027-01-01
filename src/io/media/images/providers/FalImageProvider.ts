@@ -14,12 +14,14 @@
  * | `fal-ai/flux-pro`           | Flux Pro — highest quality                   |
  * | `fal-ai/flux/schnell`       | Flux Schnell — optimised for speed           |
  *
- * ## API flow (queue-based)
+ * ## API flow
  *
- * 1. **Submit** — `POST https://queue.fal.run/{model}` with prompt/params.
- *    Returns `{ request_id }` immediately.
- * 2. **Poll** — `GET https://queue.fal.run/{model}/requests/{request_id}/status`
- *    until `status === 'COMPLETED'` and `images` array is populated.
+ * 1. Submit the input to `POST ${baseURL}/${model}`.
+ * 2. Poll `status_url` until the job completes or fails.
+ * 3. Read the images from `response_url`.
+ *
+ * Status and result paths on another origin go through the configured
+ * `baseURL`. Missing URLs use `/{owner}/{app}/requests/{request_id}[/status]`.
  *
  * ## Authentication
  *
@@ -50,6 +52,7 @@ import {
   styleTransferPrompt,
 } from '../styleTransfer.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { runFalQueueJob } from '../../falQueue.js';
 
 /** Fal's queue, the provider's base URL unless one is configured. */
 const FAL_QUEUE_URL = 'https://queue.fal.run';
@@ -132,37 +135,6 @@ export interface FalImageProviderConfig {
 // ---------------------------------------------------------------------------
 
 /**
- * Response from the Fal.ai queue submission endpoint.
- * @internal
- */
-interface FalSubmitResponse {
-  /** Unique request ID for polling. */
-  request_id: string;
-  /**
-   * Absolute status-polling URL Fal returns on submit. Authoritative over a
-   * reconstructed `${base}/${model}/requests/${id}/status` path: multi-segment
-   * model slugs (e.g. image-to-image edit endpoints) reconstruct to an invalid
-   * route and 405. Always prefer this when present.
-   */
-  status_url?: string;
-  /** Absolute result URL Fal returns on submit. Authoritative over a reconstructed path (same 405 reason as `status_url`). */
-  response_url?: string;
-}
-
-/**
- * Response from the Fal.ai status polling endpoint.
- * @internal
- */
-interface FalStatusResponse {
-  /** Current status: 'IN_QUEUE', 'IN_PROGRESS' or 'COMPLETED'; a failed request completes, with `error`. */
-  status: string;
-  /** A human-readable error, present only when the request failed (with status COMPLETED). */
-  error?: string;
-  /** The error's machine-readable type, present with `error`. */
-  error_type?: string;
-}
-
-/**
  * Response from the Fal.ai result endpoint (fetched after COMPLETED).
  * @internal
  */
@@ -220,21 +192,6 @@ export interface FalImageProviderOptions {
   guidance_scale?: number;
   /** Whether to enable the safety checker. Default: true. */
   enable_safety_checker?: boolean;
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Sleep for the specified number of milliseconds.
- * Used between poll requests to avoid rate-limiting.
- * @param ms - Duration in milliseconds.
- * @returns Resolves after the delay.
- * @internal
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ---------------------------------------------------------------------------
@@ -429,14 +386,7 @@ export class FalImageProvider implements IImageProvider {
       }
     }
 
-    // Step 1: Submit to the queue
-    const { requestId, statusUrl, responseUrl } = await this._submitTask(resolvedModel, body);
-
-    // Step 2: Poll until complete (use the URLs Fal returns, not reconstructed paths)
-    await this._pollStatus(resolvedModel, requestId, statusUrl, responseUrl);
-
-    // Step 3: Fetch the result
-    const result = await this._fetchResult(resolvedModel, requestId, responseUrl);
+    const result = await this._run(resolvedModel, body);
 
     if (!result.images || result.images.length === 0) {
       throw new Error('Fal.ai generation completed but returned no images.');
@@ -547,9 +497,7 @@ export class FalImageProvider implements IImageProvider {
     if (request.seed !== undefined) body.seed = request.seed;
     if (request.n) body.num_images = request.n;
 
-    const { requestId, statusUrl, responseUrl } = await this._submitTask(model, body);
-    await this._pollStatus(model, requestId, statusUrl, responseUrl);
-    const result = await this._fetchResult(model, requestId, responseUrl);
+    const result = await this._run(model, body);
 
     const usable = (result.images ?? []).filter((img) => typeof img?.url === 'string' && img.url !== '');
     if (usable.length === 0) {
@@ -631,9 +579,7 @@ export class FalImageProvider implements IImageProvider {
     const seed = request.seed ?? providerOpts?.seed;
     if (seed !== undefined) body.seed = seed;
 
-    const { requestId, statusUrl, responseUrl } = await this._submitTask(model, body);
-    await this._pollStatus(model, requestId, statusUrl, responseUrl);
-    const result = await this._fetchResult(model, requestId, responseUrl);
+    const result = await this._run(model, body);
 
     const images: GeneratedImage[] = (result.images ?? [])
       .filter((img) => typeof img?.url === 'string' && img.url !== '')
@@ -691,141 +637,22 @@ export class FalImageProvider implements IImageProvider {
   // Private helpers
   // -------------------------------------------------------------------------
 
-  /**
-   * Submit a generation task to the Fal.ai queue.
-   *
-   * @param model - Full model path (e.g. 'fal-ai/flux/dev').
-   * @param body - Request body with prompt and generation params.
-   * @returns The request_id for status polling.
-   *
-   * @throws {Error} If the submission request fails.
-   * @internal
-   */
-  private async _submitTask(
-    model: string,
-    body: Record<string, unknown>
-  ): Promise<{ requestId: string; statusUrl?: string; responseUrl?: string }> {
-    const url = `${this._config.baseURL}/${model}`;
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
+  /** Run a queue job and include the detail of a failed image request when available. */
+  private async _run(model: string, body: Record<string, unknown>): Promise<FalResultResponse> {
+    const { result } = await runFalQueueJob<FalResultResponse>({
+      baseURL: this._config.baseURL,
+      model,
+      body,
+      apiKey: this.keyPool.next(),
+      kind: 'image',
+      pollIntervalMs: this._config.pollIntervalMs,
+      timeoutMs: this._config.timeoutMs,
+      readFailureDetail: true,
+      failureMessage: ({ requestId, status, error, errorType, detail }) =>
+        status === 'FAILED'
+          ? `Fal.ai image generation failed for request ${requestId}${detail || error ? `: ${detail || error}` : ''}`
+          : `Fal.ai request ${requestId} failed: ${error}${typeof errorType === 'string' ? ` (${errorType})` : ''}`,
     });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Fal.ai image generation submission failed (${response.status}): ${errorText}`);
-    }
-
-    const data = (await response.json()) as FalSubmitResponse;
-    if (!data.request_id) {
-      throw new Error('Fal.ai submission response missing request_id.');
-    }
-
-    return { requestId: data.request_id, statusUrl: data.status_url, responseUrl: data.response_url };
-  }
-
-  /**
-   * Poll the Fal.ai status endpoint until the task completes or times out.
-   *
-   * @param model - Full model path.
-   * @param requestId - The request ID from submission.
-   *
-   * @throws {Error} If the generation fails or times out.
-   * @internal
-   */
-  private async _pollStatus(model: string, requestId: string, statusUrl?: string, responseUrl?: string): Promise<void> {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < this._config.timeoutMs) {
-      const url = statusUrl ?? `${this._config.baseURL}/${model}/requests/${requestId}/status`;
-
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Key ${this.keyPool.next()}`,
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Fal.ai status polling failed (${response.status}): ${errorText}`);
-      }
-
-      const data = (await response.json()) as FalStatusResponse;
-
-      if (data.status === 'COMPLETED') {
-        // A failed request completes too, with `error` and `error_type`
-        // ("present only if the request failed (only when COMPLETED)",
-        // https://fal.ai/docs/documentation/model-apis/inference/queue).
-        if (typeof data.error === 'string' && data.error) {
-          throw new Error(
-            `Fal.ai request ${requestId} failed: ${data.error}${typeof data.error_type === 'string' ? ` (${data.error_type})` : ''}`,
-          );
-        }
-        return;
-      }
-
-      if (data.status === 'FAILED') {
-        // Surface the provider's failure detail (safety refusal, invalid
-        // input, ...) instead of a bare request id. Callers classify
-        // refusals from the error text — a detail-less message made every
-        // Fal failure look identical and unclassifiable. Best-effort: the
-        // response endpoint carries the error payload for failed requests.
-        let detail = '';
-        try {
-          // The submit answer's response_url, as the result read uses: the
-          // rebuilt path can answer 405 on a multi-segment endpoint (above).
-          const resultUrl = responseUrl ?? `${this._config.baseURL}/${model}/requests/${requestId}`;
-          const resultResponse = await fetch(resultUrl, {
-            headers: { Authorization: `Key ${this.keyPool.next()}` },
-          });
-          const bodyText = await resultResponse.text();
-          if (bodyText) detail = `: ${bodyText.slice(0, 500)}`;
-        } catch {
-          // Detail fetch is best-effort; fall through to the bare message.
-        }
-        throw new Error(`Fal.ai image generation failed for request ${requestId}${detail}`);
-      }
-
-      // 'IN_QUEUE' or 'IN_PROGRESS' — wait before next poll
-      await sleep(this._config.pollIntervalMs);
-    }
-
-    throw new Error(`Fal.ai image generation timed out after ${this._config.timeoutMs}ms for request ${requestId}.`);
-  }
-
-  /**
-   * Fetch the completed generation result from the Fal.ai result endpoint.
-   *
-   * Called after polling confirms the task is COMPLETED. The result
-   * endpoint is separate from the status endpoint because Fal.ai
-   * returns the full payload (including image URLs) only here.
-   *
-   * @param model - Full model path.
-   * @param requestId - The request ID from submission.
-   * @returns The generation result with image URLs.
-   *
-   * @throws {Error} If the result fetch fails.
-   * @internal
-   */
-  private async _fetchResult(model: string, requestId: string, responseUrl?: string): Promise<FalResultResponse> {
-    const url = responseUrl ?? `${this._config.baseURL}/${model}/requests/${requestId}`;
-
-    const response = await fetch(url, {
-      headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
-      },
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Fal.ai result fetch failed (${response.status}): ${errorText}`);
-    }
-
-    return (await response.json()) as FalResultResponse;
+    return result;
   }
 }

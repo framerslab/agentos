@@ -2,10 +2,11 @@
  * @module io/segmentation/providers/ReplicateSegmentationProvider
  *
  * Hosted segmentation via Replicate. Geometric prompts (points/box/automatic)
- * route to a SAM2 model; text prompts route to a GroundedSAM model. Contains
- * its own minimal predict/poll cycle (no dependency on the image provider).
+ * route to a SAM2 model. Text prompts route to a GroundedSAM model.
  */
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
+import { REPLICATE_API_URL, runReplicatePrediction, type ReplicatePrediction } from '../../media/replicatePredictions.js';
 import { getImageProviderOptions } from '../../media/images/IImageProvider.js';
 import { SegmentationProviderError, SegmentationModeNotSupportedError } from '../errors.js';
 import { computeMaskBbox } from '../maskGeometry.js';
@@ -18,25 +19,12 @@ import type {
   SegmentMask,
 } from '../types.js';
 
-const REPLICATE_BASE = 'https://api.replicate.com/v1';
 /** Default SAM2 model for geometric prompts. Verify/adjust in the smoke step. */
 const DEFAULT_SAM_MODEL = 'meta/sam-2';
 /** Default GroundedSAM model for text prompts. Verify/adjust in the smoke step. */
 const DEFAULT_GROUNDED_SAM_MODEL = 'schananas/grounded_sam';
 
-type ReplicatePrediction = {
-  id?: string;
-  status?: string;
-  output?: unknown;
-  error?: string;
-  urls?: { get?: string };
-};
-
 type MaskRef = string | { mask?: string; score?: number; label?: string; box?: number[] };
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 export class ReplicateSegmentationProvider implements ISegmentationProvider {
   public readonly providerId = 'replicate';
@@ -84,9 +72,21 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
 
     const input = this.buildInput(request, providerOptions);
 
+    // Require exactly "owner/name" (both non-empty), with or without a version, before a key is drawn or a model URL
+    // is built, so a malformed override can't produce a "models//name" path.
+    const parts = modelId.split('/');
+    if (!modelId.includes(':') && (parts.length !== 2 || !parts[0] || !parts[1])) {
+      throw new SegmentationProviderError(
+        `Invalid modelId "${modelId}": expected "owner/model" or "owner/model:version".`,
+        'invalid_request',
+      );
+    }
+
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
     let prediction: ReplicatePrediction;
     try {
-      prediction = await this.runPrediction(modelId, input, providerOptions);
+      prediction = await this.runPrediction(modelId, input, apiKey, providerOptions);
     } catch (err) {
       if (err instanceof SegmentationProviderError) throw err;
       throw new SegmentationProviderError(
@@ -104,7 +104,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     }
 
     const { width, height } = await this.imageDimensions(request.image);
-    let masks = await this.decodeMasks(prediction.output);
+    let masks = await this.decodeMasks(prediction.output, apiKey);
     if (typeof request.minScore === 'number') masks = masks.filter((m) => m.score >= request.minScore!);
     if (typeof request.maxMasks === 'number') masks = masks.slice(0, request.maxMasks);
     masks = masks.map((m, i) => ({
@@ -145,45 +145,35 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     return input;
   }
 
-  private headers(): Record<string, string> {
-    return { Authorization: `Token ${this.keyPool.next()}`, 'Content-Type': 'application/json' };
+  private headers(apiKey: string): Record<string, string> {
+    return { Authorization: `Token ${apiKey}`, 'Content-Type': 'application/json' };
   }
 
   private async runPrediction(
-    modelId: string, input: Record<string, unknown>, providerOptions?: ReplicateSegmentationOptions,
+    modelId: string, input: Record<string, unknown>, apiKey: string, providerOptions?: ReplicateSegmentationOptions,
   ): Promise<ReplicatePrediction> {
     const pollIntervalMs = providerOptions?.pollIntervalMs ?? 1000;
-    const timeoutMs = providerOptions?.timeoutMs ?? 120_000;
+    const timeoutMs = timeLimitMs(providerOptions?.timeoutMs, 120_000);
 
     // Create the prediction through the version endpoint, which serves both
     // official and community models. The version-less /models/.../predictions
     // endpoint only serves official models and 404s for community ones.
-    const version = await this.resolveVersion(modelId);
-    const res = await fetch(`${REPLICATE_BASE}/predictions`, {
-      method: 'POST', headers: this.headers(), body: JSON.stringify({ version, input }),
+    const version = await this.resolveVersion(modelId, apiKey);
+    return runReplicatePrediction({
+      baseURL: REPLICATE_API_URL,
+      path: '/predictions',
+      body: { version, input },
+      apiKey,
+      pollIntervalMs,
+      timeoutMs,
+      pauseBeforeFirstPoll: true,
+      followUrl: true,
+      errors: {
+        create: (status, text) => new SegmentationProviderError(`Replicate returned ${status}: ${text}`, 'provider_failed'),
+        poll: (status) => new SegmentationProviderError(`Replicate poll returned ${status}.`, 'provider_failed'),
+        timeout: () => new SegmentationProviderError('Replicate segmentation timed out.', 'timeout'),
+      },
     });
-    if (!res.ok) {
-      throw new SegmentationProviderError(`Replicate returned ${res.status}: ${await res.text()}`, 'provider_failed');
-    }
-    let prediction = (await res.json()) as ReplicatePrediction;
-
-    const deadline = Date.now() + timeoutMs;
-    while (
-      prediction.status
-      && !['succeeded', 'failed', 'canceled'].includes(prediction.status)
-      && prediction.urls?.get
-    ) {
-      if (Date.now() > deadline) {
-        throw new SegmentationProviderError('Replicate segmentation timed out.', 'timeout');
-      }
-      await sleep(pollIntervalMs);
-      const pollRes = await fetch(prediction.urls.get, { headers: this.headers() });
-      if (!pollRes.ok) {
-        throw new SegmentationProviderError(`Replicate poll returned ${pollRes.status}.`, 'provider_failed');
-      }
-      prediction = (await pollRes.json()) as ReplicatePrediction;
-    }
-    return prediction;
   }
 
   /**
@@ -191,23 +181,14 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
    * `owner/name:version` pin is used directly; a bare `owner/name` is looked up
    * via the model API for its latest version (cached per provider instance).
    */
-  private async resolveVersion(modelId: string): Promise<string> {
+  private async resolveVersion(modelId: string, apiKey: string): Promise<string> {
     const colon = modelId.indexOf(':');
     if (colon >= 0) return modelId.slice(colon + 1);
 
     const cached = this.versionCache.get(modelId);
     if (cached) return cached;
 
-    // Require exactly "owner/name" (both non-empty) before building the model
-    // URL, so a malformed override can't produce a "models//name" path.
-    const parts = modelId.split('/');
-    if (parts.length !== 2 || !parts[0] || !parts[1]) {
-      throw new SegmentationProviderError(
-        `Invalid modelId "${modelId}": expected "owner/model" or "owner/model:version".`,
-        'invalid_request',
-      );
-    }
-    const res = await fetch(`${REPLICATE_BASE}/models/${modelId}`, { headers: this.headers() });
+    const res = await fetch(`${REPLICATE_API_URL}/models/${modelId}`, { headers: this.headers(apiKey) });
     if (!res.ok) {
       throw new SegmentationProviderError(`Failed to resolve model "${modelId}": ${res.status}`, 'provider_failed');
     }
@@ -234,25 +215,25 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     return [];
   }
 
-  private async fetchMaskBytes(url: string): Promise<Buffer> {
+  private async fetchMaskBytes(url: string, apiKey: string): Promise<Buffer> {
     if (url.startsWith('data:')) {
       return Buffer.from(url.substring(url.indexOf(',') + 1), 'base64');
     }
-    const res = await fetch(url, { headers: this.headers() });
+    const res = await fetch(url, { headers: this.headers(apiKey) });
     if (!res.ok) {
       throw new SegmentationProviderError(`Failed to download mask: ${res.status}`, 'provider_failed');
     }
     return Buffer.from(await res.arrayBuffer());
   }
 
-  private async decodeMasks(output: unknown): Promise<SegmentMask[]> {
+  private async decodeMasks(output: unknown, apiKey: string): Promise<SegmentMask[]> {
     const refs = this.extractMaskRefs(output);
     const masks: SegmentMask[] = [];
     for (let i = 0; i < refs.length; i++) {
       const ref = refs[i];
       const url = typeof ref === 'string' ? ref : ref.mask;
       if (typeof url !== 'string') continue;
-      const png = await this.fetchMaskBytes(url);
+      const png = await this.fetchMaskBytes(url, apiKey);
       const bbox =
         typeof ref === 'object' && Array.isArray(ref.box) && ref.box.length === 4
           ? { x: ref.box[0], y: ref.box[1], width: ref.box[2] - ref.box[0], height: ref.box[3] - ref.box[1] }
