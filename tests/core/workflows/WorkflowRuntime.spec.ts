@@ -311,6 +311,66 @@ describe('WorkflowRuntime', () => {
     }
   });
 
+  it('goes on from a claim and a result that were saved although the store answered with an error', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(({ task }) => ({ output: task.id }));
+    const { engine, start, runtime, store } = await startExtensions([check, { ...check, id: 'next', dependsOn: ['check'] }], run);
+    const save = store.updateTasks.bind(store);
+    let writes = 0;
+    vi.spyOn(store, 'updateTasks').mockImplementation(async (id, updates) => {
+      const saved = await save(id, updates);
+      if (++writes <= 2) throw new Error('Store unavailable');
+      return saved;
+    });
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('saved');
+      await vi.advanceTimersByTimeAsync(999);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check.status).toBe(WorkflowTaskStatus.IN_PROGRESS);
+      expect(run).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect((await engine.getWorkflow(workflowId))?.tasks).toMatchObject({
+        check: { status: WorkflowTaskStatus.COMPLETED }, next: { status: WorkflowTaskStatus.PENDING },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(run.mock.calls.map(([{ task }]) => task.id)).toEqual(['check', 'next']);
+      expect((await engine.getWorkflow(workflowId))?.status).toBe(WorkflowStatus.COMPLETED);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('starts the dependent when the store takes its update after the result was saved', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(({ task }) => ({ output: task.id }));
+    const { engine, start, runtime, store } = await startExtensions([check, { ...check, id: 'next', dependsOn: ['check'] }], run);
+    const save = store.updateTasks.bind(store);
+    let refused = 0;
+    vi.spyOn(store, 'updateTasks').mockImplementation(async (id, updates) => {
+      // The engine writes the dependent twice before it gives the error back to the runtime.
+      if (updates.some(({ taskId }) => taskId === 'next') && refused < 2) {
+        refused++;
+        throw new Error('Store unavailable');
+      }
+      return save(id, updates);
+    });
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('dependent');
+      await vi.advanceTimersByTimeAsync(999);
+      expect(refused).toBe(2);
+      expect((await engine.getWorkflow(workflowId))?.tasks).toMatchObject({
+        check: { status: WorkflowTaskStatus.COMPLETED }, next: { status: WorkflowTaskStatus.PENDING },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run.mock.calls.map(([{ task }]) => task.id)).toEqual(['check', 'next']);
+      expect((await engine.getWorkflow(workflowId))?.status).toBe(WorkflowStatus.COMPLETED);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
   it('leaves a ready step for the host after five waits and clears a pending wait on stop', async () => {
     const run = vi.fn<WorkflowExtensionExecutor>(() => ({ output: 'Done.' }));
     const { engine, start, runtime, store, logger } = await startExtensions([check], run);

@@ -126,6 +126,8 @@ interface RunningStep {
   controller: AbortController;
   retry?: WorkflowEvent;
   extension?: Promise<WorkflowExtensionExecutionResult>;
+  /** Set while the result is being saved. */
+  result?: WorkflowTaskUpdate;
 }
 
 function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
@@ -226,7 +228,8 @@ export class WorkflowRuntime {
             this.agencyRegistry.mergeSeatMetadata(agency.agencyId, taskId, { status });
             void this.emitAgencyUpdate(agency, this.agencyOwners.get(agency));
           }
-          if (call) {
+          // The event of the call's own result must not end the attempts to write what follows from it.
+          if (call && call.result?.status !== status) {
             call.retry = undefined;
             call.controller.abort();
           }
@@ -320,9 +323,8 @@ export class WorkflowRuntime {
 
     const type = task.executor?.type;
     const status = type === 'human' ? WorkflowTaskStatus.BLOCKED : WorkflowTaskStatus.IN_PROGRESS;
-    const claimed = await this.retryStore(signal, () => engine.applyExecutorUpdate(workflowId, {
-      taskId, status, startedAt: new Date().toISOString(),
-    }, WorkflowTaskStatus.READY, signal));
+    const claim: WorkflowTaskUpdate = { taskId, status, startedAt: new Date().toISOString() };
+    const claimed = await this.retryStore(signal, () => engine.applyExecutorUpdate(workflowId, claim, WorkflowTaskStatus.READY, signal));
     if (!claimed || type === 'human' || signal.aborted) return;
 
     const metadata: Record<string, unknown> = {};
@@ -361,6 +363,7 @@ export class WorkflowRuntime {
     }
     if (signal.aborted) return;
     if (result.status !== WorkflowTaskStatus.READY) result.completedAt = new Date().toISOString();
+    call.result = result;
     await this.retryStore(signal, () => engine.applyExecutorUpdate(workflowId, result, WorkflowTaskStatus.IN_PROGRESS, signal,
       type === 'gmi' ? () => this.finishSeat(instance, result) : undefined));
   }
@@ -440,7 +443,7 @@ export class WorkflowRuntime {
       const seat = await this.deps.gmiManager.createWorkflowSeat(userId, stepSession, personaId, agencyOptions);
       release = seat.release;
       const { gmi } = seat;
-      const attached = await this.deps.workflowEngine.applyExecutorUpdate(workflowId, { taskId }, WorkflowTaskStatus.IN_PROGRESS, signal, () => {
+      const registerSeat = () => {
         this.agencyRegistry.registerSeat({
           agencyId: agencySession.agencyId,
           roleId,
@@ -454,7 +457,10 @@ export class WorkflowRuntime {
           },
         }, taskId);
         return this.seatSnapshot(agencySession, instance.createdByUserId);
-      });
+      };
+      const attached = await this.retryStore(signal, () => this.deps.workflowEngine.applyExecutorUpdate(
+        workflowId, { taskId }, WorkflowTaskStatus.IN_PROGRESS, signal, registerSeat,
+      ));
       if (!attached) throw new Error('The step no longer owns its seat.');
 
       const instructions =

@@ -52,6 +52,14 @@ function taskStatusEvent(instance: WorkflowInstance, update: WorkflowTaskUpdate,
   };
 }
 
+/** A claim and a result each carry their own time, so a repeated write is told from another caller's. */
+function isSavedWrite(task: WorkflowTaskInstance, update: WorkflowTaskUpdate): boolean {
+  if (task.status !== update.status) return false;
+  return update.completedAt !== undefined
+    ? task.completedAt === update.completedAt
+    : update.startedAt !== undefined && task.startedAt === update.startedAt;
+}
+
 function cloneInstance(instance: WorkflowInstance): WorkflowInstance {
   return JSON.parse(JSON.stringify(instance));
 }
@@ -450,6 +458,7 @@ export class WorkflowEngine implements IWorkflowEngine {
   /**
    * A runner claims a ready step, then reports only while it still owns the call.
    * Check inside the write queue so a host that ended it first keeps its answer and seat.
+   * Repeating a write the store already saved goes on from there.
    * @internal
    */
   public async applyExecutorUpdate(
@@ -464,7 +473,10 @@ export class WorkflowEngine implements IWorkflowEngine {
       const { current, closed } = await this.readForWrite(workflowId);
       if (closed || signal.aborted) return null;
       const task = ownValue(current.tasks, update.taskId);
-      if (task?.status !== expected) return null;
+      if (task?.status !== expected) {
+        // The store saved this write before it failed. Finish what follows from it.
+        return task && isSavedWrite(task, update) ? this.advance(current, events) : null;
+      }
       this.retainDefinition(current);
       const change = update.metadata ? { ...update, metadata: { ...task.metadata, ...update.metadata } } : update;
       let updated = change.status ? await this.writeTaskUpdates(workflowId, [change], events) : current;
