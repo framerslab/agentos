@@ -55,6 +55,70 @@ type StandingHistory = { history: SentimentHistoryState | undefined; writer?: ob
  */
 const DROPPED_TURNS_KEPT = 64;
 
+/** Maximum slice length inspected by pragmatic friction / confusion detectors to guarantee O(1) bounded matching. */
+const MAX_PRAGMATIC_PROBE_CHARS = 1000;
+
+/**
+ * Domain-agnostic conversational friction and format-repair patterns that lexical
+ * AFINN/VADER normalization either scores below intensity 0.6 (single -2 terms)
+ * or masks when polite tokens ("please", "clear", "help") appear in the same message.
+ */
+const PRAGMATIC_FRUSTRATION_PATTERNS: readonly RegExp[] = [
+  /\b(?:frustrat(?:ed|ing)|exasperat(?:ed|ing)|infuriat(?:ed|ing)|fed up|sick of|waste of time|completely useless|totally unhelpful)\b/i,
+  /\bstop (?:giving|dumping|repeating|overcomplicating|lecturing|rambling|ignoring|throwing|writing)\b/i,
+  /\b(?:you're|you are|this is) (?:still )?(?:overcomplicating|ignoring|missing the point|not answering|not listening|making (?:this|it) (?:way )?too (?:hard|complicated))\b/i,
+  /\b(?:wall of text|walls of text|cut the (?:jargon|fluff|filler|lecture)|skip the (?:jargon|fluff|filler|lecture)|too (?:much jargon|wordy|verbose|convoluted))\b/i,
+  /\bi (?:already|just) (?:told|asked|said)(?: you)?\b/i,
+  /\bstill (?:doesn't make sense|doesnt make sense|not working|doesn't work|doesnt work|unhelpful|wrong)\b/i,
+];
+
+const UNAMBIGUOUS_CONFUSION_KEYWORDS: readonly string[] = [
+  'confused',
+  "don't understand",
+  'dont understand',
+  'unclear',
+  'what do you mean',
+  '??',
+  "doesn't make sense",
+  'doesnt make sense',
+  "i'm lost",
+  'im lost',
+  'lost me',
+  'losing me',
+  'over my head',
+  'too technical',
+  'in plain english',
+  'simpler terms',
+  'still dont get',
+  "still don't get",
+  "i don't follow",
+  'i dont follow',
+  'hard to follow',
+];
+
+const CONTEXTUAL_INQUIRY_KEYWORDS: readonly string[] = [
+  'explain',
+  'clarify',
+  'not sure',
+  'break that down',
+  'walk me through',
+];
+
+function normalizePragmaticProbe(userInput: string): string {
+  const sliced =
+    userInput.length > MAX_PRAGMATIC_PROBE_CHARS
+      ? userInput.slice(0, MAX_PRAGMATIC_PROBE_CHARS)
+      : userInput;
+  return sliced.replace(/\s+/g, ' ').trim();
+}
+
+function hasPragmaticFrustrationCue(userInput: string): boolean {
+  if (!userInput) return false;
+  const probe = normalizePragmaticProbe(userInput);
+  if (!probe) return false;
+  return PRAGMATIC_FRUSTRATION_PATTERNS.some((pattern) => pattern.test(probe));
+}
+
 /**
  * The consecutive counter a sentiment score moves: frustration below the frustration threshold, satisfaction above
  * the satisfaction threshold, confusion between them.
@@ -165,6 +229,15 @@ export class SentimentTracker {
    */
   public get events(): readonly GMIEvent[] {
     return this._eventHistory;
+  }
+
+  /**
+   * Non-destructively returns the events recorded for `turnId` from the event
+   * history buffer without draining `pendingEvents` (so post-turn metaprompt
+   * trigger checking still consumes pending events normally).
+   */
+  public getEventsForTurn(turnId: string): readonly GMIEvent[] {
+    return this._eventHistory.filter((event) => event.turnId === turnId);
   }
 
   /**
@@ -315,8 +388,9 @@ export class SentimentTracker {
         sentimentHistory.trends.shift();
       }
 
-      // Update consecutive counters based on configurable thresholds
-      const counter = counterMovedBy(sentimentResult.score, stConfig);
+      // Update consecutive counters based on configurable thresholds (pragmatic friction overrides polite-word masking)
+      const pragmaticFrustration = hasPragmaticFrustrationCue(userInput);
+      const counter = pragmaticFrustration ? 'frustration' : counterMovedBy(sentimentResult.score, stConfig);
 
       if (counter === 'frustration') {
         sentimentHistory.consecutiveFrustration++;
@@ -562,10 +636,16 @@ export class SentimentTracker {
     const consecutiveRequired = stConfig?.consecutiveTurnsForTrigger ?? 2;
 
     // Frustration detection
+    const pragmaticFrustration = hasPragmaticFrustrationCue(userInput);
+    const lexicalFrustration =
+      sentimentResult.score < frustThreshold && (sentimentResult.intensity || 0) > 0.6;
+    let emittedFrustrated = false;
     if (
-      (sentimentResult.score < frustThreshold && (sentimentResult.intensity || 0) > 0.6) ||
-      sentimentHistory.consecutiveFrustration >= consecutiveRequired
+      lexicalFrustration ||
+      sentimentHistory.consecutiveFrustration >= consecutiveRequired ||
+      pragmaticFrustration
     ) {
+      emittedFrustrated = true;
       this.emitEvent(
         createGMIEvent(
           GMIEventType.USER_FRUSTRATED,
@@ -576,42 +656,43 @@ export class SentimentTracker {
             sentimentPolarity: sentimentResult.polarity,
             sentimentIntensity: sentimentResult.intensity,
             consecutiveTurns: sentimentHistory.consecutiveFrustration,
-            triggeredBy: 'sentiment',
+            triggeredBy: pragmaticFrustration && !lexicalFrustration ? 'pattern' : 'sentiment',
           },
         ),
       );
     }
 
-    // Confusion detection (keyword-based + sentiment)
-    const confusionKeywords = [
-      'confused',
-      "don't understand",
-      "dont understand",
-      'unclear',
-      'what do you mean',
-      'explain',
-      'clarify',
-      'huh',
-      '??',
-      "doesn't make sense",
-      "doesnt make sense",
-      'not sure',
-    ];
-
-    const lowerInput = userInput.toLowerCase();
-    const hasConfusionKeyword = confusionKeywords.some((keyword) =>
-      lowerInput.includes(keyword),
+    // Confusion detection (unambiguous keywords on any turn; contextual inquiry verbs only after >= 1 assistant turn)
+    const lowerProbe = normalizePragmaticProbe(userInput).toLowerCase();
+    const unambiguousMatches = UNAMBIGUOUS_CONFUSION_KEYWORDS.filter((keyword) =>
+      lowerProbe.includes(keyword),
     );
-    const triggerKeywords = hasConfusionKeyword
-      ? confusionKeywords.filter((keyword) => lowerInput.includes(keyword))
-      : [];
+    if (
+      lowerProbe.includes('huh') &&
+      !/\buh-huh\b/.test(lowerProbe) &&
+      /\bhuh\b/.test(lowerProbe)
+    ) {
+      unambiguousMatches.push('huh');
+    }
+    const priorHistory = snapshot?.history ?? this.getConversationHistory();
+    const hasPriorAssistantTurn = priorHistory.some((msg) => msg.role === 'assistant');
+    const hasNegativeTokens =
+      Array.isArray(sentimentResult.negativeTokens) && sentimentResult.negativeTokens.length > 0;
+    const contextualMatches =
+      hasPriorAssistantTurn || unambiguousMatches.length > 0 || hasNegativeTokens
+        ? CONTEXTUAL_INQUIRY_KEYWORDS.filter((keyword) => lowerProbe.includes(keyword))
+        : [];
+    const triggerKeywords = [...unambiguousMatches, ...contextualMatches];
+    const hasConfusionKeyword = triggerKeywords.length > 0;
 
+    let emittedConfused = false;
     if (
       hasConfusionKeyword ||
       (sentimentResult.polarity === 'neutral' &&
         sentimentResult.negativeTokens &&
         sentimentResult.negativeTokens.length > 2)
     ) {
+      emittedConfused = true;
       this.emitEvent(
         createGMIEvent(
           GMIEventType.USER_CONFUSED,
@@ -627,10 +708,12 @@ export class SentimentTracker {
       );
     }
 
-    // Satisfaction detection
+    // Satisfaction detection (suppressed when frustration or confusion fired on the same turn)
     if (
-      (sentimentResult.score > satisThreshold && (sentimentResult.intensity || 0) > 0.5) ||
-      sentimentHistory.consecutiveSatisfaction >= (consecutiveRequired + 1)
+      !emittedFrustrated &&
+      !emittedConfused &&
+      ((sentimentResult.score > satisThreshold && (sentimentResult.intensity || 0) > 0.5) ||
+        sentimentHistory.consecutiveSatisfaction >= (consecutiveRequired + 1))
     ) {
       this.emitEvent(
         createGMIEvent(

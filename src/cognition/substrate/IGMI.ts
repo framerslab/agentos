@@ -40,6 +40,8 @@ export enum GMIMood {
   ANALYTICAL = 'analytical',
   FRUSTRATED = 'frustrated',
   CREATIVE = 'creative',
+  HELPFUL = 'helpful',
+  PATIENT = 'patient',
 }
 
 /**
@@ -86,6 +88,29 @@ export interface TaskContext {
   requirements?: string;
   progress?: number;
   [key: string]: any;
+}
+
+/**
+ * Bounded turn-posture adaptation synthesized from a reflective metaprompt
+ * (`gmi_frustration_recovery`, `gmi_confusion_clarification`, `gmi_error_recovery`,
+ * or a custom metaprompt directive). Injected into the volatile turn envelope
+ * (`stability: 'turn'`, `priority: 65`) without modifying the cached static prefix.
+ */
+export interface ActiveMetapromptAdaptation {
+  sourceMetapromptId: string;
+  kind:
+    | 'frustration_recovery'
+    | 'confusion_clarification'
+    | 'error_recovery'
+    | 'self_reflection'
+    | 'custom';
+  strategy: string;
+  rationale?: string;
+  mood?: GMIMood;
+  userSkillLevel?: string;
+  taskComplexity?: string;
+  /** Remaining calm user turns before automatic decay to baseline. */
+  remainingTurns: number;
 }
 
 /**

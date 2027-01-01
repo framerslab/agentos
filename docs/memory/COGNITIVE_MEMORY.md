@@ -80,6 +80,36 @@ Outside the turn:
   - runConsolidation   — periodic background sweep (timer-based when consolidation is enabled)
 ```
 
+### Hybrid Recall: Architecture, Defaults & Configuration
+
+Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) while occasionally blurring exact identifiers, SKUs, dates, and error strings; pure keyword search (`FTS5` / `BM25`) catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) executes **three parallel local retrieval legs** over the same SQLite, PostgreSQL, or in-memory store from **one** query embedding and zero external search or rerank vendor calls after embedding:
+
+1. **Dense semantic leg** — cosine vector search scored by the six-signal cognitive composite (`similarity`, Ebbinghaus `strength`, `recency`, 3-axis affect `emotionalCongruence`, `graphActivation`, and `importance`, or pure cosine under `order: 'relevance'`).
+2. **Lexical exact-words leg** — full-text `BM25` (`FTS5` on SQLite, `tsvector` on PostgreSQL, or an in-process lexical index when in-memory), plus a dedicated exact-words reserve slot for entity, code, and identifier queries.
+3. **Recency leg** *(+ optional Layer-2 [`graphRag: true`](./STACKED_GRAPHRAG.md) entity/relationship expansion)* — fused and deduplicated via **Reciprocal Rank Fusion (`RRF`)**, optionally re-ordered in-process by the **`$0` local ONNX cross-encoder worker pool** (`0.7 × normalized fused + 0.3 × cross-encoder`), and expanded with **`±1` adjacent conversational turns** (`neighborExpansion: {}`) inside the `6,400`-token (`≤ 20%` model context) recall budget.
+
+**Is Hybrid Recall on by default?** No — `gmi({ memory: true })` and `gmi({ cognition: 'full' })` default to `retrieval: 'dense'`, `rerank: 'none'`, and `neighborExpansion: undefined` for backward compatibility. Enable the full Hybrid Recall stack via `memory.recall`:
+
+```typescript
+import { gmi } from '@framers/agentos';
+
+const assistant = gmi({
+  model: 'openai:gpt-4o-mini',
+  cognition: 'full',
+  memory: {
+    store: { path: './assistant-memory.sqlite' },
+    embedding: { provider: 'openai', model: 'text-embedding-3-small' },
+    recall: {
+      retrieval: 'hybrid',          // default is 'dense'
+      neighborExpansion: {},        // pulls ±1 adjacent user/assistant turn context
+      // Optional $0 local ONNX cross-encoder reranker (pinned 40-char HF commit SHA):
+      // rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' },
+    },
+  },
+  learning: { agentKey: 'support-assistant', mode: 'off' },
+});
+```
+
 ---
 
 ## Memory Types

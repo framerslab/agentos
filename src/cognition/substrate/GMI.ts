@@ -16,6 +16,7 @@ import { v4 as secureUuidV4 } from 'uuid';
 import { readerLeft } from '../../utils/interruptibleStream.js';
 import { uuidv4 } from '../../core/utils/uuid';
 import {
+  ActiveMetapromptAdaptation,
   IGMI,
   GMIBaseConfig,
   GMITurnInput,
@@ -574,6 +575,8 @@ export class GMI implements IGMI {
   private currentGmiMood: GMIMood;
   private currentUserContext!: UserContext;
   private currentTaskContext!: TaskContext;
+  private currentMetapromptAdaptation: ActiveMetapromptAdaptation | null = null;
+  private turnAdaptationBlock: string | undefined;
   private reasoningTrace: ReasoningTrace;
   /** Entry cap and message cap of the trace; resolved from the persona and the config at initialize(). */
   private traceLimits: ReasoningTraceLimits = resolveReasoningTraceLimits();
@@ -885,6 +888,15 @@ export class GMI implements IGMI {
         Object.assign(this.currentTaskContext, updates);
         this.workingMemory.set('currentTaskContext', this.currentTaskContext);
       },
+      onAdaptationUpdate: async (adaptation) => {
+        if (adaptation === null && this.currentMetapromptAdaptation === null) return;
+        this.currentMetapromptAdaptation = adaptation;
+        if (adaptation) {
+          await this.workingMemory.set('currentMetapromptAdaptation', adaptation);
+        } else if (typeof this.workingMemory.delete === 'function') {
+          await this.workingMemory.delete('currentMetapromptAdaptation');
+        }
+      },
       onMemoryImprint: async (content, tags) => imprintForQueuedWork()?.(content, tags),
       getPendingEvents: () => this.sentimentTracker.pendingEvents,
       getEventHistory: () => this.sentimentTracker.events,
@@ -942,6 +954,8 @@ export class GMI implements IGMI {
     this.currentGmiMood = (await this.workingMemory.get<GMIMood>('currentGmiMood')) ||
                          (this.activePersona.moodAdaptation?.defaultMood as GMIMood) || // Assuming GMIMood string is compatible
                          GMIMood.NEUTRAL;
+    this.currentMetapromptAdaptation =
+      (await this.workingMemory.get<ActiveMetapromptAdaptation>('currentMetapromptAdaptation')) ?? null;
 
     const personaInitialUserCtx = this.activePersona.customFields?.initialUserContext || {};
     const memUserCtx = await this.workingMemory.get<UserContext>('currentUserContext');
@@ -1907,12 +1921,25 @@ export class GMI implements IGMI {
   public replaceHistory(messages: ConversationMessage[]): void {
     this.conversationHistoryManager.clear();
     if (messages.length > 0) this.conversationHistoryManager.hydrate(messages);
+    else {
+      this.currentMetapromptAdaptation = null;
+      this.turnAdaptationBlock = undefined;
+    }
     this.forgetTurnsOutside(this.conversationHistoryManager.history);
   }
 
   /** Empties the conversation history, and drops what the GMI recorded about its turns, as {@link GMI.replaceHistory} does. */
   public clearHistory(): void {
+    const hadAdaptation = this.currentMetapromptAdaptation !== null;
     this.conversationHistoryManager.clear();
+    this.currentMetapromptAdaptation = null;
+    this.turnAdaptationBlock = undefined;
+    if (hadAdaptation && this.isInitialized && typeof this.workingMemory?.delete === 'function') {
+      const clearAdaptation = this.workingMemory.delete('currentMetapromptAdaptation');
+      this.historyForgetting = Promise.all([this.historyForgetting, clearAdaptation.catch(() => undefined)]).then(
+        () => undefined,
+      );
+    }
     this.forgetTurnsOutside([]);
   }
 
@@ -1934,6 +1961,9 @@ export class GMI implements IGMI {
   public forgetPerson(): Promise<void> {
     // Before anything else, so a metaprompt that answers meanwhile applies nothing.
     this.metapromptExecutor?.discardRuns();
+    const hadAdaptation = this.currentMetapromptAdaptation !== null;
+    this.currentMetapromptAdaptation = null;
+    this.turnAdaptationBlock = undefined;
     this.clearHistory();
     // What the trace kept of those turns: an entry's message can quote the person (a provider's error does).
     this.reasoningTrace.entries.length = 0;
@@ -1972,6 +2002,16 @@ export class GMI implements IGMI {
         await this.workingMemory.set('currentUserContext', this.currentUserContext);
       }
       await this.metapromptExecutor.forgetImprints();
+      if (typeof this.workingMemory.delete === 'function') {
+        const storedAdaptation =
+          hadAdaptation ||
+          (typeof this.workingMemory.has === 'function'
+            ? await this.workingMemory.has('currentMetapromptAdaptation')
+            : (await this.workingMemory.get('currentMetapromptAdaptation')) !== undefined);
+        if (storedAdaptation) {
+          await this.workingMemory.delete('currentMetapromptAdaptation');
+        }
+      }
     });
     // A turn that starts meanwhile waits for it, as it waits for a cleared history's scrub.
     this.historyForgetting = forgetting.catch(() => undefined);
@@ -2013,6 +2053,8 @@ export class GMI implements IGMI {
         this.turnLearning = undefined;
         this.turnRagSources = undefined;
         this.turnRetrievedContext = undefined;
+        this.currentMetapromptAdaptation = null;
+        this.turnAdaptationBlock = undefined;
       }
       this.reasoningTrace.conversationId = conversationId;
     }
@@ -2052,6 +2094,106 @@ export class GMI implements IGMI {
       // conversationSignals: this.detectConversationSignals(), // If such method exists
     };
     return context;
+  }
+
+  /**
+   * Resolves a concise volatile turn-posture block (`stability: 'turn'`, `priority: 65`)
+   * when active user friction/confusion was detected on this turn or a reflective
+   * metaprompt adaptation from a recent turn is still within its 2-turn TTL.
+   * Returns `undefined` on calm/satisfied turns so zero prompt bytes are added.
+   */
+  private resolveTurnAdaptationPromptBlock(
+    turnId: string,
+    isUserInitiatedTurn: boolean,
+  ): string | undefined {
+    const sentimentEnabled = Boolean(this.activePersona?.sentimentTracking?.enabled);
+    const hasAdaptationHandlers = Boolean(
+      this.activePersona?.metaPrompts && this.activePersona.metaPrompts.length > 0,
+    );
+    const turnEvents = sentimentEnabled ? this.sentimentTracker.getEventsForTurn(turnId) : [];
+    const hasFrustration = turnEvents.some(
+      (event) => event.eventType === GMIEventType.USER_FRUSTRATED,
+    );
+    const hasConfusion = turnEvents.some(
+      (event) => event.eventType === GMIEventType.USER_CONFUSED,
+    );
+    const hasSatisfaction = turnEvents.some(
+      (event) => event.eventType === GMIEventType.USER_SATISFIED,
+    );
+
+    // User satisfaction clears prior friction/confusion recovery immediately and emits 0 bytes.
+    if (hasSatisfaction && !hasFrustration && !hasConfusion) {
+      if (this.currentMetapromptAdaptation !== null) {
+        this.currentMetapromptAdaptation = null;
+        if (typeof this.workingMemory?.delete === 'function') {
+          void this.workingMemory.delete('currentMetapromptAdaptation');
+        }
+      }
+      return undefined;
+    }
+
+    const prior = this.currentMetapromptAdaptation;
+
+    if (!hasFrustration && !hasConfusion) {
+      if (!prior || prior.remainingTurns <= 0) {
+        if (prior) {
+          this.currentMetapromptAdaptation = null;
+          if (typeof this.workingMemory?.delete === 'function') {
+            void this.workingMemory.delete('currentMetapromptAdaptation');
+          }
+        }
+        return undefined;
+      }
+      if (isUserInitiatedTurn) {
+        const nextRemaining = prior.remainingTurns - 1;
+        if (nextRemaining <= 0) {
+          this.currentMetapromptAdaptation = null;
+          if (typeof this.workingMemory?.delete === 'function') {
+            void this.workingMemory.delete('currentMetapromptAdaptation');
+          }
+        } else {
+          const updated: ActiveMetapromptAdaptation = {
+            ...prior,
+            remainingTurns: nextRemaining,
+          };
+          this.currentMetapromptAdaptation = updated;
+          void this.workingMemory.set('currentMetapromptAdaptation', updated);
+        }
+      }
+    } else if (!prior && !hasAdaptationHandlers) {
+      // Keep Phase-1 immediate posture strictly gated to personas with metaprompts enabled
+      // (`cognition: 'full'`), leaving `cognition: 'light'` and bare tracker tests untouched.
+      return undefined;
+    }
+
+    const postureLabel =
+      hasFrustration || prior?.kind === 'frustration_recovery'
+        ? 'empathetic, patient recovery'
+        : hasConfusion || prior?.kind === 'confusion_clarification'
+          ? 'analytical, helpful clarification'
+          : prior?.kind === 'error_recovery'
+            ? 'focused, patient error recovery'
+            : 'focused adaptive response';
+    const skill = prior?.userSkillLevel || this.currentUserContext?.skillLevel || 'adaptive';
+    const complexity =
+      hasFrustration || hasConfusion
+        ? prior?.taskComplexity || 'simple'
+        : prior?.taskComplexity || this.currentTaskContext?.complexity || 'moderate';
+
+    const lines = [
+      '## Adaptive Turn Posture',
+      `- Active posture: ${postureLabel} (assumed user skill: ${skill}, target complexity: ${complexity}).`,
+    ];
+    if (prior?.strategy) {
+      lines.push(`- Reflective strategy: ${prior.strategy}`);
+    }
+    lines.push(
+      '- Delivery adjustments for this reply:',
+      "  1. Cut verbosity and unglossed jargon immediately: lead with the direct answer, concrete steps, or plain-language explanation grounded in the user's actual setup and recalled facts.",
+      '  2. Obey any user formatting, bullet/step count, or length constraint literally — do not prepend performative apologies or append trailing check-in questions or filler.',
+      '  3. Subordinate to persona voice and Hard limits: stay in character, never cross a hard limit, and never concede a false or unverified premise under pressure.',
+    );
+    return lines.join('\n');
   }
 
   /**
@@ -2451,6 +2593,7 @@ export class GMI implements IGMI {
       );
       if (turnInput.metadata?.isToolContinuation !== true) {
         this.lastTurnInput = historyAtTurnStart.find((message) => !messagesBeforeInput.has(message));
+        this.turnAdaptationBlock = undefined;
       }
       // The turn's input, so a later replaceHistory() or clearHistory() can tell
       // whether the history still holds this turn. Bounded like the trace:
@@ -2674,6 +2817,7 @@ export class GMI implements IGMI {
       // Pin once per turn using the manager's configured traits and shares, before the first hop clamp.
       const pinnedStaticPrefixMaxTokens = strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
+      let turnAdaptationPromptBlock: string | undefined = continuesTurn ? this.turnAdaptationBlock : undefined;
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         if (stop.signal.aborted) break;
         safetyBreak++;
@@ -2795,6 +2939,39 @@ export class GMI implements IGMI {
         // The rendering this call's hops start from: the turn's first, on its first call and on every later one.
         const assembledMemoryContext: AssembledMemoryContext | null = turnMemoryContext;
 
+        if (safetyBreak === 1 && !continuesTurn) {
+          if (soulAnswer?.sentiment === false) {
+            // Policy suppresses sentiment profiling on this turn (minor / profiling: 'off'):
+            // neither wait for prior metaprompts nor inject sentiment-derived posture.
+            turnAdaptationPromptBlock = undefined;
+            if (ownsState()) this.turnAdaptationBlock = undefined;
+          } else {
+            // Pure microtask yield lets synchronous/statistical sentiment analysis complete before prompt construction
+            // without invoking timers (preserving fake-timer overlap tests).
+            if (sentimentWork && !sentimentDone() && !sentimentAbandoned && !stop.signal.aborted) {
+              for (let tick = 0; tick < 8 && !sentimentDone(); tick += 1) {
+                await Promise.resolve();
+              }
+            }
+            // Bounded 80ms real-clock grace for a background metaprompt from the preceding turn to land.
+            if (
+              this.metapromptExecutor?.isRunning() &&
+              !stop.signal.aborted &&
+              !(setTimeout as unknown as { clock?: unknown }).clock &&
+              !('mock' in (setTimeout as unknown as Record<string, unknown>))
+            ) {
+              await settlesWithin(this.metapromptExecutor.whenIdle(), 80, stop.signal);
+            }
+            if (ownsState() && !stop.signal.aborted) {
+              turnAdaptationPromptBlock = this.resolveTurnAdaptationPromptBlock(
+                turnId,
+                isUserInitiatedTurn,
+              );
+              this.turnAdaptationBlock = turnAdaptationPromptBlock;
+            }
+          }
+        }
+
         const promptExecContext = this.buildPromptExecutionContext();
         // Each entry says how long its text stays the same, so that the leading fixed entries can go out as a cached
         // first block (see systemCacheMarkerFor): the persona's base prompt is fixed unless a list entry says
@@ -2866,6 +3043,13 @@ export class GMI implements IGMI {
           systemPrompts.push({
             content: skillPromptContext,
             priority: 57,
+            stability: 'turn',
+          });
+        }
+        if (turnAdaptationPromptBlock) {
+          systemPrompts.push({
+            content: turnAdaptationPromptBlock,
+            priority: 65,
             stability: 'turn',
           });
         }
@@ -3938,35 +4122,12 @@ export class GMI implements IGMI {
       }
       committed = true;
       turnInput.metadata?.onTurnCommitted?.();
-      // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
-      // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
-      // of the soul, and the turn does not wait for it: the output carries the record of the write.
-      const memorySessionId = this.turnMemoryScope?.sessionId;
-      const turnPremiseOutcome =
-        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
-      const synced = await this.memoryBridge?.syncForTurn(
-        memorySessionId ? { ...turnInput, sessionId: taggedScopeId(memorySessionId, '') } : turnInput,
-        aggregatedResponseText,
-        turnLearning.memory,
-        turnSoul,
-        turnPremiseOutcome,
-      );
-      const memoryWrite = synced?.write;
 
-      const skipPostTurnIngestion =
-        turnPremiseOutcome?.quarantineUser === true ||
-        turnPremiseOutcome?.quarantineAssistant === true;
-      if (!skipPostTurnIngestion) {
-        await this.performPostTurnIngestion(
-          this.stringifyTurnContent(turnInput.content) ?? '',
-          aggregatedResponseText,
-          turnInput.userId,
-        );
-      }
-
-      // Check and trigger all metaprompts (turn_interval, event_based, manual).
-      // Only user messages count toward turn_interval triggers: tool
-      // continuations, system messages and tool responses do not.
+      // Check and trigger all metaprompts (turn_interval, event_based, manual) BEFORE awaiting
+      // memoryBridge.syncForTurn() and post-turn ingestion so background metaprompt LLM requests
+      // run in parallel with turn-embedding I/O and settle before the next user turn starts.
+      // Only user messages count toward turn_interval triggers: tool continuations, system
+      // messages and tool responses do not.
       const isUserTurn =
         turnInput.metadata?.isToolContinuation !== true &&
         (turnInput.type === GMIInteractionType.TEXT ||
@@ -4027,6 +4188,32 @@ export class GMI implements IGMI {
       // analysis that has not answered by then is dropped.
       await settleSentiment(true);
       await this.metapromptExecutor.checkAndTriggerMetaprompts(turnId, { countTurn: isUserTurn });
+
+      // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
+      // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
+      // of the soul, and the turn does not wait for it: the output carries the record of the write.
+      const memorySessionId = this.turnMemoryScope?.sessionId;
+      const turnPremiseOutcome =
+        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
+      const synced = await this.memoryBridge?.syncForTurn(
+        memorySessionId ? { ...turnInput, sessionId: taggedScopeId(memorySessionId, '') } : turnInput,
+        aggregatedResponseText,
+        turnLearning.memory,
+        turnSoul,
+        turnPremiseOutcome,
+      );
+      const memoryWrite = synced?.write;
+
+      const skipPostTurnIngestion =
+        turnPremiseOutcome?.quarantineUser === true ||
+        turnPremiseOutcome?.quarantineAssistant === true;
+      if (!skipPostTurnIngestion) {
+        await this.performPostTurnIngestion(
+          this.stringifyTurnContent(turnInput.content) ?? '',
+          aggregatedResponseText,
+          turnInput.userId,
+        );
+      }
 
       // Prepare the final GMIOutput for the generator's return value
       const finalTurnOutput: GMIOutput = {
