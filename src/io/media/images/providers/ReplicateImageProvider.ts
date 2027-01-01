@@ -22,9 +22,19 @@ import {
   styleTransferPrompt,
 } from '../styleTransfer.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import {
+  createReplicatePrediction,
+  pollReplicatePrediction,
+  REPLICATE_API_URL,
+  type ReplicateErrors,
+  type ReplicatePrediction,
+} from '../../replicatePredictions.js';
 
-/** Replicate's API, the provider's base URL unless one is configured. */
-const REPLICATE_BASE_URL = 'https://api.replicate.com/v1';
+const predictionErrors: ReplicateErrors = {
+  create: (status, text) => new Error(`Replicate image generation failed (${status}): ${text}`),
+  poll: (status, text) => new Error(`Replicate prediction polling failed (${status}): ${text}`),
+  timeout: () => new Error('Replicate image generation timed out while waiting for prediction output.'),
+};
 
 /**
  * The size from which an input image goes through Replicate's Files API
@@ -71,22 +81,6 @@ export interface ReplicateImageProviderConfig {
   apiKey: string;
   baseURL?: string;
   defaultModelId?: string;
-}
-
-type ReplicatePrediction = {
-  id?: string;
-  status?: string;
-  version?: string;
-  output?: unknown;
-  error?: string;
-  metrics?: Record<string, unknown>;
-  urls?: {
-    get?: string;
-  };
-};
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function normalizeReplicateOutput(output: unknown): GeneratedImage[] {
@@ -141,7 +135,7 @@ export class ReplicateImageProvider implements IImageProvider {
   public isInitialized = false;
   public defaultModelId?: string;
 
-  private config!: Required<Pick<ReplicateImageProviderConfig, 'apiKey'>> & ReplicateImageProviderConfig;
+  private config!: Required<Pick<ReplicateImageProviderConfig, 'apiKey' | 'baseURL'>> & ReplicateImageProviderConfig;
   private keyPool!: ApiKeyPool;
 
   async initialize(config: Record<string, unknown>): Promise<void> {
@@ -155,7 +149,7 @@ export class ReplicateImageProvider implements IImageProvider {
       baseURL:
         typeof config.baseURL === 'string' && config.baseURL.trim()
           ? config.baseURL.trim()
-          : REPLICATE_BASE_URL,
+          : REPLICATE_API_URL,
       defaultModelId:
         typeof config.defaultModelId === 'string' && config.defaultModelId.trim()
           ? config.defaultModelId.trim()
@@ -308,13 +302,15 @@ export class ReplicateImageProvider implements IImageProvider {
       );
     }
 
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
     if (hasVersionHash) {
       // Legacy endpoint: POST /predictions with { version, input }
       const body: Record<string, unknown> = { version: modelId, input };
       if (providerOptions?.webhook) body.webhook = providerOptions.webhook;
       if (providerOptions?.webhookEventsFilter) body.webhook_events_filter = providerOptions.webhookEventsFilter;
       if (providerOptions?.extraBody) Object.assign(body, providerOptions.extraBody);
-      prediction = await this.createPrediction(body, waitSeconds);
+      prediction = await this.createPrediction(body, waitSeconds, apiKey);
     } else if (generateExtraBodyVersion) {
       // Legacy endpoint with the out-of-band version pin. Merge the rest
       // of extraBody (minus version, already placed) so webhook overrides
@@ -324,16 +320,16 @@ export class ReplicateImageProvider implements IImageProvider {
       if (providerOptions?.webhookEventsFilter) body.webhook_events_filter = providerOptions.webhookEventsFilter;
       const { version: _v, ...restExtraBody } = (providerOptions?.extraBody ?? {}) as Record<string, unknown>;
       Object.assign(body, restExtraBody);
-      prediction = await this.createPrediction(body, waitSeconds);
+      prediction = await this.createPrediction(body, waitSeconds, apiKey);
     } else {
       // Modern endpoint: POST /models/{owner}/{name}/predictions with { input }
       const slashIndex = modelId.indexOf('/');
       const owner = modelId.substring(0, slashIndex);
       const name = modelId.substring(slashIndex + 1);
-      prediction = await this.createModelPrediction(owner, name, input, waitSeconds);
+      prediction = await this.createModelPrediction(owner, name, input, waitSeconds, apiKey);
     }
 
-    prediction = await this.finishedPrediction(prediction, 'image generation');
+    prediction = await this.finishedPrediction(prediction, 'image generation', apiKey);
 
     const images = normalizeReplicateOutput(prediction.output).filter((image) => image.url || image.base64);
     if (images.length === 0) {
@@ -679,12 +675,11 @@ export class ReplicateImageProvider implements IImageProvider {
    *
    * @param prediction - The prediction as created.
    * @param what - The operation's name, for the errors.
-   * @param apiKey - The key that created it, which then polls it; the pool's
-   *   next key when not given.
+   * @param apiKey - The key that created it, which then polls it.
    * @throws {Error} When it fails, is canceled, runs with no URL to poll, or
    *   ends without a status.
    */
-  private async finishedPrediction(prediction: ReplicatePrediction, what: string, apiKey?: string): Promise<ReplicatePrediction> {
+  private async finishedPrediction(prediction: ReplicatePrediction, what: string, apiKey: string): Promise<ReplicatePrediction> {
     let current = prediction;
     if (current.status && !['succeeded', 'failed', 'canceled'].includes(current.status)) {
       if (!current.urls?.get) {
@@ -707,7 +702,7 @@ export class ReplicateImageProvider implements IImageProvider {
   /** Whether the provider's base URL is not Replicate's own. */
   private hasCustomEndpoint(): boolean {
     const baseURL = this.config?.baseURL;
-    return typeof baseURL === 'string' && trimEnd(baseURL, '/') !== REPLICATE_BASE_URL;
+    return typeof baseURL === 'string' && trimEnd(baseURL, '/') !== REPLICATE_API_URL;
   }
 
   async listAvailableModels(): Promise<ImageModelInfo[]> {
@@ -810,7 +805,7 @@ export class ReplicateImageProvider implements IImageProvider {
    * @param apiKey - The key that uploaded them.
    */
   private async deleteUploads(uploads: string[], apiKey: string): Promise<void> {
-    const filesUrl = `${trimEnd(this.config.baseURL ?? REPLICATE_BASE_URL, '/')}/files/`;
+    const filesUrl = `${trimEnd(this.config.baseURL ?? REPLICATE_API_URL, '/')}/files/`;
     await Promise.all(
       uploads
         .filter((url) => url.startsWith(filesUrl))
@@ -849,6 +844,7 @@ export class ReplicateImageProvider implements IImageProvider {
    * @param name - Model name (e.g. `'flux-1.1-pro'`).
    * @param input - Model input parameters.
    * @param waitSeconds - Maximum seconds to wait for synchronous completion.
+   * @param apiKey - The key of this job.
    * @returns The prediction response, possibly still in progress.
    */
   private async createModelPrediction(
@@ -856,77 +852,39 @@ export class ReplicateImageProvider implements IImageProvider {
     name: string,
     input: Record<string, unknown>,
     waitSeconds: number,
-    apiKey: string = this.keyPool.next(),
+    apiKey: string,
   ): Promise<ReplicatePrediction> {
-    const response = await fetch(
-      `${this.config.baseURL}/models/${owner}/${name}/predictions`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Token ${apiKey}`,
-          'Content-Type': 'application/json',
-          Prefer: `wait=${waitSeconds}`,
-        },
-        body: JSON.stringify({ input }),
+    return createReplicatePrediction({
+      baseURL: this.config.baseURL,
+      path: `/models/${owner}/${name}/predictions`,
+      body: { input },
+      waitSeconds,
+      apiKey,
+      timeoutMs: 60_000,
+      errors: {
+        ...predictionErrors,
+        create: (status, text) => new Error(`Replicate model prediction failed (${status}): ${text}`),
       },
-    );
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(
-        `Replicate model prediction failed (${response.status}): ${errorText}`,
-      );
-    }
-
-    return (await response.json()) as ReplicatePrediction;
+    });
   }
 
   private async createPrediction(
     body: Record<string, unknown>,
     waitSeconds: number,
-    apiKey: string = this.keyPool.next(),
+    apiKey: string,
   ): Promise<ReplicatePrediction> {
-    const response = await fetch(`${this.config.baseURL}/predictions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${apiKey}`,
-        'Content-Type': 'application/json',
-        Prefer: `wait=${waitSeconds}`,
-      },
-      body: JSON.stringify(body),
+    return createReplicatePrediction({
+      baseURL: this.config.baseURL,
+      path: '/predictions',
+      body,
+      waitSeconds,
+      apiKey,
+      timeoutMs: 60_000,
+      errors: predictionErrors,
     });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Replicate image generation failed (${response.status}): ${errorText}`);
-    }
-
-    return (await response.json()) as ReplicatePrediction;
   }
 
-  private async pollPrediction(url: string, timeoutMs: number, pollIntervalMs: number, apiKey?: string): Promise<ReplicatePrediction> {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < timeoutMs) {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Token ${apiKey ?? this.keyPool.next()}`,
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Replicate prediction polling failed (${response.status}): ${errorText}`);
-      }
-
-      const prediction = (await response.json()) as ReplicatePrediction;
-      if (!prediction.status || ['succeeded', 'failed', 'canceled'].includes(prediction.status)) {
-        return prediction;
-      }
-
-      await sleep(pollIntervalMs);
-    }
-
-    throw new Error('Replicate image generation timed out while waiting for prediction output.');
+  private async pollPrediction(url: string, timeoutMs: number, pollIntervalMs: number, apiKey: string): Promise<ReplicatePrediction> {
+    return pollReplicatePrediction(url, { apiKey, timeoutMs, pollIntervalMs, errors: predictionErrors });
   }
 }

@@ -454,6 +454,20 @@ describe('GeminiVideoProvider', () => {
     expect(new Set(keys).size).toBe(1);
   });
 
+  it('retries a throttled file poll with the key that generated the video', async () => {
+    await provider.initialize({ apiKey: 'gk-a,gk-b', pollIntervalMs: 1 });
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse(interaction([{ type: 'video', mime_type: 'video/mp4', uri: 'files/vid9' }])))
+      .mockResolvedValueOnce(new Response('later', { status: 429, headers: { 'Retry-After': '0' } }))
+      .mockResolvedValueOnce(jsonResponse({ state: 'ACTIVE' }))
+      .mockResolvedValueOnce(imageResponse(Buffer.from('mp4'), 'video/mp4'));
+
+    await provider.generateVideo({ prompt: 'p' });
+
+    const calls = fetchSpy.mock.calls as Array<[string, { headers: Record<string, string> }]>;
+    expect(calls.map(([, init]) => init.headers['x-goog-api-key'])).toEqual(['gk-a', 'gk-a', 'gk-a', 'gk-a']);
+  });
+
   it('raises a video delivered by URI whose file fails processing', async () => {
     await provider.initialize({ apiKey: 'gk-test', pollIntervalMs: 1 });
     fetchSpy

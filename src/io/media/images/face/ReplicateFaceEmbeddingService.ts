@@ -6,6 +6,7 @@
  * and returns 512-dimensional face embedding vectors for drift detection.
  */
 
+import { REPLICATE_API_URL, runReplicatePrediction, type ReplicatePrediction } from '../../replicatePredictions.js';
 import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import {
   cosineSimilarity,
@@ -34,21 +35,14 @@ export interface ReplicateFaceEmbeddingConfig {
 // Internal types
 // ---------------------------------------------------------------------------
 
-interface ReplicatePrediction {
-  id?: string;
-  status?: string;
-  output?: unknown;
-  error?: string;
-  urls?: { get?: string };
+class CreateRefused extends Error {
+  constructor(readonly status: number, readonly body: string) {
+    super(body);
+  }
 }
 
-const DEFAULT_BASE_URL = 'https://api.replicate.com/v1';
 const POLL_INTERVAL_MS = 1_500;
 const POLL_TIMEOUT_MS = 120_000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 // ---------------------------------------------------------------------------
 // Service
@@ -73,7 +67,7 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
       throw new Error('ReplicateFaceEmbeddingService requires an apiKey.');
     }
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl == null ? DEFAULT_BASE_URL : trimEnd(config.baseUrl, '/');
+    this.baseUrl = config.baseUrl == null ? REPLICATE_API_URL : trimEnd(config.baseUrl, '/');
     this.modelId = config.modelId?.trim();
     this.sendReturnEmbedding = config.sendReturnEmbedding ?? true;
   }
@@ -97,35 +91,29 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
       },
     };
 
-    // Create prediction
-    const createResponse = await fetch(`${this.baseUrl}/predictions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${this.apiKey}`,
-        'Content-Type': 'application/json',
-        Prefer: 'wait=60',
-      },
-      body: JSON.stringify(body),
-    });
-
-    if (!createResponse.ok) {
+    let prediction: ReplicatePrediction;
+    try {
+      prediction = await runReplicatePrediction({
+        baseURL: this.baseUrl,
+        path: '/predictions',
+        body,
+        apiKey: this.apiKey,
+        waitSeconds: 60,
+        pollIntervalMs: POLL_INTERVAL_MS,
+        timeoutMs: POLL_TIMEOUT_MS,
+        errors: {
+          create: (status, text) => new CreateRefused(status, text),
+          poll: (status, text) => new Error(`Replicate prediction polling failed (${status}): ${text}`),
+          timeout: () => new Error('Face embedding extraction timed out while waiting for prediction.'),
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof CreateRefused)) throw error;
       // Let reference-image generation proceed when embeddings are unavailable.
-      const errorText = await createResponse.text().catch(() => '');
       console.warn(
-        `[face-embedding] Replicate ${createResponse.status} — returning synthetic embedding so pipeline proceeds. Body: ${errorText.slice(0, 160)}`,
+        `[face-embedding] Replicate ${error.status} — returning synthetic embedding so pipeline proceeds. Body: ${error.body.slice(0, 160)}`,
       );
       return this.syntheticEmbedding();
-    }
-
-    let prediction = (await createResponse.json()) as ReplicatePrediction;
-
-    // Poll for completion if not immediately resolved
-    if (
-      prediction.status &&
-      !['succeeded', 'failed', 'canceled'].includes(prediction.status) &&
-      prediction.urls?.get
-    ) {
-      prediction = await this.pollPrediction(prediction.urls.get);
     }
 
     if (prediction.status === 'failed') {
@@ -180,33 +168,6 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   // -------------------------------------------------------------------------
   // Private helpers
   // -------------------------------------------------------------------------
-
-  /**
-   * Poll a Replicate prediction URL until it reaches a terminal state.
-   */
-  private async pollPrediction(url: string): Promise<ReplicatePrediction> {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < POLL_TIMEOUT_MS) {
-      const response = await fetch(url, {
-        headers: { Authorization: `Token ${this.apiKey}` },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Replicate prediction polling failed (${response.status}): ${errorText}`);
-      }
-
-      const prediction = (await response.json()) as ReplicatePrediction;
-      if (!prediction.status || ['succeeded', 'failed', 'canceled'].includes(prediction.status)) {
-        return prediction;
-      }
-
-      await sleep(POLL_INTERVAL_MS);
-    }
-
-    throw new Error('Face embedding extraction timed out while waiting for prediction.');
-  }
 
   /**
    * Parse the Replicate InsightFace output into a {@link FaceEmbedding}.

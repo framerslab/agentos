@@ -2,10 +2,9 @@
  * @file generateMusic.ts
  * Provider-agnostic music generation for the AgentOS high-level API.
  *
- * Resolves a music generation provider from explicit `opts.provider`, or by
- * probing environment variables in priority order:
- * `SUNO_API_KEY` -> `STABILITY_API_KEY` -> `REPLICATE_API_TOKEN` ->
- * `FAL_API_KEY` -> (local MusicGen — no key required).
+ * A call can name a provider. Otherwise the built-in order is
+ * `STABILITY_API_KEY`, `REPLICATE_API_TOKEN`, `FAL_API_KEY`, then local MusicGen.
+ * The built-in `suno` and `udio` providers require an explicit choice.
  *
  * When multiple music-capable providers are configured (via env vars), the
  * primary provider is wrapped in a {@link FallbackAudioProxy} so that a
@@ -15,6 +14,8 @@
  * the fallback chain at the caller's discretion.
  */
 import { EventEmitter } from 'events';
+import { createLogger } from '../core/logging/loggerFactory.js';
+import { mayRunUnnamed } from '../io/media/audio/namedOnlyProviders.js';
 import { createAudioProvider, hasAudioProviderFactory } from '../io/media/audio/index.js';
 import { FallbackAudioProxy } from '../io/media/audio/FallbackAudioProxy.js';
 import type { IAudioGenerator } from '../io/media/audio/IAudioGenerator.js';
@@ -80,7 +81,7 @@ function detectAvailableMusicProviders(): string[] {
   const available: string[] = [];
   for (const { envKey, providerId } of MUSIC_PROVIDER_ENV_MAP) {
     if (!hasAudioProviderFactory(providerId)) continue;
-    if (envKey !== null && !process.env[envKey]) continue;
+    if (envKey !== null && !process.env[envKey]?.trim()) continue;
     available.push(providerId);
   }
   return available;
@@ -99,7 +100,7 @@ function detectFallbackMusicProviders(primaryProviderId: string): string[] {
   for (const { envKey, providerId } of MUSIC_PROVIDER_ENV_MAP) {
     if (providerId === primaryProviderId) continue;
     if (!hasAudioProviderFactory(providerId)) continue;
-    if (envKey !== null && !process.env[envKey]) continue;
+    if (envKey !== null && !process.env[envKey]?.trim()) continue;
     fallbacks.push(providerId);
   }
   return fallbacks;
@@ -115,6 +116,23 @@ function envKeyForMusicProvider(providerId: string): string {
   const entry = MUSIC_PROVIDER_ENV_MAP.find((e) => e.providerId === providerId);
   if (entry?.envKey) return entry.envKey;
   return `${providerId.toUpperCase().replace(/-/g, '_')}_API_KEY`;
+}
+
+const namedOnlyWarned = new Set<string>();
+
+/** Leave out built-ins that need an explicit choice and warn once per variable. */
+function withoutNamedOnly(providerIds: string[]): string[] {
+  return providerIds.filter((providerId) => {
+    if (mayRunUnnamed(providerId)) return true;
+    const envKey = envKeyForMusicProvider(providerId);
+    if (!namedOnlyWarned.has(envKey)) {
+      namedOnlyWarned.add(envKey);
+      createLogger('api').warn(
+        `generateMusic: ${envKey} is set, but the ${providerId} provider is used only when a call names it (provider: '${providerId}').`,
+      );
+    }
+    return false;
+  });
 }
 
 /**
@@ -182,23 +200,22 @@ async function createMusicProviderWithFallback(
 /**
  * Options for a {@link generateMusic} call.
  *
- * At minimum, a `prompt` is required. The provider is resolved from
- * `opts.provider`, `opts.apiKey`, or the first music-capable env var found
- * (`SUNO_API_KEY` -> `STABILITY_API_KEY` -> `REPLICATE_API_TOKEN` ->
- * `FAL_API_KEY` -> local MusicGen).
+ * Pass a prompt and optionally name a provider. Automatic selection tries
+ * `stable-audio`, `replicate-audio`, `fal-audio` and local MusicGen in order
+ * when their credentials are available.
  */
 export interface GenerateMusicOptions {
   /** Text prompt describing the desired musical composition. */
   prompt: string;
 
   /**
-   * Explicit provider identifier (e.g. `"suno"`, `"stable-audio"`, `"musicgen-local"`).
+   * Explicit provider identifier (e.g. `"replicate-audio"`, `"stable-audio"`, `"musicgen-local"`).
    * When omitted, auto-detection from environment variables is used.
    */
   provider?: string;
 
   /**
-   * Model identifier within the provider (e.g. `"suno-v3.5"`,
+   * Model identifier within the provider (e.g. `"meta/musicgen"`,
    * `"stable-audio-2.5"`). When omitted, the provider's default
    * model is used.
    */
@@ -259,7 +276,7 @@ export interface GenerateMusicOptions {
 export interface GenerateMusicResult {
   /** Model identifier reported by the provider. */
   model: string;
-  /** Provider identifier (e.g. `"suno"`, `"stable-audio"`). */
+  /** Provider identifier (e.g. `"replicate-audio"`, `"stable-audio"`). */
   provider: string;
   /** Unix timestamp (seconds) when the audio was created. */
   created: number;
@@ -306,6 +323,7 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
       let providerId: string;
       let apiKey: string;
       let providerChain: string[];
+      const model = opts.model?.trim();
 
       if (opts.provider) {
         providerId = opts.provider;
@@ -324,19 +342,17 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
           const ordered = resolveProviderOrder([providerId, ...fallbackIds], opts.providerPreferences);
           fallbackIds = ordered.filter((id) => id !== providerId);
         }
-        providerChain = [providerId, ...fallbackIds];
+        providerChain = [providerId, ...withoutNamedOnly(fallbackIds)];
       } else if (opts.apiKey) {
         throw new Error(
           'generateMusic: an apiKey needs provider: without one, the vendor is detected from the environment and the key would go to it.',
         );
       } else {
-        providerChain = resolveProviderChain(
-          detectAvailableMusicProviders(),
-          opts.providerPreferences,
-        );
+        // Left out before the choice: a key that is not used must not steer a weighted draw or take the model.
+        providerChain = resolveProviderChain(withoutNamedOnly(detectAvailableMusicProviders()), opts.providerPreferences);
         if (providerChain.length === 0) {
           throw new Error(
-            'No music provider configured. Set SUNO_API_KEY, STABILITY_API_KEY, REPLICATE_API_TOKEN, or FAL_API_KEY.',
+            'No music provider configured. Set STABILITY_API_KEY, REPLICATE_API_TOKEN or FAL_API_KEY, or name a provider.',
           );
         }
         providerId = providerChain[0];
@@ -344,17 +360,17 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
       }
 
       metricProviderId = providerId;
-      metricModelId = opts.model;
+      metricModelId = model;
       emitAudioProgress(opts.onProgress, 'queued', 0, `Queued music generation with ${providerId}.`);
 
       span?.setAttribute('llm.provider', providerId);
-      if (opts.model) span?.setAttribute('llm.model', opts.model);
+      if (model) span?.setAttribute('llm.model', model);
 
       // --- Create provider (with fallback chain) ---
       const provider = await createMusicProviderWithFallback(
         providerChain,
         apiKey,
-        opts.model,
+        model,
         opts.timeoutMs,
       );
 
@@ -369,7 +385,7 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
         modelId:
           provider instanceof FallbackAudioProxy
             ? undefined
-            : (opts.model ?? provider.defaultModelId),
+            : (model ?? provider.defaultModelId),
         durationSec: opts.durationSec,
         negativePrompt: opts.negativePrompt,
         outputFormat: opts.outputFormat,

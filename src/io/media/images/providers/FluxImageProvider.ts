@@ -45,6 +45,7 @@ import {
   parseImageSize,
 } from '../IImageProvider.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -305,11 +306,12 @@ export class FluxImageProvider implements IImageProvider {
     if (providerOpts?.steps !== undefined) body.steps = providerOpts.steps;
     if (providerOpts?.guidance !== undefined) body.guidance = providerOpts.guidance;
 
-    // Step 1: Submit the generation task
-    const taskId = await this._submitTask(model, body);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const taskId = await this._submitTask(model, body, apiKey);
 
     // Step 2: Poll until ready
-    const result = await this._pollResult(taskId);
+    const result = await this._pollResult(taskId, apiKey);
 
     if (!result.result?.sample) {
       throw new Error('BFL generation completed but returned no image URL.');
@@ -361,13 +363,13 @@ export class FluxImageProvider implements IImageProvider {
    * @throws {Error} If the submission request fails.
    * @internal
    */
-  private async _submitTask(model: string, body: Record<string, unknown>): Promise<string> {
+  private async _submitTask(model: string, body: Record<string, unknown>, apiKey: string): Promise<string> {
     const url = `${this._config.baseURL}/v1/${model}`;
 
     const response = await fetch(url, {
       method: 'POST',
       headers: {
-        'X-Key': this.keyPool.next(),
+        'X-Key': apiKey,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
@@ -395,17 +397,16 @@ export class FluxImageProvider implements IImageProvider {
    * @throws {Error} If the generation fails or times out.
    * @internal
    */
-  private async _pollResult(taskId: string): Promise<BflResultResponse> {
+  private async _pollResult(taskId: string, apiKey: string): Promise<BflResultResponse> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < this._config.timeoutMs) {
       const url = `${this._config.baseURL}/v1/get_result?id=${encodeURIComponent(taskId)}`;
 
-      const response = await fetch(url, {
-        headers: {
-          'X-Key': this.keyPool.next(),
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(url, { headers: { 'X-Key': apiKey } }),
+        { deadline: startedAt + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();

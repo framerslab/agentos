@@ -224,6 +224,22 @@ describe('AssemblyAISTTProvider', () => {
     expect(result.segments![0].speaker).toBe('A');
   });
 
+  it('reports an abort in the wait after a 429 as it does between polls', async () => {
+    const flow = makeAssemblyFetch([]);
+    const caller = new AbortController();
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => url.endsWith('/tx_123')
+      ? new Response('busy', { status: 429, headers: { 'Retry-After': '60' } })
+      : flow(url, init));
+    const provider = new AssemblyAISTTProvider({ apiKey: 'key', fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    const ended = provider.transcribe(AUDIO, { providerSpecificOptions: { signal: caller.signal } })
+      .catch((error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(10);
+    caller.abort();
+    expect(await ended).toBe('AssemblyAI transcription aborted by caller signal');
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
   it('should throw when the transcript status transitions to error', async () => {
     const mockFetch = makeAssemblyFetch(['error']);
     const provider = new AssemblyAISTTProvider({

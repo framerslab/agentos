@@ -47,19 +47,19 @@ import type { MusicGenerateRequest, SFXGenerateRequest, AudioResult } from './ty
  *
  * @example
  * ```typescript
- * const suno: IAudioGenerator = new SunoProvider();
- * await suno.initialize({ apiKey: process.env.SUNO_API_KEY! });
+ * const music: IAudioGenerator = new ReplicateAudioProvider();
+ * await music.initialize({ apiKey: process.env.REPLICATE_API_TOKEN! });
  *
- * if (suno.supports('music')) {
- *   const result = await suno.generateMusic({ prompt: 'Ambient piano loop' });
+ * if (music.supports('music')) {
+ *   const result = await music.generateMusic({ prompt: 'Ambient piano loop' });
  *   console.log(result.audio[0].url);
  * }
  *
- * await suno.shutdown?.();
+ * await music.shutdown?.();
  * ```
  */
 export interface IAudioGenerator {
-  /** Unique identifier for this provider (e.g. `'suno'`, `'elevenlabs-sfx'`). */
+  /** Unique identifier for this provider (e.g. `'replicate-audio'`, `'stable-audio'`). */
   readonly providerId: string;
 
   /** Whether {@link initialize} has been called successfully. */
