@@ -5,7 +5,7 @@
  */
 
 import { uuidv4 } from '../../core/utils/uuid';
-import { IGMI, GMIBaseConfig, ReasoningEntryType } from './IGMI';
+import { IGMI, GMIBaseConfig, GMIPrimeState, ReasoningEntryType } from './IGMI';
 import { GMI } from './GMI';
 import { IPersonaDefinition } from './personas/IPersonaDefinition';
 import { 
@@ -208,6 +208,8 @@ export class GMIManager {
   private allPersonaRecords: Map<string, LoadedPersonaRecord>;
   public activeGMIs: Map<string, IGMI>;
   public gmiSessionMap: Map<string, string>;
+  /** Time of the last acquisition for each session. Seats are released by their owner. */
+  private readonly lastAcquiredAt = new Map<string, number>();
   private readonly personaOverlayManager: PersonaOverlayManager;
   private readonly agencySeatOverlays: Map<string, PersonaStateOverlay>;
 
@@ -976,6 +978,7 @@ export class GMIManager {
     let currentConversationContext: ConversationContext;
 
     if (gmi && gmiInstanceId) {
+      this.lastAcquiredAt.set(sessionId, Date.now());
       console.log(`GMIManager (ID: ${this.managerId}): Reusing GMI instance ${gmiInstanceId} for session ${sessionId}.`);
       currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
         conversationIdInput || sessionId,
@@ -1044,6 +1047,7 @@ export class GMIManager {
 
       this.activeGMIs.set(newGmiInstanceId, gmi);
       this.gmiSessionMap.set(sessionId, newGmiInstanceId);
+      this.lastAcquiredAt.set(sessionId, Date.now());
       this.gmiUsers.set(gmi, userId);
 
       try {
@@ -1056,7 +1060,7 @@ export class GMIManager {
       } catch (error) {
         // Another user's turn opened the conversation first: this GMI must not hold the session it was built for.
         if (error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED) {
-          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.gmiSessionMap.delete(sessionId);
+          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.removeSessionBinding(sessionId);
           this.activeGMIs.delete(newGmiInstanceId);
           await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
         }
@@ -1326,6 +1330,11 @@ export class GMIManager {
     return deactivation;
   }
 
+  private removeSessionBinding(sessionId: string): void {
+    this.gmiSessionMap.delete(sessionId);
+    this.lastAcquiredAt.delete(sessionId);
+  }
+
   /** The work of {@link GMIManager.deactivateSession}, run once at a time for a session. */
   private async shutDownSessionGMI(sessionId: string): Promise<boolean> {
     const gmiInstanceId = this.gmiSessionMap.get(sessionId);
@@ -1341,13 +1350,13 @@ export class GMIManager {
         await this.shutDownGMI(gmi, gmiInstanceId, sessionId);
       } finally {
         this.activeGMIs.delete(gmiInstanceId);
-        this.gmiSessionMap.delete(sessionId);
+        this.removeSessionBinding(sessionId);
         console.log(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} (session ${sessionId}) maps removed.`);
       }
       return true;
     } else {
       console.warn(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} for session ${sessionId} was in session map but not active map. Cleaning map.`);
-      this.gmiSessionMap.delete(sessionId);
+      this.removeSessionBinding(sessionId);
       return false;
     }
   }
@@ -1441,30 +1450,16 @@ export class GMIManager {
 
       const gmi = this.activeGMIs.get(gmiInstanceId);
       if (!gmi) {
-        this.gmiSessionMap.delete(sessionId);
+        this.removeSessionBinding(sessionId);
         continue;
       }
 
       try {
-        const contextsSummary = await this.conversationManager.listContextsForSession(sessionId);
-        let lastActivityOverall = 0;
-
-        if (contextsSummary.length > 0) {
-          for (const ctxSummary of contextsSummary) {
-            if (!ctxSummary.sessionId) {
-              continue;
-            }
-            const lastActiveTimestamp = await this.conversationManager.getLastActiveTimeForConversation(ctxSummary.sessionId);
-            if (lastActiveTimestamp && lastActiveTimestamp > lastActivityOverall) {
-              lastActivityOverall = lastActiveTimestamp;
-            }
-          }
-        } else {
-          lastActivityOverall = gmi.creationTimestamp.getTime();
-        }
-        
-        if (lastActivityOverall > 0 && (now - lastActivityOverall > thresholdMs)) {
-          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastActivityOverall).toISOString()}. Deactivating.`);
+        const state = gmi.getCurrentState();
+        if (state === GMIPrimeState.PROCESSING || state === GMIPrimeState.AWAITING_TOOL_RESULT) continue;
+        const lastAcquired = this.lastAcquiredAt.get(sessionId);
+        if (lastAcquired !== undefined && now - lastAcquired > thresholdMs) {
+          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastAcquired).toISOString()}. Deactivating.`);
           await this.deactivateGMIForSession(sessionId);
           cleanedUpCount++;
         }
@@ -1506,6 +1501,7 @@ export class GMIManager {
 
     this.activeGMIs.clear();
     this.gmiSessionMap.clear();
+    this.lastAcquiredAt.clear();
     this.agencySeatSessions.clear();
     this.allPersonaDefinitions.clear();
     this.loadedToolIds.clear();

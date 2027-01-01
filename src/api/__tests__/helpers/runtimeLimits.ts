@@ -30,5 +30,5 @@ export async function startRuntime(replies: ProviderScript['replies'], config: P
     })) chunks.push(chunk);
     return chunks;
   }
-  return { model, turn };
+  return { model, turn, runtime };
 }
