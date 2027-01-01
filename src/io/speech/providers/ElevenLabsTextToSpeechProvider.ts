@@ -6,6 +6,7 @@ import type {
 } from '../types.js';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import { ElevenLabsBatchTTS } from '../../voice-pipeline/providers/ElevenLabsBatchTTS.js';
 
 /**
  * Configuration for the {@link ElevenLabsTextToSpeechProvider}.
@@ -21,6 +22,8 @@ export interface ElevenLabsTextToSpeechProviderConfig {
   apiKey: string;
   /** Pool strategy options. When omitted, the pool reads the process environment. */
   keyPool?: Pick<ApiKeyPoolConfig, 'strategy'>;
+  /** Time in milliseconds for each key attempt in `synthesize()`, including the upload. @default 60000 */
+  timeoutMs?: number;
 
   /**
    * Base URL for the ElevenLabs API. Override for proxies or self-hosted instances.
@@ -240,6 +243,7 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
 
   /** API key pool for round-robin rotation and quota failover. */
   private readonly keyPool: ApiKeyPool;
+  private readonly batch: ElevenLabsBatchTTS;
 
   /**
    * Creates a new ElevenLabsTextToSpeechProvider.
@@ -258,6 +262,13 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
   constructor(private readonly config: ElevenLabsTextToSpeechProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.keyPool = new ApiKeyPool(config.apiKey, config.keyPool ?? keyPoolStrategyFromEnv('elevenlabs'));
+    this.batch = new ElevenLabsBatchTTS({
+      apiKey: config.apiKey,
+      keyPool: this.keyPool,
+      ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
+      ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+      ...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
+    });
   }
 
   /**
@@ -314,8 +325,7 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
 
     const model = options.model ?? this.config.model ?? 'eleven_multilingual_v2';
 
-    const baseUrl = this.config.baseUrl ?? 'https://api.elevenlabs.io/v1';
-    const requestBody = JSON.stringify({
+    const body = {
       text,
       model_id: model,
       voice_settings: {
@@ -336,18 +346,10 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
             ? options.providerSpecificOptions.useSpeakerBoost
             : true,
       },
-    });
+    };
 
     const response = await this.fetchWithKeyFailover('synthesis', (key) =>
-      this.fetchImpl(`${baseUrl}/text-to-speech/${voiceId}`, {
-        method: 'POST',
-        headers: {
-          'xi-api-key': key,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-        },
-        body: requestBody,
-      })
+      this.batch.post(key, { path: `/text-to-speech/${voiceId}`, body, accept: 'audio/mpeg' })
     );
 
     const audioBuffer = Buffer.from(await response.arrayBuffer());

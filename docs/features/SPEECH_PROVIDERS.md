@@ -134,6 +134,10 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 | `bark` | Bark | — | Yes | No | local, tts _(unavailable)_ | — |
 | `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable)_ | — |
 
+#### Request time limits
+
+Set `timeoutMs` in the provider's configuration to limit each request, including the upload. Each key attempt gets the full time limit. For `synthesize()` on `openai-tts`, `elevenlabs` and `deepgram-aura` and their batch voice pipeline providers, the default is 60 seconds per request. Each chunk of a long text gets its own request.
+
 #### OpenAI speech: which provider a host gets
 
 OpenAI shuts down every model its `/v1/audio/speech` endpoint takes (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) on 6 January 2027 ([OpenAI's deprecations page](https://developers.openai.com/api/docs/deprecations)). The replacement it names, `gpt-realtime-2.1-mini`, is not served on that endpoint: it speaks only through the Realtime API. `SpeechRuntime` registers two OpenAI speech providers when `OPENAI_API_KEY` is set:
@@ -231,7 +235,9 @@ The voice factory and `SpeechRuntime` share key standing across their Deepgram p
 
 When constructing a Deepgram provider directly, pass the list as `apiKey`. Its optional `keyPool` config accepts `strategy`, or a `store` and `id` to keep the keys' standing across restarts. See [API key rotation](../KEY_ROTATION.md) for strategy precedence and rechecks.
 
-A Deepgram request takes part in its [Model Improvement Program](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program) unless it carries `mip_opt_out=true`; Deepgram keeps an opted-out request's data "only for the duration necessary to process the request". `DeepgramAuraBatchTTS` and `DeepgramAuraStreamingTTS` send it on every request when constructed with `mipOptOut: true`, and on one request or session whose `providerOptions.mip_opt_out` is `true`; both default to off, like the Deepgram speech-to-text providers. [Voice pipeline](./VOICE_PIPELINE.md) gives the details.
+A Deepgram request takes part in its [Model Improvement Program](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program) unless it carries `mip_opt_out=true`. Deepgram keeps an opted-out request's data "only for the duration necessary to process the request". Set `mipOptOut: true` on `DeepgramTextToSpeechProvider`, `DeepgramAuraBatchTTS` or `DeepgramAuraStreamingTTS` to send the flag with every request. The option defaults to off. `SpeechRuntime` builds `DeepgramTextToSpeechProvider` with it off. To opt out, construct your own provider with the option on and pass it to `runtime.registerTtsProvider()`.
+
+The batch and streaming voice pipeline providers also accept `providerOptions.mip_opt_out: true` for a single request or session. See [Voice pipeline](./VOICE_PIPELINE.md) for details.
 
 ### VAD
 

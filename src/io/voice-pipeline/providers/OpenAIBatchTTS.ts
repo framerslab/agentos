@@ -58,6 +58,12 @@ export interface OpenAIBatchTTSConfig {
   apiKey: string;
   /** Selection strategy for a comma-separated key list. */
   keyPool?: OpenAIKeyPoolOptions;
+  /** Provider id used for results and key pool events. */
+  providerId?: string;
+  /** Time in milliseconds for each key attempt, including the upload. @default 60000 */
+  timeoutMs?: number;
+  /** Transport for synthesis requests. Defaults to the global fetch. */
+  fetchImpl?: typeof fetch;
   /**
    * Model sent to `/v1/audio/speech`: `tts-1`, `tts-1-hd` or `gpt-4o-mini-tts` at OpenAI. There is no default there,
    * since OpenAI shuts all of them down on 6 January 2027. With none, the provider is built, answers its health check
@@ -82,6 +88,15 @@ export interface OpenAIBatchTTSConfig {
   healthProbe?: (apiKey: string) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
 }
 
+/** The JSON body sent to the speech endpoint. @internal */
+export interface OpenAISpeechBody {
+  model: string;
+  input: string;
+  voice: string;
+  response_format: string;
+  speed?: number;
+}
+
 /** Approximate bytes per second for MP3 at default OpenAI TTS bitrate. */
 const BYTES_PER_SEC_MP3 = 16_000;
 
@@ -92,7 +107,7 @@ const BYTES_PER_SEC_MP3 = 16_000;
  * any caller awaiting `flush()`) for the full TCP socket idle timeout.
  * Mirrors the ElevenLabs sibling — see that file for the prod incident.
  */
-const SYNTHESIZE_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
 
 /**
  * One-shot TTS provider backed by the OpenAI `/audio/speech` endpoint.
@@ -106,6 +121,8 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
   /** The model the calls send; `undefined` when the host named none for OpenAI's endpoint. */
   private readonly model: string | undefined;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl?: typeof fetch;
   /** Whether `baseUrl` is a server of the host's own, which OpenAI's shutdown does not touch. */
   private readonly hostServer: boolean;
   private readonly healthProbe: NonNullable<OpenAIBatchTTSConfig['healthProbe']>;
@@ -122,7 +139,9 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
     this.model = config.model || (this.hostServer ? 'tts-1' : undefined);
     this.now = config.now ?? (() => Date.now());
     this.baseUrl = baseUrl ?? 'https://api.openai.com/v1';
-    this.providerId = this.model ? `openai-${this.model}` : 'openai-tts';
+    this.timeoutMs = Math.ceil(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.fetchImpl = config.fetchImpl;
+    this.providerId = config.providerId ?? (this.model ? `openai-${this.model}` : 'openai-tts');
     this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);
     this.priority = config.priority ?? 90;
     this.capabilities = defaultCapabilities({
@@ -209,8 +228,8 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
     const voice = OpenAIBatchTTS.VALID_VOICES.has(rawVoice) ? rawVoice : 'nova';
     const format = config?.format ?? 'mp3';
 
-    const body: Record<string, unknown> = {
-      model: this.model,
+    const body: OpenAISpeechBody = {
+      model: this.model as string,
       input: text,
       voice,
       response_format: format,
@@ -221,26 +240,7 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
     const speed = config?.speed ?? config?.expressiveness?.speed;
     if (speed != null) body.speed = speed;
 
-    const payload = JSON.stringify(body);
-    const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
-      fetch(`${this.baseUrl}/audio/speech`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        },
-        body: payload,
-        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
-        signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
-      })
-    );
-
-    if (!res.ok) {
-      const detail = await readErrorText().catch(() => '');
-      throw new Error(`OpenAI TTS failed: ${res.status} ${detail.slice(0, 200)}`);
-    }
-
-    const audio = Buffer.from(await res.arrayBuffer());
+    const audio = await this.request(body, (status, detail) => `OpenAI TTS failed: ${status} ${detail.slice(0, 200)}`);
     const durationMs = Math.round((audio.byteLength / BYTES_PER_SEC_MP3) * 1000);
 
     return {
@@ -250,5 +250,36 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
       provider: this.providerId,
       ...(speed != null ? { appliedExpressiveness: ['speed'] } : {}),
     };
+  }
+
+  /**
+   * Sends the chosen model and voice unchanged through the key pool. Each attempt gets the full time limit.
+   * @param endpoint - The full URL. Defaults to `{baseUrl}/audio/speech`.
+   * @internal
+   */
+  async request(
+    body: OpenAISpeechBody,
+    formatError: (status: number, detail: string) => string,
+    endpoint?: string,
+  ): Promise<Buffer> {
+    const payload = JSON.stringify(body);
+    const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
+      (this.fetchImpl ?? fetch)(endpoint ?? `${this.baseUrl}/audio/speech`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: payload,
+        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
+        signal: AbortSignal.timeout(this.timeoutMs),
+      })
+    );
+
+    if (!res.ok) {
+      throw new Error(formatError(res.status, await readErrorText().catch(() => '')));
+    }
+
+    return Buffer.from(await res.arrayBuffer());
   }
 }

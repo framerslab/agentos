@@ -43,6 +43,8 @@ export interface ElevenLabsBatchTTSConfig {
   outputFormat?: string;
   /** Base URL for the ElevenLabs API. Defaults to 'https://api.elevenlabs.io/v1'. */
   baseUrl?: string;
+  /** Time in milliseconds for each key attempt, including the upload. @default 60000 */
+  timeoutMs?: number;
   /** Chain priority. Lower values are tried first. @default 80 */
   priority?: number;
   /** Optional capability overrides. */
@@ -112,7 +114,7 @@ function resolveElevenLabsOutputMeta(outputFormat?: string): {
  * (and any caller awaiting `flush()`) for the full TCP socket idle
  * timeout — observed at ~5 minutes in production 2026-05-18.
  */
-const SYNTHESIZE_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
 
 /**
  * Batch (one-shot) TTS provider using ElevenLabs' REST text-to-speech endpoint.
@@ -138,6 +140,7 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
 
   /** Base URL for all API requests. */
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
   private readonly fetchImpl?: typeof fetch;
   private readonly onKeyFailover?: (event: SpeechKeyFailoverEvent) => void;
 
@@ -157,6 +160,7 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
     this.model = config.model ?? 'eleven_multilingual_v2';
     this.outputFormat = config.outputFormat;
     this.baseUrl = config.baseUrl ?? 'https://api.elevenlabs.io/v1';
+    this.timeoutMs = Math.ceil(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     this.priority = config.priority ?? 80;
     this.fetchImpl = config.fetchImpl;
     this.onKeyFailover = config.onKeyFailover;
@@ -228,46 +232,32 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
     }
     if (speed != null) applied.push('speed');
 
-    const fetchFn = this.fetchImpl ?? fetch;
     const outputFormat =
       config?.outputFormat ??
       (typeof opts.outputFormat === 'string' ? opts.outputFormat : undefined) ??
       this.outputFormat;
     const outputMeta = resolveElevenLabsOutputMeta(outputFormat);
-    const endpoint = outputFormat
-      ? `${this.baseUrl}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`
-      : `${this.baseUrl}/text-to-speech/${voiceId}`;
-
-    const doFetch = (key: string) =>
-      fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'xi-api-key': key,
-          'Content-Type': 'application/json',
-          Accept: outputMeta.accept,
-        },
-        body: JSON.stringify({
-          text,
-          model_id: config?.model ?? this.model,
-          voice_settings: {
-            stability: (opts.stability as number) ?? 0.5,
-            similarity_boost: (opts.similarityBoost as number) ?? 0.75,
-            style: (opts.style as number) ?? 0.0,
-            use_speaker_boost: (opts.useSpeakerBoost as boolean) ?? true,
-            ...(speed != null ? { speed } : {}),
-          },
-        }),
-        signal: config?.signal
-          ? AbortSignal.any([config.signal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
-          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
-      });
+    const path = outputFormat
+      ? `/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`
+      : `/text-to-speech/${voiceId}`;
+    const body = {
+      text,
+      model_id: config?.model ?? this.model,
+      voice_settings: {
+        stability: (opts.stability as number) ?? 0.5,
+        similarity_boost: (opts.similarityBoost as number) ?? 0.75,
+        style: (opts.style as number) ?? 0.0,
+        use_speaker_boost: (opts.useSpeakerBoost as boolean) ?? true,
+        ...(speed != null ? { speed } : {}),
+      },
+    };
 
     const res = await fetchWithSpeechKeyFailover({
       provider: 'elevenlabs',
       pool: this.keyPool,
       keys: this.parsedKeys,
       signal: config?.signal,
-      send: doFetch,
+      send: (key) => this.post(key, { path, body, accept: outputMeta.accept, signal: config?.signal }),
       formatError: (status, detail) => `ElevenLabs TTS failed: ${status} ${detail.slice(0, 200)}`,
       onKeyFailover: this.onKeyFailover,
     });
@@ -282,5 +272,23 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
       provider: this.providerId,
       ...(applied.length > 0 ? { appliedExpressiveness: applied } : {}),
     };
+  }
+
+  /**
+   * Posts one JSON body with the supplied key. Either the caller or the attempt's timeout can abort it.
+   * @internal
+   */
+  post(key: string, request: { path: string; body: unknown; accept: string; signal?: AbortSignal }): Promise<Response> {
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    return (this.fetchImpl ?? fetch)(`${this.baseUrl}${request.path}`, {
+      method: 'POST',
+      headers: {
+        'xi-api-key': key,
+        'Content-Type': 'application/json',
+        Accept: request.accept,
+      },
+      body: JSON.stringify(request.body),
+      signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
+    });
   }
 }

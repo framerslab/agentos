@@ -48,8 +48,8 @@ const MAX_CHARS = 2000;
  * narration fully parallel while bounding the worst case.
  */
 const MAX_SYNTHESIZE_CONCURRENCY = 4;
-/** Per-request synthesize timeout; caps a hung upstream so the chain can fail over. */
-const SYNTHESIZE_TIMEOUT_MS = 60_000;
+/** A stalled request ends so the chain can try the next provider. */
+const DEFAULT_TIMEOUT_MS = 60_000;
 /** Approx MP3 bytes/sec at Aura's default bitrate — used only for a duration estimate. */
 const BYTES_PER_SEC_MP3 = 16_000;
 /** Aura's default linear16 (raw PCM) sample rate; bytes/sec = rate * 2 (16-bit). */
@@ -65,6 +65,8 @@ export interface DeepgramAuraBatchTTSConfig {
   voice?: string;
   /** Base URL for the Deepgram API. @default 'https://api.deepgram.com/v1' */
   baseUrl?: string;
+  /** Time in milliseconds for each key attempt, including the upload. @default 60000 */
+  timeoutMs?: number;
   /**
    * Opt every request out of Deepgram's Model Improvement Program by sending
    * `mip_opt_out=true`: Deepgram keeps an opted-out request's data only for
@@ -136,6 +138,7 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
   private readonly parsedKeys: readonly string[];
   private readonly voice: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
   private readonly mipOptOut: boolean;
   private readonly optOut: boolean;
   private readonly accountFailoverOnly: boolean;
@@ -149,6 +152,7 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.voice = config.voice ?? DEFAULT_VOICE;
     this.baseUrl = config.baseUrl ?? BASE_URL;
+    this.timeoutMs = Math.ceil(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     this.mipOptOut = config.mipOptOut === true;
     this.optOut = config.optOut === true;
     this.accountFailoverOnly = config.accountFailoverOnly === true;
@@ -210,30 +214,13 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     const format = config?.format ?? 'mp3';
     // Aura encodings: mp3, opus, linear16 (raw PCM). Map our format union.
     const encoding = format === 'mp3' ? 'mp3' : format === 'opus' ? 'opus' : 'linear16';
-    const mipOptOut = this.mipOptOut || config?.providerOptions?.mip_opt_out === true;
-    const optOut = this.optOut || config?.providerOptions?.opt_out === true;
-
-    const chunks = chunkForAura(text);
-    // Chunks synthesize concurrently: Aura latency is per-request, so a
-    // multi-chunk narration otherwise pays N sequential round-trips. The
-    // fan-out is BOUNDED (MAX_SYNTHESIZE_CONCURRENCY) so a pathologically long
-    // input can't burst dozens of simultaneous Deepgram calls through the
-    // shared key pool and trip its rate-limit failover. A shared cursor hands
-    // each worker the next chunk index and writes results in place, so the
-    // concatenation order matches the input order for the frame-based MP3.
-    const buffers: Buffer[] = new Array(chunks.length);
-    let cursor = 0;
-    const workers = Array.from(
-      { length: Math.min(MAX_SYNTHESIZE_CONCURRENCY, chunks.length) },
-      async () => {
-        for (let i = cursor++; i < chunks.length; i = cursor++) {
-          buffers[i] = await this.synthesizeOne(chunks[i], voice, encoding, mipOptOut, optOut, config?.signal);
-        }
-      },
-    );
-    await Promise.all(workers);
-
-    const audio = Buffer.concat(buffers);
+    const audio = await this.speak(text, {
+      voice: new URLSearchParams({ model: voice }).toString().slice('model='.length),
+      encoding,
+      mipOptOut: config?.providerOptions?.mip_opt_out === true,
+      optOut: config?.providerOptions?.opt_out === true,
+      signal: config?.signal,
+    });
     // Raw PCM (linear16) is uncompressed at sampleRate * 2 bytes/sec (16-bit);
     // mp3/opus are compressed, estimated at BYTES_PER_SEC_MP3.
     const bytesPerSec = format === 'pcm' ? DEFAULT_PCM_SAMPLE_RATE * 2 : BYTES_PER_SEC_MP3;
@@ -241,18 +228,55 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     return { audio, format, durationMs, provider: this.providerId };
   }
 
+  /**
+   * Splits the text with `chunkForAura`, limits simultaneous requests and joins the audio in text order.
+   * @internal
+   */
+  async speak(text: string, request: {
+    /** Encoded model value. The pipeline uses URLSearchParams and the speech runtime uses encodeURIComponent. */
+    voice: string;
+    encoding: string;
+    /** Opts this text out. The provider's own choice applies to every text. */
+    mipOptOut?: boolean;
+    /** The same rule applies to `opt_out`. */
+    optOut?: boolean;
+    signal?: AbortSignal;
+    /** Maximum simultaneous chunk requests. @default 4 */
+    concurrency?: number;
+    /** Formats a refusal. The default includes the status and the first 200 characters of the body. */
+    formatError?: (status: number, body: string) => string;
+  }): Promise<Buffer> {
+    const params = new URLSearchParams({ encoding: request.encoding });
+    if (this.mipOptOut || request.mipOptOut === true) params.set('mip_opt_out', 'true');
+    if (this.optOut || request.optOut === true) params.set('opt_out', 'true');
+    const url = `${this.baseUrl}/speak?model=${request.voice}&${params.toString()}`;
+    const concurrency = request.concurrency ?? MAX_SYNTHESIZE_CONCURRENCY;
+
+    const chunks = chunkForAura(text);
+    // The runtime sends one chunk at a time. Pipeline workers share a cursor
+    // and write each result at its input index even when replies arrive out of order.
+    const buffers: Buffer[] = new Array(chunks.length);
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(concurrency, chunks.length) },
+      async () => {
+        for (let i = cursor++; i < chunks.length; i = cursor++) {
+          buffers[i] = await this.synthesizeOne(chunks[i], url, request.signal, request.formatError);
+        }
+      },
+    );
+    await Promise.all(workers);
+
+    return Buffer.concat(buffers);
+  }
+
   private async synthesizeOne(
     text: string,
-    voice: string,
-    encoding: string,
-    mipOptOut: boolean,
-    optOut: boolean,
+    url: string,
     callerSignal?: AbortSignal,
+    formatError: (status: number, body: string) => string = (status, body) =>
+      `Deepgram Aura TTS failed: ${status} ${body.slice(0, 200)}`,
   ): Promise<Buffer> {
-    const params = new URLSearchParams({ model: voice, encoding });
-    if (mipOptOut) params.set('mip_opt_out', 'true');
-    if (optOut) params.set('opt_out', 'true');
-    const url = `${this.baseUrl}/speak?${params.toString()}`;
     const fetchFn = this.fetchImpl ?? fetch;
     const doFetch = (key: string) =>
       fetchFn(url, {
@@ -260,12 +284,10 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
         headers: { Authorization: `Token ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
         signal: callerSignal
-          ? AbortSignal.any([callerSignal, AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS)])
-          : AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
+          ? AbortSignal.any([callerSignal, AbortSignal.timeout(this.timeoutMs)])
+          : AbortSignal.timeout(this.timeoutMs),
       });
 
-    const formatError = (status: number, body: string) =>
-      `Deepgram Aura TTS failed: ${status} ${body.slice(0, 200)}`;
     const res = this.accountFailoverOnly
       ? await fetchWithSpeechKeyFailover({
           provider: 'deepgram',
