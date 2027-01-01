@@ -247,6 +247,8 @@ The store cannot tell whom `fn` writes for, so a write `fn` makes for a person w
 
 A handle reads a tombstone by hashing the person's id with each key it was given. A handle that lacks a key another process wrote a tombstone with cannot match that tombstone, so it cannot tell a forgotten person from anyone else. It does not guess: while the ledger holds the marker of a key the handle was not given, the handle refuses every write of a person's or a session's memory, returns no recalled memory and serves no page, for everyone, and `agent.applyTombstones()` on it throws `KEY_REQUIRED` and deletes nothing. Opening the agent again with the key ends that.
 
+Pass the full ledger to `guardMemoryProvider()` to apply the same rule to your own provider. While a key is missing, `observe` skips the write and `getContext` returns `null` for every named subject. Neither hook calls the provider. A reader that supplies only `isForgotten` still uses that answer alone. Calls without a subject context still reach the provider.
+
 Rotate in this order, so no process ever meets a key it does not hold:
 
 1. Give every process the new key as a previous key (`tombstoneKey: { current: old, previous: [new] }`), and restart each one. No tombstone is written with the new key yet.
