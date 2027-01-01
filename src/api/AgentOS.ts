@@ -225,6 +225,10 @@ import type {
   WorkflowQueryOptions,
   WorkflowTaskUpdate,
 } from '../orchestration/workflows/storage/IWorkflowStore';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 type StorageWriteHookContext = {
   readonly operation: 'run' | 'batch';
@@ -1660,7 +1664,7 @@ export class AgentOS implements IAgentOS {
             );
       console.error(
         'AgentOS: Critical failure during core component initialization:',
-        err.toJSON()
+        error
       );
       throw AgentOSServiceError.wrap(
         err,
@@ -1963,7 +1967,6 @@ export class AgentOS implements IAgentOS {
       if (!context) return;
       if (this.conversationManager.appendOnlyPersistence) {
         this.logger.warn('The conversation store is append-only: the stored reply keeps the text a guard replaced; the history in memory is rewritten', {
-          conversationId: conversationKey,
           reasonCode: verdict.reasonCode ?? verdict.action,
         });
       }
@@ -2652,11 +2655,7 @@ export class AgentOS implements IAgentOS {
       }
     }
     const baseStreamDebugId = orchestratorInput.sessionId || `agentos-req-${Date.now()}`;
-    this.logger.debug?.('processRequest invoked', {
-      userId: orchestratorInput.userId,
-      sessionId: orchestratorInput.sessionId,
-      personaId: orchestratorInput.selectedPersonaId,
-    });
+    this.logger.debug?.('processRequest invoked', { personaId: orchestratorInput.selectedPersonaId });
 
     // The spend meter: the request's units are reserved before anything reaches a provider. A refusal, a missing
     // operation id or a meter that cannot answer ends the request here with an error chunk and no model call.
@@ -2703,13 +2702,10 @@ export class AgentOS implements IAgentOS {
 
     let streamIdToListen: StreamId | undefined;
     // Temporary client bridge to adapt push-based StreamingManager to pull-based AsyncGenerator
-    const bridge = new AsyncStreamClientBridge(`client-processReq-${baseStreamDebugId}`);
+    const bridge = new AsyncStreamClientBridge('client-processReq');
 
     try {
-      this.logger.debug?.('Registering streaming bridge for request', {
-        userId: orchestratorInput.userId,
-        sessionId: orchestratorInput.sessionId,
-      });
+      this.logger.debug?.('Registering streaming bridge for request');
 
       // The orchestrator creates/manages the actual stream and starts pushing chunks to StreamingManager.
       // We get the streamId it uses so our bridge can listen to it.
@@ -2768,7 +2764,6 @@ export class AgentOS implements IAgentOS {
         } catch (error) {
           this.logger.error('Failed to start workflow from request payload', {
             workflowDefinitionId: wfRequest.definitionId,
-            conversationId: wfRequest.conversationId ?? orchestratorInput.conversationId,
             ...listedErrorFields(error),
           });
         }
@@ -2873,12 +2868,13 @@ export class AgentOS implements IAgentOS {
       const serviceError = AgentOSServiceError.wrap(
         error,
         GMIErrorCode.GMI_PROCESSING_ERROR, // Default code for facade-level processing errors
-        `Error during AgentOS.processRequest for user '${orchestratorInput.userId}'`,
+        'Could not process the request',
         'AgentOS.processRequest'
       );
       this.logger.error('processRequest failed', {
-        error: serviceError,
         streamId: streamIdToListen,
+        code: serviceError.code,
+        error: error instanceof Error ? error.message : String(error),
       });
 
       const errorChunk: AgentOSErrorChunk = {
@@ -3142,7 +3138,7 @@ export class AgentOS implements IAgentOS {
         'AgentOS.handleToolResults'
       );
       if (!refused) {
-        console.error(`${serviceError.name}: ${serviceError.message}`, serviceError.toJSON());
+        console.error('AgentOS.handleToolResults failed:', error);
       }
 
       const errorChunk: AgentOSErrorChunk = {
@@ -3253,7 +3249,7 @@ export class AgentOS implements IAgentOS {
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {
     this.ensureInitialized();
     console.log(
-      `AgentOS.listAvailablePersonas: Request for UserID: '${userId || 'anonymous/system'}'.`
+      `AgentOS.listAvailablePersonas: request received.`
     );
     try {
       return await this.gmiManager.listAvailablePersonas(userId);
@@ -3286,7 +3282,7 @@ export class AgentOS implements IAgentOS {
   ): Promise<ConversationContext | null> {
     this.ensureInitialized();
     console.log(
-      `AgentOS.getConversationHistory: Request for ConversationID '${conversationId}', UserID '${userId}'.`
+      `AgentOS.getConversationHistory: request received.`
     );
 
     try {
@@ -3300,7 +3296,7 @@ export class AgentOS implements IAgentOS {
           return context;
         } else {
           console.warn(
-            `AgentOS.getConversationHistory: User '${userId}' attempted to access conversation '${conversationId}' belonging to another user ('${owner}').`
+            `AgentOS.getConversationHistory: a user asked for a conversation that belongs to another user; it was refused.`
           );
           // Consider throwing PERMISSION_DENIED for explicit denial.
           return null;
@@ -3350,9 +3346,7 @@ export class AgentOS implements IAgentOS {
     let registeredBridge = false;
     let releaseContinuation: (() => void) | undefined;
     let producerCompletion: Promise<void> | undefined;
-    const bridge = new AsyncStreamClientBridge(
-      `client-resumeToolReq-${pendingRequest.conversationId}-${Date.now()}`
-    );
+    const bridge = new AsyncStreamClientBridge('client-resumeToolReq');
 
     try {
       // the required guards, before the resumed turn starts: a missing guard means no model call
@@ -3443,7 +3437,7 @@ export class AgentOS implements IAgentOS {
         'AgentOS.resumeExternalToolRequest'
       );
       if (!refused) {
-        console.error(`${serviceError.name}: ${serviceError.message}`, serviceError.toJSON());
+        console.error('AgentOS.resumeExternalToolRequest failed:', error);
       }
 
       const errorChunk: AgentOSErrorChunk = {
@@ -3508,7 +3502,7 @@ export class AgentOS implements IAgentOS {
     // E.g., await this.authService.validateUserExists(userId);
 
     console.log(
-      `AgentOS.receiveFeedback: UserID '${userId}', SessionID '${sessionId}', PersonaID '${personaId}'. Feedback metadata:`,
+      `AgentOS.receiveFeedback: feedback received for persona '${personaId}':`,
       { fields: Object.keys(feedbackPayload), textLength: feedbackPayload.text?.length ?? 0 }
     );
 
@@ -3516,7 +3510,7 @@ export class AgentOS implements IAgentOS {
       // Delegate feedback processing, typically to GMIManager or directly to the relevant GMI.
       await this.gmiManager.processUserFeedback(userId, sessionId, personaId, feedbackPayload);
       console.info(
-        `AgentOS.receiveFeedback: Feedback processed successfully for UserID '${userId}', PersonaID '${personaId}'.`
+        `AgentOS.receiveFeedback: feedback processed for persona '${personaId}'.`
       );
     } catch (error: unknown) {
       throw AgentOSServiceError.wrap(
@@ -3611,7 +3605,7 @@ export class AgentOS implements IAgentOS {
         'Error during AgentOS service shutdown sequence',
         'AgentOS.shutdown'
       );
-      console.error(`${serviceError.name}: ${serviceError.message}`, serviceError.toJSON());
+      console.error(`${serviceError.name}: ${serviceError.message}`, error);
       throw serviceError; // Re-throw to indicate shutdown was problematic.
     } finally {
       this.runningContinuations.clear();

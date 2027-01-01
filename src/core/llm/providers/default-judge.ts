@@ -9,6 +9,10 @@
 import { isEffortLevel, type EffortLevel } from './model-effort.js';
 import { OPENAI_DEFAULT_TEXT_MODEL } from './implementations/openaiModelFamilies.js';
 import { providersWhere } from './provider-rows.js';
+import { createContentSafeConsole } from '../../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('model');
 
 export interface JudgeSelection {
   /**

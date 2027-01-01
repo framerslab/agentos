@@ -2,6 +2,10 @@
 
 import { EventEmitter } from 'events';
 import { VADResult } from './AdaptiveVAD'; // VADResult from AdaptiveVAD.ts
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /**
  * @fileoverview Intelligent silence detection for continuous listening scenarios.

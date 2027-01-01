@@ -29,6 +29,10 @@ import { v4 as uuidv4 } from 'uuid';
 import type { ImportOptions, ImportResult } from './facade/types.js';
 import type { Brain } from '../retrieval/store/Brain.js';
 import { MarkdownImporter, withLfLineBreaks, type HeldTrace } from './MarkdownImporter.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 // ---------------------------------------------------------------------------
 // Regex constants
@@ -458,7 +462,7 @@ export class ObsidianImporter extends MarkdownImporter {
         return;
       }
       console.warn(
-        `[ObsidianImporter] full-text index rebuild after an import failed for brain ${this.brain.brainId}: ${message}`,
+        `[ObsidianImporter] full-text index rebuild after an import failed: ${message}`,
       );
     }
   }

@@ -10,7 +10,11 @@ import type { ContentSafeLogEvent } from '../contentSafeTelemetry.js';
 /** All diagnostic inputs are disposable negative controls. */
 const PRIVATE = 'spoken private words person@example.invalid 203.0.113.7 sk_private_key';
 beforeEach(() => { vi.resetModules(); });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(async () => {
+  vi.restoreAllMocks();
+  // The logger a test hands over belongs to the process, past the modules it reloads.
+  (await import('../loggerFactory.js')).resetLoggerFactory();
+});
 
 it.each(['debug', 'info', 'warn', 'error'] as const)('filters below %s before the sink and never falls through', async (minimum) => {
   const api = await import('../contentSafeTelemetry.js');

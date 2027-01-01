@@ -30,6 +30,10 @@ import type {
   ToolExecutionContext,
   JSONSchemaObject,
 } from '../../core/tools/ITool.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('emergent');
 
 // ============================================================================
 // INTERNAL TYPES
@@ -151,6 +155,11 @@ export class ComposableToolBuilder {
   /** The tool a step names, as the gate resolves it now; undefined without a gate. */
   resolve(stepTool: string): ITool | undefined {
     return this.gate?.resolve(stepTool);
+  }
+
+  /** Whether requests share the name of a step, each with a tool of its own. */
+  sharedByRequests(stepTool: string): boolean {
+    return this.gate?.sharedByRequests?.(stepTool) ?? false;
   }
 
   /** Check the entire pipeline before a caller commits to its first step. */

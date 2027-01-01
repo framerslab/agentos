@@ -33,6 +33,10 @@ import type {
 import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { describeRefusedName, resolveInsideFolder } from '../../../core/utils/pathName.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('rag');
 
 /**
  * Configuration for HnswlibVectorStore
@@ -261,11 +265,9 @@ export class HnswlibVectorStore implements IVectorStore {
         if (!name || !fileBase) continue;
         const ownFileBase = this.fileBaseOrNull(name);
         if (fileBase !== ownFileBase) {
-          const own = ownFileBase === null ? 'none, as the name cannot be encoded' : describeRefusedName(ownFileBase);
           console.warn(
-            `[HnswlibVectorStore:${this.providerId}] Skipped collection ${describeRefusedName(name)} in ` +
-              `${this.persistManifestPath}: its fileBase ${describeRefusedName(fileBase)} is not the name the ` +
-              `store gives its files (${own})`,
+            `[HnswlibVectorStore:${this.providerId}] Skipped a collection in ${this.persistManifestPath}: its fileBase ` +
+              `is not the name the store gives its files${ownFileBase === null ? ', and its name cannot be encoded' : ''}`,
           );
           continue;
         }
@@ -327,7 +329,7 @@ export class HnswlibVectorStore implements IVectorStore {
     const metaPath = resolveInsideFolder(this.persistDirectory, [`${entry.fileBase}.meta.json`]);
     if (indexPath === null || metaPath === null) {
       console.warn(
-        `[HnswlibVectorStore:${this.providerId}] Refused the files of collection ${describeRefusedName(entry.name)}: ` +
+        `[HnswlibVectorStore:${this.providerId}] Refused the files of a collection: ` +
           `they would lie outside ${this.persistDirectory}`,
       );
       throw new GMIError(
@@ -499,7 +501,7 @@ export class HnswlibVectorStore implements IVectorStore {
       return collection;
     } catch (error) {
       console.warn(
-        `[HnswlibVectorStore:${this.providerId}] Failed to load persisted collection '${collectionName}':`,
+        `[HnswlibVectorStore:${this.providerId}] Failed to load a persisted collection:`,
         error,
       );
       return null;

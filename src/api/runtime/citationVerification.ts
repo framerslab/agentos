@@ -7,6 +7,10 @@
 import { CitationVerifier } from '../../cognition/rag/citation/CitationVerifier.js';
 import type { VerifiedResponse } from '../../cognition/rag/citation/types.js';
 import type { VerifyCitationsConfig } from '../types.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /**
  * Run citation verification on a freshly-generated response. Retrieves

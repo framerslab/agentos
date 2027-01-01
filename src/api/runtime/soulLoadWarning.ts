@@ -10,6 +10,10 @@
  */
 import { soulLog } from '../../cognition/substrate/personas/soulLog.js';
 import { listedErrorFields } from '../../core/logging/events.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('personas');
 
 /** The failures logged in the running scope, as `source + NUL + message`; null outside a scope. */
 let warnedInScope: Set<string> | null = null;

@@ -13,6 +13,10 @@ import { MessageRole } from '../../../core/conversation/ConversationMessage';
 import { GMIInteractionType, type GMITurnInput } from '../../../cognition/substrate/IGMI';
 import { turnContentText } from '../../../cognition/substrate/turnContent';
 import type { TurnScopes } from '../../../cognition/learning/types';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 type LongTermMemoryRetrievalState = {
   lastReviewedUserTurn: number;

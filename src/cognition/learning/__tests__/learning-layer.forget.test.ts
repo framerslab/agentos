@@ -295,8 +295,7 @@ describe('forgetUser', () => {
     expect(await store.chainRows(chainKeyOf(KEY))).toEqual([]);
   });
 
-  it("with a namespace, counts the user's plain-form traces it leaves in one listed line and no console line", async () => {
-    const warn = quiet();
+  it("with a namespace, counts the user's plain-form traces it leaves in one listed line alone", async () => {
     const logged: Array<Record<string, unknown>> = [];
     setLogger(pino({ level: 'debug', base: undefined }, { write: (line: string) => void logged.push(JSON.parse(line)) }));
     onTestFinished(() => resetLoggerFactory());
@@ -308,7 +307,7 @@ describe('forgetUser', () => {
     const report = await layer.forgetUser('42', { namespace: 'A' });
 
     expect(report.plainFormLeft).toBe(1);
-    expect(warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('refileScope'))).toEqual([]);
+    expect(logged.filter((line) => String(line.event).includes('refileScope'))).toEqual([]);
     expect(logged.filter((line) => line.event === 'memory.deletion_step_skipped')).toEqual([
       expect.objectContaining({ step: 'store', code: 'PLAIN_FORM_LEFT', count: 1 }),
     ]);

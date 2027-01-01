@@ -70,6 +70,10 @@ import { SttConnectionMeter } from './SttConnectionMeter.js';
 import { SttConnectionAuthorizationError } from '../SttConnectionAuthorizationError.js';
 import { RollingSTTSession } from './RollingSTTSession.js';
 import { lineSpeaker } from '../transcriptSpeakers.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /**
  * Shape of the injected health probe used for deterministic tests.

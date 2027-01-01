@@ -86,6 +86,10 @@ import { copyKey } from '../graph/knowledge/memoryCopies.js';
 import { memoryLog } from '../../log.js';
 import { parseConversationScopeKey } from './conversationScopeKey.js';
 import { MIND_FILER, filedByMindCondition } from './mindFiled.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 // ---------------------------------------------------------------------------
 // Embedding guard (CR4)
@@ -7196,11 +7200,8 @@ export class MemoryStore {
       this.coordinationTarget,
     );
     if (!evicted) {
-      const location = trace
-        ? collectionName(this.config.collectionPrefix, trace.scope, trace.scopeId)
-        : 'an unresolved collection';
       console.warn(
-        `[MemoryStore] vector eviction incomplete for trace ${traceId} in ${location}; ` +
+        `[MemoryStore] vector eviction incomplete for trace ${traceId}${trace ? '' : ', whose collection is not known'}; ` +
           'the soft-deleted document may persist in a shared index until softDelete is retried',
       );
     }

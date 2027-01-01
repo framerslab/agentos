@@ -40,6 +40,10 @@ import { checkValue, type SchemaCheck } from '../../../core/utils/schemaChecks';
 import { targetSchemaChecks } from './targetSchemaChecks';
 import { parseReplyJson } from './replyJson';
 import { StatisticalUtilityAI } from './StatisticalUtilityAI';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('utility_ai');
 
 /**
  * A number in a reply: a number, or a string that holds one (`"0.8"`); `NaN` for anything else, `null`, a boolean,

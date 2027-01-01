@@ -87,6 +87,10 @@ import {
   type KnownForgeTraceStage,
 } from './ForgeTrace.js';
 import { selfChangeRefusal } from '../learning/toolContext.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('emergent');
 
 // ============================================================================
 // SELF-IMPROVEMENT TOOL DEPENDENCIES
@@ -2755,11 +2759,12 @@ export class EmergentCapabilityEngine {
 
         // A step that can no longer be chained (its tool was removed or
         // replaced, or the chain reaches itself) suspends the composition
-        // until a fitting tool is registered.
-        const refused = (result.details as { code?: string } | undefined)?.code;
+        // until a fitting tool is registered. Under a name that requests share, this turn alone found none.
+        const { code: refused, tool: step } = (result.details ?? {}) as { code?: string; tool?: string };
         const suspendFor = !result.success && refused ? RUN_REFUSAL_REASONS[refused] : undefined;
         if (suspendFor) {
-          const suspended = await this.suspendAsLibrary(tool.id, suspendFor);
+          const shared = step !== undefined && this.composableBuilder.sharedByRequests(step);
+          const suspended = !shared && await this.suspendAsLibrary(tool.id, suspendFor);
           const implementation = this.registry.get(tool.id)?.implementation ?? tool.implementation;
           if (suspended && (refused === 'step_replaced' || this.refusalFor(implementation, tool.name) === null)) {
             // The step's tool changed hands between its check and its run (the

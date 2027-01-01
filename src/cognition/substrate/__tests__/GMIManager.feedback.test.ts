@@ -92,10 +92,10 @@ describe('GMIManager.processUserFeedback', () => {
         text: sentinel, correctedContent: sentinel,
       });
       expect(log).toHaveBeenCalledWith(
-        expect.stringContaining('User: user-1, Session: session-1'),
+        expect.stringContaining('Received feedback for persona feedback-persona'),
         { fields: ['text', 'correctedContent'], textLength: sentinel.length },
       );
-      expect(JSON.stringify(log.mock.calls)).not.toContain(sentinel);
+      for (const private_ of [sentinel, 'user-1', 'session-1']) expect(JSON.stringify(log.mock.calls)).not.toContain(private_);
     } finally {
       log.mockRestore();
     }

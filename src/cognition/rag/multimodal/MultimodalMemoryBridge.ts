@@ -65,6 +65,10 @@ import type { MultimodalIndexer } from './MultimodalIndexer.js';
 import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager.js';
 import type { PADState } from '../../memory/core/config.js';
 import type { MemoryTrace, MemoryType } from '../../memory/core/types.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('rag');
 
 const execFile = promisify(execFileCb);
 

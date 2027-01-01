@@ -20,6 +20,10 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sha256 as crossSha256, uuid } from '../../core/util/crossPlatformCrypto.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 const _isNode = typeof process !== 'undefined' && !!process.versions?.node;
 

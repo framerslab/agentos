@@ -69,6 +69,10 @@ import { uuidv4 } from '../../../core/utils/uuid.js';
 import { getNaturalStopWords } from '../../nlp/filters/StopWordFilter.js';
 import type { HnswIndexSidecar } from '../vector-search/HnswIndexSidecar.js';
 import { SqlHnswIndexStorage } from '../vector-search/SqlHnswIndexStorage.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('rag');
 
 // ============================================================================
 // Configuration Types
@@ -452,7 +456,7 @@ export class SqlVectorStore implements IVectorStore {
       [collectionName, dimension, metric, now, now]
     );
 
-    console.log(`SqlVectorStore (ID: ${this.providerId}): Collection '${collectionName}' created (dim=${dimension}, metric=${metric}).`);
+    console.log(`SqlVectorStore (ID: ${this.providerId}): Collection created (dim=${dimension}, metric=${metric}).`);
   }
 
   /**
@@ -502,7 +506,7 @@ export class SqlVectorStore implements IVectorStore {
       this.sidecars.delete(collectionName);
     }
 
-    console.log(`SqlVectorStore (ID: ${this.providerId}): Collection '${collectionName}' deleted.`);
+    console.log(`SqlVectorStore (ID: ${this.providerId}): Collection deleted.`);
   }
 
   /**
@@ -1181,7 +1185,7 @@ export class SqlVectorStore implements IVectorStore {
         [collectionName]
       );
       deletedCount = result.changes;
-      console.warn(`SqlVectorStore (ID: ${this.providerId}): All ${deletedCount} documents deleted from '${collectionName}'.`);
+      console.warn(`SqlVectorStore (ID: ${this.providerId}): All ${deletedCount} documents deleted from a collection.`);
     } else if (ids && ids.length > 0) {
       // Delete specific IDs
       deletedIds = [...ids];

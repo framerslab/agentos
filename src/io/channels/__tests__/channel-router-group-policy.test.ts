@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
 import { describe, it, expect, vi } from 'vitest';
 import { ChannelRouter } from '../ChannelRouter.js';
+import type { IChannelAdapter } from '../IChannelAdapter.js';
 import type { ChannelMessage, ChannelPlatform } from '../types.js';
 
 const PLATFORM = 'telegram' as ChannelPlatform;
@@ -45,7 +45,7 @@ function makeRouter() {
 }
 
 describe('ChannelRouter group policy enforcement', () => {
-  it.each(['plivo', 'whatsapp', 'signal'] as const)('hashes %s conversation IDs in handler errors', async (platform) => {
+  it.each(['plivo', 'whatsapp', 'signal'] as const)('names no %s conversation in handler errors', async (platform) => {
     const phone = '+15555550123';
     const router = new ChannelRouter();
     router.addBinding({
@@ -59,12 +59,38 @@ describe('ChannelRouter group policy enforcement', () => {
       await router.routeInboundMessage(groupMessage({
         platform, conversationId: phone, conversationType: 'direct', sender: { id: phone },
       }));
-      const digest = createHash('sha256').update(phone).digest('hex').slice(0, 8);
       expect(error).toHaveBeenCalledExactlyOnceWith(
-        `[ChannelRouter] Handler error for ${platform}:${digest}:`,
+        `[ChannelRouter] Handler error for ${platform}:`,
         { name: 'TypeError', message: 'Handler failed' },
       );
       expect(JSON.stringify(error.mock.calls)).not.toContain(phone);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it('goes on with a broadcast past a channel that fails, and names its binding and no number', async () => {
+    const router = new ChannelRouter();
+    const fail: Record<string, unknown> = {
+      signal: new Error('No route to +1 (415) 555.1212.'), sms: Object.create(null), whatsapp: undefined,
+    };
+    for (const platform of ['signal', 'sms', 'whatsapp'] as const) {
+      router.addBinding({
+        bindingId: `b-${platform}`, seedId: 'seed-1', ownerUserId: 'owner-1', platform, channelId: '+14155551212',
+        conversationType: 'direct', isActive: true, autoBroadcast: true,
+      });
+      router.registerAdapter({
+        platform, on: () => () => {},
+        sendMessage: async () => { if (fail[platform]) throw fail[platform]; return { messageId: 'm1' }; },
+      } as unknown as IChannelAdapter);
+    }
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await router.broadcast('seed-1', { blocks: [{ type: 'text', text: 'Open.' }] })).toEqual([{ messageId: 'm1' }]);
+      expect(error.mock.calls).toEqual([
+        ['[ChannelRouter] Broadcast failed platform=signal binding=b-signal: No route to [address, number or id].'],
+        ['[ChannelRouter] Broadcast failed platform=sms binding=b-sms: the channel gave no message'],
+      ]);
     } finally {
       error.mockRestore();
     }

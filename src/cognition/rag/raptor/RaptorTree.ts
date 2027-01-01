@@ -28,6 +28,10 @@
 
 import type { IEmbeddingManager } from '../IEmbeddingManager.js';
 import type { IVectorStore, QueryResult, RetrievedVectorDocument, VectorDocument } from '../IVectorStore.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('rag');
 
 // ── Types ─────────────────────────────────────────────────────────────────
 

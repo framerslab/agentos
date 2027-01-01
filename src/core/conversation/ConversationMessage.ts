@@ -14,6 +14,10 @@ import { ToolCallRequest as GMIToolCallRequest } from '../../cognition/substrate
 import { SentimentResult } from '../../cognition/nlp/ai_utilities/IUtilityAI';
 import type { ThinkingBlock } from '../llm/providers/IProvider';
 import { uuidv4 } from '../utils/uuid.js';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('conversation');
 
 /**
  * Represents the role of the entity that produced the message.

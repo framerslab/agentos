@@ -361,7 +361,6 @@ export class AgentOSTurnPlanner implements ITurnPlanner {
         toolSelectionMode = 'all';
         this.logger?.warn?.('Turn planner discovery failed; continuing with fail-open policy', {
           plannerId: this.plannerId,
-          userId: input.userId,
           organizationId: input.organizationId,
           message,
           attempts: discoveryAttempts,

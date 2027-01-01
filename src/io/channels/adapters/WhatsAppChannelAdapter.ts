@@ -60,6 +60,10 @@ import type {
 } from '../types.js';
 import { headerValue, signedByMeta, signedByTwilio, type WebhookRequest } from '../webhookSignatures.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // WhatsApp Auth Params
@@ -359,7 +363,7 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
         accountName: account.friendlyName,
       };
       console.log(
-        `[WhatsApp] Connected via Twilio (${account.friendlyName}, ${this.phoneNumber})`,
+        `[WhatsApp] Connected via Twilio (${account.friendlyName})`,
       );
     } catch (err) {
       // Credentials might still be valid for messaging even if account fetch fails
@@ -368,7 +372,7 @@ export class WhatsAppChannelAdapter extends BaseChannelAdapter<WhatsAppAuthParam
         accountSid,
         phoneNumber: this.phoneNumber,
       };
-      console.log(`[WhatsApp] Connected via Twilio (${this.phoneNumber})`);
+      console.log('[WhatsApp] Connected via Twilio');
     }
   }
 

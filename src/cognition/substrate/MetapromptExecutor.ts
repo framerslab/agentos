@@ -30,6 +30,11 @@ import {
 import type { IPersonaDefinition, MetaPromptDefinition } from './personas/IPersonaDefinition';
 import { GMIEventType, SentimentHistoryState, GMIEvent } from './GMIEvent.js';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+import { gmiIdForLine } from '../../core/logging/gmiIdForLine.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('gmi');
 
 /**
  * Configuration for the MetapromptExecutor, providing all required dependencies
@@ -460,7 +465,7 @@ export class MetapromptExecutor {
     const settled = this.queueTail
       .then(unit)
       .catch((error: unknown) => {
-        console.error(`GMI (ID: ${this.config.getGmiId()}): ${label} failed:`, error);
+        console.error(`GMI (ID: ${gmiIdForLine(this.config.getGmiId())}): ${label} failed:`, error);
         this.config.addTraceEntry('ERROR', `${label} failed`, {
           error: error instanceof Error ? error.message : String(error),
         });
@@ -584,7 +589,7 @@ export class MetapromptExecutor {
     this.invalidTriggerWarnings.add(metaPrompt.id);
 
     const message = `Metaprompt '${metaPrompt.id}' will not run: ${reason}.`;
-    console.warn(`GMI (ID: ${this.config.getGmiId()}): ${message}`);
+    console.warn(`GMI (ID: ${gmiIdForLine(this.config.getGmiId())}): ${message}`);
     this.config.addTraceEntry('WARNING', message, {
       metapromptId: metaPrompt.id,
       trigger: metaPrompt.trigger,
@@ -625,7 +630,7 @@ export class MetapromptExecutor {
           // budget's refusal, whose default calls nothing.
           const reason: unknown = result.reason;
           const described = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
-          console.warn(`GMI (ID: ${this.config.getGmiId()}): metaprompt '${metaPrompts[idx].id}' failed: ${described}`);
+          console.warn(`GMI (ID: ${gmiIdForLine(this.config.getGmiId())}): metaprompt '${metaPrompts[idx].id}' failed: ${described}`);
           this.config.addTraceEntry(
             'ERROR',
             `Metaprompt '${metaPrompts[idx].id}' failed: ${result.reason}`,
@@ -1300,7 +1305,7 @@ export class MetapromptExecutor {
         `Self-reflection failed: ${gmiError.message}`,
         gmiError.toPlainObject(),
       );
-      console.error(`GMI (ID: ${this.config.getGmiId()}) self-reflection error:`, gmiError);
+      console.error(`GMI (ID: ${gmiIdForLine(this.config.getGmiId())}) self-reflection error:`, gmiError);
     } finally {
       this.config.addTraceEntry(
         'SELF_REFLECTION_COMPLETE',

@@ -42,6 +42,11 @@ import type {
   MessageContentBlock,
 } from '../types.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
+import { withoutPeople } from '../withoutPeople.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // Signal Auth Params
@@ -328,8 +333,7 @@ export class SignalChannelAdapter extends BaseChannelAdapter<SignalAuthParams> {
 
       if (output && !output.includes(this.phoneNumber!)) {
         console.warn(
-          `[Signal] Phone number ${this.phoneNumber} may not be registered. ` +
-            'Attempting to proceed anyway.',
+          '[Signal] The phone number may not be registered. Attempting to proceed anyway.',
         );
       }
     } catch {
@@ -377,13 +381,14 @@ export class SignalChannelAdapter extends BaseChannelAdapter<SignalAuthParams> {
       });
 
       if (stderr) {
-        console.warn(`[Signal] stderr: ${stderr}`);
+        console.warn(`[Signal] stderr: ${withoutPeople(stderr)}`);
       }
 
       return stdout;
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new Error(`signal-cli command failed: ${message}`);
+      // Node's own message is the whole command line: the words sent and the number they go to.
+      const { code, killed, stderr } = err as { code?: number | string; killed?: boolean; stderr?: string };
+      throw new Error(`signal-cli command failed (${killed ? 'timed out' : code ?? 'not run'})${stderr?.trim() ? `: ${withoutPeople(stderr.trim())}` : ''}`);
     }
   }
 
@@ -633,10 +638,7 @@ export class SignalChannelAdapter extends BaseChannelAdapter<SignalAuthParams> {
           // Local file path — usable by signal-cli
           paths.push(url);
         } else if (url) {
-          console.warn(
-            `[Signal] Skipping remote URL attachment "${url}". ` +
-              'Signal requires local file paths. Download the file first.',
-          );
+          console.warn('[Signal] Skipping a remote attachment. Signal requires local file paths. Download the file first.');
         }
       }
     }

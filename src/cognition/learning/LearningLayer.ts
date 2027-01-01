@@ -80,6 +80,10 @@ import {
   type ResolvedLearning,
 } from './types.js';
 import { sessionChainKey, userChainKey, WriteChains } from './writeChains.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('learning');
 
 const IN_PROCESS = 'in process: the ledger and the state it records end with the process';
 
@@ -1317,7 +1321,7 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
       await undoMemoryWrite(facade, left.change, left.before);
     } catch (error) {
       console.warn(
-        `[agentos] learning: a crash's pending memory write is rejected, and what it wrote in brain ${change.brainId} was not taken back (${messageOf(error)}).`,
+        `[agentos] learning: a crash's pending memory write is rejected, and what it wrote in its Brain was not taken back (${messageOf(error)}).`,
       );
     }
   }

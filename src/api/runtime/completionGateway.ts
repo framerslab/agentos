@@ -46,6 +46,10 @@ import {
 import type { HostLLMPolicy } from './hostPolicy.js';
 import { buildResponseFormatForProvider, responseFormatCarriesSchema } from './responseFormatForProvider.js';
 import { buildSchemaInstructionText } from './structuredReply.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /** What a turn asks the gateway for. Unset fields take the gateway's defaults. */
 export interface CompletionRoute {

@@ -47,6 +47,10 @@ import type { IPromptEngineUtilityAI } from '../llm/IPromptEngine.js';
 
 // Utility for error handling
 import { GMIError, GMIErrorCode } from '../utils/errors.js';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('config');
 
 /**
  * Environment-based configuration interface.

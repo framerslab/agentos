@@ -75,6 +75,10 @@ import { SceneDetector } from '../../vision/SceneDetector.js';
 import type { VisionPipeline } from '../../vision/VisionPipeline.js';
 import type { Frame, SceneBoundary } from '../../vision/types.js';
 import type { SpeechToTextProvider } from '../../speech/types.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 const execFile = promisify(execFileCb);
 

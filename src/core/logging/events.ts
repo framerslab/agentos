@@ -56,7 +56,7 @@ export const AGENTOS_CONTEXT = { component: 'word', extension: 'word', requestId
  */
 export const AGENTOS_EVENTS = {
   'logging.level_unknown': {},
-  'agentos.untyped': { sourceLevel: { enum: ['debug', 'info', 'warn', 'error', 'fatal'] } },
+  'agentos.untyped': { sourceLevel: { enum: ['debug', 'info', 'warn', 'error', 'fatal'] }, type: 'word', code: 'word' },
   'console_line': { method: { enum: ['debug', 'info', 'log', 'warn', 'error', 'trace', 'dir', 'table', 'assert', 'count', 'countReset', 'time', 'timeEnd', 'timeLog', 'group', 'groupCollapsed', 'groupEnd', 'clear', 'dirxml', 'profile', 'profileEnd', 'timeStamp'] }, type: 'word', code: 'word' },
   'process.uncaught': { type: 'word', code: 'word' },
   'process.shutdown': { signal: { enum: ['SIGTERM', 'SIGINT'] } },

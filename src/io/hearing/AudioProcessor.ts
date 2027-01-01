@@ -10,6 +10,10 @@ import { EventEmitter } from 'events';
 import { EnvironmentalCalibrator, NoiseProfile, CalibrationConfig } from './EnvironmentalCalibrator';
 // AdaptiveVAD is the logic-based one we created
 import { AdaptiveVAD, VADResult, AdaptiveVADConfig as LogicVADConfig, VADEmitterEvents } from './AdaptiveVAD';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /**
  * Configuration for the Web Audio API based AudioProcessor.

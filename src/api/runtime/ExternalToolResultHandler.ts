@@ -58,6 +58,10 @@ import {
   runWithSpanContext,
 } from '../../safety/evaluation/observability/otel';
 import { ORGANIZATION_ID_METADATA_KEY } from '../../core/conversation/LongTermMemoryPolicy';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /**
  * Internal state for managing an active stream of GMI interaction.
@@ -248,6 +252,9 @@ function toolResultMessage(
     },
   };
 }
+
+/** What the log says of it. The error names the conversation to the caller alone. */
+const STALE_RESUME_LINE = 'AgentOSOrchestrator: refused a resume: its conversation no longer holds the pause.';
 
 /** The message of the error that refuses a resume of `pendingRequest`. */
 function staleResumeMessage(pendingRequest: AgentOSPendingExternalToolRequest): string {
@@ -1018,7 +1025,7 @@ export class ExternalToolResultHandler {
         const message =
           `The GMI the turn of conversation '${conversationId}' paused on was shut down, and the conversation holds no ` +
           'history of the paused turn to continue it on another GMI, so the results do not continue it.';
-        console.warn(`AgentOSOrchestrator: ${message}`);
+        console.warn('AgentOSOrchestrator: refused results of a paused turn: its GMI was shut down and its conversation holds no history.');
         throw new GMIError(message, GMIErrorCode.INVALID_STATE, { conversationId, gmiInstanceId: gmi.getGMIId() });
       }
       const acquired = await this.dependencies.gmiManager.getOrCreateGMIForSession(
@@ -1041,7 +1048,7 @@ export class ExternalToolResultHandler {
         const message =
           `The session's GMI for persona '${streamContext.personaId}' is shut down too, so the results do not ` +
           `continue the paused turn of conversation '${conversationId}'.`;
-        console.warn(`AgentOSOrchestrator: ${message}`);
+        console.warn("AgentOSOrchestrator: refused results of a paused turn: the session's GMI is shut down too.");
         throw new GMIError(message, GMIErrorCode.INVALID_STATE, { conversationId, gmiInstanceId: gmi.getGMIId() });
       }
       streamContext.gmi = gmi;
@@ -1085,7 +1092,7 @@ export class ExternalToolResultHandler {
       // and setting another one would erase the other conversation's: the continuation reads it, as every turn of the
       // session does
       console.warn(
-        `AgentOSOrchestrator: GMI ${gmi.getGMIId()} continues the paused turn of conversation '${conversationId}' on ` +
+        `AgentOSOrchestrator: GMI ${gmi.getGMIId()} continues the paused turn of a conversation on ` +
           'its own history, which also holds a turn of another conversation of the session: ' +
           (history.length === 0 ? 'the conversation holds no history to set in its place.' : 'the GMI takes no history.'),
       );
@@ -1135,7 +1142,7 @@ export class ExternalToolResultHandler {
       const stored = storedHistoryOf(streamContext.conversationContext);
       if (!recordsTurnInput(stored[stored.length - 1], turnMessages[0])) {
         console.warn(
-          `AgentOSOrchestrator: the conversation '${conversationId}' does not end with the input of the turn that ` +
+          `AgentOSOrchestrator: a conversation does not end with the input of the turn that ` +
             `paused on GMI ${gmi.getGMIId()}, whose history also holds a turn of another conversation, so a ` +
             "continuation that sets the paused turn on a GMI starts from the conversation's stored history.",
         );
@@ -1144,7 +1151,7 @@ export class ExternalToolResultHandler {
       return withPauseCalls([...stored.slice(0, -1), ...turnMessages], pauseCalls);
     } catch (error: any) {
       console.warn(
-        `AgentOSOrchestrator: GMI ${gmi.getGMIId()} gave no history for the pause of conversation '${conversationId}', ` +
+        `AgentOSOrchestrator: GMI ${gmi.getGMIId()} gave no history for the pause of a conversation, ` +
           "so a continuation that sets the paused turn on a GMI starts from the conversation's stored history.",
         error,
       );
@@ -1191,7 +1198,7 @@ export class ExternalToolResultHandler {
       this.resumingPauses.has(pauseKey)
     ) {
       const message = staleResumeMessage(pendingRequest);
-      console.warn(`AgentOSOrchestrator: ${message}`);
+      console.warn(STALE_RESUME_LINE);
       throw new GMIError(message, GMIErrorCode.INVALID_STATE, staleResumeDetails(pendingRequest));
     }
     if (toolResults !== undefined && !answersCallsOf(pendingRequest, toolResults)) {
@@ -1309,7 +1316,7 @@ export class ExternalToolResultHandler {
       | undefined;
     if (!isHeldPendingRequest(heldRequest, pendingRequest) || this.isBlockedStream(pendingRequest.streamId)) {
       const message = staleResumeMessage(pendingRequest);
-      console.warn(`AgentOSOrchestrator: ${message}`);
+      console.warn(STALE_RESUME_LINE);
       await this.chunks.pushError(
         agentOSStreamId,
         pendingRequest.personaId,

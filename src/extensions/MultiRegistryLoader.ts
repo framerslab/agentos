@@ -11,6 +11,10 @@ import type { ExtensionKind } from './types.js';
 import { resolveRegistryForKind } from './RegistryConfig.js';
 import { ExtensionManager } from './ExtensionManager.js';
 import type { ExtensionPack } from './manifest.js';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('extensions');
 
 /**
  * Loader that supports multiple registries (npm, GitHub, git, file, URL)
@@ -188,7 +192,8 @@ export class MultiRegistryLoader {
       
       return await response.json() as ExtensionPack;
     } catch (error) {
-      console.error(`Failed to load from URL: ${source.location}`, error);
+      // The address can hold a token.
+      console.error(`Failed to load from a registry URL: ${URL.canParse(source.location) ? new URL(source.location).origin : 'not a URL'}`, error);
       return null;
     }
   }

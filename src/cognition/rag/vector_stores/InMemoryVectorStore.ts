@@ -48,6 +48,10 @@ import { uuidv4 } from '../../../core/utils/uuid';
 // Node.js built-in modules for optional file persistence
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('rag');
 
 const PERSISTENCE_ERROR_CODES = new Set([
   'EACCES', 'EIO', 'EISDIR', 'ENOENT', 'ENOSPC', 'ENOTDIR', 'EPERM', 'EROFS',
@@ -188,7 +192,7 @@ export class InMemoryVectorStore implements IVectorStore {
     if (this.collections.has(collectionName)) {
       if (options?.overwriteIfExists) {
         console.warn(
-          `InMemoryVectorStore (ID: ${this.providerId}): Collection '${collectionName}' already exists and will be overwritten.`,
+          `InMemoryVectorStore (ID: ${this.providerId}): A collection already exists and will be overwritten.`,
         );
       } else {
         throw new GMIError(
@@ -214,7 +218,7 @@ export class InMemoryVectorStore implements IVectorStore {
       similarityMetric: options?.similarityMetric || this.config.similarityMetric || 'cosine',
     });
     console.log(
-      `InMemoryVectorStore (ID: ${this.providerId}): Collection '${collectionName}' created with dimension ${dimension}.`,
+      `InMemoryVectorStore (ID: ${this.providerId}): Collection created with dimension ${dimension}.`,
     );
   }
 
@@ -233,13 +237,13 @@ export class InMemoryVectorStore implements IVectorStore {
     this.ensureInitialized();
     if (!this.collections.has(collectionName)) {
       console.warn(
-        `InMemoryVectorStore (ID: ${this.providerId}): Attempted to delete non-existent collection '${collectionName}'.`,
+        `InMemoryVectorStore (ID: ${this.providerId}): Attempted to delete a collection that does not exist.`,
       );
       return; // Or throw NOT_FOUND error, for now, be lenient.
     }
     this.collections.delete(collectionName);
     console.log(
-      `InMemoryVectorStore (ID: ${this.providerId}): Collection '${collectionName}' deleted.`,
+      `InMemoryVectorStore (ID: ${this.providerId}): A collection was deleted.`,
     );
   }
 
@@ -400,7 +404,7 @@ export class InMemoryVectorStore implements IVectorStore {
     if (options?.deleteAll && !ids?.length && !filter) {
       deletedCount = collection.documents.size;
       collection.documents.clear();
-      console.warn(`InMemoryVectorStore (ID: ${this.providerId}): All documents deleted from collection '${collectionName}'.`);
+      console.warn(`InMemoryVectorStore (ID: ${this.providerId}): All documents deleted from a collection.`);
       return { deletedCount };
     }
 

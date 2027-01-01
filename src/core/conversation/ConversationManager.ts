@@ -40,6 +40,10 @@ import {
   updateMessageValues,
   type ConversationMessageRow,
 } from './conversationRows';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('conversation');
 
 /**
  * Configuration for the ConversationManager.
@@ -474,8 +478,8 @@ export class ConversationManager {
       }
       await this.owners.forget('conversation', conversationId);
     } catch (error: any) {
-      console.error(`ConversationManager (ID: ${this.managerId}): Error deleting conversation ${conversationId} from DB:`, error);
-      throw new GMIError(`Failed to delete conversation ${conversationId} from database.`, GMIErrorCode.DATABASE_ERROR, { underlyingError: error.message });
+      console.error(`ConversationManager (ID: ${this.managerId}): Error deleting a conversation from DB:`, error);
+      throw new GMIError('Failed to delete the conversation from the database.', GMIErrorCode.DATABASE_ERROR, { conversationId, underlyingError: error.message });
     }
   }
 
@@ -505,7 +509,7 @@ export class ConversationManager {
           return [{ sessionId: dbConvo.id, createdAt: readNumber(dbConvo.created_at) ?? 0 }];
         }
       } catch (error: any) {
-        console.error(`ConversationManager (ID: ${this.managerId}): Error fetching conversation info for ${sessionId}:`, error);
+        console.error(`ConversationManager (ID: ${this.managerId}): Error fetching a conversation's info:`, error);
       }
     }
     return [];
@@ -550,7 +554,7 @@ export class ConversationManager {
         );
         return readNumber(convo?.updated_at);
       } catch (error: any) {
-        console.error(`ConversationManager (ID: ${this.managerId}): Error fetching 'updated_at' for conversation ${conversationId} from DB:`, error);
+        console.error(`ConversationManager (ID: ${this.managerId}): Error fetching 'updated_at' for a conversation from DB:`, error);
         return undefined;
       }
     }
@@ -580,14 +584,14 @@ export class ConversationManager {
 
     if (oldestSessionId) {
       const contextToEvict = this.activeConversations.get(oldestSessionId);
-      console.warn(`ConversationManager (ID: ${this.managerId}): Max in-memory conversations reached (${this.activeConversations.size}/${this.config.maxActiveConversationsInMemory}). Evicting conversation ${oldestSessionId}. Last accessed: ${new Date(oldestTimestamp).toISOString()}`);
+      console.warn(`ConversationManager (ID: ${this.managerId}): Max in-memory conversations reached (${this.activeConversations.size}/${this.config.maxActiveConversationsInMemory}). Evicting the oldest one. Last accessed: ${new Date(oldestTimestamp).toISOString()}`);
       
       if (contextToEvict && this.config.persistenceEnabled && this.storageAdapter) {
         try {
           await this.saveConversationToDB(contextToEvict);
-          console.log(`ConversationManager (ID: ${this.managerId}): Successfully saved conversation ${oldestSessionId} to DB before eviction.`);
+          console.log(`ConversationManager (ID: ${this.managerId}): Successfully saved the conversation to DB before eviction.`);
         } catch (error) {
-          console.error(`ConversationManager (ID: ${this.managerId}): Failed to save conversation ${oldestSessionId} to DB before eviction. Data might be lost if not already persisted. Error:`, error);
+          console.error(`ConversationManager (ID: ${this.managerId}): Failed to save the conversation to DB before eviction. Data might be lost if not already persisted. Error:`, error);
         }
       }
       this.activeConversations.delete(oldestSessionId);
@@ -700,8 +704,8 @@ export class ConversationManager {
         }
       });
     } catch (error: any) {
-      console.error(`ConversationManager (ID: ${this.managerId}): Error saving conversation ${context.sessionId} to DB: ${error.message}`, error);
-      throw new GMIError(`Failed to save conversation ${context.sessionId} to database.`, GMIErrorCode.DATABASE_ERROR, { underlyingError: error.message, stack: error.stack });
+      console.error(`ConversationManager (ID: ${this.managerId}): Error saving a conversation to DB: ${error.message}`, error);
+      throw new GMIError('Failed to save the conversation to the database.', GMIErrorCode.DATABASE_ERROR, { conversationId: context.sessionId, underlyingError: error.message, stack: error.stack });
     }
   }
 
@@ -765,17 +769,17 @@ export class ConversationManager {
             return this.utilityAIService;
           }
           if (serviceId && (!this.utilityAIService || serviceId !== this.utilityAIService.utilityId)) {
-            console.warn(`ConversationManager (ID: ${this.managerId}): Conversation ${conversationId} stored utilityAIServiceId '${serviceId}' which differs from current or is unavailable.`);
+            console.warn(`ConversationManager (ID: ${this.managerId}): A conversation stored utilityAIServiceId '${serviceId}' which differs from current or is unavailable.`);
           }
           return this.utilityAIService;
         }
       );
       
-      console.log(`ConversationManager (ID: ${this.managerId}): Conversation ${conversationId} loaded from DB with ${internalMessages.length} messages.`);
+      console.log(`ConversationManager (ID: ${this.managerId}): A conversation loaded from DB with ${internalMessages.length} messages.`);
       return context;
     } catch (error: any) {
-      console.error(`ConversationManager (ID: ${this.managerId}): Error loading conversation ${conversationId} from DB: ${error.message}`, error);
-      throw new GMIError(`Failed to load conversation ${conversationId} from database.`, GMIErrorCode.DATABASE_ERROR, { underlyingError: error.message, stack: error.stack });
+      console.error(`ConversationManager (ID: ${this.managerId}): Error loading a conversation from DB: ${error.message}`, error);
+      throw new GMIError('Failed to load the conversation from the database.', GMIErrorCode.DATABASE_ERROR, { conversationId, underlyingError: error.message, stack: error.stack });
     }
   }
 
@@ -802,7 +806,7 @@ export class ConversationManager {
           await this.saveConversationToDB(context);
           savedCount++;
         } catch (error) {
-          console.error(`ConversationManager (ID: ${this.managerId}): Error saving conversation ${context.sessionId} during shutdown:`, error);
+          console.error(`ConversationManager (ID: ${this.managerId}): Error saving a conversation during shutdown:`, error);
         }
       }
       console.log(`ConversationManager (ID: ${this.managerId}): ${savedCount} active conversations processed for saving.`);

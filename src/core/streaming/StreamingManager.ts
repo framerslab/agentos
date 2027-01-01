@@ -14,6 +14,10 @@ import { uuidv4 } from '../utils/uuid';
 import { AgentOSResponse, AgentOSErrorChunk, AgentOSResponseChunkType } from '../../api/types/AgentOSResponse';
 import { IStreamClient, StreamClientId } from './IStreamClient';
 import { GMIError, GMIErrorCode } from '../utils/errors.js'; // Corrected path
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('streaming');
 
 /**
  * Represents a unique identifier for a data stream.

@@ -131,6 +131,10 @@ import {
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
 } from '../retrieval/store/scopeIdForm.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 // ---------------------------------------------------------------------------
 // Internal row types (matched to Brain DDL)
@@ -606,7 +610,7 @@ export class SqliteImporter {
         return;
       }
       console.warn(
-        `[SqliteImporter] full-text index rebuild after an import failed for brain ${this.brain.brainId}: ${message}`,
+        `[SqliteImporter] full-text index rebuild after an import failed: ${message}`,
       );
     }
   }

@@ -34,6 +34,10 @@ import type {
   MessageContentBlock,
 } from '../types.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // Telegram Auth Params

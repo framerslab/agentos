@@ -1,3 +1,8 @@
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('storage');
+
 /**
  * Minimal PrismaClient stub used when the real @prisma/client package is not available.
  * The production AgentOS stack relies on Prisma for persistence, but the embedded
@@ -43,7 +48,6 @@ export class PrismaClient {
               `[AgentOS][PrismaStub] Called prisma.${modelName}.${String(
                 methodName,
               )}() but Prisma is not configured in this environment.`,
-              { args },
             );
             return null;
           };

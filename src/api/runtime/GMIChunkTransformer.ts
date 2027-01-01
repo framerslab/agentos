@@ -46,6 +46,10 @@ import { streamedToolCalls, toolCallChunkMode } from './externalToolPause';
 import { stepGap } from './stepText.js';
 import { finalResponseFieldsOf, memoryRecallFieldOf } from './turnFinalResponse';
 import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /**
  * Minimal stream context shape needed by the transformer.

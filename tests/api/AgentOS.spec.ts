@@ -108,10 +108,10 @@ describe('AgentOS memory tool auto-registration', () => {
     await agentos.receiveFeedback('user-1', 'session-1', 'persona-1', payload);
     expect(processFeedback).toHaveBeenCalledWith('user-1', 'session-1', 'persona-1', payload);
     expect(log).toHaveBeenCalledWith(
-      expect.stringContaining("UserID 'user-1', SessionID 'session-1', PersonaID 'persona-1'"),
+      expect.stringContaining("feedback received for persona 'persona-1'"),
       { fields: ['text', 'correctedContent'], textLength: sentinel.length },
     );
-    expect(JSON.stringify(log.mock.calls)).not.toContain(sentinel);
+    for (const private_ of [sentinel, 'user-1', 'session-1']) expect(JSON.stringify(log.mock.calls)).not.toContain(private_);
     await agentos.shutdown();
   });
 

@@ -620,8 +620,8 @@ describe('a recorded memory write whose verdict does not land', () => {
     expect(await session.recordSelfChange!(update.input, bound)).toEqual({ status: 'rejected', reason: 'forgotten' });
     const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('was not taken back'));
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain('brain brain-1');
-    expect(lines[0]).toContain('mt-1');
+    expect(lines[0]).toContain('in its Brain (traces mt-1)');
+    expect(lines[0]).not.toContain('brain-1');
     expect(lines[0]).not.toContain('42');
     expect(lines[0]).not.toContain('second forgetUser');
   });

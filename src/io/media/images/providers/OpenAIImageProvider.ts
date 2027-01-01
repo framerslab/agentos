@@ -24,6 +24,10 @@ import {
 } from '../styleTransfer.js';
 import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../../core/providers/OpenAIKeyPool.js';
 import { OPENAI_IMAGE_GENERATION_MODEL } from '../../../../core/llm/providers/implementations/openaiModelFamilies.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 /** OpenAI's API, the provider's base URL unless one is configured. */
 const OPENAI_BASE_URL = 'https://api.openai.com/v1';

@@ -7,6 +7,10 @@
  */
 
 import type { ITool, JSONSchemaObject, ToolExecutionContext, ToolExecutionResult } from '../ITool.js';
+import { createContentSafeConsole } from '../../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('tools');
 
 /**
  * Builds the optional runtime date tool; hosts register it through their tools list.
@@ -52,7 +56,7 @@ export function createCurrentDateTimeTool(): ITool<
         if (effectiveTimezone) {
           try { new Date().toLocaleString('en-US', { timeZone: effectiveTimezone }); }
           catch (tzError: any) {
-            console.warn(`ToolExecutor[getCurrentDateTime]: Invalid timezone '${args.timezone}' provided by GMI ${context.gmiId}. Falling back to ${serverDefaultTimezone}. Error: ${tzError.message}`);
+            console.warn(`ToolExecutor[getCurrentDateTime]: Invalid timezone '${args.timezone}' provided. Falling back to ${serverDefaultTimezone}. Error: ${tzError.message}`);
             effectiveTimezone = serverDefaultTimezone;
           }
         } else { effectiveTimezone = serverDefaultTimezone; }

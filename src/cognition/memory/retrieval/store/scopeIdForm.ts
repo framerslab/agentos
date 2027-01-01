@@ -42,6 +42,10 @@ import {
   scopeIdOfMetadata,
   type TraceSnapshot,
 } from './tracePersistence.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 /** The `brain_meta` key of the record, and the record's value for a Brain that holds the encoded form. */
 export { ENCODED_SCOPE_ID_FORM, SCOPE_ID_FORM_KEY };

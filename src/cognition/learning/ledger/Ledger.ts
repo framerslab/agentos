@@ -35,6 +35,10 @@ import type {
 } from '../types.js';
 import { agentosVersion, canonicalJson, GENESIS_HASH, hmacSha256Hex, sha256Hex } from './canonical.js';
 import { ulid } from './ids.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('learning');
 
 /** The chain a row belongs to: its learner's, else that of the visitor it names, else the agent's. */
 export function chainKeyOf(learner: LedgerLearner, turnUserId?: string | null): string {

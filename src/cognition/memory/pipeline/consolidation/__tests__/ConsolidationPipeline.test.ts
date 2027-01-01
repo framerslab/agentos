@@ -4,6 +4,7 @@ import { InMemoryVectorStore } from '../../../../rag/vector_stores/InMemoryVecto
 import { InMemoryWorkingMemory } from '../../../../substrate/memory/InMemoryWorkingMemory.js';
 import { CognitiveMemoryManager } from '../../../CognitiveMemoryManager.js';
 import type { MemoryTrace } from '../../../core/types.js';
+import { sha256 } from '../../../core/util/crossPlatformCrypto.js';
 import { KnowledgeGraph } from '../../../retrieval/graph/knowledge/KnowledgeGraph.js';
 import { KnowledgeGraphMemoryGraph } from '../../../retrieval/graph/KnowledgeGraphMemoryGraph.js';
 import { Brain } from '../../../retrieval/store/Brain.js';
@@ -101,7 +102,7 @@ describe('ConsolidationPipeline', () => {
     };
   }
 
-  it.each(['delete', 'split', 'encode'])('checks both groups after a pending call (%s)', async (change) => {
+  it.each(['delete', 'split', 'correct', 'encode'])('checks both groups after a pending call (%s)', async (change) => {
     let entered!: () => void;
     let resume!: () => void;
     const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -121,6 +122,7 @@ describe('ConsolidationPipeline', () => {
       await c.store.deleteScope('user', 'b');
       if (change === 'delete') await c.store.deleteScope('user', 'team/a');
       if (change === 'split') await c.store.store({ ...c.store.getTrace('team/a-0')!, turnUserId: 'other' });
+      if (change === 'correct') await c.store.store({ ...c.store.getTrace('team/a-0')!, content: 'Corrected.' });
       if (change === 'encode') await c.store.ensureEncodedScopeIds();
     } finally {
       resume();
@@ -146,6 +148,29 @@ describe('ConsolidationPipeline', () => {
     expect(c.summaries()[0]!.associatedTraceIds).toHaveLength(6);
     expect(c.store.getTrace(first.id)?.isActive).toBe(false);
     expect(await c.brain.get('SELECT deleted FROM memory_traces WHERE id = ?', [first.id])).toMatchObject({ deleted: 1 });
+    await c.store.store({ ...c.store.getTrace('a-1')!, content: 'Corrected.' });
+    await c.run();
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(c.summaries()).toHaveLength(1);
+    // A note that fades leaves its part in the summary. A corrected one beside it does not.
+    await c.store.softDelete('a-0');
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    await c.store.store({ ...c.store.getTrace('a-2')!, content: 'Corrected too.' });
+    await c.run();
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(4);
+    expect(c.summaries().map((trace) => trace.associatedTraceIds.length)).toEqual([5]);
+    // A note that time has shortened still says the same, until somebody edits it.
+    const gist = { gisted: true, originalContentHash: await sha256('a-3'), gistHash: await sha256('Short.') };
+    const shortened = { ...c.store.getTrace('a-3')!, content: 'Short.', structuredData: { mechanismMetadata: gist } };
+    await c.store.store(shortened);
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(4);
+    await c.store.store({ ...shortened, content: 'Edited.' });
+    await c.run();
+    expect(invoke).toHaveBeenCalledTimes(5);
   });
 
   it('never counts inactive notes or earlier summaries as sources', async () => {

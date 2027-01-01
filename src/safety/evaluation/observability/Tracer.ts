@@ -21,6 +21,10 @@ import type {
   TracerStats,
   AttributeValue,
 } from './ITracer';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('evaluation');
 
 // ============================================================================
 // Span Implementation
@@ -135,7 +139,7 @@ class Span implements ISpan {
 // ============================================================================
 
 /**
- * Simple console exporter for development.
+ * Simple console exporter for development. It prints to the global console, also once a host has handed over a logger.
  */
 export class ConsoleSpanExporter implements ISpanExporter {
   private readonly prefix: string;
@@ -149,16 +153,16 @@ export class ConsoleSpanExporter implements ISpanExporter {
       const duration = span.endTime ? span.endTime - span.startTime : 'ongoing';
       const status = span.status === 'error' ? '❌' : span.status === 'ok' ? '✅' : '⚪';
 
-      console.log(
+      globalThis.console.log(
         `${this.prefix} ${status} ${span.name} [${span.traceId.slice(0, 8)}:${span.spanId.slice(0, 8)}] ${duration}ms`,
       );
 
       if (Object.keys(span.attributes).length > 0) {
-        console.log(`  Attributes:`, span.attributes);
+        globalThis.console.log(`  Attributes:`, span.attributes);
       }
 
       if (span.events.length > 0) {
-        console.log(`  Events:`, span.events.map(e => e.name).join(', '));
+        globalThis.console.log(`  Events:`, span.events.map(e => e.name).join(', '));
       }
     }
   }

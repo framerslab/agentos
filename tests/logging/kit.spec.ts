@@ -127,6 +127,17 @@ describe('the allow-list kit', () => {
     expect(lines[0]).toMatchObject({ event: 'agentos.untyped', component: 'provider', sourceLevel: 'warn' });
     expect(JSON.stringify(lines)).not.toContain('marker');
   });
+  it('says what failed on a line of free text, and lets no lines at info hold it back', () => {
+    const { kit, lines } = make(1);
+    const logger = kit.asLogger();
+    for (const event of ['Ready.', 'Still ready.']) logger.info({ event, component: 'runtime' });
+    const err = Object.assign(new TypeError('private words'), { code: 'ECONNRESET' });
+    logger.error({ event: 'The save failed.', component: 'runtime', err });
+    expect(lines.map(({ level, event, type, code }) => [level, event, type, code])).toEqual([
+      [30, 'agentos.untyped', undefined, undefined], [50, 'agentos.untyped', 'TypeError', 'ECONNRESET'],
+    ]);
+    expect(JSON.stringify(lines)).not.toContain('private');
+  });
   it('keeps production lazy validation on the refusal path and bounds refusals across instances', () => {
     vi.stubEnv('NODE_ENV', 'production'); vi.useFakeTimers();
     const a = make(1); const b = make(1);

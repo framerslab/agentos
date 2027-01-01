@@ -112,6 +112,10 @@
 import { EventEmitter } from 'node:events';
 import type { EndpointAgentContext, IEndpointDetector, TranscriptEvent, VadEvent, TurnCompleteEvent } from './types.js';
 import { describeReason } from './describeReason.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 // ---------------------------------------------------------------------------
 // Constants

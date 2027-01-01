@@ -93,7 +93,7 @@ function inPersist(file: string): boolean {
 
 /** The warning lines that say a manifest entry was skipped. */
 function skippedLines(): string[] {
-  return warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('Skipped collection'));
+  return warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('Skipped a collection'));
 }
 
 describe("the Hnswlib store's files stay in its persist folder", () => {
@@ -126,7 +126,7 @@ describe("the Hnswlib store's files stay in its persist folder", () => {
     const store = await openStore();
 
     expect(skippedLines()).toHaveLength(1);
-    expect(skippedLines()[0]).toContain('"docs"');
+    expect(skippedLines()[0]).not.toContain('docs');
     expect(await store.collectionExists('docs')).toBe(false);
 
     const queried = await store.query('docs', [0.1, 0.2, 0.3], { includeTextContent: true });

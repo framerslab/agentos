@@ -34,6 +34,10 @@ import type { RecordMutationInput } from './PersonalityMutationStore.js';
 import { OPERATOR_ONLY_TRAITS } from '../substrate/personas/personalityPrompt.js';
 import { resolveSelfImprovementSessionKey } from './sessionScope.js';
 import { readToolLearningContext, refusedSelfChange, selfChangeRefusal } from '../learning/toolContext.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('emergent');
 
 // ============================================================================
 // VALID TRAITS

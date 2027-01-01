@@ -11,6 +11,10 @@ import {
   type RollingSummaryCompactionResult,
 } from '../../../core/conversation/RollingSummaryCompactor';
 import type { RollingSummaryCompactionProfilesConfig } from '../../types/OrchestratorConfig';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /** Picks a profile ID by matching `mode` against keys in a map (prefix/substring match). */
 function pickByMode(map: Record<string, string> | undefined, mode: string): string | null {

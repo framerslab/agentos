@@ -126,11 +126,16 @@ describe('SpeechRuntime speaking through openai-realtime over a scripted socket'
   });
 
   describe('with a model in OPENAI_TTS_DEFAULT_MODEL', () => {
-    /** The lines the runtime logged. */
+    /** The lines of the speech runtime. Other modules, such as the voice detector, write to the logger too. */
     const lines: Array<Record<string, unknown>> = [];
     beforeEach(() => {
       lines.length = 0;
-      setLogger(pino({ level: 'debug', base: undefined }, { write: (line: string) => void lines.push(JSON.parse(line)) }));
+      setLogger(pino({ level: 'debug', base: undefined }, {
+        write: (text: string) => {
+          const line = JSON.parse(text);
+          if (line.component === 'speech') lines.push(line);
+        },
+      }));
     });
     afterEach(() => resetLoggerFactory());
 

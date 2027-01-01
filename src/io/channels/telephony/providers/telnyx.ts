@@ -110,6 +110,10 @@ import { isDtmfDigit } from '../../../voice-pipeline/dtmf.js';
 import type { ILogger } from '../../../../core/logging/ILogger.js';
 import type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from '../ICallControl.js';
 import { callDestination, callerIdNumber, callKeys, ringingSeconds } from '../callControlInput.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // Config

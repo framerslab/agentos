@@ -2,6 +2,10 @@
 
 import { EventEmitter } from 'events';
 import { EnvironmentalCalibrator, NoiseProfile } from './EnvironmentalCalibrator';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /**
  * @fileoverview Adaptive Voice Activity Detection (VAD) system for Node.js.
@@ -172,7 +176,7 @@ export class AdaptiveVAD extends EventEmitter {
       // These are arbitrary and will be quickly overwritten once a profile is available.
       this.currentSilenceThreshold = 0.01; // Arbitrary low silence threshold
       this.currentSpeechThreshold = this.currentSilenceThreshold * this.config.thresholdRatio;
-      console.warn("AdaptiveVAD: Initialized with default thresholds. Waiting for noise profile.");
+      console.debug("AdaptiveVAD: Initialized with default thresholds. Waiting for noise profile.");
     }
 
     // Listen for profile updates from the calibrator

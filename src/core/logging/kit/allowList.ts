@@ -8,7 +8,7 @@
  * event's name only when the event is declared, and never the key or the value; under
  * `NODE_ENV=test` it is thrown as a `LogValidationError` instead. A line that reaches the
  * kit's pino-shaped form, `asLogger()`, with an undeclared event is written as
- * `agentos.untyped` with only its component and its level, so a sentence from code that has
+ * `agentos.untyped` with only its component, its level and an error's listed type and code, so a sentence from code that has
  * not moved to events never reaches the log. Every line counts against the burst budgets the
  * process shares.
  *
@@ -110,7 +110,7 @@ export function createAllowListLogger<E extends EventMap, C extends ContextSchem
     function write(level: Level, event: string, fields: Record<string, unknown> = {}, adapter = false): void {
       if (closed || disabled) return;
       if (adapter && !own(events, event)) {
-        if (admit(owner, 'event:agentos.untyped', 'agentos.untyped', limit)) raw(level, { event: 'agentos.untyped', ...(bindings.component ? { component: bindings.component } : {}), sourceLevel: level });
+        if (admit(owner, `event:agentos.untyped:${level}`, 'agentos.untyped', limit)) raw(level, { event: 'agentos.untyped', ...(bindings.component ? { component: bindings.component } : {}), sourceLevel: level });
         return;
       }
       try { checkContext(schema, bindings); checkFields(events, schema, event, fields); }
@@ -161,8 +161,9 @@ export function createAllowListLogger<E extends EventMap, C extends ContextSchem
           }
           if (!own(events, event)) {
             const component = valid('word', input.component) ? input.component as string : bindings.component;
-            if (admit(owner, 'event:agentos.untyped', 'agentos.untyped', limit)) {
-              raw(level, { event: 'agentos.untyped', ...(component ? { component } : {}), sourceLevel: level });
+            // A budget for each level, so that lines at info hold no error back.
+            if (admit(owner, `event:agentos.untyped:${level}`, 'agentos.untyped', limit)) {
+              raw(level, { event: 'agentos.untyped', ...(component ? { component } : {}), sourceLevel: level, ...(input.err instanceof Error ? listedErrorFields(input.err) : {}) });
             }
             return;
           }

@@ -17,6 +17,10 @@ import { bufferToBlobPart } from '../imageToBuffer.js';
 import { editPartType, imageFilePart } from '../blobPart.js';
 import { styleTransferImageTypes } from '../styleTransfer.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 export interface StabilityImageProviderConfig {
   apiKey: string;

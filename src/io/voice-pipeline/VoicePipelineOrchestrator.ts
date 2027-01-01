@@ -180,6 +180,10 @@ import { describeReason, isError } from './describeReason.js';
 import { speechEdgeItem, sttSpeechEvent } from './speechEdgeItem.js';
 import type { VoiceEventListener } from './VoiceEventEmitter.js';
 import type { ResolveStreamingProviderContext } from './providerLoader.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /**
  * How long a client's open transcript line lasts with no message before it is

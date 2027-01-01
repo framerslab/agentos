@@ -128,6 +128,10 @@ import {
   type ProviderCapabilities,
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 const DEFAULT_VOICE = 'aura-2-thalia-en';
 const DEFAULT_SAMPLE_RATE = 24_000;

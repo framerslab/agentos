@@ -25,6 +25,10 @@ import {
   filterByEligibility,
   checkBinaryRequirements,
 } from './SkillLoader.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('skills');
 
 // ============================================================================
 // SKILL REGISTRY

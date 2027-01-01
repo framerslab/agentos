@@ -52,6 +52,10 @@ import { createProviderManager, resolveModelOption, resolveProvider, type Parsed
 import { GEMINI_DEFAULT_EMBEDDING_MODEL, PROVIDER_DEFAULTS } from './provider-defaults.js';
 import { getDefaultProvider } from './global-default.js';
 import type { WikiStoreLease } from './wikiBrain.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agent');
 
 /**
  * Output sizes of the embedding models agentos knows, as each returns them when

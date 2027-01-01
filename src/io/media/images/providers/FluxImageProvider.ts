@@ -46,6 +46,10 @@ import {
 } from '../IImageProvider.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
 import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 // ---------------------------------------------------------------------------
 // Configuration

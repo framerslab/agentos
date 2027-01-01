@@ -61,6 +61,10 @@ import {
 import type { RagRetrievedChunk } from '../../cognition/rag/IRetrievalAugmentor.js';
 import { hostApplicationNote } from './applicationNote.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('gmi');
 
 const MAX_GUARDRAIL_RECENT_HISTORY = 16;
 

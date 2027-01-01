@@ -12,6 +12,10 @@
 import { EventEmitter } from 'node:events';
 import type { AudioFrame, StreamingSTTSession, TranscriptEvent } from '../types.js';
 import { SttConnectionAuthorizationError } from '../SttConnectionAuthorizationError.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /** A provider session over one funded socket, as {@link RollingSTTSession} drives it. */
 export interface FundedSocketSession extends StreamingSTTSession {

@@ -28,6 +28,11 @@ import { IUtilityAI } from '../../cognition/nlp/ai_utilities/IUtilityAI';
 import { MessageRole } from '../../core/conversation/ConversationMessage';
 import { AgentPoolConfig } from './AgentPoolConfig';
 import { IAgentFactory } from './IAgentFactory';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agents');
+
 // AIModelProviderManager import moved to IAgentFactory (used for AgentDependencies type)
 
 /**

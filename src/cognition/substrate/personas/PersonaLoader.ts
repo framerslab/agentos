@@ -17,6 +17,10 @@ import { IPersonaDefinition } from './IPersonaDefinition';
 import { IPersonaLoader, PersonaLoaderConfig } from './IPersonaLoader';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { clonePersonaDefinition, normalizePersonaDefinition } from './personaNormalization';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('personas');
 
 /**
  * Configuration specific to the FileSystemPersonaLoader.

@@ -80,6 +80,10 @@ import {
   writeScopeIdFormRecord,
 } from './scopeIdForm.js';
 import { parseTraceMetadata, scopeIdOfMetadata } from './tracePersistence.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 /**
  * @internal The lock the Brain's transactions run through on a PostgreSQL adapter a souled agent keeps its store on;
@@ -1423,7 +1427,7 @@ export class Brain {
     if (message.includes('no such module: fts5') || message.includes(`no such table: ${this.tables.memory_traces_fts}`)) {
       return;
     }
-    console.warn(`[Brain] full-text index ${action} failed for brain ${this.#brainId}: ${message}`);
+    console.warn(`[Brain] full-text index ${action} failed: ${message}`);
   }
 
   /**
@@ -2374,10 +2378,8 @@ export class Brain {
     } catch (err) {
       // Adapter close failures (pool drain timeouts, lock-release races on
       // shutdown) shouldn't propagate to callers who are themselves shutting
-      // down and can't usefully react. Log to stderr so CI artifacts capture
-      // the failure context if it ever indicates a real problem.
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[Brain.close] adapter close failed: ${msg}\n`);
+      // down and can't usefully react.
+      console.warn('[Brain.close] adapter close failed:', err);
     }
   }
 }

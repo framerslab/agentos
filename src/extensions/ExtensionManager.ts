@@ -40,6 +40,10 @@ import { listedErrorFields, safePath } from '../core/logging/events';
 import { moduleLogger } from '../core/logging/loggerFactory';
 import { EXTENSION_KIND_STREAMING_STT, EXTENSION_KIND_STREAMING_TTS, EXTENSION_KIND_VAD_SESSION, EXTENSION_KIND_AUDIO_ENDPOINT } from './types.js';
 import { isScopedVoiceAdapter, type ScopedVoiceAdapter } from '../io/speech/VoiceAdapter.js';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('extensions');
 
 const log = moduleLogger('extensions', 'library');
 const DEFAULT_EXTENSIONS_KIND_TOOL = 'tool';

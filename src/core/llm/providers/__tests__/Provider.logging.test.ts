@@ -104,10 +104,12 @@ describe('provider stream diagnostics', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     if (path === 'stream') await drain(provider.generateCompletionStream('claude-sonnet-4-6', messages, { cache: false }));
     else await provider.generateCompletion('claude-sonnet-4-6', messages, { cache: false });
-    expect(warn).toHaveBeenCalledWith('AnthropicProvider: Could not parse SSE event JSON:', {
+    expect(logged).toContainEqual(expect.objectContaining({
+      component: 'anthropic_provider', event: 'AnthropicProvider: Could not parse SSE event JSON:',
       eventBytes: new TextEncoder().encode(sentinel).byteLength, error: 'Invalid stream JSON.',
-    });
-    expect(JSON.stringify(warn.mock.calls)).not.toContain('sentinel-words-7731');
+    }));
+    expect(JSON.stringify(logged)).not.toContain('sentinel-words-7731');
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('keeps content out of Gemini warnings', async () => {
@@ -118,9 +120,11 @@ describe('provider stream diagnostics', () => {
     fetch.mockResolvedValueOnce(streamResponse(`data: ${sentinel}\n\n`));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     await drain(provider.generateCompletionStream('gemini-2.5-flash', messages, {}));
-    expect(warn).toHaveBeenCalledExactlyOnceWith('GeminiProvider: Could not parse SSE event JSON:', {
+    expect(logged.filter((line) => line.component === 'gemini_provider' && line.level === 40)).toEqual([expect.objectContaining({
+      event: 'GeminiProvider: Could not parse SSE event JSON:',
       eventBytes: new TextEncoder().encode(sentinel).byteLength, error: 'Invalid stream JSON.',
-    });
-    expect(JSON.stringify(warn.mock.calls)).not.toContain('sentinel-words-7731');
+    })]);
+    expect(JSON.stringify(logged)).not.toContain('sentinel-words-7731');
+    expect(warn).not.toHaveBeenCalled();
   });
 });

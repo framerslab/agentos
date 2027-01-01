@@ -62,6 +62,10 @@ import {
 } from '../graph/knowledge/memoryCopies.js';
 import type { Brain } from './Brain.js';
 import { uuid } from '../../core/util/crossPlatformCrypto.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 // ---------------------------------------------------------------------------
 // Internal row shapes (what SQLite returns)
@@ -1470,7 +1474,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           this.olderCopiesRekeyed = null;
           const message = error instanceof Error ? error.message : String(error);
           console.warn(
-            `[SqlKnowledgeGraph] keying the trace copies an older release recorded in brain ${this.brain.brainId} ` +
+            `[SqlKnowledgeGraph] keying the trace copies an older release recorded ` +
               `failed; until a pass runs through, a delete by trace id reads them by their stored context: ${message}`,
           );
           return false;
@@ -1492,7 +1496,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     });
     if (kept > 0) {
       console.warn(
-        `[SqlKnowledgeGraph] ${kept} trace copies an older release recorded in brain ${this.brain.brainId} keep their ` +
+        `[SqlKnowledgeGraph] ${kept} trace copies an older release recorded keep their ` +
           `node id, where a delete by their trace id finds them, and the next instance's first delete by trace id ` +
           `moves them: ` +
           reason,

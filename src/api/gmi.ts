@@ -165,6 +165,10 @@ import { errorFields } from '../core/logging/events.js';
 import { settlesWithin } from '../cognition/substrate/shutdownBound.js';
 import { routeObserverOf } from './runtime/routeObserver.js';
 import { normalizeHexacoTraits } from '../cognition/substrate/personas/hexaco.js';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('gmi');
 
 /** The options of {@link gmi}: the options of `agent()`. */
 export type GmiOptions = AgentOptions;
