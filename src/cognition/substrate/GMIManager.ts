@@ -39,7 +39,7 @@ import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.j
 import { feedbackTraceMessage, normalizeUserFeedback } from './userFeedback';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
 import { normalizeHexacoTraits } from './personas/hexaco';
-import { normalizePersonaDefinition } from './personas/personaNormalization';
+import { copyPersonaToolIds, normalizePersonaDefinition } from './personas/personaNormalization';
 import { traitOverlayPatch } from './personas/personalityPrompt';
 import { deferLearnerSession } from '../learning/LearnerSession.js';
 import { releaseLearningMemory } from '../learning/LearningLayer.js';
@@ -253,6 +253,7 @@ export class GMIManager {
     toolOrchestrator: IToolOrchestrator,
     retrievalAugmentor?: IRetrievalAugmentor,
     personaLoader?: IPersonaLoader,
+    private readonly externalToolNames: readonly string[] = [],
   ) {
     this.managerId = `gmi-manager-${uuidv4()}`;
     if (!config || !config.personaLoaderConfig) {
@@ -402,9 +403,9 @@ export class GMIManager {
   public async initialize(): Promise<void> {
     if (this.isInitialized) {
       console.warn(`GMIManager (ID: ${this.managerId}) already initialized. Re-initializing persona definitions.`);
-      this.allPersonaDefinitions.clear();
     }
     try {
+      // Keep the current permissions until loadAllPersonaDefinitions replaces the definitions.
       await this.personaLoader.initialize(this.config.personaLoaderConfig);
       await this.loadAllPersonaDefinitions();
     } catch (error: any) {
@@ -433,7 +434,7 @@ export class GMIManager {
           // validation, down.
           let normalized: IPersonaDefinition;
           try {
-            normalized = normalizePersonaDefinition(persona);
+            normalized = copyPersonaToolIds(normalizePersonaDefinition(persona));
           } catch (normalizeError: any) {
             console.warn(`GMIManager (ID: ${this.managerId}): Could not read persona '${persona.id}'; skipping it: ${normalizeError?.message ?? normalizeError}`);
             return;
@@ -464,6 +465,8 @@ export class GMIManager {
                 return identifiers;
               }),
             );
+            // The host declares external tools before a turn installs their proxies.
+            for (const name of this.externalToolNames) knownToolIds.add(name);
             // The runtime lists tools by name. Their registered definitions also carry the IDs.
             for (const { name } of availableTools) {
               const id = (await this.toolOrchestrator.getTool(name))?.id;
@@ -535,7 +538,8 @@ export class GMIManager {
 
   public getPersonaDefinition(personaId: string): IPersonaDefinition | undefined {
     this.ensureInitialized();
-    return this.allPersonaDefinitions.get(personaId);
+    const persona = this.allPersonaDefinitions.get(personaId);
+    return persona && copyPersonaToolIds(persona);
   }
 
   /**
@@ -543,7 +547,8 @@ export class GMIManager {
    * loaded no persona yet knows no list, which is no limit.
    */
   public personaToolIds(personaId: string): readonly string[] | undefined {
-    return this.allPersonaDefinitions.get(personaId)?.toolIds;
+    const ids = this.allPersonaDefinitions.get(personaId)?.toolIds;
+    return Array.isArray(ids) ? [...ids] : ids;
   }
 
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {
@@ -586,7 +591,7 @@ export class GMIManager {
 
     const stripped: Partial<IPersonaDefinition> = {
       ...publicPersonaData,
-      toolIds: persona.toolIds,
+      toolIds: Array.isArray(persona.toolIds) ? [...persona.toolIds] : persona.toolIds,
       allowedCapabilities: persona.allowedCapabilities,
       memoryConfig: persona.memoryConfig ? {
         enabled: persona.memoryConfig.enabled,

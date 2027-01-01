@@ -1,6 +1,7 @@
 import type { UserContext, ToolCallRequest } from '../../cognition/substrate/IGMI';
 import type { ToolExecutionContext } from '../../core/tools/ITool';
 import type { IAgentOS } from '../interfaces/IAgentOS';
+import { registeredToolRefusal } from './registeredToolPermission';
 import { AgentOSServiceError } from '../errors';
 import type {
   AgentOSPendingExternalToolRequest,
@@ -143,12 +144,13 @@ export async function executePendingExternalToolCall(
 ): Promise<AgentOSToolResultInput> {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
   const tool = await agentos.getToolOrchestrator().getTool(toolCall.name);
+  const executionContext = buildPendingExternalToolExecutionContext(pendingRequest, {
+    ...options,
+    correlationId: options.correlationId ?? toolCall.id,
+  });
+  const refusal = await registeredToolRefusal(agentos, executionContext, toolCall.name, tool, externalTools);
+  if (refusal) return { toolCallId: toolCall.id, toolName: toolCall.name, ...refusal };
   if (!tool) {
-    const executionContext = buildPendingExternalToolExecutionContext(pendingRequest, {
-      ...options,
-      correlationId: options.correlationId ?? toolCall.id,
-    });
-
     const registryExecution = await executeExternalToolFromRegistry(
       externalTools,
       toolCall.name,
@@ -208,13 +210,7 @@ export async function executePendingExternalToolCall(
   }
 
   try {
-    const execution = await tool.execute(
-      toolCall.arguments,
-      buildPendingExternalToolExecutionContext(pendingRequest, {
-        ...options,
-        correlationId: options.correlationId ?? toolCall.id,
-      })
-    );
+    const execution = await tool.execute(toolCall.arguments, executionContext);
 
     return {
       toolCallId: toolCall.id,

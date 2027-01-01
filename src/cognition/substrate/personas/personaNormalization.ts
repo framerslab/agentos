@@ -119,6 +119,16 @@ export function normalizePersonaDefinition(definition: IPersonaDefinition): IPer
   return marked({ ...result, metaPrompts: mergeMetapromptPresets(ownMetaPrompts, requestedIds) }, replacedShape);
 }
 
+/** Keep the permission list private while preserving the validation mark on a normalized persona. */
+export function copyPersonaToolIds(definition: IPersonaDefinition): IPersonaDefinition {
+  if (definition.toolIds === undefined) return definition;
+  const copy = { ...definition };
+  if (Array.isArray(definition.toolIds)) copy.toolIds = [...definition.toolIds];
+  const shape = replacedMetaPromptsShapes.get(definition);
+  if (shape !== undefined) replacedMetaPromptsShapes.set(copy, shape);
+  return copy;
+}
+
 /**
  * Returns a copy of a definition that shares nothing with the input (a replaced `metaPrompts` mark included):
  * `structuredClone` for the
@@ -132,6 +142,7 @@ export function clonePersonaDefinition(definition: IPersonaDefinition): IPersona
     copy = structuredClone(definition);
   } catch {
     copy = { ...definition };
+    if (Array.isArray(definition.toolIds)) copy.toolIds = [...definition.toolIds];
   }
   const shape = replacedMetaPromptsShapes.get(definition);
   if (shape !== undefined) replacedMetaPromptsShapes.set(copy, shape);

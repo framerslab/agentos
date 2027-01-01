@@ -64,7 +64,7 @@ export function createLoadCapabilityExtensionTool(
     displayName: 'Load Capability Extension',
     description:
       'Load a curated extension pack into the current runtime when you have identified an extension ID that is not yet active. ' +
-      'Use after discover_capabilities returns a loadable extension or when you already know the registry extension name.',
+      'Use the registry extension name or the extension ID from a loadable result.',
     inputSchema: INPUT_SCHEMA,
     outputSchema: OUTPUT_SCHEMA,
     category: 'meta',

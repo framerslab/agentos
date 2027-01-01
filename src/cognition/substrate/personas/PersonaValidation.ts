@@ -17,6 +17,7 @@
  */
 import { REASONING_TRACE_MAX_ENTRIES_CEILING, REASONING_TRACE_MAX_MESSAGE_LENGTH_CEILING, REASONING_TRACE_MIN_ENTRIES, toJsonSafe } from '../reasoningTraceLimits';
 import { IPersonaDefinition } from './IPersonaDefinition';
+import { isToolIdList } from '../../../core/tools/permissions/personaToolIds.js';
 import { replacedMetaPromptsShape } from './personaNormalization';
 import { GMIEventType } from '../GMIEvent.js';
 
@@ -200,7 +201,9 @@ export async function validatePersona(persona: IPersonaDefinition, opts: Persona
   }
 
   // Tool IDs validation.
-  if (persona.toolIds) {
+  if (persona.toolIds !== undefined && !isToolIdList(persona.toolIds)) {
+    add('error', 'invalid_tool_ids', 'toolIds must be an array of strings.', 'toolIds');
+  } else if (persona.toolIds) {
     const seen = new Set<string>();
     for (const t of persona.toolIds) {
       if (seen.has(t)) {

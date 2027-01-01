@@ -22,6 +22,7 @@
 
 import type { ITool, ToolExecutionResult, ToolExecutionContext, JSONSchemaObject } from '../../core/tools/ITool.js';
 import type { IToolOrchestrator } from '../../core/tools/IToolOrchestrator.js';
+import { discoveryForCaller } from '../../api/runtime/selfImprovementRuntime.js';
 import type { ICapabilityDiscoveryEngine } from './types.js';
 
 // ============================================================================
@@ -170,7 +171,7 @@ export function createDiscoverCapabilitiesTool(
       'Search for available tools, skills, extensions, and channels by describing what you need. ' +
       'Use when you need a capability not already visible in your context. ' +
       'Returns matched capabilities with relevance scores. ' +
-      'Capabilities marked loadable=true can be activated at runtime with load_capability_extension.',
+      'Capabilities marked loadable=true can be activated at runtime.',
     inputSchema: INPUT_SCHEMA,
     outputSchema: OUTPUT_SCHEMA,
     category: 'meta',
@@ -178,7 +179,7 @@ export function createDiscoverCapabilitiesTool(
 
     async execute(
       args: DiscoverCapabilitiesInput,
-      _context: ToolExecutionContext,
+      context: ToolExecutionContext,
     ): Promise<ToolExecutionResult<DiscoverCapabilitiesOutput>> {
       if (!discoveryEngine.isInitialized()) {
         return {
@@ -188,10 +189,17 @@ export function createDiscoverCapabilitiesTool(
       }
 
       try {
-        const result = await discoveryEngine.discover(args.query, {
+        const matches = await discoveryEngine.discover(args.query, {
           kind: args.kind ?? 'any',
           category: args.category,
           onlyAvailable: false,
+        });
+
+        const result = await discoveryForCaller(matches, toolOrchestrator, {
+          personaId: context.personaId,
+          personaCapabilities: context.personaCapabilities ?? [],
+          userContext: context.userContext,
+          gmiId: context.gmiId,
         });
 
         // Resolve loadable catalog names for runtime-loading annotation.

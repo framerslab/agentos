@@ -907,7 +907,7 @@ console.log(result.text);
 
 ## 17. Self-Improvement Tools on the Runtime
 
-With `emergent: true` the full runtime gives every GMI the `forge_tool` meta-tool, and `emergentConfig.selfImprovement.enabled` adds `adapt_personality`, `manage_skills`, `create_workflow` and `self_evaluate`. The model decides when to call them; the limits below bound what a call can change.
+With `emergent: true` the full runtime registers `forge_tool`. Enabling `emergentConfig.selfImprovement.enabled` adds `adapt_personality`, `manage_skills`, `create_workflow` and `self_evaluate`. Include each tool the persona needs in any non-empty `toolIds` list. To adjust personality through `self_evaluate`, include `adapt_personality` too.
 
 > **These tools run on the full runtime.** `agent()` accepts `emergent` and logs that it does not apply it. On `agency()`, `emergent: { enabled: true }` with `strategy: 'hierarchical'` gives the manager `spawn_specialist`, which adds agents to the roster ([`examples/emergent-hierarchical-spawning.mjs`](https://github.com/framerslab/agentos/blob/master/examples/emergent-hierarchical-spawning.mjs)); it does not register the tools on this page.
 
@@ -942,7 +942,7 @@ for await (const chunk of agentos.processRequest({
 }
 ```
 
-Compose-mode `forge_tool` requests work as soon as emergent tooling is on; code-forged tools stay off until `emergentConfig.allowSandboxTools` is set, which also turns emergent tooling on when `emergent` is unset and `emergentConfig.enabled` is not `false` ([Emergent Capabilities](/features/emergent-capabilities)).
+A composition needs permission for every step. Code-forged tools stay off until `emergentConfig.allowSandboxTools` is set, which also turns emergent tooling on when `emergent` is unset and `emergentConfig.enabled` is not `false` ([Emergent Capabilities](/features/emergent-capabilities)).
 
 ---
 

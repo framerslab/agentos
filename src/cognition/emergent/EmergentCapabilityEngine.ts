@@ -577,6 +577,7 @@ export class EmergentCapabilityEngine {
   /** Injected dependencies. */
   private readonly config: EmergentConfig;
   private readonly composableBuilder: ComposableToolBuilder;
+  private readonly stepGate?: StepGate;
   private readonly sandboxForge: SandboxedToolForge;
   private readonly judge: EmergentJudge;
   private readonly registry: EmergentToolRegistry;
@@ -613,6 +614,7 @@ export class EmergentCapabilityEngine {
   constructor(deps: EmergentCapabilityEngineDeps) {
     this.config = deps.config;
     this.composableBuilder = deps.composableBuilder;
+    this.stepGate = deps.stepGate;
     this.judge = deps.judge;
     this.registry = deps.registry;
     this.onToolForged = deps.onToolForged;
@@ -855,7 +857,7 @@ export class EmergentCapabilityEngine {
 
       // Every step must be chainable before any test case runs, and the
       // composition must not reach itself, through any nesting.
-      const refused = this.composeRefusal(request.name, request.implementation);
+      const refused = await this.composeRefusal(request.name, request.implementation, context.caller);
       if (refused) {
         call.stage = 'compose_refused';
         return { success: false, error: refused };
@@ -1088,7 +1090,7 @@ export class EmergentCapabilityEngine {
         // changed meanwhile (another forge registered a composition that
         // closes a cycle with this one, say): checked again before anything
         // is registered.
-        const refused = this.composeRefusal(request.name, request.implementation);
+        const refused = await this.composeRefusal(request.name, request.implementation, context.caller);
         if (refused) {
           call.stage = 'compose_refused_after_judge';
           return { success: false, verdict, error: refused };
@@ -2276,7 +2278,11 @@ export class EmergentCapabilityEngine {
    * that may not be chained, or a chain that reaches the composition itself,
    * with the step or the path named; `null` when it may be forged.
    */
-  private composeRefusal(name: string, implementation: ComposableToolSpec): string | null {
+  private async composeRefusal(
+    name: string,
+    implementation: ComposableToolSpec,
+    caller?: ToolExecutionContext,
+  ): Promise<string | null> {
     for (const step of implementation.steps) {
       const verdict = this.composableBuilder.check(step.tool);
       if (!verdict.ok) {
@@ -2284,7 +2290,8 @@ export class EmergentCapabilityEngine {
       }
     }
     const cycle = this.compositionCycle(name, implementation.steps);
-    return cycle ? `step_cycle: "${name}" reaches itself through ${cycle.join(' -> ')}` : null;
+    if (cycle) return `step_cycle: "${name}" reaches itself through ${cycle.join(' -> ')}`;
+    return caller ? this.composableBuilder.permissionRefusal(implementation, caller) : null;
   }
 
   /**
@@ -2367,6 +2374,16 @@ export class EmergentCapabilityEngine {
     }
     const implementation = this.registry.get(resolved.id.slice('emergent-tool:'.length))?.implementation;
     return implementation?.mode === 'compose' ? implementation.steps : undefined;
+  }
+
+  /** Keep the usual suspension when the caller learns of a missing step before the pipeline starts. */
+  public async suspendForMissingStep(toolId: string): Promise<void> {
+    const tool = this.registry.get(toolId);
+    if (!tool || this.refusalFor(tool.implementation, tool.name) !== 'step_missing') return;
+    const suspended = await this.suspendAsLibrary(toolId, 'step_missing');
+    if (suspended && this.refusalFor(tool.implementation, tool.name) === null) {
+      await this.recheck(toolId, false);
+    }
   }
 
   /**
@@ -2610,6 +2627,8 @@ export class EmergentCapabilityEngine {
 
       try {
         const { SelfEvaluateTool } = await import('./SelfEvaluateTool.js');
+        const gate = this.stepGate;
+        const adapt = adaptPersonalityTool;
         tools.push(
           new SelfEvaluateTool({
             config: {
@@ -2618,7 +2637,10 @@ export class EmergentCapabilityEngine {
               maxEvaluationsPerSession: selfConfig.selfEval.maxEvaluationsPerSession,
               evaluationModel: selfConfig.selfEval.evaluationModel,
             },
-            adaptPersonality: adaptPersonalityTool,
+            // A delegated adjustment runs as the caller through the same gate as a direct call.
+            adaptPersonality: gate && adapt ? {
+              execute: (args, context) => gate.run(adapt, args, context, context.signal),
+            } : adapt,
             storeMemory: deps.storeMemory,
             getSessionParam: deps.getSessionParam,
             setSessionParam: deps.setSessionParam,

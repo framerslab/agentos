@@ -1526,7 +1526,8 @@ export class AgentOS implements IAgentOS {
         this.utilityAIService, // Pass the potentially dual-role utility service
         this.toolOrchestrator,
         this.ragMemoryInitializer.retrievalAugmentor,
-        personaSource.loader
+        personaSource.loader,
+        Array.from(normalizedExternalTools?.keys() ?? []),
       );
       await this.gmiManager.initialize();
       console.log('AgentOS: GMIManager initialized.');

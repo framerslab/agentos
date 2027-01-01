@@ -49,7 +49,7 @@ import type {
 import type { EmergentConfig, EmergentConfigOverrides, EmergentTool } from '../../cognition/emergent/types.js';
 import { DEFAULT_EMERGENT_CONFIG } from '../../cognition/emergent/types.js';
 import { resolveSelfImprovementConfig, type SelfImprovementConfig } from '../../cognition/emergent/SelfImprovementConfig.js';
-import { EmergentCapabilityEngine } from '../../cognition/emergent/EmergentCapabilityEngine.js';
+import { EmergentCapabilityEngine, type EmergentExecutableTool } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 import { ComposableToolBuilder } from '../../cognition/emergent/ComposableToolBuilder.js';
 import { EmergentJudge } from '../../cognition/emergent/EmergentJudge.js';
 import { EmergentToolRegistry } from '../../cognition/emergent/EmergentToolRegistry.js';
@@ -71,7 +71,7 @@ import type {
   ForgeTrace,
   KnownForgeTraceStage,
 } from '../../cognition/emergent/ForgeTrace.js';
-import type { StepGate } from '../../cognition/emergent/StepGate.js';
+import { checkStepPermissions, type StepGate } from '../../cognition/emergent/StepGate.js';
 import type { SelfImprovementToolDeps } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 
 /**
@@ -563,6 +563,35 @@ export class ToolOrchestrator implements IToolOrchestrator {
     return this.toolExecutor.getTool(toolName);
   }
 
+  /** Check the exact registration the caller will use, including any nested steps. */
+  public async checkToolPermission(context: PermissionCheckContext): Promise<PermissionCheckResult> {
+    this.ensureInitialized();
+    const { tool } = context;
+    const result = await this.permissionManager.isExecutionAllowed(context);
+    if (!result.isAllowed) return result;
+    const steps = (tool as EmergentExecutableTool).stepTools;
+    return steps?.length ? this.checkStepPermissions(steps, context, tool) : result;
+  }
+
+  /** Resolve steps in the same registry as a direct call. Only an attempted run suspends a missing step's parent. */
+  private checkStepPermissions(
+    names: readonly string[],
+    caller: Omit<PermissionCheckContext, 'tool'>,
+    parent?: ITool,
+  ): Promise<PermissionCheckResult> {
+    return checkStepPermissions({
+      resolve: (name) => this.toolExecutor.getTool(name),
+      permissionManager: this.permissionManager,
+      isDisabled: (tool) => Boolean(
+        this.config.globalDisabledTools?.includes(tool.name) || this.config.globalDisabledTools?.includes(tool.id)
+      ),
+    }, names, caller, async (nested) => {
+      if (!parent || !caller.gmiId) return;
+      const id = this.emergentExecutables.get((nested ?? parent).name);
+      if (id) await this.emergentEngine?.suspendForMissingStep(id);
+    });
+  }
+
   /**
    * @inheritdoc
    */
@@ -593,16 +622,15 @@ export class ToolOrchestrator implements IToolOrchestrator {
         continue;
       }
 
-      if (context && context.personaId && context.userContext && context.personaCapabilities) {
+      if (context?.personaId !== undefined) {
         const permissionContext: PermissionCheckContext = {
           tool,
           personaId: context.personaId,
-          personaCapabilities: context.personaCapabilities,
-          userContext: context.userContext,
+          personaCapabilities: context.personaCapabilities ?? [],
+          userContext: context.userContext ?? { userId: 'anonymous_user' },
         };
         try {
-          const permissionResult =
-            await this.permissionManager.isExecutionAllowed(permissionContext);
+          const permissionResult = await this.checkToolPermission(permissionContext);
           if (!permissionResult.isAllowed) {
             if (this.config.logToolCalls) {
               console.log(
@@ -694,6 +722,12 @@ export class ToolOrchestrator implements IToolOrchestrator {
   private buildStepGate(): StepGate {
     return {
       resolve: (name) => this.toolExecutor.getTool(name),
+      checkPermissions: (names, context) => this.checkStepPermissions(names, {
+        personaId: context.personaId,
+        personaCapabilities: context.personaCapabilities ?? [],
+        gmiId: context.gmiId,
+        userContext: context.userContext,
+      }),
       run: async (step, args, context, signal) => {
         const request: ToolExecutionRequestDetails = {
           toolCallRequest: { id: `step-${uuidv4()}`, name: step.name, arguments: args },
@@ -905,7 +939,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
     };
     let permissionResult: PermissionCheckResult;
     try {
-      permissionResult = await this.permissionManager.isExecutionAllowed(permissionContext);
+      permissionResult = await this.checkToolPermission(permissionContext);
     } catch (permError: any) {
       const errorMsg = `An unexpected error occurred during permission check for tool '${toolName}'.`;
       if (quietForge) {

@@ -47,6 +47,7 @@ import {
   IPersonaDefinition,
   PersonaRagConfigIngestionTrigger, // Ensure this type definition exists and is correctly imported
 } from './personas/IPersonaDefinition';
+import { copyPersonaToolIds } from './personas/personaNormalization';
 import { hardLimitsBlock, HARD_LIMITS_PRIORITY } from './personas/hardLimits';
 import { applyTraitOverlay, droppedTraitPatchWarning, PERSONALITY_PROMPT_PRIORITY, renderPersonalitySection } from './personas/personalityPrompt';
 import type { GuardedMemoryWrite, ILearnerSession, ToolLearningContext, TurnScopes } from '../learning/types.js';
@@ -186,7 +187,6 @@ const FORWARDED_COMPLETION_OPTION_KEYS = [
   'stopSequences', 'responseFormat', 'toolChoice',
 ] as const;
 
-/** The forwarded completion options `source` sets; unset keys are left out so a later layer can fill them. */
 /**
  * A request option as JSON, for its token count.
  *
@@ -203,6 +203,15 @@ function jsonOrEmpty(value: unknown): string {
   }
 }
 
+/** The name required by a provider's function choice, if it specifies one. */
+function namedToolChoice(choice: unknown): string | undefined {
+  if (typeof choice === 'string') return ['auto', 'none', 'required', 'any'].includes(choice) ? undefined : choice;
+  const tool = choice as { function?: { name?: unknown }; name?: unknown } | undefined;
+  const name = tool?.function?.name ?? tool?.name;
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** Pick only the options this source sets so the provider can supply its defaults. */
 function pickCompletionOptions(source: Record<string, unknown> | undefined): Partial<ModelCompletionOptions> {
   const picked: Record<string, unknown> = {};
   if (!source) return picked;
@@ -966,7 +975,7 @@ export class GMI implements IGMI {
     if (!this.isInitialized || !this.activePersona) {
       throw new GMIError("GMI is not properly initialized or has no active persona.", GMIErrorCode.NOT_INITIALIZED);
     }
-    return this.activePersona;
+    return copyPersonaToolIds(this.activePersona);
   }
 
   /** @inheritdoc */
@@ -2882,6 +2891,19 @@ export class GMI implements IGMI {
             throw new GMIError("Could not determine modelId for LLM call.", GMIErrorCode.CONFIGURATION_ERROR, { turnId });
         }
 
+        // Turn options take precedence over persona defaults.
+        const turnOptions = (turnInput.metadata?.options ?? {}) as Record<string, unknown>;
+        const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
+        const completion = { ...pickCompletionOptions(personaOptions), ...pickCompletionOptions(turnOptions) };
+        const choice = (turnOptions.toolChoice as ModelCompletionOptions['toolChoice'])
+          ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? 'auto';
+        // The full runtime owns the tool catalog. The agent and gmi APIs use the completion gateway.
+        const forced = gateway ? [] : [namedToolChoice(choice), namedToolChoice(completion.customModelParams?.tool_choice)]
+          .filter((name): name is string => name !== undefined);
+        if (!gateway && completion.customModelParams && typeof completion.customModelParams === 'object' && 'tools' in completion.customModelParams) {
+          const { tools: _tools, ...params } = completion.customModelParams;
+          completion.customModelParams = params;
+        }
         const plannedToolFailureMode =
           turnInput.metadata?.executionPolicy?.toolFailureMode === 'fail_closed'
             ? 'fail_closed'
@@ -2899,6 +2921,7 @@ export class GMI implements IGMI {
         });
         if (
           schemaRepairPrompt === undefined &&
+          forced.length === 0 &&
           plannedToolSelectionMode === 'discovered' &&
           capabilityDiscoveryResult &&
           typeof this.toolOrchestrator.listDiscoveredTools === 'function'
@@ -2916,11 +2939,13 @@ export class GMI implements IGMI {
           }
         }
 
-        // Every completion option the persona and the turn set, the turn's
-        // over the persona's; one neither sets is not sent, so the provider's
-        // default applies. Tools, user and streaming are the GMI's.
-        const turnOptions = (turnInput.metadata?.options ?? {}) as Record<string, unknown>;
-        const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
+        if (schemaRepairPrompt === undefined) {
+          for (const name of forced) {
+            if (!toolsForLLM.some((tool) => tool.name === name)) {
+              throw new GMIError(`Tool choice '${name}' is unavailable to persona '${this.activePersona.id}'.`, GMIErrorCode.PERMISSION_DENIED);
+            }
+          }
+        }
         // The provider's end-user field: the host's choice when the turn names one
         // (null sends none), else the turn's user.
         const providerUserId = withholdsUserId
@@ -2931,8 +2956,7 @@ export class GMI implements IGMI {
         // The tool catalog precedes the system prefix on the wire. Never sort the host's array in place.
         toolsForLLM = [...toolsForLLM].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         const llmOptions: ModelCompletionOptions = {
-          ...pickCompletionOptions(personaOptions),
-          ...pickCompletionOptions(turnOptions),
+          ...completion,
           promptCacheSessionId: (turnOptions.promptCacheSessionId as string | undefined)
             ?? (personaOptions.promptCacheSessionId as string | undefined)
             ?? turnInput.sessionId ?? this.reasoningTrace?.sessionId,
@@ -2944,9 +2968,7 @@ export class GMI implements IGMI {
           tools: toolsForLLM.length > 0 ? toolsForLLM.map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema }})) : undefined,
           // Only with tools: OpenAI rejects a tool_choice on a request that offers none
           // (HTTP 400, "'tool_choice' is only allowed when 'tools' are specified").
-          toolChoice: toolsForLLM.length > 0
-            ? ((turnOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? "auto")
-            : undefined,
+          toolChoice: toolsForLLM.length > 0 ? choice : undefined,
           ...(providerUserId ? { userId: providerUserId } : {}),
           stream: true,
         };

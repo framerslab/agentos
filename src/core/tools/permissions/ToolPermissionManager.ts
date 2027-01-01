@@ -50,6 +50,8 @@ import {
   ToolPermissionManagerConfig,
   FeatureFlag,
 } from './IToolPermissionManager';
+import { FORGE_TOOL_ID } from '../../../cognition/emergent/emergentTooling.js';
+import { isToolIdList } from './personaToolIds.js';
 import type {
   IAuthService,
   ISubscriptionService,
@@ -385,13 +387,20 @@ export class ToolPermissionManager implements IToolPermissionManager {
 
     const toolIds = this.config.personaToolIds(personaId);
     if (
-      toolIds?.length &&
-      !toolIds.includes(tool.id) &&
-      !toolIds.includes(tool.name) &&
-      !('emergentMode' in tool && toolIds.includes('forge_tool'))
+      toolIds !== undefined &&
+      (!isToolIdList(toolIds) || (
+        toolIds.length > 0 &&
+        !toolIds.includes(tool.id) &&
+        !toolIds.includes(tool.name) &&
+        !('emergentMode' in tool && (toolIds.includes(FORGE_TOOL_ID) || toolIds.includes('forge_tool')))
+      ))
     ) {
       const reason = `Permission Denied: persona '${personaId}' may use only the tools its toolIds name, and '${tool.name}' is not among them.`;
       if (!this.warnedPersonas.has(personaId)) {
+        // Temporary team seats have fresh ids on every launch.
+        if (this.warnedPersonas.size >= 1024) {
+          this.warnedPersonas.delete(this.warnedPersonas.values().next().value!);
+        }
         this.warnedPersonas.add(personaId);
         console.warn(`ToolPermissionManager (ID: ${this.managerId}): ${reason}`);
       }

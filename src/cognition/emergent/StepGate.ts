@@ -6,7 +6,7 @@
  */
 
 import type { ITool, ToolExecutionContext, ToolExecutionResult } from '../../core/tools/ITool.js';
-import type { IToolPermissionManager } from '../../core/tools/permissions/IToolPermissionManager.js';
+import type { IToolPermissionManager, PermissionCheckContext, PermissionCheckResult } from '../../core/tools/permissions/IToolPermissionManager.js';
 import type {
   ActionSeverity,
   IHumanInteractionManager,
@@ -19,6 +19,8 @@ import type {
 export interface StepGate {
   /** The tool a step names, as registered right now, or `undefined`. */
   resolve(name: string): ITool | undefined;
+  /** Check the whole composition for the caller before forging or running it. */
+  checkPermissions?(names: readonly string[], context: ToolExecutionContext): Promise<PermissionCheckResult>;
   /**
    * Run one step as the caller in `context`. The step's tool is the instance
    * the pipeline resolved and checked, so a registration that replaces the
@@ -147,6 +149,36 @@ export interface StepGateOptions {
   };
 }
 
+/** Resolve each distinct step once. A nested composition requires permission for its own steps too. */
+export async function checkStepPermissions(
+  options: StepGateOptions,
+  names: readonly string[],
+  caller: Omit<PermissionCheckContext, 'tool'>,
+  missing?: (parent?: ITool) => Promise<void>,
+): Promise<PermissionCheckResult> {
+  const pending = new Map<string, ITool | undefined>();
+  for (const name of names) pending.set(name, undefined);
+  for (const [name, parent] of pending) {
+    const tool = options.resolve(name);
+    if (!tool) {
+      await missing?.(parent);
+      return { isAllowed: false, reason: `step_missing: step tool "${name}" is not registered` };
+    }
+    if (options.isDisabled?.(tool)) {
+      return { isAllowed: false, reason: `Step tool '${name}' is disabled.` };
+    }
+    if (options.permissionManager) {
+      const result = await options.permissionManager.isExecutionAllowed({ ...caller, tool });
+      if (!result.isAllowed) return result;
+    }
+    const nested = (tool as ITool & { stepTools?: readonly string[] }).stepTools;
+    for (const step of nested ?? []) {
+      if (!pending.has(step)) pending.set(step, tool);
+    }
+  }
+  return { isAllowed: true };
+}
+
 /** The refusal of a step whose `signal` aborted before its tool ran: nothing ran. */
 function stepStopped(): ToolExecutionResult {
   return {
@@ -170,6 +202,12 @@ function stepStopped(): ToolExecutionResult {
 export function createStepGate(options: StepGateOptions): StepGate {
   return {
     resolve: options.resolve,
+    checkPermissions: !options.permissionManager ? undefined : (names, context) => checkStepPermissions(options, names, {
+      personaId: context.personaId,
+      personaCapabilities: context.personaCapabilities ?? [],
+      gmiId: context.gmiId,
+      userContext: context.userContext,
+    }),
     async run(tool, args, context, signal) {
       const step = tool.name;
       if (options.isDisabled?.(tool)) {

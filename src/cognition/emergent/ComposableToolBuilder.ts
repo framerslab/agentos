@@ -153,6 +153,12 @@ export class ComposableToolBuilder {
     return this.gate?.resolve(stepTool);
   }
 
+  /** Check the entire pipeline before a caller commits to its first step. */
+  async permissionRefusal(spec: ComposableToolSpec, caller: ToolExecutionContext): Promise<string | null> {
+    const result = await this.gate?.checkPermissions?.(spec.steps.map((step) => step.tool), caller);
+    return result && !result.isAllowed ? result.reason ?? 'Permission denied for a composition step.' : null;
+  }
+
   /** Whether a step naming this tool may be chained right now. */
   check(stepTool: string): Chainability {
     if (!this.gate) {
@@ -208,9 +214,10 @@ export class ComposableToolBuilder {
     description: string,
     inputSchema: JSONSchemaObject,
     spec: ComposableToolSpec
-  ): ITool {
+  ): ITool & { readonly stepTools: readonly string[] } {
     return {
       id: `composable:${name}`,
+      stepTools: [...new Set(spec.steps.map((step) => step.tool))],
       name,
       displayName: name,
       description,
@@ -254,6 +261,12 @@ export class ComposableToolBuilder {
         error: `compose_needs_gate: ${COMPOSE_NEEDS_GATE_MESSAGE}`,
         details: { code: 'compose_needs_gate' },
       };
+    }
+
+    // A host can also run a built tool directly. The forge checks before its first test case.
+    if (!options.dry) {
+      const refusal = await this.permissionRefusal(spec, context);
+      if (refusal) return { success: false, error: refusal, details: { code: 'permission_denied' } };
     }
 
     const depthValue = context.sessionData?.emergentDepth;

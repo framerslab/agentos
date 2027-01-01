@@ -2,6 +2,7 @@ import type { UserContext } from '../../cognition/substrate/IGMI';
 import type { ToolExecutionContext } from '../../core/tools/ITool';
 import type { IAgentOS } from '../interfaces/IAgentOS';
 import type { AgentOSInput } from '../types/AgentOSInput';
+import { registeredToolRefusal } from './registeredToolPermission';
 import { AgentOSServiceError } from '../errors';
 import { GMIErrorCode } from '../../core/utils/errors.js';
 import {
@@ -118,13 +119,10 @@ export function createRegisteredExternalToolHandler(
 
   return async ({ agentos: runtime, streamId, requestChunk, toolCall }) => {
     const tool = await agentos.getToolOrchestrator().getTool(toolCall.name);
+    const executionContext = buildRegisteredExternalToolExecutionContext(input, { requestChunk, toolCall }, options);
+    const refusal = await registeredToolRefusal(agentos, executionContext, toolCall.name, tool, externalTools);
+    if (refusal) return refusal;
     if (!tool) {
-      const executionContext = buildRegisteredExternalToolExecutionContext(
-        input,
-        { requestChunk, toolCall },
-        options
-      );
-
       const registryExecution = await executeExternalToolFromRegistry(
         externalTools,
         toolCall.name,
@@ -170,10 +168,7 @@ export function createRegisteredExternalToolHandler(
     }
 
     try {
-      const execution = await tool.execute(
-        toolCall.arguments,
-        buildRegisteredExternalToolExecutionContext(input, { requestChunk, toolCall }, options)
-      );
+      const execution = await tool.execute(toolCall.arguments, executionContext);
 
       return {
         toolOutput: execution.output,

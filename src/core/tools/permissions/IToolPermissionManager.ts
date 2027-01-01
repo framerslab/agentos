@@ -95,7 +95,10 @@ export interface PermissionCheckResult {
  * };
  */
 export interface ToolPermissionManagerConfig {
-  /** The tools a persona may use, by ID or name. An empty or undefined list imposes no limit. */
+  /**
+   * Replaces the definition's list entirely. An empty array or undefined imposes no limit.
+   * A malformed answer permits no tools. Entries match a tool's ID first, then its name.
+   */
   personaToolIds?: (personaId: string) => readonly string[] | undefined;
   strictCapabilityChecking?: boolean;
   toolToSubscriptionFeatures?: Record<string, FeatureFlag[]>;
