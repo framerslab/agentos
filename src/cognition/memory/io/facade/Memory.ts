@@ -5061,7 +5061,7 @@ export class Memory {
    *
    * Each update is written only while the row still holds the access state
    * this recall read, its retrieval count and its last access (every recorded
-   * access raises the count), and the same metadata. A row another write
+   * access raises the count), and the same metadata and tags. A row another write
    * changed after this recall read it, in this process or another, is read
    * again inside the transaction and this access is recorded on what that
    * write stored; one that `permitted` no longer passes is left out. So two
@@ -5099,7 +5099,7 @@ export class Memory {
         const result = await trx.run(
           `UPDATE ${this._brain.tables.memory_traces}
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
-           WHERE brain_id = ? AND id = ? AND retrieval_count = ? AND metadata = ?
+           WHERE brain_id = ? AND id = ? AND retrieval_count = ? AND metadata = ? AND tags = ?
              AND ${lastAccessedAsRead === null ? 'last_accessed IS NULL' : 'last_accessed = ?'}`,
           [
             update.encodingStrength,
@@ -5110,6 +5110,7 @@ export class Memory {
             row.id,
             Number(row.retrieval_count),
             row.metadata,
+            row.tags,
             ...(lastAccessedAsRead === null ? [] : [lastAccessedAsRead]),
           ],
         );

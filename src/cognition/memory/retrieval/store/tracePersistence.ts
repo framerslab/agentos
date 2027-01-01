@@ -193,11 +193,14 @@ export function tracePolicyOf(metadata: Record<string, unknown>, tags: unknown):
 /** The columns that say where a row's words came from and what they may be used for. */
 type SourcedRow = Pick<TraceRow, 'metadata' | 'tags' | 'created_at'>;
 
-/** A row's provenance: the stored one, else what its source is taken to be, dated when the row was filed. */
+/**
+ * A row's provenance: the stored one, else what its source is taken to be, dated when the row was filed (PostgreSQL
+ * answers that time as text).
+ */
 function provenanceOfRow(row: SourcedRow, metadata: Record<string, unknown>): MemoryTrace['provenance'] {
   return isStoredProvenance(metadata.provenance)
     ? metadata.provenance
-    : { sourceType: sourceOfRow(metadata), sourceTimestamp: row.created_at, confidence: 1, verificationCount: 0 };
+    : { sourceType: sourceOfRow(metadata), sourceTimestamp: Number(row.created_at), confidence: 1, verificationCount: 0 };
 }
 
 /**
