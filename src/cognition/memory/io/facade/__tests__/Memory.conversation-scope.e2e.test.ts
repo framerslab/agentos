@@ -361,6 +361,34 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
     }
   });
 
+  it('names a source past a few writes that come between, and says so when they never stop', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const words = 'Membership confirmed';
+    const { id } = await memory.remember(words, here);
+    const run = brain.run.bind(brain);
+    let between = 5;
+    let writes = 0;
+    const spy = vi.spyOn(brain, 'run').mockImplementation((async (sql: string, params?: never) => {
+      if (between > 0 && /SET metadata = \?/.test(sql)) {
+        between -= 1;
+        writes += 1;
+        const row = await brain.get<{ metadata: string }>('SELECT metadata FROM memory_traces WHERE brain_id = ? AND id = ?', [brain.brainId, id]);
+        const metadata = JSON.stringify({ ...JSON.parse(row!.metadata), writes });
+        await run('UPDATE memory_traces SET metadata = ? WHERE brain_id = ? AND id = ?', [metadata, brain.brainId, id]);
+      }
+      return run(sql, params);
+    }) as never);
+    try {
+      expect(await memory.remember(words, { ...here, sourceType: 'tool_result' })).toMatchObject({ id, provenance: { sourceType: 'tool_result' } });
+      between = Infinity;
+      await expect(memory.remember(words, { ...here, sourceType: 'tool_result' })).rejects.toThrow('their source was not recorded');
+      expect(writes).toBe(15);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('files words anew when the trace that held them is given others before their source is named', async () => {
     const { memory, brain } = await open(store);
     const here = { scope: 'conversation', scopeId: A } as const;

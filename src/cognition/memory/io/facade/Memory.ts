@@ -341,11 +341,8 @@ const PAGE_WRITE_ATTEMPTS = 5;
  */
 const REBUILD_SOURCES_ATTEMPTS = 10;
 
-/**
- * How many times a recall's access update reads a trace again when another recall recorded an access to it between
- * the read and the write.
- */
-const RECALL_ACCESS_ATTEMPTS = 10;
+/** How many times a trace's row is read and written when another write comes between the two each time. */
+const ROW_WRITE_ATTEMPTS = 10;
 
 /** Reads named users without decoding scope ids. By default, reads both trace metadata and learning tables. @internal */
 export async function listNamedMemoryUsers(
@@ -1268,11 +1265,12 @@ export class Memory {
    * only while it holds the metadata it was read with, and read again when another write came between.
    *
    * @returns The row, or undefined when it was deleted or given other words meanwhile.
+   * @throws When other writes to the row came between each time; the source is not named then.
    */
   private async _nameSourceAgain(row: TraceRow, sourceType: MemorySourceType): Promise<TraceRow | undefined> {
     const { memory_traces: table } = this._brain.tables;
     let current = row;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < ROW_WRITE_ATTEMPTS; attempt += 1) {
       const held = parseTraceMetadata(current.metadata);
       const next = withSourceAgain(held, current.tags, sourceType, Date.now());
       if (next === held) return current;
@@ -1289,7 +1287,7 @@ export class Memory {
       if (again?.content !== row.content) return undefined;
       current = again;
     }
-    return current;
+    throw new Error('Memory.remember: these words are stored, and other writes kept changing their row; their source was not recorded. File them again.');
   }
 
   /** {@link remember}, past the store's subject guard. `made.created` is set once a new trace is stored. */
@@ -5131,7 +5129,7 @@ export class Memory {
         let recorded = await record(row);
         let gone = false;
         let refused = false;
-        for (let attempt = 1; !recorded.written && attempt < RECALL_ACCESS_ATTEMPTS; attempt += 1) {
+        for (let attempt = 1; !recorded.written && attempt < ROW_WRITE_ATTEMPTS; attempt += 1) {
           // The stored row no longer holds what this recall read: another write changed it meanwhile, or it is gone.
           // The access is recorded again, on the row as the store holds it now.
           const stored = await trx.get<TraceRow>(
