@@ -224,13 +224,13 @@ import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages
 import { ChatAnthropic } from '@langchain/anthropic';
 import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
 
-const verifier = new ChatAnthropic({ model: 'claude-haiku-4-5', temperature: 0 });
+const verifier = new ChatAnthropic({ model: 'claude-haiku-5-5' });
 const chatModel = new ChatAnthropic({ model: 'claude-sonnet-5-5' });
 const extractLangChainText = (content: unknown): string =>
   typeof content === 'string'
     ? content
     : Array.isArray(content)
-      ? content.map((b) => (typeof b === 'object' && b && 'text' in b ? String(b.text) : '')).join('')
+      ? content.map((b) => (typeof b === 'string' ? b : typeof b === 'object' && b && 'text' in b ? String(b.text) : '')).join('')
       : '';
 
 const guard = createPremiseGuard({
@@ -249,10 +249,12 @@ const priorTurns = await chatHistory.getMessages();
 const checked = await guard.check({
   userMessage,
   record: recalledDocs.map((doc, i) => ({ id: doc.id ?? `doc_${i}`, text: doc.pageContent })),
-  history: priorTurns.map((m) => ({
-    role: m._getType() === 'ai' ? 'assistant' : 'user',
-    content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
-  })),
+  history: priorTurns
+    .filter((m) => m._getType() === 'human' || m._getType() === 'ai')
+    .map((m) => ({
+      role: m._getType() === 'ai' ? 'assistant' : 'user',
+      content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+    })),
   generateDraft: async (signal) => {
     const context = recalledDocs.map((doc) => doc.pageContent).join('\n\n');
     const reply = await chatModel.invoke(
