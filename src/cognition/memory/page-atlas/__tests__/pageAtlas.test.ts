@@ -1279,14 +1279,14 @@ describe('page-atlas module', () => {
         checkControlPremise(
           [siblingTitledSession],
           'On the "Invoice Editor" page, click the "Send Quote" button.',
-        )?.unmatched,
-      ).toEqual(['Send Quote']);
+        ),
+      ).toContain('Invoice Editor does not show “Send Quote” in memory.');
 
       // 7. Control names containing page-target words ("Export table button") are checked as controls,
       // and bracketed tokens inside quoted UI labels ("Archive [P99]") do not trigger unknown citation rejections.
       expect(
-        checkControlPremise([packedS1], 'Click the Export table button.')?.unmatched,
-      ).toEqual(['Export table']);
+        checkControlPremise([packedS1], 'Click the Export table button.'),
+      ).toContain('No page in memory shows “Export table”.');
       const bracketedLabelCheck = verifyCitedQuotes(
         '- [P1] shows button "Archive [P99]".',
         [{ id: 'P1', text: 'button "Archive [P99]"' }],
