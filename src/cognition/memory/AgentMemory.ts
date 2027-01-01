@@ -525,8 +525,8 @@ export class AgentMemory {
       for (const node of nodes) {
         const nodeEdges = graph.getEdges(node.id);
         for (const edge of nodeEdges) {
-          // Avoid duplicates (edges are bidirectional)
-          if (edge.sourceId <= edge.targetId) {
+          // Both endpoints return the link. List it at its source.
+          if (edge.sourceId === node.id) {
             edges.push({
               sourceId: edge.sourceId,
               targetId: edge.targetId,
@@ -690,8 +690,8 @@ export class AgentMemory {
     for (const trace of allTraces) {
       const contradictions = graph.getConflicts(trace.id);
       for (const edge of contradictions) {
-        // Avoid duplicates
-        if (edge.sourceId < edge.targetId) {
+        // Both endpoints return the conflict. List it at its source.
+        if (edge.sourceId === trace.id) {
           conflicts.push({ traceA: edge.sourceId, traceB: edge.targetId, type: edge.type });
         }
       }
@@ -821,7 +821,7 @@ export class AgentMemory {
     if (graph) {
       for (const trace of allTraces) {
         for (const edge of graph.getEdges(trace.id)) {
-          if (edge.sourceId <= edge.targetId) {
+          if (edge.sourceId === trace.id) {
             graphEdges.push({
               sourceId: edge.sourceId,
               targetId: edge.targetId,
