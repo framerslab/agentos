@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { AgentMemory } from '../AgentMemory.js';
+import { normalizeAffectState, type AffectState } from '../index.js';
 
 /**
  * Build an initialized AgentMemory around a manager spy so we can assert the
@@ -57,14 +58,116 @@ describe('AgentMemory.getContext mood arg', () => {
 });
 
 describe('AgentMemory.remember mood arg', () => {
-  it('omitted → NEUTRAL + gmiMood "neutral" + contentSentiment falls back to importance', async () => {
+  it('omitted → NEUTRAL + gmiMood "neutral" + importance forwarded independently of contentSentiment', async () => {
     const { mem, manager } = cognitiveMemoryWithManagerSpy();
     await mem.remember('content', { importance: 0.5 });
-    expect(manager.encode).toHaveBeenCalledWith('content', { valence: 0, arousal: 0, dominance: 0 }, 'neutral', expect.objectContaining({ contentSentiment: 0.5 }));
+    expect(manager.encode).toHaveBeenCalledWith(
+      'content',
+      { valence: 0, arousal: 0, dominance: 0 },
+      'neutral',
+      expect.objectContaining({ importance: 0.5, contentSentiment: undefined }),
+    );
   });
   it('supplied currentMood + contentSentiment override', async () => {
     const { mem, manager } = cognitiveMemoryWithManagerSpy();
     await mem.remember('content', { importance: 0.5, currentMood: { valence: 0.3, arousal: 0.1, dominance: 0 }, contentSentiment: -0.2 });
-    expect(manager.encode).toHaveBeenCalledWith('content', { valence: 0.3, arousal: 0.1, dominance: 0 }, 'neutral', expect.objectContaining({ contentSentiment: -0.2 }));
+    expect(manager.encode).toHaveBeenCalledWith('content', { valence: 0.3, arousal: 0.1, dominance: 0 }, 'neutral', expect.objectContaining({ importance: 0.5, contentSentiment: -0.2 }));
+  });
+  it('forceReflection delegates to manager.flushReflection after queuing extracted observer notes', async () => {
+    const reflector = { pendingNotes: [] as unknown[] };
+    const extractedNote = { id: 'n1', content: 'User prefers Rust', importance: 0.8 };
+    const observer = {
+      extractNotes: vi.fn().mockResolvedValue([extractedNote]),
+      ownerOf: vi.fn().mockReturnValue({ scope: 'user', scopeId: 'u-rust' }),
+    };
+    const flushReflection = vi.fn().mockResolvedValue({
+      encodedTraceIds: ['mt-ref-1'],
+      supersededTraceIds: ['mt-old-1'],
+      compressionRatio: 0.5,
+    });
+    const mem = AgentMemory.wrap({
+      getObserver: () => observer,
+      getReflector: () => reflector,
+      flushReflection,
+    } as never);
+    const outcome = await mem.forceReflection();
+    expect(reflector.pendingNotes).toContain(extractedNote);
+    expect(flushReflection).toHaveBeenCalledWith(
+      { valence: 0, arousal: 0, dominance: 0 },
+      { scope: 'user', scopeId: 'u-rust' },
+    );
+    expect(outcome).toEqual({ traces: 1, superseded: 1 });
+  });
+});
+
+describe('AffectState & normalizeAffectState', () => {
+  it('normalizes canonical AffectState, legacy PADState, pleasure alias, and null/undefined', () => {
+    const canonical: AffectState = { valence: 0.4, activation: 0.7, assertiveness: -0.2 };
+    expect(normalizeAffectState(canonical)).toEqual({
+      valence: 0.4,
+      arousal: 0.7,
+      dominance: -0.2,
+      activation: 0.7,
+      assertiveness: -0.2,
+    });
+
+    expect(normalizeAffectState({ pleasure: -0.6, arousal: 0.25, dominance: 0.5 })).toEqual({
+      valence: -0.6,
+      arousal: 0.25,
+      dominance: 0.5,
+      activation: 0.25,
+      assertiveness: 0.5,
+    });
+
+    expect(normalizeAffectState(null)).toEqual({
+      valence: 0,
+      arousal: 0,
+      dominance: 0,
+      activation: 0,
+      assertiveness: 0,
+    });
+    expect(normalizeAffectState(undefined)).toEqual({
+      valence: 0,
+      arousal: 0,
+      dominance: 0,
+      activation: 0,
+      assertiveness: 0,
+    });
+  });
+
+  it('accepts AffectState across observe, recall, getContext, and remember', async () => {
+    const { mem, manager } = cognitiveMemoryWithManagerSpy();
+    const affect: AffectState = { valence: 0.5, activation: 0.8, assertiveness: 0.3 };
+
+    await mem.observe('user', 'hello', { currentMood: affect });
+    expect(manager.observe).toHaveBeenCalledWith(
+      'user',
+      'hello',
+      { valence: 0.5, arousal: 0.8, dominance: 0.3 },
+      { contentSentiment: undefined },
+    );
+
+    await mem.recall('query', { currentMood: affect });
+    expect(manager.retrieve).toHaveBeenCalledWith(
+      'query',
+      { valence: 0.5, arousal: 0.8, dominance: 0.3 },
+      expect.any(Object),
+    );
+
+    await mem.getContext('query', { currentMood: affect });
+    expect(manager.assembleForPrompt).toHaveBeenCalledWith(
+      'query',
+      2000,
+      { valence: 0.5, arousal: 0.8, dominance: 0.3 },
+      { maxTierRank: undefined },
+    );
+
+    await mem.remember('fact', { currentMood: affect });
+    expect(manager.encode).toHaveBeenCalledWith(
+      'fact',
+      { valence: 0.5, arousal: 0.8, dominance: 0.3 },
+      'neutral',
+      expect.any(Object),
+    );
   });
 });

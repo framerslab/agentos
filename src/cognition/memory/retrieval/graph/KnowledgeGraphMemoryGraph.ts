@@ -99,6 +99,43 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
     for (const entity of existing) {
       this.nodeCache.add(entity.id);
     }
+    if (typeof this.kg.getRelations === 'function') {
+      for (const entity of existing) {
+        try {
+          const relations = await this.kg.getRelations(entity.id, { direction: 'both' });
+          for (const rel of relations) {
+            if (
+              !this.nodeCache.has(rel.sourceId) ||
+              !this.nodeCache.has(rel.targetId) ||
+              rel.sourceId === rel.targetId
+            ) {
+              continue;
+            }
+            const type = labelToEdgeType(rel.label || rel.type, rel.properties);
+            const parsedTs = rel.source?.timestamp ? Date.parse(rel.source.timestamp) : NaN;
+            const edge = orderedEdge({
+              sourceId: rel.sourceId,
+              targetId: rel.targetId,
+              type,
+              weight: rel.weight,
+              createdAt: Number.isFinite(parsedTs) ? parsedTs : 0,
+            });
+            const existingEdges = this.edgeCache.get(edge.sourceId) ?? [];
+            const prev = existingEdges.find(
+              (e) =>
+                e.type === edge.type &&
+                e.sourceId === edge.sourceId &&
+                e.targetId === edge.targetId,
+            );
+            if (!prev || edge.weight >= prev.weight) {
+              this.cacheEdge(edge);
+            }
+          }
+        } catch {
+          // Best-effort edge hydration on backends without relation scanning
+        }
+      }
+    }
   }
 
   // --- Node operations ---
@@ -126,6 +163,21 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
 
   async removeNode(memoryId: string): Promise<void> {
     await this.kg.deleteEntity(memoryId);
+    const incident = this.edgeCache.get(memoryId);
+    if (incident) {
+      for (const edge of incident) {
+        const neighborId = edge.sourceId === memoryId ? edge.targetId : edge.sourceId;
+        const neighborEdges = this.edgeCache.get(neighborId);
+        if (neighborEdges) {
+          this.edgeCache.set(
+            neighborId,
+            neighborEdges.filter(
+              (e) => e.sourceId !== memoryId && e.targetId !== memoryId,
+            ),
+          );
+        }
+      }
+    }
     this.nodeCache.delete(memoryId);
     this.edgeCache.delete(memoryId);
   }

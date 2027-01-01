@@ -1080,7 +1080,8 @@ function blobToEmbedding(blob: unknown): number[] | null {
   if (blob instanceof Uint8Array) bytes = blob; // Buffer extends Uint8Array
   else if (blob instanceof ArrayBuffer) bytes = new Uint8Array(blob);
   if (!bytes || bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) return null;
-  return Array.from(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4));
+  const aligned = bytes.byteOffset % 4 === 0 ? bytes : new Uint8Array(bytes);
+  return Array.from(new Float32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 4));
 }
 
 /**
@@ -4300,6 +4301,7 @@ export class MemoryStore {
           supersededAt: trace.supersededAt,
           supersededSlots: trace.supersededSlots,
           supersedes: trace.supersedes,
+          supersededSlotLinks: trace.supersededSlotLinks,
           factSlots: trace.factSlots,
         });
         const insertParams = [
@@ -4435,13 +4437,18 @@ export class MemoryStore {
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
 
+    // Explicit empty scope allowlist must return zero traces rather than falling back to all known scopes.
+    if (Array.isArray(options.scopes) && options.scopes.length === 0) {
+      return { scored: [], partial: [], timings: { vectorSearchMs: 0, scoringMs: 0 } };
+    }
+
     // Cold-start durability: load durable traces from the attached Brain into
     // the in-memory index (+ scope registry) before the first query, so recall
     // survives a fresh MemoryStore instance (e.g. a new request-scoped facade).
     await this.ensureHydratedFromBrain();
 
     // Determine which collections to search
-    const scopes = options.scopes?.length ? options.scopes : this.getKnownScopes();
+    const scopes = options.scopes ?? this.getKnownScopes();
     if (scopes.length === 0) {
       return { scored: [], partial: [], timings: { vectorSearchMs: 0, scoringMs: 0 } };
     }

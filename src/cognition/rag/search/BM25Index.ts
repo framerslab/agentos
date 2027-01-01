@@ -59,14 +59,44 @@ export interface BM25Config {
 /** The stop words of the built-in tokenizer, read on first use (natural's list when it is installed). */
 let stopWords: ReadonlySet<string> | undefined;
 
-/** The built-in tokenizer: lower case, split on white space and punctuation, stop words and one-letter tokens dropped. */
+const HAN_CHAR_RE = /\p{Script=Han}/u;
+const HAN_OR_OTHER_RUN_RE = /\p{Script=Han}+|[^\p{Script=Han}]+/gu;
+const BILINGUAL_SPLIT_RE =
+  /[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=\u3000-\u303F\uFF00-\uFFEF\u2014\u2018\u2019\u201C\u201D\u2026]+/u;
+
+/**
+ * The built-in tokenizer: lower case, split on whitespace and punctuation, stop words and
+ * one-letter Latin tokens dropped, plus Han (`/\p{Script=Han}/u`) character and bigram
+ * tokenization for Chinese and bilingual corpora.
+ */
 function builtInTokenize(text: string): string[] {
   stopWords ??= getNaturalStopWords();
   const stops = stopWords;
-  return text
-    .toLowerCase()
-    .split(/[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/)
-    .filter((token) => token.length >= 2 && !stops.has(token));
+  const lowered = text.toLowerCase();
+  if (!HAN_CHAR_RE.test(lowered)) {
+    return lowered
+      .split(/[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/)
+      .filter((token) => token.length >= 2 && !stops.has(token));
+  }
+
+  const out: string[] = [];
+  for (const chunk of lowered.split(BILINGUAL_SPLIT_RE)) {
+    if (!chunk) continue;
+    for (const run of chunk.match(HAN_OR_OTHER_RUN_RE) ?? []) {
+      if (HAN_CHAR_RE.test(run)) {
+        const chars = Array.from(run);
+        for (let i = 0; i < chars.length; i += 1) {
+          out.push(chars[i]!);
+          if (i + 1 < chars.length) {
+            out.push(chars[i]! + chars[i + 1]!);
+          }
+        }
+      } else if (run.length >= 2 && !stops.has(run)) {
+        out.push(run);
+      }
+    }
+  }
+  return out;
 }
 
 /**

@@ -184,6 +184,19 @@ describe('MultimodalMemoryBridge', () => {
     expect(customBridge).toBeDefined();
   });
 
+  it('should accept canonical 3-axis AffectState for defaultMood and forward normalized coordinates', async () => {
+    const affectBridge = new MultimodalMemoryBridge(indexer, memoryManager, {
+      defaultMood: { valence: 0.4, activation: 0.65, assertiveness: -0.2 },
+    });
+    await affectBridge.ingestImage(Buffer.from([0x89, 0x50, 0x4e, 0x47]), { source: 'affect-test' });
+    expect(memoryManager.encode).toHaveBeenCalledWith(
+      'A golden retriever playing fetch on a sandy beach.',
+      { valence: 0.4, arousal: 0.65, dominance: -0.2 },
+      expect.any(String),
+      expect.any(Object),
+    );
+  });
+
   // -------------------------------------------------------------------------
   // Image ingestion
   // -------------------------------------------------------------------------

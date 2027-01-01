@@ -19,8 +19,10 @@ import { isValidPredicate } from './canonicalization.js';
 
 export interface FactExtractorSession {
   sessionId: string;
-  /** ISO date — used as the fact timestamp. */
+  /** ISO date — used as the fact timestamp when `timestamp` is omitted. */
   date: string;
+  /** Optional numeric timestamp override (ms since epoch). */
+  timestamp?: number;
   turns: readonly { role: 'user' | 'assistant' | 'system' | 'tool'; content: string }[];
 }
 
@@ -74,14 +76,22 @@ export class FactExtractor {
     const userPrompt = this.buildUserPrompt(session);
     const raw = await this.llmInvoker(SYSTEM_PROMPT, userPrompt);
 
-    const parsed = this.parseResponse(raw, session);
-    this.cache.set(hash, parsed);
-    return parsed;
+    const { facts, cacheable } = this.parseResponse(raw, session);
+    if (cacheable) {
+      this.cache.set(hash, facts);
+    }
+    return facts;
   }
 
   private hashSession(session: FactExtractorSession): string {
     const content = session.turns.map((t) => `${t.role}:${t.content}`).join('\n');
-    return sha256Hex(`${this.fingerprint}|${content}`);
+    const sessionPart = session.sessionId ? `|sid:${session.sessionId}` : '';
+    const datePart = session.date ? `|date:${session.date}` : '';
+    const tsPart =
+      typeof session.timestamp === 'number' && Number.isFinite(session.timestamp)
+        ? `|ts:${session.timestamp}`
+        : '';
+    return sha256Hex(`${this.fingerprint}${sessionPart}${datePart}${tsPart}|${content}`);
   }
 
   private buildUserPrompt(session: FactExtractorSession): string {
@@ -94,7 +104,10 @@ export class FactExtractor {
     ].join('\n');
   }
 
-  private parseResponse(raw: string, session: FactExtractorSession): Fact[] {
+  private parseResponse(
+    raw: string,
+    session: FactExtractorSession,
+  ): { facts: Fact[]; cacheable: boolean } {
     let payload: unknown;
     try {
       // Accept bare JSON arrays and code-fenced versions.
@@ -105,11 +118,17 @@ export class FactExtractor {
         .trim();
       payload = JSON.parse(cleaned);
     } catch {
-      return [];
+      return { facts: [], cacheable: false };
     }
-    if (!Array.isArray(payload)) return [];
+    if (!Array.isArray(payload)) {
+      return { facts: [], cacheable: false };
+    }
 
-    const parsedTs = Date.parse(session.date);
+    const explicitTs =
+      typeof session.timestamp === 'number' && Number.isFinite(session.timestamp)
+        ? session.timestamp
+        : NaN;
+    const parsedTs = Number.isFinite(explicitTs) ? explicitTs : Date.parse(session.date);
     const safeTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
     const out: Fact[] = [];
     for (const item of payload) {
@@ -130,6 +149,6 @@ export class FactExtractor {
         sourceSpan,
       });
     }
-    return out;
+    return { facts: out, cacheable: true };
   }
 }

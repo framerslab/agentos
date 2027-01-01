@@ -46,6 +46,8 @@ Analyze why the user might be frustrated and recommend adjustments:
 3. Should you lower the assumed user skill level?
 4. What specific strategy would help recover from this situation?
 
+**Formatting & Length Rule:** Obey any explicit user formatting, bullet-count, or word/sentence limit literally without appending trailing pleasantries or filler.
+
 Output JSON with:
 - updatedGmiMood: Recommended mood (e.g., "empathetic", "helpful", "patient")
 - updatedUserSkillLevel: Adjusted skill level if needed (e.g., "beginner", "intermediate")
@@ -129,6 +131,8 @@ Determine what might be causing confusion and how to clarify:
 2. Is the task complexity too high for the user's skill level?
 3. What clarification strategy would work best?
 4. Should you provide concrete examples or analogies?
+
+**Formatting & Length Rule:** Obey any explicit user formatting, bullet-count, or word/sentence limit literally without appending trailing pleasantries or filler.
 
 Output JSON with:
 - updatedGmiMood: Recommended mood (e.g., "analytical", "helpful", "patient")

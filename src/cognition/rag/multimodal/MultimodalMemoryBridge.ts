@@ -64,7 +64,8 @@ import { join } from 'node:path';
 import type { MultimodalIndexer } from './MultimodalIndexer.js';
 import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager.js';
 import type { PADState } from '../../memory/core/config.js';
-import type { MemoryTrace, MemoryType } from '../../memory/core/types.js';
+import type { AffectState, MemoryTrace, MemoryType } from '../../memory/core/types.js';
+import { normalizeAffectState } from '../../memory/core/types.js';
 import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
 
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
@@ -152,18 +153,18 @@ export interface IngestResult {
  * ```typescript
  * const bridge = new MultimodalMemoryBridge(indexer, memMgr, {
  *   enableMemory: true,
- *   defaultMood: { valence: 0, arousal: 0.3, dominance: 0 },
+ *   defaultMood: { valence: 0, activation: 0.3, assertiveness: 0 },
  *   defaultChunkSize: 800,
  * });
  * ```
  */
 export interface MultimodalBridgeOptions {
   /**
-   * Default mood for memory encoding (PAD model).
-   * Used when no mood context is available from the conversation.
-   * Neutral mood by default: { valence: 0, arousal: 0.3, dominance: 0 }
+   * Default 3-axis affect state (`AffectState` or legacy `PADState`) for memory encoding.
+   * Used when no affect context is available from the conversation.
+   * Baseline by default: `{ valence: 0, activation: 0.3, assertiveness: 0 }` (`arousal: 0.3, dominance: 0`).
    */
-  defaultMood?: PADState;
+  defaultMood?: AffectState | PADState;
 
   /**
    * Whether to create memory traces (requires memoryManager).
@@ -382,7 +383,9 @@ export class MultimodalMemoryBridge {
   private readonly _memoryManager?: ICognitiveMemoryManager;
 
   /** Resolved configuration with defaults applied. */
-  private readonly _options: Required<MultimodalBridgeOptions>;
+  private readonly _options: Omit<Required<MultimodalBridgeOptions>, 'defaultMood'> & {
+    defaultMood: PADState;
+  };
 
   // -------------------------------------------------------------------------
   // Constructor
@@ -417,10 +420,19 @@ export class MultimodalMemoryBridge {
 
     this._indexer = indexer;
     this._memoryManager = memoryManager;
+    const normalizedDefaultMood = options?.defaultMood
+      ? normalizeAffectState(options.defaultMood)
+      : null;
     this._options = {
-      // Neutral PAD state — slightly above baseline arousal to reflect
+      // Baseline 3-axis affect state — slightly above calm activation to reflect
       // the agent actively processing new content
-      defaultMood: options?.defaultMood ?? { valence: 0, arousal: 0.3, dominance: 0 },
+      defaultMood: normalizedDefaultMood
+        ? {
+            valence: normalizedDefaultMood.valence,
+            arousal: normalizedDefaultMood.arousal,
+            dominance: normalizedDefaultMood.dominance,
+          }
+        : { valence: 0, arousal: 0.3, dominance: 0 },
       enableMemory: options?.enableMemory ?? true,
       defaultChunkSize: options?.defaultChunkSize ?? 1000,
       defaultChunkOverlap: options?.defaultChunkOverlap ?? 200,

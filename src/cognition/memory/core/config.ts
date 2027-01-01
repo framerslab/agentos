@@ -7,7 +7,17 @@ import type { IWorkingMemory } from '../../substrate/memory/IWorkingMemory.js';
 import type { IKnowledgeGraph } from '../retrieval/graph/knowledge/IKnowledgeGraph.js';
 import type { IVectorStore } from '../../../core/vector-store/IVectorStore.js';
 import type { IEmbeddingManager } from '../../../core/embeddings/IEmbeddingManager.js';
-import type { MemoryBudgetAllocation, NeighborExpansionConfig } from './types.js';
+import type {
+  AffectState,
+  AffectStateInput,
+  MemoryBudgetAllocation,
+  NeighborExpansionConfig,
+  NormalizedAffectState,
+} from './types.js';
+import { normalizeAffectState } from './types.js';
+
+export type { AffectState, AffectStateInput, NormalizedAffectState };
+export { normalizeAffectState };
 import type { RecallCaptureMode } from '../retrieval/recall/capture.js';
 import type { RecallConstants } from '../retrieval/recall/fuse.js';
 import type { InfiniteContextConfig } from '../pipeline/context/types.js';
@@ -15,14 +25,24 @@ import type { ExtractionSetting, PersonaExtractionOptions } from '../extraction/
 import type { LocalCrossEncoderDtype } from '../../rag/reranking/providers/LocalCrossEncoderReranker.js';
 
 // ---------------------------------------------------------------------------
-// PAD state (inlined to avoid circular dep with wunderland)
+// 3-axis affect state (legacy PADState coordinate representation)
 // ---------------------------------------------------------------------------
 
-/** Pleasure-Arousal-Dominance emotional state. */
+/**
+ * Legacy 3-axis affect coordinate interface (`valence`, `arousal`, `dominance`).
+ *
+ * Prefer {@link AffectState} (`valence`, `activation`, `assertiveness`) in new code
+ * and normalize either shape with {@link normalizeAffectState}. Grounded in the
+ * three-factor affect model of Mehrabian & Russell (1974) and Russell & Mehrabian
+ * (1977, https://doi.org/10.1016/0092-6566(77)90037-X).
+ */
 export interface PADState {
-  valence: number;   // -1..1
-  arousal: number;   // -1..1
-  dominance: number; // -1..1
+  /** Valence (-1 negative to +1 positive). */
+  valence: number;
+  /** Activation / arousal (-1..1, or 0 calm to 1 high alertness). */
+  arousal: number;
+  /** Assertiveness / agency (-1 deferential to +1 assertive). */
+  dominance: number;
 }
 
 // ---------------------------------------------------------------------------

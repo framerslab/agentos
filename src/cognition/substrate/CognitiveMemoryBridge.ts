@@ -1209,7 +1209,7 @@ export class CognitiveMemoryBridge {
       await this.encode(inputText, {
         type: 'episodic',
         sourceType: 'user_statement',
-        scopeId: userCtx.userId,
+        scopeId: episodeChainScopeId,
         role: 'user',
         ...filing,
       });
@@ -1219,7 +1219,7 @@ export class CognitiveMemoryBridge {
       await this.encode(responseText, {
         type: 'semantic',
         sourceType: 'agent_inference',
-        scopeId: turnInput.sessionId ?? userCtx.userId ?? this.getGmiId(),
+        scopeId: episodeChainScopeId,
         role: 'assistant',
         ...filing,
       });

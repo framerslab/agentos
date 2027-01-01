@@ -293,6 +293,7 @@ export type {
   SourceDiagnostics,
   UnifiedRetrieverEvent,
   UnifiedRetrieverDeps,
+  UnifiedRetrieveOptions,
 } from './unified/index.js';
 export {
   DEFAULT_MEMORY_RETRIEVAL_POLICY,

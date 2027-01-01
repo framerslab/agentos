@@ -23,6 +23,9 @@ export type {
   MemoryProvenance,
   MemoryTrustPolicy,
   TrustCapability,
+  AffectState,
+  AffectStateInput,
+  NormalizedAffectState,
   EmotionalContext,
   ContentFeatures,
   MemoryTrace,
@@ -49,6 +52,7 @@ export {
   DEFAULT_TRUST_POLICY_BY_SOURCE, canUseFor,
   PREMISE_QUARANTINE_TAG, PROVENANCE_USER_ASSERTED_TAG, PROVENANCE_AGREED_TAG,
   isQuarantinedFromSemanticPromotion,
+  normalizeAffectState,
 } from './core/types.js';
 
 // --- Recall capture (the record of each memory assembly) ---
@@ -664,6 +668,7 @@ export type {
   SessionOutline,
   AttachedSessionOutline,
   AtlasSessionInput,
+  PageAtlasSessionInput,
   MergedPageLine,
   TitlePartStats,
   SiteChromeFrame,

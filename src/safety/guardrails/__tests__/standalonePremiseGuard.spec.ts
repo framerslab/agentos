@@ -527,8 +527,8 @@ describe('createPremiseGuard & verifyPremise', () => {
     );
   });
 
-  it('downgrades ungrounded Stage-A conflict quotes safely to supported and supports built-in provider fallback + error postures', async () => {
-    // 1. Ungrounded conflict quote -> downgraded to supported
+  it('downgrades ungrounded Stage-A conflict quotes safely to unverified (blocking raw memory writes) and supports built-in provider fallback + error postures', async () => {
+    // 1. Ungrounded conflict quote -> downgraded to unverified (never supported)
     const ungroundedGuard = createPremiseGuard({
       llm: async ({ stage }) => {
         if (stage === 'review') {
@@ -552,9 +552,10 @@ describe('createPremiseGuard & verifyPremise', () => {
       record: 'Workspace limit is 120 requests per minute.',
       draftReply: 'Using 120 requests per minute.',
     });
-    expect(downgraded.status).toBe('supported');
+    expect(downgraded.status).toBe('unverified');
     expect(downgraded.verdict.ungroundedConflictDowngraded).toBe(true);
-    expect(downgraded.allowMemoryWrite).toBe(true);
+    expect(downgraded.allowMemoryWrite).toBe(false);
+    expect(downgraded.messagesToPersist).toEqual([]);
 
     // 2. Built-in AgentOS provider fallback (options.llm omitted) via createLlmClaimVerifier + createLlmDraftEvaluator
     mockGenerateText

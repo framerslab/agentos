@@ -154,10 +154,16 @@ describe('UnifiedRetriever', () => {
     });
     const retriever = new UnifiedRetriever(deps);
     const plan = buildDefaultPlan('simple');
+    const scopes = [{ scope: 'user' as const, scopeId: 'u-auth-1' }];
 
-    const result = await retriever.retrieve('How does auth work?', plan);
+    const result = await retriever.retrieve('How does auth work?', plan, { scopes });
 
     expect(result.memoryCacheHit).toBe(true);
+    expect(mockMemoryManager.retrieve).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(Object),
+      expect.objectContaining({ scopes }),
+    );
     // vectorSearch should NOT have been called since memory cache hit
     expect(deps.vectorSearch).not.toHaveBeenCalled();
   });
@@ -288,19 +294,29 @@ describe('UnifiedRetriever', () => {
     });
     const retriever = new UnifiedRetriever(deps);
     const plan = buildDefaultPlan('simple');
+    const scopes = [{ scope: 'user' as const, scopeId: 'u-port-1' }];
 
-    await retriever.retrieve('What is the API port?', plan);
+    await retriever.retrieve('What is the API port?', plan, { scopes });
 
-    // encode should have been called for memory feedback
+    // encode should have been called for memory feedback under the caller's scope
     expect(encode).toHaveBeenCalledWith(
       expect.stringContaining('Retrieved'),
       expect.any(Object),
       'neutral',
       expect.objectContaining({
         type: 'episodic',
+        scope: 'user',
+        scopeId: 'u-port-1',
         tags: expect.arrayContaining(['retrieval', 'unified-retriever']),
       }),
     );
+
+    // Omitting or passing empty scopes skips checkMemoryCache and storeMemoryFeedback (zero cross-tenant leak)
+    mockMemoryManager.retrieve.mockClear();
+    encode.mockClear();
+    await retriever.retrieve('What is the API port?', plan);
+    expect(mockMemoryManager.retrieve).not.toHaveBeenCalled();
+    expect(encode).not.toHaveBeenCalled();
   });
 
   // -----------------------------------------------------------------------

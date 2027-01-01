@@ -37,6 +37,7 @@ import {
 import type { CognitiveMechanismsConfig } from '../../cognition/memory/mechanisms/types.js';
 import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive.js';
 import { KnowledgeGraph } from '../../cognition/memory/retrieval/graph/knowledge/KnowledgeGraph.js';
+import { SqlKnowledgeGraph } from '../../cognition/memory/retrieval/store/SqlKnowledgeGraph.js';
 import { Brain } from '../../cognition/memory/retrieval/store/Brain.js';
 import { EmbeddingManager } from '../../cognition/rag/EmbeddingManager.js';
 import { InMemoryVectorStore } from '../../cognition/rag/vector_stores/InMemoryVectorStore.js';
@@ -69,6 +70,7 @@ const KNOWN_EMBEDDING_DIMENSIONS: ReadonlyMap<string, number> = new Map([
   ['text-embedding-3-small', 1536],
   ['text-embedding-3-large', 3072],
   ['text-embedding-ada-002', 1536],
+  ['text-embedding-v4', 1024],
   ['nomic-embed-text', 768],
   ['gemini-embedding-001', 3072],
   ['gemini-embedding-2', 3072],
@@ -618,7 +620,7 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
   };
   const vectorStore = new InMemoryVectorStore();
   await vectorStore.initialize(vectorStoreConfig);
-  const knowledgeGraph = new KnowledgeGraph();
+  const knowledgeGraph = opts.brain ? new SqlKnowledgeGraph(opts.brain) : new KnowledgeGraph();
   await knowledgeGraph.initialize();
   const workingMemory = new InMemoryWorkingMemory();
   await workingMemory.initialize(storeId);

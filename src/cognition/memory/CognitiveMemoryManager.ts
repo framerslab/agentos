@@ -179,6 +179,7 @@ export type EncodeOptions = ExtractionCallOptions & {
   scope?: MemoryScope;
   scopeId?: string;
   sourceType?: MemoryTrace['provenance']['sourceType'];
+  importance?: number;
   contentSentiment?: number;
   /** Keep this trace as an episode only, even if the caller requested a fact. */
   quarantinedFromSemanticPromotion?: boolean;
@@ -1227,6 +1228,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         ...(quarantined ? { usableForAuthorization: false, usableForFactClaim: false } : {}),
       },
       emotionalContext,
+      ...(typeof options.importance === 'number' && Number.isFinite(options.importance)
+        ? { importance: options.importance }
+        : {}),
       encodingStrength: encoding.initialStrength,
       stability: encoding.stability,
       retrievalCount: 0,
@@ -1527,6 +1531,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         scope: options.scope ?? 'user',
         scopeId: options.scopeId ?? this.config.agentId,
         content: item.input,
+        ...(typeof options.importance === 'number' && Number.isFinite(options.importance)
+          ? { importance: options.importance }
+          : {}),
         entities: resolvedEntities,
         tags:
           quarantined && !tags.includes(PREMISE_QUARANTINE_TAG)
@@ -1794,13 +1801,35 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const effectiveTopK = options.topK ?? resolvedPolicy?.topK ?? this.config.recall?.maxTraces ?? undefined;
     const effectiveHyde = options.hyde ?? (resolvedPolicy?.hyde === 'always');
 
+    const hasExplicitEmptyScopes =
+      Array.isArray(options.scopes) && options.scopes.length === 0;
+    if (
+      hasExplicitEmptyScopes &&
+      !options.supplied?.length &&
+      !capturing
+    ) {
+      return {
+        retrieved: [],
+        partiallyRetrieved: [],
+        diagnostics: {
+          candidatesScanned: 0,
+          vectorSearchTimeMs: 0,
+          scoringTimeMs: 0,
+          totalTimeMs: 0,
+          policyProfile: resolvedPolicy?.profile,
+          escalations: resolvedPolicy ? [] : undefined,
+          retrievedTypedTraces: 0,
+        },
+      };
+    }
+
     // When HyDE is enabled and a retriever is available, generate a
     // hypothetical memory trace and use it as the search query. The
     // hypothesis is a plausible memory that the agent *would* have stored,
     // producing an embedding that's semantically closer to actual stored
     // traces than the raw recall query.
     let effectiveQuery = query;
-    if (effectiveHyde && this.hydeRetriever) {
+    if (!hasExplicitEmptyScopes && effectiveHyde && this.hydeRetriever) {
       try {
         const hypoResult = await this.hydeRetriever.generateHypothesis(
           `Recall a memory about: ${query}`,
@@ -2025,6 +2054,31 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const capturing = captureMode !== 'off';
     const startedAt = capturing ? performance.now() : 0;
 
+    const hasExplicitEmptyScopes =
+      Array.isArray(options.scopes) && options.scopes.length === 0;
+    if (
+      hasExplicitEmptyScopes &&
+      !this.config.persistentMemory &&
+      !options.supplied?.length &&
+      !capturing
+    ) {
+      return assembleMemoryContext({
+        totalTokenBudget: tokenBudget,
+        allocation: this.config.tokenBudget,
+        traits: this.config.traits,
+        retrievedTraces: [],
+        graphContext: [],
+        observationNotes: [],
+        prospectiveAlerts: [],
+        now: frozenNow,
+        isolateStaticPrefix: options.isolateStaticPrefix,
+        staticPrefixMaxTokens: options.staticPrefixMaxTokens,
+        ...(options.person ? { person: { ...options.person } } : {}),
+        speakerLabelStyle: this.config.recall?.speakerLabelStyle,
+        includeSuperseded: options.includeSuperseded ?? false,
+      });
+    }
+
     // The three pre-assembly stages that hit a backend — retrieval (vector
     // search + rerank), the persistent-memory read, and the prospective
     // trigger check (query embed + cue match) — are mutually independent,
@@ -2055,8 +2109,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // Best-effort like the other auxiliary stages: a throwing prospective
     // backend degrades to "no alerts" instead of failing the whole turn's
     // assembly (pre-2026-07 the check ran unguarded and was fatal).
-    const prospectivePromise: Promise<ProspectiveMemoryItem[]> = this.prospective
-      ? (async () => {
+    const prospectivePromise: Promise<ProspectiveMemoryItem[]> =
+      this.prospective && !hasExplicitEmptyScopes
+        ? (async () => {
           try {
             let queryEmbedding: number[] | undefined;
             try {
@@ -2549,6 +2604,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
       // If reflection produced traces, encode them and mark superseded traces via applySupersession
       if (reflectionResult) {
+        const targetOwner = owner || filing;
         const pairedReplacements: Array<{
           winner: MemoryTrace;
           supersededIds: readonly string[];
@@ -2560,8 +2616,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
             '',
             {
               type: traceData.type,
-              scope: traceData.scope,
-              scopeId: traceData.scopeId,
+              scope: targetOwner?.scope ?? traceData.scope,
+              scopeId: targetOwner?.scopeId ?? traceData.scopeId,
               sourceType: traceData.provenance.sourceType,
               tags: traceData.tags,
               entities: traceData.entities,

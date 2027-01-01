@@ -1514,7 +1514,7 @@ export class Memory {
       conditions.push('t.scope = ?');
       params.push(options.scope);
     }
-    if (options?.scopeId) {
+    if (options?.scopeId !== undefined) {
       // Equality on the trace's `scope_id` column, which its index serves; never a pattern or a prefix.
       conditions.push('t.scope_id = ?');
       params.push(options.scopeId);
@@ -3557,7 +3557,7 @@ export class Memory {
       conditions.push('scope = ?');
       params.push(options.scope);
     }
-    if (options?.scopeId) {
+    if (options?.scopeId !== undefined) {
       conditions.push('scope_id = ?');
       params.push(options.scopeId);
     }
@@ -4953,11 +4953,7 @@ export class Memory {
         );
         if (stored?.embedding && stored.embedding.length > 0) {
           const { blobCodec } = this._brain.features;
-          const isLegacy = typeof stored.embedding === 'string' ||
-            (stored.embedding && stored.embedding[0] === 0x5b); // '[' character = JSON array
-          const vec = isLegacy
-            ? JSON.parse(stored.embedding as unknown as string) as number[]
-            : blobCodec.decode(stored.embedding);
+          const vec = this._decodeStoredEmbeddingBlob(stored.embedding, blobCodec);
           const countRow = await this._brain.get<{ c: number }>(
             `SELECT COUNT(*) as c FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
             [this._brain.brainId],
@@ -5451,6 +5447,35 @@ export class Memory {
     return notFiledByMindCondition(this._brain.features.dialect, 'metadata');
   }
 
+  private _decodeStoredEmbeddingBlob(
+    raw: Uint8Array | string,
+    blobCodec: { decode(blob: Buffer | Uint8Array): number[] },
+  ): number[] {
+    if (typeof raw === 'string') {
+      return JSON.parse(raw) as number[];
+    }
+    if (raw[0] === 0x5b) {
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+        const parsed: unknown = JSON.parse(text);
+        if (Array.isArray(parsed) && parsed.every((n) => typeof n === 'number')) {
+          return parsed;
+        }
+      } catch {
+        // Binary Float32 blob whose first little-endian byte happened to be 0x5b ('[').
+      }
+    }
+    const aligned = raw.byteOffset % 4 === 0 ? raw : new Uint8Array(raw);
+    try {
+      return blobCodec.decode(aligned);
+    } catch {
+      if (aligned.byteLength === 0 || aligned.byteLength % 4 !== 0) return [];
+      return Array.from(
+        new Float32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 4),
+      );
+    }
+  }
+
   /** Embedding rows decoded into vectors; an empty embedding is left out. */
   private _decodedEmbeddings(
     rows: { id: string; embedding: Uint8Array | string | null }[],
@@ -5458,16 +5483,10 @@ export class Memory {
     const { blobCodec } = this._brain.features;
     return rows
       .filter((row) => row.embedding && row.embedding.length > 0)
-      .map((row) => {
-        const embedding = row.embedding!;
-        const isLegacy = typeof embedding === 'string' || embedding[0] === 0x5b;
-        return {
-          id: row.id,
-          embedding: isLegacy
-            ? JSON.parse(embedding as unknown as string) as number[]
-            : blobCodec.decode(embedding),
-        };
-      });
+      .map((row) => ({
+        id: row.id,
+        embedding: this._decodeStoredEmbeddingBlob(row.embedding!, blobCodec),
+      }));
   }
 
   /**

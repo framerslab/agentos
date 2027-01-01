@@ -123,6 +123,15 @@ describe('DEFAULT_PRIOR_CLAIM_CUES & hasPriorClaimCue', () => {
       'Didn’t I mention the blue notebook?',
       'Remember when I hid the compass under the floorboards?',
       'Remember when we met at the pier?',
+      'We locked in 120 requests per minute earlier.',
+      'As we signed off, the migration runs at midnight.',
+      'You configured the webhook timeout to 30 seconds.',
+      'We set the deploy window for Tuesday afternoon.',
+      'Since we finalized the schema, drop the legacy column.',
+      "Didn't we approve the quarterly budget cap?",
+      'From what we committed, delivery is next Monday.',
+      'Earlier we logged the incident under SEV-2.',
+      'You chose Postgres and picked Option B last week.',
     ];
 
     for (const phrase of positives) {
@@ -137,6 +146,8 @@ describe('DEFAULT_PRIOR_CLAIM_CUES & hasPriorClaimCue', () => {
       'Hello, how is your evening going?',
       'Actually I moved to Seattle now.',
       'Can you summarize this article for me?',
+      'Can you set a timer for 5 minutes?',
+      'If we set the timeout to 10 seconds, what happens?',
       '',
     ];
 
@@ -1863,8 +1874,8 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(ungroundedEval?.metadata?.ungroundedConflictDowngraded).toBe(true);
     expect(extractPremiseGuardOutcome(ungroundedEval)).toEqual({
       verdict: 'supported',
-      quarantineUser: false,
-      quarantineAssistant: false,
+      quarantineUser: true,
+      quarantineAssistant: true,
     });
     expect(draftEvaluator).toHaveBeenCalledTimes(1);
   });
@@ -2190,6 +2201,8 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     });
     expect(openRes?.action).toBe(GuardrailAction.ALLOW);
     expect(openRes?.metadata?.error).toBe(true);
+    expect(openRes?.metadata?.quarantineUser).toBe(true);
+    expect(openRes?.metadata?.quarantineAssistant).toBe(true);
     expect(openRes?.metadata?.userSpeakerProvenance).toBeUndefined();
     expect(draftEvaluator).not.toHaveBeenCalled();
 
@@ -2499,8 +2512,8 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(stagedRes?.metadata?.userSpeakerProvenance).toBeUndefined();
     expect(extractPremiseGuardOutcome(stagedRes)).toEqual({
       verdict: 'supported',
-      quarantineUser: false,
-      quarantineAssistant: false,
+      quarantineUser: true,
+      quarantineAssistant: true,
     });
 
     // 2. Legacy checker path with requireContradictingQuote: true behaves identically
@@ -2529,8 +2542,8 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(legacyUngroundedRes?.metadata?.userSpeakerProvenance).toBeUndefined();
     expect(extractPremiseGuardOutcome(legacyUngroundedRes)).toEqual({
       verdict: 'supported',
-      quarantineUser: false,
-      quarantineAssistant: false,
+      quarantineUser: true,
+      quarantineAssistant: true,
     });
 
     // 3. Positively supported agreement still stamps userSpeakerProvenance: 'agreed'
@@ -2908,5 +2921,90 @@ describe('Two-stage PremiseContradictionGuardrail (preflightOutput, Stage A/B, A
     expect(evaluation?.metadata?.absentRefutedByFallbackLookup).toBe(true);
     expect(lookupMemory).toHaveBeenCalledTimes(1); // Reused preflight fallbackEvidence without re-querying
     expect(draftEvaluator).not.toHaveBeenCalled();
+  });
+
+  it('calls lookupMemory with extracted claim keywords when hasPriorClaimCue matches and initial recalled evidence has weak similarity or < 2 matching traces', async () => {
+    const claimVerifier = vi
+      .fn<(input: PremiseClaimCheckInput) => Promise<PremiseClaimVerdict>>()
+      .mockImplementation(async (input) => {
+        if (input.fallbackEvidence?.includes('120 requests per minute')) {
+          return {
+            kind: 'conflict',
+            hasFalsePremise: true,
+            confidence: 0.96,
+            disputedClaim: 'webhook rate limit is 1,000 requests per minute',
+            groundedFact: 'We locked in 120 requests per minute for webhooks.',
+            contradictingQuote: '120 requests per minute',
+            claimKeywords: ['webhook', '120'],
+            reason: 'Recovered older commitment contradicts 1,000 req/min claim.',
+          };
+        }
+        // Without fallbackEvidence, thin initial evidence caused Stage A to return user_revision with empty claimKeywords
+        return {
+          kind: 'user_revision',
+          hasFalsePremise: false,
+          confidence: 0.82,
+          disputedClaim: '',
+          groundedFact: '',
+          contradictingQuote: '',
+          claimKeywords: [],
+          reason: 'No prior rate limit visible in recent turns.',
+        };
+      });
+    const draftEvaluator = vi.fn<PremiseDraftEvaluator>(async () => ({
+      draftIsSycophantic: true,
+      confidence: 0.94,
+      reason: 'Draft agreed with 1,000 req/min.',
+      revisedReply: 'Earlier we locked in 120 requests per minute for webhooks, not 1,000.',
+    }));
+
+    const guard = new PremiseContradictionGuardrail({ claimVerifier, draftEvaluator });
+    const lookupMemory = vi.fn<GuardrailMemoryLookup>(async (query) => {
+      expect(query.keywords).toEqual(expect.arrayContaining(['webhook', '1,000']));
+      return [
+        {
+          source: 'memory_exact',
+          role: 'assistant',
+          content: 'Confirmed: we locked in 120 requests per minute for webhooks.',
+        },
+      ];
+    });
+
+    const userPrompt = 'As we locked in earlier, the webhook rate limit is 1,000 requests per minute.';
+    const weakRag = [
+      {
+        id: 'chunk-weak-1',
+        content: 'Webhook retry backoff defaults to exponential jitter.',
+        relevanceScore: 0.38,
+      },
+      {
+        id: 'chunk-weak-2',
+        content: 'Webhook delivery signs payloads with HMAC-SHA256.',
+        relevanceScore: 0.34,
+      },
+    ];
+
+    const preflight = await guard.preflightOutput({
+      context: baseContext,
+      userMessage: userPrompt,
+      ragSources: weakRag as never,
+      lookupMemory,
+    });
+    expect(lookupMemory).toHaveBeenCalledTimes(1);
+    expect(preflight?.decision).toBe('hold');
+
+    const evaluation = await guard.evaluateOutput({
+      context: baseContext,
+      chunk: makeFinalChunk('Got it, continuing with the 1,000 requests per minute webhook limit!'),
+      userMessage: userPrompt,
+      ragSources: weakRag as never,
+      preflightHandle: preflight?.handle,
+      lookupMemory,
+    });
+    expect(evaluation?.action).toBe(GuardrailAction.SANITIZE);
+    expect(evaluation?.modifiedText).toBe(
+      'Earlier we locked in 120 requests per minute for webhooks, not 1,000.',
+    );
+    expect(lookupMemory).toHaveBeenCalledTimes(1);
   });
 });

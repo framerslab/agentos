@@ -45,7 +45,7 @@ Record formats
 ${rounds ? '- The page list indexes recorded pages ordered by how many sessions visited them.\n' : ''}- A page record (e.g. [P7]) merges all recordings of one page: its fullest arrival outline plus controls seen in other states or after actions. A header marked "(complete outline)" includes every recorded page-body control on that page; if the outline notes that shared chrome was omitted (e.g. "without the header and menu of S1"), check the associated site record ([S1]) before concluding a shared header, navigation, or footer control was absent. A header marked "(excerpt)" omits lines for length and does not by itself prove absence.
 - A kind record (e.g. [K2]) compares sibling pages of one structural type, showing controls shared across all of them versus controls present only on specific pages.
 - A site record (e.g. [S1]) holds the shared header, navigation, and footer omitted from framed page records.
-- A session record (e.g. [3fa9c1d2/14]) captures a single session moment: arrival state, action delta, or full session step sequence.
+- A session record (e.g. [3fa9c1d2/14], tagged [Session #k of N] when multiple sessions exist) captures a single session moment in insertion order: arrival state, action delta, or full session step sequence.
 
 ${rounds ? LOOKUP_GUIDANCE : ''}Verification rules
 - Cite every factual observation with its record id in square brackets (e.g. [P7], [3fa9c1d2/14]) and enclose exact verbatim labels, field names, options, and values in double quotes ("..."). Never place double quotes around paraphrases or inferred labels not present in the record text.
@@ -304,7 +304,10 @@ function parseRecordIds(segment: string): string[] {
     if (slash < 0) {
       if (
         token.length >= 2 &&
-        (token[0] === 'P' || token[0] === 'K' || token[0] === 'S') &&
+        (token[0] === 'P' ||
+          token[0] === 'K' ||
+          token[0] === 'S' ||
+          token[0] === 'R') &&
         isAllDigits(token.slice(1))
       ) {
         ids.push(token);
@@ -409,9 +412,11 @@ function recordContainsQuote(normalizedRecord: string, rawQuote: string): boolea
 const DOUBLE_QUOTED_SPAN_RE = /"([^"\r\n]+)"|“([^“”\r\n]+)”/g;
 
 /**
- * Mechanically verifies double-quoted spans (`>= minLength` characters, default `4`)
- * on lines citing `[record_id]` against the normalized text of the cited records
- * (and any other read records supplied in `records`).
+ * Mechanically verifies double-quoted spans (`>= minLength` non-whitespace
+ * characters, default `3`) on lines citing `[record_id]` strictly against the
+ * normalized text of the specifically cited candidate records on that line,
+ * rejecting misattributed quotes from uncited records as well as citations to
+ * record IDs absent from `records`.
  *
  * When `options.stripUnverified` is `true`, unverified fabricated quotes on cited
  * lines have their quotation marks removed (and `unverifiedAnnotation` appended if
@@ -423,21 +428,20 @@ export function verifyCitedQuotes(
   options: QuoteVerificationOptions = {},
 ): QuoteVerificationResult {
   const {
-    minLength = 4,
+    minLength = 3,
     stripUnverified = false,
     unverifiedAnnotation = '',
   } = options;
 
   const normalizedById = new Map<string, string>();
-  const allRecordEntries: Array<[id: string, normalizedText: string]> = [];
   for (const record of records) {
     const normalized = normalizeForQuoteMatch(`${record.id} ${record.text}`);
     normalizedById.set(record.id, normalized);
-    allRecordEntries.push([record.id, normalized]);
   }
 
   const verifiedQuotes: QuoteCheckEntry[] = [];
   const unverifiedQuotes: QuoteCheckEntry[] = [];
+  const unknownCitedIds: string[] = [];
 
   const processedLines = text.split('\n').map((line) => {
     const citedIds: string[] = [];
@@ -450,24 +454,29 @@ export function verifyCitedQuotes(
       return line;
     }
 
+    let hasUnknownCitation = false;
+    for (const citedId of citedIds) {
+      if (!normalizedById.has(citedId)) {
+        hasUnknownCitation = true;
+        if (!unknownCitedIds.includes(citedId)) {
+          unknownCitedIds.push(citedId);
+        }
+      }
+    }
+
     return line.replace(DOUBLE_QUOTED_SPAN_RE, (fullMatch, asciiInner?: string, curlyInner?: string) => {
       const quote = (asciiInner ?? curlyInner ?? '').trim();
-      if (quote.length < minLength) {
+      const nonWhitespaceLength = quote.replace(/\s+/g, '').length;
+      if (nonWhitespaceLength < minLength) {
         return fullMatch;
       }
 
       let matchedRecordId: string | undefined;
-      for (const citedId of citedIds) {
-        const recordBody = normalizedById.get(citedId);
-        if (recordBody && recordContainsQuote(recordBody, quote)) {
-          matchedRecordId = citedId;
-          break;
-        }
-      }
-      if (!matchedRecordId) {
-        for (const [recordId, recordBody] of allRecordEntries) {
-          if (recordContainsQuote(recordBody, quote)) {
-            matchedRecordId = recordId;
+      if (!hasUnknownCitation) {
+        for (const citedId of citedIds) {
+          const recordBody = normalizedById.get(citedId);
+          if (recordBody && recordContainsQuote(recordBody, quote)) {
+            matchedRecordId = citedId;
             break;
           }
         }
@@ -491,5 +500,6 @@ export function verifyCitedQuotes(
     verifiedText: processedLines.join('\n'),
     verifiedQuotes,
     unverifiedQuotes,
+    unknownCitedIds,
   };
 }

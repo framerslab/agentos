@@ -450,6 +450,18 @@ export async function expandExchangeNeighbors(
   if (eligibility.excludeSeedIds) {
     for (const id of eligibility.excludeSeedIds) protectedIds.add(id);
   }
+  const seenEpisodeGroups = new Set<string>();
+  for (const candidate of working.slice(0, maxTotalTraces)) {
+    const ex = readTraceExchangeMetadata(candidate);
+    const epId =
+      typeof ex?.episodeGroupId === 'string' && ex.episodeGroupId.trim().length > 0
+        ? ex.episodeGroupId
+        : undefined;
+    if (epId && !seenEpisodeGroups.has(epId)) {
+      seenEpisodeGroups.add(epId);
+      protectedIds.add(candidate.id);
+    }
+  }
 
   const insertedNeighborIds: string[] = [];
 

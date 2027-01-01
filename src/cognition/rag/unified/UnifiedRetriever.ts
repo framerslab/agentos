@@ -72,6 +72,7 @@ import type { HybridSearcher, HybridResult } from '../search/HybridSearcher.js';
 import type { RaptorTree, RaptorResult } from '../raptor/RaptorTree.js';
 import type { HydeRetriever } from '../HydeRetriever.js';
 import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager.js';
+import type { MemoryScope } from '../../memory/core/types.js';
 import type { MultimodalIndexer } from '../multimodal/MultimodalIndexer.js';
 import type { MultimodalSearchResult } from '../multimodal/types.js';
 import type { IGraphRAGEngine, LocalSearchResult } from '../../memory/retrieval/graph/graphrag/IGraphRAG.js';
@@ -219,6 +220,19 @@ export interface UnifiedRetrieverDeps {
   defaultMood?: { valence: number; arousal: number; dominance: number };
 }
 
+/** Per-call options accepted by {@link UnifiedRetriever.retrieve}. */
+export interface UnifiedRetrieveOptions {
+  /** Maximum number of final results. Defaults to `deps.defaultTopK` (`10`). */
+  topK?: number;
+  /**
+   * Explicit memory scopes for tenant/user-isolated cache lookups, memory
+   * retrieval, and episodic feedback writes. When omitted or empty,
+   * `checkMemoryCache`, `searchMemory`, and `storeMemoryFeedback` are skipped
+   * so unscoped calls never leak across users or tenants.
+   */
+  scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>;
+}
+
 // ============================================================================
 // UNIFIED RETRIEVER
 // ============================================================================
@@ -341,10 +355,18 @@ export class UnifiedRetriever extends EventEmitter {
   async retrieve(
     query: string,
     plan: RetrievalPlan,
-    topK?: number,
+    topKOrOptions?: number | UnifiedRetrieveOptions,
   ): Promise<UnifiedRetrievalResult> {
     const startTime = Date.now();
-    const resolvedTopK = topK ?? this.defaultTopK;
+    const resolvedOptions: UnifiedRetrieveOptions =
+      typeof topKOrOptions === 'number'
+        ? { topK: topKOrOptions }
+        : topKOrOptions ?? {};
+    const resolvedTopK = resolvedOptions.topK ?? this.defaultTopK;
+    const scopes =
+      resolvedOptions.scopes && resolvedOptions.scopes.length > 0
+        ? resolvedOptions.scopes.filter((s) => Boolean(s?.scope && s?.scopeId))
+        : undefined;
 
     // Emit plan start event
     this.emitEvent({ type: 'unified:plan-start', plan, timestamp: Date.now() });
@@ -358,13 +380,13 @@ export class UnifiedRetriever extends EventEmitter {
     const diagnostics = this.emptyDiagnostics();
 
     // ── Phase 1: Memory-first check ──────────────────────────────────────
-    const memoryCacheHit = await this.checkMemoryCache(query, plan, diagnostics);
+    const memoryCacheHit = await this.checkMemoryCache(query, plan, diagnostics, scopes);
     if (memoryCacheHit) {
       return this.buildResult(memoryCacheHit, plan, diagnostics, startTime, true);
     }
 
     // ── Phase 2: Parallel source execution ───────────────────────────────
-    const sourceResults = await this.executeSourcesInParallel(query, plan, diagnostics);
+    const sourceResults = await this.executeSourcesInParallel(query, plan, diagnostics, scopes);
 
     // ── Phase 3: RRF merge ───────────────────────────────────────────────
     let merged = this.rrfMerge(sourceResults, plan);
@@ -424,7 +446,7 @@ export class UnifiedRetriever extends EventEmitter {
     }
 
     // ── Phase 7: Memory feedback ─────────────────────────────────────────
-    await this.storeMemoryFeedback(query, reranked, plan);
+    await this.storeMemoryFeedback(query, reranked, plan, scopes);
 
     return this.buildResult(reranked, plan, diagnostics, startTime, false, researchSynthesis);
   }
@@ -432,12 +454,16 @@ export class UnifiedRetriever extends EventEmitter {
   async retrieveWithPolicy(
     query: string,
     policyInput: MemoryRetrievalPolicy = {},
+    options?: Pick<UnifiedRetrieveOptions, 'scopes'>,
   ): Promise<UnifiedRetrievalResult> {
     const policy = resolveMemoryRetrievalPolicy(policyInput);
     const escalations: string[] = [];
 
     let plan = buildRetrievalPlanFromPolicy(policy);
-    let result = await this.retrieve(query, plan, policy.topK);
+    let result = await this.retrieve(query, plan, {
+      topK: policy.topK,
+      scopes: options?.scopes,
+    });
     let confidence = evaluateRetrievalConfidence(result.chunks, {
       adaptive: policy.adaptive,
       minScore: policy.minScore,
@@ -451,7 +477,10 @@ export class UnifiedRetriever extends EventEmitter {
         reranker: 'always',
         hyde: 'always',
       });
-      result = await this.retrieve(query, plan, policy.topK);
+      result = await this.retrieve(query, plan, {
+        topK: policy.topK,
+        scopes: options?.scopes,
+      });
       confidence = evaluateRetrievalConfidence(result.chunks, {
         adaptive: false,
         minScore: policy.minScore,
@@ -488,11 +517,14 @@ export class UnifiedRetriever extends EventEmitter {
     query: string,
     plan: RetrievalPlan,
     diagnostics: SourceDiagnostics,
+    scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>,
   ): Promise<RetrievedChunk[] | null> {
     if (
       !plan.sources.memory ||
       !plan.memoryTypes.includes('episodic') ||
-      !this.deps.memoryManager
+      !this.deps.memoryManager ||
+      !scopes ||
+      scopes.length === 0
     ) {
       return null;
     }
@@ -505,6 +537,7 @@ export class UnifiedRetriever extends EventEmitter {
         {
           types: ['episodic'],
           topK: 3,
+          scopes: [...scopes],
         },
       );
 
@@ -563,6 +596,7 @@ export class UnifiedRetriever extends EventEmitter {
     query: string,
     plan: RetrievalPlan,
     diagnostics: SourceDiagnostics,
+    scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>,
   ): Promise<Map<string, RetrievedChunk[]>> {
     const sourcePromises = new Map<string, Promise<RetrievedChunk[]>>();
 
@@ -577,8 +611,8 @@ export class UnifiedRetriever extends EventEmitter {
     }
 
     // --- Memory ---
-    if (plan.sources.memory && this.deps.memoryManager) {
-      sourcePromises.set('memory', this.searchMemory(query, plan, diagnostics));
+    if (plan.sources.memory && this.deps.memoryManager && scopes && scopes.length > 0) {
+      sourcePromises.set('memory', this.searchMemory(query, plan, diagnostics, scopes));
     }
 
     // --- Multimodal ---
@@ -783,7 +817,11 @@ export class UnifiedRetriever extends EventEmitter {
     query: string,
     plan: RetrievalPlan,
     diagnostics: SourceDiagnostics,
+    scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>,
   ): Promise<RetrievedChunk[]> {
+    if (!scopes || scopes.length === 0) {
+      return [];
+    }
     const start = Date.now();
 
     const result = await this.deps.memoryManager!.retrieve(
@@ -792,6 +830,7 @@ export class UnifiedRetriever extends EventEmitter {
       {
         types: plan.memoryTypes as any[],
         topK: 5,
+        scopes: [...scopes],
       },
     );
 
@@ -1127,11 +1166,13 @@ export class UnifiedRetriever extends EventEmitter {
     query: string,
     chunks: RetrievedChunk[],
     plan: RetrievalPlan,
+    scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>,
   ): Promise<void> {
-    if (!this.deps.memoryManager || !plan.sources.memory) {
+    if (!this.deps.memoryManager || !plan.sources.memory || !scopes || scopes.length === 0) {
       return;
     }
 
+    const targetScope = scopes[0]!;
     try {
       // Store the retrieval event as an episodic memory
       const topContent = chunks[0]?.content?.slice(0, 200) ?? 'No results';
@@ -1141,6 +1182,8 @@ export class UnifiedRetriever extends EventEmitter {
         'neutral',
         {
           type: 'episodic',
+          scope: targetScope.scope,
+          scopeId: targetScope.scopeId,
           sourceType: 'reflection',
           tags: ['retrieval', 'unified-retriever'],
         },

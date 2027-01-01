@@ -20,6 +20,7 @@ export type {
   SessionOutline,
   AttachedSessionOutline,
   AtlasSessionInput,
+  PageAtlasSessionInput,
   MergedPageLine,
   TitlePartStats,
   SiteChromeFrame,
