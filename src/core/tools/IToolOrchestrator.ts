@@ -12,7 +12,7 @@
  */
 
 import { ITool, JSONSchemaObject } from './ITool';
-import { IToolPermissionManager } from './permissions/IToolPermissionManager';
+import { IToolPermissionManager, type PermissionCheckContext, type PermissionCheckResult } from './permissions/IToolPermissionManager';
 import { ToolExecutor, ToolExecutionRequestDetails } from './ToolExecutor';
 import { ToolOrchestratorConfig } from '../config/ToolOrchestratorConfig';
 import { ToolCallResult, UserContext } from '../../cognition/substrate/IGMI';
@@ -128,6 +128,15 @@ export interface IToolOrchestrator {
    * @returns {Promise<ITool | undefined>} The tool instance, or undefined if not found.
    */
   getTool(toolName: string): Promise<ITool | undefined>;
+
+  /** Whether the permission manager applies a tool list to this persona. */
+  hasPersonaToolList?(personaId: string): boolean;
+
+  /** Check only the persona's list against the tool's ID and name. */
+  checkPersonaToolList?(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult;
+
+  /** Check a tool and, for personas with a tool list, its composed steps. */
+  checkToolPermission?(context: PermissionCheckContext): Promise<PermissionCheckResult>;
 
   /**
    * Lists available tools, potentially filtered by context (e.g., persona capabilities, user permissions).

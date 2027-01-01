@@ -47,6 +47,7 @@ import {
   IPersonaDefinition,
   PersonaRagConfigIngestionTrigger, // Ensure this type definition exists and is correctly imported
 } from './personas/IPersonaDefinition';
+import { copyPersonaToolIds } from './personas/personaNormalization';
 import { hardLimitsBlock, HARD_LIMITS_PRIORITY } from './personas/hardLimits';
 import { applyTraitOverlay, droppedTraitPatchWarning, PERSONALITY_PROMPT_PRIORITY, renderPersonalitySection } from './personas/personalityPrompt';
 import type { GuardedMemoryWrite, ILearnerSession, ToolLearningContext, TurnScopes } from '../learning/types.js';
@@ -186,7 +187,6 @@ const FORWARDED_COMPLETION_OPTION_KEYS = [
   'stopSequences', 'responseFormat', 'toolChoice',
 ] as const;
 
-/** The forwarded completion options `source` sets; unset keys are left out so a later layer can fill them. */
 /**
  * A request option as JSON, for its token count.
  *
@@ -203,6 +203,23 @@ function jsonOrEmpty(value: unknown): string {
   }
 }
 
+/** The name required by a provider's function choice, if it specifies one. */
+function namedToolChoice(choice: unknown): string | undefined {
+  if (typeof choice === 'string') return ['auto', 'none', 'required', 'any'].includes(choice) ? undefined : choice;
+  const tool = choice as { function?: { name?: unknown }; name?: unknown } | undefined;
+  const name = tool?.function?.name ?? tool?.name;
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** An allowed_tools choice can carry the function list directly or under allowed_tools. */
+function toolChoiceNames(choice: unknown): string[] {
+  const value = choice as { type?: string; allowed_tools?: { tools?: unknown }; tools?: unknown } | undefined;
+  const tools = value?.type === 'allowed_tools' ? value.allowed_tools?.tools ?? value.tools : undefined;
+  return (Array.isArray(tools) ? tools : [choice]).map(namedToolChoice)
+    .filter((name): name is string => name !== undefined);
+}
+
+/** Pick only the options this source sets so the provider can supply its defaults. */
 function pickCompletionOptions(source: Record<string, unknown> | undefined): Partial<ModelCompletionOptions> {
   const picked: Record<string, unknown> = {};
   if (!source) return picked;
@@ -966,7 +983,7 @@ export class GMI implements IGMI {
     if (!this.isInitialized || !this.activePersona) {
       throw new GMIError("GMI is not properly initialized or has no active persona.", GMIErrorCode.NOT_INITIALIZED);
     }
-    return this.activePersona;
+    return copyPersonaToolIds(this.activePersona);
   }
 
   /** @inheritdoc */
@@ -2882,6 +2899,14 @@ export class GMI implements IGMI {
             throw new GMIError("Could not determine modelId for LLM call.", GMIErrorCode.CONFIGURATION_ERROR, { turnId });
         }
 
+        // Turn options take precedence over persona defaults.
+        const turnOptions = (turnInput.metadata?.options ?? {}) as Record<string, unknown>;
+        const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
+        const completion = { ...pickCompletionOptions(personaOptions), ...pickCompletionOptions(turnOptions) };
+        const choice = (turnOptions.toolChoice as ModelCompletionOptions['toolChoice'])
+          ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? 'auto';
+        const restricted = !gateway && this.toolOrchestrator.hasPersonaToolList?.(this.activePersona.id);
+        const forced = restricted ? [choice, completion.customModelParams?.tool_choice].flatMap(toolChoiceNames) : [];
         const plannedToolFailureMode =
           turnInput.metadata?.executionPolicy?.toolFailureMode === 'fail_closed'
             ? 'fail_closed'
@@ -2892,35 +2917,43 @@ export class GMI implements IGMI {
             : 'all';
         const capabilityDiscoveryResult = turnInput.metadata?.capabilityDiscovery?.result;
 
-        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools({
+        const caller = {
           personaId: this.activePersona.id,
           personaCapabilities: this.activePersona.allowedCapabilities || [],
           userContext: this.currentUserContext,
-        });
+        };
+        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools(caller);
         if (
           schemaRepairPrompt === undefined &&
+          forced.length === 0 &&
           plannedToolSelectionMode === 'discovered' &&
           capabilityDiscoveryResult &&
           typeof this.toolOrchestrator.listDiscoveredTools === 'function'
         ) {
           const discoveredTools = await this.toolOrchestrator.listDiscoveredTools(
             capabilityDiscoveryResult,
-            {
-              personaId: this.activePersona.id,
-              personaCapabilities: this.activePersona.allowedCapabilities || [],
-              userContext: this.currentUserContext,
-            },
+            caller,
           );
           if (discoveredTools.length > 0) {
             toolsForLLM = discoveredTools;
           }
         }
 
-        // Every completion option the persona and the turn set, the turn's
-        // over the persona's; one neither sets is not sent, so the provider's
-        // default applies. Tools, user and streaming are the GMI's.
-        const turnOptions = (turnInput.metadata?.options ?? {}) as Record<string, unknown>;
-        const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
+        if (schemaRepairPrompt === undefined) {
+          let catalog: Set<string> | undefined;
+          for (const name of forced) {
+            if (toolsForLLM.some((tool) => tool.name === name)) continue;
+            // A seat can inherit a choice for a tool in the shared registry but outside its own catalog.
+            catalog ??= new Set((await this.toolOrchestrator.listAvailableTools()).map((tool) => tool.name));
+            if (!catalog.has(name)) continue;
+            const tool = await this.toolOrchestrator.getTool(name);
+            if (!tool) continue;
+            const permission = await this.toolOrchestrator.checkToolPermission?.({ ...caller, tool });
+            if (permission?.isAllowed === false && permission.details?.checkType === 'personaToolIds') {
+              throw new GMIError(`Tool choice '${name}' is unavailable to persona '${this.activePersona.id}'.`, GMIErrorCode.PERMISSION_DENIED);
+            }
+          }
+        }
         // The provider's end-user field: the host's choice when the turn names one
         // (null sends none), else the turn's user.
         const providerUserId = withholdsUserId
@@ -2931,8 +2964,7 @@ export class GMI implements IGMI {
         // The tool catalog precedes the system prefix on the wire. Never sort the host's array in place.
         toolsForLLM = [...toolsForLLM].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         const llmOptions: ModelCompletionOptions = {
-          ...pickCompletionOptions(personaOptions),
-          ...pickCompletionOptions(turnOptions),
+          ...completion,
           promptCacheSessionId: (turnOptions.promptCacheSessionId as string | undefined)
             ?? (personaOptions.promptCacheSessionId as string | undefined)
             ?? turnInput.sessionId ?? this.reasoningTrace?.sessionId,
@@ -2944,12 +2976,20 @@ export class GMI implements IGMI {
           tools: toolsForLLM.length > 0 ? toolsForLLM.map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema }})) : undefined,
           // Only with tools: OpenAI rejects a tool_choice on a request that offers none
           // (HTTP 400, "'tool_choice' is only allowed when 'tools' are specified").
-          toolChoice: toolsForLLM.length > 0
-            ? ((turnOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? "auto")
-            : undefined,
+          toolChoice: toolsForLLM.length > 0 ? choice : undefined,
           ...(providerUserId ? { userId: providerUserId } : {}),
           stream: true,
         };
+        // Only a restricted persona needs the runtime catalog to take precedence over the host's.
+        const custom = completion.customModelParams;
+        if (restricted && custom && typeof custom === 'object' && ('tools' in custom || 'tool_choice' in custom)) {
+          const { tools: _tools, ...params } = custom;
+          const missingChoice = 'tools' in custom && toolChoiceNames(params.tool_choice).some(
+            (name) => !toolsForLLM.some((tool) => tool.name === name),
+          );
+          if (!toolsForLLM.length || missingChoice) delete params.tool_choice;
+          llmOptions.customModelParams = params;
+        }
         // A schema travels to the gateway, which lowers it per hop; it is not a provider option.
         const responseSchema = (turnOptions.responseSchema as ZodType | undefined) ?? structuredReply?.zod;
         const schemaName = (turnOptions.schemaName as string | undefined) ?? (structuredReply && responseSchema === structuredReply.zod ? structuredReply.name : undefined);
@@ -3197,7 +3237,7 @@ export class GMI implements IGMI {
           stepMemoryContextText = hopMemoryText || undefined;
           // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
-          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
+          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, restricted ? completion : hopOptions);
           const hopComponents: PromptComponents = {
             ...hopBase,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),

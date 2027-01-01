@@ -50,6 +50,9 @@ import {
   ToolPermissionManagerConfig,
   FeatureFlag,
 } from './IToolPermissionManager';
+import { FORGE_TOOL_ID } from '../../../cognition/emergent/emergentTooling.js';
+import { isToolIdList } from './personaToolIds.js';
+import type { ITool } from '../ITool';
 import type {
   IAuthService,
   ISubscriptionService,
@@ -80,6 +83,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * @type {Readonly<Required<ToolPermissionManagerConfig>>}
    */
   private config!: Readonly<Required<ToolPermissionManagerConfig>>;
+  private readonly warnedPersonas = new Set<string>();
 
   /**
    * Optional authentication service instance. This service can be used for more complex
@@ -177,6 +181,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
       strictCapabilityChecking: config.strictCapabilityChecking ?? true,
       toolToSubscriptionFeatures: config.toolToSubscriptionFeatures || {},
       logToolCalls: config.logToolCalls ?? false,
+      personaToolIds: config.personaToolIds ?? (() => undefined),
     });
 
     this.authService = authService;
@@ -219,6 +224,12 @@ export class ToolPermissionManager implements IToolPermissionManager {
         }
       );
     }
+  }
+
+  /** A missing or empty list leaves the host's catalog alone. Malformed lists deny all tools. */
+  public hasPersonaToolList(personaId: string): boolean {
+    const ids = this.config.personaToolIds(personaId);
+    return ids != null && (!Array.isArray(ids) || ids.length > 0);
   }
 
   /**
@@ -367,6 +378,31 @@ export class ToolPermissionManager implements IToolPermissionManager {
     }
   }
 
+  /** @inheritdoc */
+  public checkPersonaToolList(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult {
+    this.ensureInitialized();
+    const toolIds = this.config.personaToolIds(personaId);
+    if (toolIds == null) return { isAllowed: true };
+    const valid = isToolIdList(toolIds);
+    if (valid && (
+      toolIds.length === 0 || toolIds.includes(tool.id) || toolIds.includes(tool.name) ||
+      ('emergentMode' in tool && (toolIds.includes(FORGE_TOOL_ID) || toolIds.includes('forge_tool')))
+    )) return { isAllowed: true };
+
+    const reason = valid
+      ? `Permission Denied: persona '${personaId}' may use only the tools its toolIds name, and '${tool.name}' is not among them.`
+      : `Permission Denied: persona '${personaId}' has a toolIds value that is not a list of strings, so it may use no tool.`;
+    if (!this.warnedPersonas.has(personaId)) {
+      // Temporary team seats have fresh ids on every launch.
+      if (this.warnedPersonas.size >= 1024) {
+        this.warnedPersonas.delete(this.warnedPersonas.values().next().value!);
+      }
+      this.warnedPersonas.add(personaId);
+      console.warn(`ToolPermissionManager (ID: ${this.managerId}): ${reason}`);
+    }
+    return { isAllowed: false, reason, details: { checkType: 'personaToolIds' } };
+  }
+
   /**
    * Determines if a tool execution is permitted based on the comprehensive provided context.
    * This is the primary method for authorizing tool calls.
@@ -378,8 +414,9 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * @throws {GMIError} If the manager is not initialized or if an unrecoverable error occurs.
    */
   public async isExecutionAllowed(context: PermissionCheckContext): Promise<PermissionCheckResult> {
-    this.ensureInitialized();
     const { tool, personaId, personaCapabilities, userContext, gmiId } = context;
+    const permission = this.checkPersonaToolList(personaId, tool);
+    if (!permission.isAllowed) return permission;
 
     const logPreamble = `ToolPermissionManager (ID: ${this.managerId}, GMI: ${gmiId || 'N/A'}, Persona: ${personaId}, User: ${userContext.userId}, Tool: ${tool.name} [ID: ${tool.id}])`;
 

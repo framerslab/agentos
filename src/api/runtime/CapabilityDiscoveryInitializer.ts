@@ -298,6 +298,7 @@ export class CapabilityDiscoveryInitializer {
       turnPlanningConfig,
       discoveryEngine,
       this.deps.logger.child?.({ component: 'TurnPlanner' }) ?? this.deps.logger,
+      this.deps.toolOrchestrator,
     );
     this._discoveryEngine = discoveryEngine;
     this.deps.logger.info('AgentOS turn planner initialized', {
