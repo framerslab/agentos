@@ -375,7 +375,6 @@ const agentos = await AgentOS.create({
   orchestratorConfig: {
     // AgentOS.create() replaces a top-level key it is given, so keep the defaults:
     maxToolCallIterations: 5,
-    defaultAgentTurnTimeoutMs: 120_000,
     enableConversationalPersistence: false,
     longTermMemoryRecall: {
       profile: 'balanced',
@@ -398,7 +397,6 @@ With `strictOrganizationIsolation: true` in single-tenant mode, a request whose 
 const agentos = await AgentOS.create({
   orchestratorConfig: {
     maxToolCallIterations: 5,
-    defaultAgentTurnTimeoutMs: 120_000,
     enableConversationalPersistence: false,
     tenantRouting: {
       mode: 'single_tenant',

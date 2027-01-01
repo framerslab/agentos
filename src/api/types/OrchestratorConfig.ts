@@ -118,6 +118,7 @@ export interface ITaskOutcomeTelemetryStore {
 export interface AgentOSOrchestratorConfig {
   /** Maximum model steps per turn. Defaults to five. */
   maxToolCallIterations?: number;
+  /** Milliseconds from preparation until the turn commits. A positive finite limit stops the turn with SYS_TIMEOUT. */
   defaultAgentTurnTimeoutMs?: number;
   /** initialize() defaults to true. AgentOS.create() keeps its factory's ENABLE_PERSISTENCE value unless the host sets this field. */
   enableConversationalPersistence?: boolean;

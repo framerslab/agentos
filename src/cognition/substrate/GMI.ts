@@ -2677,6 +2677,7 @@ export class GMI implements IGMI {
       const pinnedStaticPrefixMaxTokens = strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
+        if (stop.signal.aborted) break;
         safetyBreak++;
         let augmentedContextFromRAG = turnRetrievedContext;
         const injectedLongTermMemoryContext =
@@ -3447,6 +3448,8 @@ export class GMI implements IGMI {
             if (!provider) {
                 throw new GMIError(`LLM Provider '${modelTargetInfo.providerId}' not found or not initialized.`, GMIErrorCode.LLM_PROVIDER_UNAVAILABLE);
             }
+            // Preparation can outlast the turn. A direct provider may send even with an aborted signal.
+            if (stop.signal.aborted) break main_processing_loop;
             attempt = provider.generateCompletionStream(modelTargetInfo.modelId, sendMessages, sendOptions);
           }
           this.addTraceEntry(ReasoningEntryType.LLM_CALL_START, `Streaming from ${modelTargetInfo.modelId}${resolution ? ` (hop ${resolution.hop})` : ''}. Tools: ${toolsForLLM.length}.`);
@@ -4036,14 +4039,15 @@ export class GMI implements IGMI {
       return finalTurnOutput; // Return the aggregated output
 
     } catch (error: any) {
-      // A GMIError keeps its code (an in-band provider error stays
-      // LLM_PROVIDER_ERROR); anything else is a processing error.
-      const gmiError = createGMIErrorFromError(
-        error,
-        error instanceof GMIError ? error.code : GMIErrorCode.GMI_PROCESSING_ERROR,
-        { turnId },
-        `Error in GMI turn '${turnId}'.`,
-      );
+      const reason = !committed && callerSignal?.aborted ? callerSignal.reason : undefined;
+      const gmiError = reason instanceof GMIError && reason.code === GMIErrorCode.TIMEOUT
+        ? reason
+        : createGMIErrorFromError(
+            error,
+            error instanceof GMIError ? error.code : GMIErrorCode.GMI_PROCESSING_ERROR,
+            { turnId },
+            `Error in GMI turn '${turnId}'.`,
+          );
       // A failed turn takes no sentiment result: the host may start its next turn while this stream waits at the
       // error chunk below, before the finally runs.
       if (!sentimentSettled) sentimentAbandoned = true;

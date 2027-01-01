@@ -194,7 +194,8 @@ describe('AgentOSOrchestrator (API layer)', () => {
       expect(capturedGMIInput).not.toBeNull();
       expect(capturedGMIInput?.metadata).toBeDefined();
       // The fix changed 'processingOptions' to 'options' in metadata
-      expect(capturedGMIInput?.metadata?.options).toEqual(options);
+      expect(capturedGMIInput?.metadata?.options).toEqual({ ...options, abortSignal: expect.any(AbortSignal) });
+      expect(options).not.toHaveProperty('abortSignal');
     });
 
     it('includes modelSelectionOverrides from options', async () => {
@@ -238,9 +239,9 @@ describe('AgentOSOrchestrator (API layer)', () => {
       await orchestrator.orchestrateTurn(input);
       await new Promise((resolve) => setTimeout(resolve, 100));
 
-      // Should not throw, and options should be undefined in metadata
+      // With no request options, only the configured turn timer contributes an option.
       expect(capturedGMIInput).not.toBeNull();
-      expect(capturedGMIInput?.metadata?.options).toBeUndefined();
+      expect(capturedGMIInput?.metadata?.options).toEqual({ abortSignal: expect.any(AbortSignal) });
     });
 
     it('propagates userApiKeys in metadata', async () => {

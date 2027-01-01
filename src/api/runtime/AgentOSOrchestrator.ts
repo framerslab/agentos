@@ -275,9 +275,10 @@ export interface AgentOSOrchestratorGuards {
 type ResolvedAgentOSOrchestratorConfig = Required<
   Omit<
     AgentOSOrchestratorConfig,
-    'longTermMemoryRecall' | 'tenantRouting' | 'taskOutcomeTelemetry' | 'adaptiveExecution'
+    'longTermMemoryRecall' | 'tenantRouting' | 'taskOutcomeTelemetry' | 'adaptiveExecution' | 'defaultAgentTurnTimeoutMs'
   >
 > & {
+  defaultAgentTurnTimeoutMs?: number;
   longTermMemoryRecall: ResolvedLongTermMemoryRecallConfig;
   tenantRouting: ResolvedTenantRoutingConfig;
   taskOutcomeTelemetry: ResolvedTaskOutcomeTelemetryConfig;
@@ -358,7 +359,7 @@ export class AgentOSOrchestrator {
 
     this.config = {
       maxToolCallIterations: config.maxToolCallIterations ?? 5,
-      defaultAgentTurnTimeoutMs: config.defaultAgentTurnTimeoutMs ?? 120000,
+      defaultAgentTurnTimeoutMs: config.defaultAgentTurnTimeoutMs,
       enableConversationalPersistence: config.enableConversationalPersistence ?? true,
       // No profile unless the host names one: DEFAULT_PROMPT_PROFILE_CONFIG is the built-in set, passed explicitly.
       promptProfileConfig: config.promptProfileConfig ?? null,
@@ -857,8 +858,19 @@ export class AgentOSOrchestrator {
     // set while the turn's error handling still owes the stream its error chunk: handling that fails before the chunk
     // leaves the stream open for orchestrateTurn's fallback, which reports the failure and closes the stream
     let errorReportOwed = false;
+    let turnTimer: ReturnType<typeof setTimeout> | undefined;
 
     try {
+      const timeoutMs = this.config.defaultAgentTurnTimeoutMs;
+      let turnSignal = input.options?.abortSignal;
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        const expiry = new AbortController();
+        turnSignal = turnSignal ? AbortSignal.any([turnSignal, expiry.signal]) : expiry.signal;
+        turnTimer = setTimeout(() => {
+          expiry.abort(new GMIError(`The turn did not finish within ${timeoutMs} ms.`, GMIErrorCode.TIMEOUT, { timeoutMs }));
+        }, timeoutMs);
+      }
+
       // --- Pre-LLM pipeline (phases 1-12) delegated to TurnExecutionPipeline ---
       let releasePersonaRefresh: (() => void) | undefined;
       const prepared = await this.turnPipeline.prepareTurn(agentOSStreamId, input, () => {
@@ -874,6 +886,12 @@ export class AgentOSOrchestrator {
       turnMetricsPersonaId = currentPersonaId;
 
       const { gmiInput, streamContext } = prepared;
+      if (turnTimer !== undefined) {
+        gmiInput.metadata = {
+          ...gmiInput.metadata,
+          options: { ...gmiInput.metadata?.options, abortSignal: turnSignal },
+        };
+      }
       const longTermMemoryFeedbackPayload = prepared.longTermMemoryFeedbackPayload;
 
       // The output guardrails' tool-call gate, which the GMI asks before each call it runs itself. The stream keeps it
@@ -926,6 +944,7 @@ export class AgentOSOrchestrator {
       // Preparation registers the stream and checks the tenant and the turn plan.
       if (onPrepared) await onPrepared(organizationIdForMemory);
       let completedSteps = 0;
+      let stoppedError: GMIOutputChunk | undefined;
       let lastGMIOutput: GMIOutput | undefined;
 
       await this.chunks.emitLifecycleUpdate({
@@ -979,6 +998,9 @@ export class AgentOSOrchestrator {
           // runs itself is informational, and the host reads on past it.
           if (streamsActionableToolCalls(gmiChunk)) {
             streamedHostToolCallRequests.push(gmiChunk);
+          } else if (gmiChunk.type === GMIOutputChunkType.ERROR && turnSignal?.aborted) {
+            // The stop ends the stream after telemetry and persistence, in place of a final reply.
+            stoppedError = gmiChunk;
           } else {
             await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, gmiChunk);
             if (
@@ -1077,7 +1099,9 @@ export class AgentOSOrchestrator {
         customFlags: input.options?.customFlags,
       });
       turnMetricsTaskOutcome = taskOutcome;
-      const taskOutcomeKpi = this.telemetry.updateKpi({
+      // A turn the host stopped says nothing of how the persona did, so it stays out of the rolling window.
+      const stoppedByHost = stoppedError !== undefined && finalGMIStateForResponse.error?.code !== GMIErrorCode.TIMEOUT;
+      const taskOutcomeKpi = stoppedByHost ? null : this.telemetry.updateKpi({
         outcome: taskOutcome,
         organizationId: organizationIdForMemory,
         personaId: currentPersonaId,
@@ -1184,6 +1208,10 @@ export class AgentOSOrchestrator {
         }
       }
 
+      if (stoppedError) {
+        await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, stoppedError);
+        return;
+      }
       await this.chunks.pushChunk(
         agentOSStreamId,
         AgentOSResponseChunkType.FINAL_RESPONSE,
@@ -1296,6 +1324,7 @@ export class AgentOSOrchestrator {
       // next turn sends the model no call without its result
       await this.toolResultHandler.endPauseOfFailedStream(agentOSStreamId, conversationContext, currentPersonaId);
     } finally {
+      if (turnTimer !== undefined) clearTimeout(turnTimer);
       // The turn counts when it finished, when it stopped for a tool the host runs (its continuation reserves nothing)
       // or when any of its text reached the stream before an error; a turn that failed before any output is released,
       // a turn that failed while it saved its pause included, since the host never read the request.

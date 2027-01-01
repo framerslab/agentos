@@ -597,7 +597,6 @@ export async function createAgentOSConfig(
 
     const orchestratorConfig: AgentOSOrchestratorConfig = {
       maxToolCallIterations: parseInt(env.MAX_TOOL_CALL_ITERATIONS || '5'),
-      defaultAgentTurnTimeoutMs: 120000,
       enableConversationalPersistence: env.ENABLE_PERSISTENCE === 'true',
     };
 
