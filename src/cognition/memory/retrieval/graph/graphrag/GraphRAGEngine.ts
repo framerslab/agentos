@@ -356,7 +356,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   /** Monotonic mutation counter tracking unpersisted in-memory changes for durable retry safety. */
   private stateVersion = 0;
   private persistenceDirty = false;
-  /** Tail of the serialized persistence-save chain (see {@link persistAll}). */
+  /** Standalone saves run one at a time (see {@link persistAll}). */
   private persistChain: Promise<void> = Promise.resolve();
   /** Community IDs whose LLM summary needs (re-)generation without necessarily reclustering topology. */
   private communitiesNeedingSummary: Set<string> = new Set();
@@ -2773,7 +2773,6 @@ Provide a comprehensive answer based on the information above.`,
     try {
       await this.communityRebuildPromise?.catch(() => undefined);
       await this.vectorWriteChain.catch(() => undefined);
-      await this.persistChain;
       this.entities.clear();
       this.entitiesByNormalizedName.clear();
       this.relationships.clear();
@@ -2800,9 +2799,10 @@ Provide a comprehensive answer based on the information above.`,
 
       if (this.persistenceAdapter) {
         // The in-memory snapshot is empty, so this runs only the deletes.
-        await this.replaceSnapshot(this.persistenceAdapter);
+        await this.persistAll({ force: true });
+      } else {
+        this.persistenceDirty = false;
       }
-      this.persistenceDirty = false;
     } finally {
       this.clearing = false;
       if (!this.disposed) {
@@ -3123,7 +3123,15 @@ Provide a comprehensive answer based on the information above.`,
     // Without a hash, the next ingest replaces those contributions even for identical text.
     for (const id of this.documentEntityContributions.keys()) this.ingestedDocumentIds.add(id);
     for (const id of this.documentRelationshipContributions.keys()) this.ingestedDocumentIds.add(id);
-    if (this.entities.size && !this.ingestedDocumentIds.size) {
+    const missingContributions = (id: string) =>
+      !this.documentEntityContributions.has(id) && !this.documentRelationshipContributions.has(id);
+    const hasMissingSource = (rows: Iterable<GraphEntity | GraphRelationship>) => {
+      for (const row of rows) {
+        if (row.sourceDocumentIds.some(missingContributions)) return true;
+      }
+      return false;
+    };
+    if (hasMissingSource(this.entities.values()) || hasMissingSource(this.relationships.values())) {
       contentSafeConsole.warn('The saved graph is partial. Call clear() and send the documents again to rebuild it.');
     }
 
@@ -3131,11 +3139,22 @@ Provide a comprehensive answer based on the information above.`,
     return loadedEntitiesWithEmbedding;
   }
 
-  /**
-   * Serializes whole saves: each save deletes and rewrites every table across several awaited
-   * statements, so overlapping saves could interleave rows from different snapshots.
-   */
-  private persistAll(options?: { force?: boolean }): Promise<void> {
+  /** Serialize standalone saves so their deletes and inserts cannot interleave. */
+  private async persistAll(options?: { force?: boolean }): Promise<void> {
+    const adapter = this.persistenceAdapter;
+    if (!adapter) return;
+    // A queued save may be waiting for the caller's transaction to end.
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      const { activeTransactionOf, runWithSavepoint } = await import('../../store/adapterTransactionLock.js');
+      const active = activeTransactionOf((adapter.adapter ?? adapter) as StorageAdapter);
+      if (active) {
+        // The caller can roll back. An older save finishing later must also leave this graph dirty.
+        this.markPersistenceDirty();
+        const snapshot = this.captureSnapshot();
+        return runWithSavepoint(active, trx => this.writeSnapshot(trx, snapshot, true));
+      }
+    }
+
     const force = options?.force === true;
     const run = this.persistChain.then(() => this.persistAllNow(force));
     this.persistChain = run.catch(() => undefined);
@@ -3182,12 +3201,6 @@ Provide a comprehensive answer based on the information above.`,
     const snapshot = this.captureSnapshot();
     const storage = adapter.adapter ?? adapter;
     const write = (trx: PersistenceAdapter) => this.writeSnapshot(trx, snapshot, true);
-    // Keep the transaction tracker's async hooks out of browser saves.
-    if (typeof process !== 'undefined' && process.versions?.node) {
-      const { activeTransactionOf, runWithSavepoint } = await import('../../store/adapterTransactionLock.js');
-      const active = activeTransactionOf(storage as StorageAdapter);
-      if (active) return runWithSavepoint(active, write);
-    }
 
     // Only these adapters keep unrelated statements out of a new transaction.
     const isolated = storage.kind === 'better-sqlite3' || storage.kind?.includes('postgres');

@@ -114,6 +114,17 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     expect(graph.getEdges('b')).toMatchObject([{ weight: 0.8 }]);
   });
 
+  it('counts each host relation even when it maps to the same type as a memory link', async () => {
+    await graph.addEdge({ sourceId: 'a', targetId: 'b', type: 'SHARED_ENTITY', weight: 0.4, createdAt: Date.now() });
+    for (const [type, weight] of [['part_of', 0.6], ['knows', 0.5], ['related_to', 0.3]] as const) {
+      await kg.upsertRelation({
+        sourceId: 'a', targetId: 'b', type, label: type, weight, bidirectional: true, confidence: 1,
+        source: { type: 'system', timestamp: new Date().toISOString(), method: 'host' },
+      });
+    }
+    expect((await graph.spreadingActivation(['a']))[0].activation).toBeCloseTo(0.9);
+  });
+
   it('counts old copies once and replaces them on recall without removing host relations', async () => {
     const relation = {
       sourceId: 'a', targetId: 'b', type: 'related_to' as const, label: 'CO_ACTIVATED',
@@ -129,6 +140,7 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     const host = await kg.upsertRelation({
       ...relation, weight: 0.2, confidence: 1, source: { ...relation.source, method: 'host' },
     });
+    expect((await graph.spreadingActivation(['a']))[0].activation).toBeCloseTo(0.4);
     await graph.recordCoActivation(['b', 'a']);
     const links = await kg.getRelations('a');
     expect(links).toHaveLength(2);

@@ -690,8 +690,8 @@ export class AgentMemory {
     for (const trace of allTraces) {
       const contradictions = graph.getConflicts(trace.id);
       for (const edge of contradictions) {
-        // Avoid duplicates
-        if (edge.sourceId < edge.targetId) {
+        // Both endpoints return the conflict. List it at its source.
+        if (edge.sourceId === trace.id) {
           conflicts.push({ traceA: edge.sourceId, traceB: edge.targetId, type: edge.type });
         }
       }

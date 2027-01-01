@@ -216,7 +216,7 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
             if (type === 'SUPERSEDES' || type === 'CONTRADICTS' || rel.type === 'opposite_of') continue;
             const id = rel.sourceId === nodeId ? rel.targetId : rel.sourceId;
             if (!this.nodeCache.has(id)) continue;
-            const key = `${type}:${id}`;
+            const key = isMemoryRelation(rel) ? `memory:${type}:${id}` : `host:${rel.id}`;
             const previous = strongest.get(key);
             if (!previous || previous.weight < rel.weight) strongest.set(key, { id, weight: rel.weight });
           }

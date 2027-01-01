@@ -539,7 +539,11 @@ A persistent graph logs one warning per engine when it uses the generic `graphra
 
 Give each table prefix to one process. Each save replaces the whole graph, so if two processes
 share a prefix, the last save wins. A save or `clear()` inside a tracked transaction uses a
-savepoint. The caller decides when to commit or roll back.
+savepoint without waiting for standalone saves. If you roll back after ingesting documents,
+the database undoes the write, but the engine keeps the documents in memory. An older
+standalone save waiting for the transaction can also finish last. In either case, the next
+save or `shutdown()` writes the whole graph again. Sending the same text again triggers
+that save.
 
 - With `better-sqlite3` or a PostgreSQL adapter, the engine opens a transaction for a standalone
   save or `clear()`. On `better-sqlite3`, other statements on the connection wait for it to finish.
@@ -549,11 +553,14 @@ savepoint. The caller decides when to commit or roll back.
 - Other adapters also run standalone saves without a transaction.
 
 Without a transaction, a save can leave a partial graph. The engine empties the document list
-first and writes it last. After an interruption, it recognizes unlisted documents from their
-contribution rows. They have no content hash, so you can remove them or send the same text
-again to replace their contributions. If the save stopped before those rows were complete,
-call `clear()` and send all documents again. The engine warns when it loads entities but
-cannot identify any documents.
+first and writes it last. If all contribution rows were written, the engine recognizes
+unlisted documents from those rows. You can remove them or send the same text again to
+replace their contributions.
+
+If the save stopped partway through the contribution rows, sending a document again can
+count its relationships twice. The engine warns once per load if an entity or relationship
+names a document with no contribution rows. To repair a partial graph, call `clear()` and
+send all documents again.
 
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:
@@ -628,7 +635,7 @@ With `AGENTOS_RAG_VECTOR_PROVIDER=hnswlib`, the service builds an hnswlib store 
 - `similarity`: Dense similarity search (bi-encoder) via `IVectorStore.query()`.
 - `hybrid`: Dense + lexical fusion via `IVectorStore.hybridSearch()` when the store implements it.
   - `SqlVectorStore.hybridSearch()` performs BM25-style lexical scoring and fuses dense + lexical rankings (default: RRF).
-- `mmr`: Maximal Marginal Relevance. The augmentor fetches five times `topK` candidates with their embeddings and selects a diverse top-K set using `strategyParams.mmrLambda` (0 to 1, default 0.7).
+- `mmr`: Maximal Marginal Relevance. The augmentor fetches five times `topK` candidates with their embeddings and selects a diverse top-K set using `strategyParams.mmrLambda` (0 to 1, default 0.7). When several sources are merged, the request's `mmrLambda` applies, else that of the first source queried: the order of `targetDataSourceIds`, then of `targetMemoryCategories`. Name it in the request when sources disagree.
 
 Notes:
 - If a store does not implement `hybridSearch()`, AgentOS falls back to dense `query()`.

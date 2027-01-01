@@ -110,7 +110,7 @@ function watchGraphPersistence(brain: Brain, before: (sql: string) => void | Pro
 }
 
 describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
-  it('lists each link type once from its source in both memory snapshots', async () => {
+  it('lists each link once from its source in snapshots and conflicts', async () => {
     const mem = await createAgentCognitiveMemory({
       persona: PERSONA, memory: { consolidation: { enabled: false } }, embeddingManager: makeKeywordEmbedder(),
     });
@@ -127,6 +127,8 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         expect(edges).toContainEqual(expect.objectContaining({ sourceId: low, targetId: high, type: 'SAME_TOPIC' }));
         expect(edges).toContainEqual(expect.objectContaining({ sourceId: high, targetId: low, type: 'CAUSED_BY' }));
       }
+      await graph.addEdge({ sourceId: high, targetId: low, type: 'CONTRADICTS', weight: 1, createdAt: Date.now() });
+      expect(await memory.getConflicts()).toEqual([{ traceA: high, traceB: low, type: 'CONTRADICTS' }]);
     } finally {
       await mem.close();
     }
@@ -1903,6 +1905,83 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     }
   });
 
+  it.each(['better-sqlite3', 'sqljs'] as const)('saves inside a %s transaction while an older save waits for it', async kind => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-wait-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const first = { id: 'first', content: 'Aurora Project uses Cobalt Vault.' };
+    const second = { id: 'second', content: 'Zephyr Relay uses Vulcan Engine.' };
+    const listed = 'SELECT document_id FROM wait_gr_ingested_documents ORDER BY document_id';
+    const both = [{ document_id: first.id }, { document_id: second.id }];
+    try {
+      const brain = await Brain.openSqlite(dbPath, { priority: [kind] });
+      const engine = new GraphRAGEngine({ persistenceAdapter: brain });
+      try {
+        expect(brain.adapter.kind).toBe(kind);
+        await engine.initialize({ engineId: 'wait', tablePrefix: 'wait_gr_', generateEntityEmbeddings: false });
+        let startOutside!: () => void;
+        const opened = new Promise<void>(resolve => { startOutside = resolve; });
+        const outside = opened.then(() => engine.ingestDocuments([first]));
+        const inside = brain.transaction(async trx => {
+          const attempt = kind === 'sqljs' ? vi.spyOn(brain, 'exec') : vi.spyOn(brain, 'transaction');
+          try {
+            startOutside();
+            await vi.waitFor(() => expect(attempt).toHaveBeenCalledOnce());
+            await engine.ingestDocuments([second]);
+            expect(await trx.all(listed)).toEqual(both);
+          } finally {
+            attempt.mockRestore();
+          }
+        });
+        await Promise.all([inside, outside]);
+        expect(await brain.all(listed)).toEqual([{ document_id: first.id }]);
+        // An identical ingest must save the newer graph without another change or a forced shutdown.
+        await engine.ingestDocuments([second]);
+      } finally {
+        await brain.close();
+      }
+      const reopened = await Brain.openSqlite(dbPath, { priority: [kind] });
+      try {
+        expect(await reopened.all(listed)).toEqual(both);
+        expect(await reopened.all('SELECT * FROM wait_gr_relationships')).toHaveLength(2);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['better-sqlite3', 'sqljs'] as const)('saves identical text again after the caller rolls back on %s', async kind => {
+    const brain = await Brain.openSqlite(':memory:', { priority: [kind] });
+    const engine = new GraphRAGEngine({ persistenceAdapter: brain });
+    const doc = { id: 'first', content: 'Aurora Project uses Cobalt Vault.' };
+    const listed = 'SELECT document_id FROM rollback_gr_ingested_documents';
+    try {
+      await engine.initialize({ engineId: 'rollback', tablePrefix: 'rollback_gr_', generateEntityEmbeddings: false });
+      await expect(brain.transaction(async trx => {
+        await engine.ingestDocuments([doc]);
+        expect(await trx.all(listed)).toEqual([{ document_id: doc.id }]);
+        throw new Error('roll back the caller');
+      })).rejects.toThrow('roll back the caller');
+      expect(await brain.all(listed)).toEqual([]);
+      expect((await engine.ingestDocuments([doc])).entitiesExtracted).toBe(0);
+      expect(await brain.all(listed)).toEqual([{ document_id: doc.id }]);
+      expect(await brain.all('SELECT * FROM rollback_gr_document_relationships')).toHaveLength(1);
+
+      await expect(brain.transaction(async trx => {
+        await engine.clear();
+        expect(await trx.all(listed)).toEqual([]);
+        throw new Error('roll back the clear');
+      })).rejects.toThrow('roll back the clear');
+      expect(await brain.all(listed)).toEqual([{ document_id: doc.id }]);
+      await engine.ingestDocuments([]);
+      expect(await brain.all(listed)).toEqual([]);
+    } finally {
+      await engine.shutdown();
+      await brain.close();
+    }
+  });
+
   it('saves the listed document with its rows when removal starts during the first delete', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-overlap-'));
     const dbPath = path.join(dir, 'brain.sqlite');
@@ -1911,18 +1990,21 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     try {
       const brain = await Brain.openSqlite(dbPath);
       try {
-        let removal!: ReturnType<GraphRAGEngine['removeDocuments']>;
+        let startRemoval!: () => void;
+        const deleting = new Promise<void>(resolve => { startRemoval = resolve; });
         let saving = false;
         const persistenceAdapter = watchGraphPersistence(brain, async sql => {
           if (!sql.includes('DELETE FROM overlap_gr_ingested_documents')) return;
           if (saving) throw new Error('stopped after first save');
           saving = true;
-          removal = engine.removeDocuments([doc.id]);
+          startRemoval();
           // Removal changes the graph before queuing its own save behind this one.
           await vi.waitFor(async () => expect((await engine.getStats()).documentsIngested).toBe(0));
         });
         const engine = new GraphRAGEngine({ persistenceAdapter });
         await engine.initialize(config);
+        // Start the other caller outside the transaction that signals the first delete.
+        const removal = deleting.then(() => engine.removeDocuments([doc.id]));
         await engine.ingestDocuments([doc]);
         await expect(removal).rejects.toThrow('stopped after first save');
         await expect(engine.shutdown()).rejects.toThrow('stopped after first save');
@@ -1984,6 +2066,36 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('warns once when a save stops between two documents in the contribution tables', async () => {
+    const brain = await Brain.openSqlite(':memory:');
+    const config = { engineId: 'partial', tablePrefix: 'partial_gr_', generateEntityEmbeddings: false };
+    let rows = 0;
+    const persistenceAdapter = watchGraphPersistence(brain, sql => {
+      if (sql.includes('INSERT INTO partial_gr_document_entities') && ++rows === 3) {
+        throw new Error('stopped after first document');
+      }
+    }, false);
+    const engine = new GraphRAGEngine({ persistenceAdapter });
+    const restored = new GraphRAGEngine({ persistenceAdapter: brain });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await engine.initialize(config);
+      await expect(engine.ingestDocuments([
+        { id: 'first', content: 'Aurora Project uses Cobalt Vault.' },
+        { id: 'second', content: 'Zephyr Relay uses Vulcan Engine.' },
+      ])).rejects.toThrow('stopped after first document');
+      expect(await brain.all('SELECT DISTINCT document_id FROM partial_gr_document_entities')).toEqual([{ document_id: 'first' }]);
+      await restored.initialize(config);
+      expect(await restored.getStats()).toMatchObject({ documentsIngested: 1, totalRelationships: 2 });
+      expect(warning.mock.calls.filter(([message]) => String(message).includes('graph is partial'))).toEqual([
+        ['The saved graph is partial. Call clear() and send the documents again to rebuild it.'],
+      ]);
+    } finally {
+      warning.mockRestore();
+      await brain.close();
     }
   });
 
@@ -2081,20 +2193,19 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         // Next identical ingest must retry persistence (because persistenceDirty stayed true),
         // and an incremental save queued while that save is in flight must skip a redundant rewrite.
         let deleteCount = 0;
-        let queuedSave: Promise<void> | undefined;
+        let queueSave!: () => void;
+        const deleting = new Promise<void>(resolve => { queueSave = resolve; });
+        const queuedSave = deleting.then(() => (engine1 as any).persistAll());
         beforeWrite = sql => {
           if (sql.includes('DELETE FROM persist_retry_gr_ingested_documents')) {
             deleteCount += 1;
-            if (deleteCount === 1) {
-              queuedSave = (engine1 as any).persistAll();
-            }
+            if (deleteCount === 1) queueSave();
           }
         };
 
         await engine1.ingestDocuments([
           { id: 'doc-1', content: 'Ada Lovelace designed the Analytical Engine.' },
         ]);
-        expect(queuedSave).toBeDefined();
         await queuedSave;
         expect(deleteCount).toBe(1);
         expect((engine1 as any).persistenceDirty).toBe(false);
