@@ -865,8 +865,10 @@ available via:
 - `final-output` events on `stream.fullStream`
 
 Use `textStream` for low-latency token UX and `finalTextStream` when the client
-must only ever see the approved answer. See
-[Streaming Semantics](../architecture/STREAMING_SEMANTICS.md) for the exact contract.
+must only ever see the approved answer. A [graph stream](../architecture/STREAMING_SEMANTICS.md#guarantees)
+reports a failed call in `fullStream` with an `error` naming the seat and its
+`agent-end`, keeps the record and continues with the text so far, but ends
+after those parts if the seat throws or cannot be built.
 
 ---
 

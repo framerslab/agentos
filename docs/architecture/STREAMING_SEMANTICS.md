@@ -129,6 +129,14 @@ last agent of the final tier).
 
 ## Guarantees
 
+Without a checkpoint store, a failed provider call in a `sequential` or
+`graph` stream emits an `error` part naming the seat, then its `agent-end`.
+The call record keeps `finishReason: 'error'`. The run continues with the
+text the seat streamed before it failed. If the seat throws, it emits the
+same two parts without a call record. A sequential stream continues and a
+graph stream throws. If the seat cannot be built, both streams emit those
+parts and throw. `generate()` rejects in all three cases.
+
 With a [checkpoint store](../orchestration/AGENCY_API.md#saved-runs-and-resume),
 a sequential agency waits for each completed seat's save before emitting
 its `agent-end` and starting the next seat. A failed seat emits `error`
