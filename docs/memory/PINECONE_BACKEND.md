@@ -83,6 +83,16 @@ const results = await store.query('my-namespace', embedding, {
 | `$in` | In set | `{ type: { $in: ['a', 'b'] } }` |
 | `$nin` | Not in set | `{ type: { $nin: ['x'] } }` |
 | `$exists` | Field exists | `{ tags: { $exists: true } }` |
+| `$contains` | A list contains the text or a text field equals it | `{ tags: { $contains: 'invoice' } }` |
+| `$all` | Each listed value must match as text | `{ tags: { $all: ['invoice', 'filed'] } }` |
+
+[Pinecone lists hold text and equality tests membership](https://docs.pinecone.io/guides/search/filter-by-metadata). Upsert converts each element to text. The store sends one text equality for `$contains` and one per value for `$all`. Both `{ years: { $contains: 2024 } }` and `{ years: { $all: [2024] } }` match `years: '2024'` as well as `years: ['2024']`, including on deletes. Plain values, `$eq`, `$in` and `$nin` keep their types.
+
+Use up to 10,000 strings or numbers in `$in` and `$nin`. The store rejects booleans and other types in either list before sending a request. It also rejects `$textSearch`, lists used as equality values and filter keys set to `undefined`.
+
+An empty `$in` returns no results or zero deletions without a request. An empty `$nin` or `$all` beside another condition requires the field, sent as `$exists: true`. With no other condition it is left out: queries, hybrid searches and scans run without a filter and a filtered delete removes nothing.
+
+Choose one of ids, a filter or `deleteAll`. A filter with any key conflicts with either of the other choices, even when its only condition is `{ tags: { $all: [] } }`. The store rejects that combination before sending a request.
 
 Metadata values must be string, number, boolean, or string arrays. Complex objects are JSON-stringified before storage.
 
@@ -114,7 +124,7 @@ Pinecone limits upserts to 100 vectors per request. AgentOS handles this automat
 
 `delete({ deleteAll: true })` returns `deletedCount: -1` because Pinecone's API does not report how many vectors were deleted in a bulk operation.
 
-`delete(..., { filter })` also returns `deletedCount: -1` for the same reason: Pinecone accepts the delete-by-filter request but does not return an exact deleted-row count.
+When the store sends a delete by filter, it also returns `deletedCount: -1` because the service omits the count. A filter that sends no request returns `deletedCount: 0`.
 
 ## Migration FROM Pinecone to self-hosted backends
 
