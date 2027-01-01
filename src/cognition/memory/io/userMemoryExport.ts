@@ -462,8 +462,13 @@ export async function exportSubjectMemory(options: {
       // One record a link, by its two ends and its type: a live link of another type between the same two traces is a
       // link of its own, and a link both graphs hold is listed once, as the store records it.
       const links = new Map<string, UserMemoryExport['held']['graphLinks'][number]>();
-      const linkKeyOf = (edge: { sourceId: string; targetId: string; type: string }) =>
-        `${edge.sourceId}\u0000${edge.targetId}\u0000${edge.type}`;
+      const linkKeyOf = (edge: { sourceId: string; targetId: string; type: string }) => {
+        const { sourceId, targetId, type } = edge;
+        const symmetric = type === 'SHARED_ENTITY' || type === 'SAME_TOPIC' || type === 'CO_ACTIVATED';
+        return symmetric && sourceId > targetId
+          ? `${targetId}\u0000${sourceId}\u0000${type}`
+          : `${sourceId}\u0000${targetId}\u0000${type}`;
+      };
       for (const edge of await memoryGraphEdgesAmong(brainOf(memory), heldIds)) {
         links.set(linkKeyOf(edge), { from: edge.sourceId, to: edge.targetId, type: edge.type, weight: edge.weight });
       }

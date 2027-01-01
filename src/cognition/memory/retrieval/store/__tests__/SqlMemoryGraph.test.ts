@@ -20,6 +20,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Brain } from '../Brain.js';
 import { SqlMemoryGraph } from '../SqlMemoryGraph.js';
+import { GraphologyMemoryGraph } from '../../graph/GraphologyMemoryGraph.js';
+import { KnowledgeGraphMemoryGraph } from '../../graph/KnowledgeGraphMemoryGraph.js';
+import { KnowledgeGraph } from '../../graph/knowledge/KnowledgeGraph.js';
 import type { MemoryGraphNodeMeta } from '../../graph/IMemoryGraph.js';
 
 // ---------------------------------------------------------------------------
@@ -239,6 +242,22 @@ describe('SqlMemoryGraph — edge CRUD', () => {
 // ---------------------------------------------------------------------------
 
 describe('SqlMemoryGraph — spreadingActivation', () => {
+  it('uses the same per-hop multiplier on all three memory graphs', async () => {
+    const { graph: sql } = await createGraph();
+    const graphology = new GraphologyMemoryGraph();
+    const knowledge = new KnowledgeGraphMemoryGraph(new KnowledgeGraph());
+    await graphology.initialize();
+    await knowledge.initialize();
+    for (const graph of [sql, graphology, knowledge]) {
+      await graph.addNode('A', nodeMeta());
+      await graph.addNode('B', nodeMeta());
+      await graph.addEdge({ sourceId: 'A', targetId: 'B', type: 'SAME_TOPIC', weight: 1, createdAt: Date.now() });
+      const result = await graph.spreadingActivation(['A'], { decayPerHop: 0.8 });
+      expect(result).toMatchObject([{ memoryId: 'B', activation: 0.8, depth: 1 }]);
+      await graph.shutdown();
+    }
+  });
+
   it('activates direct neighbours with decay applied', async () => {
     const { graph } = await createGraph();
 
@@ -259,9 +278,9 @@ describe('SqlMemoryGraph — spreadingActivation', () => {
 
     const byId = Object.fromEntries(results.map((r) => [r.memoryId, r]));
 
-    // B activation = 1.0 * (1 - 0.5) * 0.8 = 0.4
+    // B activation = 1.0 * 0.5 * 0.8 = 0.4
     expect(byId['B']?.activation).toBeCloseTo(0.4);
-    // C activation = 0.4 * (1 - 0.5) * 0.8 = 0.16
+    // C activation = 0.4 * 0.5 * 0.8 = 0.16
     expect(byId['C']?.activation).toBeCloseTo(0.16);
 
     // Results should be sorted descending by activation.
@@ -291,7 +310,7 @@ describe('SqlMemoryGraph — spreadingActivation', () => {
 
     const results = await graph.spreadingActivation(['A'], {
       maxDepth: 2,
-      decayPerHop: 0,
+      decayPerHop: 1,
       activationThreshold: 0.001,
     });
 
@@ -327,7 +346,7 @@ describe('SqlMemoryGraph — spreadingActivation', () => {
 
     const results = await graph.spreadingActivation(['S'], {
       maxDepth: 3,
-      decayPerHop: 0,
+      decayPerHop: 1,
       activationThreshold: 0.001,
     });
 
@@ -609,7 +628,7 @@ describe('SqlMemoryGraph — spreadingActivation walk bounds', () => {
       maxDepth: 2,
       maxNodes: 2,
       maxNeighborsPerNode: 1,
-      decayPerHop: 0.2,
+      decayPerHop: 0.8,
     });
     const ids = res.map((r) => r.memoryId);
     expect(ids).toContain('strong');

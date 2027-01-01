@@ -31,7 +31,7 @@ import {
 } from './IRetrievalAugmentor';
 import { searchForPerson } from './filedTurns.js';
 import { scopeToMetadataFilter, mergeMetadataFilters } from './scopeFilter.js';
-import { RetrievalAugmentorServiceConfig } from '../../core/config/RetrievalAugmentorConfiguration';
+import { type RagCategoryBehavior, RetrievalAugmentorServiceConfig } from '../../core/config/RetrievalAugmentorConfiguration';
 import { IEmbeddingManager } from './IEmbeddingManager';
 import { IVectorStoreManager } from './IVectorStoreManager';
 import { VectorDocument, QueryOptions as VectorStoreQueryOptions, MetadataValue, type MetadataFilter } from './IVectorStore';
@@ -342,20 +342,30 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
     const batchSize = options?.batchSize || 32; // Define a reasonable default
 
-    for (let i = 0; i < docsArray.length; i += batchSize) {
-      const docBatch = docsArray.slice(i, i + batchSize);
-      try {
-        await this.processDocumentBatch(docBatch, options, results, ingestedDocIds, effectiveDataSourceIds);
-      } catch (batchError: any) {
-        console.error(`RetrievalAugmentor (ID: ${this.augmenterId}): Critical error processing document batch starting at index ${i}. Batch skipped. Error: ${batchError.message}`, batchError);
-        docBatch.forEach(doc => {
-          results.errors?.push({
-            documentId: doc.id,
-            message: `Batch processing failed: ${batchError.message}`,
-            details: batchError instanceof GMIError ? batchError.details : batchError.toString(),
+    const groups = new Map<string | undefined, RagDocumentInput[]>();
+    for (const doc of docsArray) {
+      const target = options?.targetDataSourceId || doc.dataSourceId || this.config.defaultDataSourceId;
+      const group = groups.get(target);
+      if (group) group.push(doc);
+      else groups.set(target, [doc]);
+    }
+
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.length; i += batchSize) {
+        const docBatch = group.slice(i, i + batchSize);
+        try {
+          await this.processDocumentBatch(docBatch, options, results, ingestedDocIds, effectiveDataSourceIds);
+        } catch (batchError: any) {
+          console.error(`RetrievalAugmentor (ID: ${this.augmenterId}): Critical error processing document batch starting at index ${i}. Batch skipped. Error: ${batchError.message}`, batchError);
+          docBatch.forEach(doc => {
+            results.errors?.push({
+              documentId: doc.id,
+              message: `Batch processing failed: ${batchError.message}`,
+              details: batchError instanceof GMIError ? batchError.details : batchError.toString(),
+            });
+            results.failedCount++;
           });
-          results.failedCount++;
-        });
+        }
       }
     }
 
@@ -484,8 +494,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
     } // End loop over docBatch
 
     if (vectorDocumentsToUpsert.length > 0) {
-      // Determine the target data source for this batch (assuming batch goes to one source for simplicity here)
-      // A more complex scenario might group by targetDataSourceId if docs in batch can vary.
+      // All documents in the batch have the same target data source.
       const firstDocTargetDataSourceId = options?.targetDataSourceId || docBatch[0]?.dataSourceId || this.config.defaultDataSourceId;
       if (!firstDocTargetDataSourceId) {
            console.error(`RetrievalAugmentor (ID: ${this.augmenterId}): No targetDataSourceId for upserting processed chunks. Batch skipped.`);
@@ -620,8 +629,14 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
     if (strategy.type === 'recursive_character' || strategy.type === 'fixed_size') {
       // Basic character-based fixed size splitter
-      const chunkSize = strategy.chunkSize || DEFAULT_CHUNK_SIZE;
-      const chunkOverlap = strategy.chunkOverlap || DEFAULT_CHUNK_OVERLAP;
+      const chunkSize = Math.floor(strategy.chunkSize || DEFAULT_CHUNK_SIZE);
+      if (!Number.isFinite(chunkSize) || chunkSize < 1) {
+        throw new GMIError('chunkSize must be finite and at least 1.', GMIErrorCode.VALIDATION_ERROR);
+      }
+      const askedOverlap = strategy.chunkOverlap ?? DEFAULT_CHUNK_OVERLAP;
+      let overlap = Number.isFinite(askedOverlap) ? Math.max(0, askedOverlap) : DEFAULT_CHUNK_OVERLAP;
+      if (overlap >= chunkSize) overlap = Math.floor(chunkSize / 2);
+      const step = Math.max(1, chunkSize - overlap);
       const chunks: Array<{ id: string; content: string; originalDocumentId: string; sequence: number }> = [];
       let i = 0;
       let sequence = 0;
@@ -635,8 +650,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
         });
         sequence++;
         if (end === doc.content.length) break;
-        i += (chunkSize - chunkOverlap);
-        if (i >= doc.content.length) break; // Avoid creating empty chunk if overlap is large
+        i += step;
       }
       return chunks.length > 0 ? chunks : [{ id: `${doc.id}_chunk_0`, content: doc.content, originalDocumentId: doc.id, sequence: 0 }]; // Ensure at least one chunk if content exists
     }
@@ -723,11 +737,10 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
     topK: number,
     lambda: number,
   ): RagRetrievedChunk[] {
-    if (chunks.length <= 1) return chunks.slice(0, topK);
+    if (topK <= 0 || chunks.length <= 1) return chunks.slice(0, Math.max(0, topK));
 
-    const candidates = chunks.slice(0, Math.min(chunks.length, Math.max(topK * 5, topK)));
     const selected: RagRetrievedChunk[] = [];
-    const remaining = [...candidates];
+    const remaining = [...chunks];
 
     // Start from the most relevant chunk.
     selected.push(remaining.shift()!);
@@ -785,15 +798,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
     const diagnostics: RagRetrievalResult['diagnostics'] = { messages: [] };
     const startTime = Date.now();
     const resolvedPolicy = options?.policy ? resolveMemoryRetrievalPolicy(options.policy) : null;
-    const requestedTopK = options?.topK ?? resolvedPolicy?.topK ?? DEFAULT_TOP_K;
-    const effectiveRerankerConfig =
-      options?.rerankerConfig ??
-      (resolvedPolicy?.reranker === 'always'
-        ? {
-            enabled: true,
-            topN: requestedTopK,
-          }
-        : undefined);
+    const requestedTopK = options?.topK ?? resolvedPolicy?.topK;
 
     // Audit trail collector (opt-in, zero overhead when disabled)
     const collector = options?.includeAudit
@@ -947,14 +952,15 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
     // 3. Determine Target Data Sources
     const effectiveDataSourceIds = new Set<string>();
+    const requestedCategories: RagCategoryBehavior[] = [];
     if (options?.targetDataSourceIds && options.targetDataSourceIds.length > 0) {
       options.targetDataSourceIds.forEach((id: string) => effectiveDataSourceIds.add(id));
     }
-    if (options?.targetMemoryCategories && options.targetMemoryCategories.length > 0) {
-      options.targetMemoryCategories.forEach((category: string) => {
-        const behavior = this.config.categoryBehaviors.find((b: any) => b.category === category);
-        behavior?.targetDataSourceIds.forEach((id: string) => effectiveDataSourceIds.add(id));
-      });
+    for (const category of options?.targetMemoryCategories ?? []) {
+      const behavior = this.config.categoryBehaviors.find(b => b.category === category);
+      if (!behavior) continue;
+      requestedCategories.push(behavior);
+      behavior.targetDataSourceIds.forEach(id => effectiveDataSourceIds.add(id));
     }
     if (effectiveDataSourceIds.size === 0) {
       // Fallback to default data source if specified in general config, or all if none
@@ -978,6 +984,12 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
     // 4. Query Vector Stores
     diagnostics.retrievalTimeMs = 0; // Sum up individual query times
     const allRetrievedChunks: RagRetrievedChunk[] = [];
+    const sourceOptions = new Map<string, {
+      topKRequested: number;
+      strategy: RagRetrievalOptions['strategy'];
+      strategyParams: RagRetrievalOptions['strategyParams'];
+      includeEmbeddings: boolean;
+    }>();
     diagnostics.dataSourceHits = {};
 
     for (const dsId of effectiveDataSourceIds) {
@@ -989,7 +1001,9 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
             continue;
         }
 
-        const categoryBehavior = this.config.categoryBehaviors.find((b: any) => b.targetDataSourceIds.includes(dsId));
+        const firstMapping = this.config.categoryBehaviors.find(b => b.targetDataSourceIds.includes(dsId));
+        const requested = requestedCategories.filter(b => b.targetDataSourceIds.includes(dsId));
+        const categoryBehavior = requested[0] ?? firstMapping;
         const retrievalOptsFromCat = categoryBehavior?.defaultRetrievalOptions || {};
         const globalRetrievalOpts = this.config.globalDefaultRetrievalOptions || {};
 
@@ -1009,7 +1023,9 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
         const includeEmbeddingsRequested =
           options?.includeEmbeddings ?? retrievalOptsFromCat.includeEmbeddings ?? globalRetrievalOpts.includeEmbeddings;
-        const includeEmbeddingsForRetrieval = Boolean(includeEmbeddingsRequested) || effectiveStrategy === 'mmr';
+        // A merge of different strategies can still use MMR across all sources.
+        const includeEmbeddingsForRetrieval = Boolean(includeEmbeddingsRequested) ||
+          effectiveStrategy === 'mmr' || (options?.strategy ?? globalRetrievalOpts.strategy) === 'mmr';
 
         // Compose the final metadata filter:
         //   1. Start with whichever caller-supplied filter wins
@@ -1029,7 +1045,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
           includeEmbedding: includeEmbeddingsForRetrieval,
           includeMetadata: true,
           includeTextContent: true,
-          minSimilarityScore: options?.strategyParams?.custom?.minSimilarityScore,
+          minSimilarityScore: effectiveStrategyParams.custom?.minSimilarityScore,
         };
 
         // Audit: start vector query operation
@@ -1060,12 +1076,18 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
         // A filter that names a user is the host asking for that person.
         const named = mergedFilter?.userId;
         const filteredUser = named !== null && typeof named === 'object' && '$eq' in named ? named.$eq : named;
+        sourceOptions.set(dsId, {
+          topKRequested,
+          strategy: effectiveStrategy,
+          strategyParams: effectiveStrategyParams,
+          includeEmbeddings: Boolean(includeEmbeddingsRequested),
+        });
         const queryResult = await searchForPerson(
           options?.forUserId ?? options?.userId ?? (typeof filteredUser === 'string' ? filteredUser : undefined),
           search,
           finalQueryOptions.topK ?? topKRequested,
           mergedFilter,
-          categoryBehavior?.isUserSpecific,
+          firstMapping?.isUserSpecific || requested.some(b => b.isUserSpecific),
         );
         diagnostics.retrievalTimeMs += (Date.now() - dsQueryStartTime);
 
@@ -1131,28 +1153,26 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
       }
     }
 
-    // 5. Sort, (Optionally Re-rank: MMR, Cross-Encoder - Future Enhancement)
-    // For now, simple sort by relevance score (descending)
+    // 5. Merge sources and select from the full set of candidates.
     allRetrievedChunks.sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0));
-    
-    // Apply topK again after merging, if different from store-level topK or if specified in general options
-    const overallTopK = requestedTopK;
-    let processedChunks = allRetrievedChunks.slice(0, overallTopK * effectiveDataSourceIds.size); // Take more initially if merging from many
-    processedChunks.sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0));
-    processedChunks = processedChunks.slice(0, Math.max(overallTopK, 1));
-
-    // MMR diversification (optional)
-    const strategyUsed = options?.strategy ?? this.config.globalDefaultRetrievalOptions?.strategy ?? 'similarity';
+    const sources = [...sourceOptions.values()];
+    const overallTopK = requestedTopK ??
+      (sources.length ? Math.max(...sources.map(s => s.topKRequested)) : DEFAULT_TOP_K);
+    const first = sources[0];
+    const sharedStrategy = sources.every(s => s.strategy === first?.strategy) ? first?.strategy : undefined;
+    const strategyUsed = options?.strategy ?? sharedStrategy ?? this.config.globalDefaultRetrievalOptions?.strategy ?? 'similarity';
+    let processedChunks: RagRetrievedChunk[];
     if (strategyUsed === 'mmr') {
-      const lambdaRaw = options?.strategyParams?.mmrLambda ?? 0.7;
+      const lambdaRaw = options?.strategyParams?.mmrLambda ?? first?.strategyParams?.mmrLambda ?? 0.7;
       const lambda = Number.isFinite(lambdaRaw) ? Math.max(0, Math.min(1, lambdaRaw)) : 0.7;
-      processedChunks = this.applyMMR(processedChunks, overallTopK, lambda);
+      processedChunks = this.applyMMR(allRetrievedChunks, overallTopK, lambda);
     } else {
-      processedChunks = processedChunks.slice(0, overallTopK);
+      processedChunks = allRetrievedChunks.slice(0, overallTopK);
     }
 
-
     // Cross-encoder reranking step (optional)
+    const effectiveRerankerConfig = options?.rerankerConfig ??
+      (resolvedPolicy?.reranker === 'always' ? { enabled: true, topN: overallTopK } : undefined);
     if (effectiveRerankerConfig?.enabled) {
       if (!this.rerankerService) {
         diagnostics.messages?.push("Reranking requested but RerankerService not configured. Skipping reranking step.");
@@ -1182,13 +1202,11 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
     }
     diagnostics.strategyUsed = strategyUsed;
 
-    // Strip embeddings unless explicitly requested by caller.
-    const includeEmbeddingsOutput =
-      options?.includeEmbeddings ?? this.config.globalDefaultRetrievalOptions?.includeEmbeddings ?? false;
-    if (!includeEmbeddingsOutput) {
-      processedChunks.forEach((c) => {
-        delete (c as any).embedding;
-      });
+    // Embeddings fetched only for MMR stay internal.
+    for (const chunk of processedChunks) {
+      if (!chunk.dataSourceId || !sourceOptions.get(chunk.dataSourceId)?.includeEmbeddings) {
+        delete chunk.embedding;
+      }
     }
 
     if (resolvedPolicy) {
