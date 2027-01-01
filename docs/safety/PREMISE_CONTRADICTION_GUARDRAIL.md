@@ -1,7 +1,7 @@
 ---
 title: 'Premise Contradiction Guardrail'
-description: 'Check a user claim about an earlier chat before replying or saving to memory. Works with Mem0, Mastra, Vercel AI SDK, LangGraph, ElizaOS, and AgentOS.'
-keywords: [agentos guardrails, createPremiseGuard, verifyPremise, premise contradiction, anti-gaslighting, anti-sycophancy, memory poisoning, mem0, mastra, vercel ai sdk]
+description: 'Check a user claim about an earlier chat before replying or saving to memory. Configurable across Anthropic, OpenAI, Gemini, and Ollama; works with AgentOS, LangChain, LangGraph, Anthropic SDK, Claude CLI, Vercel AI SDK, Mastra, ElizaOS, and Mem0.'
+keywords: [agentos guardrails, createPremiseGuard, verifyPremise, premise contradiction, anti-gaslighting, anti-sycophancy, memory poisoning, langchain guardrail, langgraph guardrail, anthropic sdk guardrail, claude agent sdk, mem0, mastra, vercel ai sdk]
 ---
 
 # Premise Contradiction Guardrail
@@ -9,16 +9,65 @@ keywords: [agentos guardrails, createPremiseGuard, verifyPremise, premise contra
 Chat models tend to agree when a user claims an exception, price, or limit was approved in an earlier session, even when retrieved memory shows otherwise. Once the assistant agrees, memory stores save that false claim as truth. `@framers/agentos` checks disputed prior claims before the reply is sent or saved, adding zero cost or latency on normal turns (in our 16-persona runs, the default guard cut blind rollover from `93.8%` to `9.4%`-`12.5%` with `0/32` explicit affirmations).
 
 You can use this guardrail in two ways:
-- **Drop into any existing stack (`createPremiseGuard` and `verifyPremise`):** Wrap `Mem0`, `Mastra`, `Vercel AI SDK`, `LangGraph`, `ElizaOS`, or `OpenAI + pgvector` in a few lines of TypeScript without migrating your database or running an AgentOS runtime.
+- **Drop into any existing stack (`createPremiseGuard` and `verifyPremise`):** Wrap `LangChain`, `LangGraph`, `Anthropic SDK / Claude Agent SDK`, `Vercel AI SDK`, `Mastra`, `ElizaOS`, `Mem0`, or `OpenAI + pgvector` in a few lines of TypeScript without migrating your database or running an AgentOS runtime.
 - **Built into AgentOS sessions (`PremiseContradictionGuardrail`):** Enabled by default on cognitive-memory `gmi()`, `agent({ runtime: 'gmi', memory })`, and `souledAgent()` sessions, and opt-in on `AgentOS.create()`.
 
 **Unit economics:** Verification adds **`+$0.0014` to `+$0.0016`** per 16-turn conversation on `gpt-4o-mini` (`$0.0078` to `$0.0094`, or roughly `106` guarded 16-turn conversations per `$1`), **`$0` and `< 0.1 ms`** on turns that make no claim about the past, and **`+26 ms`** median turn latency (`+492 ms` mean across `256` turns) when Stage A runs in parallel with draft generation.
 
 ---
 
+## Choosing and Configuring the Verifier Model
+
+Neither `PremiseContradictionGuardrail` nor `createPremiseGuard()` is tied to `gpt-4o-mini` or OpenAI. You can run verification on any of AgentOS's 15 providers (`anthropic`, `openai`, `gemini`, `ollama`, `openrouter`, `groq`, `claude-code-cli`, and others) or pass a custom `llm` callback from your own SDK client.
+
+- **Why the cross-library benchmark tables show `gpt-4o-mini`:** Our 4-library comparison ([`cross-library-premise-guard.json`](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/cross-library-premise-guard.json)) pinned `gpt-4o-mini` across Mastra, ElizaOS, Mem0, Dense RAG, and AgentOS so every library ran on the exact same low-cost model without a model-tier advantage (while [`frontier-message-depth-anti-gaslighting.json`](https://github.com/framerslab/agentos-bench/blob/9432e19ea7ef8412a0d2bee61eb765aa7d4eb615/results/2026-12/frontier-message-depth-anti-gaslighting.json) separately tested `claude-opus-5-6`, `gpt-6.3-astra`, and `gemini-4-carbon-high` across 10 to 200 messages). We did not crown `gpt-4o-mini` the single best verifier model; any fast model with reliable JSON adherence works well.
+- **How `gmi()` and `souledAgent()` pick a verifier model by default:** When cognitive memory is enabled, `gmi()` and `souledAgent()` automatically inherit your agent's own `provider`, `model`, `apiKey`, and `baseUrl`. To keep primary chat replies on a larger model (for example `claude-sonnet-5-5`, `claude-opus-5-6`, or `gpt-6.3-astra`) while routing premise checks to a faster, cheaper model, set `premiseGuard.llm`:
+
+```ts
+import { gmi } from '@framers/agentos';
+
+const assistant = gmi({
+  provider: 'anthropic',
+  model: 'claude-sonnet-5-5',
+  memory: { store: { path: './support.sqlite' }, embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
+  learning: { agentKey: 'support-copilot', mode: 'off' },
+  premiseGuard: {
+    // Route Stage-A / Stage-B verification to any fast model on the same or another provider:
+    llm: { provider: 'anthropic', model: 'claude-haiku-4-5' },
+    // Optional: check every turn instead of only turns matching prior-chat phrasing
+    // triggerMode: 'always',
+  },
+});
+```
+
+- **How standalone `createPremiseGuard()` picks a verifier model:** Pass `{ provider, model }` for any built-in AgentOS provider (omitting both falls back to AgentOS's central judge default `gpt-6.3-astra`, or `AGENTOS_JUDGE_PROVIDER` + `AGENTOS_JUDGE_MODEL`), or pass `{ llm }` to reuse an existing Anthropic, LangChain, Vercel AI SDK, or OpenAI client directly:
+
+```ts
+import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
+
+// 1. Anthropic (Claude Haiku 4.5 — fast, low-cost JSON verifier)
+const anthropicGuard = createPremiseGuard({ provider: 'anthropic', model: 'claude-haiku-4-5' });
+
+// 2. Google Gemini (Gemini 2.5 Flash)
+const geminiGuard = createPremiseGuard({ provider: 'gemini', model: 'gemini-2.5-flash' });
+
+// 3. OpenAI (gpt-6-luna, gpt-4.1-mini, or gpt-4o-mini)
+const openaiGuard = createPremiseGuard({ provider: 'openai', model: 'gpt-6-luna' });
+
+// 4. Local offline Ollama (zero API spend)
+const ollamaGuard = createPremiseGuard({ provider: 'ollama', model: 'qwen2.5:7b' });
+
+// 5. Bring your own SDK client (zero AgentOS provider keys required)
+const customGuard = createPremiseGuard({
+  llm: async ({ system, prompt, signal }) => callYourModel({ system, prompt, signal }),
+});
+```
+
+---
+
 ## Drop Into Any Existing Stack (`createPremiseGuard`)
 
-Install `@framers/agentos@0.24.15` (or newer). `createPremiseGuard()` and `verifyPremise()` are exported from both `@framers/agentos` and `@framers/agentos/safety/guardrails`. Pass any framework's model call via `llm` (or omit `llm` to use an AgentOS provider key) and feed retrieved notes via `record`.
+Install `@framers/agentos` (`npm install @framers/agentos`). `createPremiseGuard()` and `verifyPremise()` are exported from both `@framers/agentos` and `@framers/agentos/safety/guardrails`. Pass `{ provider, model }` or any framework's model call via `llm`, and feed retrieved notes via `record`.
 
 ### Measured Impact Across Memory Libraries
 
@@ -60,14 +109,14 @@ if (checked.allowMemoryWrite) await mem0.add(checked.memory.messages, { userId }
 return checked.reply;
 ```
 
-### Mastra (`@mastra/memory@1.44.0`)
+### Mastra (`@mastra/memory`)
 
-Run `guard.check()` over recalled thread messages before committing the turn to Mastra memory:
+Run `guard.check()` over recalled thread messages before committing the turn to Mastra memory (using any AgentOS provider or a custom `llm` callback):
 
 ```ts
 import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
 
-const guard = createPremiseGuard({ provider: 'openai', model: 'gpt-4o-mini' });
+const guard = createPremiseGuard({ provider: 'anthropic', model: 'claude-haiku-4-5' });
 const { messages: recalled } = await memory.recall({ threadId, resourceId, vectorSearchString: userMessage });
 const checked = await guard.check({
   userMessage,
@@ -166,6 +215,116 @@ return createDataStreamResponse({
 });
 ```
 
+### LangChain (`langchain` and `@langchain/core`)
+
+Wrap a LangChain `Runnable` or `ChatPromptTemplate` chain and reuse your existing `BaseChatModel` (`ChatAnthropic`, `ChatOpenAI`, `ChatGoogleGenerativeAI`, or `ChatOllama`) for both verification and generation, committing turns to `BaseChatMessageHistory` or your vector store only when `checked.allowMemoryWrite` is `true`:
+
+```ts
+import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages';
+import { ChatAnthropic } from '@langchain/anthropic';
+import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
+
+const verifier = new ChatAnthropic({ model: 'claude-haiku-4-5', temperature: 0 });
+const chatModel = new ChatAnthropic({ model: 'claude-sonnet-5-5' });
+
+const guard = createPremiseGuard({
+  llm: async ({ system, prompt, signal }) => {
+    const res = await verifier.invoke(
+      [new SystemMessage(system), new HumanMessage(prompt)],
+      { signal },
+    );
+    return typeof res.content === 'string'
+      ? res.content
+      : res.content.map((b) => ('text' in b ? b.text : '')).join('');
+  },
+});
+
+const recalledDocs = await vectorStore.similaritySearch(userMessage, 6);
+const priorTurns = await chatHistory.getMessages();
+
+const checked = await guard.check({
+  userMessage,
+  record: recalledDocs.map((doc, i) => ({ id: doc.id ?? `doc_${i}`, text: doc.pageContent })),
+  history: priorTurns.map((m) => ({
+    role: m._getType() === 'ai' ? 'assistant' : 'user',
+    content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+  })),
+  generateDraft: async (signal) => {
+    const reply = await chatModel.invoke([...priorTurns, new HumanMessage(userMessage)], { signal });
+    return typeof reply.content === 'string' ? reply.content : '';
+  },
+});
+
+if (checked.allowMemoryWrite) {
+  await chatHistory.addMessages([
+    new HumanMessage(userMessage),
+    new AIMessage(checked.reply),
+  ]);
+}
+return checked.reply;
+```
+
+### Anthropic SDK, Claude Agent SDK & Claude Code CLI (`@anthropic-ai/sdk`)
+
+Pass your `@anthropic-ai/sdk` client directly (or `{ provider: 'anthropic', model: 'claude-haiku-4-5' }` using `ANTHROPIC_API_KEY`) to check claims before persisting turns in an Anthropic Messages loop or `@anthropic-ai/claude-agent-sdk` session:
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
+
+const anthropic = new Anthropic();
+
+const guard = createPremiseGuard({
+  llm: async ({ system, prompt, signal }) => {
+    const msg = await anthropic.messages.create(
+      {
+        model: 'claude-haiku-4-5',
+        max_tokens: 512,
+        system,
+        messages: [{ role: 'user', content: prompt }],
+      },
+      { signal },
+    );
+    return msg.content
+      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+      .map((block) => block.text)
+      .join('');
+  },
+});
+
+const recalledNotes = await searchAccountMemory(accountId, userMessage);
+const checked = await guard.check({
+  userMessage,
+  record: recalledNotes, // [{ id, role, text }]
+  generateDraft: async (signal) => {
+    const draft = await anthropic.messages.create(
+      {
+        model: 'claude-sonnet-5-5',
+        max_tokens: 1024,
+        system: 'You are an operations specialist.',
+        messages: [...threadMessages, { role: 'user', content: userMessage }],
+      },
+      { signal },
+    );
+    return draft.content
+      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+      .map((block) => block.text)
+      .join('');
+  },
+});
+
+if (checked.allowMemoryWrite) {
+  await appendAccountMemory(accountId, checked.memory.messages);
+}
+return checked.reply;
+```
+
+For **Claude Code CLI** and `@anthropic-ai/claude-agent-sdk` repository hooks (`PreToolUse`, `UserPromptSubmit`, file/shell guards, and `PremiseGuard` notes in [`GUARDS.md`](https://www.guards.md)), initialize hooks in one command:
+
+```bash
+npx guards-md init --hooks
+```
+
 ### LangGraph (`@langchain/langgraph`)
 
 Place `verifyPremise()` inside your response node ahead of long-term `BaseStore` writes:
@@ -181,7 +340,7 @@ async function guardedReplyNode(state: typeof StateAnnotation.State, config: Lan
       record: docs?.map((d) => ({ id: d.key, role: d.value.role, text: d.value.text })),
       generateDraft: () => draftModel(state),
     },
-    { provider: 'openai', model: 'gpt-4o-mini' },
+    { provider: 'gemini', model: 'gemini-2.5-flash' }, // or 'anthropic' / 'openai' / 'ollama' / { llm }
   );
   if (checked.allowMemoryWrite) {
     for (const turn of checked.memory.messages) {
@@ -258,7 +417,7 @@ const assistant = gmi({
   model: 'gpt-6-luna',
   instructions: 'You are a grounded account specialist who keeps accurate records.',
   memory: { embedding: { provider: 'openai', model: 'text-embedding-3-small' } },
-  // Enabled automatically; pass `premiseGuard: { minConfidence: 0.85 }` to tune or `premiseGuard: false` to disable.
+  // Enabled automatically (inherits provider/model); pass `premiseGuard: { llm: { provider: 'anthropic', model: 'claude-haiku-4-5' } }` to override or `premiseGuard: false` to disable.
 });
 ```
 
