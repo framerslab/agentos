@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { RetrievalAugmentor } from '../RetrievalAugmentor';
+import { VectorStoreManager } from '../VectorStoreManager';
 import { IRetrievalAugmentor, RagDocumentInput, RagRetrievalOptions } from '../IRetrievalAugmentor';
 import { RetrievalAugmentorServiceConfig } from '../../../core/config/RetrievalAugmentorConfiguration.js';
 // Mock dependencies
@@ -159,6 +160,98 @@ describe('RetrievalAugmentor Functionality', () => {
     );
     expect(result.processedCount).toBe(1);
     expect(mockVectorStore.upsert).toHaveBeenCalled();
+  });
+});
+
+describe('RetrievalAugmentor with in-memory sources', () => {
+  const documents = [
+    { id: 'a', content: 'Public passage', dataSourceId: 'public' },
+    { id: 'b', content: 'Restricted passage', dataSourceId: 'restricted' },
+  ];
+  let manager: VectorStoreManager;
+  let augmentor: RetrievalAugmentor;
+
+  beforeEach(async () => {
+    manager = new VectorStoreManager();
+    const sources = ['public', 'restricted'];
+    await manager.initialize({
+      managerId: 'test',
+      providers: [{ id: 'memory', type: 'in_memory' }],
+    }, sources.map(dataSourceId => ({
+      dataSourceId,
+      displayName: dataSourceId,
+      vectorStoreProviderId: 'memory',
+      actualNameInProvider: dataSourceId,
+      embeddingDimension: 3,
+    })));
+    for (const source of sources) {
+      await manager.getProvider('memory').createCollection!(source, 3);
+    }
+    augmentor = new RetrievalAugmentor();
+    await augmentor.initialize(mockConfig, {
+      ...mockEmbeddingManager,
+      generateEmbeddings: async ({ texts }) => ({
+        embeddings: (Array.isArray(texts) ? texts : [texts]).map(() => [1, 0, 0]),
+        modelId: 'test-emb-model',
+        providerId: 'test-emb-provider',
+        usage: { totalTokens: 1 },
+      }),
+    }, manager);
+  });
+
+  afterEach(async () => {
+    await augmentor.shutdown();
+    await manager.shutdownAllProviders();
+  });
+
+  async function scan(source: string) {
+    const { store, collectionName } = await manager.getStoreForDataSource(source);
+    return (await store.scanByMetadata!(collectionName, { includeTextContent: true })).documents;
+  }
+
+  it('writes each document to its own source and isolates queries', async () => {
+    const result = await augmentor.ingestDocuments(documents);
+    expect(result.effectiveDataSourceIds).toEqual(['public', 'restricted']);
+    for (const doc of documents) {
+      expect((await scan(doc.dataSourceId)).map(row => row.id)).toEqual([`${doc.id}_chunk_0`]);
+    }
+    const query = await augmentor.retrieveContext('passage', { targetDataSourceIds: ['public'] });
+    expect(query.retrievedChunks.map(chunk => chunk.content)).toEqual(['Public passage']);
+  });
+
+  it('continues with the next source when the first rejects the write', async () => {
+    await manager.getProvider('memory').deleteCollection!('public');
+    const result = await augmentor.ingestDocuments(documents);
+    expect(result.failedCount).toBe(1);
+    expect(result.errors).toMatchObject([{ documentId: 'a' }]);
+    expect(result.ingestedIds).toEqual(['b']);
+    expect((await scan('restricted')).map(row => row.id)).toEqual(['b_chunk_0']);
+  });
+
+  it.each([
+    { chunkSize: 64, chunkOverlap: 0, step: 64, count: 2 },
+    { chunkSize: 10, chunkOverlap: 10, step: 5, count: 19 },
+    { chunkSize: 64, chunkOverlap: Number.NaN, step: 32, count: 3 },
+  ])('covers the text with size $chunkSize and overlap $chunkOverlap', async ({ chunkSize, chunkOverlap, step, count }) => {
+    const content = 'abcdefghij'.repeat(10);
+    const result = await augmentor.ingestDocuments({ ...documents[0], content }, {
+      chunkingStrategy: { type: 'fixed_size', chunkSize, chunkOverlap },
+    });
+    expect(result.failedCount).toBe(0);
+    const chunks = await scan('public');
+    expect(chunks).toHaveLength(count);
+    chunks.forEach((chunk, i) => {
+      expect(chunk.textContent).toBe(content.slice(i * step, i * step + chunkSize));
+    });
+  });
+
+  it('reports an invalid chunk size as one failed document', async () => {
+    const result = await augmentor.ingestDocuments(documents[0], {
+      chunkingStrategy: { type: 'fixed_size', chunkSize: -1 },
+    });
+    expect(result.failedCount).toBe(1);
+    expect(result.errors).toMatchObject([{ documentId: 'a', message: expect.stringContaining('chunkSize') }]);
+    expect(await scan('public')).toEqual([]);
   });
 });
 

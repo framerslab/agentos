@@ -342,20 +342,30 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
     const batchSize = options?.batchSize || 32; // Define a reasonable default
 
-    for (let i = 0; i < docsArray.length; i += batchSize) {
-      const docBatch = docsArray.slice(i, i + batchSize);
-      try {
-        await this.processDocumentBatch(docBatch, options, results, ingestedDocIds, effectiveDataSourceIds);
-      } catch (batchError: any) {
-        console.error(`RetrievalAugmentor (ID: ${this.augmenterId}): Critical error processing document batch starting at index ${i}. Batch skipped. Error: ${batchError.message}`, batchError);
-        docBatch.forEach(doc => {
-          results.errors?.push({
-            documentId: doc.id,
-            message: `Batch processing failed: ${batchError.message}`,
-            details: batchError instanceof GMIError ? batchError.details : batchError.toString(),
+    const groups = new Map<string | undefined, RagDocumentInput[]>();
+    for (const doc of docsArray) {
+      const target = options?.targetDataSourceId || doc.dataSourceId || this.config.defaultDataSourceId;
+      const group = groups.get(target);
+      if (group) group.push(doc);
+      else groups.set(target, [doc]);
+    }
+
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.length; i += batchSize) {
+        const docBatch = group.slice(i, i + batchSize);
+        try {
+          await this.processDocumentBatch(docBatch, options, results, ingestedDocIds, effectiveDataSourceIds);
+        } catch (batchError: any) {
+          console.error(`RetrievalAugmentor (ID: ${this.augmenterId}): Critical error processing document batch starting at index ${i}. Batch skipped. Error: ${batchError.message}`, batchError);
+          docBatch.forEach(doc => {
+            results.errors?.push({
+              documentId: doc.id,
+              message: `Batch processing failed: ${batchError.message}`,
+              details: batchError instanceof GMIError ? batchError.details : batchError.toString(),
+            });
+            results.failedCount++;
           });
-          results.failedCount++;
-        });
+        }
       }
     }
 
@@ -484,8 +494,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
     } // End loop over docBatch
 
     if (vectorDocumentsToUpsert.length > 0) {
-      // Determine the target data source for this batch (assuming batch goes to one source for simplicity here)
-      // A more complex scenario might group by targetDataSourceId if docs in batch can vary.
+      // All documents in the batch have the same target data source.
       const firstDocTargetDataSourceId = options?.targetDataSourceId || docBatch[0]?.dataSourceId || this.config.defaultDataSourceId;
       if (!firstDocTargetDataSourceId) {
            console.error(`RetrievalAugmentor (ID: ${this.augmenterId}): No targetDataSourceId for upserting processed chunks. Batch skipped.`);
@@ -620,8 +629,14 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
     if (strategy.type === 'recursive_character' || strategy.type === 'fixed_size') {
       // Basic character-based fixed size splitter
-      const chunkSize = strategy.chunkSize || DEFAULT_CHUNK_SIZE;
-      const chunkOverlap = strategy.chunkOverlap || DEFAULT_CHUNK_OVERLAP;
+      const chunkSize = Math.floor(strategy.chunkSize || DEFAULT_CHUNK_SIZE);
+      if (!Number.isFinite(chunkSize) || chunkSize < 1) {
+        throw new GMIError('chunkSize must be finite and at least 1.', GMIErrorCode.VALIDATION_ERROR);
+      }
+      const askedOverlap = strategy.chunkOverlap ?? DEFAULT_CHUNK_OVERLAP;
+      let overlap = Number.isFinite(askedOverlap) ? Math.max(0, askedOverlap) : DEFAULT_CHUNK_OVERLAP;
+      if (overlap >= chunkSize) overlap = Math.floor(chunkSize / 2);
+      const step = Math.max(1, chunkSize - overlap);
       const chunks: Array<{ id: string; content: string; originalDocumentId: string; sequence: number }> = [];
       let i = 0;
       let sequence = 0;
@@ -635,8 +650,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
         });
         sequence++;
         if (end === doc.content.length) break;
-        i += (chunkSize - chunkOverlap);
-        if (i >= doc.content.length) break; // Avoid creating empty chunk if overlap is large
+        i += step;
       }
       return chunks.length > 0 ? chunks : [{ id: `${doc.id}_chunk_0`, content: doc.content, originalDocumentId: doc.id, sequence: 0 }]; // Ensure at least one chunk if content exists
     }
