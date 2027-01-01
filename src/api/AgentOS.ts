@@ -3093,11 +3093,14 @@ export class AgentOS implements IAgentOS {
     turn: SessionTurn,
     stream: AsyncIterable<AgentOSResponse>,
     completion?: Promise<void>,
+    onBlocked?: () => void,
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     for await (const chunk of turn.read(stream)) {
+      const blockedChunk = isOutputGuardrailBlock(chunk);
+      if (blockedChunk) onBlocked?.();
       const endsRead = isActionableToolCallRequestChunk(chunk) ||
         (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR);
-      if (endsRead && completion) await completion;
+      if (endsRead && completion && !blockedChunk) await completion;
       yield chunk;
       if (endsRead) break;
     }
@@ -3123,6 +3126,7 @@ export class AgentOS implements IAgentOS {
     let releaseHostClaim: (() => void) | undefined;
     let releaseContinuation: (() => void) | undefined;
     let completion: Promise<void> | undefined;
+    let blocked = false;
     let dispatching = false;
     const bridge = new AsyncStreamClientBridge(`client-toolRes-${uuidv4()}`);
 
@@ -3216,7 +3220,9 @@ export class AgentOS implements IAgentOS {
           onVerdict: verdict => this.onOutputVerdict(conversationId, verdict, coordinator),
         });
         const spec = resolveStructuredReply(options.structuredReply ?? live?.structuredReply);
-        return this.readContinuation(turn, this.checkedOutput(output, spec), completion);
+        return this.readContinuation(turn, this.checkedOutput(output, spec), completion, () => {
+          blocked = true;
+        });
       }, undefined, originalId)) {
         // The caller may not come back after the last chunk, which can be a refusal to enter the line.
         if (chunk.isFinal) releaseHostClaim?.();
@@ -3258,7 +3264,7 @@ export class AgentOS implements IAgentOS {
         }
       } finally {
         bridge.forceClose();
-        await completion;
+        if (!blocked) await completion;
       }
     }
   }

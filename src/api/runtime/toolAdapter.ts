@@ -70,6 +70,7 @@ export type AdaptableToolInput =
   | ReadonlyArray<ToolDefinitionForLLM>;
 
 type NamedExternalToolEntry = {
+  id?: string;
   name: string;
   execute?: (args: any, context: ToolExecutionContext) => Promise<ToolExecutionResult | unknown>;
   description?: string;
@@ -82,6 +83,9 @@ type NamedExternalToolEntry = {
   hasSideEffects?: boolean;
   /** Execution limit in milliseconds. Zero disables the orchestrator's limit. */
   executionTimeoutMs?: number;
+  validateArgs?: ITool['validateArgs'];
+  refusalBeforeApproval?: ITool['refusalBeforeApproval'];
+  shutdown?: ITool['shutdown'];
 };
 
 function defaultObjectSchema(): JSONSchemaObject {
@@ -200,8 +204,7 @@ function createPromptOnlyTool(definition: ToolDefinitionForLLM): ITool {
 }
 
 function createToolFromDefinition(name: string, def: ToolDefinition): ITool {
-  const { parameters, ...fields } = def;
-  const { runBy } = fields;
+  const { parameters, runBy, execute: _execute, ...fields } = def;
   if (runBy === 'host' && def.execute !== undefined) {
     throw new TypeError(`Tool "${name}" cannot have both runBy: 'host' and execute.`);
   }
@@ -212,7 +215,8 @@ function createToolFromDefinition(name: string, def: ToolDefinition): ITool {
   const executeFn = def.execute ?? (async () => ({ success: true }));
 
   return {
-    ...(runBy === 'host' ? fields : {}),
+    ...fields,
+    ...(runBy ? { runBy } : {}),
     id: def.id ?? `${name}-v1`,
     name,
     displayName: def.displayName ?? humanizeToolName(name),
@@ -249,7 +253,7 @@ function createToolFromExternalEntry(name: string, entry: NamedExternalToolEntry
         });
 
   return {
-    id: `${name}-external-v1`,
+    id: entry.id ?? `${name}-external-v1`,
     name,
     displayName,
     description,
@@ -260,6 +264,9 @@ function createToolFromExternalEntry(name: string, entry: NamedExternalToolEntry
     version: entry.version,
     hasSideEffects: entry.hasSideEffects,
     executionTimeoutMs: entry.executionTimeoutMs,
+    ...(entry.validateArgs ? { validateArgs: entry.validateArgs } : {}),
+    ...(entry.refusalBeforeApproval !== undefined ? { refusalBeforeApproval: entry.refusalBeforeApproval } : {}),
+    ...(entry.shutdown ? { shutdown: entry.shutdown } : {}),
     async execute(args: any, context: ToolExecutionContext): Promise<ToolExecutionResult> {
       try {
         return normalizeExecutionResult(await executeFn(args, context));

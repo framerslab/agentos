@@ -1386,4 +1386,61 @@ describe('the guard verdict on a pause', () => {
     expect(chunks.at(-1)).toMatchObject({ type: 'error', code: GMIErrorCode.STRUCTURED_OUTPUT_INVALID, details: { stage: 'post_guardrail' } });
     expect(chunks.some(c => c.type === 'final_response')).toBe(false);
   });
+
+  it('preserves requiredCapabilities, outputSchema, refusalBeforeApproval, and shutdown on runtime tool definitions', () => {
+    const shutdown = vi.fn(async () => undefined);
+    const refusalBeforeApproval = vi.fn(() => undefined);
+    const [tool] = adaptTools({
+      lookup: {
+        parameters: { type: 'object', properties: { q: { type: 'string' } } },
+        outputSchema: { type: 'object', properties: { count: { type: 'integer' } }, required: ['count'] },
+        requiredCapabilities: ['private:read'],
+        refusalBeforeApproval,
+        shutdown,
+        execute: async () => ({ count: 1 }),
+      },
+    });
+    expect(tool.requiredCapabilities).toEqual(['private:read']);
+    expect(tool.outputSchema).toMatchObject({ type: 'object', required: ['count'] });
+    expect(tool.refusalBeforeApproval).toBe(refusalBeforeApproval);
+    expect(tool.shutdown).toBe(shutdown);
+  });
+
+  it('validates and coerces host-run tool results against declared outputSchema before recording them', async () => {
+    const countedBooking = {
+      ...booking,
+      outputSchema: { type: 'object' as const, properties: { seats: { type: 'integer' as const } }, required: ['seats'] },
+    };
+    const { runtime, model } = await boot(
+      [reply.tools([call]), reply.tools([{ ...call, id: 'c2' }]), reply.text('Done.')],
+      { tools: { booking: countedBooking } },
+    );
+    const pause1 = pauseOf(await collect(runtime.processRequest(input)));
+    const chunks1 = await collect(runtime.handleToolResults(pause1.streamId, [{
+      toolCallId: call.id, toolName: call.name, toolOutput: { seats: 'invalid' }, isSuccess: true,
+    }]));
+    expect(answers(model, 1)).toMatchObject([{
+      tool_call_id: call.id,
+      content: expect.stringContaining('failed its defined output schema validation'),
+    }]);
+
+    const pause2 = pauseOf(chunks1);
+    await collect(runtime.handleToolResults(pause2.streamId, [{
+      toolCallId: 'c2', toolName: call.name, toolOutput: { seats: '5' }, isSuccess: true,
+    }]));
+    expect(answers(model, 2)).toMatchObject([
+      { tool_call_id: call.id },
+      { tool_call_id: 'c2', content: '{"seats":5}' },
+    ]);
+  });
+
+  it('does not treat in-memory cache eviction as conversation deletion on a live pause', async () => {
+    const { runtime } = await boot([reply.tools([call]), reply.text('Other.'), reply.text('Resumed.')], {
+      conversationManagerConfig: { persistenceEnabled: false, maxActiveConversationsInMemory: 1 },
+    });
+    const pause = pauseOf(await collect(runtime.processRequest(input)));
+    await collect(runtime.processRequest({ ...input, sessionId: 'other-session', conversationId: 'other-session', textInput: 'Hi.' }));
+    const chunks = await collect(runtime.handleToolResults(pause.streamId, [result]));
+    expect(chunks.at(-1)).toMatchObject({ type: 'final_response', finalResponseText: 'Resumed.' });
+  });
 });

@@ -53,6 +53,7 @@ import { pauseCurrentTurn } from './sessionTurns';
 import { hostApplicationNote } from './applicationNote';
 import { addReplyToConversation, finalResponseFieldsOf, keepPausedMemoryRecall, memoryRecallFieldOf } from './turnFinalResponse';
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
+import { SchemaChecks, checkValue, type SchemaCheck } from '../../core/utils/schemaChecks.js';
 import { snapshotPersonaDetails } from '../../orchestration/turn-planner/helpers';
 import {
   withAgentOSSpan,
@@ -315,6 +316,9 @@ export class ExternalToolResultHandler {
    */
   private readonly blockedStreams = new Map<string, number>();
 
+  /** Compiled output-schema validators for host-run tool results. */
+  private readonly outputSchemaChecks = new SchemaChecks();
+
   /**
    * Creates an ExternalToolResultHandler.
    *
@@ -350,6 +354,69 @@ export class ExternalToolResultHandler {
    */
   setProcessGMIOutputCallback(cb: ProcessGMIOutputCallback): void {
     this.processGMIOutputCallback = cb;
+  }
+
+  /**
+   * Validates each successful host-run tool result against the registered tool's `outputSchema`
+   * using the same Ajv compilation and coercion rules as `ToolExecutor.executeTool`.
+   */
+  private async validateHostToolAnswers(answers: ToolCallResult[]): Promise<ToolCallResult[]> {
+    const getTool = this.dependencies.toolOrchestrator?.getTool?.bind(this.dependencies.toolOrchestrator);
+    if (!getTool) return answers;
+    const validated: ToolCallResult[] = [];
+    for (const answer of answers) {
+      if (answer.isError || answer.output === undefined) {
+        validated.push(answer);
+        continue;
+      }
+      const tool = await getTool(answer.toolName).catch(() => undefined);
+      if (!tool?.outputSchema) {
+        validated.push(answer);
+        continue;
+      }
+      let validateOutput: SchemaCheck;
+      try {
+        validateOutput = this.outputSchemaChecks.check(tool.outputSchema);
+      } catch (schemaError: any) {
+        const msg = `The output schema of tool '${tool.name}' does not compile: ${schemaError?.message ?? String(schemaError)}`;
+        const details = { code: GMIErrorCode.CONFIGURATION_ERROR, message: msg };
+        validated.push({
+          toolCallId: answer.toolCallId,
+          toolName: answer.toolName,
+          output: details,
+          isError: true,
+          errorDetails: details,
+        });
+        continue;
+      }
+      const checked = checkValue(validateOutput, answer.output);
+      if (!checked.valid) {
+        const outputErrorMsg = `Tool '${tool.name}' produced output that failed its defined output schema validation.`;
+        const outputValidationErrors = Array.isArray(validateOutput.errors)
+          ? validateOutput.errors.map(err => ({
+              path: err.instancePath,
+              message: err.message,
+              params: err.params,
+            }))
+          : [];
+        const details = {
+          code: GMIErrorCode.TOOL_ERROR,
+          message: outputErrorMsg,
+          outputValidationWarning: outputErrorMsg,
+          outputValidationErrors,
+        };
+        validated.push({
+          toolCallId: answer.toolCallId,
+          toolName: answer.toolName,
+          output: details,
+          isError: true,
+          errorDetails: details,
+        });
+        continue;
+      }
+      validated.push(checked.value !== answer.output ? { ...answer, output: checked.value } : answer);
+    }
+    return validated;
   }
 
   // ---------------------------------------------------------------------------
@@ -444,7 +511,7 @@ export class ExternalToolResultHandler {
     // Deleted while the host ran the calls: saving their results would write the conversation back.
     const { conversationContext } = streamContext;
     if (this.enableConversationalPersistence && conversationContext &&
-        (await this.dependencies.conversationManager.getConversation?.(conversationContext.sessionId)) === null) {
+        this.dependencies.conversationManager.isConversationDeleted?.(conversationContext.sessionId)) {
       throw new GMIError(staleResumeMessage, GMIErrorCode.INVALID_STATE);
     }
     releaseHostClaim?.();
@@ -544,7 +611,7 @@ export class ExternalToolResultHandler {
         try {
           // The results' messages are built before anything is stored, so a result the conversation cannot record
           // fails the continuation with the pause as it was.
-          const answers = orderedAnswers(takenPause, toolResults);
+          const answers = await this.validateHostToolAnswers(orderedAnswers(takenPause, toolResults));
           const resultMessages =
             this.enableConversationalPersistence && conversationContext
               ? answers.map(answer => toolResultMessage(answer, personaId))
@@ -613,6 +680,12 @@ export class ExternalToolResultHandler {
           });
           resultsRecorded = true;
           for (const toolResult of toolResults) {
+            const answer = answers.find(item => item.toolCallId === toolResult.toolCallId);
+            const emittedOutput = toolResult.isSuccess && answer ? answer.output : toolResult.toolOutput;
+            const emittedSuccess = toolResult.isSuccess && answer ? !answer.isError : toolResult.isSuccess;
+            const emittedError = toolResult.isSuccess && answer?.isError
+              ? (answer.errorDetails?.message ?? `Tool '${toolResult.toolName}' output failed schema validation.`)
+              : toolResult.errorMessage;
             await this.chunks.pushChunk(
               agentOSStreamId,
               AgentOSResponseChunkType.TOOL_RESULT_EMISSION,
@@ -620,8 +693,8 @@ export class ExternalToolResultHandler {
               personaId,
               false,
               {
-                toolCallId: toolResult.toolCallId, toolName: toolResult.toolName, toolResult: toolResult.toolOutput,
-                isSuccess: toolResult.isSuccess, errorMessage: toolResult.errorMessage,
+                toolCallId: toolResult.toolCallId, toolName: toolResult.toolName, toolResult: emittedOutput,
+                isSuccess: emittedSuccess, errorMessage: emittedError,
               },
             );
           }
@@ -689,7 +762,16 @@ export class ExternalToolResultHandler {
           // Process the GMI output (sources, text, ui commands, errors). The continuation's own end follows here.
           await this.processGMIOutputCallback(agentOSStreamId, streamContext, gmiOutputAfterTool, true);
 
-          if (gmiOutputAfterTool.error) return;
+          if (gmiOutputAfterTool.error) {
+            if (!gmiOutputAfterTool.isFinal) {
+              this.activeStreamContexts.delete(agentOSStreamId);
+              await this.dependencies.streamingManager.closeStream(
+                agentOSStreamId,
+                `GMI reported an error: ${gmiOutputAfterTool.error.message}`,
+              );
+            }
+            return;
+          }
 
           // Handle further tool calls or finalization. The continuation stops for the host by the turn's rule, so the
           // calls a final output lists, which the GMI ran or refused itself, end the turn with the final response.
