@@ -681,6 +681,7 @@ export class PineconeVectorStore implements IVectorStore {
   ): Record<string, unknown> | null | undefined {
     if (!filter) return undefined;
     const conditions: Record<string, unknown>[] = [];
+    const presence: Record<string, unknown>[] = [];
     let emptyIn = false;
 
     for (const [field, condition] of Object.entries(filter)) {
@@ -725,9 +726,15 @@ export class PineconeVectorStore implements IVectorStore {
         conditions.push({ [field]: { $eq: String(scalar('$contains', condition.$contains)) } });
       }
       for (const value of condition.$all ?? []) conditions.push({ [field]: { $eq: String(scalar('$all', value)) } });
+      // With no values, $all and $nin ask only that the field is there.
+      if ((condition.$all?.length === 0 || condition.$nin?.length === 0) && condition.$exists !== true) {
+        presence.push({ [field]: { $exists: true } });
+      }
     }
 
     if (emptyIn) return null;
+    // Alone they are left out, so a delete by an empty list removes nothing.
+    if (conditions.length > 0) conditions.push(...presence);
     // Pinecone joins several conditions under $and.
     return conditions.length > 1 ? { $and: conditions } : conditions[0];
   }

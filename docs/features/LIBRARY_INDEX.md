@@ -310,7 +310,7 @@ A filter value of `undefined` matches nothing locally. Pinecone rejects it, as d
 |---|---|---|
 | `HnswlibVectorStore` | It applies all the rules but checks only the nearest `3 * topK` candidates. | A filtered search can return fewer than `topK` passages. |
 | `Neo4jVectorStore` | It applies all the rules but checks only the nearest `3 * topK` candidates per dense search. In hybrid search it also checks the best `3 * lexicalTopK` full-text hits. | A filtered search can return fewer than `topK` passages. |
-| `PineconeVectorStore` | Lists hold text. `$contains` and a single value in `$all` also match an equal text field. An empty `$in` matches nothing. An empty `$nin` or `$all` adds no condition. | Store tags as lists. `removeSource` and `removeTenant` return -1. |
+| `PineconeVectorStore` | Lists hold text. `$contains` and a single value in `$all` also match an equal text field. An empty `$in` matches nothing. An empty `$nin` or `$all` requires the field when another condition stands beside it, and is left out otherwise. | Store tags as lists. `removeSource` and `removeTenant` return -1. |
 | `QdrantVectorStore` | Searches let missing fields pass `$ne` and `$nin`, count empty lists as absent and can match a scalar for one required tag. Scans check rows locally. Only plain values and `$in` can delete directly. | `removeSource` and `removeTenant` return 0 even when they remove passages. [Other deletes](../memory/RAG_MEMORY_CONFIGURATION.md#qdrant-provider-remote-or-self-hosted) check ids and filter together. |
 
 For [datetime ranges](https://qdrant.tech/documentation/search/filtering/), Qdrant 1.8.0 or later compares instants. The local scan compares text. Write dates and bounds in UTC using the same format and precision.

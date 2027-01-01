@@ -526,7 +526,7 @@ Searches let missing fields pass `$ne` and `$nin` and count empty lists as absen
 
 Scans check each row locally, including literal keys with dots or brackets, text searches, substrings and text bounds. They count empty lists as present and require the field for `$ne` and `$nin`, even for `$nin: []`. Searches and deletes reject `$textSearch` and string bounds other than ISO dates or instants.
 
-Only plain values and `$in` can delete directly. Other accepted filters scan first. Supplied ids restrict both the scan and the delete. Each batch sends the matching ids and repeats the server conditions, so a replacement that fails those conditions survives. The server cannot recheck conditions evaluated only locally.
+Only plain values and `$in` can delete directly. Other accepted filters scan first. Non-empty ids restrict both the scan and the delete. An empty `ids` array counts as absent, so the filter alone selects the documents to delete. Each batch sends the matching ids and repeats the server conditions, so a replacement that fails those conditions survives. The server cannot recheck conditions evaluated only locally.
 
 An empty `$in` matches nothing and sends no request. An empty `$all` or `$nin` adds no server condition. With no ids or other conditions, a delete removes nothing.
 

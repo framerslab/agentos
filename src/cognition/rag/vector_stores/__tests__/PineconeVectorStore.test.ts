@@ -898,6 +898,25 @@ describe('Pinecone metadata filters over HTTP', () => {
     }
   });
 
+  it('requires the field of an empty list of values beside another condition', async () => {
+    await store.initialize();
+    const sourced = { $and: [{ sourceId: { $eq: 's' } }, { tags: { $exists: true } }] };
+    const cases: Array<{ filter: MetadataFilter; sent: Record<string, unknown> }> = [
+      { filter: { sourceId: 's', tags: { $all: [] } }, sent: sourced },
+      { filter: { tags: { $nin: [] }, sourceId: 's' }, sent: sourced },
+      {
+        filter: { tags: { $exists: false, $all: [] } },
+        sent: { $and: [{ tags: { $exists: false } }, { tags: { $exists: true } }] },
+      },
+    ];
+    for (const { filter, sent } of cases) {
+      bodies.length = 0;
+      await store.query('docs', [1, 0], { filter });
+      await store.delete('docs', undefined, { filter });
+      expect(bodies.map((body) => body.filter)).toEqual([sent, sent]);
+    }
+  });
+
   it('checks delete options before dropping empty conditions or initializing', async () => {
     const filters: MetadataFilter[] = [{ tags: { $all: [] } }, { tags: { $nin: [] } }, { tags: { $in: [] } }];
     for (const filter of filters) {

@@ -90,7 +90,7 @@ const results = await store.query('my-namespace', embedding, {
 
 Use up to 10,000 strings or numbers in `$in` and `$nin`. The store rejects booleans and other types in either list before sending a request. It also rejects `$textSearch`, lists used as equality values and filter keys set to `undefined`.
 
-An empty `$in` returns no results or zero deletions without a request. An empty `$nin` or `$all` adds no condition. If no conditions remain, queries, hybrid searches and scans run without a filter and a filtered delete removes nothing.
+An empty `$in` returns no results or zero deletions without a request. An empty `$nin` or `$all` beside another condition requires the field, sent as `$exists: true`. With no other condition it is left out: queries, hybrid searches and scans run without a filter and a filtered delete removes nothing.
 
 Choose one of ids, a filter or `deleteAll`. A filter with any key conflicts with either of the other choices, even when its only condition is `{ tags: { $all: [] } }`. The store rejects that combination before sending a request.
 
