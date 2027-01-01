@@ -56,7 +56,7 @@ const KEY_VALUES = Object.fromEntries(Object.values(PROVIDERS).map((p) => [p.key
  * as long, with nothing after it but spaces (CommonMark's fenced code blocks).
  */
 function fencedBlocks(markdown) {
-  const lines = markdown.split('\n');
+  const lines = markdown.split(/\r?\n/);
   const blocks = [];
   let proseStart = 0;
   for (let i = 0; i < lines.length; i += 1) {
@@ -355,6 +355,29 @@ test('fenced blocks open and close as CommonMark fences do', () => {
     ['ts', '```\nstill inside'],
     ['js', 'spaced'],
   ]);
+});
+
+test('LF and CRLF line endings give the same fenced blocks', () => {
+  const lines = [
+    'Intro text.',
+    '~~~js title=example',
+    'const a = `x`;',
+    '```',
+    '~~~',
+    '````ts',
+    'const b = `y`;',
+    '````  ',
+    '``` js',
+    'spaced',
+    '```',
+    'Outro.',
+  ];
+  const lf = fencedBlocks(lines.join('\n'));
+  const crlf = fencedBlocks(lines.join('\r\n'));
+  assert.equal(lf.length, 3);
+  assert.deepEqual(crlf, lf);
+  assert.deepEqual(crlf.map((b) => b.code), ['const a = `x`;\n```', 'const b = `y`;', 'spaced']);
+  assert.deepEqual(crlf.map((b) => b.line), [2, 6, 9]);
 });
 
 test('README.md has code that imports the package', () => {

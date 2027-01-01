@@ -9,7 +9,7 @@
  *
  * ### Spreading activation (Anderson's ACT-R model)
  * BFS from each seed node. At each hop the activation value is multiplied by
- * `(1 - decayPerHop) * edgeWeight`, modelling the attenuation of priming
+ * `decayPerHop * edgeWeight`, modelling the attenuation of priming
  * signals as they propagate through associative memory. Multiple paths to the
  * same node are resolved by keeping the maximum activation reached so far
  * (best-path semantics). The BFS terminates when:
@@ -392,8 +392,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
    * Implements Anderson's ACT-R spreading activation model using BFS:
    *
    * 1. Each seed node starts with activation = 1.0.
-   * 2. When a node propagates to a neighbour, the neighbour's activation
-   *    receives: `parentActivation * (1 - decayPerHop) * edgeWeight`.
+   * 2. Each neighbour receives `parentActivation * decayPerHop * edgeWeight`.
    * 3. If a node is reached by multiple paths, the maximum activation is kept.
    * 4. Nodes below `activationThreshold` are not expanded further.
    * 5. BFS stops at depth `maxDepth`.
@@ -512,7 +511,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
         for (const neighbour of capped) {
           const neighbourId = neighbour.id;
 
-          const newActivation = activation * (1 - decayPerHop) * neighbour.weight;
+          const newActivation = activation * decayPerHop * neighbour.weight;
           if (newActivation < activationThreshold) continue;
 
           const existing = visited.get(neighbourId);

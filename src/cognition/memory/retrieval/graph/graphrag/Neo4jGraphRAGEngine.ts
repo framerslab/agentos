@@ -312,7 +312,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
           summary: string;
           score: number;
         }>(
-          `CALL db.index.vector.queryNodes($idx, $topK, $queryVec)
+          `CALL db.index.vector.queryNodes($idx, toInteger($topK), $queryVec)
            YIELD node, score
            RETURN node.communityId AS communityId,
                   node.level AS level,
@@ -373,7 +373,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
          WHERE c.summary CONTAINS $query OR c.title CONTAINS $query
          RETURN c.communityId AS communityId, c.level AS level,
                 c.title AS title, c.summary AS summary
-         LIMIT $topK`,
+         LIMIT toInteger($topK)`,
         { query, topK },
       );
       if (signal?.aborted) return emptyGlobal();
@@ -445,7 +445,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
           updatedAt: string;
           score: number;
         }>(
-          `CALL db.index.vector.queryNodes($idx, $topK, $queryVec)
+          `CALL db.index.vector.queryNodes($idx, toInteger($topK), $queryVec)
            YIELD node, score
            RETURN node.entityId AS entityId,
                   node.name AS name,
@@ -576,7 +576,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
       const textResults = await this.cypher.read<any>(
         `MATCH (e:${ENTITY_LABEL})
          WHERE e.name CONTAINS $query OR e.description CONTAINS $query
-         RETURN e LIMIT $topK`,
+         RETURN e LIMIT toInteger($topK)`,
         { query, topK },
       );
       if (signal?.aborted) return emptyLocal();
@@ -622,7 +622,7 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const results = await this.cypher.read<any>(
-      `MATCH (e:${ENTITY_LABEL}) ${where} RETURN e LIMIT $limit`,
+      `MATCH (e:${ENTITY_LABEL}) ${where} RETURN e LIMIT toInteger($limit)`,
       params,
     );
 
