@@ -15,6 +15,7 @@ export interface WorkflowCreateInput {
   definitionVersion?: string;
   createdAt: string;
   createdByUserId?: string;
+  organizationId?: string;
   conversationId?: string;
   context?: Record<string, unknown>;
   roleAssignments?: Record<string, string>;
@@ -55,6 +56,8 @@ export interface WorkflowTaskUpdate {
 export interface IWorkflowStore {
   /**
    * Persists a newly created workflow instance and its initial tasks snapshot.
+   * Create atomically. If the ID exists, throw a `GMIError` with code
+   * `GMIErrorCode.ALREADY_EXISTS` and leave the instance and its events intact.
    */
   createInstance(
     data: WorkflowCreateInput,

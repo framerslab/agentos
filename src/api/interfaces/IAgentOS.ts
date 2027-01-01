@@ -137,6 +137,7 @@ export interface IAgentOS {
       workflowId?: string;
       conversationId?: string;
       createdByUserId?: string;
+      organizationId?: string;
       context?: Record<string, unknown>;
       roleAssignments?: Record<string, string>;
       metadata?: Record<string, unknown>;

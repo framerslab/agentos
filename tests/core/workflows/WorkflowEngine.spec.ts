@@ -5,6 +5,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WorkflowEngine } from '../../../src/orchestration/workflows/WorkflowEngine';
+import { GMIErrorCode } from '../../../src/core/utils/errors';
 import { InMemoryWorkflowStore } from '../../../src/orchestration/workflows/storage/InMemoryWorkflowStore';
 import type { IWorkflowStore, WorkflowTaskUpdate } from '../../../src/orchestration/workflows/storage/IWorkflowStore';
 import {
@@ -601,6 +602,64 @@ describe('Workflow progress in the in-memory store', () => {
     const ended = await engine.updateWorkflowStatus('weekly', WorkflowStatus.CANCELLED);
     await expect(engine.startWorkflow(options)).rejects.toThrow("Workflow 'weekly' already exists.");
     expect(await engine.getWorkflow('weekly')).toEqual(ended);
+  });
+
+  it('allows only one of two engines to create the same workflow in a shared store', async () => {
+    const store = new InMemoryWorkflowStore();
+    const first = await startEngine(store);
+    const second = await startEngine(store);
+    const workflowId = 'weekly';
+    const results = await Promise.allSettled([first, second].map((engine, index) =>
+      engine.startWorkflow({ definition, input, workflowId, createdByUserId: `owner-${index}` })
+    ));
+    const winners = results.filter((result) => result.status === 'fulfilled');
+    expect(winners).toHaveLength(1);
+    expect(results.find((result) => result.status === 'rejected')).toMatchObject({
+      reason: { code: GMIErrorCode.ALREADY_EXISTS, message: "Workflow 'weekly' already exists." },
+    });
+    const progress = await first.getWorkflowProgress(workflowId);
+    expect(winners[0]).toMatchObject({ value: progress?.workflow });
+    expect(progress?.recentEvents?.filter((event) => event.type === 'workflow_created')).toHaveLength(1);
+  });
+
+  it('counts a resumed run until it ends and keeps its definition when registration changes', async () => {
+    const store = new InMemoryWorkflowStore();
+    const original = await startEngine(store);
+    const { workflowId } = await original.startWorkflow({ definition, input });
+    const restarted = new WorkflowEngine();
+    await restarted.initialize({ maxConcurrentWorkflows: 1 }, { store });
+    await restarted.registerWorkflowDescriptor({ definition });
+    await restarted.applyTaskUpdates(workflowId, [{ taskId: 'read', status: WorkflowTaskStatus.READY }]);
+    await expect(restarted.startWorkflow({ definition, input })).rejects.toMatchObject({ code: 'WORKFLOW_CAPACITY_EXCEEDED' });
+
+    const replacement = { ...definition, tasks: definition.tasks.slice(0, 2) };
+    await restarted.registerWorkflowDescriptor({ definition: replacement });
+    const resumed = await restarted.applyTaskUpdates(workflowId, [
+      { taskId: 'read', status: WorkflowTaskStatus.COMPLETED },
+      { taskId: 'check', status: WorkflowTaskStatus.COMPLETED },
+    ]);
+    expect(resumed?.tasks.write.status).toBe(WorkflowTaskStatus.READY);
+    const done = await restarted.applyTaskUpdates(workflowId, [{ taskId: 'write', status: WorkflowTaskStatus.COMPLETED }]);
+    expect(done?.status).toBe(WorkflowStatus.COMPLETED);
+    const next = await restarted.startWorkflow({ definition: replacement, input });
+    expect(next.tasks.write).toBeUndefined();
+  });
+
+  it.each(['missing', 'stored'])('rejects the entire batch for a %s task outside the definition', async (state) => {
+    const store = new InMemoryWorkflowStore();
+    const engine = await startEngine(store);
+    const { workflowId } = await engine.startWorkflow({ definition, input });
+    if (state === 'stored') {
+      await store.updateTasks(workflowId, [{ taskId: 'extra', status: WorkflowTaskStatus.PENDING }]);
+    }
+    const before = await engine.getWorkflowProgress(workflowId);
+    const write = vi.spyOn(store, 'updateTasks');
+    await expect(engine.applyTaskUpdates(workflowId, [
+      { taskId: 'read', status: WorkflowTaskStatus.COMPLETED },
+      { taskId: 'extra', status: WorkflowTaskStatus.FAILED },
+    ])).rejects.toMatchObject({ code: GMIErrorCode.INVALID_ARGUMENT });
+    expect(write).not.toHaveBeenCalled();
+    expect(await engine.getWorkflowProgress(workflowId)).toEqual(before);
   });
 
   it('names the original failure through skipped steps and lets independent work finish', async () => {

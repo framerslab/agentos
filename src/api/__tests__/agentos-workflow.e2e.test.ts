@@ -235,6 +235,25 @@ describe('Workflow steps on the full runtime', () => {
 });
 
 describe('Workflow delivery and storage', () => {
+  it('runs the first and dependent steps even when their ready events cannot be saved', async () => {
+    const workflowStore = new InMemoryWorkflowStore();
+    const append = workflowStore.appendEvents.bind(workflowStore);
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    vi.spyOn(workflowStore, 'appendEvents').mockImplementation(async (events) => {
+      if (events.some((event) => event.payload?.status === 'ready')) throw new Error('Event store unavailable.');
+      await append(events);
+    });
+    const { os, provider } = await boot([draft, revise], [reply.text('Draft.'), reply.text('Revised.')], { workflowStore }, logger);
+    const workflowId = 'weekly';
+    const started = await os.startWorkflow('report', input, { workflowId });
+    expect(started.status).toBe(WorkflowStatus.RUNNING);
+    await expect(os.startWorkflow('report', input, { workflowId })).rejects.toMatchObject({ code: GMIErrorCode.ALREADY_EXISTS });
+    const workflow = await waitForWorkflow(os, workflowId, WorkflowStatus.COMPLETED);
+    expect(workflow.tasks.revise.output).toEqual({ text: 'Revised.' });
+    expect(provider.seen).toHaveLength(2);
+    expect(logger.error.mock.calls.filter(([message]) => message === 'Could not append workflow events')).toHaveLength(2);
+  });
+
   it("keeps a step off another user's stream in the target conversation", async () => {
     const step = gate();
     const turn = gate();
@@ -388,24 +407,46 @@ describe('Workflow delivery and storage', () => {
   it('records the completed step and runs its dependent when saving the finished seat fails', async () => {
     const workflowStore = new InMemoryWorkflowStore();
     const save = workflowStore.updateInstance.bind(workflowStore);
-    let refused = false;
+    let attempts = 0;
     vi.spyOn(workflowStore, 'updateInstance').mockImplementation(async (id, patch) => {
-      if (!refused && patch.agencyState?.seats.draft?.metadata?.status === 'completed') {
-        refused = true;
-        throw new Error('Could not save the finished seat.');
+      if (patch.agencyState?.seats.draft?.metadata?.status === 'completed' && !patch.agencyState.seats.revise) {
+        attempts++;
+        if (attempts === 1) throw new Error('Could not save the finished seat.');
       }
       return save(id, patch);
     });
     const { os, provider } = await boot([draft, revise], [reply.text('Draft.'), reply.text('Revised.')], { workflowStore });
     const { workflowId } = await os.startWorkflow('report', input);
     const workflow = await waitForWorkflow(os, workflowId, WorkflowStatus.COMPLETED);
-    expect(refused).toBe(true);
+    expect(attempts).toBe(2);
+    expect(workflow.agencyState?.seats.draft.metadata?.status).toBe('completed');
     expect(workflow.tasks.revise.output).toEqual({ text: 'Revised.' });
     expect(provider.seen).toHaveLength(2);
     const events = (await os.getWorkflowProgress(workflowId, new Date(0).toISOString()))?.recentEvents ?? [];
     expect(events.filter((event) => event.taskId === 'draft' && event.payload?.status === 'completed')).toHaveLength(1);
     expect(events.filter((event) => event.taskId === 'draft' && event.type === 'task_output_emitted')).toHaveLength(1);
     expect(events.filter((event) => event.taskId === 'revise' && event.payload?.status === 'ready')).toHaveLength(1);
+  });
+
+  it('logs only the workflow and task IDs after both seat writes fail and still advances', async () => {
+    const workflowStore = new InMemoryWorkflowStore();
+    const save = workflowStore.updateInstance.bind(workflowStore);
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    let attempts = 0;
+    vi.spyOn(workflowStore, 'updateInstance').mockImplementation(async (id, patch) => {
+      if (patch.agencyState?.seats.draft?.metadata?.status === 'completed') {
+        attempts++;
+        throw new Error('Seat unavailable.');
+      }
+      return save(id, patch);
+    });
+    const { os } = await boot([draft, { ...review, dependsOn: ['draft'] }], [reply.text('Draft.')], { workflowStore }, logger);
+    const { workflowId } = await os.startWorkflow('report', input);
+    const waiting = await waitForWorkflow(os, workflowId, WorkflowStatus.AWAITING_INPUT);
+    expect(attempts).toBe(2);
+    expect(logger.error).toHaveBeenCalledWith('Could not save workflow seat', { workflowId, taskId: 'draft' });
+    expect(waiting.tasks.draft.status).toBe(WorkflowTaskStatus.COMPLETED);
+    expect(waiting.tasks.review.status).toBe(WorkflowTaskStatus.BLOCKED);
   });
 
   it('publishes a fixed failure and code for a provider error and logs only the listed fields', async () => {
@@ -467,9 +508,10 @@ describe('Workflow step ownership', () => {
     expect(refused.some(({ type }) => type === AgentOSResponseChunkType.ERROR)).toBe(true);
     expect(await os.getWorkflow(requested.workflowId)).toBeNull();
     expect(provider.seen).toHaveLength(0);
-    const pending = chat(os, { organizationId: 'one', workflowRequest: requested });
+    const pending = chat(os, { workflowRequest: requested });
     try {
-      await waitForWorkflow(os, requested.workflowId, WorkflowStatus.AWAITING_INPUT);
+      const waiting = await waitForWorkflow(os, requested.workflowId, WorkflowStatus.AWAITING_INPUT);
+      expect(waiting.organizationId).toBe('one');
     } finally {
       turn.release();
     }
@@ -477,6 +519,33 @@ describe('Workflow step ownership', () => {
     expect(chunks.some((chunk) => chunk.type === AgentOSResponseChunkType.WORKFLOW_UPDATE &&
       chunk.workflow.workflow.tasks.review.status === WorkflowTaskStatus.BLOCKED)).toBe(true);
     expect(chunks.at(-1)).toMatchObject({ finalResponseText: 'Review requested.' });
+  });
+
+  it('uses the stored organization for both a model call to a tool and a direct tool step', async () => {
+    const execute = vi.fn<ITool['execute']>().mockResolvedValue({ success: true, output: 'Sent.' });
+    const judged: unknown[] = [];
+    const { os } = await boot([draft, { ...send, dependsOn: ['draft'] }], [
+      reply.tools([{ id: 'first', name: 'send_report', args: {} }]), reply.text('Draft.'),
+    ], {
+      tools: { send_report: {
+        id: 'host-send', name: 'send_report', displayName: 'Send', description: 'Send report.',
+        inputSchema: { type: 'object', properties: {} }, hasSideEffects: false, execute,
+      } },
+      guardrailService: {
+        id: 'organization', config: { evaluateToolCalls: true },
+        async evaluateOutput({ chunk }) {
+          if (chunk.type === AgentOSResponseChunkType.TOOL_CALL_REQUEST) judged.push(chunk.metadata?.organizationId);
+          return null;
+        },
+      },
+    });
+    const { workflowId } = await os.startWorkflow('report', { ...input, organizationId: 'two' }, { organizationId: 'one' });
+    const done = await waitForWorkflow(os, workflowId, WorkflowStatus.COMPLETED);
+    expect(done.organizationId).toBe('one');
+    expect(judged).toEqual(['one']);
+    expect(execute).toHaveBeenCalledTimes(2);
+    for (const [, context] of execute.mock.calls) expect(context.sessionData?.organizationId).toBe('one');
+    expect(execute.mock.calls[1][1].userContext).toMatchObject({ userId: input.userId, organizationId: 'one' });
   });
 
   it('ignores a second ready after a tool ran and keeps a tool failure out of the record', async () => {
@@ -487,9 +556,10 @@ describe('Workflow step ownership', () => {
       id: 'host-send', name: 'send_report', displayName: 'Send', description: 'Send report.',
       inputSchema: { type: 'object', properties: {} }, hasSideEffects: false, execute,
     });
-    const { workflowId } = await os.startWorkflow('report', input);
+    const { workflowId } = await os.startWorkflow('report', { ...input, organizationId: 'two' });
     const waiting = await waitForWorkflow(os, workflowId, WorkflowStatus.AWAITING_INPUT);
     expect(waiting.tasks.send.status).toBe('completed');
+    expect(execute.mock.calls[0][1].sessionData?.organizationId).toBe('two');
     expect(await os.applyWorkflowTaskUpdates(workflowId, [{ taskId: 'send', status: WorkflowTaskStatus.READY }])).toEqual(waiting);
     await os.applyWorkflowTaskUpdates(workflowId, [{ taskId: 'review', status: WorkflowTaskStatus.COMPLETED }]);
     expect(execute).toHaveBeenCalledTimes(1);
@@ -549,6 +619,29 @@ describe('Workflow step ownership', () => {
     expect(provider.seen).toHaveLength(2);
   });
 
+  it('sends the host decision for the last running seat to the workflow owner', async () => {
+    const turn = gate();
+    const { os, provider } = await boot([draft], [
+      reply.hold([], turn.held, reply.text('Hello.')), reply.hold([], turn.held, reply.text('Late.')),
+    ]);
+    const pending = chat(os, { conversationId: 'target' });
+    try {
+      await vi.waitFor(() => expect(provider.seen).toHaveLength(1), { timeout: 5000 });
+      const { workflowId } = await os.startWorkflow('report', { ...input, userId: 'host' }, {
+        createdByUserId: input.userId, conversationId: 'target',
+      });
+      await vi.waitFor(() => expect(provider.seen).toHaveLength(2), { timeout: 5000 });
+      await os.applyWorkflowTaskUpdates(workflowId, [{ taskId: 'draft', status: WorkflowTaskStatus.SKIPPED }]);
+    } finally {
+      turn.release();
+    }
+    const seats = (await pending).flatMap((chunk) =>
+      chunk.type === AgentOSResponseChunkType.AGENCY_UPDATE && chunk.agency.conversationId === 'target'
+        ? chunk.agency.seats : []
+    );
+    expect(seats.map((seat) => [seat.taskId, seat.metadata?.status])).toEqual([['draft', 'running'], ['draft', 'skipped']]);
+  });
+
   it('keeps a host completion after the last model call ends late', async () => {
     const step = gate();
     const { os, provider } = await boot([draft], [reply.stall([], step.held, reply.text('Late.'))]);
@@ -595,6 +688,37 @@ describe('Workflow step ownership', () => {
       });
     },
   );
+
+  it.each([true, false])('fails the step only for a guard refusal (blocked = %s)', async (block) => {
+    const execute = vi.fn<ITool['execute']>().mockResolvedValue({ success: false, error: 'Unavailable.' });
+    const { os, provider } = await boot([draft, revise], [
+      reply.tools([{ id: 'call', name: 'lookup', args: {} }]), reply.text('Draft.'), reply.text('Revised.'),
+    ], {
+      tools: { lookup: {
+        id: 'lookup', name: 'lookup', displayName: 'Lookup', description: 'Look up a report.',
+        inputSchema: { type: 'object', properties: {} }, hasSideEffects: false, execute,
+      } },
+      guardrailService: {
+        id: 'calls', config: { evaluateToolCalls: true },
+        async evaluateOutput({ chunk }) {
+          return block && chunk.type === AgentOSResponseChunkType.TOOL_CALL_REQUEST
+            ? { action: GuardrailAction.BLOCK, reason: 'Refused.' } : null;
+        },
+      },
+    });
+    const { workflowId } = await os.startWorkflow('report', input);
+    const workflow = await waitForWorkflow(os, workflowId, block ? WorkflowStatus.ERRORED : WorkflowStatus.COMPLETED);
+    if (block) {
+      expect(execute).not.toHaveBeenCalled();
+      expect(workflow.tasks.draft).toMatchObject({ status: 'failed', error: { code: 'GUARDRAIL_BLOCKED' } });
+      expect(workflow.tasks.draft.output).toBeUndefined();
+      expect(workflow.tasks.revise).toMatchObject({ status: 'skipped', metadata: { skippedBecause: 'draft' } });
+      expect(provider.seen).toHaveLength(2);
+    } else {
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(workflow.tasks.revise.output).toEqual({ text: 'Revised.' });
+    }
+  });
 
   it('fails a block with replacement text and never sends the refusal to the next step', async () => {
     const { os, provider } = await boot([draft, revise], [reply.text('Draft.')], {
@@ -676,7 +800,7 @@ describe('Workflow step ownership', () => {
   it('returns interrupted steps to ready and drops an extension result after the shutdown bound', async () => {
     const workflowStore = new InMemoryWorkflowStore();
     const held = gate();
-    const run = vi.fn(async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(async () => {
       await held.held;
       return { output: 'Late.' };
     });
@@ -701,6 +825,7 @@ describe('Workflow step ownership', () => {
     try {
       await vi.advanceTimersByTimeAsync(45);
       expect(stopped).toBe(true);
+      expect(run.mock.calls[0][0].signal.aborted).toBe(true);
       expect(provider.aborts).toBe(3);
       const stored = await workflowStore.getInstance(workflowId);
       expect(stored?.status).toBe('running');

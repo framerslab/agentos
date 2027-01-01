@@ -23,7 +23,8 @@ import type {
   WorkflowTaskDefinition,
 } from '../../../src/orchestration/workflows/WorkflowTypes';
 import { WorkflowStatus, WorkflowTaskStatus } from '../../../src/orchestration/workflows/WorkflowTypes';
-import type { WorkflowEngine } from '../../../src/orchestration/workflows/WorkflowEngine';
+import { WorkflowEngine } from '../../../src/orchestration/workflows/WorkflowEngine';
+import { InMemoryWorkflowStore } from '../../../src/orchestration/workflows/storage/InMemoryWorkflowStore';
 import type { GMIManager } from '../../../src/cognition/substrate/GMIManager.js';
 import type { IToolOrchestrator } from '../../../src/core/tools/IToolOrchestrator';
 import type { ToolExecutionRequestDetails } from '../../../src/core/tools/ToolExecutor';
@@ -125,7 +126,70 @@ const buildRuntime = (options: RuntimeOptions = {}) => {
   };
 };
 
+async function startExtensions(tasks: WorkflowTaskDefinition[], executor: WorkflowExtensionExecutor) {
+  const definition = { ...baseWorkflowDefinition, tasks };
+  const engine = new WorkflowEngine();
+  await engine.initialize({}, { store: new InMemoryWorkflowStore() });
+  await engine.registerWorkflowDescriptor({ definition });
+  const extensionManager = new ExtensionManager();
+  await extensionManager.getRegistry<WorkflowExtensionExecutor>(EXTENSION_KIND_WORKFLOW_EXECUTOR).register({
+    id: 'check', kind: EXTENSION_KIND_WORKFLOW_EXECUTOR, payload: executor, metadata: {}, priority: 0,
+  });
+  const runtime = new WorkflowRuntime({
+    workflowEngine: engine, extensionManager, gmiManager: {} as GMIManager, toolOrchestrator: {} as IToolOrchestrator,
+  });
+  await runtime.start();
+  const input = { userId: 'user', sessionId: 'session', textInput: null };
+  return { engine, runtime, start: (workflowId: string) => engine.startWorkflow({ workflowId, definition, input }) };
+}
+
 describe('WorkflowRuntime', () => {
+  const check: WorkflowTaskDefinition = {
+    id: 'check', name: 'Check', executor: { type: 'extension', extensionId: 'check' },
+  };
+
+  it('frees all four slots on cancellation even when extensions ignore the signal', async () => {
+    const signals: AbortSignal[] = [];
+    const tasks = ['a', 'b', 'c', 'd'].map((id) => ({ ...check, id }));
+    const { engine, start, runtime } = await startExtensions(tasks, ({ workflow, signal }) => {
+      if (workflow.workflowId === 'next') return { output: 'Done.' };
+      signals.push(signal);
+      return new Promise<never>(() => {});
+    });
+    try {
+      await start('held');
+      await vi.waitFor(() => expect(signals).toHaveLength(4));
+      expect(signals.every((signal) => !signal.aborted)).toBe(true);
+      await start('next');
+      await engine.updateWorkflowStatus('held', WorkflowStatus.CANCELLED);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+      await vi.waitFor(async () => expect((await engine.getWorkflow('next'))?.status).toBe(WorkflowStatus.COMPLETED));
+      expect((await engine.getWorkflow('held'))?.status).toBe(WorkflowStatus.CANCELLED);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('writes ready and reruns the extension before releasing the dependent', async () => {
+    const calls: string[] = [];
+    const { engine, start, runtime } = await startExtensions([
+      check, { ...check, id: 'send', dependsOn: ['check'] },
+    ], ({ task }) => {
+      calls.push(task.id);
+      return calls.length === 1 ? { status: WorkflowTaskStatus.READY } : { output: 'Done.' };
+    });
+    try {
+      await start('retry');
+      await vi.waitFor(async () => expect((await engine.getWorkflow('retry'))?.status).toBe(WorkflowStatus.COMPLETED));
+      expect(calls).toEqual(['check', 'check', 'send']);
+      const events = (await engine.getWorkflowProgress('retry', new Date(0).toISOString()))?.recentEvents;
+      expect(events?.filter((event) => event.type === 'task_status_changed' && event.taskId === 'check')
+        .map((event) => event.payload?.status)).toEqual(['ready', 'in_progress', 'ready', 'in_progress', 'completed']);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
   it('executes tool tasks via the tool orchestrator', async () => {
     const toolTaskDefinition: WorkflowTaskDefinition = {
       id: 'tool-task',

@@ -1323,7 +1323,7 @@ export class AgentOS implements IAgentOS {
           if (!services.length) return null;
           return {
             toolCallGate: gmiToolCallGateFor(createToolCallGate(services, context), streamId, gmiInstanceId, {
-              personaId, sessionId, conversationId,
+              personaId, sessionId, conversationId, organizationId: context.organizationId,
             }),
             async judgeText(text: string, ragSources?: AgentOSFinalResponseChunk['ragSources']) {
               /** Give the output guards the same sources the step saw. */
@@ -2636,7 +2636,7 @@ export class AgentOS implements IAgentOS {
       let registered: ((ok: boolean) => void) | undefined;
       const listening = wfRequest && new Promise<boolean>((resolve) => { registered = resolve; });
       /** The turn and its client start independently. Wait for both before the first progress update. */
-      const startRequested = wfRequest && (async () => {
+      const startRequested = wfRequest && (async (organizationId?: string) => {
         if (!(await listening)) return;
         try {
           await this.startWorkflow(wfRequest.definitionId, orchestratorInput, {
@@ -2646,6 +2646,7 @@ export class AgentOS implements IAgentOS {
               orchestratorInput.conversationId ??
               orchestratorInput.sessionId,
             createdByUserId: orchestratorInput.userId,
+            organizationId,
             context: wfRequest.context,
             roleAssignments: wfRequest.roleAssignments,
             metadata: wfRequest.metadata,
@@ -3061,6 +3062,7 @@ export class AgentOS implements IAgentOS {
       workflowId?: string;
       conversationId?: string;
       createdByUserId?: string;
+      organizationId?: string;
       context?: Record<string, unknown>;
       roleAssignments?: Record<string, string>;
       metadata?: Record<string, unknown>;

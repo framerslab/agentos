@@ -13,6 +13,7 @@ import type {
   WorkflowTaskUpdate,
 } from './IWorkflowStore';
 import { ownValue, setOwn } from '../../../core/utils/propertyPath';
+import { GMIError, GMIErrorCode } from '../../../core/utils/errors';
 
 function cloneInstance(instance: WorkflowInstance): WorkflowInstance {
   return JSON.parse(JSON.stringify(instance));
@@ -30,6 +31,9 @@ export class InMemoryWorkflowStore implements IWorkflowStore {
     data: WorkflowCreateInput,
     initialTasks: WorkflowInstance['tasks'],
   ): Promise<WorkflowInstance> {
+    if (this.instances.has(data.workflowId)) {
+      throw new GMIError(`Workflow '${data.workflowId}' already exists.`, GMIErrorCode.ALREADY_EXISTS);
+    }
     const instance: WorkflowInstance = {
       workflowId: data.workflowId,
       definitionId: data.definitionId,
@@ -39,6 +43,7 @@ export class InMemoryWorkflowStore implements IWorkflowStore {
       updatedAt: data.createdAt,
       conversationId: data.conversationId,
       createdByUserId: data.createdByUserId,
+      organizationId: data.organizationId,
       context: data.context,
       roleAssignments: data.roleAssignments,
       metadata: data.metadata,

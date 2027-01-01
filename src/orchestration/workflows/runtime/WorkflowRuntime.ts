@@ -21,11 +21,11 @@ import type { ILogger } from '../../../core/logging/ILogger';
 import { AgencyRegistry } from '../../../agents/agency/AgencyRegistry';
 import type { AgencySeatState, AgencySession } from '../../../agents/agency/AgencyTypes';
 import type { AgentOSAgencyUpdateChunk, AgentOSFinalResponseChunk } from '../../../api/types/AgentOSResponse';
-import { GMIInteractionType, type GMIToolCallGate, type GMITurnInput } from '../../../cognition/substrate/IGMI';
+import { GMIInteractionType, GMIOutputChunkType, type GMIToolCallGate, type GMITurnInput } from '../../../cognition/substrate/IGMI';
+import { TOOL_CALL_REFUSED_REASON } from '../../../cognition/substrate/toolCallGate';
 import { readGmiTurn } from '../../../cognition/substrate/readTurn';
 import type { PersonaEvolutionContext } from '../../../cognition/substrate/persona_overlays/PersonaOverlayTypes';
 import type { ToolExecutionRequestDetails } from '../../../core/tools/ToolExecutor';
-import type { UserContext } from '../../../cognition/substrate/IGMI';
 import {
   EXTENSION_KIND_WORKFLOW_EXECUTOR,
   type WorkflowExtensionExecutor,
@@ -42,7 +42,7 @@ export interface WorkflowRuntimeDependencies {
   onAgencyUpdate?: (agency: AgentOSAgencyUpdateChunk['agency'], userId?: string) => Promise<void>;
   /** Supplies the tool and text checks for one GMI turn. */
   stepGuardrails?: (
-    context: GuardrailContext,
+    context: GuardrailContext & { organizationId?: string },
     gmiInstanceId: string,
     streamId: string,
   ) => { toolCallGate?: GMIToolCallGate; judgeText(text: string, ragSources?: AgentOSFinalResponseChunk['ragSources']): Promise<string> } | null;
@@ -129,6 +129,7 @@ export class WorkflowRuntime {
   private workflowListener?: (event: WorkflowEvent) => void | Promise<void>;
   private started = false;
   private readonly running = new Map<string, Map<string, AbortController>>();
+  private readonly agencyOwners = new WeakMap<AgencySession, string | undefined>();
   private readonly retries = new WeakMap<AbortController, WorkflowEvent>();
 
   constructor(private readonly deps: WorkflowRuntimeDependencies) {
@@ -205,12 +206,13 @@ export class WorkflowRuntime {
           const agency = this.agencyRegistry.getAgencyByWorkflow(workflowId);
           if (agency && ownValue(agency.seats, taskId)?.metadata?.status === 'running') {
             this.agencyRegistry.mergeSeatMetadata(agency.agencyId, taskId, { status });
+            void this.emitAgencyUpdate(agency, this.agencyOwners.get(agency));
           }
           this.running.get(workflowId)?.get(taskId)?.abort();
         } else if (status === WorkflowTaskStatus.READY) {
-          // A host can request a retry while the failed call is still releasing its seat.
+          // A retry can come from the host or from the extension whose call is still running.
           const call = this.running.get(workflowId)?.get(taskId);
-          if (call?.signal.aborted) {
+          if (call) {
             this.retries.set(call, event);
             break;
           }
@@ -251,6 +253,8 @@ export class WorkflowRuntime {
       running.delete(taskId);
       if (!running.size && !this.agencyRegistry.getAgencyByWorkflow(workflowId)) this.running.delete(workflowId);
       const retry = this.retries.get(controller);
+      // Let the host cancel even when the extension returns READY synchronously every time.
+      if (retry && !controller.signal.aborted) await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (retry && this.started) await this.handleWorkflowEvent(retry);
     }
   }
@@ -313,7 +317,7 @@ export class WorkflowRuntime {
       };
     }
     if (signal.aborted) return;
-    result.completedAt = new Date().toISOString();
+    if (result.status !== WorkflowTaskStatus.READY) result.completedAt = new Date().toISOString();
     await engine.applyExecutorUpdate(workflowId, result, WorkflowTaskStatus.IN_PROGRESS, signal,
       type === 'gmi' ? () => this.finishSeat(instance, result) : undefined);
   }
@@ -377,6 +381,7 @@ export class WorkflowRuntime {
     const userId = instance.createdByUserId ?? 'system';
 
     const agencySession = this.agencyRegistry.upsertAgency({ workflowId, conversationId });
+    this.agencyOwners.set(agencySession, instance.createdByUserId);
     const roleDefinition = workflowDefinition.roles?.find((role) => role.roleId === roleId);
     const priorSeats = Object.values(agencySession.seats).filter((seat) => seat.roleId === roleId);
     const agencyOptions: GMIAgencyContextOptions = {
@@ -428,7 +433,7 @@ export class WorkflowRuntime {
       signal.throwIfAborted();
       const interactionId = `${workflowId}-${taskId}-${uuidv4()}`;
       const guardrails = this.deps.stepGuardrails?.(
-        { userId, personaId, sessionId: stepSession, conversationId: stepSession },
+        { userId, personaId, sessionId: stepSession, conversationId: stepSession, organizationId: instance.organizationId },
         gmi.gmiId,
         interactionId,
       );
@@ -445,13 +450,20 @@ export class WorkflowRuntime {
           agencyId: agencySession.agencyId,
           roleId,
           conversationId: stepSession,
+          organizationId: instance.organizationId,
           toolCallGate: guardrails?.toolCallGate,
         },
         timestamp: new Date(),
       };
 
-      const { text, output, failure } = await readGmiTurn(gmi.processTurnStream(turnInput));
+      let toolRefused = false;
+      const { text, output, failure } = await readGmiTurn(gmi.processTurnStream(turnInput), (chunk) => {
+        if (chunk.type === GMIOutputChunkType.TOOL_RESULT && chunk.content?.errorDetails?.reason === TOOL_CALL_REFUSED_REASON) {
+          toolRefused = true;
+        }
+      });
       if (output?.usage) metadata.usage = output.usage;
+      if (toolRefused) throw new GMIError('Workflow step blocked.', 'GUARDRAIL_BLOCKED');
       if (failure) throw failure;
       signal.throwIfAborted();
       return guardrails ? await guardrails.judgeText(text, output?.ragSources) : text;
@@ -524,7 +536,8 @@ export class WorkflowRuntime {
       gmiId: `workflow-tool-executor-${workflowId}`,
       personaId: taskDefinition.executor.personaId ?? roleDefinition?.personaId ?? 'workflow-tool-agent',
       personaCapabilities: roleDefinition?.personaCapabilityRequirements ?? [],
-      userContext: { userId } as UserContext,
+      userContext: { userId, organizationId: instance.organizationId },
+      sessionData: instance.organizationId ? { organizationId: instance.organizationId } : undefined,
       correlationId: `${workflowId}-${taskId}`,
     };
 
@@ -555,7 +568,16 @@ export class WorkflowRuntime {
     }
 
     signal.throwIfAborted();
-    return activeDescriptor.payload({ workflow: instance, task: taskDefinition });
+    let stop!: () => void;
+    const stopped = new Promise<never>((_, reject) => {
+      stop = () => reject(signal.reason);
+      signal.addEventListener('abort', stop, { once: true });
+    });
+    try {
+      return await Promise.race([activeDescriptor.payload({ workflow: instance, task: taskDefinition, signal }), stopped]);
+    } finally {
+      signal.removeEventListener('abort', stop);
+    }
   }
 
   private buildOutputPreview(text: string, maxLength = 600): string {

@@ -411,6 +411,8 @@ The result of an external tool call, emitted when the host returns it (`handleTo
 
 The runtime checks each GMI workflow step's text and retrieved sources as a `FINAL_RESPONSE` before it saves the step's output or sends a preview. A block always marks the step `failed`, even when the guard supplies replacement text. A guard that throws fails the step only when it fails closed (`failClosed: true`). The progress updates themselves never reach `evaluateOutput`.
 
+When a guard refuses a tool call the model requests during a workflow step, that step fails with `GUARDRAIL_BLOCKED` even if the model goes on to answer. The engine skips pending dependents. An ordinary tool error still lets the model recover.
+
 ### The isFinal flag
 
 Every chunk has an `isFinal: boolean` field. The flag describes its own chunk; `isFinal: false` does not mean another chunk follows.

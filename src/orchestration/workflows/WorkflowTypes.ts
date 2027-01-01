@@ -140,6 +140,7 @@ export interface WorkflowInstance {
   updatedAt: string;
   conversationId?: string;
   createdByUserId?: string;
+  organizationId?: string;
   context?: Record<string, unknown>;
   roleAssignments?: Record<string, string>;
   tasks: Record<string, WorkflowTaskInstance>;

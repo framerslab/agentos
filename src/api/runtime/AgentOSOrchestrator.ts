@@ -563,7 +563,7 @@ export class AgentOSOrchestrator {
   public async orchestrateTurn(
     input: AgentOSInput,
     guards: AgentOSOrchestratorGuards = {},
-    onPrepared?: () => Promise<void>,
+    onPrepared?: (organizationId?: string) => Promise<void>,
   ): Promise<StreamId> {
     this.ensureInitialized();
     const agentOSStreamId = await this.dependencies.streamingManager.createStream();
@@ -858,7 +858,7 @@ export class AgentOSOrchestrator {
     spendAttempt?: number,
     emitGuardrailMemory?: boolean,
     premiseCoordinator?: PremiseTurnCoordinator,
-    onPrepared?: () => Promise<void>,
+    onPrepared?: (organizationId?: string) => Promise<void>,
   ): Promise<void> {
     const turnStartedAt = Date.now();
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
@@ -957,7 +957,7 @@ export class AgentOSOrchestrator {
       }
 
       // Preparation registers the stream and checks the tenant and the turn plan.
-      if (onPrepared) await onPrepared();
+      if (onPrepared) await onPrepared(organizationIdForMemory);
       let currentToolCallIteration = 0;
       let continueProcessing = true;
       let lastGMIOutput: GMIOutput | undefined; // To store the result from handleToolResult or final processTurnStream result

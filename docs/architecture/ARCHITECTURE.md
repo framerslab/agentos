@@ -779,19 +779,29 @@ graph TD
     Review -->|Approved| End[End]
 ```
 
-The engine marks steps `ready` automatically. A human step stays `blocked` until the host answers with `applyWorkflowTaskUpdates()`. The host supplies the task ID, the status (`completed` or `failed`) and the person's output or error. If the host ends a running step, the runtime stops that call and keeps the host's result.
+Before calling `startWorkflow()`, the host must authenticate the caller and verify that they may act for `createdByUserId` in the specified `conversationId` and `organizationId`.
+
+Pass `organizationId` in the start options or on the input. The options take precedence. A workflow requested with a chat uses the turn's resolved organization, including a configured default. The store keeps that ID with the workflow. GMI turns carry it in their metadata and tools receive it in `sessionData.organizationId`.
+
+The engine marks steps `ready` automatically. A human step stays `blocked` until the host answers with `applyWorkflowTaskUpdates()`. The host supplies the task ID, the status (`completed`, `failed` or `skipped`) and any output or error. An unknown task ID rejects the entire batch with `SYS_INVALID_ARGUMENT`. If the host ends a running step, the runtime stops waiting for its result and keeps the host's decision. For a running GMI seat, the owner's open conversation receives the new status in an `AGENCY_UPDATE`.
 
 While the workflow is open, a host can send `ready` to start a `pending` step even before its dependencies finish, schedule a `ready` step again or retry a `failed` step. Only one call runs for that step at a time. A retry leaves previously skipped steps alone. The engine ignores `ready` for `in_progress`, `completed`, `skipped` or `blocked` steps and for any step in a completed, errored or cancelled workflow.
+
+An extension returns `WorkflowTaskStatus.READY` to say "not yet" and queue another attempt. An extension that always returns `READY` runs forever. Check the execution context's `signal` and stop work when it aborts. The runtime frees the slot immediately and ignores late results, but an extension that ignores the signal can still cause side effects.
 
 Session IDs starting with `workflow:` are reserved for workflow steps. Each GMI step gets a temporary session. It neither reads nor writes the conversation's history or memory. It can search shared documents, and the output guards see those sources. The workflow records the reply only after the guards accept it. In `agencyState.seats` and `listAgencies()`, workflow seats are keyed by task ID. Each seat in an `AGENCY_UPDATE` names both `taskId` and `roleId`, so two steps can share a role and keep separate previews.
 
 The runtime starts a waiting step when all its dependencies have completed or the host has skipped them. A GMI step receives the workflow's `context` and its direct dependencies' outputs after its instructions. If a step fails, the engine skips its pending dependents and passes the failure along to their pending dependents. Each skipped step names the failed step in `metadata.skippedBecause`. Independent steps continue.
 
+If a guard refuses any tool call requested by a GMI step, the step fails with `GUARDRAIL_BLOCKED` even if the model then gives an acceptable answer. Pending dependents are skipped.
+
 When only blocked steps and their dependents remain, the workflow is `awaiting_input`. Once all steps have ended, the workflow is `errored` if any step failed and `completed` otherwise. A workflow with no steps completes immediately.
 
 A request's `workflowRequest` starts once the chat turn passes validation and its stream is registered. Only open streams for the workflow's named user and conversation receive `WORKFLOW_UPDATE` and `AGENCY_UPDATE` chunks. A workflow started without a user or with a placeholder ID (`anonymous_user`, `anonymous`, `guest` or a blank ID) sends no progress to any stream, so use `getWorkflowProgress(workflowId)` to read its state. Each batch of changes sends one workflow snapshot. Read progress after the chat reply with `getWorkflow(workflowId)` or `getWorkflowProgress(workflowId)`.
 
-Shutdown returns interrupted steps to `ready` alongside queued steps. A persistent workflow store keeps the workflow `running`. After a restart, register the same definition and use the same store. The runtime does not resume steps automatically. Find the workflow with `listWorkflows()` and call `applyWorkflowTaskUpdates(workflowId, [{ taskId, status: 'ready' }])` for each `ready` step. An interrupted tool runs again from the start and can repeat a side effect.
+A custom store must create a workflow atomically and reject a duplicate ID with `GMIErrorCode.ALREADY_EXISTS`. If the store saves a task but fails to save its seat, the engine retries the seat once and logs a second failure. If an event append fails, the engine logs it and still notifies local listeners. The start succeeds and ready steps run, though the stored event history may have gaps.
+
+Shutdown returns interrupted steps to `ready` alongside queued steps. A persistent workflow store keeps the workflow `running`. After a restart, register the same definition and use the same store. The runtime does not resume steps automatically. Find the workflow with `listWorkflows()` and call `applyWorkflowTaskUpdates(workflowId, [{ taskId, status: 'ready' }])` for each `ready` step. The resumed workflow counts toward `maxConcurrentWorkflows` and keeps that definition even if the host later registers another under the same ID. An interrupted tool runs again from the start and can repeat a side effect.
 
 Workflow definitions live in `orchestration/workflows/` with these key types:
 - [`WorkflowDefinition`](https://github.com/framerslab/agentos/blob/master/src/orchestration/workflows/WorkflowTypes.ts) -- The declarative task graph

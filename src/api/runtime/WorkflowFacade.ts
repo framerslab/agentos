@@ -275,6 +275,7 @@ export class WorkflowFacade {
       workflowId?: string;
       conversationId?: string;
       createdByUserId?: string;
+      organizationId?: string;
       context?: Record<string, unknown>;
       roleAssignments?: Record<string, string>;
       metadata?: Record<string, unknown>;
@@ -296,6 +297,7 @@ export class WorkflowFacade {
       workflowId: options.workflowId,
       conversationId: options.conversationId,
       createdByUserId: options.createdByUserId,
+      organizationId: options.organizationId,
       context: options.context,
       roleAssignments: options.roleAssignments,
       metadata: options.metadata,
