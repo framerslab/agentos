@@ -1631,20 +1631,30 @@ export class Memory {
       LIMIT ?
     `;
 
-    let rows: FtsJoinRow[];
-    try {
-      rows = await this._brain.all<FtsJoinRow>(
-        sql,
-        [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, readLimit],
-      );
-    } catch (error) {
-      if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
-        throw error;
+    const read = async (take: number): Promise<FtsJoinRow[]> => {
+      try {
+        return await this._brain.all<FtsJoinRow>(
+          sql,
+          [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, take],
+        );
+      } catch (error) {
+        if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
+          throw error;
+        }
+        return this._recallWithoutFts(query, filters, params, take);
       }
-      rows = await this._recallWithoutFts(query, filters, params, readLimit);
+    };
+    let rows = await read(readLimit);
+    let kept = permitted(rows);
+    // A row that passes the condition can still fail the whole check: a source whose word has lapsed, words held back.
+    // Read on until enough pass, or no match is left.
+    for (let take = readLimit; kept.length < candidateLimit && rows.length >= take; ) {
+      take *= 4;
+      rows = await read(take);
+      kept = permitted(rows);
     }
 
-    const updatedRows = await this._applyRecallAccessUpdates(permitted(rows).slice(0, candidateLimit), at);
+    const updatedRows = await this._applyRecallAccessUpdates(kept.slice(0, candidateLimit), at);
 
     const results = updatedRows.map((row) => ({
       trace: traceOfRow(row),

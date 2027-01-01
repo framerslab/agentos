@@ -110,6 +110,22 @@ describe('AgentMemory.sqlite after reopening the file', () => {
     for (const trace of all.memories) expect(trace.retrievalCount).toBe(trace.content === allowed ? 2 : 1);
   });
 
+  it('finds the one permitted trace below sixty whose source has lapsed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (let i = 0; i < 60; i++) {
+        await memory.remember(`Membership candidate ${i}`, { sourceType: 'identity_provider' });
+      }
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      const allowed = 'Membership confirmed today';
+      await memory.remember(allowed, { sourceType: 'tool_result', importance: 0.01 });
+      const auth = await memory.recall('membership', { usableFor: 'authorization', limit: 1 });
+      expect(auth.memories.map((trace) => trace.content)).toEqual([allowed]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reads no permission and no fact from words held back, or from a policy that denies one', async () => {
     const provenance = { sourceType: 'tool_result', sourceTimestamp: Date.now(), confidence: 1 };
     await memory.remember('Membership held back', { sourceType: 'tool_result', tags: ['premise:quarantined'] });
