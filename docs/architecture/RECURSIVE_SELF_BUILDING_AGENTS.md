@@ -185,29 +185,29 @@ A host that writes its own pack declares each tool as a descriptor whose `payloa
 
 ### Autonomous loop
 
-[`PlanningEngine.runAutonomousLoop()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/planner/PlanningEngine.ts) pursues a goal step by step and yields its progress. It runs a plan's `reasoning`, `synthesis` and `validation` steps through the planner's model. It passes no tools and no retriever to `executeStep()`, so a `tool_call` step that names a tool fails with `Tool <id> not found` and an `information_gathering` step returns nothing: the loop plans and reasons, and it runs no CLI command or web request. The engine is [deprecated](../orchestration/PLANNING_ENGINE.md).
+[`mission()`](../orchestration/MISSION_API.md) with `.planner({ style: 'llm' })` asks a model for an ordered list of steps toward a goal and runs them one after another. Each step is a tool loop of its own: it calls the tools passed to `compile()` until it has its result or reaches its iteration limit. With a shell tool and a search tool among them, a step can run commands and read the web.
 
 ```typescript
-const loop = planningEngine.runAutonomousLoop(
-  'Plan a real-time stock trading dashboard with React and WebSocket',
-  {
-    maxIterations: 100,
-    goalConfidenceThreshold: 0.95,
-    enableReflection: true,
-    reflectionFrequency: 5,                          // Reflect every 5 steps
-    requireApprovalFor: ['tool_call'],               // Plan action types that need approval
-    onApprovalRequired: async (request) => hitlApprove(request), // Host's human-in-the-loop decision
-  },
-);
+import { humanNode, mission } from '@framers/agentos/orchestration';
+import { z } from 'zod';
 
-for await (const progress of loop) {
-  console.log(progress.iteration, progress.currentStep, progress.goalConfidence);
+const dashboard = mission('trading-dashboard')
+  .input(z.object({ stack: z.string() }))
+  .goal('Build a real-time stock trading dashboard with the stack in the input')
+  .returns(z.object({ summary: z.string() }))
+  .planner({ style: 'llm', maxSteps: 8 })
+  .anchor('review', humanNode({ prompt: 'Review the dashboard before it ships.' }), {
+    required: true,
+    phase: 'deliver',
+  })
+  .compile({ provider: 'openai', tools, checkpointStore });
+
+for await (const event of dashboard.stream({ stack: 'React and WebSocket' })) {
+  if (event.type === 'node_end') console.log(event.nodeId);
 }
 ```
 
-`requireApprovalFor` takes plan action types (`tool_call`, `reasoning`, `information_gathering`, `subgoal`, `synthesis`, `validation`, `human_input`, `checkpoint`), not tool names.
-
-To run a plan's tool steps, a host drives the plan itself: `generatePlan(goal)` returns the steps, and `executeStep(step, { previousResults, tools, retrieve })` runs one, finding a `tool_call` step's tool in `tools` by its `id` and answering an `information_gathering` step with `retrieve(query)`. The host runs a step once the steps in its `dependsOn` have succeeded, as the loop does.
+`tools` takes what `generateText({ tools })` takes, and `checkpointStore` keeps the run, which is saved after every step. The run stops at the `review` step, and the host continues it with [`resume()`](../orchestration/MISSION_API.md#resuming-a-run) once a person has agreed.
 
 ---
 

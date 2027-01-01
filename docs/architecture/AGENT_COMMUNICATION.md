@@ -346,7 +346,7 @@ See `IAgentCommunicationBus.ts` for complete type definitions.
 ## Related Documentation
 
 - [Architecture Overview](./ARCHITECTURE.md)
-- [Planning Engine](../orchestration/PLANNING_ENGINE.md)
+- [mission() API](../orchestration/MISSION_API.md)
 - [Human-in-the-Loop](../safety/HUMAN_IN_THE_LOOP.md)
 - [Guardrails Usage Guide](../safety/GUARDRAILS_USAGE.md)
 

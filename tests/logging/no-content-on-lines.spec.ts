@@ -17,8 +17,6 @@ import { GMIChunkTransformer } from '../../src/api/runtime/GMIChunkTransformer.j
 import { VectorStoreManager } from '../../src/cognition/rag/VectorStoreManager.js';
 import { ChannelRouter } from '../../src/io/channels/ChannelRouter.js';
 import { LLMUtilityAI } from '../../src/cognition/nlp/ai_utilities/LLMUtilityAI.js';
-import { PlanningEngine } from '../../src/orchestration/planner/PlanningEngine.js';
-import { StructuredOutputManager } from '../../src/api/structured/output/StructuredOutputManager.js';
 import { AgencyMemoryManager } from '../../src/agents/agency/AgencyMemoryManager.js';
 import { OpenAIProvider } from '../../src/core/llm/providers/implementations/OpenAIProvider.js';
 import { AnthropicProvider } from '../../src/core/llm/providers/implementations/AnthropicProvider.js';
@@ -79,16 +77,6 @@ describe('no content on any output channel', () => {
     await utility.initialize({ utilityId: 'utility-1', llmProviderManager: manager(method === 'parseJsonSafe' ? marker : JSON.stringify({ text: marker })), defaultModelId: 'model-1', defaultProviderId: 'openai' });
     if (method === 'parseJsonSafe') { expect(await utility.parseJsonSafe(marker)).toBeNull(); expect(await utility.parseJsonSafe(marker, { attemptFixWithLLM: true })).toBeNull(); }
     else await utility[method](marker);
-  }));
-  it('planning failure and autonomous loop', async () => markerCapture(marker, async logger => {
-    const planner = new PlanningEngine({ llmProvider: manager(marker), logger });
-    await expect(planner.generatePlan(marker)).rejects.toThrow();
-    await planner.decomposeTask(marker).catch(() => undefined);
-    expect((await planner.runAutonomousLoop(marker).next()).done).toBe(true);
-  }));
-  it('structured output recovery', async () => markerCapture(marker, async logger => {
-    const structured = new StructuredOutputManager({ llmProviderManager: manager(marker), logger });
-    await expect(structured.generate({ prompt: 'Return an object', schema: { type: 'object' }, strategy: 'json_mode', maxRetries: 0 })).rejects.toThrow();
   }));
   it('agency memory query', async () => markerCapture(marker, async logger => {
     const memory = new AgencyMemoryManager({ getDefaultProvider: () => ({ query: async () => ({ documents: [] }) }) } as any, logger);

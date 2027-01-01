@@ -90,11 +90,6 @@
       "default": "./dist/api/types/index.js",
       "types": "./dist/api/types/index.d.ts"
     },
-    "./api/structured": {
-      "import": "./dist/api/structured/index.js",
-      "default": "./dist/api/structured/index.js",
-      "types": "./dist/api/structured/index.d.ts"
-    },
     "./core/llm/routing/IModelRouter": {
       "import": "./dist/core/llm/routing/IModelRouter.js",
       "default": "./dist/core/llm/routing/IModelRouter.js",

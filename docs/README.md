@@ -41,7 +41,6 @@
 - [**mission() API**](./orchestration/MISSION_API.md) — Run a template, your own steps or a plan generated from the goal
 - [**MissionPlanner**](./orchestration/MISSION_PLANNER.md) — Compare candidate graphs and assign providers before execution
 - [**Checkpointing**](./orchestration/CHECKPOINTING.md) — Resume, fork, replay, and memory consistency semantics
-- [**Planning Engine**](./orchestration/PLANNING_ENGINE.md) — Multi-step task planning and execution (deprecated)
 - [**Human-in-the-Loop**](./safety/HUMAN_IN_THE_LOOP.md) — Approval workflows and human oversight
 - [**Agent Communication**](./architecture/AGENT_COMMUNICATION.md) — Inter-agent messaging and coordination
 
@@ -79,7 +78,6 @@
 #### AI & LLM
 
 - [**Structured Output API**](./orchestration/STRUCTURED_OUTPUT_API.md) — `generateObject()`, `streamObject()` and `embedText()`
-- [**Structured Output Manager**](./orchestration/STRUCTURED_OUTPUT.md) — JSON schema validation and structured generation (deprecated)
 - [**Streaming Semantics**](./architecture/STREAMING_SEMANTICS.md) — Raw live chunks vs finalized approved output across `textStream`, `fullStream`, `text`, and `finalTextStream`
 - [**Evaluation Guide**](./observability/EVALUATION.md) — Test cases, graders, LLM-as-judge, A/B testing, experiment tracking
 - [**Evaluation Framework**](./observability/EVALUATION_FRAMEWORK.md) — Testing, scoring, and quality assurance
