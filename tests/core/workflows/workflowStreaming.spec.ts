@@ -44,6 +44,9 @@ describe('AgentOSOrchestrator workflow broadcasting', () => {
       conversationContext: { toJSON: () => ({}) },
     });
 
+    activeContexts.set('stream-2', { ...activeContexts.get('stream-1'), conversationId: 'conv-2' });
+    activeContexts.set('visitor', { ...activeContexts.get('stream-1'), userId: undefined });
+
     const workflowUpdate = {
       workflow: {
         workflowId: 'wf-1',
@@ -77,6 +80,16 @@ describe('AgentOSOrchestrator workflow broadcasting', () => {
     });
     expect(chunk.personaId).toBe('persona-1');
     expect(chunk.gmiInstanceId).toBe('gmi-1');
+    await orchestrator.broadcastWorkflowUpdate({
+      workflow: { ...workflowUpdate.workflow, conversationId: undefined },
+    });
+    await orchestrator.broadcastWorkflowUpdate({
+      workflow: { ...workflowUpdate.workflow, createdByUserId: undefined },
+    });
+    const agency = { agencyId: 'agency', workflowId: 'wf-1', seats: [] };
+    await orchestrator.broadcastAgencyUpdate(agency, 'user-1');
+    await orchestrator.broadcastAgencyUpdate({ ...agency, conversationId: 'conv-1' });
+    expect(pushChunk).toHaveBeenCalledTimes(1);
   });
 });
 

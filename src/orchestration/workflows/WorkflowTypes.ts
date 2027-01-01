@@ -66,11 +66,13 @@ export interface WorkflowTaskDefinition {
   inputSchema?: JSONSchemaObject;
   outputSchema?: JSONSchemaObject;
   policyTags?: string[];
+  /** The runtime does not read it. */
   retryPolicy?: {
     maxAttempts: number;
     backoffSeconds?: number;
     strategy?: 'exponential' | 'linear' | 'fixed';
   };
+  /** The runtime does not read it. */
   skippable?: boolean;
   metadata?: Record<string, unknown>;
   handoff?: Record<string, unknown>;
@@ -138,6 +140,7 @@ export interface WorkflowInstance {
   updatedAt: string;
   conversationId?: string;
   createdByUserId?: string;
+  organizationId?: string;
   context?: Record<string, unknown>;
   roleAssignments?: Record<string, string>;
   tasks: Record<string, WorkflowTaskInstance>;

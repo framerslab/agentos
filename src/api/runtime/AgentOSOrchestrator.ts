@@ -24,6 +24,7 @@ import { StreamChunkEmitter } from './StreamChunkEmitter';
 // conversation-history) now used by TurnExecutionPipeline
 import {
   AgentOSResponseChunkType,
+  type AgentOSAgencyUpdateChunk,
 } from '../types/AgentOSResponse';
 import type {
   AgentOSPendingExternalToolRequest,
@@ -40,7 +41,7 @@ import {
 } from '../../cognition/substrate/IGMI';
 import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
 import { ConversationContext } from '../../core/conversation/ConversationContext';
-import { conversationFor } from '../../core/conversation/conversationOwner.js';
+import { conversationFor, namedUser } from '../../core/conversation/conversationOwner.js';
 // IToolOrchestrator — referenced via AgentOSOrchestratorDependencies
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
@@ -71,6 +72,7 @@ import {
   type PremiseTurnCoordinator,
 } from './premiseTurnCoordinator';
 import { TurnExecutionPipeline } from './TurnExecutionPipeline';
+import { resolveOrganizationContext } from './organizationContext';
 import { gmiToolCallGateFor } from './toolCallGate';
 import { externalToolPauseCalls, streamedRequestForPause, streamsActionableToolCalls } from './externalToolPause';
 import { addReplyToConversation, finalResponseFieldsOf, keepPausedMemoryRecall, memoryRecallFieldOf } from './turnFinalResponse';
@@ -158,12 +160,6 @@ function clampInteger(value: unknown, fallback: number, min: number, max: number
   return Math.max(min, Math.min(max, Math.trunc(num)));
 }
 
-function normalizeOrganizationId(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed || undefined;
-}
-
 function resolveLongTermMemoryRecallConfig(
   config: AgentOSLongTermMemoryRecallConfig | undefined
 ): ResolvedLongTermMemoryRecallConfig {
@@ -199,7 +195,7 @@ function resolveTenantRoutingConfig(
 ): ResolvedTenantRoutingConfig {
   return {
     mode: config?.mode === 'single_tenant' ? 'single_tenant' : 'multi_tenant',
-    defaultOrganizationId: normalizeOrganizationId(config?.defaultOrganizationId),
+    defaultOrganizationId: resolveOrganizationContext(undefined, config?.defaultOrganizationId),
     strictOrganizationIsolation: Boolean(config?.strictOrganizationIsolation),
   };
 }
@@ -441,34 +437,7 @@ export class AgentOSOrchestrator {
   }
 
   private resolveOrganizationContext(inputOrganizationId: unknown): string | undefined {
-    const inbound = normalizeOrganizationId(inputOrganizationId);
-    const tenantConfig = this.config.tenantRouting;
-
-    if (tenantConfig.mode === 'single_tenant') {
-      const fallback = tenantConfig.defaultOrganizationId;
-      if (tenantConfig.strictOrganizationIsolation && inbound && fallback && inbound !== fallback) {
-        throw new GMIError(
-          `organizationId '${inbound}' does not match configured single-tenant org '${fallback}'.`,
-          GMIErrorCode.VALIDATION_ERROR,
-          {
-            mode: tenantConfig.mode,
-            inboundOrganizationId: inbound,
-            configuredOrganizationId: fallback,
-          }
-        );
-      }
-      const resolved = inbound ?? fallback;
-      if (tenantConfig.strictOrganizationIsolation && !resolved) {
-        throw new GMIError(
-          'Single-tenant mode requires an organizationId or tenantRouting.defaultOrganizationId.',
-          GMIErrorCode.VALIDATION_ERROR,
-          { mode: tenantConfig.mode }
-        );
-      }
-      return resolved;
-    }
-
-    return inbound;
+    return resolveOrganizationContext(this.config.tenantRouting, inputOrganizationId);
   }
 
   // Task outcome telemetry methods delegated to this.telemetry (TaskOutcomeTelemetryManager)
@@ -476,48 +445,39 @@ export class AgentOSOrchestrator {
   // pushChunkToStream, pushErrorChunk, emitExecutionLifecycleUpdate
   // delegated to this.chunks (StreamChunkEmitter)
 
+  /** Sends workflow progress to the open streams of its conversation. */
   public async broadcastWorkflowUpdate(update: WorkflowProgressUpdate): Promise<void> {
+    const { workflowId, definitionId, conversationId, status } = update.workflow;
+    await this.broadcastToConversation(conversationId, update.workflow.createdByUserId, AgentOSResponseChunkType.WORKFLOW_UPDATE, {
+      workflow: update,
+      metadata: { workflowId, definitionId, conversationId, status },
+    });
+  }
+
+  /** Sends seat progress without ending the chat turn. */
+  public async broadcastAgencyUpdate(agency: AgentOSAgencyUpdateChunk['agency'], userId?: string): Promise<void> {
+    await this.broadcastToConversation(agency.conversationId, userId, AgentOSResponseChunkType.AGENCY_UPDATE, { agency });
+  }
+
+  /** Only the named owner can receive progress, even when several people share a chat. */
+  private async broadcastToConversation(
+    conversationId: string | undefined,
+    userId: string | undefined,
+    type: AgentOSResponseChunkType.WORKFLOW_UPDATE | AgentOSResponseChunkType.AGENCY_UPDATE,
+    data: { workflow: WorkflowProgressUpdate; metadata: Record<string, unknown> } | { agency: AgentOSAgencyUpdateChunk['agency'] }
+  ): Promise<void> {
     this.ensureInitialized();
+    if (!conversationId || !namedUser(userId)) return;
     const targets: Array<{ streamId: StreamId; context: ActiveStreamContext }> = [];
-
     for (const [streamId, context] of this.activeStreamContexts.entries()) {
-      if (
-        update.workflow.conversationId &&
-        context.conversationId !== update.workflow.conversationId
-      ) {
-        continue;
-      }
-      targets.push({ streamId, context });
-    }
-
-    if (targets.length === 0) {
-      console.debug('AgentOSOrchestrator: No active streams for workflow update', {
-        workflowId: update.workflow.workflowId,
-        conversationId: update.workflow.conversationId,
-      });
-      return;
+      if (context.conversationId === conversationId && context.userId === userId) targets.push({ streamId, context });
     }
 
     await Promise.allSettled(
       targets.map(async ({ streamId, context }) => {
-        const gmiId = context.gmi.getGMIId();
-        const metadata = {
-          workflowId: update.workflow.workflowId,
-          definitionId: update.workflow.definitionId,
-          conversationId: update.workflow.conversationId,
-          status: update.workflow.status,
-        };
-        await this.chunks.pushChunk(
-          streamId,
-          AgentOSResponseChunkType.WORKFLOW_UPDATE,
-          gmiId,
-          context.personaId,
-          false,
-          {
-            workflow: update,
-            metadata,
-          }
-        );
+        // Each stream can add its own language to the update's metadata.
+        const payload = 'metadata' in data ? { ...data, metadata: { ...data.metadata } } : data;
+        await this.chunks.pushChunk(streamId, type, context.gmi.getGMIId(), context.personaId, false, payload);
       })
     );
   }
@@ -564,10 +524,15 @@ export class AgentOSOrchestrator {
    * @public
    * @async
    * @param {AgentOSInput} input - The comprehensive input for the current turn.
+   * @param onPrepared - Starts any workflow requested with this turn after preparation succeeds.
    * @returns {Promise<StreamId>} The ID of the stream to which responses will be pushed.
    * @throws {GMIError} If critical initialization or setup fails.
    */
-  public async orchestrateTurn(input: AgentOSInput, guards: AgentOSOrchestratorGuards = {}): Promise<StreamId> {
+  public async orchestrateTurn(
+    input: AgentOSInput,
+    guards: AgentOSOrchestratorGuards = {},
+    onPrepared?: (organizationId?: string) => Promise<void>,
+  ): Promise<StreamId> {
     this.ensureInitialized();
     const agentOSStreamId = await this.dependencies.streamingManager.createStream();
     try {
@@ -600,6 +565,7 @@ export class AgentOSOrchestrator {
       guards.spendAttempt,
       guards.emitGuardrailMemory,
       guards.premiseCoordinator,
+      onPrepared,
     );
 
     const promise = rootSpan ? runWithSpanContext(rootSpan, run) : run();
@@ -860,6 +826,7 @@ export class AgentOSOrchestrator {
     spendAttempt?: number,
     emitGuardrailMemory?: boolean,
     premiseCoordinator?: PremiseTurnCoordinator,
+    onPrepared?: (organizationId?: string) => Promise<void>,
   ): Promise<void> {
     const turnStartedAt = Date.now();
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
@@ -957,6 +924,8 @@ export class AgentOSOrchestrator {
         };
       }
 
+      // Preparation registers the stream and checks the tenant and the turn plan.
+      if (onPrepared) await onPrepared(organizationIdForMemory);
       let currentToolCallIteration = 0;
       let continueProcessing = true;
       let lastGMIOutput: GMIOutput | undefined; // To store the result from handleToolResult or final processTurnStream result

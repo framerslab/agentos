@@ -34,6 +34,7 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', () => {
 
 import { AgentOS } from '../AgentOS';
 import { AgentOSResponseChunkType } from '../types/AgentOSResponse';
+import { GuardrailAction } from '../../safety/guardrails/IGuardrailService';
 import { RetrievalAugmentor } from '../../cognition/rag/RetrievalAugmentor';
 import { InMemoryVectorStore } from '../../cognition/rag/vector_stores/InMemoryVectorStore';
 import type { IEmbeddingManager } from '../../cognition/rag/IEmbeddingManager';
@@ -85,6 +86,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await runtime.shutdown().catch(() => undefined);
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 /** One turn in a session of its own, so nothing of it comes from the conversation's history. */
@@ -96,6 +98,31 @@ async function say(userId: string, sessionId: string, textInput: string): Promis
 }
 
 describe('a persona that files its turns and reads them back', () => {
+  it('keeps filed turns out of a workflow prompt and a blocked step out of the vector store', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
+    await say('alice', 'chat', 'The code word is PELICAN.');
+    const query = { topK: 50, includeTextContent: true };
+    const before = (await store.query(SOURCE, [1, 0], query)).documents;
+    expect(JSON.stringify(before)).toContain('PELICAN');
+    const definition = {
+      id: 'report', displayName: 'Report',
+      tasks: [{ id: 'note', name: 'Note', executor: { type: 'gmi', roleId: 'writer', personaId: persona.id } }],
+    };
+    const evaluateOutput = vi.fn(async () => ({ action: GuardrailAction.BLOCK, reason: 'Withheld.' }));
+    await runtime.getExtensionManager().loadPackFromFactory({
+      name: 'reports',
+      descriptors: [
+        { kind: 'workflow', id: definition.id, payload: { definition } },
+        { kind: 'guardrail', id: 'withhold', payload: { id: 'withhold', evaluateOutput } },
+      ],
+    });
+    const { workflowId } = await runtime.startWorkflow('report', { userId: 'alice', sessionId: 'chat', textInput: null });
+    await vi.waitFor(async () => expect((await runtime.getWorkflow(workflowId))?.status).toBe('errored'), { timeout: 5000, interval: 5 });
+    expect(evaluateOutput).toHaveBeenCalled();
+    expect(requests.at(-1)).not.toContain('PELICAN');
+    expect((await store.query(SOURCE, [1, 0], query)).documents).toEqual(before);
+  });
+
   it("puts a person's turns in their own later requests and in nobody else's", async () => {
     await say('alice', 'a-1', 'My locker code is PELICAN.');
     expect(await say('bob', 'b-1', 'What is the locker code?')).not.toContain('PELICAN');
