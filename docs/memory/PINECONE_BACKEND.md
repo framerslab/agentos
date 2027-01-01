@@ -9,7 +9,7 @@ The Pinecone backend stores embeddings in [Pinecone](https://www.pinecone.io/), 
 | Pinecone account | Free tier available at [pinecone.io](https://www.pinecone.io/) |
 | API key | Found in the Pinecone console under "API Keys" |
 | Index created | Create an index in the console or via the Pinecone API |
-| Node.js 22+ | Required by `@framers/agentos`; the store uses native `fetch` (no SDK dependency) |
+| Node.js 22.12+ | Required by `@framers/agentos`; the store uses native `fetch` (no SDK dependency) |
 
 ## Configuration
 

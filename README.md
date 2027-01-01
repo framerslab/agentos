@@ -22,7 +22,7 @@ npm install @framers/agentos
 
 ## Quick Start
 
-Requires Node.js 22+ (ESM) and TypeScript 5.4+ declarations (bundled). Export `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`, `GEMINI_API_KEY`, or a local `ollama` host) to run a single agent, a database-backed Generalized Mind Instance (`gmi()`), or a multi-agent `agency()` team.
+Requires Node.js 22.12+ (ESM) and TypeScript 5.4+ declarations (bundled). Export `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`, `GEMINI_API_KEY`, or a local `ollama` host) to run a single agent, a database-backed Generalized Mind Instance (`gmi()`), or a multi-agent `agency()` team.
 
 ### 1. Stateful agent or persistent GMI (`agent()` / `gmi()`)
 

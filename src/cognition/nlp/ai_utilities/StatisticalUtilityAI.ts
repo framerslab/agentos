@@ -221,6 +221,26 @@ function wordsOf(text: string): string[] {
   return text.normalize('NFC').match(WORD) ?? [];
 }
 
+/** Where a sentence ends: at a mark, and a quote or bracket that closes there, before a space. */
+const SENTENCE_END = /[.?!…]["'’”\])}⟩]?(?=\s|$)/g;
+
+/** The sentences of a text. Each ends with its line at the latest, and none inside a word: `index.ts` stays whole. */
+function sentencesOf(text: string): string[] {
+  const sentences: string[] = [];
+  for (const line of text.split(/[\r\n\u2028\u2029]/)) {
+    const first = sentences.length;
+    let from = 0;
+    for (const to of [...Array.from(line.matchAll(SENTENCE_END), (end) => end.index! + end[0].length), line.length]) {
+      const piece = line.slice(from, to).trim();
+      from = to;
+      // A mark that stands alone, as in `Wait ! ?`, belongs to the sentence before it.
+      if (sentences.length > first && /^[.?!…]$/.test(piece)) sentences[sentences.length - 1] += ` ${piece}`;
+      else if (piece) sentences.push(piece);
+    }
+  }
+  return sentences.length > 0 ? sentences : [text];
+}
+
 /** `natural`'s English stop words: `extractKeywords()` leaves them out, as `natural`'s TF-IDF does. */
 const NATURAL_STOP_WORDS: ReadonlySet<string> = new Set(Array.isArray(natural.stopwords) ? natural.stopwords : []);
 
@@ -318,7 +338,7 @@ export class StatisticalUtilityAI implements IUtilityAI {
   private config!: StatisticalUtilityAIConfig; // Make it fully required internally
   private isInitialized: boolean = false;
 
-  private tokenizers: { word: naturalModule.WordTokenizer, sentence: naturalModule.SentenceTokenizer };
+  private tokenizers: { word: naturalModule.WordTokenizer };
   private stemmers: Record<string, naturalModule.Stemmer>; // algorithm_name -> stemmer_instance
   private stopWords: Map<string, Set<string>>; // language -> Set<string>
 
@@ -365,7 +385,6 @@ export class StatisticalUtilityAI implements IUtilityAI {
     this.utilityId = utilityId || `stat-utility-${uuidv4()}`;
     this.tokenizers = {
       word: new natural.WordTokenizer(),
-      sentence: new natural.SentenceTokenizer(),
     };
     this.stemmers = this.createStemmerRegistry();
     this.stopWords = new Map<string, Set<string>>([['en', DEFAULT_ENGLISH_STOP_WORDS]]);
@@ -616,8 +635,8 @@ export class StatisticalUtilityAI implements IUtilityAI {
     const method = options?.method || 'extractive_sentence_rank'; // 'natural' does not have built-in LexRank.
 
     if (method === 'first_n_sentences') {
-      const sentences = this.tokenizers.sentence.tokenize(textToSummarize);
-      if (!sentences || sentences.length === 0) return "";
+      const sentences = sentencesOf(textToSummarize);
+      if (sentences.length === 0) return "";
       let numSentences = 3; // Default
       const desiredLength = options?.desiredLength;
       if (desiredLength === 'short') numSentences = 2;
@@ -736,15 +755,11 @@ export class StatisticalUtilityAI implements IUtilityAI {
   /**
    * Words by the class's word rule (a letter, digit or underscore, then letters, marks, digits and underscores, in any
    * script), lower-cased unless `toLowerCase: false`. A word never holds punctuation, so `removePunctuation` changes
-   * nothing. With `type: 'sentence'`, the sentences from `natural`'s sentence tokenizer, case kept unless
-   * `toLowerCase: true`.
+   * nothing. With `type: 'sentence'`, the text's sentences, case kept unless `toLowerCase: true`.
    */
   public async tokenize(text: string, options?: TokenizationOptions): Promise<string[]> {
     this.ensureInitialized();
-    if (options?.type === 'sentence') {
-      const sentences = this.tokenizers.sentence.tokenize(options.toLowerCase === true ? text.toLowerCase() : text) || [];
-      return sentences;
-    }
+    if (options?.type === 'sentence') return sentencesOf(options.toLowerCase === true ? text.toLowerCase() : text);
     return wordsOf(options?.toLowerCase === false ? text : text.toLowerCase());
   }
 
@@ -1020,7 +1035,7 @@ export class StatisticalUtilityAI implements IUtilityAI {
     // Uses Flesch-Kincaid formulas with a pattern-aware syllable counter.
     // Syllable counting handles silent-e, -es/-ed suffixes, consonant+le, and -tion/-sion.
 
-    const sentences = (this.tokenizers.sentence.tokenize(text) || [text]).filter(s => s.trim().length > 0);
+    const sentences = sentencesOf(text).filter(s => s.trim().length > 0);
     const words = (this.tokenizers.word.tokenize(text.toLowerCase()) || []).filter(w => /^[a-z']+$/.test(w) && w.length > 0); // Basic word filter
     const numSentences = Math.max(1, sentences.length);
     const numWords = Math.max(1, words.length);
