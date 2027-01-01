@@ -136,7 +136,16 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 
 #### Request time limits
 
-Set `timeoutMs` in the provider's configuration to limit each request, including the upload. Each key attempt gets the full time limit. For `synthesize()` on `openai-tts`, `elevenlabs` and `deepgram-aura` and their batch voice pipeline providers, the default is 60 seconds per request. Each chunk of a long text gets its own request. For transcription, `DeepgramBatchSTTProvider` and `OpenAIWhisperSpeechToTextProvider` allow 300 seconds plus one second per 100 kB of audio, rounded up to the next millisecond. The voice pipeline defaults to 30 seconds for `DeepgramPreRecordedBatchSTT` and 60 seconds for `OpenAIWhisperBatchSTT`.
+Set `timeoutMs` in a provider's configuration to limit each request, the upload included. Each key attempt gets the whole limit. A value that is not above 0 counts as unset.
+
+| Provider | Default limit |
+|---|---|
+| `OpenAITextToSpeechProvider`, `ElevenLabsTextToSpeechProvider`, `DeepgramTextToSpeechProvider`, `OpenAIBatchTTS`, `ElevenLabsBatchTTS`, `DeepgramAuraBatchTTS` | 60 seconds |
+| `DeepgramBatchSTTProvider`, `OpenAIWhisperSpeechToTextProvider` | 300 seconds plus one second per 100 kB of audio, rounded up to the next millisecond |
+| `DeepgramPreRecordedBatchSTT` | 30 seconds |
+| `OpenAIWhisperBatchSTT` | 60 seconds |
+
+OpenAI and ElevenLabs get a text in one request, so the whole clip has to be made and downloaded within the limit. Deepgram gets a long text in chunks, a request for each. `synthesizeDialogue()` has a limit only when you set `timeoutMs`. Node's own `fetch` gives up after 300 seconds without response headers, whatever `timeoutMs` says. `SpeechRuntime` builds its providers with the defaults. For another limit, construct the provider and register it before a call or a session asks for it.
 
 #### OpenAI speech: which provider a host gets
 
@@ -235,9 +244,9 @@ The voice factory and `SpeechRuntime` share key standing across their Deepgram p
 
 When constructing a Deepgram provider directly, pass the list as `apiKey`. Its optional `keyPool` config accepts `strategy`, or a `store` and `id` to keep the keys' standing across restarts. See [API key rotation](../KEY_ROTATION.md) for strategy precedence and rechecks.
 
-A Deepgram request takes part in its [Model Improvement Program](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program) unless it carries `mip_opt_out=true`. Deepgram keeps an opted-out request's data "only for the duration necessary to process the request". Set `mipOptOut: true` on `DeepgramTextToSpeechProvider`, `DeepgramAuraBatchTTS` or `DeepgramAuraStreamingTTS` to send the flag with every request. The option defaults to off. `SpeechRuntime` builds `DeepgramTextToSpeechProvider` with it off. To opt out, construct your own provider with the option on and pass it to `runtime.registerTtsProvider()`.
+A Deepgram request takes part in its [Model Improvement Program](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program) unless it carries `mip_opt_out=true`. Deepgram keeps an opted-out request's data "only for the duration necessary to process the request". Set `mipOptOut: true` on a Deepgram provider to send the flag with every request: `DeepgramTextToSpeechProvider`, `DeepgramAuraBatchTTS` and `DeepgramAuraStreamingTTS` for speech, `DeepgramBatchSTTProvider`, `DeepgramPreRecordedBatchSTT` and `DeepgramStreamingSTT` for transcription. The option defaults to off. `SpeechRuntime` builds `DeepgramTextToSpeechProvider` and `DeepgramBatchSTTProvider` with it off. To opt out there, construct each with the option on and pass it to `runtime.registerTtsProvider()` or `runtime.registerSttProvider()` before a call or a session asks for it.
 
-The batch and streaming voice pipeline providers also accept `providerOptions.mip_opt_out: true` for a single request or session. See [Voice pipeline](./VOICE_PIPELINE.md) for details.
+`DeepgramAuraBatchTTS`, `DeepgramAuraStreamingTTS` and `DeepgramStreamingSTT` also accept `providerOptions.mip_opt_out: true` for a single request or session. See [Voice pipeline](./VOICE_PIPELINE.md) for details.
 
 ### VAD
 

@@ -18,6 +18,7 @@ import {
   OpenAIWhisperSpeechToTextProvider,
   transcriptionForm,
 } from '../../hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { EmptyTranscriptError } from './BatchSTTFallback.js';
 
 /** Injectable fetch for tests; defaults to the global. */
@@ -65,11 +66,10 @@ export class OpenAIWhisperBatchSTT implements IBatchSTT {
   constructor(config: OpenAIWhisperBatchSTTConfig) {
     this.hearing = new OpenAIWhisperSpeechToTextProvider({
       apiKey: config.apiKey,
-      keyPool: new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool),
       endpoint: config.baseUrl ?? DEFAULT_BASE_URL,
-      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs: timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS),
       fetchImpl: config.fetchImpl as typeof fetch,
-    });
+    }, new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool));
     this.model = config.model ?? DEFAULT_MODEL;
     this.language = config.language ?? 'en';
   }

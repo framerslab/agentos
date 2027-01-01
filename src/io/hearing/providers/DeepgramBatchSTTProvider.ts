@@ -7,6 +7,7 @@ import type {
 } from '../../speech/types.js';
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import { createDeepgramKeyPool, fetchWithDeepgramKey } from '../../voice-pipeline/providers/deepgramKeyPool.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { transcriptionLimitMs } from '../transcriptionLimit.js';
 
 /**
@@ -259,9 +260,10 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
     mimeType: string;
     formatError: (status: number, body: string) => string;
   }): Promise<DeepgramListenAnswer> {
-    const baseUrl = this.config.baseUrl ?? 'https://api.deepgram.com/v1/listen';
+    // A host's endpoint can have a query of its own, and a fragment never reaches the server.
+    const endpoint = (this.config.baseUrl ?? 'https://api.deepgram.com/v1/listen').split('#', 1)[0];
     const params = typeof request.query === 'string' ? request.query : new URLSearchParams(request.query);
-    const url = `${baseUrl}?${params}`;
+    const url = `${endpoint}${endpoint.includes('?') ? '&' : '?'}${params}`;
     const response = await fetchWithDeepgramKey(
       this.keyPool,
       (key) => this.fetchImpl(url, {
@@ -271,7 +273,7 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
           'Content-Type': request.mimeType,
         },
         body: audio as unknown as BodyInit,
-        signal: AbortSignal.timeout(Math.ceil(this.config.timeoutMs ?? transcriptionLimitMs(audio.byteLength))),
+        signal: AbortSignal.timeout(timeLimitMs(this.config.timeoutMs, transcriptionLimitMs(audio.byteLength))),
       }),
       request.formatError,
     );

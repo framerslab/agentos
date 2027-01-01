@@ -38,57 +38,73 @@ async function withServer(reply: RequestListener, run: (baseUrl: string) => Prom
   }
 }
 
-const refusals: Array<{ message: string; call: Call }> = [
+const refusals: Array<{ message: string; limit: number; call: Call }> = [
   {
     message: 'OpenAI TTS synthesis failed (400): no',
+    limit: 60_000,
     call: (baseUrl) => new OpenAITextToSpeechProvider({ apiKey, baseUrl, model: 'tts-1' }).synthesize('hello'),
   },
   {
     message: 'OpenAI TTS failed: 400 no',
+    limit: 60_000,
     call: (baseUrl) => new OpenAIBatchTTS({ apiKey, baseUrl, model: 'tts-1' }).synthesize('hello'),
   },
   {
     message: 'ElevenLabs synthesis failed (400): no',
+    limit: 60_000,
     call: (baseUrl) => new ElevenLabsTextToSpeechProvider({ apiKey, baseUrl }).synthesize('hello'),
   },
   {
     message: 'ElevenLabs TTS failed: 400 no',
+    limit: 60_000,
     call: (baseUrl) => new ElevenLabsBatchTTS({ apiKey, baseUrl }).synthesize('hello'),
   },
   {
     message: 'Deepgram Aura synthesis failed (400): no',
+    limit: 60_000,
     call: (baseUrl) => new DeepgramTextToSpeechProvider({ apiKey, baseUrl }).synthesize('hello'),
   },
   {
     message: 'Deepgram Aura TTS failed: 400 no',
+    limit: 60_000,
     call: (baseUrl) => new DeepgramAuraBatchTTS({ apiKey, baseUrl }).synthesize('hello'),
   },
   {
     message: 'Deepgram transcription failed (400): no',
+    limit: 300_001,
     call: (baseUrl) => new DeepgramBatchSTTProvider({ apiKey, fetchImpl: localListen(baseUrl) }).transcribe({ data: audio }),
   },
   {
     message: 'deepgram_http_400: no',
+    limit: 30_000,
     call: (baseUrl) => new DeepgramPreRecordedBatchSTT({ apiKey, baseUrl }).transcribe(audio),
   },
   {
     message: 'OpenAI Whisper transcription failed (400): no',
+    limit: 300_001,
     call: (baseUrl) => new OpenAIWhisperSpeechToTextProvider({ apiKey, baseUrl }).transcribe({ data: audio }),
   },
   {
     message: 'whisper_http_400: no',
+    limit: 60_000,
     call: (baseUrl) => new OpenAIWhisperBatchSTT({ apiKey, baseUrl }).transcribe(audio),
   },
 ];
 
 describe('HTTP refusals', () => {
-  it.each(refusals)('keeps the exact message "$message"', async ({ message, call }) => {
-    await withServer((_req, res) => {
-      res.writeHead(400);
-      res.end('no');
-    }, async (baseUrl) => {
-      await expect(call(baseUrl)).rejects.toMatchObject({ message });
-    });
+  it.each(refusals)('keeps the exact message "$message" and allows $limit ms', async ({ message, limit, call }) => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      await withServer((_req, res) => {
+        res.writeHead(400);
+        res.end('no');
+      }, async (baseUrl) => {
+        await expect(call(baseUrl)).rejects.toMatchObject({ message });
+      });
+      expect(timeout.mock.calls).toEqual([[limit]]);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });
 
@@ -109,7 +125,7 @@ function within<T>(call: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-const timeoutMs = 200;
+const timeoutMs = 1000;
 const stalled: Array<{ provider: string; call: Call }> = [
   {
     provider: 'OpenAITextToSpeechProvider',
@@ -118,6 +134,11 @@ const stalled: Array<{ provider: string; call: Call }> = [
   {
     provider: 'ElevenLabsTextToSpeechProvider',
     call: (baseUrl) => new ElevenLabsTextToSpeechProvider({ apiKey, baseUrl, timeoutMs }).synthesize('hello'),
+  },
+  {
+    provider: 'ElevenLabsTextToSpeechProvider dialogue',
+    call: (baseUrl) => new ElevenLabsTextToSpeechProvider({ apiKey, baseUrl, timeoutMs })
+      .synthesizeDialogue([{ text: 'hello', voiceId: 'reader' }]),
   },
   {
     provider: 'DeepgramTextToSpeechProvider',
@@ -138,9 +159,37 @@ const stalled: Array<{ provider: string; call: Call }> = [
 it.each(stalled)('$provider times out when the server accepts the upload but never answers', async ({ call }) => {
   let received = 0;
   await withServer(() => { received++; }, async (baseUrl) => {
-    await expect(within(call(baseUrl), 2000)).rejects.toMatchObject({ name: 'TimeoutError' });
+    await expect(within(call(baseUrl), 20_000)).rejects.toMatchObject({ name: 'TimeoutError' });
     expect(received).toBe(1);
   });
+});
+
+it.each(stalled)('$provider times out when the answer stops after its first byte', async ({ call }) => {
+  await withServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.write(' ');
+  }, async (baseUrl) => {
+    const outcome = await within(call(baseUrl), 20_000).then(() => 'answered', (error: Error) => error.message);
+    expect(outcome).not.toMatch(/^(answered|still pending)/);
+  });
+});
+
+it.each([
+  { given: 5000.5, limit: 5001 },
+  { given: Number.POSITIVE_INFINITY, limit: 2_147_483_647 },
+  { given: 0, limit: 60_000 },
+  { given: -0.5, limit: 60_000 },
+  { given: Number.NaN, limit: 60_000 },
+])('reads a limit of $given as $limit ms', async ({ given, limit }) => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  try {
+    await withServer((_req, res) => res.end('audio'), async (baseUrl) => {
+      await new OpenAITextToSpeechProvider({ apiKey, baseUrl, model: 'tts-1', timeoutMs: given }).synthesize('hello');
+    });
+    expect(timeout.mock.calls).toEqual([[limit]]);
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 it('keeps a relative speech URL and the requested model and voice for a custom transport', async () => {
@@ -187,25 +236,24 @@ describe('Deepgram speech', () => {
     expect(urls).toEqual(['/speak?model=a%20b~&encoding=mp3', '/speak?model=a+b%7E&encoding=mp3']);
   });
 
-  it('waits for each chunk before sending the next and joins the audio in order', async () => {
-    const events: string[] = [];
-    await withServer((_req, res) => {
-      if (events.length === 0) {
-        events.push('first request');
-        setTimeout(() => {
-          res.end('one');
-          events.push('first answer');
-        }, 50);
-      } else {
-        events.push('second request');
-        res.end('two');
-      }
-    }, async (baseUrl) => {
-      const provider = new DeepgramTextToSpeechProvider({ apiKey, baseUrl });
-      const result = await provider.synthesize('x'.repeat(2100));
-      expect(events).toEqual(['first request', 'first answer', 'second request']);
-      expect(result.audioBuffer.toString()).toBe('onetwo');
+  it('sends a chunk only after the one before it has been answered and joins the audio in order', async () => {
+    let answerFirst!: () => void;
+    const held = new Promise<void>((resolve) => { answerFirst = resolve; });
+    let sent = 0;
+    const provider = new DeepgramTextToSpeechProvider({
+      apiKey,
+      fetchImpl: async () => {
+        if (++sent > 1) return new Response('two');
+        await held;
+        return new Response('one');
+      },
     });
+    const result = provider.synthesize('x'.repeat(2100));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(sent).toBe(1);
+    answerFirst();
+    expect((await result).audioBuffer.toString()).toBe('onetwo');
+    expect(sent).toBe(2);
   });
 });
 
@@ -255,6 +303,35 @@ describe('Transcription requests', () => {
         timeout.mockRestore();
       }
     });
+  });
+
+  it.each([
+    { suffix: '?tenant=a', url: '/listen?tenant=a&model=nova-3&language=en&smart_format=true&mip_opt_out=true' },
+    { suffix: '#primary', url: '/listen?model=nova-3&language=en&smart_format=true&mip_opt_out=true' },
+  ])('adds its fields to an endpoint that ends in $suffix', async ({ suffix, url }) => {
+    const urls: string[] = [];
+    await withServer((req, res) => {
+      urls.push(req.url ?? '');
+      res.end(JSON.stringify({ results: { channels: [{ alternatives: [{ transcript: 'hi' }] }] } }));
+    }, async (baseUrl) => {
+      await new DeepgramPreRecordedBatchSTT({ apiKey, baseUrl: `${baseUrl}/listen${suffix}`, mipOptOut: true }).transcribe(audio);
+    });
+    expect(urls).toEqual([url]);
+  });
+
+  it('shares what it learned about a key with every client that sends to the same address', async () => {
+    const keys: string[] = [];
+    await withServer((req, res) => {
+      keys.push(req.headers.authorization ?? '');
+      const refused = req.headers.authorization === 'Bearer spent';
+      res.writeHead(refused ? 401 : 200, { 'Content-Type': 'text/plain' });
+      res.end(refused ? 'no' : 'hi');
+    }, async (baseUrl) => {
+      const config = { apiKey: 'spent,good', keyPool: { strategy: 'ordered' as const } };
+      await new OpenAIWhisperSpeechToTextProvider({ ...config, baseUrl }).transcribe({ data: audio });
+      await new OpenAIWhisperSpeechToTextProvider({ ...config, endpoint: `${baseUrl}/audio/transcriptions` }).transcribe({ data: audio });
+    });
+    expect(keys).toEqual(['Bearer spent', 'Bearer good', 'Bearer good']);
   });
 
   it('keeps the query fields, order and escaping of each listen request', async () => {

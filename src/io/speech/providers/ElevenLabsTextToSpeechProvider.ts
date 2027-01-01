@@ -6,6 +6,7 @@ import type {
 } from '../types.js';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { ElevenLabsBatchTTS } from '../../voice-pipeline/providers/ElevenLabsBatchTTS.js';
 
 /**
@@ -22,7 +23,10 @@ export interface ElevenLabsTextToSpeechProviderConfig {
   apiKey: string;
   /** Pool strategy options. When omitted, the pool reads the process environment. */
   keyPool?: Pick<ApiKeyPoolConfig, 'strategy'>;
-  /** Time in milliseconds for each key attempt in `synthesize()`, including the upload. @default 60000 */
+  /**
+   * Time in milliseconds for each key attempt, including the upload. `synthesize()` has 60 seconds when it is
+   * unset, and `synthesizeDialogue()` no limit.
+   */
   timeoutMs?: number;
 
   /**
@@ -444,6 +448,8 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
       ...(seed === undefined ? {} : { seed }),
     });
 
+    // A dialogue can take longer than one text, so it has a limit only when the host sets one.
+    const timeoutMs = this.config.timeoutMs !== undefined && this.config.timeoutMs > 0 ? this.config.timeoutMs : undefined;
     const response = await this.fetchWithKeyFailover('dialogue', (key) =>
       this.fetchImpl(url, {
         method: 'POST',
@@ -453,6 +459,7 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
           Accept: 'application/json',
         },
         body: requestBody,
+        ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeLimitMs(timeoutMs, timeoutMs)) }),
       })
     );
 

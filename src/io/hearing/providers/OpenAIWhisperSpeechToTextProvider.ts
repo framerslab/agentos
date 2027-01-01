@@ -6,7 +6,8 @@ import type {
   SpeechTranscriptionResult,
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
-import { openAIEndpointKeyPool, OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { transcriptionLimitMs } from '../transcriptionLimit.js';
 
 /**
@@ -21,8 +22,8 @@ export interface OpenAIWhisperSpeechToTextProviderConfig {
    * A single key or a comma-separated list.
    */
   apiKey: string;
-  /** Selection strategy for a comma-separated key list, or an existing pool to use directly. */
-  keyPool?: OpenAIKeyPoolOptions | OpenAIKeyPool;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
   /** Milliseconds per key attempt, including upload. Defaults to 300 seconds plus one second per 100 kB. */
   timeoutMs?: number;
 
@@ -116,7 +117,7 @@ export function transcriptionForm(
   fields: { model: string; responseFormat: string; language?: string; prompt?: string; temperature?: number },
 ): FormData {
   const form = new FormData();
-  form.append('file', new Blob([Uint8Array.from(file.data)], { type: file.mimeType }), file.fileName);
+  form.append('file', new Blob([file.data as unknown as BlobPart], { type: file.mimeType }), file.fileName);
   form.append('model', fields.model);
   form.append('response_format', fields.responseFormat);
   if (fields.language !== undefined) {
@@ -274,6 +275,8 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
   /** Fetch implementation — injected for testability, defaults to global fetch. */
   private readonly fetchImpl: typeof fetch;
   private readonly keyPool: OpenAIKeyPool;
+  /** Where every request goes. */
+  private readonly url: string;
 
   /**
    * Creates a new OpenAIWhisperSpeechToTextProvider.
@@ -289,18 +292,16 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
    * });
    * ```
    */
-  constructor(private readonly config: OpenAIWhisperSpeechToTextProviderConfig) {
+  constructor(
+    private readonly config: OpenAIWhisperSpeechToTextProviderConfig,
+    /** @internal The pool of a caller that keeps its own. */
+    keyPool?: OpenAIKeyPool,
+  ) {
     this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
     // Shared by instances on the same keys and endpoint: analyzeVideo() builds a provider for each
     // call, and a key refused on one call is not sent first again on the next.
-    this.keyPool = config.keyPool instanceof OpenAIKeyPool
-      ? config.keyPool
-      : openAIEndpointKeyPool(
-          config.apiKey,
-          this.id,
-          config.endpoint ?? config.baseUrl ?? 'https://api.openai.com/v1',
-          config.keyPool
-        );
+    this.url = config.endpoint ?? `${config.baseUrl ?? 'https://api.openai.com/v1'}/audio/transcriptions`;
+    this.keyPool = keyPool ?? openAIEndpointKeyPool(config.apiKey, this.id, this.url, config.keyPool);
   }
 
   /**
@@ -326,14 +327,13 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
     audioBytes: number,
     formatError: (status: number, body: string) => string,
   ): Promise<Response> {
-    const url = this.config.endpoint ?? `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/transcriptions`;
     const { response, readErrorText } = await this.keyPool.fetch((key) =>
-      this.fetchImpl(url, {
+      this.fetchImpl(this.url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}` },
         // FormData supplies the multipart boundary.
         body: form,
-        signal: AbortSignal.timeout(Math.ceil(this.config.timeoutMs ?? transcriptionLimitMs(audioBytes))),
+        signal: AbortSignal.timeout(timeLimitMs(this.config.timeoutMs, transcriptionLimitMs(audioBytes))),
       })
     );
 

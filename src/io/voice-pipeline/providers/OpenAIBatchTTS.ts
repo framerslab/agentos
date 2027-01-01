@@ -14,6 +14,7 @@
  * here, and with no model it is sent `tts-1`, the name such a server takes.
  */
 
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
 import { assertSpeechAvailable } from '../../speech/retirements.js';
 import { isCustomBaseUrl } from '../../../core/llm/providers/provider-api-roots.js';
@@ -139,7 +140,7 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
     this.model = config.model || (this.hostServer ? 'tts-1' : undefined);
     this.now = config.now ?? (() => Date.now());
     this.baseUrl = baseUrl ?? 'https://api.openai.com/v1';
-    this.timeoutMs = Math.ceil(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.fetchImpl = config.fetchImpl;
     this.providerId = config.providerId ?? (this.model ? `openai-${this.model}` : 'openai-tts');
     this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);

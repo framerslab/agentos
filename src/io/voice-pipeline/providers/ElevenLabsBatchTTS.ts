@@ -5,6 +5,7 @@
  * for one-shot narration synthesis with voice settings control.
  */
 
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
@@ -160,7 +161,7 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
     this.model = config.model ?? 'eleven_multilingual_v2';
     this.outputFormat = config.outputFormat;
     this.baseUrl = config.baseUrl ?? 'https://api.elevenlabs.io/v1';
-    this.timeoutMs = Math.ceil(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.priority = config.priority ?? 80;
     this.fetchImpl = config.fetchImpl;
     this.onKeyFailover = config.onKeyFailover;

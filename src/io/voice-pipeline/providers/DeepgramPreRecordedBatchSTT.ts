@@ -15,6 +15,7 @@
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import { DeepgramBatchSTTProvider } from '../../hearing/providers/DeepgramBatchSTTProvider.js';
 import type { IBatchSTT, BatchSTTConfig, BatchSTTResult } from '../types.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { EmptyTranscriptError } from './BatchSTTFallback.js';
 
 /** Injectable fetch for tests; defaults to the global. */
@@ -65,7 +66,7 @@ export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
       apiKey: config.apiKey,
       keyPool: config.keyPool,
       baseUrl: config.baseUrl,
-      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs: timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS),
       fetchImpl: config.fetchImpl as typeof fetch,
     });
     this.model = config.model ?? 'nova-3';

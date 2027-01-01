@@ -13,6 +13,7 @@
  * per-request `AbortSignal.timeout`, and an injectable health probe.
  */
 
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
@@ -152,7 +153,7 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.voice = config.voice ?? DEFAULT_VOICE;
     this.baseUrl = config.baseUrl ?? BASE_URL;
-    this.timeoutMs = Math.ceil(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.mipOptOut = config.mipOptOut === true;
     this.optOut = config.optOut === true;
     this.accountFailoverOnly = config.accountFailoverOnly === true;
