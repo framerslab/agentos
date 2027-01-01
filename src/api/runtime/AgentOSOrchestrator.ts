@@ -45,6 +45,7 @@ import { conversationFor, namedUser } from '../../core/conversation/conversation
 // IToolOrchestrator — referenced via AgentOSOrchestratorDependencies
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
+import { optionalTimeLimitMs } from '../../core/utils/timeLimit.js';
 import type { SpendOutcome } from '../../safety/runtime/SpendMeter';
 import { type StreamId } from '../../core/streaming/StreamingManager';
 import { normalizeUsage, snapshotPersonaDetails } from '../../orchestration/turn-planner/helpers';
@@ -862,13 +863,14 @@ export class AgentOSOrchestrator {
 
     try {
       const timeoutMs = this.config.defaultAgentTurnTimeoutMs;
+      const delay = optionalTimeLimitMs(timeoutMs);
       let turnSignal = input.options?.abortSignal;
-      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      if (delay !== undefined) {
         const expiry = new AbortController();
         turnSignal = turnSignal ? AbortSignal.any([turnSignal, expiry.signal]) : expiry.signal;
         turnTimer = setTimeout(() => {
           expiry.abort(new GMIError(`The turn did not finish within ${timeoutMs} ms.`, GMIErrorCode.TIMEOUT, { timeoutMs }));
-        }, timeoutMs);
+        }, delay);
       }
 
       // --- Pre-LLM pipeline (phases 1-12) delegated to TurnExecutionPipeline ---

@@ -10,3 +10,11 @@ export function timeLimitMs(value: number | undefined, fallback: number): number
   const limit = value !== undefined && value > 0 ? value : fallback;
   return Math.min(Math.ceil(limit), MAX_TIMER_MS);
 }
+
+/**
+ * The delay of a timer for a limit a host may leave out, or undefined for no timer: unset, not above 0, or `Infinity`.
+ * @internal
+ */
+export function optionalTimeLimitMs(value: number | undefined): number | undefined {
+  return value !== undefined && value > 0 && value !== Infinity ? timeLimitMs(value, 0) : undefined;
+}

@@ -144,6 +144,19 @@ it('allows a 31-second call with no configured timeout', async () => {
   }
 });
 
+it('lets a call run under a limit longer than a timer can hold', async () => {
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize({ defaultToolCallTimeoutMs: 3_000_000_000 }, createPermissionManager(), new ToolExecutor(), [
+    buildEchoTool({
+      execute: async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 20));
+        return { success: true, output: { echoed: 'hello' } };
+      },
+    }),
+  ]);
+  expect(await orchestrator.processToolCall(makeRequest())).toMatchObject({ isError: false, output: { echoed: 'hello' } });
+});
+
 describe('ToolOrchestrator', () => {
   let orchestrator: ToolOrchestrator;
   let permissionManager: IToolPermissionManager;

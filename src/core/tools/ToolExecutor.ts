@@ -19,6 +19,7 @@ import { createCurrentDateTimeTool } from './builtins/currentDateTime.js';
 import { ToolCallRequest, UserContext } from '../../cognition/substrate/IGMI';
 import type { IAuthService, ISubscriptionService } from '../types/auth';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../utils/errors.js';
+import { optionalTimeLimitMs } from '../utils/timeLimit.js';
 import { ExtensionRegistry, EXTENSION_KIND_TOOL, ToolDescriptor } from '../../extensions';
 import type { CallerTurnContext } from '../../api/runtime/agencyLaunch/types.js';
 import { listedErrorFields } from '../logging/events.js';
@@ -420,8 +421,9 @@ export class ToolExecutor {
       if (logToolCalls) console.log(`${logContext}: Executing tool '${tool.name}' (ID: '${tool.id}') with validated arguments:`, parsedArgs);
       startTime = Date.now();
       const timeoutMs = tool.executionTimeoutMs ?? requestDetails.timeoutMs;
+      const delay = optionalTimeLimitMs(timeoutMs);
       let result: ToolExecutionResult;
-      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      if (delay !== undefined) {
         const expiry = new AbortController();
         executionContext.signal = signal ? AbortSignal.any([signal, expiry.signal]) : expiry.signal;
         const timeout = new Promise<ToolExecutionResult>(resolve => {
@@ -433,7 +435,7 @@ export class ToolExecutor {
               details: { toolName, code: GMIErrorCode.TIMEOUT, timeoutMs },
             });
             expiry.abort();
-          }, timeoutMs);
+          }, delay);
         });
         result = await Promise.race([tool.execute(parsedArgs, executionContext), timeout]);
       } else {
