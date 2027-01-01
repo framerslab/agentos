@@ -49,11 +49,16 @@ import { openWikiStore, type WikiStoreLease } from '../../../../api/runtime/wiki
 import { resetLoggerFactory, setLogger } from '../../../../core/logging/loggerFactory.js';
 import { InMemoryLearningStore } from '../../../learning/store/InMemoryLearningStore.js';
 import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
+import { SqlHnswIndexStorage } from '../../../rag/vector-search/SqlHnswIndexStorage.js';
 import { Memory } from '../../io/facade/Memory.js';
-import { forgetUserMemory } from '../../io/forgetUserMemory.js';
+import { forgetUserMemory, reapplyTombstones, type ForgetUserMemoryOptions } from '../../io/forgetUserMemory.js';
+import { sweepRetention } from '../../io/retentionSweep.js';
+import { correctSubjectMemory } from '../../io/userMemoryExport.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
+import { UserWikiStore } from '../../../substrate/memory/wiki/UserWikiStore.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
+import { deleteTraceRows } from '../../retrieval/store/tracePersistence.js';
 import {
   ADMITTED_WIKI_BACKENDS,
   admitWikiBackend,
@@ -152,9 +157,10 @@ function shaped(kind: string, capabilities: string[] = ['transactions', 'persist
 const refusals = () => events.filter(({ event }) => event === 'memory.wiki_refused');
 
 /** The facade a deletion runs on: the lease's wiki Brain over the case's own connection, with a tombstone copy. */
-async function facadeOn(leased: WikiStoreLease): Promise<Memory> {
+async function facadeOn(leased: WikiStoreLease, persistHnswInAdapter = false): Promise<Memory> {
   const { adapter: copy } = await sqlite('copy.sqlite');
   const memory = await Memory.fromBrain(leased.wikiBrain, {
+    persistHnswInAdapter,
     graph: false,
     selfImprove: false,
     decay: false,
@@ -631,6 +637,241 @@ describe('the write barrier of a SQLite store', () => {
     expect(typeof barrier.exclusive).toBe('function');
     expect(refusals()).toHaveLength(0);
   });
+});
+
+function wikiFor(memory: Memory) {
+  const storeFor = (scopeId: string) => new UserWikiStore({ scopeId, pages: memory, chunk: (text) => [{ text }] });
+  const bob = storeFor(bobKey);
+  return { storeFor: (scopeId: string) => scopeId === bobKey ? bob : storeFor(scopeId) };
+}
+
+describe('a page listing a trace under another key', () => {
+  async function sharedSource() {
+    const { adapter } = await sqlite();
+    const leased = await lease(adapter);
+    const memory = await facadeOn(leased);
+    const wiki = wikiFor(memory);
+    const hers = await memory.remember('Lark', { scope: 'conversation', scopeId: aliceKey });
+    const his = await memory.remember('Wren', { scope: 'conversation', scopeId: bobKey });
+    const store = wiki.storeFor(bobKey);
+    const page: WikiPage = {
+      id: 'entities/birds', type: 'entity', summary: '', updated: '', links: [],
+      sources: [hers.id, his.id], body: 'Lark and wren',
+    };
+    await store.writePage(page);
+    await store.writePage({ ...page, id: 'entities/wren', sources: [his.id], body: 'Wren' });
+    return { memory, wiki, wikiBrain: leased.wikiBrain, hers, his, store };
+  }
+
+  it('deletes the citing page and names only the other source for the next compile', async () => {
+    const { memory, wiki, wikiBrain, his, store } = await sharedSource();
+    const report = await forgetUserMemory({ memory, wiki, subject: ALICE, agentId: AGENT });
+    expect(report.complete).toBe(true);
+    expect(report.pages).toEqual({ deleted: 1, failed: [] });
+    expect((await store.listPages()).map((page) => page.id)).toEqual(['entities/wren']);
+    expect(await memory.tracesStoredBefore('conversation', bobKey, Number.MAX_SAFE_INTEGER)).toEqual([his.id]);
+    const rows = await wikiBrain.all<{ rebuild_sources: string }>(
+      `SELECT rebuild_sources FROM ${wikiBrain.tables.memory_scopes} WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
+      [wikiBrain.brainId, 'conversation', bobKey],
+    );
+    expect(rows.map((row) => JSON.parse(row.rebuild_sources))).toEqual([[his.id]]);
+  });
+
+  it('deletes a page that lists what the person said in a session of somebody else', async () => {
+    const { adapter } = await sqlite();
+    const memory = await facadeOn(await lease(adapter));
+    const wiki = wikiFor(memory);
+    const session = conversationScopeKey(AGENT, { kind: 'session', id: 's-1' });
+    const said = await memory.remember('Lark', { scope: 'conversation', scopeId: session, metadata: { turnUserId: ALICE.id } });
+    const store = wiki.storeFor(bobKey);
+    await store.writePage({ id: 'entities/birds', type: 'entity', summary: '', updated: '', links: [], sources: [said.id], body: 'Lark' });
+
+    const report = await forgetUserMemory({ memory, wiki, subject: ALICE, agentId: AGENT });
+    expect(report).toMatchObject({ complete: true, pages: { deleted: 1, failed: [] } });
+    expect(await store.listPages()).toEqual([]);
+  });
+
+  it('keeps a page that was written again without the trace before its delete', async () => {
+    const { memory, wiki, his, store } = await sharedSource();
+    const lookup = memory.pagesCitingTraces.bind(memory);
+    vi.spyOn(memory, 'pagesCitingTraces').mockImplementationOnce(async (ids) => {
+      const found = await lookup(ids);
+      await store.writePage({ id: 'entities/birds', type: 'entity', summary: '', updated: '', links: [], sources: [his.id], body: 'Wren alone' });
+      return found;
+    });
+    const report = await forgetUserMemory({ memory, wiki, subject: ALICE, agentId: AGENT });
+    expect(report).toMatchObject({ complete: true, pages: { deleted: 0, failed: [] } });
+    expect((await store.readPage('entities/birds'))?.body.trim()).toBe('Wren alone');
+  });
+
+  it('names the sources a page lists when it is deleted, one added since the lookup included', async () => {
+    const { memory, wiki, wikiBrain, hers, his, store } = await sharedSource();
+    const added = await memory.remember('Heron', { scope: 'conversation', scopeId: bobKey });
+    const lookup = memory.pagesCitingTraces.bind(memory);
+    vi.spyOn(memory, 'pagesCitingTraces').mockImplementationOnce(async (ids) => {
+      const found = await lookup(ids);
+      await store.writePage({
+        id: 'entities/birds', type: 'entity', summary: '', updated: '', links: [], sources: [hers.id, his.id, added.id], body: 'Lark, wren and heron',
+      });
+      return found;
+    });
+    await forgetUserMemory({ memory, wiki, subject: ALICE, agentId: AGENT });
+    expect((await store.listPages()).map((page) => page.id)).toEqual(['entities/wren']);
+    const row = await wikiBrain.get<{ rebuild_sources: string }>(
+      `SELECT rebuild_sources FROM ${wikiBrain.tables.memory_scopes} WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
+      [wikiBrain.brainId, 'conversation', bobKey],
+    );
+    expect((JSON.parse(row!.rebuild_sources) as string[]).sort()).toEqual([his.id, added.id].sort());
+  });
+
+  it('finds the same pages for a long list of traces as for a short one', async () => {
+    const { memory, hers } = await sharedSource();
+    const short = await memory.pagesCitingTraces([hers.id]);
+    expect(short.map((page) => page.pageId)).toEqual(['entities/birds']);
+    const long = await memory.pagesCitingTraces([...Array.from({ length: 300 }, (_, i) => `trace-${i}`), hers.id]);
+    expect(long).toEqual(short);
+  });
+
+  it('finds a page again by a source it was given before the delete that failed', async () => {
+    const { memory, wiki, store } = await sharedSource();
+    const other = await memory.remember('Kestrel', { scope: 'conversation', scopeId: aliceKey });
+    const lookup = memory.pagesCitingTraces.bind(memory);
+    vi.spyOn(memory, 'pagesCitingTraces').mockImplementationOnce(async (ids) => {
+      const found = await lookup(ids);
+      await store.writePage({ id: 'entities/birds', type: 'entity', summary: '', updated: '', links: [], sources: [other.id], body: 'Kestrel' });
+      return found;
+    });
+    vi.spyOn(store, 'deletePage').mockRejectedValueOnce(new Error('page busy'));
+    const report = await forgetUserMemory({ memory, wiki, subject: ALICE, agentId: AGENT });
+    expect(report.pages.failed.map((page) => page.id)).toEqual(['entities/birds']);
+    expect(await memory.storedTracesAmong([other.id])).toEqual([]);
+    expect(await store.readPage('entities/birds')).not.toBeNull();
+
+    await reapplyTombstones({ memory, wiki, agentId: AGENT });
+    expect((await store.listPages()).map((page) => page.id)).toEqual(['entities/wren']);
+  });
+
+  it("takes the document a learner's trace was filed from when the trace is deleted again", async () => {
+    const { adapter } = await sqlite();
+    const leased = await lease(adapter);
+    const memory = await facadeOn(leased);
+    const { brainId, tables } = leased.wikiBrain;
+    const trace = await memory.remember('Lark', { scope: 'user', scopeId: 'alice' });
+    await leased.wikiBrain.run(
+      `INSERT INTO ${tables.documents} (brain_id, id, path, format, content_hash, chunk_count, ingested_at) VALUES (?, 'doc', 'birds.md', 'md', 'h', 1, 1)`,
+      [brainId],
+    );
+    await leased.wikiBrain.run(
+      `INSERT INTO ${tables.document_chunks} (brain_id, id, document_id, trace_id, content, chunk_index) VALUES (?, 'chunk', 'doc', ?, 'Lark', 0)`,
+      [brainId, trace.id],
+    );
+    await memory.forgotten!.markTracesDeleted([trace.id]);
+
+    await reapplyTombstones({ memory, wiki: wikiFor(memory), agentId: AGENT });
+    expect(await memory.storedTracesAmong([trace.id])).toEqual([]);
+    expect(await leased.wikiBrain.all(`SELECT id FROM ${tables.document_chunks} WHERE brain_id = ?`, [brainId])).toEqual([]);
+  });
+
+  it('leaves the rows of a forgotten person to their own deletion, which also takes the documents they name', async () => {
+    const { adapter } = await sqlite();
+    const memory = await facadeOn(await lease(adapter));
+    const wiki = wikiFor(memory);
+    const hers = await memory.remember('Lark', { scope: 'conversation', scopeId: aliceKey });
+    await memory.forgotten!.markForgotten(ALICE);
+    await memory.forgotten!.markTracesDeleted([hers.id]);
+    vi.spyOn(memory, 'deleteTraces').mockRejectedValueOnce(new Error('document busy'));
+
+    const [first] = await reapplyTombstones({ memory, wiki, agentId: AGENT });
+    expect(first.complete).toBe(false);
+    expect(await memory.storedTracesAmong([hers.id])).toHaveLength(1);
+    const [second] = await reapplyTombstones({ memory, wiki, agentId: AGENT });
+    expect(second.complete).toBe(true);
+    expect(await memory.storedTracesAmong([hers.id])).toHaveLength(0);
+  });
+
+  for (const { failure, by, again } of [
+    { failure: 'delete', by: 'a re-application', again: (on: Pick<ForgetUserMemoryOptions, 'memory' | 'wiki'>) => reapplyTombstones({ ...on, agentId: AGENT }) },
+    { failure: 'lookup', by: 'a re-application', again: (on: Pick<ForgetUserMemoryOptions, 'memory' | 'wiki'>) => reapplyTombstones({ ...on, agentId: AGENT }) },
+    { failure: 'delete', by: 'the same deletion made again', again: (on: Pick<ForgetUserMemoryOptions, 'memory' | 'wiki'>) => forgetUserMemory({ ...on, subject: ALICE, agentId: AGENT }) },
+  ]) {
+    it(`a failed page ${failure} is finished by ${by}, though the trace is gone`, async () => {
+      const { memory, wiki, hers, his, store } = await sharedSource();
+      if (failure === 'delete') vi.spyOn(store, 'deletePage').mockRejectedValueOnce(new Error('page busy'));
+      else vi.spyOn(memory, 'pagesCitingTraces').mockRejectedValueOnce(new Error('page busy'));
+      const mind = {
+        deleteKey: (key: string) => memory.deleteScope('conversation', key),
+        deleteTraces: (ids: readonly string[]) => memory.deleteTraces(ids),
+      };
+      const report = await forgetUserMemory({
+        memory, wiki, subject: ALICE, agentId: AGENT, ...(failure === 'lookup' ? { mind } : {}),
+      });
+      expect(report.complete).toBe(false);
+      expect(report.pages.failed).toEqual([{ id: failure === 'delete' ? 'entities/birds' : '(all pages)', reason: 'page busy' }]);
+      expect(await memory.storedTracesAmong([hers.id])).toHaveLength(0);
+      expect(await memory.forgotten!.deletedTraceIds()).toEqual([hers.id]);
+      expect(await store.readPage('entities/birds')).not.toBeNull();
+
+      await again({ memory, wiki });
+      expect((await store.listPages()).map((page) => page.id)).toEqual(['entities/wren']);
+      expect(await memory.tracesStoredBefore('conversation', bobKey, Number.MAX_SAFE_INTEGER)).toEqual([his.id]);
+    });
+  }
+});
+
+describe('a store delete that fails after the mind ran', () => {
+  for (const action of ['replay', 'sweep', 'correction'] as const) {
+    it(`${action} reports rows left for a retry and rewrites the index once the mind takes the last row`, async () => {
+      const { adapter } = await sqlite();
+      const leased = await lease(adapter);
+      const brain = leased.wikiBrain;
+      const memory = await facadeOn(leased, true);
+      const wiki = wikiFor(memory);
+      const index = new SqlHnswIndexStorage(adapter, 'brain', JSON.stringify([brain.tablePrefix, brain.brainId]));
+      const scope = { scope: 'conversation', scopeId: aliceKey, createdAt: 1 };
+      const last = await memory.remember('Wren', scope);
+      const ids = [last.id, (await memory.remember('Lark', scope)).id];
+      if (action === 'replay') await memory.forgotten!.markTracesDeleted(ids);
+
+      // The first attempt deletes one row and leaves one.
+      let retry = false;
+      const mind = {
+        async deleteTraces(batch: readonly string[]) {
+          const taken = retry ? batch : batch.filter((id) => id !== last.id);
+          return { deleted: await deleteTraceRows(brain, brain.brainId, taken) };
+        },
+        evictTraces: vi.fn(async (_ids: readonly string[]) => undefined),
+      };
+      const options = { memory, wiki, agentId: AGENT, mind };
+      const remove = vi.spyOn(memory, 'deleteTraces');
+      const attempt = async (traceIds: string[]) => {
+        remove.mockRejectedValueOnce(new Error('store busy'));
+        if (action === 'replay') {
+          await reapplyTombstones(options);
+          const lines = events.filter(({ event }) => event === 'memory.tombstone_reapplied');
+          expect(lines[lines.length - 1]).toMatchObject({ traces: 1, tracesMissed: retry ? 0 : 1 });
+        } else if (action === 'sweep') {
+          const result = await sweepRetention({ ...options, retention: { traces: { days: 1 } } });
+          expect(result.traces).toBe(1);
+        } else {
+          const result = await correctSubjectMemory({ ...options, subject: ALICE, correction: { traceIds } });
+          expect(result.deleted).toBe(1);
+        }
+      };
+
+      if (action === 'replay') await attempt(ids);
+      else await expect(attempt(ids)).rejects.toMatchObject({ message: 'store busy', deleted: 1 });
+      expect((await memory.storedTracesAmong(ids)).map((row) => row.id)).toEqual([last.id]);
+      expect(mind.evictTraces).not.toHaveBeenCalled();
+
+      retry = true;
+      const before = await index.readGeneration();
+      await attempt([last.id]);
+      expect(await memory.storedTracesAmong(ids)).toHaveLength(0);
+      expect(mind.evictTraces).toHaveBeenCalledOnce();
+      expect(mind.evictTraces.mock.calls[0][0]).toEqual([last.id]);
+      expect(await index.readGeneration()).not.toBe(before);
+    });
+  }
 });
 
 describe('a compiled page on a SQLite store', () => {

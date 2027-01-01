@@ -5,7 +5,7 @@
  */
 import type { AgentMemoryProvider } from '../../../api/agent.js';
 import { memoryLog } from '../log.js';
-import type { ForgottenLedger } from './ForgottenLedger.js';
+import type { ForgottenLedger, SuppressionSubject } from './ForgottenLedger.js';
 
 /**
  * A memory provider whose `observe` and `getContext` ask the ledger first: for a forgotten subject `observe` files
@@ -14,7 +14,8 @@ import type { ForgottenLedger } from './ForgottenLedger.js';
  * session turn's `memoryWrite` reads the same through the guard. The provider's own store is its own: a deletion names
  * it as not reached.
  *
- * A call with no hook context names no subject and goes to the provider as it is.
+ * A ledger that cannot match every tombstone key treats every subject as forgotten.
+ * A reader with only `isForgotten` uses that answer alone. A call with no hook context goes to the provider as it is.
  *
  * @param provider - The host's provider.
  * @param ledger - The ledger of the store the host's deletions write to.
@@ -22,13 +23,15 @@ import type { ForgottenLedger } from './ForgottenLedger.js';
  */
 export function guardMemoryProvider(
   provider: AgentMemoryProvider,
-  ledger: Pick<ForgottenLedger, 'isForgotten'>,
+  ledger: Pick<ForgottenLedger, 'isForgotten'> & Partial<Pick<ForgottenLedger, 'suppressionOf'>>,
 ): AgentMemoryProvider {
+  const suppressed = async (subject: SuppressionSubject): Promise<boolean> =>
+    ledger.suppressionOf ? (await ledger.suppressionOf(subject)) !== 'clear' : await ledger.isForgotten(subject);
   const guarded: AgentMemoryProvider = {};
   const observe = provider.observe?.bind(provider);
   if (observe) {
     guarded.observe = async (role, text, context) => {
-      if (context && (await ledger.isForgotten(context.subject))) {
+      if (context && (await suppressed(context.subject))) {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
         return { role, outcome: 'skipped', reason: 'forgotten' };
       }
@@ -39,7 +42,7 @@ export function guardMemoryProvider(
   if (getContext) {
     guarded.getContext = async (text, options) => {
       const context = options?.context;
-      if (context && (await ledger.isForgotten(context.subject))) return null;
+      if (context && (await suppressed(context.subject))) return null;
       return getContext(text, options);
     };
   }

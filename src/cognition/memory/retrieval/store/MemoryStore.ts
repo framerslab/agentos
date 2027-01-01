@@ -64,13 +64,17 @@ import type { SpreadingActivationConfig } from '../graph/IMemoryGraph.js';
 import {
   collectSlotOwnershipFromMetadata,
   deleteTraceRows,
+  isStoredProvenance,
+  isTrustPolicy,
   parseTraceMetadata,
   readPersistedDecayFields,
+  rowStatementOf,
   scrubSupersessionFromMetadataObject,
   traceNamesUser,
   withPersistedDecayState,
   type DeleteTraceRowsScrubReport,
   type PersistedDecayState,
+  type RowStatement,
 } from './tracePersistence.js';
 import { fillScopeIds } from './migrations/v2-to-v3.js';
 import { encodePlainScopeId, onBrainRefiled, refileBrainScopeIds, type RefiledTrace } from './scopeIdForm.js';
@@ -384,16 +388,6 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
   };
 }
 
-/** Whether a row's metadata holds a trust policy ({@link MemoryTrace.policy}) of the shape `store()` writes. */
-function isTrustPolicy(value: unknown): value is NonNullable<MemoryTrace['policy']> {
-  if (!isJsonObject(value)) return false;
-  return (
-    typeof value.usableForAuthorization === 'boolean' &&
-    typeof value.usableForPersonalization === 'boolean' &&
-    typeof value.usableForFactClaim === 'boolean'
-  );
-}
-
 /** Whether two trust policies allow the same uses. */
 function sameTrustPolicy(a: MemoryTrace['policy'], b: MemoryTrace['policy']): boolean {
   if (!a || !b) return a === b;
@@ -403,12 +397,6 @@ function sameTrustPolicy(a: MemoryTrace['policy'], b: MemoryTrace['policy']): bo
     a.usableForFactClaim === b.usableForFactClaim &&
     a.requiresReverificationAfterMs === b.requiresReverificationAfterMs
   );
-}
-
-/** Whether a row's metadata holds a provenance ({@link MemoryTrace.provenance}) of the shape `store()` writes. */
-function isStoredProvenance(value: unknown): value is MemoryTrace['provenance'] {
-  if (!isJsonObject(value)) return false;
-  return typeof value.sourceType === 'string' && typeof value.sourceTimestamp === 'number' && typeof value.confidence === 'number';
 }
 
 /**
@@ -423,20 +411,6 @@ function sameStatement(a: MemoryTrace['provenance'], b: MemoryTrace['provenance'
     a.confidence === b.confidence &&
     (a.verificationCount ?? 0) === (b.verificationCount ?? 0)
   );
-}
-
-/** The trust policy and provenance a Brain row's metadata holds, each where it has the shape `store()` writes. */
-interface RowStatement {
-  policy?: NonNullable<MemoryTrace['policy']>;
-  provenance?: MemoryTrace['provenance'];
-}
-
-function rowStatementOf(row: Pick<MemoryTraceRow, 'metadata'>): RowStatement {
-  const { policy, provenance } = parseTraceMetadata(row.metadata);
-  return {
-    policy: isTrustPolicy(policy) ? policy : undefined,
-    provenance: isStoredProvenance(provenance) ? provenance : undefined,
-  };
 }
 
 /**

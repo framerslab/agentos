@@ -10,6 +10,8 @@ import type { AgentSession } from '../../../api/agent.js';
 import type { SoulMind } from '../../../api/runtime/soulStore.js';
 import type { Memory } from './facade/Memory.js';
 import type { SubjectPages } from './forgetUserMemory.js';
+import { deleteTracesForGood } from './deleteTracesForGood.js';
+import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
 
 /**
  * How long a subject's traces are kept: a number of days from each trace's time (`created_at`: when it was stored, or
@@ -119,44 +121,19 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
       const store = options.wiki.storeFor(scopeId);
       const gone = new Set(expired);
       // The pages first: a page is found by the expired traces it was built from, so they stay until it is gone.
-      for (const page of gone.size > 0 ? await store.listPages() : []) {
-        if (!page.sources.some((id) => gone.has(id))) continue;
-        if (retention.pages === 'rebuild') {
-          // Named before the page goes, so a page deleted is always rebuilt; a sweep made again names them once.
-          await memory.addRebuildSources(
-            scopeId,
-            page.sources.filter((id) => !gone.has(id)),
-          );
-        }
-        await store.deletePage(page.id);
-        swept.pages += 1;
+      if (gone.size > 0) {
+        await deletePagesBuiltFrom({
+          memory, store, scopeId, gone, rebuild: retention.pages === 'rebuild',
+          onDeleted: () => { swept.pages += 1; },
+        });
       }
       const mind = options.mind;
-      if (expired.length > 0 && mind) {
-        // What the store finds of each trace by its row alone goes while the rows still name it: the document chunks
-        // the traces were filed from, with their text, and each trace's knowledge-graph copy and memory-graph node.
-        // Then the mind takes the rows, with what it keeps of each. A delete of the mind that fails leaves the rows it
-        // did not take for the next sweep, which finds them by their age.
-        await memory.deleteDocumentChunksOf(expired);
-        await memory.deleteGraphRecordsOf(expired);
-        try {
-          const { deleted } = await mind.deleteTraces(expired);
-          swept.traces += deleted;
-          if (deleted > 0) memory.markErasureOwed();
-        } catch (error) {
-          // A delete that failed part way may have deleted rows: their words leave the indexes with this sweep's rewrite.
-          memory.markErasureOwed();
-          throw error;
-        }
-      }
       if (expired.length > 0) {
         try {
-          swept.traces += (await memory.deleteTraces(expired, { documentChunks: 'delete' })).deleted;
+          swept.traces += await deleteTracesForGood({ memory, mind, ids: expired, documentChunks: 'delete' });
         } catch (error) {
-          // Once the mind has taken every expired row, the store owes them its indexes alone, which this sweep's rewrite
-          // makes, and the next sweep would find none of them by their age. With a row left, the next sweep finds it.
-          if (!mind || (await memory.storedTracesAmong(expired)).length > 0) throw error;
-          memory.markErasureOwed();
+          swept.traces += (error as { deleted: number }).deleted;
+          throw error;
         }
       }
       // A slot of an open session holds a trace's id and no words: it goes once the traces are gone.

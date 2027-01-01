@@ -1265,7 +1265,6 @@ export class ForgottenLedger {
    * call; inside a holder of the store's write barrier the store's side is read in the holder's transaction.
    *
    * @throws {TypeError} For a subject with another kind or no id.
-   * @internal
    */
   async suppressionOf(subject: SuppressionSubject): Promise<Suppression> {
     if (await this.isForgotten(subject)) return 'forgotten';

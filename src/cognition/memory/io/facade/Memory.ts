@@ -58,8 +58,8 @@ async function _getOs(): Promise<typeof import('node:os')> {
 }
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import type { MemoryTrace } from '../../core/types.js';
-import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
+import type { MemorySourceType, MemoryTrace } from '../../core/types.js';
+import { canUseFor, isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { CompileResult } from '../../../substrate/memory/wiki/types.js';
 import type { WikiCompilerStorePort } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { ITool } from '../../../../core/tools/ITool.js';
@@ -84,6 +84,7 @@ import type {
   KnowledgeEntity,
   KnowledgeRelation,
 } from '../../retrieval/graph/knowledge/IKnowledgeGraph.js';
+import { deletePagesBuiltFrom } from '../pagesBuiltFrom.js';
 import type { LoaderRegistry } from '../ingestion/LoaderRegistry.js';
 import type { FolderScanner } from '../ingestion/FolderScanner.js';
 
@@ -94,14 +95,18 @@ import {
   bindingsFor,
   buildNaturalLanguageFtsQuery,
   buildInitialTraceMetadata,
+  defaultTracePolicy,
   parseTraceMetadata,
   readPersistedDecayState,
   withPersistedDecayState,
+  withSourceAgain,
   writeTraceSnapshot,
   deleteTraceRows,
   holdsEncodedScopeIdForm,
   readTraceSnapshot,
   traceNamesUser,
+  traceOfRow,
+  type TraceRow,
   type TraceSnapshot,
 } from '../../retrieval/store/tracePersistence.js';
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
@@ -110,6 +115,7 @@ import { writeBarrierFor } from '../../suppression/writeBarrier.js';
 import { heldBarrier, onBarrierEnd, withBarrier } from '../../retrieval/store/barrierSpan.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
+import { usableForCondition } from '../../retrieval/store/usableFor.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
 import { ensureScopeRow, registerUnregisteredConversationScopes } from '../../retrieval/store/conversationScopes.js';
 import { memoryLog } from '../../log.js';
@@ -118,7 +124,7 @@ import { assertWikiPageId } from '../../../substrate/memory/wiki/WikiPageId.js';
 import { parsePage } from '../../../substrate/memory/wiki/WikiPageCodec.js';
 import { OperatorWikiStore } from '../../../substrate/memory/wiki/OperatorWikiStore.js';
 import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
-import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
+import type { PagesListing, WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { SemanticChunker } from '../../../rag/chunking/SemanticChunker.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
 import { outsideSqliteRefiles, readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
@@ -267,6 +273,15 @@ interface PageRowRecord {
 }
 
 /** A page row as the facade returns it: the chunk ids read from their JSON, the time as a number. */
+/** The traces a page's text lists; none when it does not parse. */
+function sourcesOfPage(pageId: string, content: string): string[] {
+  try {
+    return parsePage(pageId, content).sources;
+  } catch {
+    return [];
+  }
+}
+
 function pageRowOf(row: PageRowRecord): MemoryPageRow {
   let chunkIds: string[] = [];
   try {
@@ -326,11 +341,8 @@ const PAGE_WRITE_ATTEMPTS = 5;
  */
 const REBUILD_SOURCES_ATTEMPTS = 10;
 
-/**
- * How many times a recall's access update reads a trace again when another recall recorded an access to it between
- * the read and the write.
- */
-const RECALL_ACCESS_ATTEMPTS = 10;
+/** How many times a trace's row is read and written when another write comes between the two each time. */
+const ROW_WRITE_ATTEMPTS = 10;
 
 /** Reads named users without decoding scope ids. By default, reads both trace metadata and learning tables. @internal */
 export async function listNamedMemoryUsers(
@@ -491,23 +503,6 @@ export async function readStoredTraceRefs(
   return found;
 }
 
-/** Raw row shape from the `memory_traces` table. */
-interface TraceRow {
-  id: string;
-  type: string;
-  scope: string;
-  content: string;
-  embedding: Buffer | null;
-  strength: number;
-  created_at: number;
-  last_accessed: number | null;
-  retrieval_count: number;
-  tags: string;
-  emotions: string;
-  metadata: string;
-  deleted: number;
-}
-
 /** Shape returned by FTS5 ranked join query. */
 interface FtsJoinRow extends TraceRow {
   rank: number;
@@ -516,6 +511,9 @@ interface FtsJoinRow extends TraceRow {
 // ---------------------------------------------------------------------------
 // Constants & defaults
 // ---------------------------------------------------------------------------
+
+/** The most vector candidates a recall by use reads on to: they are looked up by id in one statement. */
+const MAX_VECTOR_CANDIDATES = 10_000;
 
 /**
  * Generate a globally unique, collision-free trace ID.
@@ -1262,6 +1260,36 @@ export class Memory {
     return { kind: owner.kind, id: owner.id };
   }
 
+  /**
+   * Writes the source of words that are stored already and filed again ({@link withSourceAgain}). The row is written
+   * only while it holds the metadata it was read with, and read again when another write came between.
+   *
+   * @returns The row, or undefined when it was deleted or given other words meanwhile.
+   * @throws When other writes to the row came between each time; the source is not named then.
+   */
+  private async _nameSourceAgain(row: TraceRow, sourceType: MemorySourceType): Promise<TraceRow | undefined> {
+    const { memory_traces: table } = this._brain.tables;
+    let current = row;
+    for (let attempt = 0; attempt < ROW_WRITE_ATTEMPTS; attempt += 1) {
+      const held = parseTraceMetadata(current.metadata);
+      const next = withSourceAgain(held, current.tags, sourceType, Date.now());
+      if (next === held) return current;
+      const metadata = JSON.stringify(next);
+      const { changes } = await this._brain.run(
+        `UPDATE ${table} SET metadata = ? WHERE brain_id = ? AND id = ? AND metadata = ? AND deleted = 0`,
+        [metadata, this._brain.brainId, current.id, current.metadata],
+      );
+      if (changes > 0) return { ...current, metadata };
+      const again = await this._brain.get<TraceRow>(
+        `SELECT * FROM ${table} WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        [this._brain.brainId, row.id],
+      );
+      if (again?.content !== row.content) return undefined;
+      current = again;
+    }
+    throw new Error('Memory.remember: these words are stored, and other writes kept changing their row; their source was not recorded. File them again.');
+  }
+
   /** {@link remember}, past the store's subject guard. `made.created` is set once a new trace is stored. */
   private async _remember(content: string, options?: RememberOptions, made?: { created: boolean }): Promise<MemoryTrace> {
     const type = options?.type ?? 'episodic';
@@ -1278,13 +1306,15 @@ export class Memory {
     const contentHash = await sha256(content);
     const declaredUser = options?.metadata?.turnUserId;
     const turnUserId = typeof declaredUser === 'string' ? declaredUser : '';
-    const existing = options?.keepDuplicates
+    const sourceType = options?.sourceType;
+    let existing = options?.keepDuplicates
       ? undefined
       : await this._findExistingTraceByHash(contentHash, type, scope, scopeId, turnUserId, options);
+    if (existing && sourceType !== undefined) existing = await this._nameSourceAgain(existing, sourceType);
     if (existing) {
       // The text is stored already; its scope's registry row is written when it is missing.
       if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now(), this._brain.tables);
-      return this._buildTrace(existing);
+      return traceOfRow(existing);
     }
 
     const id = typeof options?.id === 'string' && (options.id !== '' || options.keepDuplicates)
@@ -1309,9 +1339,12 @@ export class Memory {
     const entities = options?.entities ?? [];
     const importance = options?.importance ?? 1.0;
     // The caller's keys go under the facade's own, which win.
-    const metadata = JSON.stringify(
-      buildInitialTraceMetadata({ ...(options?.metadata ?? {}) }, { contentHash, entities, scopeId }),
-    );
+    const fields = { ...options?.metadata };
+    if (sourceType !== undefined) {
+      fields.provenance = { sourceType, sourceTimestamp: now, confidence: 1, verificationCount: 0 };
+      fields.policy = defaultTracePolicy(sourceType);
+    }
+    const metadata = JSON.stringify(buildInitialTraceMetadata(fields, { contentHash, entities, scopeId }));
 
     // Only a time this facade stamped is held as not yet stored: a named time can lie far below the clock (an import of
     // an old conversation), and the hold is the store's, so it would stop every other scope's compile reading at it.
@@ -1365,12 +1398,11 @@ export class Memory {
     await this._afterTraceInsert(newRow);
 
     // Build a MemoryTrace-shaped return value.
-    return this._buildTrace({
+    return traceOfRow({
       id,
       type,
       scope,
       content,
-      embedding: null,
       strength: importance,
       created_at: now,
       last_accessed: null,
@@ -1424,6 +1456,23 @@ export class Memory {
       ? getCandidateLimit(limit, resolvedPolicy.candidateMultiplier)
       : limit;
     const minStrength = options?.minStrength ?? 0;
+    const uses = options?.usableFor ?? [];
+    // The condition below leaves out the rows that cannot permit a use. A few more can fail the whole check: a source
+    // whose word has lapsed, words held back.
+    const readLimit = uses.length > 0 ? Math.max(candidateLimit * 3, 50) : candidateLimit;
+    const permitted = (row: TraceRow): boolean => {
+      if (uses.length === 0) return true;
+      const trace = traceOfRow(row);
+      return uses.every((use) => canUseFor(trace, use));
+    };
+    /** The permitted rows of `read`, which reads more until enough pass or it says that none is left. */
+    const readOn = async (read: (take: number) => Promise<{ rows: FtsJoinRow[]; more: boolean }>): Promise<FtsJoinRow[]> => {
+      for (let take = readLimit; ; take *= 4) {
+        const { rows, more } = await read(take);
+        const kept = rows.filter(permitted);
+        if (kept.length >= candidateLimit || !more || uses.length === 0) return kept;
+      }
+    };
 
     // Build WHERE clause fragments: this brain's live traces, then the
     // optional filters. A database can hold several brains and its full-text
@@ -1462,6 +1511,11 @@ export class Memory {
       conditions.push(notMind.sql);
       params.push(...notMind.params);
     }
+    for (const use of uses) {
+      const usable = usableForCondition(this._brain.features.dialect, 't.metadata', use);
+      conditions.push(usable.sql);
+      params.push(...usable.params);
+    }
 
     const filters = conditions.join(' AND ');
 
@@ -1478,13 +1532,28 @@ export class Memory {
         // Embedding failed — fall through to FTS5-only path.
       }
 
-      // Get vector candidates from HNSW (3x over-fetch for fusion).
-      const hnswCandidates = queryEmbedding.length > 0
-        ? this._hnswSidecar.query(queryEmbedding, candidateLimit)
-        : [];
+      // The vector index holds the facade's own traces of this brain, whatever their type, scope, scope id, strength or
+      // age, so its candidates pass the recall's filters, this brain's id first, before they rank.
+      const sidecar = this._hnswSidecar;
+      let answered = false;
+      const vectorRows = queryEmbedding.length === 0 ? [] : await readOn(async (take) => {
+        const ids = sidecar.query(queryEmbedding, take).map((candidate) => candidate.id);
+        if (ids.length === 0) return { rows: [], more: false };
+        answered = true;
+        const found = await this._brain.all<FtsJoinRow>(
+          `SELECT t.*, 0.0 as rank FROM ${this._brain.tables.memory_traces} t
+           WHERE ${filters} AND t.id IN (${ids.map(() => '?').join(',')})`,
+          [...params, ...ids],
+        );
+        const byId = new Map(found.map((row) => [row.id, row]));
+        return {
+          rows: ids.flatMap((id) => byId.get(id) ?? []),
+          more: ids.length >= take && take * 4 <= MAX_VECTOR_CANDIDATES,
+        };
+      });
 
       // If HNSW returned candidates, merge with FTS5 via RRF.
-      if (hnswCandidates.length > 0) {
+      if (answered) {
         // Get FTS candidates. Every placeholder is `?`: the adapter sends a
         // statement that holds a `$n` as written, so a rank left on its
         // default `$1` would leave the other `?` unbound on Postgres. There
@@ -1505,36 +1574,30 @@ export class Memory {
         `;
         let ftsRows: FtsJoinRow[] = [];
         try {
-          ftsRows = await this._brain.all<FtsJoinRow>(
-            ftsSql,
-            [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, candidateLimit],
-          );
+          ftsRows = await readOn(async (take) => {
+            const rows = await this._brain.all<FtsJoinRow>(
+              ftsSql,
+              [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, take],
+            );
+            return { rows, more: rows.length >= take };
+          });
         } catch (error) {
           if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
             throw error;
           }
         }
 
-        // The vector index holds the facade's own traces of this brain, whatever
-        // their type, scope, scope id, strength or age, so the candidates of both
-        // halves pass the recall's filters, this brain's id first, before they rank.
-        const candidateIds = [...new Set([...hnswCandidates.map(c => c.id), ...ftsRows.map(r => r.id)])];
-        const candidateRows = await this._brain.all<FtsJoinRow>(
-          `SELECT t.*, 0.0 as rank FROM ${this._brain.tables.memory_traces} t
-           WHERE ${filters} AND t.id IN (${candidateIds.map(() => '?').join(',')})`,
-          [...params, ...candidateIds],
-        );
-        const rowById = new Map(candidateRows.map(r => [r.id, r]));
+        const rowById = new Map([...vectorRows, ...ftsRows].map(r => [r.id, r]));
+        const candidateIds = [...rowById.keys()];
 
         // Each half's ranks count the candidates that passed.
-        const hnswRank = new Map(hnswCandidates.filter(c => rowById.has(c.id)).map((c, i) => [c.id, i + 1]));
-        const ftsRank = new Map(ftsRows.filter(r => rowById.has(r.id)).map((r, i) => [r.id, i + 1]));
+        const hnswRank = new Map(vectorRows.map((r, i) => [r.id, i + 1]));
+        const ftsRank = new Map(ftsRows.map((r, i) => [r.id, i + 1]));
         const rrfK = 60; // Standard RRF constant.
 
         // Compute RRF score for each candidate that passed.
         const scored: { id: string; rrfScore: number }[] = [];
         for (const id of candidateIds) {
-          if (!rowById.has(id)) continue;
           const denseRank = hnswRank.get(id) ?? 10000;
           const lexRank = ftsRank.get(id) ?? 10000;
           const rrfScore = 1 / (rrfK + denseRank) + 1 / (rrfK + lexRank);
@@ -1550,11 +1613,11 @@ export class Memory {
           const topRows = top
             .map(s => rowById.get(s.id))
             .filter((row): row is FtsJoinRow => row !== undefined);
-          const updatedRows = await this._applyRecallAccessUpdates(topRows, at);
+          const updatedRows = await this._applyRecallAccessUpdates(topRows, permitted, at);
           const rrfMap = new Map(top.map(s => [s.id, s.rrfScore]));
 
           const results = updatedRows.map((row) => ({
-            trace: this._buildTrace(row),
+            trace: traceOfRow(row),
             score: rrfMap.get(row.id) ?? 0,
           })).sort((a, b) => b.score - a.score);
 
@@ -1591,23 +1654,26 @@ export class Memory {
       LIMIT ?
     `;
 
-    let rows: FtsJoinRow[];
-    try {
-      rows = await this._brain.all<FtsJoinRow>(
-        sql,
-        [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, candidateLimit],
-      );
-    } catch (error) {
-      if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
-        throw error;
+    const kept = await readOn(async (take) => {
+      let rows: FtsJoinRow[];
+      try {
+        rows = await this._brain.all<FtsJoinRow>(
+          sql,
+          [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, take],
+        );
+      } catch (error) {
+        if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
+          throw error;
+        }
+        rows = await this._recallWithoutFts(query, filters, params, take);
       }
-      rows = await this._recallWithoutFts(query, filters, params, candidateLimit);
-    }
+      return { rows, more: rows.length >= take };
+    });
 
-    const updatedRows = await this._applyRecallAccessUpdates(rows, at);
+    const updatedRows = await this._applyRecallAccessUpdates(kept.slice(0, candidateLimit), permitted, at);
 
     const results = updatedRows.map((row) => ({
-      trace: this._buildTrace(row),
+      trace: traceOfRow(row),
       score: row.strength * Math.abs(row.rank),
     }));
 
@@ -2063,7 +2129,7 @@ export class Memory {
    * key, its id and every source it lists. A page is found by the ids its text lists, whether or not the store still
    * holds those traces: a page a compile wrote from a trace after the trace was deleted is found by the trace's id as
    * long as the page is stored. A page whose text does not parse lists no source and is not returned. 100 ids a
-   * statement.
+   * statement; over 200 ids, every page is read once instead.
    *
    * The ids are matched as the page's front matter parses, whatever their spelling: a page is read when its text holds
    * an id as it is, and also when its text holds a backslash (a double-quoted YAML escape), a `!!` or `!<` tag, or a
@@ -2082,26 +2148,38 @@ export class Memory {
     const contains = (id: string): string => `%${id.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     /** Texts in which an id can be spelled without its own characters: an escape, a tag, a tag directive. */
     const respelled = ['%\\\\%', '%!!%', '%!<%', '%\\%TAG%'];
-    for (let offset = 0; offset < ids.length; offset += 100) {
-      const slice = ids.slice(offset, offset + 100);
-      const patterns = [...slice.map(contains), ...(offset === 0 ? respelled : [])];
-      const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
-        `SELECT scope_id, page_id, content FROM ${this._brain.tables.memory_pages}
-          WHERE brain_id = ? AND scope = ? AND (${patterns.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
-        [this._brain.brainId, CONVERSATION_SCOPE, ...patterns],
-      );
+    const read = (rows: ReadonlyArray<{ scope_id: string; page_id: string; content: string }>): void => {
       for (const row of rows) {
         const owner = parseConversationScopeKey(row.scope_id)?.subject;
         if (owner === undefined || owner.kind === 'operator') continue;
-        let sources: readonly string[];
-        try {
-          sources = parsePage(row.page_id, row.content).sources;
-        } catch {
-          continue;
-        }
+        const sources = sourcesOfPage(row.page_id, row.content);
         if (!sources.some((id) => wanted.has(id))) continue;
-        found.set(`${row.scope_id}\u0000${row.page_id}`, { scopeId: row.scope_id, pageId: row.page_id, sources: [...sources] });
+        found.set(`${row.scope_id}\u0000${row.page_id}`, { scopeId: row.scope_id, pageId: row.page_id, sources });
       }
+    };
+    const { memory_pages: table } = this._brain.tables;
+    if (ids.length > 200) {
+      // Past two statements, matching every id against every page costs more than reading each page once.
+      for (let last = { scope_id: '', page_id: '' }; ; ) {
+        const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
+          `SELECT scope_id, page_id, content FROM ${table}
+            WHERE brain_id = ? AND scope = ? AND (scope_id > ? OR (scope_id = ? AND page_id > ?))
+            ORDER BY scope_id, page_id LIMIT 500`,
+          [this._brain.brainId, CONVERSATION_SCOPE, last.scope_id, last.scope_id, last.page_id],
+        );
+        read(rows);
+        if (rows.length < 500) return [...found.values()];
+        last = rows[rows.length - 1]!;
+      }
+    }
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const slice = ids.slice(offset, offset + 100);
+      const patterns = [...slice.map(contains), ...(offset === 0 ? respelled : [])];
+      read(await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
+        `SELECT scope_id, page_id, content FROM ${table}
+          WHERE brain_id = ? AND scope = ? AND (${patterns.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
+        [this._brain.brainId, CONVERSATION_SCOPE, ...patterns],
+      ));
     }
     return [...found.values()];
   }
@@ -3328,13 +3406,15 @@ export class Memory {
    * good: the pages' chunks first ({@link deleteTraces}), then the rows. Another scope's pages are never touched.
    *
    * @param pageId - The one page to delete; every page of the scope when left out.
+   * @param only - Deletes a page only while it lists one of these traces: one written again meanwhile without them is
+   *   kept. With `rebuild`, the other sources it lists at that time are named for the scope's next compile first.
    * @returns How many page rows and how many chunk traces it deleted.
    * @throws TypeError when `scopeId` is not the conversation key of a user or of a session.
    * @throws InvalidWikiPageIdError for a refused page id.
    * @throws When the knowledge graph cannot delete the chunks' copies: no row is deleted.
    * @throws When other writers rewrote a page's row under each of its attempts to delete it: that row is kept.
    */
-  async deletePageRows(scopeId: string, pageId?: string): Promise<{ pages: number; chunks: number }> {
+  async deletePageRows(scopeId: string, pageId?: string, only?: PagesListing): Promise<{ pages: number; chunks: number }> {
     assertPageOwnerKey(scopeId);
     if (pageId !== undefined) assertWikiPageId(pageId);
     await this._initPromise;
@@ -3345,7 +3425,7 @@ export class Memory {
     return this._oneScopeChangeAtATime(scopeId, () =>
       this._onePageWriteAtATime(scopeId, async () => {
         for (const { entry, issued } of called) entry.cutoff = Math.max(entry.cutoff, issued);
-        return this._deletePageRows(scopeId, pageId);
+        return this._deletePageRows(scopeId, pageId, only);
       }),
     );
   }
@@ -3355,7 +3435,11 @@ export class Memory {
    * the text and the chunk list read with it: a row another process rewrote between the read and the delete lists
    * chunks this call has not deleted, so it is read again and its chunks go first.
    */
-  private async _deletePageRows(scopeId: string, pageId?: string): Promise<{ pages: number; chunks: number }> {
+  private async _deletePageRows(
+    scopeId: string,
+    pageId?: string,
+    only?: PagesListing,
+  ): Promise<{ pages: number; chunks: number }> {
     // The rows that are there now, by their ids: a page another writer adds meanwhile keeps its row with its chunks.
     const ids = pageId === undefined ? (await this.listPageRows(scopeId)).map((row) => row.pageId) : [pageId];
     let pages = 0;
@@ -3364,6 +3448,12 @@ export class Memory {
       for (let attempt = 1; ; attempt += 1) {
         const record = await this._readPageRecord(scopeId, id);
         if (!record) break;
+        if (only) {
+          const sources = sourcesOfPage(id, record.content);
+          if (!sources.some((source) => only.listing.has(source))) break;
+          // A source that a write added since the page was found is read again as well.
+          if (only.rebuild) await this.addRebuildSources(scopeId, sources.filter((source) => !only.listing.has(source)));
+        }
         chunks += (await this.deleteTraces(pageRowOf(record).chunkIds)).deleted;
         const result = await this._brain.run(
           `DELETE FROM ${this._brain.tables.memory_pages}
@@ -3454,7 +3544,7 @@ export class Memory {
        LIMIT ?`,
       params,
     );
-    return rows.map((row) => this._buildTrace(row));
+    return rows.map((row) => traceOfRow(row));
   }
 
   /**
@@ -4078,7 +4168,7 @@ export class Memory {
       if (!row) return;
 
       if (signal === 'used') {
-        const update = updateOnRetrieval(this._buildTrace(row), now);
+        const update = updateOnRetrieval(traceOfRow(row), now);
         const metadata = JSON.stringify(
           withPersistedDecayState(parseTraceMetadata(row.metadata), {
             stability: update.stability,
@@ -4103,7 +4193,7 @@ export class Memory {
         return;
       }
 
-      const penalty = penalizeUnused(this._buildTrace(row), now);
+      const penalty = penalizeUnused(traceOfRow(row), now);
       const existingDecay = readPersistedDecayState(parseTraceMetadata(row.metadata), row.retrieval_count);
       const metadata = JSON.stringify(
         withPersistedDecayState(parseTraceMetadata(row.metadata), {
@@ -4488,11 +4578,6 @@ export class Memory {
     if (held.length > 0) await this.deleteTraces(held.map((row) => row.id));
   }
 
-  /**
-   * Deletes each wiki page of a user's or a session's conversation key whose sources name one of `traceIds`
-   * ({@link pagesCitingTraces}), after naming the page's other sources for that key's next compile to build the page
-   * again from. The traces need not be stored any more.
-   */
   /** The conversation keys the Brain holds a row under, in its registry, its traces or its pages. */
   private async _conversationKeysHeld(): Promise<Set<string>> {
     const keys = new Set<string>();
@@ -4545,12 +4630,24 @@ export class Memory {
     return (await this.storedTracesAmong(marked)).length > 0;
   }
 
+  /**
+   * Deletes each wiki page of a user's or a session's conversation key whose sources name one of `traceIds`
+   * ({@link pagesCitingTraces}), after naming the page's other sources for that key's next compile to build the page
+   * again from. The traces need not be stored any more.
+   */
   private async _deletePagesBuiltFrom(traceIds: readonly string[]): Promise<void> {
     const gone = new Set(traceIds);
-    for (const page of await this.pagesCitingTraces(traceIds)) {
-      // Named before the page goes, so a page deleted is always rebuilt.
-      await this.addRebuildSources(page.scopeId, page.sources.filter((id) => !gone.has(id)));
-      await this.deletePageRows(page.scopeId, page.pageId);
+    const byKey = new Map<string, Array<{ id: string; sources: string[] }>>();
+    for (const { scopeId, pageId, sources } of await this.pagesCitingTraces(traceIds)) {
+      const pages = byKey.get(scopeId) ?? [];
+      pages.push({ id: pageId, sources });
+      byKey.set(scopeId, pages);
+    }
+    for (const [scopeId, pages] of byKey) {
+      await deletePagesBuiltFrom({
+        memory: this, scopeId, gone, pages,
+        store: { deletePage: (id, only) => this.deletePageRows(scopeId, id, only) },
+      });
     }
   }
 
@@ -4755,64 +4852,9 @@ export class Memory {
   /** Builds the compiler's trace with the stored speaker when the row names one. */
   private _buildCompileTrace(row: TraceRow): MemoryTrace & { speaker?: 'user' | 'assistant' } {
     const metadata = parseTraceMetadata(row.metadata);
-    const trace = this._buildTrace(row, metadata);
+    const trace = traceOfRow(row, metadata);
     const speaker = metadata.speaker;
     return speaker === 'user' || speaker === 'assistant' ? { ...trace, speaker } : trace;
-  }
-
-  /**
-   * Convert a raw `memory_traces` row into a `MemoryTrace` object.
-   */
-  private _buildTrace(row: TraceRow, metadata = parseTraceMetadata(row.metadata)): MemoryTrace {
-    let tags: string[] = [];
-    try { tags = JSON.parse(row.tags); } catch { /* empty */ }
-
-    let emotions = {};
-    try { emotions = JSON.parse(row.emotions); } catch { /* empty */ }
-
-    const entities = Array.isArray(metadata.entities) ? metadata.entities as string[] : [];
-    const scopeId = typeof metadata.scopeId === 'string' ? metadata.scopeId : '';
-    const decayState = readPersistedDecayState(metadata, row.retrieval_count);
-
-    return {
-      id: row.id,
-      type: row.type as MemoryTrace['type'],
-      scope: row.scope as MemoryTrace['scope'],
-      scopeId,
-      ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
-      content: row.content,
-      ...(metadata.structuredData && typeof metadata.structuredData === 'object'
-        ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
-      entities,
-      tags,
-      provenance: {
-        sourceType: 'user_statement',
-        sourceTimestamp: row.created_at,
-        confidence: 1.0,
-        verificationCount: 0,
-      },
-      emotionalContext: {
-        valence: 0,
-        arousal: 0,
-        dominance: 0,
-        intensity: 0,
-        gmiMood: 'neutral',
-        ...emotions,
-      },
-      encodingStrength: row.strength,
-      stability: decayState.stability,
-      retrievalCount: row.retrieval_count,
-      lastAccessedAt: row.last_accessed ?? row.created_at,
-      accessCount: decayState.accessCount,
-      reinforcementInterval: decayState.reinforcementInterval,
-      ...(decayState.nextReinforcementAt !== undefined
-        ? { nextReinforcementAt: decayState.nextReinforcementAt }
-        : {}),
-      associatedTraceIds: [],
-      createdAt: row.created_at,
-      updatedAt: row.created_at,
-      isActive: row.deleted === 0,
-    };
   }
 
   /**
@@ -5016,17 +5058,22 @@ export class Memory {
    * recall named, else now. A row whose last access is later keeps it.
    *
    * Each update is written only while the row still holds the access state
-   * this recall read: its retrieval count and its last access (every recorded
-   * access raises the count). A row another recall recorded an access to after
-   * this one read it, in this process or another, is read again inside the
-   * transaction and this access is recorded on what that recall stored. So two
+   * this recall read, its retrieval count and its last access (every recorded
+   * access raises the count), and the same metadata and tags. A row another write
+   * changed after this recall read it, in this process or another, is read
+   * again inside the transaction and this access is recorded on what that
+   * write stored; one that `permitted` no longer passes is left out. So two
    * recalls of one trace made at once each count once, the later access time is
    * kept, and the decay state carries both. A row whose state changes under
    * each of ten writes keeps what the other recalls stored, is returned with
    * this access applied to the last read, and is counted in
    * `memory.recall_access_unrecorded`.
    */
-  private async _applyRecallAccessUpdates(rows: FtsJoinRow[], at?: number): Promise<FtsJoinRow[]> {
+  private async _applyRecallAccessUpdates(
+    rows: FtsJoinRow[],
+    permitted: (row: TraceRow) => boolean,
+    at?: number,
+  ): Promise<FtsJoinRow[]> {
     if (rows.length === 0) return rows;
 
     const now = at ?? Date.now();
@@ -5036,7 +5083,7 @@ export class Memory {
     const updated = await this._brain.transaction(async (trx) => {
       /** Records the access on `row` as it was read; `written` is false when the stored row no longer holds that state. */
       const record = async (row: FtsJoinRow): Promise<{ written: boolean; row: FtsJoinRow }> => {
-        const update = updateOnRetrieval(this._buildTrace(row), now);
+        const update = updateOnRetrieval(traceOfRow(row), now);
         const metadata = JSON.stringify(
           withPersistedDecayState(parseTraceMetadata(row.metadata), {
             stability: update.stability,
@@ -5050,7 +5097,7 @@ export class Memory {
         const result = await trx.run(
           `UPDATE ${this._brain.tables.memory_traces}
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
-           WHERE brain_id = ? AND id = ? AND retrieval_count = ?
+           WHERE brain_id = ? AND id = ? AND retrieval_count = ? AND metadata = ? AND tags = ?
              AND ${lastAccessedAsRead === null ? 'last_accessed IS NULL' : 'last_accessed = ?'}`,
           [
             update.encodingStrength,
@@ -5060,6 +5107,8 @@ export class Memory {
             brainId,
             row.id,
             Number(row.retrieval_count),
+            row.metadata,
+            row.tags,
             ...(lastAccessedAsRead === null ? [] : [lastAccessedAsRead]),
           ],
         );
@@ -5079,25 +5128,29 @@ export class Memory {
       for (const row of rows) {
         let recorded = await record(row);
         let gone = false;
-        for (let attempt = 1; !recorded.written && attempt < RECALL_ACCESS_ATTEMPTS; attempt += 1) {
-          // The stored row no longer holds what this recall read: another recall recorded an access to it meanwhile,
-          // or it is gone. The access is recorded again, on the row as the store holds it now.
-          const stored = await trx.get<Pick<TraceRow, 'strength' | 'last_accessed' | 'retrieval_count' | 'metadata'>>(
-            `SELECT strength, last_accessed, retrieval_count, metadata FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
+        let refused = false;
+        for (let attempt = 1; !recorded.written && attempt < ROW_WRITE_ATTEMPTS; attempt += 1) {
+          // The stored row no longer holds what this recall read: another write changed it meanwhile, or it is gone.
+          // The access is recorded again, on the row as the store holds it now.
+          const stored = await trx.get<TraceRow>(
+            `SELECT * FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
             [brainId, row.id],
           );
           if (!stored) {
             gone = true;
             break;
           }
+          refused = !permitted(stored);
+          if (refused) break;
           recorded = await record({
-            ...row,
+            ...stored,
             strength: Number(stored.strength),
             last_accessed: stored.last_accessed === null ? null : Number(stored.last_accessed),
             retrieval_count: Number(stored.retrieval_count),
-            metadata: stored.metadata,
+            rank: row.rank,
           });
         }
+        if (refused) continue;
         if (!recorded.written && !gone) unrecorded += 1;
         results.push(recorded.row);
       }
