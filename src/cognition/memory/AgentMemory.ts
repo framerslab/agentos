@@ -48,6 +48,7 @@ import type {
   MemoryTypeStats,
   TrustCapability,
   AffectState,
+  LegacyPleasurePADState,
 } from './core/types.js';
 import { canUseFor, normalizeAffectState } from './core/types.js';
 import type { PADState, CognitiveMemoryConfig } from './core/config.js';
@@ -79,7 +80,7 @@ import type {
 // ── Neutral mood (no emotional bias in encoding/retrieval) ──
 const NEUTRAL_MOOD: PADState = { valence: 0, arousal: 0, dominance: 0 };
 
-function resolveCurrentMood(mood?: AffectState | PADState): PADState {
+function resolveCurrentMood(mood?: AffectState | PADState | LegacyPleasurePADState): PADState {
   if (!mood) return NEUTRAL_MOOD;
   const normalized = normalizeAffectState(mood);
   return {
@@ -124,7 +125,7 @@ export interface SearchOptions {
   /** Shared retrieval policy surface. */
   policy?: MemoryRetrievalPolicy;
   /** Live 3-axis affect state (`AffectState` or legacy `PADState`) for affect-congruent recall ranking. Omitted → neutral (no bias). */
-  currentMood?: AffectState | PADState;
+  currentMood?: AffectState | PADState | LegacyPleasurePADState;
 }
 
 type StandaloneMemoryBackend = Pick<
@@ -250,7 +251,7 @@ export class AgentMemory {
       entities?: string[];
       importance?: number;
       /** Live 3-axis affect state (`AffectState` or legacy `PADState`) for affect-congruent encoding. Omitted → neutral (no bias). */
-      currentMood?: AffectState | PADState;
+      currentMood?: AffectState | PADState | LegacyPleasurePADState;
       /** Content sentiment for the emotional-context tag (-1..1). Omitted → neutral (never conflated with `importance`). */
       contentSentiment?: number;
       /**
@@ -345,7 +346,7 @@ export class AgentMemory {
   async observe(
     role: ExtractionRole,
     content: string,
-    options?: ExtractionObservationOptions & { currentMood?: AffectState | PADState; contentSentiment?: number },
+    options?: ExtractionObservationOptions & { currentMood?: AffectState | PADState | LegacyPleasurePADState; contentSentiment?: number },
   ): Promise<ObservationNote[] | null> {
     this.ensureReady();
     if (!this.manager) {
@@ -364,7 +365,7 @@ export class AgentMemory {
    */
   async getContext(
     query: string,
-    options?: { tokenBudget?: number; currentMood?: AffectState | PADState; maxTierRank?: number; scopes?: CognitiveRetrievalOptions['scopes'] },
+    options?: { tokenBudget?: number; currentMood?: AffectState | PADState | LegacyPleasurePADState; maxTierRank?: number; scopes?: CognitiveRetrievalOptions['scopes'] },
   ): Promise<AssembledMemoryContext> {
     this.ensureReady();
     if (!this.manager) {
@@ -802,6 +803,9 @@ export class AgentMemory {
     const notes = observer ? await observer.extractNotes() : [];
     const owner = notes.length > 0 && observer ? observer.ownerOf(notes) : undefined;
     for (const note of notes) {
+      if (owner && !note.owner) {
+        note.owner = owner;
+      }
       const pending = ((reflector as any).pendingNotes ??= []);
       pending.push(note);
     }
@@ -813,7 +817,7 @@ export class AgentMemory {
       return { traces: 0, superseded: 0 };
     }
 
-    const result = await this.manager.flushReflection(NEUTRAL_MOOD, owner);
+    const result = await this.manager.flushReflection(NEUTRAL_MOOD);
     return {
       traces: result.encodedTraceIds.length,
       superseded: result.supersededTraceIds.length,

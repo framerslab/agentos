@@ -1818,7 +1818,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           totalTimeMs: 0,
           policyProfile: resolvedPolicy?.profile,
           escalations: resolvedPolicy ? [] : undefined,
-          retrievedTypedTraces: 0,
+          retrievedTypedTraces: this.typedNetworkRetriever ? [] : undefined,
         },
       };
     }
@@ -1955,7 +1955,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // does not merge them into the primary `retrieved` ranking. Phase 4.4
     // fusion lands when the consumer is ready to consume merged output.
     let retrievedTypedTraces: ScoredMemoryTrace[] | undefined;
-    if (this.typedNetworkRetriever) {
+    if (!hasExplicitEmptyScopes && this.typedNetworkRetriever) {
       try {
         // Use the scope from the top relevance-ranked trace (never an oldest chronological trace) as the typed-fact scope.
         // Falls back to ('user', agentId) when no traces scored.
@@ -2062,7 +2062,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       !options.supplied?.length &&
       !capturing
     ) {
-      return assembleMemoryContext({
+      const emptyInput: MemoryAssemblerInput = {
         totalTokenBudget: tokenBudget,
         allocation: this.config.tokenBudget,
         traits: this.config.traits,
@@ -2076,7 +2076,19 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         ...(options.person ? { person: { ...options.person } } : {}),
         speakerLabelStyle: this.config.recall?.speakerLabelStyle,
         includeSuperseded: options.includeSuperseded ?? false,
+      };
+      const emptyContext = assembleMemoryContext(emptyInput);
+      this.rendered.set(emptyContext, {
+        input: emptyInput,
+        reminders: [],
+        baseGraphContext: [],
+        ...(emptyContext.shownTexts ? { shownTexts: emptyContext.shownTexts } : {}),
+        suppliedIds: new Set(),
+        associationScopes: [],
+        associationContents: new Map(),
+        requested: tokenBudget,
       });
+      return emptyContext;
     }
 
     // The three pre-assembly stages that hit a backend — retrieval (vector
@@ -2598,13 +2610,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const notes = await observer.observe(role, content, mood, filing);
     const owner = filing && notes && observer.ownerOf(notes);
 
-    // If notes were produced, feed them to the reflector
+    // If notes were produced, feed them to the reflector (partitioned per verified note owner)
     if (notes && notes.length > 0 && this.reflector) {
-      const reflectionResult = await this.reflector.addNotes(notes);
+      const reflectionResult = await this.reflector.addNotes(notes, owner);
 
       // If reflection produced traces, encode them and mark superseded traces via applySupersession
       if (reflectionResult) {
-        const targetOwner = owner || filing;
         const pairedReplacements: Array<{
           winner: MemoryTrace;
           supersededIds: readonly string[];
@@ -2616,8 +2627,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
             '',
             {
               type: traceData.type,
-              scope: targetOwner?.scope ?? traceData.scope,
-              scopeId: targetOwner?.scopeId ?? traceData.scopeId,
+              scope: traceData.scope,
+              scopeId: traceData.scopeId,
               sourceType: traceData.provenance.sourceType,
               tags: traceData.tags,
               entities: traceData.entities,

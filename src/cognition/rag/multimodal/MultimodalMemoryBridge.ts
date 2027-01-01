@@ -64,7 +64,7 @@ import { join } from 'node:path';
 import type { MultimodalIndexer } from './MultimodalIndexer.js';
 import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager.js';
 import type { PADState } from '../../memory/core/config.js';
-import type { AffectState, MemoryTrace, MemoryType } from '../../memory/core/types.js';
+import type { AffectState, LegacyPleasurePADState, MemoryTrace, MemoryType } from '../../memory/core/types.js';
 import { normalizeAffectState } from '../../memory/core/types.js';
 import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
 
@@ -164,7 +164,7 @@ export interface MultimodalBridgeOptions {
    * Used when no affect context is available from the conversation.
    * Baseline by default: `{ valence: 0, activation: 0.3, assertiveness: 0 }` (`arousal: 0.3, dominance: 0`).
    */
-  defaultMood?: AffectState | PADState;
+  defaultMood?: AffectState | PADState | LegacyPleasurePADState;
 
   /**
    * Whether to create memory traces (requires memoryManager).

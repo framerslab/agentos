@@ -1190,6 +1190,110 @@ describe('page-atlas module', () => {
       expect(strictCheck.verifiedQuotes.map((q) => q.quote)).toEqual(['MFA', 'Yes']);
       expect(strictCheck.unverifiedQuotes.map((q) => q.quote)).toEqual(['Closed', 'Open', 'Open']);
       expect(strictCheck.unknownCitedIds).toEqual(['P99', 'P404']);
+
+      // 5. Reusing a PreparedPackedSession across multiple PackedHybridView instances keeps view-local 1..N ordinals.
+      expect(packedS2.insertOrdinal).toBeUndefined();
+      const thirdView = new PackedHybridView({ wordTable: sharedWords });
+      const packedS3 = preparePackedSession(
+        {
+          key: 'aug-s3',
+          id: 'aug-3',
+          goal: 'Archive invoice line',
+          docs: [
+            {
+              kind: 'change',
+              step: 1,
+              page: 'erp.example/drafts',
+              text: 'Step 1 · Draft Editor (https://erp.example/drafts)\n+ status "Archived v3"',
+            },
+          ],
+          pages: [
+            {
+              kind: 'erp.example/drafts',
+              title: 'Draft Editor',
+              url: 'https://erp.example/drafts',
+              names: ['Archive'],
+              lines: [['button "Archive"', null]],
+            },
+          ],
+        },
+        { wordTable: sharedWords },
+      );
+      thirdView.insert(packedS2);
+      thirdView.insert(packedS3);
+      thirdView.finalize();
+      const thirdLoaded = new LoadedAtlasQueryState();
+      expect(formatAtlasRecordHeader(thirdView.record('aug-2/1', thirdLoaded)!)).toContain(
+        '[aug-2/1] [Session #1 of 2] change on page P1',
+      );
+      expect(formatAtlasRecordHeader(thirdView.record('aug-3/0', thirdLoaded)!)).toContain(
+        '[aug-3/0] [Session #2 of 2] change on page P1',
+      );
+
+      // 6. Differently titled pages sharing the same kind isolate layout control augmentation by title.
+      const siblingTitledSession = preparePackedSession(
+        {
+          key: 'sib-titled',
+          id: 'sib-1',
+          goal: 'Compare editors',
+          docs: [
+            {
+              kind: 'layout',
+              step: 1,
+              page: 'erp.example/editor',
+              text: 'Step 1 · Invoice Editor (https://erp.example/editor)\nPage layout, top to bottom:\nbutton "Send Invoice"',
+            },
+            {
+              kind: 'layout',
+              step: 2,
+              page: 'erp.example/editor',
+              text: 'Step 2 · Quote Editor (https://erp.example/editor)\nPage layout, top to bottom:\nbutton "Send Quote"',
+            },
+          ],
+          pages: [
+            {
+              kind: 'erp.example/editor',
+              title: 'Invoice Editor',
+              url: 'https://erp.example/editor',
+              names: ['Invoice'],
+              lines: [],
+            },
+            {
+              kind: 'erp.example/editor',
+              title: 'Quote Editor',
+              url: 'https://erp.example/editor',
+              names: ['Quote'],
+              lines: [],
+            },
+          ],
+        },
+        { wordTable: sharedWords },
+      );
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'On the "Invoice Editor" page, click the "Send Invoice" button.',
+        ),
+      ).toBeUndefined();
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'On the "Invoice Editor" page, click the "Send Quote" button.',
+        )?.unmatched,
+      ).toEqual(['Send Quote']);
+
+      // 7. Control names containing page-target words ("Export table button") are checked as controls,
+      // and bracketed tokens inside quoted UI labels ("Archive [P99]") do not trigger unknown citation rejections.
+      expect(
+        checkControlPremise([packedS1], 'Click the Export table button.')?.unmatched,
+      ).toEqual(['Export table']);
+      const bracketedLabelCheck = verifyCitedQuotes(
+        '- [P1] shows button "Archive [P99]".',
+        [{ id: 'P1', text: 'button "Archive [P99]"' }],
+        { stripUnverified: true },
+      );
+      expect(bracketedLabelCheck.unknownCitedIds).toEqual([]);
+      expect(bracketedLabelCheck.verifiedQuotes.map((q) => q.quote)).toEqual(['Archive [P99]']);
     });
   });
 });

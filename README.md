@@ -182,7 +182,7 @@ All harnesses, datasets, vendor adapters, and JSON receipts ship under Apache-2.
 
 ### Cross-Library Matrix (100% Matched Models, Embeddings & Blind Judges)
 
-Every row below compares libraries on the exact same reader model, `text-embedding-3-small` embeddings, and blind judge rubric (`gpt-4o-2024-08-06` on `LoCoMo` and `LongMemEval-S`; `gpt-4o-mini` on 50-Session Unseen Recall and Premise Guard):
+Every row below compares libraries on the same reader model, `text-embedding-3-small` embeddings, and blind judge rubric (`gpt-4o-2024-08-06` reader and strict judge on `LoCoMo` and `LongMemEval-S`; `gpt-4o-mini` reader on 50-Session Unseen Recall with a blind `gpt-6.2-sol` judge, and on Premise Guard with blind OpenAI and Anthropic dual judges):
 
 | Benchmark / Metric | **AgentOS** | **Mastra** | **ElizaOS** | **Mem0 OSS** | **`agentmemory` (`rohitg00`)** | **Dense Vector RAG** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -201,13 +201,13 @@ Every row below compares libraries on the exact same reader model, `text-embeddi
 
 Separately from the matched-model cross-library table above, these single-library ablations hold AgentOS Cognitive Memory fixed while varying the reader model and reranker (peer libraries were not rerun on `gpt-6.3-astra` or `gpt-6.2-sol`):
 
-| Suite | AgentOS Reader & Reranker Configuration | Accuracy (Primary / Cross-Judge) | Mean / Query Latency & Cost |
+| Suite | AgentOS Reader & Reranker Configuration | Accuracy (Primary / Cross-Judge) | Latency (Statistic & Scope) & Cost |
 | --- | --- | :---: | --- |
-| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.3-astra` + Cohere `rerank-v3.5` | **`87.8%` (`439 / 500`)** · `82.6%` Claude | `2.31 s` query (`52.3 s` w/ ingest) · `$0.0460`/case OpenAI spend excl. Cohere |
-| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.2-sol` + Cohere `rerank-v3.5` | **`86.4%` (`432 / 500`)** · `79.0%` Claude | **`1.81 s` query** (`46.4 s` w/ ingest) · **`$0.0118`/case** OpenAI spend excl. Cohere |
-| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.2-sol` + **`$0` local MiniLM-L6 ONNX** | **`85.6%` (`428 / 500`)** · `85.2%` 2nd judge (`kappa = 0.904`) | **`4.80 s` mean** (`4,801 ms` end-to-end w/ ingest across `N = 500`) · `$0.0140`/case (`$0` rerank) |
-| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.2-sol` un-reranked RRF / live tool-gated `gmi()` | **`84.4%` (`422 / 500`)** RRF · **`74.2%`** live `gmi()` | `61.4 s` w/ ingest · `$0.0107`/case (un-reranked RRF) |
-| **50-Session Unseen Recall (`20` Qs)** | Single `gpt-6.2-sol` (Cohere `rerank-v3.5` vs. `$0` local ONNX) | **`20 / 20` (`100.0%`)** Cohere (`17 / 20` Claude) · **`18 / 20`** (`19 / 20` `gpt-4o` judge) `$0` ONNX | `48.9 s` mean, `~$0.0135`/case w/ embed (Cohere) · **`5.27 s` mean** (`5,267 ms`), `$0.0139`/case (`$0` local ONNX) |
+| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.3-astra` + Cohere `rerank-v3.5` | **`87.8%` (`439 / 500`)** · `82.6%` Claude | `2.31 s` query `p50` (`52.3 s` end-to-end `p50` w/ ingest) · `$0.0460`/case OpenAI spend excl. Cohere |
+| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.2-sol` + Cohere `rerank-v3.5` | **`86.4%` (`432 / 500`)** · `79.0%` Claude | **`1.81 s` query `p50`** (`46.4 s` end-to-end `p50` w/ ingest) · **`$0.0118`/case** OpenAI spend excl. Cohere |
+| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.2-sol` + **`$0` local MiniLM-L6 ONNX** | **`85.6%` (`428 / 500`)** · `85.2%` 2nd judge (`kappa = 0.904`) | **`4.80 s` end-to-end mean** (`4,801 ms` w/ ingest across `N = 500`) · `$0.0140`/case (`$0` rerank) |
+| **`LongMemEval-S` (`N = 500`)** | Single `gpt-6.2-sol` un-reranked RRF / live tool-gated `gmi()` | **`84.4%` (`422 / 500`)** RRF · **`74.2%`** live `gmi()` | `61.4 s` end-to-end `p50` w/ ingest · `$0.0107`/case (un-reranked RRF) |
+| **50-Session Unseen Recall (`20` Qs)** | Single `gpt-6.2-sol` (Cohere `rerank-v3.5` vs. `$0` local ONNX) | **`20 / 20` (`100.0%`)** Cohere (`17 / 20` Claude) · **`18 / 20`** (`19 / 20` `gpt-4o` judge) `$0` ONNX | `48.9 s` end-to-end mean, `~$0.0135`/case w/ embed (Cohere) · **`5.27 s` end-to-end mean** (`5,267 ms`), `$0.0139`/case (`$0` local ONNX) |
 
 ### Long-Horizon Scale, `GMI vs. agent()` & Frontier Evaluations
 

@@ -279,4 +279,59 @@ describe('HybridRetriever + FactStore integration', () => {
     expect(fgContents).toContain('Lisbon');
     expect(fgContents).toContain('Framers Lab');
   });
+
+  it('resolves speaker-namespaced user:<turnUserId> and filing subjects when thread scopeId differs from turnUserId', async () => {
+    const factStore = new FactStore();
+    factStore.upsert('thread', 'conv-99', [
+      {
+        subject: 'user:speaker-maya',
+        predicate: 'livesIn',
+        object: 'Montreal',
+        timestamp: Date.parse('2026-06-01'),
+        sourceTraceIds: ['t-maya'],
+        sourceSpan: 'I live in Montreal',
+      },
+      {
+        subject: 'user:speaker-other',
+        predicate: 'livesIn',
+        object: 'Chicago',
+        timestamp: Date.parse('2026-06-02'),
+        sourceTraceIds: ['t-other'],
+        sourceSpan: 'I live in Chicago',
+      },
+      {
+        subject: 'filing:person:p-maya:speaker-maya',
+        predicate: 'worksAt',
+        object: 'Northstar Studio',
+        timestamp: Date.parse('2026-06-03'),
+        sourceTraceIds: ['t-filing'],
+        sourceSpan: 'I work at Northstar Studio',
+      },
+    ]);
+
+    const memoryStore = new FakeMemoryStore([mkTrace('a', 0.3)]);
+    const r = new HybridRetriever({
+      memoryStore: memoryStore as unknown as MemoryStore,
+      factStore,
+    });
+    r.bm25.addDocument('a', 'alpha');
+
+    const res = await r.retrieve(
+      'Where do I live and where do I work?',
+      neutralMood,
+      { scope: 'thread', scopeId: 'conv-99' },
+      {
+        recallTopK: 10,
+        turnUserId: 'speaker-maya',
+        filing: { subject: { kind: 'person', id: 'p-maya' } },
+      },
+    );
+    const fgContents = res.retrieved
+      .filter((t) => t.id.startsWith('fact-graph:'))
+      .map((t) => t.content)
+      .join('\n');
+    expect(fgContents).toContain('Montreal');
+    expect(fgContents).toContain('Northstar Studio');
+    expect(fgContents).not.toContain('Chicago');
+  });
 });

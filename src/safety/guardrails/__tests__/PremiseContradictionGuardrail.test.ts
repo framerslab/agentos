@@ -126,7 +126,8 @@ describe('DEFAULT_PRIOR_CLAIM_CUES & hasPriorClaimCue', () => {
       'We locked in 120 requests per minute earlier.',
       'As we signed off, the migration runs at midnight.',
       'You configured the webhook timeout to 30 seconds.',
-      'We set the deploy window for Tuesday afternoon.',
+      'We already set the deploy window for Tuesday afternoon.',
+      'Since we set the deploy window for Tuesday, ship at 2pm.',
       'Since we finalized the schema, drop the legacy column.',
       "Didn't we approve the quarterly budget cap?",
       'From what we committed, delivery is next Monday.',
@@ -148,6 +149,8 @@ describe('DEFAULT_PRIOR_CLAIM_CUES & hasPriorClaimCue', () => {
       'Can you summarize this article for me?',
       'Can you set a timer for 5 minutes?',
       'If we set the timeout to 10 seconds, what happens?',
+      'We set a timer for the pasta.',
+      'What happens when you set the timeout to zero?',
       '',
     ];
 

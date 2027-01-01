@@ -89,7 +89,10 @@ const CONTROL_ROLES_PATTERN =
 const PAGE_TARGETS_PATTERN =
   'page|screen|view|form|table|grid|list|dialog|dashboard|modal';
 const PAGE_TARGET_SET = new Set(PAGE_TARGETS_PATTERN.split('|'));
-const PAGE_TARGET_AFTER_RE = new RegExp(`^\\s*(?:${PAGE_TARGETS_PATTERN})\\b`, 'i');
+const PAGE_TARGET_AFTER_RE = new RegExp(
+  `^\\s*(?:${PAGE_TARGETS_PATTERN})\\b(?!\\s+(?:${CONTROL_ROLES_PATTERN})\\b)`,
+  'i',
+);
 const PAGE_TARGET_BEFORE_RE = new RegExp(
   `\\b(?:${PAGE_TARGETS_PATTERN}) (?:named |called |labeled )?$`,
   'i',
@@ -139,7 +142,7 @@ function extractPremiseCandidates(question: string): {
 
   const plain = question.replace(quotedRe, ' ');
   const suffixRe = new RegExp(
-    `\\b(?:the|The|click|Click|Select|Open) (\\p{Lu}[\\p{L}\\d_-]*(?: [\\p{L}\\d_-]+){0,4}?) (${CONTROL_ROLES_PATTERN}|${PAGE_TARGETS_PATTERN})\\b`,
+    `\\b(?:the|The|click|Click|Select|Open) (\\p{Lu}[\\p{L}\\d_-]*(?: [\\p{L}\\d_-]+){0,4}?) (${CONTROL_ROLES_PATTERN}|${PAGE_TARGETS_PATTERN})\\b(?!\\s+(?:${CONTROL_ROLES_PATTERN})\\b)`,
     'gu',
   );
   for (const [, name, role] of plain.matchAll(suffixRe)) {

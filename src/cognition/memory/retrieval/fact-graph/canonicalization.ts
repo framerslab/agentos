@@ -90,5 +90,5 @@ export function hashFactObject(objectText: string): string {
 /** Stable 16-hex-char hash of sorted source trace IDs (`''` when empty). */
 export function hashFactSourceIds(sourceIds: readonly string[]): string {
   if (!sourceIds.length) return '';
-  return sha256Hex(`src:${[...sourceIds].sort().join('|')}`).slice(0, 16);
+  return sha256Hex(`src:${JSON.stringify([...sourceIds].sort())}`).slice(0, 16);
 }

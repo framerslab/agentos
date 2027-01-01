@@ -61,8 +61,10 @@ let stopWords: ReadonlySet<string> | undefined;
 
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 const HAN_OR_OTHER_RUN_RE = /\p{Script=Han}+|[^\p{Script=Han}]+/gu;
-const BILINGUAL_SPLIT_RE =
-  /[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=\u3000-\u303F\uFF00-\uFFEF\u2014\u2018\u2019\u201C\u201D\u2026]+/u;
+const BASE_TOKEN_SPLIT_RE = /[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/;
+// CJK & fullwidth punctuation delimiters (preserves fullwidth digits U+FF10..FF19 and fullwidth Latin letters U+FF21..FF3A, U+FF41..FF5A)
+const CJK_PUNCT_SPLIT_RE =
+  /[\u3000-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]+/u;
 
 /**
  * The built-in tokenizer: lower case, split on whitespace and punctuation, stop words and
@@ -73,26 +75,39 @@ function builtInTokenize(text: string): string[] {
   stopWords ??= getNaturalStopWords();
   const stops = stopWords;
   const lowered = text.toLowerCase();
+  const baseTokens = lowered.split(BASE_TOKEN_SPLIT_RE);
   if (!HAN_CHAR_RE.test(lowered)) {
-    return lowered
-      .split(/[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/)
-      .filter((token) => token.length >= 2 && !stops.has(token));
+    return baseTokens.filter((token) => token.length >= 2 && !stops.has(token));
   }
 
   const out: string[] = [];
-  for (const chunk of lowered.split(BILINGUAL_SPLIT_RE)) {
-    if (!chunk) continue;
-    for (const run of chunk.match(HAN_OR_OTHER_RUN_RE) ?? []) {
-      if (HAN_CHAR_RE.test(run)) {
-        const chars = Array.from(run);
-        for (let i = 0; i < chars.length; i += 1) {
-          out.push(chars[i]!);
-          if (i + 1 < chars.length) {
-            out.push(chars[i]! + chars[i + 1]!);
-          }
+  for (const baseToken of baseTokens) {
+    if (!baseToken) continue;
+    if (!HAN_CHAR_RE.test(baseToken)) {
+      const subParts = CJK_PUNCT_SPLIT_RE.test(baseToken)
+        ? baseToken.split(CJK_PUNCT_SPLIT_RE)
+        : [baseToken];
+      for (const part of subParts) {
+        if (part.length >= 2 && !stops.has(part)) {
+          out.push(part);
         }
-      } else if (run.length >= 2 && !stops.has(run)) {
-        out.push(run);
+      }
+      continue;
+    }
+    for (const chunk of baseToken.split(CJK_PUNCT_SPLIT_RE)) {
+      if (!chunk) continue;
+      for (const run of chunk.match(HAN_OR_OTHER_RUN_RE) ?? []) {
+        if (HAN_CHAR_RE.test(run)) {
+          const chars = Array.from(run);
+          for (let i = 0; i < chars.length; i += 1) {
+            out.push(chars[i]!);
+            if (i + 1 < chars.length) {
+              out.push(chars[i]! + chars[i + 1]!);
+            }
+          }
+        } else if (run.length >= 2 && !stops.has(run)) {
+          out.push(run);
+        }
       }
     }
   }

@@ -79,10 +79,10 @@ export const PREMISE_CONTRADICTION_REASON_CODES = Object.freeze([
  */
 export const DEFAULT_PRIOR_CLAIM_CUES: readonly RegExp[] = Object.freeze([
   /(?:like|as)\s+(?:i|we|you)\s+(?:already\s+)?(?:mentioned|said|told\s+(?:you|me)|agreed|discussed|confirmed|decided|promised|locked\s+in|set|logged|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
-  /\b(?:where|when|what|since|because)\s+(?:i|we|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
+  /\b(?:(?:since|because)\s+(?:i|we|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)|(?:where|when|what)\s+(?:i|we|you)\s+(?:(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised|locked\s+in|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)|already\s+set))\b/i,
   /\b(?:i|you|we)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b[^.?!]{0,40}\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b/i,
   /\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b[^.?!]{0,25}\b(?:i|you|we)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
-  /(?:\b(?:you|we)\s+(?:talked\s+about|discussed|agreed\s+(?:on|to|earlier|before)|(?:already\s+)?(?:locked\s+in|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b|already\s+set\b)|(?<!\b(?:can|could|will|would|should|shall|may|might|do|must|if|let['’]s)\s)\b(?:you|we)\s+set\b)/i,
+  /\b(?:you|we)\s+(?:talked\s+about|discussed|agreed\s+(?:on|to|earlier|before)|(?:already\s+)?(?:locked\s+in|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b|already\s+set\b)/i,
   /\bdidn['’]t\s+(?:i|you|we)\s+(?:tell|say|mention|promise|agree|confirm|discuss|lock\s+in|set|log|decide|choose|pick|configure|finalize|commit|approve|sign\s+off)\b/i,
   /(?<!\bto\s)\bremember\s+when\s+(?:i|we|you)\s+(?:said|told|went|did|were|was|had|met|talked|promised|mentioned|hid|left|gave|asked|agreed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off|[a-z]+ed)\b/i,
   /\bfrom\s+what\s+(?:i|you|we)\s+(?:said|told\s+(?:you|me)|mentioned|discussed|agreed|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
@@ -414,13 +414,35 @@ const CLAIM_CUE_STOPWORDS = new Set([
   'into', 'onto', 'over', 'under', 'just', 'still', 'right', 'also',
 ]);
 
+function trimTokenPunctuation(token: string): string {
+  let start = 0;
+  let end = token.length;
+  while (start < end) {
+    const ch = token.charCodeAt(start);
+    if (ch === 46 || ch === 95 || ch === 45) {
+      start += 1;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const ch = token.charCodeAt(end - 1);
+    if (ch === 46 || ch === 95 || ch === 45) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return start === 0 && end === token.length ? token : token.slice(start, end);
+}
+
 function extractClaimKeywordsFromText(text: string): string[] {
   if (!text) return [];
   const rawTokens = text.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.-]|,(?=\d))*/gu) ?? [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of rawTokens) {
-    const cleaned = raw.replace(/^[._-]+|[._-]+$/g, '');
+    const cleaned = trimTokenPunctuation(raw);
     if (!cleaned) continue;
     const lower = cleaned.toLowerCase();
     if (CLAIM_CUE_STOPWORDS.has(lower)) continue;
@@ -465,13 +487,22 @@ const WEAK_RECALL_SIMILARITY_THRESHOLD = 0.55;
 function hasWeakInitialRecalledEvidence(params: {
   keywords: readonly string[];
   boundedMemory?: string;
+  boundedRag?: string;
   ragSources?: ReadonlyArray<RagRetrievedChunk>;
   boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
 }): boolean {
-  const { keywords, boundedMemory, ragSources, boundedHistory } = params;
-  if (Array.isArray(ragSources) && ragSources.length > 0) {
+  const { keywords, boundedMemory, boundedRag, ragSources, boundedHistory } = params;
+  const ragBlocks = boundedRag
+    ? boundedRag
+        .split(/\n{2,}/)
+        .map((block) => block.trim())
+        .filter((block) => block.length > 0)
+    : [];
+  if (ragBlocks.length > 0 && Array.isArray(ragSources) && ragSources.length > 0) {
     let topSimilarity: number | undefined;
-    for (const chunk of ragSources) {
+    const inspectedCount = Math.min(ragSources.length, ragBlocks.length);
+    for (let i = 0; i < inspectedCount; i += 1) {
+      const chunk = ragSources[i];
       if (typeof chunk?.relevanceScore === 'number' && Number.isFinite(chunk.relevanceScore)) {
         topSimilarity =
           topSimilarity === undefined
@@ -491,8 +522,7 @@ function hasWeakInitialRecalledEvidence(params: {
           .split(/\r?\n/)
           .filter((l) => l.trim().length > 0 && !isMarkdownHeading(l.trim())).length
       : 0;
-    const ragCount = Array.isArray(ragSources) ? ragSources.length : 0;
-    return memoryTraceLines + ragCount < 2;
+    return memoryTraceLines + ragBlocks.length < 2;
   }
 
   const matchesKeyword = (text: string): boolean => {
@@ -512,12 +542,10 @@ function hasWeakInitialRecalledEvidence(params: {
       }
     }
   }
-  if (Array.isArray(ragSources)) {
-    for (const chunk of ragSources) {
-      if (typeof chunk?.content === 'string' && matchesKeyword(chunk.content)) {
-        matchingTraces += 1;
-        if (matchingTraces >= 2) return false;
-      }
+  for (const block of ragBlocks) {
+    if (matchesKeyword(block)) {
+      matchingTraces += 1;
+      if (matchingTraces >= 2) return false;
     }
   }
   if (Array.isArray(boundedHistory)) {
@@ -2336,6 +2364,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       hasWeakInitialRecalledEvidence({
         keywords: candidateKeywords,
         boundedMemory,
+        boundedRag,
         ragSources,
         boundedHistory,
       });
@@ -3227,6 +3256,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           hasWeakInitialRecalledEvidence({
             keywords: deferredKeywords,
             boundedMemory: effectiveMemory,
+            boundedRag: effectiveRag,
             ragSources: effectiveRagSources,
             boundedHistory: effectiveHistory,
           });

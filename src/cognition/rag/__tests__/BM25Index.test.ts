@@ -210,5 +210,16 @@ describe('BM25Index', () => {
       const singleCharHits = index.search('茶');
       expect(singleCharHits.map((r) => r.id)).toContain('zh-tea');
     });
+
+    it('preserves fullwidth alphanumeric tokens and consistent non-Han punctuation across mixed and pure queries', () => {
+      const index = new BM25Index();
+      index.addDocuments([
+        { id: 'fw-doc', text: '中文 ＡＢ１２' },
+        { id: 'em-doc', text: '中文 alpha—beta' },
+      ]);
+
+      expect(index.search('ＡＢ１２').map((r) => r.id)).toContain('fw-doc');
+      expect(index.search('alpha—beta').map((r) => r.id)).toContain('em-doc');
+    });
   });
 });

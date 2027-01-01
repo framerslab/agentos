@@ -99,38 +99,58 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
     for (const entity of existing) {
       this.nodeCache.add(entity.id);
     }
-    if (typeof this.kg.getRelations === 'function') {
+
+    const seenRelationIds = new Set<string>();
+    const hydrateRelations = (relations: readonly KnowledgeRelation[]): void => {
+      for (const rel of relations) {
+        if (rel.id) {
+          if (seenRelationIds.has(rel.id)) continue;
+          seenRelationIds.add(rel.id);
+        }
+        if (
+          !this.nodeCache.has(rel.sourceId) ||
+          !this.nodeCache.has(rel.targetId) ||
+          rel.sourceId === rel.targetId
+        ) {
+          continue;
+        }
+        const type = labelToEdgeType(rel.label || rel.type, rel.properties);
+        const parsedTs = rel.source?.timestamp ? Date.parse(rel.source.timestamp) : NaN;
+        const edge = orderedEdge({
+          sourceId: rel.sourceId,
+          targetId: rel.targetId,
+          type,
+          weight: rel.weight,
+          createdAt: Number.isFinite(parsedTs) ? parsedTs : 0,
+        });
+        const existingEdges = this.edgeCache.get(edge.sourceId) ?? [];
+        const prev = existingEdges.find(
+          (e) =>
+            e.type === edge.type &&
+            e.sourceId === edge.sourceId &&
+            e.targetId === edge.targetId,
+        );
+        if (!prev || edge.weight >= prev.weight) {
+          this.cacheEdge(edge);
+        }
+      }
+    };
+
+    if (existing.length > 0 && typeof this.kg.getRelationsForEntities === 'function') {
+      try {
+        const bulkRelations = await this.kg.getRelationsForEntities(
+          existing.map((e) => e.id),
+          { direction: 'both' },
+        );
+        hydrateRelations(bulkRelations);
+      } catch {
+        // Best-effort edge hydration on backends without bulk relation scanning
+      }
+    } else if (typeof this.kg.getRelations === 'function') {
       for (const entity of existing) {
         try {
           const relations = await this.kg.getRelations(entity.id, { direction: 'both' });
-          for (const rel of relations) {
-            if (
-              !this.nodeCache.has(rel.sourceId) ||
-              !this.nodeCache.has(rel.targetId) ||
-              rel.sourceId === rel.targetId
-            ) {
-              continue;
-            }
-            const type = labelToEdgeType(rel.label || rel.type, rel.properties);
-            const parsedTs = rel.source?.timestamp ? Date.parse(rel.source.timestamp) : NaN;
-            const edge = orderedEdge({
-              sourceId: rel.sourceId,
-              targetId: rel.targetId,
-              type,
-              weight: rel.weight,
-              createdAt: Number.isFinite(parsedTs) ? parsedTs : 0,
-            });
-            const existingEdges = this.edgeCache.get(edge.sourceId) ?? [];
-            const prev = existingEdges.find(
-              (e) =>
-                e.type === edge.type &&
-                e.sourceId === edge.sourceId &&
-                e.targetId === edge.targetId,
-            );
-            if (!prev || edge.weight >= prev.weight) {
-              this.cacheEdge(edge);
-            }
-          }
+          hydrateRelations(relations);
         } catch {
           // Best-effort edge hydration on backends without relation scanning
         }

@@ -444,8 +444,9 @@ export function verifyCitedQuotes(
   const unknownCitedIds: string[] = [];
 
   const processedLines = text.split('\n').map((line) => {
+    const lineOutsideQuotes = line.replace(DOUBLE_QUOTED_SPAN_RE, ' ');
     const citedIds: string[] = [];
-    for (const span of extractBracketSpans(line)) {
+    for (const span of extractBracketSpans(lineOutsideQuotes)) {
       for (const id of parseRecordIds(span)) {
         if (!citedIds.includes(id)) citedIds.push(id);
       }

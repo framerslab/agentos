@@ -88,6 +88,11 @@ describe('FactStore', () => {
     expect(syntheticFactRetrievalId(tea)).not.toBe(syntheticFactRetrievalId(coffee));
     expect(syntheticFactRetrievalId(tea)).not.toBe(syntheticFactRetrievalId(teaOtherSource));
 
+    // Delimiter-bearing source IDs never collide with split arrays
+    const splitSources: Fact = { ...tea, sourceTraceIds: ['a', 'b'] };
+    const pipeSource: Fact = { ...tea, sourceTraceIds: ['a|b'] };
+    expect(syntheticFactRetrievalId(splitSources)).not.toBe(syntheticFactRetrievalId(pipeSource));
+
     store.upsert('user', 'bench', [tea, coffee]);
     expect(store.getLatestAll('user', 'bench', 'user', 'prefers').map((x) => x.object)).toEqual([
       'oolong tea',

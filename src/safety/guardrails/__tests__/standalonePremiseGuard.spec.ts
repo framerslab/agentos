@@ -528,9 +528,11 @@ describe('createPremiseGuard & verifyPremise', () => {
   });
 
   it('downgrades ungrounded Stage-A conflict quotes safely to unverified (blocking raw memory writes) and supports built-in provider fallback + error postures', async () => {
-    // 1. Ungrounded conflict quote -> downgraded to unverified (never supported)
+    // 1. Ungrounded conflict quote -> downgraded to unverified (never supported), skipping Stage B
+    const requestedStages: string[] = [];
     const ungroundedGuard = createPremiseGuard({
       llm: async ({ stage }) => {
+        requestedStages.push(stage);
         if (stage === 'review') {
           throw new Error('Stage B should not run when ungrounded conflict is downgraded');
         }
@@ -556,6 +558,8 @@ describe('createPremiseGuard & verifyPremise', () => {
     expect(downgraded.verdict.ungroundedConflictDowngraded).toBe(true);
     expect(downgraded.allowMemoryWrite).toBe(false);
     expect(downgraded.messagesToPersist).toEqual([]);
+    expect(requestedStages).toEqual(['verify']);
+    expect(downgraded.usage.calls.map((c) => c.stage)).toEqual(['verify']);
 
     // 2. Built-in AgentOS provider fallback (options.llm omitted) via createLlmClaimVerifier + createLlmDraftEvaluator
     mockGenerateText

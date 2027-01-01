@@ -671,6 +671,53 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   }
 
   /**
+   * Bulk-load deduplicated relations incident to `entityIds` using bounded SQL `IN (...)` chunks.
+   */
+  async getRelationsForEntities(
+    entityIds: readonly EntityId[],
+    options?: { direction?: 'outgoing' | 'incoming' | 'both'; types?: RelationType[] },
+  ): Promise<KnowledgeRelation[]> {
+    if (entityIds.length === 0) return [];
+    const direction = options?.direction ?? 'both';
+    const chunkSize = direction === 'both' ? 400 : 800;
+    const deduped = new Map<string, KnowledgeRelation>();
+
+    for (let offset = 0; offset < entityIds.length; offset += chunkSize) {
+      const chunk = entityIds.slice(offset, offset + chunkSize);
+      const idPlaceholders = chunk.map(() => '?').join(', ');
+      const clauses: string[] = ['brain_id = ?'];
+      const params: unknown[] = [this.brain.brainId];
+
+      if (direction === 'outgoing') {
+        clauses.push(`source_id IN (${idPlaceholders})`);
+        params.push(...chunk);
+      } else if (direction === 'incoming') {
+        clauses.push(`target_id IN (${idPlaceholders})`);
+        params.push(...chunk);
+      } else {
+        clauses.push(`(source_id IN (${idPlaceholders}) OR target_id IN (${idPlaceholders}))`);
+        params.push(...chunk, ...chunk);
+      }
+
+      if (options?.types && options.types.length > 0) {
+        const typePlaceholders = options.types.map(() => '?').join(', ');
+        clauses.push(`type IN (${typePlaceholders})`);
+        params.push(...options.types);
+      }
+
+      const sql = `SELECT * FROM ${this.tables.knowledge_edges} WHERE ${clauses.join(' AND ')}`;
+      const rows = await this.brain.all<EdgeRow>(sql, params);
+      for (const row of rows) {
+        if (!deduped.has(row.id)) {
+          deduped.set(row.id, this._rowToRelation(row));
+        }
+      }
+    }
+
+    return [...deduped.values()];
+  }
+
+  /**
    * The distinct neighbours of an entity among the edges a filter selects, grouped in SQL (one row per neighbour,
    * not one per edge), by summed edge weight descending, then by id. Runs on SQLite and PostgreSQL.
    *

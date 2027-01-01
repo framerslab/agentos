@@ -108,13 +108,18 @@ function augmentPageNamesFromLines(
       const label = hit[1]?.trim();
       if (label) combined.add(label);
     }
-    const colsMatch = line.match(/^\s*table columns:\s*(.+)$/i);
-    if (colsMatch?.[1]) {
-      for (const rawSegment of colsMatch[1].split(/\s*\|\s*/)) {
-        const cleaned = rawSegment
-          .replace(/\s*\(sorted [^)]+\)\s*$/i, '')
-          .replace(/^"|"$/g, '')
-          .trim();
+    const trimmedLine = line.trim();
+    if (trimmedLine.slice(0, 14).toLowerCase() === 'table columns:') {
+      const colsBody = trimmedLine.slice(14).trim();
+      for (const rawSegment of colsBody.split('|')) {
+        let cleaned = rawSegment.trim();
+        const sortedIdx = cleaned.toLowerCase().lastIndexOf('(sorted ');
+        if (sortedIdx !== -1 && cleaned.endsWith(')')) {
+          cleaned = cleaned.slice(0, sortedIdx).trim();
+        }
+        if (cleaned.startsWith('"')) cleaned = cleaned.slice(1);
+        if (cleaned.endsWith('"')) cleaned = cleaned.slice(0, -1);
+        cleaned = cleaned.trim();
         if (cleaned && cleaned !== '-') {
           combined.add(cleaned);
         }
@@ -263,22 +268,56 @@ export function preparePackedSession(
     }
   }
 
+  const nameHelper = new PageAtlas();
+  const distinctTitlesByKind = new Map<string, Set<string>>();
+  for (const page of pages) {
+    const normKind = place(page.kind);
+    const normTitle = nameHelper.nameOf(page.title ?? '');
+    let titles = distinctTitlesByKind.get(normKind);
+    if (!titles) {
+      titles = new Set<string>();
+      distinctTitlesByKind.set(normKind, titles);
+    }
+    titles.add(normTitle);
+  }
+
   const layoutLinesByKind = new Map<string, string[]>();
+  const layoutLinesByKindAndTitle = new Map<string, string[]>();
   for (const doc of docs) {
     if (doc.kind !== 'layout' || !doc.page) continue;
     const normKind = place(doc.page);
-    let bucket = layoutLinesByKind.get(normKind);
-    if (!bucket) {
-      bucket = [];
-      layoutLinesByKind.set(normKind, bucket);
+    const normTitle = nameHelper.nameOf(titleOf(doc.text) ?? '');
+    const splitLines = doc.text.split('\n');
+    let kindBucket = layoutLinesByKind.get(normKind);
+    if (!kindBucket) {
+      kindBucket = [];
+      layoutLinesByKind.set(normKind, kindBucket);
     }
-    bucket.push(...doc.text.split('\n'));
+    kindBucket.push(...splitLines);
+
+    const compoundKey = `${normKind}\0${normTitle}`;
+    let titledBucket = layoutLinesByKindAndTitle.get(compoundKey);
+    if (!titledBucket) {
+      titledBucket = [];
+      layoutLinesByKindAndTitle.set(compoundKey, titledBucket);
+    }
+    titledBucket.push(...splitLines);
   }
 
   const augmentedPages = pages.map((page) => {
     const normKind = place(page.kind);
+    const normTitle = nameHelper.nameOf(page.title ?? '');
     const recordedLines = (page.lines ?? []).map((tuple) => tuple[0]);
-    const layoutLines = layoutLinesByKind.get(normKind) ?? [];
+    const hasDistinctTitledSiblings =
+      (distinctTitlesByKind.get(normKind)?.size ?? 0) > 1;
+    const layoutLines = hasDistinctTitledSiblings
+      ? [
+          ...(layoutLinesByKindAndTitle.get(`${normKind}\0${normTitle}`) ?? []),
+          ...(normTitle
+            ? (layoutLinesByKindAndTitle.get(`${normKind}\0`) ?? [])
+            : []),
+        ]
+      : (layoutLinesByKind.get(normKind) ?? []);
     const mergedNames = augmentPageNamesFromLines(page.names, [
       ...recordedLines,
       ...layoutLines,
@@ -444,6 +483,7 @@ export class PackedHybridView {
   private readonly scorer: ScorerBM25Index;
   private readonly wordTable: WordNumberTable;
   private readonly countTokens: (text: string) => number;
+  private maxOrdinal = 0;
 
   constructor(options: PackedHybridViewOptions = {}) {
     this.scorer = new ScorerBM25Index(options.bm25Config);
@@ -469,9 +509,9 @@ export class PackedHybridView {
         );
       }
     }
-    const insertOrdinal = session.insertOrdinal ?? this.sessions.size + 1;
-    if (session.insertOrdinal === undefined) {
-      session.insertOrdinal = insertOrdinal;
+    const insertOrdinal = session.insertOrdinal ?? ++this.maxOrdinal;
+    if (insertOrdinal > this.maxOrdinal) {
+      this.maxOrdinal = insertOrdinal;
     }
     this.sessions.set(session.key, { session, base: this.size, insertOrdinal });
     this.size += session.count;

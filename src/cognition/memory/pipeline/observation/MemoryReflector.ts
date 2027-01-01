@@ -208,40 +208,141 @@ export class MemoryReflector {
 
   /**
    * Add observation notes for future reflection.
-   * Returns a MemoryReflectionResult if the note threshold is reached.
+   * Notes are partitioned by verified owner (`scope` + `scopeId`) so multi-scope
+   * observations never mix pending notes or stamp one owner's scope onto another's traces.
+   * Returns a MemoryReflectionResult if any touched owner partition reaches the threshold.
    */
-  async addNotes(notes: ObservationNote[]): Promise<MemoryReflectionResult | null> {
-    this.pendingNotes.push(...notes);
+  async addNotes(
+    notes: ObservationNote[],
+    batchOwner?: ObservationNote['owner'],
+  ): Promise<MemoryReflectionResult | null> {
+    if (notes.length === 0) return null;
+    const touchedKeys = new Set<string>();
+    for (const note of notes) {
+      if (batchOwner && !note.owner) {
+        note.owner = batchOwner;
+      }
+      this.pendingNotes.push(note);
+      touchedKeys.add(this.ownerPartitionKey(note.owner));
+    }
 
-    if (!this.shouldActivate()) return null;
     if (!this.llmInvoker) return null;
 
-    return this.reflect();
+    const activatedBuckets = this.partitionPendingNotes().filter(
+      (bucket) =>
+        touchedKeys.has(bucket.key) && this.shouldActivateBucket(bucket.notes),
+    );
+    if (activatedBuckets.length === 0) return null;
+
+    return this.reflectBuckets(activatedBuckets);
   }
 
   /**
-   * Whether accumulated notes exceed the reflection threshold by token count
-   * OR by note count. The note-count path is what makes consolidation run in
-   * chat, where note tokens never reach the token threshold.
+   * Whether any single-owner partition of accumulated notes exceeds the
+   * reflection threshold by token count OR by note count.
    */
   shouldActivate(): boolean {
-    if (this.pendingNotes.length >= this.activationThresholdNotes) return true;
-    const totalTokens = this.pendingNotes.reduce(
-      (sum, note) => sum + Math.ceil(note.content.length / 4),
-      0,
+    return this.partitionPendingNotes().some((bucket) =>
+      this.shouldActivateBucket(bucket.notes),
     );
-    return totalTokens >= this.config.activationThresholdTokens;
   }
 
   /**
-   * Force reflection over all pending notes.
+   * Force reflection over all pending notes, reflecting each owner partition
+   * independently so scopes remain strictly isolated.
    */
   async reflect(existingMemoryContext?: string): Promise<MemoryReflectionResult> {
     if (!this.llmInvoker || this.pendingNotes.length === 0) {
       return { traces: [], supersededTraceIds: [], consumedNoteIds: [], compressionRatio: 1 };
     }
 
-    const notesText = this.pendingNotes
+    return this.reflectBuckets(this.partitionPendingNotes(), existingMemoryContext);
+  }
+
+  private ownerPartitionKey(owner: ObservationNote['owner']): string {
+    return owner ? `${owner.scope}\0${owner.scopeId}` : '';
+  }
+
+  private partitionPendingNotes(): Array<{
+    key: string;
+    owner?: ObservationNote['owner'];
+    notes: ObservationNote[];
+  }> {
+    const buckets = new Map<
+      string,
+      { key: string; owner?: ObservationNote['owner']; notes: ObservationNote[] }
+    >();
+    for (const note of this.pendingNotes) {
+      const key = this.ownerPartitionKey(note.owner);
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = { key, owner: note.owner, notes: [] };
+        buckets.set(key, bucket);
+      }
+      bucket.notes.push(note);
+    }
+    return [...buckets.values()];
+  }
+
+  private shouldActivateBucket(notes: readonly ObservationNote[]): boolean {
+    if (notes.length >= this.activationThresholdNotes) return true;
+    const totalTokens = notes.reduce(
+      (sum, note) => sum + Math.ceil(note.content.length / 4),
+      0,
+    );
+    return totalTokens >= this.config.activationThresholdTokens;
+  }
+
+  private async reflectBuckets(
+    buckets: ReadonlyArray<{
+      key: string;
+      owner?: ObservationNote['owner'];
+      notes: ObservationNote[];
+    }>,
+    existingMemoryContext?: string,
+  ): Promise<MemoryReflectionResult> {
+    const traces: MemoryReflectionResult['traces'] = [];
+    const supersededTraceIds: string[] = [];
+    const consumedNoteIds: string[] = [];
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+
+    for (const bucket of buckets) {
+      if (bucket.notes.length === 0) continue;
+      const single = await this.reflectSingleBucket(
+        bucket.notes,
+        bucket.owner,
+        existingMemoryContext,
+      );
+      traces.push(...single.traces);
+      supersededTraceIds.push(...single.supersededTraceIds);
+      consumedNoteIds.push(...single.consumedNoteIds);
+      totalInputTokens += single.inputTokens;
+      totalOutputTokens += single.outputTokens;
+    }
+
+    const compressionRatio =
+      totalOutputTokens > 0 ? totalInputTokens / totalOutputTokens : 1;
+    return { traces, supersededTraceIds, consumedNoteIds, compressionRatio };
+  }
+
+  private async reflectSingleBucket(
+    bucketNotes: readonly ObservationNote[],
+    bucketOwner?: ObservationNote['owner'],
+    existingMemoryContext?: string,
+  ): Promise<MemoryReflectionResult & { inputTokens: number; outputTokens: number }> {
+    if (!this.llmInvoker || bucketNotes.length === 0) {
+      return {
+        traces: [],
+        supersededTraceIds: [],
+        consumedNoteIds: [],
+        compressionRatio: 1,
+        inputTokens: 0,
+        outputTokens: 0,
+      };
+    }
+
+    const notesText = bucketNotes
       .map((n) => `[${n.id}] (${n.type}, importance=${n.importance.toFixed(2)}) ${n.content}`)
       .join('\n');
 
@@ -253,20 +354,29 @@ export class MemoryReflector {
 
     try {
       const response = await this.llmInvoker(systemPrompt, userPrompt);
-      const result = this.parseReflection(response);
+      const result = this.parseReflection(response, bucketNotes, bucketOwner);
 
-      // Clear consumed notes
-      const consumedSet = new Set(result.consumedNoteIds);
+      // Clear only notes belonging to this bucket that were consumed
+      const bucketIdSet = new Set(bucketNotes.map((n) => n.id));
+      const consumedSet = new Set(
+        result.consumedNoteIds.filter((id) => bucketIdSet.has(id)),
+      );
       this.pendingNotes = this.pendingNotes.filter((n) => !consumedSet.has(n.id));
 
-      // Compute compression ratio
       const inputTokens = notesText.length / 4;
       const outputTokens = result.traces.reduce((sum, t) => sum + t.content.length / 4, 0);
       result.compressionRatio = outputTokens > 0 ? inputTokens / outputTokens : 1;
 
-      return result;
+      return { ...result, inputTokens, outputTokens };
     } catch {
-      return { traces: [], supersededTraceIds: [], consumedNoteIds: [], compressionRatio: 1 };
+      return {
+        traces: [],
+        supersededTraceIds: [],
+        consumedNoteIds: [],
+        compressionRatio: 1,
+        inputTokens: 0,
+        outputTokens: 0,
+      };
     }
   }
 
@@ -295,7 +405,11 @@ export class MemoryReflector {
    * @param llmResponse - Raw LLM output containing optional thinking block + JSON lines
    * @returns Parsed reflection result with typed traces
    */
-  private parseReflection(llmResponse: string): MemoryReflectionResult {
+  private parseReflection(
+    llmResponse: string,
+    bucketNotes: readonly ObservationNote[] = this.pendingNotes,
+    bucketOwner?: ObservationNote['owner'],
+  ): MemoryReflectionResult {
     const traces: MemoryReflectionResult['traces'] = [];
     const supersededTraceIds: string[] = [];
     const consumedNoteIds: string[] = [];
@@ -319,10 +433,13 @@ export class MemoryReflector {
           ? parsed.type
           : 'semantic') as MemoryType;
 
-        // Validate memory scope — defaults to 'user' for unrecognized scopes.
-        const scope = (['user', 'thread', 'persona', 'organization'].includes(parsed.scope)
+        // Validate memory scope — defaults to 'user' for unrecognized scopes;
+        // when reflecting a verified single-owner partition, enforce that owner's scope + scopeId.
+        const parsedScope = (['user', 'thread', 'persona', 'organization', 'conversation'].includes(parsed.scope)
           ? parsed.scope
           : 'user') as MemoryScope;
+        const scope = bucketOwner?.scope ?? parsedScope;
+        const scopeId = bucketOwner?.scopeId ?? (parsed.scopeId ?? '');
 
         const itemSuperseded = Array.isArray(parsed.supersedes)
           ? parsed.supersedes.filter(
@@ -333,7 +450,7 @@ export class MemoryReflector {
         traces.push({
           type,
           scope,
-          scopeId: parsed.scopeId ?? '',
+          scopeId,
           content: parsed.content,
           entities: Array.isArray(parsed.entities) ? parsed.entities : [],
           tags: Array.isArray(parsed.tags) ? parsed.tags : [],
@@ -371,13 +488,13 @@ export class MemoryReflector {
       }
     }
 
-    // If no specific notes were claimed, consider all pending consumed.
-    // This handles the case where the LLM omits consumedNotes fields
-    // but still produces valid traces from the input notes.
-    if (consumedNoteIds.length === 0 && traces.length > 0) {
-      consumedNoteIds.push(...this.pendingNotes.map((n) => n.id));
+    const bucketIdSet = new Set(bucketNotes.map((n) => n.id));
+    const validConsumed = consumedNoteIds.filter((id) => bucketIdSet.has(id));
+    // If no specific notes from this bucket were claimed, consider all notes in this bucket consumed.
+    if (validConsumed.length === 0 && traces.length > 0) {
+      validConsumed.push(...bucketNotes.map((n) => n.id));
     }
 
-    return { traces, supersededTraceIds, consumedNoteIds, compressionRatio: 1 };
+    return { traces, supersededTraceIds, consumedNoteIds: validConsumed, compressionRatio: 1 };
   }
 }

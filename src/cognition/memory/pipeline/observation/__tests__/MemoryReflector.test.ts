@@ -127,4 +127,73 @@ describe('MemoryReflector', () => {
     const result = await reflector.addNotes([makeNote({ id: 'n1' })]);
     expect((result!.traces[0] as any).reasoning).toBe('test reason');
   });
+
+  it('partitions pending notes by verified owner so interleaved scopes never leak into each other', async () => {
+    const llmInvoker = vi.fn().mockImplementation(async (_sys: string, userPrompt: string) => {
+      if (userPrompt.includes('Alice lives in Kyoto')) {
+        return JSON.stringify({
+          type: 'semantic',
+          scope: 'user',
+          scopeId: 'hallucinated-id',
+          content: 'Alice lives in Kyoto',
+          entities: ['Kyoto'],
+          tags: [],
+          confidence: 0.9,
+          sourceType: 'reflection',
+          supersedes: [],
+          consumedNotes: ['alice-1'],
+        });
+      }
+      return JSON.stringify({
+        type: 'semantic',
+        scope: 'user',
+        scopeId: 'hallucinated-id',
+        content: 'Bob works in Zurich',
+        entities: ['Zurich'],
+        tags: [],
+        confidence: 0.9,
+        sourceType: 'reflection',
+        supersedes: [],
+        consumedNotes: ['bob-1', 'bob-2'],
+      });
+    });
+
+    const reflector = new MemoryReflector(defaultTraits, {
+      activationThresholdNotes: 2,
+      activationThresholdTokens: 100_000,
+      llmInvoker,
+    });
+
+    // Alice adds 1 note (below threshold 2) -> stays pending
+    const aliceFirst = await reflector.addNotes(
+      [makeNote({ id: 'alice-1', content: 'Alice lives in Kyoto' })],
+      { scope: 'user', scopeId: 'user-alice' },
+    );
+    expect(aliceFirst).toBeNull();
+    expect(reflector.getPendingNoteCount()).toBe(1);
+
+    // Bob adds 2 notes (reaches threshold 2 for Bob ONLY) -> reflects ONLY Bob's partition under user-bob
+    const bobResult = await reflector.addNotes(
+      [
+        makeNote({ id: 'bob-1', content: 'Bob works in Zurich' }),
+        makeNote({ id: 'bob-2', content: 'Bob prefers Rust' }),
+      ],
+      { scope: 'user', scopeId: 'user-bob' },
+    );
+    expect(bobResult).not.toBeNull();
+    expect(bobResult!.traces).toHaveLength(1);
+    expect(bobResult!.traces[0].content).toBe('Bob works in Zurich');
+    expect(bobResult!.traces[0].scope).toBe('user');
+    expect(bobResult!.traces[0].scopeId).toBe('user-bob');
+    // Alice's pending note is untouched!
+    expect(reflector.getPendingNoteCount()).toBe(1);
+
+    // Forced reflect() now reflects Alice's remaining partition under user-alice
+    const flushed = await reflector.reflect();
+    expect(flushed.traces).toHaveLength(1);
+    expect(flushed.traces[0].content).toBe('Alice lives in Kyoto');
+    expect(flushed.traces[0].scope).toBe('user');
+    expect(flushed.traces[0].scopeId).toBe('user-alice');
+    expect(reflector.getPendingNoteCount()).toBe(0);
+  });
 });

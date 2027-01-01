@@ -546,6 +546,7 @@ export class PageAtlas {
   sites: SiteChromeFrame[] = [];
   readonly words: (text: string) => Set<string>;
   private readonly countTokens: (text: string) => number;
+  private maxOrdinal = 0;
   private settled: SettledPage[] | undefined;
   private family: { pages: SettledPage[]; list: PageKindGroup[] } | undefined;
   private chosen: { pages: SettledPage[]; of: Map<SettledPage, AttachedSessionOutline | undefined> } | undefined;
@@ -563,14 +564,13 @@ export class PageAtlas {
     this.settled = undefined;
     this.family = undefined;
     this.chosen = undefined;
+    const existingOrdinal = this.sessionOrdinals.get(session.id);
     const insertOrdinal =
-      session.insertOrdinal ??
-      this.sessionOrdinals.get(session.id) ??
-      this.sessionOrdinals.size + 1;
-    this.sessionOrdinals.set(session.id, insertOrdinal);
-    if (session.insertOrdinal === undefined) {
-      session.insertOrdinal = insertOrdinal;
+      session.insertOrdinal ?? existingOrdinal ?? ++this.maxOrdinal;
+    if (insertOrdinal > this.maxOrdinal) {
+      this.maxOrdinal = insertOrdinal;
     }
+    this.sessionOrdinals.set(session.id, insertOrdinal);
     const sessionRef: AtlasSessionRef = { id: session.id, insertOrdinal };
     for (const entry of session.recorded) {
       const normalizedKind = place(entry.kind);

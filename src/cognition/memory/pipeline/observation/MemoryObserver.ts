@@ -55,6 +55,8 @@ export interface ObservationNote {
     /** Human-friendly relative time label. */
     relativeLabel: string;
   };
+  /** Verified single-owner filing scope when all buffered source messages shared one owner. */
+  owner?: NonNullable<BufferedMessage['owner']>;
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +192,9 @@ export class MemoryObserver {
       const owner = messages[0]?.owner;
       if (owner && messages.every((m) => m.owner?.scope === owner.scope && m.owner.scopeId === owner.scopeId)) {
         this.owners.set(notes, owner);
+        for (const note of notes) {
+          note.owner = owner;
+        }
       }
 
       // Accumulate notes for the compression tier.

@@ -285,6 +285,15 @@ export interface HybridRetrieveOptions {
    * @default 'relevance'
    */
   orderOutput?: RecallOutputOrdering;
+  /** Optional speaker identifier used to resolve speaker-namespaced fact-graph subjects (`user:<turnUserId>`). */
+  turnUserId?: string;
+  /** Optional filing subject used to resolve filing-namespaced fact-graph subjects (`filing:<kind>:<id>`). */
+  filing?: {
+    subject: {
+      kind: string;
+      id: string;
+    };
+  };
 }
 
 /** Diagnostics reported for sparse-only BM25 hydration and reserve placement. */
@@ -921,7 +930,9 @@ export class HybridRetriever {
     const escalations: string[] = [];
 
     // Step 1: Raw fast retrieval (0 LLM calls). BM25 always runs on the raw query.
-    const factGraphTraces = this.factStore ? this.buildFactGraphTraces(query, scope) : [];
+    const factGraphTraces = this.factStore
+      ? this.buildFactGraphTraces(query, scope, options)
+      : [];
 
     const resolvedNeutralMood =
       options.neutralMood ??
@@ -2570,6 +2581,7 @@ export class HybridRetriever {
   private buildFactGraphTraces(
     query: string,
     scope: { scope: MemoryScope; scopeId: string },
+    options: Pick<HybridRetrieveOptions, 'turnUserId' | 'filing'> = {},
   ): ScoredMemoryTrace[] {
     if (!this.factStore) return [];
     const classification = this.factGraphQueryClassifier(query);
@@ -2577,10 +2589,33 @@ export class HybridRetriever {
     const seenFactIds = new Set<string>();
 
     for (const { subject, predicate } of classification.extractedSubjectPredicates) {
-      const candidateSubjects =
-        subject === 'user' && scope.scopeId
-          ? ['user', `user:${scope.scopeId}`]
-          : [subject];
+      const candidateSubjectSet = new Set<string>();
+      if (subject === 'user') {
+        if (options.filing?.subject) {
+          const base = `filing:${options.filing.subject.kind}:${options.filing.subject.id}`;
+          if (options.turnUserId) {
+            candidateSubjectSet.add(`${base}:${options.turnUserId}`);
+          }
+          candidateSubjectSet.add(base);
+        }
+        if (options.turnUserId) {
+          candidateSubjectSet.add(`user:${options.turnUserId}`);
+        }
+        if (!options.turnUserId && !options.filing?.subject) {
+          candidateSubjectSet.add('user');
+          if (scope.scopeId) {
+            candidateSubjectSet.add(`user:${scope.scopeId}`);
+          }
+        } else if (
+          scope.scope === 'user' &&
+          (!options.turnUserId || options.turnUserId === scope.scopeId)
+        ) {
+          candidateSubjectSet.add('user');
+        }
+      } else {
+        candidateSubjectSet.add(subject);
+      }
+      const candidateSubjects = [...candidateSubjectSet];
       for (const candidateSubject of candidateSubjects) {
         if (classification.isTemporalQuestion) {
           const all = this.factStore.getAllTimeOrdered(

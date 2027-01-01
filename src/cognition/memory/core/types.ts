@@ -130,6 +130,13 @@ export interface AffectState {
   assertiveness: number;
 }
 
+/** Legacy pleasure-keyed 3-axis affect shape accepted alongside {@link AffectState} and `PADState`. */
+export interface LegacyPleasurePADState {
+  pleasure: number;
+  arousal: number;
+  dominance: number;
+}
+
 /** Input accepted by {@link normalizeAffectState} across canonical and legacy 3-axis affect shapes. */
 export type AffectStateInput = Partial<
   AffectState & {

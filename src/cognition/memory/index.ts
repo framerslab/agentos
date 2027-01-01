@@ -24,6 +24,7 @@ export type {
   MemoryTrustPolicy,
   TrustCapability,
   AffectState,
+  LegacyPleasurePADState,
   AffectStateInput,
   NormalizedAffectState,
   EmotionalContext,
