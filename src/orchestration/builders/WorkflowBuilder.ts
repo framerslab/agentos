@@ -574,7 +574,9 @@ export class WorkflowBuilder {
    * @returns A fully constructed `GraphNode` ready for the IR.
    */
   private configToNode(id: string, config: StepConfig, ignored: string[]): GraphNode {
-    if (config.requiresApproval && !config.human) {
+    const node = this.lowerStep(id, config);
+    // Read from the node: a step that names a tool beside a person runs the tool.
+    if (config.requiresApproval && node.type !== 'human') {
       throw new Error(
         `workflow(): step "${id}" sets requiresApproval, which adds no approval. Put a human step before it: .step('approve', { human: { prompt } })`,
       );
@@ -586,7 +588,11 @@ export class WorkflowBuilder {
     if (config.retryPolicy && !config.tool) settings.push('retryPolicy');
     if (config.guardrails) settings.push('guardrails');
     if (settings.length) ignored.push(`${id}: ${settings.join(', ')}`);
+    return node;
+  }
 
+  /** The node of a step: the first of `tool`, `gmi`, `human`, `extension`, `subgraph` and `voice` that it names. */
+  private lowerStep(id: string, config: StepConfig): GraphNode {
     // Attach `outputAs` to the node's metadata so the runtime knows which
     // artifact key to populate after a successful execution. The runtime
     // falls back to using `id` when `outputAs` is missing, which is what

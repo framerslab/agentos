@@ -50,8 +50,9 @@ describe('workflow step settings', () => {
 
   it.each(['sequential', 'branch', 'parallel'])('rejects requiresApproval on a %s step before execution', async (kind) => {
     const builder = build();
-    const wipe = { tool: 'delete_all', requiresApproval: true };
-    if (kind === 'sequential') builder.step('wipe', wipe);
+    // a person named beside the tool is not asked: the step runs the tool
+    const wipe = { tool: 'delete_all', human: { prompt: 'Delete it all?' }, requiresApproval: true };
+    if (kind === 'sequential') builder.step('wipe', { tool: 'delete_all', requiresApproval: true });
     if (kind === 'branch') builder.branch(() => 'wipe', { wipe });
     if (kind === 'parallel') builder.parallel([wipe], { strategy: 'all', merge: {} });
 

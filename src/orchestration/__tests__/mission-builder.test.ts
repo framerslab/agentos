@@ -105,12 +105,16 @@ describe('mission() API', () => {
     const runId = await suspendedRun(compiled);
     const asked = await store.latest(runId);
     const answer = { approved: false };
-    await compiled.resume(runId, { artifacts: { legal: answer } });
+    const line = new EventTarget();
+    await compiled.resume(runId, { artifacts: { legal: answer }, scratch: { line } });
     // the store holds the object it was given: the patch is no part of the checkpoint that was resumed
     expect(asked?.state.artifacts).toEqual({});
     answer.approved = true;
     await compiled.resume(runId, { artifacts: { press: answer } });
-    expect((await store.latest(runId))?.state.artifacts).toMatchObject({ legal: { approved: false }, press: { approved: true } });
+    const last = await store.latest(runId);
+    expect(last?.state.artifacts).toMatchObject({ legal: { approved: false }, press: { approved: true } });
+    // a live value is handed on as it is
+    expect((last?.state.scratch as { line?: unknown }).line).toBe(line);
   });
 
   it('a step after a suspended review reads the patch passed to resume()', async () => {
