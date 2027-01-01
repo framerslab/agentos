@@ -48,8 +48,6 @@ import {
  * @interface ConversationManagerConfig
  * @property {Partial<ConversationContextConfig>} [defaultConversationContextConfig] - Default configuration for newly created ConversationContext instances.
  * @property {number} [maxActiveConversationsInMemory=1000] - Maximum number of active conversations to keep in memory. LRU eviction may apply.
- * @property {number} [inactivityTimeoutMs=3600000] - Timeout in milliseconds for inactive conversations. If set, a cleanup process
- * might be implemented to evict conversations inactive for this duration. (Currently conceptual)
  * @property {boolean} [persistenceEnabled=true] - Controls whether storage adapter is used for database persistence of conversations.
  * If true, a StorageAdapter instance must be provided during initialization.
  * @property {string} [tablePrefix=''] - A prefix for the names of the tables conversations are persisted in.
@@ -57,6 +55,7 @@ import {
 export interface ConversationManagerConfig {
   defaultConversationContextConfig?: Partial<ConversationContextConfig>;
   maxActiveConversationsInMemory?: number;
+  /** @deprecated no conversation is closed on a timer; `GMIManager.cleanupInactiveGMIs()` frees the agents of idle sessions. */
   inactivityTimeoutMs?: number;
   persistenceEnabled?: boolean;
   /**

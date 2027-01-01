@@ -13,8 +13,8 @@ describe('documented voice capability', () => {
   it('distinguishes an explicit agent voice session from the deferred runtime flag', () => {
     expect(getCapabilitySupport('agent', 'voice')).toBe('partially_enforced');
     expect(getCapabilitySupport('runtime', 'voice')).toBe('accepted_but_deferred');
-    expect(getCapabilitySupport('generation', 'voice')).toBe('runtime_only');
-    expect(getCapabilitySupport('gmi', 'voice')).toBe('runtime_only');
+    expect(getCapabilitySupport('generation', 'voice')).toBe('accepted_but_deferred');
+    expect(getCapabilitySupport('gmi', 'voice')).toBe('refused');
     expect(getDeferredCapabilities({ voice: { enabled: true } }, 'agent')).toContain('voice');
     const warn = vi.fn(); warnOnDeferredLightweightAgentCapabilities({ voice: { enabled: true } }, warn);
     expect(warn).toHaveBeenCalledOnce();

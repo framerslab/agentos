@@ -1420,6 +1420,8 @@ try {
 
 ## Guardrails and Security
 
+At construction, `agency()` warns when you set `guardrails` or `security` and names the options it ignores.
+
 `agency()` accepts guardrail ids, as a list or as `{ input, output }`, and
 evaluates none of them. For each id it calls `on.guardrailResult` with
 `passed: true`, `enforced: false` and `action: 'allow'`, and the text passes
@@ -1440,15 +1442,15 @@ Guardrail packs run on the full runtime ([Guardrails](/features/guardrails)). Th
 checks `agency()` does run are the post-approval patterns of the HITL gate:
 after an approval, `hitl.postApprovalGuardrails` (default `pii-redaction` and
 `code-safety`) are matched against the approved tool arguments, agent input or
-final text, and a match overrides the approval. `security` (`{ tier }`) is
-accepted and not read.
+final text, and a match overrides the approval. The `security` tier has no effect.
 
 ---
 
 ## Permissions
 
 `agency()` accepts `permissions` (`tools`, `network`, `filesystem`, `spawn`,
-`requireApproval`) and enforces none of it. To gate tools, list them in
+`requireApproval`) and enforces none of it. A warning at construction names
+`permissions` when you set one of its fields. To gate tools, list them in
 `hitl.approvals.beforeTool`; to limit what a member can call, give it only the
 tools it needs.
 

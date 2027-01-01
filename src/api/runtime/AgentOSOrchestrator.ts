@@ -46,7 +46,8 @@ import { conversationFor, namedUser } from '../../core/conversation/conversation
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import { optionalTimeLimitMs } from '../../core/utils/timeLimit.js';
-import { asAbortSignal } from '../../core/utils/untilAborted.js';
+import { asAbortSignal, untilAborted } from '../../core/utils/untilAborted.js';
+import { listedErrorFields } from '../../core/logging/events.js';
 import { stepLimitOrUnset, turnStepLimit } from '../../cognition/substrate/stepLimit.js';
 import type { SpendOutcome } from '../../safety/runtime/SpendMeter';
 import { type StreamId } from '../../core/streaming/StreamingManager';
@@ -823,6 +824,19 @@ export class AgentOSOrchestrator {
   }
 
   /**
+   * Records what a request says about an earlier reply, before its GMI answers it. A failure never ends the turn; the
+   * turn's own stop does, while a store is still writing.
+   */
+  private async recordFeedback(input: AgentOSInput, personaId: string | undefined, signal?: AbortSignal): Promise<void> {
+    const recorded = this.dependencies.gmiManager
+      .processUserFeedback(input.userId, input.sessionId, personaId ?? '', input.userFeedback)
+      .catch((error: unknown) => {
+        console.warn(`AgentOSOrchestrator: could not record userFeedback (${listedErrorFields(error).code}).`);
+      });
+    await (signal ? untilAborted(recorded, signal) : recorded);
+  }
+
+  /**
    * Internal processing logic for a turn, designed to be called without await by `orchestrateTurn`.
    * @private
    */
@@ -899,6 +913,8 @@ export class AgentOSOrchestrator {
       organizationIdForMemory = prepared.organizationIdForMemory;
       lifecycleDegraded = prepared.lifecycleDegraded;
       turnMetricsPersonaId = currentPersonaId;
+      // Here the session has its GMI, which a restart or the idle cleanup can have taken from it.
+      if (input.userFeedback !== undefined) await this.recordFeedback(input, currentPersonaId, turnSignal);
 
       const { gmiInput, streamContext } = prepared;
       if (turnTimer !== undefined) {

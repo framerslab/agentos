@@ -15,7 +15,7 @@ GMIs serve the full runtime's sessions, and, with `runtime: 'gmi'` (or [`gmi()`]
 | Persona | A persona definition, named on every request by `selectedPersonaId`; its HEXACO traits reach the prompt as the personality section, which a learning layer prepares each turn when one runs: the `learning` option, or a layer passed in `gmiManagerConfig.learningLayer` ([Learning](#learning)) | A persona built from the agent's options: the system prompt `agent()` sends, `personality` (else a soul's `hexaco`) as HEXACO traits; the personality section is a system prompt of its own | `instructions` and `personality`, written into the system prompt |
 | Sentiment tracking and metaprompts | Yes | With `cognition: 'full'` or a `CognitionConfig` that turns them on | No |
 | Long-term memory | A cognitive memory manager, when `gmiManagerConfig.cognitiveMemoryFactory` supplies one | A cognitive memory manager built from `memory`, one per agent; or a `memoryProvider` you pass in | A `memoryProvider` you pass in |
-| Guardrails, RAG, extension packs, HITL, channels, emergent tools | Run by the runtime | Guardrails, extension packs and RAG are applied when their source is set: the guardrails and tools of `extensions` packs, a call's `guards`, and `rag.retrievalAugmentor` ([Extensions, guardrails and retrieval](#extensions-guardrails-and-retrieval)). HITL, discovery and emergent settings are accepted without being applied, with a warning that names them; `voice`, `avatar` and `channels` throw a typed error that names the runtime that applies each ([Voice and channels](#voice-and-channels)) | `agent()` throws `AgentOptionUnsupportedError` for `extensions`, which the GMI path and the full runtime apply; it accepts the others without applying them and logs a warning ([capability contract](https://github.com/framerslab/agentos/blob/master/src/api/runtime/capabilityContract.ts)); `agency()` applies HITL approvals and, on `hierarchical`, emergent specialists at the agency level, reports its guardrail ids as not enforced, adds no RAG context and wires no channels ([Agencies](./AGENCIES.md)) |
+| Guardrails, RAG, extension packs, HITL, channels, emergent tools | The full runtime has [its own settings for these capabilities](./API_PATHS.md#the-capability-contract). | Guardrails, extension packs and RAG are applied when their source is set: the guardrails and tools of `extensions` packs, a call's `guards`, and `rag.retrievalAugmentor` ([Extensions, guardrails and retrieval](#extensions-guardrails-and-retrieval)). HITL, discovery and emergent settings are accepted without being applied, with a warning that names them; `voice`, `avatar` and `channels` throw a typed error that names the runtime that applies each ([Voice and channels](#voice-and-channels)) | `agent()` throws `AgentOptionUnsupportedError` for `extensions`, which the GMI path and the full runtime apply; it accepts the others without applying them and logs a warning ([capability contract](https://github.com/framerslab/agentos/blob/master/src/api/runtime/capabilityContract.ts)); `agency()` applies HITL approvals and, on `hierarchical`, emergent specialists at the agency level, reports its guardrail ids as not enforced, adds no RAG context and wires no channels ([Agencies](./AGENCIES.md)) |
 | Output | A stream of `AgentOSResponse` chunks | `GenerateTextResult` and `StreamTextResult`, as `agent()` returns them | `agent()`: a `GenerateTextResult` from `generate()` and `send()`, a `StreamTextResult` (`textStream`, `fullStream`) from `stream()`. `agency()`: a result with `text`, `agentCalls` and `usage` from `generate()` and `send()`, an `AgencyStreamResult` from `stream()` |
 
 ## What a GMI adds over a plain agent
@@ -100,7 +100,7 @@ A request that names no `selectedPersonaId` uses the configuration's `defaultPer
 
 ## What the full runtime adds to a request
 
-`orchestratorConfig.maxToolCallIterations` limits model steps, a workflow's `gmi` steps included. A correction that a check of the reply asks for, such as a premise guard's, comes on top of it. Two optional limits count milliseconds. `toolOrchestratorConfig.defaultToolCallTimeoutMs` limits the wait for each tool. `orchestratorConfig.defaultAgentTurnTimeoutMs` runs from turn preparation until the reply commits. Expiry stops the turn with one `SYS_TIMEOUT` error chunk, whose `details.usage` holds what the turn had used. A host can also stop a turn through `options.abortSignal`. Either stop aborts the model call, that of a rolling summary included, prevents another step and no longer waits for document retrieval. A tool that is still waiting for an approval does not run, and a yes that comes later changes nothing. A stop waits for a running tool, for recall from the agent's own memory and for the rest of the preparation, such as a memory retriever of the host's own, so a turn limit alone cannot free a session whose tool never answers.
+`orchestratorConfig.maxToolCallIterations` limits model steps, a workflow's `gmi` steps included. A correction that a check of the reply asks for, such as a premise guard's, comes on top of it. Two optional limits count milliseconds. `toolOrchestratorConfig.defaultToolCallTimeoutMs` limits the wait for each tool. `orchestratorConfig.defaultAgentTurnTimeoutMs` runs from the start of the turn until the reply commits. [The wait for the session's previous turn](./TURN_LIFECYCLE.md) comes before it and has its own limit of 30 seconds. Expiry stops the turn with one `SYS_TIMEOUT` error chunk, whose `details.usage` holds what the turn had used. A host can also stop a turn through `options.abortSignal`. Either stop aborts the model call, that of a rolling summary included, prevents another step and no longer waits for document retrieval. A tool that is still waiting for an approval does not run, and a yes that comes later changes nothing. A stop waits for a running tool, for recall from the agent's own memory and for the rest of the preparation, such as a memory retriever of the host's own, so a turn limit alone cannot free a session whose tool never answers.
 
 | Addition | Default | Setting |
 |---|---|---|
@@ -129,9 +129,31 @@ const runtime = await AgentOS.create({
 });
 ```
 
-The snippet leaves `enableConversationalPersistence` out, so `AgentOS.create` keeps the `ENABLE_PERSISTENCE` value, as it did for a host that passed no `orchestratorConfig`. A host whose own `orchestratorConfig` left the field out had persistence on whatever `ENABLE_PERSISTENCE` said; it adds `enableConversationalPersistence: true` to keep that. An `orchestratorConfig` passed to `AgentOS.create` replaces the factory's other orchestrator settings, so `maxToolCallIterations` falls to 5 unless the object sets it: a host that relied on `MAX_TOOL_CALL_ITERATIONS` sets `maxToolCallIterations` in the object as well. The limit counts model steps, including the step that answers. A positive whole number in `options.maxToolCallIterations` can lower the limit for one request. If the last step still asks for tools, the turn completes with `finishReason: 'tool-calls'` on `FINAL_RESPONSE`, even when the reply is empty.
+The snippet leaves `enableConversationalPersistence` out, so `AgentOS.create` keeps the `ENABLE_PERSISTENCE` value, as it did for a host that passed no `orchestratorConfig`. A host whose own `orchestratorConfig` left the field out had persistence on whatever `ENABLE_PERSISTENCE` said; it adds `enableConversationalPersistence: true` to keep that. An `orchestratorConfig` passed to `AgentOS.create` replaces the factory's other orchestrator settings, so unless the object sets `maxToolCallIterations` the limit falls to `gmiManagerConfig.maxToolLoopIterations`, and without that to 5: a host that relied on `MAX_TOOL_CALL_ITERATIONS` sets `maxToolCallIterations` in the object as well. The limit counts model steps, including the step that answers. A positive whole number in `options.maxToolCallIterations` can lower the limit for one request. If the last step still asks for tools, the turn completes with `finishReason: 'tool-calls'` on `FINAL_RESPONSE`, even when the reply is empty.
 
 A persona with a non-empty `toolIds` list needs an entry for the date tool as well as a host that registers it. The bundled `atlas-systems-architect` mentions `getCurrentDateTime` in `tools.enabled` and has no `toolIds` limit. If a persona lists only `getCurrentDateTime` in `toolIds` and the host has no such tool, validation reports `unknown_tool_id`. By default the runtime serves that persona with no tools. Strict validation refuses its turns when that error is blocking.
+
+A turn records the `userFeedback` of its request, which is about an earlier reply, before the GMI answers. The turn's time limit and `options.abortSignal` cover that step, and a failure to record it never ends the turn. Send feedback here or through `receiveFeedback()`: sent both ways, or again with a request you repeat, it is recorded twice. A request brings the session's GMI back first. `receiveFeedback()` drops what it is given when the session has no GMI in memory.
+
+The runtime warns once per instance for each field below, at startup for settings and on first use for request fields. The warning omits the value.
+
+| Field | Effect or alternative |
+|---|---|
+| `userApiKeys` | the host's configured provider key serves the turn |
+| `languageHint`, `detectedLanguages`, `targetLanguage`, without a `languageConfig` | set languageConfig, which adds the language to metadata.language; the reply itself is not translated |
+| `agencyRequest` | use agency(), or launch_agency |
+| `options.streamUICommands` | it has no effect |
+| `options.disableAdaptation` | it has no effect |
+| `options.debugMode` | it has no effect |
+| `options.forceNewConversation` | send a new sessionId |
+| `skillPromptContext` | the runtime fills it from the skills enabled in the session |
+| `disabledSessionSkillIds` | the runtime fills it from the skills disabled in the session |
+| `toolOrchestratorConfig.maxConcurrentToolCalls` | a GMI runs a step's calls one at a time |
+| `toolOrchestratorConfig.toolRegistrySettings.persistRegistry` | it has no effect |
+| `toolOrchestratorConfig.toolRegistrySettings.persistencePath` | it has no effect |
+| `conversationManagerConfig.inactivityTimeoutMs` | no conversation is closed on a timer; GMIManager.cleanupInactiveGMIs() frees the agents of idle sessions |
+| `streamingManagerConfig.defaultStreamInactivityTimeoutMs` | no stream is closed on a timer |
+| `gmiManagerConfig.defaultWorkingMemoryType` | it has no effect |
 
 ## GMIs from agent()
 
@@ -350,7 +372,7 @@ const support = agent({
 |---|---|---|
 | `voice` | `['legacy']` | `agent()` on its default runtime applies `voice.session` through `voiceSession()`, and `VoiceSessionFactory` runs a voice call around any agent ([Voice pipeline](./features/VOICE_PIPELINE.md)) |
 | `avatar` | `['legacy']` | `agent()` on its default runtime keeps the avatar binding |
-| `channels` | `['full']` | The full runtime (`AgentOS.create()`) wires channel adapters from its extension packs |
+| `channels` | `['full']` | The full runtime (`AgentOS.create()`) loads channel adapters from its extension packs, and the host routes their messages through a [`ChannelRouter`](./features/CHANNELS.md) |
 
 `agent()` on its default runtime refuses `extensions` the same way (`supportedOn: ['gmi', 'full']`): it has no extension manager, so the packs would load nothing.
 

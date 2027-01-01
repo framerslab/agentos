@@ -112,7 +112,7 @@ import type { SessionTranscriptMessage } from './sessionTranscript.js';
 import { accumulateUsage, createEmptyUsageAggregate } from './runtime/usageAccumulator.js';
 import type { AgentOSUsageAggregate, AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { exportAgentConfig, exportAgentConfigJSON } from './agentExportCore.js';
-import { getDeferredCapabilities, isMeaningfullyConfigured } from './runtime/lightweightAgentDiagnostics.js';
+import { controlWarning, getDeferredCapabilities, isMeaningfullyConfigured } from './runtime/lightweightAgentDiagnostics.js';
 import { resolveTurnMode } from '../cognition/learning/config.js';
 import {
   adoptLearningMemory,
@@ -964,8 +964,10 @@ export function gmi(opts: GmiOptions): GmiHandle {
     if (isMeaningfullyConfigured((opts as unknown as Record<string, unknown>)[key])) throw refusedOnGmi(key);
   }
   const deferred = getDeferredCapabilities(opts, 'gmi');
-  if (deferred.length > 0) {
-    console.warn(`[AgentOS] gmi() accepted config it does not enforce yet: ${deferred.join(', ')}.`);
+  const limits = controlWarning('gmi', opts.controls);
+  if (deferred.length > 0 || limits) {
+    const message = deferred.length ? `gmi() accepted config it does not enforce yet: ${deferred.join(', ')}.` : '';
+    console.warn(`[AgentOS] ${[message, limits].filter(Boolean).join(' ')}`);
   }
   // Retrieval runs through the augmentor the host built (`rag.retrievalAugmentor`), with `rag.topK`. The other `rag`
   // fields build nothing on this path, and a set one beside the augmentor is named.

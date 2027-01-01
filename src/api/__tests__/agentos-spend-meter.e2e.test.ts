@@ -130,6 +130,38 @@ describe('the spend meter on processRequest', () => {
     expect(provider.calls).toBe(1);
   });
 
+  it('says at once that a repeated request is still running, and leaves its reservation alone', async () => {
+    const meter = await sqlMeter(5);
+    booted = await boot({ meter });
+    let open!: () => void;
+    const shut = new Promise<void>((resolve) => { open = resolve; });
+    provider.replies.push([...reply('Monday.').slice(0, 1), shut, ...reply('Monday.').slice(1)]);
+    const first = collect(booted, { operationId: 'op-same' });
+    await vi.waitFor(() => expect(provider.calls).toBe(1));
+    expect(await collect(booted, { operationId: 'op-same' })).toMatchObject([
+      { type: AgentOSResponseChunkType.ERROR, code: GMIErrorCode.ALREADY_EXISTS, details: { reason: 'in_flight' } },
+    ]);
+    expect(await meter.snapshot('person-1')).toMatchObject({ used: 0, reserved: 1 });
+    open();
+    await first;
+    expect(await meter.snapshot('person-1')).toMatchObject({ used: 1, reserved: 0 });
+  });
+
+  it('reserves for a request that waits behind its session only once its turn has come', async () => {
+    const meter = await sqlMeter(5);
+    booted = await boot({ meter });
+    let open!: () => void;
+    const shut = new Promise<void>((resolve) => { open = resolve; });
+    provider.replies.push([...reply('Monday.').slice(0, 1), shut, ...reply('Monday.').slice(1)], reply('Tuesday.'));
+    const first = collect(booted, { operationId: 'op-first' });
+    const second = collect(booted, { operationId: 'op-second' });
+    await vi.waitFor(() => expect(provider.calls).toBe(1));
+    expect(await meter.snapshot('person-1')).toMatchObject({ used: 0, reserved: 1 });
+    open();
+    await Promise.all([first, second]);
+    expect(await meter.snapshot('person-1')).toMatchObject({ used: 2, reserved: 0 });
+  });
+
   it('keeps the reservation of a turn that is silent for longer than the lease', async () => {
     const meter = await sqlMeter(5);
     const heartbeat = vi.spyOn(meter, 'heartbeat');
@@ -356,6 +388,25 @@ describe('the spend meter on processRequest', () => {
     finishRetry();
     expect(errorOf(await retried)?.code).toBe(GMIErrorCode.LLM_PROVIDER_ERROR);
     expect(await meter.snapshot('person-1')).toMatchObject({ used: 0, reserved: 0, remaining: 5 });
+  });
+
+  it('lets a person repeat a blocked reply on its own session while the blocked turn still runs', async () => {
+    const meter = await sqlMeter(5);
+    const gate: IGuardrailService = {
+      config: { evaluateStreamingChunks: true },
+      evaluateOutput: async ({ chunk }) =>
+        chunk.type === AgentOSResponseChunkType.TEXT_DELTA && JSON.stringify(chunk).includes('You will')
+          ? { action: GuardrailAction.BLOCK, reason: 'the reply crossed a rule', reasonCode: 'NEVER_DO' } : null,
+    };
+    booted = await boot({ meter }, { guardrailService: gate });
+    let finishBlocked!: () => void;
+    provider.replies.push([{ responseTextDelta: 'You will' }, new Promise<void>((resolve) => { finishBlocked = resolve; }), ...reply(' pass for sure.')]);
+    provider.replies.push(reply('Nobody can promise that.'));
+    expect(errorOf(await collect(booted, { operationId: 'op-again' }))?.code).toBe('NEVER_DO');
+    const again = collect(booted, { operationId: 'op-again' });
+    finishBlocked();
+    expect((await again).at(-1)).toMatchObject({ type: AgentOSResponseChunkType.FINAL_RESPONSE, finalResponseText: 'Nobody can promise that.' });
+    expect(await meter.snapshot('person-1')).toMatchObject({ used: 1, reserved: 0 });
   });
 
   it('refunds a blocked reply again when the turn counted it between the refund read and its write', async () => {
