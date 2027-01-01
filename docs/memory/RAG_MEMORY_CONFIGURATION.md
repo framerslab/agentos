@@ -496,6 +496,12 @@ console.log(result.augmentedContext);
 
 File persistence failures in `InMemoryVectorStore` log the error type and supported filesystem codes without logging the path or exception message.
 
+Every key in a metadata filter must match, and every operator on the same key must match. See the [operator table](./POSTGRES_BACKEND.md#filters-on-array-fields) for list membership. For example, `{ aclGroups: { $in: ['legal', 'sales'] } }` accepts a passage filed with either group. An empty `$in` matches nothing.
+
+The in-memory and SQL stores and Postgres scans treat a missing, undefined or null field as absent. Only `$exists: false` matches it. Neo4j, HNSW and Qdrant's local scan also accept an absent field under `$ne` and `$nin`. HNSW requires a metadata object for that exception. Remote searches and deletes use the service's filters.
+
+For a list, the local check treats a plain value as membership and `$eq` as strict equality. Native Postgres queries and deletes compare a plain value with the entire field as text and use `LIKE` for `$contains` on strings. Use `$in` for membership across stores.
+
 `SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
 
 Collection and document timestamps are stored as 64-bit milliseconds. Opening the store widens 32-bit PostgreSQL timestamp columns in the current schema and preserves their existing values.

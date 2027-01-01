@@ -302,12 +302,12 @@ The index asks the store's own filter for the scope and the narrowing, checks wh
 - `$all` on an array field, which keeps a passage whose field holds every value (`tags`);
 - `delete` by `DeleteOptions.filter`, answering how many passages went.
 
-`PostgresVectorStore` and `InMemoryVectorStore` honour all of them. The other stores in `@framers/agentos/cognition/rag` fall short of at least one:
+`PostgresVectorStore`, `InMemoryVectorStore` and `SqlVectorStore` honour all these rules. The other stores have limits on search depth or delete counts.
 
-| Store | Where it falls short | What the index does on it |
+| Store | Limit | Effect on the index |
 |---|---|---|
-| `SqlVectorStore`, `HnswlibVectorStore` | `$in` compares an array field as one value. | Dense and hybrid searches find nothing: no passage's `aclGroups` passes. |
-| `Neo4jVectorStore` | `$in` compares an array field as one value. | Dense and hybrid searches find nothing because no passage's `aclGroups` passes. |
+| `HnswlibVectorStore` | It applies all the rules but checks only the nearest `3 * topK` candidates. | A filtered search can return fewer than `topK` passages. |
+| `Neo4jVectorStore` | It applies all the rules but checks only the nearest `3 * topK` candidates per dense search. In hybrid search it also checks the best `3 * lexicalTopK` full-text hits. | A filtered search can return fewer than `topK` passages. |
 | `PineconeVectorStore`, `QdrantVectorStore` | Their filters drop `$all`, and a delete by filter answers -1 (Pinecone) or 0 (Qdrant) in place of a count. | A search with `tags` can answer fewer than `topK` passages, since the index drops those without every tag. `removeSource` and `removeTenant` answer the store's value. |
 
 - `PostgresVectorStore` has every member the index calls, the optional ones included: `lexicalSearch`, `hybridSearch` with `match` and `prefix`, `lexicalGroupSearch`, `updateMetadata`, `delete` by filter, and `listSourcePassages`, `patchPassages`, `fetchVectors`, `withSourceLock` and `withTenantLock` for [indexing by content](#indexing-by-content). Its options, its text search configuration and its filter rules are in [Postgres + pgvector Backend](../memory/POSTGRES_BACKEND.md). `listSourcePassages` finds a source's rows by a containment, `metadata_json @> jsonb_build_object('sourceId', $1)`, which the store's GIN index on `metadata_json` serves, so a plan reads only that source's rows. `removeSource`, `removeTenant` and `setSourceScope` filter on `metadata_json->>'sourceId'` or `metadata_json->>'tenantId'`, which that index does not serve: without an index of your own on that expression, each reads every row of the collection.

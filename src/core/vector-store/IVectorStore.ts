@@ -46,7 +46,9 @@ export type MetadataValue = MetadataScalarValue | MetadataScalarValue[];
 
 /**
  * Defines conditions for filtering metadata fields during a query.
- * Each property represents a comparison operator.
+ * Every defined operator must match. A missing, undefined or null field matches only
+ * `$exists: false` by default. HNSW, Neo4j and local Qdrant scans also allow `$ne` and
+ * `$nin` on a missing field. HNSW requires a metadata object for that exception.
  *
  * @interface MetadataFieldCondition
  * @example
@@ -64,8 +66,8 @@ export interface MetadataFieldCondition {
   $gte?: number | string;           // Greater than or equal to. Strings are compared lexicographically.
   $lt?: number | string;            // Less than. Strings are compared lexicographically (e.g. ISO timestamps).
   $lte?: number | string;           // Less than or equal to. Strings are compared lexicographically.
-  $in?: MetadataScalarValue[];      // Value is one of these (for scalar fields)
-  $nin?: MetadataScalarValue[];     // Value is not one of these (for scalar fields)
+  $in?: MetadataScalarValue[];      // The value or at least one list element is among these values.
+  $nin?: MetadataScalarValue[];     // Neither the value nor any list element is among these values.
   $exists?: boolean;                // Field exists (true) or does not exist (false)
   $contains?: MetadataScalarValue;  // For array fields: the array contains this value. For string fields: the string contains this substring.
   $all?: MetadataScalarValue[];     // For array fields: the array contains all of these values.
@@ -74,8 +76,8 @@ export interface MetadataFieldCondition {
 
 /**
  * Defines a filter for document metadata. All top-level key-value pairs are implicitly ANDed.
- * The value for a field can be a direct scalar match (implicit equality) or a `MetadataFieldCondition` object
- * for more complex comparisons.
+ * A plain value matches a scalar by equality or a list by membership. Use a
+ * `MetadataFieldCondition` for explicit comparisons.
  *
  * @typedef {Object.<string, MetadataScalarValue | MetadataFieldCondition>} MetadataFilter
  * @example

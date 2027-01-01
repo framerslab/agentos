@@ -266,7 +266,7 @@ describe('SqlVectorStore HNSW integration', () => {
     });
 
     expect(sql.clause).toContain('::jsonb');
-    expect(sql.params).toEqual(['dark', 2]);
+    expect(sql.params).toEqual(['dark']);
   });
 
   it('applies exact metadata filter semantics after SQL prefiltering', async () => {

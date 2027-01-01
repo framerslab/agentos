@@ -34,13 +34,11 @@ import {
   DeleteResult,
   CreateCollectionOptions,
   MetadataFilter,
-  MetadataValue,
-  MetadataFieldCondition,
-  MetadataScalarValue,
   PassagePatch,
   SourcePassageRow,
   StoredVector,
 } from '../IVectorStore';
+import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import { InMemoryVectorStoreConfig } from '../../../core/config/VectorStoreConfiguration';
 import { contentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
 import { errorFields } from '../../../core/logging/events.js';
@@ -296,6 +294,7 @@ export class InMemoryVectorStore implements IVectorStore {
     queryEmbedding: number[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'InMemoryVectorStore');
     const collection = this.getCollection(collectionName);
     const topK = options?.topK ?? 10;
 
@@ -308,7 +307,7 @@ export class InMemoryVectorStore implements IVectorStore {
 
     const candidates: RetrievedVectorDocument[] = [];
     for (const doc of collection.documents.values()) {
-      if (options?.filter && !this.matchesFilter(doc, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(doc.metadata, options.filter)) {
         continue;
       }
 
@@ -352,12 +351,13 @@ export class InMemoryVectorStore implements IVectorStore {
     collectionName: string,
     options?: MetadataScanOptions,
   ): Promise<MetadataScanResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'InMemoryVectorStore');
     const collection = this.getCollection(collectionName);
     const limit = Math.max(1, options?.limit ?? 100);
     const documents: RetrievedVectorDocument[] = [];
 
     for (const doc of collection.documents.values()) {
-      if (options?.filter && !this.matchesFilter(doc, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(doc.metadata, options.filter)) {
         continue;
       }
 
@@ -392,6 +392,7 @@ export class InMemoryVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'InMemoryVectorStore');
     const collection = this.getCollection(collectionName);
     let deletedCount = 0;
     const errors: Array<{ id?: string; message: string; details?: any }> = [];
@@ -417,7 +418,7 @@ export class InMemoryVectorStore implements IVectorStore {
       const filter = options.filter;
       const idsToDelete: string[] = [];
       for (const doc of collection.documents.values()) {
-        if (this.matchesFilter(doc, filter)) {
+        if (matchesMetadataFilter(doc.metadata, filter)) {
           idsToDelete.push(doc.id);
         }
       }
@@ -492,11 +493,12 @@ export class InMemoryVectorStore implements IVectorStore {
 
   /** The vectors of the documents among `ids` that `filter` admits. */
   public async fetchVectors(collectionName: string, ids: string[], filter: MetadataFilter): Promise<StoredVector[]> {
+    checkMetadataFilter(filter, 'InMemoryVectorStore');
     const collection = this.getCollection(collectionName);
     const found: StoredVector[] = [];
     for (const id of new Set(ids)) {
       const doc = collection.documents.get(id);
-      if (doc && this.matchesFilter(doc, filter)) found.push({ id, embedding: [...doc.embedding], metadata: { ...(doc.metadata ?? {}) } });
+      if (doc && matchesMetadataFilter(doc.metadata, filter)) found.push({ id, embedding: [...doc.embedding], metadata: { ...(doc.metadata ?? {}) } });
     }
     return found;
   }
@@ -648,132 +650,6 @@ export class InMemoryVectorStore implements IVectorStore {
     }
 
     return dotProduct / (magnitudeA * magnitudeB);
-  }
-
-  /**
-   * Checks if a document's metadata matches the provided filter.
-   * @private
-   * @param {VectorDocument} doc - The document to check.
-   * @param {MetadataFilter} filter - The filter to apply.
-   * @returns {boolean} True if the document matches, false otherwise.
-   */
-  private matchesFilter(doc: VectorDocument, filter: MetadataFilter): boolean {
-    if (!doc.metadata) {
-      // If filter requires fields that don't exist (via $exists: false), it might pass.
-      // For simplicity here, if doc has no metadata, it only matches filters that assert non-existence.
-      for (const key in filter) {
-        const filterValue = filter[key];
-        if (typeof filterValue === 'object' && filterValue !== null && (filterValue as MetadataFieldCondition).$exists === true) {
-          return false; // Requires existence, but metadata is undefined
-        }
-         if (typeof filterValue !== 'object' || (filterValue as MetadataFieldCondition).$exists !== false) {
-            // If the filter is a direct value or any other condition than $exists: false,
-            // and there's no metadata, it doesn't match.
-            // This simplified check: for a field to match, metadata must exist.
-        }
-      }
-       // If all filter keys were about $exists: false for fields in an undefined metadata, it could be true.
-       // This part of logic could be more nuanced. For now, let's assume if filter has positive assertions, it needs metadata.
-       let allExistFalse = true;
-       for (const key in filter) {
-            const condition = filter[key] as MetadataFieldCondition;
-            if (typeof condition !== 'object' || condition.$exists !== false) {
-                allExistFalse = false;
-                break;
-            }
-       }
-       return allExistFalse; // Only matches if all filters are $exists: false
-    }
-
-
-    for (const key in filter) {
-      const docValue = doc.metadata[key];
-      const filterValueOrCondition = filter[key];
-
-      if (typeof filterValueOrCondition === 'object' && filterValueOrCondition !== null) {
-        // It's a MetadataFieldCondition
-        const condition = filterValueOrCondition as MetadataFieldCondition;
-        if (!this.evaluateCondition(docValue, condition)) {
-          return false; // AND logic: one false condition means no match
-        }
-      } else {
-        // It's a direct scalar match (implicit $eq)
-        const filterScalarValue = filterValueOrCondition as MetadataScalarValue;
-        if (Array.isArray(docValue)) {
-            if (!docValue.includes(filterScalarValue)) return false; // Check if scalar is in doc array
-        } else if (docValue !== filterScalarValue) {
-          return false;
-        }
-      }
-    }
-    return true; // All filter conditions passed
-  }
-
-  /**
-   * Evaluates a single metadata field condition.
-   * @private
-   */
-  private evaluateCondition(docValue: MetadataValue | undefined, condition: MetadataFieldCondition): boolean {
-    if (condition.$exists !== undefined) {
-      return condition.$exists === (docValue !== undefined);
-    }
-    if (docValue === undefined) return false; // Field doesn't exist but condition isn't about existence
-
-    if (condition.$eq !== undefined && docValue !== condition.$eq) return false;
-    if (condition.$ne !== undefined && docValue === condition.$ne) return false;
-
-    // Type checks for comparisons
-    if (typeof docValue === 'number') {
-        if (typeof condition.$gt === 'number' && !(docValue > condition.$gt)) return false;
-        if (typeof condition.$gte === 'number' && !(docValue >= condition.$gte)) return false;
-        if (typeof condition.$lt === 'number' && !(docValue < condition.$lt)) return false;
-        if (typeof condition.$lte === 'number' && !(docValue <= condition.$lte)) return false;
-    } else if (typeof docValue === 'string') {
-        if (condition.$gt !== undefined && !(docValue > String(condition.$gt))) return false;
-        if (condition.$gte !== undefined && !(docValue >= String(condition.$gte))) return false;
-        if (condition.$lt !== undefined && !(docValue < String(condition.$lt))) return false;
-        if (condition.$lte !== undefined && !(docValue <= String(condition.$lte))) return false;
-    }
-
-
-    if (condition.$in !== undefined) {
-        if (!Array.isArray(condition.$in)) return false; // Malformed condition
-        if (Array.isArray(docValue)) { // If docValue is an array, check if any element is in $in
-            if (!docValue.some(val => (condition.$in as MetadataScalarValue[]).includes(val))) return false;
-        } else { // If docValue is scalar
-            if (!(condition.$in as MetadataScalarValue[]).includes(docValue as MetadataScalarValue)) return false;
-        }
-    }
-    if (condition.$nin !== undefined) {
-        if (!Array.isArray(condition.$nin)) return false; // Malformed condition
-         if (Array.isArray(docValue)) { // If docValue is an array, check if all elements are not in $nin
-            if (docValue.some(val => (condition.$nin as MetadataScalarValue[]).includes(val))) return false;
-        } else { // If docValue is scalar
-            if ((condition.$nin as MetadataScalarValue[]).includes(docValue as MetadataScalarValue)) return false;
-        }
-    }
-
-    if (Array.isArray(docValue)) {
-        if (condition.$contains !== undefined) {
-            if (!docValue.includes(condition.$contains as MetadataScalarValue)) return false;
-        }
-        if (condition.$all !== undefined) {
-            if (!Array.isArray(condition.$all) || !condition.$all.every(item => docValue.includes(item))) return false;
-        }
-    } else if (typeof docValue === 'string' && condition.$contains !== undefined && typeof condition.$contains === 'string') {
-        if (!docValue.includes(condition.$contains)) return false;
-    }
-
-
-    if (condition.$textSearch !== undefined && typeof docValue === 'string') {
-        // Simple case-insensitive substring search for $textSearch
-        if (!docValue.toLowerCase().includes(condition.$textSearch.toLowerCase())) return false;
-    } else if (condition.$textSearch !== undefined && typeof docValue !== 'string') {
-        return false; // $textSearch only applies to string docValues
-    }
-
-
-    return true;
   }
 
   /**

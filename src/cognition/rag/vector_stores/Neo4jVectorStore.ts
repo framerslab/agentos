@@ -28,13 +28,11 @@ import type {
   DeleteOptions,
   DeleteResult,
   CreateCollectionOptions,
-  MetadataFilter,
-  MetadataFieldCondition,
-  MetadataScalarValue,
   MetadataValue,
   MetadataScanOptions,
   MetadataScanResult,
 } from '../IVectorStore.js';
+import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import type { Neo4jConnectionConfig } from '../../memory/retrieval/graph/neo4j/types.js';
 import { Neo4jConnectionManager } from '../../memory/retrieval/graph/neo4j/Neo4jConnectionManager.js';
 import { Neo4jCypherRunner } from '../../memory/retrieval/graph/neo4j/Neo4jCypherRunner.js';
@@ -81,63 +79,6 @@ function deserializeMetadata(json: string | null | undefined): Record<string, Me
   } catch {
     return {};
   }
-}
-
-/**
- * Evaluate a MetadataFilter against a metadata object.
- * Returns true if the metadata matches all filter conditions.
- */
-function matchesFilter(metadata: Record<string, MetadataValue>, filter: MetadataFilter): boolean {
-  for (const [key, condition] of Object.entries(filter)) {
-    const value = metadata[key];
-
-    // Simple equality (scalar shorthand)
-    if (typeof condition !== 'object' || condition === null) {
-      if (value !== condition) return false;
-      continue;
-    }
-
-    // MetadataFieldCondition
-    const cond = condition as MetadataFieldCondition;
-
-    if (cond.$eq !== undefined && value !== cond.$eq) return false;
-    if (cond.$ne !== undefined && value === cond.$ne) return false;
-    if (typeof value === 'number') {
-      if (typeof cond.$gt === 'number' && value <= cond.$gt) return false;
-      if (typeof cond.$gte === 'number' && value < cond.$gte) return false;
-      if (typeof cond.$lt === 'number' && value >= cond.$lt) return false;
-      if (typeof cond.$lte === 'number' && value > cond.$lte) return false;
-    } else if (typeof value === 'string') {
-      if (cond.$gt !== undefined && value <= String(cond.$gt)) return false;
-      if (cond.$gte !== undefined && value < String(cond.$gte)) return false;
-      if (cond.$lt !== undefined && value >= String(cond.$lt)) return false;
-      if (cond.$lte !== undefined && value > String(cond.$lte)) return false;
-    }
-    if (cond.$in !== undefined && !cond.$in.includes(value as MetadataScalarValue)) return false;
-    if (cond.$nin !== undefined && cond.$nin.includes(value as MetadataScalarValue)) return false;
-    if (cond.$exists !== undefined) {
-      const exists = value !== undefined && value !== null;
-      if (cond.$exists !== exists) return false;
-    }
-    if (cond.$contains !== undefined) {
-      if (Array.isArray(value)) {
-        if (!value.includes(cond.$contains)) return false;
-      } else if (typeof value === 'string') {
-        if (!value.includes(String(cond.$contains))) return false;
-      } else {
-        return false;
-      }
-    }
-    if (cond.$all !== undefined) {
-      if (!Array.isArray(value)) return false;
-      if (!cond.$all.every((v) => (value as MetadataScalarValue[]).includes(v))) return false;
-    }
-    if (cond.$textSearch !== undefined) {
-      const text = typeof value === 'string' ? value : JSON.stringify(value);
-      if (!text.toLowerCase().includes(cond.$textSearch.toLowerCase())) return false;
-    }
-  }
-  return true;
 }
 
 // ============================================================================
@@ -258,6 +199,7 @@ export class Neo4jVectorStore implements IVectorStore {
     queryEmbedding: number[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
     const topK = options?.topK ?? 10;
     const minScore = options?.minSimilarityScore ?? 0;
     const hasFilter = options?.filter && Object.keys(options.filter).length > 0;
@@ -307,7 +249,7 @@ export class Neo4jVectorStore implements IVectorStore {
         const meta = d.metadata ?? deserializeMetadata(
           results.find((r) => r.docId === d.id)?.metadata_json,
         );
-        return matchesFilter(meta, filter);
+        return matchesMetadataFilter(meta, filter, { absentPassesNegation: true });
       });
     }
 
@@ -333,6 +275,7 @@ export class Neo4jVectorStore implements IVectorStore {
       lexicalTopK?: number;
     },
   ): Promise<QueryResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
     const topK = options?.topK ?? 10;
     const alpha = options?.alpha ?? 0.7; // Dense weight
     const rrfK = options?.rrfK ?? 60;
@@ -369,7 +312,7 @@ export class Neo4jVectorStore implements IVectorStore {
     );
     if (hasFilter) {
       lexResults = lexResults
-        .filter((row) => matchesFilter(deserializeMetadata(row.metadata_json), filter))
+        .filter((row) => matchesMetadataFilter(deserializeMetadata(row.metadata_json), filter, { absentPassesNegation: true }))
         .slice(0, lexicalTopK);
     }
 
@@ -425,6 +368,7 @@ export class Neo4jVectorStore implements IVectorStore {
     collectionName: string,
     options?: MetadataScanOptions,
   ): Promise<MetadataScanResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
     const results = await this.cypher.read<{
       docId: string;
       embedding: number[];
@@ -445,7 +389,7 @@ export class Neo4jVectorStore implements IVectorStore {
 
     for (const row of results) {
       const metadata = deserializeMetadata(row.metadata_json);
-      if (options?.filter && !matchesFilter(metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(metadata, options.filter, { absentPassesNegation: true })) {
         continue;
       }
 
@@ -480,6 +424,7 @@ export class Neo4jVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
     if (ids && ids.length > 0) {
       const results = await this.cypher.write<{ deletedCount: number }>(
         `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
@@ -500,7 +445,7 @@ export class Neo4jVectorStore implements IVectorStore {
         { collectionName },
       );
       const matchingIds = rows
-        .filter((row) => matchesFilter(deserializeMetadata(row.metadata_json), filter))
+        .filter((row) => matchesMetadataFilter(deserializeMetadata(row.metadata_json), filter, { absentPassesNegation: true }))
         .map((row) => row.docId);
       let deletedCount = 0;
       for (let i = 0; i < matchingIds.length; i += 1000) {

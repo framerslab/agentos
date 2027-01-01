@@ -72,6 +72,20 @@ describe('Neo4jVectorStore.scanByMetadata', () => {
 });
 
 describe('Neo4jVectorStore metadata filters', () => {
+  it('checks list membership and searches text only in strings', async () => {
+    const store = new Neo4jVectorStore();
+    const read = vi.fn().mockResolvedValue([
+      { docId: 'match', metadata_json: '{"groups":["legal"],"note":"Invoice"}' },
+      { docId: 'list', metadata_json: '{"groups":["legal"],"note":["invoice"]}' },
+      { docId: 'other', metadata_json: '{"groups":["sales"],"note":"Invoice"}' },
+    ]);
+    Object.assign(store, { cypher: { read } });
+    const result = await store.scanByMetadata('docs', {
+      filter: { groups: { $in: ['legal'] }, note: { $textSearch: 'invoice' }, hidden: { $ne: true } },
+    });
+    expect(result.documents.map((doc) => doc.id)).toEqual(['match']);
+  });
+
   it('filters full-text hits before cutting and ranking them, even when metadata is omitted', async () => {
     const store = new Neo4jVectorStore();
     const read = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([

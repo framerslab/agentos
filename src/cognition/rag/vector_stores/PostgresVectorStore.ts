@@ -40,7 +40,6 @@ import type {
   CreateCollectionOptions,
   MetadataFilter,
   MetadataFieldCondition,
-  MetadataScalarValue,
   MetadataValue,
   LexicalGroupKey,
   LexicalGroupRow,
@@ -51,6 +50,7 @@ import type {
   SourcePassageRow,
   StoredVector,
 } from '../IVectorStore.js';
+import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import { createLogger } from '../../../core/logging/loggerFactory.js';
 import { sha256Hex } from '../../../core/utils/sha256.js';
 import {
@@ -141,11 +141,6 @@ interface LexicalRow {
   text_content: string | null;
   score: number;
 }
-
-/** The operators of a metadata filter's condition that the store writes into SQL. */
-const FILTER_OPERATORS: ReadonlySet<string> = new Set([
-  '$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin', '$all', '$exists', '$contains', '$textSearch',
-]);
 
 /** The bytes Postgres keeps of a name; it cuts a longer one there. */
 const NAME_BYTES = 63;
@@ -857,6 +852,7 @@ export class PostgresVectorStore implements IVectorStore {
     collectionName: string,
     options?: MetadataScanOptions,
   ): Promise<MetadataScanResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'PostgresVectorStore');
     await this._ensureInit();
     const table = this._t(collectionName);
     const limit = Math.max(1, options?.limit ?? 100);
@@ -872,7 +868,7 @@ export class PostgresVectorStore implements IVectorStore {
     const documents: RetrievedVectorDocument[] = [];
     for (const row of result.rows) {
       const metadata = row.metadata_json ?? undefined;
-      if (options?.filter && !this._matchesFilter(metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(metadata, options.filter)) {
         continue;
       }
 
@@ -1886,6 +1882,7 @@ export class PostgresVectorStore implements IVectorStore {
     startIdx: number,
     typed = false,
   ): { clause: string; filterParams: unknown[] } {
+    checkMetadataFilter(filter, 'PostgresVectorStore');
     const conditions: string[] = [];
     const params: unknown[] = [];
     let idx = startIdx;
@@ -1911,17 +1908,6 @@ export class PostgresVectorStore implements IVectorStore {
       }
 
       const cond = condition as MetadataFieldCondition;
-      for (const [operator, value] of Object.entries(cond)) {
-        if (value === undefined) continue;
-        if (!FILTER_OPERATORS.has(operator)) {
-          throw new Error(`PostgresVectorStore: '${operator}' on the metadata key '${key}' is not a filter operator.`);
-        }
-        if ((operator === '$in' || operator === '$nin' || operator === '$all') && !Array.isArray(value)) {
-          throw new Error(`PostgresVectorStore: ${operator} on the metadata key '${key}' needs an array.`);
-        }
-      }
-      const first = conditions.length;
-
       if (cond.$eq !== undefined) single('=', cond.$eq);
       if (cond.$ne !== undefined) single('!=', cond.$ne);
       if (cond.$gt !== undefined) {
@@ -1976,109 +1962,11 @@ export class PostgresVectorStore implements IVectorStore {
         params.push(String(cond.$textSearch));
         idx++;
       }
-      if (conditions.length === first) {
-        throw new Error(`PostgresVectorStore: the filter on the metadata key '${key}' holds no condition.`);
-      }
     }
 
     return {
       clause: conditions.length > 0 ? conditions.join(' AND ') : '',
       filterParams: params,
     };
-  }
-
-  private _matchesFilter(
-    metadata: Record<string, MetadataValue> | undefined,
-    filter: MetadataFilter,
-  ): boolean {
-    if (!metadata) {
-      for (const key in filter) {
-        const condition = filter[key];
-        if (typeof condition === 'object' && condition !== null && (condition as MetadataFieldCondition).$exists === false) {
-          continue;
-        }
-        return false;
-      }
-      return true;
-    }
-
-    for (const key in filter) {
-      const docValue = metadata[key];
-      const filterValue = filter[key];
-
-      if (typeof filterValue === 'object' && filterValue !== null) {
-        if (!this._evaluateCondition(docValue, filterValue as MetadataFieldCondition)) {
-          return false;
-        }
-      } else if (Array.isArray(docValue)) {
-        if (!docValue.includes(filterValue as MetadataScalarValue)) {
-          return false;
-        }
-      } else if (docValue !== filterValue) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  private _evaluateCondition(
-    docValue: MetadataValue | undefined,
-    condition: MetadataFieldCondition,
-  ): boolean {
-    if (condition.$exists !== undefined) {
-      return condition.$exists === (docValue !== undefined);
-    }
-    if (docValue === undefined) return false;
-
-    if (condition.$eq !== undefined && docValue !== condition.$eq) return false;
-    if (condition.$ne !== undefined && docValue === condition.$ne) return false;
-
-    if (typeof docValue === 'number') {
-      if (typeof condition.$gt === 'number' && !(docValue > condition.$gt)) return false;
-      if (typeof condition.$gte === 'number' && !(docValue >= condition.$gte)) return false;
-      if (typeof condition.$lt === 'number' && !(docValue < condition.$lt)) return false;
-      if (typeof condition.$lte === 'number' && !(docValue <= condition.$lte)) return false;
-    } else if (typeof docValue === 'string') {
-      if (condition.$gt !== undefined && !(docValue > String(condition.$gt))) return false;
-      if (condition.$gte !== undefined && !(docValue >= String(condition.$gte))) return false;
-      if (condition.$lt !== undefined && !(docValue < String(condition.$lt))) return false;
-      if (condition.$lte !== undefined && !(docValue <= String(condition.$lte))) return false;
-    }
-
-    if (condition.$in !== undefined) {
-      if (!Array.isArray(condition.$in)) return false;
-      if (Array.isArray(docValue)) {
-        if (!docValue.some(value => condition.$in!.includes(value as MetadataScalarValue))) return false;
-      } else if (!condition.$in.includes(docValue as MetadataScalarValue)) {
-        return false;
-      }
-    }
-
-    if (condition.$nin !== undefined) {
-      if (!Array.isArray(condition.$nin)) return false;
-      if (Array.isArray(docValue)) {
-        if (docValue.some(value => condition.$nin!.includes(value as MetadataScalarValue))) return false;
-      } else if (condition.$nin.includes(docValue as MetadataScalarValue)) {
-        return false;
-      }
-    }
-
-    if (Array.isArray(docValue)) {
-      if (condition.$contains !== undefined && !docValue.includes(condition.$contains as MetadataScalarValue)) return false;
-      if (condition.$all !== undefined) {
-        if (!Array.isArray(condition.$all) || !condition.$all.every(value => docValue.includes(value))) return false;
-      }
-    } else if (typeof docValue === 'string' && condition.$contains !== undefined && typeof condition.$contains === 'string') {
-      if (!docValue.includes(condition.$contains)) return false;
-    }
-
-    if (condition.$textSearch !== undefined) {
-      if (typeof docValue !== 'string' || !docValue.toLowerCase().includes(condition.$textSearch.toLowerCase())) {
-        return false;
-      }
-    }
-
-    return true;
   }
 }
