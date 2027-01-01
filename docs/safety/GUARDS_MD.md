@@ -21,7 +21,7 @@ Drop `GUARDS.md` into any repository beside `AGENTS.md` and `llms.txt`. Code enf
 
 ```bash
 pnpm add @framers/agentos
-npx guards-md@1.1.0 init && npx guards-md@1.1.0 install-hooks --tool all && npx guards-md@1.1.0 check .
+npx guards-md init --hooks && npx guards-md doctor
 ```
 
 - **Full Node / server pipeline (including `createPremiseGuard`):** `@framers/agentos/safety/guardrails`
@@ -30,7 +30,7 @@ npx guards-md@1.1.0 init && npx guards-md@1.1.0 install-hooks --tool all && npx 
 
 ## 4 Copy-Paste `GUARDS.md` Starter Templates
 
-Prior-claim anti-gaslighting verification (`premise_guard`, with `anti_gaslighting` accepted as a mutually-exclusive alias across `@framers/agentos`, the `guards-md` Node/Python reference parsers, and `www.guards.md`; the published `guards-md@1.1.0` tarball validates `premise_guard`) is **enabled by default**. All four templates below use `guards_spec: "1.0"` keys so both `guards-md@1.1.0` and `@framers/agentos` validate them with zero errors.
+Prior-claim anti-gaslighting verification (`premise_guard`, with `anti_gaslighting` accepted as a mutually-exclusive alias across `@framers/agentos`, the `guards-md` Node/Python reference parsers, and `www.guards.md`; the published `guards-md` package validates `premise_guard`) is **enabled by default**. All four templates below use `guards_spec: "1.0"` keys so both `guards-md` and `@framers/agentos` validate them with zero errors.
 
 ### 1. Default Full-Stack (Recommended)
 
@@ -109,7 +109,7 @@ if (checked.allowMemoryWrite && checked.messagesToPersist.length > 0) {
 
 ### 3. Coding CLI Agent (Zero-Key Offline)
 
-Installs fail-closed file-path hooks (`npx guards-md@1.1.0 install-hooks --tool all`) that block reads and edits against `deny_paths` (`.env`, `.pem`, `.key`) across Claude Code, Codex, and OpenCode file tools, while `@framers/agentos/guards` (`createPiiGuard`, `guardStream`) redacts secrets across tool outputs and streams (`code_diff_immunity: true`) and `hasPriorClaimCue()` (`@framers/agentos/safety/guardrails`) detects the 8 past-chat phrase families at `$0` offline without altering replies (shell commands still require an OS or container sandbox).
+Installs fail-closed file-path hooks (`npx guards-md init --hooks`) that block reads and edits against `deny_paths` (`.env`, `.pem`, `.key`) across Claude Code, Codex, and OpenCode file tools, while `@framers/agentos/guards` (`createPiiGuard`, `guardStream`) redacts secrets across tool outputs and streams (`code_diff_immunity: true`) and `hasPriorClaimCue()` (`@framers/agentos/safety/guardrails`) detects the 8 past-chat phrase families at `$0` offline without altering replies (shell commands still require an OS or container sandbox).
 
 ```markdown
 ---
