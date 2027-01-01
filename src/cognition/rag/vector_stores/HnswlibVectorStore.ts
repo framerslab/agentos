@@ -884,7 +884,7 @@ export class HnswlibVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
-    if (options?.filter) checkMetadataFilter(options.filter, 'HnswlibVectorStore');
+    const filter = checkMetadataFilter(options?.filter, 'HnswlibVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getExistingCollection(collectionName);
@@ -892,7 +892,7 @@ export class HnswlibVectorStore implements IVectorStore {
       return { deletedCount: 0 };
     }
 
-    if (options?.deleteAll) {
+    if (options?.deleteAll && !filter && !ids?.length) {
       const count = collection.idToLabel.size;
       // Rebuild empty index
       const spaceType = this.getSpaceType(collection.similarityMetric);
@@ -930,10 +930,10 @@ export class HnswlibVectorStore implements IVectorStore {
       }
     }
 
-    if (options?.filter) {
+    if (filter) {
       const toDelete: string[] = [];
       for (const [docId, docData] of collection.metadata) {
-        if (matchesMetadataFilter(docData.metadata, options.filter, { absentPassesNegation: !!docData.metadata })) {
+        if (matchesMetadataFilter(docData.metadata, filter, { absentPassesNegation: !!docData.metadata })) {
           toDelete.push(docId);
         }
       }

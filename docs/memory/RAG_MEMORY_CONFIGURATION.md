@@ -498,9 +498,15 @@ File persistence failures in `InMemoryVectorStore` log the error type and suppor
 
 Every key in a metadata filter must match, and every operator on the same key must match. See the [operator table](./POSTGRES_BACKEND.md#filters-on-array-fields) for list membership. For example, `{ aclGroups: { $in: ['legal', 'sales'] } }` accepts a passage filed with either group. An empty `$in` matches nothing.
 
-The in-memory and SQL stores and Postgres scans treat a missing, undefined or null field as absent. Only `$exists: false` matches it. Neo4j, HNSW and Qdrant's local scan also accept an absent field under `$ne` and `$nin`. HNSW requires a metadata object for that exception. Remote searches and deletes use the service's filters.
+The in-memory and SQL stores and local scans on Postgres and Qdrant treat a missing, undefined or null field as absent. Only `$exists: false` matches it. Neo4j and HNSW also accept an absent field under `$ne` and `$nin`. HNSW requires a metadata object for that exception.
 
-For a list, the local check treats a plain value as membership and `$eq` as strict equality. Native Postgres queries and deletes compare a plain value with the entire field as text and use `LIKE` for `$contains` on strings. Use `$in` for membership across stores.
+A filter with no keys selects no documents for deletion. Enumerable keys inherited from the filter's prototype count too. HNSW honours explicit ids and nonempty filters before `deleteAll`. A Neo4j delete by filter skips a document if its stored metadata has changed since the read.
+
+For a list, the local check treats a plain value as membership and `$eq` as strict equality. It compares a stored string with the text of a range bound and distinguishes booleans, numbers and strings for `$ne` and `$nin`.
+
+Native Postgres queries and deletes compare a plain value with the entire field as text. They also compare scalar membership as text, cast fields to numbers for numeric bounds and use `LIKE` for `$contains` on strings. Use `$in` for list membership across stores.
+
+On [Pinecone](./PINECONE_BACKEND.md), `$contains` and a single value in `$all` also match an equal scalar. Use strings or numbers in `$in` and `$nin`. An empty `$in` sends no request. An empty `$nin` or `$all` adds no condition. A filter with keys still conflicts with ids or `deleteAll` even if no conditions remain.
 
 `SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
 
@@ -512,9 +518,11 @@ Set `persistHnswInAdapter: true` to store the binary HNSW index and its label ma
 
 [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) lets you point AgentOS at a Qdrant instance (local Docker or managed cloud) without changing any higher-level RAG code.
 
-[Qdrant datetime ranges](https://qdrant.tech/documentation/search/filtering/) require server version 1.8.0 or later. A string bound must be an ISO date or instant. The server's `is_empty` condition treats an empty list as absent for `$exists`. A scan checks returned rows again locally and counts an empty list as present.
+[Qdrant datetime ranges](https://qdrant.tech/documentation/search/filtering/) require server version 1.8.0 or later. A string bound must be an ISO date or instant. The server compares instants and the local scan compares text. Write stored dates and bounds in UTC with the same format and precision.
 
-`$all` requires a match for each value. On a string, `$contains` requires an exact match. An empty `$in` returns no matches and sends no request. An empty `$all` or `$nin` adds no condition. The store refuses `$textSearch` and conditions it cannot send.
+In a search, the server treats an empty list as absent for `$exists`. A single value in `$all` can match an equal scalar. A delete with either operator scans first and deletes matching ids in batches. The scan checks each returned row locally, counts empty lists as present and requires a list for `$all`. It cannot recover rows the server excluded, including empty lists under `$exists: true`. Other filtered deletes go directly to the server.
+
+On a string, `$contains` requires an exact match. An empty `$in` returns no matches and sends no request. An empty `$all` or `$nin` adds no server condition. With no ids or server conditions, a delete removes nothing. A scan still requires the field for `$ne` and `$nin`, even for `$nin: []`. This also limits which rows a lifecycle policy can delete. The store refuses `$textSearch` and conditions it cannot send.
 
 Example `VectorStoreManager` provider config:
 

@@ -83,12 +83,16 @@ const results = await store.query('my-namespace', embedding, {
 | `$in` | In set | `{ type: { $in: ['a', 'b'] } }` |
 | `$nin` | Not in set | `{ type: { $nin: ['x'] } }` |
 | `$exists` | Field exists | `{ tags: { $exists: true } }` |
-| `$contains` | A list holds the value or a string equals it | `{ tags: { $contains: 'invoice' } }` |
+| `$contains` | A list holds the value or a scalar equals it | `{ tags: { $contains: 'invoice' } }` |
 | `$all` | Each listed value must match | `{ tags: { $all: ['invoice', 'filed'] } }` |
 
-[Pinecone treats equality on a list as membership](https://docs.pinecone.io/guides/search/filter-by-metadata). The store sends `$contains` as one `$eq` and `$all` as one `$eq` per value under `$and`. Pinecone takes up to 10,000 strings or numbers in `$in` and `$nin`.
+[Pinecone treats equality on a list as membership](https://docs.pinecone.io/guides/search/filter-by-metadata). The store sends `$contains` as one equality and `$all` as one equality per value. Both `{ tags: { $contains: 'invoice' } }` and `{ tags: { $all: ['invoice'] } }` match `tags: 'invoice'` as well as `tags: ['invoice']`. This applies to deletes too. Store tags consistently as lists.
 
-The store throws before it sends a request for `$textSearch`, a list used as an equality value or another condition it cannot send. A rejected condition stops the whole search or deletion. An empty filter and an empty `$all` ask for nothing: a search runs without them, and a delete that names nothing else removes nothing.
+Use up to 10,000 strings or numbers in `$in` and `$nin`. The store rejects booleans and other types in either list before sending a request. It also rejects `$textSearch` and lists used as equality values.
+
+An empty `$in` returns no results or zero deletions without a request. An empty `$nin` or `$all` adds no condition. If no conditions remain, queries, hybrid searches and scans run without a filter and a filtered delete removes nothing.
+
+Choose one of ids, a filter or `deleteAll`. A filter with any key conflicts with either of the other choices, even when its only condition is `{ tags: { $all: [] } }`. The store rejects that combination before sending a request.
 
 Metadata values must be string, number, boolean, or string arrays. Complex objects are JSON-stringified before storage.
 
@@ -120,7 +124,7 @@ Pinecone limits upserts to 100 vectors per request. AgentOS handles this automat
 
 `delete({ deleteAll: true })` returns `deletedCount: -1` because Pinecone's API does not report how many vectors were deleted in a bulk operation.
 
-`delete(..., { filter })` also returns `deletedCount: -1` for the same reason: Pinecone accepts the delete-by-filter request but does not return an exact deleted-row count.
+When the store sends a delete by filter, it also returns `deletedCount: -1` because the service omits the count. A filter that sends no request returns `deletedCount: 0`.
 
 ## Migration FROM Pinecone to self-hosted backends
 

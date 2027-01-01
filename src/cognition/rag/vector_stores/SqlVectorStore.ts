@@ -1159,7 +1159,7 @@ export class SqlVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions
   ): Promise<DeleteResult> {
-    if (options?.filter) checkMetadataFilter(options.filter, 'SqlVectorStore');
+    const filter = checkMetadataFilter(options?.filter, 'SqlVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getCollectionMetadata(collectionName);
@@ -1189,7 +1189,7 @@ export class SqlVectorStore implements IVectorStore {
         [collectionName, ...ids]
       );
       deletedCount = result.changes;
-    } else if (options?.filter) {
+    } else if (filter) {
       // Delete by filter (fetch matching docs first, then delete)
       const rows = await this.adapter.all<DocumentRow>(
         `SELECT id, metadata_json FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
@@ -1199,7 +1199,7 @@ export class SqlVectorStore implements IVectorStore {
       const idsToDelete: string[] = [];
       for (const row of rows) {
         const metadata = row.metadata_json ? JSON.parse(row.metadata_json) : undefined;
-        if (matchesMetadataFilter(metadata, options.filter)) {
+        if (matchesMetadataFilter(metadata, filter)) {
           idsToDelete.push(row.id);
         }
       }
@@ -1541,26 +1541,20 @@ export class SqlVectorStore implements IVectorStore {
         conditions.push(`${path} = ?`);
         params.push(cond.$eq);
       }
-      if (cond.$ne !== undefined) {
-        conditions.push(`${path} != ?`);
-        params.push(cond.$ne);
-      }
-      // The Postgres adapter extracts text, so it would order 10 before 2.
+      // Leave $ne and $nin to the exact check. Extraction can turn true into 1 or 2 into '2'.
       for (const [op, sql] of [['$gt', '>'], ['$gte', '>='], ['$lt', '<'], ['$lte', '<=']] as const) {
         const bound = cond[op];
         if (bound === undefined || (postgres && typeof bound !== 'string')) continue;
-        conditions.push(`${path} ${sql} ?`);
+        // A stored string compares with the bound as text, even when the bound is a number.
+        conditions.push(typeof bound === 'number'
+          ? `(${path} ${sql} ? OR typeof(${path}) = 'text')`
+          : `${path} ${sql} ?`);
         params.push(bound);
       }
       if (cond.$in !== undefined) {
         const placeholders = cond.$in.map(() => '?').join(', ');
         conditions.push(placeholders ? `(${path} IN (${placeholders}) OR ${path} LIKE '[%')` : '1 = 0');
         params.push(...cond.$in);
-      }
-      if (cond.$nin?.length) {
-        const placeholders = cond.$nin.map(() => '?').join(', ');
-        conditions.push(`${path} NOT IN (${placeholders})`);
-        params.push(...cond.$nin);
       }
       if (cond.$exists !== undefined) {
         conditions.push(cond.$exists ? `${path} IS NOT NULL` : `${path} IS NULL`);

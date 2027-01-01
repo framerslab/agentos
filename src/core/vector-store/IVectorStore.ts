@@ -47,8 +47,8 @@ export type MetadataValue = MetadataScalarValue | MetadataScalarValue[];
 /**
  * Defines conditions for filtering metadata fields during a query.
  * Every defined operator must match. A missing, undefined or null field matches only
- * `$exists: false` by default. HNSW, Neo4j and local Qdrant scans also allow `$ne` and
- * `$nin` on a missing field. HNSW requires a metadata object for that exception.
+ * `$exists: false` by default. HNSW and Neo4j also allow `$ne` and `$nin` on a missing
+ * field. HNSW requires a metadata object for that exception.
  *
  * @interface MetadataFieldCondition
  * @example
@@ -219,6 +219,7 @@ export interface UpsertResult {
  *
  * @interface DeleteOptions
  * @property {MetadataFilter} [filter] - Optional: Delete documents matching this metadata filter.
+ * A filter with no keys selects no documents for deletion.
  * If `ids` are also provided, the behavior (AND/OR) might be store-specific or could be an error.
  * Typically, deletion is by IDs OR by filter.
  * @property {boolean} [deleteAll=false] - If true (and `ids` and `filter` are empty), attempt to delete all documents

@@ -845,7 +845,7 @@ describe('Pinecone metadata filters over HTTP', () => {
     await store.initialize();
     bodies.length = 0;
     const filter = {
-      sourceId: 's', tags: { $exists: true, $contains: 'invoice', $all: ['filed', 'old'] },
+      sourceId: 's', tags: { $exists: true, $contains: 'invoice', $all: ['filed', 'old'], $nin: [] },
     };
     const sent = { $and: [
       { sourceId: { $eq: 's' } },
@@ -865,7 +865,8 @@ describe('Pinecone metadata filters over HTTP', () => {
 
   it('searches without a filter that asks for nothing, and deletes nothing by it', async () => {
     await store.initialize();
-    for (const filter of [{}, { tags: { $all: [] } }]) {
+    const filters: MetadataFilter[] = [{}, { tags: { $all: [] } }, { tags: { $nin: [] } }];
+    for (const filter of filters) {
       bodies.length = 0;
       await store.query('docs', [1, 0], { filter });
       expect(bodies).toHaveLength(1);
@@ -875,6 +876,36 @@ describe('Pinecone metadata filters over HTTP', () => {
     }
   });
 
+  it('checks delete options before dropping empty conditions or initializing', async () => {
+    const filters: MetadataFilter[] = [{ tags: { $all: [] } }, { tags: { $nin: [] } }, { tags: { $in: [] } }];
+    for (const filter of filters) {
+      await expect(store.delete('docs', undefined, { filter, deleteAll: true })).rejects.toThrow(/mutually exclusive/);
+      await expect(store.delete('docs', ['one'], { filter })).rejects.toThrow(/mutually exclusive/);
+      expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+    }
+    expect(bodies).toEqual([]);
+  });
+
+  it('returns nothing for empty inclusion even with other keys and sends no requests', async () => {
+    const filter = { sourceId: 's', tags: { $in: [] } };
+    expect((await store.query('docs', [1, 0], { filter })).documents).toEqual([]);
+    const hybrid = await store.hybridSearch('docs', [1, 0], 'invoice', {
+      filter, customParams: { sparseVector: { indices: [1], values: [1] } },
+    });
+    expect(hybrid.documents).toEqual([]);
+    expect((await store.scanByMetadata('docs', { filter })).documents).toEqual([]);
+    expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+    expect(bodies).toEqual([]);
+  });
+
+  it('keeps inherited membership conditions on a filtered delete', async () => {
+    await store.initialize();
+    bodies.length = 0;
+    const filter = Object.create({ tags: { $in: ['old', 2], $nin: [3, 'new'] } });
+    await store.delete('docs', undefined, { filter });
+    expect(bodies).toEqual([{ namespace: 'docs', filter: { tags: { $in: ['old', 2], $nin: [3, 'new'] } } }]);
+  });
+
   it.each([
     { op: '$textSearch', value: 'old' },
     { op: '$eq', value: ['old'] },
@@ -882,6 +913,9 @@ describe('Pinecone metadata filters over HTTP', () => {
     { op: '$contains', value: ['old'] },
     { op: '$all', value: ['old', {}] },
     { op: '$in', value: ['old', {}] },
+    { op: '$in', value: [false] },
+    { op: '$nin', value: ['old', true] },
+    { op: '$nin', value: [null] },
     { op: '$exists', value: 'yes' },
   ])('refuses an unsupported $op before sending a query or delete', async ({ op, value }) => {
     const filter = { sourceId: 's', tags: { [op]: value } } as unknown as MetadataFilter;

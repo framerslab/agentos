@@ -5,9 +5,15 @@ export const METADATA_FILTER_OPERATORS: ReadonlySet<string> = new Set([
   '$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin', '$all', '$exists', '$contains', '$textSearch',
 ]);
 
-/** Reject malformed conditions before a store reads or changes any rows. */
-export function checkMetadataFilter(filter: MetadataFilter, storeName: string): void {
-  for (const [key, condition] of Object.entries(filter)) {
+/** Validate the filter and return its enumerable conditions, or undefined if it has none. */
+export function checkMetadataFilter(filter: MetadataFilter | undefined, storeName: string): MetadataFilter | undefined {
+  if (!filter) return undefined;
+  let checked: MetadataFilter | undefined;
+  // A caller can put a condition on the prototype, so both checks include inherited keys.
+  for (const key in filter) {
+    const condition = filter[key];
+    checked ??= Object.create(null) as MetadataFilter;
+    checked[key] = condition;
     if (typeof condition !== 'object' || condition === null) continue;
     let defined = false;
     for (const [operator, value] of Object.entries(condition)) {
@@ -22,6 +28,7 @@ export function checkMetadataFilter(filter: MetadataFilter, storeName: string): 
     }
     if (!defined) throw new Error(`${storeName}: the filter on the metadata key '${key}' holds no condition.`);
   }
+  return checked;
 }
 
 /**
@@ -33,7 +40,8 @@ export function matchesMetadataFilter(
   filter: MetadataFilter,
   { absentPassesNegation = false } = {},
 ): boolean {
-  for (const [key, condition] of Object.entries(filter)) {
+  for (const key in filter) {
+    const condition = filter[key];
     const value = metadata && Object.prototype.hasOwnProperty.call(metadata, key) ? metadata[key] : undefined;
     if (typeof condition !== 'object' || condition === null) {
       if (value == null || !(Array.isArray(value) ? value.includes(condition) : value === condition)) return false;

@@ -1676,8 +1676,9 @@ export class PostgresVectorStore implements IVectorStore {
       return { deletedCount: result.rowCount ?? 0 };
     }
 
-    if (options?.filter && Object.keys(options.filter).length > 0) {
-      const { clause, filterParams } = this._buildMetadataFilter(options.filter, 1);
+    const filter = checkMetadataFilter(options?.filter, 'PostgresVectorStore');
+    if (filter) {
+      const { clause, filterParams } = this._buildMetadataFilter(filter, 1);
       if (!clause) return { deletedCount: 0 };
       const result = await this.pool.query(`DELETE FROM ${table} WHERE ${clause}`, filterParams);
       return { deletedCount: result.rowCount ?? 0 };
@@ -1882,12 +1883,12 @@ export class PostgresVectorStore implements IVectorStore {
     startIdx: number,
     typed = false,
   ): { clause: string; filterParams: unknown[] } {
-    checkMetadataFilter(filter, 'PostgresVectorStore');
+    const checked = checkMetadataFilter(filter, 'PostgresVectorStore');
     const conditions: string[] = [];
     const params: unknown[] = [];
     let idx = startIdx;
 
-    for (const [field, condition] of Object.entries(filter)) {
+    for (const [field, condition] of Object.entries(checked ?? {})) {
       const key = this._field(field);
       const path = `metadata_json->>'${key}'`;
       const json = `metadata_json->'${key}'`;

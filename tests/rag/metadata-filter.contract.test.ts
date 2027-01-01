@@ -44,6 +44,12 @@ const cases: {
   { name: 'date range', metadata: { date: '2026-01-02' }, filter: { date: { $gte: '2026-01-01', $lt: '2026-01-03' } }, expected: true },
   { name: 'ten exceeds two', metadata: { rank: 10 }, filter: { rank: { $gt: 2 } }, expected: true },
   { name: 'two precedes ten', metadata: { rank: 2 }, filter: { rank: { $lte: 10 } }, expected: true },
+  { name: 'text ten precedes text two', metadata: { rank: '10' }, filter: { rank: { $lt: 2 } }, expected: true, postgresSQL: false },
+  { name: 'true differs from one', metadata: { flag: true }, filter: { flag: { $ne: 1 } }, expected: true },
+  { name: 'two differs from text two', metadata: { rank: 2 }, filter: { rank: { $nin: ['2'] } }, expected: true, postgresSQL: false },
+  { name: 'inherited tenant restricts a tag', metadata: { tenant: 'b', tag: 'x' }, filter: Object.assign(Object.create({ tenant: 'a' }), { tag: 'x' }), expected: false },
+  { name: 'inherited condition alone', metadata: { tenant: 'a' }, filter: Object.create({ tenant: 'a' }), expected: true },
+  { name: 'unknown inherited operator', metadata: {}, filter: Object.create({ tag: { $bad: 'a' } }), expected: /is not a filter operator/ },
   { name: 'absent field', metadata: {}, filter: { tag: { $exists: false } }, expected: true },
   { name: 'negated absent field', metadata: {}, filter: { tag: { $ne: 'a' } }, expected: false, hnsw: true },
   { name: 'negation without metadata', metadata: undefined, filter: { tag: { $nin: ['a'] } }, expected: false },
@@ -101,6 +107,24 @@ for (const kind of ['memory', 'sqlite', 'sql-postgres', 'postgres', 'hnsw'] as c
           await db.close();
         }
       }
+    });
+
+    it.each([false, true])('keeps rows outside the explicit ids with an empty filter and deleteAll=%s', async (deleteAll) => {
+      await store.upsert('docs', [{ id: 'one', embedding }, { id: 'two', embedding }]);
+      expect((await store.delete('docs', undefined, { filter: {} })).deletedCount).toBe(0);
+      expect((await store.scanByMetadata!('docs')).documents.map((doc) => doc.id).sort()).toEqual(['one', 'two']);
+      expect((await store.delete('docs', ['two'], { filter: {}, deleteAll })).deletedCount).toBe(1);
+      expect((await store.scanByMetadata!('docs')).documents.map((doc) => doc.id)).toEqual(['one']);
+    });
+
+    it('keeps other tenants when deleteAll accompanies a filter', async () => {
+      await store.upsert('docs', [
+        { id: 'one', embedding, metadata: { tenant: 'a' } },
+        { id: 'two', embedding, metadata: { tenant: 'b' } },
+      ]);
+      const result = await store.delete('docs', undefined, { filter: { tenant: 'b' }, deleteAll: true });
+      expect(result.deletedCount).toBe(1);
+      expect((await store.scanByMetadata!('docs')).documents.map((doc) => doc.id)).toEqual(['one']);
     });
 
     it.each(cases)('$name', async ({ metadata, filter, expected, hnsw, postgresSQL }) => {

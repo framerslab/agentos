@@ -199,14 +199,13 @@ export class Neo4jVectorStore implements IVectorStore {
     queryEmbedding: number[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
-    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
+    const filter = checkMetadataFilter(options?.filter, 'Neo4jVectorStore');
     const topK = options?.topK ?? 10;
     const minScore = options?.minSimilarityScore ?? 0;
-    const hasFilter = options?.filter && Object.keys(options.filter).length > 0;
     const idxName = vectorIndexName(this.indexPrefix, collectionName);
 
     // Over-fetch when we need client-side metadata filtering
-    const fetchK = hasFilter ? topK * METADATA_OVER_FETCH_FACTOR : topK;
+    const fetchK = filter ? topK * METADATA_OVER_FETCH_FACTOR : topK;
 
     const results = await this.cypher.read<{
       docId: string;
@@ -243,8 +242,7 @@ export class Neo4jVectorStore implements IVectorStore {
     });
 
     // Client-side metadata filtering
-    if (hasFilter && options?.filter) {
-      const filter = options.filter;
+    if (filter) {
       documents = documents.filter((d) => {
         const meta = d.metadata ?? deserializeMetadata(
           results.find((r) => r.docId === d.id)?.metadata_json,
@@ -275,7 +273,7 @@ export class Neo4jVectorStore implements IVectorStore {
       lexicalTopK?: number;
     },
   ): Promise<QueryResult> {
-    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
+    const filter = checkMetadataFilter(options?.filter, 'Neo4jVectorStore');
     const topK = options?.topK ?? 10;
     const alpha = options?.alpha ?? 0.7; // Dense weight
     const rrfK = options?.rrfK ?? 60;
@@ -289,8 +287,6 @@ export class Neo4jVectorStore implements IVectorStore {
 
     // Lexical search via fulltext index
     const ftName = fulltextIndexName(this.indexPrefix, collectionName);
-    const filter = options?.filter;
-    const hasFilter = filter && Object.keys(filter).length > 0;
     let lexResults = await this.cypher.read<{
       docId: string;
       embedding: number[];
@@ -308,9 +304,9 @@ export class Neo4jVectorStore implements IVectorStore {
               score
        ORDER BY score DESC
        LIMIT $lexicalTopK`,
-      { ftName, queryText, collectionName, lexicalTopK: hasFilter ? lexicalTopK * METADATA_OVER_FETCH_FACTOR : lexicalTopK },
+      { ftName, queryText, collectionName, lexicalTopK: filter ? lexicalTopK * METADATA_OVER_FETCH_FACTOR : lexicalTopK },
     );
-    if (hasFilter) {
+    if (filter) {
       lexResults = lexResults
         .filter((row) => matchesMetadataFilter(deserializeMetadata(row.metadata_json), filter, { absentPassesNegation: true }))
         .slice(0, lexicalTopK);
@@ -424,7 +420,7 @@ export class Neo4jVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
-    if (options?.filter) checkMetadataFilter(options.filter, 'Neo4jVectorStore');
+    const filter = checkMetadataFilter(options?.filter, 'Neo4jVectorStore');
     if (ids && ids.length > 0) {
       const results = await this.cypher.write<{ deletedCount: number }>(
         `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
@@ -437,20 +433,28 @@ export class Neo4jVectorStore implements IVectorStore {
       return { deletedCount: Number(results[0]?.deletedCount ?? 0) };
     }
 
-    const filter = options?.filter;
-    if (filter && Object.keys(filter).length > 0) {
-      const rows = await this.cypher.read<{ docId: string; metadata_json: string }>(
+    if (filter) {
+      const rows = await this.cypher.read<{ docId: string; metadata_json: string | null }>(
         `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
          RETURN n.docId AS docId, n.metadata_json AS metadata_json`,
         { collectionName },
       );
-      const matchingIds = rows
-        .filter((row) => matchesMetadataFilter(deserializeMetadata(row.metadata_json), filter, { absentPassesNegation: true }))
-        .map((row) => row.docId);
+      const matching = rows.filter((row) =>
+        matchesMetadataFilter(deserializeMetadata(row.metadata_json), filter, { absentPassesNegation: true }));
       let deletedCount = 0;
-      for (let i = 0; i < matchingIds.length; i += 1000) {
-        const result = await this.delete(collectionName, matchingIds.slice(i, i + 1000));
-        deletedCount += result.deletedCount;
+      for (let i = 0; i < matching.length; i += 1000) {
+        // A later write may have reused the id with different metadata.
+        const results = await this.cypher.write<{ deletedCount: number }>(
+          `UNWIND $rows AS row
+           MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName, docId: row.docId })
+           WHERE n.metadata_json = row.metadata_json
+              OR (n.metadata_json IS NULL AND row.metadata_json IS NULL)
+           WITH collect(n) AS nodes
+           FOREACH (n IN nodes | DETACH DELETE n)
+           RETURN size(nodes) AS deletedCount`,
+          { collectionName, rows: matching.slice(i, i + 1000) },
+        );
+        deletedCount += Number(results[0]?.deletedCount ?? 0);
       }
       return { deletedCount };
     }

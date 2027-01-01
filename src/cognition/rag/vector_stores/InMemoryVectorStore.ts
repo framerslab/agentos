@@ -392,7 +392,7 @@ export class InMemoryVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
-    if (options?.filter) checkMetadataFilter(options.filter, 'InMemoryVectorStore');
+    const filter = checkMetadataFilter(options?.filter, 'InMemoryVectorStore');
     const collection = this.getCollection(collectionName);
     let deletedCount = 0;
     const errors: Array<{ id?: string; message: string; details?: any }> = [];
@@ -414,8 +414,7 @@ export class InMemoryVectorStore implements IVectorStore {
       }
     }
 
-    if (options?.filter) {
-      const filter = options.filter;
+    if (filter) {
       const idsToDelete: string[] = [];
       for (const doc of collection.documents.values()) {
         if (matchesMetadataFilter(doc.metadata, filter)) {

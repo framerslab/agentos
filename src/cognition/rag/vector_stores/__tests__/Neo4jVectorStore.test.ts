@@ -88,7 +88,9 @@ describe('Neo4jVectorStore metadata filters', () => {
 
   it('filters full-text hits before cutting and ranking them, even when metadata is omitted', async () => {
     const store = new Neo4jVectorStore();
-    const read = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([
+    const read = vi.fn().mockResolvedValueOnce([
+      { docId: 'other-dense', metadata_json: '{"tenantId":"b"}', score: 1 },
+    ]).mockResolvedValueOnce([
       { docId: 'other', metadata_json: '{"tenantId":"b"}', score: 3 },
       { docId: 'best', metadata_json: '{"tenantId":"a"}', score: 2 },
       { docId: 'next', metadata_json: '{"tenantId":"a"}', score: 1 },
@@ -96,7 +98,7 @@ describe('Neo4jVectorStore metadata filters', () => {
     Object.assign(store, { cypher: { read } });
 
     const result = await store.hybridSearch('docs', [1, 0], 'invoice', {
-      filter: { tenantId: 'a' }, includeMetadata: false, lexicalTopK: 1, topK: 2,
+      filter: Object.create({ tenantId: 'a' }), includeMetadata: false, lexicalTopK: 1, topK: 2,
     });
 
     expect(read).toHaveBeenLastCalledWith(
@@ -107,14 +109,32 @@ describe('Neo4jVectorStore metadata filters', () => {
     expect(result.documents[0].similarityScore).toBeCloseTo(0.7 / 62 + 0.3 / 61);
   });
 
-  it.each([false, true])('deletes only matching chunks with deleteAll=%s', async (deleteAll) => {
+  it('does not select any extra nodes for an empty filter', async () => {
     const store = new Neo4jVectorStore();
-    const ids = Array.from({ length: 1001 }, (_, i) => `chunk-${i}`);
+    const read = vi.fn();
+    const write = vi.fn().mockResolvedValue([{ deletedCount: 1 }]);
+    Object.assign(store, { cypher: { read, write } });
+
+    expect((await store.delete('docs', undefined, { filter: {} })).deletedCount).toBe(0);
+    expect((await store.delete('docs', ['one'], { filter: {} })).deletedCount).toBe(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(expect.stringContaining('WHERE n.docId IN $ids'), {
+      collectionName: 'docs', ids: ['one'],
+    });
+  });
+
+  it.each([false, true])('deletes only unchanged matching chunks with deleteAll=%s', async (deleteAll) => {
+    const store = new Neo4jVectorStore();
+    const rows = Array.from({ length: 1001 }, (_, i) => ({
+      docId: `chunk-${i}`, metadata_json: `{"originalDocumentId":"d1", "part":${i}}`,
+    }));
     const read = vi.fn().mockResolvedValue([
       { docId: 'other', metadata_json: '{"originalDocumentId":"d2"}' },
-      ...ids.map((docId) => ({ docId, metadata_json: '{"originalDocumentId":"d1"}' })),
+      ...rows,
     ]);
-    const write = vi.fn().mockResolvedValueOnce([{ deletedCount: 1000 }])
+    // One chunk changed between the read and the first write.
+    const write = vi.fn().mockResolvedValueOnce([{ deletedCount: 999 }])
       .mockResolvedValueOnce([{ deletedCount: 1 }]);
     Object.assign(store, { cypher: { read, write } });
 
@@ -124,11 +144,24 @@ describe('Neo4jVectorStore metadata filters', () => {
 
     expect(write).toHaveBeenCalledTimes(2);
     for (const [index, [statement, params]] of write.mock.calls.entries()) {
-      expect(statement).toContain('WHERE n.docId IN $ids');
+      expect(statement).toMatch(/UNWIND \$rows AS row\s+MATCH \(n:VectorDocument \{ collectionName: \$collectionName, docId: row.docId \}\)/);
+      expect(statement).toMatch(/WHERE n.metadata_json = row.metadata_json\s+OR \(n.metadata_json IS NULL AND row.metadata_json IS NULL\)/);
       expect(statement).toContain('RETURN size(nodes) AS deletedCount');
-      expect(params).toEqual({ collectionName: 'docs', ids: ids.slice(index * 1000, (index + 1) * 1000) });
+      expect(params).toEqual({ collectionName: 'docs', rows: rows.slice(index * 1000, (index + 1) * 1000) });
     }
-    expect(result.deletedCount).toBe(1001);
+    expect(result.deletedCount).toBe(1000);
+  });
+
+  it('passes the original null metadata to the conditional delete', async () => {
+    const store = new Neo4jVectorStore();
+    const row = { docId: 'empty', metadata_json: null };
+    const read = vi.fn().mockResolvedValue([row, { docId: 'other', metadata_json: '{"tenantId":"b"}' }]);
+    const write = vi.fn().mockResolvedValue([{ deletedCount: 0 }]);
+    Object.assign(store, { cypher: { read, write } });
+
+    const filter = { tenantId: { $exists: false } };
+    expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+    expect(write).toHaveBeenCalledWith(expect.any(String), { collectionName: 'docs', rows: [row] });
   });
 
   it('uses the count of the whole collection for deleteAll', async () => {

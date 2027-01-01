@@ -233,9 +233,9 @@ export class PineconeVectorStore implements IVectorStore {
       includeValues: options?.includeEmbedding ?? false,
     };
 
-    // Translate MetadataFilter to Pinecone's filter format.
     if (options?.filter) {
-      body.filter = this._buildPineconeFilter(options.filter);
+      body.filter = this._buildPineconeFilter(checkMetadataFilter(options.filter, 'PineconeVectorStore'));
+      if (body.filter === null) return { documents: [] };
     }
 
     await this._ensureInit();
@@ -296,7 +296,8 @@ export class PineconeVectorStore implements IVectorStore {
     };
 
     if (options?.filter) {
-      body.filter = this._buildPineconeFilter(options.filter);
+      body.filter = this._buildPineconeFilter(checkMetadataFilter(options.filter, 'PineconeVectorStore'));
+      if (body.filter === null) return { documents: [] };
     }
 
     if (options?.cursor) {
@@ -390,7 +391,8 @@ export class PineconeVectorStore implements IVectorStore {
     };
 
     if (options?.filter) {
-      body.filter = this._buildPineconeFilter(options.filter);
+      body.filter = this._buildPineconeFilter(checkMetadataFilter(options.filter, 'PineconeVectorStore'));
+      if (body.filter === null) return { documents: [] };
     }
 
     await this._ensureInit();
@@ -441,7 +443,7 @@ export class PineconeVectorStore implements IVectorStore {
   // Delete
   // =========================================================================
 
-  /** Delete vectors by ID or delete all in namespace. */
+  /** Delete by id, by filter or by namespace. */
   async delete(
     collectionName: string,
     ids?: string[],
@@ -449,14 +451,17 @@ export class PineconeVectorStore implements IVectorStore {
   ): Promise<DeleteResult> {
     const ns = collectionName || this.config.namespace || '';
     const hasIds = Boolean(ids && ids.length > 0);
-    const filter = options?.filter && this._buildPineconeFilter(options.filter);
+    const supplied = checkMetadataFilter(options?.filter, 'PineconeVectorStore');
     const hasDeleteAll = options?.deleteAll === true;
 
-    if ((hasIds && filter) || (hasDeleteAll && hasIds) || (hasDeleteAll && filter)) {
+    if ((hasIds && supplied) || (hasDeleteAll && hasIds) || (hasDeleteAll && supplied)) {
       throw new Error(
         'Pinecone delete options are mutually exclusive: use exactly one of ids, filter, or deleteAll.',
       );
     }
+
+    const filter = this._buildPineconeFilter(supplied);
+    if (!hasIds && !hasDeleteAll && !filter) return { deletedCount: 0 };
 
     await this._ensureInit();
     if (hasDeleteAll) {
@@ -668,14 +673,15 @@ export class PineconeVectorStore implements IVectorStore {
 
   /**
    * Equality matches any element in a list. Each required element needs its own equality.
-   * A filter that asks for nothing (no key, or an empty `$all`) has no translation: undefined.
+   * Return null when no document can match and undefined when there is no condition to send.
    * @see https://docs.pinecone.io/guides/search/filter-by-metadata
    */
   private _buildPineconeFilter(
-    filter: MetadataFilter,
-  ): Record<string, unknown> | undefined {
-    checkMetadataFilter(filter, 'PineconeVectorStore');
+    filter: MetadataFilter | undefined,
+  ): Record<string, unknown> | null | undefined {
+    if (!filter) return undefined;
     const conditions: Record<string, unknown>[] = [];
+    let emptyIn = false;
 
     for (const [field, condition] of Object.entries(filter)) {
       const unsupported = (op: string) =>
@@ -697,7 +703,15 @@ export class PineconeVectorStore implements IVectorStore {
       }
       for (const op of ['$in', '$nin'] as const) {
         const values = condition[op];
-        if (values !== undefined) fieldConditions[op] = values.map((v) => scalar(op, v));
+        if (values === undefined) continue;
+        if (values.length === 0) {
+          if (op === '$in') emptyIn = true;
+          continue;
+        }
+        fieldConditions[op] = Array.from(values, (value) => {
+          if (typeof value !== 'string' && !Number.isFinite(value)) throw unsupported(op);
+          return value;
+        });
       }
       if (condition.$exists !== undefined) {
         if (typeof condition.$exists !== 'boolean') throw unsupported('$exists');
@@ -712,6 +726,7 @@ export class PineconeVectorStore implements IVectorStore {
       for (const value of condition.$all ?? []) conditions.push({ [field]: { $eq: scalar('$all', value) } });
     }
 
+    if (emptyIn) return null;
     // Pinecone joins several conditions under $and.
     return conditions.length > 1 ? { $and: conditions } : conditions[0];
   }

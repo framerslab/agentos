@@ -172,7 +172,6 @@ type QdrantFilter = {
 // Null means no point can match. Undefined means there is no filter.
 const buildQdrantFilter = (filter: MetadataFilter | undefined): QdrantFilter | null | undefined => {
   if (!filter) return undefined;
-  checkMetadataFilter(filter, 'QdrantVectorStore');
   if (Object.values(filter).some((c) => c && typeof c === 'object' && c.$in?.length === 0)) return null;
 
   const must: unknown[] = [];
@@ -623,7 +622,7 @@ export class QdrantVectorStore implements IVectorStore {
     const encoded = encodeURIComponent(collectionName);
     const topK = options?.topK ?? 10;
 
-    const qFilter = buildQdrantFilter(options?.filter);
+    const qFilter = buildQdrantFilter(checkMetadataFilter(options?.filter, 'QdrantVectorStore'));
     if (qFilter === null) return { documents: [] };
     const withPayload = Boolean(options?.includeMetadata !== false) || Boolean(options?.includeTextContent);
 
@@ -659,7 +658,8 @@ export class QdrantVectorStore implements IVectorStore {
 
     const encoded = encodeURIComponent(collectionName);
     const limit = Math.max(1, options?.limit ?? 100);
-    const qFilter = buildQdrantFilter(options?.filter);
+    const filter = checkMetadataFilter(options?.filter, 'QdrantVectorStore');
+    const qFilter = buildQdrantFilter(filter);
     if (qFilter === null) return { documents: [] };
     const withPayload = options?.includeMetadata !== false || Boolean(options?.includeTextContent) || Boolean(options?.filter);
     const withVector = Boolean(options?.includeEmbedding);
@@ -691,7 +691,7 @@ export class QdrantVectorStore implements IVectorStore {
 
       for (const point of points) {
         const metadata = payloadToMetadata((point.payload ?? undefined) as Record<string, unknown> | undefined);
-        if (options?.filter && !matchesMetadataFilter(metadata, options.filter, { absentPassesNegation: true })) {
+        if (filter && !matchesMetadataFilter(metadata, filter)) {
           continue;
         }
 
@@ -757,7 +757,7 @@ export class QdrantVectorStore implements IVectorStore {
     const lexicalTopK = options?.lexicalTopK ?? Math.max(topK * 6, 50);
     const denseTopK = Math.max(topK * 6, 50);
 
-    const qFilter = buildQdrantFilter(options?.filter);
+    const qFilter = buildQdrantFilter(checkMetadataFilter(options?.filter, 'QdrantVectorStore'));
     if (qFilter === null) return { documents: [] };
     const withPayload = Boolean(options?.includeMetadata !== false) || Boolean(options?.includeTextContent);
 
@@ -902,7 +902,8 @@ export class QdrantVectorStore implements IVectorStore {
   ): Promise<DeleteResult> {
     this.ensureInitialized();
     const encoded = encodeURIComponent(collectionName);
-    const qFilter = buildQdrantFilter(options?.filter);
+    const filter = checkMetadataFilter(options?.filter, 'QdrantVectorStore');
+    const qFilter = buildQdrantFilter(filter);
     if (qFilter === null) return { deletedCount: 0, failedCount: 0 };
 
     if (options?.deleteAll) {
@@ -925,6 +926,11 @@ export class QdrantVectorStore implements IVectorStore {
     if (qFilter) body.filter = qFilter;
 
     try {
+      // The server can match an empty list as absent or a scalar as a list.
+      if (filter && Object.values(filter).some((c) =>
+        typeof c === 'object' && c !== null && (c.$exists !== undefined || c.$all !== undefined))) {
+        return await this.deleteScanned(collectionName, filter, ids);
+      }
       await this.requestJson<QdrantOkResponse<{ operation_id?: number }>>({
         method: 'POST',
         path: `/collections/${encoded}/points/delete?wait=true`,
@@ -938,5 +944,30 @@ export class QdrantVectorStore implements IVectorStore {
         errors: [{ message: err?.message ?? String(err) }],
       };
     }
+  }
+
+  private async deleteScanned(collectionName: string, filter: MetadataFilter, ids?: string[]): Promise<DeleteResult> {
+    const batchSize = 1000;
+    const requested = ids?.length ? new Set(ids) : undefined;
+    const matching: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.scanByMetadata(collectionName, { filter, cursor, limit: batchSize, includeMetadata: false });
+      for (const doc of page.documents) {
+        if (!requested || requested.has(doc.id)) matching.push(doc.id);
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+
+    let deletedCount = 0;
+    let failedCount = 0;
+    const errors: NonNullable<DeleteResult['errors']> = [];
+    for (let i = 0; i < matching.length; i += batchSize) {
+      const batch = await this.delete(collectionName, matching.slice(i, i + batchSize));
+      deletedCount += batch.deletedCount;
+      failedCount += batch.failedCount ?? 0;
+      if (batch.errors) errors.push(...batch.errors);
+    }
+    return { deletedCount, failedCount, errors: errors.length ? errors : undefined };
   }
 }

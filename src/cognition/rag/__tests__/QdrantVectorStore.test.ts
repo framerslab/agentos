@@ -300,12 +300,16 @@ describe('QdrantVectorStore', () => {
 describe('Qdrant metadata filters over HTTP', () => {
   const store = new QdrantVectorStore();
   const bodies: Array<{ filter?: unknown; prefetch?: { filter?: unknown }[] }> = [];
+  const paths: string[] = [];
+  const pages: Array<{ points: { id: string; payload: Record<string, unknown> }[]; next_page_offset?: string }> = [];
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    paths.push(req.url ?? '');
     bodies.push(JSON.parse(body));
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ result: { points: [] } }));
+    const page = req.url?.endsWith('/scroll') ? pages.shift() : undefined;
+    res.end(JSON.stringify({ result: page ?? { points: [] } }));
   });
 
   beforeAll(async () => {
@@ -314,7 +318,7 @@ describe('Qdrant metadata filters over HTTP', () => {
     const config = { id: 'local', type: 'qdrant', url };
     await store.initialize(config);
   });
-  beforeEach(() => { bodies.length = 0; });
+  beforeEach(() => { bodies.length = paths.length = pages.length = 0; });
   afterAll(async () => {
     await store.shutdown();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -342,6 +346,72 @@ describe('Qdrant metadata filters over HTTP', () => {
     await store.delete('docs', undefined, { filter });
     expect(bodies.map((body) => body.filter)).toEqual([sent, sent, sent, sent]);
     expect(bodies[1].prefetch?.map((leg) => leg.filter)).toEqual([sent, sent]);
+    expect(paths.slice(2)).toEqual(['/collections/docs/points/scroll', '/collections/docs/points/scroll']);
+  });
+
+  it('keeps empty lists when deleting rows with a missing field', async () => {
+    pages.push({ points: [
+      { id: 'empty', payload: { tags: [] } },
+      { id: 'missing', payload: {} },
+    ] });
+    const filter = { tags: { $exists: false } };
+    await store.delete('docs', undefined, { filter });
+    expect(paths).toEqual(['/collections/docs/points/scroll', '/collections/docs/points/delete?wait=true']);
+    expect(bodies[1]).toEqual({ points: ['missing'] });
+  });
+
+  it('limits a checked delete to the requested ids that match', async () => {
+    pages.push({ points: [
+      { id: 'match', payload: { tags: ['old'] } },
+      { id: 'scalar', payload: { tags: 'old' } },
+      { id: 'unrequested', payload: { tags: ['old'] } },
+    ] });
+    await store.delete('docs', ['match', 'scalar'], { filter: { tags: { $all: ['old'] } } });
+    expect(bodies.slice(1)).toEqual([{ points: ['match'] }]);
+  });
+
+  it('keeps scalars and other tenants across pages of a delete with $all', async () => {
+    const matches = Array.from({ length: 1000 }, (_, i) => ({
+      id: `doc-${i}`, payload: { tenant: 'a', tags: ['old'] },
+    }));
+    pages.push(
+      { points: matches, next_page_offset: 'scalar' },
+      { points: [
+        { id: 'scalar', payload: { tenant: 'a', tags: 'old' } },
+        { id: 'other', payload: { tenant: 'b', tags: ['old'] } },
+        { id: 'last', payload: { tenant: 'a', tags: ['old', 'filed'] } },
+      ] },
+    );
+    const filter = Object.assign(Object.create({ tags: { $all: ['old'] } }), { tenant: 'a' });
+    const result = await store.delete('docs', undefined, { filter });
+    expect(paths).toEqual([
+      '/collections/docs/points/scroll', '/collections/docs/points/scroll',
+      '/collections/docs/points/delete?wait=true', '/collections/docs/points/delete?wait=true',
+    ]);
+    expect(bodies[1]).toMatchObject({ offset: 'scalar' });
+    expect(bodies.slice(2)).toEqual([{ points: matches.map((point) => point.id) }, { points: ['last'] }]);
+    expect(result.deletedCount).toBe(1001);
+  });
+
+  it('excludes missing fields from scans with negation, even for an empty exclusion list', async () => {
+    const filters: MetadataFilter[] = [{ tags: { $ne: 'old' } }, { tags: { $nin: ['old'] } }, { tags: { $nin: [] } }];
+    for (const filter of filters) {
+      pages.push({ points: [
+        { id: 'none', payload: {} },
+        { id: 'missing', payload: { tenant: 'a' } },
+        { id: 'empty', payload: { tags: [] } },
+        { id: 'present', payload: { tags: 'new' } },
+      ] });
+      const result = await store.scanByMetadata('docs', { filter });
+      expect(result.documents.map((doc) => doc.id)).toEqual(['empty', 'present']);
+    }
+  });
+
+  it('sends ordinary filtered deletes directly and skips a filter with no keys', async () => {
+    expect((await store.delete('docs', undefined, { filter: {} })).deletedCount).toBe(0);
+    await store.delete('docs', undefined, { filter: { tenant: 'a' } });
+    expect(paths).toEqual(['/collections/docs/points/delete?wait=true']);
+    expect(bodies).toEqual([{ filter: { must: [{ key: 'tenant', match: { value: 'a' } }] } }]);
   });
 
   it('returns no matches and sends no request for an empty inclusion list', async () => {
@@ -362,6 +432,7 @@ describe('Qdrant metadata filters over HTTP', () => {
 
     bodies.length = 0;
     expect((await store.delete('docs', undefined, { filter: { tags: { $nin: [] } } })).deletedCount).toBe(0);
+    expect((await store.delete('docs', undefined, { filter: { tags: { $all: [] } } })).deletedCount).toBe(0);
     expect(bodies).toEqual([]);
   });
 
