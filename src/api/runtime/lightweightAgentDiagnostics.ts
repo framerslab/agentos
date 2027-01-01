@@ -1,4 +1,4 @@
-import type { BaseAgentConfig } from '../types.js';
+import type { BaseAgentConfig, ResourceControls } from '../types.js';
 
 import {
   BASE_AGENT_CONFIG_CAPABILITY_CONTRACT,
@@ -21,6 +21,11 @@ export type CapabilityConfig = Partial<BaseAgentConfig> & { agencies?: unknown; 
  */
 export function isMeaningfullyConfigured(value: unknown): boolean {
   return configuredWithin(value, new WeakSet<object>());
+}
+
+/** Whether any permission is set. `false` and an empty list are choices there, where other options are off by them. */
+export function setsPermissions(permissions: unknown): boolean {
+  return typeof permissions === 'object' && permissions !== null && Object.values(permissions).some((value) => value != null);
 }
 
 /** {@link isMeaningfullyConfigured} over a value that may hold itself: an object already being read counts as unset. */
@@ -78,7 +83,7 @@ export function getDeferredCapabilities(
       return isMeaningfullyConfigured(memory);
     }
     return BASE_AGENT_CONFIG_CAPABILITY_CONTRACT[key][surface] === 'accepted_but_deferred'
-      && isMeaningfullyConfigured(config[key]);
+      && (key === 'permissions' ? setsPermissions(config.permissions) : isMeaningfullyConfigured(config[key]));
   });
 }
 
@@ -91,6 +96,25 @@ export function getDeferredLightweightAgentCapabilities(
   config: CapabilityConfig,
 ): CapabilityKey[] {
   return getDeferredCapabilities(config, 'agent');
+}
+
+/** Limits the host set that neither agent runtime applies. */
+export function unappliedControls(controls: ResourceControls | undefined): (keyof ResourceControls)[] {
+  const keys: (keyof ResourceControls)[] = [
+    'maxCostUSD', 'maxAgentCalls', 'maxStepsPerAgent', 'maxEmergentAgents', 'onLimitReached',
+  ];
+  return keys.filter(key => controls?.[key] != null);
+}
+
+/** The limits already named: a team builds the agent of a seat from its config again on every call. */
+const namedControls = new WeakSet<ResourceControls>();
+
+/** The part of the construction warning about unused resource limits, once for each `controls` object. */
+export function controlWarning(surface: 'agent' | 'gmi', controls: ResourceControls | undefined): string {
+  const fields = unappliedControls(controls).map(key => `controls.${key}`);
+  if (!controls || !fields.length || namedControls.has(controls)) return '';
+  namedControls.add(controls);
+  return `${surface}() does not apply ${fields.join(', ')} (use budget: { maxCostUSD } to cap the cost of calls and maxSteps to limit steps).`;
 }
 
 /**
@@ -111,8 +135,8 @@ const APPLIED_BY_AGENCY: ReadonlySet<CapabilityKey> = new Set<CapabilityKey>(['h
 
 /**
  * Logs one warning through `warn` when `config` sets a field that
- * {@link getDeferredLightweightAgentCapabilities} returns, and returns those
- * fields. The message has one part per group: the legacy voice fields, which
+ * {@link getDeferredLightweightAgentCapabilities} returns or a control the agent
+ * does not apply. Returns the deferred capabilities. The message has one part per group: the legacy voice fields, which
  * it points to `voice.session` with `voiceSession()` or to
  * `VoiceSessionFactory`, the fields it points to the full runtime or
  * `agency()`, those it points to the full runtime alone, the memory settings
@@ -126,7 +150,8 @@ export function warnOnDeferredLightweightAgentCapabilities(
   warn: (message: string) => void = console.warn,
 ): CapabilityKey[] {
   const deferredCapabilities = getDeferredLightweightAgentCapabilities(config);
-  if (deferredCapabilities.length === 0) {
+  const limits = controlWarning('agent', config.controls);
+  if (deferredCapabilities.length === 0 && !limits) {
     return deferredCapabilities;
   }
 
@@ -164,6 +189,7 @@ export function warnOnDeferredLightweightAgentCapabilities(
         + 'gate tools with hitl.approvals.beforeTool on agency() or an onBeforeToolExecution hook.',
     );
   }
+  if (limits) parts.push(limits);
   warn(`[AgentOS] ${parts.join(' ')}`);
 
   return deferredCapabilities;
