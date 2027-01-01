@@ -148,27 +148,56 @@ export function packMemoryItemsByTokens(
         ? [notes]
         : [...notes];
 
-  const entries: string[] = [];
+  const entries: Array<{ text: string; downgradeHeaderPrefix?: string }> = [];
   for (const note of noteList) {
     const trimmed = note?.trim();
-    if (trimmed) entries.push(`${trimmed}\n\n`);
+    if (trimmed) entries.push({ text: `${trimmed}\n\n` });
   }
   for (const doc of docs) {
     if (!doc) continue;
     if (typeof doc === 'string') {
       const trimmed = doc.trim();
-      if (trimmed) entries.push(`${trimmed}\n\n`);
+      if (trimmed) entries.push({ text: `${trimmed}\n\n` });
     } else {
       const formatted = formatAtlasRecord(doc).trim();
-      if (formatted) entries.push(`${formatted}\n\n`);
+      if (formatted) {
+        entries.push({
+          text: `${formatted}\n\n`,
+          ...(doc.kind === 'page record' && doc.complete === true
+            ? { downgradeHeaderPrefix: `[${doc.id}] page record (complete outline)` }
+            : {}),
+        });
+      }
     }
   }
 
   const items: PackedMemoryTextItem[] = [];
 
-  for (const entryText of entries) {
+  const downgradeToExcerptHeader = (
+    firstItemIdx: number,
+    headerPrefix: string | undefined,
+  ): void => {
+    if (!headerPrefix || firstItemIdx >= items.length) return;
+    const target = items[firstItemIdx];
+    if (!target.value.startsWith(headerPrefix)) return;
+    const excerptPrefix = headerPrefix.replace(
+      ' (complete outline)',
+      ' (excerpt)',
+    );
+    const prevTokens = countTokens(target.value);
+    const updatedValue = excerptPrefix + target.value.slice(headerPrefix.length);
+    const nextTokens = countTokens(updatedValue);
+    if (totalRawTokens - prevTokens + nextTokens <= maxTokens) {
+      target.value = updatedValue;
+      totalRawTokens = totalRawTokens - prevTokens + nextTokens;
+      remainingTokens = Math.max(0, remainingTokens + (prevTokens - nextTokens));
+    }
+  };
+
+  for (const { text: entryText, downgradeHeaderPrefix } of entries) {
     if (remainingTokens <= perItemOverhead) break;
 
+    const firstItemIdx = items.length;
     let start = 0;
     while (start < entryText.length) {
       const maxChunkTokens = Math.min(
@@ -176,6 +205,7 @@ export function packMemoryItemsByTokens(
         Math.floor(maxTokens) - totalRawTokens,
       );
       if (maxChunkTokens <= 0) {
+        downgradeToExcerptHeader(firstItemIdx, downgradeHeaderPrefix);
         remainingTokens = 0;
         break;
       }
@@ -192,8 +222,18 @@ export function packMemoryItemsByTokens(
         continue;
       }
 
+      // If this single chunk starts with `(complete outline)` and is being truncated,
+      // relabel its header to `(excerpt)` BEFORE measuring and fitting the truncated chunk.
+      const sourceTail =
+        start === 0 &&
+        downgradeHeaderPrefix &&
+        entryText.startsWith(downgradeHeaderPrefix)
+          ? downgradeHeaderPrefix.replace(' (complete outline)', ' (excerpt)') +
+            entryText.slice(downgradeHeaderPrefix.length)
+          : entryText.slice(start);
+
       const truncated = fitTruncatedChunk(
-        entryText.slice(start),
+        sourceTail,
         maxChunkTokens,
         cutMarker,
         countTokens,
@@ -205,6 +245,7 @@ export function packMemoryItemsByTokens(
           totalRawTokens += truncatedTokens;
         }
       }
+      downgradeToExcerptHeader(firstItemIdx, downgradeHeaderPrefix);
       remainingTokens = 0;
       break;
     }

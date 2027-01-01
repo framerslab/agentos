@@ -757,5 +757,151 @@ describe('page-atlas module', () => {
         'In plain words, users can attach supporting files from the form.',
       );
     });
+
+    it('covers secondary-state truncation completeness, truncated complete-record header downgrade, dense embedding-free exclusion, and linear-time pathological inputs', () => {
+      // 1. Secondary arrival state with > 18 extra arrival controls marks complete = false.
+      const atlas = new PageAtlas();
+      const kind = 'console.example/incident';
+      const title = 'Incident Editor';
+      const url = 'https://console.example/incident';
+      const baseLines: Array<[string, string | null]> = [
+        ['textbox "Summary"', null],
+        ['button "Save"', null],
+      ];
+      const extraArrivalLines: Array<[string, string | null]> = Array.from(
+        { length: 22 },
+        (_, idx) => [`textbox "Extra Field ${idx + 1}"`, null],
+      );
+      atlas.insert({
+        id: 'base-sess',
+        recorded: [{ kind, title, url, lines: baseLines }],
+        outlines: outlinesOf([
+          {
+            kind: 'layout',
+            step: 1,
+            page: kind,
+            text: `Step 1 · ${title} (${url})\nPage layout, top to bottom:\ntextbox "Summary"\nbutton "Save"`,
+          },
+        ]),
+      });
+      atlas.insert({
+        id: 'alt-sess',
+        recorded: [{ kind, title, url, lines: [...baseLines, ...extraArrivalLines] }],
+        outlines: outlinesOf([
+          {
+            kind: 'layout',
+            step: 1,
+            page: kind,
+            text:
+              `Step 1 · ${title} (${url})\nPage layout, top to bottom:\n` +
+              [...baseLines, ...extraArrivalLines].map(([line]) => line).join('\n'),
+          },
+        ]),
+      });
+      // Give base-sess an outline dominance by inserting another recording of baseLines.
+      atlas.insert({
+        id: 'base-sess-2',
+        recorded: [{ kind, title, url, lines: baseLines }],
+        outlines: [],
+      });
+      atlas.insert({
+        id: 'base-sess-3',
+        recorded: [{ kind, title, url, lines: baseLines }],
+        outlines: [],
+      });
+      // With limit=1000 (`most = 6`), alt-sess has >6 extra arrival controls -> complete must be false.
+      const [settledIncident] = atlas.finalize();
+      const secondaryTruncated = atlas.recordWithMeta(settledIncident, { limit: 1000 });
+      expect(secondaryTruncated.complete).toBe(false);
+
+      // 2. packMemoryItemsByTokens downgrades `(complete outline)` to `(excerpt)` when truncated.
+      const completeDoc = {
+        id: 'P1',
+        kind: 'page record',
+        complete: true,
+        text: Array.from(
+          { length: 60 },
+          (_, idx) => `textbox "Field ${idx + 1}" (= Value-${idx + 1}, required)`,
+        ).join('\n'),
+      };
+      const singleChunkCut = packMemoryItemsByTokens([completeDoc], undefined, 75);
+      expect(singleChunkCut.length).toBeGreaterThan(0);
+      expect(singleChunkCut[0].value).toContain('[P1] page record (excerpt)');
+      expect(singleChunkCut[0].value).not.toContain('(complete outline)');
+
+      const multiChunkCut = packMemoryItemsByTokens([completeDoc], undefined, 260, {
+        maxItemChars: 180,
+      });
+      expect(multiChunkCut.length).toBeGreaterThan(1);
+      expect(multiChunkCut[0].value).toContain('[P1] page record (excerpt)');
+      expect(multiChunkCut[0].value).not.toContain('(complete outline)');
+
+      // 3. PackedHybridView.dense() excludes embedding-free sessions even against negative similarity.
+      const wt = new WordTable();
+      const mixedView = new PackedHybridView({ wordTable: wt });
+      mixedView.insert(
+        preparePackedSession(
+          {
+            key: 'no-vec-1',
+            id: 'no-vec',
+            docs: [{ kind: 'page', step: 1, text: 'Step 1 · Plain lexical slice' }],
+            pages: [
+              {
+                kind: 'plain.example/home',
+                title: 'Home',
+                url: 'https://plain.example/home',
+                names: ['Home'],
+                lines: [['heading "Home"', null]],
+              },
+            ],
+          },
+          { wordTable: wt },
+        ),
+      );
+      mixedView.insert(
+        preparePackedSession(
+          {
+            key: 'vec-1',
+            id: 'with-vec',
+            docs: [
+              {
+                kind: 'page',
+                step: 1,
+                text: 'Step 1 · Embedded opposite slice',
+                vector: [-1, 0],
+              },
+            ],
+            pages: [
+              {
+                kind: 'vec.example/home',
+                title: 'Vector Home',
+                url: 'https://vec.example/home',
+                names: ['Vector Home'],
+                lines: [['heading "Vector Home"', null]],
+              },
+            ],
+          },
+          { wordTable: wt },
+        ),
+      );
+      const denseOnly = mixedView.dense([1, 0], 5);
+      expect(denseOnly).toHaveLength(1);
+      expect(denseOnly[0].n).toBe(1);
+      expect(denseOnly[0].score).toBeCloseTo(-1, 6);
+
+      // 4. Linear-time processing on long repeated patterns (CodeQL ReDoS regression guard).
+      const startedAt = Date.now();
+      const repeatedOptions = 'textbox "X"' + ' has 0 option: '.repeat(3000);
+      expect(withoutValue(repeatedOptions)).toBe(repeatedOptions);
+      expect(controlOf(repeatedOptions).length).toBeGreaterThan(10);
+      expect(stateOf('['.repeat(20000))).toBe('(nothing set)');
+      expect(readableAction(`click('1'${' '.repeat(20000)}`)).toContain("click('1'");
+      expect(atlas.named(`${'\n'.repeat(5000)}Compare ${' '.repeat(5000)} pages`)).toBeDefined();
+      expect(extractSupportedAnswer(`conclusion:${'\t'.repeat(20000)}`)).toBe('');
+      expect(extractCitedRecords('-'.repeat(20000), new Map())).toEqual([]);
+      expect(extractCitedRecords('['.repeat(20000), new Map())).toEqual([]);
+      expect(verifyCitedQuotes('['.repeat(20000), []).verifiedQuotes).toEqual([]);
+      expect(Date.now() - startedAt).toBeLessThan(1000);
+    });
   });
 });

@@ -497,7 +497,7 @@ export class PackedHybridView {
       );
     }
     const dims = this.dimensions;
-    const scores = new Float64Array(this.size);
+    const scores = new Float64Array(this.size).fill(-Infinity);
     for (const {
       session: { vectors, count },
       base,

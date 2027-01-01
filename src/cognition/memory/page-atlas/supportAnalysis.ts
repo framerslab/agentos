@@ -60,15 +60,69 @@ Output format (at most ${maxWords} words, under "## Support Analysis")
    - When the relevant page or step is missing from the records, truncated in an "(excerpt)" without the needed section, or genuinely ambiguous, write "Unresolved: <what the records show and what evidence is missing>". Never guess when evidence is weak or missing.`;
 }
 
-const UNRESOLVED_HEADER_RE = /^[\s*_#>-]*Unresolved[\s*_]*:(.*)$/im;
-const SUPPORTED_HEADER_GLOBAL_RE =
-  /^[\s*_#>-]*(?:Supported answer|Conclusion)[\s*_]*:[ \t]*([\s\S]*?)(?=\n[\s*_#>-]*##\s|$)/gim;
-
-const UNDECIDED_VERDICT_RE =
-  /\b(?:records?|evidence|excerpts?)\b[^.;]*?\b(?:do|does|did|can|could|is|are)(?: not|n['’]t)\b|\brecords? supports? (?:no|neither|none)\b|\b(?:no|none|neither)\b[^.;]*?\b(?:supported|evidenced|confirmed|established)\b|\b(?:cannot|can['’]t|could not|not possible to) (?:be )?(?:\w+ )?(?:determine|establish|confirm|identif|sa[iy]|tell|infer)\b|\bnot (?:\w+ )?(?:established|determined|evidenced)\b|^\W*(?:unresolved|unknown|undetermined|unclear|not (?:known|available)|n\/a)\b/i;
-
 const SITE_ABSENCE_RE =
   /\b(?:there (?:is|are|was|were) no|has no|have no|no such|does not exist|do not exist)\b/i;
+
+function stripMarkdownLinePrefix(line: string): string {
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '*' ||
+      ch === '_' ||
+      ch === '#' ||
+      ch === '>' ||
+      ch === '-'
+    ) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(i);
+}
+
+function matchHeaderAfterPrefix(
+  stripped: string,
+  headerLower: string,
+): string | undefined {
+  if (stripped.length <= headerLower.length) return undefined;
+  if (stripped.slice(0, headerLower.length).toLowerCase() !== headerLower) {
+    return undefined;
+  }
+  let pos = headerLower.length;
+  while (
+    pos < stripped.length &&
+    (stripped[pos] === '*' || stripped[pos] === '_' || stripped[pos] === ' ' || stripped[pos] === '\t')
+  ) {
+    pos += 1;
+  }
+  if (pos >= stripped.length || stripped[pos] !== ':') return undefined;
+  return stripped.slice(pos + 1);
+}
+
+function hasUnresolvedHeaderLine(text: string): boolean {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const stripped = stripMarkdownLinePrefix(rawLine);
+    if (matchHeaderAfterPrefix(stripped, 'unresolved') !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripOuterEmphasis(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 4 && trimmed.startsWith('**') && trimmed.endsWith('**')) {
+    return trimmed.slice(2, -2).trim();
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('*') && trimmed.endsWith('*')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 
 function unboxFormatting(raw: string): string {
   let current = raw;
@@ -80,20 +134,66 @@ function unboxFormatting(raw: string): string {
     if (next === current) break;
     current = next;
   }
-  return current
-    .replace(/\\(?=[ ,;%&$#_])/g, '')
-    .replace(/^\*{1,2}([\s\S]*?)\*{1,2}$/, '$1')
-    .trim();
+  return stripOuterEmphasis(current.replace(/\\(?=[ ,;%&$#_])/g, ''));
 }
 
 function findLastVerdictRaw(text: string): string | undefined {
-  let lastMatch: string | undefined;
-  for (const match of text.matchAll(SUPPORTED_HEADER_GLOBAL_RE)) {
-    lastMatch = match[1];
+  const lines = text.split(/\r?\n/);
+  let lastLineIdx = -1;
+  let lastRemainder = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const stripped = stripMarkdownLinePrefix(lines[i]);
+    const rest =
+      matchHeaderAfterPrefix(stripped, 'supported answer') ??
+      matchHeaderAfterPrefix(stripped, 'conclusion');
+    if (rest !== undefined) {
+      lastLineIdx = i;
+      lastRemainder = rest;
+    }
   }
-  if (lastMatch === undefined) return undefined;
-  const firstParagraph = lastMatch.trim().split(/\n\s*\n/)[0] ?? '';
-  return unboxFormatting(firstParagraph);
+  if (lastLineIdx < 0) return undefined;
+
+  const collected: string[] = [lastRemainder.trimStart()];
+  for (let i = lastLineIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim()) break;
+    if (line.trimStart().startsWith('## ')) break;
+    collected.push(line);
+  }
+  return unboxFormatting(collected.join('\n').trim());
+}
+
+function isUndecidedMetaVerdict(withoutQuotes: string): boolean {
+  const trimmed = withoutQuotes.trim();
+  if (/^(?:unresolved|unknown|undetermined|unclear|not (?:known|available)|n\/a)\b/i.test(trimmed)) {
+    return true;
+  }
+  for (const rawClause of trimmed.toLowerCase().split(/[.;\n]+/)) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    if (
+      /\b(?:cannot|can't|can’t|could not|not possible to) (?:be )?(?:determine|determined|establish|established|confirm|confirmed|identify|identified|say|tell|infer)\b/.test(
+        clause,
+      )
+    ) {
+      return true;
+    }
+    if (/\bnot (?:clearly |directly )?(?:established|determined|evidenced)\b/.test(clause)) {
+      return true;
+    }
+    if (/\brecords? supports? (?:no|neither|none)\b/.test(clause)) {
+      return true;
+    }
+    if (
+      /\b(?:records?|evidence|excerpts?)\b/.test(clause) &&
+      /\b(?:do not|does not|did not|cannot|can't|can’t|could not|is not|are not|insufficient)\b/.test(
+        clause,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -102,18 +202,18 @@ function findLastVerdictRaw(text: string): string | undefined {
  */
 export function isUnresolvedAnalysis(text: string): boolean {
   if (!text || !text.trim()) return true;
-  if (UNRESOLVED_HEADER_RE.test(text)) return true;
+  if (hasUnresolvedHeaderLine(text)) return true;
 
   const verdict = findLastVerdictRaw(text);
   if (verdict === undefined) return false;
   if (!verdict) return true;
 
-  const withoutQuotedLiterals = verdict.replace(/["“][^"”\n]*["”]/g, '"literal"');
+  const withoutQuotedLiterals = verdict.replace(/["“][^"“”\r\n]*["”]/g, '"literal"');
   if (/^\W*unresolved(?:\b|:)/i.test(withoutQuotedLiterals)) return true;
 
   if (
     !/^\W*(?:true|false|[A-Z][.:)]|\d)/i.test(verdict) &&
-    UNDECIDED_VERDICT_RE.test(withoutQuotedLiterals) &&
+    isUndecidedMetaVerdict(withoutQuotedLiterals) &&
     !SITE_ABSENCE_RE.test(withoutQuotedLiterals)
   ) {
     return true;
@@ -143,7 +243,7 @@ export function extractSupportedAnswer(text: string, isMultipleChoice = false): 
     if (leadingChoice?.[1]) {
       return leadingChoice[1].toUpperCase();
     }
-    const trailingChoice = verdict.match(/\(([A-H])\)\s*\.?$/);
+    const trailingChoice = verdict.trimEnd().match(/\(([A-H])\)\.?$/);
     if (trailingChoice?.[1]) {
       return trailingChoice[1].toUpperCase();
     }
@@ -152,10 +252,57 @@ export function extractSupportedAnswer(text: string, isMultipleChoice = false): 
   return verdict;
 }
 
-const RECORD_ID_TOKEN_RE = /\b[PKS]\d+\b|[\w.-]+\/\d+/g;
+function isAllDigits(value: string): boolean {
+  if (!value) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch < '0' || ch > '9') return false;
+  }
+  return true;
+}
 
 function parseRecordIds(segment: string): string[] {
-  return segment.match(RECORD_ID_TOKEN_RE) ?? [];
+  const ids: string[] = [];
+  for (const token of segment.split(/[^A-Za-z0-9_./-]+/)) {
+    if (!token) continue;
+    const slash = token.indexOf('/');
+    if (slash < 0) {
+      if (
+        token.length >= 2 &&
+        (token[0] === 'P' || token[0] === 'K' || token[0] === 'S') &&
+        isAllDigits(token.slice(1))
+      ) {
+        ids.push(token);
+      }
+      continue;
+    }
+    if (slash > 0 && token.indexOf('/', slash + 1) < 0) {
+      const stepPart = token.slice(slash + 1);
+      if (isAllDigits(stepPart)) {
+        ids.push(token);
+      }
+    }
+  }
+  return ids;
+}
+
+function extractBracketSpans(input: string): string[] {
+  const spans: string[] = [];
+  let openIdx = -1;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '[') {
+      openIdx = i;
+    } else if (ch === '\r' || ch === '\n') {
+      openIdx = -1;
+    } else if (ch === ']' && openIdx >= 0) {
+      if (i > openIdx + 1) {
+        spans.push(input.slice(openIdx + 1, i));
+      }
+      openIdx = -1;
+    }
+  }
+  return spans;
 }
 
 /**
@@ -172,8 +319,8 @@ export function extractCitedRecords<T extends { id: string }>(
   lookup?: (id: string) => T | undefined,
 ): T[] {
   const bracketed: string[] = [];
-  for (const match of text.matchAll(/\[([^\]]+)\]/g)) {
-    bracketed.push(...parseRecordIds(match[1]));
+  for (const span of extractBracketSpans(text)) {
+    bracketed.push(...parseRecordIds(span));
   }
 
   const resolved: T[] = [];
@@ -224,7 +371,7 @@ function recordContainsQuote(normalizedRecord: string, rawQuote: string): boolea
   return false;
 }
 
-const DOUBLE_QUOTED_SPAN_RE = /"([^"\r\n]+)"|“([^”\r\n]+)”/g;
+const DOUBLE_QUOTED_SPAN_RE = /"([^"\r\n]+)"|“([^“”\r\n]+)”/g;
 
 /**
  * Mechanically verifies double-quoted spans (`>= minLength` characters, default `4`)
@@ -259,8 +406,8 @@ export function verifyCitedQuotes(
 
   const processedLines = text.split('\n').map((line) => {
     const citedIds: string[] = [];
-    for (const bracket of line.matchAll(/\[([^\]]+)\]/g)) {
-      for (const id of parseRecordIds(bracket[1])) {
+    for (const span of extractBracketSpans(line)) {
+      for (const id of parseRecordIds(span)) {
         if (!citedIds.includes(id)) citedIds.push(id);
       }
     }

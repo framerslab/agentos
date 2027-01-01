@@ -103,10 +103,167 @@ function normalizeLabel(
   return name;
 }
 
-const ELEMENT_LINE_RE =
-  /^(\s*)(?:\[([\w.-]+)\]\s*)?([A-Za-z][\w-]*)(?:\s+(['"])((?:\\.|(?!\4)[^\\\r\n])*)\4)?(.*)$/;
-const ATTRIBUTE_TOKEN_RE =
-  /([A-Za-z]\w*)=(?:(['"])((?:\\.|(?!\2)[^\\\r\n])*)\2|(\w+))|(?<=,\s*)([A-Za-z]\w*)(?=,|$)/g;
+const isIdChar = (ch: string): boolean =>
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= 'A' && ch <= 'Z') ||
+  (ch >= '0' && ch <= '9') ||
+  ch === '_' ||
+  ch === '.' ||
+  ch === '-';
+
+const isRoleStartChar = (ch: string): boolean =>
+  (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+
+const isRoleBodyChar = (ch: string): boolean =>
+  isRoleStartChar(ch) || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-';
+
+const isWordChar = (ch: string): boolean =>
+  isRoleStartChar(ch) || (ch >= '0' && ch <= '9') || ch === '_';
+
+function readQuotedSpan(
+  input: string,
+  openQuoteIndex: number,
+): { value: string; nextIndex: number } | null {
+  const quoteChar = input[openQuoteIndex];
+  let i = openQuoteIndex + 1;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === '\r' || ch === '\n') return null;
+    if (ch === '\\') {
+      if (i + 1 >= input.length) return null;
+      i += 2;
+      continue;
+    }
+    if (ch === quoteChar) {
+      return { value: input.slice(openQuoteIndex + 1, i), nextIndex: i + 1 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+interface ParsedElementLine {
+  indent: string;
+  id?: string;
+  role: string;
+  rawName: string;
+  rest: string;
+}
+
+function parseElementLine(line: string): ParsedElementLine | null {
+  const len = line.length;
+  let pos = 0;
+  while (pos < len && (line[pos] === ' ' || line[pos] === '\t')) {
+    pos += 1;
+  }
+  const indent = line.slice(0, pos);
+
+  let id: string | undefined;
+  if (pos < len && line[pos] === '[') {
+    let idEnd = pos + 1;
+    while (idEnd < len && isIdChar(line[idEnd])) {
+      idEnd += 1;
+    }
+    if (idEnd > pos + 1 && idEnd < len && line[idEnd] === ']') {
+      let afterId = idEnd + 1;
+      while (afterId < len && (line[afterId] === ' ' || line[afterId] === '\t')) {
+        afterId += 1;
+      }
+      if (afterId < len && isRoleStartChar(line[afterId])) {
+        id = line.slice(pos + 1, idEnd);
+        pos = afterId;
+      }
+    }
+  }
+
+  if (pos >= len || !isRoleStartChar(line[pos])) {
+    return null;
+  }
+  let roleEnd = pos + 1;
+  while (roleEnd < len && isRoleBodyChar(line[roleEnd])) {
+    roleEnd += 1;
+  }
+  const role = line.slice(pos, roleEnd);
+  pos = roleEnd;
+
+  let rawName = '';
+  let wsEnd = pos;
+  while (wsEnd < len && (line[wsEnd] === ' ' || line[wsEnd] === '\t')) {
+    wsEnd += 1;
+  }
+  if (wsEnd > pos && wsEnd < len && (line[wsEnd] === "'" || line[wsEnd] === '"')) {
+    const quoted = readQuotedSpan(line, wsEnd);
+    if (quoted) {
+      rawName = quoted.value;
+      pos = quoted.nextIndex;
+    }
+  }
+
+  return { indent, id, role, rawName, rest: line.slice(pos) };
+}
+
+function parseAttributes(rest: string): Record<string, OutlineAttributeValue> {
+  const has: Record<string, OutlineAttributeValue> = {};
+  const len = rest.length;
+  let i = 0;
+  let afterComma = false;
+
+  while (i < len) {
+    while (i < len && (rest[i] === ' ' || rest[i] === '\t')) {
+      i += 1;
+    }
+    if (i >= len) break;
+    if (rest[i] === ',') {
+      afterComma = true;
+      i += 1;
+      continue;
+    }
+    if (isRoleStartChar(rest[i])) {
+      let keyEnd = i + 1;
+      while (keyEnd < len && isWordChar(rest[keyEnd])) {
+        keyEnd += 1;
+      }
+      const key = rest.slice(i, keyEnd);
+      i = keyEnd;
+      if (i < len && rest[i] === '=') {
+        afterComma = false;
+        i += 1;
+        if (i < len && (rest[i] === "'" || rest[i] === '"')) {
+          const quoted = readQuotedSpan(rest, i);
+          if (quoted) {
+            has[key] = cleanText(quoted.value);
+            i = quoted.nextIndex;
+            continue;
+          }
+        } else if (i < len && isWordChar(rest[i])) {
+          let valEnd = i + 1;
+          while (valEnd < len && isWordChar(rest[valEnd])) {
+            valEnd += 1;
+          }
+          has[key] = rest.slice(i, valEnd);
+          i = valEnd;
+          continue;
+        }
+      } else if (afterComma) {
+        let look = i;
+        while (look < len && (rest[look] === ' ' || rest[look] === '\t')) {
+          look += 1;
+        }
+        if (look === len || rest[look] === ',') {
+          has[key] = true;
+          afterComma = false;
+          i = look;
+          continue;
+        }
+      }
+      afterComma = false;
+      continue;
+    }
+    afterComma = false;
+    i += 1;
+  }
+  return has;
+}
 
 function parseTree(
   tree: string,
@@ -116,20 +273,14 @@ function parseTree(
   const path: OutlineNode[] = [root];
   for (const line of tree.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const match = line.match(ELEMENT_LINE_RE);
-    if (!match) {
+    const parsed = parseElementLine(line);
+    if (!parsed) {
       const current = path[path.length - 1];
       current.name = `${current.name} ${cleanText(line)}`.trim();
       continue;
     }
-    const [, indent, id, role, , rawName = '', rest] = match;
-    const has: Record<string, OutlineAttributeValue> = {};
-    for (const attr of rest.matchAll(ATTRIBUTE_TOKEN_RE)) {
-      const [, attrKey, , quoted, bare, flag] = attr;
-      const targetKey = flag ?? attrKey;
-      if (!targetKey) continue;
-      has[targetKey] = flag ? true : quoted === undefined ? (bare ?? '') : cleanText(quoted);
-    }
+    const { indent, id, role, rawName, rest } = parsed;
+    const has = parseAttributes(rest);
     const icon = /^\s*(?:\\u[ef][0-9a-f]{3}|[\uE000-\uF8FF])/i.test(rawName);
     const node: OutlineNode = {
       ...(id ? { id } : {}),
@@ -228,30 +379,194 @@ function renderStates(node: OutlineNode, showValue = true): string {
   return notes.length ? ` (${notes.join(', ')})` : '';
 }
 
-const STATE_NOTE_PATTERN =
-  '(?:checked|not checked|pressed|selected|open|required|disabled|read only|invalid|changed|marked with an icon|has a menu|\\w+ in part)';
-const STATE_ENDING_PATTERN = '(?= shows "| has \\d+ options?: |$)';
-const VALUED_STATE_RE = new RegExp(` \\((?:= .*?|empty)((?:, ${STATE_NOTE_PATTERN})*)\\)${STATE_ENDING_PATTERN}`);
-const NOTED_STATE_RE = new RegExp(` \\(${STATE_NOTE_PATTERN}(?:, ${STATE_NOTE_PATTERN})*\\)${STATE_ENDING_PATTERN}`);
-const OFFERS_OPTIONS_RE = / has \d+ options?: .*$/;
+const KNOWN_STATE_NOTES = new Set([
+  'checked',
+  'not checked',
+  'pressed',
+  'selected',
+  'open',
+  'required',
+  'disabled',
+  'read only',
+  'invalid',
+  'changed',
+  'marked with an icon',
+  'has a menu',
+]);
+
+function isKnownStateNote(part: string): boolean {
+  if (KNOWN_STATE_NOTES.has(part)) return true;
+  if (!part.endsWith(' in part')) return false;
+  const word = part.slice(0, -8);
+  if (!word) return false;
+  for (let i = 0; i < word.length; i += 1) {
+    if (!isWordChar(word[i])) return false;
+  }
+  return true;
+}
+
+const OFFERS_MARKER_RE = / has \d+ options?: /;
+
+interface ParsedControlLine {
+  prefix: string;
+  stateRaw: string;
+  hasValue: boolean;
+  notes: string[];
+  shows: string;
+  offers: string;
+}
+
+function findControlLabelEnd(beforeShows: string): number {
+  let i = 0;
+  const len = beforeShows.length;
+  while (i < len && isRoleBodyChar(beforeShows[i])) {
+    i += 1;
+  }
+  if (i === 0 || i >= len || beforeShows[i] !== ' ') return -1;
+  i += 1;
+  if (beforeShows.startsWith('(no name)', i)) {
+    i += 9;
+  } else if (beforeShows[i] === '"') {
+    const closeQuote = beforeShows.indexOf('"', i + 1);
+    if (closeQuote < 0) return -1;
+    i = closeQuote + 1;
+  } else {
+    return -1;
+  }
+  if (beforeShows.startsWith(' labelled "', i)) {
+    const closeLabel = beforeShows.indexOf('"', i + 11);
+    if (closeLabel >= 0) {
+      i = closeLabel + 1;
+    }
+  }
+  return i;
+}
+
+function parseControlLine(line: string): ParsedControlLine {
+  const offersMatch = OFFERS_MARKER_RE.exec(line);
+  const beforeOffers = offersMatch ? line.slice(0, offersMatch.index) : line;
+  const offers = offersMatch ? line.slice(offersMatch.index) : '';
+
+  let beforeShows = beforeOffers;
+  let shows = '';
+  if (beforeOffers.endsWith('"')) {
+    const showsIdx = beforeOffers.lastIndexOf(' shows "');
+    if (showsIdx >= 0 && beforeOffers.indexOf('"', showsIdx + 8) === beforeOffers.length - 1) {
+      beforeShows = beforeOffers.slice(0, showsIdx);
+      shows = beforeOffers.slice(showsIdx);
+    }
+  }
+
+  const labelEnd = findControlLabelEnd(beforeShows);
+  if (
+    labelEnd > 0 &&
+    beforeShows.length > labelEnd + 2 &&
+    beforeShows.startsWith(' (', labelEnd) &&
+    beforeShows.endsWith(')')
+  ) {
+    const inner = beforeShows.slice(labelEnd + 2, -1);
+    const trailingNotes: string[] = [];
+    let rest = inner;
+    while (rest.length > 0) {
+      const commaIdx = rest.lastIndexOf(', ');
+      if (commaIdx < 0) break;
+      const tail = rest.slice(commaIdx + 2);
+      if (!isKnownStateNote(tail)) break;
+      trailingNotes.unshift(tail);
+      rest = rest.slice(0, commaIdx);
+    }
+    if (rest === 'empty' || rest.startsWith('= ')) {
+      return {
+        prefix: beforeShows.slice(0, labelEnd),
+        stateRaw: beforeShows.slice(labelEnd + 1),
+        hasValue: true,
+        notes: trailingNotes,
+        shows,
+        offers,
+      };
+    }
+    if (isKnownStateNote(rest)) {
+      return {
+        prefix: beforeShows.slice(0, labelEnd),
+        stateRaw: beforeShows.slice(labelEnd + 1),
+        hasValue: false,
+        notes: [rest, ...trailingNotes],
+        shows,
+        offers,
+      };
+    }
+  }
+
+  return {
+    prefix: beforeShows,
+    stateRaw: '',
+    hasValue: false,
+    notes: [],
+    shows,
+    offers,
+  };
+}
+
+function isRecordNumberToken(token: string): boolean {
+  let consecutiveDigits = 0;
+  let maxDigits = 0;
+  for (let i = 0; i < token.length; i += 1) {
+    const ch = token[i];
+    if (ch >= '0' && ch <= '9') {
+      consecutiveDigits += 1;
+      if (consecutiveDigits > maxDigits) maxDigits = consecutiveDigits;
+    } else {
+      consecutiveDigits = 0;
+    }
+  }
+  if (maxDigits >= 5) return true;
+  if (
+    maxDigits >= 3 &&
+    token.length >= 5 &&
+    token[0] >= 'A' &&
+    token[0] <= 'Z' &&
+    token[1] >= 'A' &&
+    token[1] <= 'Z'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractBracketedOptions(offers: string): string[] {
+  const chosen: string[] = [];
+  let openIdx = -1;
+  for (let i = 0; i < offers.length; i += 1) {
+    const ch = offers[i];
+    if (ch === '[') {
+      openIdx = i;
+    } else if (ch === ']' && openIdx >= 0) {
+      chosen.push(offers.slice(openIdx, i + 1));
+      openIdx = -1;
+    }
+  }
+  return chosen;
+}
 
 /** Strips a control's current value while preserving non-value states such as `required` or `read only`. */
-export const withoutValue = (line: string): string =>
-  line.replace(VALUED_STATE_RE, (_, notes: string) => (notes ? ` (${notes.slice(2)})` : ''));
+export const withoutValue = (line: string): string => {
+  const parsed = parseControlLine(line);
+  if (!parsed.hasValue) return line;
+  const noteBlock = parsed.notes.length ? ` (${parsed.notes.join(', ')})` : '';
+  return `${parsed.prefix}${noteBlock}${parsed.shows}${parsed.offers}`;
+};
 
 /** Strips a control's current value, transient state flags, and selected-option brackets. */
-export const controlOf = (line: string): string =>
-  withoutValue(line)
-    .replace(NOTED_STATE_RE, '')
-    .replace(OFFERS_OPTIONS_RE, (options) => options.replace(/[[\]]/g, ''));
-
-/** Identifier pattern matching numbered record codes (e.g. `INC0010123`, `000000148`). */
-const RECORD_NUMBER_RE = /\b(?:[A-Z]{2,}[\w-]*\d{3,}|[\w-]*\d{5,})[\w-]*/g;
+export const controlOf = (line: string): string => {
+  const parsed = parseControlLine(line);
+  const cleanOffers = parsed.offers ? parsed.offers.replace(/[[\]]/g, '') : '';
+  return `${parsed.prefix}${parsed.shows}${cleanOffers}`;
+};
 
 /** Replaces record IDs (and numeric badges inside links) with `#` so repeated instances share one control shape. */
 export const unnumbered = (line: string): string =>
   controlOf(line)
-    .replace(RECORD_NUMBER_RE, '#')
+    .replace(/[A-Za-z0-9_][\w-]*/g, (token) => (isRecordNumberToken(token) ? '#' : token))
     .replace(line.startsWith('link ') ? /\d+/g : /$^/, '#');
 
 /** Canonical lowercase structural identity key for a control line across sessions. */
@@ -259,7 +574,12 @@ export const identity = (line: string): string => unnumbered(line).toLowerCase()
 
 /** Extracts availability/obligation constraints (`required`, `read only`, `disabled`) on a control itself. */
 export function stateIn(line: string): string {
-  const own = line.replace(OFFERS_OPTIONS_RE, '');
+  const parsed = parseControlLine(line);
+  if (parsed.stateRaw) {
+    const noteSet = new Set(parsed.notes);
+    return ['required', 'read only', 'disabled'].filter((s) => noteSet.has(s)).join(' and ');
+  }
+  const own = parsed.prefix + parsed.shows;
   return ['required', 'read only', 'disabled']
     .filter((state) => new RegExp(`[(,] ?${state}[,)]`).test(own))
     .join(' and ');
@@ -267,12 +587,9 @@ export function stateIn(line: string): string {
 
 /** Extracts what value or option a control was set to in a rendered line. */
 export function stateOf(line: string): string {
-  const chosen = line.match(OFFERS_OPTIONS_RE)?.[0].match(/\[[^\]]*\]/g) ?? [];
-  return (
-    [(line.match(VALUED_STATE_RE) ?? line.match(NOTED_STATE_RE))?.[0].trim(), ...chosen]
-      .filter(Boolean)
-      .join(' ') || '(nothing set)'
-  );
+  const parsed = parseControlLine(line);
+  const chosen = parsed.offers ? extractBracketedOptions(parsed.offers) : [];
+  return [parsed.stateRaw, ...chosen].filter(Boolean).join(' ') || '(nothing set)';
 }
 
 function quoteLabel(name: string): string {
@@ -567,8 +884,8 @@ export function outline(tree: string, options?: OutlineOptions): PageOutlineResu
 /** Descriptive alias for {@link outline}. */
 export const outlineAccessibilityTree = outline;
 
-const ACTION_CALL_RE =
-  /^(click|dblclick|fill|select_option|hover|press|focus|clear|check|uncheck|upload_file|drag_and_drop)\(\s*(?:bid\s*=\s*)?(['"])([\w.-]+)\2\s*,?\s*([\s\S]*)\)$/;
+const ACTION_PREFIX_RE =
+  /^(click|dblclick|fill|select_option|hover|press|focus|clear|check|uncheck|upload_file|drag_and_drop)\(\s*(?:bid\s*=\s*)?(['"])([\w.-]+)\2/;
 
 /**
  * Rewrites an element-ID action expression such as `click('b78')` into a
@@ -580,8 +897,13 @@ export function readable(
   ...pages: Array<ReadonlyMap<string, OutlineNode> | undefined>
 ): string {
   const trimmed = action.trim();
-  const match = trimmed.match(ACTION_CALL_RE);
+  if (!trimmed.endsWith(')')) return trimmed;
+  const match = trimmed.match(ACTION_PREFIX_RE);
   if (!match) return trimmed;
+  const tail = trimmed.slice(match[0].length, -1).trim();
+  if (tail.length > 0 && !tail.startsWith(',')) return trimmed;
+  const rest = tail.startsWith(',') ? tail.slice(1).trim() : '';
+
   let node: OutlineNode | undefined;
   for (const elements of pages) {
     const candidate = elements?.get(match[3]);
@@ -592,7 +914,6 @@ export function readable(
   }
   if (!node) return trimmed;
   const name = node.name || textsOf(node).join(' ');
-  const rest = match[4].trim();
   return (
     `${match[1]} ${node.role.toLowerCase()} ` +
     (name ? quoteLabel(name.slice(0, 160)) : '(no name)') +

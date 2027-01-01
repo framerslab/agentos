@@ -190,7 +190,26 @@ function defaultTokenizeWords(text: string): string[] {
  * identifies the same logical page across tenant or environment hostnames.
  */
 export function place(kind?: string): string {
-  return (kind ?? '').replace(/^(?:[^./:]+\.)+(?=[^./:]+\.[a-z]+\/[^/]+\/[^/]+\/[^/]+\/)/, '');
+  const input = kind ?? '';
+  const firstSlash = input.indexOf('/');
+  if (firstSlash <= 0) return input;
+  const host = input.slice(0, firstSlash);
+  if (host.includes(':')) return input;
+  const path = input.slice(firstSlash);
+  const pathParts = path.split('/');
+  if (
+    pathParts.length < 5 ||
+    !pathParts[1] ||
+    !pathParts[2] ||
+    !pathParts[3]
+  ) {
+    return input;
+  }
+  const labels = host.split('.');
+  if (labels.length < 3 || labels.some((label) => !label)) return input;
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]+$/.test(tld)) return input;
+  return `${labels[labels.length - 2]}.${tld}${path}`;
 }
 
 interface CandidatePageName {
@@ -201,9 +220,27 @@ interface CandidatePageName {
 }
 
 function namesInQuestion(question: string): CandidatePageName[] {
-  const text = question
-    .split(/\n\s*(?:action space|\(?[A-H][.)]\s)/i)[0]
-    .replace(/[^.?!\n]*\\boxed[^.?!\n]*[.?!]?/g, ' ');
+  const keptLines: string[] = [];
+  for (const rawLine of question.split('\n')) {
+    const trimmed = rawLine.trimStart();
+    if (/^action space\b/i.test(trimmed) || /^\(?[A-H][.)]\s/i.test(trimmed)) {
+      break;
+    }
+    keptLines.push(rawLine);
+  }
+  const rawJoined = keptLines.join('\n');
+  let text = '';
+  if (!rawJoined.includes('\\boxed')) {
+    text = rawJoined;
+  } else {
+    const segments = rawJoined.split(/([.?!\n])/);
+    for (let i = 0; i < segments.length; i += 2) {
+      const body = segments[i] ?? '';
+      const punct = segments[i + 1] ?? '';
+      text += body.includes('\\boxed') ? ' ' : `${body}${punct}`;
+    }
+  }
+
   const names: CandidatePageName[] = [];
   const addMembers = (phrase: string, kind: string, last: number): void => {
     const parts = phrase
@@ -219,15 +256,43 @@ function namesInQuestion(question: string): CandidatePageName[] {
     }
   };
 
-  for (const match of text.matchAll(
-    /([^.?!\n(]{2,90}?)\b(forms?|pages?|tables?|grids?|lists?|views?|screens?|reports?|logs?|editors?|dialogs?|dashboards?)\b(?:\s*\(([^)\n]{3,120})\))?/gi,
-  )) {
-    const [, before, noun, inside] = match;
-    addMembers(before, noun, 5);
-    if (/^\p{Lu}/u.test(noun) && before.trim()) {
-      names.push({ text: noun, listed: true });
+  const pageNounRe =
+    /\b(forms?|pages?|tables?|grids?|lists?|views?|screens?|reports?|logs?|editors?|dialogs?|dashboards?)\b/gi;
+  let prevEnd = 0;
+  for (const match of text.matchAll(pageNounRe)) {
+    const noun = match[1];
+    const nounStart = match.index ?? 0;
+    const nounEnd = nounStart + match[0].length;
+    let clauseStart = Math.max(prevEnd, nounStart - 90);
+    for (let k = nounStart - 1; k >= clauseStart; k -= 1) {
+      const ch = text[k];
+      if (ch === '.' || ch === '?' || ch === '!' || ch === '\n' || ch === '(') {
+        clauseStart = k + 1;
+        break;
+      }
     }
-    if (inside) addMembers(inside, noun, 9);
+    const before = text.slice(clauseStart, nounStart);
+    prevEnd = nounEnd;
+    if (before.length >= 2) {
+      addMembers(before, noun, 5);
+      if (/^\p{Lu}/u.test(noun) && before.trim()) {
+        names.push({ text: noun, listed: true });
+      }
+      let afterIdx = nounEnd;
+      while (afterIdx < text.length && (text[afterIdx] === ' ' || text[afterIdx] === '\t')) {
+        afterIdx += 1;
+      }
+      if (text[afterIdx] === '(') {
+        const closeParen = text.indexOf(')', afterIdx + 1);
+        if (closeParen >= afterIdx + 4 && closeParen - afterIdx - 1 <= 120) {
+          const inside = text.slice(afterIdx + 1, closeParen);
+          if (!inside.includes('\n')) {
+            addMembers(inside, noun, 9);
+            prevEnd = closeParen + 1;
+          }
+        }
+      }
+    }
   }
 
   for (const [name] of text.matchAll(/(?<=[\p{Ll},"“`]\s?)\p{Lu}[\p{L}\d]+(?:\s+\p{Lu}[\p{L}\d]+)*/gu)) {
@@ -237,8 +302,23 @@ function namesInQuestion(question: string): CandidatePageName[] {
 }
 
 /** Extracts the page title from a step-prefixed slice header (`Step 3 · Title (https://...)`). */
-export const titleOf = (text: string): string | undefined =>
-  text.match(/^Step \S+ · (.*?) \((?:\w+:|\(unknown)/)?.[1];
+export function titleOf(text: string): string | undefined {
+  const firstNewline = text.indexOf('\n');
+  const firstLine = firstNewline >= 0 ? text.slice(0, firstNewline) : text;
+  if (!firstLine.startsWith('Step ')) return undefined;
+  const sep = firstLine.indexOf(' · ', 5);
+  if (sep < 0) return undefined;
+  const stepPart = firstLine.slice(5, sep);
+  if (!stepPart || /\s/.test(stepPart)) return undefined;
+  const rest = firstLine.slice(sep + 3);
+  for (let idx = rest.indexOf(' ('); idx >= 0; idx = rest.indexOf(' (', idx + 2)) {
+    const urlStart = rest.slice(idx + 2);
+    if (urlStart.startsWith('(unknown') || /^[A-Za-z]\w*:/.test(urlStart)) {
+      return rest.slice(0, idx);
+    }
+  }
+  return undefined;
+}
 
 /**
  * Reassembles multi-part `layout` slices from a session into complete per-step
@@ -789,9 +869,13 @@ export class PageAtlas {
     const folders = new Map<string, SettledPage[]>();
     for (const page of pages) {
       const address = this.addresses.get(page.kind);
+      const trimmedKind = page.kind.endsWith('/') ? page.kind.slice(0, -1) : page.kind;
+      const lastSlash = trimmedKind.lastIndexOf('/');
       const folder = address?.split
         ? page.kind
-        : page.kind.replace(/\/$/, '').replace(/[^/]*$/, '');
+        : lastSlash >= 0
+          ? trimmedKind.slice(0, lastSlash + 1)
+          : '';
       let bucket = folders.get(folder);
       if (!bucket) {
         bucket = [];
@@ -1059,6 +1143,7 @@ export class PageAtlas {
     }
 
     let state = '';
+    let hasOmittedSecondaryState = false;
     if (outline && page.outlines.length > 1) {
       const onArrival = (key: string): boolean => {
         const entry = page.lines.get(key);
@@ -1076,18 +1161,31 @@ export class PageAtlas {
           (key) => onArrival(key) && !other.candidate.keys.has(key),
         );
         const most = limit < 1500 ? 6 : 18;
+        if (other.has.length > most || lacks.length > most) {
+          hasOmittedSecondaryState = true;
+        }
         const renderKeys = (keys: string[]): string =>
           keys
             .slice(0, most)
-            .map((key) => shorterByTokens(page.lines.get(key)!.line, 45, this.countTokens))
+            .map((key) => {
+              const fullLine = page.lines.get(key)!.line;
+              const shortened = shorterByTokens(fullLine, 45, this.countTokens);
+              if (shortened !== fullLine) hasOmittedSecondaryState = true;
+              return shortened;
+            })
             .join(' ; ') + (keys.length > most ? ` ; and ${keys.length - most} more` : '');
         state =
           `\nAnother state of this page (session ${other.candidate.session.id}, step ${other.candidate.step})` +
           `\nalso has: ${renderKeys(other.has)}` +
           (lacks.length ? `\ndoes not have: ${renderKeys(lacks)}` : '');
-        for (const key of other.has) shown.add(key);
+        for (const key of other.has.slice(0, most)) shown.add(key);
       }
     }
+
+    const stripOptionsSuffix = (ctrl: string): string => {
+      const hit = / has \d+ options?: /.exec(ctrl);
+      return hit ? ctrl.slice(0, hit.index) : ctrl;
+    };
 
     const turning = [...page.lines.values()]
       .filter(
@@ -1099,7 +1197,7 @@ export class PageAtlas {
       )
       .map(
         ({ line, states }) =>
-          controlOf(line).replace(/ has \d+ options?: .*$/, '') +
+          stripOptionsSuffix(controlOf(line)) +
           ' ' +
           [...states]
             .map((s) => s || 'neither')
@@ -1107,6 +1205,7 @@ export class PageAtlas {
             .join(' or '),
       );
     if (turning.length) {
+      if (turning.length > 12) hasOmittedSecondaryState = true;
       state +=
         `\nNot in the same state in all recordings: ${turning.slice(0, 12).join(' ; ')}` +
         (turning.length > 12 ? ` ; and ${turning.length - 12} more, left out here` : '');
@@ -1135,7 +1234,10 @@ export class PageAtlas {
     }
 
     for (const [when, group] of groups) {
-      const quotedName = [...this.words(when.match(/"([^"]+)"/)?.[1] ?? '')];
+      const firstQuote = when.indexOf('"');
+      const secondQuote = firstQuote >= 0 ? when.indexOf('"', firstQuote + 1) : -1;
+      const inner = secondQuote > firstQuote ? when.slice(firstQuote + 1, secondQuote) : '';
+      const quotedName = [...this.words(inner)];
       group.asked = quotedName.length > 0 && quotedName.every((word) => said.has(word));
     }
 
@@ -1158,6 +1260,7 @@ export class PageAtlas {
       for (const { line } of groupLines) {
         const part = shorterByTokens(line, 70, this.countTokens);
         if (parts.length >= (asked ? 150 : 30) || left < part.length) continue;
+        if (part !== line) hasOmittedGroupControls = true;
         parts.push(part);
         left -= part.length + 3;
       }
@@ -1185,7 +1288,11 @@ export class PageAtlas {
     }
 
     const complete =
-      !page.beyond && !short.omitted && !hasOmittedGroupControls && unnamed === 0;
+      !page.beyond &&
+      !short.omitted &&
+      !hasOmittedSecondaryState &&
+      !hasOmittedGroupControls &&
+      unnamed === 0;
 
     const { id, url, sessions, records } = page;
     const pageTitle = this.title(page);

@@ -108,7 +108,7 @@ describe('Agent avatar bindings', () => {
     });
     const angryViaValence = a.getAvatarBindings();
     expect(angryViaValence.emotion).toBe('angry');
-    expect(angryViaValence.anger).toBeCloseTo(angry.anger, 5);
+    expect(angryViaValence.anger).toBeCloseTo(angry.anger ?? 0, 5);
     expect(angryViaValence.activeMedia?.asset?.url).toBe('https://example.com/angry.mp4');
     a.close();
   });
