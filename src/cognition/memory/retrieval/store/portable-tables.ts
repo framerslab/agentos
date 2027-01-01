@@ -58,13 +58,10 @@ export const RELATIONSHIP_TABLES = [
   'agentos_relationship_events',
 ] as const;
 
-/**
- * Composite primary key columns for each portable table, used by
- * `dialect.insertOrReplace` as the conflict target during merge import.
- *
- * Tables with `INTEGER PRIMARY KEY AUTOINCREMENT` (consolidation_log,
- * retrieval_feedback) use `id` alone since their PK is system-generated.
- */
+/** The database numbers these rows across all brains. An import leaves out the id. */
+export const NUMBERED_TABLES: ReadonlySet<string> = new Set(['consolidation_log', 'retrieval_feedback']);
+
+/** Conflict targets for merge imports of tables whose keys travel with their rows. */
 export const PORTABLE_TABLE_PRIMARY_KEYS: Record<string, string> = {
   brain_meta: 'brain_id, key',
   memory_traces: 'brain_id, id',
@@ -73,8 +70,6 @@ export const PORTABLE_TABLE_PRIMARY_KEYS: Record<string, string> = {
   documents: 'brain_id, id',
   document_chunks: 'brain_id, id',
   document_images: 'brain_id, id',
-  consolidation_log: 'id',
-  retrieval_feedback: 'id',
   conversations: 'brain_id, id',
   messages: 'brain_id, id',
   prospective_items: 'brain_id, id',
