@@ -12,7 +12,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { generateText } from '../../generateText.js';
 import { buildHierarchicalTools } from '../strategies/hierarchical.js';
-import type { AgencyOptions, BaseAgentConfig, ForgeEvent } from '../types.js';
+import type { AgencyOptions, ApprovalRequest, BaseAgentConfig, ForgeEvent } from '../types.js';
 
 function buildAgencyConfig(overrides: Partial<AgencyOptions> = {}): AgencyOptions {
   return {
@@ -369,13 +369,17 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
   });
 
   it('allows spawn when hitl.approvals.beforeEmergent approves', async () => {
-    const { tools, roster, spawnedCount } = buildHierarchicalTools(
+    const asked: ApprovalRequest[] = [];
+    const { tools, roster, spawnedCount, agentCalls } = buildHierarchicalTools(
       {},
       buildAgencyConfig({
         emergent: { enabled: true, judge: false },
         hitl: {
           approvals: { beforeEmergent: true },
-          handler: async () => ({ approved: true }),
+          handler: async request => {
+            asked.push(request);
+            return { approved: true };
+          },
         },
       }),
     );
@@ -387,6 +391,7 @@ describe('hierarchical strategy with emergent.enabled — judge gating', () => {
     });
 
     expect(result.success).toBe(true);
+    expect(asked[0].context.agentCalls).not.toBe(agentCalls);
     expect(roster.hitl_approved).toBeDefined();
     expect(spawnedCount.value).toBe(1);
   });

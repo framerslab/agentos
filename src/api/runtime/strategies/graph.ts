@@ -137,21 +137,12 @@ export function compileGraph(
       const controller = new AbortController();
 
       for (const tier of tiers) {
-        const tierResults = await Promise.all(
-          tier.map(async (name) => {
-            const seat = await runSeat(ledger, agencyConfig, {
-              name, agent: agents[name], ...seatInput(name, prompt, outputs), opts, signal: controller.signal,
-            });
-            outputs.set(name, seat.status === 'ran' ? seat.text : '[skipped by HITL]');
-            return seat;
-          }),
-        ).catch((error: unknown) => {
-          controller.abort(error);
-          throw error;
-        });
+        const calls = tier.map(name => ({ name, agent: agents[name], ...seatInput(name, prompt, outputs), opts }));
+        const tierResults = await Promise.all(calls.map(call => runSeat(ledger, agencyConfig, call, controller)));
 
         // Choose the last answer in tier order, regardless of when the calls finished.
-        for (const seat of tierResults) {
+        for (const [index, seat] of tierResults.entries()) {
+          outputs.set(tier[index], seat.status === 'ran' ? seat.text : '[skipped by HITL]');
           if (seat.status === 'ran') lastResult = seat.result;
         }
       }

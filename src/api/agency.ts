@@ -112,7 +112,7 @@ import {
   resolveApprovalDecision,
   type ApprovalSlot,
 } from './runtime/approval-gate.js';
-import { agencyStreams, createBufferedAsyncReplay } from './runtime/streamBuffer';
+import { agencyStreams, createBufferedAsyncReplay, markStream } from './runtime/streamBuffer';
 import { parseJsonWithDistinctKeys } from './runtime/structuredReply.js';
 import {
   createAgencyProvenanceRecorder,
@@ -567,7 +567,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
    * @param seated - This call's seating, in an agency with a pool or a panel.
    * @param run - The saved run, if this agency uses a store.
    * @param answer - The last seat's answer when the stream carries every seat's text.
-   * @returns The finalized result; a new object when the approval carries a replacement.
+   * @returns The finalized result and the answer a parent team can parse.
    */
   const finalizeExecutionResult = async (
     result: Record<string, unknown>,
@@ -577,7 +577,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     seated?: SeatedRoster,
     run?: ReturnType<typeof openRun>,
     answer?: string,
-  ): Promise<FinalizedExecutionResult> => {
+  ): Promise<{ result: FinalizedExecutionResult; answer: string }> => {
     const guardConfig = normalizeGuardrails(opts.guardrails);
     const outputGuards = guardConfig?.output ?? [];
     const finalized: FinalizedExecutionResult = { ...result };
@@ -662,11 +662,13 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     // modifications.
     const replacedText = approvedResult !== finalized && approvedResult.text !== finalized.text;
     if (replacedText) replacedByApproval.add(approvedResult);
+    const text = (approvedResult.text as string) ?? '';
+    if (pooled && answer !== undefined) answer = mask.text(answer);
+    // A parent team and this schema can use only an answer present in the text that passed the final checks.
+    const checked = outputGuards.length > 0 || opts.hitl?.approvals?.beforeReturn;
+    if (answer === undefined || replacedText || (checked && !text.includes(answer))) answer = text;
     if (opts.output) {
-      const text = answer !== undefined && !replacedText
-        ? (pooled ? mask.text(answer) : answer)
-        : (approvedResult.text as string) ?? '';
-      approvedResult.parsed = parseStructuredOutput(text, opts.output);
+      approvedResult.parsed = parseStructuredOutput(answer, opts.output);
       // A replacement that does not match is returned with parsed undefined
       // and runs no validation retry; the line says why.
       if (replacedText && approvedResult.parsed === undefined) {
@@ -724,7 +726,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
         provenanceRecorder.getTrail();
     }
 
-    return approvedResult;
+    return { result: approvedResult, answer };
   };
 
   // ---------------------------------------------------------------------------
@@ -791,7 +793,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
           billUsage(result.usage, sessionId, run);
           throw slot.error;
         }
-        const finalized = await finalizeExecutionResult(result, start, sessionId, undefined, seated, run);
+        const { result: finalized } = await finalizeExecutionResult(result, start, sessionId, undefined, seated, run);
         lastFinalized = finalized;
 
         // Success path: no validation required, OR validation produced a
@@ -973,7 +975,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       return [];
     })();
 
-    const finalizedResultPromise: Promise<FinalizedExecutionResult> = (async () => {
+    const completion = (async () => {
       try {
         const [text, usage, agentCalls] = await Promise.all([
           resolvedTextPromise,
@@ -1013,6 +1015,8 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       }
     })();
 
+    const finalizedResultPromise = completion.then(({ result }) => result);
+
     /**
      * A promise built from the finalized result. It still rejects for whoever
      * awaits it, but it is marked handled when created, so a caller that
@@ -1023,7 +1027,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       return promise;
     };
 
-    return {
+    return markStream<AgencyStreamResult & { result: Promise<AgencyResult> }>({
       ...(run && { runId: run.runId }),
       textStream: (async function* () {
         try {
@@ -1094,7 +1098,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
         }
       })(),
       result: finalizedResultPromise as unknown as Promise<AgencyResult>,
-    };
+    }, completion.then(({ answer }) => answer));
   };
 
   // ---------------------------------------------------------------------------

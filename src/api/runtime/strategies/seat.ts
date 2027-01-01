@@ -1,7 +1,7 @@
 /** Shared execution and recording for agency seats. */
 import { awaitWithAbort, type FallbackSignal } from '../generateText.js';
 import type { SavedPass } from '../savedRun.js';
-import { agencyStreams, createBufferedAsyncReplay, GMI_STREAM } from '../streamBuffer.js';
+import { agencyStreams, createBufferedAsyncReplay, ownStreamOf } from '../streamBuffer.js';
 import type {
   AgencyOptions,
   AgencyStreamPart,
@@ -51,7 +51,7 @@ export interface SeatCall {
   endsOnThrow?: boolean;
   maskText?: (text: string) => string;
   maskError?: (error: unknown) => unknown;
-  /** The panel records a missing result or an unanswered nested run as empty. */
+  /** The panel records an unanswered nested run as empty. */
   unansweredIsEmpty?: boolean;
 }
 
@@ -70,15 +70,19 @@ export interface SeatOutcome {
 }
 
 /** An approver sees the calls completed when the seat asked to run. */
-async function approve(ledger: SeatLedger, agencyConfig: AgencyOptions, seat: SeatCall): Promise<string | SeatOutcome> {
+async function approve(
+  ledger: SeatLedger,
+  agencyConfig: AgencyOptions,
+  seat: SeatCall,
+): Promise<{ status: 'approved'; input: string } | SeatOutcome> {
   const { name, input, parts, pass } = seat;
   (seat.signal ?? pass?.signal)?.throwIfAborted();
-  if (name === undefined) return input;
+  if (name === undefined) return { status: 'approved', input };
   const gate = await checkBeforeAgentInput(name, input, [...ledger.agentCalls], agencyConfig, parts, pass);
   if (gate.decision && !gate.decision.approved) {
     return { status: 'refused', input: gate.input, text: '', answer: '', result: {}, reason: gate.decision.reason };
   }
-  return gate.input;
+  return { status: 'approved', input: gate.input };
 }
 
 function build(agencyConfig: AgencyOptions, seat: SeatCall, input: string) {
@@ -100,11 +104,10 @@ async function callAgent(
   } catch (error) {
     throw seat.maskError ? seat.maskError(error) : error;
   }
-  if (!result || typeof result !== 'object') {
-    if (seat.unansweredIsEmpty) return {};
+  if (result == null) {
     throw new TypeError(`agency(): seat "${seat.name ?? 'agency'}" returned no result object`);
   }
-  return result as Record<string, unknown>;
+  return typeof result === 'object' ? result as Record<string, unknown> : {};
 }
 
 /** Record and bill the seat before saving it or building another seat's input. */
@@ -132,23 +135,35 @@ async function keep(
     ...callRecordExtras(result),
   };
   ledger.agentCalls.push(record);
-  if (seat.pass) outcome.ended = !await seat.pass.save(record, seat.next ?? null);
+  if (seat.pass) outcome.ended = !await seat.pass.save(record, seat.next ?? null, outcome.answer);
   return outcome;
 }
 
 /** Run one seat to completion, skipping a nested run nobody answered. @internal */
-export async function runSeat(ledger: SeatLedger, agencyConfig: AgencyOptions, seat: SeatCall): Promise<SeatOutcome> {
-  const input = await approve(ledger, agencyConfig, seat);
-  if (typeof input !== 'string') return input;
-  const { agent, opts } = build(agencyConfig, seat, input);
-  seat.calling?.(input);
-  const start = Date.now();
-  const result = await callAgent(agent, seat, input, opts);
-  const durationMs = Date.now() - start;
-  if (seat.name !== undefined && !seat.unansweredIsEmpty && nestedRunUnanswered(result)) {
-    return { status: 'unanswered', input, text: '', answer: '', result };
+export async function runSeat(
+  ledger: SeatLedger,
+  agencyConfig: AgencyOptions,
+  seat: SeatCall,
+  siblings?: AbortController,
+): Promise<SeatOutcome> {
+  try {
+    const gate = await approve(ledger, agencyConfig, seat);
+    if (gate.status !== 'approved') return gate;
+    siblings?.signal.throwIfAborted();
+    const { input } = gate;
+    const { agent, opts } = build(agencyConfig, seat, input);
+    seat.calling?.(input);
+    const start = Date.now();
+    const result = await callAgent(agent, seat, input, opts);
+    const durationMs = Date.now() - start;
+    if (seat.name !== undefined && !seat.unansweredIsEmpty && nestedRunUnanswered(result)) {
+      return { status: 'unanswered', input, text: '', answer: '', result };
+    }
+    return await keep(ledger, seat, input, (result.text as string) ?? '', result, durationMs);
+  } catch (error) {
+    siblings?.abort(error);
+    throw error;
   }
-  return keep(ledger, seat, input, (result.text as string) ?? '', result, durationMs);
 }
 
 /** A rejected member can end a seat even while its iterator is waiting for another chunk. */
@@ -174,8 +189,9 @@ export async function* streamSeat(
   agencyConfig: AgencyOptions,
   seat: SeatCall & { name: string },
 ): AsyncGenerator<AgencyStreamPart, SeatOutcome> {
-  const input = await approve(ledger, agencyConfig, seat);
-  if (typeof input !== 'string') return input;
+  const gate = await approve(ledger, agencyConfig, seat);
+  if (gate.status !== 'approved') return gate;
+  const { input } = gate;
   const { name, pass } = seat;
   const agentStart = Date.now();
   yield { type: 'agent-start', agent: name, input };
@@ -195,7 +211,6 @@ export async function* streamSeat(
     const nested = pass && ('__agencyConfig' in a || agencyStreams.has((agencyConfig.agents[name] as Agent)?.stream));
     const agentStream = nested ? null : a.stream(input, opts) as {
       textStream?: AsyncIterable<string>;
-      fullStream?: AsyncIterable<{ type: string; text?: unknown; error?: unknown }>;
       text?: Promise<string>;
       usage?: Promise<Partial<AgentCallRecord['usage']>>;
       toolCalls?: Promise<AgentCallRecord['toolCalls']>;
@@ -207,29 +222,28 @@ export async function* streamSeat(
       result?: Promise<unknown>;
     } | null;
 
-    if (agentStream?.textStream) {
-      // A wrapper may reveal its agency only after the stream starts. Read its errors but
-      // forward only the finalized text, without calling the agency a second time.
-      const nestedStream = pass && agentStream.agentCalls !== undefined;
+    const chunks = agentStream?.textStream;
+    if (agentStream && chunks) {
+      const own = ownStreamOf(chunks);
+      const nestedStream = own && agentStream.agentCalls !== undefined;
+      // A saved wrapper can reveal its agency only here. Check for failure before saving its finalized text.
+      const hold = pass && nestedStream;
       const failed = pass && new AbortController();
       const signal = failed && (pass?.signal ? AbortSignal.any([pass.signal, failed.signal]) : failed.signal);
       const members = failed && Promise.all([
         agentStream.text, agentStream.usage, agentStream.toolCalls, agentStream.provider,
         agentStream.model, agentStream.finishReason, agentStream.fallback,
-        ...(nestedStream ? [agentStream.agentCalls, agentStream.result] : []),
+        ...(hold ? [agentStream.agentCalls, agentStream.result] : []),
       ]);
       if (failed && members) void members.catch(error => {
         failed.abort(error === undefined ? new Error('Seat stream failed') : error);
       });
-      // streamText reports a failed call as an error part of
-      // `fullStream`, which `textStream` leaves out. A result that
-      // carries `fallback` is streamText's own (it always sets it), so
-      // its parts are read there: the text as before, and the error
-      // the stream ended on. GMI streams also report errors there.
-      if ((agentStream.fallback !== undefined || nestedStream || GMI_STREAM in agentStream) && agentStream.fullStream) {
-        const parts = agentStream.fullStream;
+      // The library's own parts carry the error of a failed call, which the text leaves out. A nested team's live
+      // errors stay in its own stream.
+      if (own && (!nestedStream || hold)) {
+        const { parts } = own;
         for await (const part of signal ? interruptible(parts, signal) : parts) {
-          if (!nestedStream && part.type === 'text' && typeof part.text === 'string') {
+          if (!hold && part.type === 'text' && typeof part.text === 'string') {
             yield { type: 'text' as const, text: part.text, agent: name };
             agentText += part.text;
           } else if (part.type === 'error') {
@@ -238,26 +252,20 @@ export async function* streamSeat(
           }
         }
       } else {
-        const chunks = agentStream.textStream;
         for await (const chunk of signal ? interruptible(chunks, signal) : chunks) {
-          if (nestedStream) continue;
           yield { type: 'text' as const, text: chunk, agent: name };
           agentText += chunk;
         }
       }
-      // A custom seat can reject its text promise after streaming a partial answer.
-      if (members) await awaitWithAbort(members, signal);
-      // The library's own streams settle `text` with the seat's final answer. A custom seat's promise is read only
-      // when nothing was streamed, or when a saved run has waited for it above.
-      const ownStream = agentStream.fallback !== undefined || GMI_STREAM in agentStream;
-      if (agentStream.text && (ownStream || pass || !agentText)) {
-        const finalText = await agentStream.text;
-        if (typeof finalText === 'string') answer = finalText;
-        if (!agentText) {
-          // Keep the resolved value for the saved pass's non-text check.
-          agentText = finalText;
-          if (agentText) yield { type: 'text', text: agentText, agent: name };
-        }
+      // A saved run already read the text promise to catch a failure during the stream.
+      let finalText: unknown;
+      if (members) [finalText] = await awaitWithAbort(members, signal);
+      else if (!agentText) finalText = await agentStream.text;
+      const finalAnswer = own ? await own.answer : finalText;
+      if (typeof finalAnswer === 'string') answer = finalAnswer;
+      if (!agentText && typeof finalText === 'string' && finalText !== '') {
+        agentText = finalText;
+        yield { type: 'text', text: agentText, agent: name };
       }
       const usage = (await Promise.resolve(agentStream.usage)) ?? {};
       const toolCalls = (await Promise.resolve(agentStream.toolCalls)) ?? [];

@@ -7,6 +7,8 @@ import type { AgencyCallbacks, AgencySeatConfig, AgencyStreamPart, AgentCallReco
 import { seatHealthId } from '../runtime/pool/resolve.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
 import { InMemoryCheckpointStore } from '../../orchestration/checkpoint/InMemoryCheckpointStore.js';
+import { AgentOSResponseChunkType } from '../types/AgentOSResponse.js';
+import { GuardrailAction, type IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
 
 const base = { name: 'notes', provider: 'openai', model: 'gpt-4.1', apiKey: 'test-agency-key' };
 const prompt = 'Write the notes.';
@@ -52,9 +54,10 @@ function reply(stream: boolean, content: string): Response {
 }
 
 const task = 'Check the notes.';
+let delegateTask: string | { goal: string };
 
 function delegation(): Response {
-  const call = { id: 'call_1', type: 'function', function: { name: 'delegate_to_b', arguments: JSON.stringify({ task }) } };
+  const call = { id: 'call_1', type: 'function', function: { name: 'delegate_to_b', arguments: JSON.stringify({ task: delegateTask }) } };
   const message = { role: 'assistant', content: null, tool_calls: [call] };
   return Response.json({
     ...common, object: 'chat.completion', choices: [{ index: 0, message, finish_reason: 'tool_calls' }], usage,
@@ -78,6 +81,7 @@ function requestOf(body: ChatBody): Request {
 beforeEach(() => {
   globalLLMProviderHealth.reset();
   requests.length = 0;
+  delegateTask = task;
   failAt('');
   vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
     if (/\/models/.test(String(url))) return Response.json({ object: 'list', data: [
@@ -95,6 +99,15 @@ afterEach(() => { vi.unstubAllGlobals(); });
 async function drain(stream: AsyncIterable<AgencyStreamPart>, parts: AgencyStreamPart[] = []) {
   for await (const part of stream) parts.push(part);
   return parts;
+}
+
+function customSeat(read: () => Promise<string>, chunk = '') {
+  return { ...agent(base), stream: () => ({
+    textStream: (async function* () { if (chunk) yield chunk; })(),
+    fullStream: (async function* () {})(),
+    get text() { return read(); },
+    usage: Promise.resolve({}),
+  }) };
 }
 
 describe.each(['graph', 'sequential'] as const)('%s seat streams', strategy => {
@@ -138,11 +151,60 @@ describe.each(['graph', 'sequential'] as const)('%s seat streams', strategy => {
       textStream: (async function* () { yield 'B'; })(),
       fullStream: (async function* () {})(),
       text: new Promise<string>(() => undefined),
+      fallback: Promise.resolve(undefined),
       usage: Promise.resolve({}),
     }) };
     const result = await agency({ ...base, strategy, agents: { ...agents, b } }).stream(prompt).result;
     expect(result.text).toBe('ABC');
     expect(result.agentCalls.map(call => call.output)).toEqual(['A', 'B', 'C']);
+  });
+
+  it.each([false, true])('reports the failed call of a seat that returns a copy of its stream with a pool = %s', async pooled => {
+    failAt('b');
+    const member = agent({ ...base, instructions: 'You sit at desk b.', fallbackProviders: [] });
+    const b = { ...member, dependsOn: ['a'], stream: (input: string) => ({ ...member.stream(input), trace: 'b-1' }) };
+    const options = { ...base, strategy, agents: { ...agents, b }, ...(pooled && { modelPool: { main: base } }) };
+    const parts = await drain(agency(options).stream(prompt).fullStream);
+    expect(parts.filter(p => p.type === 'error')).toMatchObject([
+      { agent: 'b', error: { message: expect.stringContaining('desk offline') } },
+    ]);
+  });
+
+  it('reads a spread stream through the custom iterator and passes its text on', async () => {
+    const member = agent({ ...base, instructions: 'You sit at desk b.', fallbackProviders: [] });
+    const b = { ...member, dependsOn: ['a'], stream(input: string) {
+      const source = member.stream(input);
+      let finish!: (text: string) => void;
+      const text = new Promise<string>(resolve => { finish = resolve; });
+      return { ...source, text, textStream: (async function* () {
+        for await (const chunk of source.textStream) yield chunk.toLowerCase();
+        finish('b');
+      })() };
+    } };
+    const stream = agency({ ...base, strategy, agents: { ...agents, b } }).stream(prompt);
+    let heard = '';
+    for await (const chunk of stream.textStream) heard += chunk;
+    expect(heard).toBe('AbC');
+    expect((await stream.result).agentCalls[1].output).toBe('b');
+    expect(requests[2].input).toMatch(/\nb$/);
+  });
+
+  it.each([false, true])('skips the text getter after receiving text with a pool = %s', async pooled => {
+    const read = vi.fn(() => Promise.reject<string>(new Error('unused text')));
+    const b = customSeat(read, 'B');
+    const team = agency({ ...base, strategy, agents: { b }, ...(pooled && { modelPool: { main: base } }) });
+    const result = await team.stream(prompt).result;
+    expect(result.text).toBe('B');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('treats a null custom answer as empty and reads it once', async () => {
+    const read = vi.fn(() => Promise.resolve(null as unknown as string));
+    const b = customSeat(read);
+    const stream = agency({ ...base, strategy, agents: { b }, output }).stream(prompt);
+    expect(await stream.parsed).toBeUndefined();
+    expect((await stream.agentCalls)[0].output).toBe('');
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('reports the seat and ends the stream when construction fails', async () => {
@@ -196,23 +258,40 @@ describe('saved sequential seats', () => {
     const team = agency({ ...saved, agents: { ...agents, b } });
     await expect(team.generate(prompt)).rejects.toThrow(TypeError);
     expect(await checkpoint()).toMatchObject({ next: 'b', seats: [{ agent: 'a' }] });
+    expect(await checkpoint()).not.toHaveProperty('answer');
     const resumed = await team.resume(runId);
     expect(calls).toBe(2);
     expect(resumed.agentCalls.map(call => call.output)).toEqual(['A', 'B', 'C']);
     expect(requests.map(r => r.seat)).toEqual(['a', 'c']);
   });
 
-  it('leaves a custom stream with a non-text answer at its saved cursor', async () => {
-    const b = { ...agent(base), stream: () => ({
-      textStream: (async function* () {})(),
-      fullStream: (async function* () {})(),
-      text: Promise.resolve(null as unknown as string),
-      usage: Promise.resolve({}),
-    }) };
+  it('saves a pooled session answer separately and masks it before resume', async () => {
+    answer = () => first;
+    const config: AgentOptions = {
+      ...base, instructions: 'You sit at desk b.', fallbackProviders: [],
+      onAfterGeneration: async step => ({ ...step, text: JSON.stringify({ note: base.apiKey }) }),
+    };
+    const member = agent(config);
+    const session = member.session();
+    const b = { ...member, stream: (input: string) => session.stream(input) };
+    const options = { ...saved, agents: { b }, modelPool: { main: base }, output: z.object({ note: z.string() }) };
+    const pause = new Error('approval unavailable');
+    const stream = agency({
+      ...options, hitl: { approvals: { beforeReturn: true }, handler: async () => { throw pause; } },
+    }).stream(prompt);
+    await expect(stream.result).rejects.toThrow(pause.message);
+    expect(await checkpoint()).toMatchObject({ answer: '{"note":"[redacted]"}', seats: [{ output: first }] });
+    expect((await agency(options).resume(runId)).parsed).toEqual({ note: '[redacted]' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('reads a custom text getter once for a saved seat and saves an empty answer for null', async () => {
+    const read = vi.fn(() => Promise.resolve(null as unknown as string));
+    const b = customSeat(read);
     const stream = agency({ ...saved, agents: { ...agents, b } }).stream(prompt);
-    await expect(stream.result).rejects.toThrow(/seat "b" returned a non-text answer/);
-    expect(await checkpoint()).toMatchObject({ next: 'b', seats: [{ agent: 'a' }] });
-    expect(requests.map(r => r.seat)).toEqual(['a']);
+    expect((await stream.result).agentCalls[1].output).toBe('');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(requests.map(r => r.seat)).toEqual(['a', 'c']);
   });
 
   it('stops before saving a wrapped graph whose inner stream reported an error', async () => {
@@ -228,6 +307,45 @@ describe('saved sequential seats', () => {
 
 const pair = { a: agents.a, b: agents.b };
 const strategies = ['sequential', 'graph', 'parallel', 'debate', 'review-loop', 'hierarchical', 'panel'] as const;
+
+it('passes an object task from the manager to the delegate', async () => {
+  delegateTask = { goal: task };
+  const generate = vi.fn(async (_input: unknown) => ({ text: 'Checked.' }));
+  const b = { ...agent(base), generate };
+  const result = await agency({ ...base, strategy: 'hierarchical', agents: { b } }).generate(prompt);
+  expect(generate.mock.calls[0][0]).toEqual(delegateTask);
+  expect(result.agentCalls).toMatchObject([{ agent: 'b', input: delegateTask, output: 'Checked.' }]);
+  expect(requests[1].messages).toContain('Checked.');
+});
+
+it('stops a graph sibling whose approval finishes just after the first approval fails', async () => {
+  const failure = new Error('approval failed');
+  const generate = vi.fn(async () => ({ text: 'B' }));
+  const b = { ...agent(base), generate };
+  const asked: string[] = [];
+  const team = agency({
+    ...base, strategy: 'graph', agents: { a: agents.a, b },
+    hitl: {
+      approvals: { beforeAgent: ['a', 'b'] }, guardrailOverride: false,
+      handler: async request => {
+        asked.push(request.agent);
+        if (request.agent === 'a') throw failure;
+        await Promise.resolve();
+        await Promise.resolve();
+        return { approved: true };
+      },
+    },
+  });
+  await expect(team.generate(prompt)).rejects.toBe(failure);
+  expect(asked).toEqual(['a', 'b']);
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it.each(['sequential', 'graph', 'debate', 'review-loop'] as const)('records a primitive result as empty under %s', async strategy => {
+  const a = { ...agent(base), generate: async () => 'Done' };
+  const result = await agency({ ...base, strategy, agents: { ...pair, a }, maxRounds: 1 }).generate(prompt);
+  expect(result.agentCalls[0]).toMatchObject({ agent: 'a', output: '' });
+});
 
 function events() {
   const starts: string[] = [];
@@ -287,6 +405,15 @@ describe('a failed whole call', () => {
     expect(result.usage.totalTokens).toBe(14);
   });
 
+  it('counts a parallel seat that returned nothing as failed and synthesizes the other answer', async () => {
+    const { on, errors } = events();
+    const b = { ...agent(base), generate: async (): Promise<unknown> => undefined };
+    const result = await agency({ ...base, strategy: 'parallel', agents: { ...pair, b }, on }).generate(prompt);
+    expect(errors).toEqual(['b']);
+    expect(result.agentCalls).toMatchObject([{ agent: 'a', output: 'A' }]);
+    expect(result.text).toBe('SYNTHESIS');
+  });
+
   it('returns the failed delegation to the manager as a tool result', async () => {
     const result = await agency({ ...base, strategy: 'hierarchical', agents: pair }).generate(prompt);
     expect(requests.map(r => r.seat)).toEqual(['manager', 'b', 'manager']);
@@ -324,6 +451,12 @@ describe('panel seats', () => {
     expect(result.agentCalls).toMatchObject([{ agent: 'a', output: 'A' }, { agent: 'b', output: '' }]);
   });
 
+  it('reports a null result as a failed seat', async () => {
+    const b = { ...agent(base), generate: async (): Promise<unknown> => null };
+    const result = await agency({ ...panel, agents: { ...pair, b } }).generate(prompt);
+    expect(result.seats[1]).toMatchObject({ status: 'error', error: expect.stringContaining('seat "b" returned no result object') });
+  });
+
   it('checks the breaker before a build can consume the shared tools', async () => {
     function* tools() {
       yield { name: 'lookup', description: 'Read a page.', execute: async () => ({ success: true, output: 'page' }) };
@@ -342,6 +475,28 @@ describe('panel seats', () => {
 const output = z.object({ draft: z.number() });
 const first = '{"draft":1}';
 const last = '{"draft":2}';
+
+function toolSteps(): AgencySeatConfig {
+  answer = r => {
+    if (r.seat === 'a') return 'Notes';
+    if (r.messages.includes('"role":"tool"')) return last;
+    return streamedReply([
+      { role: 'assistant', content: first },
+      { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '' } }] },
+      { tool_calls: [{ index: 0, function: { arguments: '{}' } }] },
+    ], 'tool_calls');
+  };
+  return { ...pair.b, tools: { lookup: { description: 'Read a page.', execute: async () => 'page' } } };
+}
+
+function rewrittenSeat(dependsOn: string[] = ['a']) {
+  answer = r => r.seat === 'a' ? 'Notes' : first;
+  const options: AgentOptions = {
+    ...base, instructions: 'You sit at desk b.', fallbackProviders: [],
+    onAfterGeneration: async step => ({ ...step, text: last }),
+  };
+  return Object.assign(agent(options), { dependsOn });
+}
 
 describe.each(['sequential', 'graph'] as const)('%s structured output', strategy => {
   it('parses the last answer and keeps both seats in the stream', async () => {
@@ -369,18 +524,7 @@ describe.each(['sequential', 'graph'] as const)('%s structured output', strategy
   });
 
   it('reads the last tool step even when an earlier step also wrote a draft', async () => {
-    answer = r => {
-      if (r.seat === 'a') return 'Notes';
-      if (r.messages.includes('"role":"tool"')) return last;
-      return streamedReply([
-        { role: 'assistant', content: first },
-        { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '' } }] },
-        { tool_calls: [{ index: 0, function: { arguments: '{}' } }] },
-      ], 'tool_calls');
-    };
-    const b: AgencySeatConfig = {
-      ...pair.b, tools: { lookup: { description: 'Read a page.', execute: async () => 'page' } },
-    };
+    const b = toolSteps();
     const stream = agency({ ...base, strategy, agents: { ...pair, b }, output }).stream(prompt);
     expect(await stream.parsed).toEqual({ draft: 2 });
     expect((await stream.agentCalls)[1].output).toBe(first + last);
@@ -388,15 +532,68 @@ describe.each(['sequential', 'graph'] as const)('%s structured output', strategy
   });
 
   it('parses the answer rewritten by a seat hook while keeping its original parts', async () => {
-    answer = r => r.seat === 'a' ? 'Notes' : first;
-    const options: AgentOptions = {
-      ...base, instructions: 'You sit at desk b.', fallbackProviders: [],
-      onAfterGeneration: async step => ({ ...step, text: last }),
-    };
-    const b = Object.assign(agent(options), { dependsOn: ['a'] });
+    const b = rewrittenSeat();
     const stream = agency({ ...base, strategy, agents: { ...pair, b }, output }).stream(prompt);
     expect(await stream.parsed).toEqual({ draft: 2 });
     expect(await stream.text).toBe('Notes' + first);
+  });
+
+  it('parses only what the final approver saw after a hook rewrote the answer', async () => {
+    const seen: unknown[] = [];
+    const stream = agency({
+      ...base, strategy, agents: { ...pair, b: rewrittenSeat() }, output,
+      hitl: { approvals: { beforeReturn: true }, handler: async request => {
+        seen.push(request.details.output);
+        return { approved: true };
+      } },
+    }).stream(prompt);
+    const parts = await drain(stream.fullStream);
+    expect(seen).toEqual(['Notes' + first]);
+    expect(await stream.parsed).toEqual({ draft: 1 });
+    expect(parts.find(p => p.type === 'final-output')).toMatchObject({ text: seen[0], parsed: { draft: 1 } });
+  });
+
+  it('uses the text sent to the agency output guard when it lacks the hook answer', async () => {
+    const stream = agency({
+      ...base, strategy, agents: { ...pair, b: rewrittenSeat() }, output, guardrails: { output: ['check'] },
+    }).stream(prompt);
+    expect(await stream.parsed).toEqual({ draft: 1 });
+  });
+
+  it('parses the text a seat output guard substituted', async () => {
+    const guard: IGuardrailService = {
+      id: 'edit',
+      evaluateOutput: async ({ chunk }) => chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE
+        ? { action: GuardrailAction.BLOCK, reasonCode: 'EDIT', replacementText: '{"draft":3}' } : null,
+    };
+    const b = rewrittenSeat([]);
+    const stream = agency({ ...base, strategy, agents: { b }, output }).stream(prompt, {
+      guards: { services: [guard], context: { userId: 'reader', sessionId: 'notes' } },
+    });
+    expect(await stream.text).toBe('{"draft":3}');
+    expect(await stream.parsed).toEqual({ draft: 3 });
+  });
+
+  it('parses the last answer inside a nested sequential team', async () => {
+    answer = r => r.seat === 'a' ? first : last;
+    const nested = agency({ ...base, strategy: 'sequential', agents: pair });
+    const team = agency({ ...base, strategy, agents: { nested }, output });
+    const whole = await team.generate(prompt);
+    expect(whole.parsed).toEqual({ draft: 2 });
+    const stream = team.stream(prompt);
+    expect(await stream.parsed).toEqual(whole.parsed);
+    expect(await stream.text).toBe(first + last);
+  });
+
+  it('keeps an inner call error in the nested team and leaves the failed answer unparsed', async () => {
+    failAt('b');
+    const respond = answer;
+    answer = r => r.seat === 'a' ? first : respond(r);
+    const nested = agency({ ...base, strategy: 'sequential', agents: pair });
+    const stream = agency({ ...base, strategy, agents: { nested }, output }).stream(prompt);
+    expect((await drain(stream.fullStream)).filter(p => p.type === 'error')).toEqual([]);
+    expect(await stream.text).toBe(first);
+    expect(await stream.parsed).toBeUndefined();
   });
 
   it('leaves an invalid last answer unparsed without a retry or a return to the draft', async () => {
@@ -407,17 +604,21 @@ describe.each(['sequential', 'graph'] as const)('%s structured output', strategy
   });
 });
 
-it('uses the last saved answer when a streamed run resumes at final approval', async () => {
-  answer = r => r.seat === 'a' ? first : last;
+it('uses the last saved tool step when a streamed run resumes at final approval', async () => {
+  const b = toolSteps();
   const checkpointStore = new InMemoryCheckpointStore();
-  const options = { ...base, strategy: 'sequential' as const, agents: pair, output, checkpointStore };
+  const options = { ...base, strategy: 'sequential' as const, agents: { ...pair, b }, output, checkpointStore };
   const pause = new Error('approval unavailable');
   const stream = agency({
     ...options, hitl: { approvals: { beforeReturn: true }, handler: async () => { throw pause; } },
   }).stream(prompt);
   await expect(stream.result).rejects.toBe(pause);
-  const resumed = await agency(options).resume(stream.runId!);
-  expect(resumed.text).toBe(first + last);
+  const resumed = await agency({
+    ...options, hitl: { approvals: { beforeReturn: true }, handler: async () => ({ approved: true }) },
+  }).resume(stream.runId!);
+  expect(resumed.text).toBe('Notes' + first + last);
   expect(resumed.parsed).toEqual({ draft: 2 });
-  expect(requests.map(r => r.seat)).toEqual(['a', 'b']);
+  expect(resumed.agentCalls[1].output).toBe(first + last);
+  expect(resumed.agentCalls[1]).not.toHaveProperty('answer');
+  expect(requests.map(r => r.seat)).toEqual(['a', 'b', 'b']);
 });

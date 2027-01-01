@@ -124,7 +124,7 @@ export function compileSequential(
       const startMs = Date.now();
       const ledger = newLedger(pass?.restored?.seats);
       const last = ledger.agentCalls[ledger.agentCalls.length - 1];
-      let answer = last?.output ?? '';
+      let answer = pass?.restored?.answer ?? last?.output ?? '';
 
       /**
        * Internal generator that drives the sequential run and yields

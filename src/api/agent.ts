@@ -34,6 +34,7 @@ import { resolveModelOption } from './model.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './runtime/credentialOwner.js';
 import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
 import { streamText, type StreamTextResult } from './streamText.js';
+import { markStream } from './streamBuffer.js';
 import { inputDecisionOf, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService.js';
 import type { PremiseContradictionGuardrailOptions } from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
@@ -1052,7 +1053,7 @@ function maskStreamResult(result: StreamTextResult, mask: (error: unknown) => un
   out.fullStream = wrapIterable(result.fullStream, (part) =>
     part.type === 'error' ? { ...part, error: mask(part.error) as Error } : part,
   );
-  return out as unknown as StreamTextResult;
+  return markStream(out as unknown as StreamTextResult);
 }
 
 /**
@@ -1257,8 +1258,7 @@ function observeStreamWhenDone(
       throw error;
     },
   );
-  void text.catch(() => undefined);
-  return { ...result, text, ...(receipt ? { memoryWrite } : {}) };
+  return markStream({ ...result, text, ...(receipt ? { memoryWrite } : {}) });
 }
 
 /** Generate a reply with optional JSON validation and bounded repair turns. */
@@ -2194,8 +2194,7 @@ export function agent(opts: AgentOptions): Agent {
               () => rawStreamResult.text,
               () => rawStreamResult.text,
             );
-            void relText.catch(() => undefined);
-            result = { ...rawStreamResult, text: relText };
+            result = markStream({ ...rawStreamResult, text: relText });
           }
           if (opts.verifyCitations) {
             const verification = opts.verifyCitations;
@@ -2249,8 +2248,7 @@ export function agent(opts: AgentOptions): Agent {
               () => result.text,
               () => result.text,
             );
-            void text.catch(() => undefined);
-            return { ...result, text };
+            return markStream({ ...result, text });
           }
           return result;
         },

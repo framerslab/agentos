@@ -32,10 +32,11 @@ Use the right one for the job:
   - Finalized per-agent ledger for the streamed run.
 - `parsed`
   - When `output` is configured, `sequential` and `graph` parse the last
-    agent's answer, as `generate()` does. Other strategies parse the finalized
-    `text`. If a `beforeReturn` approval replaces the text, every strategy
-    parses the replacement. A mismatch leaves `parsed` undefined. A stream
-    runs no validation retry.
+    seat's answer, including the final answer of a nested team. With output
+    guardrails or `beforeReturn` approval, they parse the checked text instead
+    if it does not contain that answer in full. Other strategies parse the
+    finalized `text`. An approval that changes the text always takes precedence.
+    A mismatch leaves `parsed` undefined. A stream runs no validation retry.
 
 ## Recommended Usage
 
@@ -121,20 +122,22 @@ That means:
   An agency created with `adaptive: true` runs any other strategy under a
   hierarchical manager, so it streams this way too.
 
-In `sequential` and `graph`, `textStream` carries the text of every agent in
-turn, and the streamed `text` joins all of it in order. `generate()` returns
-the last agent's answer (in tier order for `graph`). A stream reads `parsed`
-from that same answer unless a `beforeReturn` approval replaces the text.
+In `sequential` and `graph`, `textStream` carries each seat's text in turn.
+Before final approval, `stream()` joins that text in order and `generate()`
+uses the last answer (in tier order for `graph`). A seat can write a draft
+alongside a tool call and give its answer in a later step. Both appear in
+the stream and the seat's record.
 
 ## Guarantees
 
-Without a checkpoint store, a failed provider call in a `sequential` or
-`graph` stream emits an `error` part naming the seat, then its `agent-end`.
+Without a checkpoint store, a failed provider call from a built-in seat in a
+`sequential` or `graph` stream emits an `error` naming the seat, then its `agent-end`.
 The call record keeps `finishReason: 'error'`. The run continues with the
-text the seat streamed before it failed. If the seat throws, it emits the
+text the seat streamed before it failed. The outer stream does not repeat
+error parts from calls inside a nested team. If the seat throws, it emits the
 same two parts without a call record. A sequential stream continues and a
 graph stream throws. If the seat cannot be built, both streams emit those
-parts and throw. `generate()` rejects in all three cases.
+parts and throw. A failed build or a thrown `generate()` call rejects the run.
 
 With a [checkpoint store](../orchestration/AGENCY_API.md#saved-runs-and-resume),
 a sequential agency waits for each completed seat's save before emitting

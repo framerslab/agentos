@@ -866,11 +866,9 @@ export interface ApprovalRequest {
    * result it approves: its agent calls, token total and cost, and the
    * milliseconds since the call started. With a checkpoint store, each reader
    * gets a copy of the records at the time of the request. Otherwise an
-   * `"agent"` or `"emergent"` request carries zeros and the strategy's own list
-   * of agent calls. It holds the calls made before the request and grows as later
-   * calls finish, including calls of the same graph tier that finish while
-   * the request waits (under the `parallel` strategy it is an empty list of
-   * its own). A `"tool"` request carries no agent calls and zeros.
+   * `"agent"` or `"emergent"` request carries zeros and a copy of the list of
+   * calls completed when the request was made. Under `parallel` this list is
+   * empty. A `"tool"` request carries no agent calls and zeros.
    */
   context: {
     /** Agent call records (see above for which requests carry them). */
@@ -1263,7 +1261,7 @@ export interface CompiledStrategyStreamResult {
   /**
    * The answer `generate()` would return when it differs from the streamed text.
    * Sequential and graph stream every seat's text and resolve this promise with
-   * the last seat's answer. The agency reads its `output` schema from that answer.
+   * the last seat's answer before the agency's final checks.
    */
   answer?: Promise<string>;
   /** Aggregate usage for the strategy run, when available. */
@@ -1347,7 +1345,8 @@ export interface AgencyStreamResult<R extends AgencyResult = AgencyResult> {
   agentCalls: Promise<AgentCallRecord[]>;
   /**
    * Final structured payload. Sequential and graph parse the last seat's
-   * answer, as `generate()` does. Other strategies parse the finalized text.
+   * answer. With output guardrails or final approval, they parse the checked
+   * text instead if it lacks the whole answer. Other strategies parse the finalized text.
    * A `beforeReturn` replacement takes precedence in every strategy. Resolves
    * to `undefined` without a schema or when the answer does not match it.
    * A stream runs no validation retry.
@@ -2308,8 +2307,10 @@ export interface AgencyResult {
   agentCalls: AgentCallRecord[];
   /**
    * With `output`, the value parsed from the final text or, for a sequential
-   * or graph stream, the last seat's answer. A `beforeReturn` replacement
-   * takes precedence. A mismatch gives `undefined`. Without `output`, the value
+   * or graph stream, the last seat's answer. If the text that passed output
+   * guardrails or final approval lacks that answer, the agency parses the
+   * checked text. A `beforeReturn` replacement takes precedence.
+   * A mismatch gives `undefined`. Without `output`, the value
    * the strategy's result carried (an agent's own `parsed`, such as the last
    * seat's under sequential), and `undefined` after a `beforeReturn`
    * replacement that changed the text.

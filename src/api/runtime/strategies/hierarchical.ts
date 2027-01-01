@@ -291,7 +291,7 @@ export function buildHierarchicalTools(
           args.role,
           args.instructions,
           args.justification,
-          agentCalls,
+          [...agentCalls],
           agencyConfig,
         );
         if (hitlDecision && !hitlDecision.approved) {
