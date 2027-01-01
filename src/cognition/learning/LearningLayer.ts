@@ -97,7 +97,7 @@ const UNREACHED_STORES: ReadonlyArray<{ store: string; reason: string }> = [
     reason:
       "the full runtime's conversation store and a gmi() session's history keep a conversation's messages until the host deletes them, and a later compaction summarizes them again",
   },
-  { store: "memory's observer and reflector buffers and prospective reminders", reason: 'they carry no user id' },
+  { store: "memory's observer and reflector buffers, and reminders registered under no scope id of the user", reason: 'they carry no user id' },
   { store: "a session's forged tools", reason: 'they carry no user id' },
   { store: "an organization scope a host's policy shares", reason: "it is the organization's, which the host's shareWithOrganization policy files into" },
 ];

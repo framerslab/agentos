@@ -1,5 +1,8 @@
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { brainTableNames, resolveBrainTablePrefix, type BrainTableNames } from '../../../memory/retrieval/store/brain-tables.js';
+import { reminderTableSql } from '../../../memory/retrieval/store/brain-schema.js';
+import { writeReminderRow } from '../../../memory/retrieval/prospective/reminderRows.js';
+import { ensureReminderColumns } from '../../../memory/retrieval/store/migrations/v2-to-v3.js';
 import { isMissingTableError } from '../../../memory/retrieval/store/missingTable.js';
 import {
   readScopeIdForms,
@@ -14,6 +17,7 @@ import type { IMigrationSource, IMigrationTarget } from '../types.js';
 const MIGRATION_TABLES = [
   'brain_meta',
   'memory_traces',
+  'prospective_items',
   'knowledge_nodes',
   'knowledge_edges',
   'documents',
@@ -108,6 +112,7 @@ class MigrationConnection {
     return {
       brain_meta: `${schema}.${identifier(names.brain_meta)}`,
       memory_traces: `${schema}.${identifier(names.memory_traces)}`,
+      prospective_items: `${schema}.${identifier(names.prospective_items)}`,
       knowledge_nodes: `${schema}.${identifier(names.knowledge_nodes)}`,
     };
   }
@@ -154,13 +159,13 @@ export class AdapterMigrationSource extends MigrationConnection implements IMigr
       const split = await db.get(`
         SELECT 1 FROM pg_catalog.pg_class AS marker
         JOIN pg_catalog.pg_class AS data
-          ON data.oid IN (pg_catalog.to_regclass(?), pg_catalog.to_regclass(?))
+          ON data.oid IN (pg_catalog.to_regclass(?), pg_catalog.to_regclass(?), pg_catalog.to_regclass(?))
         JOIN pg_catalog.pg_namespace AS active ON active.nspname = current_schema()
         WHERE marker.oid = pg_catalog.to_regclass(?)
           AND marker.relnamespace <> data.relnamespace
           AND active.oid IN (marker.relnamespace, data.relnamespace)
         LIMIT 1
-      `, [names.memory_traces, names.knowledge_nodes, names.brain_meta]);
+      `, [names.memory_traces, names.knowledge_nodes, names.prospective_items, names.brain_meta]);
       if (split) throw new Error('scope_id_form: brain_meta and its scope records resolve to different schemas.');
     }
     return readScopeIdForms(db, undefined, await this.scopeTables(db));
@@ -201,6 +206,13 @@ export class AdapterMigrationTarget extends MigrationConnection implements IMigr
   async ensureTable(table: string, sampleRow: Record<string, unknown>): Promise<void> {
     if (this.createdTables.has(table)) return;
     const db = await this.storage();
+    if (table === 'prospective_items') {
+      const ddl = reminderTableSql(await this.tableName(db, table));
+      await db.exec(db.kind === 'postgres' ? ddl.replace(/INTEGER/g, 'BIGINT').replace(/BLOB/g, 'BYTEA') : ddl);
+      await ensureReminderColumns(db, await this.tables(db));
+      this.createdTables.add(table);
+      return;
+    }
     const columns = Object.entries(sampleRow).map(([name, value]) =>
       `${identifier(name)} ${targetColumnType(db.kind === 'postgres', name, value)}`,
     );
@@ -208,10 +220,22 @@ export class AdapterMigrationTarget extends MigrationConnection implements IMigr
     this.createdTables.add(table);
   }
 
-  async writeBatch(table: string, rows: Record<string, unknown>[]): Promise<number> {
+  async writeBatch(table: string, rows: Record<string, unknown>[], pointBrains?: ReadonlyMap<string, string>): Promise<number> {
     if (rows.length === 0) return 0;
     const db = await this.storage();
     const postgres = db.kind === 'postgres';
+    if (table === 'prospective_items') {
+      const name = await this.tableName(db, table);
+      const traces = pointBrains ?? (await this.hasColumn(db, 'memory_traces', 'id')
+        ? await this.tableName(db, 'memory_traces') : new Map<string, string>());
+      return db.transaction(async (trx) => {
+        let written = 0;
+        for (const row of rows) {
+          if (await writeReminderRow(trx, name, traces, postgres, row)) written++;
+        }
+        return written;
+      });
+    }
     const columns = Object.keys(rows[0]);
     const fillScopeId = table === 'memory_traces' && !columns.includes('scope_id')
       && await this.hasColumn(db, table, 'scope_id');

@@ -12,8 +12,9 @@
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { activeTransactionOf, runWithSavepoint } from './adapterTransactionLock.js';
-import { heldBarrier, onBarrierEnd, runInBarrierSavepoint } from './barrierSpan.js';
+import { heldBarrier, onBarrierEnd, runBrainTransaction, runInBarrierSavepoint } from './barrierSpan.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
+import { deleteScopeReminders, moveReminders } from '../prospective/reminderRows.js';
 import type {
   IVectorStore,
   VectorDocument,
@@ -64,6 +65,7 @@ import type { SpreadingActivationConfig } from '../graph/IMemoryGraph.js';
 import {
   collectSlotOwnershipFromMetadata,
   deleteTraceRows,
+  softDeleteTraceRow,
   isStoredProvenance,
   isTrustPolicy,
   parseTraceMetadata,
@@ -5605,6 +5607,7 @@ export class MemoryStore {
       }
     };
     await move(await this.scopeTraceIds(scope, fromScopeId, { heldWhereverFiled: true }));
+    if (brain) await moveReminders(activeTransactionOf(brain.adapter) ?? brain, brain.tables.prospective_items, brain.brainId, scope, fromScopeId, toScopeId);
     // A stale copy at the old collection's front, of a trace this store holds under another scope, goes, so the walk
     // reaches the scope's traces after it on an index that lists a collection from its start.
     if (!brain) await this.walkScopeCollection(scope, fromScopeId, move, { withEmbeddings: true, dropStale: () => true });
@@ -6150,7 +6153,7 @@ export class MemoryStore {
         let linked = false;
         let syncedCached = false;
         if (brain) {
-          await this.runBrainTransaction(brain, async (tx) => {
+          await runBrainTransaction(brain, async (tx) => {
             const row = await tx.get<MemoryTraceRow>(
               `SELECT *
                  FROM ${brain.tables.memory_traces}
@@ -6312,18 +6315,6 @@ export class MemoryStore {
     );
   }
 
-  private runBrainTransaction<T>(
-    brain: import('./Brain.js').Brain,
-    fn: (tx: StorageAdapter) => Promise<T>,
-  ): Promise<T> {
-    const adapter = brain.adapter;
-    if (!adapter) return brain.transaction(fn);
-    if (heldBarrier(adapter)) return runInBarrierSavepoint(adapter, fn);
-    const activeTrx = activeTransactionOf(adapter);
-    if (activeTrx) return runWithSavepoint(activeTrx, fn);
-    return brain.transaction(fn);
-  }
-
   private async persistTraceMetadataWithTraceLock(
     traceId: string,
     isDeletePending: () => boolean,
@@ -6339,7 +6330,7 @@ export class MemoryStore {
 
     const brain = this.brain;
     if (brain) {
-      await this.runBrainTransaction(brain, async (tx) => {
+      await runBrainTransaction(brain, async (tx) => {
         const row = await tx.get<{ content: string; type: string; created_at: number; metadata: string | null }>(
           `SELECT content, type, created_at, metadata
              FROM ${brain.tables.memory_traces}
@@ -6781,7 +6772,7 @@ export class MemoryStore {
             loserRowInfo: { content: string; type: string; created_at: number; metadata: string };
           };
 
-      const txResult = await this.runBrainTransaction<TxOutcome>(brain, async (tx) => {
+      const txResult = await runBrainTransaction<TxOutcome>(brain, async (tx) => {
         type SupersessionRow = {
           id: string;
           type: string;
@@ -7185,10 +7176,7 @@ export class MemoryStore {
     let durableDeleteError = false;
     if (brain) {
       try {
-        const result = await brain.run(
-          `UPDATE ${this.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
-          [brain.brainId, traceId],
-        );
+        const result = await softDeleteTraceRow(brain, traceId);
         if (result.changes > 0) {
           confirmDelete(namespace, traceId, brain);
         } else {
@@ -7479,6 +7467,7 @@ export class MemoryStore {
     // filed under the scope whose trace is gone holds the trace's words with no row to find them by: a graph that cannot
     // delete it fails the call, so the caller (account deletion) calls again.
     if (only === undefined) {
+      if (this.brain) await deleteScopeReminders(this.brain, scope, scopeId);
       try {
         await this.config.knowledgeGraph.deleteMemories?.({ scopes: [{ scope, scopeId }] });
       } catch (error) {

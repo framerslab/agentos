@@ -29,6 +29,7 @@
  * so it refuses where an import would encode ({@link scopeIdFormHandshake}).
  */
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
+import { moveReminders, reminderOwners } from '../prospective/reminderRows.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { Brain } from './Brain.js';
 import { fillScopeIds } from './migrations/v2-to-v3.js';
@@ -135,6 +136,22 @@ export function encodePlainScopeId(scope: string, scopeId: string): string {
   return `${encodePlainId(scopeId.slice(0, at))}::${encodePlainId(scopeId.slice(at + 2))}`;
 }
 
+/** The plain id that a re-file encoded. Thread and organization ids keep their spelling. */
+function plainScopeId(scope: string, written: string): string {
+  if (scope !== 'user' && scope !== 'persona') return written;
+  const at = scope === 'persona' ? written.lastIndexOf('::') : -1;
+  if (at < 0) return decodePlainId(written) ?? written;
+  const user = decodePlainId(written.slice(0, at));
+  const persona = decodePlainId(written.slice(at + 2));
+  return user === undefined || persona === undefined ? written : `${user}::${persona}`;
+}
+
+/** Keep a namespace or session distinct from a plain id that happens to contain a slash. */
+export function snapshotScopeId(scope: string, written: string): { scopeId: string; scopeIdForm?: 'encoded' } {
+  const scopeId = plainScopeId(scope, written);
+  return encodePlainScopeId(scope, scopeId) === written ? { scopeId } : { scopeId: written, scopeIdForm: 'encoded' };
+}
+
 /**
  * A snapshot read from a Brain in the plain form (`TraceSnapshot.scopeIdForm`), as a Brain re-filed since holds its
  * row: the scope id in the encoded form, in the snapshot's column and in its metadata's `scopeId`, as the re-file
@@ -145,10 +162,13 @@ export function encodePlainScopeId(scope: string, scopeId: string): string {
 export function snapshotInEncodedForm(snapshot: TraceSnapshot): TraceSnapshot {
   const filed = snapshot.scopeId !== '' ? snapshot.scopeId : scopeIdOfMetadata(snapshot.metadata);
   const to = encodePlainScopeId(snapshot.scope, filed);
-  if (to === filed) return { ...snapshot, scopeIdForm: ENCODED_SCOPE_ID_FORM };
+  const reminders = snapshot.reminders?.map((row) => typeof row.scope_id === 'string'
+    ? { ...row, scope_id: encodePlainScopeId(String(row.scope), row.scope_id) } : row);
+  const encoded: TraceSnapshot = { ...snapshot, ...(reminders ? { reminders } : {}), scopeIdForm: ENCODED_SCOPE_ID_FORM };
+  if (to === filed) return encoded;
   const metadata = parseTraceMetadata(snapshot.metadata);
   metadata.scopeId = to;
-  return { ...snapshot, scopeId: to, metadata: JSON.stringify(metadata), scopeIdForm: ENCODED_SCOPE_ID_FORM };
+  return { ...encoded, scopeId: to, metadata: JSON.stringify(metadata) };
 }
 
 /**
@@ -341,6 +361,12 @@ async function refileInTransaction(
     await fillScopeIds(trx, brain.brainId, tables);
     await refileTraceRows(trx, brain.brainId, tables.memory_traces, moved, traces);
     await refileTraceCopies(trx, brain.brainId, tables.knowledge_nodes);
+    // A new id can be another reminder's plain id. Move each original row only once.
+    const table = tables.prospective_items;
+    for (const row of await reminderOwners(trx, brain.brainId, table)) {
+      const to = encodePlainScopeId(row.scope, row.scope_id);
+      if (to !== row.scope_id) await moveReminders(trx, table, brain.brainId, row.scope, row.scope_id, to, row.id);
+    }
     await writeScopeIdFormRecord(trx, brain);
   });
   return { alreadyEncoded, moved, traces };
@@ -531,7 +557,7 @@ export type ScopeIdFormDecision =
 
 /** What a refusal says the side without the record holds. */
 const PLAIN_IDS_THE_FORM_CHANGES =
-  "plain user or persona scope ids that the encoded form changes (an id with '/', '%' or ':'), in a trace or a " +
+  "plain user or persona scope ids that the encoded form changes (an id with '/', '%' or ':'), in a trace, reminder or " +
   'knowledge-graph memory node';
 
 /**
@@ -568,7 +594,8 @@ export function scopeIdFormHandshake(
 }
 
 /** Physical names read to decide whether two stores use compatible scope identifiers. */
-export type ScopeIdFormTables = Pick<BrainTableNames, 'brain_meta' | 'memory_traces' | 'knowledge_nodes'>;
+export type ScopeIdFormTables = Pick<BrainTableNames, 'brain_meta' | 'memory_traces' | 'knowledge_nodes'> &
+  Partial<Pick<BrainTableNames, 'prospective_items'>>;
 
 /** The `get` and `all` of a Brain, a transaction, a storage adapter, or a driver wrapped to look like one. */
 export interface ScopeIdFormReader {
@@ -719,13 +746,16 @@ export async function readBrainScopeIdForm(
   const encoded = await readScopeIdFormRecord(db, brainId, tables);
   const traces = await holdsRow(db, `SELECT id FROM ${tables.memory_traces} WHERE brain_id = ? LIMIT 1`, brainId);
   const copies = await holdsRow(db, `SELECT id FROM ${tables.knowledge_nodes} WHERE brain_id = ? AND type = 'memory' LIMIT 1`, brainId);
+  const table = tables.prospective_items;
+  const reminders = table && await holdsRow(db, `SELECT id FROM ${table} WHERE brain_id = ? AND scope_id IS NOT NULL LIMIT 1`, brainId);
   const reserved =
+    (!!table && !!reminders && holdsScopeIdsTheFormChanges(await reminderOwners(db, brainId, table))) ||
     (traces && (await tracesHoldReservedScopeIds(db, brainId, tables.memory_traces))) || (copies && (await copiesHoldReservedScopeIds(db, brainId, tables.knowledge_nodes)));
-  return { encoded, rows: traces || copies, reserved };
+  return { encoded, rows: traces || copies || Boolean(reminders), reserved };
 }
 
 /**
- * Every brain a store holds (in `brain_meta` or `memory_traces`), with its form; or, given brain ids, those brains
+ * Every brain named by metadata, traces or reminders, with its form; or, given brain ids, those brains
  * alone, whether or not the store holds them.
  *
  * @throws What a read threw for another reason than a missing table or column: a list that fails would leave out
@@ -738,7 +768,9 @@ export async function readScopeIdForms(
 ): Promise<Map<string, BrainScopeIdForm>> {
   const ids = new Set<string>(brainIds ?? []);
   if (!brainIds) {
-    for (const sql of [`SELECT DISTINCT brain_id FROM ${tables.brain_meta}`, `SELECT DISTINCT brain_id FROM ${tables.memory_traces}`]) {
+    for (const table of [tables.brain_meta, tables.memory_traces, tables.prospective_items]) {
+      if (!table) continue;
+      const sql = `SELECT DISTINCT brain_id FROM ${table}`;
       try {
         for (const row of await db.all<{ brain_id: string | null }>(sql)) {
           if (typeof row.brain_id === 'string') ids.add(row.brain_id);
@@ -783,7 +815,8 @@ export async function importScopeIdFormDecision(
     reserved =
       options.reserved?.found === true ||
       (await tracesHoldReservedScopeIds(trx, brain.brainId, tables.memory_traces)) ||
-      (await copiesHoldReservedScopeIds(trx, brain.brainId, tables.knowledge_nodes));
+      (await copiesHoldReservedScopeIds(trx, brain.brainId, tables.knowledge_nodes)) ||
+      holdsScopeIdsTheFormChanges(await reminderOwners(trx, brain.brainId, tables.prospective_items));
     if (reserved && options.reserved) options.reserved.found = true;
   }
   return scopeIdFormHandshake(

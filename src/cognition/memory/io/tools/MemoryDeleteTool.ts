@@ -14,6 +14,7 @@
 
 import type { ITool, ToolExecutionResult, ToolExecutionContext, JSONSchemaObject } from '../../../../core/tools/ITool.js';
 import { memoryWriteRefusal } from '../../../learning/toolContext.js';
+import { softDeleteTraceRow } from '../../retrieval/store/tracePersistence.js';
 import type { Brain } from '../../retrieval/store/Brain.js';
 import {
   dropGraphCopies,
@@ -171,10 +172,7 @@ export class MemoryDeleteTool implements ITool<MemoryDeleteInput, MemoryDeleteOu
       const turn = memoryToolTurnOf(context);
       if (turn) return await this.deleteForTurn(turn, args.traceId);
 
-      const info = await this.brain.run(
-        `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ? AND deleted = 0`,
-        [this.brain.brainId, args.traceId],
-      );
+      const info = await softDeleteTraceRow(this.brain, args.traceId, { sql: ' AND deleted = 0', params: [] });
       if (info.changes > 0) await dropGraphCopies(this.writeBack, [args.traceId]);
 
       return { success: true, output: { deleted: info.changes > 0 } };
@@ -211,10 +209,7 @@ export class MemoryDeleteTool implements ITool<MemoryDeleteInput, MemoryDeleteOu
         after: { created: [], changed: [], deleted: [traceId] },
         brainId,
         apply: async () => {
-          const info = await this.brain.run(
-            `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?${unchanged.sql}`,
-            [brainId, traceId, ...unchanged.params],
-          );
+          const info = await softDeleteTraceRow(this.brain, traceId, unchanged);
           if (info.changes === 0) throw new TraceMovedError(traceId);
           await dropGraphCopies(this.writeBack, [traceId]);
         },

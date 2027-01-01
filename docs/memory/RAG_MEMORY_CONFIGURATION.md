@@ -146,11 +146,13 @@ await memory.ingest('./docs');
 await memory.export('./vault', { format: 'obsidian' });
 
 // Cognitive-only APIs remain available on the wrapped manager path
-await cognitive.observe('user', 'Can you help me debug this?');
-const context = await cognitive.getContext('TMJ treatment', { tokenBudget: 2000 });
+const owner = { scope: 'user' as const, scopeId: 'reviewer' };
+await cognitive.observe('user', 'Can you help me debug this?', owner);
+const context = await cognitive.getContext('TMJ treatment', { tokenBudget: 2000, scopes: [owner] });
 
 await cognitive.remind({
   content: 'Remind about deploy deadline',
+  scopeId: 'reviewer',
   triggerType: 'time_based', // or 'event_based', 'context_based'
   triggerAt: Date.now() + 3_600_000,
   importance: 0.8,
@@ -170,6 +172,10 @@ const rawMemory = memory.rawMemory;
 
 Use `Memory` directly for most local-first or ingestion-heavy workloads. Use [`AgentMemory`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/AgentMemory.ts) when you want one facade over both backends, or when you need the cognitive-only APIs `observe()`, `getContext()` and `remind()`, which throw on the standalone path. `ingest()`, `importFrom()` and `export()` throw on the wrapped-manager path.
 
+With a Brain, `remind()` saves reminders across restarts. Without one, or with `rows: 'mind'`, they last only in the process. A reminder with a `scopeId` is delivered only to calls that name its owner in `scopes`. The default scope is `user`. Pass the same scopes to `getContext()`, `assembleForPrompt()` and `checkProspective()`. Without scopes a call sees only the agent's reminders registered without a `scopeId`.
+
+Deleting the whole scope removes its saved reminders. Deleting a trace also removes reminders linked to it by `sourceTraceId`. A deletion limited to one speaker takes only the reminders linked to the traces it deletes.
+
 ## Observational Memory
 
 Observational memory turns conversation into memory traces. `CognitiveMemoryManager` runs it when its config gives the observer and the reflector an `llmInvoker`:
@@ -186,7 +192,7 @@ messages --> notes (MemoryObserver) --> traces (MemoryReflector)
 
 ### What the manager does with them
 
-`CognitiveMemoryManager.observe()` stores each reflected trace with `encode()`, which embeds it into the vector store, so retrieval finds it like any other trace. It soft-deletes the superseded traces, and it registers commitment notes (importance 0.5 or more) and future-intent preference notes as prospective reminders.
+`CognitiveMemoryManager.observe()` stores each reflected trace with `encode()`, which embeds it into the vector store, so retrieval finds it like any other trace. It soft-deletes the superseded traces. When all messages in a batch name the same owner, it registers commitment notes (importance 0.5 or more) and qualifying preferences about future plans as reminders for that owner. Omitting the owner still produces notes but no reminders.
 
 ### API
 
@@ -194,8 +200,9 @@ On a wrapped manager, call `AgentMemory.observe()`:
 
 ```ts
 // Feed every conversation turn to the observer
-await memory.observe('user', userMessage);
-await memory.observe('assistant', assistantResponse);
+const owner = { scope: 'user' as const, scopeId: 'reviewer' };
+await memory.observe('user', userMessage, owner);
+await memory.observe('assistant', assistantResponse, owner);
 ```
 
 `CognitiveMemoryManager.observe()` runs buffer, observer, reflector, `encode()` and the soft-deletes in that order, and returns the notes when the observer ran (else `null`).

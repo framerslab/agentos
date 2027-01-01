@@ -122,7 +122,8 @@ export class QdrantTargetAdapter implements IMigrationTarget {
       });
 
       // Upsert points in a single batch request.
-      const res = await fetch(`${this.url}/collections/${table}/points`, {
+      const wait = table === 'memory_traces' && this.sidecar ? '?wait=true' : '';
+      const res = await fetch(`${this.url}/collections/${table}/points${wait}`, {
         method: 'PUT',
         headers: this._headers(),
         body: JSON.stringify({ points }),
@@ -135,6 +136,25 @@ export class QdrantTargetAdapter implements IMigrationTarget {
       throw new Error(`Qdrant target requires sidecarPath to migrate non-vector table '${table}'.`);
     }
 
+    // The sidecar holds no traces. Read just the owners and deletion flags of the linked points.
+    if (table === 'prospective_items') {
+      const ids = [...new Set(rows.flatMap((row) => typeof row.source_trace_id === 'string' ? [row.source_trace_id] : []))];
+      if (ids.length) {
+        const response = await fetch(`${this.url}/collections/memory_traces/points`, {
+          method: 'POST',
+          headers: this._headers(),
+          body: JSON.stringify({ ids, with_payload: ['brain_id', 'deleted'], with_vector: false }),
+        });
+        const live = new Map<string, string>();
+        if (response.ok) {
+          const { result } = await response.json() as { result: Array<{ id: string; payload?: { brain_id?: string; deleted?: number } }> };
+          for (const { id, payload } of result) {
+            if (payload?.brain_id && Number(payload.deleted ?? 0) === 0) live.set(String(id), payload.brain_id);
+          }
+        } else if (response.status !== 404) throw new Error('Could not check the source traces of the reminders.');
+        return this.sidecar.writeBatch(table, rows, live);
+      }
+    }
     return this.sidecar.writeBatch(table, rows);
   }
 

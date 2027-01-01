@@ -14,6 +14,7 @@ import type { ToolExecutionResult } from '../../../../core/tools/ITool.js';
 import { refusedSelfChange } from '../../../learning/toolContext.js';
 import type { SessionSelfChange } from '../../../learning/types.js';
 import type { Brain } from '../../retrieval/store/Brain.js';
+import { restoreReminders } from '../../retrieval/prospective/reminderRows.js';
 import { snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
 import {
   deleteTraceRows,
@@ -231,6 +232,7 @@ async function restoreSnapshot(brain: Brain, writeBack: MemoryToolWriteBack | un
       if (await holdsEncodedScopeIdForm(trx, brain.brainId, brain.tables.brain_meta)) restored = snapshotInEncodedForm(snapshot);
     }
     await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brain.brainId, restored, brain.tables);
+    await restoreReminders(trx, brain, restored.reminders);
     const rebuild = brain.fullTextRebuild();
     await trx.run(rebuild.sql, rebuild.params);
   });

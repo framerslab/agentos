@@ -40,6 +40,7 @@ import type {
   AssembledMemoryContext,
   MemoryHealthReport,
   CognitiveRetrievalResult,
+  CognitiveRetrievalOptions,
   WorkingMemorySlot,
   MemoryGraphSnapshot,
   ObservationPipelineStats,
@@ -59,6 +60,8 @@ import { CognitiveMemoryManager } from './CognitiveMemoryManager.js';
 import { DEFAULT_SCORING_WEIGHTS } from './core/decay/RetrievalPriorityScorer.js';
 import type { ObservationNote } from './pipeline/observation/MemoryObserver.js';
 import type { ProspectiveMemoryItem } from './retrieval/prospective/ProspectiveMemoryManager.js';
+import { brainHoldsScopeIdFormRecord, encodePlainScopeId, readInOneScopeIdForm, snapshotScopeId } from './retrieval/store/scopeIdForm.js';
+import { traceOwnerOf } from './retrieval/store/tracePersistence.js';
 import { Memory as StandaloneMemory } from './io/facade/Memory.js';
 import type { MemoryRetrievalPolicy } from '../rag/unified/policy.js';
 import type {
@@ -321,9 +324,7 @@ export class AgentMemory {
    * Feed a conversation turn to the observational memory system.
    * The Observer creates dense notes when the token threshold is reached.
    *
-   * The `ExtractionObservationOptions` fields of `options` (`inputKind`, `turnId`,
-   * `subjectId`, `extraction`, `scope`, `scopeId`) are reserved for the conversational
-   * extraction pipeline and have no effect in this release: this method does not forward them.
+   * Pass the message's scope and scope id to let a reminder stay with its owner.
    *
    * @example
    * await memory.observe('user', "Can you help me debug this?");
@@ -340,6 +341,7 @@ export class AgentMemory {
     }
     return (
       this.manager.observe?.(role, content, options?.currentMood ?? NEUTRAL_MOOD, {
+        ...(options?.scope && options.scopeId ? { scope: options.scope, scopeId: options.scopeId } : {}),
         contentSentiment: options?.contentSentiment,
       }) ?? null
     );
@@ -350,7 +352,7 @@ export class AgentMemory {
    */
   async getContext(
     query: string,
-    options?: { tokenBudget?: number; currentMood?: PADState; maxTierRank?: number },
+    options?: { tokenBudget?: number; currentMood?: PADState; maxTierRank?: number; scopes?: CognitiveRetrievalOptions['scopes'] },
   ): Promise<AssembledMemoryContext> {
     this.ensureReady();
     if (!this.manager) {
@@ -360,7 +362,7 @@ export class AgentMemory {
       query,
       options?.tokenBudget ?? 2000,
       options?.currentMood ?? NEUTRAL_MOOD,
-      { maxTierRank: options?.maxTierRank },
+      { maxTierRank: options?.maxTierRank, ...(options?.scopes && { scopes: options.scopes }) },
     );
   }
 
@@ -813,10 +815,23 @@ export class AgentMemory {
       this.throwUnsupportedForStandalone('exportSnapshot');
     }
 
-    const store = this.manager.getStore();
-    const allTraces = store.listTraces?.({ activeOnly: true }) ?? [];
-    const graph = this.manager.getGraph();
-    const prospective = await (this.manager.listProspective?.() ?? []);
+    const manager = this.manager;
+    const store = manager.getStore();
+    const brain = store.getBrain();
+    const graph = manager.getGraph();
+    const { value: { allTraces, prospective }, encoded } = await readInOneScopeIdForm(
+      async () => brain !== null && brainHoldsScopeIdFormRecord(brain),
+      async () => {
+        const prospective = await (manager.listProspective?.() ?? []);
+        const traces = new Map(store.listTraces({ activeOnly: true }).map((trace) => [trace.id, trace]));
+        const sources = prospective.flatMap((item) => item.sourceTraceId === undefined ? [] : [item.sourceTraceId]);
+        if (sources.length) {
+          const loaded = await store.loadTracesForRecall(sources);
+          for (const [id, trace] of loaded.traces) traces.set(id, trace);
+        }
+        return { allTraces: [...traces.values()], prospective };
+      },
+    );
 
     // Collect graph edges
     const graphEdges: CognitiveMemorySnapshot['graphEdges'] = [];
@@ -847,12 +862,23 @@ export class AgentMemory {
     return {
       version: '1.0.0',
       agentId: this.manager.getConfig().agentId,
-      traces: allTraces,
+      traces: encoded
+        ? allTraces.map((trace) => ({ ...trace, ...snapshotScopeId(trace.scope, trace.scopeId) }))
+        : allTraces,
       graphEdges,
       prospectiveItems: prospective.map((p) => ({
         id: p.id,
+        scope: p.scope,
+        ...(encoded && p.scopeId !== undefined ? snapshotScopeId(p.scope ?? 'user', p.scopeId) : { scopeId: p.scopeId }),
+        sourceTraceId: p.sourceTraceId,
+        heard: p.heard,
         content: p.content,
         triggerType: p.triggerType,
+        triggerAt: p.triggerAt,
+        triggerEvent: p.triggerEvent,
+        cueText: p.cueText,
+        similarityThreshold: p.similarityThreshold,
+        recurring: p.recurring,
         importance: p.importance,
         triggered: p.triggered,
         createdAt: p.createdAt,
@@ -882,22 +908,32 @@ export class AgentMemory {
 
     let imported = 0;
     let conflicts = 0;
+    const importedIds = new Map<string, string>();
+    const brain = this.manager.getStore().getBrain();
+    const encoded = brain && await brainHoldsScopeIdFormRecord(brain);
+    const restoreId = (scope: string, id: string, form?: 'encoded') => {
+      if (form && !encoded) throw new Error('This owner needs a Brain with encoded scope ids.');
+      return encoded && !form ? encodePlainScopeId(scope, id) : id;
+    };
 
     for (const trace of snapshot.traces) {
       try {
-        await this.manager.encode(
+        const owner = traceOwnerOf(trace);
+        const copy = await this.manager.encode(
           trace.content,
           trace.emotionalContext ?? { valence: 0, arousal: 0, dominance: 0 },
           trace.emotionalContext?.gmiMood ?? 'neutral',
           {
             type: trace.type,
             scope: trace.scope,
-            scopeId: trace.scopeId,
+            scopeId: restoreId(owner.scope, owner.scopeId, trace.scopeIdForm),
+            ...owner.named,
             sourceType: trace.provenance?.sourceType ?? 'external',
             tags: trace.tags,
             entities: trace.entities,
           }
         );
+        importedIds.set(trace.id, copy.id);
         imported++;
       } catch {
         conflicts++;
@@ -906,17 +942,26 @@ export class AgentMemory {
 
     // Re-register prospective items
     for (const item of snapshot.prospectiveItems) {
-      if (!item.triggered) {
+      if (!item.triggered || item.recurring) {
         try {
+          const sourceTraceId = item.sourceTraceId === undefined ? undefined : importedIds.get(item.sourceTraceId) ?? item.sourceTraceId;
           await this.manager.registerProspective?.({
+            scope: item.scope,
+            scopeId: item.scopeId === undefined ? undefined : restoreId(item.scope ?? 'user', item.scopeId, item.scopeIdForm),
+            sourceTraceId,
+            heard: item.heard,
             content: item.content,
-            triggerType: item.triggerType as any,
+            triggerType: item.triggerType as ProspectiveMemoryItem['triggerType'],
+            triggerAt: item.triggerAt,
+            triggerEvent: item.triggerEvent,
+            cueText: item.cueText,
+            similarityThreshold: item.similarityThreshold,
             importance: item.importance,
-            recurring: false,
+            recurring: item.recurring ?? false,
             tierRank: item.tierRank,
           });
         } catch {
-          // Non-critical
+          conflicts++;
         }
       }
     }

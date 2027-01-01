@@ -124,6 +124,8 @@ import {
   resolveMemoryRetrievalPolicy,
 } from '../rag/unified/index.js';
 
+import { traceUsersOf } from './retrieval/store/tracePersistence.js';
+
 // HyDE (Hypothetical Document Embedding) for improved memory retrieval
 import type { HydeRetriever } from '../rag/HydeRetriever.js';
 
@@ -143,6 +145,10 @@ export interface FlushReflectionResult {
   supersededTraceIds: string[];
   /** Compression ratio achieved by the reflection. */
   compressionRatio: number;
+}
+
+function reminderLine(item: ProspectiveMemoryItem): string {
+  return `[${item.triggerType}] ${item.content}`;
 }
 
 /** What {@link ICognitiveMemoryManager.deleteScope} and `deleteTraces` did. */
@@ -180,6 +186,10 @@ export type EncodeOptions = ExtractionCallOptions & {
   entities?: string[];
   /** {@link MemoryTrace.turnUserId}: set on a trace a turn with no learner files for a second user. */
   turnUserId?: string;
+  /** Other users named by a restored trace. @internal */
+  contributorIds?: string[];
+  /** Who filed a restored thread trace. @internal */
+  threadFiler?: string;
   /**
    * {@link MemoryTrace.filing}: set on a trace a souled agent's mind files for a turn. A manager configured with
    * `rows: 'mind'` files a `conversation` trace that carries one, under the conversation key of its subject
@@ -312,10 +322,7 @@ export interface ICognitiveMemoryManager {
   /**
    * Feed a message to the observer (Batch 2). Returns notes if threshold reached.
    *
-   * The `ExtractionObservationOptions` fields of `options` (`inputKind`, `turnId`,
-   * `subjectId`, `extraction`, `scope`, `scopeId`) are reserved for the conversational
-   * extraction pipeline and have no effect in this release: the manager does not read
-   * them, and `extraction: false` does not keep the message out of the observer's buffer.
+   * Name the owner with `scope` and `scopeId` to keep reminders from this message.
    */
   observe?(
     role: ExtractionRole,
@@ -328,6 +335,7 @@ export interface ICognitiveMemoryManager {
   checkProspective?(context: {
     now?: number;
     events?: string[];
+    scopes?: CognitiveRetrievalOptions['scopes'];
     queryText?: string;
     queryEmbedding?: number[];
     /**
@@ -657,6 +665,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     {
       /** Original immutable assembler input from first assembly (never overwritten by transient rerender timeouts). */
       input: MemoryAssemblerInput;
+      reminders: ProspectiveMemoryItem[];
       /** Original Layer 1 graph associations from first assembly. */
       baseGraphContext: Array<string | MemoryGraphAssociation>;
       /** Original `shownTexts` snapshot from first assembly, when text capture was active. */
@@ -846,7 +855,15 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
 
     // --- Batch 2: Prospective Memory ---
-    this.prospective = new ProspectiveMemoryManager(config.embeddingManager);
+    const store = this.store;
+    this.prospective = new ProspectiveMemoryManager(config.embeddingManager, {
+      brain: config.rows === 'mind' ? () => null : () => store.getBrain(),
+      agentId: config.agentId,
+      hasTrace: (id) => Boolean(store.getTrace(id)?.isActive && !store.isDeletePending(id)),
+    });
+    if (typeof store.addBrainListener === 'function' && !config.brain && config.rows !== 'mind') {
+      store.addBrainListener((brain) => this.prospective?.attach(brain));
+    }
 
     // --- B1: Browser-Safe Decoupled Async FactSupersession & FactStore ---
     // Decoupled from `consolidation.enabled` (which only gates the periodic setInterval timer)
@@ -856,6 +873,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       const attachedFactStore = this.factStore;
       this.unregisterFactStoreDeleteListener = this.store.addHardDeleteListener((deletedTraceId) => {
         attachedFactStore.deleteByTraceIds([deletedTraceId]);
+        this.prospective?.forget((item) => item.sourceTraceId === deletedTraceId);
       });
     }
     if (config.consolidation?.asyncSupersession?.enabled !== false) {
@@ -1225,7 +1243,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         },
       };
     }
-    if (options.turnUserId) trace.turnUserId = options.turnUserId;
+    Object.assign(trace, traceUsersOf(options));
     // A copy, so the caller's object never changes the stored trace; the store checks its shape.
     if (options.filing) trace.filing = { ...options.filing, subject: { ...options.filing.subject } };
 
@@ -2038,9 +2056,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // Best-effort like the other auxiliary stages: a throwing prospective
     // backend degrades to "no alerts" instead of failing the whole turn's
     // assembly (pre-2026-07 the check ran unguarded and was fatal).
-    const prospectivePromise: Promise<string[]> = this.prospective
+    const prospectivePromise: Promise<ProspectiveMemoryItem[]> = this.prospective
       ? (async () => {
-          const alerts: string[] = [];
           try {
             let queryEmbedding: number[] | undefined;
             try {
@@ -2049,22 +2066,19 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
             } catch {
               /* non-critical — check falls back to text-only cue matching */
             }
-            const triggered = await this.prospective!.check({
+            return await this.prospective!.check({
               queryText: query,
               queryEmbedding,
+              scopes: options.scopes,
               maxTierRank: options.maxTierRank,
-            });
-            for (const item of triggered) {
-              alerts.push(`[${item.triggerType}] ${item.content}`);
-            }
+            }, true);
           } catch {
-            /* non-critical */
+            return [];
           }
-          return alerts;
         })()
       : Promise.resolve([]);
 
-    const [result, persistentMemoryText, prospectiveAlerts] = await Promise.all([
+    const [result, persistentMemoryText, due] = await Promise.all([
       retrievePromise,
       persistentPromise,
       prospectivePromise,
@@ -2200,7 +2214,6 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(hybrid ? { recallTraces: relevancePackTraces } : {}),
       ...(reservedIds.length > 0 ? { reservedIds } : {}),
       ...(effectiveOptions.orderOutput ? { orderOutput: effectiveOptions.orderOutput } : {}),
-      prospectiveAlerts,
       graphContext,
       observationNotes: [], // Filled externally by the GMI turn loop
       captureRecallEntries: textTraces !== undefined,
@@ -2214,7 +2227,17 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       includeSuperseded,
     };
 
-    const context = assembleMemoryContext(input);
+    // The assembler can skip a long line and include a shorter one. Keep its exact selection by index.
+    let shown: ProspectiveMemoryItem[] = [];
+    let context = assembleMemoryContext({
+      ...input,
+      prospectiveAlerts: due.map(reminderLine),
+      onRemindersShown: (indexes) => { shown = indexes.map((index) => due[index]!); },
+    });
+    const reminders = shown.length && this.prospective ? await this.prospective.claim(shown).catch(() => []) : [];
+    if (reminders.length !== shown.length) {
+      context = assembleMemoryContext({ ...input, prospectiveAlerts: reminders.map(reminderLine) });
+    }
     if (textTraces) {
       context.shownTexts = Array.from(textTraces.values(), (trace) => {
         const speaker = trace.filing?.speaker ?? trace.tags.find((tag): tag is 'user' | 'assistant' => tag === 'user' || tag === 'assistant');
@@ -2278,6 +2301,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
     this.rendered.set(context, {
       input,
+      reminders,
       baseGraphContext,
       ...(context.shownTexts ? { shownTexts: context.shownTexts } : {}),
       suppliedIds,
@@ -2431,8 +2455,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         : nextBaseGraphContext;
 
     const { recallTraces: _prevRecall, reservedIds: _prevReserved, ...baseInput } = kept.input;
+    const reminders = await this.prospective?.retained(kept.reminders).catch(() => []);
     const nextInput: MemoryAssemblerInput = {
       ...baseInput,
+      prospectiveAlerts: reminders?.map(reminderLine),
       retrievedTraces: nextRetrievedTraces,
       ...(nextRecallTraces !== undefined ? { recallTraces: nextRecallTraces } : {}),
       ...(nextReservedIds && nextReservedIds.length > 0 ? { reservedIds: nextReservedIds } : {}),
@@ -2486,68 +2512,6 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   }
 
   // =========================================================================
-  // Prospective auto-registration helpers
-  // =========================================================================
-
-  /**
-   * Temporal patterns for extracting time-based triggers from observation notes.
-   * Matches relative expressions ("tomorrow", "next Friday", "in 2 hours")
-   * and absolute expressions ("on March 5th", "at 3pm").
-   */
-  private static readonly TEMPORAL_PATTERNS = [
-    /\b(tomorrow|tonight|next\s+(week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i,
-    /\b(in\s+\d+\s+(hours?|days?|weeks?|minutes?))\b/i,
-    /\b(on\s+(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d+)/i,
-    /\b(at\s+\d{1,2}(:\d{2})?\s*(am|pm)?)\b/i,
-    /\b(\d{4}-\d{2}-\d{2})\b/,
-  ];
-
-  /**
-   * Event-based patterns for extracting event triggers from observation notes.
-   * Matches conditional language ("when X happens", "after the meeting").
-   */
-  private static readonly EVENT_PATTERNS = [
-    /\bwhen\s+(.{3,40}?)\s*(happens?|occurs?|starts?|ends?|finishes?|completes?)\b/i,
-    /\bafter\s+(the\s+)?(.{3,30})\b/i,
-    /\bonce\s+(.{3,30})\s+(is|are|has|have)\b/i,
-  ];
-
-  /**
-   * Infer the prospective trigger type from an observation note's content.
-   * Uses regex heuristics — no LLM call needed.
-   *
-   * Priority: temporal patterns (most specific) → event patterns → context-based fallback.
-   *
-   * @param note - The observation note to classify
-   * @returns The most likely trigger type for ProspectiveMemoryManager
-   */
-  private inferTriggerType(note: ObservationNote): 'time_based' | 'event_based' | 'context_based' {
-    for (const pattern of CognitiveMemoryManager.TEMPORAL_PATTERNS) {
-      if (pattern.test(note.content)) return 'time_based';
-    }
-    for (const pattern of CognitiveMemoryManager.EVENT_PATTERNS) {
-      if (pattern.test(note.content)) return 'event_based';
-    }
-    // Default: context-based — fires when topic becomes relevant via embedding similarity
-    return 'context_based';
-  }
-
-  /**
-   * Extract an event cue string from "when X" / "after X" patterns.
-   * Returns undefined if no event language is detected.
-   *
-   * @param note - The observation note to extract from
-   * @returns Event cue string, or undefined
-   */
-  private extractEventCue(note: ObservationNote): string | undefined {
-    for (const pattern of CognitiveMemoryManager.EVENT_PATTERNS) {
-      const match = note.content.match(pattern);
-      if (match) return match[1] ?? match[2];
-    }
-    return undefined;
-  }
-
-  // =========================================================================
   // Batch 2: Observer
   // =========================================================================
 
@@ -2564,9 +2528,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
    * @param role - Message role (user, assistant, system, tool)
    * @param content - Message text content
    * @param mood - Optional PAD emotional state at observation time
-   * @param options - `contentSentiment` is passed to the traces reflection encodes. The
-   *   `ExtractionObservationOptions` fields are reserved for the conversational extraction
-   *   pipeline and have no effect in this release.
+   * @param options - The message's owner for reminders and the sentiment for reflection.
    * @returns Observation notes if threshold was reached, null otherwise
    */
   async observe(
@@ -2575,9 +2537,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     mood?: PADState,
     options?: ExtractionObservationOptions & { contentSentiment?: number; quarantinedFromSemanticPromotion?: boolean }
   ): Promise<ObservationNote[] | null> {
-    if (options?.quarantinedFromSemanticPromotion || !this.observer) return null;
+    const observer = this.observer;
+    if (options?.quarantinedFromSemanticPromotion || !observer) return null;
 
-    const notes = await this.observer.observe(role, content, mood);
+    const filing = options?.scope && options.scopeId ? { scope: options.scope, scopeId: options.scopeId } : undefined;
+    const notes = await observer.observe(role, content, mood, filing);
+    const owner = filing && notes && observer.ownerOf(notes);
 
     // If notes were produced, feed them to the reflector
     if (notes && notes.length > 0 && this.reflector) {
@@ -2622,19 +2587,19 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // ("maybe I'll..." vs "I will..."). Preference notes expressing future desire
     // also register as low-priority context-based items so they surface naturally
     // when the topic comes up again.
-    if (notes && notes.length > 0 && this.prospective) {
+    if (owner && notes && notes.length > 0 && this.prospective) {
       for (const note of notes) {
         const isCommitment = note.type === 'commitment' && note.importance >= 0.5;
         const isFuturePreference = note.type === 'preference' && note.importance >= 0.6
           && /\b(love to|want to|been meaning to|plan to|going to|hope to)\b/i.test(note.content);
 
         if (isCommitment || isFuturePreference) {
-          const triggerType = this.inferTriggerType(note);
           try {
             await this.prospective.register({
+              ...owner,
+              heard: true,
               content: note.content,
-              triggerType,
-              triggerEvent: triggerType === 'event_based' ? this.extractEventCue(note) : undefined,
+              triggerType: 'context_based',
               cueText: note.content,
               // Future preferences get a lower importance than explicit commitments
               importance: isFuturePreference ? note.importance * 0.7 : note.importance,
@@ -2657,6 +2622,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   async checkProspective(context: {
     now?: number;
     events?: string[];
+    scopes?: CognitiveRetrievalOptions['scopes'];
     queryText?: string;
     queryEmbedding?: number[];
     /**
@@ -2682,11 +2648,18 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   }
 
   async listProspective(): Promise<ProspectiveMemoryItem[]> {
-    return this.prospective?.getActive() ?? [];
+    const prospective = this.prospective;
+    if (!prospective) return [];
+    return prospective.refresh();
   }
 
   async removeProspective(id: string): Promise<boolean> {
-    return this.prospective?.remove(id) ?? false;
+    const prospective = this.prospective;
+    if (!prospective) return false;
+    await prospective.refresh();
+    const removed = prospective.remove(id);
+    await prospective.settled();
+    return removed;
   }
 
   // =========================================================================
@@ -2951,6 +2924,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       const targets = this.affectedGraphRags();
       if (options.turnUserId === undefined) {
         this.factStore?.deleteScope(scope, scopeId);
+        this.prospective?.forget((item) => item.scope === scope && item.scopeId === scopeId);
         await Promise.all(targets.map((target) => target.deleteScope(scope, scopeId)));
       } else if (targets.length > 0 && fencedIds.size > 0) {
         // Re-purge only the IDs selected for `turnUserId` across every attached GraphRAG manager.
@@ -3360,10 +3334,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       try {
         asyncSupersession?.stop();
         consolidation?.stop();
-        await Promise.all([
+        const parts = await Promise.allSettled([
           asyncSupersession?.waitForIdle(5_000),
           consolidation?.waitForIdle(),
+          this.prospective?.settled(),
         ]);
+        for (const part of parts) if (part.status === 'rejected') throw part.reason;
       } finally {
         try {
           await graph?.shutdown();

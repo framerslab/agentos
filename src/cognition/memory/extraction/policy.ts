@@ -197,24 +197,19 @@ export interface ExtractionCallOptions {
 /**
  * Source and filing fields on the native observation entry points.
  *
- * Reserved for the conversational extraction pipeline. They have no effect in this release:
- * the observation entry points accept them and ignore them.
+ * A conversation reminder needs the filing scope of every message in the observation.
  *
  * @internal
  */
 export interface ExtractionObservationOptions extends Omit<ExtractionCallOptions, 'role'> {
   /**
-   * Visibility of the observed source.
-   *
-   * Reserved for the conversational extraction pipeline. It has no effect in this release.
+   * Scope of the observed source.
    *
    * @internal
    */
   scope?: MemoryScope;
   /**
    * Identifier of the observed source's filing scope.
-   *
-   * Reserved for the conversational extraction pipeline. It has no effect in this release.
    *
    * @internal
    */

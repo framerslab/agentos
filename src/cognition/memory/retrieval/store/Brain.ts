@@ -41,10 +41,11 @@ import type {
 import { resolveStorageAdapter, createStorageFeatures, createPostgresAdapter } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../../../../core/storage/tableInitialization.js';
 import { widenArchiveTimestamps } from '../../archive/SqlStorageMemoryArchive.js';
+import { reminderOwners, writeReminderRow } from '../prospective/reminderRows.js';
 import { brainSchemaSql } from './brain-schema.js';
 import { brainTableNames, resolveBrainTablePrefix, type BrainTableNames } from './brain-tables.js';
 import { MigrationRunner, MIGRATIONS, LATEST_SCHEMA_VERSION } from './migrations/index.js';
-import { ensureScopeIdColumn, fillScopeIds, postgresIndexExists } from './migrations/v2-to-v3.js';
+import { ensureReminderColumns, ensureScopeIdColumn, fillScopeIds, postgresIndexExists } from './migrations/v2-to-v3.js';
 import { retryLostCreate } from './migrations/lost-create.js';
 import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './conversationScopes.js';
 import {
@@ -111,11 +112,6 @@ class ScopeIdFormChangedWhileCopied extends Error {
   }
 }
 
-/**
- * One table's rows of a plain source as an import into a Brain that holds the encoded scope-id form writes them: each
- * trace's `user` or `persona` scope id encoded, in its column and its metadata, and each knowledge-graph memory node's
- * stored scope id with it. A row whose id the encoded form keeps is written as it is.
- */
 /** One registry row's scope and scope id as one key, for telling which scopes a brain already registers. */
 function scopeKeyOf(row: Record<string, unknown>): string {
   return JSON.stringify([String(row.scope), String(row.scope_id)]);
@@ -142,6 +138,7 @@ function chunkIdsOfPageRow(row: Record<string, unknown>): string[] {
   }
 }
 
+/** Encodes plain scope ids on traces, their graph copies and reminders as a file is imported. */
 function encodedSourceRows(table: string, rows: Record<string, unknown>[]): Record<string, unknown>[] {
   if (table === 'knowledge_nodes') {
     return rows.map((row) =>
@@ -149,6 +146,9 @@ function encodedSourceRows(table: string, rows: Record<string, unknown>[]): Reco
         ? { ...row, properties: encodedCopyProperties(row.properties) }
         : row,
     );
+  }
+  if (table === 'prospective_items') {
+    return rows.map((row) => row.scope_id == null ? row : { ...row, scope_id: encodePlainScopeId(String(row.scope), String(row.scope_id)) });
   }
   if (table !== 'memory_traces') return rows;
   return rows.map((row) => {
@@ -1307,6 +1307,7 @@ export class Brain {
     await retryLostCreate(async () => {
       await ensureScopeIdColumn(adapter, this.tables);
     });
+    await retryLostCreate(() => ensureReminderColumns(adapter, this.tables));
 
     // FTS index via feature abstraction (FTS5 on SQLite, tsvector/GIN on Postgres).
     // SQL.js builds may not include FTS5, so keep the core schema independent.
@@ -1742,14 +1743,14 @@ export class Brain {
    * A Brain a learning layer serves holds its plain `user` and `persona` scope
    * ids in the encoded form and records it in `brain_meta` (`scope_id_form`;
    * see `scopeIdForm.ts`). A source with the record whose `user` and
-   * `persona` scope ids, in its traces and its knowledge-graph copies, hold
+   * `persona` scope ids, in its traces, reminders and graph copies, hold
    * none of `/`, `%` and `:` reads the same in both forms and is taken as a
    * plain one: its record is not copied, so a Brain without the record stays
    * without it. A plain source goes into a Brain that holds the
    * record with its ids encoded as they are written, each trace's
    * knowledge-graph copy with it, merged or replaced. A source with the record
    * goes into a Brain without it, which gets the record, unless the Brain
-   * holds a plain id the record would read as another, in a trace or a copy:
+   * holds a plain id the record would read as another, in a trace, reminder or copy:
    * then nothing is written and the call throws, naming the record. A replace
    * empties the brain first, so only its form counts. The handshake and every
    * write share one transaction, so a re-file or another import of the brain
@@ -1804,11 +1805,9 @@ export class Brain {
           `SELECT DISTINCT brain_id FROM brain_meta WHERE brain_id IS NOT NULL`,
         );
       }
-      // The registry of conversation scopes, the pages and the owners of older memory name their brain too, and the
-      // copy reads them whole: a file whose rows of those tables name another brain than its meta is a file of two
-      // brains.
+      // Each table copied whole must name the same brain as the file's metadata.
       const named = new Set(sourceBrainIds.map((row) => row.brain_id));
-      for (const table of [...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, ...RELATIONSHIP_TABLES]) {
+      for (const table of [...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, ...RELATIONSHIP_TABLES, 'prospective_items']) {
         const columns = await peekAdapter.all<{ name: string }>(`PRAGMA table_info(${table})`);
         if (!columns.some((column) => column.name === 'brain_id')) continue;
         const rows = await peekAdapter.all<{ brain_id: string }>(
@@ -1906,11 +1905,13 @@ export class Brain {
     strategy: 'merge' | 'replace',
   ): Promise<{ tablesImported: Record<string, number>; replacedRelPairs: 'all' | string[] }> {
     const sourceRecord = await brainHoldsScopeIdFormRecord(source);
-    // The traces and the knowledge-graph nodes are read first: a source whose user and persona scope ids read the same
-    // in both forms is taken as a plain one, so a Brain without the record keeps its plain form.
+    // Read all three places that can hold a user or persona id before deciding how to copy the file.
     const traceRows = await source.all<Record<string, unknown>>('SELECT * FROM memory_traces');
     const nodeRows = await source.all<Record<string, unknown>>('SELECT * FROM knowledge_nodes');
-    const sourceEncoded = sourceRecord && holdsScopeIdsTheFormChanges(traceRows, nodeRows);
+    const sourceEncoded = sourceRecord && (
+      holdsScopeIdsTheFormChanges(traceRows, nodeRows) ||
+      holdsScopeIdsTheFormChanges(await reminderOwners(source, source.brainId, source.tables.prospective_items))
+    );
     const decision = await importScopeIdFormDecision(
       trx,
       this,
@@ -2034,6 +2035,15 @@ export class Brain {
         tablesImported[table] = kept.length;
       }
       const copied = decision.action === 'encode' ? encodedSourceRows(table, kept) : kept;
+      if (table === 'prospective_items') {
+        let written = 0;
+        for (const row of copied) {
+          if (await writeReminderRow(trx, this.tables.prospective_items, this.tables.memory_traces,
+            this.features.dialect.name === 'postgres', { ...row, brain_id: this.#brainId })) written++;
+        }
+        tablesImported[table] = written;
+        continue;
+      }
       await this._bulkCopy(this, table, copied, this.#brainId, { upsert: true, db: trx });
       if (table === 'memory_traces' && heldScopeIds.size > 0) {
         tracesAdded = copied.filter((row) => !heldTraceIds.has(String(row.id)));

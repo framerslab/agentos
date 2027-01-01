@@ -19,6 +19,9 @@ import {
   type MemoryTrustPolicy,
 } from '../../core/types.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
+import type { Brain } from './Brain.js';
+import { runBrainTransaction } from './barrierSpan.js';
+import { deleteTraceReminders, linkedReminders, reminderTables } from '../prospective/reminderRows.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 
 /**
@@ -563,6 +566,8 @@ export interface TraceSnapshot {
    * the scope id as the snapshot holds it.
    */
   scopeIdForm?: 'plain' | 'encoded';
+  /** The rows of the reminders that came from the trace, without their cue vectors; unset when it has none. */
+  reminders?: Array<Record<string, unknown>>;
 }
 
 /** The calls of a storage adapter, a Brain or a transaction the snapshot helpers use. */
@@ -723,13 +728,51 @@ export interface DeleteTraceRowsScrubReport {
 
 const SURVIVOR_SCAN_PAGE_SIZE = 400;
 
+/** Tombstones a trace and removes its reminders in the same transaction. */
+export async function softDeleteTraceRow(
+  brain: Brain,
+  id: string,
+  guard: { sql: string; params: unknown[] } = { sql: '', params: [] },
+  transaction?: Pick<SnapshotDb, 'run'>,
+): Promise<{ changes: number }> {
+  const write = async (db: Pick<SnapshotDb, 'run'>) => {
+    const result = await db.run(
+      `UPDATE ${brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?${guard.sql}`,
+      [brain.brainId, id, ...guard.params],
+    );
+    if (result.changes) await deleteTraceReminders(db, brain.tables.prospective_items, brain.brainId, [id]);
+    return result;
+  };
+  if (transaction) return write(transaction);
+  return runBrainTransaction(brain, (trx) => write(handleIn(brain, trx)));
+}
+
+/** What writes inside a Brain's transaction: SQLite routes the Brain's own statements through it, Postgres needs its handle. */
+function handleIn(brain: Brain, trx: Pick<SnapshotDb, 'run' | 'get' | 'all'>): SnapshotDb {
+  return brain.features?.dialect.name === 'postgres' ? trx : brain;
+}
+
 async function deleteTraceRowsInTx(
   db: Pick<SnapshotDb, 'run' | 'tables'> & Partial<Pick<SnapshotDb, 'all'>>,
   brainId: string,
   ids: readonly string[],
   tables: BrainTableNames,
   scrubReport?: DeleteTraceRowsScrubReport,
+  withReminders = true,
 ): Promise<number> {
+  const deleteBatches = async (runner: Pick<SnapshotDb, 'run'>): Promise<number> => {
+    let deleted = 0;
+    for (let offset = 0; offset < ids.length; offset += SURVIVOR_SCAN_PAGE_SIZE) {
+      const chunk = ids.slice(offset, offset + SURVIVOR_SCAN_PAGE_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const params = [brainId, ...chunk];
+      await runner.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+      await runner.run(`UPDATE ${tables.document_chunks} SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+      deleted += (await runner.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
+      if (withReminders) await deleteTraceReminders(runner, tables.prospective_items, brainId, chunk);
+    }
+    return deleted;
+  };
   if (typeof db.all === 'function') {
     const deletedSet = new Set(ids);
     const releasedSlotsByLoser = scrubReport?.releasedSlotsByLoser ?? new Map<string, Set<string>>();
@@ -808,55 +851,23 @@ async function deleteTraceRowsInTx(
       if (page.length < SURVIVOR_SCAN_PAGE_SIZE) break;
     }
 
-    if (survivorUpdates.length > 0) {
-      const runMutations = async (runner: Pick<SnapshotDb, 'run'>): Promise<number> => {
-        for (const [nextMetaJson, survivorId] of survivorUpdates) {
-          await runner.run(
-            `UPDATE ${tables.memory_traces} SET metadata = ? WHERE brain_id = ? AND id = ?`,
-            [nextMetaJson, brainId, survivorId],
-          );
-          scrubReport?.scrubbedSurvivorIds.add(survivorId);
-        }
-        let count = 0;
-        for (let offset = 0; offset < ids.length; offset += SURVIVOR_SCAN_PAGE_SIZE) {
-          const chunk = ids.slice(offset, offset + SURVIVOR_SCAN_PAGE_SIZE);
-          const placeholders = chunk.map(() => '?').join(', ');
-          const params = [brainId, ...chunk];
-          await runner.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
-          await runner.run(`UPDATE ${tables.document_chunks} SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
-          count += (await runner.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
-        }
-        return count;
-      };
-      const maybeBrain = db as {
-        brainId?: unknown;
-        transaction?: <T>(fn: (trx: SnapshotDb) => Promise<T>) => Promise<T>;
-      };
-      if (typeof maybeBrain.brainId === 'string' && typeof maybeBrain.transaction === 'function') {
-        return maybeBrain.transaction((trx) => runMutations(trx));
-      }
-      return runMutations(db);
+    for (const [nextMetaJson, survivorId] of survivorUpdates) {
+      await db.run(
+        `UPDATE ${tables.memory_traces} SET metadata = ? WHERE brain_id = ? AND id = ?`,
+        [nextMetaJson, brainId, survivorId],
+      );
+      scrubReport?.scrubbedSurvivorIds.add(survivorId);
     }
   }
 
-  let deleted = 0;
-  for (let offset = 0; offset < ids.length; offset += SURVIVOR_SCAN_PAGE_SIZE) {
-    const chunk = ids.slice(offset, offset + SURVIVOR_SCAN_PAGE_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const params = [brainId, ...chunk];
-    await db.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
-    await db.run(`UPDATE ${tables.document_chunks} SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
-    deleted += (await db.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
-  }
-  return deleted;
+  return deleteBatches(db);
 }
 
 /**
  * Deletes trace rows of one brain for good, 400 ids a statement, scrubbing any
  * supersession provenance (`supersedes[]`, `supersededSlotLinks[]`, `supersededBy`,
  * `supersededSlots`, `provenance.contradictedBy`) on surviving rows first inside an
- * atomic transaction when surviving rows require scrubbing, and deleting dependent
- * `retrieval_feedback` / unlinking `document_chunks` rows as foreign keys require.
+ * atomic transaction. It removes linked reminders and feedback and unlinks document chunks.
  *
  * @returns How many trace rows it deleted.
  */
@@ -869,6 +880,11 @@ export async function deleteTraceRows(
 ): Promise<number> {
   const ids = [...new Set(traceIds)];
   if (ids.length === 0) return 0;
+  if ('brainId' in db && 'transaction' in db) {
+    const brain = db as Brain;
+    const withReminders = !brain.adapter || (await reminderTables(brain)).length > 0;
+    return runBrainTransaction(brain, (trx) => deleteTraceRowsInTx(handleIn(brain, trx), brainId, ids, tables, scrubReport, withReminders));
+  }
   return deleteTraceRowsInTx(db, brainId, ids, tables, scrubReport);
 }
 
@@ -902,6 +918,7 @@ export async function readTraceSnapshot(
       [brainId, traceId],
     );
     if (!row) return undefined;
+    const reminders = await linkedReminders(db, tables.prospective_items, brainId, traceId);
     if (!encoded && (await holdsEncodedScopeIdForm(db, brainId, tables.brain_meta))) continue;
     return {
       id: row.id,
@@ -918,6 +935,7 @@ export async function readTraceSnapshot(
       metadata: row.metadata,
       deleted: row.deleted === 1 ? 1 : 0,
       scopeIdForm: encoded ? 'encoded' : 'plain',
+      ...(reminders ? { reminders } : {}),
     };
   }
   throw new Error(

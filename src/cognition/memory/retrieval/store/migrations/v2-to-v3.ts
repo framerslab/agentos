@@ -74,7 +74,8 @@ async function tableExists(adapter: StorageAdapter, table: string): Promise<bool
   return Boolean(await adapter.get<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE`, [table]));
 }
 
-async function hasColumn(adapter: StorageAdapter, table: string, column: string): Promise<boolean> {
+/** Whether an existing table has this column, including on a store opened only for erasure. */
+export async function hasColumn(adapter: StorageAdapter, table: string, column: string): Promise<boolean> {
   if (isPostgres(adapter)) {
     const row = await adapter.get<{ exists: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2) AS exists`,
@@ -220,20 +221,38 @@ async function backfillEveryBrain(adapter: StorageAdapter, table: string): Promi
 }
 
 /**
- * Adds `memory_traces.scope_id`, or finds that another connection has. Two connections can both find the column
+ * Adds a column, or finds that another connection has. Two connections can both find the column
  * missing. On Postgres the second ALTER waits for the first's lock and then finds the column, which `IF NOT EXISTS`
  * passes. SQLite has no such clause: the second ALTER fails ("duplicate column name") and finds the column when it looks
  * again. A SQLite migration runs under `BEGIN IMMEDIATE`, where no other connection can add the column between its look
  * and its ALTER; an open's schema step runs outside it.
  */
-async function addScopeIdColumn(adapter: StorageAdapter, table: string): Promise<void> {
+async function addColumn(adapter: StorageAdapter, table: string, column: string, definition: string): Promise<void> {
   const ifNotExists = isPostgres(adapter) ? 'IF NOT EXISTS ' : '';
   try {
-    await adapter.exec(`ALTER TABLE ${table} ADD COLUMN ${ifNotExists}scope_id TEXT NOT NULL DEFAULT ''`);
+    await adapter.exec(`ALTER TABLE ${table} ADD COLUMN ${ifNotExists}${column} ${definition}`);
   } catch (error) {
     // A failed statement aborts a Postgres transaction, so only SQLite looks again.
-    if (isPostgres(adapter) || !(await hasColumn(adapter, table, 'scope_id'))) throw error;
+    if (isPostgres(adapter) || !(await hasColumn(adapter, table, column))) throw error;
   }
+}
+
+/** Adds the registering agent, owner, origin, visibility rank and active index when a Brain opens. */
+export async function ensureReminderColumns(adapter: StorageAdapter, tables: BrainTableNames): Promise<void> {
+  const table = tables.prospective_items;
+  for (const [column, definition] of [
+    ['agent_id', "TEXT NOT NULL DEFAULT ''"],
+    ['scope', "TEXT NOT NULL DEFAULT 'user'"],
+    ['scope_id', 'TEXT'],
+    ['tier_rank', 'REAL'],
+    ['heard', 'BIGINT NOT NULL DEFAULT 0'],
+  ] as const) {
+    if (!(await hasColumn(adapter, table, column))) await addColumn(adapter, table, column, definition);
+  }
+  const name = brainIndexName(table.slice(0, -'prospective_items'.length), 'prospective_items_active');
+  if (isPostgres(adapter) && (await postgresIndexExists(adapter, name, table))) return;
+  await adapter.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${table} (brain_id, agent_id, scope_id, scope)
+    WHERE triggered = 0 OR recurring = 1`);
 }
 
 /**
@@ -257,7 +276,7 @@ export async function ensureScopeIdColumn(
   if (!(await tableExists(adapter, table))) return false;
   let added = false;
   if (!(await hasColumn(adapter, table, 'scope_id'))) {
-    await addScopeIdColumn(adapter, table);
+    await addColumn(adapter, table, 'scope_id', "TEXT NOT NULL DEFAULT ''");
     await backfillEveryBrain(adapter, table);
     added = true;
   }

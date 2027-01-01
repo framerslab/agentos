@@ -107,11 +107,13 @@ An FTS5 index over `content` and `tags`, with `memory_traces` as its external co
 | `consolidation_log` | One row per consolidation run: `ran_at`, `pruned`, `merged`, `derived`, `compacted`, `duration_ms` |
 | `retrieval_feedback` | `trace_id`, `signal` (`'used'` or `'ignored'`), `query`, `created_at` |
 | `conversations`, `messages` | Conversation rows and their messages (`role`, `content`, JSON `metadata`) |
-| `prospective_items` | Reminders: trigger type, time, event or cue, importance, triggered and recurring flags |
+| `prospective_items` | Reminders with registering agent (`agent_id`), optional owner (`scope`, `scope_id`), conversation origin (`heard`), optional visibility rank (`tier_rank`), trigger type, time, event or cue, similarity threshold, importance, delivery and recurrence flags, and optional `source_trace_id` |
 | `archived_traces`, `archive_access_log` | Verbatim content kept by the memory archive, and its rehydration log |
 
 On Postgres, `INTEGER` columns become `BIGINT`, `BLOB` becomes `BYTEA`, and autoincrement keys become identity columns. `Memory.createPostgres()` and `Brain.openPostgres()` read `BIGINT` back as numbers, as SQLite returns its integers. A brain on a Postgres adapter you build yourself (`Memory.createWithAdapter()`, `Brain.openWithAdapter()`) reads them as numbers with `typeParsers: { int8: 'number' }` on `createPostgresAdapter`. [Brain DDL](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/brain-schema.ts) · [Archive DDL](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts)
 
+
+Opening an older Brain adds `agent_id`, `scope`, `scope_id`, `tier_rank` and `heard` to the reminder table. A null `scope_id` makes a reminder available to all calls of its agent. The index covers reminders still due for delivery. Older releases cannot restore reminders from a SQLite export. On import, a reminder linked to a missing or deleted trace is skipped. Merging two copies keeps a one-shot reminder silent if either copy has already been shown.
 
 ### The write barrier on PostgreSQL
 

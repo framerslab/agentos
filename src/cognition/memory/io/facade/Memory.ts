@@ -89,6 +89,8 @@ import type { LoaderRegistry } from '../ingestion/LoaderRegistry.js';
 import type { FolderScanner } from '../ingestion/FolderScanner.js';
 
 import { Brain, publishWithoutReplacing } from '../../retrieval/store/Brain.js';
+import { parseScopeSubject, parseThreadSubject } from '../../../learning/scopes.js';
+import { deleteScopeReminders, reminderTables, restoreReminders } from '../../retrieval/prospective/reminderRows.js';
 import { hasBrainMarker } from '../../retrieval/store/brain-tables.js';
 import { isMissingTableError } from '../../retrieval/store/missingTable.js';
 import {
@@ -102,6 +104,7 @@ import {
   withSourceAgain,
   writeTraceSnapshot,
   deleteTraceRows,
+  softDeleteTraceRow,
   holdsEncodedScopeIdForm,
   readTraceSnapshot,
   traceNamesUser,
@@ -1723,10 +1726,7 @@ export class Memory {
   async forget(traceId: string): Promise<void> {
     await this._initPromise;
 
-    await this._brain.run(
-      `UPDATE ${this._brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
-      [this._brain.brainId, traceId],
-    );
+    await softDeleteTraceRow(this._brain, traceId);
     await this.deleteGraphCopies([traceId]);
   }
 
@@ -1807,7 +1807,10 @@ export class Memory {
     const result = await this.deleteTraces(ids);
     // The per-trace deletes above took each trace's own copy. A copy filed under the scope whose trace is gone holds
     // the trace's words with no row to find them by: a graph that cannot delete it fails the call.
-    if (only === undefined) await this._knowledgeGraph.deleteMemories({ scopes: [{ scope, scopeId }] });
+    if (only === undefined) {
+      if ((await deleteScopeReminders(this._brain, scope, scopeId)) > 0) this._erasureOwed.deletes += 1;
+      await this._knowledgeGraph.deleteMemories({ scopes: [{ scope, scopeId }] });
+    }
     // The scope's registry row goes last, so a call that failed above is made again and finds it. A scope that still
     // holds a wiki page keeps its row, so whoever walks the registry still finds the page; the row goes with the call
     // made once the pages are deleted. A trace stored under the scope after the rows above were read keeps the row too.
@@ -2538,7 +2541,7 @@ export class Memory {
 
   /**
    * Every subject this store holds anything of, each once: the users and sessions whose conversation key names a
-   * registry row, a trace or a wiki page of this brain (a registry row may be gone after a deletion that did not
+   * registry row, a trace, a reminder or a wiki page of this brain (a registry row may be gone after a deletion that did not
    * finish), the users a trace's metadata names as speakers or contributors, and, where the store's database holds the learning
    * tables, the users any learner row names (sessions, chain heads, the ledger and its turn users, traits, freezes,
    * outcomes, lessons and skills), so a restore that put back one row of a learner alone leads back to them, and the
@@ -2553,7 +2556,7 @@ export class Memory {
     const hold = (subject: SuppressionSubject): void => {
       held.set(`${subject.kind}\u0000${subject.id}`, subject);
     };
-    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
+    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages, ...await reminderTables(this._brain)]) {
       const rows = await this._brain.all<{ scope_id: string | null }>(
         `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
         [brainId, CONVERSATION_SCOPE],
@@ -2608,7 +2611,7 @@ export class Memory {
   }
 
   /**
-   * Every conversation key this Brain's traces (live or soft-deleted) and pages are filed under, each once: the keys a
+   * Every conversation key this Brain's traces, reminders and pages are filed under, each once: the keys a
    * registry row may not name, as in a Brain another writer filed rows in that no open of this library registered.
    *
    * @internal
@@ -2616,7 +2619,7 @@ export class Memory {
   async listConversationKeys(): Promise<string[]> {
     await this._initPromise;
     const keys = new Set<string>();
-    for (const table of [this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
+    for (const table of [this._brain.tables.memory_traces, this._brain.tables.memory_pages, ...await reminderTables(this._brain)]) {
       const rows = await this._brain.all<{ scope_id: string | null }>(
         `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
         [this._brain.brainId, CONVERSATION_SCOPE],
@@ -2627,7 +2630,7 @@ export class Memory {
   }
 
   /**
-   * The `user`, `persona` and `thread` scope ids this Brain holds a trace (live or soft-deleted) or a registry row
+   * The `user`, `persona` and `thread` scope ids this Brain holds a trace, a reminder or a registry row
    * under, each once, and whether the Brain holds the encoded scope-id form (a learning layer re-filed it), which
    * decides how the `user` and `persona` ids read back (`parseScopeSubject`; a `thread` id reads back by its session
    * form alone, `parseThreadSubject`). A deletion and a re-application of the tombstones find a learner's and a
@@ -2648,7 +2651,7 @@ export class Memory {
     for (;;) {
       const before = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
       const found = new Map<string, { scope: 'user' | 'persona' | 'thread'; scopeId: string }>();
-      for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces]) {
+      for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, ...await reminderTables(this._brain)]) {
         const rows = await this._brain.all<{ scope: string; scope_id: string | null }>(
           `SELECT DISTINCT scope, scope_id FROM ${table} WHERE brain_id = ? AND scope IN ('user', 'persona', 'thread')`,
           [brainId],
@@ -2787,6 +2790,7 @@ export class Memory {
         if (await holdsEncodedScopeIdForm(trx, brainId, this._brain.tables.brain_meta)) snapshot = snapshotInEncodedForm(before);
       }
       await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brainId, snapshot, this._brain.tables);
+      await restoreReminders(trx, this._brain, snapshot.reminders);
       return held == null;
     });
     if (dialect.name === 'postgres') {
@@ -4580,6 +4584,9 @@ export class Memory {
         await this.deletePageRows(key);
         await this.deleteScope(CONVERSATION_SCOPE, key);
       }
+      for (const { scope, scope_id } of await this._forgottenReminderScopes(ledger)) {
+        if ((await deleteScopeReminders(this._brain, scope, scope_id)) > 0) this._erasureOwed.deletes += 1;
+      }
       // What a forgotten user said under scopes that are not theirs is found by the traces that name them, so a user
       // whose own keys are all gone is still reached. Their own keys were emptied above.
       for (const userId of await usersNamedByTraces(this._brain)) {
@@ -4598,10 +4605,29 @@ export class Memory {
     if (held.length > 0) await this.deleteTraces(held.map((row) => row.id));
   }
 
-  /** The conversation keys the Brain holds a row under, in its registry, its traces or its pages. */
+  /** The export's read-only check also covers owners with no traces or registry rows. */
+  private async _forgottenReminderScopes(ledger: ForgottenLedger) {
+    const brain = this._brain;
+    const rows = await brain.all<{ scope: string; scope_id: string }>(
+      `SELECT DISTINCT scope, scope_id FROM ${brain.tables.prospective_items}
+        WHERE brain_id = ? AND scope_id IS NOT NULL AND scope IN ('user', 'persona', 'thread')`,
+      [brain.brainId],
+    );
+    const encoded = await this.scopeIdFormEncoded();
+    const forgotten = forgottenOnce(ledger);
+    const covered = [];
+    for (const row of rows) {
+      const owner = row.scope === 'thread' ? parseThreadSubject(row.scope_id) : parseScopeSubject(row.scope, row.scope_id, encoded);
+      if (owner && owner !== 'unreadable' && ledger.namespaces.includes(owner.namespace) &&
+          await forgotten({ kind: owner.kind, id: owner.id })) covered.push(row);
+    }
+    return covered;
+  }
+
+  /** The conversation keys the Brain holds in its registry, traces, reminders or pages. */
   private async _conversationKeysHeld(): Promise<Set<string>> {
     const keys = new Set<string>();
-    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
+    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages, ...await reminderTables(this._brain)]) {
       const rows = await this._brain.all<{ scope_id: string | null }>(
         `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
         [this._brain.brainId, CONVERSATION_SCOPE],
@@ -4627,6 +4653,7 @@ export class Memory {
         if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
         if (await forgotten({ kind: owner.kind, id: owner.id })) return true;
       }
+      if ((await this._forgottenReminderScopes(ledger)).length) return true;
       for (const userId of await usersNamedByTraces(this._brain)) if (await forgotten({ kind: 'user', id: userId })) return true;
     }
     const marked = await ledger.deletedTraceIds();

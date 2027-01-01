@@ -105,6 +105,7 @@ const DEFAULT_REFLECTION_THRESHOLD_TOKENS = 40_000;
 
 export class MemoryObserver {
   private buffer: ObservationBuffer;
+  private readonly owners = new WeakMap<ObservationNote[], NonNullable<BufferedMessage['owner']>>();
   private traits: HexacoTraits;
   private llmInvoker?: (systemPrompt: string, userPrompt: string) => Promise<string>;
   private config: ObserverConfig;
@@ -152,13 +153,19 @@ export class MemoryObserver {
     role: BufferedMessage['role'],
     content: string,
     mood?: PADState,
+    owner?: BufferedMessage['owner'],
   ): Promise<ObservationNote[] | null> {
-    const shouldActivate = this.buffer.push(role, content);
+    const shouldActivate = this.buffer.push(role, content, owner);
 
     if (!shouldActivate) return null;
     if (!this.llmInvoker) return null;
 
     return this.extractNotes(mood);
+  }
+
+  /** The one owner of the messages that produced these notes, if every message named the same one. */
+  ownerOf(notes: ObservationNote[]): BufferedMessage['owner'] {
+    return this.owners.get(notes);
   }
 
   /**
@@ -180,6 +187,10 @@ export class MemoryObserver {
     try {
       const response = await this.llmInvoker(systemPrompt, conversationText);
       const notes = this.parseNotes(response, mood, messages);
+      const owner = messages[0]?.owner;
+      if (owner && messages.every((m) => m.owner?.scope === owner.scope && m.owner.scopeId === owner.scopeId)) {
+        this.owners.set(notes, owner);
+      }
 
       // Accumulate notes for the compression tier.
       this.accumulatedNotes.push(...notes);

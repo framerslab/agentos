@@ -21,6 +21,7 @@ import { memoryWriteRefusal } from '../../../learning/toolContext.js';
 import type { Brain } from '../../retrieval/store/Brain.js';
 import {
   parseTraceMetadata,
+  softDeleteTraceRow,
   readPersistedDecayState,
   sha256Hex,
   withPersistedDecayState,
@@ -337,10 +338,7 @@ export class MemoryMergeTool implements ITool<MemoryMergeInput, MemoryMergeOutpu
 
           for (const id of merged) {
             const guard = guardOf(id);
-            const gone = await trx.run(
-              `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?${guard.sql}`,
-              [brainId, id, ...guard.params],
-            );
+            const gone = await softDeleteTraceRow(this.brain, id, guard, trx);
             if (turn && gone.changes === 0) throw new TraceMovedError(id);
           }
 
