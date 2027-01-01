@@ -724,9 +724,10 @@ export class RelationshipEngine {
         this.ledger,
         { kind: 'user', id: counterpartyId },
         execute,
-        async () => {
-          await this.store.eraseUser(this.brainId, counterpartyId);
-          this.invalidateUser(counterpartyId);
+        async (_written, forgotten) => {
+          // A store deletes all it holds of a person or nothing. One failed check must not cost them everything: each
+          // later call checks before it reads, and the same deletion made again removes the row.
+          if (forgotten) await this.eraseUser(counterpartyId);
         },
       );
       if (guarded.status === 'refused') {
@@ -2018,10 +2019,13 @@ export class RelationshipEngine {
   /** GDPR Art. 17 erasure for a user on this engine's store + immediate cache invalidation. */
   async eraseUser(userId: string): Promise<{ snapshotsDeleted: number; eventsDeleted: number }> {
     const id = assertNonEmptyId(userId, 'userId');
-    const result = await this.store.eraseUser(this.brainId, id);
     this.invalidateUser(id);
-    this.consolidationCursors.delete(id);
-    return result;
+    try {
+      return await this.store.eraseUser(this.brainId, id);
+    } finally {
+      this.invalidateUser(id);
+      this.consolidationCursors.delete(id);
+    }
   }
 
   /** Track an external post-turn async work item so `drain()` and `close()` wait for it. */

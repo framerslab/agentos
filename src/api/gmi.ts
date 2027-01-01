@@ -117,6 +117,7 @@ import { resolveTurnMode } from '../cognition/learning/config.js';
 import {
   adoptLearningMemory,
   createLearningLayer,
+  forgottenUserCheckOf,
   learningAgentHasLearners,
   learningUserIds,
   learnerSessionIdsOfLayer,
@@ -864,6 +865,7 @@ function hostLoopsOf(cognition: ResolvedCognition, retrieves: boolean): Partial<
  * @param beforeForget - Runs before `forgetUser`: with `memory.store`, it hands the layer the agent's memory.
  * @param running - Holds each call until it settles: `agent.close()` lets the calls already running finish before it
  *   closes the memory and the Brain they run on.
+ * @param engine - The relationship engine to erase through. A souled agent handles that deletion itself.
  *
  * Beside the calls, the layer's deletion under a receipt is recorded for the calls object (`setReceiptErase`), with
  * the same `beforeForget` and the same hold: a souled agent's deletion, which writes the person's tombstone itself,
@@ -875,6 +877,7 @@ function learningHostCalls(
   agent: { agentKey: () => Promise<string | undefined>; namespace: string },
   beforeForget?: () => Promise<void>,
   running?: Set<Promise<unknown>>,
+  engine?: RelationshipEngine,
 ): AgentLearning {
   const learnerOf = async (userId: string, call: string): Promise<LearnerKey> => {
     const agentKey = await agent.agentKey();
@@ -902,7 +905,18 @@ function learningHostCalls(
       layer.importLearnedState(doc, target ? await learnerOf(target.userId, 'importLearnedState') : undefined),
     forgetUser: async (userId) => {
       await beforeForget?.();
-      return layer.forgetUser(userId, { namespace: agent.namespace });
+      const report = await layer.forgetUser(userId, { namespace: agent.namespace });
+      if (!engine) return report;
+      // The tombstone now blocks new writes. Let writes already started finish before erasing their rows.
+      const store = 'relationship store';
+      try {
+        await engine.drainWrites(userId);
+        const { snapshotsDeleted, eventsDeleted } = await engine.eraseUser(userId);
+        report.stores.push({ store, reached: true, deleted: snapshotsDeleted + eventsDeleted });
+      } catch (error) {
+        report.stores.push({ store, reached: false, reason: error instanceof Error ? error.message : String(error) });
+      }
+      return report;
     },
   };
   const layerErase = receiptEraseOfLayer(layer, agent.namespace);
@@ -1092,7 +1106,16 @@ export function gmi(opts: GmiOptions): GmiHandle {
               }
             : forgotten
               ? { ledger: forgotten }
-              : {}),
+              : cognition.learning
+                ? {
+                    ledger: {
+                      isForgotten: async ({ id }: { id: string }) => {
+                        const check = layer && forgottenUserCheckOf(layer, learningConfig?.namespace ?? '');
+                        return (await check?.(id)) ?? false;
+                      },
+                    },
+                  }
+                : {}),
         });
         soulRelCtx?.attachEngine(engine);
         return engine;
@@ -2520,6 +2543,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           { agentKey: async () => learningConfig?.agentKey?.trim() || (await learnersKey.get()) || undefined, namespace: learningConfig?.namespace ?? '' },
           memoryForForget,
           runningHostCalls,
+          soulRelCtx ? undefined : relationshipEngine ?? undefined,
         ) } : {}),
   };
   Object.defineProperty(handle, '__config', { value: opts, enumerable: false, configurable: true });

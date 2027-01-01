@@ -76,7 +76,8 @@ export function insideGuardedWrite(subject: SuppressionSubject, ledger: Forgotte
  *   ledger beside it (`ledger`), whose barrier and keys are then the ones used.
  * @param subject - Whose memory the write is.
  * @param write - Makes the write; not called when the subject is already forgotten.
- * @param takeBack - Deletes what `write` made, for good.
+ * @param takeBack - Deletes what `write` made, for good. `forgotten` is false when the second read failed, so nobody
+ *   knows whether the subject was forgotten meanwhile.
  * @returns `written` with the write's result, or `refused` when the subject was forgotten before the write or while
  *   it ran (then nothing of it is left).
  * @throws What the first read or the write throws (nothing is left to take back), or what the second read throws once
@@ -86,7 +87,7 @@ export async function guardedWrite<T>(
   ledger: Pick<ForgottenLedger, 'isForgotten'> & { ledger?: ForgottenLedger },
   subject: SuppressionSubject,
   write: () => Promise<T>,
-  takeBack: (result: T) => Promise<void>,
+  takeBack: (result: T, forgotten: boolean) => Promise<void>,
 ): Promise<{ status: 'written'; result: T } | { status: 'refused' }> {
   const full = ledger instanceof ForgottenLedger ? ledger : ledger.ledger;
   /** The ledger the write is checked against, as {@link insideGuardedWrite} matches it. */
@@ -112,10 +113,10 @@ export async function guardedWrite<T>(
     forgotten = await suppressed();
   } catch (error) {
     // Unknown whether the subject was forgotten meanwhile: the write does not stay.
-    await takeBack(result);
+    await takeBack(result, false);
     throw error;
   }
   if (!forgotten) return { status: 'written', result };
-  await takeBack(result);
+  await takeBack(result, true);
   return { status: 'refused' };
 }

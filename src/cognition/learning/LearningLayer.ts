@@ -921,6 +921,13 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     });
   }
 
+  /** Whether the learning store records this user as forgotten in the namespace. @internal */
+  async isUserForgotten(userId: string, { namespace }: { namespace: string }): Promise<boolean> {
+    const ready = await this.storage();
+    if (!ready) throw new Error('The learning store did not open.');
+    return this.tombstones.has(ready.store, { namespace, userId });
+  }
+
   /**
    * Deletes a user: takes the user's write chain, so every write this process admitted for the user reaches
    * its verdict first; commits the tombstone that every later write for the user in the namespace reads; marks the
@@ -1388,6 +1395,11 @@ export function releaseLearningMemory(layer: ILearningLayer, memory: ICognitiveM
  */
 export function receiptEraseOfLayer(layer: LearningLayerHandle, namespace: string): ReceiptErase | undefined {
   return layer instanceof LearningLayer ? (userId, receipt) => layer.eraseForgottenUser(userId, receipt, { namespace }) : undefined;
+}
+
+/** The layer's forgotten-user check in one namespace, if this implementation built the layer. @internal */
+export function forgottenUserCheckOf(layer: LearningLayerHandle, namespace: string): ((userId: string) => Promise<boolean>) | undefined {
+  return layer instanceof LearningLayer ? (userId) => layer.isUserForgotten(userId, { namespace }) : undefined;
 }
 
 /**
